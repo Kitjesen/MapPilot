@@ -232,9 +232,14 @@ def test_pct_navigation_does_not_global_replan_from_costmap_by_default():
     nav = NavigationModule(planner="pct", enable_ros2_bridge=False)
     planner = _RecordingPlanner()
     nav._planner_svc = planner
-    nav._state = "EXECUTING"
+    mission_statuses: list[dict] = []
+    global_paths: list[list[np.ndarray]] = []
+    nav.mission_status._add_callback(mission_statuses.append)
+    nav.global_path._add_callback(global_paths.append)
+    nav._set_state("EXECUTING")
     nav._goal = np.array([2.0, 0.0, 0.0], dtype=float)
     nav._last_costmap_replan_time = 0.0
+    status_count_before_costmap = len(mission_statuses)
 
     nav._on_costmap({
         "grid": np.zeros((10, 10), dtype=np.int8),
@@ -244,6 +249,9 @@ def test_pct_navigation_does_not_global_replan_from_costmap_by_default():
     })
 
     assert nav._replan_on_costmap_update is False
+    assert mission_statuses[-1]["replan_on_costmap_update"] is False
+    assert len(mission_statuses) == status_count_before_costmap
+    assert global_paths == []
     assert planner.maps == []
     assert planner.plan_calls == 0
 
