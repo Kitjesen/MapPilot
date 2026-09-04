@@ -230,12 +230,21 @@ void ConfigureOccupancy(Config *engine) {
   occupancy.occupied_probability = static_cast<float>(ParseDouble(
       EnvOr("LINGTU_MAPD_OCCUPANCY_P_OCC", std::to_string(occupancy.occupied_probability)),
       "LINGTU_MAPD_OCCUPANCY_P_OCC"));
+  const double decay_after_s =
+      ParseDouble(EnvOr("LINGTU_MAPD_OCCUPANCY_DECAY_AFTER_S",
+                        std::to_string(static_cast<double>(occupancy.decay_after_ns) * 1e-9)),
+                  "LINGTU_MAPD_OCCUPANCY_DECAY_AFTER_S");
+  if (decay_after_s < 0.0 ||
+      decay_after_s > static_cast<double>(std::numeric_limits<std::int64_t>::max()) * 1e-9) {
+    throw std::invalid_argument("LINGTU_MAPD_OCCUPANCY_DECAY_AFTER_S is invalid");
+  }
+  occupancy.decay_after_ns = static_cast<std::int64_t>(std::llround(decay_after_s * 1e9));
   occupancy.inflation_radius_m = static_cast<float>(ParseDouble(
       EnvOr("LINGTU_MAPD_INFLATION_RADIUS_M", std::to_string(occupancy.inflation_radius_m)),
       "LINGTU_MAPD_INFLATION_RADIUS_M"));
-  occupancy.inflation_z_up_m = static_cast<float>(ParseDouble(
-      EnvOr("LINGTU_MAPD_INFLATION_Z_UP_M", std::to_string(occupancy.inflation_z_up_m)),
-      "LINGTU_MAPD_INFLATION_Z_UP_M"));
+  occupancy.inflation_z_up_m = static_cast<float>(
+      ParseDouble(EnvOr("LINGTU_MAPD_INFLATION_Z_UP_M", std::to_string(occupancy.inflation_z_up_m)),
+                  "LINGTU_MAPD_INFLATION_Z_UP_M"));
   occupancy.inflation_z_down_m = static_cast<float>(ParseDouble(
       EnvOr("LINGTU_MAPD_INFLATION_Z_DOWN_M", std::to_string(occupancy.inflation_z_down_m)),
       "LINGTU_MAPD_INFLATION_Z_DOWN_M"));
@@ -485,27 +494,22 @@ std::string StatusJson(const State &state, const DdsInputState &input, const Dds
   return std::string{"{"} + "\"schema_version\":\"lingtu.maps.runtime.v1\"," +
          "\"process\":\"mapd\"," + "\"native_product\":{\"product\":\"" +
          JsonEscape(options.product) + "\",\"product_session_id\":\"" +
-         JsonEscape(options.product_session_id) + "\"}," +
-         "\"producer_boot_id\":\"" + JsonEscape(producer_boot_id) + "\"," + "\"status\":\"" +
-         readiness.status + "\"," + "\"ready\":" + (readiness.ready ? "true" : "false") + "," +
+         JsonEscape(options.product_session_id) + "\"}," + "\"producer_boot_id\":\"" +
+         JsonEscape(producer_boot_id) + "\"," + "\"status\":\"" + readiness.status + "\"," +
+         "\"ready\":" + (readiness.ready ? "true" : "false") + "," +
          "\"running\":" + (state.running ? "true" : "false") + "," +
-         "\"live\":" + (state.live ? "true" : "false") + "," +
-         "\"config\":{" +
-         "\"occupancy_resolution_m\":" +
-         std::to_string(options.engine.occupancy.resolution_m) + "," +
-         "\"occupancy_size_x\":" + std::to_string(options.engine.occupancy.size_x) + "," +
+         "\"live\":" + (state.live ? "true" : "false") + "," + "\"config\":{" +
+         "\"occupancy_resolution_m\":" + std::to_string(options.engine.occupancy.resolution_m) +
+         "," + "\"occupancy_size_x\":" + std::to_string(options.engine.occupancy.size_x) + "," +
          "\"occupancy_size_y\":" + std::to_string(options.engine.occupancy.size_y) + "," +
          "\"occupancy_size_z\":" + std::to_string(options.engine.occupancy.size_z) + "," +
-         "\"occupancy_ray_m\":" +
-         std::to_string(options.engine.occupancy.max_ray_range_m) + "," +
-         "\"inflation_radius_m\":" +
-         std::to_string(options.engine.occupancy.inflation_radius_m) + "," +
-         "\"inflation_z_up_m\":" +
-         std::to_string(options.engine.occupancy.inflation_z_up_m) + "," +
-         "\"inflation_z_down_m\":" +
-         std::to_string(options.engine.occupancy.inflation_z_down_m) + "}," +
-         "\"extended_layers_enabled\":" +
-         (state.extended_layers_enabled ? "true" : "false") + "," +
+         "\"occupancy_ray_m\":" + std::to_string(options.engine.occupancy.max_ray_range_m) + "," +
+         "\"inflation_radius_m\":" + std::to_string(options.engine.occupancy.inflation_radius_m) +
+         "," + "\"inflation_z_up_m\":" + std::to_string(options.engine.occupancy.inflation_z_up_m) +
+         "," +
+         "\"inflation_z_down_m\":" + std::to_string(options.engine.occupancy.inflation_z_down_m) +
+         "}," +
+         "\"extended_layers_enabled\":" + (state.extended_layers_enabled ? "true" : "false") + "," +
          "\"reset_epoch\":" + std::to_string(state.reset_epoch) + "," +
          "\"observation_sequence\":" + std::to_string(state.sequence) + "," +
          "\"generation\":" + std::to_string(state.generation) + "," +
@@ -729,11 +733,11 @@ int main(int argc, char **argv) {
         publications.state.Complete(
             dds.PublishState(state, publications, activation.ActiveIdentity()), state.generation,
             state.live);
-        const bool status_written = WriteStatus(
-            options.status_file,
-            StatusJson(state, dds.GetInputState(), dds.GetOutputState(), publications,
-                       dds.ProducerBootId(), options),
-            &status_error);
+        const bool status_written =
+            WriteStatus(options.status_file,
+                        StatusJson(state, dds.GetInputState(), dds.GetOutputState(), publications,
+                                   dds.ProducerBootId(), options),
+                        &status_error);
         if (!status_written && now >= next_status_error_log) {
           std::cerr << "mapd: status snapshot unavailable: " << status_error << '\n';
           next_status_error_log = now + std::chrono::seconds(10);

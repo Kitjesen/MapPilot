@@ -1,9 +1,8 @@
-#include "runtime/config/config.hpp"
-
 #include <algorithm>
 #include <limits>
 
 #include "planning/rolling/segment.hpp"
+#include "runtime/config/config.hpp"
 #include "runtime/time.hpp"
 
 namespace lingtu::nav::endpoint {
@@ -57,10 +56,8 @@ CommandSafetyConfig commandSafetyConfig(const CliConfig &cfg) {
   CommandSafetyConfig out;
   const bool autonomous = cfg.control_mode == ControlMode::Autonomy;
   out.cmd_max_age_s = cfg.teleop_cmd_max_age_s;
-  out.max_speed_mps = autonomous ? cfg.path_follower_max_speed_mps
-                                 : cfg.teleop_max_speed_mps;
-  out.max_yaw_rate = autonomous ? cfg.path_follower_max_yaw_rate_rad_s
-                                : cfg.teleop_max_yaw_rate;
+  out.max_speed_mps = autonomous ? cfg.path_follower_max_speed_mps : cfg.teleop_max_speed_mps;
+  out.max_yaw_rate = autonomous ? cfg.path_follower_max_yaw_rate_rad_s : cfg.teleop_max_yaw_rate;
   out.min_motion_speed_mps = cfg.teleop_min_motion_speed_mps;
   return out;
 }
@@ -76,8 +73,7 @@ InputGateConfig inputGateConfig(const CliConfig &cfg) {
   out.require_driver_control = true;
   out.future_tolerance_s = cfg.input_future_tolerance_s;
   out.recovery_frames = static_cast<std::uint32_t>(
-      std::min<std::size_t>(cfg.input_recovery_frames,
-                            std::numeric_limits<std::uint32_t>::max()));
+      std::min<std::size_t>(cfg.input_recovery_frames, std::numeric_limits<std::uint32_t>::max()));
 
   if (cfg.control_mode == ControlMode::Teleop) {
     out.require_odom = false;
@@ -89,12 +85,10 @@ InputGateConfig inputGateConfig(const CliConfig &cfg) {
 
   out.require_odom = true;
   out.require_cloud =
-      cfg.check_obstacle &&
-      cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Cmu;
+      cfg.check_obstacle && cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Cmu;
   out.require_traversability = cfg.use_traversability_cost;
   out.require_local_collision =
-      cfg.check_obstacle &&
-      cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan;
+      cfg.check_obstacle && cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan;
   out.local_collision_max_age_s = nav_kernel::ScanPlannerParams{}.collisionMaxAge;
   out.require_localization_health = cfg.control_mode == ControlMode::Autonomy;
   return out;
@@ -113,8 +107,7 @@ rolling::SegmentExecutorConfig rollingSegmentExecutorConfig(const CliConfig &cfg
 
 /// Build StatusWriterConfig from parsed CLI config.
 /// Pure mapping — no side effects.
-StatusWriterConfig buildStatusWriterConfig(const CliConfig &cfg,
-                                            const InputGateConfig &gate_cfg) {
+StatusWriterConfig buildStatusWriterConfig(const CliConfig &cfg, const InputGateConfig &gate_cfg) {
   StatusWriterConfig out;
   const nav_kernel::FollowerParams follower = followerParams(cfg);
   out.control_mode = controlModeName(cfg.control_mode);
@@ -140,8 +133,7 @@ StatusWriterConfig buildStatusWriterConfig(const CliConfig &cfg,
   out.teleop_planner_max_deviation_deg = cfg.teleop_planner_max_deviation_deg;
   out.map_path = cfg.map_path;
   out.global_planner = globalPlannerBackendName(cfg.global_planner);
-  out.local_planner = nav_kernel::localPlannerBackendName(
-      cfg.local_planner_backend);
+  out.local_planner = nav_kernel::localPlannerBackendName(cfg.local_planner_backend);
   out.status_file = cfg.status_file;
   out.max_obstacle_points = cfg.max_obstacle_points;
   out.local_planner_threads = cfg.local_planner_threads;
@@ -151,9 +143,8 @@ StatusWriterConfig buildStatusWriterConfig(const CliConfig &cfg,
   out.local_planner_debug_candidate_limit = cfg.local_planner_debug_candidate_limit;
   out.local_map_debug_point_limit = cfg.local_map_debug_point_limit;
   out.planner_obstacle_height_min_m = cfg.teleop_obstacle_height_min_m;
-  out.planner_obstacle_height_max_m = std::max(
-      cfg.local_planner_obstacle_height_max_m,
-      cfg.teleop_obstacle_height_max_m);
+  out.planner_obstacle_height_max_m =
+      std::max(cfg.local_planner_obstacle_height_max_m, cfg.teleop_obstacle_height_max_m);
   out.obstacle_voxel_size_m = cfg.obstacle_voxel_size_m;
   out.sensor_offset_x_m = cfg.sensor_offset_x_m;
   out.sensor_offset_y_m = cfg.sensor_offset_y_m;
@@ -206,7 +197,6 @@ nav_kernel::LocalPlannerParams buildLocalPlannerParams(const CliConfig &cfg) {
   out.adjacentRange = cfg.corridor_lookahead_m;
   out.vehicleLength = cfg.vehicle_length_m;
   out.vehicleWidth = cfg.vehicle_width_m;
-  out.scan.cylinderRadius = cfg.collision_cylinder_radius_m;
   out.scan.cylinderOffset = cfg.collision_cylinder_offset_m;
   out.scan.bodyClearanceBelow = cfg.collision_clearance_below_m;
   out.scan.bodyClearanceAbove = cfg.collision_clearance_above_m;
@@ -216,14 +206,12 @@ nav_kernel::LocalPlannerParams buildLocalPlannerParams(const CliConfig &cfg) {
   // the body pose a second time inside the local Planner, which accepts no
   // sensor-origin offset by design.
   out.obstacleHeightThre = cfg.teleop_obstacle_height_min_m;
-  out.obstacleHeightMax = std::max(
-      cfg.local_planner_obstacle_height_max_m,
-      cfg.teleop_obstacle_height_max_m);
+  out.obstacleHeightMax =
+      std::max(cfg.local_planner_obstacle_height_max_m, cfg.teleop_obstacle_height_max_m);
   // The CMU planner's fourth point value is terrain height above local ground.
   // Its official runtime enables terrain analysis and replaces raw registered
   // scans with the fresh terrain cloud before candidate scoring.
-  out.useTerrainAnalysis =
-      cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Cmu;
+  out.useTerrainAnalysis = cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Cmu;
   // SCAN's configured double cylinder is already the complete hard footprint.
   // CMU uses the physical rectangle and one explicit configured margin.
   // Live-obstacle overlay radius is not robot geometry.
@@ -245,18 +233,16 @@ nav_kernel::LocalPlannerParams buildLocalPlannerParams(const CliConfig &cfg) {
 
 /// Build ExecutorConfig from parsed CLI config.
 /// Pure mapping — no side effects.
-lingtu::nav::navigation::ExecutorConfig
-buildExecutorConfig(const CliConfig &cfg) {
+lingtu::nav::navigation::ExecutorConfig buildExecutorConfig(const CliConfig &cfg) {
   lingtu::nav::navigation::ExecutorConfig out;
   const nav_kernel::LocalPlannerParams planner = buildLocalPlannerParams(cfg);
   out.max_speed = cfg.path_follower_max_speed_mps;
   out.corridor_lookahead_m = cfg.corridor_lookahead_m;
   out.waypoint_reached_m = cfg.waypoint_reached_m;
   out.goal_reached_m = cfg.goal_reached_m;
-  out.goal_height_tolerance_m =
-      cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan
-          ? std::max(cfg.goal_reached_m, planner.scan.routeZTolerance)
-          : cfg.goal_reached_m;
+  out.goal_height_tolerance_m = cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan
+                                    ? std::max(cfg.goal_reached_m, planner.scan.routeZTolerance)
+                                    : cfg.goal_reached_m;
   out.teleop_intent_horizon_m = cfg.teleop_planner_horizon_m;
   out.teleop_intent_max_deviation_deg = cfg.teleop_planner_max_deviation_deg;
   out.follower = followerParams(cfg);
@@ -269,10 +255,8 @@ buildExecutorConfig(const CliConfig &cfg) {
   out.recovery.rotation_rate_rad_s = cfg.recovery_rotation_rate_rad_s;
   out.recovery.min_rotation_rad = cfg.recovery_min_rotation_rad;
   out.recovery.max_rotation_rad = cfg.recovery_max_rotation_rad;
-  out.recovery.rotation_candidate_step_rad =
-      cfg.recovery_rotation_candidate_step_rad;
-  out.recovery.rotation_sample_step_rad =
-      cfg.recovery_rotation_sample_step_rad;
+  out.recovery.rotation_candidate_step_rad = cfg.recovery_rotation_candidate_step_rad;
+  out.recovery.rotation_sample_step_rad = cfg.recovery_rotation_sample_step_rad;
   return out;
 }
 

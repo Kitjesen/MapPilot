@@ -1,6 +1,5 @@
-#include <gtest/gtest.h>
-
 #include <chrono>
+#include <gtest/gtest.h>
 #include <thread>
 #include <vector>
 
@@ -18,18 +17,16 @@ nav_kernel::LocalPlannerParams scanParams() {
   params.scan.voxelResolution = 0.1;
   params.scan.controlPointSpacing = 0.2;
   params.scan.cylinderOffset = 0.0;
-  params.scan.cylinderRadius = 0.1;
   params.scan.maxAcceleration = 0.5;
   return params;
 }
 
 struct RequestFixture {
   RequestFixture()
-      : route{{0.0, 0.0, 0.5}, {2.0, 0.0, 0.5}},
-        bitmap({-5.0, -5.0, -1.0}, {5.0, 5.0, 2.0}, 0.1) {
+      : route{{0.0, 0.0, 0.5}, {2.0, 0.0, 0.5}}, bitmap({-5.0, -5.0, -1.0}, {5.0, 5.0, 2.0}, 0.1) {
     request.robot.pose = {route.front(), 0.0};
-    request.objective = nav_kernel::RouteTarget{
-        {route.data(), static_cast<int>(route.size()), 1, false}};
+    request.objective =
+        nav_kernel::RouteTarget{{route.data(), static_cast<int>(route.size()), 1, false}};
     request.identity = {1, 1, 0};
     request.clock.timestampS = 1.0;
     request.environment.collision = bitmap.view(1.0, 1);
@@ -37,8 +34,7 @@ struct RequestFixture {
 
   void setGeneration(std::uint64_t generation) {
     request.identity.obstacleGeneration = generation;
-    request.environment.collision =
-        bitmap.view(request.clock.timestampS, generation);
+    request.environment.collision = bitmap.view(request.clock.timestampS, generation);
   }
 
   void setIntent(double directionBodyDeg, std::uint64_t generation = 1) {
@@ -52,8 +48,7 @@ struct RequestFixture {
   nav_kernel::LocalPlanRequest request;
 };
 
-nav_kernel::LocalPlan waitForPlan(nav_kernel::local::LocalPlanTask &task,
-                                  RequestFixture &fixture) {
+nav_kernel::LocalPlan waitForPlan(nav_kernel::local::LocalPlanTask &task, RequestFixture &fixture) {
   nav_kernel::LocalPlan plan;
   for (int tick = 0; tick < 400 && !plan.ready(); ++tick) {
     fixture.request.clock.timestampS = 1.0 + 0.01 * tick;
@@ -70,8 +65,7 @@ TEST(LocalPlanTask, RejectsInvalidRouteWithoutStartingWork) {
   nav_kernel::local::LocalPlanTask task(scanParams());
   ASSERT_TRUE(task.configure());
   nav_kernel::LocalPlanRequest request;
-  EXPECT_EQ(task.update(request).plan.status(),
-            nav_kernel::LocalPlanStatus::InvalidInput);
+  EXPECT_EQ(task.update(request).plan.status(), nav_kernel::LocalPlanStatus::InvalidInput);
 }
 
 TEST(LocalPlanTask, RunsFsmOnOwnedTimer) {
@@ -79,8 +73,7 @@ TEST(LocalPlanTask, RunsFsmOnOwnedTimer) {
   ASSERT_TRUE(task.configure());
   RequestFixture fixture;
 
-  EXPECT_EQ(task.update(fixture.request).plan.status(),
-            nav_kernel::LocalPlanStatus::Pending);
+  EXPECT_EQ(task.update(fixture.request).plan.status(), nav_kernel::LocalPlanStatus::Pending);
   std::this_thread::sleep_for(std::chrono::seconds(1));
 
   EXPECT_TRUE(task.update(fixture.request).plan.ready());
@@ -127,8 +120,7 @@ TEST(LocalPlanTask, NewIntentGenerationDoesNotReuseOldSpline) {
 
   fixture.setIntent(90.0, 2);
   fixture.request.clock.timestampS += 0.01;
-  EXPECT_EQ(task.update(fixture.request).plan.status(),
-            nav_kernel::LocalPlanStatus::Pending);
+  EXPECT_EQ(task.update(fixture.request).plan.status(), nav_kernel::LocalPlanStatus::Pending);
 }
 
 TEST(LocalPlanTask, ProcessesResetEpochOnCollisionTimer) {
@@ -137,8 +129,7 @@ TEST(LocalPlanTask, ProcessesResetEpochOnCollisionTimer) {
   RequestFixture fixture;
   const nav_kernel::LocalPlan ready = waitForPlan(task, fixture);
   ASSERT_TRUE(ready.ready());
-  const auto firstId =
-      std::get<nav_kernel::SplineTarget>(ready.target()).trajectoryId;
+  const auto firstId = std::get<nav_kernel::SplineTarget>(ready.target()).trajectoryId;
 
   fixture.bitmap.occupyInflated({0.5F, 0.0F, 0.5F}, 0.4, 0.2, 0.2);
   nav_kernel::LocalPlan updated;
@@ -148,14 +139,12 @@ TEST(LocalPlanTask, ProcessesResetEpochOnCollisionTimer) {
     fixture.request.environment.collision.resetEpoch = 2;
     updated = task.update(fixture.request).plan;
     if (updated.ready() &&
-        std::get<nav_kernel::SplineTarget>(updated.target()).trajectoryId >
-            firstId) {
+        std::get<nav_kernel::SplineTarget>(updated.target()).trajectoryId > firstId) {
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
 
   ASSERT_TRUE(updated.ready());
-  EXPECT_GT(std::get<nav_kernel::SplineTarget>(updated.target()).trajectoryId,
-            firstId);
+  EXPECT_GT(std::get<nav_kernel::SplineTarget>(updated.target()).trajectoryId, firstId);
 }

@@ -31,9 +31,8 @@ Vec3 gridPoint(const LocalCollisionMapView &grid, const Vec3 &planning_point) {
 }  // namespace
 
 bool LocalCollisionMapView::present() const noexcept {
-  return inflatedBits != nullptr || inflatedBytes != 0U || sizeX != 0 || sizeY != 0 ||
-      sizeZ != 0 || resolution > 0.0 || resetEpoch != 0U || observationSequence != 0U ||
-      generation != 0U;
+  return inflatedBits != nullptr || inflatedBytes != 0U || sizeX != 0 || sizeY != 0 || sizeZ != 0 ||
+         resolution > 0.0 || resetEpoch != 0U || observationSequence != 0U || generation != 0U;
 }
 
 std::size_t LocalCollisionMapView::cellCount() const noexcept {
@@ -48,9 +47,7 @@ std::size_t LocalCollisionMapView::cellCount() const noexcept {
     return 0U;
   }
   const std::uint64_t cells = x * y * z;
-  return cells <= std::numeric_limits<std::size_t>::max()
-      ? static_cast<std::size_t>(cells)
-      : 0U;
+  return cells <= std::numeric_limits<std::size_t>::max() ? static_cast<std::size_t>(cells) : 0U;
 }
 
 bool LocalCollisionMapView::valid() const noexcept {
@@ -64,8 +61,8 @@ bool LocalCollisionMapView::valid() const noexcept {
   }
   const double tolerance = std::max(1e-6, 1e-5 * resolution);
   return std::abs((aabbMax.x - aabbMin.x) - static_cast<double>(sizeX) * resolution) <= tolerance &&
-      std::abs((aabbMax.y - aabbMin.y) - static_cast<double>(sizeY) * resolution) <= tolerance &&
-      std::abs((aabbMax.z - aabbMin.z) - static_cast<double>(sizeZ) * resolution) <= tolerance;
+         std::abs((aabbMax.y - aabbMin.y) - static_cast<double>(sizeY) * resolution) <= tolerance &&
+         std::abs((aabbMax.z - aabbMin.z) - static_cast<double>(sizeZ) * resolution) <= tolerance;
 }
 
 bool LocalCollisionMapView::covers(const Vec3 &planning_point, double tolerance) const noexcept {
@@ -75,32 +72,28 @@ bool LocalCollisionMapView::covers(const Vec3 &planning_point, double tolerance)
   const Vec3 point = gridPoint(*this, planning_point);
   const double allowance = std::max(0.0, tolerance);
   return point.x >= aabbMin.x - allowance && point.x <= aabbMax.x + allowance &&
-      point.y >= aabbMin.y - allowance && point.y <= aabbMax.y + allowance &&
-      point.z >= aabbMin.z - allowance && point.z <= aabbMax.z + allowance;
+         point.y >= aabbMin.y - allowance && point.y <= aabbMax.y + allowance &&
+         point.z >= aabbMin.z - allowance && point.z <= aabbMax.z + allowance;
 }
 
-bool LocalCollisionMapView::coversCylinder(const Vec3 &planning_center, double radius,
-                                           double below, double above) const noexcept {
+bool LocalCollisionMapView::coversCylinder(const Vec3 &planning_center, double radius, double below,
+                                           double above) const noexcept {
   if (!valid() || !finitePoint(planning_center) || !std::isfinite(radius) ||
       !std::isfinite(below) || !std::isfinite(above) || radius < 0.0 || below < 0.0 ||
       above < 0.0) {
     return false;
   }
   const Vec3 center = gridPoint(*this, planning_center);
-  return center.x - radius >= aabbMin.x - 1e-9 &&
-      center.x + radius <= aabbMax.x + 1e-9 &&
-      center.y - radius >= aabbMin.y - 1e-9 &&
-      center.y + radius <= aabbMax.y + 1e-9 &&
-      center.z - below >= aabbMin.z - 1e-9 &&
-      center.z + above <= aabbMax.z + 1e-9;
+  return center.x - radius >= aabbMin.x - 1e-9 && center.x + radius <= aabbMax.x + 1e-9 &&
+         center.y - radius >= aabbMin.y - 1e-9 && center.y + radius <= aabbMax.y + 1e-9 &&
+         center.z - below >= aabbMin.z - 1e-9 && center.z + above <= aabbMax.z + 1e-9;
 }
 
 bool LocalCollisionMapView::occupiedLinear(std::size_t linear) const noexcept {
   if (!valid() || linear >= cellCount()) {
     return true;
   }
-  return (inflatedBits[linear / 8U] &
-          static_cast<std::uint8_t>(1U << (linear % 8U))) != 0U;
+  return (inflatedBits[linear / 8U] & static_cast<std::uint8_t>(1U << (linear % 8U))) != 0U;
 }
 
 bool LocalCollisionMapView::occupied(const Vec3 &planning_point) const noexcept {
@@ -114,18 +107,19 @@ bool LocalCollisionMapView::occupied(const Vec3 &planning_point) const noexcept 
   if (x < 0 || x >= sizeX || y < 0 || y >= sizeY || z < 0 || z >= sizeZ) {
     return true;
   }
-  const std::size_t linear =
-      (static_cast<std::size_t>(z) * static_cast<std::size_t>(sizeY) +
-       static_cast<std::size_t>(y)) *
-          static_cast<std::size_t>(sizeX) +
-      static_cast<std::size_t>(x);
-  return (inflatedBits[linear / 8U] &
-          static_cast<std::uint8_t>(1U << (linear % 8U))) != 0U;
+  const std::size_t linear = (static_cast<std::size_t>(z) * static_cast<std::size_t>(sizeY) +
+                              static_cast<std::size_t>(y)) *
+                                 static_cast<std::size_t>(sizeX) +
+                             static_cast<std::size_t>(x);
+  return (inflatedBits[linear / 8U] & static_cast<std::uint8_t>(1U << (linear % 8U))) != 0U;
 }
 
 std::size_t LocalCollisionMapView::occupiedCount() const noexcept {
   if (!valid()) {
     return 0U;
+  }
+  if (occupiedCellsKnown) {
+    return occupiedCells;
   }
   std::size_t count = 0U;
   for (std::size_t index = 0U; index < inflatedBytes; ++index) {
@@ -191,8 +185,8 @@ struct LocalPlan::Payload {
     const int segments = std::max(1, static_cast<int>(std::ceil(duration / step)));
     preview.reserve(static_cast<std::size_t>(segments) + 1U);
     for (int index = 0; index <= segments; ++index) {
-      preview.push_back(view.position(duration * static_cast<double>(index) /
-                                      static_cast<double>(segments)));
+      preview.push_back(
+          view.position(duration * static_cast<double>(index) / static_cast<double>(segments)));
     }
   }
 
@@ -220,8 +214,7 @@ LocalPlan LocalPlan::path(std::vector<Vec3> points, ControlHints hints) {
   return plan;
 }
 
-LocalPlan LocalPlan::path(std::vector<Vec3> points, LocalPlanStatus status,
-                          ControlHints hints) {
+LocalPlan LocalPlan::path(std::vector<Vec3> points, LocalPlanStatus status, ControlHints hints) {
   LocalPlan plan = path(std::move(points), hints);
   if (status != LocalPlanStatus::Ready)
     plan.status_ = status;
@@ -274,8 +267,8 @@ class local::Planner::Impl {
       configured_ = configured_ || loaded;
       return loaded;
     }
-    const bool loaded = cmu_ != nullptr && !path_library_dir.empty() &&
-                        cmu_->loadPaths(path_library_dir);
+    const bool loaded =
+        cmu_ != nullptr && !path_library_dir.empty() && cmu_->loadPaths(path_library_dir);
     configured_ = configured_ || loaded;
     return loaded;
   }
@@ -380,8 +373,7 @@ LocalPlan local::Planner::plan(const LocalPlanRequest &request) {
   return impl_->plan(request);
 }
 
-LocalPlan local::Planner::plan(const LocalPlanRequest &request,
-                               const LocalPlanCancel &cancel) {
+LocalPlan local::Planner::plan(const LocalPlanRequest &request, const LocalPlanCancel &cancel) {
   return impl_->plan(request, cancel);
 }
 

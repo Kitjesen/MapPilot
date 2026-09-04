@@ -189,15 +189,15 @@ InputSample<PointCloudSample> copyPointCloudSample(const lingtu_dds_PointCloud2 
       if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
         continue;
       }
-      const float height = offsets.height >= 0
-                               ? readFloat(base + offsets.height)
-                               : terrain_height && offsets.intensity >= 0
-                                     ? readFloat(base + offsets.intensity)
-                                     : std::numeric_limits<float>::quiet_NaN();
+      const float height = offsets.height >= 0 ? readFloat(base + offsets.height)
+                           : terrain_height && offsets.intensity >= 0
+                               ? readFloat(base + offsets.intensity)
+                               : std::numeric_limits<float>::quiet_NaN();
       sample.value.xyzh.insert(sample.value.xyzh.end(),
-                               {x, y, z, explicit_height && std::isfinite(height)
-                                             ? height
-                                             : std::numeric_limits<float>::quiet_NaN()});
+                               {x, y, z,
+                                explicit_height && std::isfinite(height)
+                                    ? height
+                                    : std::numeric_limits<float>::quiet_NaN()});
     }
   }
   if (sample.value.xyzh.empty()) {
@@ -285,13 +285,12 @@ std::vector<float> decodeCloudToXyzh(const lingtu_dds_PointCloud2 &msg,
     const float x = readFloat(base + offsets.x);
     const float y = readFloat(base + offsets.y);
     const float z = readFloat(base + offsets.z);
-    const bool has_height = offsets.height >= 0 ||
-                            (terrain_intensity_is_height && offsets.intensity >= 0);
-    const float raw_height = offsets.height >= 0
-                                 ? readFloat(base + offsets.height)
-                                 : terrain_intensity_is_height && offsets.intensity >= 0
-                                       ? readFloat(base + offsets.intensity)
-                                       : 0.0f;
+    const bool has_height =
+        offsets.height >= 0 || (terrain_intensity_is_height && offsets.intensity >= 0);
+    const float raw_height = offsets.height >= 0 ? readFloat(base + offsets.height)
+                             : terrain_intensity_is_height && offsets.intensity >= 0
+                                 ? readFloat(base + offsets.intensity)
+                                 : 0.0f;
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
       continue;
     }
@@ -327,8 +326,7 @@ std::vector<float> decodeCloudToXyzh(const lingtu_dds_PointCloud2 &msg,
 
 }  // namespace
 
-std::vector<float> cloudToXyzh(const lingtu_dds_PointCloud2 &msg,
-                               const std::size_t max_points,
+std::vector<float> cloudToXyzh(const lingtu_dds_PointCloud2 &msg, const std::size_t max_points,
                                const std::optional<RigidTransform> &map_body,
                                const std::optional<RigidTransform> &map_odom) {
   return decodeCloudToXyzh(msg, max_points, map_body, map_odom, false);
@@ -343,29 +341,29 @@ std::vector<float> terrainCloudToXyzh(const lingtu_dds_PointCloud2 &msg,
 
 nav_kernel::LocalCollisionMapView LocalCollisionMap::view() const noexcept {
   const auto *bits = inflated_occupied_bits.get();
-  nav_kernel::LocalCollisionMapView result{
-      bits == nullptr || bits->empty() ? nullptr : bits->data(),
-      bits == nullptr ? 0U : bits->size(),
-      size_x,
-      size_y,
-      size_z,
-      resolution,
-      aabb_min,
-      aabb_max,
-      reset_epoch,
-      observation_sequence,
-      generation,
-      stamp_s,
-      receive_stamp_s,
-      complete,
-      live,
-  };
+  nav_kernel::LocalCollisionMapView result;
+  result.inflatedBits = bits == nullptr || bits->empty() ? nullptr : bits->data();
+  result.inflatedBytes = bits == nullptr ? 0U : bits->size();
+  result.sizeX = size_x;
+  result.sizeY = size_y;
+  result.sizeZ = size_z;
+  result.resolution = resolution;
+  result.aabbMin = aabb_min;
+  result.aabbMax = aabb_max;
+  result.resetEpoch = reset_epoch;
+  result.observationSequence = observation_sequence;
+  result.generation = generation;
+  result.stampS = stamp_s;
+  result.receiveStampS = receive_stamp_s;
+  result.complete = complete;
+  result.live = live;
   result.inflatedStorage = inflated_occupied_bits;
+  result.occupiedCells = occupied_cells;
+  result.occupiedCellsKnown = occupied_cells_known;
   return result;
 }
 
-Decoded<LocalCollisionMap> decodeLocalCollisionMap(
-    const lingtu_dds_MapCollisionLayer &msg) {
+Decoded<LocalCollisionMap> decodeLocalCollisionMap(const lingtu_dds_MapCollisionLayer &msg) {
   Decoded<LocalCollisionMap> decoded;
   const std::string frame = headerFrameId(msg.header);
   decoded.value.stamp_s = headerStampSeconds(msg.header);
@@ -388,8 +386,7 @@ Decoded<LocalCollisionMap> decodeLocalCollisionMap(
   decoded.value.live = msg.live;
 
   const auto finite_point = [](const nav_kernel::Vec3 &point) {
-    return std::isfinite(point.x) && std::isfinite(point.y) &&
-        std::isfinite(point.z);
+    return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
   };
   if (frame != "map") {
     decoded.error = "local_collision_frame_invalid";
@@ -400,10 +397,9 @@ Decoded<LocalCollisionMap> decodeLocalCollisionMap(
       !finite_point(decoded.value.aabb_min) || !finite_point(decoded.value.aabb_max) ||
       decoded.value.aabb_min.x >= decoded.value.aabb_max.x ||
       decoded.value.aabb_min.y >= decoded.value.aabb_max.y ||
-      decoded.value.aabb_min.z >= decoded.value.aabb_max.z ||
-      decoded.value.size_x <= 0 || decoded.value.size_y <= 0 || decoded.value.size_z <= 0 ||
-      decoded.value.reset_epoch == 0U || decoded.value.observation_sequence == 0U ||
-      decoded.value.generation == 0U) {
+      decoded.value.aabb_min.z >= decoded.value.aabb_max.z || decoded.value.size_x <= 0 ||
+      decoded.value.size_y <= 0 || decoded.value.size_z <= 0 || decoded.value.reset_epoch == 0U ||
+      decoded.value.observation_sequence == 0U || decoded.value.generation == 0U) {
     decoded.error = "local_collision_metadata_invalid";
     return decoded;
   }
@@ -420,10 +416,11 @@ Decoded<LocalCollisionMap> decodeLocalCollisionMap(
     decoded.error = "local_collision_bits_invalid";
     return decoded;
   }
-  decoded.value.inflated_occupied_bits =
-      std::make_shared<const std::vector<std::uint8_t>>(
-          msg.inflated_occupied_bits._buffer,
-          msg.inflated_occupied_bits._buffer + msg.inflated_occupied_bits._length);
+  decoded.value.inflated_occupied_bits = std::make_shared<const std::vector<std::uint8_t>>(
+      msg.inflated_occupied_bits._buffer,
+      msg.inflated_occupied_bits._buffer + msg.inflated_occupied_bits._length);
+  decoded.value.occupied_cells = decoded.value.view().occupiedCount();
+  decoded.value.occupied_cells_known = true;
   if (!decoded.value.view().valid()) {
     decoded.error = "local_collision_geometry_invalid";
   }
@@ -568,7 +565,7 @@ Decoded<TraversabilityGrid> decodeLocalRiskGrid(const lingtu_dds_OccupancyGrid &
 }
 
 InputSample<GridSample> copyGridSample(const lingtu_dds_OccupancyGrid &message,
-                                      const char *required_frame) {
+                                       const char *required_frame) {
   InputSample<GridSample> sample;
   sample.value.header = {headerStampSeconds(message.header), headerFrameId(message.header)};
   const bool local = required_frame != nullptr && std::string_view{required_frame} == "odom";
@@ -581,8 +578,8 @@ InputSample<GridSample> copyGridSample(const lingtu_dds_OccupancyGrid &message,
   return sample;
 }
 
-InputSample<LocalCollisionMap> copyLocalCollisionSample(
-    const lingtu_dds_MapCollisionLayer &message) {
+InputSample<LocalCollisionMap>
+copyLocalCollisionSample(const lingtu_dds_MapCollisionLayer &message) {
   InputSample<LocalCollisionMap> sample;
   auto decoded = decodeLocalCollisionMap(message);
   sample.value = std::move(decoded.value);

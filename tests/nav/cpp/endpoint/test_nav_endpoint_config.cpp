@@ -7,18 +7,18 @@
 #include <string>
 #include <vector>
 
-#include "runtime/config/config.hpp"
 #include "planning/rolling/segment.hpp"
+#include "runtime/config/config.hpp"
 
 namespace {
 
-using lingtu::nav::endpoint::CliConfig;
-using lingtu::nav::endpoint::ControlMode;
-using lingtu::nav::endpoint::GlobalPlannerBackend;
 using lingtu::nav::endpoint::buildExecutorConfig;
 using lingtu::nav::endpoint::buildLocalPlannerParams;
 using lingtu::nav::endpoint::buildStatusWriterConfig;
+using lingtu::nav::endpoint::CliConfig;
 using lingtu::nav::endpoint::commandSafetyConfig;
+using lingtu::nav::endpoint::ControlMode;
+using lingtu::nav::endpoint::GlobalPlannerBackend;
 using lingtu::nav::endpoint::inputGateConfig;
 using lingtu::nav::endpoint::parseArgs;
 using lingtu::nav::endpoint::rollingSegmentExecutorConfig;
@@ -182,10 +182,8 @@ void testCompiledProductMotionContractParses() {
               std::abs(status.nominal_dt_s - 0.01) < 1e-12,
           "CMU status must report the effective Go2 follower profile");
   require(executor_config.recovery.behavior_order.size() == 2U &&
-              executor_config.recovery.behavior_order[0] ==
-                  nav_kernel::RecoveryAction::Rotate &&
-              executor_config.recovery.behavior_order[1] ==
-                  nav_kernel::RecoveryAction::Translate,
+              executor_config.recovery.behavior_order[0] == nav_kernel::RecoveryAction::Rotate &&
+              executor_config.recovery.behavior_order[1] == nav_kernel::RecoveryAction::Translate,
           "compiled ExecutorConfig must retain recovery action order");
   require(std::abs(executor_config.recovery.blocked_interval_s - 1.25) < 1e-12 &&
               std::abs(executor_config.recovery.rotation_timeout_s - 2.75) < 1e-12 &&
@@ -210,8 +208,7 @@ void testDynamicObstacleThresholdsParse() {
   require(cfg.dynamic_min_cells == 5U, "dynamic obstacle minimum cells must parse");
   require(std::abs(cfg.dynamic_min_speed_mps - 0.18) < 1e-12,
           "dynamic obstacle minimum speed must parse");
-  require(cfg.dynamic_confirm_frames == 3U,
-          "dynamic obstacle confirmation frames must parse");
+  require(cfg.dynamic_confirm_frames == 3U, "dynamic obstacle confirmation frames must parse");
 }
 
 void testLegacyNativeProfileSelectorIsRejected() {
@@ -237,8 +234,7 @@ void testCompiledProductMotionContractRejectsMinimumAboveMaximum() {
 void testRecoveryConfigurationRejectsInvalidOrderAndAngles() {
   bool duplicate_rejected = false;
   try {
-    (void)parse({"navd", "--path-library", "fixture-paths", "--recovery-order",
-                 "rotate,rotate"});
+    (void)parse({"navd", "--path-library", "fixture-paths", "--recovery-order", "rotate,rotate"});
   } catch (const std::runtime_error &) {
     duplicate_rejected = true;
   }
@@ -246,8 +242,8 @@ void testRecoveryConfigurationRejectsInvalidOrderAndAngles() {
 
   bool angle_range_rejected = false;
   try {
-    (void)parse({"navd", "--path-library", "fixture-paths", "--recovery-min-rotation-rad",
-                 "1.0", "--recovery-max-rotation-rad", "0.5"});
+    (void)parse({"navd", "--path-library", "fixture-paths", "--recovery-min-rotation-rad", "1.0",
+                 "--recovery-max-rotation-rad", "0.5"});
   } catch (const std::runtime_error &) {
     angle_range_rejected = true;
   }
@@ -295,8 +291,7 @@ void testEstopLatchFileIsConfigurable() {
 }
 
 void testPlannerArtifactCarriesRuntimeMapIdentity() {
-  ScopedEnvironment planner_map("OCTOPLANNER_MAP_PATH",
-                                "/tmp/lingtu/maps/active/octomap.ot");
+  ScopedEnvironment planner_map("OCTOPLANNER_MAP_PATH", "/tmp/lingtu/maps/active/octomap.ot");
   ScopedEnvironment map_id("LINGTU_MAP_ID", "active");
   ScopedEnvironment map_epoch("LINGTU_MAP_CONTENT_EPOCH", "7");
   ScopedEnvironment map_frame("LINGTU_MAP_FRAME", "map");
@@ -406,10 +401,8 @@ void testFarPlannerIsAnExplicitOptionalBackend() {
   ScopedEnvironment map_id("LINGTU_MAP_ID", "active");
   ScopedEnvironment map_epoch("LINGTU_MAP_CONTENT_EPOCH", "7");
   ScopedEnvironment map_frame("LINGTU_MAP_FRAME", "map");
-  ScopedEnvironment octomap("OCTOPLANNER_MAP_PATH",
-                            "/tmp/lingtu/maps/active/octomap.ot");
-  ScopedEnvironment occupancy("FAR_OCCUPANCY_PATH",
-                              "/tmp/lingtu/maps/active/occupancy.npz");
+  ScopedEnvironment octomap("OCTOPLANNER_MAP_PATH", "/tmp/lingtu/maps/active/octomap.ot");
+  ScopedEnvironment occupancy("FAR_OCCUPANCY_PATH", "/tmp/lingtu/maps/active/occupancy.npz");
   const auto far = parse({
       "navd",
       "--path-library",
@@ -634,8 +627,9 @@ void testControlModesLockTheirSafetyContract() {
   require(buildStatusWriterConfig(teleop_avoid, avoid_gate).stop_confirmation_evidence ==
               "driver_ack",
           "operator-assisted control must not block on quiet odometry after driver ACK");
-  require(!avoid_gate.require_localization_health,
-          "teleop_avoid must use odometry freshness without a second localization-health hard gate");
+  require(
+      !avoid_gate.require_localization_health,
+      "teleop_avoid must use odometry freshness without a second localization-health hard gate");
 
   const auto autonomy = parse({
       "navd",          "--path-library",
@@ -874,13 +868,11 @@ void testGo2RunPlanGeometryEnvironmentParsesExactly() {
   const auto cmu = buildLocalPlannerParams(cmu_cfg);
   require(std::abs(cmu.footprintPadding - 0.10) < 1e-12,
           "Go2 CMU must receive the one configured hard margin");
-  require(std::abs(cmu.autonomySpeed - 0.50) < 1e-12 &&
-              std::abs(cmu.maxSpeed - 0.50) < 1e-12,
+  require(std::abs(cmu.autonomySpeed - 0.50) < 1e-12 && std::abs(cmu.maxSpeed - 0.50) < 1e-12,
           "CMU speed scaling must normalize against the configured follower speed");
   require(std::abs(cmu.adjacentRange - 3.0) < 1e-12,
           "CMU planning range must follow the compiled local corridor range");
-  require(cmu.useTerrainAnalysis,
-          "CMU must use the official terrain-height obstacle semantics");
+  require(cmu.useTerrainAnalysis, "CMU must use the official terrain-height obstacle semantics");
   require(!cmu.twoWayDrive,
           "autonomous CMU planning must match the forward-only Go2 follower contract");
   require(std::abs(cmu.nearFieldStopDis) < 1e-12,
@@ -889,12 +881,9 @@ void testGo2RunPlanGeometryEnvironmentParsesExactly() {
   ScopedEnvironment planner_backend("LINGTU_NAV_LOCAL_PLANNER_BACKEND", "scan");
   const auto scan_cfg = parse({"navd"});
   const auto scan = buildLocalPlannerParams(scan_cfg);
-  require(std::abs(scan.scan.cylinderRadius - 0.25) < 1e-12 &&
-              std::abs(scan.scan.cylinderOffset - 0.18) < 1e-12 &&
+  require(std::abs(scan.scan.cylinderOffset - 0.18) < 1e-12 &&
               std::abs(scan.footprintPadding) < 1e-12,
           "Go2 SCAN must use the complete double-cylinder envelope without extra padding");
-  require(std::abs(scan.scan.horizontalRange - 2.5) < 1e-12,
-          "SCAN projected A* must retain the official 100-cell, five-meter search pool");
   require(!scan.useTerrainAnalysis,
           "SCAN collision input must not inherit the CMU terrain-cloud interpretation");
 }
@@ -907,8 +896,7 @@ void testScanFollowerEnvironmentReachesExecutor() {
   ScopedEnvironment max_vx("LINGTU_NAV_SCAN_MAX_VX_MPS", "0.68");
   ScopedEnvironment max_vy("LINGTU_NAV_SCAN_MAX_VY_MPS", "0.32");
   ScopedEnvironment max_yaw("LINGTU_NAV_SCAN_MAX_YAW_RATE_RAD_S", "0.95");
-  ScopedEnvironment shared_finish_distance(
-      "LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M", "0.07");
+  ScopedEnvironment shared_finish_distance("LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M", "0.07");
 
   const auto cfg = parse({"navd", "--path-library", "fixture-paths"});
   const auto executor_config = buildExecutorConfig(cfg);
@@ -986,27 +974,21 @@ void testControlLoopDeadlineMissRatioIsExplicitAndBounded() {
 }
 
 void testScanIsAnExplicitSecondLocalBackend() {
-  const auto defaults = parse({
-      "navd", "--path-library", "fixture-paths"});
-  require(
-      defaults.local_planner_backend == nav_kernel::LocalPlannerBackend::Cmu,
-      "CMU must remain the default local backend");
+  const auto defaults = parse({"navd", "--path-library", "fixture-paths"});
+  require(defaults.local_planner_backend == nav_kernel::LocalPlannerBackend::Cmu,
+          "CMU must remain the default local backend");
   const auto scan = parse({"navd", "--local-planner", "scan"});
-  require(
-      scan.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan,
-      "SCAN backend must parse explicitly");
+  require(scan.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan,
+          "SCAN backend must parse explicitly");
   require(scan.path_library_dir.empty(),
           "SCAN startup must not require or synthesize a CMU path library");
-  require(
-      buildLocalPlannerParams(scan).backend ==
-          nav_kernel::LocalPlannerBackend::Scan,
-      "endpoint config must forward the selected local backend");
+  require(buildLocalPlannerParams(scan).backend == nav_kernel::LocalPlannerBackend::Scan,
+          "endpoint config must forward the selected local backend");
 
   bool rejected = false;
   try {
-    (void)parse({
-        "navd", "--path-library", "fixture-paths", "--local-planner", "unknown"});
-  } catch (const std::runtime_error&) {
+    (void)parse({"navd", "--path-library", "fixture-paths", "--local-planner", "unknown"});
+  } catch (const std::runtime_error &) {
     rejected = true;
   }
   require(rejected, "unknown local planner backend must fail startup");
@@ -1091,8 +1073,8 @@ void testScanCollisionEnvelopeIsConfigurable() {
       "0.36",
   });
   const auto planner = buildLocalPlannerParams(cfg);
-  require(std::abs(planner.scan.cylinderRadius - 0.41) < 1e-12,
-          "SCAN collision radius must reach the planner");
+  require(std::abs(cfg.collision_cylinder_radius_m - 0.41) < 1e-12,
+          "SCAN collision radius must remain available to the Mapd profile");
   require(std::abs(planner.scan.cylinderOffset - 0.24) < 1e-12,
           "SCAN collision offset must reach the planner");
   require(std::abs(planner.scan.bodyClearanceBelow - 0.22) < 1e-12,
@@ -1137,8 +1119,7 @@ void testVelocitySmootherEnvironmentParsesExactly() {
           "velocity smoother maximum step must parse");
   require(std::abs(cfg.velocity_smoother.future_tolerance_s - 0.03) < 1e-12,
           "velocity smoother future tolerance must parse");
-  require(cfg.velocity_smoother.scale_velocities,
-          "velocity smoother scaling flag must parse");
+  require(cfg.velocity_smoother.scale_velocities, "velocity smoother scaling flag must parse");
   require(std::abs(cfg.velocity_smoother.x.minimum + 0.4) < 1e-12 &&
               std::abs(cfg.velocity_smoother.x.maximum - 0.4) < 1e-12 &&
               std::abs(cfg.velocity_smoother.x.acceleration - 0.8) < 1e-12 &&
@@ -1236,8 +1217,7 @@ void testVelocitySmootherAcceptsCoreBoundaryValues() {
           "zero future tolerance must remain valid");
   require(cfg.velocity_smoother.x.deadband == 0.8,
           "deadband may equal the largest configured speed magnitude");
-  require(cfg.velocity_smoother.y.minimum == 0.0 &&
-              cfg.velocity_smoother.y.maximum == 0.0,
+  require(cfg.velocity_smoother.y.minimum == 0.0 && cfg.velocity_smoother.y.maximum == 0.0,
           "an axis may be explicitly disabled with a zero-only range");
 }
 
@@ -1246,8 +1226,7 @@ void testSimulationRunPlanIdentityDerivesRuntimePaths() {
   const auto session_root =
       (std::filesystem::current_path() / "nav-endpoint-session").lexically_normal();
   ScopedEnvironment runtime_env("LINGTU_ENV", "sim");
-  ScopedEnvironment product_session_environment(
-      "LINGTU_PRODUCT_SESSION_ID", product_session_id);
+  ScopedEnvironment product_session_environment("LINGTU_PRODUCT_SESSION_ID", product_session_id);
   ScopedEnvironment product("LINGTU_PRODUCT", "teleop");
   ScopedEnvironment session("LINGTU_SESSION_ROOT", session_root.string());
   ScopedEnvironment status("LINGTU_NAV_STATUS_FILE", "");
@@ -1341,8 +1320,7 @@ void testRollingSegmentPoliciesAreConfigurableAndBounded() {
           "segment risk stop threshold must parse");
   require(std::abs(policy.risk.resume_threshold - 45.0F) < 1e-6F,
           "segment risk resume threshold must parse");
-  require(std::abs(policy.map_input.max_age_s - 0.8) < 1e-12,
-          "segment map maximum age must parse");
+  require(std::abs(policy.map_input.max_age_s - 0.8) < 1e-12, "segment map maximum age must parse");
 
   for (const std::vector<std::string> &args : {
            std::vector<std::string>{"navd", "--path-library", "fixture-paths",

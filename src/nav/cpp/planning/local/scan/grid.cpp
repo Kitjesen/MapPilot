@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace nav_kernel::local::scan {
 
@@ -48,11 +49,12 @@ double Grid::resolution() const noexcept {
 }
 
 int Grid::occupiedCellCount() const noexcept {
-  return 0;
+  return static_cast<int>(std::min<std::size_t>(
+      collision_.occupiedCount(), static_cast<std::size_t>(std::numeric_limits<int>::max())));
 }
 
 int Grid::collisionPointCount() const noexcept {
-  return 0;
+  return occupiedCellCount();
 }
 
 bool Grid::obstacleFree(const Vec3 &center, double yaw) const noexcept {
@@ -60,10 +62,8 @@ bool Grid::obstacleFree(const Vec3 &center, double yaw) const noexcept {
     return valid();
   const double c = std::cos(yaw);
   const double s = std::sin(yaw);
-  return !occupied({center.x + cylinderOffset_ * c,
-                    center.y + cylinderOffset_ * s, center.z}) &&
-         !occupied({center.x - cylinderOffset_ * c,
-                    center.y - cylinderOffset_ * s, center.z});
+  return !occupied({center.x + cylinderOffset_ * c, center.y + cylinderOffset_ * s, center.z}) &&
+         !occupied({center.x - cylinderOffset_ * c, center.y - cylinderOffset_ * s, center.z});
 }
 
 bool Grid::occupied(const Vec3 &planningPoint) const noexcept {

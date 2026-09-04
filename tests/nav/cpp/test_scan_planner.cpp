@@ -1,5 +1,4 @@
 #include <gtest/gtest.h>
-
 #include <memory>
 #include <vector>
 
@@ -31,7 +30,6 @@ LocalPlannerParams scanParams() {
   params.scan.voxelResolution = 0.1;
   params.scan.controlPointSpacing = 0.2;
   params.scan.cylinderOffset = 0.0;
-  params.scan.cylinderRadius = 0.1;
   params.scan.maxAcceleration = 0.5;
   return params;
 }
@@ -61,7 +59,6 @@ struct RequestFixture {
 TEST(ScanDefaults, UsesOfficialGridAndSearchScale) {
   const nav_kernel::ScanPlannerParams params;
   EXPECT_DOUBLE_EQ(params.voxelResolution, 0.05);
-  EXPECT_DOUBLE_EQ(params.cylinderRadius, 0.40);
   EXPECT_DOUBLE_EQ(params.cylinderOffset, 0.25);
   EXPECT_DOUBLE_EQ(nav_kernel::local::scan::Backend::fsmPeriodS(), 0.01);
   EXPECT_DOUBLE_EQ(nav_kernel::local::scan::Backend::collisionPeriodS(), 0.05);
@@ -73,6 +70,8 @@ TEST(ScanGridAdapter, ReadsMapdInflatedBitsWithoutReinflating) {
   fixture.refreshCollision(2);
   nav_kernel::local::scan::Grid grid(scanParams(), fixture.request);
   ASSERT_TRUE(grid.valid()) << grid.reason();
+  EXPECT_EQ(grid.occupiedCellCount(), 1);
+  EXPECT_EQ(grid.collisionPointCount(), 1);
 
   auto map = std::make_shared<nav_kernel::local::scan::upstream::GridMap>(grid);
   EXPECT_EQ(map->getInflateOccupancy({0.0, 0.0, 0.5}, 0.0), 1);
@@ -101,8 +100,7 @@ TEST(ScanDynAStar, DoesNotPublishPartialProgressPath) {
   RequestFixture fixture({{-1.0, 0.0, 0.5}, {1.0, 0.0, 0.5}});
   for (int x = -2; x <= 2; ++x) {
     for (int y = -50; y <= 50; ++y)
-      fixture.bitmap.occupy(
-          {0.1 * static_cast<double>(x), 0.1 * static_cast<double>(y), 0.5});
+      fixture.bitmap.occupy({0.1 * static_cast<double>(x), 0.1 * static_cast<double>(y), 0.5});
   }
   fixture.refreshCollision(2);
   ASSERT_TRUE(fixture.request.environment.collision.occupied({0.0, 0.1, 0.5}));
@@ -182,13 +180,11 @@ TEST(ScanBackend, CollisionTickRetainsPublishedSplineUntilReplacement) {
   fixture.refreshCollision(2);
   const LocalPlan retained = backend.tick(fixture.request);
   ASSERT_TRUE(retained.ready());
-  const auto retainedId =
-      std::get<SplineTarget>(retained.target()).trajectoryId;
+  const auto retainedId = std::get<SplineTarget>(retained.target()).trajectoryId;
   const LocalPlan updated = backend.checkCollision(fixture.request);
 
   ASSERT_TRUE(updated.ready());
-  const auto updatedId =
-      std::get<SplineTarget>(updated.target()).trajectoryId;
+  const auto updatedId = std::get<SplineTarget>(updated.target()).trajectoryId;
   EXPECT_GE(updatedId, retainedId);
   if (updatedId > retainedId) {
     nav_kernel::local::scan::Grid grid(scanParams(), fixture.request);
@@ -210,8 +206,8 @@ TEST(ScanBackend, DoesNotPublishOldSplineForNewRouteIdentity) {
   const auto previousId = std::get<SplineTarget>(ready.target()).trajectoryId;
 
   fixture.route = {{0.0, 0.0, 0.5}, {-2.0, 0.0, 0.5}};
-  fixture.request.objective = RouteTarget{{
-      fixture.route.data(), static_cast<int>(fixture.route.size()), 2, false}};
+  fixture.request.objective =
+      RouteTarget{{fixture.route.data(), static_cast<int>(fixture.route.size()), 2, false}};
   fixture.request.clock.timestampS += 0.01;
   const LocalPlan changed = backend.tick(fixture.request);
 
