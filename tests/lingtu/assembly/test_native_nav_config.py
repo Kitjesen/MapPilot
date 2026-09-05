@@ -26,6 +26,13 @@ def test_native_nav_omits_legacy_final_stop_distances() -> None:
     assert "LINGTU_TELEOP_STOP_DISTANCE_M" not in compiled.environment
 
 
+def test_teleop_avoid_declares_scan_trajectory_acceleration() -> None:
+    compiled = compile_native_nav_config("teleop_avoid", _compiled_product_config("teleop_avoid"))
+
+    assert compiled.parameters["path_follower_max_accel_mps2"] == 0.5
+    assert compiled.environment["LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2"] == "0.5"
+
+
 def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
     compiled = compile_native_nav_config("nav", _compiled_product_config("nav"))
     payload = compiled.as_dict()
