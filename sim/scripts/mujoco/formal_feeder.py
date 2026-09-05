@@ -20,6 +20,7 @@ import signal
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -763,13 +764,19 @@ def _yaw(state: Any) -> float:
 
 def _require_stable_pose(state: Any) -> tuple[float, float, float]:
     height, abs_roll, abs_pitch = _pose_metrics(state)
-    if (
-        height < MIN_BASE_HEIGHT_M
-        or height > MAX_BASE_HEIGHT_M
-        or abs_roll > MAX_ABS_TILT_RAD
-        or abs_pitch > MAX_ABS_TILT_RAD
-    ):
-        raise FormalFeederError("MuJoCo base pose is outside the stability gate")
+    violations = []
+    if height < MIN_BASE_HEIGHT_M or height > MAX_BASE_HEIGHT_M:
+        violations.append("height")
+    if abs_roll > MAX_ABS_TILT_RAD:
+        violations.append("roll")
+    if abs_pitch > MAX_ABS_TILT_RAD:
+        violations.append("pitch")
+    if violations:
+        raise FormalFeederError(
+            "MuJoCo base pose is outside the stability gate: "
+            f"violations={','.join(violations)} height_m={height:.6f} "
+            f"abs_roll_rad={abs_roll:.6f} abs_pitch_rad={abs_pitch:.6f}"
+        )
     return height, abs_roll, abs_pitch
 
 
@@ -809,6 +816,8 @@ class _PhysicalMotionEvidence:
     last_pose_step_seq: int = 0
     entity_contact_steps: int = 0
     first_contact_geom: str = ""
+    # Retain two seconds at the formal 200 Hz physics rate, including a failing step.
+    recent_motion: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=400))
 
     def observe_contacts(self, model: Any, data: Any, base_body: str = "base_link") -> None:
         """Count robot/environment contacts, excluding floor support and self contact."""
@@ -879,6 +888,15 @@ class _PhysicalMotionEvidence:
         after: Any,
         step_seq: int,
     ) -> None:
+        self.recent_motion.append({
+            "step_seq": step_seq,
+            "position_m": list(_position(after)),
+            "orientation_xyzw": [float(v) for v in after.orientation],
+            "linear_velocity_world_mps": [float(v) for v in after.linear_velocity],
+            "angular_velocity_world_rad_s": [float(v) for v in after.angular_velocity],
+            "command_body": [command.walk_x, command.walk_y, command.walk_z],
+            "entity_contact_steps": self.entity_contact_steps,
+        })
         try:
             self.observe_pose(after)
         except FormalFeederError as exc:
@@ -2617,6 +2635,7 @@ def _execute(
                         pending_ready = not session.confirm_ready(
                             input_available=lambda: services.driver_input_available(driver),
                         )
+                motion.observe_contacts(engine.model, engine.data, config.robot.base_body)
                 motion.observe(
                     current_command,
                     before=previous_state,
@@ -2626,7 +2645,6 @@ def _execute(
                 previous_state = state
                 if sensor_pipeline is not None:
                     sensor_pipeline.publish_step(state, tick=tick)
-                motion.observe_contacts(engine.model, engine.data, config.robot.base_body)
                 if tick.now_s >= next_motion_evidence_s:
                     try:
                         _publish_session_bytes(
@@ -2718,6 +2736,19 @@ def _execute(
     except Exception as exc:
         _report_failure(exc)
         failure_end_s = services.monotonic()
+        if motion is not None and motion.recent_motion:
+            try:
+                _publish_session_bytes(
+                    session_root, "mujoco_feeder.failure.json",
+                    json.dumps({
+                        "product_session_id": product_session_id,
+                        "reason": str(exc),
+                        "recent_motion": list(motion.recent_motion),
+                        "first_contact_geom": motion.first_contact_geom,
+                    }, allow_nan=False).encode(),
+                )
+            except Exception as evidence_exc:
+                _report_failure(FormalFeederError(f"motion failure capture failed: {evidence_exc}"))
         if (
             protocol_active
             and not stop_completed
@@ -2759,6 +2790,8 @@ def _execute(
                 _report_failure(FormalFeederError(f"emergency shutdown failed: {shutdown_exc}"))
         if status is not None:
             try:
+                if sensor_pipeline is not None:
+                    sensor_pipeline.close()
                 status.finish("failed", failure_end_s)
             except Exception as status_exc:
                 _report_failure(FormalFeederError(f"failed feeder status could not be built: {status_exc}"))

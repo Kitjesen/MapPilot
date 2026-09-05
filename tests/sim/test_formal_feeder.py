@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import signal
 import threading
@@ -1438,6 +1439,44 @@ def test_formal_feeder_rejects_unstable_pose_before_readiness(
     assert "MuJoCo base pose is outside the stability gate" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("height,roll,pitch,violation", [
+    (1.5, 0.0, 0.0, "height"),
+    (0.4, 0.6, 0.0, "roll"),
+    (0.4, 0.0, -0.6, "pitch"),
+])
+def test_stability_failure_identifies_the_actual_limit(
+    height: float, roll: float, pitch: float, violation: str,
+) -> None:
+    state = SimpleNamespace(
+        position=(3.0, 4.0, height),
+        orientation=(math.sin(roll / 2) * math.cos(pitch / 2),
+                     math.cos(roll / 2) * math.sin(pitch / 2),
+                     -math.sin(roll / 2) * math.sin(pitch / 2),
+                     math.cos(roll / 2) * math.cos(pitch / 2)),
+    )
+    with pytest.raises(feeder.FormalFeederError) as error:
+        feeder._require_stable_pose(state)
+    assert f"violations={violation}" in str(error.value)
+    assert f"height_m={height:.6f}" in str(error.value)
+    assert f"abs_roll_rad={abs(roll):.6f}" in str(error.value)
+    assert f"abs_pitch_rad={abs(pitch):.6f}" in str(error.value)
+
+
+def test_nav_instability_preserves_failing_pose_before_emergency_step(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    services = FakeServices(nav=True, stop_after_readiness=False, unstable_at_step=3)
+    rc, identity, _ = _run(monkeypatch, tmp_path, services)
+    assert rc == 1
+    failure = json.loads((identity.session_root / "mujoco_feeder.failure.json").read_text())
+    last = failure["recent_motion"][-1]
+    assert last["step_seq"] == 3
+    assert last["position_m"][2] == 1.5
+    assert last["command_body"] == [0.5, -0.25, 0.75]
+    assert last["linear_velocity_world_mps"] == [0.5, -0.25, 0.0]
+    assert "violations=height" in failure["reason"]
+
+
 def test_post_readiness_instability_still_publishes_terminal_zero_evidence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1631,6 +1670,8 @@ def test_motion_evidence_includes_coasting_path_between_nonzero_commands(
         return SimpleNamespace(
             position=np.array([x, 0.0, 0.4], dtype=np.float64),
             orientation=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+            linear_velocity=np.zeros(3),
+            angular_velocity=np.zeros(3),
         )
 
     evidence = feeder._PhysicalMotionEvidence()
@@ -1693,6 +1734,8 @@ def test_motion_trajectory_decimates_without_changing_aggregate_metrics() -> Non
         return SimpleNamespace(
             position=np.array([x, 0.0, 0.4], dtype=np.float64),
             orientation=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+            linear_velocity=np.zeros(3),
+            angular_velocity=np.zeros(3),
         )
 
     evidence = feeder._PhysicalMotionEvidence()
