@@ -15,9 +15,12 @@ the pinned commit. Other behavioral changes require explicit scope and evidence.
 ## Intentional LingTu difference: measured reference starts
 
 `SCANReplanFSM` starts `REFERENCE_PATH` replanning from the latest supplied
-odometry position and velocity, with zero initial acceleration because the
-odometry input has no measured acceleration. New references and recovery use
-the same boundary state. It uses the existing polynomial initializer rather
+odometry position. Continuous replans retain the previous spline's velocity
+and acceleration at the current execution time, preserving upstream derivative
+continuity instead of injecting instantaneous gait-induced velocity into each
+new command. New references and recovery start with measured velocity and zero
+acceleration because odometry supplies no measured acceleration.
+It uses the existing polynomial initializer rather
 than the old-spline reuse branch, which samples the old planned position and
 derivatives regardless of the new start arguments. The global reference remains
 unchanged; the existing target selection, collision checks, optimizer, spline
@@ -27,7 +30,8 @@ This is a user-requested behavior change, not output-equivalent to the pinned
 reference-mode FSM. It prevents repeated replans from starting farther ahead
 when the physical robot lags or slips off the previous trajectory. Tests in
 `tests/nav/cpp/test_scan_planner.cpp` check the actual emitted spline and its
-preview against stopped and moving measured states. The start is the odometry
+preview against stopped, moving and laterally oscillating measured states, and
+verify derivative continuity across consecutive replans. The start is the odometry
 snapshot used for planning, not a promise that it equals the robot pose later
 when the asynchronous result is displayed. Simulation clock alignment remains
 a separate requirement, supplied by the adapter as described below.

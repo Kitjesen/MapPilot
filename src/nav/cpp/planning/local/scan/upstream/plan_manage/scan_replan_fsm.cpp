@@ -406,11 +406,12 @@ bool SCANReplanFSM::planFromCurrentTraj(double nowS, FsmOutput &output) {
   const double currentTime = std::min(std::max(nowS - info.start_time_, 0.0), info.duration_);
 
   if (params_.navigationMode == ScanNavigationMode::REFERENCE_PATH) {
-    // LingTu measured-state reanchoring; see UPSTREAM.md. Reusing the old
-    // spline seed would ignore this start and keep planning ahead of the robot.
+    // Reanchor position, but preserve the upstream derivative continuity.
+    // Instantaneous body motion must not become a new commanded lateral kick.
+    // Polynomial initialization respects this position; old-spline reuse does not.
     startPt_ = odomPos_;
-    startVel_ = odomVel_;
-    startAcc_.setZero();
+    startVel_ = info.velocity_traj_.evaluateDeBoorT(currentTime);
+    startAcc_ = info.acceleration_traj_.evaluateDeBoorT(currentTime);
     if (callReboundReplan(true, false, nowS, output)) {
       return true;
     }
@@ -442,8 +443,8 @@ void SCANReplanFSM::setStartStateFromOdomOrCurrentTraj(double nowS) {
   startVel_ = odomVel_;
   startAcc_.setZero();
 
-  // Reference replacement and recovery use the same measured boundary state
-  // as reference replanning. No measured acceleration is supplied by FsmOdometry.
+  // A new reference or recovery has no continuous command to preserve.
+  // FsmOdometry supplies measured velocity, but no measured acceleration.
   if (params_.navigationMode == ScanNavigationMode::REFERENCE_PATH) {
     return;
   }

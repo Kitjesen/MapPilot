@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -143,6 +144,8 @@ TEST(ScanDynAStar, DoesNotPublishPartialProgressPath) {
 
 TEST(ScanBackend, EmitsOfficialBsplineAfterFsmTransitions) {
   RequestFixture fixture({{0.0, 0.0, 0.5}, {2.0, 0.0, 0.5}});
+  fixture.request.robot.kinematics.valid = true;
+  fixture.request.robot.kinematics.linearVelocity = {0.2, -0.05, 0.0};
   nav_kernel::local::scan::Backend backend(scanParams());
 
   LocalPlan plan;
@@ -155,6 +158,9 @@ TEST(ScanBackend, EmitsOfficialBsplineAfterFsmTransitions) {
   ASSERT_TRUE(plan.ready()) << backend.debugSnapshot().searchReason;
   const auto *spline = std::get_if<SplineTarget>(&plan.target());
   ASSERT_NE(spline, nullptr);
+  const Vec3 initialVelocity = nav_kernel::SplineView(*spline).velocity(0.0);
+  EXPECT_NEAR(initialVelocity.x, 0.2, 0.02);
+  EXPECT_NEAR(initialVelocity.y, -0.05, 0.02);
   EXPECT_EQ(spline->order, 3);
   EXPECT_GT(spline->trajectoryId, 0);
   EXPECT_GT(spline->startTimeS, fixture.request.clock.timestampS);
@@ -189,7 +195,7 @@ TEST(ScanBackend, KeepsCommittedTrajectoryWhileOfficialFsmReplans) {
 
 class ScanMeasuredStart : public testing::TestWithParam<Vec3> {};
 
-TEST_P(ScanMeasuredStart, ReplansFromLaggingRobotInsteadOfOldTrajectory) {
+TEST_P(ScanMeasuredStart, ReanchorsPositionWithoutInjectingVelocityOscillation) {
   RequestFixture fixture({{0.0, 0.0, 0.5}, {4.0, 0.0, 0.5}});
   nav_kernel::local::scan::Backend backend(scanParams());
   LocalPlan plan;
@@ -206,7 +212,8 @@ TEST_P(ScanMeasuredStart, ReplansFromLaggingRobotInsteadOfOldTrajectory) {
   fixture.request.robot.kinematics.valid = true;
   fixture.request.robot.kinematics.linearVelocity = measuredVelocity;
   for (int replan = 0; replan < 2; ++replan) {
-    const auto previousId = std::get<SplineTarget>(plan.target()).trajectoryId;
+    const auto previous = std::get<SplineTarget>(plan.target());
+    const auto previousId = previous.trajectoryId;
     for (int tick = 0; tick < 800; ++tick) {
       fixture.request.clock.timestampS += 0.01;
       fixture.refreshCollision(1);
@@ -219,11 +226,24 @@ TEST_P(ScanMeasuredStart, ReplansFromLaggingRobotInsteadOfOldTrajectory) {
     const nav_kernel::SplineView spline(std::get<SplineTarget>(plan.target()));
     const Vec3 position = spline.position(0.0);
     const Vec3 velocity = spline.velocity(0.0);
+    const nav_kernel::SplineView previousSpline(previous);
+    const double previousTime = std::max(0.0,
+        fixture.request.clock.timestampS - previous.startTimeS);
+    const Vec3 expectedVelocity = previousSpline.velocity(previousTime);
+    const auto accelerationAt = [](const nav_kernel::SplineView &value, double time) {
+      const Vec3 a = value.velocity(time);
+      const Vec3 b = value.velocity(time + 0.001);
+      return Vec3{(b.x - a.x) / 0.001, (b.y - a.y) / 0.001, (b.z - a.z) / 0.001};
+    };
+    const Vec3 expectedAcceleration = accelerationAt(previousSpline, previousTime);
+    const Vec3 acceleration = accelerationAt(spline, 0.0);
     EXPECT_NEAR(position.x, measuredPosition.x, 0.02);
     EXPECT_NEAR(position.y, measuredPosition.y, 0.02);
     EXPECT_NEAR(position.z, measuredPosition.z, 0.02);
-    EXPECT_NEAR(velocity.x, measuredVelocity.x, 0.05);
-    EXPECT_NEAR(velocity.y, measuredVelocity.y, 0.05);
+    EXPECT_NEAR(velocity.x, expectedVelocity.x, 0.05);
+    EXPECT_NEAR(velocity.y, expectedVelocity.y, 0.05);
+    EXPECT_NEAR(acceleration.x, expectedAcceleration.x, 0.05);
+    EXPECT_NEAR(acceleration.y, expectedAcceleration.y, 0.05);
     const auto &preview = plan.previewPath();
     ASSERT_FALSE(preview.empty());
     EXPECT_DOUBLE_EQ(preview.front().x, position.x);
@@ -233,7 +253,8 @@ TEST_P(ScanMeasuredStart, ReplansFromLaggingRobotInsteadOfOldTrajectory) {
 }
 
 INSTANTIATE_TEST_SUITE_P(StoppedAndMoving, ScanMeasuredStart,
-                        testing::Values(Vec3{}, Vec3{0.12, -0.04, 0.0}));
+                        testing::Values(Vec3{}, Vec3{0.12, -0.04, 0.0},
+                                        Vec3{0.4, 0.55, 0.0}));
 
 TEST(ScanBackend, CollisionTickRetainsPublishedSplineUntilReplacement) {
   RequestFixture fixture({{0.0, 0.0, 0.5}, {2.0, 0.0, 0.5}});
