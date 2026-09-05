@@ -160,6 +160,11 @@ class MuJoCoEngine(SimEngine):
         self._control_dt: float = 0.01 if self._drive_mode == "kinematic" else 1.0 / policy_hz
         self._last_policy_update_sim_time: float = -self._control_dt
         self._sensor_tick_residual_s: float = 0.0
+        self._tick_timing_count = 0
+        self._tick_timing_steps = 0
+        self._tick_timing_policy_updates = 0
+        self._tick_timing_sum_ms: dict[str, float] = {}
+        self._tick_timing_max_ms: dict[str, float] = {}
 
         # Background physics thread
         self._stop_event = threading.Event()
@@ -678,6 +683,8 @@ class MuJoCoEngine(SimEngine):
         """Advance one simulated sensor sample while keeping policy at control rate."""
         import mujoco
 
+        started = time.perf_counter()
+        cpu_started = time.thread_time()
         if cmd is not None:
             self.set_cmd_vel(cmd)
 
@@ -687,13 +694,21 @@ class MuJoCoEngine(SimEngine):
         actual_dt = n_sub * self._physics_dt
         self._sensor_tick_residual_s += target_dt - actual_dt
 
+        policy_s = dynamics_s = 0.0
+        policy_updates = 0
+        lock_started = time.perf_counter()
         with self._data_lock:
+            lock_wait_s = time.perf_counter() - lock_started
             for _ in range(n_sub):
                 if self._sim_time - self._last_policy_update_sim_time >= self._control_dt - 1e-9:
+                    policy_started = time.perf_counter()
                     self._watchdog_cmd_vel()
                     self._step_policy()
                     self._last_policy_update_sim_time = self._sim_time
+                    policy_s += time.perf_counter() - policy_started
+                    policy_updates += 1
 
+                dynamics_started = time.perf_counter()
                 if self._drive_mode == "kinematic":
                     self._apply_kinematic_cmd(integrate_dt=self._physics_dt)
                     mj_forward = getattr(mujoco, "mj_forward", None)
@@ -703,8 +718,55 @@ class MuJoCoEngine(SimEngine):
                     self._refresh_leg_torque_ctrl()
                     mujoco.mj_step(self._model, self._data)
                 self._sim_time += self._physics_dt
+                dynamics_s += time.perf_counter() - dynamics_started
 
-        return self.get_robot_state()
+        state_started = time.perf_counter()
+        state = self.get_robot_state()
+        finished = time.perf_counter()
+        durations_s = {
+            "wall": finished - started,
+            "thread_cpu": time.thread_time() - cpu_started,
+            "data_lock": lock_wait_s,
+            "policy": policy_s,
+            "dynamics": dynamics_s,
+            "state_read": finished - state_started,
+        }
+        self._tick_timing_count += 1
+        self._tick_timing_steps += n_sub
+        self._tick_timing_policy_updates += policy_updates
+        for name, seconds in durations_s.items():
+            milliseconds = seconds * 1000.0
+            self._tick_timing_sum_ms[name] = (
+                self._tick_timing_sum_ms.get(name, 0.0) + milliseconds
+            )
+            self._tick_timing_max_ms[name] = max(
+                self._tick_timing_max_ms.get(name, 0.0), milliseconds
+            )
+        return state
+
+    def take_sensor_tick_timings(self) -> dict[str, Any]:
+        """Drain timing aggregates on the sensor-step owner thread.
+
+        Stage timings include scheduling waits. ``thread_cpu`` counts only this
+        calling thread, not native inference workers or the viewer thread.
+        """
+        count = self._tick_timing_count
+        result = {
+            "sample_count": count,
+            "physics_steps": self._tick_timing_steps,
+            "policy_updates": self._tick_timing_policy_updates,
+            "sim_time_s": self._sim_time,
+            "mean_ms": {
+                name: total / count for name, total in self._tick_timing_sum_ms.items()
+            } if count else {},
+            "max_ms": self._tick_timing_max_ms,
+        }
+        self._tick_timing_count = 0
+        self._tick_timing_steps = 0
+        self._tick_timing_policy_updates = 0
+        self._tick_timing_sum_ms = {}
+        self._tick_timing_max_ms = {}
+        return result
 
     def step_static_sensor_tick(self, dt_s: float | None = None) -> RobotState:
         """Advance sensor time without integrating robot dynamics.

@@ -4050,6 +4050,61 @@ def test_mujoco_driver_kinematic_cmd_vel_moves_free_base():
             driver._engine = None
 
 
+def test_sensor_tick_timings_separate_work_and_lock_wait(monkeypatch):
+    from types import SimpleNamespace
+
+    from sim.compat.engine.mujoco import engine as engine_module
+
+    clock = SimpleNamespace(wall=0.0, cpu=0.0)
+
+    def advance(wall, cpu):
+        clock.wall += wall
+        clock.cpu += cpu
+
+    class DataLock:
+        def __enter__(self):
+            advance(0.003, 0.0)
+
+        def __exit__(self, *args):
+            pass
+
+    engine = engine_module.MuJoCoEngine()
+    engine._physics_dt = 0.005
+    engine._data_lock = DataLock()
+    engine._watchdog_cmd_vel = lambda: None
+    engine._step_policy = lambda: advance(0.002, 0.002)
+    engine._refresh_leg_torque_ctrl = lambda: None
+
+    def read_state():
+        advance(0.001, 0.001)
+        return "robot-state"
+
+    engine.get_robot_state = read_state
+    monkeypatch.setattr(engine_module, "time", SimpleNamespace(
+        perf_counter=lambda: clock.wall, thread_time=lambda: clock.cpu,
+    ))
+    monkeypatch.setitem(sys.modules, "mujoco", SimpleNamespace(
+        mj_step=lambda model, data: advance(0.004, 0.004),
+    ))
+
+    for _ in range(5):
+        assert engine.step_sensor_tick(dt_s=0.005) == "robot-state"
+    timing = engine.take_sensor_tick_timings()
+    assert timing["sample_count"] == 5
+    assert timing["physics_steps"] == 5
+    assert timing["policy_updates"] == 2
+    assert timing["sim_time_s"] == pytest.approx(0.025)
+    assert timing["mean_ms"] == pytest.approx({
+        "wall": 8.8, "thread_cpu": 5.8, "data_lock": 3.0,
+        "policy": 0.8, "dynamics": 4.0, "state_read": 1.0,
+    })
+    assert timing["max_ms"]["wall"] == pytest.approx(10.0)
+    assert timing["max_ms"]["policy"] == pytest.approx(2.0)
+    assert engine.take_sensor_tick_timings()["sample_count"] == 0
+    engine.step_sensor_tick(dt_s=0.005)
+    assert engine.take_sensor_tick_timings()["policy_updates"] == 0
+
+
 def test_mujoco_kinematic_step_sanitizes_post_physics_base_jitter(monkeypatch):
     import sys
     from types import SimpleNamespace

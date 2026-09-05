@@ -2660,6 +2660,7 @@ def _execute(
                                 "first_contact_geom": motion.first_contact_geom,
                                 "write_failures": motion_evidence_write_failures,
                                 "physics_ms": step_ms,
+                                "step_timings": engine.take_sensor_tick_timings(),
                                 "viewer_ms": viewer.frame_ms if viewer is not None else 0.0,
                             }, allow_nan=False).encode(),
                         )

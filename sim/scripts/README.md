@@ -53,6 +53,20 @@ own Product lifecycle.
 - `scripts/sim/setup_linux_validation_host.sh` — ROS-free Linux native
   validation setup.
 
+The formal feeder publishes `mujoco_feeder.live.json` in its Product session
+directory. `step_timings` aggregates all completed sensor ticks since the previous
+publication attempt: sample/substep/policy-update counts, current simulation time,
+and per-tick `mean_ms`/`max_ms`. The stages are data-lock acquisition, policy update
+(observation, inference, and control writes), dynamics (torque refresh and MuJoCo
+step), and state read. `wall` covers the full tick; `thread_cpu` covers only the
+calling thread, not inference workers. Stage wall times include scheduling waits,
+so they identify where a delay occurs, not necessarily which process causes it.
+
+The existing `physics_ms` is the latest full feeder step, not pure `mj_step`
+time. `viewer_ms` belongs to the separate viewer thread; do not add it to tick
+time. These diagnostics do not alter simulation time, sensor timestamps, control
+rates, or navigation acceptance thresholds.
+
 ## Boundary
 
 These scripts prove simulation behavior only. They do not prove S100P field
