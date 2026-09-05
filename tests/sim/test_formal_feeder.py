@@ -35,6 +35,7 @@ from sim.scripts.mujoco.native_sensor_records import (
     RECORD_IMU,
     RECORD_ODOM_PRIOR,
     RECORD_REGISTERED_CLOUD,
+    RECORD_SIMULATION_CLOCK,
 )
 
 from drivers.real.camera.shm import ShmFrameReader, StreamKind
@@ -385,11 +386,19 @@ class FakeSensorClient:
         self.role = role
         self.all_records = all_records
         self.records: list[bytes] = []
+        self.writes: list[bytes] = []
 
     def write(self, payload: bytes) -> int:
-        self.records.append(payload)
-        self.all_records.append(payload)
-        self.events.append((self.role, payload[4]))
+        self.writes.append(payload)
+        offset = 0
+        while offset < len(payload):
+            _, _, _, _, _, payload_bytes = SENSOR_RECORD_HEADER.unpack_from(payload, offset)
+            end = offset + SENSOR_RECORD_HEADER.size + payload_bytes
+            record = payload[offset:end]
+            self.records.append(record)
+            self.all_records.append(record)
+            self.events.append((self.role, record[4]))
+            offset = end
         return len(payload)
 
     def close(self) -> None:
@@ -1156,8 +1165,14 @@ def test_sensor_records_are_sent_only_to_their_endpoint(
 
     assert rc == 0
     assert {record[4] for record in services.sensors["imu_publisher"].records} == {
+        RECORD_SIMULATION_CLOCK,
         RECORD_IMU
     }
+    assert sum(record[4] == RECORD_SIMULATION_CLOCK
+               for record in services.sensors["imu_publisher"].records) == sum(
+                   record[4] == RECORD_IMU
+                   for record in services.sensors["imu_publisher"].records
+               )
     assert {record[4] for record in services.sensors["lidar_publisher"].records} <= {
         RECORD_CLOUD,
         RECORD_ODOM_PRIOR,
@@ -1171,6 +1186,45 @@ def test_sensor_records_are_sent_only_to_their_endpoint(
         ("sensor_close", "imu_publisher"),
         ("sensor_close", "camera_publisher"),
     ]
+
+
+def test_simulation_clock_is_paired_with_imu_and_uses_physics_time() -> None:
+    events: list[Any] = []
+    records: list[bytes] = []
+    engine = FakeEngine(events)
+    state = engine.step_sensor_tick(
+        SimpleNamespace(linear_x=0.0, linear_y=0.0, angular_z=0.0),
+        0.005,
+    )
+    imu = FakeSensorClient(events, "imu", records)
+    pipeline = feeder._SensorPipeline(
+        services=SimpleNamespace(),
+        lidar=FakeSensorClient(events, "lidar", records),
+        imu=imu,
+        engine=engine,
+        imu_hz=200.0,
+        lidar_hz=10.0,
+        samples_per_frame=4000,
+        max_points=20000,
+        publish_odom_prior=False,
+        publish_registered_cloud_fixture=False,
+        started_s=0.0,
+        started_wall_s=1000.0,
+    )
+    pipeline.publish_step(
+        state,
+        tick=feeder._Tick(now_s=0.5, due_s=0.1, skipped=0),
+    )
+    pipeline.close()
+
+    assert len(imu.writes) == 1
+    wire = imu.writes[0]
+    clock_header = SENSOR_RECORD_HEADER.unpack_from(wire, 0)
+    clock_end = SENSOR_RECORD_HEADER.size + clock_header[5]
+    imu_header = SENSOR_RECORD_HEADER.unpack_from(wire, clock_end)
+    assert clock_header[1:] == (RECORD_SIMULATION_CLOCK, 5_000_000, 0, 1, 0)
+    assert imu_header[1] == RECORD_IMU
+    assert imu_header[2] == 1_000_500_000_000
 
 
 def test_lidar_raycast_runs_only_when_the_ten_hz_scan_is_due() -> None:

@@ -702,6 +702,15 @@ def test_sim_mujoco_process_catalog_declares_exact_native_platform_paths() -> No
         assert not platforms["linux"]["artifact"]["path"].endswith(".exe")
 
 
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_mujoco_run_plan_selects_physical_navigation_clock(monkeypatch, platform) -> None:
+    monkeypatch.setattr("runtime.graph.processes._host_process_platform", lambda: platform)
+    plan = compile_run_plan("nav", "sim", env_config={"backend": "mujoco"})
+    command = plan.process("nav").command
+    assert command is not None
+    assert dict(command.env)["LINGTU_NAV_EXECUTION_CLOCK"] == "simulation"
+
+
 def test_sim_mujoco_localization_defaults_to_truth_and_fastlio2_is_explicit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1180,12 +1189,13 @@ def test_sim_mujoco_windows_host_uses_staged_slam_control(
         "runtime.graph.processes._host_process_platform",
         lambda: "windows",
     )
-    resolved = resolve_product_host_runtime("nav", "sim", env_config={"backend": "mujoco"})
+    env_config = {"backend": "mujoco", "localization": "fastlio2"}
+    resolved = resolve_product_host_runtime("nav", "sim", env_config=env_config)
 
     plan = compile_run_plan(
         resolved.product,
         resolved.env,
-        env_config={"backend": "mujoco"},
+        env_config=env_config,
         graph=graph,
     )
 
@@ -1229,13 +1239,14 @@ def test_sim_host_slam_control_dependency_must_be_authenticated(
         "runtime.graph.processes._host_process_platform",
         lambda: "windows",
     )
-    resolved = resolve_product_host_runtime("nav", "sim", env_config={"backend": "mujoco"})
+    env_config = {"backend": "mujoco", "localization": "fastlio2"}
+    resolved = resolve_product_host_runtime("nav", "sim", env_config=env_config)
 
     with pytest.raises(ValueError, match="LINGTU_SLAM_CONTROL"):
         compile_run_plan(
             resolved.product,
             resolved.env,
-            env_config={"backend": "mujoco"},
+            env_config=env_config,
             graph=graph,
         )
 
@@ -1463,17 +1474,18 @@ def test_sim_mujoco_explore_map_compiles_saved_map_route_into_run_plan(
 ) -> None:
     monkeypatch.setattr("runtime.graph.processes._host_process_platform", lambda: "linux")
     graph = _materialized_platform_graph(tmp_path)
+    env_config = {"backend": "mujoco", "localization": "fastlio2"}
     resolved = resolve_product_host_runtime(
         "explore",
         "sim",
         product_variant="map",
-        env_config={"backend": "mujoco"},
+        env_config=env_config,
     )
     plan = compile_run_plan(
         resolved.product,
         resolved.env,
         product_variant=resolved.product_variant,
-        env_config={"backend": "mujoco"},
+        env_config=env_config,
         graph=graph,
     )
 
@@ -1519,17 +1531,18 @@ def test_sim_mujoco_saved_map_navigation_products_compile_exact_native_chain(
         lambda: "linux",
     )
     graph = _materialized_platform_graph(tmp_path)
+    env_config = {"backend": "mujoco", "localization": "fastlio2"}
     resolved = resolve_product_host_runtime(
         product,
         "sim",
         local_planner=local_planner,
-        env_config={"backend": "mujoco"},
+        env_config=env_config,
     )
     plan = compile_run_plan(
         resolved.product,
         resolved.env,
         local_planner=local_planner,
-        env_config={"backend": "mujoco"},
+        env_config=env_config,
         graph=graph,
     )
 

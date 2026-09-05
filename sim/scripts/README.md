@@ -67,6 +67,41 @@ time. `viewer_ms` belongs to the separate viewer thread; do not add it to tick
 time. These diagnostics do not alter simulation time, sensor timestamps, control
 rates, or navigation acceptance thresholds.
 
+## MuJoCo navigation clock and validation
+
+The MuJoCo RunPlan selects `LINGTU_NAV_EXECUTION_CLOCK=simulation`. The formal
+feeder sends `engine.sim_time` in the existing IMU record pipe; the native
+publisher emits `/sim/clock` (`rt/sim/clock`) using the existing DDS `Time` type.
+Sensor timestamps keep their existing wall-time contract. SCAN and Follower
+consume physical time without extrapolating it while the simulator is slow.
+Real runs keep steady time. Raw teleop does not require this trajectory clock.
+
+Navd checks clock delivery age using the existing odometry freshness budget in
+steady time. Missing/stale time pauses planned motion; a physics-clock reset
+requires a new Product run so an old spline cannot resume in the new world.
+Driver, sensor and final-control timeouts are not paused. AStar's computation
+budget remains 0.2 steady seconds.
+
+Validate in this order, without changing navigation acceptance thresholds:
+
+1. Native regressions: held/advancing physical clock in Task and Follower; DDS
+   zero/repeated/invalid samples; missing/stale/reset clock at the input gate;
+   real clock behavior, CMU and SCAN regression suites.
+2. Short formal `nav + scan` run with truth localization: straight and corner
+   segments, then slow physics to approximately 0.5 real-time factor. Compare
+   physical time, spline/reference motion and actual robot motion. A pause
+   must not advance the reference by wall time, and lost clock/Driver delivery
+   must still stop motion. Use feeder `step_timings` to locate any slow stage.
+3. Long-range industrial-park run: Thunder's formal model and policy, start
+   `(3,4)`, goal `(56,32)`, at least 50 m actual travel, `REACHED`, error at most
+   0.5 m, no entity contacts and final zero-command acknowledgement. Display
+   live cloud, global Route, committed SCAN spline and actual trail together.
+
+A green preview represents the committed spline, not a line redrawn from the
+robot each render frame. Compare its start with the measured planning-start
+snapshot; compare tracking with the reference at the physical execution time.
+Do not treat unit tests or a preview image as evidence that the long run passed.
+
 ## Boundary
 
 These scripts prove simulation behavior only. They do not prove S100P field

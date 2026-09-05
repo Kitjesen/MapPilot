@@ -30,6 +30,8 @@ inline constexpr TopicContract kImuRaw{
     "/imu/raw", "rt/imu/raw", "lingtu.dds.Imu"};
 inline constexpr TopicContract kSimImu{
     "/sim/imu", "rt/sim/imu", "lingtu.dds.Imu"};
+inline constexpr TopicContract kSimClock{
+    "/sim/clock", "rt/sim/clock", "lingtu.dds.Time"};
 inline constexpr TopicContract kSimTruthOdometry{
     "/sim/truth/odom", "rt/sim/truth/odom",
     "lingtu.dds.Odometry"};
@@ -278,6 +280,7 @@ inline constexpr TopicContract kTopicContracts[] = {
     kImuRaw,
     kSimImu,
     kSimTruthOdometry,
+    kSimClock,
     kSimLidarRawFrame,
     kSlamOdomPrior,
     kDriverOdometry,

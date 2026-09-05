@@ -39,6 +39,7 @@ struct CliConfig {
   nav_kernel::LocalPlannerBackend local_planner_backend{
       nav_kernel::LocalPlannerBackend::Cmu};
   int domain_id{0};
+  bool use_simulation_clock{false};
   double tick_hz{20.0};
   double control_loop_deadline_miss_ratio_limit{0.05};
   double control_loop_p95_utilization_limit{0.90};

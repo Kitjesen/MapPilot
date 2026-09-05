@@ -5,11 +5,6 @@ import types
 from io import BytesIO
 
 import pytest
-
-from runtime.msgs.sensor import POINT_DTYPE
-from runtime.msgs.geometry import Quaternion, Vector3
-from runtime.msgs.numpy_compat import np
-from runtime.msgs.sensor import Imu
 from sim.scripts.mujoco.native_sensor_records import (
     HEADER,
     IMU_PAYLOAD,
@@ -18,6 +13,7 @@ from sim.scripts.mujoco.native_sensor_records import (
     ODOM_PRIOR_PAYLOAD,
     RECORD_CAMERA,
     RECORD_CLOUD,
+    RECORD_SIMULATION_CLOCK,
     encode_camera_depth,
     encode_camera_intrinsics,
     encode_camera_rgb,
@@ -26,7 +22,12 @@ from sim.scripts.mujoco.native_sensor_records import (
     encode_record,
     encode_registered_cloud,
     encode_scan,
+    encode_simulation_clock,
 )
+
+from runtime.msgs.geometry import Quaternion, Vector3
+from runtime.msgs.numpy_compat import np
+from runtime.msgs.sensor import POINT_DTYPE, Imu
 
 
 def test_encode_camera_intrinsics_wraps_exact_ltob_v2_record() -> None:
@@ -319,6 +320,27 @@ def test_encode_imu_matches_the_ltu1_wire_contract_exactly() -> None:
     assert encoded.header == expected_header
     assert encoded.payload == expected_payload
     assert encoded.wire == expected_header + expected_payload
+
+
+def test_encode_simulation_clock_allows_zero_and_uses_an_empty_payload() -> None:
+    encoded = encode_simulation_clock(0.0, sequence=11)
+
+    assert encoded.record_type == RECORD_SIMULATION_CLOCK
+    assert encoded.header == HEADER.pack(
+        LTU1_MAGIC,
+        RECORD_SIMULATION_CLOCK,
+        0,
+        11,
+        1,
+        0,
+    )
+    assert encoded.payload == b""
+
+
+@pytest.mark.parametrize("sim_time_s", [-0.1, float("inf"), 2**31])
+def test_encode_simulation_clock_rejects_invalid_time(sim_time_s: object) -> None:
+    with pytest.raises(ValueError):
+        encode_simulation_clock(sim_time_s, sequence=0)  # type: ignore[arg-type]
 
 
 def test_encode_record_matches_the_ltu1_point_wire_contract_exactly() -> None:

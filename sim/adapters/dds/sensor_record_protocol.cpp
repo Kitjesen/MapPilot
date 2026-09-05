@@ -99,6 +99,9 @@ SensorRecordReadStatus read_sensor_record(std::istream &input, SensorRecord &rec
     case 5:
       record.header.type = SensorRecordType::Camera;
       break;
+    case 6:
+      record.header.type = SensorRecordType::SimulationClock;
+      break;
     default:
       error = "unknown LTU1 record type: " + std::to_string(raw_type);
       return SensorRecordReadStatus::Error;
@@ -188,6 +191,19 @@ bool validate_sensor_record_header(const SensorRecordHeader &header, std::string
     }
     return true;
   }
+  if (header.type == SensorRecordType::SimulationClock) {
+    if (header.count != 1 || header.payload_bytes != 0) {
+      error = "LTU1 simulation clock payload must contain exactly one empty record";
+      return false;
+    }
+    constexpr std::uint64_t nanoseconds_per_second = 1000000000ULL;
+    if (header.timestamp_ns / nanoseconds_per_second >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+      error = "LTU1 simulation clock timestamp exceeds int32 seconds range";
+      return false;
+    }
+    return true;
+  }
   error = "unknown LTU1 record type";
   return false;
 }
@@ -254,6 +270,9 @@ void accumulate_sensor_record_stats(const SensorRecord &record, SensorRecordStat
     case SensorRecordType::Camera:
       ++stats.camera;
       break;
+    case SensorRecordType::SimulationClock:
+      ++stats.simulation_clocks;
+      break;
   }
 }
 
@@ -269,6 +288,8 @@ const char *sensor_record_type_name(SensorRecordType type) noexcept {
       return "registered_cloud";
     case SensorRecordType::Camera:
       return "camera";
+    case SensorRecordType::SimulationClock:
+      return "simulation_clock";
   }
   return "unknown";
 }

@@ -277,6 +277,7 @@ backends:
             env:
               LINGTU_DDS_DOMAIN_ID: "17"
               LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS: "600"
+              LINGTU_NAV_EXECUTION_CLOCK: simulation
               LINGTU_NAV_ODOM_MAX_AGE_S: "0.60"
               LINGTU_NAV_CLOUD_MAX_AGE_S: "0.60"
               LINGTU_NAV_INPUT_RECOVERY_FRAMES: "1"
@@ -291,6 +292,7 @@ backends:
             env:
               LINGTU_DDS_DOMAIN_ID: "231"
               LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS: "600"
+              LINGTU_NAV_EXECUTION_CLOCK: simulation
               LINGTU_NAV_ODOM_MAX_AGE_S: "0.60"
               LINGTU_NAV_CLOUD_MAX_AGE_S: "0.60"
               LINGTU_NAV_INPUT_RECOVERY_FRAMES: "1"

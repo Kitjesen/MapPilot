@@ -17,6 +17,7 @@ enum class SensorRecordType : std::uint8_t {
   OdomPrior = 3,
   RegisteredCloud = 4,
   Camera = 5,
+  SimulationClock = 6,
 };
 
 struct SensorRecordHeader {
@@ -43,6 +44,7 @@ struct SensorRecordStats {
   std::uint64_t odom_priors{0};
   std::uint64_t registered_clouds{0};
   std::uint64_t camera{0};
+  std::uint64_t simulation_clocks{0};
   std::uint64_t bytes{0};
 };
 

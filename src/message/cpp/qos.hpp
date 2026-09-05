@@ -205,7 +205,7 @@ inline QosProfile qos_for_topic(std::string_view dds_topic) {
       is(message::kSimLidarRawFrame) ||
       is(message::kLidarRawPacket))
     return QosProfile::RawLidarStream;
-  if (is(message::kImuRaw) || is(message::kSlamOdomPrior))
+  if (is(message::kImuRaw) || is(message::kSlamOdomPrior) || is(message::kSimClock))
     return QosProfile::SensorStream;
   // Camera
   if (is(message::kCameraColor) || is(message::kCameraDepth))

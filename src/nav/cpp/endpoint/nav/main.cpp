@@ -240,7 +240,7 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "navd startup: creating_dds_runtime\n");
     std::fflush(stderr);
     DdsStatus dds_status;
-    Dds dds(cfg.domain_id, &dds_status);
+    Dds dds(cfg.domain_id, &dds_status, true, cfg.use_simulation_clock);
     std::fprintf(stderr, "navd startup: dds_runtime_ready\n");
     std::fflush(stderr);
     if (cfg.control_mode == ControlMode::Autonomy && !cfg.map_path.empty()) {
@@ -870,6 +870,9 @@ int main(int argc, char **argv) {
       }
     };
     InputConfig inputs_config;
+    inputs_config.use_simulation_clock =
+        cfg.use_simulation_clock && cfg.control_mode != ControlMode::Teleop;
+    inputs_config.simulation_clock_max_age_s = cfg.odom_max_age_s;
     inputs_config.source_transform_max_gap_s = source_transform_max_gap_s;
     inputs_config.cloud_pose_max_gap_s = cfg.cloud_pose_max_gap_s;
     inputs_config.driver_control_max_age_s = cfg.driver_control_max_age_s;
@@ -1187,6 +1190,8 @@ int main(int argc, char **argv) {
           state.odom_velocity_valid,
       };
       observation.collision = state.local_collision_map.view();
+      observation.clock_mode = cfg.use_simulation_clock ? nav_kernel::PlanClockMode::External
+                                                       : nav_kernel::PlanClockMode::Steady;
       return observation;
     };
 
@@ -1211,7 +1216,7 @@ int main(int argc, char **argv) {
           input.odomBody = pose;
           input.obstacleXyzhMap = obstacles;
           input.obstacleCount = obstacle_count;
-          input.timestampS = now_s;
+          input.timestampS = inputs.executionTime(now_s);
           input.traversability = traversability;
           input.observation = execution_observation(false);
           input.motionIntent = intent;
@@ -1253,7 +1258,7 @@ int main(int argc, char **argv) {
                 map_from_odom,
                 obstacles,
                 obstacle_count,
-                now_s,
+                inputs.executionTime(now_s),
                 local_traversability,
                 observation,
                 {}});
@@ -1265,7 +1270,7 @@ int main(int argc, char **argv) {
               {},
               obstacles,
               obstacle_count,
-              now_s,
+              inputs.executionTime(now_s),
               traversability,
               observation,
               {}});

@@ -911,6 +911,14 @@ CliConfig parseArgs(int argc, char **argv) {
   }
 
   const std::string runtime_env = envOrEmpty("LINGTU_ENV");
+  const std::string execution_clock = envOrEmpty("LINGTU_NAV_EXECUTION_CLOCK");
+  if (execution_clock == "simulation") {
+    if (runtime_env != "sim")
+      throw std::runtime_error("simulation execution clock requires LINGTU_ENV=sim");
+    cfg.use_simulation_clock = true;
+  } else if (!execution_clock.empty() && execution_clock != "steady") {
+    throw std::runtime_error("LINGTU_NAV_EXECUTION_CLOCK must be steady or simulation");
+  }
   if (runtime_env == "sim") {
     const auto session_root =
         normalizedAbsolutePath(envOrEmpty("LINGTU_SESSION_ROOT"), "LINGTU_SESSION_ROOT");

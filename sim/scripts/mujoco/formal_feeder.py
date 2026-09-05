@@ -75,6 +75,7 @@ from sim.scripts.mujoco.native_sensor_records import (
     encode_odom_prior,
     encode_registered_cloud,
     encode_scan,
+    encode_simulation_clock,
 )
 
 from drivers.real.camera.shm import ShmFrameWriter, StreamKind
@@ -1626,6 +1627,7 @@ class _SensorPipeline:
         self._publish_odom_prior = publish_odom_prior
         self._publish_registered_cloud_fixture = publish_registered_cloud_fixture
         self._imu_sequence = 0
+        self._simulation_clock_sequence = 0
         self._odom_sequence = 0
         self._lidar_sequence = 0
         self._registered_sequence = 0
@@ -1671,8 +1673,14 @@ class _SensorPipeline:
             dropped=tick.skipped,
             lateness_s=max(0.0, tick.now_s - tick.due_s),
         )
-        self._imu_publisher.enqueue(
-            encode_imu(imu, sequence=self._imu_sequence).wire
+        clock_wire = encode_simulation_clock(
+            float(self._engine.sim_time),
+            sequence=self._simulation_clock_sequence,
+        ).wire
+        imu_wire = encode_imu(imu, sequence=self._imu_sequence).wire
+        self._imu_publisher.enqueue(clock_wire + imu_wire)
+        self._simulation_clock_sequence = _next_sequence(
+            self._simulation_clock_sequence, "simulation clock"
         )
         self._imu_sequence = _next_sequence(self._imu_sequence, "IMU")
         if self._publish_odom_prior:

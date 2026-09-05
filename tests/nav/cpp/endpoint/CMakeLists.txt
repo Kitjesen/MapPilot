@@ -1265,6 +1265,27 @@ if(EXISTS "${_NAV_ENDPOINT_TESTS_DIR}/test_navigation_goal_status_dds.cpp")
     COMMAND test_navigation_goal_status_dds)
 endif()
 
+if(EXISTS "${_NAV_ENDPOINT_TESTS_DIR}/test_simulation_clock_dds.cpp")
+  add_executable(test_simulation_clock_dds
+    "${_NAV_ENDPOINT_TESTS_DIR}/test_simulation_clock_dds.cpp"
+    "${_ENDPOINT_DIR}/nav/dds/runtime.cpp"
+    "${_ENDPOINT_DIR}/nav/dds/codec.cpp"
+    "${_ENDPOINT_DIR}/nav/dds/frame.cpp"
+    "${_ENDPOINT_DIR}/nav/command/goal.cpp"
+    "${_ENDPOINT_DIR}/nav/input/frame.cpp")
+  target_include_directories(test_simulation_clock_dds PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    "${_LINGTU_ROOT}/src"
+    "${_NAV_CORE_DIR}"
+    "${_NAV_KERNEL_DIR}/include"
+    ${_EP_DIRS})
+  target_link_libraries(test_simulation_clock_dds PRIVATE
+    lingtu_inspection_core lingtu_nav_local_planner lingtu_dds_messages
+    CycloneDDS::ddsc lingtu_dds_contracts Threads::Threads)
+  lingtu_endpoint_enable_warnings(test_simulation_clock_dds)
+  add_test(NAME test_simulation_clock_dds COMMAND test_simulation_clock_dds)
+endif()
+
 if(EXISTS "${_NAV_ENDPOINT_TESTS_DIR}/test_inspection_evidence_bridge.cpp")
   add_executable(test_inspection_evidence_bridge
     "${_NAV_ENDPOINT_TESTS_DIR}/test_inspection_evidence_bridge.cpp")
@@ -1409,6 +1430,7 @@ if(WIN32)
       test_final_velocity_writer
       test_inspection_evidence_dds
       test_navigation_goal_status_dds
+      test_simulation_clock_dds
       test_operator_motion_dds)
     if(TEST ${_boot_identity_test})
       set_tests_properties(${_boot_identity_test} PROPERTIES

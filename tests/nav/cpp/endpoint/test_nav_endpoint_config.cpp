@@ -1255,7 +1255,10 @@ void testSimulationRunPlanIdentityDerivesRuntimePaths() {
   ScopedEnvironment status("LINGTU_NAV_STATUS_FILE", "");
   ScopedEnvironment inspection("LINGTU_INSPECTION_DIR", "");
 
+  ScopedEnvironment clock("LINGTU_NAV_EXECUTION_CLOCK", "simulation");
+
   const auto cfg = parse({"navd", "--control-mode", "teleop"});
+  require(cfg.use_simulation_clock, "sim RunPlan must select the physical execution clock");
   require(cfg.product_session_id == product_session_id,
           "simulation navd must preserve the Product session id");
   require(std::filesystem::path(cfg.status_file) == session_root / "nav.status.json",
@@ -1265,6 +1268,25 @@ void testSimulationRunPlanIdentityDerivesRuntimePaths() {
   const auto status_cfg = buildStatusWriterConfig(cfg, inputGateConfig(cfg));
   require(status_cfg.product_session_id == product_session_id,
           "status writer must receive the Product session id");
+}
+
+void testExecutionClockConfiguration() {
+  ScopedEnvironment runtime_env("LINGTU_ENV", "real");
+  {
+    ScopedEnvironment clock("LINGTU_NAV_EXECUTION_CLOCK", "");
+    require(!parse({"navd", "--control-mode", "teleop"}).use_simulation_clock,
+            "real execution must default to steady time");
+  }
+  for (const char *value : {"simulation", "unknown"}) {
+    ScopedEnvironment clock("LINGTU_NAV_EXECUTION_CLOCK", value);
+    bool rejected = false;
+    try {
+      (void)parse({"navd", "--control-mode", "teleop"});
+    } catch (const std::runtime_error &) {
+      rejected = true;
+    }
+    require(rejected, "real must reject simulation or unknown execution clocks");
+  }
 }
 
 void testSimulationRunPlanIdentityFailsClosed() {
@@ -1385,6 +1407,7 @@ int main() {
     testEnvironmentNumbersRejectTrailingJunk();
     testVelocitySmootherAcceptsCoreBoundaryValues();
     testSimulationRunPlanIdentityDerivesRuntimePaths();
+    testExecutionClockConfiguration();
     testSimulationRunPlanIdentityFailsClosed();
     testLegacyNativeProfileSelectorIsRejected();
     testCompiledProductMotionContractRejectsMinimumAboveMaximum();
