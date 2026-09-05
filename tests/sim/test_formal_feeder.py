@@ -543,14 +543,15 @@ class FakeSession:
             self.services.stop_event.set()
         return True
 
-    def begin_deactivate(self) -> DriverBridgeCommand:
+    def begin_deactivate(self, *, emergency: bool = False) -> DriverBridgeCommand:
         if self.deactivate_failure:
             self.services.events.append("deactivate_failed")
             raise RuntimeError("synthetic deactivate failure")
         if self.pending_nav_on_stop and not self.pending_stop_drained:
             self.pending_stop_drained = True
             self.services.events.append("deactivate_pending_nav")
-            return self.stop_nav
+            if not emergency:
+                return self.stop_nav
         self.services.events.append("deactivate_zero")
         return self.deactivation
 
@@ -1575,13 +1576,13 @@ def test_emergency_shutdown_never_physically_drains_pending_navigation(
 
     assert rc == 1
     pending = services.events.index("deactivate_pending_nav")
-    assert not any(
-        isinstance(event, tuple) and event[0] == "step"
-        for event in services.events[pending + 1 :]
-    )
-    assert "stopped" not in services.events
-    assert "publish_evidence" not in services.events
-    assert services.evidence_payload is None
+    following_steps = [event for event in services.events[pending + 1 :]
+                       if isinstance(event, tuple) and event[0] == "step"]
+    assert following_steps
+    assert all(event[2:] == (0.0, 0.0, 0.0) for event in following_steps)
+    assert not any(event[:2] == ("applied", "nav") for event in services.events
+                   if isinstance(event, tuple))
+    assert services.evidence_payload["terminal_ack"] is True
 
 
 def test_post_write_readiness_failure_still_publishes_real_terminal_zero(

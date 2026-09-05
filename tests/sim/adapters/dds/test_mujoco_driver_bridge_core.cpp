@@ -728,6 +728,39 @@ void testPendingNavStopSuppressesAckThenEmitsZero() {
         "stop zero must complete planned deactivation");
 }
 
+void testEmergencyDeactivateCancelsPendingNavThenEmitsZero() {
+  const auto start = TimePoint{} + 21s;
+  MujocoDriverBridgeCore core(config());
+  activateToReady(core, start);
+  const auto nav_command = core.submitNav(nav(start + 4ms, 82));
+  check(nav_command.has_value(), "emergency-stop fixture must emit Nav");
+
+  const auto zero = core.onDeactivate(
+      DeactivateMessage{kBridgeBoot, kControllerBoot, 3, true}, start + 5ms);
+  check(zero.has_value(),
+        "emergency DEACTIVATE must cancel pending Nav and emit a zero");
+  check(zero->kind == BridgeCommandKind::DeactivateZero,
+        "emergency DEACTIVATE must emit the typed planned zero");
+  check(core.status(start + 5ms).has_pending,
+        "emergency DEACTIVATE must retain the emitted zero pending for APPLIED");
+  check(core.status(start + 5ms).accepted_sequence != nav_command->bridge_command_seq,
+        "canceled Nav must not advance the physically accepted sequence");
+  check(core.status(start + 5ms).output_ack.producerBootId().empty(),
+        "emergency DEACTIVATE must not acknowledge canceled Nav");
+  check(core.status(start + 5ms).applied_walk.x == 0.0 &&
+            core.status(start + 5ms).applied_walk.y == 0.0 &&
+            core.status(start + 5ms).applied_walk.z == 0.0,
+        "canceled Nav must not alter applied physical walk evidence");
+  check(!core.stoppedEvidence().has_value(),
+        "issuing emergency zero must not claim terminal evidence");
+
+  (void)core.onApplied(appliedFor(*zero, 4), start + 6ms);
+  check(core.status(start + 6ms).lifecycle == BridgeLifecycle::Stopped,
+        "emergency zero APPLIED must complete planned deactivation");
+  check(core.stoppedEvidence().has_value(),
+        "emergency zero APPLIED must publish exact terminal evidence");
+}
+
 void testSafetyZeroReturnsToNonMotionReady() {
   const auto start = TimePoint{} + 22s;
   MujocoDriverBridgeCore core(config());
@@ -852,6 +885,12 @@ void testPrivateV2ParserAndSerializersAreStrict() {
       "LT_DRIVER_DEACTIVATE_V2\t" + bridge + "\t" + controller + "\t3");
   check(std::get<DeactivateMessage>(deactivate).control_seq == 3,
         "DEACTIVATE must parse exact control sequence");
+  check(!std::get<DeactivateMessage>(deactivate).emergency,
+        "plain DEACTIVATE must retain planned shutdown semantics");
+  const auto emergency_deactivate = lingtu::sim::driver_bridge::parseControllerLine(
+      "LT_DRIVER_DEACTIVATE_V2\t" + bridge + "\t" + controller + "\t3\temergency");
+  check(std::get<DeactivateMessage>(emergency_deactivate).emergency,
+        "emergency DEACTIVATE must parse its explicit cancellation marker");
   const auto applied = lingtu::sim::driver_bridge::parseControllerLine(
       "LT_DRIVER_APPLIED_V2\t" + bridge + "\t" + controller +
       "\t2\tnav\tproducer-a\t91\t1\t-0.5\t1\t4");
@@ -885,6 +924,7 @@ void testPrivateV2ParserAndSerializersAreStrict() {
       "LT_DRIVER_ACTIVATE_V2\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\t" + controller + "\t1",
       "LT_DRIVER_ACTIVATE_V2\t" + bridge + "\tbad controller\t1",
       "LT_DRIVER_ACTIVATE_V2\t" + bridge + "\t" + controller + "\t1\textra",
+      "LT_DRIVER_DEACTIVATE_V2\t" + bridge + "\t" + controller + "\t3\tunknown",
       "LT_DRIVER_HEARTBEAT_V2\t" + bridge + "\t" + controller + "\t2\t0",
       "LT_DRIVER_APPLIED_V2\t" + bridge + "\t" + controller +
           "\t2\tnav\tproducer-a\t91\tnan\t0\t0\t3",
@@ -986,6 +1026,7 @@ int main() {
     testPlannedDeactivatePublishesTypedPhysicalStopEvidence();
     testInvalidDeactivateAppliedNeverPublishesStopEvidence();
     testPendingNavStopSuppressesAckThenEmitsZero();
+    testEmergencyDeactivateCancelsPendingNavThenEmitsZero();
     testSafetyZeroReturnsToNonMotionReady();
     testPlannedDeactivateSupersedesInFlightSafetyStop();
     testRealCoreWatchdogEmitsSafetyZero();

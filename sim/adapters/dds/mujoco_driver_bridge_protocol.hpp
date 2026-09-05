@@ -82,6 +82,7 @@ struct DeactivateMessage {
   std::string bridge_boot_id;
   std::string controller_boot_id;
   std::uint64_t control_seq{0};
+  bool emergency{false};
 };
 
 struct ReadyMessage {

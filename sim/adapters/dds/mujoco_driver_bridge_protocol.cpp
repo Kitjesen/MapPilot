@@ -318,13 +318,20 @@ ControllerMessage parseControllerLine(std::string_view line) {
     };
   }
   if (message_name == kDeactivateName) {
-    requireFieldCount(fields, 4, message_name);
+    if (fields.size() != 4 && fields.size() != 5) {
+      throw ProtocolError(std::string(message_name) + " has missing or extra fields");
+    }
     requireBootId(fields[1], "bridge_boot_id");
     requireBootId(fields[2], "controller_boot_id");
+    const bool emergency = fields.size() == 5;
+    if (emergency && fields[4] != "emergency") {
+      throw ProtocolError("DEACTIVATE emergency field is invalid");
+    }
     return DeactivateMessage{
         std::string(fields[1]),
         std::string(fields[2]),
         parseUint64(fields[3], true, "control_seq"),
+        emergency,
     };
   }
   if (message_name == kAppliedName) {

@@ -2342,7 +2342,7 @@ def _shutdown(
         previous_state = state
 
     while True:
-        command = session.begin_deactivate()
+        command = session.begin_deactivate(emergency=emergency)
         current_command = command
         if emergency and command.kind != "deactivate_zero":
             raise FormalFeederError("emergency shutdown refuses to physically replay pending navigation")

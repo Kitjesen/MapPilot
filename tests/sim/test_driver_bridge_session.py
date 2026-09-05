@@ -636,6 +636,55 @@ def test_deactivate_drains_a_command_queued_before_ready_exactly_once() -> None:
     ) == 1
 
 
+def test_emergency_deactivate_cancels_queued_nav_without_faking_applied() -> None:
+    transport = ScriptedTransport(
+        f"LT_DRIVER_HELLO_V2\t{BRIDGE_BOOT_ID}",
+        _activation_command,
+        _nav_command,
+        _ready_for_last_sent_command,
+        _deactivate_command,
+        _stopped,
+    )
+    session = DriverBridgeSession(
+        send_line=transport.send_line,
+        recv_line=transport.recv_line,
+        close=transport.close,
+        expected_product_session_id=PRODUCT_SESSION_ID,
+    )
+    activation = session.activate()
+    session.complete_step(activation, step_seq=1)
+    session.heartbeat(step_seq=2)
+    assert session.confirm_ready()
+
+    deactivation = session.begin_deactivate(emergency=True)
+    session.complete_step(deactivation, step_seq=5)
+    stopped = session.wait_stopped()
+
+    assert deactivation.kind == "deactivate_zero"
+    assert stopped.kind == "deactivate_zero"
+    assert not any("\tnav\t" in line for line in transport.sent)
+    assert transport.sent[-1].split("\t", 1)[0] == "LT_DRIVER_APPLIED_V2"
+    assert transport.sent[-1].split("\t")[4] == "deactivate_zero"
+    assert transport.sent[-2].endswith("\temergency")
+    assert sum(
+        line.startswith("LT_DRIVER_DEACTIVATE_V2\t") for line in transport.sent
+    ) == 1
+
+
+def test_emergency_deactivate_cancels_one_transport_pending_nav_without_applied() -> None:
+    session, transport = _active_session(_nav_command, _deactivate_command, _stopped)
+
+    deactivation = session.begin_deactivate(emergency=True)
+    session.complete_step(deactivation, step_seq=5)
+    stopped = session.wait_stopped()
+
+    assert deactivation.kind == "deactivate_zero"
+    assert stopped.kind == "deactivate_zero"
+    assert not any("\tnav\t" in line for line in transport.sent)
+    assert transport.sent[-1].split("\t")[4] == "deactivate_zero"
+    assert transport.sent[-2].endswith("\temergency")
+
+
 def test_deactivate_rejects_a_new_nav_after_the_existing_pending_nav() -> None:
     session, _ = _active_session(_nav_command, _late_nav_command)
     pending_nav = session.begin_deactivate()

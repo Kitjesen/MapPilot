@@ -348,7 +348,7 @@ class DriverBridgeSession:
         self._state = "applying"
         return command
 
-    def begin_deactivate(self) -> DriverBridgeCommand:
+    def begin_deactivate(self, *, emergency: bool = False) -> DriverBridgeCommand:
         """Request or continue shutdown and return its next physical command."""
 
         self._require_state(
@@ -366,10 +366,30 @@ class DriverBridgeSession:
                 self._send(
                     "LT_DRIVER_DEACTIVATE_V2"
                     f"\t{self._bridge_boot_id}\t{self._controller_boot_id}"
-                    f"\t{self._control_seq}",
+                    f"\t{self._control_seq}"
+                    + ("\temergency" if emergency else ""),
                     deadline,
                 )
-                if self._queued_command is not None:
+                if emergency and self._queued_command is not None:
+                    if self._queued_command.kind != "nav":
+                        raise DriverBridgeSessionError(
+                            "emergency deactivation cannot cancel a non-navigation command"
+                        )
+                    self._queued_command = None
+                    command = self._receive_command(
+                        deadline, expected_kind="deactivate_zero"
+                    )
+                elif emergency:
+                    command = self._receive_command(deadline)
+                    if command.kind == "nav":
+                        command = self._receive_command(
+                            deadline, expected_kind="deactivate_zero"
+                        )
+                    elif command.kind != "deactivate_zero":
+                        raise DriverBridgeSessionError(
+                            "emergency deactivation received a non-zero command"
+                        )
+                elif self._queued_command is not None:
                     command = self._queued_command
                     self._queued_command = None
                 else:

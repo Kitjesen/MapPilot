@@ -122,7 +122,8 @@ class MujocoDriverBridgeCore final {
                                                    std::uint64_t output_sequence, BridgeWalk walk,
                                                    TimePoint now);
   [[nodiscard]] std::optional<BridgeCommand> issueQueuedNav(QueuedNav command, TimePoint now);
-  [[nodiscard]] std::optional<BridgeCommand> requestStop(BridgeStopCause cause, TimePoint now);
+  [[nodiscard]] std::optional<BridgeCommand> requestStop(
+      BridgeStopCause cause, TimePoint now, bool cancel_pending_nav = false);
   [[nodiscard]] std::optional<BridgeCommand> issueStopZero(TimePoint now);
   void completeStop(const AppliedMessage &message, TimePoint now) noexcept;
   void fail(BridgeFaultCode fault) noexcept;

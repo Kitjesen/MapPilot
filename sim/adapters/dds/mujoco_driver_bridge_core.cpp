@@ -316,7 +316,7 @@ std::optional<BridgeCommand> MujocoDriverBridgeCore::onDeactivate(const Deactiva
     return std::nullopt;
   }
   last_control_seq_ = message.control_seq;
-  return requestStop(BridgeStopCause::Planned, now);
+  return requestStop(BridgeStopCause::Planned, now, message.emergency);
 }
 
 std::optional<BridgeCommand> MujocoDriverBridgeCore::submitNav(const NavCommand &command) {
@@ -479,7 +479,8 @@ std::optional<BridgeCommand> MujocoDriverBridgeCore::issueQueuedNav(QueuedNav co
 }
 
 std::optional<BridgeCommand> MujocoDriverBridgeCore::requestStop(BridgeStopCause cause,
-                                                                 TimePoint now) {
+                                                               TimePoint now,
+                                                               bool cancel_pending_nav) {
   if (terminal()) {
     return std::nullopt;
   }
@@ -492,8 +493,12 @@ std::optional<BridgeCommand> MujocoDriverBridgeCore::requestStop(BridgeStopCause
   latest_.reset();
   lifecycle_ = BridgeLifecycle::DeactivatingZero;
   (void)motion_core_.forceStop(cause == BridgeStopCause::Planned
-                                  ? lingtu::driver::ActionReason::Shutdown
-                                  : lingtu::driver::ActionReason::Fault);
+                                   ? lingtu::driver::ActionReason::Shutdown
+                                   : lingtu::driver::ActionReason::Fault);
+  if (cancel_pending_nav && pending_.has_value() &&
+      pending_->kind == BridgeCommandKind::Nav) {
+    pending_.reset();
+  }
   if (pending_.has_value()) {
     return std::nullopt;
   }
