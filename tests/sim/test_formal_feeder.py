@@ -482,6 +482,10 @@ class FakeEngine:
     def take_sensor_tick_timings(self) -> dict[str, Any]:
         return {"sample_count": 1, "sim_time_s": self.sim_time, "mean_ms": {"wall": 2.0}}
 
+    @property
+    def last_policy_input(self) -> dict[str, Any]:
+        return {"sim_time_s": self.sim_time, "command_body": [0.0, 0.0, 0.0]}
+
     def get_lidar_points(self, sample_count: int | None = None) -> Any:
         self.lidar_calls += 1
         count = min(4, int(sample_count or 4))
@@ -2009,6 +2013,9 @@ def test_live_evidence_reader_does_not_stop_physics(monkeypatch, tmp_path):
     assert live["step_seq"] > 100
     assert live["step_timings"]["mean_ms"]["wall"] == 2.0
     assert live["step_timings"]["sim_time_s"] > 0.5
+    assert live["policy_input"]["sim_time_s"] > 0.5
+    assert len(live["linear_velocity_world_mps"]) == 3
+    assert len(live["gyro_body_rad_s"]) == 3
     assert not list(identity.session_root.glob(".mujoco_feeder.live.json.*.tmp"))
 
 

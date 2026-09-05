@@ -320,6 +320,28 @@ def test_default_thunder_v4_resolves_paths_from_engine_core_default():
     assert "sim/sim" not in Path(cfg.robot_xml).as_posix()
 
 
+def test_mujoco_free_joint_angular_velocity_uses_body_frame(monkeypatch):
+    from types import SimpleNamespace
+
+    from sim.compat.engine.mujoco.engine import MuJoCoEngine
+
+    engine = MuJoCoEngine()
+    # Yaw 90 degrees: body X points along world Y.
+    quat = np.array([math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)])
+    rotation = engine._quat_wxyz_to_mat(quat)
+    engine._base_body_id = 0
+    engine._data = SimpleNamespace(
+        qpos=np.r_[np.zeros(3), quat],
+        qvel=np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        xmat=rotation.reshape(1, 9),
+    )
+    monkeypatch.setattr(engine, "_get_joint_state", lambda: (np.zeros(16), np.zeros(16)))
+    gyro, _ = engine._get_imu()
+    np.testing.assert_allclose(gyro, [1.0, 0.0, 0.0], atol=1e-12)
+    state = engine.get_robot_state()
+    np.testing.assert_allclose(state.angular_velocity, [0.0, 1.0, 0.0], atol=1e-12)
+
+
 def test_mujoco_driver_splits_body_lidar_cloud_from_world_map_cloud():
     from drivers.sim.mujoco.sensors import world_points_to_body_frame
     from runtime.runtime_interface import FRAMES
@@ -3985,6 +4007,12 @@ def test_mujoco_policy_resume_does_not_restart_startup_hold(monkeypatch):
 
     engine._step_policy()
 
+    snapshot = engine.last_policy_input
+    assert snapshot["sim_time_s"] == engine.sim_time
+    assert snapshot["command_body"] == [0.2, 0.0, 0.0]
+    assert snapshot["gyro_body_rad_s"] == [0.0, 0.0, 0.0]
+    engine._cmd_vel[:] = [0.0, -0.3, 0.5]
+    assert snapshot["command_body"] == [0.2, 0.0, 0.0]
     assert policy.reset_calls == 0
     assert policy.warm_up_calls == 1
     assert engine._policy_idle_hold is False

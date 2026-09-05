@@ -159,6 +159,7 @@ class MuJoCoEngine(SimEngine):
         policy_hz = max(float(getattr(self._robot_cfg, "policy_freq_hz", 50.0) or 50.0), 1.0)
         self._control_dt: float = 0.01 if self._drive_mode == "kinematic" else 1.0 / policy_hz
         self._last_policy_update_sim_time: float = -self._control_dt
+        self._last_policy_input: dict[str, Any] = {}
         self._sensor_tick_residual_s: float = 0.0
         self._tick_timing_count = 0
         self._tick_timing_steps = 0
@@ -843,6 +844,12 @@ class MuJoCoEngine(SimEngine):
 
         gyro, pg = self._get_imu()
         jp, jv = self._get_joint_state()
+        self._last_policy_input = {
+            "sim_time_s": self._sim_time,
+            "command_body": direction.tolist(),
+            "gyro_body_rad_s": gyro.tolist(),
+            "projected_gravity": pg.tolist(),
+        }
 
         if self._policy is not None:
             idle_command = self._is_idle_policy_command(direction)
@@ -871,6 +878,11 @@ class MuJoCoEngine(SimEngine):
 
     def _is_idle_policy_command(self, direction: np.ndarray) -> bool:
         return bool(np.linalg.norm(direction) <= self._policy_idle_cmd_eps)
+
+    @property
+    def last_policy_input(self) -> dict[str, Any]:
+        """Last inference input, captured on the physics owner thread."""
+        return self._last_policy_input
 
     def _apply_kinematic_cmd(self, *, integrate_dt: float = 0.0) -> None:
         """Apply cmd_vel directly to the free joint for deterministic nav smoke tests."""
@@ -998,7 +1010,8 @@ class MuJoCoEngine(SimEngine):
         # MuJoCo quaternion w,x,y,z -> ROS x,y,z,w
         orientation = np.array([quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]])
         linear_vel = self._data.qvel[dadr : dadr + 3].copy()
-        angular_vel = self._data.qvel[dadr + 3 : dadr + 6].copy()
+        # Free-joint angular qvel is body-local; RobotState declares world axes.
+        angular_vel = self._quat_wxyz_to_mat(quat_wxyz) @ self._data.qvel[dadr + 3 : dadr + 6]
 
         jp, jv = self._get_joint_state()
         gyro, pg = self._get_imu()
@@ -1027,8 +1040,8 @@ class MuJoCoEngine(SimEngine):
         body_id = self._base_body_id
         R = self._data.xmat[body_id].reshape(3, 3)  # body-to-world
         dadr = self._root_dofadr
-        omega_world = self._data.qvel[dadr + 3 : dadr + 6]
-        gyroscope = R.T @ omega_world  # world -> body frame
+        # MuJoCo free-joint angular qvel is already in the body frame.
+        gyroscope = self._data.qvel[dadr + 3 : dadr + 6].copy()
 
         gravity_world = np.array([0.0, 0.0, -1.0])
         projected_gravity = R.T @ gravity_world
