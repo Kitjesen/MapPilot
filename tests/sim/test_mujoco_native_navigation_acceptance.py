@@ -47,6 +47,86 @@ def test_product_goal_reads_native_task_state():
     assert acceptance._product_goal_state({}) == "NOT_SEEN"
 
 
+def test_product_tracking_detects_lag_on_the_path_without_using_heading_lookahead():
+    sample = {
+        "nav": {"last_local": {"tracking": {
+            "valid": True,
+            "frame_id": "map",
+            "trajectory_id": 7,
+            "execution_time_s": 12.0,
+            "trajectory_time_s": 2.0,
+            "reference_position": [7.0, 0.0, 0.5],
+            "measured_position": [4.0, 0.0, 0.5],
+            "heading_reference_position": [9.0, 0.0, 0.5],
+        }}},
+        # This separately sampled live pose must not be paired with the controller reference.
+        "live": {"position_m": [7.0, 0.0, 0.5]},
+    }
+    assert acceptance._polyline_distance((4.0, 0.0), [[0.0, 0.0], [10.0, 0.0]]) == 0.0
+
+    metrics = acceptance._product_tracking_metrics([sample])
+
+    assert metrics["available"] is True
+    assert metrics["samples"] == 1
+    assert metrics["max_xy_error_m"] == pytest.approx(3.0)
+    assert metrics["rmse_xy_m"] == pytest.approx(3.0)
+
+
+def test_product_tracking_does_not_recount_a_held_physical_sample():
+    def sample(at, measured):
+        return {"nav": {"last_local": {"tracking": {
+            "valid": True, "frame_id": "map", "trajectory_id": 7,
+            "execution_time_s": at, "trajectory_time_s": at - 10.0,
+            "reference_position": [7.0, 0.0, 0.5],
+            "measured_position": [measured, 0.0, 0.5],
+        }}}}
+
+    first = sample(12.0, 4.0)
+    metrics = acceptance._product_tracking_metrics([first, first, first, sample(12.1, 5.0)])
+
+    assert metrics["samples"] == 2
+    assert metrics["duplicate_samples"] == 2
+    assert metrics["rmse_xy_m"] == pytest.approx(math.sqrt(6.5))
+
+
+def test_product_tracking_without_valid_evidence_is_unavailable_not_zero_error():
+    metrics = acceptance._product_tracking_metrics([
+        {"nav": {"last_local": {"tracking": {"valid": False}}}},
+        {"nav": {"last_local": {"path_found": True}}},
+    ])
+
+    assert metrics["available"] is False
+    assert metrics["samples"] == 0
+    assert "max_xy_error_m" not in metrics
+
+
+def test_product_runtime_evidence_uses_the_run_plan_artifact_and_clock(tmp_path, monkeypatch):
+    from runtime.graph.processes import ProcessArtifact, ProcessCommand, ProcessReadiness, ProcessSpec
+
+    binary = tmp_path / "build/navd.exe"
+    binary.parent.mkdir()
+    binary.write_bytes(b"fixture-native-binary")
+    nav = ProcessSpec(
+        name="nav", manager="direct", target="nav_runtime", order=20,
+        timeout_s=60, lifecycle="mode",
+        command=ProcessCommand(
+            argv=("build/navd.exe",), cwd=".",
+            env=(("LINGTU_NAV_EXECUTION_CLOCK", "simulation"),),
+            artifact=ProcessArtifact("build/navd.exe"),
+            readiness=ProcessReadiness("process"),
+        ),
+    )
+    plan = SimpleNamespace(processes=(nav,), simulation={"localization": "truth"})
+    monkeypatch.setattr(acceptance, "ROOT", tmp_path)
+
+    evidence = acceptance._product_runtime_evidence(plan)
+
+    assert evidence["execution_clock"] == "simulation"
+    assert evidence["artifacts"]["nav"]["path"] == str(binary.resolve())
+    assert evidence["artifacts"]["nav"]["size_bytes"] == binary.stat().st_size
+    assert evidence["source_revision"] is None  # An unpacked tree is not an invented build revision.
+
+
 def _platform_os(name: str) -> SimpleNamespace:
     platform_os = SimpleNamespace(**vars(os))
     platform_os.name = name

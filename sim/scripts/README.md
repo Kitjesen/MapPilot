@@ -102,6 +102,20 @@ robot each render frame. Compare its start with the measured planning-start
 snapshot; compare tracking with the reference at the physical execution time.
 Do not treat unit tests or a preview image as evidence that the long run passed.
 
+Formal goal reports include `tracking`, computed from the reference and measured
+position captured by the same Follower step in `last_local.tracking`. This is
+time-aligned position error: a robot on the path but behind its scheduled target
+still has nonzero error. Heading lookahead and later feeder poses are not used.
+Repeated samples at the same physical execution time and trajectory ID count
+once; absent valid evidence is reported as unavailable, never zero error.
+Status snapshots are not a 100 Hz control-period measurement.
+
+`runtime_evidence` records the RunPlan-selected artifacts, execution clock,
+simulation settings, source revision and dirty state. File timestamps and the
+source revision do not attest to the binary's build revision; retain the actual
+build output when validating a run. The formal MuJoCo runner rejects a RunPlan
+that does not select the simulation clock.
+
 ## Boundary
 
 These scripts prove simulation behavior only. They do not prove S100P field

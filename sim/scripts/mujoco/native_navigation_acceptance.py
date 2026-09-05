@@ -4103,6 +4103,81 @@ def _product_goal_state(status):
     return NavigationGoalState(status["state"]).name if "state" in status else "NOT_SEEN"
 
 
+def _product_runtime_evidence(plan: Any) -> dict[str, Any]:
+    """Record selected artifacts; source revision and file timestamps are not build attestations."""
+    def git_value(*args: str) -> str | None:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(ROOT), *args], capture_output=True, text=True,
+                check=False, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    artifacts = {}
+    execution_clock = None
+    for process in plan.processes:
+        command = process.command
+        if command is None:
+            continue
+        artifact = (ROOT / command.artifact.path).resolve()
+        stat = artifact.stat()
+        artifacts[process.name] = {
+            "path": str(artifact), "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+        }
+        if process.name == "nav":
+            execution_clock = dict(command.env).get("LINGTU_NAV_EXECUTION_CLOCK", "steady")
+    revision = git_value("rev-parse", "HEAD")
+    dirty = git_value("status", "--porcelain", "--untracked-files=no") if revision else None
+    return {
+        "workspace": str(ROOT.resolve()),
+        "source_revision": revision,
+        "source_dirty": None if dirty is None else bool(dirty),
+        "binary_build_revision_verified": False,
+        "execution_clock": execution_clock,
+        "simulation": dict(plan.simulation),
+        "artifacts": artifacts,
+    }
+
+
+def _product_tracking_metrics(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compare paired controller samples, never a later feeder pose or heading lookahead."""
+    errors_xy = []
+    errors_3d = []
+    seen = set()
+    duplicates = 0
+    for sample in samples:
+        tracking = sample.get("nav", {}).get("last_local", {}).get("tracking", {})
+        if tracking.get("valid") is not True:
+            continue
+        key = (tracking["frame_id"], tracking["trajectory_id"], tracking["execution_time_s"])
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        reference = tracking["reference_position"]
+        measured = tracking["measured_position"]
+        dx, dy, dz = (float(a) - float(b) for a, b in zip(reference, measured, strict=True))
+        errors_xy.append(math.hypot(dx, dy))
+        errors_3d.append(math.hypot(dx, dy, dz))
+    result = {
+        "metric": "time_aligned_controller_reference",
+        "sample_source": "nav_status_snapshots_not_control_cycle_timing",
+        "available": bool(errors_xy),
+        "samples": len(errors_xy),
+        "duplicate_samples": duplicates,
+    }
+    if errors_xy:
+        result.update(
+            rmse_xy_m=math.sqrt(sum(value * value for value in errors_xy) / len(errors_xy)),
+            p95_xy_error_m=_percentile(errors_xy, 95.0),
+            max_xy_error_m=max(errors_xy),
+            max_3d_error_m=max(errors_3d),
+        )
+    return result
+
+
 def _product_goal_blockers(manifest, motion, live, goal_status, stop, ready_fraction):
     """Evaluate physical evidence separately from command acceptance."""
     limits = manifest["thresholds"]
@@ -4160,6 +4235,9 @@ def run_product_goal(args):
         run_root = plan_path.parent
         report["run_plan"] = str(out / "run_plan.json")
         report["simulation"] = dict(plan.simulation)
+        report["runtime_evidence"] = _product_runtime_evidence(plan)
+        if report["runtime_evidence"]["execution_clock"] != "simulation":
+            raise RuntimeError("formal MuJoCo navigation requires the RunPlan simulation clock")
         library = ROOT / dict(plan.process("host").command.env)["LINGTU_NAV_CLIENT_LIB"]
         domain = int(dict(plan.process("nav").command.env)["LINGTU_DDS_DOMAIN_ID"])
         session = NativeCommandSession(library, domain_id=domain, timeout_ms=5000)
@@ -4212,7 +4290,10 @@ def run_product_goal(args):
                                             report.get("goal_status", {}), stopped, ready)
     report["blockers"].extend(blockers)
     report.update(motion=motion, live=final_live, contacts=contacts, terminal_stop=stopped,
-                  goal_error_m=error if math.isfinite(error) else None, ready_fraction=ready)
+                  goal_error_m=error if math.isfinite(error) else None, ready_fraction=ready,
+                  tracking=_product_tracking_metrics(samples))
+    if not report["tracking"]["available"]:
+        report["blockers"].append("tracking_evidence_missing")
     report["ok"] = not report["blockers"] and report["stop"].get("ok") is True
     _write_json(out / "samples.json", samples)
     _write_json(out / "report.json", report)
