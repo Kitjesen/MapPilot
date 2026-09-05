@@ -139,3 +139,133 @@ Ruff on the touched Python test and `git diff --check` passed.
 No new MuJoCo or field run was performed. In particular, the earlier autonomous
 run already had matching 0.75 m/s caps; fixing teleop/config wiring is not evidence
 that its 30.45 cm physical tracking peak has been removed.
+
+## Repeated long run after motion-limit wiring
+
+`follower_long02` ran the same formal ProductControl entry, manifest, saved map,
+truth localization and windowed Thunder simulation at `de667f91`.
+
+| Evidence | Result |
+| --- | ---: |
+| Acceptance | Passed; no blockers |
+| Traveled / net XY distance | 63.862 / 60.030 m |
+| Final XY goal error | 0.0974 m |
+| Input ready fraction | 98.3112% |
+| Entity contact steps | 0 |
+| Paired tracking samples | 694 |
+| XY tracking RMSE / p95 / sampled peak | 4.04 / 5.95 / 30.26 cm |
+| Maximum absolute roll / pitch | 0.238 / 0.176 rad |
+| Initial global planning | 27.604 s; 8 Route points |
+
+The goal lifecycle reported `REACHED`; shutdown acknowledged `zero_applied`,
+`terminal_ack=true`, and ProductControl was subsequently stopped. This is native
+MuJoCo motion evidence, not field or SLAM validation. The same original gates
+were used; passing navigation does not certify smoothness or 100 Hz deadlines.
+
+At the sampled tracking peak (simulation time 182.490 s, spline 63, phase
+1.205 s), the input gate was ready and FinalControl accepted the command without
+clipping. Follower commanded body velocity `(0.731821, -0.164128)` m/s, while the
+paired measured velocity was `(0.633643, 0.191976)` m/s. Thus the measured lateral
+motion opposed the correction at that instant and the commanded XY norm had
+already reached 0.75 m/s. This is evidence of tracking lag, not proof of a
+coordinate-transform defect or an incorrect controller gain. The status samples
+are not a complete control-rate trace.
+
+## Global costmap preparation optimization
+
+`a1bc1b39` moves the spherical-radius rejection before map/set queries in the
+two global costmap builders. It also removes repeated bounds queries for cells
+that must already belong to the bounds-checked `traversable_cells_` set. No
+cost formula, cell radius, collision rule, search branch or SCAN code changed.
+
+A standalone replay used the map, start, goal and effective options from
+`follower_long02`. Temporary stage probes were removed before the final build.
+
+| Measured stage | Before | After |
+| --- | ---: | ---: |
+| Preblocked costmap | 5.029 s | 0.739 s |
+| Obstacle-clearance costmap | 2.497 s | 0.523 s |
+| Entire standalone plan | 25.709 s | 22.034 s |
+
+The exact request, constraints and all 8 output points were compared equal;
+both searches used 64,482 iterations and 95 raw waypoints. Costmap cell counts
+also remained 5,701 and 81,737 respectively. These are individual local timings,
+not a p95 benchmark or a guarantee of end-to-end speedup under GUI/sensor load.
+
+Release navd and the headless planner were rebuilt. The existing
+`octoplanner3d_no_air_climb_smoke` and `octoplanner3d_queue_node_compare_smoke`
+both passed, covering ground support, body clearance, static-map boundaries,
+temporary overlays, cancellation, same-floor constraints and queue ordering.
+Replay artifacts are `artifacts/scan_nav_clock/global_before.json` and
+`global_after_cost_order.json`.
+
+### Remaining timing gap
+
+For `follower_long02`, the final 600-cycle health window reported 130 deadline
+misses (21.67%), work p95 25.12 ms and maximum 67.67 ms for a 10 ms period. The
+window was explicitly unhealthy (`deadline_miss_ratio_high`). Navigation
+acceptance does not currently gate that metric, so its passing result must not
+be described as a 100 Hz timing pass.
+
+The sampled outer `runtime` bucket correlated with snapshot overruns; stale
+`motion_update_last` measurements did not. These fields overlap or retain prior
+measurements and must not be added together as a per-cycle CPU budget. Before
+changing scheduling, measure the inner `advance_runtime` stages on the same
+overrun cycles, separating elapsed wall time from actual CPU work. No scheduling
+or timer change was made from these inconclusive aggregate correlations.
+
+## Long run with the global optimization
+
+`follower_long03` used rebuilt navd at `a1bc1b39`, the same Product/map/goal,
+windowed viewer and original thresholds. The only source modification during
+this run was this evidence document; the acceptance script changes below were
+made after shutdown.
+
+| Evidence | Result |
+| --- | ---: |
+| Goal lifecycle | REACHED |
+| Traveled / net XY distance | 63.842 / 60.060 m |
+| Final XY goal error | 0.1349 m |
+| Input ready fraction | **96.5846% — below 98%** |
+| Entity contact steps | 0 |
+| Paired tracking samples | 1,107 |
+| XY tracking RMSE / p95 / sampled peak | 4.26 / 7.90 / 29.19 cm |
+| Maximum absolute roll / pitch | 0.270 / 0.109 rad |
+| Initial global planning under runtime load | 30.968 s |
+| Final stop | `zero_applied`, `terminal_ack=true` |
+
+**Overall acceptance failed** with `input_not_continuously_ready`, despite
+physical arrival and verified stopping. ProductControl was confirmed stopped.
+The standalone optimization did not produce a measured end-to-end global
+latency improvement in this loaded run; no repeatable latency claim is made.
+
+Of 1,259 observations, 43 were not ready:
+
+- 26 reported `local_collision_stale` (18 during PATH_ACTIVE, 8 during PLANNING).
+- 15 contained no navigation status; the existing reader returns an empty object
+  on read/parse failure. The artifacts cannot identify which failure occurred.
+- 1 reported `recovering` during PLANNING.
+- 1 reported `driver_control_rejected` at the REACHED terminal sample.
+
+Among the available non-ready statuses, odometry/TF/localization age peaked at
+46.799 ms and Driver age at 46.333 ms. The observed primary stale input was the
+collision map, not pose. This does not yet distinguish delayed Mapd processing,
+LiDAR publication or DDS delivery. No freshness thresholds were changed.
+
+The last timing window remained unhealthy: 80/600 deadline misses (13.33%),
+work p95 18.15 ms and maximum 536.14 ms. The aggregate trace does not isolate
+the cause of that maximum.
+
+The acceptance runner now records `input_readiness` counts by reason alongside
+the unchanged `ready_fraction`. Missing statuses remain in the denominator and
+remain failures. Two regression cases first failed before the helper existed;
+all 7 targeted readiness/goal/tracking tests then passed. Reanalysis of the
+recorded samples exactly reproduced the original failed ratio; it did not
+rewrite or upgrade the physical run report. See
+`follower_long03/input_readiness_reanalysis.json`.
+
+Next focused work is to time LiDAR publication → Mapd completion → Navd collision
+receipt, distinguish missing status reads from true unready input, and measure
+inner runtime stages on missed control cycles. The remaining ~30 cm tracking
+peak needs plant/command response analysis after that delivery timing is stable.
+Do not relax gates or retune official SCAN equations to mask these failures.
