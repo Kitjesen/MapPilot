@@ -47,6 +47,25 @@ def test_product_goal_reads_native_task_state():
     assert acceptance._product_goal_state({}) == "NOT_SEEN"
 
 
+def test_product_input_readiness_keeps_missing_snapshots_and_reports_actual_blockers():
+    samples = [
+        {"nav": {"input_gate": {"ready": True, "reason": "ready"}}},
+        {"nav": {"input_gate": {"ready": False, "reason": "local_collision_stale"}}},
+        {"nav": {"input_gate": {"ready": False, "reason": "local_collision_stale"}}},
+        {"nav": {}},
+    ]
+    result = acceptance._product_input_readiness(samples)
+    assert result == {
+        "samples": 4, "ready_samples": 1, "unready_samples": 3,
+        "ready_fraction": 0.25,
+        "unready_by_reason": {"local_collision_stale": 2, "missing_status": 1},
+    }
+
+
+def test_product_input_readiness_without_samples_is_not_a_pass():
+    assert acceptance._product_input_readiness([])["ready_fraction"] == 0.0
+
+
 def test_product_tracking_detects_lag_on_the_path_without_using_heading_lookahead():
     sample = {
         "nav": {"last_local": {"tracking": {

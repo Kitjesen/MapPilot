@@ -4141,6 +4141,26 @@ def _product_runtime_evidence(plan: Any) -> dict[str, Any]:
     }
 
 
+def _product_input_readiness(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Explain readiness failures without excluding missing status observations."""
+    ready = 0
+    reasons: dict[str, int] = {}
+    for sample in samples:
+        gate = sample["nav"].get("input_gate", {})
+        if gate.get("ready"):
+            ready += 1
+            continue
+        reason = str(gate.get("reason") or ("unspecified" if gate else "missing_status"))
+        reasons[reason] = reasons.get(reason, 0) + 1
+    return {
+        "samples": len(samples),
+        "ready_samples": ready,
+        "unready_samples": len(samples) - ready,
+        "ready_fraction": ready / max(1, len(samples)),
+        "unready_by_reason": reasons,
+    }
+
+
 def _product_tracking_metrics(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Compare paired controller samples, never a later feeder pose or heading lookahead."""
     errors_xy = []
@@ -4279,7 +4299,8 @@ def run_product_goal(args):
             report["stop"] = {"ok": False, "error": "no_created_session"}
     motion = _load_json(run_root / "mujoco_feeder.motion.json")
     stopped = _load_json(run_root / "mujoco_feeder.stop.json")
-    ready = sum(bool(s["nav"].get("input_gate", {}).get("ready")) for s in samples) / max(1, len(samples))
+    input_readiness = _product_input_readiness(samples)
+    ready = input_readiness["ready_fraction"]
     final_live = _load_json(run_root / "mujoco_feeder.live.json")
     contacts = _load_json(run_root / "mujoco_feeder.contacts.json")
     expected = report.get("switch", {}).get("product_session_id")
@@ -4291,6 +4312,7 @@ def run_product_goal(args):
     report["blockers"].extend(blockers)
     report.update(motion=motion, live=final_live, contacts=contacts, terminal_stop=stopped,
                   goal_error_m=error if math.isfinite(error) else None, ready_fraction=ready,
+                  input_readiness=input_readiness,
                   tracking=_product_tracking_metrics(samples))
     if not report["tracking"]["available"]:
         report["blockers"].append("tracking_evidence_missing")
