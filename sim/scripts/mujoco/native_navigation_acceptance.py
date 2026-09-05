@@ -4126,7 +4126,7 @@ def _product_runtime_evidence(plan: Any) -> dict[str, Any]:
         artifacts[process.name] = {
             "path": str(artifact), "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns,
         }
-        if process.name == "nav":
+        if "nav" in process.provides:
             execution_clock = dict(command.env).get("LINGTU_NAV_EXECUTION_CLOCK", "steady")
     revision = git_value("rev-parse", "HEAD")
     dirty = git_value("status", "--porcelain", "--untracked-files=no") if revision else None

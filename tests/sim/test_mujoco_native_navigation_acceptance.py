@@ -107,8 +107,8 @@ def test_product_runtime_evidence_uses_the_run_plan_artifact_and_clock(tmp_path,
     binary.parent.mkdir()
     binary.write_bytes(b"fixture-native-binary")
     nav = ProcessSpec(
-        name="nav", manager="direct", target="nav_runtime", order=20,
-        timeout_s=60, lifecycle="mode",
+        name="nav_runtime", manager="direct", target="nav_runtime", order=20,
+        timeout_s=60, lifecycle="mode", provides=("nav",),
         command=ProcessCommand(
             argv=("build/navd.exe",), cwd=".",
             env=(("LINGTU_NAV_EXECUTION_CLOCK", "simulation"),),
@@ -122,8 +122,8 @@ def test_product_runtime_evidence_uses_the_run_plan_artifact_and_clock(tmp_path,
     evidence = acceptance._product_runtime_evidence(plan)
 
     assert evidence["execution_clock"] == "simulation"
-    assert evidence["artifacts"]["nav"]["path"] == str(binary.resolve())
-    assert evidence["artifacts"]["nav"]["size_bytes"] == binary.stat().st_size
+    assert evidence["artifacts"]["nav_runtime"]["path"] == str(binary.resolve())
+    assert evidence["artifacts"]["nav_runtime"]["size_bytes"] == binary.stat().st_size
     assert evidence["source_revision"] is None  # An unpacked tree is not an invented build revision.
 
 
