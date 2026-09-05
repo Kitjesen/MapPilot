@@ -50,6 +50,9 @@ tracking peak has been eliminated.
 
 ## Long-route validation
 
+This run predates the motion-limit wiring follow-up below and is not dynamic
+evidence for that follow-up.
+
 Artifacts: `artifacts/scan_nav_clock/follower_long01/`.
 Formal `ProductControl` runs `nav + scan` with MuJoCo truth localization, the
 Thunder policy, industrial-park spawn from RunPlan and the same-source saved map.
@@ -96,3 +99,43 @@ $env:PYTHONPATH='src;.'
 
 Use a fresh output directory and a stopped sim Product. The local manifest has
 the goal, limits and gates documented above; its spawn/height are not overrides.
+
+## Motion-limit wiring follow-up
+
+Three separately committed fixes, without changing SCAN controller equations:
+
+- `5d090c3b`: pass configured speed/acceleration into SCAN planning instead of
+  leaving `scan.maxVelocity/maxAcceleration` at unrelated defaults.
+- `6dbe4b18`: resolve SCAN controller axis/yaw limits against the existing final
+  command boundary, and share the effective reference-speed budget with the
+  planner, Executor and status. The teleop-avoid profile resolves to 0.5 m/s
+  forward, retaining the lower 0.35 m/s lateral limit. FinalControl is unchanged.
+- `80cbec62`: explicitly retain the former 0.5 m/s² SCAN trajectory acceleration
+  in the teleop-avoid Product, avoiding the generic 1.0 m/s² compiler default
+  when the newly connected parameter takes effect. CMU still uses its own
+  unchanged follower profile.
+
+Red/green evidence: the config test first rejected the unchanged planner
+default after configuring 0.4 m/s and 0.3 m/s². A second test exercised a real
+Follower spline and found downstream speed/yaw clipping, then passed after
+limit resolution. Product compilation initially produced acceleration 1.0,
+then passed with the explicit 0.5 declaration.
+
+Release navd and selected native test executables were rebuilt in this worktree.
+The selected CTest run was 65 passed / 1 failed. The remaining failure was
+`CmuTeleop.RollsPastBoxWithPhysicalClearance`: lateral return error 14.2718 m
+against 0.25 m and heading 0.794406 rad against 0.35 rad. This test and its
+planner/Follower/Executor dependencies are unchanged from pre-follow-up
+`25e27e40`; it does not link the modified Endpoint config builder. Its thresholds
+were not changed. Initial missing test executables were built before this run.
+
+Python native-nav config tests: 26 passed. The broader config/motion selection
+was 38 passed / 2 failed: `test_motion.py` still expected goal tolerance 0.35
+instead of the existing nav Product's 0.15, and absence of the existing
+`LINGTU_NAV_SCAN_FINISH_DISTANCE_M` environment entry. The failing tests and
+their nav Product/compiler inputs were unchanged by this follow-up.
+Ruff on the touched Python test and `git diff --check` passed.
+
+No new MuJoCo or field run was performed. In particular, the earlier autonomous
+run already had matching 0.75 m/s caps; fixing teleop/config wiring is not evidence
+that its 30.45 cm physical tracking peak has been removed.
