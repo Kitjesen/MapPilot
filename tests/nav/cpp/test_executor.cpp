@@ -1681,6 +1681,28 @@ TEST(Executor, ScanMapReferenceSurvivesTfCorrections) {
   }
 }
 
+TEST(Executor, ScanPausedFollowerPhaseSurvivesOuterControlGap) {
+  auto executor = makeScanExecutor();
+  executor.setRoute(route({{0.0, 0.0, 0.0}, {4.0, 0.0, 0.0}}));
+  const auto body = pose(0.0, 0.0, 0.5, 0.0);
+  auto observation = emptyScanObservation(1.0);
+  observation.clock_mode = nav_kernel::PlanClockMode::External;
+  const auto initial = awaitScanOutput([&]() {
+    return executor.tick(routeInput(body, nullptr, 0, 1.0, {}, observation));
+  });
+  ASSERT_TRUE(initial.tracking.valid) << initial.reason;
+  executor.pauseLinearMotion();
+  // No motion is expected during the hold, so recovery must not be triggered.
+  observation.collision.stampS = observation.collision.receiveStampS = 4.0;
+  for (int tick = 0; tick < 15; ++tick) {
+    const auto held = executor.tick(routeInput(body, nullptr, 0, 4.0, {}, observation));
+    ASSERT_TRUE(held.tracking.valid) << held.reason;
+    EXPECT_EQ(held.tracking.trajectoryId, initial.tracking.trajectoryId);
+    EXPECT_DOUBLE_EQ(held.tracking.trajectoryTimeS, initial.tracking.trajectoryTimeS);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
 TEST(Executor, MapPlanningDoesNotConsumeOdomTransform) {
   auto executor = makeScanExecutor();
   executor.setRoute(route({{1.0, -1.0, 0.0}, {1.0, 2.0, 0.0}}));

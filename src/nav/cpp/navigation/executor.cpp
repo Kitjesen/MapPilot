@@ -270,6 +270,7 @@ void Executor::pauseLinearMotion() {
   local_planner_.pause();
   follower_.stopLinear();
   recovery_follower_.stopLinear();
+  resetAutonomyProgress();
 }
 
 void Executor::replanTeleop() {
