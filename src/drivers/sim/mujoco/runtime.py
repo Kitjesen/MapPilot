@@ -113,10 +113,12 @@ class LiveViewer:
                         np.asarray(state, dtype=np.float64),
                         mujoco.mjtState.mjSTATE_INTEGRATION,
                     )
-                    mujoco.mj_forward(self._model, self._data)
                 draw_navigation_paths(self._viewer, self._read_status(), actual_path=actual_path)
-                focus_presentation_viewer(self._viewer, position)
-                self._viewer.sync()
+                with self._viewer.lock():
+                    focus_presentation_viewer(self._viewer, position)
+                # The model is fixed for this run. State-only sync computes the
+                # viewer's derived state without copying the full model/data.
+                self._viewer.sync(state_only=True)
                 self.frame_ms = (time.perf_counter() - started) * 1000.0
         except Exception as exc:
             self._failure = exc

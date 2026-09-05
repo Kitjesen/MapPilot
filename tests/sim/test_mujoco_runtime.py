@@ -56,13 +56,17 @@ def test_live_viewer_does_not_block_physics_snapshot_submission(monkeypatch):
     release = threading.Event()
     rendered = []
     allocations = []
+    sync_modes = []
+    forward_calls = []
     real_mjdata = mujoco.MjData
+    real_forward = mujoco.mj_forward
 
     class SlowViewer:
         def lock(self):
             return nullcontext()
 
-        def sync(self):
+        def sync(self, *, state_only=False):
+            sync_modes.append(state_only)
             entered.set()
             assert release.wait(2.0)
 
@@ -80,6 +84,10 @@ def test_live_viewer_does_not_block_physics_snapshot_submission(monkeypatch):
         "MjData",
         lambda model: allocations.append(model) or real_mjdata(model),
     )
+    monkeypatch.setattr(
+        mujoco, "mj_forward",
+        lambda model, data: forward_calls.append(data) or real_forward(model, data),
+    )
     viewer = runtime.LiveViewer(model, captured_state, (0, 0, 0), lambda: {})
     try:
         viewer.submit(captured_state, (3, 0, 0), [])
@@ -87,6 +95,8 @@ def test_live_viewer_does_not_block_physics_snapshot_submission(monkeypatch):
         viewer.submit(next_state, (4, 0, 0), [])
         assert viewer.is_running()
         assert rendered == [True]
+        assert sync_modes == [True]
+        assert len(forward_calls) == 1  # Initialization only; sync computes derived state.
         assert viewer._data.qpos[0] == 3.0
         assert viewer._data is not captured_data
         assert captured_data.qpos[0] == 3.0
