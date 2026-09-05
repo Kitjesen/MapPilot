@@ -1078,6 +1078,20 @@ void testCommandBoundaryUsesActiveControlModeMotionLimits() {
           "teleop_avoid command boundary must use the teleop yaw limit");
 }
 
+void testScanPlanningUsesConfiguredMotionLimits() {
+  CliConfig cfg;
+  cfg.local_planner_backend = nav_kernel::LocalPlannerBackend::Scan;
+  cfg.control_mode = ControlMode::Autonomy;
+  cfg.path_follower_max_speed_mps = 0.4;
+  cfg.path_follower_max_accel_mps2 = 0.3;
+
+  const auto planner = buildLocalPlannerParams(cfg);
+  require(std::abs(planner.scan.maxVelocity - 0.4) < 1e-12,
+          "SCAN planning must use the configured reference speed, not its default");
+  require(std::abs(planner.scan.maxAcceleration - 0.3) < 1e-12,
+          "SCAN planning must use the configured trajectory acceleration");
+}
+
 void testScanCollisionEnvelopeIsConfigurable() {
   const auto cfg = parse({
       "navd",
@@ -1423,6 +1437,7 @@ int main() {
     testScanDoesNotDuplicateLiveObstacleInflation();
     testLocalPlannerUsesConfiguredTraversabilityPolicy();
     testCommandBoundaryUsesActiveControlModeMotionLimits();
+    testScanPlanningUsesConfiguredMotionLimits();
     testScanCollisionEnvelopeIsConfigurable();
     testFarPlannerRejectsInvalidConfiguration();
     testNonFiniteMotionLimitsFailClosed();

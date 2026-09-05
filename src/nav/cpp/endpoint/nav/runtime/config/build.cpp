@@ -208,6 +208,10 @@ nav_kernel::LocalPlannerParams buildLocalPlannerParams(const CliConfig &cfg) {
   out.scan.cylinderOffset = cfg.collision_cylinder_offset_m;
   out.scan.bodyClearanceBelow = cfg.collision_clearance_below_m;
   out.scan.bodyClearanceAbove = cfg.collision_clearance_above_m;
+  if (cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan) {
+    out.scan.maxVelocity = cfg.path_follower_max_speed_mps;
+    out.scan.maxAcceleration = cfg.path_follower_max_accel_mps2;
+  }
   // Executor receives the map->body pose.  The LiDAR extrinsic is already
   // applied when sensor-origin geometry is constructed and must not shift
   // the body pose a second time inside the local Planner, which accepts no
