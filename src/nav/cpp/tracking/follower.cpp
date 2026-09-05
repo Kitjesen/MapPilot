@@ -417,6 +417,19 @@ class SplineAlgorithm final : public Algorithm {
     output.finished = controlled.finished;
     output.canAccelerate =
         std::hypot(output.cmd.vx, output.cmd.vy) > kSpeedEpsilon;
+    output.tracking.valid = controlled.valid;
+    if (controlled.valid) {
+      output.tracking.trajectoryId = spline.trajectoryId;
+      output.tracking.executionTimeS = input.currentTime;
+      output.tracking.trajectoryTimeS = controlled.executionTimeS;
+      output.tracking.referencePosition = controlled.referencePosition;
+      output.tracking.measuredPosition = input.vehicleRelative;
+      output.tracking.positionErrorM =
+          distance3D(output.tracking.referencePosition, output.tracking.measuredPosition);
+      output.tracking.headingReferencePosition = controlled.headingReferencePosition;
+      output.tracking.measuredBodyVelocity = input.measuredBodyTwist;
+      output.tracking.measuredBodyVelocityValid = input.measuredBodyVelocityValid;
+    }
     return output;
   }
 

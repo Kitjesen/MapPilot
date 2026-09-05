@@ -99,6 +99,16 @@ struct Fixture {
     local.recovery_progress = 0.625;
     local.recovery_reason = "recovery_translation_active";
     local.recovery_exhausted = true;
+    local.tracking.valid = true;
+    local.tracking.frameId = "map";
+    local.tracking.trajectoryId = 7;
+    local.tracking.executionTimeS = 12.0;
+    local.tracking.trajectoryTimeS = 2.0;
+    local.tracking.referencePosition = {7.0, 0.0, 0.5};
+    local.tracking.measuredPosition = {4.0, 0.0, 0.5};
+    local.tracking.positionErrorM = 3.0;
+    local.tracking.headingReferencePosition = {9.0, 0.0, 0.5};
+    local.tracking.measuredBodyVelocityValid = false;
     teleop.manual_mode = true;
     teleop.output.vx = 0.77;
     motion_stats.dynamic_cells = 6;
@@ -352,6 +362,19 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
               contains(autonomy, "\"recovery_reason\": \"recovery_translation_active\"") &&
               contains(autonomy, "\"recovery_exhausted\": true"),
           "last_local must expose the complete recovery decision and progress evidence");
+  require(contains(autonomy, "\"tracking\": {\"valid\": true") &&
+              contains(autonomy, "\"frame_id\": \"map\"") &&
+              contains(autonomy, "\"trajectory_id\": 7") &&
+              contains(autonomy, "\"execution_time_s\": 12.000000") &&
+              contains(autonomy, "\"trajectory_time_s\": 2.000000") &&
+              contains(autonomy, "\"reference_position\": [7.000000, 0.000000, 0.500000]") &&
+              contains(autonomy, "\"measured_position\": [4.000000, 0.000000, 0.500000]") &&
+              contains(autonomy, "\"position_error_m\": 3.000000") &&
+              contains(autonomy,
+                       "\"heading_reference_position\": [9.000000, 0.000000, 0.500000]") &&
+              contains(autonomy,
+                       "\"measured_body_velocity_valid\": false"),
+          "last_local must expose paired tracking diagnostics and velocity validity");
   require(contains(autonomy, "\"final_output\": {\"published\": true") &&
               contains(autonomy, "\"producer_boot_id\": \"endpoint-a:boot\"") &&
               contains(autonomy, "\"output_sequence\": 17") &&

@@ -1355,6 +1355,7 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
             last_local.near_field_stop = true;
             last_local.reason = "estop_latched";
             last_local.cmd_vel = {};
+            last_local.tracking = {};
             last_teleop.fresh = false;
             last_teleop.published = cfg.publish_cmd_vel;
             last_teleop.stopped = true;
@@ -1385,6 +1386,8 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
               last_local = std::move(*teleop_result.local);
               last_local_path = std::move(teleop_result.local_path);
               last_local_planner_debug = std::move(teleop_result.local_planner_debug);
+            } else {
+              last_local.tracking = {};
             }
             bool cmd_vel_published = false;
             if (teleop_result.publish.cmd_vel) {

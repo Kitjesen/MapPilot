@@ -16,6 +16,7 @@
 #include "safety/stop.hpp"
 #include "status/control_loop_health.hpp"
 #include "status/status_snapshot_file_writer.hpp"
+#include "tracking/follower.hpp"
 
 namespace nav_kernel {
 struct LocalPlannerDebugSnapshot;
@@ -136,6 +137,7 @@ struct LocalDiagnostics {
   nav_kernel::Vec3 target{};
   nav_kernel::Twist path_follower_cmd_vel{};
   nav_kernel::Twist cmd_vel{};
+  nav_kernel::FollowerTrackingDiagnostics tracking{};
 };
 
 struct TeleopDiagnostics {

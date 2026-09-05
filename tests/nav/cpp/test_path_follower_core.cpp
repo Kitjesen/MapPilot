@@ -443,6 +443,47 @@ TEST(FollowerSpline, RepeatedPhysicalTimeDoesNotRunAhead) {
   EXPECT_NEAR(resumed.cmd.vx - moving.cmd.vx, 0.05 * 0.1 * params.spline.positionGain, 1e-9);
 }
 
+TEST(FollowerSpline, ReportsPairedReferenceAndMeasuredTrackingAtTheControlStep) {
+  Follower follower;
+  FollowerParams params;
+  params.spline.headingErrorThreshold = 2.0;
+  auto trajectory = scanSpline({{0.0, 0.0, 0.5}, {1.0, 0.0, 0.5}}, 1, 1.0, 7);
+  trajectory.startTimeS = 10.0;
+
+  FollowerState first_state;
+  first_state.currentTime = 10.0;
+  first_state.params = params;
+  first_state.measuredBodyTwist = {0.1, -0.2, 0.3};
+  first_state.measuredBodyVelocityValid = true;
+  (void)follower.follow(LocalPlan::spline(trajectory), first_state);
+
+  FollowerState lagged_state = first_state;
+  lagged_state.currentTime = 10.1;
+  lagged_state.vehicleRelative = {0.025, 0.0, 0.5};
+  const auto output = follower.follow(LocalPlan::spline(trajectory), lagged_state);
+
+  ASSERT_TRUE(output.tracking.valid);
+  EXPECT_EQ(output.tracking.trajectoryId, 7);
+  EXPECT_DOUBLE_EQ(output.tracking.executionTimeS, 10.1);
+  EXPECT_NEAR(output.tracking.trajectoryTimeS, 0.1, 1e-9);
+  EXPECT_NEAR(output.tracking.referencePosition.x, 0.1, 1e-9);
+  EXPECT_NEAR(output.tracking.referencePosition.z, 0.5, 1e-9);
+  EXPECT_NEAR(output.tracking.measuredPosition.x, 0.025, 1e-9);
+  EXPECT_NEAR(output.tracking.positionErrorM, 0.075, 1e-9);
+  EXPECT_GT(output.tracking.headingReferencePosition.x,
+            output.tracking.referencePosition.x);
+  EXPECT_TRUE(output.tracking.measuredBodyVelocityValid);
+  EXPECT_DOUBLE_EQ(output.tracking.measuredBodyVelocity.vx, 0.1);
+  EXPECT_DOUBLE_EQ(output.tracking.measuredBodyVelocity.vy, -0.2);
+  EXPECT_DOUBLE_EQ(output.tracking.measuredBodyVelocity.wz, 0.3);
+
+  const auto repeated = follower.follow(LocalPlan::spline(trajectory), lagged_state);
+  ASSERT_TRUE(repeated.tracking.valid);
+  EXPECT_DOUBLE_EQ(repeated.tracking.referencePosition.x,
+                   output.tracking.referencePosition.x);
+  EXPECT_DOUBLE_EQ(repeated.tracking.trajectoryTimeS, output.tracking.trajectoryTimeS);
+}
+
 TEST(FollowerSpline, DefaultsMatchOfficialScanController) {
   const SplineFollowerParams params;
 

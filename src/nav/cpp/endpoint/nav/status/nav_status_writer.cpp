@@ -56,6 +56,26 @@ void writeTwistJson(std::ostream &out, const nav_kernel::Twist &twist) {
       << "\"wz\": " << twist.wz << "}";
 }
 
+void writeTrackingDiagnosticsJson(
+    std::ostream &out, const nav_kernel::FollowerTrackingDiagnostics &tracking) {
+  out << "{\"valid\": " << (tracking.valid ? "true" : "false")
+      << ", \"frame_id\": \"" << jsonEscape(tracking.frameId) << "\""
+      << ", \"trajectory_id\": " << tracking.trajectoryId
+      << ", \"execution_time_s\": " << tracking.executionTimeS
+      << ", \"trajectory_time_s\": " << tracking.trajectoryTimeS
+      << ", \"reference_position\": ";
+  writeVec3Json(out, tracking.referencePosition);
+  out << ", \"measured_position\": ";
+  writeVec3Json(out, tracking.measuredPosition);
+  out << ", \"position_error_m\": " << tracking.positionErrorM
+      << ", \"heading_reference_position\": ";
+  writeVec3Json(out, tracking.headingReferencePosition);
+  out << ", \"measured_body_velocity\": ";
+  writeTwistJson(out, tracking.measuredBodyVelocity);
+  out << ", \"measured_body_velocity_valid\": "
+      << (tracking.measuredBodyVelocityValid ? "true" : "false") << "}";
+}
+
 void writeOperatorMotionDiagnosticsJson(std::ostream &out, const StatusWriterConfig &cfg,
                                         bool interface_enabled,
                                         const OperatorMotionTransportDiagnostics &transport) {
@@ -990,6 +1010,9 @@ void writeStatusSnapshot(
         << "\"traversability_cost\": " << local.final_safety_traversability_cost << "},\n"
         << "    \"target\": ";
     writeVec3Json(out, local.target);
+    out << ",\n"
+        << "    \"tracking\": ";
+    writeTrackingDiagnosticsJson(out, local.tracking);
     out << ",\n"
         << "    \"path_follower_cmd_vel\": ";
     writeTwistJson(out, local.path_follower_cmd_vel);

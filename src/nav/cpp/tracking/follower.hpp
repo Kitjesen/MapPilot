@@ -11,8 +11,10 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -78,6 +80,7 @@ struct FollowerState {
   Vec3 vehicleRelative{};
   double vehicleYawRelative{0.0};
   Twist measuredBodyTwist{};
+  bool measuredBodyVelocityValid{false};
   double requestedSpeed{1.0};  // normalized [0, 1]
   double currentTime{0.0};
   double slowFactor{1.0};  // speed multiplier [0, 1]
@@ -85,6 +88,20 @@ struct FollowerState {
   FollowerParams params{};
   double goalDistance{-1.0};
   bool standardPathProfile{true};
+};
+
+struct FollowerTrackingDiagnostics {
+  bool valid{false};
+  std::string frameId;
+  std::int64_t trajectoryId{0};
+  double executionTimeS{0.0};
+  double trajectoryTimeS{0.0};
+  Vec3 referencePosition{};
+  Vec3 measuredPosition{};
+  double positionErrorM{0.0};
+  Vec3 headingReferencePosition{};
+  Twist measuredBodyVelocity{};
+  bool measuredBodyVelocityValid{false};
 };
 
 struct FollowerOutput {
@@ -96,6 +113,7 @@ struct FollowerOutput {
   bool executionFrozen{false};
   bool directionTransition{false};
   bool finished{false};
+  FollowerTrackingDiagnostics tracking{};
 };
 
 struct FollowerDiagnostics {

@@ -395,6 +395,32 @@ TEST(Executor, ScanAnchorsRouteHeight) {
   EXPECT_NE(output.reason, "boundary_hypothesis_failed");
 }
 
+TEST(Executor, ScanFollowerPublishesTrackingWithPlanningFrameAndVelocityValidity) {
+  auto executor = makeScanExecutor();
+  executor.setRoute(route({
+      {0.0, 0.0, 0.5},
+      {3.0, 0.0, 0.5},
+  }));
+
+  auto observation = emptyScanObservation(10.0);
+  observation.body_velocity_valid = true;
+  observation.body_linear_velocity = {0.12, -0.03, 0.0};
+  observation.body_yaw_rate = 0.04;
+  const auto output = awaitScanOutput([&]() {
+    return executor.tick(
+        routeInput(pose(-0.25, 0.0, 0.5, 0.0), nullptr, 0, 10.0, {}, observation));
+  });
+
+  ASSERT_TRUE(output.path_found) << output.reason;
+  ASSERT_TRUE(output.tracking.valid);
+  EXPECT_EQ(output.tracking.frameId, "map");
+  EXPECT_GT(output.tracking.trajectoryId, 0);
+  EXPECT_TRUE(output.tracking.measuredBodyVelocityValid);
+  EXPECT_DOUBLE_EQ(output.tracking.measuredBodyVelocity.vx, 0.12);
+  EXPECT_DOUBLE_EQ(output.tracking.measuredBodyVelocity.vy, -0.03);
+  EXPECT_DOUBLE_EQ(output.tracking.measuredBodyVelocity.wz, 0.04);
+}
+
 TEST(Executor, UsesPerLegInspectionArrivalTolerance) {
   auto loop = makeLoop();
   loop.setRoute(route(

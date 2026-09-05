@@ -86,6 +86,8 @@ struct Fixture {
     previous.goal_reached = true;
     previous.target = {9.0, 8.0, 7.0};
     previous.slow_down = 3;
+    previous.tracking.valid = true;
+    previous.tracking.frameId = "map";
     shaped_velocity.valid = true;
     actions.steady_now_s = [&] {
       ++now_calls;
@@ -208,6 +210,8 @@ void testBlockedInputGateFailsClosedWithoutPlanning() {
   require(result.local->goal_reached && result.local->slow_down == 3 &&
               near(result.local->target.x, 9.0),
           "fields untouched by the legacy gate branch must be preserved");
+  require(!result.local->tracking.valid,
+          "blocked input must clear tracking from the previous control cycle");
   require(result.publish.cmd_vel && result.delta.cmd_vel_count == 1 &&
               result.delta.output_count == 0,
           "blocked input must request exactly one zero command publish");
@@ -244,6 +248,8 @@ void testActiveMapIdentityGuardFailsClosedBeforePlanning() {
                 result.local->final_safety_reason == expected_reason &&
                 result.local->final_safety_stopped,
             "map identity blocker diagnostics must retain stop evidence");
+    require(!result.local->tracking.valid,
+            "map identity blocker must clear tracking from the previous control cycle");
     require(fixture.velocity_stop_calls == 1 && fixture.velocity_stop_reason == expected_reason,
             "map identity blocker must reset smoother state");
   };
@@ -290,6 +296,9 @@ void testNormalTickProducesBorrowedInputIntentsAndDiagnostics() {
   fixture.next_output.target = {5.0, 6.0, 0.0};
   fixture.next_output.local_path_map = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}};
   fixture.next_output.cmd_vel = {0.3, 0.0, 0.0};
+  fixture.next_output.tracking.valid = true;
+  fixture.next_output.tracking.frameId = "map";
+  fixture.next_output.tracking.trajectoryId = 7;
   fixture.shape_override = true;
   fixture.shaped_velocity.command = {0.24, 0.0, 0.0};
   AutonomyTickController controller(fixture.actions, fixture.control());
@@ -316,6 +325,9 @@ void testNormalTickProducesBorrowedInputIntentsAndDiagnostics() {
           "the limits-only command must be committed with the same tick timestamp");
   require(near(result.local->path_follower_cmd_vel.vx, 0.3) && near(result.local->cmd_vel.vx, 0.24),
           "diagnostics must distinguish follower and shaped commands");
+  require(result.local->tracking.valid && result.local->tracking.frameId == "map" &&
+              result.local->tracking.trajectoryId == 7,
+          "normal diagnostics must project Follower tracking values");
   require(result.local->final_safety_applied && !result.local->final_safety_slowed &&
               result.local->final_safety_reason == "accepted",
           "command-boundary diagnostics must be projected");
@@ -508,6 +520,8 @@ void testPrecomputedPersistentReplanBypassesPlannerAndFinalSafetyWithZeroCommand
               result.local->final_safety_stopped &&
               result.local->final_safety_reason == "persistent_path_obstruction",
           "persistent obstruction diagnostics must retain explicit stopped evidence");
+  require(!result.local->tracking.valid,
+          "persistent obstruction must clear tracking from the previous control cycle");
   require(result.outcome.kind == AutonomyTickOutcomeKind::kGoalFailed &&
               result.outcome.replan_trigger.has_value(),
           "persistent obstruction must surface one typed replan outcome");

@@ -225,6 +225,7 @@ TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
       local.local_path_points = assisted.local_path_map.size();
       local.path_follower_cmd_vel = assisted.cmd_vel;
       local.cmd_vel = decision.cmd;
+      local.tracking = assisted.tracking;
       local.final_safety_applied = true;
       local.final_safety_stopped = decision.stopped;
       local.final_safety_slowed = decision.slowed;

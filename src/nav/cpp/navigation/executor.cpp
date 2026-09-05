@@ -646,6 +646,7 @@ ExecutionOutput Executor::tickInPlanningFrame(const nav_kernel::Pose &map_body,
           ? nav_kernel::Twist{observation.body_linear_velocity.x,
                               observation.body_linear_velocity.y, observation.body_yaw_rate}
           : nav_kernel::Twist{};
+  follower_state.measuredBodyVelocityValid = observation.body_velocity_valid;
   follower_state.currentTime = timestamp_s;
   if (spline_provided) {
     follower_state.vehicleRelative = planning_body.position;
@@ -658,6 +659,11 @@ ExecutionOutput Executor::tickInPlanningFrame(const nav_kernel::Pose &map_body,
   follower_state.params.twoWayDrive = false;
   const nav_kernel::FollowerOutput control = follower_.follow(plan, follower_state);
   output.cmd_vel = control.cmd;
+  output.tracking = control.tracking;
+  if (output.tracking.valid) {
+    output.tracking.frameId =
+        config_.planning_frame == PlanningFrame::Map ? "map" : "odom";
+  }
   output.trajectory_frozen = control.executionFrozen;
   traj_frozen_ = control.executionFrozen;
   output.reason = spline_provided ? "spline_control_ready" : "control_ready";
@@ -863,6 +869,7 @@ ExecutionOutput Executor::tickIntent(const nav_kernel::Pose &odom_map_body,
           ? nav_kernel::Twist{observation.body_linear_velocity.x,
                               observation.body_linear_velocity.y, observation.body_yaw_rate}
           : nav_kernel::Twist{};
+  follower_state.measuredBodyVelocityValid = observation.body_velocity_valid;
   follower_state.currentTime = timestamp_s;
   if (spline_provided) {
     follower_state.vehicleRelative = odom_map_body.position;
@@ -872,6 +879,11 @@ ExecutionOutput Executor::tickIntent(const nav_kernel::Pose &odom_map_body,
   follower_state.params = config_.follower;
   const nav_kernel::FollowerOutput control = follower_.follow(plan, follower_state);
   output.cmd_vel = control.cmd;
+  output.tracking = control.tracking;
+  if (output.tracking.valid) {
+    output.tracking.frameId =
+        config_.planning_frame == PlanningFrame::Map ? "map" : "odom";
+  }
   output.trajectory_frozen = control.executionFrozen;
   traj_frozen_ = control.executionFrozen;
   output.near_field_stop = false;

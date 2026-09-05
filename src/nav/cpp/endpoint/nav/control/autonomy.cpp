@@ -45,6 +45,7 @@ LocalDiagnostics activeDiagnostics(const lingtu::nav::navigation::ExecutionOutpu
   local.local_path_points = output.local_path_map.size();
   local.path_follower_cmd_vel = output.cmd_vel;
   local.cmd_vel = output.cmd_vel;
+  local.tracking = output.tracking;
   local.final_safety_applied = final_safety != nullptr;
   local.final_safety_stopped = final_safety != nullptr && final_safety->stopped;
   local.final_safety_slowed = final_safety != nullptr && final_safety->slowed;
@@ -117,6 +118,7 @@ AutonomyTickResult AutonomyTickController::tick(const AutonomyTickInput &input) 
       local.final_safety_traversability_cost = -1.0;
       local.path_follower_cmd_vel = {};
       local.cmd_vel = {};
+      local.tracking = {};
       result.local = std::move(local);
       result.publish.cmd_vel = input.publish_cmd_vel;
       result.publish.command = {};
@@ -148,6 +150,7 @@ AutonomyTickResult AutonomyTickController::tick(const AutonomyTickInput &input) 
       local.final_safety_traversability_cost = -1.0;
       local.path_follower_cmd_vel = {};
       local.cmd_vel = {};
+      local.tracking = {};
       result.local = std::move(local);
       result.publish.cmd_vel = input.publish_cmd_vel;
       result.publish.command = {};
@@ -255,6 +258,7 @@ AutonomyTickResult AutonomyTickController::tick(const AutonomyTickInput &input) 
     local.final_safety_traversability_cost = -1.0;
     local.path_follower_cmd_vel = {};
     local.cmd_vel = {};
+    local.tracking = {};
     result.local = std::move(local);
     result.publish.cmd_vel = input.publish_cmd_vel;
     result.publish.command = {};

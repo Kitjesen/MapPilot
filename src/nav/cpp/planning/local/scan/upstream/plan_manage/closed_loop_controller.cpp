@@ -74,18 +74,24 @@ ClosedLoopControllerOutput ClosedLoopController::step(
       positionTrajectory_.evaluateDeBoorT(evaluationTime);
   Eigen::Vector3d desiredVelocity =
       velocityTrajectory_.evaluateDeBoorT(evaluationTime);
+  Eigen::Vector3d headingReferencePosition =
+      Eigen::Vector3d::Zero();
 
   const double desiredHeading = desiredYaw(
       evaluationTime, desiredPosition, state.yaw,
-      std::max(0.0, params.timeForward));
+      std::max(0.0, params.timeForward), &headingReferencePosition);
   const double yawError = normalizeAngle(desiredHeading - state.yaw);
   const double yawLimit =
       std::min(kMaxYawRateLimit, std::max(0.0, params.maxYawRate));
   const double yawCommand = clamp(
       std::max(0.0, params.yawGain) * yawError, -yawLimit, yawLimit);
 
+  output.valid = true;
   output.yawError = yawError;
   output.executionTimeS = executionTimeS_;
+  output.referencePosition = {desiredPosition.x(), desiredPosition.y(), desiredPosition.z()};
+  output.headingReferencePosition = {
+      headingReferencePosition.x(), headingReferencePosition.y(), headingReferencePosition.z()};
   const Eigen::Vector3d endpoint =
       positionTrajectory_.evaluateDeBoorT(durationS_);
   output.endDistance = (endpoint.head<2>() - state.position.head<2>()).norm();
@@ -103,6 +109,7 @@ ClosedLoopControllerOutput ClosedLoopController::step(
 
   desiredPosition = positionTrajectory_.evaluateDeBoorT(executionTimeS_);
   desiredVelocity = velocityTrajectory_.evaluateDeBoorT(executionTimeS_);
+  output.referencePosition = {desiredPosition.x(), desiredPosition.y(), desiredPosition.z()};
 
   const Eigen::Vector2d positionError =
       desiredPosition.head<2>() - state.position.head<2>();
@@ -152,10 +159,13 @@ std::int64_t ClosedLoopController::trajectoryId() const noexcept {
 
 double ClosedLoopController::desiredYaw(
     double time, const Eigen::Vector3d &desiredPosition, double currentYaw,
-    double timeForward) const {
+    double timeForward, Eigen::Vector3d *headingReferencePosition) const {
   const double lookaheadTime = std::min(durationS_, time + timeForward);
   Eigen::Vector3d direction =
-      positionTrajectory_.evaluateDeBoorT(lookaheadTime) - desiredPosition;
+      positionTrajectory_.evaluateDeBoorT(lookaheadTime);
+  if (headingReferencePosition != nullptr)
+    *headingReferencePosition = direction;
+  direction -= desiredPosition;
   if (direction.head<2>().squaredNorm() < 1e-4) {
     direction = velocityTrajectory_.evaluateDeBoorT(time);
   }

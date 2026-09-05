@@ -64,6 +64,7 @@ struct ExecutionOutput {
   std::vector<nav_kernel::Vec3> local_path_map;
   nav_kernel::LocalPlannerDebugSnapshot local_planner_debug;
   nav_kernel::Twist cmd_vel{};
+  nav_kernel::FollowerTrackingDiagnostics tracking{};
 };
 
 struct ExecutionObservation {

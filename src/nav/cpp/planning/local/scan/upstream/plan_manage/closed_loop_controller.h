@@ -41,10 +41,13 @@ struct ClosedLoopControllerState {
 };
 
 struct ClosedLoopControllerOutput {
+  bool valid{false};
   Twist command{};
   double yawError{0.0};
   double endDistance{0.0};
   double executionTimeS{0.0};
+  Vec3 referencePosition{};
+  Vec3 headingReferencePosition{};
   bool executionFrozen{false};
   bool finished{false};
 };
@@ -63,7 +66,8 @@ class ClosedLoopController {
   [[nodiscard]] double desiredYaw(double time,
                                   const Eigen::Vector3d &desiredPosition,
                                   double currentYaw,
-                                  double timeForward) const;
+                                  double timeForward,
+                                  Eigen::Vector3d *headingReferencePosition) const;
 
   bool receiveTrajectory_{false};
   std::int64_t trajectoryId_{0};
