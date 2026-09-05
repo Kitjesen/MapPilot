@@ -77,6 +77,7 @@ struct ExecutionObservation {
   double body_yaw_rate{0.0};
   bool body_velocity_valid{false};
   nav_kernel::LocalCollisionMapView collision{};
+  nav_kernel::PlanClockMode clock_mode{nav_kernel::PlanClockMode::Steady};
 };
 
 struct TraversabilityGridView {

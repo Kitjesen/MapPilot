@@ -81,7 +81,7 @@ nav_kernel::LocalPlanRequest makeLocalPlanRequest(
   };
   request.environment.obstacles = {obstacle_xyzh, obstacle_count};
   request.environment.collision = observation.collision;
-  request.clock = {timestamp_s, execution_frozen};
+  request.clock = {timestamp_s, execution_frozen, observation.clock_mode};
   if (traversability.valid()) {
     request.environment.traversability = {
         traversability.values, traversability.rows, traversability.cols,

@@ -164,11 +164,9 @@ class Backend::Impl {
   LocalPlan run(const LocalPlanRequest &input, bool collisionTick,
                 const LocalPlanCancel &cancel) {
     const auto started = std::chrono::steady_clock::now();
-    manager_->setTimeSource([baseTimeS = input.clock.timestampS, started] {
-      return baseTimeS +
-             std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                           started)
-                 .count();
+    manager_->setTimeSource([clock = input.clock, started] {
+      return clock.afterElapsed(
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     });
     debug_ = {};
     debug_.backend = LocalPlannerBackend::Scan;

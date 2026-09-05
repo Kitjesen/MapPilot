@@ -30,7 +30,19 @@ when the physical robot lags or slips off the previous trajectory. Tests in
 preview against stopped and moving measured states. The start is the odometry
 snapshot used for planning, not a promise that it equals the robot pose later
 when the asynchronous result is displayed. Simulation clock alignment remains
-a separate requirement.
+a separate requirement, supplied by the adapter as described below.
+
+## Execution time and computation budget
+
+The formal MuJoCo feeder supplies physical simulation time to the SCAN Task,
+PlannerManager and Follower. While that clock is unchanged, neither queued
+snapshot age nor optimizer wall time advances the trajectory clock. Real runs
+retain steady-time progression. This replaces ROS clock injection at the
+adapter boundary; it does not alter spline or control equations.
+
+DynAStar keeps its separate steady-clock 0.2-second computation budget. A paused
+simulation must not disable the search deadline. Endpoint sensor freshness,
+Driver freshness and final-control timeouts also remain on wall/steady time.
 
 ## Preserved core
 

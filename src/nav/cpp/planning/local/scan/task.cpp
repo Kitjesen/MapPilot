@@ -116,7 +116,8 @@ struct InputSnapshot {
 
   LocalPlanRequest view(Clock::time_point now) const {
     LocalPlanRequest output = request.view();
-    output.clock.timestampS += std::chrono::duration<double>(now - receivedAt).count();
+    output.clock.timestampS = output.clock.afterElapsed(
+        std::chrono::duration<double>(now - receivedAt).count());
     return output;
   }
 

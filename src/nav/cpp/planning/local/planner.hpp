@@ -234,9 +234,17 @@ struct EnvironmentView {
 
 using PlanIdentity = LocalPlanIdentity;
 
+enum class PlanClockMode { Steady, External };
+
 struct PlanClock {
   double timestampS{0.0};
   bool executionFrozen{false};
+  PlanClockMode mode{PlanClockMode::Steady};
+
+  // External time advances only when its owner supplies a new sample.
+  [[nodiscard]] double afterElapsed(double wallElapsedS) const noexcept {
+    return timestampS + (mode == PlanClockMode::Steady ? wallElapsedS : 0.0);
+  }
 };
 
 struct LocalPlanRequest {

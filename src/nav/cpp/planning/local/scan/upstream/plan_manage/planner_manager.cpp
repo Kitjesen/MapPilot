@@ -47,8 +47,8 @@ void applyLinearZReference(std::vector<Eigen::Vector3d> &points,
 
 void SCANPlannerManager::setTimeSource(std::function<double()> timeSource) {
   timeSource_ = std::move(timeSource);
-  if (bspline_optimizer_rebound_ && bspline_optimizer_rebound_->a_star_)
-    bspline_optimizer_rebound_->a_star_->setTimeSource(timeSource_);
+  // Trajectory time may be paused by a simulator. A* retains its independent
+  // steady-clock computation budget, not the trajectory clock.
 }
 
 double SCANPlannerManager::currentTimeS(const double fallback) const {
@@ -68,8 +68,6 @@ void SCANPlannerManager::initPlanModules(
   bspline_optimizer_rebound_->a_star_ = std::make_shared<AStar>();
   bspline_optimizer_rebound_->a_star_->initGridMap(
       grid_map_, Eigen::Vector3i(100, 100, 100));
-  if (timeSource_)
-    bspline_optimizer_rebound_->a_star_->setTimeSource(timeSource_);
 }
 
 bool SCANPlannerManager::reboundReplan(

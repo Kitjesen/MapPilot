@@ -174,6 +174,36 @@ TEST(LocalPlanTask, StampsSplineWhenAsyncPlanningCompletes) {
   EXPECT_NEAR(spline.startTimeS, fixture.request.clock.timestampS, 0.05);
 }
 
+TEST(LocalPlanTask, ExternalClockDoesNotAdvanceDuringWallTimePause) {
+  nav_kernel::local::scan::Task task(scanParams());
+  ASSERT_TRUE(task.configure());
+  RequestFixture fixture;
+  fixture.request.clock.mode = nav_kernel::PlanClockMode::External;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  auto result = task.update(fixture.request);
+  while (!result.plan.ready() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    result = task.update(fixture.request);
+  }
+  ASSERT_TRUE(result.plan.ready());
+  const auto &first = std::get<nav_kernel::SplineTarget>(result.plan.target());
+  EXPECT_DOUBLE_EQ(first.startTimeS, 1.0);
+  const auto id = first.trajectoryId;
+
+  // Worker timers keep running, but the physical world has not advanced.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  result = task.update(fixture.request);
+  ASSERT_TRUE(result.plan.ready());
+  EXPECT_DOUBLE_EQ(result.debug.timestampS, 1.0);
+  EXPECT_EQ(std::get<nav_kernel::SplineTarget>(result.plan.target()).trajectoryId, id);
+
+  fixture.request.clock.timestampS = 1.05;
+  task.update(fixture.request);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  result = task.update(fixture.request);
+  EXPECT_DOUBLE_EQ(result.debug.timestampS, 1.05);
+}
+
 TEST(LocalPlanTask, KeepsPublishedSplineUntilNewIntentIsPlanned) {
   nav_kernel::local::scan::Task task(scanParams());
   ASSERT_TRUE(task.configure());

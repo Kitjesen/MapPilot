@@ -426,6 +426,23 @@ TEST(FollowerSpline, ExternalStopPausesTimeWithoutRestartingSpline) {
   EXPECT_NEAR(afterLongStop.cmd.vx, next.cmd.vx, 1e-9);
 }
 
+TEST(FollowerSpline, RepeatedPhysicalTimeDoesNotRunAhead) {
+  Follower follower;
+  FollowerParams params;
+  const auto trajectory = scanSpline({{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}}, 1, 10.0);
+  (void)followSpline(follower, trajectory, params, 0.0);
+  const auto moving = followSpline(follower, trajectory, params, 0.05);
+  for (int tick = 0; tick < 100; ++tick) {
+    const auto paused = followSpline(follower, trajectory, params, 0.05);
+    EXPECT_DOUBLE_EQ(paused.cmd.vx, moving.cmd.vx);
+    EXPECT_DOUBLE_EQ(paused.cmd.vy, moving.cmd.vy);
+    EXPECT_DOUBLE_EQ(paused.cmd.wz, moving.cmd.wz);
+  }
+  const auto resumed = followSpline(follower, trajectory, params, 0.10);
+  EXPECT_GT(resumed.cmd.vx, moving.cmd.vx);
+  EXPECT_NEAR(resumed.cmd.vx - moving.cmd.vx, 0.05 * 0.1 * params.spline.positionGain, 1e-9);
+}
+
 TEST(FollowerSpline, DefaultsMatchOfficialScanController) {
   const SplineFollowerParams params;
 
