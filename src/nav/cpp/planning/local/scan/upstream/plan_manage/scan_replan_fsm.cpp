@@ -406,12 +406,11 @@ bool SCANReplanFSM::planFromCurrentTraj(double nowS, FsmOutput &output) {
   const double currentTime = std::min(std::max(nowS - info.start_time_, 0.0), info.duration_);
 
   if (params_.navigationMode == ScanNavigationMode::REFERENCE_PATH) {
-    startPt_ = info.position_traj_.evaluateDeBoorT(currentTime);
-    startVel_ = info.velocity_traj_.evaluateDeBoorT(currentTime);
-    startAcc_ = info.acceleration_traj_.evaluateDeBoorT(currentTime);
-    if (callReboundReplan(false, false, nowS, output)) {
-      return true;
-    }
+    // LingTu measured-state reanchoring; see UPSTREAM.md. Reusing the old
+    // spline seed would ignore this start and keep planning ahead of the robot.
+    startPt_ = odomPos_;
+    startVel_ = odomVel_;
+    startAcc_.setZero();
     if (callReboundReplan(true, false, nowS, output)) {
       return true;
     }
@@ -442,6 +441,12 @@ void SCANReplanFSM::setStartStateFromOdomOrCurrentTraj(double nowS) {
   startPt_ = odomPos_;
   startVel_ = odomVel_;
   startAcc_.setZero();
+
+  // Reference replacement and recovery use the same measured boundary state
+  // as reference replanning. No measured acceleration is supplied by FsmOdometry.
+  if (params_.navigationMode == ScanNavigationMode::REFERENCE_PATH) {
+    return;
+  }
 
   LocalTrajData &info = plannerManager_.local_data_;
   if (info.start_time_ < 1e-5 || info.duration_ <= 1e-5) {

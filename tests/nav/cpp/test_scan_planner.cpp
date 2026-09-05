@@ -9,6 +9,7 @@
 #include "planning/local/scan/upstream/path_searching/dyn_a_star.h"
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
 #include "planning/local/scan/upstream/plan_manage/scan_replan_fsm.h"
+#include "trajectory/spline.hpp"
 
 namespace {
 
@@ -185,6 +186,54 @@ TEST(ScanBackend, KeepsCommittedTrajectoryWhileOfficialFsmReplans) {
   ASSERT_TRUE(retained.ready());
   EXPECT_GE(std::get<SplineTarget>(retained.target()).trajectoryId, firstId);
 }
+
+class ScanMeasuredStart : public testing::TestWithParam<Vec3> {};
+
+TEST_P(ScanMeasuredStart, ReplansFromLaggingRobotInsteadOfOldTrajectory) {
+  RequestFixture fixture({{0.0, 0.0, 0.5}, {4.0, 0.0, 0.5}});
+  nav_kernel::local::scan::Backend backend(scanParams());
+  LocalPlan plan;
+  for (int tick = 0; tick < 8 && !plan.ready(); ++tick) {
+    fixture.request.clock.timestampS = 1.0 + 0.01 * tick;
+    plan = backend.tick(fixture.request);
+  }
+  ASSERT_TRUE(plan.ready()) << backend.debugSnapshot().searchReason;
+
+  // Time advances while the physical robot remains behind and off the route.
+  const Vec3 measuredPosition{0.2, 0.4, 0.5};
+  const Vec3 measuredVelocity = GetParam();
+  fixture.request.robot.pose.position = measuredPosition;
+  fixture.request.robot.kinematics.valid = true;
+  fixture.request.robot.kinematics.linearVelocity = measuredVelocity;
+  for (int replan = 0; replan < 2; ++replan) {
+    const auto previousId = std::get<SplineTarget>(plan.target()).trajectoryId;
+    for (int tick = 0; tick < 800; ++tick) {
+      fixture.request.clock.timestampS += 0.01;
+      fixture.refreshCollision(1);
+      plan = backend.tick(fixture.request);
+      ASSERT_TRUE(plan.ready()) << backend.debugSnapshot().searchReason;
+      if (std::get<SplineTarget>(plan.target()).trajectoryId != previousId)
+        break;
+    }
+    ASSERT_GT(std::get<SplineTarget>(plan.target()).trajectoryId, previousId);
+    const nav_kernel::SplineView spline(std::get<SplineTarget>(plan.target()));
+    const Vec3 position = spline.position(0.0);
+    const Vec3 velocity = spline.velocity(0.0);
+    EXPECT_NEAR(position.x, measuredPosition.x, 0.02);
+    EXPECT_NEAR(position.y, measuredPosition.y, 0.02);
+    EXPECT_NEAR(position.z, measuredPosition.z, 0.02);
+    EXPECT_NEAR(velocity.x, measuredVelocity.x, 0.05);
+    EXPECT_NEAR(velocity.y, measuredVelocity.y, 0.05);
+    const auto &preview = plan.previewPath();
+    ASSERT_FALSE(preview.empty());
+    EXPECT_DOUBLE_EQ(preview.front().x, position.x);
+    EXPECT_DOUBLE_EQ(preview.front().y, position.y);
+    EXPECT_GT(preview.back().x, position.x);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(StoppedAndMoving, ScanMeasuredStart,
+                        testing::Values(Vec3{}, Vec3{0.12, -0.04, 0.0}));
 
 TEST(ScanBackend, CollisionTickRetainsPublishedSplineUntilReplacement) {
   RequestFixture fixture({{0.0, 0.0, 0.5}, {2.0, 0.0, 0.5}});

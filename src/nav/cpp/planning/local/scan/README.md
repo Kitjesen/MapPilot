@@ -5,17 +5,22 @@ This directory contains LingTu's ROS-free port of
 commit `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`.
 
 The algorithm sources live under [`upstream/`](upstream/UPSTREAM.md). The
-supported closed-loop runtime path must remain output-equivalent to the pinned commit:
+closed-loop runtime retains the pinned algorithm, with the documented
+[`REFERENCE_PATH` measured-state reanchoring](upstream/UPSTREAM.md#intentional-lingtu-difference-measured-reference-starts)
+as an intentional exception to output equivalence. Outside that change,
 the same valid inputs, parameters and callback order produce the same map
 queries, Projected DynAStar path, rebound control points, B-spline, six-state
 FSM transitions and controller command. Port changes may replace ROS process
-APIs and storage, but may not change those results.
+APIs and storage, but may not change those results. Reference-mode replans now
+start from measured position/velocity through the existing polynomial initializer,
+not the old spline's predicted state. Their spline output is therefore not
+claimed to be identical to upstream.
 
 This is the port's equivalence contract, not a claim that a passing unit suite
 proves every upstream execution or robot behavior. Upstream differential
 results, MuJoCo runs, and field measurements are separate evidence.
 
-LingTu-specific code is only the boundary:
+The integration boundaries are:
 
 - `grid.*` exposes Mapd's complete inflated bitmap through the official
   `GridMap::getInflateOccupancy()` query. It does not build, inflate, score, or

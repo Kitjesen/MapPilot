@@ -5,12 +5,34 @@
 - License: Apache-2.0
 - License copy: [`LICENSE`](LICENSE)
 
-The supported runtime path has a strict parity contract: with the same valid
+Except for the measured-state reanchoring below, the runtime has a parity contract:
+with the same valid
 sensor/odometry/reference events, effective parameters and callback order, it
 must produce the same inflated occupancy queries, DynAStar path, optimized
 control points, B-spline, FSM transitions and closed-loop velocity command as
-the pinned commit. A local branch that changes one of those results is not an
-allowed port change.
+the pinned commit. Other behavioral changes require explicit scope and evidence.
+
+## Intentional LingTu difference: measured reference starts
+
+`SCANReplanFSM` starts `REFERENCE_PATH` replanning from the latest supplied
+odometry position and velocity, with zero initial acceleration because the
+odometry input has no measured acceleration. New references and recovery use
+the same boundary state. It uses the existing polynomial initializer rather
+than the old-spline reuse branch, which samples the old planned position and
+derivatives regardless of the new start arguments. The global reference remains
+unchanged; the existing target selection, collision checks, optimizer, spline
+equations and closed-loop controller are retained.
+
+This is a user-requested behavior change, not output-equivalent to the pinned
+reference-mode FSM. It prevents repeated replans from starting farther ahead
+when the physical robot lags or slips off the previous trajectory. Tests in
+`tests/nav/cpp/test_scan_planner.cpp` check the actual emitted spline and its
+preview against stopped and moving measured states. The start is the odometry
+snapshot used for planning, not a promise that it equals the robot pose later
+when the asynchronous result is displayed. Simulation clock alignment remains
+a separate requirement.
+
+## Preserved core
 
 The corresponding upstream algorithm and its L-BFGS dependency are retained
 together under this directory for:
@@ -22,7 +44,7 @@ together under this directory for:
 - the 100 Hz FSM/controller and 20 Hz future-collision callback semantics;
 - the official closed-loop controller equations.
 
-LingTu changes at the boundary are limited to replacing ROS values and
+Apart from that documented FSM difference, LingTu changes are limited to replacing ROS values and
 callbacks with ordinary C++ values, injecting the same clock, adding the
 LingTu namespace, and C++17/MSVC portability. Invalid transport input is
 rejected before it reaches this core; parity is defined for inputs accepted by
