@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -139,6 +140,7 @@ class Follower {
   void resetIntent();
   void reset();
   [[nodiscard]] FollowerDiagnostics diagnostics() const;
+  [[nodiscard]] std::optional<TrajectoryProgress> trajectoryProgress() const;
 
  private:
   class Impl;

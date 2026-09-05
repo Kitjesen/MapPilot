@@ -165,7 +165,9 @@ nav_kernel::LocalPlan Executor::planLocal(
     const nav_kernel::LocalPlanRequest &request,
     const MapFromOdomTransform &map_from_odom,
     nav_kernel::LocalPlannerDebugSnapshot *debug) {
-  nav_kernel::LocalPlan plan = local_planner_.plan(request);
+  auto planning_request = request;
+  planning_request.clock.trajectoryProgress = follower_.trajectoryProgress();
+  nav_kernel::LocalPlan plan = local_planner_.plan(planning_request);
   nav_kernel::Pose map_body;
   map_body.position = map_from_odom.mapPointFromOdom(request.robot.pose.position);
   map_body.yaw = nav_kernel::normalizeAngle(map_from_odom.yaw + request.robot.pose.yaw);

@@ -51,6 +51,8 @@ struct FsmInput {
   double nowS{0.0};
   std::optional<FsmOdometry> odometry{};
   std::optional<bool> executionFrozen{};
+  // LingTu's controller reports the executed phase of the matching spline.
+  std::optional<double> trajectoryTimeS{};
   std::optional<Eigen::Vector3d> goal{};
   std::optional<std::vector<Eigen::Vector3d>> referencePath{};
 };

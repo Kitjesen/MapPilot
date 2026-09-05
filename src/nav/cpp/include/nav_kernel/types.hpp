@@ -53,6 +53,11 @@ struct SplineTarget {
   double startTimeS{-1.0};
 };
 
+struct TrajectoryProgress {
+  std::int64_t trajectoryId{0};
+  double timeS{0.0};
+};
+
 using Path = std::vector<Pose>;
 
 inline double normalizeAngle(double a) {

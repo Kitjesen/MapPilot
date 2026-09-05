@@ -194,7 +194,14 @@ void SCANReplanFSM::updateRuntimeInput(const FsmInput &input) {
   // In upstream, target subscribers update the target only. Trajectory time is
   // shifted exclusively by the 100 Hz FSM and 20 Hz collision timer callbacks.
   if (!input.goal.has_value() && !input.referencePath.has_value()) {
-    updateLocalTrajTimeFreeze(input.nowS);
+    if (input.trajectoryTimeS) {
+      LocalTrajData &info = plannerManager_.local_data_;
+      info.start_time_ = input.nowS - std::clamp(*input.trajectoryTimeS, 0.0, info.duration_);
+      lastFreezeUpdateTimeS_ = input.nowS;
+      freezeClockReady_ = true;
+    } else {
+      updateLocalTrajTimeFreeze(input.nowS);
+    }
   }
   if (!input.odometry.has_value()) {
     return;

@@ -44,6 +44,16 @@ snapshot age nor optimizer wall time advances the trajectory clock. Real runs
 retain steady-time progression. This replaces ROS clock injection at the
 adapter boundary; it does not alter spline or control equations.
 
+The Follower also returns the last executed spline ID and phase through
+`PlanClock::trajectoryProgress`. The SCAN adapter accepts it only for the
+matching active spline. Both FSM timers anchor `local_data_.start_time_` to that
+phase instead of extrapolating past delayed installation, heading freezes or
+Endpoint holds. A repeated snapshot does not advance execution. New IDs start
+at phase zero in the controller; feedback for a replaced ID is ignored.
+This explicit feedback is a LingTu scheduling adaptation, not a feature claimed
+to exist in the pinned ROS implementation. Search, optimization and controller
+equations are unchanged.
+
 DynAStar keeps its separate steady-clock 0.2-second computation budget. A paused
 simulation must not disable the search deadline. Endpoint sensor freshness,
 Driver freshness and final-control timeouts also remain on wall/steady time.

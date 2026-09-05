@@ -443,6 +443,34 @@ TEST(FollowerSpline, RepeatedPhysicalTimeDoesNotRunAhead) {
   EXPECT_NEAR(resumed.cmd.vx - moving.cmd.vx, 0.05 * 0.1 * params.spline.positionGain, 1e-9);
 }
 
+TEST(FollowerSpline, ReportsExecutedPhaseAcrossPausesReplacementAndReset) {
+  Follower follower;
+  FollowerParams params;
+  auto spline = scanSpline({{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}}, 1, 10.0, 7);
+  EXPECT_FALSE(follower.trajectoryProgress());
+  (void)followSpline(follower, spline, params, 4.0);
+  const auto moving = followSpline(follower, spline, params, 4.1);
+  ASSERT_TRUE(follower.trajectoryProgress());
+  EXPECT_EQ(follower.trajectoryProgress()->trajectoryId, 7);
+  EXPECT_DOUBLE_EQ(follower.trajectoryProgress()->timeS, moving.tracking.trajectoryTimeS);
+
+  follower.stopLinear();
+  const auto resumed = followSpline(follower, spline, params, 14.0);
+  EXPECT_DOUBLE_EQ(follower.trajectoryProgress()->timeS, moving.tracking.trajectoryTimeS);
+  EXPECT_DOUBLE_EQ(resumed.tracking.trajectoryTimeS, moving.tracking.trajectoryTimeS);
+  const auto turning = followSpline(follower, spline, params, 14.1, {}, M_PI / 2.0);
+  ASSERT_TRUE(turning.executionFrozen);
+  EXPECT_DOUBLE_EQ(follower.trajectoryProgress()->timeS, moving.tracking.trajectoryTimeS);
+
+  spline.trajectoryId = 8;
+  (void)followSpline(follower, spline, params, 14.2);
+  ASSERT_TRUE(follower.trajectoryProgress());
+  EXPECT_EQ(follower.trajectoryProgress()->trajectoryId, 8);
+  EXPECT_DOUBLE_EQ(follower.trajectoryProgress()->timeS, 0.0);
+  follower.reset();
+  EXPECT_FALSE(follower.trajectoryProgress());
+}
+
 TEST(FollowerSpline, ReportsPairedReferenceAndMeasuredTrackingAtTheControlStep) {
   Follower follower;
   FollowerParams params;

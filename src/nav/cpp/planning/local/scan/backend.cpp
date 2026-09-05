@@ -229,6 +229,10 @@ class Backend::Impl {
         Eigen::AngleAxisd(input.robot.pose.yaw, Eigen::Vector3d::UnitZ());
     fsmInput.odometry = odometry;
     fsmInput.executionFrozen = input.clock.executionFrozen;
+    if (const auto &progress = input.clock.trajectoryProgress;
+        progress && progress->trajectoryId == manager_->local_data_.traj_id_) {
+      fsmInput.trajectoryTimeS = progress->timeS;
+    }
 
     FsmOutput output;
     if (collisionTick) {

@@ -102,6 +102,9 @@ class Algorithm {
   virtual void resetIntent() = 0;
   virtual void reset() = 0;
   [[nodiscard]] virtual FollowerDiagnostics diagnostics() const = 0;
+  [[nodiscard]] virtual std::optional<TrajectoryProgress> trajectoryProgress() const {
+    return std::nullopt;
+  }
 };
 
 class PathAlgorithm final : public Algorithm {
@@ -358,6 +361,7 @@ class SplineAlgorithm final : public Algorithm {
         std::get_if<std::reference_wrapper<const SplineTarget>>(&input.target);
     if (target == nullptr) return output;
     const SplineTarget &spline = target->get();
+    progress_.reset();
 
     // Endpoint holds stop execution without restarting the upstream spline.
     if (paused_ && lastInputTime_ && input.currentTime > *lastInputTime_)
@@ -419,6 +423,7 @@ class SplineAlgorithm final : public Algorithm {
         std::hypot(output.cmd.vx, output.cmd.vy) > kSpeedEpsilon;
     output.tracking.valid = controlled.valid;
     if (controlled.valid) {
+      progress_ = TrajectoryProgress{spline.trajectoryId, controlled.executionTimeS};
       output.tracking.trajectoryId = spline.trajectoryId;
       output.tracking.executionTimeS = input.currentTime;
       output.tracking.trajectoryTimeS = controlled.executionTimeS;
@@ -441,6 +446,7 @@ class SplineAlgorithm final : public Algorithm {
 
   void reset() override {
     controller_.reset();
+    progress_.reset();
     lastInputTime_.reset();
     pausedTime_ = 0.0;
     paused_ = false;
@@ -455,8 +461,13 @@ class SplineAlgorithm final : public Algorithm {
     };
   }
 
+  std::optional<TrajectoryProgress> trajectoryProgress() const override {
+    return progress_;
+  }
+
  private:
   local::scan::upstream::ClosedLoopController controller_{};
+  std::optional<TrajectoryProgress> progress_;
   std::optional<double> lastInputTime_;
   double pausedTime_{0.0};
   bool paused_{false};
@@ -606,6 +617,10 @@ class Follower::Impl {
     return algorithms_.at(*active_)->diagnostics();
   }
 
+  std::optional<TrajectoryProgress> trajectoryProgress() const {
+    return active_ ? algorithms_.at(*active_)->trajectoryProgress() : std::nullopt;
+  }
+
  private:
   void registerAlgorithm(FollowerAlgorithm algorithm) {
     std::unique_ptr<Algorithm> instance = builtinAlgorithms().create(algorithm);
@@ -645,6 +660,10 @@ void Follower::reset() {
 
 FollowerDiagnostics Follower::diagnostics() const {
   return impl_->diagnostics();
+}
+
+std::optional<TrajectoryProgress> Follower::trajectoryProgress() const {
+  return impl_->trajectoryProgress();
 }
 
 }  // namespace nav_kernel

@@ -11,6 +11,7 @@
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
 #include "planning/local/scan/upstream/plan_manage/scan_replan_fsm.h"
 #include "trajectory/spline.hpp"
+#include "tracking/follower.hpp"
 
 namespace {
 
@@ -191,6 +192,107 @@ TEST(ScanBackend, KeepsCommittedTrajectoryWhileOfficialFsmReplans) {
 
   ASSERT_TRUE(retained.ready());
   EXPECT_GE(std::get<SplineTarget>(retained.target()).trajectoryId, firstId);
+}
+
+TEST(ScanBackend, DoesNotRunAheadOfExecutedTrajectoryPhase) {
+  RequestFixture fixture({{0.0, 0.0, 0.5}, {4.0, 0.0, 0.5}});
+  nav_kernel::local::scan::Backend backend(scanParams());
+  LocalPlan plan;
+  for (int tick = 0; tick < 8 && !plan.ready(); ++tick) {
+    fixture.request.clock.timestampS = 1.0 + 0.01 * tick;
+    plan = backend.tick(fixture.request);
+  }
+  ASSERT_TRUE(plan.ready());
+  const auto firstId = std::get<SplineTarget>(plan.target()).trajectoryId;
+  nav_kernel::Follower follower;
+  nav_kernel::FollowerState state;
+  state.vehicleRelative = fixture.request.robot.pose.position;
+  state.currentTime = 1.2;
+  (void)follower.follow(plan, state);
+  state.currentTime = 1.3;
+  (void)follower.follow(plan, state);
+  follower.stopLinear();
+  // The controller has only executed 0.1 s, despite delayed installation,
+  // heading alignment and a long pause in the outer control loop.
+  fixture.request.clock.trajectoryProgress = follower.trajectoryProgress();
+  ASSERT_TRUE(fixture.request.clock.trajectoryProgress);
+  ASSERT_NEAR(fixture.request.clock.trajectoryProgress->timeS, 0.1, 1e-9);
+  for (int tick = 0; tick < 5; ++tick) {
+    fixture.request.clock.timestampS = 4.0 + tick * 0.01;
+    fixture.refreshCollision(2);
+    plan = backend.tick(fixture.request);
+    ASSERT_TRUE(plan.ready());
+    EXPECT_EQ(std::get<SplineTarget>(plan.target()).trajectoryId, firstId);
+  }
+}
+
+TEST(ScanReplanFsm, BothTimersUseExecutedPhaseWithoutExtrapolatingDuringAControlGap) {
+  using namespace nav_kernel::local::scan::upstream;
+  SCANPlannerManager manager;
+  SCANReplanFSM fsm(manager);
+  manager.local_data_.start_time_ = 1.0;
+  manager.local_data_.duration_ = 10.0;
+  FsmInput input;
+  input.nowS = 4.0;
+  input.trajectoryTimeS = 0.1;
+  (void)fsm.tick(input);
+  EXPECT_NEAR(input.nowS - manager.local_data_.start_time_, 0.1, 1e-9);
+  input.nowS = 8.0;
+  (void)fsm.checkFutureCollision(input);
+  EXPECT_NEAR(input.nowS - manager.local_data_.start_time_, 0.1, 1e-9);
+  input.nowS += 0.01;
+  input.trajectoryTimeS = 0.11;
+  (void)fsm.tick(input);
+  EXPECT_NEAR(input.nowS - manager.local_data_.start_time_, 0.11, 1e-9);
+}
+
+TEST(ScanBackend, ReplanDerivativesUseExecutedPhaseAndIgnoreReplacedTrajectoryFeedback) {
+  RequestFixture fixture({{0.0, 0.0, 0.5}, {4.0, 0.0, 0.5}});
+  fixture.request.clock.mode = nav_kernel::PlanClockMode::External;
+  nav_kernel::local::scan::Backend backend(scanParams());
+  LocalPlan plan;
+  for (int tick = 0; tick < 8 && !plan.ready(); ++tick) {
+    fixture.request.clock.timestampS = 1.0 + tick * 0.01;
+    plan = backend.tick(fixture.request);
+  }
+  ASSERT_TRUE(plan.ready());
+  fixture.request.robot.pose.position = {0.2, 0.4, 0.5};
+  for (int replan = 0; replan < 2; ++replan) {
+    const auto previous = std::get<SplineTarget>(plan.target());
+    double executedTime = 0.0;
+    for (int tick = 0; tick < 800; ++tick) {
+      executedTime += 0.01;
+      fixture.request.clock.timestampS += 0.03;
+      fixture.request.clock.trajectoryProgress =
+          nav_kernel::TrajectoryProgress{previous.trajectoryId, executedTime};
+      fixture.refreshCollision(1);
+      plan = backend.tick(fixture.request);
+      ASSERT_TRUE(plan.ready());
+      if (std::get<SplineTarget>(plan.target()).trajectoryId != previous.trajectoryId)
+        break;
+    }
+    const auto replacement = std::get<SplineTarget>(plan.target());
+    ASSERT_GT(replacement.trajectoryId, previous.trajectoryId);
+    const nav_kernel::SplineView before(previous), after(replacement);
+    const auto expected = before.velocity(executedTime);
+    const auto actual = after.velocity(0.0);
+    EXPECT_NEAR(actual.x, expected.x, 0.02);
+    EXPECT_NEAR(actual.y, expected.y, 0.02);
+    const auto beforeNext = before.velocity(executedTime + 0.001);
+    const auto afterNext = after.velocity(0.001);
+    EXPECT_NEAR((afterNext.x - actual.x) / 0.001,
+                (beforeNext.x - expected.x) / 0.001, 0.05);
+    EXPECT_NEAR((afterNext.y - actual.y) / 0.001,
+                (beforeNext.y - expected.y) / 0.001, 0.05);
+    // A late report from the old spline must not advance the new one.
+    fixture.request.clock.trajectoryProgress->timeS = 100.0;
+    for (int tick = 0; tick < 3; ++tick) {
+      fixture.request.clock.timestampS += 0.01;
+      plan = backend.tick(fixture.request);
+      ASSERT_TRUE(plan.ready());
+      EXPECT_EQ(std::get<SplineTarget>(plan.target()).trajectoryId, replacement.trajectoryId);
+    }
+  }
 }
 
 class ScanMeasuredStart : public testing::TestWithParam<Vec3> {};

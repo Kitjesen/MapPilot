@@ -240,6 +240,8 @@ struct PlanClock {
   double timestampS{0.0};
   bool executionFrozen{false};
   PlanClockMode mode{PlanClockMode::Steady};
+  // Last executed phase, not elapsed time since the planner produced a spline.
+  std::optional<TrajectoryProgress> trajectoryProgress{};
 
   // External time advances only when its owner supplies a new sample.
   [[nodiscard]] double afterElapsed(double wallElapsedS) const noexcept {
