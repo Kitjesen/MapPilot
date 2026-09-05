@@ -1253,19 +1253,17 @@ namespace global_planner
                 if (dx == 0 && dy == 0 && dz == 0) {
                 continue;
                 }
-                const GridIndex n{c.x + dx, c.y + dy, c.z + dz};
-                if (!isInsideMetricBounds(n)) {
+                const double d = std::sqrt(
+                static_cast<double>(dx * dx + dy * dy + dz * dz));
+                if (d > static_cast<double>(radius_cells)) {
                 continue;
                 }
+                const GridIndex n{c.x + dx, c.y + dy, c.z + dz};
+                // Derived traversable cells are already inside the map bounds.
                 if (traversable_cells_.find(n) == traversable_cells_.end()) {
                 continue;
                 }
                 if (preblocked_cells_.find(n) != preblocked_cells_.end()) {
-                continue;
-                }
-                const double d = std::sqrt(
-                static_cast<double>(dx * dx + dy * dy + dz * dz));
-                if (d > static_cast<double>(radius_cells)) {
                 continue;
                 }
                 const double cst = std::max(0.0, (denom - d) / denom);
@@ -1303,19 +1301,16 @@ namespace global_planner
         for (int dx = -radius_cells; dx <= radius_cells; ++dx) {
             for (int dy = -radius_cells; dy <= radius_cells; ++dy) {
             for (int dz = -radius_cells; dz <= radius_cells; ++dz) {
-                const GridIndex n{occ.x + dx, occ.y + dy, occ.z + dz};
-                if (!isInsideMetricBounds(n)) {
+                const double d = std::sqrt(
+                static_cast<double>(dx * dx + dy * dy + dz * dz));
+                if (d > static_cast<double>(radius_cells)) {
                 continue;
                 }
+                const GridIndex n{occ.x + dx, occ.y + dy, occ.z + dz};
                 if (traversable_cells_.find(n) == traversable_cells_.end()) {
                 continue;
                 }
                 if (isOccupiedCell(n)) {
-                continue;
-                }
-                const double d = std::sqrt(
-                static_cast<double>(dx * dx + dy * dy + dz * dz));
-                if (d > static_cast<double>(radius_cells)) {
                 continue;
                 }
                 const double cost = std::max(0.0, (denom - d) / denom);
