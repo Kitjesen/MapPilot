@@ -23,6 +23,18 @@ nav_kernel::FollowerParams followerParams(const CliConfig &cfg) {
   params.stopDisThre = cfg.path_follower_goal_tolerance_m;
   params.nominalDt = 1.0 / cfg.tick_hz;
   params.spline = cfg.scan_follower;
+  if (cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan) {
+    // Resolve the existing mode boundary before tracking, not after the
+    // controller has advanced a faster spline. Keep stricter robot-axis caps.
+    const auto command_limits = commandSafetyConfig(cfg);
+    params.spline.maxVx = std::min(params.spline.maxVx, command_limits.max_speed_mps);
+    params.spline.maxVy = std::min(params.spline.maxVy, command_limits.max_speed_mps);
+    params.spline.maxYawRateRadS =
+        std::min(params.spline.maxYawRateRadS, command_limits.max_yaw_rate);
+    params.maxSpeed = std::min(params.maxSpeed,
+                              std::max(params.spline.maxVx, params.spline.maxVy));
+    params.minSpeed = std::min(params.minSpeed, params.maxSpeed);
+  }
   return cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Cmu
              ? nav_kernel::cmuFollowerParams(params)
              : params;
@@ -209,8 +221,9 @@ nav_kernel::LocalPlannerParams buildLocalPlannerParams(const CliConfig &cfg) {
   out.scan.bodyClearanceBelow = cfg.collision_clearance_below_m;
   out.scan.bodyClearanceAbove = cfg.collision_clearance_above_m;
   if (cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan) {
-    out.scan.maxVelocity = cfg.path_follower_max_speed_mps;
-    out.scan.maxAcceleration = cfg.path_follower_max_accel_mps2;
+    const auto follower = followerParams(cfg);
+    out.scan.maxVelocity = follower.maxSpeed;
+    out.scan.maxAcceleration = follower.maxAccel;
   }
   // Executor receives the map->body pose.  The LiDAR extrinsic is already
   // applied when sensor-origin geometry is constructed and must not shift
@@ -253,7 +266,8 @@ buildExecutorConfig(const CliConfig &cfg) {
                            ? lingtu::nav::navigation::PlanningFrame::Map
                            : lingtu::nav::navigation::PlanningFrame::Odom;
   const nav_kernel::LocalPlannerParams planner = buildLocalPlannerParams(cfg);
-  out.max_speed = cfg.path_follower_max_speed_mps;
+  const auto follower = followerParams(cfg);
+  out.max_speed = follower.maxSpeed;
   out.corridor_lookahead_m = cfg.corridor_lookahead_m;
   out.waypoint_reached_m = cfg.waypoint_reached_m;
   out.goal_reached_m = cfg.goal_reached_m;
@@ -263,7 +277,7 @@ buildExecutorConfig(const CliConfig &cfg) {
           : cfg.goal_reached_m;
   out.teleop_intent_horizon_m = cfg.teleop_planner_horizon_m;
   out.teleop_intent_max_deviation_deg = cfg.teleop_planner_max_deviation_deg;
-  out.follower = followerParams(cfg);
+  out.follower = follower;
   out.recovery.behavior_order = cfg.recovery_order;
   out.recovery.blocked_interval_s = cfg.recovery_blocked_interval_s;
   out.recovery.rotation_timeout_s = cfg.recovery_rotation_timeout_s;

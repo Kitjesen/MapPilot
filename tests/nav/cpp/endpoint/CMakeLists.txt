@@ -1705,6 +1705,7 @@ endif()
 if(EXISTS "${_NAV_ENDPOINT_TESTS_DIR}/test_nav_endpoint_config.cpp")
   add_executable(test_nav_endpoint_config
     "${_NAV_ENDPOINT_TESTS_DIR}/test_nav_endpoint_config.cpp"
+    "${_ENDPOINT_DIR}/nav/safety/command.cpp"
     "${_ENDPOINT_DIR}/nav/runtime/config/parse.cpp"
     "${_ENDPOINT_DIR}/nav/runtime/config/build.cpp")
   target_include_directories(test_nav_endpoint_config PRIVATE

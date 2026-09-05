@@ -1092,6 +1092,82 @@ void testScanPlanningUsesConfiguredMotionLimits() {
           "SCAN planning must use the configured trajectory acceleration");
 }
 
+void testScanFollowerDoesNotDependOnDownstreamClipping() {
+  CliConfig cfg;
+  cfg.local_planner_backend = nav_kernel::LocalPlannerBackend::Scan;
+  cfg.control_mode = ControlMode::TeleopAvoid;
+  cfg.path_follower_max_speed_mps = 0.75;
+  cfg.teleop_max_speed_mps = 0.5;
+  cfg.teleop_max_yaw_rate = 0.6;
+  cfg.scan_follower.maxVx = 0.75;
+  cfg.scan_follower.maxVy = 0.35;
+  cfg.scan_follower.maxYawRateRadS = 1.0;
+
+  nav_kernel::SplineTarget spline;
+  spline.order = 1;
+  spline.controls = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}};
+  spline.knots = {-1.0, 0.0, 1.0, 2.0};
+  spline.trajectoryId = 1;
+  const auto plan = nav_kernel::LocalPlan::spline(spline);
+  const auto executor = buildExecutorConfig(cfg);
+  const auto safety = commandSafetyConfig(cfg);
+  for (const double yaw : {0.0, -0.7, 0.7, 1.2}) {
+    nav_kernel::Follower follower;
+    nav_kernel::FollowerState state;
+    state.params = executor.follower;
+    state.vehicleYawRelative = yaw;
+    state.currentTime = 10.0;
+    const auto followed = follower.follow(plan, state);
+    require(followed.tracking.valid, "SCAN limit regression must exercise a valid spline");
+    const auto final = lingtu::nav::endpoint::evaluateCommandSafety(safety, followed.cmd, 0.0);
+    require(std::abs(final.cmd.vx - followed.cmd.vx) < 1e-12 &&
+                std::abs(final.cmd.vy - followed.cmd.vy) < 1e-12 &&
+                std::abs(final.cmd.wz - followed.cmd.wz) < 1e-12,
+            "SCAN follower output must not depend on downstream speed or yaw clipping");
+  }
+  require(std::abs(buildLocalPlannerParams(cfg).scan.maxVelocity - 0.5) < 1e-12 &&
+              std::abs(executor.max_speed - 0.5) < 1e-12,
+          "SCAN reference and Executor speed must share the effective teleop limit");
+  require(std::abs(executor.follower.spline.maxVy - 0.35) < 1e-12,
+          "resolving SCAN limits must preserve a stricter robot lateral limit");
+}
+
+void testScanEffectiveLimitsRespectProductAndRobotCaps() {
+  CliConfig cfg;
+  cfg.local_planner_backend = nav_kernel::LocalPlannerBackend::Scan;
+  cfg.control_mode = ControlMode::Autonomy;
+  cfg.path_follower_max_speed_mps = 0.75;
+  cfg.path_follower_max_accel_mps2 = 0.25;
+  cfg.path_follower_max_yaw_rate_rad_s = 0.9;
+  cfg.scan_follower.maxVx = 0.6;
+  cfg.scan_follower.maxVy = 0.25;
+  cfg.scan_follower.maxYawRateRadS = 0.7;
+  const auto planner = buildLocalPlannerParams(cfg);
+  const auto executor = buildExecutorConfig(cfg);
+  const auto status = buildStatusWriterConfig(cfg, inputGateConfig(cfg));
+  require(std::abs(planner.scan.maxVelocity - 0.6) < 1e-12 &&
+              std::abs(executor.max_speed - 0.6) < 1e-12 &&
+              std::abs(status.max_speed_mps - 0.6) < 1e-12,
+          "SCAN planner, Executor and status must respect a stricter robot speed cap");
+  require(std::abs(planner.scan.maxAcceleration - 0.25) < 1e-12 &&
+              std::abs(executor.follower.spline.maxVy - 0.25) < 1e-12 &&
+              std::abs(executor.follower.spline.maxYawRateRadS - 0.7) < 1e-12,
+          "SCAN configuration must retain lower acceleration, lateral and yaw limits");
+
+  cfg.path_follower_max_speed_mps = 0.4;
+  require(std::abs(buildLocalPlannerParams(cfg).scan.maxVelocity - 0.4) < 1e-12 &&
+              std::abs(buildExecutorConfig(cfg).follower.spline.maxVx - 0.4) < 1e-12,
+          "a lower autonomous Product limit must reach SCAN planning and tracking");
+
+  cfg.local_planner_backend = nav_kernel::LocalPlannerBackend::Cmu;
+  cfg.control_mode = ControlMode::TeleopAvoid;
+  cfg.path_follower_max_speed_mps = 0.75;
+  cfg.teleop_max_speed_mps = 0.5;
+  require(std::abs(buildExecutorConfig(cfg).follower.maxSpeed - 0.75) < 1e-12 &&
+              std::abs(buildLocalPlannerParams(cfg).autonomySpeed - 0.75) < 1e-12,
+          "SCAN limit resolution must not change the existing CMU operating profile");
+}
+
 void testScanCollisionEnvelopeIsConfigurable() {
   const auto cfg = parse({
       "navd",
@@ -1438,6 +1514,8 @@ int main() {
     testLocalPlannerUsesConfiguredTraversabilityPolicy();
     testCommandBoundaryUsesActiveControlModeMotionLimits();
     testScanPlanningUsesConfiguredMotionLimits();
+    testScanFollowerDoesNotDependOnDownstreamClipping();
+    testScanEffectiveLimitsRespectProductAndRobotCaps();
     testScanCollisionEnvelopeIsConfigurable();
     testFarPlannerRejectsInvalidConfiguration();
     testNonFiniteMotionLimitsFailClosed();
