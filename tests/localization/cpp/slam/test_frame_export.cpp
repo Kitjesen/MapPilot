@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 // Test the production JSON and DDS projections from one SLAM snapshot.
 #define main lingtu_slam_runtime_entry
 #include "cyclone_runtime.cpp"

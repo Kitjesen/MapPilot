@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "frames.hpp"
 #include <cassert>
 #include <cmath>
