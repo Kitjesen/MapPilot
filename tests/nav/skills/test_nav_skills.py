@@ -411,14 +411,12 @@ def test_navigation_skills_receives_product_odometry() -> None:
 
     wires = blueprint_from_run_plan(plan)._wires
     assert any(w.in_module == "nav.skills" and w.in_port == "odometry" for w in wires)
-    assert any(w.out_module == "SlamAdapterModule" and w.in_module == "nav.skills"
+    assert not any(w.out_module == "SlamAdapterModule" and w.in_module == "nav.skills"
                and w.in_port == "map_odom_tf" for w in wires)
 
 
 
-def test_goal_height_applies_existing_map_transform_once(monkeypatch) -> None:
-    import math
-
+def test_goal_height_uses_native_map_pose_only(monkeypatch) -> None:
     from runtime.msgs.geometry import Pose, Vector3
     from runtime.msgs.nav import Odometry
 
@@ -427,20 +425,10 @@ def test_goal_height_applies_existing_map_transform_once(monkeypatch) -> None:
     skills = NavSkills()
     skills.setup()
     monkeypatch.setattr(skills, "_submit", json.dumps)
-    odometry = Odometry(frame_id="odom", pose=Pose(position=Vector3(1, 0, 0.3)))
-    skills.odometry._deliver(odometry)
-    transform = {"valid": True, "frame_id": "map", "child_frame_id": "odom",
-                 "tx": 0, "ty": 0, "tz": 2, "qx": 0, "qy": math.sin(math.pi / 4),
-                 "qz": 0, "qw": math.cos(math.pi / 4), "ts": 42.0}
-    skills.map_odom_tf._deliver(transform)
-    assert json.loads(skills.navigate_to(1, 2))["z"] == pytest.approx(1.0)
+    skills.odometry._deliver(Odometry(frame_id="odom", pose=Pose(position=Vector3(1, 0, 0.3))))
+    assert json.loads(skills.navigate_to(1, 2))["accepted"] is False
     skills.odometry._deliver(Odometry(frame_id="map", pose=Pose(position=Vector3(0, 0, 1.25))))
     assert json.loads(skills.navigate_to(1, 2))["z"] == 1.25
     now[0] += 2.1
-    skills.odometry._deliver(odometry)
-    assert json.loads(skills.navigate_to(1, 2))["accepted"] is False
-    skills.map_odom_tf._deliver(transform)
-    assert json.loads(skills.navigate_to(1, 2))["z"] == pytest.approx(1.0)
-    skills.map_odom_tf._deliver({"valid": False})
     assert json.loads(skills.navigate_to(1, 2))["accepted"] is False
     assert json.loads(skills.navigate_to(1, 2, z=0.7))["z"] == 0.7

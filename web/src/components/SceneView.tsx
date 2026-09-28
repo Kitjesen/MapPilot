@@ -486,13 +486,9 @@ function SceneViewComponent({
 
   const localization = sseState.stateSnapshot?.localization
   const poseEpoch = scenePoseEpoch(sseState.session?.product_session_id, sseState.slamDiag?.data ?? localization)
-  const sourceTransform = localization?.map_odom_tf
-  const transformStamp = sourceTransform && typeof sourceTransform === 'object'
-    ? (sourceTransform as Record<string, unknown>).ts : null
-  const mapFromOdom = freshSource(transformStamp, rasterNowS, 7) ? sourceTransform : null
   const odom = sseState.odometry
   const telemetryFresh = sseState.connected && freshSource(odom?.ts, rasterNowS)
-  const mapOdom = telemetryFresh ? projectScenePose(odom, mapFromOdom) : null
+  const mapOdom = telemetryFresh ? projectScenePose(odom) : null
   const poseAvailable = mapOdom !== null
   const robotX = mapOdom?.x ?? 0
   const robotY = mapOdom?.y ?? 0
@@ -523,16 +519,16 @@ function SceneViewComponent({
     if (!nativeFresh || !Array.isArray(value)) return []
     const points = value.map(p => Array.isArray(p) ? { x: p[0], y: p[1], z: p[2] ?? 0 } : p)
       .filter((p): p is PathPoint => p != null && Number.isFinite(p.x) && Number.isFinite(p.y))
-    return projectScenePath(points, nativeStatus?.planning_frame_id, mapFromOdom)
+    return projectScenePath(points, nativeStatus?.planning_frame_id)
   }
   const path = localPlannerDiagnosticsEnabled
     ? nativePath('global_path')
     : sseState.connected
-      ? projectScenePath(sseState.globalPath?.points ?? [], sseState.globalPath?.frame_id, mapFromOdom) : []
+      ? projectScenePath(sseState.globalPath?.points ?? [], sseState.globalPath?.frame_id) : []
   const localPathPts = localPlannerDiagnosticsEnabled
-    ? currentNativeLocalPath(nativeStatus, sseState.connected, rasterNowS, mapFromOdom)
+    ? currentNativeLocalPath(nativeStatus, sseState.connected, rasterNowS)
     : sseState.connected && freshSource(sseState.localPath?.stamp_s, rasterNowS)
-      ? projectScenePath(sseState.localPath?.points ?? [], sseState.localPath?.frame_id, mapFromOdom) : []
+      ? projectScenePath(sseState.localPath?.points ?? [], sseState.localPath?.frame_id) : []
   const mapSceneGraph = sseState.sceneGraph?.frame_id === 'map' ? sseState.sceneGraph : null
   const lastLocal = nativeStatus?.last_local as Record<string, unknown> | undefined
   const tracking = lastLocal?.tracking as Record<string, unknown> | undefined

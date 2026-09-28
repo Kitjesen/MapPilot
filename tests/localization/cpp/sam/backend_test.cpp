@@ -110,6 +110,14 @@ int main() {
   require(closed.loops()>0,"upstream ICP loop did not enter iSAM2");
   require(std::abs(last.z())<.045,"loop failed to reduce injected height drift");
   require(std::isfinite(closed.error()),"iSAM2 graph error nonfinite");
+  // After closure, the next edge must still come from raw LIO deltas.
+  // A sparse new cloud prevents another loop from constraining this edge.
+  const gtsam::Pose3 raw_previous(gtsam::Rot3(), {.075, 0, .045});
+  const gtsam::Pose3 raw_delta(gtsam::Rot3::RzRyRx(.06, -.04, .2), {.3, -.1, .08});
+  const auto next = closed.append({49, raw_previous.compose(raw_delta), sparse});
+  require(!next.accepted, "sparse continuation unexpectedly added a loop");
+  require(closed.poses()[15].between(closed.poses()[16]).equals(raw_delta, 1e-6),
+          "post-loop odometry edge reused a corrected pose as raw input");
   std::cout<<"LIO-SAM native backend passed\n";
  }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}
 }

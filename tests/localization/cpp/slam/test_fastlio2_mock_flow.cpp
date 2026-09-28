@@ -1074,8 +1074,15 @@ void checkAsyncSnapshotKeepsProcessingScans(
             captured.map_cloud_map == repeated.map_cloud_map,
         "unchanged_scan_clouds_were_copied");
   const auto pcd_path = map_dir / "async_snapshot" / "map.pcd";
-  check(backend->startSaveMapAsync(pcd_path.string()).ok,
-        "async_snapshot_start_failed");
+  const auto start_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  auto started = backend->startSaveMapAsync(pcd_path.string());
+  while (!started.ok && started.message == "online_mapping_busy_retry_save") {
+    check(!backend->saveMapAsyncInFlight(), "busy_graph_started_snapshot");
+    check(std::chrono::steady_clock::now() < start_deadline, "snapshot_graph_wait_timed_out");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    started = backend->startSaveMapAsync(pcd_path.string());
+  }
+  check(started.ok, "async_snapshot_start_failed");
   check(backend->saveMapAsyncInFlight(), "async_snapshot_not_in_flight");
   processScan(*backend, 0.40, 0.0F, next_imu_stamp_s);
   check(backend->outputs().observation_sequence > captured.observation_sequence,
@@ -1109,6 +1116,11 @@ void checkAsyncSnapshotKeepsProcessingScans(
   for (const auto* filename : {"poses.raw.txt", "trajectory.raw.txt", "keyframes.timestamps.txt", "sam_loops.json"})
     check(std::filesystem::file_size(pcd_path.parent_path() / filename) > 0,
           "snapshot_lost_original_odometry");
+  std::ifstream report_input(pcd_path.parent_path() / "map_optimization.json");
+  const std::string report((std::istreambuf_iterator<char>(report_input)),
+                           std::istreambuf_iterator<char>());
+  check(report.find("\"evidence_complete\":true") != std::string::npos,
+        "snapshot_saved_before_first_graph_prefix_completed");
 }
 
 }  // namespace

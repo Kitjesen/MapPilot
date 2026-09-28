@@ -1,3 +1,4 @@
+#include "frames.hpp"
 #include "slam.hpp"
 #include "map_tracking_health.hpp"
 #include "manual_relocalization.hpp"
@@ -201,49 +202,6 @@ lingtu_dds_Pose toDdsPose(const Pose3d& pose) {
   return out;
 }
 
-Pose3d composePoses(const Pose3d& lhs, const Pose3d& rhs) {
-  auto normalized = [](double& x, double& y, double& z, double& w) {
-    const double norm = std::sqrt(x * x + y * y + z * z + w * w);
-    if (!std::isfinite(norm) || norm <= 1e-12) {
-      x = 0.0;
-      y = 0.0;
-      z = 0.0;
-      w = 1.0;
-      return;
-    }
-    x /= norm;
-    y /= norm;
-    z /= norm;
-    w /= norm;
-  };
-
-  double lx = lhs.qx;
-  double ly = lhs.qy;
-  double lz = lhs.qz;
-  double lw = lhs.qw;
-  double rx = rhs.qx;
-  double ry = rhs.qy;
-  double rz = rhs.qz;
-  double rw = rhs.qw;
-  normalized(lx, ly, lz, lw);
-  normalized(rx, ry, rz, rw);
-
-  const double tx = 2.0 * (ly * rhs.z - lz * rhs.y);
-  const double ty = 2.0 * (lz * rhs.x - lx * rhs.z);
-  const double tz = 2.0 * (lx * rhs.y - ly * rhs.x);
-
-  Pose3d out;
-  out.x = lhs.x + rhs.x + lw * tx + (ly * tz - lz * ty);
-  out.y = lhs.y + rhs.y + lw * ty + (lz * tx - lx * tz);
-  out.z = lhs.z + rhs.z + lw * tz + (lx * ty - ly * tx);
-  out.qx = lw * rx + lx * rw + ly * rz - lz * ry;
-  out.qy = lw * ry - lx * rz + ly * rw + lz * rx;
-  out.qz = lw * rz + lx * ry - ly * rx + lz * rw;
-  out.qw = lw * rw - lx * rx - ly * ry - lz * rz;
-  normalized(out.qx, out.qy, out.qz, out.qw);
-  return out;
-}
-
 std::optional<lingtu_dds_Odometry> toDdsOdom(
     const Pose3d& pose,
     double stamp_s,
@@ -405,9 +363,9 @@ std::optional<MapObservationMessage> toDdsMapObservation(
 
   MapObservationMessage message;
   const Cloud& scan = *out.registered_cloud_body;
-  const Pose3d map_body =
-      composePoses(out.map_odom_tf->pose, *out.state_estimation_at_scan);
-  const Pose3d map_sensor = composePoses(map_body, body_sensor);
+  const auto frames = lingtu::slam::resolveMapFrames(out, body_sensor);
+  const Pose3d& map_body = *frames.scan_body;
+  const Pose3d& map_sensor = *frames.scan_lidar;
   message.map_frame =
       out.map_odom_tf->frame_id.empty() ? "map" : out.map_odom_tf->frame_id;
   message.sensor_frame = scan.frame_id.empty() ? "body" : scan.frame_id;
@@ -703,7 +661,8 @@ std::string statusSnapshotJson(
     const std::string& mode,
     const RuntimeRates& rates,
     const RuntimeMapTrackingStatus& tracking,
-    const ImuFrameInputStatus& imu_frame_input) {
+    const ImuFrameInputStatus& imu_frame_input,
+    const Pose3d& body_sensor) {
   const MapTrackingHealthProjection health = projectedHealth(out, tracking);
   const double localization_quality = health.degraded ||
           health.state == lingtu::slam::SlamState::Localizing
@@ -730,6 +689,21 @@ std::string statusSnapshotJson(
           ? out.map_odom_tf->frame_id
           : "");
   const Pose3d pose = out.odometry_odom_body.value_or(Pose3d{});
+  const auto frames = lingtu::slam::resolveMapFrames(out, body_sensor);
+  const auto& twist = out.odometry_twist_body;
+  const std::string map_odometry_json = frames.body && twist
+      ? std::string("{\"frame_id\":\"map\",\"child_frame_id\":\"body\",\"pose\":") +
+          poseJson(*frames.body) + ",\"twist\":{\"vx\":" + std::to_string(twist->vx) +
+          ",\"vy\":" + std::to_string(twist->vy) + ",\"vz\":" + std::to_string(twist->vz) +
+          ",\"wx\":" + std::to_string(twist->wx) + ",\"wy\":" + std::to_string(twist->wy) +
+          ",\"wz\":" + std::to_string(twist->wz) + "}}"
+      : "null";
+  const std::string map_scan_json = frames.scan_body && out.registered_cloud_body
+      ? std::string("{\"stamp_s\":") + std::to_string(out.registered_cloud_body->stamp_s) +
+          ",\"frame_id\":\"map\",\"child_frame_id\":\"body\",\"pose\":" +
+          poseJson(*frames.scan_body) + ",\"sensor_origin\":" + poseJson(*frames.scan_lidar) + "}"
+      : "null";
+
   const std::string state_estimation_at_scan_json = out.state_estimation_at_scan.has_value()
       ? std::string("{\"stamp_s\":") +
           std::to_string((out.registered_cloud_body != nullptr)
@@ -868,6 +842,8 @@ std::string statusSnapshotJson(
       "\"scene_mode\":\"" + jsonEscape(out.scene_mode) + "\"," +
       "\"gnss_fusion_health\":" + gnssFusionHealthJson(out.gnss_fusion_health) + "," +
       "\"map_odom_tf\":" + tf_json + "," +
+      "\"map_odometry\":" + map_odometry_json + "," +
+      "\"map_scan_pose\":" + map_scan_json + "," +
       "\"state_estimation_at_scan\":" + state_estimation_at_scan_json + "," +
       "\"odometry\":{\"frame_id\":\"odom\",\"child_frame_id\":\"body\"," +
       "\"pose\":{\"x\":" + std::to_string(pose.x) +
@@ -2594,7 +2570,8 @@ int main(int argc, char** argv) {
                   toString(runtime_mode),
                   rates,
                   tracking_status,
-                  imu_frame_input));
+                  imu_frame_input,
+                  body_sensor));
         }
       }
       if (cli.log_status_s > 0.0) {

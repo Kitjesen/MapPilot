@@ -44,19 +44,23 @@ check_fastlio2_deps() {
   mkdir -p "$probe_dir"
   cat > "$probe_dir/CMakeLists.txt" <<'CMAKE'
 cmake_minimum_required(VERSION 3.16)
-project(lingtu_fastlio2_dep_probe LANGUAGES CXX)
+project(lingtu_fastlio2_dep_probe LANGUAGES C CXX)
 find_package(Eigen3 REQUIRED)
-find_package(PCL REQUIRED COMPONENTS common io filters kdtree)
+find_package(PCL REQUIRED COMPONENTS common io filters kdtree registration)
+find_package(GTSAM 4.0 REQUIRED)
 find_package(yaml-cpp REQUIRED)
 CMAKE
 
   if ! cmake -S "$probe_dir" -B "$probe_dir/build" >/tmp/lingtu_fastlio2_dep_probe.log 2>&1; then
     cat >&2 <<'EOF'
 Fast-LIO2 native backend is ROS-free, but these C++ libraries must be visible to CMake:
-  Eigen3, PCL(common/io/filters/kdtree), yaml-cpp
+  Eigen3, PCL(common/io/filters/kdtree/registration), GTSAM >= 4.0, yaml-cpp
 
 Ubuntu baseline:
   sudo apt install -y libeigen3-dev libpcl-dev libyaml-cpp-dev
+
+GTSAM is also required by the online LIO-SAM backend. Install its C++ development
+package/build, then expose its prefix through CMAKE_PREFIX_PATH or GTSAM_DIR.
 
 Dependency probe output:
 EOF

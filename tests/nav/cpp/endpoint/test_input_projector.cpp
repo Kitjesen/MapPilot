@@ -403,6 +403,12 @@ void testOdometryAcceptsMapFrameAndRequiresTimeAlignedTfForOdomFrame() {
   require(map_state.odom_count == 1, "map-frame odometry must be accepted without TF");
   require(map_state.odom_generation == 1, "accepted map odometry must advance generation");
   require(!map_state.odom_requires_tf, "map-frame odometry must bypass the TF gate");
+  lingtu_dds_TransformStamped display_tf{};
+  auto later_tf = tfMessage(display_tf, 10.1, 2.0);
+  map_projector.projectTf(later_tf, 100.1);
+  require(map_state.map_body_transform &&
+              std::abs(map_state.map_body_transform->translation.x - 1.25) < 1e-9,
+          "a later TF must not transform an already-map odometry sample again");
   require(map_state.map_body && std::abs(map_state.map_body->position.x - 1.25) < 1e-9,
           "map-frame odometry must directly project the map pose");
   require(std::abs(map_state.last_odom_receive_s - 100.0) < 1e-9,

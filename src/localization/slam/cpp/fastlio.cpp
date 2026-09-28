@@ -1364,7 +1364,11 @@ class FastLioBackend final : public ISlamBackend {
   }
 
   Status saveMap(const std::string& pcd_path) override {
-    const Status started = startSaveMapAsync(pcd_path);
+    Status started = startSaveMapAsync(pcd_path);
+    while (!started.ok && started.message == "online_mapping_busy_retry_save") {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      started = startSaveMapAsync(pcd_path);
+    }
     if (!started.ok) return started;
     while (true) {
       if (auto completed = pollSaveMapAsync()) return *completed;
@@ -1380,10 +1384,12 @@ class FastLioBackend final : public ISlamBackend {
     pollOnlineMapping();
     if (online_mapping_state_.find("online_mapping_failed:") == 0)
       return Status::Error("online_mapping_failed_cannot_save");
+    // The first loop can still be in flight even when the last published
+    // snapshot has no corrections. Finish that prefix before choosing a save.
+    if (mode_ == SlamMode::Mapping && online_mapping_.busy())
+      return Status::Error("online_mapping_busy_retry_save");
     const bool corrected_save = mode_ == SlamMode::Mapping && global_mapping_ &&
         global_mapping_->optimizations > 0;
-    if (corrected_save && online_mapping_.busy())
-      return Status::Error("online_mapping_busy_retry_save");
     if (corrected_save && (online_mapping_.dropped_frames() != 0 ||
         patch_history_dropped_count_ != 0 ||
         global_mapping_->keyframes.size() != patch_history_.size()))

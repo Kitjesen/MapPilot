@@ -47,6 +47,7 @@ def test_snapshot_forwards_changing_linear_velocity_in_body_axes(yaw) -> None:
         pose.update({"qx": orientation.x, "qy": orientation.y,
                      "qz": orientation.z, "qw": orientation.w})
         payload["fastlio_velocity"] = orientation.rotate_vector(Vector3(*body_velocity)).to_dict()
+        payload["map_odometry"]["twist"].update(dict(zip(("vx", "vy", "vz"), body_velocity)))
         adapter._publish_status_snapshot(payload)
         assert seen[-1].twist.linear.to_tuple() == pytest.approx(body_velocity)
         assert seen[-1].ts == 123.0 + index
@@ -111,7 +112,6 @@ def test_cpp_slam_status_adapter_reads_cpp_status_snapshot(tmp_path) -> None:
     ] == pytest.approx(292 / 298)
     assert tf_seen[-1]["child_frame_id"] == "odom"
     assert tf_seen[-1]["tx"] == 0.1
-    assert adapter._frame_tree.lookup("map", "odom", ts=123.0).translation.x == 0.1
     assert gnss_seen[-1]["last_fix_type"] == "RTK_FIXED"
     assert scene_seen[-1] == "outdoor"
     health = adapter.health()
@@ -211,13 +211,7 @@ def test_cpp_slam_status_adapter_resets_map_odom_history_at_source_boundary(
     assert jump_seen[-1]["type"] == "map_frame_jump"
     assert jump_seen[-1]["reason"] == expected_reason
     assert jump_seen[-1]["reset"] is True
-    edge = next(
-        edge
-        for edge in tree.snapshot()["edges"]
-        if edge["parent"] == "map" and edge["child"] == "odom"
-    )
-    assert edge["sample_count"] == 1
-    assert edge["translation"][0] == 2.0
+    assert not tree.snapshot()["edges"]  # Adapter no longer owns a second TF history.
 
 
 def test_cpp_slam_status_adapter_reads_cloud_snapshots(tmp_path) -> None:
@@ -296,19 +290,20 @@ def test_cpp_slam_status_adapter_pairs_registered_scan_with_exact_pose() -> None
     adapter.map_observation.subscribe(observations.append)
     status = _status_payload()
     status["observation_sequence"] = 9
-    status["state_estimation_at_scan"] = {
+    status["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": {
-            "x": 1.0,
-            "y": 2.0,
+            "x": 1.1,
+            "y": 2.2,
             "z": 0.3,
             "qx": 0.0,
             "qy": 0.0,
             "qz": 0.0,
             "qw": 1.0,
         },
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
 
     adapter._publish_status_snapshot(status)
@@ -319,9 +314,9 @@ def test_cpp_slam_status_adapter_pairs_registered_scan_with_exact_pose() -> None
     assert len(observations) == 1
     frame = observations[0]
     assert frame.sequence == 9
-    assert frame.sensor_origin.x == pytest.approx(1.1)
+    assert frame.sensor_origin.x == pytest.approx(1.26)
     assert frame.sensor_origin.y == pytest.approx(2.2)
-    assert frame.sensor_origin.z == pytest.approx(0.3)
+    assert frame.sensor_origin.z == pytest.approx(0.42)
     assert frame.to_map_pointcloud2().points[0, :3].tolist() == pytest.approx([2.1, 2.2, 0.3])
 
 
@@ -331,11 +326,12 @@ def test_cpp_slam_status_adapter_rejects_unpaired_registered_scan() -> None:
     adapter.map_observation.subscribe(observations.append)
     status = _status_payload()
     status["observation_sequence"] = 10
-    status["state_estimation_at_scan"] = {
+    status["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": status["odometry"]["pose"],
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
     adapter._publish_status_snapshot(status)
     adapter._latest_registered_cloud = PointCloud2(points=[[1.0, 0.0, 0.0]], ts=123.1, frame_id="body")
@@ -345,17 +341,18 @@ def test_cpp_slam_status_adapter_rejects_unpaired_registered_scan() -> None:
     assert observations == []
 
 
-def test_cpp_slam_status_adapter_rejects_map_transform_from_another_scan() -> None:
+def test_cpp_slam_status_adapter_ignores_diagnostic_tf_time_for_resolved_scan() -> None:
     adapter = CppSlamStatusAdapterModule()
     observations: list[MapObservationFrame] = []
     adapter.map_observation.subscribe(observations.append)
     status = _status_payload()
     status["observation_sequence"] = 10
-    status["state_estimation_at_scan"] = {
+    status["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": status["odometry"]["pose"],
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
     status["map_odom_tf"]["ts"] = 122.9
     adapter._publish_status_snapshot(status)
@@ -365,21 +362,21 @@ def test_cpp_slam_status_adapter_rejects_map_transform_from_another_scan() -> No
 
     adapter._publish_map_observation_if_ready()
 
-    assert observations == []
-    assert adapter.health()["decode_errors"]["map_observation"] == 1
+    assert len(observations) == 1
 
 
-def test_cpp_slam_status_adapter_requires_map_transform_to_match_cloud() -> None:
+def test_cpp_slam_status_adapter_resolved_scan_does_not_pair_diagnostic_tf() -> None:
     adapter = CppSlamStatusAdapterModule()
     observations: list[MapObservationFrame] = []
     adapter.map_observation.subscribe(observations.append)
     status = _status_payload()
     status["observation_sequence"] = 10
-    status["state_estimation_at_scan"] = {
+    status["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": status["odometry"]["pose"],
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
     status["map_odom_tf"]["ts"] = 122.99991
     adapter._publish_status_snapshot(status)
@@ -389,8 +386,7 @@ def test_cpp_slam_status_adapter_requires_map_transform_to_match_cloud() -> None
 
     adapter._publish_map_observation_if_ready()
 
-    assert observations == []
-    assert adapter.health()["decode_errors"]["map_observation"] == 1
+    assert len(observations) == 1
 
 
 @pytest.mark.parametrize(
@@ -416,11 +412,12 @@ def test_cpp_slam_status_adapter_rejects_malformed_scan_pose(pose) -> None:
     adapter.map_observation.subscribe(observations.append)
     status = _status_payload()
     status["observation_sequence"] = 10
-    status["state_estimation_at_scan"] = {
+    status["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": pose,
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
     adapter._publish_status_snapshot(status)
     adapter._latest_registered_cloud = PointCloud2(
@@ -443,7 +440,7 @@ def test_cpp_slam_status_adapter_rejects_malformed_scan_pose(pose) -> None:
     ),
     ids=("incomplete", "non_finite", "zero_quaternion", "defaulted_stamp"),
 )
-def test_cpp_slam_status_adapter_rejects_malformed_map_transform(
+def test_cpp_slam_status_adapter_resolved_scan_does_not_recompute_invalid_tf(
     updates: dict[str, float], missing: str | None
 ) -> None:
     adapter = CppSlamStatusAdapterModule()
@@ -451,11 +448,12 @@ def test_cpp_slam_status_adapter_rejects_malformed_map_transform(
     adapter.map_observation.subscribe(observations.append)
     status = _status_payload()
     status["observation_sequence"] = 10
-    status["state_estimation_at_scan"] = {
+    status["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": status["odometry"]["pose"],
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
     status["map_odom_tf"].update(updates)
     if missing is not None:
@@ -467,8 +465,7 @@ def test_cpp_slam_status_adapter_rejects_malformed_map_transform(
 
     adapter._publish_map_observation_if_ready()
 
-    assert observations == []
-    assert adapter.health()["decode_errors"]["map_observation"] == 1
+    assert len(observations) == 1
 
 
 def test_cpp_slam_status_adapter_marks_stale_snapshot(tmp_path) -> None:
@@ -517,11 +514,12 @@ def test_cpp_slam_status_adapter_marks_rewritten_but_stalled_source_stale(tmp_pa
     adapter.alive.subscribe(alive_seen.append)
     payload = _status_payload()
     payload["observation_sequence"] = 4
-    payload["state_estimation_at_scan"] = {
+    payload["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": payload["odometry"]["pose"],
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
 
     adapter.setup()
@@ -554,7 +552,7 @@ def test_cpp_slam_status_adapter_marks_rewritten_but_stalled_source_stale(tmp_pa
 
         payload["observation_sequence"] = 5
         payload["stamp_s"] = 124.0
-        payload["state_estimation_at_scan"]["stamp_s"] = 124.0
+        payload["map_scan_pose"]["stamp_s"] = 124.0
         path.write_text(json.dumps(payload), encoding="utf-8")
         deadline = time.time() + 1.0
         while time.time() < deadline and status_seen[-1]["state"] != "TRACKING":
@@ -673,11 +671,12 @@ def test_cpp_slam_status_adapter_resets_observation_cursor_for_new_runtime() -> 
 
     first = _status_payload()
     first["observation_sequence"] = 10
-    first["state_estimation_at_scan"] = {
+    first["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": first["odometry"]["pose"],
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
     adapter._latest_registered_cloud = PointCloud2(points=[[1.0, 0.0, 0.0]], ts=123.0, frame_id="body")
     adapter._publish_status_snapshot(first)
@@ -687,7 +686,7 @@ def test_cpp_slam_status_adapter_resets_observation_cursor_for_new_runtime() -> 
     second["source_epoch"] = 2
     second["observation_sequence"] = 1
     second["stamp_s"] = 200.0
-    second["state_estimation_at_scan"]["stamp_s"] = 200.0
+    second["map_scan_pose"]["stamp_s"] = 200.0
     second["map_odom_tf"]["ts"] = 200.0
     adapter._latest_registered_cloud = PointCloud2(points=[[2.0, 0.0, 0.0]], ts=200.0, frame_id="body")
     adapter._publish_status_snapshot(second)
@@ -708,11 +707,12 @@ def test_cpp_slam_status_adapter_recovers_after_same_runtime_source_epoch_reset(
     first = _status_payload()
     first["source_epoch"] = 7
     first["observation_sequence"] = 10
-    first["state_estimation_at_scan"] = {
+    first["map_scan_pose"] = {
         "stamp_s": 123.0,
-        "frame_id": "odom",
+        "frame_id": "map",
         "child_frame_id": "body",
         "pose": first["odometry"]["pose"],
+        "sensor_origin": {"x": 1.26, "y": 2.2, "z": 0.42},
     }
     adapter._latest_registered_cloud = PointCloud2(
         points=[[1.0, 0.0, 0.0]], ts=123.0, frame_id="body"
@@ -728,7 +728,7 @@ def test_cpp_slam_status_adapter_recovers_after_same_runtime_source_epoch_reset(
     recovered["observation_sequence"] = 1
     recovered["stamp_s"] = 10.0
     recovered["scan_end_s"] = 10.0
-    recovered["state_estimation_at_scan"]["stamp_s"] = 10.0
+    recovered["map_scan_pose"]["stamp_s"] = 10.0
     recovered["map_odom_tf"]["ts"] = 10.0
     adapter._latest_registered_cloud = PointCloud2(
         points=[[2.0, 0.0, 0.0]], ts=10.0, frame_id="body"
@@ -836,6 +836,11 @@ def _status_payload() -> dict:
             "qw": 1.0,
             "ts": 123.0,
         },
+        "map_odometry": {
+            "frame_id": "map", "child_frame_id": "body",
+            "pose": {"x": 1.0, "y": 2.0, "z": 0.3, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0},
+            "twist": {"vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0},
+        },
         "odometry": {
             "frame_id": "odom",
             "child_frame_id": "body",
@@ -850,3 +855,27 @@ def _status_payload() -> dict:
             },
         },
     }
+
+
+def test_native_map_pose_is_not_recomputed_from_diagnostic_tf() -> None:
+    adapter = CppSlamStatusAdapterModule()
+    seen = []
+    adapter.odometry.subscribe(seen.append)
+    payload = _status_payload()
+    payload["map_odometry"]["pose"]["x"] = 42.0
+    payload["map_odometry"]["twist"]["wz"] = 0.7
+    payload["map_odom_tf"]["tx"] = -100.0
+    adapter._publish_status_snapshot(payload)
+    assert seen[-1].x == 42.0
+    assert seen[-1].frame_id == "map"
+    assert seen[-1].twist.angular.z == 0.7
+
+
+def test_missing_native_map_pose_does_not_fall_back_to_raw_odometry() -> None:
+    adapter = CppSlamStatusAdapterModule()
+    seen = []
+    adapter.odometry.subscribe(seen.append)
+    payload = _status_payload()
+    payload["map_odometry"] = None
+    adapter._publish_status_snapshot(payload)
+    assert seen == []

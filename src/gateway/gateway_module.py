@@ -206,7 +206,6 @@ class GatewayModule(Module, layer=6):
             "_odom",
             "_last_invalid_odometry",
             "_odom_timestamps",
-            "_T_map_odom",
             "_has_map_odom_tf",
         }
     )

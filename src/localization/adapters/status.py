@@ -26,7 +26,6 @@ from runtime.registry import register
 from runtime.stream import In, Out
 from runtime.tf.conversions import map_from_odom_transform_from_mapping, map_from_odom_transform_to_dict
 from runtime.tf.frames import body_frame_id, map_frame_id, odom_frame_id, topic_default_frame_id
-from runtime.tf.tree import FrameTree
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +152,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         self._last_source_observation_stamp_s = 0.0
         self._last_source_progress_monotonic = 0.0
         self._source_data_stale = False
-        self._frame_tree = kw.get("frame_tree") or FrameTree.from_robot_config()
         self._backend_status = BackendStatus.configured_as("cpp_slam_status")
 
     def setup(self) -> None:
@@ -463,7 +461,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         self._status_snapshot_diverged = runaway_velocity
         odom = None if runaway_velocity or source_stalled else _odometry_from_status_snapshot(payload)
         if odom is not None:
-            self._frame_tree.update_odometry(odom)
             self.odometry.publish(odom)
             self._record_message(TOPICS.odometry)
         self.localization_status.publish(status)
@@ -471,7 +468,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         self.alive.publish(alive)
         if map_from_odom_transform is not None:
             canonical_tf = dict(status["map_odom_tf"])
-            self._frame_tree.set_transform(map_from_odom_transform, authority="cpp_slam_status")
             self._last_map_odom_tf = canonical_tf
             self.map_odom_tf.publish(canonical_tf)
         if isinstance(status.get("gnss_fusion_health"), dict):
@@ -574,11 +570,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
     ) -> dict[str, Any]:
         """Clear cached ``T_map_from_odom`` and notify downstream consumers."""
 
-        self._frame_tree.remove_transform(
-            map_frame_id(),
-            odom_frame_id(),
-            dynamic_only=True,
-        )
         self._last_map_odom_tf = None
         invalidation = {
             "valid": False,
@@ -713,9 +704,8 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             )
         ):
             return
-        scan_state = status.get("state_estimation_at_scan")
-        map_odom_raw = status.get("map_odom_tf")
-        if not isinstance(scan_state, Mapping) or not isinstance(map_odom_raw, Mapping):
+        scan_state = status.get("map_scan_pose")
+        if not isinstance(scan_state, Mapping):
             return
         scan_stamp = _float(scan_state.get("stamp_s"), 0.0)
         if scan_stamp <= 0.0 or not math.isfinite(scan_stamp):
@@ -731,21 +721,18 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         if not isinstance(scan_pose, Mapping):
             self._record_decode_error("map_observation")
             return
-        odom_frame = str(scan_state.get("frame_id") or "")
+        map_frame = str(scan_state.get("frame_id") or "")
         sensor_frame = str(scan_state.get("child_frame_id") or "")
-        if not odom_frame or not sensor_frame:
+        if not map_frame or not sensor_frame:
             self._record_decode_error("map_observation")
             return
         if str(cloud.frame_id) != sensor_frame:
             return
-        map_odom = map_from_odom_transform_from_mapping(map_odom_raw)
-        if map_odom is None or map_odom.child_frame_id != odom_frame:
+        if map_frame != map_frame_id():
             self._record_decode_error("map_observation")
             return
-        if (
-            abs(map_odom.ts - scan_stamp) > 1e-4
-            or abs(map_odom.ts - cloud_stamp) > 1e-4
-        ):
+        origin = scan_state.get("sensor_origin")
+        if not isinstance(origin, Mapping):
             self._record_decode_error("map_observation")
             return
         pose_fields = ("x", "y", "z", "qx", "qy", "qz", "qw")
@@ -756,22 +743,21 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             pose_values = tuple(float(scan_pose[field]) for field in pose_fields)
             if not all(math.isfinite(value) for value in pose_values):
                 raise ValueError("scan pose contains non-finite values")
-            odom_sensor = Transform(
+            map_sensor = Transform(
                 translation=Vector3(*pose_values[:3]),
                 rotation=Quaternion(*pose_values[3:]).normalize(),
-                frame_id=odom_frame,
+                frame_id=map_frame,
                 child_frame_id=sensor_frame,
                 ts=scan_stamp,
             )
-            map_sensor = map_odom + odom_sensor
             observation = MapObservationFrame(
                 points=cloud.points,
                 sequence=sequence,
                 reset_epoch=source_epoch,
                 ts=scan_stamp,
-                frame_id=map_odom.frame_id,
+                frame_id=map_sensor.frame_id,
                 sensor_frame_id=sensor_frame,
-                sensor_origin=map_sensor.translation,
+                sensor_origin=Vector3(*(float(origin[axis]) for axis in ("x", "y", "z"))),
                 map_sensor_pose=Pose(map_sensor.translation, map_sensor.rotation),
                 map_sensor_transform=map_sensor,
                 pose_quality={
@@ -860,7 +846,7 @@ def _fastlio_degeneracy(raw: Any) -> dict[str, Any] | None:
 def _odometry_from_status_snapshot(payload: Mapping[str, Any]) -> Odometry | None:
     if not bool(payload.get("has_odom", False)):
         return None
-    raw_odom = payload.get("odometry")
+    raw_odom = payload.get("map_odometry")
     raw_pose = raw_odom.get("pose") if isinstance(raw_odom, Mapping) else None
     if not isinstance(raw_odom, Mapping) or not isinstance(raw_pose, Mapping):
         return None
@@ -870,14 +856,12 @@ def _odometry_from_status_snapshot(payload: Mapping[str, Any]) -> Odometry | Non
         _float(raw_pose.get("qz"), 0.0),
         _float(raw_pose.get("qw"), 1.0),
     )
-    linear = Vector3()
-    velocity = payload.get("fastlio_velocity")
-    if isinstance(velocity, Mapping):
-        # Fast-LIO reports odom-frame linear velocity; Twist uses child/body axes.
-        # Use the matching odom pose, before applying map alignment.
-        linear = orientation.normalize().conjugate().rotate_vector(
-            Vector3(*(float(velocity[axis]) for axis in ("x", "y", "z")))
-        )
+    raw_twist = raw_odom.get("twist")
+    if raw_odom.get("frame_id") != "map" or not isinstance(raw_twist, Mapping):
+        return None
+    # Native SLAM resolves map pose and body twist from the same source snapshot.
+    linear = Vector3(*(float(raw_twist[axis]) for axis in ("vx", "vy", "vz")))
+    angular = Vector3(*(float(raw_twist[axis]) for axis in ("wx", "wy", "wz")))
     return Odometry(
         pose=Pose(
             position=Vector3(
@@ -887,7 +871,7 @@ def _odometry_from_status_snapshot(payload: Mapping[str, Any]) -> Odometry | Non
             ),
             orientation=orientation,
         ),
-        twist=Twist(linear=linear),
+        twist=Twist(linear=linear, angular=angular),
         ts=_float(payload.get("stamp_s"), 0.0),
         frame_id=str(raw_odom.get("frame_id") or topic_default_frame_id(TOPICS.odometry)),
         child_frame_id=str(raw_odom.get("child_frame_id") or body_frame_id()),

@@ -116,10 +116,10 @@ void InputProjector::projectTf(const InputSample<TransformSample> &sample,
   state_.last_tf_s = transform.stamp_s;
   state_.last_tf_receive_s = receive_steady_s;
   ++state_.tf_generation;
-  if (!map_frame_jump && state_.odom_body) {
+  if (!map_frame_jump && state_.odom_requires_tf && state_.odom_body) {
     state_.map_body = transformPose(*state_.map_odom_tf, *state_.odom_body);
   }
-  if (!map_frame_jump && state_.odom_body_transform) {
+  if (!map_frame_jump && state_.odom_requires_tf && state_.odom_body_transform) {
     state_.map_body_transform = composeTransforms(*state_.map_odom_tf, *state_.odom_body_transform);
   }
   ++state_.tf_count;
