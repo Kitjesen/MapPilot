@@ -1,0 +1,58 @@
+.topbar { position: fixed; z-index: 20; display: flex; align-items: center; gap: 6px; min-width: 0; max-width: calc(100vw - 16px); min-height: 48px; padding: 6px; border: 1px solid var(--border); border-radius: 14px; background: color-mix(in srgb, var(--glass-hi) 88%, transparent); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); box-shadow: var(--shadow-md); transition: border-radius var(--duration-ui) var(--ease-out), box-shadow var(--duration-ui) var(--ease-out), background-color var(--duration-ui) var(--ease-out); }
+.topbar:not(.collapsed) { width: min(920px, calc(100vw - 16px)); }
+.dockContent { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; transition: opacity 140ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s; }
+.sceneActionsSlot { display: flex; align-items: center; gap: 3px; min-width: 0; max-width: min(48vw, 560px); padding: 0 4px; flex: 1 1 auto; overflow-x: auto; scrollbar-width: none; transition: opacity 140ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s; }
+.sceneActionsSlot::-webkit-scrollbar { display: none; }
+.sceneActionsSlot > * { flex: 0 0 auto; animation: dock-item-in var(--duration-ui) var(--ease-out) both; }
+.topbar:not(.collapsed) .dockContent { animation: dock-open var(--duration-ui) var(--ease-out) both; }
+.topbar:not(.collapsed) .sceneActionsSlot { animation: dock-actions-in var(--duration-ui) var(--ease-out) both; }
+.topbar.collapsed .dockContent { position: absolute; visibility: hidden; opacity: 0; pointer-events: none; transform: scale(.9); transition-delay: 0s, 0s, 140ms; }
+.topbar.collapsed .sceneActionsSlot { position: absolute; visibility: hidden; opacity: 0; pointer-events: none; transform: translateX(-8px); transition-delay: 0s, 0s, 140ms; }
+.topbar.collapsed .collapseButton { display: grid; }
+.topbar:not(.collapsed) .collapseButton { display: none; }
+.hoverPreview { box-shadow: var(--shadow-lg); }
+.dragging { user-select: none; cursor: grabbing; }
+.dragHandle { display: grid; place-items: center; width: 16px; height: 34px; color: var(--text-faint); cursor: grab; touch-action: none; }
+.dragHandle:active { cursor: grabbing; }
+.logo { display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 10px; background: transparent; color: var(--signal-cyan); cursor: pointer; }
+.logo:hover { color: var(--signal-cyan); background: var(--accent-glow); }
+.pageButton { text-decoration: none; }
+.workspace { display: flex; align-items: center; min-width: 0; flex: 0 0 auto; }
+.pageButton { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 8px 12px; border: 0; border-radius: 9px; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--type-body); cursor: pointer; white-space: nowrap; }
+.pageButton:hover { color: var(--text); background: var(--accent-glow); }
+.pageButton[aria-current="page"] { color: var(--text); background: var(--bg-layer-2); font-weight: 600; }
+.workspaceMenu { position: relative; }
+.workspaceTrigger, .viewLabel { list-style: none; display: flex; align-items: center; gap: 8px; padding: 8px 10px; min-height: 40px; font-size: var(--type-body); color: var(--text); font-weight: 500; border-radius: 9px; white-space: nowrap; flex: 0 0 auto; }
+.workspaceTrigger { cursor: pointer; }
+.workspaceTrigger::-webkit-details-marker { display: none; }
+.workspaceTrigger > svg { color: var(--text-faint); transition: transform var(--duration-ui) var(--ease-out); }
+.workspaceMenu[open] .workspaceTrigger > svg { transform: rotate(180deg); }
+.workspaceTrigger:hover, .workspaceMenu[open] .workspaceTrigger { background: var(--accent-glow); }
+.workspacePanel { position: absolute; top: calc(100% + 8px); left: 0; width: 226px; padding: 7px; border: 1px solid var(--border); border-radius: 14px; background: var(--glass-hi); backdrop-filter: blur(20px); box-shadow: var(--shadow-lg); animation: menu-reveal var(--duration-ui) var(--ease-out); transform-origin: top left; }
+.workspacePanel button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 8px 11px; border: 0; border-radius: 8px; background: transparent; color: var(--text-dim); text-align: left; font-size: var(--type-body); cursor: pointer; }
+.workspacePanel button > span { flex: 1; }
+.workspacePanel button:hover, .workspacePanel button:focus-visible, .workspacePanel button[aria-current] { color: var(--text); background: var(--accent-glow); }
+.groupLabel { margin: 6px 4px 4px; padding: 11px 7px 5px; border-top: 1px solid var(--border); font-size: var(--type-secondary); color: var(--text-faint); }
+.right { display: flex; align-items: center; margin-left: 4px; gap: 8px; flex-shrink: 0; }
+.online, .offline { display: flex; align-items: center; gap: 7px; font-size: var(--type-secondary); color: var(--text-dim); white-space: nowrap; }
+.online::before, .offline::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #52946b; }
+.offline::before { background: var(--text-mute); }
+.readOnly { font-size: var(--type-secondary); color: var(--text-dim); padding-left: 12px; border-left: 1px solid var(--border); }
+.iconButton { display: grid; place-items: center; width: 40px; height: 40px; border: 0; border-radius: 10px; background: transparent; color: var(--text-dim); cursor: pointer; }
+.iconButton:hover, .iconButton[aria-expanded="true"] { background: var(--accent-glow); color: var(--text); }
+.stop { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--red) 30%, transparent); border-radius: 10px; background: var(--red-glow); color: var(--red); font-size: var(--type-secondary); font-weight: 600; cursor: pointer; }
+.stop:hover { border-color: var(--red); }
+.estop { font-size: var(--type-secondary); color: var(--red); }
+.collapsed { width: 54px; height: 54px; padding: 3px; border-radius: 50%; overflow: visible; }
+.collapseButton { display: none; place-items: center; width: 46px; height: 46px; border: 0; border-radius: 50%; background: var(--glass-hi); color: var(--signal-cyan); box-shadow: inset 0 0 0 1px var(--border); cursor: grab; touch-action: none; }
+.collapseButton:hover { background: var(--accent-glow); }
+.collapseButton:active { cursor: grabbing; }
+.collapsedStop { position: fixed; bottom: max(20px, env(safe-area-inset-bottom)); right: 20px; z-index: 40; display: flex; align-items: center; justify-content: center; gap: 9px; min-width: 96px; min-height: 48px; padding: 10px 18px; border: 1px solid #a84a4a; border-radius: 12px; background: #791f25; color: #fff; font: 600 15px/1.4 var(--font-ui); box-shadow: 0 4px 16px #0003; cursor: pointer; }
+.collapsedStop:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+.collapsedStop:hover { filter: brightness(1.08); }
+@keyframes dock-open { from { opacity: .7; transform: translateY(-3px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes dock-actions-in { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: none; } }
+@keyframes dock-item-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .topbar, .dockContent, .sceneActionsSlot, .sceneActionsSlot > * { animation: none; transition: none; } }
+@media (max-width: 700px) { .topbar { gap: 5px; } .workspacePanel { left: 0; right: auto; } .online, .offline { font-size: 0; gap: 4px; } .online::before, .offline::before { width: 8px; height: 8px; } .stop { padding-inline: 9px; } }
+@media (max-width: 360px) { .estop { position: absolute; right: 48px; top: 46px; background: var(--glass-hi); padding: 4px 8px; border-radius: 6px; } }

@@ -1,0 +1,5 @@
+# Script-local secrets
+*.secret
+*.credentials
+.env
+.env.local

@@ -1,0 +1,41 @@
+{
+  "name": "web",
+  "private": true,
+  "version": "2.3.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:product-contract": "node --experimental-strip-types --test --test-isolation=none tests/robotStatusPanel.test.ts",
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "lint": "eslint .",
+    "test:cloud-decoder": "node --experimental-strip-types --test tests/cloudDecoderCore.test.ts",
+    "test:camera-transport": "node --experimental-strip-types --test tests/cameraTransport.test.ts",
+    "test:map-navigation": "node --experimental-strip-types --test tests/mapNavigationFlow.test.ts",
+    "test:inspection": "node --experimental-strip-types --test tests/inspectionWorkbench.test.ts",
+    "preview": "vite preview",
+    "smoke:gateway": "node scripts/gateway-smoke.mjs",
+    "smoke:dataflow-ui": "node scripts/dataflow-ui-contract.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "^1.7.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "three": "^0.183.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.4",
+    "@types/node": "^24.12.2",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@types/three": "^0.183.1",
+    "@vitejs/plugin-react": "^6.0.1",
+    "eslint": "^9.39.4",
+    "eslint-plugin-react-hooks": "^7.0.1",
+    "eslint-plugin-react-refresh": "^0.5.2",
+    "globals": "^17.4.0",
+    "typescript": "~6.0.2",
+    "typescript-eslint": "^8.58.0",
+    "vite": "^8.0.4"
+  }
+}

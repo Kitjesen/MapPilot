@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/.." && pwd)"
+source "$script_dir/deploy/python-runtime.sh"
+
+LINGTU_CONFIG_DIR="${LINGTU_CONFIG_DIR:-/opt/lingtu/config}"
+python_env="${LINGTU_PYTHON_ENV:-${LINGTU_CONFIG_DIR}/python.env}"
+if [ -r "${python_env}" ]; then
+    source "${python_env}"
+fi
+
+gateway_env="${LINGTU_GATEWAY_ENV_FILE:-/etc/lingtu/gateway.env}"
+if [ -r "${gateway_env}" ]; then
+    set -a
+    source "${gateway_env}"
+    set +a
+fi
+LINGTU_PYTHON="$(resolve_lingtu_python)"
+export LINGTU_PYTHON
+
+export PYTHONPATH="$repo_root/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$LINGTU_PYTHON" -m lingtu.control "$@"

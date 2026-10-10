@@ -1,0 +1,245 @@
+# ============================================================
+# LingTu .gitignore 鈥?2026-05-31 cleaned
+# ============================================================
+
+# 鈹€鈹€ Third-party reference code (local only, not tracked) 鈹€鈹€
+third_party/
+
+# Build artifacts
+build/
+install/
+log/
+!scripts/build/
+
+# 鈹€鈹€ ROS bag files 鈹€鈹€
+*.bag
+*.db3
+*.mcap
+
+# 鈹€鈹€ Runtime state 鈹€鈹€
+.lingtu/
+.local/
+artifacts/
+!/artifacts/
+/artifacts/*
+!/artifacts/README.md
+logs/
+output/
+MUJOCO_LOG.TXT
+status.out
+.tmp_*
+
+# 鈹€鈹€ Python 鈹€鈹€
+__pycache__/
+*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
+venv/
+env/
+.venv/
+.pytest_cache/
+.pytest-*/
+.pytest_tmp*/
+.ruff_cache/
+.pytest-tmp-map/
+.tmp_pytest/
+.tmp_pytest_clean/
+.tmp/
+.tmp_gateway_tests/
+.lingtu_deploy_tmp/
+pytest_tmp/
+
+# Local agent/test caches and Windows native build outputs
+.omc/
+**/.pytest_cache/
+src/_nav_core*.pyd
+src/libc++.dll
+
+# 鈹€鈹€ C/C++ build artifacts 鈹€鈹€
+*.o
+*.so
+*.pyd
+*.dll
+*.a
+*.dylib
+*.exe
+*.out
+src/nav/core/build/
+src/nav/core/build_nb*/
+src/nav/cpp/build_py/
+src/nav/cpp/build_nb*/
+src/localization/fastlio2/portable/build/
+src/maps/build*/
+!src/maps/cpp/build/
+!src/maps/cpp/build/**
+!src/maps/include/lingtu/maps/build/
+!src/maps/include/lingtu/maps/build/**
+src/localization/slam/cpp/build*/
+src/nav/services/plan/**/build/
+src/nav/services/plan/**/CMakeFiles/
+
+# Accidental root-level CMake/configure output and local diagnostics.
+/ -DCMAKE_BUILD_TYPE=Release/
+/CMakeFiles/
+/Testing/
+/C*Users99563/
+/qos_smoke.txt
+/qos_test_out.txt
+/.codex/visualizations/
+/.codex/*
+!/.codex/config.toml
+/.codex_tmp/
+/.codex-*/
+/tmp/
+/tmp-review-*/
+
+# Third-party calibration sample datasets and rendered paper assets. Keep the
+# calibration source/build files, but do not vendor hundreds of MiB of media.
+/tools/calibration/camera_lidar/livox_camera_calib/pics/
+/tools/calibration/camera_lidar/livox_camera_lidar_calibration/doc_resources/
+
+# Preserve versioned calibration fixtures/placeholders after moving the
+# offline toolbox under tools/. Generic log/ and output/ rules still ignore
+# new workstation results everywhere else.
+!/tools/calibration/camera/output/
+/tools/calibration/camera/output/*
+!/tools/calibration/camera/output/.gitkeep
+!/tools/calibration/imu/output/
+/tools/calibration/imu/output/*
+!/tools/calibration/imu/output/.gitkeep
+!/tools/calibration/lidar_imu/output/
+/tools/calibration/lidar_imu/output/*
+!/tools/calibration/lidar_imu/output/.gitkeep
+!/tools/calibration/lidar_imu/LiDAR_IMU_Init/Log/
+/tools/calibration/lidar_imu/LiDAR_IMU_Init/Log/*
+!/tools/calibration/lidar_imu/LiDAR_IMU_Init/Log/plot.py
+# 鈹€鈹€ Model weights (large binaries 鈥?distribute via release-models.yml) 鈹€鈹€
+*.pt
+*.pth
+*.onnx
+*.engine
+*.bin
+!sim/packages/worlds/factory_park_hf/generated/heightfield_f32.bin
+!sim/packages/controllers/doso/thunder_v4/locomotion/policy/policy_1119.onnx
+!sim/packages/controllers/doso/thunder_v4/locomotion/policy/policy_4998.onnx
+!sim/packages/worlds/factory_park_robot_yard_safety/1.0.0/artifacts/heightfield_f32.bin
+*.hbm
+mobileclip2_b.ts
+
+# 鈹€鈹€ Large data / media files 鈹€鈹€
+assets/media/*.mp4
+*.tar
+*.tar.gz
+*.tgz
+*.pcd
+*.gif
+*.bagol*
+*.part
+
+# 鈹€鈹€ Maps & 3D assets (keep example files) 鈹€鈹€
+maps/*.pcd
+# 鈹€鈹€ IDE / editor / tooling 鈹€鈹€
+.vscode/
+.idea/
+.cursor/
+.agents/*
+!.agents/ue-project-context.md
+*.swp
+*.swo
+*~
+.DS_Store
+
+# 鈹€鈹€ AI agent / OMC state 鈹€鈹€
+**/.omc/
+**/.omx/
+.hermes/
+.qoder/
+.claude/
+CLAUDE.md
+.chat_history
+
+# 鈹€鈹€ Temporary files 鈹€鈹€
+*.tmp
+*.temp
+*.test
+*.log
+*.bak
+
+# 鈹€鈹€ Keys / credentials 鈥?NEVER commit 鈹€鈹€
+keys/
+*.pem
+
+# 鈹€鈹€ Build / dist artifacts 鈹€鈹€
+dist/
+**/target/
+
+# 鈹€鈹€ Flutter client 鈹€鈹€
+client/flutter_monitor/.dart_tool/
+client/flutter_monitor/.flutter-plugins
+client/flutter_monitor/.flutter-plugins-dependencies
+client/flutter_monitor/.packages
+client/flutter_monitor/build/
+client/flutter_monitor/linux/flutter/ephemeral/
+client/flutter_monitor/web/.dart_tool/
+
+# Third-party checkouts
+!third_party/.gitkeep
+!third_party/MANIFEST.md
+
+# third_party build artifacts (explicit for clarity)
+third_party/build/
+third_party/install/
+third_party/deb-cache/
+third_party/sysroot/
+
+# 鈹€鈹€ Generated test/paper output 鈹€鈹€
+paper_figures/
+pipeline_videos/
+functional_test_output/
+test_results/
+!sim/packages/worlds/factory_park_robot_yard_safety/1.0.0/artifacts/
+!sim/packages/worlds/factory_park_robot_yard_safety/1.0.0/artifacts/**
+src/semantic_perception/test_results/
+det_*.jpg
+det_*.png
+
+# 鈹€鈹€ Sim output (videos, benchmarks 鈥?too large for git) 鈹€鈹€
+sim/output/
+
+# 鈹€鈹€ Sim datasets (too large for git) 鈹€鈹€
+sim/evaluation/data/legkilo_all/
+
+# Optional unregistered semantic-map reference clone.
+/research/semantic/dimos/
+
+# Local outputs from the vehicle parking research package. Keep the package
+# source, configuration, and tests; regenerate these result bundles locally.
+/research/parking/sample_results/
+/research/parking/validation/
+
+# 鈹€鈹€ MuJoCo temp XML 鈹€鈹€
+sim/packages/robots/**/tmp*.xml
+
+# 鈹€鈹€ Misc generated 鈹€鈹€
+generate_paper_figures*.py
+.claude/worktrees/
+mobileclip_blt.ts
+src/mobileclip_blt.ts
+src/yoloe-11l-seg.pt
+web/node_modules
+
+# ──────────────────────────────────────────────
+# AI tool caches and ephemeral development artifacts
+# ──────────────────────────────────────────────
+.codex-tmp/
+.codex-temp-*
+.codex-web-vite*.log
+/.pnpm-store/
+CUsers*/
+.mypy_cache/
+/.forest-conditioning-smoke/
+/.tmp-inspection-pytest/
+/.tripo/
+/sim/.promotion-locks/
+/*.obj

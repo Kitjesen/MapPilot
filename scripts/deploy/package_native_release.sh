@@ -1,0 +1,1304 @@
+#!/usr/bin/env bash
+# Assemble a downloadable LingTu native release from already-built artifacts.
+# The default path stages built artifacts under install/ before assembling a
+# temporary package. It never installs or activates services.
+
+set -euo pipefail
+
+SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="${LINGTU_NATIVE_RELEASE_SOURCE_ROOT:-${SCRIPT_ROOT}}"
+INSTALLER_SOURCE="${SCRIPT_ROOT}/scripts/deploy/install_native_release.sh"
+
+NATIVE_EXECUTABLES=(
+  build/livox_sdk2_stream/livox_sdk2_stream
+  build/slam_core/slamd
+  build/slam_core/slamctl
+  build/dds_probe/lingtu_dds_probe
+  build/driver/lingtu_driver
+  build/camera_dds/lingtu_camera_dds
+  build/orbbec_native/orbbec_capture
+  build/gnss_dds/lingtu_gnss_dds
+)
+
+NAV_EXECUTABLES=(
+  navd
+  lingtu_traversability_dds
+  lingtu_explore_dds
+  lingtu_nav_control
+)
+NAV_LIBRARIES=(
+  liblingtu_nav_client.so
+  liblingtu_inspection_evidence_bridge.so
+  liblingtu_inspection.so
+)
+CMU_PATH_PROFILES=(go2 thunder)
+CMU_PATH_FILES=(
+  startPaths.ply
+  pathList.ply
+  paths.ply
+  correspondences.txt
+  search_radius.txt
+)
+RECORDING_EXECUTABLES=(
+  lingtu_recorder
+  lingtu_dds_recorder
+  lingtu_dds_player
+  lingtu_camera_recorder
+  lingtu_camera_player
+)
+
+# mapd is being integrated independently. A checkout that contains its build
+# entrypoint declares the component available, so the release must then carry
+# the complete maps runtime bundle. Clean checkouts without that entrypoint
+# remain valid.
+MAPD_EXECUTABLES=(
+  build/maps/mapd
+  build/maps/lingtu-mapctl
+  build/prune/prune
+)
+MAP_OPT_EXECUTABLES=(
+  build/map_opt/lt_pgo
+)
+
+write_run_fixture() {
+  local kind="$1"
+  local current_path="$2"
+
+  python3 - "${kind}" "${current_path}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+from lingtu.assembly.graph import ProcessSpec, load_runtime_graph
+from lingtu.assembly.graph.loader import product_requirements, resolve_product_variant_spec
+from lingtu.run_plan import CURRENT_RUN_SCHEMA, RunPlan
+
+kind, current_value = sys.argv[1:]
+if kind == "map":
+    product = "map"
+    processes = (ProcessSpec("maps", "systemd", "lt-maps.service", 10, 5, "mode"),)
+elif kind == "transaction":
+    product = "nav"
+    processes = (
+        ProcessSpec("driver", "systemd", "lt-driver.service", 10, 5, "mode"),
+        ProcessSpec("nav", "systemd", "navd.service", 20, 5, "mode"),
+    )
+else:
+    raise SystemExit(f"unknown RunPlan fixture: {kind}")
+
+spec = resolve_product_variant_spec(product, load_runtime_graph().products[product])
+required_topics, required_capabilities = product_requirements(product, spec)
+
+plan = RunPlan.create(
+    product=product,
+    env="real",
+    robot="unitree/go2",
+    process_control="systemd",
+    modules=(),
+    processes=processes,
+    available_processes=processes,
+    stop_before_start=tuple(process.target for process in processes),
+    required_topics=required_topics,
+    required_capabilities=required_capabilities,
+    critical_modules=(),
+    route_contract=None,
+    host_config={},
+    lifecycle={},
+    native_nav={
+        "control_mode": "test",
+        "global_planner": "octoplanner3d",
+        "publish_cmd_vel": False,
+        "check_obstacle": False,
+        "use_traversability_cost": False,
+        "allow_teleop_takeover": False,
+        "teleop_local_planner": False,
+    },
+)
+product_session_id = "product-package-test"
+plan_path = plan.write(Path(current_value).parent / f"plan-{product_session_id}.json")
+Path(current_value).write_text(
+    json.dumps(
+        {
+            "schema_version": CURRENT_RUN_SCHEMA,
+            "product": plan.product,
+            "product_variant": plan.product_variant,
+            "env": plan.env,
+            "run_plan_path": str(plan_path),
+            "committed_at": 0.0,
+            "product_session_id": product_session_id,
+            "map_name": "plant-a" if kind == "transaction" else None,
+        }
+    )
+    + "\n",
+    encoding="utf-8",
+)
+PY
+}
+
+list_checkout_files() {
+  local source_root="$1"
+  local relative
+
+  {
+    git -C "${source_root}" ls-files --cached -z
+    git -C "${source_root}" ls-files \
+      --others --exclude-standard -z -- \
+      src config scripts tools web \
+      pyproject.toml uv.lock VERSION Makefile README.md
+  } \
+    | LC_ALL=C sort -zu \
+    | while IFS= read -r -d '' relative; do
+        if [[ -e "${source_root}/${relative}" || -L "${source_root}/${relative}" ]]; then
+          printf '%s\0' "${relative}"
+        fi
+      done
+}
+
+run_self_test() {
+  local PYTHONPATH="${SCRIPT_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+  local test_root
+  local output_dir
+  local install_prefix
+  local relative
+  local tarball
+  local manifest
+  local key_file
+  local extracted_package
+  local mapd_tarball
+  local tar_listing
+  local mapd_tar_listing
+  local mapd_missing_output
+  local map_opt_missing_output
+  local dashboard_missing_output
+  local preflight_output
+  local unexpected_root_output
+  local fake_control
+  local success_root
+  local stopped_root
+  local stopped_failure_root
+  local failure_root
+  local link_failure_root
+  local fake_ln_dir
+  local fake_mv_dir
+  local real_mv
+  local link_failure_output
+  local header_output
+
+  export PYTHONPATH
+
+  test_root="$(mktemp -d "${TMPDIR:-/tmp}/lingtu-native-release-test.XXXXXX")"
+  output_dir="${test_root}/output"
+  install_prefix="${test_root}/install/linux-aarch64/Release"
+  cleanup_self_test() {
+    if [[ -d "${test_root}" \
+        && "$(basename "${test_root}")" == lingtu-native-release-test.* ]]; then
+      rm -rf -- "${test_root}"
+    fi
+  }
+  trap cleanup_self_test RETURN
+
+  mkdir -p \
+    "${test_root}/source/config" \
+    "${test_root}/source/sim/runtime/qualification" \
+    "${test_root}/source/src/diagnostics/field" \
+    "${test_root}/source/src/localization/fastlio2/config" \
+    "${test_root}/source/src/nav/cpp" \
+    "${test_root}/source/src/nav/inspection" \
+    "${test_root}/source/web/dist/assets" \
+    "${install_prefix}/bin" \
+    "${install_prefix}/etc/lingtu" \
+    "${install_prefix}/lib/extensions/depthengine" \
+    "${install_prefix}/share/lingtu/cmu_paths" \
+    "${install_prefix}/share/lingtu/schemas"
+  printf '0.0.0\n' > "${test_root}/source/VERSION"
+  printf 'native release self-test\n' > "${test_root}/source/config/self-test.txt"
+  printf 'native: true\n' \
+    > "${test_root}/source/src/localization/fastlio2/config/self-test.yaml"
+  printf 'runtime_evidence = True\n' \
+    > "${test_root}/source/src/diagnostics/field/runtime_evidence.py"
+  : > "${test_root}/source/sim/__init__.py"
+  : > "${test_root}/source/sim/runtime/qualification/__init__.py"
+  install -m 0644 \
+    "${SCRIPT_ROOT}/sim/runtime/qualification/visual_acceptance.py" \
+    "${test_root}/source/sim/runtime/qualification/visual_acceptance.py"
+  printf 'internal only\n' > "${test_root}/source/src/nav/cpp/internal.hpp"
+  : > "${test_root}/source/src/nav/inspection/__init__.py"
+  printf 'runtime = True\n' > "${test_root}/source/src/nav/inspection/service.py"
+  printf 'internal only\n' > "${test_root}/source/src/nav/inspection/internal.hpp"
+  printf 'removed before packaging\n' > "${test_root}/source/config/deleted.txt"
+  printf '/web/dist/\n' > "${test_root}/source/.gitignore"
+  printf '<html>Dashboard self-test</html>\n' \
+    > "${test_root}/source/web/dist/index.html"
+  printf 'console.log("dashboard self-test");\n' \
+    > "${test_root}/source/web/dist/assets/self-test.js"
+  git -C "${test_root}/source" init -q
+  git -C "${test_root}/source" add VERSION config sim src .gitignore
+  rm "${test_root}/source/config/deleted.txt"
+  mkdir -p "${test_root}/source/src/message"
+  printf 'CURRENT_CONTRACT = True\n' \
+    > "${test_root}/source/src/message/current_contract.py"
+
+  for relative in "${NATIVE_EXECUTABLES[@]}"; do
+    mkdir -p "$(dirname "${test_root}/source/${relative}")"
+    install -m 0755 /dev/null "${test_root}/source/${relative}"
+    install -m 0755 /dev/null "${install_prefix}/bin/$(basename "${relative}")"
+  done
+  mkdir -p "${test_root}/source/build/orbbec_native/lib/extensions/depthengine"
+  install -m 0644 /dev/null \
+    "${test_root}/source/build/orbbec_native/lib/libOrbbecSDK.so.2"
+  ln -s libOrbbecSDK.so.2 \
+    "${test_root}/source/build/orbbec_native/lib/libOrbbecSDK.so"
+  install -m 0644 /dev/null \
+    "${test_root}/source/build/orbbec_native/lib/extensions/depthengine/libdepthengine.so"
+  install -m 0644 /dev/null "${install_prefix}/lib/libOrbbecSDK.so"
+  install -m 0644 /dev/null \
+    "${install_prefix}/lib/extensions/depthengine/libdepthengine.so"
+  for relative in "${NAV_EXECUTABLES[@]}"; do
+    install -m 0755 /dev/null "${install_prefix}/bin/${relative}"
+  done
+  for relative in "${NAV_LIBRARIES[@]}"; do
+    install -m 0644 /dev/null "${install_prefix}/lib/${relative}"
+  done
+  for profile in "${CMU_PATH_PROFILES[@]}"; do
+    mkdir -p "${install_prefix}/share/lingtu/cmu_paths/${profile}"
+    for relative in "${CMU_PATH_FILES[@]}"; do
+      printf 'fixture\n' \
+        > "${install_prefix}/share/lingtu/cmu_paths/${profile}/${relative}"
+    done
+  done
+  for relative in "${RECORDING_EXECUTABLES[@]}"; do
+    install -m 0755 /dev/null "${install_prefix}/bin/${relative}"
+  done
+  printf 'native release config\n' > "${install_prefix}/etc/lingtu/self-test.txt"
+  printf 'module lingtu {}\n' > "${install_prefix}/share/lingtu/schemas/messages.idl"
+
+  # A map-optimizer build entrypoint makes lt_pgo a required release artifact.
+  # Prove that omission fails before supplying the fixture binary.
+  mkdir -p "${test_root}/source/scripts/build"
+  install -m 0755 /dev/null "${test_root}/source/scripts/build/build_map_opt.sh"
+  if map_opt_missing_output="$(
+    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+      SOURCE_DATE_EPOCH=1704067200 \
+      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-map-opt-missing" 2>&1
+  )"; then
+    echo "packager accepted a map optimizer without lt_pgo" >&2
+    return 1
+  fi
+  grep -Fq \
+    "Standard install prefix is missing executable: ${install_prefix}/bin/lt_pgo" \
+    <<<"${map_opt_missing_output}"
+  install -m 0755 /dev/null "${install_prefix}/bin/lt_pgo"
+
+  key_file=""
+  if python3 -c 'import cryptography' >/dev/null 2>&1; then
+    key_file="${test_root}/test-signing-key.pem"
+    python3 - "${key_file}" <<'PY'
+from pathlib import Path
+import sys
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+
+key = Ed25519PrivateKey.generate()
+Path(sys.argv[1]).write_bytes(
+    key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+)
+PY
+  fi
+
+  mkdir -p "${install_prefix}/include"
+  : > "${install_prefix}/include/internal.hpp"
+  if header_output="$(
+    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+      SOURCE_DATE_EPOCH=1704067200 \
+      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-header" 2>&1
+  )"; then
+    echo "packager accepted a navigation install containing a header" >&2
+    return 1
+  fi
+  grep -Fq 'Native navigation runtime install must not contain C/C++ headers' \
+    <<<"${header_output}"
+  rm -f "${install_prefix}/include/internal.hpp"
+  rmdir "${install_prefix}/include"
+
+  mkdir "${install_prefix}/debug"
+  if unexpected_root_output="$(
+    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+      SOURCE_DATE_EPOCH=1704067200 \
+      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-unexpected-root" 2>&1
+  )"; then
+    echo "packager accepted an unexpected install-prefix root" >&2
+    return 1
+  fi
+  grep -Fq 'Standard install prefix has an unexpected top-level entry' \
+    <<<"${unexpected_root_output}"
+  rmdir "${install_prefix}/debug"
+
+  mv \
+    "${test_root}/source/web/dist/index.html" \
+    "${test_root}/source/web/dist/index.html.missing"
+  if dashboard_missing_output="$(
+    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+      SOURCE_DATE_EPOCH=1704067200 \
+      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-dashboard-missing" 2>&1
+  )"; then
+    echo "packager accepted a release without a built dashboard" >&2
+    return 1
+  fi
+  grep -Fq 'Native release dashboard is missing' \
+    <<<"${dashboard_missing_output}"
+  mv \
+    "${test_root}/source/web/dist/index.html.missing" \
+    "${test_root}/source/web/dist/index.html"
+
+  LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+    LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+    LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+    LINGTU_NATIVE_RELEASE_SIGNING_KEY="${key_file}" \
+    SOURCE_DATE_EPOCH=1704067200 \
+    bash "${BASH_SOURCE[0]}" v0.0.0 "${output_dir}"
+
+  tarball="${output_dir}/lingtu-0.0.0-aarch64-native-release.tar.gz"
+  manifest="${output_dir}/lingtu-0.0.0-aarch64-native-release-manifest.json"
+  test -s "${tarball}"
+  test -s "${manifest}"
+  (
+    cd "${output_dir}"
+    sha256sum -c lingtu-0.0.0-aarch64-native-release.sha256
+  )
+  python3 -m json.tool "${manifest}" >/dev/null
+  python3 - "${manifest}" "${key_file}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert payload["release_format"] == "lingtu.native-release.v1"
+assert payload["artifacts"][0]["filename"].endswith("-native-release.tar.gz")
+assert payload["artifacts"][0]["apply_action"] == "install_script"
+assert payload["artifacts"][0]["install_script"] == "install_nav.sh"
+assert bool(payload["signature"]) == bool(sys.argv[2])
+PY
+  tar_listing="$(tar -tzf "${tarball}")"
+  grep -Fq 'lingtu-0.0.0-aarch64-native-release/metadata.json' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/src/localization/fastlio2/config/self-test.yaml' \
+    <<<"${tar_listing}"
+  grep -Fq 'lingtu-0.0.0-aarch64-native-release/install_nav.sh' \
+    <<<"${tar_listing}"
+  grep -Fq 'lingtu-0.0.0-aarch64-native-release/web/dist/index.html' \
+    <<<"${tar_listing}"
+  grep -Fq 'lingtu-0.0.0-aarch64-native-release/web/dist/assets/self-test.js' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/src/nav/inspection/service.py' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/src/message/current_contract.py' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/src/diagnostics/field/runtime_evidence.py' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/sim/runtime/qualification/visual_acceptance.py' \
+    <<<"${tar_listing}"
+  if grep -Fq 'lingtu-0.0.0-aarch64-native-release/config/deleted.txt' \
+      <<<"${tar_listing}"; then
+    echo "native release contains a deleted tracked source file" >&2
+    return 1
+  fi
+  if grep -Eq 'lingtu-0.0.0-aarch64-native-release/src/nav/cpp/' \
+      <<<"${tar_listing}"; then
+    echo "native release contains the internal navigation C++ tree" >&2
+    return 1
+  fi
+  if grep -Eq 'lingtu-0.0.0-aarch64-native-release/src/nav/inspection/.*\.(c|cc|cpp|cxx|h|hpp)$' \
+      <<<"${tar_listing}"; then
+    echo "native release contains inspection C/C++ sources" >&2
+    return 1
+  fi
+  for relative in "${RECORDING_EXECUTABLES[@]}"; do
+    grep -Fq \
+      "lingtu-0.0.0-aarch64-native-release/build/native-recording/${relative}" \
+      <<<"${tar_listing}"
+  done
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/build/camera_dds/lingtu_camera_dds' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/build/orbbec_native/orbbec_capture' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/build/orbbec_native/lib/libOrbbecSDK.so' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/build/orbbec_native/lib/extensions/depthengine/libdepthengine.so' \
+    <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/build/map_opt/lt_pgo' \
+    <<<"${tar_listing}"
+  if grep -Fq 'lingtu-0.0.0-aarch64-native-release/build/maps/mapd' \
+      <<<"${tar_listing}"; then
+    echo "mapd must not be inferred when its build entrypoint is absent" >&2
+    return 1
+  fi
+  if grep -Fq 'lingtu-0.0.0-aarch64-native-release/build/maps/lingtu-mapctl' \
+      <<<"${tar_listing}"; then
+    echo "lingtu-mapctl must not be inferred when its build entrypoint is absent" >&2
+    return 1
+  fi
+  mkdir -p "${test_root}/extracted"
+  tar -xzf "${tarball}" -C "${test_root}/extracted"
+  extracted_package="${test_root}/extracted/lingtu-0.0.0-aarch64-native-release"
+  (
+    cd "${extracted_package}"
+    PYTHONPATH="${extracted_package}:${extracted_package}/src" \
+      python3 -m sim.runtime.qualification.visual_acceptance --help >/dev/null
+  )
+  for relative in "${RECORDING_EXECUTABLES[@]}"; do
+    test -x "${extracted_package}/build/native-recording/${relative}"
+    grep -Fq \
+      "build/native-recording/${relative}" \
+      "${extracted_package}/config/native-release-sha256.txt"
+  done
+  test -x "${extracted_package}/build/camera_dds/lingtu_camera_dds"
+  test -x "${extracted_package}/build/orbbec_native/orbbec_capture"
+  test -f "${extracted_package}/build/orbbec_native/lib/libOrbbecSDK.so"
+  test -f \
+    "${extracted_package}/build/orbbec_native/lib/extensions/depthengine/libdepthengine.so"
+  test -x "${extracted_package}/build/map_opt/lt_pgo"
+  bash "${extracted_package}/install_nav.sh" \
+    --dry-run \
+    --package-dir "${extracted_package}" \
+    --releases-dir "${test_root}/releases" \
+    --current-link "${test_root}/current" \
+    --state-dir "${test_root}/state"
+
+  # An active Product that owns maps must be rejected before its old release
+  # is stopped or the current symlink changes when mapd is absent.
+  mkdir -p \
+    "${test_root}/old-release/src/lingtu" \
+    "${test_root}/state"
+  : > "${test_root}/old-release/src/lingtu/__init__.py"
+  cat > "${test_root}/old-release/src/lingtu/control.py" <<'PY'
+import os
+from pathlib import Path
+
+Path(os.environ["LINGTU_NATIVE_RELEASE_STOP_SENTINEL"]).write_text("called\n")
+PY
+  write_run_fixture \
+    map \
+    "${test_root}/state/current.json"
+  ln -s "${test_root}/old-release" "${test_root}/current"
+  if preflight_output="$(
+    LINGTU_NATIVE_RELEASE_STOP_SENTINEL="${test_root}/stop-called" \
+      bash "${extracted_package}/install_nav.sh" \
+      --package-dir "${extracted_package}" \
+      --releases-dir "${test_root}/releases" \
+      --current-link "${test_root}/current" \
+      --state-dir "${test_root}/state" 2>&1
+  )"; then
+    echo "installer accepted a maps Product without mapd artifacts" >&2
+    return 1
+  fi
+  grep -Fq \
+    'Active Product requires maps/mapd, but this release lacks mapd artifacts' \
+    <<<"${preflight_output}"
+  test ! -e "${test_root}/stop-called"
+  test "$(readlink -f "${test_root}/current")" = \
+    "$(readlink -f "${test_root}/old-release")"
+  test ! -e "${test_root}/releases/v0.0.0"
+
+  # A checkout that exposes the mapd build entrypoint must produce a complete
+  # maps runtime bundle; missing artifacts are fatal in the normal copy path.
+  mkdir -p "${test_root}/source/scripts/build"
+  install -m 0755 /dev/null "${test_root}/source/scripts/build/build_mapd.sh"
+  git -C "${test_root}/source" add scripts/build/build_mapd.sh
+  install -m 0755 /dev/null "${install_prefix}/bin/mapd"
+  install -m 0755 /dev/null "${install_prefix}/bin/lingtu-mapctl"
+  if mapd_missing_output="$(
+    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+      SOURCE_DATE_EPOCH=1704067200 \
+      bash "${BASH_SOURCE[0]}" v0.0.1 "${test_root}/output-mapd-missing" 2>&1
+  )"; then
+    echo "packager accepted a mapd bundle without prune" >&2
+    return 1
+  fi
+  grep -Fq \
+    "Standard install prefix is missing executable: ${install_prefix}/bin/prune" \
+    <<<"${mapd_missing_output}"
+  install -m 0755 /dev/null "${install_prefix}/bin/prune"
+  LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+    LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+    LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+    SOURCE_DATE_EPOCH=1704067200 \
+    bash "${BASH_SOURCE[0]}" v0.0.1 "${test_root}/output-mapd"
+  mapd_tarball="${test_root}/output-mapd/lingtu-0.0.1-aarch64-native-release.tar.gz"
+  mapd_tar_listing="$(tar -tzf "${mapd_tarball}")"
+  grep -Fq 'lingtu-0.0.1-aarch64-native-release/build/maps/mapd' \
+    <<<"${mapd_tar_listing}"
+  grep -Fq 'lingtu-0.0.1-aarch64-native-release/build/maps/lingtu-mapctl' \
+    <<<"${mapd_tar_listing}"
+  grep -Fq 'lingtu-0.0.1-aarch64-native-release/build/prune/prune' \
+    <<<"${mapd_tar_listing}"
+  grep -Fq 'lingtu-0.0.1-aarch64-native-release/web/dist/index.html' \
+    <<<"${mapd_tar_listing}"
+  grep -Fq 'lingtu-0.0.1-aarch64-native-release/web/dist/assets/self-test.js' \
+    <<<"${mapd_tar_listing}"
+
+  # Exercise the real installer transaction with a fake ProductControl. The
+  # active Product and map must switch from the new tree, or from the restored
+  # old tree after a failed activation.
+  fake_control="${test_root}/fake-product-control"
+  cat > "${fake_control}" <<'FAKE_CONTROL'
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="$1"
+action="$2"
+current_link="$3"
+robot="$4"
+product="$5"
+map_name="$6"
+printf '%s|%s|%s|%s|%s|%s\n' \
+  "$(basename "${repo}")" \
+  "$(basename "$(readlink -f "${current_link}")")" \
+  "${action}" "${robot}" "${product}" "${map_name}" \
+  >> "${LINGTU_FAKE_CONTROL_LOG}"
+if [[ "$(basename "${repo}")" != "old-release" \
+    && "${LINGTU_FAKE_CONTROL_FAIL_NEW:-0}" == "1" ]]; then
+  exit 1
+fi
+FAKE_CONTROL
+  chmod 0755 "${fake_control}"
+
+  # A stopped Product has no current record but can retain a release link.
+  # Upgrading that tree must not start a Product or create runtime state.
+  stopped_root="${test_root}/transaction-stopped"
+  mkdir -p "${stopped_root}/old-release" "${stopped_root}/state"
+  ln -s "${stopped_root}/old-release" "${stopped_root}/current"
+  LINGTU_NATIVE_RELEASE_TEST_ROOT="${test_root}" \
+    LINGTU_NATIVE_RELEASE_TEST_CONTROL="${fake_control}" \
+    LINGTU_FAKE_CONTROL_LOG="${stopped_root}/control.log" \
+    bash "${extracted_package}/install_nav.sh" \
+    --dry-run \
+    --package-dir "${extracted_package}" \
+    --releases-dir "${stopped_root}/releases" \
+    --current-link "${stopped_root}/current" \
+    --state-dir "${stopped_root}/state"
+  test "$(readlink -f "${stopped_root}/current")" = \
+    "$(readlink -f "${stopped_root}/old-release")"
+  test ! -e "${stopped_root}/releases"
+  test ! -e "${stopped_root}/control.log"
+  test ! -e "${stopped_root}/state/current.json"
+  LINGTU_NATIVE_RELEASE_TEST_ROOT="${test_root}" \
+    LINGTU_NATIVE_RELEASE_TEST_CONTROL="${fake_control}" \
+    LINGTU_FAKE_CONTROL_LOG="${stopped_root}/control.log" \
+    bash "${extracted_package}/install_nav.sh" \
+    --package-dir "${extracted_package}" \
+    --releases-dir "${stopped_root}/releases" \
+    --current-link "${stopped_root}/current" \
+    --state-dir "${stopped_root}/state"
+  test "$(readlink -f "${stopped_root}/current")" = \
+    "$(readlink -f "${stopped_root}/releases/v0.0.0")"
+  test ! -e "${stopped_root}/control.log"
+  test ! -e "${stopped_root}/state/current.json"
+
+  success_root="${test_root}/transaction-success"
+  mkdir -p "${success_root}/old-release" "${success_root}/state"
+  ln -s "${success_root}/old-release" "${success_root}/current"
+  write_run_fixture \
+    transaction "${success_root}/state/current.json"
+  LINGTU_NATIVE_RELEASE_TEST_ROOT="${test_root}" \
+    LINGTU_NATIVE_RELEASE_TEST_CONTROL="${fake_control}" \
+    LINGTU_FAKE_CONTROL_LOG="${success_root}/control.log" \
+    bash "${extracted_package}/install_nav.sh" \
+    --package-dir "${extracted_package}" \
+    --releases-dir "${success_root}/releases" \
+    --current-link "${success_root}/current" \
+    --state-dir "${success_root}/state"
+  python3 - "${success_root}/control.log" <<'PY'
+from pathlib import Path
+import sys
+
+assert Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() == [
+    "v0.0.0|v0.0.0|switch|unitree/go2|nav|plant-a",
+]
+PY
+  test "$(readlink -f "${success_root}/current")" = \
+    "$(readlink -f "${success_root}/releases/v0.0.0")"
+
+  failure_root="${test_root}/transaction-failure"
+  mkdir -p "${failure_root}/old-release" "${failure_root}/state"
+  ln -s "${failure_root}/old-release" "${failure_root}/current"
+  write_run_fixture \
+    transaction "${failure_root}/state/current.json"
+  if LINGTU_NATIVE_RELEASE_TEST_ROOT="${test_root}" \
+      LINGTU_NATIVE_RELEASE_TEST_CONTROL="${fake_control}" \
+      LINGTU_FAKE_CONTROL_LOG="${failure_root}/control.log" \
+      LINGTU_FAKE_CONTROL_FAIL_NEW=1 \
+      bash "${extracted_package}/install_nav.sh" \
+      --package-dir "${extracted_package}" \
+      --releases-dir "${failure_root}/releases" \
+      --current-link "${failure_root}/current" \
+      --state-dir "${failure_root}/state"; then
+    echo "installer accepted a failed Product switch" >&2
+    return 1
+  fi
+  python3 - "${failure_root}/control.log" <<'PY'
+from pathlib import Path
+import sys
+
+assert Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() == [
+    "v0.0.0|v0.0.0|switch|unitree/go2|nav|plant-a",
+    "old-release|old-release|switch|unitree/go2|nav|plant-a",
+]
+PY
+  test "$(readlink -f "${failure_root}/current")" = \
+    "$(readlink -f "${failure_root}/old-release")"
+
+  link_failure_root="${test_root}/transaction-link-failure"
+  fake_ln_dir="${test_root}/fake-bin"
+  mkdir -p \
+    "${link_failure_root}/old-release" \
+    "${link_failure_root}/state" \
+    "${fake_ln_dir}"
+  ln -s "${link_failure_root}/old-release" "${link_failure_root}/current"
+  write_run_fixture \
+    transaction \
+    "${link_failure_root}/state/current.json"
+  cat > "${fake_ln_dir}/ln" <<'FAKE_LN'
+#!/usr/bin/env bash
+set -euo pipefail
+
+count=0
+if [[ -s "${LINGTU_FAKE_LN_COUNT}" ]]; then
+  count="$(<"${LINGTU_FAKE_LN_COUNT}")"
+fi
+count=$((count + 1))
+printf '%s\n' "${count}" > "${LINGTU_FAKE_LN_COUNT}"
+if [[ "${count}" -ge 2 ]]; then
+  exit 1
+fi
+exec "${LINGTU_REAL_LN}" "$@"
+FAKE_LN
+  chmod 0755 "${fake_ln_dir}/ln"
+  if link_failure_output="$(
+    PATH="${fake_ln_dir}:${PATH}" \
+      LINGTU_REAL_LN="$(command -v ln)" \
+      LINGTU_FAKE_LN_COUNT="${link_failure_root}/ln-count" \
+      LINGTU_NATIVE_RELEASE_TEST_ROOT="${test_root}" \
+      LINGTU_NATIVE_RELEASE_TEST_CONTROL="${fake_control}" \
+      LINGTU_FAKE_CONTROL_LOG="${link_failure_root}/control.log" \
+      LINGTU_FAKE_CONTROL_FAIL_NEW=1 \
+      bash "${extracted_package}/install_nav.sh" \
+      --package-dir "${extracted_package}" \
+      --releases-dir "${link_failure_root}/releases" \
+      --current-link "${link_failure_root}/current" \
+      --state-dir "${link_failure_root}/state" 2>&1
+  )"; then
+    echo "installer accepted a failed rollback link replacement" >&2
+    return 1
+  fi
+  grep -Fq 'Rollback failed; operator intervention is required' \
+    <<<"${link_failure_output}"
+  python3 - "${link_failure_root}/control.log" <<'PY'
+from pathlib import Path
+import sys
+
+assert Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() == [
+    "v0.0.0|v0.0.0|switch|unitree/go2|nav|plant-a",
+]
+PY
+  test "$(readlink -f "${link_failure_root}/current")" = \
+    "$(readlink -f "${link_failure_root}/releases/v0.0.0")"
+
+  # Link activation failure must also keep a stopped Product stopped.
+  stopped_failure_root="${test_root}/transaction-stopped-link-failure"
+  fake_mv_dir="${test_root}/fake-mv-bin"
+  mkdir -p "${stopped_failure_root}/old-release" "${stopped_failure_root}/state"
+  ln -s "${stopped_failure_root}/old-release" "${stopped_failure_root}/current"
+  mkdir -p "${fake_mv_dir}"
+  cat > "${fake_mv_dir}/mv" <<'FAKE_MV'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$1" == "-Tf" && ! -e "${LINGTU_FAKE_MV_FAILED}" ]]; then
+  "${LINGTU_REAL_MV}" "$@"
+  : > "${LINGTU_FAKE_MV_FAILED}"
+  exit 1
+fi
+exec "${LINGTU_REAL_MV}" "$@"
+FAKE_MV
+  chmod 0755 "${fake_mv_dir}/mv"
+  real_mv="$(command -v mv)"
+  if PATH="${fake_mv_dir}:${PATH}" \
+      LINGTU_REAL_MV="${real_mv}" \
+      LINGTU_FAKE_MV_FAILED="${stopped_failure_root}/mv-failed" \
+      LINGTU_NATIVE_RELEASE_TEST_ROOT="${test_root}" \
+      LINGTU_NATIVE_RELEASE_TEST_CONTROL="${fake_control}" \
+      LINGTU_FAKE_CONTROL_LOG="${stopped_failure_root}/control.log" \
+      bash "${extracted_package}/install_nav.sh" \
+      --package-dir "${extracted_package}" \
+      --releases-dir "${stopped_failure_root}/releases" \
+      --current-link "${stopped_failure_root}/current" \
+      --state-dir "${stopped_failure_root}/state"; then
+    echo "installer accepted a failed stopped-release link activation" >&2
+    return 1
+  fi
+  test "$(readlink -f "${stopped_failure_root}/current")" = \
+    "$(readlink -f "${stopped_failure_root}/old-release")"
+  test -d "${stopped_failure_root}/releases/v0.0.0"
+  test -e "${stopped_failure_root}/mv-failed"
+  test ! -e "${stopped_failure_root}/control.log"
+  test ! -e "${stopped_failure_root}/state/current.json"
+  echo "package_native_release self-test passed"
+}
+
+if [[ "${1:-}" == "--self-test" ]]; then
+  run_self_test
+  exit 0
+fi
+
+VERSION="${1:-}"
+OUTPUT_DIR="${2:-${ROOT}/dist}"
+
+if [[ ! "${VERSION}" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+  echo "Usage: $0 <vMAJOR.MINOR.PATCH> [output-directory]" >&2
+  exit 2
+fi
+
+ARCH_RAW="${LINGTU_NATIVE_RELEASE_ARCH:-$(dpkg --print-architecture 2>/dev/null || uname -m)}"
+case "${ARCH_RAW}" in
+  arm64|aarch64)
+    ARCH="aarch64"
+    ;;
+  amd64|x86_64)
+    ARCH="x86_64"
+    ;;
+  *)
+    echo "Unsupported native release architecture: ${ARCH_RAW}" >&2
+    exit 2
+    ;;
+esac
+
+PLATFORM="${LINGTU_NATIVE_RELEASE_PLATFORM:-linux}"
+if [[ "${PLATFORM}" != linux ]]; then
+  echo "Native OTA packaging supports Linux only; use CMake install for ${PLATFORM}." >&2
+  exit 2
+fi
+BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
+INSTALL_PREFIX="${LINGTU_NATIVE_RELEASE_INSTALL_SOURCE:-${ROOT}/install/${PLATFORM}-${ARCH}/${BUILD_TYPE}}"
+
+for command_name in cmake git install python3 rsync sha256sum tar gzip; do
+  if ! command -v "${command_name}" >/dev/null 2>&1; then
+    echo "Required packaging command is missing: ${command_name}" >&2
+    exit 2
+  fi
+done
+
+VERSION_CLEAN="${VERSION#v}"
+PACKAGE_NAME="lingtu-${VERSION_CLEAN}-${ARCH}-native-release"
+mkdir -p "${OUTPUT_DIR}"
+OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
+
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lingtu-native-release.XXXXXX")"
+cleanup() {
+  if [[ -d "${STAGING_DIR}" \
+      && "$(basename "${STAGING_DIR}")" == lingtu-native-release.* ]]; then
+    rm -rf -- "${STAGING_DIR}"
+  fi
+}
+trap cleanup EXIT
+
+PACKAGE_ROOT="${STAGING_DIR}/${PACKAGE_NAME}"
+mkdir -p "${PACKAGE_ROOT}"
+
+if [[ ! -s "${ROOT}/web/dist/index.html" ]]; then
+  echo "Native release dashboard is missing: build web/dist before packaging" >&2
+  exit 1
+fi
+if [[ ! -d "${ROOT}/web/dist/assets" ]] \
+    || [[ -z "$(find "${ROOT}/web/dist/assets" -type f -print -quit)" ]]; then
+  echo "Native release dashboard assets are missing: build web/dist before packaging" >&2
+  exit 1
+fi
+
+# Mirror the deployable Host tree while omitting development-only and explicit
+# compatibility surfaces. Native Fast-LIO2 only needs its runtime config here;
+# the algorithm implementation is already linked into the packaged binary.
+list_checkout_files "${ROOT}" \
+  | rsync -a \
+  --from0 \
+  --files-from=- \
+  --prune-empty-dirs \
+  --exclude='/.git/' \
+  --exclude='/.github/' \
+  --exclude='/build/' \
+  --exclude='/dist/' \
+  --exclude='/log/' \
+  --exclude='/logs/' \
+  --exclude='/.lingtu/' \
+  --exclude='/.pytest_cache/' \
+  --exclude='/.mypy_cache/' \
+  --exclude='/.ruff_cache/' \
+  --exclude='/**/__pycache__/' \
+  --exclude='*.pyc' \
+  --exclude='/tools/calibration/' \
+  --exclude='/docs/' \
+  --exclude='/integrations/' \
+  --exclude='/launch/' \
+  --exclude='/research/' \
+  --include='/sim/' \
+  --include='/sim/__init__.py' \
+  --include='/sim/runtime/' \
+  --include='/sim/runtime/qualification/***' \
+  --exclude='/sim/***' \
+  --exclude='/tests/' \
+  --exclude='/third_party/' \
+  --exclude='/docker/' \
+  --exclude='/docker-compose.yml' \
+  --exclude='/docker-compose.dev.yml' \
+  --include='/src/' \
+  --include='/src/localization/' \
+  --include='/src/localization/fastlio2/' \
+  --include='/src/localization/fastlio2/config/***' \
+  --exclude='/src/localization/fastlio2/***' \
+  --exclude='/src/localization/localizer/***' \
+  --exclude='/src/nav/cpp/***' \
+  --exclude='/src/nav/inspection/*.c' \
+  --exclude='/src/nav/inspection/*.cc' \
+  --exclude='/src/nav/inspection/*.cpp' \
+  --exclude='/src/nav/inspection/*.cxx' \
+  --exclude='/src/nav/inspection/*.h' \
+  --exclude='/src/nav/inspection/*.hpp' \
+  --exclude='/src/nav/inspection/CMakeLists.txt' \
+  --exclude='/src/nav/inspection/README.md' \
+  --exclude='/scripts/deploy/s100p/***' \
+  "${ROOT}/" "${PACKAGE_ROOT}/"
+
+# The Gateway serves this built dashboard, which is ignored by Git.
+mkdir -p "${PACKAGE_ROOT}/web/dist"
+rsync -a "${ROOT}/web/dist/" "${PACKAGE_ROOT}/web/dist/"
+
+if [[ -e "${PACKAGE_ROOT}/src/nav/cpp" ]]; then
+  echo "Native release must not contain internal source: src/nav/cpp" >&2
+  exit 1
+fi
+if find "${PACKAGE_ROOT}/src/nav/inspection" -type f \
+    \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
+       -o -name '*.h' -o -name '*.hpp' -o -name CMakeLists.txt \) \
+    -print -quit | grep -q .; then
+  echo "Native release must not contain inspection C/C++ sources" >&2
+  exit 1
+fi
+
+reset_install_directory() {
+  local directory="$1"
+  mkdir -p "${directory}"
+  find "${directory}" -mindepth 1 -delete
+}
+
+install_cmake_tree() {
+  local build_directory="$1"
+  if [[ ! -f "${build_directory}/cmake_install.cmake" ]]; then
+    echo "Native CMake build tree is not installable: ${build_directory}" >&2
+    exit 1
+  fi
+  cmake --install "${build_directory}" \
+    --prefix "${INSTALL_PREFIX}" \
+    --component lingtu_runtime
+}
+
+prepare_default_install_prefix() {
+  if [[ "${INSTALL_PREFIX}" != "${ROOT}/install/"* ]]; then
+    echo "Default native install prefix must stay under ${ROOT}/install" >&2
+    exit 1
+  fi
+  for directory in bin lib etc share; do
+    reset_install_directory "${INSTALL_PREFIX}/${directory}"
+  done
+
+  for component in \
+    livox_sdk2_stream \
+    slam_core \
+    camera_dds \
+    gnss_dds \
+    nav_endpoint \
+    driver \
+    native-recording; do
+    install_cmake_tree "${ROOT}/build/${component}"
+  done
+  cmake --install "${ROOT}/build/nav_endpoint" \
+    --prefix "${INSTALL_PREFIX}" \
+    --component cmu_paths
+  if git -C "${ROOT}" ls-files --error-unmatch -- \
+      scripts/build/build_mapd.sh >/dev/null 2>&1; then
+    install_cmake_tree "${ROOT}/build/maps"
+    install_cmake_tree "${ROOT}/build/prune"
+    install_cmake_tree "${ROOT}/build/octoplanner3d_headless"
+  fi
+  if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
+    install_cmake_tree "${ROOT}/build/map_opt"
+  fi
+
+  install -m 0755 \
+    "${ROOT}/build/dds_probe/lingtu_dds_probe" \
+    "${INSTALL_PREFIX}/bin/lingtu_dds_probe"
+  install -m 0755 \
+    "${ROOT}/build/orbbec_native/orbbec_capture" \
+    "${INSTALL_PREFIX}/bin/orbbec_capture"
+  rsync -aL \
+    "${ROOT}/build/orbbec_native/lib/" \
+    "${INSTALL_PREFIX}/lib/"
+  if [[ -x "${ROOT}/build/realsense_native/realsense_capture" ]]; then
+    install -m 0755 "${ROOT}/build/realsense_native/realsense_capture" \
+      "${INSTALL_PREFIX}/bin/realsense_capture"
+  fi
+  rsync -a --delete "${ROOT}/config/" "${INSTALL_PREFIX}/etc/lingtu/"
+  mkdir -p "${INSTALL_PREFIX}/share/lingtu/schemas"
+  rsync -a \
+    "${ROOT}/src/message/idl/" \
+    "${INSTALL_PREFIX}/share/lingtu/schemas/"
+}
+
+if [[ -z "${LINGTU_NATIVE_RELEASE_INSTALL_SOURCE:-}" ]]; then
+  prepare_default_install_prefix
+fi
+
+if find "${INSTALL_PREFIX}" -type f \( -name '*.h' -o -name '*.hpp' \) \
+    -print -quit | grep -q .; then
+  echo "Native navigation runtime install must not contain C/C++ headers" >&2
+  exit 1
+fi
+unexpected_install_root="$(
+  find "${INSTALL_PREFIX}" -mindepth 1 -maxdepth 1 \
+    ! -name bin ! -name lib ! -name etc ! -name share -print -quit
+)"
+if [[ -n "${unexpected_install_root}" ]]; then
+  echo "Standard install prefix has an unexpected top-level entry: ${unexpected_install_root}" >&2
+  exit 1
+fi
+
+require_install_executable() {
+  local name="$1"
+  if [[ ! -x "${INSTALL_PREFIX}/bin/${name}" ]]; then
+    echo "Standard install prefix is missing executable: ${INSTALL_PREFIX}/bin/${name}" >&2
+    exit 1
+  fi
+}
+
+require_install_library() {
+  local name="$1"
+  if [[ ! -f "${INSTALL_PREFIX}/lib/${name}" ]]; then
+    echo "Standard install prefix is missing library: ${INSTALL_PREFIX}/lib/${name}" >&2
+    exit 1
+  fi
+}
+
+for relative in "${NATIVE_EXECUTABLES[@]}"; do
+  require_install_executable "$(basename "${relative}")"
+done
+for relative in "${NAV_EXECUTABLES[@]}"; do
+  require_install_executable "${relative}"
+done
+for relative in "${NAV_LIBRARIES[@]}"; do
+  require_install_library "${relative}"
+done
+require_install_library libOrbbecSDK.so
+if [[ ! -s "${INSTALL_PREFIX}/share/lingtu/schemas/messages.idl" ]]; then
+  echo "Standard install prefix is missing the native DDS schema" >&2
+  exit 1
+fi
+if [[ ! -d "${INSTALL_PREFIX}/lib/extensions/depthengine" ]] \
+    || [[ -z "$(find "${INSTALL_PREFIX}/lib/extensions/depthengine" -type f -print -quit)" ]]; then
+  echo "Standard install prefix is missing Orbbec depthengine" >&2
+  exit 1
+fi
+for profile in "${CMU_PATH_PROFILES[@]}"; do
+  for relative in "${CMU_PATH_FILES[@]}"; do
+    if [[ ! -s "${INSTALL_PREFIX}/share/lingtu/cmu_paths/${profile}/${relative}" ]]; then
+      echo "Native navigation install is missing CMU ${profile} asset: ${relative}" >&2
+      exit 1
+    fi
+  done
+done
+for relative in "${RECORDING_EXECUTABLES[@]}"; do
+  require_install_executable "${relative}"
+done
+
+if git -C "${ROOT}" ls-files --error-unmatch -- \
+    scripts/build/build_mapd.sh >/dev/null 2>&1; then
+  for relative in "${MAPD_EXECUTABLES[@]}"; do
+    require_install_executable "$(basename "${relative}")"
+  done
+fi
+if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
+  for relative in "${MAP_OPT_EXECUTABLES[@]}"; do
+    require_install_executable "$(basename "${relative}")"
+  done
+fi
+
+for directory in bin lib etc share; do
+  if [[ -d "${INSTALL_PREFIX}/${directory}" ]]; then
+    rsync -aL "${INSTALL_PREFIX}/${directory}/" "${PACKAGE_ROOT}/${directory}/"
+  fi
+done
+
+copy_legacy_file() {
+  local source="$1"
+  local relative="$2"
+  local mode="$3"
+  mkdir -p "$(dirname "${PACKAGE_ROOT}/${relative}")"
+  install -m "${mode}" "${source}" "${PACKAGE_ROOT}/${relative}"
+}
+
+stage_legacy_build_layout() {
+  local relative
+  for relative in "${NATIVE_EXECUTABLES[@]}"; do
+    copy_legacy_file \
+      "${INSTALL_PREFIX}/bin/$(basename "${relative}")" \
+      "${relative}" 0755
+  done
+  for relative in "${NAV_EXECUTABLES[@]}"; do
+    copy_legacy_file \
+      "${INSTALL_PREFIX}/bin/${relative}" \
+      "build/nav_endpoint/${relative}" 0755
+  done
+  copy_legacy_file \
+    "${INSTALL_PREFIX}/lib/liblingtu_nav_client.so" \
+    "build/nav_endpoint/liblingtu_nav_client.so" 0644
+  copy_legacy_file \
+    "${INSTALL_PREFIX}/lib/liblingtu_inspection_evidence_bridge.so" \
+    "build/nav_endpoint/liblingtu_inspection_evidence_bridge.so" 0644
+  copy_legacy_file \
+    "${INSTALL_PREFIX}/lib/liblingtu_inspection.so" \
+    "build/nav_endpoint/inspection/liblingtu_inspection.so" 0644
+  rsync -aL \
+    "${INSTALL_PREFIX}/share/lingtu/cmu_paths/" \
+    "${PACKAGE_ROOT}/build/nav_endpoint/cmu_paths/"
+  for relative in "${RECORDING_EXECUTABLES[@]}"; do
+    copy_legacy_file \
+      "${INSTALL_PREFIX}/bin/${relative}" \
+      "build/native-recording/${relative}" 0755
+  done
+  if git -C "${ROOT}" ls-files --error-unmatch -- \
+      scripts/build/build_mapd.sh >/dev/null 2>&1; then
+    for relative in "${MAPD_EXECUTABLES[@]}"; do
+      copy_legacy_file \
+        "${INSTALL_PREFIX}/bin/$(basename "${relative}")" \
+        "${relative}" 0755
+    done
+  fi
+  if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
+    for relative in "${MAP_OPT_EXECUTABLES[@]}"; do
+      copy_legacy_file \
+        "${INSTALL_PREFIX}/bin/$(basename "${relative}")" \
+        "${relative}" 0755
+    done
+  fi
+  mkdir -p "${PACKAGE_ROOT}/build/orbbec_native/lib"
+  cp -aL "${INSTALL_PREFIX}/lib"/libOrbbecSDK.so* \
+    "${PACKAGE_ROOT}/build/orbbec_native/lib/"
+  rsync -aL \
+    "${INSTALL_PREFIX}/lib/extensions/" \
+    "${PACKAGE_ROOT}/build/orbbec_native/lib/extensions/"
+}
+
+# Phase 1 rollback compatibility. Remove this legacy copy after the rollback
+# horizon once every installed unit resolves release-owned bin/lib paths.
+stage_legacy_build_layout
+
+if [[ ! -f "${INSTALLER_SOURCE}" ]]; then
+  echo "Native release installer source is missing: ${INSTALLER_SOURCE}" >&2
+  exit 1
+fi
+install -m 0755 "${INSTALLER_SOURCE}" "${PACKAGE_ROOT}/install_nav.sh"
+
+mkdir -p "${PACKAGE_ROOT}/config"
+(
+  cd "${PACKAGE_ROOT}"
+  find bin lib etc share build -type f -print0 \
+    | LC_ALL=C sort -z \
+    | xargs -0 sha256sum
+) > "${PACKAGE_ROOT}/config/native-release-sha256.txt"
+
+GIT_COMMIT="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
+BUILD_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT}" show -s --format=%ct HEAD 2>/dev/null || date +%s)}"
+BUILD_TIME="$(python3 - "${BUILD_EPOCH}" <<'PY'
+from datetime import datetime, timezone
+import sys
+
+print(datetime.fromtimestamp(int(sys.argv[1]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+PY
+)"
+
+python3 - \
+  "${PACKAGE_ROOT}/metadata.json" \
+  "${VERSION}" \
+  "${ARCH}" \
+  "${GIT_COMMIT}" \
+  "${BUILD_TIME}" \
+  "${PACKAGE_ROOT}/config/native-release-sha256.txt" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+output, version, arch, commit, build_time, checksum_path = sys.argv[1:]
+artifacts = []
+for line in Path(checksum_path).read_text(encoding="utf-8").splitlines():
+    digest, relative = line.split(maxsplit=1)
+    artifacts.append({"path": relative, "sha256": digest})
+
+payload = {
+    "schema_version": "lingtu.native-release.v1",
+    "version": version,
+    "architecture": arch,
+    "git_commit": commit,
+    "build_time": build_time,
+    "data_plane": "native_typed_dds",
+    "artifacts": artifacts,
+}
+Path(output).write_text(
+    json.dumps(payload, indent=2, sort_keys=True) + "\n",
+    encoding="utf-8",
+)
+PY
+
+TARBALL="${OUTPUT_DIR}/${PACKAGE_NAME}.tar.gz"
+SHA_FILE="${OUTPUT_DIR}/${PACKAGE_NAME}.sha256"
+MANIFEST="${OUTPUT_DIR}/${PACKAGE_NAME}-manifest.json"
+SYSTEM_MANIFEST="${OUTPUT_DIR}/${PACKAGE_NAME}-system-manifest.json"
+
+tar \
+  --sort=name \
+  --mtime="@${BUILD_EPOCH}" \
+  --owner=0 \
+  --group=0 \
+  --numeric-owner \
+  -C "${STAGING_DIR}" \
+  -cf - "${PACKAGE_NAME}" \
+  | gzip -n -9 > "${TARBALL}"
+
+TARBALL_SHA="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+printf '%s  %s\n' "${TARBALL_SHA}" "$(basename "${TARBALL}")" > "${SHA_FILE}"
+
+python3 - \
+  "${MANIFEST}" \
+  "${SYSTEM_MANIFEST}" \
+  "${TARBALL}" \
+  "${TARBALL_SHA}" \
+  "${VERSION}" \
+  "${ARCH}" \
+  "${GIT_COMMIT}" \
+  "${BUILD_TIME}" \
+  "${LINGTU_NATIVE_RELEASE_SIGNING_KEY:-}" \
+  "${LINGTU_NATIVE_RELEASE_KEY_ID:-ota-signing-key-01}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+(
+    manifest_path,
+    system_manifest_path,
+    tarball_path,
+    tarball_sha,
+    version,
+    arch,
+    commit,
+    build_time,
+    signing_key,
+    key_id,
+) = sys.argv[1:]
+
+tarball = Path(tarball_path)
+artifact = {
+    "name": "lingtu-native-release",
+    "category": "package",
+    "version": version[1:],
+    "filename": tarball.name,
+    "sha256": tarball_sha,
+    "size_bytes": tarball.stat().st_size,
+    "target_path": f"/opt/lingtu/releases/{version}",
+    "target_board": "nav",
+    "hw_compat": ["s100p", arch],
+    "apply_action": "install_script",
+    "install_script": "install_nav.sh",
+    "requires_reboot": False,
+    "min_battery_percent": 30,
+    "changelog": "LingTu native typed-DDS runtime release",
+    "rollback_safe": True,
+    "safety_level": "cold",
+    "owner_module": "system",
+    "dependencies": [],
+}
+manifest = {
+    "schema_version": "2",
+    "release_version": version,
+    "release_date": build_time,
+    "channel": "stable",
+    "min_system_version": "1.0.0",
+    "signature": "",
+    "public_key_id": key_id,
+    "release_format": "lingtu.native-release.v1",
+    "git_commit": commit,
+    "artifacts": [artifact],
+}
+
+if signing_key:
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    except ImportError as exc:
+        raise SystemExit("cryptography is required when a signing key is supplied") from exc
+
+    key = load_pem_private_key(Path(signing_key).read_bytes(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise SystemExit("native release signing key must be Ed25519")
+    unsigned = dict(manifest)
+    unsigned.pop("signature", None)
+    canonical = json.dumps(
+        unsigned,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    manifest["signature"] = key.sign(canonical.encode("utf-8")).hex()
+
+Path(manifest_path).write_text(
+    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+    encoding="utf-8",
+)
+
+system_manifest = {
+    "system_version": version[1:],
+    "build_time": build_time,
+    "release_format": "lingtu.native-release.v1",
+    "components": {
+        "lingtu-native-release": {
+            "version": version[1:],
+            "git_commit": commit,
+            "sha256": tarball_sha,
+        }
+    },
+}
+Path(system_manifest_path).write_text(
+    json.dumps(system_manifest, indent=2, ensure_ascii=False) + "\n",
+    encoding="utf-8",
+)
+PY
+
+echo "Native release package: ${TARBALL}"
+echo "Native release manifest: ${MANIFEST}"
+echo "Native release system manifest: ${SYSTEM_MANIFEST}"

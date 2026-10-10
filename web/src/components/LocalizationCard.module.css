@@ -1,0 +1,216 @@
+/* LocalizationCard — minimal card with 3 tabs (SLAM / GNSS / Fusion).
+ *
+ * Single-accent policy: only the live status dot ever uses --accent colour.
+ * Everything else is neutral grey/white on the standard glass panel.
+ */
+
+.card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--glass-hi);
+  backdrop-filter: blur(40px) saturate(120%);
+  -webkit-backdrop-filter: blur(40px) saturate(120%);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  overflow: hidden;
+}
+
+/* ─── Tabs ────────────────────────────────────────────────────────── */
+/* z-index 10 keeps the tabs above sibling overlays so they stay clickable. */
+.tabs {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  padding: 0 var(--s-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.tab,
+.tabActive {
+  pointer-events: auto;
+}
+
+.tab,
+.tabActive {
+  flex: 1;
+  padding: 10px 8px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid transparent;
+  margin-bottom: -1px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out);
+}
+
+.tab:hover {
+  color: var(--text-dim);
+}
+
+.tabActive {
+  color: var(--text);
+  border-bottom-color: var(--text);
+  font-weight: 600;
+}
+
+/* ─── Body ────────────────────────────────────────────────────────── */
+.body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: var(--s-4);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* ─── Header ──────────────────────────────────────────────────────── */
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--s-3);
+}
+
+.title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--t-overline-size, 11px);
+  font-weight: var(--t-overline-weight, 600);
+  letter-spacing: var(--t-overline-track, 0.08em);
+  text-transform: uppercase;
+  color: var(--t-overline-color, var(--text-dim));
+}
+
+.dot,
+.dotLive {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dot {
+  background: var(--text-faint);
+}
+
+.dotLive {
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent-glow);
+}
+
+.status {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 9px;
+  border-radius: var(--r-full);
+  background: var(--glass-lo);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.details { margin-top: 12px; }
+.details summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; list-style: none; cursor: pointer; font-size: 12px; color: var(--text-dim); transition: color 150ms ease; }
+.details summary::-webkit-details-marker { display: none; }
+.details summary:hover { color: var(--text); }
+.details summary svg { transition: transform 150ms ease; }
+.details[open] summary svg { transform: rotate(180deg); }
+.details .grid { margin-top: 8px; }
+.details summary:focus-visible, .tabs button:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+
+/* ─── Field grid ──────────────────────────────────────────────────── */
+/* grid hugs its content — no flex-grow, so extra widget height stays as
+ * natural card padding instead of big empty boxes beneath the last row. */
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  align-content: start;
+  flex-shrink: 0;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  background: var(--glass-hi);
+}
+
+.fieldLabel {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-faint);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.fieldValue {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.fieldValueDim {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-dim);
+  line-height: 1.2;
+}
+
+.fieldUnit {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-faint);
+  margin-left: 2px;
+}
+
+/* ─── Empty state ─────────────────────────────────────────────────── */
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 1;
+  text-align: center;
+}
+
+.emptyText {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.emptyHint {
+  font-size: 11px;
+  color: var(--text-faint);
+  line-height: 1.55;
+}
+
+.emptyHint code {
+  font-family: var(--font-mono);
+  padding: 1px 6px;
+  background: var(--glass-lo);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-dim);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab, .tabActive, .details summary, .details summary svg { transition: none; }
+}
