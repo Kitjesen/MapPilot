@@ -2620,6 +2620,7 @@
 .taskPanelSlot { position: absolute; left: 12px; bottom: 12px; width: min(360px, calc(100% - 24px)); max-height: calc(100% - 100px); overflow: auto; z-index: 11; }
 .taskPanelSlot[hidden], .taskPanelSlot:empty { display: none; }
 .singleGoalPanel .goalMiddle { grid-template-columns: minmax(0, 1fr) auto; }
+.singleGoalPanel .goalConfirmHeader { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; }
 .singleGoalPanel .goalSettings { grid-column: 2; }
 .singleGoalPanel .goalSettings[open] { grid-column: 1 / -1; }
 @media (max-width: 640px) { .mapTools { top: 8px; right: 8px; gap: 5px; } .cameraToggle { width: 40px; min-width: 40px; } }

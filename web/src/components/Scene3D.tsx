@@ -13,6 +13,7 @@ import { createMappingObservationLayer } from './scene3d/layers/mappingObservati
 import { useRef, useEffect, forwardRef, useImperativeHandle } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { pickNavigationPoint, type GoalPickMode } from './scene3d/goalPicking.ts'
 import type { PathPoint, SceneGraphEvent, NavigationDdsSnapshotResponse } from '../types'
 import type { BinaryCloud } from '../hooks/useBinaryCloud'
 import {
@@ -94,6 +95,7 @@ interface Scene3DProps {
   cloudColorMode?: 'height' | 'neutral'
   pointSize:    number
   onPendingGoal?: (x: number, y: number, z?: number) => void
+  goalPickMode?: GoalPickMode
   onRelocalize?: (x: number, y: number) => void
   pendingGoal?:  { x: number; y: number; z?: number } | null
   pendingGoalRadius?: number
@@ -148,7 +150,7 @@ function createPoseMarker(): THREE.Group {
 }
 
 export const Scene3D = forwardRef<Scene3DHandle, Scene3DProps>(function Scene3D(
-  { cloud, scanCloud, savedMapFlat, savedMapFrameId, savedMapEpoch, savedMapVisible = true, mappingObservation, mappingObservationVisible = false, scanVisible = true, elevationState, nativeTraversabilityState, sceneGraph, robotX, robotY, robotZ = 0, orientation, poseStampS, poseEpoch, robotModel, jointTelemetry, followRobot = false, robotValid, yaw, trail, path, localPath, localPlannerSnapshot, safetyEnvelope, safetyView = 'slice', layers, pointSize, cloudColorMode = 'height', onPendingGoal, onRelocalize, pendingGoal, pendingGoalRadius = 0.25, pendingGoalLabel = '待确认目标', previewPath, routeDraftPoints = [] },
+  { cloud, scanCloud, savedMapFlat, savedMapFrameId, savedMapEpoch, savedMapVisible = true, mappingObservation, mappingObservationVisible = false, scanVisible = true, elevationState, nativeTraversabilityState, sceneGraph, robotX, robotY, robotZ = 0, orientation, poseStampS, poseEpoch, robotModel, jointTelemetry, followRobot = false, robotValid, yaw, trail, path, localPath, localPlannerSnapshot, safetyEnvelope, safetyView = 'slice', layers, pointSize, cloudColorMode = 'height', onPendingGoal, goalPickMode = 'plane', onRelocalize, pendingGoal, pendingGoalRadius = 0.25, pendingGoalLabel = '待确认目标', previewPath, routeDraftPoints = [] },
   ref,
 ) {
   const mountRef   = useRef<HTMLDivElement>(null)
@@ -841,15 +843,16 @@ export const Scene3D = forwardRef<Scene3DHandle, Scene3DProps>(function Scene3D(
   }, [sceneGraph])
 
   // ── Click vs drag detection ────────────────────────────────────
-  const mouseDownPos = useRef<{ x: number; y: number; shift: boolean } | null>(null)
+  const mouseDownPos = useRef<{ x: number; y: number; shift: boolean; alt: boolean } | null>(null)
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    mouseDownPos.current = { x: e.clientX, y: e.clientY, shift: e.shiftKey }
+    mouseDownPos.current = { x: e.clientX, y: e.clientY, shift: e.shiftKey, alt: e.altKey }
   }
 
   const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!onPendingGoal && !onRelocalize) return
     const down = mouseDownPos.current
+    mouseDownPos.current = null
     if (!down) return
     const dx = e.clientX - down.x
     const dy = e.clientY - down.y
@@ -858,8 +861,7 @@ export const Scene3D = forwardRef<Scene3DHandle, Scene3DProps>(function Scene3D(
 
     const renderer = rendererRef.current
     const camera   = cameraRef.current
-    const floor    = floorRef.current
-    if (!renderer || !camera || !floor) return
+    if (!renderer || !camera) return
 
     const rect = renderer.domElement.getBoundingClientRect()
     const ndc  = new THREE.Vector2(
@@ -867,24 +869,18 @@ export const Scene3D = forwardRef<Scene3DHandle, Scene3DProps>(function Scene3D(
       -((e.clientY - rect.top) / rect.height) * 2 + 1,
     )
     raycaster.current.setFromCamera(ndc, camera)
-    // Prefer a visible 3D point before falling back to the reference plane.
-    // This keeps a clicked map surface at its measured height instead of
-    // projecting every target onto the robot's current Z plane.
-    const pickingZ = mappingObservationVisible ? observationDisplayZ : undefined
+    // Ordinary navigation clicks use the current body-height plane. Selecting
+    // a 3D surface is explicit, so ceiling/wall returns cannot change it by accident.
+    const shiftDown = down.shift || e.shiftKey
+    const pickingZ = mappingObservationVisible ? observationDisplayZ ?? robotZ : robotZ
+    const mode = mappingObservationVisible ? 'plane'
+      : shiftDown || down.alt || e.altKey ? 'surface' : goalPickMode
     const pickableClouds = mappingObservationVisible ? [] : [savedMapRef.current, liveCloudRef.current, scanCloudRef.current]
       .filter((object): object is THREE.Points => Boolean(object?.visible))
-    raycaster.current.params.Points = { threshold: 0.1 }
-    const cloudHit = pickableClouds.length > 0
-      ? raycaster.current.intersectObjects(pickableClouds, false)[0]
-      : undefined
-    const p = cloudHit?.point ?? (pickingZ !== undefined
-      ? raycaster.current.ray.intersectPlane(
-        new THREE.Plane(new THREE.Vector3(0, 1, 0), -pickingZ), new THREE.Vector3())
-      : raycaster.current.intersectObject(floor)[0]?.point)
+    const p = pickNavigationPoint(raycaster.current, pickableClouds, pickingZ, mode)
     if (p) {
       const [wx, wy, wz] = threeToLingtu([p.x, p.y, p.z])
       // Shift+click → relocalize (set initial pose); plain click → goal
-      const shiftDown = (down.shift || e.shiftKey)
       if (shiftDown && onRelocalize) {
         onRelocalize(wx, wy)
       } else {

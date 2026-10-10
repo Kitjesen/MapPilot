@@ -399,6 +399,7 @@ function SceneViewComponent({
   const [goalPreviewError, setGoalPreviewError] = useState<string | null>(null)
   const goalPreviewRequest = useRef(0)
   const [navigationSelectionMode, setNavigationSelectionMode] = useState<NavigationSelectionMode>('single')
+  const [goalPickMode, setGoalPickMode] = useState<'plane' | 'surface'>('plane')
   const [routeDraft, setRouteDraft] = useState<RouteDraft>(EMPTY_ROUTE_DRAFT)
   const [savedDraftRoute, setSavedDraftRoute] = useState<{ signature: string; id: string; revision: number } | null>(null)
   const [routeStartIntent, setRouteStartIntent] = useState<RouteStartIntent | null>(null)
@@ -1028,7 +1029,7 @@ function SceneViewComponent({
       return
     }
     if (typeof selectedZ !== 'number' || !Number.isFinite(selectedZ)) {
-      showToast('请在三维地图表面选择点位，以保留真实高度', 'error')
+      showToast('等待有效的目标高度，请确认定位已更新', 'error')
       return
     }
     setRouteDraft(current => appendRouteDraftPoint(current, routeDraftIdentity, {
@@ -1797,6 +1798,21 @@ function SceneViewComponent({
   </>
 
   const sceneDockControls = <>
+    {!observe && !isMappingSession && <details className={styles.mappingDisplayMenu} name="lingtu-menu">
+      <summary aria-label="选点方式" title="同层按当前机身高度选点；三维表面保留点击位置的高度">
+        <Target size={15} /><span>{goalPickMode === 'plane' ? '同层选点' : '三维表面'}</span>
+      </summary>
+      <div className={styles.mappingDisplayOptions} onClick={event => {
+        if ((event.target as HTMLElement).closest('button')) event.currentTarget.parentElement?.removeAttribute('open')
+      }}>
+        <button type="button" className={goalPickMode === 'plane' ? styles.toolbarBtnSelected : styles.toolbarBtn}
+          aria-pressed={goalPickMode === 'plane'} title="在当前机身高度的水平面上选择目标位置"
+          onClick={() => setGoalPickMode('plane')}>同层</button>
+        <button type="button" className={goalPickMode === 'surface' ? styles.toolbarBtnSelected : styles.toolbarBtn}
+          aria-pressed={goalPickMode === 'surface'} title="保留点击点云表面的三维高度；也可按住 Alt 点击"
+          onClick={() => setGoalPickMode('surface')}>三维表面</button>
+      </div>
+    </details>}
     {!observe && !isMappingSession && <button className={styles.toolbarBtnPrimary}
       disabled={!productSwitchAllowed} title={productSwitchReason || '停止当前任务并开始建图'}
       onClick={onStartMapping}><MapPinned size={15} /><span>开始建图</span></button>}
@@ -2290,6 +2306,7 @@ function SceneViewComponent({
             {(isMappingSession || activeMapName) && <div className={styles.canvasIdentity} aria-label="当前地图与环境">
               <strong>{isMappingSession ? '建图' : activeMapName}</strong>
               <span>{observe ? '只读' : session?.env === 'sim' ? '仿真' : '实时'}</span>
+              {!isMappingSession && !observe && goalPickMode === 'surface' && <span>三维表面选点</span>}
             </div>}
             <div className={styles.canvasControls}>
             {!observe && (currentProduct === 'teleop' || currentProduct === 'teleop_avoid' || currentProduct === 'map') && teleopMode && !drawerOpen && (
@@ -2467,6 +2484,7 @@ function SceneViewComponent({
                 ? canProbeMapping ? (x, y) => setMappingProbe({ x, y, epoch: poseEpoch }) : undefined
                 : observe || goalSendPending || routeTaskOpen ? undefined
                   : navigationSelectionMode === 'route' ? handleRouteDraftPoint : selectPendingGoal}
+              goalPickMode={goalPickMode}
               onRelocalize={!isMappingSession && !observe && workspaceTool === 'localization' && drawerOpen ? handleSceneRelocalize : undefined}
               pendingGoal={isMappingSession ? currentMappingProbe && { ...currentMappingProbe,
                 z: mappingObservation.status === 'ready' ? mappingObservation.layer.origin[2] : 0 }
@@ -2607,6 +2625,9 @@ function SceneViewComponent({
               <div className={`${styles.goalConfirmPanel} ${styles.singleGoalPanel}`} aria-label="导航目标" onPointerDown={event => event.stopPropagation()}>
                 <div className={styles.goalConfirmHeader}>
                   <span className={styles.goalConfirmLabel}>导航目标</span>
+                  <span className={styles.goalHeight}>
+                    {typeof pendingGoal.z === 'number' ? `高度 ${pendingGoal.z.toFixed(2)} m` : '请输入目标高度'}
+                  </span>
                 </div>
                 <div className={styles.goalMiddle} role="status">
                   <span className={styles.goalPlanSummary}>
@@ -2643,8 +2664,14 @@ function SceneViewComponent({
                           <span>高度</span>
                           <input className={styles.goalSelect} type="number" step="0.05"
                             value={typeof pendingGoal.z === 'number' ? pendingGoal.z.toFixed(2) : ''}
-                            disabled={goalSendPending} aria-label="目标高度（米）"
+                            disabled={goalSendPending} aria-label="目标高度（米）" placeholder="目标高度"
                             onChange={(event) => {
+                              if (!event.target.value.trim()) {
+                                invalidatePendingGoalPreview()
+                                setPendingGoal({ ...pendingGoal, z: undefined })
+                                setGoalPreviewError('请输入目标高度')
+                                return
+                              }
                               const z = Number(event.target.value)
                               if (!Number.isFinite(z)) return
                               invalidatePendingGoalPreview()

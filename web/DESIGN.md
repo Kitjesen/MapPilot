@@ -77,6 +77,14 @@ ornamental gradients, moving backgrounds, and pulsing normal status.
 ## Interaction
 
 - Selecting a point previews a goal; a deliberate confirmation submits it.
+- Ordinary navigation clicks select a target on the current body-height plane,
+  so a ceiling, wall or live return cannot silently set the goal's height. This
+  is a UI reference, not observed ground or a guarantee that a route exists.
+  The scene menu exposes Same level / 3D surface for both single and continuous
+  points; Alt-click temporarily selects a 3D surface. Explicit surface picking
+  uses the observed vertex, and height remains editable in the goal settings.
+  Keep the selected height visible with two decimal places. Clearing the height
+  input leaves it unset and suspends preview instead of silently choosing zero.
 - Preview is read-only and is available independently of the motion-start gate.
   A changed start pose invalidates the preview, while the selected goal stays.
   Keep planning feedback in one compact lower-left glass goal card; do not duplicate
