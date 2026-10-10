@@ -241,14 +241,20 @@ void testLocalCollisionHoldDoesNotMaskPlanningInputs() {
                                       collision_case == 1 ? 11.0 :
                                       collision_case == 2 ? 9.0 : 10.0;
     inputs.local_collision_complete = collision_case != 3;
+    inputs.local_collision_sequence = 1;
     inputs.localization_health_stamp_s = 10.0;
     inputs.localization_health_generation = 1;
     inputs.localization_healthy = true;
     inputs.localization_state = "TRACKING";
     lingtu::nav::endpoint::InputGate gate(cfg);
     auto state = gate.evaluate(inputs);
-    require(!state.ready && lingtu::nav::endpoint::localCollisionInputHold(state.reason),
-            "healthy localization must leave a local collision hold eligible for global planning");
+    if (collision_case == 3) {
+      require(state.ready,
+              "fresh collision geometry and healthy localization must not require complete telemetry");
+    } else {
+      require(!state.ready && lingtu::nav::endpoint::localCollisionInputHold(state.reason),
+              "healthy localization must leave a local collision hold eligible for global planning");
+    }
     inputs.localization_healthy = false;
     inputs.localization_state = "LOST";
     state = gate.evaluate(inputs);
