@@ -158,7 +158,6 @@ InspectionTaskEventFact decode_inspection_event(const RecordedMessage &message) 
   fact.kind = reader.read_int32();
   fact.task_id = reader.read_string();
   fact.request_id = reader.read_string();
-  (void)reader.read_string();
   fact.state = reader.read_int32();
   fact.map_id = reader.read_string();
   fact.map_content_epoch = reader.read_int64();
@@ -168,7 +167,6 @@ InspectionTaskEventFact decode_inspection_event(const RecordedMessage &message) 
   (void)reader.read_uint32();
   (void)reader.read_uint32();
   (void)reader.read_uint32();
-  (void)reader.read_string();
   (void)reader.read_string();
   (void)reader.read_string();
   (void)reader.read_string();

@@ -73,7 +73,10 @@ lingtu_dds_InspectionTaskEvent *inspection_event(std::uint64_t event_sequence, s
   event->map_content_epoch = 4;
   event->route_id = text("route-a");
   event->route_revision = 9;
-  event->point_id = text("");
+  event->point_index = 2;
+  event->point_count = 3;
+  event->loop_index = 1;
+  event->retry_count = 2;
   event->action = text("");
   event->action_request_id = text("");
   event->evidence_id = text("");
