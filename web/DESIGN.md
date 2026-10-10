@@ -31,7 +31,9 @@ the default view should not require understanding process names or DDS topics.
   Its compact strip floats inside the canvas and exposes only a speed cap,
   input hints and connection state. Keep the inspector usable. Exit or opening a workspace
   drawer unmounts the controller and releases input. Never resume a held key on entry.
-  Recording and camera preview stay in the inspector, never over the canvas.
+  Recording remains in the inspector. Camera preview is shown in the left
+  map/scene area through the existing preview surface, with an explicit visible
+  control; it must not be hidden behind an inspector-only card.
   Mapping uses green local surface points and a separate blue current scan.
   Keep source identity inside the canvas and explanations in Layers.
 - Settings: appearance and system information. It is not a duplicate navigator.
@@ -85,7 +87,12 @@ ornamental gradients, moving backgrounds, and pulsing normal status.
 - Stop following the camera when selecting a goal. Open saved navigation maps
   in top view; local risk and live scans are opt-in overlays, separate from the
   static traversability legend. Empty paths mean no route found in this attempt.
-- Show camera preview directly in Scene, with a visible close/toggle control.
+- Show camera preview directly in the left Scene/map area, with a visible
+  close/toggle control. The ordinary preview and browser full-screen view use
+  the same preview surface; full-screen uses `documentElement` and keeps the
+  global Stop control available. Entering full-screen collapses the inspector;
+  exiting restores its previous state. Use `contain` so the full frame stays
+  visible.
   A socket connection alone is not live video; use fresh decoded frames and
   actual camera status. Decode new JPEGs before replacing the displayed frame.
 - Successful or cancelled task cards dismiss after eight seconds. Failed or

@@ -8,7 +8,7 @@ import { createPortal } from 'react-dom'
 import {
   Grid3x3, Navigation, Route, Target, Bot,
   ArrowLeft, Save, Trash2, Pencil, X,
-  MapPinned, Cloud, Maximize2, Radio, Activity, LocateFixed, VideoOff, CircleDot,
+  MapPinned, Cloud, Maximize2, Minimize2, Radio, Activity, LocateFixed, VideoOff, CircleDot,
   RefreshCw, Gamepad2, Layers2, Camera, SlidersHorizontal, MoreHorizontal, Info, MousePointer2,
   ChevronUp, ChevronDown, Play, Pause,
 } from 'lucide-react'
@@ -286,6 +286,36 @@ function SceneViewComponent({
 
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [inspectorOpen, setInspectorOpen] = useState(true)
+  const [sceneFullscreen, setSceneFullscreen] = useState(() => document.fullscreenElement === document.documentElement)
+  const fullscreenInspector = useRef<boolean | null>(null)
+  useEffect(() => {
+    const updateFullscreen = () => {
+      const active = document.fullscreenElement === document.documentElement
+      setSceneFullscreen(active)
+      if (!active && fullscreenInspector.current !== null) {
+        setInspectorOpen(fullscreenInspector.current)
+        fullscreenInspector.current = null
+      }
+    }
+    document.addEventListener('fullscreenchange', updateFullscreen)
+    return () => document.removeEventListener('fullscreenchange', updateFullscreen)
+  }, [])
+  const toggleSceneFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen()
+      } else {
+        fullscreenInspector.current = inspectorOpen
+        // Include the existing operator dock and Stop, as well as the map.
+        await document.documentElement.requestFullscreen()
+        setInspectorOpen(false)
+        setDrawerOpen(false)
+      }
+    } catch {
+      fullscreenInspector.current = null
+      showToast('浏览器未能切换全屏，请使用浏览器全屏或重试。', 'error')
+    }
+  }
   const [workspaceTool, setWorkspaceTool] = useState<'maps' | 'locations' | 'localization'>('maps')
   const [inspectorTab, setInspectorTab] = useState<'status' | 'layers' | 'tools'>('status')
   const inspectorTabs = [
@@ -1187,7 +1217,7 @@ function SceneViewComponent({
   useEffect(() => {
     if (!pendingGoal || isMappingSession || observe) return
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || goalSendPending) return
+      if (event.key !== 'Escape' || event.defaultPrevented || goalSendPending || document.fullscreenElement) return
       const target = event.target as HTMLElement | null
       if (target?.closest('input, select, textarea, [contenteditable="true"]')) return
       clearPendingGoal()
@@ -1805,7 +1835,7 @@ function SceneViewComponent({
   </>
 
   return (
-    <div className={`${styles.sceneView} ${isMappingSession ? styles.mappingScene : ''}`}>
+    <div className={`${styles.sceneView} ${isMappingSession ? styles.mappingScene : ''} ${sceneFullscreen ? styles.sceneFullscreen : ''}`}>
       {sceneDockTarget ? createPortal(sceneDockControls, sceneDockTarget) : null}
 
 
@@ -2341,8 +2371,36 @@ function SceneViewComponent({
                 )}
               </div>
             )}
+            {/* Keep one camera preview inside the map, including browser full screen. */}
+            {cameraVisible && <div
+              className={`${styles.cameraPip} ${pendingGoal ? styles.cameraPipWithGoal : ''} ${!cameraPipRecovered ? styles.cameraDockEmpty : ''}`}
+              aria-label="相机实时画面"
+              onPointerDown={event => event.stopPropagation()}
+            >
+              <div className={styles.cameraPipHeader}>
+                <span className={cameraPipDotClass} />
+                <span role="status">{cameraPipLabel}</span>
+                <button type="button" onClick={() => { setCameraPreference(false); document.getElementById('scene-camera-toggle')?.focus() }} aria-label="收起相机"><X size={16} /></button>
+              </div>
+              {cameraPipRecovered && cameraImgSrc
+                ? <img src={cameraImgSrc} className={styles.cameraPipImg} alt="机器人相机实时画面" draggable={false} />
+                : <div className={styles.cameraPipEmpty}><VideoOff size={24} /><span>{cameraStatus?.status === 'not_loaded'
+                  ? '当前运行模式未接入相机' : '收到新画面后自动显示'}</span></div>
+              }
+              {cameraPipRecovered && cameraStatus?.available && <div className={styles.cameraPipInfo}>
+                <span>彩色 {cameraStatus.color.fps.toFixed(0)} 帧/秒</span>
+                <span>深度 {cameraStatus.depth.fps.toFixed(0)} 帧/秒</span>
+              </div>}
+            </div>}
             </div>
             <div className={styles.mapTools} onPointerDown={event => event.stopPropagation()}>
+              <button type="button" className={styles.cameraToggle}
+                aria-label={sceneFullscreen ? '退出全屏' : '全屏地图'}
+                title={sceneFullscreen ? '退出全屏' : '全屏地图'} aria-pressed={sceneFullscreen}
+                disabled={!document.fullscreenEnabled}
+                onClick={() => void toggleSceneFullscreen()}>
+                {sceneFullscreen ? <Minimize2 size={18} aria-hidden="true" /> : <Maximize2 size={18} aria-hidden="true" />}
+              </button>
                 <button type="button" className={styles.cameraToggle} aria-label={inspectorOpen ? '收起侧栏' : '展开侧栏'}
                   aria-expanded={inspectorOpen} aria-controls="scene-inspector"
                   onClick={() => { setInspectorOpen(!inspectorOpen); setDrawerOpen(false) }}>
@@ -2350,7 +2408,7 @@ function SceneViewComponent({
                 </button>
               <button type="button" id="scene-camera-toggle" className={styles.cameraToggle} aria-label={cameraVisible ? '收起相机' : '显示相机'}
                 title={cameraVisible ? '收起相机' : '显示相机'} aria-pressed={cameraVisible}
-                onClick={() => { setCameraPreference(!cameraVisible); if (!cameraVisible) { setInspectorOpen(true); setDrawerOpen(false) } }}>
+                onClick={() => setCameraPreference(!cameraVisible)}>
                 <Camera size={18} aria-hidden="true" />
               </button>
             {!isMappingSession && !observe && !(workspaceTool === 'localization' && drawerOpen) && (
@@ -2675,27 +2733,6 @@ function SceneViewComponent({
               <item.icon size={16} />{item.label}
             </button>)}
           </div>
-            {/* Camera is optional and opens its stream only while visible. */}
-            {cameraVisible && <div
-              className={`${styles.cameraDock} ${!cameraPipRecovered ? styles.cameraDockEmpty : ''}`}
-              aria-label="相机实时画面"
-              onPointerDown={event => event.stopPropagation()}
-            >
-              <div className={styles.cameraPipHeader}>
-                <span className={cameraPipDotClass} />
-                {cameraPipLabel}
-                <button onClick={() => { setCameraPreference(false); document.getElementById('scene-camera-toggle')?.focus() }} aria-label="收起相机"><X size={16} /></button>
-              </div>
-              {cameraPipRecovered && cameraImgSrc
-                ? <img src={cameraImgSrc} className={styles.cameraPipImg} alt="机器人相机实时画面" draggable={false} />
-                : <div className={styles.cameraPipEmpty}><VideoOff size={24} /><span>{cameraStatus?.status === 'not_loaded'
-                  ? '当前运行模式未接入相机' : '收到新画面后自动显示'}</span></div>
-              }
-              {cameraPipRecovered && cameraStatus?.available && <div className={styles.cameraPipInfo}>
-                <span>彩色 {cameraStatus.color.fps.toFixed(0)} 帧/秒</span>
-                <span>深度 {cameraStatus.depth.fps.toFixed(0)} 帧/秒</span>
-              </div>}
-            </div>}
           <div className={styles.inspectorBody} role="tabpanel" id="scene-panel-status"
             aria-labelledby="scene-tab-status" hidden={inspectorTab !== 'status'} tabIndex={0}>
           <section className={`${styles.statCard} ${styles.connectionCard}`} aria-label="机器人状态">

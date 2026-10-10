@@ -1195,32 +1195,33 @@
 /* ── Camera PiP overlay ────────────────────────────────────────── */
 
 .cameraPip {
-  position: absolute;
-  top: 14px;
-  right: 14px;
-  width: min(280px, 38%);
-  background: var(--glass);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
+  position: relative;
+  width: clamp(200px, 24vw, 280px);
+  max-width: 100%;
+  flex-shrink: 0;
+  background: rgb(23 27 32 / 90%);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgb(220 230 240 / 18%);
+  border-radius: 14px;
   overflow: hidden;
   box-shadow: var(--shadow-md);
-  z-index: 10;
+  color: #ededed;
 }
 
 .cameraPipHeader {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
-  font-size: var(--t-body-em-size);
+  min-height: 44px;
+  padding: 0 4px 0 12px;
+  font-size: var(--t-label-size);
   font-weight: 600;
-  color: var(--text);
-  border-bottom: 1px solid var(--border);
+  color: inherit;
+  border-bottom: 1px solid rgb(220 230 240 / 12%);
 }
 
-.cameraPipWithGoal { width: clamp(140px, calc(100% - 480px), 240px); }
+.cameraPipWithGoal { width: clamp(180px, 21vw, 240px); }
 
 .camDotLive {
   width: 6px;
@@ -1251,7 +1252,8 @@
   display: block;
   width: 100%;
   aspect-ratio: 4 / 3;
-  object-fit: cover;
+  object-fit: contain;
+  background: #101419;
 }
 
 .cameraPipEmpty {
@@ -1266,7 +1268,7 @@
   justify-content: center;
   width: 100%;
   aspect-ratio: 4 / 3;
-  color: var(--text-faint);
+  color: #b8bec7;
 }
 
 .cameraDockEmpty .cameraPipEmpty {
@@ -1278,9 +1280,15 @@
   text-align: left;
 }
 
-.cameraPipHeader button { margin-left: auto; display: grid; place-items: center; min-width: 36px; min-height: 36px; border-radius: 9px; background: transparent; border: 0; color: var(--text-dim); cursor: pointer; }
-.cameraPipHeader button:hover { background: var(--accent-glow); color: var(--text); }
-.cameraPipInfo { display: flex; justify-content: space-between; gap: 8px; padding: 8px 10px; font-size: var(--t-label-size); color: var(--t-label-color); font-variant-numeric: tabular-nums; }
+.cameraPipHeader button { margin-left: auto; display: grid; place-items: center; min-width: 44px; min-height: 44px; border-radius: 9px; background: transparent; border: 0; color: #b8bec7; cursor: pointer; }
+.cameraPipHeader button:hover { background: rgb(255 255 255 / 8%); color: #fff; }
+.cameraPip .cameraPipHeader button:focus-visible { outline: 2px solid #ededed; outline-offset: -4px; }
+.cameraPipInfo { display: flex; justify-content: space-between; gap: 8px; padding: 8px 10px; font-size: var(--t-label-size); color: #b8bec7; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 560px) {
+  .cameraPip, .cameraPipWithGoal { width: 180px; }
+  .cameraPipInfo { flex-wrap: wrap; font-size: 13px; }
+}
 
 /* ── Point size slider ─────────────────────────────────────────── */
 
@@ -2552,9 +2560,6 @@
 
 /* Inspection and control share the side column; neither covers the map. */
 .teleopDock { margin: 12px -8px; }
-.cameraDock { flex: 0 0 auto; margin: 0; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: color-mix(in srgb, var(--glass-hi) 84%, transparent); box-shadow: var(--shadow-sm), var(--inner-hi); }
-.cameraDock .cameraPipImg { width: 100%; max-height: 180px; object-fit: contain; display: block; }
-.cameraDock .cameraPipEmpty { min-height: 100px; }
 .layerSettings .mappingReadingKey { position: static; max-width: none; margin-bottom: 18px; padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--border); box-shadow: none; background: transparent; }
 .mapSurfaceKey, .scanSurfaceKey { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
 .mapSurfaceKey { background: #368f7c; }
@@ -2623,3 +2628,32 @@
 .routePointNumber:hover { background: #ffffff20; }
 .routePointNumber:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 @media (max-width: 640px) { .sceneView { padding-bottom: 84px; } }
+
+/* Fullscreen overrides mapping and narrow-screen layout, keeping the map primary. */
+.sceneView.sceneFullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+.sceneView.sceneFullscreen .workspace {
+  flex: 1;
+  height: 100%;
+  grid-template-areas: 'canvas inspector';
+  grid-template-columns: minmax(0, 1fr) 310px;
+}
+
+.sceneView.sceneFullscreen .workspace.inspectorCollapsed {
+  grid-template-areas: 'canvas';
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sceneView.sceneFullscreen .canvasArea {
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+}
