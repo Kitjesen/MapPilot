@@ -65,7 +65,8 @@ navigation_body_from_imu_translation: [0.22370448011537075, 0.02329, 0.160169671
 
 lidar_cov_inv: 1000.0
 
-imu_static_acc_thresh: 0.25
+# Standing MID-360 samples on 2026-10-10: normalized RMS 0.257-0.269 m/s^2.
+imu_static_acc_thresh: 0.30
 imu_static_gyro_thresh: 0.02
 zupt_min_static_frames: 5
 zupt_sigma_v: 0.02
