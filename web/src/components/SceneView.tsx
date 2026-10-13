@@ -648,6 +648,8 @@ function SceneViewComponent({
   }, [resumePending, navigationFresh, navigationView.control.resumeRequired])
   const missionState = navigationView.task.state
   const missionStateLabel = navigationView.task.label
+  const waitingForRoute = ['EXECUTING', 'RECOVERING'].includes(missionState)
+    && navigationStatus?.task.reason === 'replan_waiting'
   const hasGoal = ['PLANNING', 'EXECUTING', 'RECOVERING', 'PAUSED'].includes(missionState)
   const plannerLabel = !nativeFresh ? '规划未更新'
     : localPathPts.length > 1 && tracking?.active === true
@@ -670,7 +672,7 @@ function SceneViewComponent({
     || navigationView.motion.permission.state === 'ESTOPPED'
   const motionHoldMessage = navigationView.motion.message || navigationView.motion.permission.label
   const motionHoldDetail = navigationView.goalAdmission.message || (motionHeld ? '查看控制详情' : '')
-  const plannerAttention = missionState === 'FAILED' ? plannerIssueLabel : null
+  const plannerAttention = waitingForRoute ? missionStateLabel : missionState === 'FAILED' ? plannerIssueLabel : null
   const operatorAttention = navigationView.control.resumeRequired
     || navigationView.motion.permission.state === 'ESTOPPED' || !!plannerAttention
   const slamHz       = sseState.slamStatus?.slam_hz ?? 0
@@ -2318,7 +2320,7 @@ function SceneViewComponent({
             {(operatorAttention || motionHeld || !sseState.connected) && <div className={styles.sceneAlert} role="status">
               <Info size={16} aria-hidden="true" />
               <span className={styles.sceneAlertMessage} title={plannerAttention || motionHoldMessage}>{!sseState.connected ? '连接已断开' : navigationView.control.resumeRequired ? '控制已暂停' : motionHeld || navigationView.motion.permission.state === 'ESTOPPED' ? motionHoldMessage : plannerAttention}</span>
-              <span className={styles.sceneAlertDetail}>{!sseState.connected ? '正在重连，请检查网络与监控服务' : resumePending ? '等待机器人确认，已选目标保留' : navigationView.control.resumeRequired && resumeError ? resumeError : isMappingSession ? '' : plannerAttention ? navigationView.goalAdmission.message || '检查周围障碍，或重新选点' : motionHoldDetail}</span>
+              <span className={styles.sceneAlertDetail}>{!sseState.connected ? '正在重连，请检查网络与监控服务' : resumePending ? '等待机器人确认，已选目标保留' : navigationView.control.resumeRequired && resumeError ? resumeError : isMappingSession ? '' : waitingForRoute ? '已选目标保留；可暂停或取消任务' : plannerAttention ? navigationView.goalAdmission.message || '检查周围障碍，或重新选点' : motionHoldDetail}</span>
               {!observe && navigationView.control.resumeRequired && <button className={styles.toolbarBtn}
                 disabled={resumePending || !sseState.connected} onClick={handleResumeControl}
                 title="解除控制暂停，保留已选目标，仍需确认后开始导航">

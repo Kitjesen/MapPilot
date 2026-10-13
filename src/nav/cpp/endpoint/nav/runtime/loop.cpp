@@ -377,6 +377,7 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     context.planner_map_configured = !cfg.map_path.empty();
     context.retained_path_ready = executor.hasRoute() && !last_global_path.empty();
     context.retained_path_reason = "retained_global_path_missing";
+    context.replan_pending = goal_replan_runtime.replanPending();
     context.planner_map_missing_reason = cfg.global_planner == GlobalPlannerBackend::Far
                                              ? "active_occupancy_not_configured"
                                              : "active_octomap_not_configured";

@@ -140,7 +140,11 @@ function localizationRecoveryMessage(
 export function navigationTaskLabel(
   state: NavigationTaskState,
   locale: Locale,
+  reason = '',
 ): string {
+  if (['EXECUTING', 'RECOVERING'].includes(state) && reason === 'replan_waiting') {
+    return operatorReasonMessage(reason, locale)
+  }
   return TASK_LABELS[state][locale]
 }
 
@@ -161,6 +165,9 @@ export function operatorReasonMessage(reason: string, locale: Locale): string {
   if (!value) return ''
 
   const messages: Array<[string, string, string]> = [
+    ['replan_waiting', '等待通路，自动继续', 'Waiting for a clear route; navigation will continue automatically'],
+    ['replan_budget_consumed', '自动重试机会已用完。', 'Automatic retry attempts have been exhausted.'],
+    ['replan_failed_budget_consumed', '重规划失败，自动重试机会已用完。', 'Replanning failed; automatic retry attempts have been exhausted.'],
     ['local_no_path', '暂未生成局部路线。', 'No local route is available yet.'],
     ['local_blocked', '局部路线受阻。', 'The local route is blocked.'],
     ['local_near_field_stop', '检测到近场障碍，已请求停车。', 'A near-field obstacle was detected; a stop was requested.'],
@@ -192,7 +199,7 @@ export function presentNavigationStatus(
   const goalAdmissionReason = goalAdmission?.reason ?? ''
 
   return {
-    task: { state, label: navigationTaskLabel(state, locale) },
+    task: { state, label: navigationTaskLabel(state, locale, status?.task?.reason) },
     goalAdmission: {
       ...labelState(goalAdmission?.state ?? 'UNKNOWN', GOAL_ADMISSION_LABELS, locale),
       reason: goalAdmissionReason,

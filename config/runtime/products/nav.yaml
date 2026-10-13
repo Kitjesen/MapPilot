@@ -107,7 +107,7 @@ native_nav:
   waypoint_reached_m: 0.20
   path_follower_goal_tolerance_m: 0.15
   path_follower_lookahead_m: 0.35
-  path_follower_max_speed_mps: 0.75
+  path_follower_max_speed_mps: 0.6
   path_follower_min_speed_mps: 0.08
   path_follower_max_accel_mps2: 0.5
   teleop_max_speed_mps: 0.5

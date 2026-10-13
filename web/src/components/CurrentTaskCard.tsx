@@ -104,6 +104,11 @@ export function CurrentTaskCard({
   const knownState = STATE_LABELS[task.state]
 
   const terminal = task.terminal
+  const rawReason = cleanText(status?.reason)
+    || cleanText(snapshot?.reason)
+    || (loading ? text(locale, 'Awaiting the first lifecycle update', '等待首个生命周期更新') : '-')
+  const waitingForRoute = !terminal && ['EXECUTING', 'RECOVERING'].includes(task.state)
+    && rawReason === 'replan_waiting'
   const state = !snapshot && stale
     ? { label: text(locale, 'Status unavailable', '状态不可用'), tone: 'danger' as StateTone }
     : !snapshot
@@ -111,13 +116,10 @@ export function CurrentTaskCard({
       : !snapshot.found || !status
         ? { label: text(locale, 'Waiting for native status', '等待原生状态'), tone: 'waiting' as StateTone }
         : knownState
-          ? { label: navigationTaskLabel(task.state, locale), tone: knownState.tone }
+          ? { label: navigationTaskLabel(task.state, locale, rawReason), tone: waitingForRoute ? 'waiting' as StateTone : knownState.tone }
           : { label: text(locale, 'Unknown', '未知'), tone: 'muted' as StateTone }
-  const rawReason = cleanText(status?.reason)
-    || cleanText(snapshot?.reason)
-    || (loading ? text(locale, 'Awaiting the first lifecycle update', '等待首个生命周期更新') : '-')
   const reason = operatorReasonMessage(navigationTaskReasonMessage(rawReason), locale)
-  const showReason = reason !== '-' && Boolean(reason) && (
+  const showReason = !waitingForRoute && reason !== '-' && Boolean(reason) && (
     stale || !snapshot?.found || ['PAUSED', 'RECOVERING', 'FAILED', 'UNKNOWN'].includes(task.state)
   )
   const updatedAt = Number(status?.ts ?? snapshot?.ts ?? identity.submitted_at)

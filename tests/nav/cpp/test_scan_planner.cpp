@@ -2284,6 +2284,61 @@ TEST(ScanReplanFsm, HeldMotionIntentRecoversAfterFailureLimitWithoutAnotherRefer
   }
 }
 
+TEST(ScanReplanFsm, ReferenceReplanUsesMeasuredState) {
+  using namespace nav_kernel::local::scan::upstream;
+  for (const double observed_x : {0.0, 0.1}) {
+    SCOPED_TRACE(observed_x);
+    ScanAttemptFixture fixture;
+    ScanReplanParams params;
+    params.navigationMode = ScanNavigationMode::REFERENCE_PATH;
+    params.planningHorizon = 3.5;
+    params.noReplanThreshold = 0.1;
+    params.replanThreshold = 0.2;
+    SCANReplanFSM fsm(fixture.manager, params);
+    FsmInput input;
+    input.nowS = 1.0;
+    input.odometry = FsmOdometry{};
+    input.odometry->position = {0.0, 0.0, 0.5};
+    input.referencePath = std::vector<Eigen::Vector3d>{
+        {0.0, 0.0, 0.5}, {2.0, 0.0, 0.5}};
+    ASSERT_TRUE(fsm.tick(input).targetAccepted);
+    input.referencePath.reset();
+    FsmOutput output;
+    for (int tick = 0; tick < 8 && !output.trajectory; ++tick) {
+      input.nowS += SCANReplanFSM::kTickPeriodS;
+      output = fsm.tick(input);
+    }
+    ASSERT_TRUE(output.trajectory);
+    ASSERT_EQ(fsm.state(), ScanReplanState::EXEC_TRAJ);
+    const auto previous_id = fixture.manager.local_data_.traj_id_;
+    input.odometry->position.x() = observed_x;
+    input.odometry->velocity = {0.05, 0.0, 0.0};
+    // Select the same physical tracking error independently of the seed's
+    // acceleration timing, then verify the replan starts from odometry.
+    for (double time = 0.0; time < fixture.manager.local_data_.duration_; time += .01) {
+      input.nowS = fixture.manager.local_data_.start_time_ + time;
+      if ((fixture.manager.local_data_.position_traj_.evaluateDeBoorT(time) -
+           input.odometry->position).norm() > .3)
+        break;
+    }
+    const double elapsed = input.nowS - fixture.manager.local_data_.start_time_;
+    const auto nominal = fixture.manager.local_data_.position_traj_.evaluateDeBoorT(elapsed);
+    ASSERT_GT((nominal - input.odometry->position).norm(), 0.2);
+    ASSERT_EQ(fsm.tick(input).state, ScanReplanState::REPLAN_TRAJ);
+    input.nowS += SCANReplanFSM::kTickPeriodS;
+    output = fsm.tick(input);
+    ASSERT_TRUE(output.trajectory) << fixture.manager.reboundDebug().reason;
+    ASSERT_GT(fixture.manager.local_data_.traj_id_, previous_id);
+    EXPECT_LE((fixture.manager.reboundDebug().startPosition -
+               input.odometry->position).norm(), 1e-9);
+    // The upstream least-squares fit has sub-millimetre boundary residuals.
+    EXPECT_LE((fixture.manager.local_data_.position_traj_.evaluateDeBoorT(0.0) -
+               input.odometry->position).norm(), 1e-3);
+    EXPECT_LE((fixture.manager.local_data_.velocity_traj_.evaluateDeBoorT(0.0) -
+               input.odometry->velocity).norm(), 1e-3);
+  }
+}
+
 TEST(ScanReplanFsm, ReferenceCallbackDoesNotAdvanceFrozenTrajectoryTime) {
   using nav_kernel::local::scan::upstream::FsmInput;
   using nav_kernel::local::scan::upstream::FsmOdometry;

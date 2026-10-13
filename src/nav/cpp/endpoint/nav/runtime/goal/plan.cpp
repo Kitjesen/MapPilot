@@ -445,11 +445,18 @@ GoalPlanAdvanceResult GoalPlanController::advance(const GoalPlanAdvanceContext &
     diagnostics_.waypoints = plan_result.path.size();
     advance_result.counted_failure = true;
     if (completing_replan) {
+      const auto planning_goal_epoch = planning_goal_epoch_;
       clearPlanningIdentity();
-      advance_result.terminal_after_stop =
-          terminalAfterStop(diagnostics_.reason,
-                            deferActiveTerminalWithTicket(
-                                lingtu::message::NavigationGoalState::Failed, diagnostics_.reason));
+      if (plan_result.cancelled || context.operator_takeover_latched) {
+        advance_result.terminal_after_stop =
+            terminalAfterStop(diagnostics_.reason,
+                              deferActiveTerminalWithTicket(
+                                  lingtu::message::NavigationGoalState::Failed, diagnostics_.reason));
+      } else {
+        publishStatus(active_task_id_, active_request_id_, planning_goal_epoch,
+                      lingtu::message::NavigationGoalState::PathActive, "replan_waiting", true,
+                      active_origin_);
+      }
       return advance_result;
     }
     finishPlanning(lingtu::message::NavigationGoalState::Failed, diagnostics_.reason);
@@ -792,13 +799,16 @@ GoalPlanTaskTransition GoalPlanController::deferResume(const std::string &task_i
   if (!active_paused_) {
     return {false, "task_not_paused", {}};
   }
+  const bool resume_waiting_for_replan =
+      active_origin_ == GoalPlanOrigin::kExternal && active_target_.has_value() &&
+      !context.retained_path_ready && context.replan_pending;
   const std::uint64_t active_goal_epoch = active_goal_epoch_;
   const auto make_resume_transition =
-      [this, task_id, request_id, active_goal_epoch](std::string reason) {
+      [this, task_id, request_id, active_goal_epoch, resume_waiting_for_replan](std::string reason) {
         return GoalPlanTaskTransition{
             true,
             std::move(reason),
-            [this, task_id, request_id, active_goal_epoch] {
+            [this, task_id, request_id, active_goal_epoch, resume_waiting_for_replan] {
               if (active_task_id_ != task_id || active_goal_epoch_ != active_goal_epoch ||
                   !active_paused_) {
                 return;
@@ -808,9 +818,10 @@ GoalPlanTaskTransition GoalPlanController::deferResume(const std::string &task_i
               diagnostics_.seen = true;
               diagnostics_.accepted = true;
               diagnostics_.reached_goal = false;
-              diagnostics_.reason = "path_resumed";
+              diagnostics_.reason = resume_waiting_for_replan ? "replan_waiting" : "path_resumed";
               publishStatus(task_id, request_id, active_goal_epoch,
-                            lingtu::message::NavigationGoalState::PathActive, "path_resumed", true, active_origin_);
+                            lingtu::message::NavigationGoalState::PathActive, diagnostics_.reason,
+                            true, active_origin_);
             },
         };
       };
@@ -834,7 +845,7 @@ GoalPlanTaskTransition GoalPlanController::deferResume(const std::string &task_i
             inputGateStopReason(context.input_gate_reason),
             {}};
   }
-  if (!context.retained_path_ready) {
+  if (!context.retained_path_ready && !resume_waiting_for_replan) {
     return {false,
             context.retained_path_reason.empty() ? "retained_global_path_missing"
                                                  : context.retained_path_reason,

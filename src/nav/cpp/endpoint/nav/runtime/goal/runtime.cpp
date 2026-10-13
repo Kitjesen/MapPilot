@@ -123,7 +123,8 @@ GoalTerminalSchedulingDecision decideGoalTerminalScheduling(const GoalReplanRunt
                                                             bool terminal_pending) {
   const bool surfaced_terminal =
       result.terminal_intent_id != 0U && result.terminal_after_stop.has_value();
-  return {surfaced_terminal, !surfaced_terminal && !terminal_pending};
+  return {surfaced_terminal,
+          !surfaced_terminal && !terminal_pending && !result.zero_kept_fresh};
 }
 
 ShutdownExitDecision decideShutdownExit(bool stop_confirmed, bool terminal_required,
@@ -172,7 +173,7 @@ GoalReplanRuntimeCoordinator::activeGoal(const GoalPlanSnapshot &snapshot) {
     return std::nullopt;
   }
   // The bounded controller keys by task+request. Supplying task_id as both is
-  // deliberate: command request IDs change on pause/resume, but the one retry
+  // deliberate: command request IDs change on pause/resume, but retry timing
   // belongs to the stable task. The real request ID was validated above and is
   // still used for stale-event comparison in sameActiveGoal().
   return BoundedGoalReplanGoal{snapshot.active_task_id, snapshot.active_task_id,
@@ -243,19 +244,19 @@ GoalReplanRuntimeCoordinator::admissionFailure(const GoalReplanRuntimeFrameInput
   return {};
 }
 
-void GoalReplanRuntimeCoordinator::consumeInvalidTimeFor(const BoundedGoalReplanGoal &goal,
+void GoalReplanRuntimeCoordinator::cancelInvalidTimeFor(const BoundedGoalReplanGoal &goal,
                                                          double steady_now_s) {
   pending_replan_trigger_.reset();
   bounded_.reset();
-  (void)bounded_.armAfterConfirmedStop(goal, steady_now_s, false);
+  (void)bounded_.observeGoal(goal, 0.0);
+  (void)bounded_.cancel(goal, steady_now_s, "invalid_time");
 }
 
 void GoalReplanRuntimeCoordinator::observeAndCancel(const BoundedGoalReplanGoal &goal,
                                                     double steady_now_s,
                                                     const std::string &reason) {
   pending_replan_trigger_.reset();
-  // observe is required before cancel: cancel alone ignores an unbound goal and
-  // would leave its one retry budget available after an identity failure.
+  // observe is required before cancel: cancel alone ignores an unbound goal.
   (void)bounded_.observeGoal(goal, steady_now_s);
   (void)bounded_.cancel(goal, steady_now_s, reason);
 }
@@ -361,6 +362,10 @@ bool GoalReplanRuntimeCoordinator::terminalPending() const {
   return pending_terminal_.has_value();
 }
 
+bool GoalReplanRuntimeCoordinator::replanPending() const {
+  return pending_replan_trigger_.has_value();
+}
+
 GoalReplanRuntimeResult
 GoalReplanRuntimeCoordinator::interrupt(GoalReplanRuntimeInterruption interruption,
                                         double steady_now_s) {
@@ -371,6 +376,10 @@ GoalReplanRuntimeCoordinator::interrupt(GoalReplanRuntimeInterruption interrupti
   result.handled = true;
   result.interrupted = true;
   result.reason = interruptionReason(interruption);
+  if (interruption == GoalReplanRuntimeInterruption::kDriverAuthorityLost &&
+      !replacement_plan_in_progress_) {
+    return result;
+  }
   pending_replan_trigger_.reset();
 
   if (replacement_plan_in_progress_) {
@@ -392,9 +401,9 @@ GoalReplanRuntimeCoordinator::interrupt(GoalReplanRuntimeInterruption interrupti
   const auto tracked = trackedGoal();
   if (!validTime(steady_now_s)) {
     if (current) {
-      consumeInvalidTimeFor(*current, steady_now_s);
+      cancelInvalidTimeFor(*current, steady_now_s);
     } else if (tracked) {
-      consumeInvalidTimeFor(*tracked, steady_now_s);
+      cancelInvalidTimeFor(*tracked, steady_now_s);
     }
   } else if (tracked) {
     (void)bounded_.cancel(*tracked, steady_now_s, result.reason);
@@ -607,11 +616,11 @@ GoalReplanRuntimeCoordinator::handleAutonomyOutcome(const GoalReplanRuntimeFrame
   const auto current = activeGoal(current_snapshot);
   if (!validTime(frame.steady_now_s)) {
     result.handled = true;
-    result.reason = "invalid_time_budget_consumed";
+    result.reason = "invalid_time";
     if (current) {
-      consumeInvalidTimeFor(*current, frame.steady_now_s);
+      cancelInvalidTimeFor(*current, frame.steady_now_s);
     } else if (const auto tracked = trackedGoal()) {
-      consumeInvalidTimeFor(*tracked, frame.steady_now_s);
+      cancelInvalidTimeFor(*tracked, frame.steady_now_s);
     }
     attachDeferredTerminal(result, lingtu::message::NavigationGoalState::Failed, result.reason,
                            true);
@@ -757,6 +766,12 @@ GoalReplanRuntimeCoordinator::handleAutonomyOutcome(const GoalReplanRuntimeFrame
   const auto armed = bounded_.armAfterConfirmedStop(*current, frame.steady_now_s, stopped.accepted);
   result.handled = true;
   if (!stopped.accepted) {
+    if (stopped.reason == "stop_confirmation_timeout_goal_replan_pending") {
+      pending_replan_trigger_ = trigger;
+      result.reason = "stop_pending";
+      return result;
+    }
+    (void)bounded_.cancel(*current, frame.steady_now_s, stopped.reason);
     result.reason = stopped.reason;
     attachDeferredTerminal(result, lingtu::message::NavigationGoalState::Failed, result.reason,
                            true);
@@ -783,11 +798,11 @@ GoalReplanRuntimeCoordinator::advancePlanningCycle(const GoalReplanRuntimeFrameI
 
   if (!validTime(input.steady_now_s)) {
     result.handled = true;
-    result.reason = "invalid_time_budget_consumed";
+    result.reason = "invalid_time";
     if (current) {
-      consumeInvalidTimeFor(*current, input.steady_now_s);
+      cancelInvalidTimeFor(*current, input.steady_now_s);
     } else if (const auto tracked = trackedGoal()) {
-      consumeInvalidTimeFor(*tracked, input.steady_now_s);
+      cancelInvalidTimeFor(*tracked, input.steady_now_s);
     }
     attachDeferredTerminal(result, lingtu::message::NavigationGoalState::Failed, result.reason,
                            true);
@@ -886,8 +901,16 @@ GoalReplanRuntimeCoordinator::advancePlanningCycle(const GoalReplanRuntimeFrameI
   }
 
   bounded_snapshot = bounded_.snapshot();
+  if (pending_replan_trigger_ && current &&
+      pending_replan_trigger_->goal.task_id == before.active_task_id &&
+      pending_replan_trigger_->goal.goal_epoch == before.active_goal_epoch &&
+      lingtu::nav::plan::sameMapIdentity(pending_replan_trigger_->goal.map_identity,
+                                       *before.active_map_identity)) {
+    pending_replan_trigger_->goal.request_id = before.active_request_id;
+  }
   const bool retry_runtime_active = attemptActive(bounded_snapshot.state) ||
-                                    before.pending_plan_queued || replacement_plan_in_progress_;
+                                     pending_replan_trigger_.has_value() ||
+                                     before.pending_plan_queued || replacement_plan_in_progress_;
   if (retry_runtime_active) {
     if (input.control_hold) {
       if (!motion_stop_.keepZeroFresh()) {
@@ -951,6 +974,21 @@ GoalReplanRuntimeCoordinator::advancePlanningCycle(const GoalReplanRuntimeFrameI
       return result;
     }
     result.zero_kept_fresh = true;
+    if (before.active_paused) {
+      if (bounded_snapshot.state == BoundedGoalReplanState::kReplanInFlight &&
+          !before.replan_in_progress && current) {
+        result.plan_advance = goal_plan_.advance(
+            GoalPlanAdvanceContext{input.fresh_admission.frame_epoch,
+                                   input.fresh_admission.operator_takeover_latched,
+                                   input.wall_now_s});
+        if (!goal_plan_.snapshot().busy) {
+          (void)bounded_.completeReplan(*current, input.steady_now_s, false);
+        }
+      }
+      result.handled = true;
+      result.reason = "task_paused";
+      return result;
+    }
   }
 
   const bool completing_replan = before.replan_in_progress &&
@@ -964,9 +1002,14 @@ GoalReplanRuntimeCoordinator::advancePlanningCycle(const GoalReplanRuntimeFrameI
   GoalPlanSnapshot after = goal_plan_.snapshot();
 
   if (completing_replan && result.plan_advance.completion_consumed && completion_goal) {
-    (void)bounded_.completeReplan(*completion_goal, input.steady_now_s,
-                                  result.plan_advance.path_activated);
-    pending_replan_trigger_.reset();
+    if (result.plan_advance.terminal_after_stop) {
+      (void)bounded_.cancel(*completion_goal, input.steady_now_s,
+                            result.plan_advance.terminal_after_stop->reason);
+    } else {
+      (void)bounded_.completeReplan(*completion_goal, input.steady_now_s,
+                                    result.plan_advance.path_activated);
+      if (result.plan_advance.path_activated) pending_replan_trigger_.reset();
+    }
     result.handled = true;
   }
 
@@ -999,6 +1042,11 @@ GoalReplanRuntimeCoordinator::advancePlanningCycle(const GoalReplanRuntimeFrameI
     result.reason = "replan_completed";
     return result;
   }
+  if (completing_replan && result.plan_advance.completion_consumed &&
+      result.plan_advance.counted_failure) {
+    result.reason = "replan_waiting";
+    return result;
+  }
 
   if (after.pending_plan_queued) {
     result.handled = true;
@@ -1014,7 +1062,34 @@ GoalReplanRuntimeCoordinator::advancePlanningCycle(const GoalReplanRuntimeFrameI
 
   const GoalPlanSnapshot replan_snapshot = goal_plan_.snapshot();
   current = activeGoal(replan_snapshot);
-  const auto retry = bounded_.snapshot();
+  auto retry = bounded_.snapshot();
+  if (retry.state == BoundedGoalReplanState::kIdle && pending_replan_trigger_ && current) {
+    if (!triggerMatchesSnapshot(*pending_replan_trigger_, replan_snapshot)) {
+      observeAndCancel(*current, input.steady_now_s, "replan_trigger_identity_mismatch");
+      attachDeferredTerminal(result, lingtu::message::NavigationGoalState::Failed,
+                             "replan_trigger_identity_mismatch", true);
+      return result;
+    }
+    const MotionStopResult stopped = motion_stop_.confirmGoalReplanStop(replanStopReason());
+    const auto armed = bounded_.armAfterConfirmedStop(*current, input.steady_now_s, stopped.accepted);
+    result.handled = true;
+    if (!stopped.accepted) {
+      if (stopped.reason == "stop_confirmation_timeout_goal_replan_pending") {
+        result.reason = "stop_pending";
+        return result;
+      }
+      (void)bounded_.cancel(*current, input.steady_now_s, stopped.reason);
+      attachDeferredTerminal(result, lingtu::message::NavigationGoalState::Failed, stopped.reason,
+                             true);
+      return result;
+    }
+    if (armed.action != BoundedGoalReplanAction::kHold) {
+      attachDeferredTerminal(result, lingtu::message::NavigationGoalState::Failed, armed.reason,
+                             true);
+      return result;
+    }
+    retry = bounded_.snapshot();
+  }
   if (retry.state == BoundedGoalReplanState::kBackoffPending && current) {
     if (!input.fresh_admission.map_position) {
       result.handled = true;
@@ -1069,7 +1144,6 @@ GoalReplanRuntimeCoordinator::advancePlanningCycle(const GoalReplanRuntimeFrameI
                              true);
       return result;
     }
-    pending_replan_trigger_.reset();
     result.replan_started = true;
     result.reason = "replan_started";
     return result;

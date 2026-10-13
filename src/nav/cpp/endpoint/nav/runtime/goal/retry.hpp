@@ -23,7 +23,7 @@ enum class BoundedGoalReplanState {
   kIdle,
   kBackoffPending,
   kReplanInFlight,
-  kAttemptConsumed,
+  kCancelled,
 };
 
 enum class BoundedGoalReplanAction {
@@ -32,7 +32,6 @@ enum class BoundedGoalReplanAction {
   kStart,
   kReject,
   kCancel,
-  kConsume,
   kIgnore,
 };
 
@@ -47,8 +46,6 @@ struct BoundedGoalReplanSnapshot {
   std::string request_id;
   std::uint64_t active_goal_epoch{0U};
   std::optional<lingtu::nav::plan::MapIdentity> map_identity;
-  bool budget_consumed{false};
-  bool start_emitted{false};
   double deadline_s{0.0};
   std::string reason{"idle"};
 };
@@ -84,7 +81,7 @@ class BoundedGoalReplanController {
   [[nodiscard]] bool sameToken(const BoundedGoalReplanGoal &goal) const;
   [[nodiscard]] bool validTime(double now_s);
   void bindGoal(const BoundedGoalReplanGoal &goal);
-  void consumeAttempt(const std::string &reason);
+  void cancelAttempt(const std::string &reason);
   void clearGoal();
 
   BoundedGoalReplanConfig config_{};
@@ -93,8 +90,6 @@ class BoundedGoalReplanController {
   std::uint64_t active_goal_epoch_{0U};
   std::optional<lingtu::nav::plan::MapIdentity> map_identity_;
   bool has_goal_{false};
-  bool budget_consumed_{false};
-  bool start_emitted_{false};
   double deadline_s_{0.0};
   std::optional<double> last_time_s_;
   std::string reason_{"idle"};

@@ -473,11 +473,19 @@ bool SCANReplanFSM::planFromCurrentTraj(double nowS, FsmOutput &output) {
   const double currentTime = std::min(std::max(nowS - info.start_time_, 0.0), info.duration_);
 
   if (params_.navigationMode == ScanNavigationMode::REFERENCE_PATH) {
-    startPt_ = info.position_traj_.evaluateDeBoorT(currentTime);
-    startVel_ = info.velocity_traj_.evaluateDeBoorT(currentTime);
-    startAcc_ = info.acceleration_traj_.evaluateDeBoorT(currentTime);
-    if (callReboundReplan(false, false, nowS, output)) {
-      return true;
+    if (plannerManager_.pp_.motion_intent_) {
+      startPt_ = info.position_traj_.evaluateDeBoorT(currentTime);
+      startVel_ = info.velocity_traj_.evaluateDeBoorT(currentTime);
+      startAcc_ = info.acceleration_traj_.evaluateDeBoorT(currentTime);
+      if (callReboundReplan(false, false, nowS, output)) {
+        return true;
+      }
+    } else {
+      // A route-following robot can lag the timed spline. Rebuild from observed
+      // motion; continuing the old spline would reuse its nominal start/speed.
+      startPt_ = odomPos_;
+      startVel_ = odomVel_;
+      startAcc_.setZero();
     }
     if (callReboundReplan(true, false, nowS, output)) {
       return true;

@@ -964,51 +964,188 @@ int main() {
   require(!replan_success_controller.snapshot().replan_in_progress,
           "replan-success left replan marked in progress");
 
-  Recorder replan_failure_recorder;
-  int replan_failure_calls = 0;
-  std::mutex replan_failure_mutex;
-  GoalPlanController replan_failure_controller(
-      [&](const lingtu::nav::plan::GlobalPlanRequest &plan_request,
-          const lingtu::nav::plan::GlobalPlanCancelCheck &) {
-        int call_index = 0;
-        {
-          std::lock_guard<std::mutex> lock(replan_failure_mutex);
-          call_index = ++replan_failure_calls;
-        }
-        lingtu::nav::plan::GlobalPlanResult result;
-        result.map_identity = {"field", 7, "map"};
-        result.path = {plan_request.start, plan_request.goal};
-        result.reached_goal = call_index == 1;
-        result.ok = call_index == 1;
-        if (call_index > 1) {
-          result.failure_reason = "octomap_no_replan_path";
-        }
-        return result;
-      },
-      replan_failure_recorder.actions());
-  require(replan_failure_controller.submit(active_a_request, admission).accepted,
-          "replan-failure test could not start active A");
-  require(waitForCompletion(replan_failure_controller,
-                            GoalPlanAdvanceContext{admission.frame_epoch, false, 40.0})
-              .path_activated,
-          "replan-failure test could not activate A");
-  require(replan_failure_controller.replanActive(replan_context).accepted,
-          "replan-failure test could not start replan");
-  const auto replan_failure_result = waitForCompletion(
-      replan_failure_controller, GoalPlanAdvanceContext{admission.frame_epoch, false, 41.0});
-  require(replan_failure_result.completion_consumed, "replan-failure completion was not consumed");
-  require(replan_failure_result.counted_failure, "replan-failure did not count failure");
-  require(replan_failure_result.terminal_after_stop.has_value() &&
-              replan_failure_result.terminal_after_stop->reason == "octomap_no_replan_path",
-          "replan-failure did not request a stop-barrier terminal");
-  require(replan_failure_recorder.statuses.size() == 3U &&
-              replan_failure_recorder.statuses.back().state == NavigationGoalState::Planning,
-          "replan-failure published terminal status before stop evidence");
-  replan_failure_result.terminal_after_stop->commit();
-  require(replan_failure_recorder.statuses.size() == 4U &&
-              replan_failure_recorder.statuses.back().request_id == "goal-active-a" &&
-              replan_failure_recorder.statuses.back().state == NavigationGoalState::Failed,
-          "replan-failure stop-barrier commit did not fail active goal");
+  for (const std::string failure_reason : {"empty_path", "search_iteration_limit",
+                                          "goal_not_reached"}) {
+    Recorder replan_failure_recorder;
+    std::atomic_int replan_failure_calls{0};
+    GoalPlanController replan_failure_controller(
+        [&](const lingtu::nav::plan::GlobalPlanRequest &plan_request,
+            const lingtu::nav::plan::GlobalPlanCancelCheck &cancelled) {
+          const int call_index = ++replan_failure_calls;
+          if (call_index == 1 || call_index == 3) {
+            return successfulPlan(plan_request, cancelled);
+          }
+          lingtu::nav::plan::GlobalPlanResult result;
+          result.map_identity = {"field", 7, "map"};
+          result.ok = failure_reason == "goal_not_reached";
+          result.failure_reason = result.ok ? "" : failure_reason;
+          result.path = {plan_request.start};
+          return result;
+        },
+        replan_failure_recorder.actions());
+    auto retained_goal_request = active_a_request;
+    retained_goal_request.target->max_speed_mps = 0.7;
+    retained_goal_request.target->acceptance_radius_m = 0.3;
+    require(replan_failure_controller.submit(retained_goal_request, admission).accepted,
+            "replan-failure test could not start active A");
+    require(waitForCompletion(replan_failure_controller,
+                              GoalPlanAdvanceContext{admission.frame_epoch, false, 40.0})
+                .path_activated,
+            "replan-failure test could not activate A");
+    const auto active_before_failure = replan_failure_controller.snapshot();
+    require(replan_failure_controller.replanActive(replan_context).accepted,
+            "replan-failure test could not start replan");
+    const auto replan_epoch = replan_failure_controller.snapshot().planning_goal_epoch;
+    const auto replan_failure_result = waitForCompletion(
+        replan_failure_controller, GoalPlanAdvanceContext{admission.frame_epoch, false, 41.0});
+    require(replan_failure_result.completion_consumed && replan_failure_result.counted_failure,
+            "replan-failure completion was not consumed and counted");
+    require(!replan_failure_result.path_activated &&
+                !replan_failure_result.terminal_after_stop.has_value(),
+            "temporary replan failure activated a path or requested a terminal");
+    const auto retained = replan_failure_controller.snapshot();
+    require(!retained.busy && !retained.replan_in_progress &&
+                retained.planning_task_id.empty() && retained.planning_request_id.empty(),
+            "temporary replan failure left its planning identity live");
+    require(retained.active_task_id == active_before_failure.active_task_id &&
+                retained.active_request_id == active_before_failure.active_request_id &&
+                retained.active_goal_epoch == active_before_failure.active_goal_epoch &&
+                retained.active_map_identity.has_value() &&
+                lingtu::nav::plan::sameMapIdentity(*retained.active_map_identity,
+                                                 *active_before_failure.active_map_identity) &&
+                retained.diagnostics.reason == failure_reason,
+            "temporary replan failure changed the active goal or lost failure diagnostics");
+    require(replan_failure_recorder.statuses.size() == 4U &&
+                lastStatus(replan_failure_recorder.statuses).state == NavigationGoalState::PathActive &&
+                lastStatus(replan_failure_recorder.statuses).reason == "replan_waiting" &&
+                lastStatus(replan_failure_recorder.statuses).goal_epoch == replan_epoch &&
+                replan_failure_recorder.activations.size() == 1U,
+            "temporary replan failure did not publish a nonterminal waiting status");
+
+    require(replan_failure_controller.replanActive(replan_context).accepted,
+            "retained active goal could not retry after temporary replan failure");
+    const auto retry_success = waitForCompletion(
+        replan_failure_controller, GoalPlanAdvanceContext{admission.frame_epoch, false, 41.5});
+    require(retry_success.path_activated && !retry_success.terminal_after_stop.has_value() &&
+                replan_failure_controller.snapshot().active_task_id == retained_goal_request.task_id &&
+                replan_failure_controller.snapshot().active_request_id == retained_goal_request.request_id &&
+                replan_failure_recorder.activations.size() == 2U,
+            "later successful replan did not resume the retained goal");
+    const auto &retry_activation = replan_failure_recorder.activations.back();
+    require(retry_activation.path.back().x == retained_goal_request.target->position.x &&
+                retry_activation.path.back().y == retained_goal_request.target->position.y &&
+                retry_activation.path.back().z == retained_goal_request.target->position.z &&
+                retry_activation.goal_yaw == retained_goal_request.target->yaw &&
+                retry_activation.max_speed_mps == retained_goal_request.target->max_speed_mps &&
+                retry_activation.acceptance_radius_m == retained_goal_request.target->acceptance_radius_m,
+            "temporary replan failure lost destination or target motion bounds");
+
+    require(replan_failure_controller.replanActive(replan_context).accepted,
+            "retry-cancel test could not start another replan");
+    const auto failed_again = waitForCompletion(
+        replan_failure_controller, GoalPlanAdvanceContext{admission.frame_epoch, false, 41.75});
+    require(failed_again.completion_consumed && !failed_again.terminal_after_stop.has_value(),
+            "second temporary replan failure terminated the retained goal");
+    const auto pause_waiting = replan_failure_controller.deferPause(
+        retained_goal_request.task_id, "pause-waiting", "operator_pause");
+    require(pause_waiting.accepted, "waiting goal could not be paused");
+    pause_waiting.commit();
+    auto waiting_resume_context = replan_context;
+    waiting_resume_context.retained_path_ready = false;
+    const auto resume_without_replan = replan_failure_controller.deferResume(
+        retained_goal_request.task_id, "resume-waiting", waiting_resume_context);
+    require(!resume_without_replan.accepted &&
+                resume_without_replan.reason == "retained_global_path_missing" &&
+                replan_failure_controller.snapshot().active_paused,
+            "resume without a retained path or pending replan was accepted");
+    waiting_resume_context.replan_pending = true;
+    replan_failure_recorder.current_map.identity =
+        lingtu::nav::plan::MapIdentity{"field", 8, "map"};
+    const auto resume_changed_map = replan_failure_controller.deferResume(
+        retained_goal_request.task_id, "resume-waiting", waiting_resume_context);
+    require(!resume_changed_map.accepted &&
+                resume_changed_map.reason == "active_map_changed_before_resume" &&
+                replan_failure_controller.snapshot().active_paused,
+            "pending replan resume bypassed the active map identity check");
+    replan_failure_recorder.current_map.identity = retained.active_map_identity;
+    const auto resume_waiting = replan_failure_controller.deferResume(
+        retained_goal_request.task_id, "resume-waiting", waiting_resume_context);
+    require(resume_waiting.accepted && replan_failure_controller.snapshot().active_paused,
+            "waiting goal without a retained path could not prepare resume");
+    resume_waiting.commit();
+    resume_waiting.commit();
+    require(!replan_failure_controller.snapshot().active_paused &&
+                replan_failure_controller.snapshot().active_request_id == "resume-waiting" &&
+                lastStatus(replan_failure_recorder.statuses).state == NavigationGoalState::PathActive &&
+                lastStatus(replan_failure_recorder.statuses).reason == "replan_waiting" &&
+                replan_failure_recorder.activations.size() == 2U,
+            "waiting goal resume activated a missing path or lost its waiting status");
+    const auto status_count_before_cancel = replan_failure_recorder.statuses.size();
+    const auto cancel_waiting = replan_failure_controller.deferAbortWithTicket("operator_cancel");
+    require(replan_failure_recorder.statuses.size() == status_count_before_cancel &&
+                cancel_waiting.ticket.statuses.size() == 1U &&
+                cancel_waiting.ticket.statuses.front().state == NavigationGoalState::Cancelled,
+            "waiting goal cancel did not retain its terminal until stop evidence");
+    cancel_waiting.commit();
+    cancel_waiting.commit();
+    require(replan_failure_controller.snapshot().active_task_id.empty() &&
+                replan_failure_controller.snapshot().active_request_id.empty() &&
+                replan_failure_recorder.statuses.size() == status_count_before_cancel + 1U &&
+                lastStatus(replan_failure_recorder.statuses).state == NavigationGoalState::Cancelled &&
+                lastStatus(replan_failure_recorder.statuses).reason == "operator_cancel" &&
+                countStatus(replan_failure_recorder.statuses, retained_goal_request.request_id,
+                            NavigationGoalState::Failed) == 0U,
+            "waiting goal cancel did not terminate once without an intermediate failure");
+    const auto retry_after_cancel = replan_failure_controller.replanActive(replan_context);
+    require(!retry_after_cancel.accepted && retry_after_cancel.reason == "no_active_external_goal",
+            "cancelled waiting goal could start another replan");
+  }
+
+  for (const std::string terminal_kind : {"cancelled", "operator_takeover", "exception"}) {
+    Recorder terminal_replan_recorder;
+    std::atomic_int terminal_replan_calls{0};
+    GoalPlanController terminal_replan_controller(
+        [&](const lingtu::nav::plan::GlobalPlanRequest &plan_request,
+            const lingtu::nav::plan::GlobalPlanCancelCheck &cancelled) {
+          if (++terminal_replan_calls == 1) {
+            return successfulPlan(plan_request, cancelled);
+          }
+          if (terminal_kind == "exception") {
+            throw std::runtime_error("replan backend failed");
+          }
+          lingtu::nav::plan::GlobalPlanResult result;
+          result.map_identity = {"field", 7, "map"};
+          result.cancelled = terminal_kind == "cancelled";
+          result.failure_reason = result.cancelled ? "cancelled" : "empty_path";
+          return result;
+        },
+        terminal_replan_recorder.actions());
+    require(terminal_replan_controller.submit(active_a_request, admission).accepted,
+            "terminal-replan test could not start active A");
+    require(waitForCompletion(terminal_replan_controller,
+                              GoalPlanAdvanceContext{admission.frame_epoch, false, 41.8})
+                .path_activated,
+            "terminal-replan test could not activate A");
+    require(terminal_replan_controller.replanActive(replan_context).accepted,
+            "terminal-replan test could not start replan");
+    const auto terminal_result = waitForCompletion(
+        terminal_replan_controller,
+        GoalPlanAdvanceContext{admission.frame_epoch, terminal_kind == "operator_takeover", 41.9});
+    const std::string expected_reason = terminal_kind == "exception"
+                                            ? "global_planner_exception"
+                                            : (terminal_kind == "cancelled" ? "cancelled" : "empty_path");
+    require(terminal_result.completion_consumed && terminal_result.counted_failure &&
+                terminal_result.terminal_after_stop.has_value() &&
+                terminal_result.terminal_after_stop->reason == expected_reason &&
+                terminal_replan_recorder.statuses.size() == 3U,
+            "cancelled, takeover or exception replan became a retry wait");
+    terminal_result.terminal_after_stop->commit();
+    require(terminal_replan_recorder.statuses.size() == 4U &&
+                lastStatus(terminal_replan_recorder.statuses).state == NavigationGoalState::Failed &&
+                lastStatus(terminal_replan_recorder.statuses).reason == expected_reason &&
+                terminal_replan_controller.snapshot().active_task_id.empty(),
+            "terminal-replan stop commit did not preserve the existing failure boundary");
+  }
 
   Recorder replan_map_drift_recorder;
   GoalPlanController replan_map_drift_controller(successfulPlan,
@@ -1106,12 +1243,29 @@ int main() {
   waitUntilNotBusy(replan_pause_controller,
                    GoalPlanAdvanceContext{admission.frame_epoch, false, 44.5});
   const auto after_late_replan = replan_pause_controller.snapshot();
-  require(after_late_replan.active_paused &&
+  require(!after_late_replan.busy && after_late_replan.active_paused &&
               after_late_replan.active_task_id == active_a_request.task_id &&
               after_late_replan.active_map_identity.has_value() &&
               replan_pause_recorder.activations.size() == activation_count_before_pause &&
               lastStatus(replan_pause_recorder.statuses).state == NavigationGoalState::Paused,
           "late cancelled replan completion overwrote paused task state or path");
+  auto resume_cancelled_replan_context = replan_context;
+  resume_cancelled_replan_context.map_position = nav_kernel::Vec3{3.0, 2.0, 0.5};
+  resume_cancelled_replan_context.retained_path_ready = false;
+  resume_cancelled_replan_context.replan_pending = true;
+  const auto resume_cancelled_replan = replan_pause_controller.deferResume(
+      active_a_request.task_id, "resume-after-replan-pause", resume_cancelled_replan_context);
+  require(resume_cancelled_replan.accepted,
+          "drained in-flight replan pause could not resume its retained goal");
+  resume_cancelled_replan.commit();
+  require(replan_pause_controller.replanActive(resume_cancelled_replan_context).accepted,
+          "resumed in-flight replan pause could not restart planning");
+  const auto resumed_replan = waitForCompletion(
+      replan_pause_controller, GoalPlanAdvanceContext{admission.frame_epoch, false, 44.75});
+  require(resumed_replan.path_activated && !resumed_replan.terminal_after_stop.has_value() &&
+              replan_pause_recorder.activations.size() == activation_count_before_pause + 1U &&
+              replan_pause_controller.snapshot().active_request_id == "resume-after-replan-pause",
+          "resumed in-flight replan did not activate only the fresh successful path");
 
   Recorder replan_supersede_recorder;
   GoalPlanController replan_supersede_controller(

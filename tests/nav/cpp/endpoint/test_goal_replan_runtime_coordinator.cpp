@@ -6,6 +6,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -90,6 +91,7 @@ struct Fixture {
   std::vector<lingtu::nav::plan::GlobalPlanRequest> planner_requests;
   std::atomic<int> planner_calls{0};
   std::atomic<int> fail_on_call{0};
+  std::atomic<int> throw_on_call{0};
   std::atomic<int> block_on_call{0};
   std::atomic<bool> release_blocked{false};
   std::atomic<int> cancelled_plans{0};
@@ -127,6 +129,9 @@ struct Fixture {
                 ++cancelled_plans;
                 result.cancelled = true;
                 return result;
+              }
+              if (throw_on_call.load() == call) {
+                throw std::runtime_error("planned_exception");
               }
               if (fail_on_call.load() == call) {
                 result.failure_reason = "planned_failure";
@@ -705,13 +710,15 @@ void testSteadyClockOwnsRetryDeadlineAcrossWallRegression() {
 
   const auto observed = fixture.coordinator.advancePlanningCycle(fixture.frameInput(320.0, 1000.0));
   require(!observed.terminal_after_stop.has_value() &&
-              !fixture.coordinator.snapshot().budget_consumed,
+              fixture.coordinator.snapshot().state !=
+                  lingtu::nav::endpoint::BoundedGoalReplanState::kCancelled,
           "initial dual-clock observation failed");
   const auto wall_regressed =
       fixture.coordinator.advancePlanningCycle(fixture.frameInput(320.1, 900.0));
   require(!wall_regressed.terminal_after_stop.has_value() &&
-              !fixture.coordinator.snapshot().budget_consumed,
-          "wall-clock regression consumed the bounded steady-clock budget");
+              fixture.coordinator.snapshot().state !=
+                  lingtu::nav::endpoint::BoundedGoalReplanState::kCancelled,
+          "wall-clock regression cancelled the steady-clock retry");
 
   const auto event = fixture.recoveryEvent();
   const auto armed =
@@ -745,8 +752,9 @@ void testInvalidWallTimeFailsClosedBeforePlannerAdvance() {
   require(failed.reason == "invalid_wall_time" && failed.terminal_after_stop.has_value() &&
               !failed.plan_advance.completion_consumed && !failed.plan_advance.path_activated &&
               fixture.activations.size() == activation_count &&
-              !fixture.coordinator.snapshot().budget_consumed,
-          "invalid wall time reached GoalPlan or consumed the steady retry budget");
+              fixture.coordinator.snapshot().state !=
+                  lingtu::nav::endpoint::BoundedGoalReplanState::kCancelled,
+          "invalid wall time reached GoalPlan or cancelled the steady-clock retry");
   fixture.commitTerminal(failed);
   require(fixture.countStatus("task-a", NavigationGoalState::Failed) == 1U &&
               fixture.goal_plan.snapshot().active_task_id.empty(),
@@ -1857,8 +1865,9 @@ void testStopAndZeroFailuresOnlyReturnTerminalIntents() {
   stop_failed.clear_motion_ok = false;
   auto stopped = stop_failed.arm(20.0);
   require(stopped.terminal_after_stop.has_value(), "stop failure did not return terminal intent");
-  require(stop_failed.coordinator.snapshot().budget_consumed,
-          "stop failure did not consume retry budget");
+  require(stop_failed.coordinator.snapshot().state ==
+              lingtu::nav::endpoint::BoundedGoalReplanState::kCancelled,
+          "failed zero publication did not cancel retry execution");
   require(stop_failed.countStatus("task-a", NavigationGoalState::Failed) == 0U,
           "stop failure published terminal before a confirmed stop");
   stop_failed.clear_motion_ok = true;
@@ -1881,27 +1890,195 @@ void testStopAndZeroFailuresOnlyReturnTerminalIntents() {
           "zero refresh terminal did not commit once");
 }
 
-void testPlannerFailureConsumesBudgetAndDefersTerminal() {
+void testPlannerNoPathWaitsAndRetriesSameGoal() {
+  Fixture fixture;
+  fixture.activate(fixture.request());
+  const auto original = fixture.goal_plan.snapshot();
+  fixture.fail_on_call.store(2);
+  (void)fixture.startReplan(40.0);
+  const auto waiting = fixture.waitForPlanning(
+      [](const GoalReplanRuntimeResult &result) { return result.plan_advance.completion_consumed; },
+      40.501);
+  require(waiting.reason == "replan_waiting" && waiting.zero_kept_fresh &&
+              !waiting.terminal_after_stop.has_value() && !fixture.coordinator.terminalPending(),
+          "ordinary no-path completion terminated the task or stopped refreshing zero");
+  const auto retained = fixture.goal_plan.snapshot();
+  require(retained.active_task_id == original.active_task_id &&
+              retained.active_request_id == original.active_request_id &&
+              retained.active_goal_epoch == original.active_goal_epoch &&
+              retained.active_map_identity && original.active_map_identity &&
+              lingtu::nav::plan::sameMapIdentity(*retained.active_map_identity,
+                                               *original.active_map_identity) &&
+              retained.diagnostics.reason == "planned_failure",
+          "no-path wait changed the active destination identity or hid the search failure");
+  require(fixture.statuses.back().state == NavigationGoalState::PathActive &&
+              fixture.statuses.back().reason == "replan_waiting" &&
+              !decideGoalTerminalScheduling(waiting, false).run_autonomy_tick,
+          "waiting did not publish a nonterminal state or allowed stale path execution");
+  const auto retry = fixture.coordinator.snapshot();
+  require(retry.state == lingtu::nav::endpoint::BoundedGoalReplanState::kBackoffPending,
+          "ordinary no-path completion did not schedule a later retry");
+  const auto early = fixture.coordinator.advancePlanningCycle(
+      fixture.frameInput(retry.deadline_s - 0.001));
+  require(early.reason == "backoff_pending" && early.zero_kept_fresh && !early.replan_started &&
+              fixture.planner_calls.load() == 2 &&
+              !decideGoalTerminalScheduling(early, false).run_autonomy_tick,
+          "waiting restarted too early or resumed the old local path");
+  const auto started = fixture.coordinator.advancePlanningCycle(fixture.frameInput(retry.deadline_s));
+  require(started.replan_started && !started.terminal_after_stop.has_value(),
+          "retained destination could not start another global search");
+  const auto completed = fixture.waitForPlanning(
+      [](const GoalReplanRuntimeResult &result) { return result.plan_advance.path_activated; },
+      retry.deadline_s + 0.001);
+  require(completed.reason == "replan_completed" && fixture.activations.size() == 2U &&
+              fixture.planner_calls.load() == 3 &&
+              fixture.countStatus("task-a", NavigationGoalState::Failed) == 0U,
+          "waiting retry did not activate a new path without an intermediate failure");
+  const auto requests = fixture.plannerRequests();
+  require(requests.size() == 3U && requests[1].goal.x == requests[2].goal.x &&
+              requests[1].goal.y == requests[2].goal.y &&
+              requests[1].goal.z == requests[2].goal.z,
+          "automatic retry changed the requested destination");
+}
+
+void testPendingReplanPauseResumeKeepsDestination() {
+  for (bool stop_pending : {false, true}) {
+    Fixture fixture;
+    fixture.activate(fixture.request());
+    if (stop_pending) {
+      fixture.confirmation = StopConfirmationState::TimedOut;
+      require(fixture.arm(420.0).reason == "stop_pending", "stop-pending fixture did not wait");
+      fixture.confirmation = StopConfirmationState::Confirmed;
+    } else {
+      fixture.fail_on_call.store(2);
+      (void)fixture.startReplan(420.0);
+      const auto waiting = fixture.waitForPlanning(
+          [](const GoalReplanRuntimeResult &result) { return result.plan_advance.completion_consumed; },
+          420.501);
+      require(waiting.reason == "replan_waiting", "no-path fixture did not enter waiting");
+    }
+    require(fixture.coordinator.replanPending(), "pending retry lost its source before pausing");
+    auto pause = fixture.goal_plan.deferPause("task-a", "pause-request", "operator_pause");
+    require(pause.accepted, "waiting task rejected pause");
+    pause.commit();
+    const int calls_before_pause = fixture.planner_calls.load();
+    for (double now : {430.0, 430.1}) {
+      const auto paused = fixture.coordinator.advancePlanningCycle(fixture.frameInput(now));
+      require(paused.reason == "task_paused" && paused.zero_kept_fresh &&
+                  !paused.replan_started && !paused.terminal_after_stop.has_value() &&
+                  fixture.planner_calls.load() == calls_before_pause &&
+                  !decideGoalTerminalScheduling(paused, false).run_autonomy_tick,
+              "paused retry searched past its deadline, resumed motion, or ended the task");
+    }
+    auto resume_context = fixture.admission();
+    resume_context.retained_path_ready = false;
+    resume_context.replan_pending = fixture.coordinator.replanPending();
+    auto resume = fixture.goal_plan.deferResume("task-a", "resume-request", resume_context);
+    require(resume.accepted, "waiting destination without an installed path rejected resume");
+    resume.commit();
+    auto started = fixture.coordinator.advancePlanningCycle(fixture.frameInput(431.0));
+    if (stop_pending) {
+      require(started.reason == "backoff_pending" && !started.replan_started,
+              "resumed stop-pending task did not confirm stop before arming");
+      started = fixture.coordinator.advancePlanningCycle(
+          fixture.frameInput(fixture.coordinator.snapshot().deadline_s));
+    }
+    require(started.replan_started && !started.terminal_after_stop.has_value(),
+            "resumed retry rejected the changed command request identity");
+    const auto completed = fixture.waitForPlanning(
+        [](const GoalReplanRuntimeResult &result) { return result.plan_advance.path_activated; },
+        432.0);
+    const auto active = fixture.goal_plan.snapshot();
+    require(completed.reason == "replan_completed" && active.active_task_id == "task-a" &&
+                active.active_request_id == "resume-request" &&
+                !fixture.coordinator.replanPending() &&
+                fixture.countStatus("task-a", NavigationGoalState::Failed) == 0U,
+            "pause/resume did not continue the same destination after waiting");
+  }
+}
+
+void testInFlightReplanPauseDrainsBeforeResume() {
+  Fixture fixture;
+  fixture.activate(fixture.request());
+  fixture.block_on_call.store(2);
+  (void)fixture.startReplan(480.0);
+  fixture.waitForPlannerCalls(2, "in-flight pause search did not start");
+  auto pause = fixture.goal_plan.deferPause("task-a", "pause-request", "operator_pause");
+  require(pause.accepted, "in-flight search rejected task pause");
+  pause.commit();
+  for (int i = 0; i < 2000; ++i) {
+    const auto held = fixture.coordinator.advancePlanningCycle(
+        fixture.frameInput(481.0 + i * 0.001));
+    require(held.reason == "task_paused" && held.zero_kept_fresh && !held.replan_started &&
+                !held.plan_advance.path_activated && !held.terminal_after_stop.has_value() &&
+                fixture.activations.size() == 1U && fixture.planner_calls.load() == 2 &&
+                !decideGoalTerminalScheduling(held, false).run_autonomy_tick,
+            "paused search activated a cancelled path, searched again, or terminated the goal");
+    if (!fixture.goal_plan.snapshot().busy) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  require(!fixture.goal_plan.snapshot().busy && fixture.cancelled_plans.load() == 1 &&
+              fixture.goal_plan.snapshot().active_paused && fixture.coordinator.replanPending() &&
+              fixture.coordinator.snapshot().state ==
+                  lingtu::nav::endpoint::BoundedGoalReplanState::kBackoffPending,
+          "cancelled paused search did not drain into a retained retry");
+  auto resume_context = fixture.admission();
+  resume_context.retained_path_ready = false;
+  resume_context.replan_pending = fixture.coordinator.replanPending();
+  auto resume = fixture.goal_plan.deferResume("task-a", "resume-request", resume_context);
+  require(resume.accepted, "drained paused search rejected resume without an installed path");
+  resume.commit();
+  const auto started = fixture.coordinator.advancePlanningCycle(fixture.frameInput(500.0));
+  require(started.replan_started && !started.terminal_after_stop.has_value(),
+          "resumed paused search stayed stuck in flight");
+  const auto completed = fixture.waitForPlanning(
+      [](const GoalReplanRuntimeResult &result) { return result.plan_advance.path_activated; },
+      500.001);
+  require(completed.reason == "replan_completed" && fixture.activations.size() == 2U &&
+              fixture.goal_plan.snapshot().active_task_id == "task-a" &&
+              fixture.goal_plan.snapshot().active_request_id == "resume-request" &&
+              fixture.countStatus("task-a", NavigationGoalState::Failed) == 0U &&
+              fixture.countStatus("task-a", NavigationGoalState::Cancelled) == 0U,
+          "resumed cancelled search did not complete the same retained destination");
+}
+
+void testDriverHeartbeatGapPreservesPendingReplan() {
   Fixture fixture;
   fixture.activate(fixture.request());
   fixture.fail_on_call.store(2);
-  (void)fixture.startReplan(40.0);
-  auto failed = fixture.waitForPlanning(
-      [](const GoalReplanRuntimeResult &result) { return result.terminal_after_stop.has_value(); },
-      40.501);
-  require(failed.reason == "planned_failure", "planner failure reason changed");
-  require(fixture.coordinator.snapshot().budget_consumed, "planner failure did not consume budget");
-  require(fixture.countStatus("task-a", NavigationGoalState::Failed) == 0U,
-          "planner failure published terminal before stop barrier");
-  fixture.commitTerminal(failed);
-  require(fixture.countStatus("task-a", NavigationGoalState::Failed) == 1U,
-          "planner failure terminal did not commit once");
+  (void)fixture.startReplan(450.0);
+  const auto waiting = fixture.waitForPlanning(
+      [](const GoalReplanRuntimeResult &result) { return result.plan_advance.completion_consumed; },
+      450.501);
+  require(waiting.reason == "replan_waiting", "driver-gap fixture did not enter waiting");
+  const auto interrupted = fixture.coordinator.interrupt(
+      GoalReplanRuntimeInterruption::kDriverAuthorityLost, 451.0);
+  require(!interrupted.terminal_after_stop.has_value() && fixture.coordinator.replanPending() &&
+              fixture.goal_plan.snapshot().active_task_id == "task-a",
+          "temporary driver heartbeat gap discarded the retained retry");
+  auto blocked = fixture.frameInput(452.0);
+  blocked.fresh_admission.driver_control_blocker = "driver_heartbeat_stale";
+  const auto held = fixture.coordinator.advancePlanningCycle(blocked);
+  require(held.reason == "driver_control_hold_pending" && held.zero_kept_fresh &&
+              !held.replan_started && !held.terminal_after_stop.has_value() &&
+              fixture.planner_calls.load() == 2 &&
+              !decideGoalTerminalScheduling(held, false).run_autonomy_tick,
+          "driver gap started a search or resumed the old path");
+  const auto resumed = fixture.coordinator.advancePlanningCycle(fixture.frameInput(453.0));
+  require(resumed.replan_started && !resumed.terminal_after_stop.has_value(),
+          "healthy driver heartbeat did not resume the retained retry");
+  const auto completed = fixture.waitForPlanning(
+      [](const GoalReplanRuntimeResult &result) { return result.plan_advance.path_activated; },
+      453.001);
+  require(completed.reason == "replan_completed" && fixture.activations.size() == 2U &&
+              !fixture.coordinator.replanPending(),
+          "driver recovery did not activate a new path for the same destination");
 }
 
 void testTerminalIntentPersistsUntilExactSuccessfulAck() {
   Fixture fixture;
   fixture.activate(fixture.request());
-  fixture.fail_on_call.store(2);
+  fixture.throw_on_call.store(2);
   (void)fixture.startReplan(45.0);
   auto pending = fixture.waitForPlanning(
       [](const GoalReplanRuntimeResult &result) { return result.terminal_after_stop.has_value(); },
@@ -1948,7 +2125,7 @@ void testTerminalIntentPersistsUntilExactSuccessfulAck() {
   require(!fixture.coordinator.advancePlanningCycle(fixture.frameInput(46.2)).terminal_after_stop,
           "acknowledged terminal intent resurfaced");
 
-  fixture.fail_on_call.store(0);
+  fixture.throw_on_call.store(0);
   fixture.activate(fixture.request("task-a", "request-a-reused"));
   fixture.clear_motion_ok = false;
   auto second = fixture.arm(47.0);
@@ -1965,7 +2142,7 @@ void testTerminalIntentPersistsUntilExactSuccessfulAck() {
 void testReplayPendingTerminalIsReadOnlyExactSingleOwnerView() {
   Fixture fixture;
   fixture.activate(fixture.request());
-  fixture.fail_on_call.store(2);
+  fixture.throw_on_call.store(2);
   (void)fixture.startReplan(48.0);
   auto pending = fixture.waitForPlanning(
       [](const GoalReplanRuntimeResult &result) { return result.terminal_after_stop.has_value(); },
@@ -2004,7 +2181,7 @@ void testReplayPendingTerminalIsReadOnlyExactSingleOwnerView() {
           "acknowledged terminal replay did not become empty");
 }
 
-void testOnlyNewTaskRestoresRetryBudget() {
+void testSameTaskCanReplanAgainAfterSuccessAndResume() {
   Fixture fixture;
   fixture.activate(fixture.request());
   (void)fixture.startReplan(50.0);
@@ -2020,18 +2197,41 @@ void testOnlyNewTaskRestoresRetryBudget() {
   require(resume.accepted, "same-task resume was rejected");
   resume.commit();
 
-  auto exhausted = fixture.arm(51.0);
-  require(exhausted.terminal_after_stop.has_value(),
-          "same task/request transition reset retry budget");
-  fixture.commitTerminal(exhausted);
+  const auto armed_again = fixture.arm(51.0);
+  require(armed_again.reason == "backoff_pending" && !armed_again.terminal_after_stop.has_value(),
+          "same task could not retry after a successful replan and pause/resume");
+  const auto started_again = fixture.coordinator.advancePlanningCycle(fixture.frameInput(51.5));
+  require(started_again.replan_started, "same task did not start its next replan");
+  const auto completed_again = fixture.waitForPlanning(
+      [](const GoalReplanRuntimeResult &result) { return result.plan_advance.path_activated; },
+      51.501);
+  require(completed_again.reason == "replan_completed" &&
+              fixture.goal_plan.snapshot().active_task_id == "task-a" &&
+              fixture.goal_plan.snapshot().active_request_id == "resume-request" &&
+              fixture.countStatus("task-a", NavigationGoalState::Failed) == 0U,
+          "another successful replan changed the retained task or ended it");
 
-  fixture.activate(fixture.request("task-b", "request-b"));
+  const auto preemption = fixture.coordinator.interrupt(GoalReplanRuntimeInterruption::kNewGoal, 52.0);
+  require(!preemption.terminal_after_stop.has_value() &&
+              fixture.goal_plan.submit(fixture.request("task-b", "request-b"), fixture.admission())
+                  .accepted,
+          "new destination could not start the replacement transaction");
+  const auto old_terminal = fixture.waitForPlanning(
+      [](const GoalReplanRuntimeResult &result) { return result.terminal_after_stop.has_value(); },
+      52.001);
+  fixture.commitTerminal(old_terminal);
+  const auto new_path = fixture.waitForPlanning(
+      [](const GoalReplanRuntimeResult &result) { return result.plan_advance.path_activated; },
+      54.1);
+  require(new_path.plan_advance.path_activated &&
+              fixture.goal_plan.snapshot().active_task_id == "task-b",
+          "new destination did not activate after the old task stop transaction");
   auto fresh = fixture.arm(60.0);
   require(fresh.reason == "backoff_pending" && !fresh.terminal_after_stop.has_value(),
-          "new task did not receive a fresh retry budget");
+          "new task did not retain its own retry timing");
 }
 
-void testPendingGoalDrainsAndResumesWithFreshBudget() {
+void testPendingGoalDrainsAndResumesWithFreshRetryTiming() {
   for (const char *reason : {"", "local_collision_missing", "local_collision_future",
                              "collision_stale"}) {
     Fixture fixture;
@@ -2082,7 +2282,7 @@ void testPendingGoalDrainsAndResumesWithFreshBudget() {
 
     auto fresh = fixture.arm(73.0);
     require(fresh.reason == "backoff_pending" && !fresh.terminal_after_stop.has_value(),
-            "task B did not get a fresh retry budget");
+            "task B did not get fresh retry timing");
   }
 }
 
@@ -2183,14 +2383,13 @@ void testReplacementPlannerFailureDefersOldActiveTerminal() {
           "old active A terminal was not committed exactly once");
 }
 
-void testAllInterruptionsConsumeActiveAttempt() {
+void testIntentionalInterruptionsCancelActiveAttempt() {
   const std::vector<GoalReplanRuntimeInterruption> interruptions = {
       GoalReplanRuntimeInterruption::kNewGoal,
       GoalReplanRuntimeInterruption::kCancel,
       GoalReplanRuntimeInterruption::kStop,
       GoalReplanRuntimeInterruption::kEstop,
       GoalReplanRuntimeInterruption::kOperatorTakeover,
-      GoalReplanRuntimeInterruption::kDriverAuthorityLost,
       GoalReplanRuntimeInterruption::kControlHold,
       GoalReplanRuntimeInterruption::kInspectionPause,
       GoalReplanRuntimeInterruption::kInspectionCancel,
@@ -2229,11 +2428,6 @@ void testAllInterruptionsConsumeActiveAttempt() {
                   ticket.statuses.front().reason == "estop_latched" &&
                   ticket.statuses.front().project_to_navigation_state,
               "active estop must create a durable Cancelled/estop_latched terminal");
-    }
-    if (interruptions[i] == GoalReplanRuntimeInterruption::kDriverAuthorityLost) {
-      require(!interrupted.terminal_after_stop.has_value() &&
-                  fixture.goal_plan.snapshot().active_task_id == "task-a",
-              "transient driver loss cancelled the active navigation goal");
     }
   }
 
@@ -2334,8 +2528,9 @@ void testInvalidTimeAdmissionAndIdentityFailClosed() {
     const auto event = fixture.recoveryEvent();
     auto failed = fixture.coordinator.handleAutonomyOutcome(frame, event);
     require(failed.terminal_after_stop.has_value() &&
-                fixture.coordinator.snapshot().budget_consumed,
-            "invalid time did not consume the current task budget");
+                fixture.coordinator.snapshot().state ==
+                    lingtu::nav::endpoint::BoundedGoalReplanState::kCancelled,
+            "invalid time did not cancel the current retry");
   }
 
   Fixture rollback;
@@ -2343,7 +2538,8 @@ void testInvalidTimeAdmissionAndIdentityFailClosed() {
   (void)rollback.coordinator.advancePlanningCycle(rollback.frameInput(220.0, 1000.0));
   auto regressed = rollback.coordinator.advancePlanningCycle(rollback.frameInput(219.0, 1001.0));
   require(regressed.terminal_after_stop.has_value() &&
-              rollback.coordinator.snapshot().budget_consumed,
+              rollback.coordinator.snapshot().state ==
+                  lingtu::nav::endpoint::BoundedGoalReplanState::kCancelled,
           "clock rollback did not fail closed");
 
   Fixture missing;
@@ -2354,8 +2550,9 @@ void testInvalidTimeAdmissionAndIdentityFailClosed() {
   auto missing_result = missing.coordinator.handleAutonomyOutcome(missing_frame, missing_event);
   require(missing_result.terminal_after_stop.has_value() &&
               missing.coordinator.snapshot().task_id == "task-a" &&
-              missing.coordinator.snapshot().budget_consumed,
-          "missing captured identity did not observe then consume current task");
+              missing.coordinator.snapshot().state ==
+                  lingtu::nav::endpoint::BoundedGoalReplanState::kCancelled,
+          "missing captured identity did not cancel the current retry");
 
   Fixture invalid_position;
   invalid_position.activate(invalid_position.request());
@@ -2545,15 +2742,18 @@ void testGoalTerminalSchedulingDecisionTable() {
     const char *name;
     bool surfaced_terminal;
     bool terminal_pending;
+    bool zero_kept_fresh;
     bool expect_service_terminal;
     bool expect_autonomy_tick;
   };
 
   const Case cases[] = {
-      {"no_terminal_and_not_pending_allows_autonomy", false, false, false, true},
-      {"surfaced_terminal_services_and_freezes_autonomy_this_tick", true, false, true, false},
-      {"surfaced_terminal_while_pending_services_and_freezes_autonomy", true, true, true, false},
-      {"pending_without_surface_skips_service_and_autonomy", false, true, false, false},
+      {"no_terminal_and_not_pending_allows_autonomy", false, false, false, false, true},
+      {"surfaced_terminal_services_and_freezes_autonomy_this_tick", true, false, false, true, false},
+      {"surfaced_terminal_while_pending_services_and_freezes_autonomy", true, true, false, true,
+       false},
+      {"pending_without_surface_skips_service_and_autonomy", false, true, false, false, false},
+      {"retry_zero_hold_skips_autonomy_without_a_terminal", false, false, true, false, false},
   };
 
   for (const Case &entry : cases) {
@@ -2561,6 +2761,7 @@ void testGoalTerminalSchedulingDecisionTable() {
     if (entry.surfaced_terminal) {
       result = terminalResult();
     }
+    result.zero_kept_fresh = entry.zero_kept_fresh;
 
     const GoalTerminalSchedulingDecision decision =
         decideGoalTerminalScheduling(result, entry.terminal_pending);
@@ -2612,14 +2813,17 @@ int main() {
   testTypedTaskCancelRejectsForeignTaskWithoutLifecycleEffects();
   testInspectionOutcomesSurfaceTicketedTerminalsAndRollingStaysExcluded();
   testStopAndZeroFailuresOnlyReturnTerminalIntents();
-  testPlannerFailureConsumesBudgetAndDefersTerminal();
+  testPlannerNoPathWaitsAndRetriesSameGoal();
+  testPendingReplanPauseResumeKeepsDestination();
+  testInFlightReplanPauseDrainsBeforeResume();
+  testDriverHeartbeatGapPreservesPendingReplan();
   testTerminalIntentPersistsUntilExactSuccessfulAck();
   testReplayPendingTerminalIsReadOnlyExactSingleOwnerView();
-  testOnlyNewTaskRestoresRetryBudget();
-  testPendingGoalDrainsAndResumesWithFreshBudget();
+  testSameTaskCanReplanAgainAfterSuccessAndResume();
+  testPendingGoalDrainsAndResumesWithFreshRetryTiming();
   testPendingRejectionClosesBThenDefersA();
   testReplacementPlannerFailureDefersOldActiveTerminal();
-  testAllInterruptionsConsumeActiveAttempt();
+  testIntentionalInterruptionsCancelActiveAttempt();
   testInspectionInterruptionsProduceCancelledTicketsWithDiagnosticReasons();
   testIneligibleOutcomesNeverTakeOver();
   testInvalidTimeAdmissionAndIdentityFailClosed();

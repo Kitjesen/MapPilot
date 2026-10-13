@@ -220,14 +220,25 @@ def test_scan_defaults_follow_product_motion_limits() -> None:
     assert plan.parameters["scan_follower.max_yaw_rate_rad_s"] == 0.7
 
 
-@pytest.mark.parametrize("product", ["nav", "teleop_avoid"])
-def test_scan_products_preserve_default_planner_and_follower_values(product) -> None:
-    plan = compile_run_plan(product, "real")
-    assert plan.parameters["scan_planner.max_velocity_mps"] == 0.75
-    assert plan.parameters["scan_planner.max_acceleration_mps2"] == 0.5
-    assert plan.parameters["scan_follower.max_vx_mps"] == 0.75
+@pytest.mark.parametrize(("env", "robot"), [
+    ("real", REAL_ROBOT), ("real", SIM_ROBOT), ("sim", SIM_ROBOT),
+])
+@pytest.mark.parametrize(("product", "speed", "accel"), [
+    ("nav", 0.6, 0.5), ("inspection", 0.6, 1.0), ("teleop_avoid", 0.75, 0.5),
+])
+def test_scan_products_preserve_default_planner_and_follower_values(product, speed, accel, env, robot) -> None:
+    plan = compile_run_plan(product, env, robot=robot)
+    assert plan.parameters["scan_planner.max_velocity_mps"] == speed
+    assert plan.parameters["scan_planner.max_acceleration_mps2"] == accel
+    assert plan.parameters["scan_follower.max_vx_mps"] == speed
     assert plan.parameters["scan_follower.max_vy_mps"] == 0.35
     assert plan.parameters["scan_follower.finish_distance_m"] == 0.15
+    for key in (
+        "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS",
+        "LINGTU_NAV_SCAN_PLANNER_MAX_VELOCITY_MPS",
+        "LINGTU_NAV_SCAN_MAX_VX_MPS",
+    ):
+        assert float(plan.native_process_environment[key]) == speed
 
 
 def test_cmu_assisted_motion_keeps_its_existing_acceleration_limit() -> None:
@@ -535,7 +546,7 @@ def test_field_product_compiles_module_graph_and_processes_together() -> None:
     assert product.has_process("maps")
     assert product.has_process("nav")
     assert product.has_process("driver")
-    assert product.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"] == "0.75"
+    assert product.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"] == "0.6"
     assert product.native_process_environment["LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"] == "0.05"
     assert "maps.service" not in product.modules
     assert not {

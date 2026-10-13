@@ -32,14 +32,12 @@ BoundedGoalReplanDecision BoundedGoalReplanController::observeGoal(
     return reject(reason_);
   }
   if (!validGoal(goal)) {
-    consumeAttempt("invalid_goal_identity");
+    cancelAttempt("invalid_goal_identity");
     return {BoundedGoalReplanAction::kReject, reason_};
   }
   if (!has_goal_) {
     bindGoal(goal);
     state_ = BoundedGoalReplanState::kIdle;
-    budget_consumed_ = false;
-    start_emitted_ = false;
     deadline_s_ = 0.0;
     return transition(BoundedGoalReplanAction::kNone, "new_goal_observed");
   }
@@ -47,8 +45,6 @@ BoundedGoalReplanDecision BoundedGoalReplanController::observeGoal(
     const bool superseded_active = isActiveState(state_);
     bindGoal(goal);
     state_ = BoundedGoalReplanState::kIdle;
-    budget_consumed_ = false;
-    start_emitted_ = false;
     deadline_s_ = 0.0;
     return transition(superseded_active ? BoundedGoalReplanAction::kCancel
                                         : BoundedGoalReplanAction::kNone,
@@ -58,7 +54,7 @@ BoundedGoalReplanDecision BoundedGoalReplanController::observeGoal(
       lingtu::nav::plan::sameMapIdentity(*map_identity_, goal.map_identity);
   if (!same_map) {
     if (isActiveState(state_)) {
-      consumeAttempt("map_identity_changed");
+      cancelAttempt("map_identity_changed");
       map_identity_ = goal.map_identity;
       active_goal_epoch_ = goal.active_goal_epoch;
       return {BoundedGoalReplanAction::kCancel, reason_};
@@ -66,17 +62,17 @@ BoundedGoalReplanDecision BoundedGoalReplanController::observeGoal(
     map_identity_ = goal.map_identity;
     active_goal_epoch_ = goal.active_goal_epoch;
     return transition(BoundedGoalReplanAction::kNone,
-                      "map_identity_advanced_budget_retained");
+                      "map_identity_advanced");
   }
   if (goal.active_goal_epoch != active_goal_epoch_) {
     if (isActiveState(state_)) {
-      consumeAttempt("active_goal_epoch_changed");
+      cancelAttempt("active_goal_epoch_changed");
       active_goal_epoch_ = goal.active_goal_epoch;
       return {BoundedGoalReplanAction::kCancel, reason_};
     }
     active_goal_epoch_ = goal.active_goal_epoch;
     return transition(BoundedGoalReplanAction::kNone,
-                      "active_goal_epoch_advanced_budget_retained");
+                      "active_goal_epoch_advanced");
   }
   return transition(BoundedGoalReplanAction::kNone, "goal_unchanged");
 }
@@ -87,44 +83,40 @@ BoundedGoalReplanDecision BoundedGoalReplanController::armAfterConfirmedStop(
     return reject(reason_);
   }
   if (!validGoal(goal)) {
-    consumeAttempt("invalid_goal_identity");
+    cancelAttempt("invalid_goal_identity");
     return {BoundedGoalReplanAction::kReject, reason_};
   }
   if (!has_goal_ || !sameKey(goal)) {
     bindGoal(goal);
-    budget_consumed_ = false;
-    start_emitted_ = false;
+    state_ = BoundedGoalReplanState::kIdle;
   }
   if (!sameToken(goal)) {
-    consumeAttempt(goal.map_identity.valid() && map_identity_ &&
+    cancelAttempt(goal.map_identity.valid() && map_identity_ &&
                            lingtu::nav::plan::sameMapIdentity(*map_identity_, goal.map_identity)
                        ? "stale_active_goal_epoch"
                        : "stale_map_identity");
     return {BoundedGoalReplanAction::kCancel, reason_};
   }
-  if (budget_consumed_) {
-    if (state_ == BoundedGoalReplanState::kBackoffPending) {
-      return transition(BoundedGoalReplanAction::kHold, "backoff_already_pending");
-    }
-    if (state_ == BoundedGoalReplanState::kReplanInFlight) {
-      return transition(BoundedGoalReplanAction::kHold, "replan_already_in_flight");
-    }
-    return transition(BoundedGoalReplanAction::kReject, "replan_budget_consumed");
+  if (state_ == BoundedGoalReplanState::kCancelled) {
+    return {BoundedGoalReplanAction::kReject, reason_};
   }
-  budget_consumed_ = true;
+  if (state_ == BoundedGoalReplanState::kBackoffPending) {
+    return transition(BoundedGoalReplanAction::kHold, "backoff_already_pending");
+  }
+  if (state_ == BoundedGoalReplanState::kReplanInFlight) {
+    return transition(BoundedGoalReplanAction::kHold, "replan_already_in_flight");
+  }
   if (!stop_confirmed) {
-    state_ = BoundedGoalReplanState::kAttemptConsumed;
-    return transition(BoundedGoalReplanAction::kConsume, "stop_not_confirmed_budget_consumed");
+    return transition(BoundedGoalReplanAction::kHold, "stop_pending");
   }
   const double max_value = std::numeric_limits<double>::max();
   if ((config_.backoff_s > 0.0 && now_s == max_value) ||
       now_s > max_value - config_.backoff_s) {
-    state_ = BoundedGoalReplanState::kAttemptConsumed;
-    return transition(BoundedGoalReplanAction::kReject, "deadline_overflow_budget_consumed");
+    cancelAttempt("deadline_overflow");
+    return {BoundedGoalReplanAction::kReject, reason_};
   }
   deadline_s_ = now_s + config_.backoff_s;
   state_ = BoundedGoalReplanState::kBackoffPending;
-  start_emitted_ = false;
   return transition(BoundedGoalReplanAction::kHold, "backoff_pending");
 }
 
@@ -137,7 +129,7 @@ BoundedGoalReplanDecision BoundedGoalReplanController::tick(const BoundedGoalRep
     return transition(BoundedGoalReplanAction::kIgnore, "tick_for_unknown_goal");
   }
   if (!sameToken(goal)) {
-    consumeAttempt(goal.map_identity.valid() && map_identity_ &&
+    cancelAttempt(goal.map_identity.valid() && map_identity_ &&
                            lingtu::nav::plan::sameMapIdentity(*map_identity_, goal.map_identity)
                        ? "stale_active_goal_epoch"
                        : "stale_map_identity");
@@ -149,10 +141,6 @@ BoundedGoalReplanDecision BoundedGoalReplanController::tick(const BoundedGoalRep
   if (now_s < deadline_s_) {
     return transition(BoundedGoalReplanAction::kHold, "backoff_pending");
   }
-  if (start_emitted_) {
-    return transition(BoundedGoalReplanAction::kNone, "start_already_emitted");
-  }
-  start_emitted_ = true;
   state_ = BoundedGoalReplanState::kReplanInFlight;
   return transition(BoundedGoalReplanAction::kStart, "start_replan");
 }
@@ -166,9 +154,14 @@ BoundedGoalReplanDecision BoundedGoalReplanController::completeReplan(
       state_ != BoundedGoalReplanState::kReplanInFlight) {
     return transition(BoundedGoalReplanAction::kIgnore, "stale_replan_completion");
   }
-  state_ = BoundedGoalReplanState::kAttemptConsumed;
-  return transition(success ? BoundedGoalReplanAction::kNone : BoundedGoalReplanAction::kReject,
-                    success ? "replan_completed" : "replan_failed_budget_consumed");
+  state_ = BoundedGoalReplanState::kIdle;
+  deadline_s_ = 0.0;
+  if (success) {
+    return transition(BoundedGoalReplanAction::kNone, "replan_completed");
+  }
+  const auto armed = armAfterConfirmedStop(goal, now_s, true);
+  if (armed.action != BoundedGoalReplanAction::kHold) return armed;
+  return transition(BoundedGoalReplanAction::kHold, "replan_waiting");
 }
 
 BoundedGoalReplanDecision BoundedGoalReplanController::cancel(
@@ -179,15 +172,13 @@ BoundedGoalReplanDecision BoundedGoalReplanController::cancel(
   if (!has_goal_ || !sameKey(goal)) {
     return transition(BoundedGoalReplanAction::kIgnore, "cancel_for_unknown_goal");
   }
-  consumeAttempt(reason.empty() ? "cancelled_budget_consumed" : reason);
+  cancelAttempt(reason.empty() ? "cancelled" : reason);
   return {BoundedGoalReplanAction::kCancel, reason_};
 }
 
 void BoundedGoalReplanController::reset() {
   clearGoal();
   state_ = BoundedGoalReplanState::kIdle;
-  budget_consumed_ = false;
-  start_emitted_ = false;
   deadline_s_ = 0.0;
   last_time_s_.reset();
   reason_ = "reset";
@@ -200,8 +191,6 @@ BoundedGoalReplanSnapshot BoundedGoalReplanController::snapshot() const {
   result.request_id = key_.request_id;
   result.active_goal_epoch = active_goal_epoch_;
   result.map_identity = map_identity_;
-  result.budget_consumed = budget_consumed_;
-  result.start_emitted = start_emitted_;
   result.deadline_s = deadline_s_;
   result.reason = reason_;
   return result;
@@ -233,11 +222,11 @@ bool BoundedGoalReplanController::sameToken(const BoundedGoalReplanGoal &goal) c
 
 bool BoundedGoalReplanController::validTime(double now_s) {
   if (!finite(now_s)) {
-    consumeAttempt("invalid_time_budget_consumed");
+    cancelAttempt("invalid_time");
     return false;
   }
   if (last_time_s_ && now_s < *last_time_s_) {
-    consumeAttempt("clock_regression_budget_consumed");
+    cancelAttempt("clock_regression");
     return false;
   }
   last_time_s_ = now_s;
@@ -252,11 +241,9 @@ void BoundedGoalReplanController::bindGoal(const BoundedGoalReplanGoal &goal) {
   has_goal_ = true;
 }
 
-void BoundedGoalReplanController::consumeAttempt(const std::string &reason) {
-  budget_consumed_ = true;
-  start_emitted_ = false;
+void BoundedGoalReplanController::cancelAttempt(const std::string &reason) {
   if (has_goal_) {
-    state_ = BoundedGoalReplanState::kAttemptConsumed;
+    state_ = BoundedGoalReplanState::kCancelled;
   } else {
     state_ = BoundedGoalReplanState::kIdle;
   }

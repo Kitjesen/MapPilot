@@ -88,7 +88,7 @@ decideGoalTerminalScheduling(const GoalReplanRuntimeResult &result, bool termina
 
 // Transport-free single-thread coordinator. GoalPlanController remains the sole
 // owner of active/pending requests and GlobalPlanTask; this class owns only the
-// bounded retry budget and the stopped replacement-plan phase. Live local
+// stopped retry timing and the replacement-plan phase. Live local
 // obstacle evidence stays in SCAN/recovery and is never converted here into a
 // global planner overlay.
 class GoalReplanRuntimeCoordinator {
@@ -114,6 +114,7 @@ class GoalReplanRuntimeCoordinator {
   // must finish the stop-confirmed terminal transaction and acknowledge its
   // exact intent ID first.
   [[nodiscard]] bool terminalPending() const;
+  [[nodiscard]] bool replanPending() const;
   [[nodiscard]] BoundedGoalReplanSnapshot snapshot() const;
 
  private:
@@ -138,7 +139,7 @@ class GoalReplanRuntimeCoordinator {
                                   const GoalReplanRuntimeAutonomyEvent &event,
                                   const GoalPlanSnapshot &current_snapshot);
 
-  void consumeInvalidTimeFor(const BoundedGoalReplanGoal &goal, double steady_now_s);
+  void cancelInvalidTimeFor(const BoundedGoalReplanGoal &goal, double steady_now_s);
   void observeAndCancel(const BoundedGoalReplanGoal &goal, double steady_now_s,
                         const std::string &reason);
   void attachDeferredTerminal(GoalReplanRuntimeResult &result,

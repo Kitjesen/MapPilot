@@ -34,7 +34,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
     assert payload["product"] == "nav"
     assert "fingerprint" not in payload
     assert payload["parameters"] == {
-        "collision_clearance_above_m": 0.10,
+        "collision_clearance_above_m": 0.24,
         "collision_clearance_below_m": 0.10,
         "collision_cylinder_offset_m": 0.19,
         "collision_cylinder_radius_m": 0.25,
@@ -48,7 +48,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "path_follower_goal_tolerance_m": 0.15,
         "path_follower_lookahead_m": 0.35,
         "path_follower_max_accel_mps2": 0.5,
-        "path_follower_max_speed_mps": 0.75,
+        "path_follower_max_speed_mps": 0.6,
         "path_follower_max_yaw_accel_rad_s2": 1.0,
         "path_follower_max_yaw_rate_rad_s": 1.0,
         "path_follower_min_speed_mps": 0.08,
@@ -61,9 +61,9 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "tick_hz": 100.0,
         "vehicle_length_m": 0.76,
         "vehicle_width_m": 0.31,
-        "sensor_offset_x_m": 0.16143,
+        "sensor_offset_x_m": 0.24,
         "sensor_offset_y_m": 0.0,
-        "sensor_offset_z_m": 0.12262,
+        "sensor_offset_z_m": 0.20262,
         "waypoint_reached_m": 0.2,
     }
     expected_environment = {
@@ -81,7 +81,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M": "0.15",
         "LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M": "0.35",
         "LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2": "0.5",
-        "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS": "0.75",
+        "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS": "0.6",
         "LINGTU_NAV_PATH_FOLLOWER_MIN_SPEED_MPS": "0.08",
         "LINGTU_NAV_PATH_FOLLOWER_MAX_YAW_RATE_RAD_S": "1",
         "LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_ENTER_RAD": "0.785398163397448",
@@ -108,9 +108,9 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "LINGTU_NAV_VEHICLE_WIDTH_M": "0.31",
         "LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M": "0.25",
         "LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M": "0.19",
-        "LINGTU_NAV_SENSOR_OFFSET_X_M": "0.16143",
+        "LINGTU_NAV_SENSOR_OFFSET_X_M": "0.24",
         "LINGTU_NAV_SENSOR_OFFSET_Y_M": "0",
-        "LINGTU_NAV_SENSOR_OFFSET_Z_M": "0.12262",
+        "LINGTU_NAV_SENSOR_OFFSET_Z_M": "0.20262",
         "LINGTU_NAV_WAYPOINT_REACHED_M": "0.2",
     }
     assert expected_environment.items() <= payload["environment"].items()

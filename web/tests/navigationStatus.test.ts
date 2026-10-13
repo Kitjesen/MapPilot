@@ -11,6 +11,7 @@ type StatusInput = {
   permission?: NavigationStatusResponse['motion']['permission']
   observation?: NavigationStatusResponse['motion']['observation']
   stop?: NavigationStatusResponse['motion']['stop_confirmation']
+  taskReason?: string
   admissionReason?: string
   motionReason?: string
 }
@@ -18,7 +19,7 @@ type StatusInput = {
 function status(input: StatusInput = {}): NavigationStatusResponse {
   return {
     schema_version: 3,
-    task: { state: input.task ?? 'IDLE', task_id: 'task-1', reason: '' },
+    task: { state: input.task ?? 'IDLE', task_id: 'task-1', reason: input.taskReason ?? '' },
     goal_admission: { state: input.admission ?? 'ACCEPTING', reason: input.admissionReason ?? '' },
     control: { authority: input.authority ?? 'AUTONOMY', resume_required: false, reason: '' },
     motion: {
@@ -61,6 +62,40 @@ test('motion hold does not rewrite the task lifecycle', () => {
   assert.equal(view.goalAdmission.label, '目标受阻')
   assert.equal(view.control.label, '操作者控制')
   assert.equal(view.motion.permission.label, '运动保持')
+})
+
+test('automatic route waiting is visible on an executing task without claiming stop confirmation', () => {
+  for (const task of ['EXECUTING', 'RECOVERING'] as const) {
+    const sample = status({
+      task,
+      taskReason: 'replan_waiting',
+      observation: 'MOVING',
+      stop: 'PENDING',
+    })
+    const view = presentNavigationStatus(sample, 'zh')
+
+    assert.equal(view.task.state, task)
+    assert.equal(view.task.label, '等待通路，自动继续')
+    assert.equal(view.motion.observation.state, 'MOVING')
+    assert.equal(view.motion.stopConfirmation.state, 'PENDING')
+    assert.equal(view.motion.permission.state, 'CLEAR')
+    assert.equal(
+      presentNavigationStatus(sample, 'en').task.label,
+      'Waiting for a clear route; navigation will continue automatically',
+    )
+  }
+})
+
+test('legacy exhausted retries remain failed and explain why automatic retry ended', () => {
+  for (const reason of ['replan_budget_consumed', 'replan_failed_budget_consumed']) {
+    const view = presentNavigationStatus(status({ task: 'FAILED', taskReason: reason }), 'zh')
+
+    assert.equal(view.task.state, 'FAILED')
+    assert.equal(view.task.label, '失败')
+    assert.match(operatorReasonMessage(reason, 'zh'), /自动重试机会已用完/)
+    assert.match(operatorReasonMessage(reason, 'en'), /retry attempts have been exhausted/)
+    assert.doesNotMatch(operatorReasonMessage(reason, 'zh'), /自动继续|停稳|已暂停/)
+  }
 })
 
 test('localization hold explains recovery without claiming an unconfirmed physical stop', () => {

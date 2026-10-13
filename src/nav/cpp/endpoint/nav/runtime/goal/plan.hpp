@@ -53,6 +53,7 @@ struct GoalPlanAdmissionContext {
   bool rolling_segment_active{false};
   lingtu::nav::plan::GlobalPlannerOptions planner_options{};
   lingtu::nav::plan::GlobalPlanTemporaryOverlay temporary_overlay{};
+  bool replan_pending{false};
 };
 
 struct GoalPlanAdvanceContext {

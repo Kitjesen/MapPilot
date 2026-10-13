@@ -52,7 +52,7 @@ test('task card shares the operator task vocabulary while keeping task-specific 
   )
 
   assert.match(card, /useCurrentNavigationTask\(\)/)
-  assert.match(card, /navigationTaskLabel\(task\.state, locale\)/)
+  assert.match(card, /navigationTaskLabel\(task\.state, locale, rawReason\)/)
 })
 
 test('non-terminal task card cannot be dismissed from the operator screen', () => {

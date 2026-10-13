@@ -66,6 +66,7 @@ native_nav:
   # OctoPlanner3D plans the route and SCAN owns local execution.
   tick_hz: 100.0
   local_planner: scan
+  path_follower_max_speed_mps: 0.6
   use_traversability_cost: false
   allow_teleop_takeover: true
   teleop_local_planner: true
