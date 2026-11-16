@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "lingtu/maps/layers/rolling_occupancy.hpp"
+#include "lingtu/maps/layers/exploration_projection.hpp"
 
 namespace {
 
@@ -108,8 +109,8 @@ void TestOfficialUnknownPriorRequiresRepeatedHits() {
 
   const std::vector<float> point{2.2F, 0.1F, 0.1F};
   grid.Update(Frame(point, 10));
-  assert(grid.StateAt(2.2F, 0.1F, 0.1F) != OccupancyState::kOccupied);
-  assert(!grid.Contains(2.2F, 0.1F, 0.1F));
+  assert(grid.StateAt(2.2F, 0.1F, 0.1F) == OccupancyState::kOccupied);
+  assert(grid.Contains(2.2F, 0.1F, 0.1F));
   assert(grid.OccupancyProbability(2.2F, 0.1F, 0.1F) < 0.8);
   assert(grid.InflatedContains(2.2F, 0.1F, 0.1F));
   const auto first_generation = grid.Generation();
@@ -138,12 +139,12 @@ void TestRayFusionMatchesOfficialEndpointAndTraversalVotes() {
   }, 10));
 
   assert(grid.StateAt(1.2F, 0.1F, 0.1F) == OccupancyState::kFree);
-  assert(grid.StateAt(2.2F, 0.1F, 0.1F) == OccupancyState::kFree);
+  assert(grid.StateAt(2.2F, 0.1F, 0.1F) == OccupancyState::kOccupied);
   assert(grid.StateAt(3.2F, 0.1F, 0.1F) == OccupancyState::kOccupied);
   // The current endpoint blocks even when traversal votes keep history free.
   assert(grid.InflatedContains(2.2F, 0.1F, 0.1F));
   grid.Update(Frame({}, 20));
-  assert(!grid.InflatedContains(2.2F, 0.1F, 0.1F));
+  assert(grid.InflatedContains(2.2F, 0.1F, 0.1F));
   grid.Update(Frame({3.2F, 0.1F, 0.1F}, 30));
   assert(!grid.InflatedContains(2.2F, 0.1F, 0.1F));
   assert(grid.InflatedContains(3.2F, 0.1F, 0.1F));
@@ -199,7 +200,8 @@ void TestHitInFreeSpace() {
   assert(!grid.InflatedContains(2.2, 0.1, 0.1));
 
   grid.Update(Frame({2.2F, 0.1F, 0.1F}, 20));
-  assert(!grid.Contains(2.2, 0.1, 0.1));
+  assert(grid.Contains(2.2, 0.1, 0.1));
+  assert(grid.OccupancyProbability(2.2, 0.1, 0.1) < config.occupied_probability);
   assert(grid.InflatedContains(2.2, 0.1, 0.1));
   for (int scan = 0; scan < 3; ++scan) {
     grid.Update(Frame({0.1F, 2.2F, 0.1F}, 30 + scan));
@@ -237,13 +239,59 @@ void TestEndpointMajorityPreservesHistoryUntilObservedFree() {
   assert(grid.InflatedContains(3.5, 0.8, 0.1));
 }
 
+void TestEvidenceStates() {
+  auto config = TestConfig();
+  config.auto_roll = false;
+  config.hit_log_odds = .01;
+  RollingOccupancyGrid grid(config);
+  grid.Reset("map", 0, 0, 0, 1);
+  const auto check = [&](OccupancyState expected) {
+    assert(grid.StateAt(2.2, .1, .1) == expected);
+    assert(grid.Contains(2.2, .1, .1) == (expected == OccupancyState::kOccupied));
+    const auto raw = grid.Snapshot();
+    const auto index = raw.Index(6, 4, 2);
+    assert(raw.state[index] == static_cast<std::uint8_t>(expected));
+    const auto packed = grid.InflatedSnapshot();
+    const auto bit = [index](const auto& bits) { return (bits[index / 8U] >> (index % 8U)) & 1U; };
+    assert(bit(packed.measured_occupied_bits) == (expected == OccupancyState::kOccupied));
+    assert(bit(packed.known_free_bits) == (expected == OccupancyState::kFree));
+    const auto observed = grid.ObservedCells();
+    bool found = false;
+    for (std::size_t i = 0; i < observed.Size(); ++i) {
+      if (observed.center_x_m[i] == 2.5F && observed.center_y_m[i] == .5F &&
+          observed.center_z_m[i] == .5F) {
+        assert(observed.state[i] == static_cast<std::uint8_t>(expected));
+        found = true;
+      }
+    }
+    assert(found);
+    lingtu::maps::layers::ExplorationProjectionConfig projection;
+    projection.inflation_radius_m = 0;
+    const auto exploration = lingtu::maps::layers::ProjectExplorationGrid(raw, projection);
+    const auto xy = exploration.grid.index(4, 6);
+    assert(exploration.observed[xy] == (expected != OccupancyState::kUnknown));
+    if (expected != OccupancyState::kUnknown)
+      assert(exploration.grid.data[xy] == (expected == OccupancyState::kOccupied ? 100 : 0));
+  };
+  grid.Update(Frame({2.2F, .1F, .1F}, 10));
+  check(OccupancyState::kOccupied);
+  const auto probability = grid.OccupancyProbability(2.2, .1, .1);
+  grid.Update(Frame({}, 20));
+  check(OccupancyState::kOccupied);
+  grid.Update(Frame({.1F, 2.2F, .1F}, 30));
+  check(OccupancyState::kUnknown);
+  assert(grid.OccupancyProbability(2.2, .1, .1) == probability);
+  grid.Update(Frame({3.2F, .1F, .1F}, 40));
+  check(OccupancyState::kFree);
+}
+
 void TestLiveFrame() {
   RollingOccupancyConfig config;
   config.auto_roll = false;
   RollingOccupancyGrid grid(config);
   grid.Reset("map", 0, 0, 0, 1);
   grid.Update(Frame({1.025F, .025F, .525F}, 100000000, .025F, .025F, .525F));
-  assert(!grid.Contains(1.025, .025, .525));
+  assert(grid.Contains(1.025, .025, .525));
   assert(grid.InflatedContains(1.025, .025, .525));
   const auto probability = grid.OccupancyProbability(1.025, .025, .525);
   grid.Update(Frame({1.025F, 1.025F, .525F}, 200000000, .025F, .025F, .525F));
@@ -401,7 +449,7 @@ void TestIntersectingRaysClearOnlyObservedHistory() {
   assert(forward.Snapshot().log_odds_q8 == reverse.Snapshot().log_odds_q8);
 }
 
-void TestSubthresholdObservationIsKnownFreeLikeOfficialGridMap() {
+void TestWeakHitIsOccupied() {
   auto config = TestConfig();
   config.auto_roll = false;
   config.hit_log_odds =
@@ -411,7 +459,8 @@ void TestSubthresholdObservationIsKnownFreeLikeOfficialGridMap() {
 
   grid.Update(Frame({2.2F, 0.1F, 0.1F}, 10));
 
-  assert(grid.StateAt(2.2F, 0.1F, 0.1F) == OccupancyState::kFree);
+  assert(grid.StateAt(2.2F, 0.1F, 0.1F) == OccupancyState::kOccupied);
+  assert(grid.OccupancyProbability(2.2, .1, .1) < config.occupied_probability);
   assert(grid.InflatedSnapshot().occupied_cells == 1U);
 }
 
@@ -456,11 +505,11 @@ void TestLiveHitHistory() {
   grid.Update(Frame({2.2F, 0.1F, 0.1F}, 10));
   const auto first = grid.Generation();
   assert(grid.InflatedContains(2.2, 0.1, 0.1));
-  assert(!grid.Contains(2.2, 0.1, 0.1));
+  assert(grid.Contains(2.2, 0.1, 0.1));
   const auto stored = grid.ObservedCells();
-  for (auto state : stored.state) {
-    assert(state != static_cast<std::uint8_t>(OccupancyState::kOccupied));
-  }
+  assert(std::count(stored.state.begin(), stored.state.end(),
+                   static_cast<std::uint8_t>(OccupancyState::kOccupied)) == 1);
+  assert(grid.OccupancyProbability(2.2, .1, .1) < config.occupied_probability);
   grid.Update(Frame({2.2F, 0.1F, 0.1F, 2.2F, 0.1F, 0.1F}, 20));
   assert(grid.Generation() == first);
   grid.Update(Frame({0.1F, 2.2F, 0.1F}, 30));
@@ -468,8 +517,8 @@ void TestLiveHitHistory() {
   assert(grid.InflatedContains(0.1, 2.2, 0.1));
   assert(grid.Generation() == first + 1U);
   grid.Update(Frame({}, 40));
-  assert(grid.InflatedSnapshot().occupied_cells == 0U);
-  assert(grid.Generation() == first + 2U);
+  assert(grid.InflatedSnapshot().occupied_cells == 1U);
+  assert(grid.Generation() == first + 1U);
   grid.Update(Frame({3.2F, 0.1F, 0.1F, 0.1F, 3.2F, 0.1F}, 50));
   assert(!grid.InflatedContains(2.2, 0.1, 0.1));
   assert(!grid.InflatedContains(0.1, 2.2, 0.1));
@@ -486,13 +535,12 @@ void TestCurrentHitRollResetAndSharedInflation() {
   assert(grid.InflatedContains(-0.2, 0.1, 0.1));
   const auto rolled = grid.RollToCenter(3.2, 0.0, 0.0, 20);
   assert(!rolled.Empty());
-  for (auto state : rolled.state) {
-    assert(state != static_cast<std::uint8_t>(OccupancyState::kOccupied));
-  }
+  assert(std::count(rolled.state.begin(), rolled.state.end(),
+                   static_cast<std::uint8_t>(OccupancyState::kOccupied)) == 1);
   assert(grid.InflatedContains(-0.2, 0.1, 0.1));
   assert(!grid.InflatedContains(6.2, 0.1, 0.1));
   grid.Update(Frame({}, 30, 3.2F));
-  assert(!grid.InflatedContains(-0.2, 0.1, 0.1));
+  assert(grid.InflatedContains(-0.2, 0.1, 0.1));
   // A clipped return cannot create a new hit outside the rolled window.
   grid.Update(Frame({-2.2F, 0.1F, 0.1F}, 35, 1.2F));
   assert(grid.InflatedSnapshot().occupied_cells == 0U);
@@ -1022,7 +1070,8 @@ void TestNewHitIsMeasuredEvenWithFreeSpaceHistory() {
   grid.Reset("map", 0, 0, 0, 1);
   for (int stamp = 2; stamp < 10; ++stamp) grid.Update(Frame({3.2F,.1F,.1F}, stamp));
   grid.Update(Frame({2.2F,.1F,.1F}, 10));
-  assert(grid.StateAt(2.2, .1, .1) == OccupancyState::kFree);
+  assert(grid.StateAt(2.2, .1, .1) == OccupancyState::kOccupied);
+  assert(grid.OccupancyProbability(2.2, .1, .1) < config.occupied_probability);
   const auto snapshot = grid.InflatedSnapshot();
   const auto found = std::find_if(snapshot.hit_bounds.begin(), snapshot.hit_bounds.end(),
       [](const auto &item) { return std::fabs(item.min_x - 2.2) < 1e-6; });
@@ -1034,6 +1083,7 @@ void TestNewHitIsMeasuredEvenWithFreeSpaceHistory() {
 }  // namespace
 
 int main() {
+  TestEvidenceStates();
   TestLiveFrame();
   TestHitBoundsFollowTheRollingOccupancy();
   TestNewHitIsMeasuredEvenWithFreeSpaceHistory();
@@ -1051,7 +1101,7 @@ int main() {
   TestObliqueRayClearsOnlyMeasuredSegment();
   TestRayStopsAtSensorBoundary();
   TestRayCornerContactDoesNotClearNeighbor();
-  TestSubthresholdObservationIsKnownFreeLikeOfficialGridMap();
+  TestWeakHitIsOccupied();
   TestLiveHitHistory();
   TestCurrentHitRollResetAndSharedInflation();
   TestRangeClippingDoesNotCreateCurrentCollisionHit();

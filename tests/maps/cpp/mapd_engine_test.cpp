@@ -7,6 +7,7 @@
 #include <vector>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include "lingtu/maps/io/pcd.hpp"
 
 #include "lingtu/maps/mapd/engine.hpp"
@@ -136,8 +137,20 @@ void TestLiveSnapshot() {
   const auto first = BuildRegionUpdate(engine.GetSnapshot(), 101);
   assert(first.has_value());
   assert((first->occupied == std::vector<lingtu::maps::mapd::RegionCell>{{10, 8, 4}}));
-  assert(engine.Submit(MakeObservation(1, 2, 0, 0, 0, {1.25F, 1.25F, .25F})).accepted());
-  assert(engine.WaitUntilProcessed(1, 2, std::chrono::seconds(2)));
+  const auto invalid = std::numeric_limits<float>::quiet_NaN();
+  assert(engine.Submit(MakeObservation(1, 2, 0, 0, 0, {invalid, invalid, invalid})).accepted());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (engine.GetState().last_error != "map_observation_has_no_valid_points") {
+    assert(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  assert(engine.GetState().invalid_observations == 1U);
+  const auto retained = engine.GetSnapshot();
+  assert(retained.sequence == 1U);
+  assert(BuildRegionUpdate(retained, 101)->occupied == first->occupied);
+  assert(engine.GetState().last_error == "map_observation_has_no_valid_points");
+  assert(engine.Submit(MakeObservation(1, 3, 0, 0, 0, {1.25F, 1.25F, .25F})).accepted());
+  assert(engine.WaitUntilProcessed(1, 3, std::chrono::seconds(2)));
   const auto next = BuildRegionUpdate(engine.GetSnapshot(), 101);
   assert(next.has_value());
   assert((next->occupied == std::vector<lingtu::maps::mapd::RegionCell>{{10, 10, 4}}));

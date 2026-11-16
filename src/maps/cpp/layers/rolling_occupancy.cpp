@@ -464,23 +464,21 @@ OccupancyState RollingOccupancyGrid::StateFor(const Cell& cell) const {
   if (!cell.observed) {
     return OccupancyState::kUnknown;
   }
-  if (cell.log_odds > occupied_log_odds_threshold_) {
+  if (cell.current_hit || cell.log_odds > occupied_log_odds_threshold_) {
     return OccupancyState::kOccupied;
   }
-  // Upstream treats every ray-observed, non-occupied voxel as known free.
-  // The separate unknown sentinel is only used before the first observation.
-  return OccupancyState::kFree;
+  // Low occupancy confidence alone is not an observation of free space.
+  return cell.ray_free ? OccupancyState::kFree : OccupancyState::kUnknown;
 }
 
 void RollingOccupancyGrid::RefreshMembership(std::size_t physical_index) {
   const Cell& cell = cells_[physical_index];
   const bool was_occupied = BitSet(occupied_bits_, physical_index);
-  const bool is_occupied =
-      cell.current_hit || StateFor(cell) == OccupancyState::kOccupied;
-  SetBit(observed_bits_, physical_index, cell.observed);
   const auto state = StateFor(cell);
+  const bool is_occupied = state == OccupancyState::kOccupied;
+  SetBit(observed_bits_, physical_index, cell.observed);
   const bool measured_occupied = is_occupied;
-  const bool known_free = state == OccupancyState::kFree && cell.ray_free;
+  const bool known_free = state == OccupancyState::kFree;
   collision_dirty_ = collision_dirty_ ||
       BitSet(measured_occupied_bits_, physical_index) != measured_occupied ||
       BitSet(known_free_bits_, physical_index) != known_free;
@@ -1097,11 +1095,13 @@ RollingOccupancyUpdateStats RollingOccupancyGrid::Update(const MapCloudFrame& fr
 
   // Replace live hits without clearing accumulated occupancy or adding free votes.
   // Defer touched cells until fusion so unchanged hits do not rebuild inflation.
-  for (const std::size_t physical : current_hits_) {
-    cells_[physical].current_hit = false;
-    if (ray_total_counts_[physical] == 0U) RefreshMembership(physical);
+  if (stats.accepted_points > 0U) {
+    for (const std::size_t physical : current_hits_) {
+      cells_[physical].current_hit = false;
+      if (ray_total_counts_[physical] == 0U) RefreshMembership(physical);
+    }
+    current_hits_.clear();
   }
-  current_hits_.clear();
   for (const std::size_t physical : touched_indices) {
     const std::uint32_t hits = ray_hit_counts_[physical];
     const std::uint32_t total = ray_total_counts_[physical];
@@ -1212,7 +1212,7 @@ std::vector<std::uint8_t> RollingOccupancyGrid::ObservedFreeVoxels(
       for (auto iy = low.y; iy <= high.y && free; ++iy) {
         for (auto iz = low.z; iz <= high.z; ++iz) {
           const Cell& cell = cells_[PhysicalIndex({ix, iy, iz})];
-          if (!cell.ray_free || StateFor(cell) != OccupancyState::kFree) {
+          if (StateFor(cell) != OccupancyState::kFree) {
             free = false;
             break;
           }
