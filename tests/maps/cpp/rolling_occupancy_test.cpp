@@ -140,11 +140,10 @@ void TestRayFusionMatchesOfficialEndpointAndTraversalVotes() {
   assert(grid.StateAt(1.2F, 0.1F, 0.1F) == OccupancyState::kFree);
   assert(grid.StateAt(2.2F, 0.1F, 0.1F) == OccupancyState::kFree);
   assert(grid.StateAt(3.2F, 0.1F, 0.1F) == OccupancyState::kOccupied);
-  // A real endpoint still blocks live collision when traversal votes keep its
-  // historical probability free. Missing observations do not clear that hit.
+  // The current endpoint blocks even when traversal votes keep history free.
   assert(grid.InflatedContains(2.2F, 0.1F, 0.1F));
   grid.Update(Frame({}, 20));
-  assert(grid.InflatedContains(2.2F, 0.1F, 0.1F));
+  assert(!grid.InflatedContains(2.2F, 0.1F, 0.1F));
   grid.Update(Frame({3.2F, 0.1F, 0.1F}, 30));
   assert(!grid.InflatedContains(2.2F, 0.1F, 0.1F));
   assert(grid.InflatedContains(3.2F, 0.1F, 0.1F));
@@ -187,7 +186,7 @@ void TestObliqueRayClearsOnlyMeasuredSegment() {
   assert(grid.InflatedContains(2.5F, 0.5F, 0.1F));
 }
 
-void TestNewObstacleInKnownFreeSpaceRequiresObservedClearing() {
+void TestHitInFreeSpace() {
   auto config = TestConfig();
   config.auto_roll = false;
   config.hit_log_odds = std::log(0.85 / 0.15);
@@ -204,12 +203,12 @@ void TestNewObstacleInKnownFreeSpaceRequiresObservedClearing() {
   assert(grid.InflatedContains(2.2, 0.1, 0.1));
   for (int scan = 0; scan < 3; ++scan) {
     grid.Update(Frame({0.1F, 2.2F, 0.1F}, 30 + scan));
-    assert(grid.InflatedContains(2.2, 0.1, 0.1));
+    assert(!grid.InflatedContains(2.2, 0.1, 0.1));
   }
   grid.Update(Frame({}, 40));
-  assert(grid.InflatedContains(2.2, 0.1, 0.1));
+  assert(!grid.InflatedContains(2.2, 0.1, 0.1));
 
-  // A measured ray through the old endpoint resolves the temporary hit.
+  // Later free observations continue updating the unchanged probability model.
   grid.Update(Frame({3.2F, 0.1F, 0.1F}, 50));
   assert(!grid.InflatedContains(2.2, 0.1, 0.1));
 }
@@ -236,6 +235,35 @@ void TestEndpointMajorityPreservesHistoryUntilObservedFree() {
   assert(!grid.Contains(2.5, 0.5, 0.1));
   assert(!grid.InflatedContains(2.5, 0.5, 0.1));
   assert(grid.InflatedContains(3.5, 0.8, 0.1));
+}
+
+void TestLiveFrame() {
+  RollingOccupancyConfig config;
+  config.auto_roll = false;
+  RollingOccupancyGrid grid(config);
+  grid.Reset("map", 0, 0, 0, 1);
+  grid.Update(Frame({1.025F, .025F, .525F}, 100000000, .025F, .025F, .525F));
+  assert(!grid.Contains(1.025, .025, .525));
+  assert(grid.InflatedContains(1.025, .025, .525));
+  const auto probability = grid.OccupancyProbability(1.025, .025, .525);
+  grid.Update(Frame({1.025F, 1.025F, .525F}, 200000000, .025F, .025F, .525F));
+  assert(!grid.InflatedContains(1.025, .025, .525));
+  assert(grid.OccupancyProbability(1.025, .025, .525) == probability);
+  const std::vector<float> old_position{1.025F, .025F, .525F};
+  assert(grid.ObservedFreeVoxels(Frame(old_position, 1).cloud, .05F).front() == 0U);
+  const auto snapshot = grid.InflatedSnapshot();
+  const auto x = static_cast<std::size_t>(std::floor((1.025 - snapshot.origin_x_m) / snapshot.resolution_m));
+  const auto y = static_cast<std::size_t>(std::floor((.025 - snapshot.origin_y_m) / snapshot.resolution_m));
+  const auto z = static_cast<std::size_t>(std::floor((.525 - snapshot.origin_z_m) / snapshot.resolution_m));
+  const auto index = (z * snapshot.size_y + y) * snapshot.size_x + x;
+  assert((snapshot.measured_occupied_bits[index / 8U] & (1U << (index % 8U))) == 0U);
+  assert((snapshot.known_free_bits[index / 8U] & (1U << (index % 8U))) == 0U);
+  assert(grid.InflatedContains(1.025, 1.025, .525));
+  assert(grid.StateAt(-1.025, -.025, .525) == OccupancyState::kUnknown);
+  grid.Update(Frame({1.025F, 1.025F, .525F}, 300000000, .025F, .025F, .525F));
+  assert(grid.Contains(1.025, 1.025, .525));
+  grid.Update(Frame({}, 400000000, .025F, .025F, .525F));
+  assert(grid.InflatedContains(1.025, 1.025, .525));
 }
 
 void TestMovingObstacleTrail() {
@@ -419,7 +447,7 @@ void TestRayCornerContactDoesNotClearNeighbor() {
   assert(grid.InflatedContains(0.5F, 1.5F, 0.1F));
 }
 
-void TestUnresolvedHitsRequireClearingWithoutChangingHistoricalOccupancy() {
+void TestLiveHitHistory() {
   auto config = TestConfig();
   config.auto_roll = false;
   config.hit_log_odds = 0.01;
@@ -436,12 +464,12 @@ void TestUnresolvedHitsRequireClearingWithoutChangingHistoricalOccupancy() {
   grid.Update(Frame({2.2F, 0.1F, 0.1F, 2.2F, 0.1F, 0.1F}, 20));
   assert(grid.Generation() == first);
   grid.Update(Frame({0.1F, 2.2F, 0.1F}, 30));
-  assert(grid.InflatedContains(2.2, 0.1, 0.1));
+  assert(!grid.InflatedContains(2.2, 0.1, 0.1));
   assert(grid.InflatedContains(0.1, 2.2, 0.1));
   assert(grid.Generation() == first + 1U);
   grid.Update(Frame({}, 40));
-  assert(grid.InflatedSnapshot().occupied_cells == 2U);
-  assert(grid.Generation() == first + 1U);
+  assert(grid.InflatedSnapshot().occupied_cells == 0U);
+  assert(grid.Generation() == first + 2U);
   grid.Update(Frame({3.2F, 0.1F, 0.1F, 0.1F, 3.2F, 0.1F}, 50));
   assert(!grid.InflatedContains(2.2, 0.1, 0.1));
   assert(!grid.InflatedContains(0.1, 2.2, 0.1));
@@ -464,8 +492,8 @@ void TestCurrentHitRollResetAndSharedInflation() {
   assert(grid.InflatedContains(-0.2, 0.1, 0.1));
   assert(!grid.InflatedContains(6.2, 0.1, 0.1));
   grid.Update(Frame({}, 30, 3.2F));
-  assert(grid.InflatedContains(-0.2, 0.1, 0.1));
-  // A return outside the rolled window clears the remaining old hit by ray.
+  assert(!grid.InflatedContains(-0.2, 0.1, 0.1));
+  // A clipped return cannot create a new hit outside the rolled window.
   grid.Update(Frame({-2.2F, 0.1F, 0.1F}, 35, 1.2F));
   assert(grid.InflatedSnapshot().occupied_cells == 0U);
   grid.Update(Frame({5.2F, 0.1F, 0.1F}, 40, 3.2F));
@@ -1006,9 +1034,10 @@ void TestNewHitIsMeasuredEvenWithFreeSpaceHistory() {
 }  // namespace
 
 int main() {
+  TestLiveFrame();
   TestHitBoundsFollowTheRollingOccupancy();
   TestNewHitIsMeasuredEvenWithFreeSpaceHistory();
-  TestNewObstacleInKnownFreeSpaceRequiresObservedClearing();
+  TestHitInFreeSpace();
   TestEndpointMajorityPreservesHistoryUntilObservedFree();
   TestMovingObstacleTrail();
   TestClippedEndpointContributesOneFreeVote();
@@ -1023,7 +1052,7 @@ int main() {
   TestRayStopsAtSensorBoundary();
   TestRayCornerContactDoesNotClearNeighbor();
   TestSubthresholdObservationIsKnownFreeLikeOfficialGridMap();
-  TestUnresolvedHitsRequireClearingWithoutChangingHistoricalOccupancy();
+  TestLiveHitHistory();
   TestCurrentHitRollResetAndSharedInflation();
   TestRangeClippingDoesNotCreateCurrentCollisionHit();
   TestInflationExcludesExactRadiusBoundary();

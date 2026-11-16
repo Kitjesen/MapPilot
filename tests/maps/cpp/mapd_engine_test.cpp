@@ -125,6 +125,27 @@ Observation MakeObservation(
   return observation;
 }
 
+void TestLiveSnapshot() {
+  auto config = TestConfig();
+  config.build_extended_layers = false;
+  config.occupancy.hit_log_odds = .01;
+  LiveMapEngine engine(config);
+  engine.Start();
+  assert(engine.Submit(MakeObservation(1, 1, 0, 0, 0, {1.25F, .25F, .25F})).accepted());
+  assert(engine.WaitUntilProcessed(1, 1, std::chrono::seconds(2)));
+  const auto first = BuildRegionUpdate(engine.GetSnapshot(), 101);
+  assert(first.has_value());
+  assert((first->occupied == std::vector<lingtu::maps::mapd::RegionCell>{{10, 8, 4}}));
+  assert(engine.Submit(MakeObservation(1, 2, 0, 0, 0, {1.25F, 1.25F, .25F})).accepted());
+  assert(engine.WaitUntilProcessed(1, 2, std::chrono::seconds(2)));
+  const auto next = BuildRegionUpdate(engine.GetSnapshot(), 101);
+  assert(next.has_value());
+  assert((next->occupied == std::vector<lingtu::maps::mapd::RegionCell>{{10, 10, 4}}));
+  const lingtu::maps::mapd::RegionCell old{10, 8, 4};
+  assert(std::find(next->known_free.begin(), next->known_free.end(), old) == next->known_free.end());
+  engine.Stop();
+}
+
 void TestMovingRegion() {
   using lingtu::maps::mapd::RegionCell;
   Config config = TestConfig();
@@ -1251,5 +1272,6 @@ int main() {
   TestOccupancyKeepsDoublePrecisionThroughPoseTransform();
   TestRegionUpdateContract();
   TestMovingRegion();
+  TestLiveSnapshot();
   return 0;
 }
