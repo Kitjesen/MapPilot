@@ -3688,6 +3688,60 @@ mod tests {
     }
 
     #[test]
+    fn moving_obstacle_replacement() {
+        let floor = (0..18)
+            .flat_map(|x| (0..7).map(move |y| SurfaceCell::new(x, y, 0)))
+            .collect::<Vec<_>>();
+        let static_obstacle = (1..=4)
+            .map(|z| SurfaceCell::new(4, 2, z))
+            .collect::<Vec<_>>();
+        let obstacle = |x| (1..=4).map(move |z| SurfaceCell::new(x, 3, z));
+        let source = |x| {
+            floor.iter().chain(&static_obstacle).copied().chain(obstacle(x)).collect()
+        };
+        let surface_config = SurfaceConfig::default();
+        let graph_config = GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 1,
+            ..GraphConfig::default()
+        };
+        let mut state = PlannerState::new(source(6), Vec::new(), surface_config, graph_config);
+        let region = RegionBounds::new(4, 12, 2, 3, 1, 4);
+
+        for x in [9, 12] {
+            let replacement = static_obstacle
+                .iter()
+                .copied()
+                .chain(obstacle(x))
+                .collect::<Vec<_>>();
+            let known_free = [6, 9, 12]
+                .into_iter()
+                .filter(|&previous| previous != x)
+                .flat_map(obstacle)
+                .collect::<Vec<_>>();
+            state.update_region(region, &replacement, &known_free);
+            let fresh = PlannerState::new(source(x), known_free, surface_config, graph_config);
+
+            assert_eq!(
+                state.occupied(),
+                fresh.occupied(),
+                "stale obstacle or lost static map at x={x}"
+            );
+            assert_eq!(state.known_free(), fresh.known_free());
+            assert_eq!(state.artifact().surface, fresh.artifact().surface);
+            assert_eq!(state.incremental_graph.cells, fresh.incremental_graph.cells);
+            for goal_x in [6, 9, 12] {
+                let start = SurfaceCell::new(0, 3, 0);
+                let goal = SurfaceCell::new(goal_x, 3, 0);
+                let incremental = query::plan(&state, start, goal, 0, 1000, false, |_, _, _| 1);
+                let rebuilt = query::plan(&fresh, start, goal, 0, 1000, false, |_, _, _| 1);
+                assert_eq!(incremental.is_ok(), goal_x != x, "moving obstacle at x={x}");
+                assert_eq!(incremental.is_ok(), rebuilt.is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn restored_ids() {
         let cells = (0..24)
             .flat_map(|x| (0..3).map(move |y| SurfaceCell::new(x, y, 0)))

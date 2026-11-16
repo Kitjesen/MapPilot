@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -235,6 +236,80 @@ void TestEndpointMajorityPreservesHistoryUntilObservedFree() {
   assert(!grid.Contains(2.5, 0.5, 0.1));
   assert(!grid.InflatedContains(2.5, 0.5, 0.1));
   assert(grid.InflatedContains(3.5, 0.8, 0.1));
+}
+
+void TestMovingObstacleTrail() {
+  for (const bool observe_old_positions : {true, false}) {
+    RollingOccupancyConfig config;
+    config.auto_roll = false;
+    RollingOccupancyGrid grid(config);
+    grid.Reset("map", 0, 0, 0, 1);
+    std::int64_t stamp = 1;
+    const float lanes[]{-0.975F, 0.025F, 1.025F};
+    int longest_clear = 0;
+    for (int position = 0; position < 3; ++position) {
+      int cleared_after = 0;
+      for (int scan = 1; scan <= 6; ++scan) {
+        std::vector<float> points{
+            1.025F, lanes[position], 0.525F, 4.025F, 2.025F, 0.525F};
+        if (observe_old_positions) {
+          for (int old = 0; old < position; ++old) {
+            points.insert(points.end(),
+                {3.025F, 0.025F + 3.0F * (lanes[old] - 0.025F), 0.525F});
+          }
+        }
+        stamp += 100000000;
+        grid.Update(Frame(points, stamp, 0.025F, 0.025F, 0.525F));
+        assert(grid.InflatedContains(1.025, lanes[position], 0.525));
+        assert(grid.InflatedContains(4.025, 2.025, 0.525));
+        if (position > 0 && cleared_after == 0 &&
+            !grid.InflatedContains(1.025, lanes[position - 1], 0.525)) {
+          cleared_after = scan;
+        }
+      }
+      if (observe_old_positions && position > 0) {
+        assert(cleared_after > 0);
+        longest_clear = std::max(longest_clear, cleared_after);
+      }
+      for (int old = 0; old < position; ++old) {
+        assert(grid.Contains(1.025, lanes[old], 0.525) != observe_old_positions);
+        assert(grid.InflatedContains(1.025, lanes[old], 0.525) != observe_old_positions);
+        assert(grid.InflatedContains(1.125, lanes[old], 0.525) != observe_old_positions);
+      }
+    }
+
+    // Six seconds of unrelated observations cannot establish that old cells are free.
+    for (int scan = 0; scan < 60; ++scan) {
+      stamp += 100000000;
+      grid.Update(Frame({4.025F, 2.025F, 0.525F}, stamp, 0.025F, 0.025F, 0.525F));
+      grid.Decay(stamp);
+    }
+    for (int old = 0; old < 3; ++old) {
+      assert(grid.InflatedContains(1.025, lanes[old], 0.525) ==
+             (!observe_old_positions || old == 2));
+    }
+    for (int scan = 0; scan < 6; ++scan) {
+      std::vector<float> points{4.025F, 2.025F, 0.525F};
+      for (const auto lane : lanes) {
+        points.insert(points.end(), {3.025F, 0.025F + 3.0F * (lane - 0.025F), 0.525F});
+      }
+      stamp += 100000000;
+      grid.Update(Frame(points, stamp, 0.025F, 0.025F, 0.525F));
+    }
+    for (const auto lane : lanes) {
+      assert(grid.StateAt(1.025, lane, 0.525) == OccupancyState::kFree);
+      assert(!grid.InflatedContains(1.025, lane, 0.525));
+      assert(!grid.InflatedContains(1.125, lane, 0.525));
+    }
+    assert(grid.Contains(4.025, 2.025, 0.525));
+    assert(grid.InflatedContains(4.025, 2.025, 0.525));
+    if (observe_old_positions) {
+      std::printf("Moving obstacle: old occupancy/inflation cleared after %d scans at 10 Hz\n",
+                  longest_clear);
+    } else {
+      std::puts("Moving obstacle: 3 unobserved positions retained for 6 s, then ray-cleared; static control retained");
+    }
+  }
 }
 
 void TestClippedEndpointContributesOneFreeVote() {
@@ -935,6 +1010,7 @@ int main() {
   TestNewHitIsMeasuredEvenWithFreeSpaceHistory();
   TestNewObstacleInKnownFreeSpaceRequiresObservedClearing();
   TestEndpointMajorityPreservesHistoryUntilObservedFree();
+  TestMovingObstacleTrail();
   TestClippedEndpointContributesOneFreeVote();
   TestSharedEndpointRaysRetainDistinctFreeSegments();
   TestIntersectingRaysClearOnlyObservedHistory();

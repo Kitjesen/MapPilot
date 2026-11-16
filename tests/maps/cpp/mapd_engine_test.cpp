@@ -125,6 +125,61 @@ Observation MakeObservation(
   return observation;
 }
 
+void TestMovingRegion() {
+  using lingtu::maps::mapd::RegionCell;
+  Config config = TestConfig();
+  config.build_extended_layers = false;
+  LiveMapEngine engine(config);
+  engine.Start();
+
+  const auto submit = [&](std::uint64_t seq, const std::vector<float>& points) {
+    auto observation = MakeObservation(1U, seq, 10.0, -3.0, 0.0, points);
+    observation.map_sensor.z = 5.0;
+    observation.sensor_origin_z_m = 5.0F;
+    assert(engine.Submit(std::move(observation)).accepted());
+    assert(engine.WaitUntilProcessed(1U, seq, std::chrono::seconds(2)));
+    const auto update = BuildRegionUpdate(engine.GetSnapshot(), 101);
+    assert(update.has_value());
+    assert(update->sequence == seq && update->map_content_epoch == 101);
+    return *update;
+  };
+  const auto has = [](const std::vector<RegionCell>& cells, RegionCell cell) {
+    return std::find(cells.begin(), cells.end(), cell) != cells.end();
+  };
+
+  auto update = submit(1U, {1.25F, .25F, .25F, .25F, 1.25F, .25F});
+  assert(update.origin_x_m == 6.0 && update.origin_y_m == -7.0);
+  assert(update.origin_z_m == 3.0 && update.resolution_m == .5);
+  const auto cell = [&](double x, double y, double z) {
+    return RegionCell{
+        static_cast<std::int32_t>(std::floor((x - update.origin_x_m) / update.resolution_m)),
+        static_cast<std::int32_t>(std::floor((y - update.origin_y_m) / update.resolution_m)),
+        static_cast<std::int32_t>(std::floor((z - update.origin_z_m) / update.resolution_m)),
+    };
+  };
+  const auto old = cell(11.25, -2.75, 5.25);
+  const auto moved = cell(11.25, -1.75, 5.25);
+  const auto fixed = cell(10.25, -1.75, 5.25);
+  const auto unknown = cell(10.25, -4.75, 5.25);
+  assert((old == RegionCell{10, 8, 4}));
+  assert(update.origin_x_m + (old.x + .5) * update.resolution_m == 11.25);
+  assert(update.origin_y_m + (old.y + .5) * update.resolution_m == -2.75);
+  assert(update.origin_z_m + (old.z + .5) * update.resolution_m == 5.25);
+  assert(has(update.occupied, old) && has(update.occupied, fixed));
+
+  // A side ray sees the moved obstacle without clearing its old position.
+  update = submit(2U, {1.25F, 1.25F, .25F});
+  assert(has(update.occupied, old) && !has(update.known_free, old));
+  assert(has(update.occupied, moved) && has(update.occupied, fixed));
+  for (std::uint64_t seq = 3; seq <= 6; ++seq) {
+    update = submit(seq, {2.75F, .25F, .25F, 1.25F, 1.25F, .25F});
+  }
+  assert(!has(update.occupied, old) && has(update.known_free, old));
+  assert(has(update.occupied, moved) && has(update.occupied, fixed));
+  assert(!has(update.occupied, unknown) && !has(update.known_free, unknown));
+  engine.Stop();
+}
+
 void TestExactPoseTransformAndDerivedLayers() {
   Config config = TestConfig();
   config.max_accumulated_snapshot_cells = 2U;
@@ -1195,5 +1250,6 @@ int main() {
   TestOccupancyProjectionUsesPhysicalSensorHeight();
   TestOccupancyKeepsDoublePrecisionThroughPoseTransform();
   TestRegionUpdateContract();
+  TestMovingRegion();
   return 0;
 }
