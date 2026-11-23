@@ -42,6 +42,8 @@ SSE_EVENT_TYPES = (
     "local_path",
     "native_traversability",
     "agent_message",
+    "agent_turn",
+    "agent_approval",
 )
 SSE_DIAGNOSTIC_EVENT_TYPES = (
     "gnss_fusion",

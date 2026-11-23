@@ -14,7 +14,7 @@ from gateway.services import robot_tools
 from gateway.services.conversation_tools import workbench_tools
 from runtime.msgs.sensor import JointState
 from runtime.utils.binary_codec import encode_pointcloud
-from runtime.utils.python_analysis import run
+from gateway.services.python_analysis import run
 
 
 class Source:

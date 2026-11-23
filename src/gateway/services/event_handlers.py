@@ -77,7 +77,7 @@ def handle_scene_graph(gw: Any, sg: Any) -> None:
 
 def handle_visual_servo_status(gw: Any, status: Any) -> None:
     """Cache and forward the current in-process visual task state."""
-    data = json_payload(status)
+    data = dict(status) if isinstance(status, dict) else json_payload(status)
     if not isinstance(data, dict):
         return
     with gw._state_lock:
@@ -366,9 +366,34 @@ def handle_exploration_supervisor(gw: Any, state: Any) -> None:
     gw.push_event({"type": "exploration_supervisor", "data": data})
 
 
+_AGENT_SSE_EVENT_TYPES = frozenset({"agent_message", "agent_turn", "agent_approval"})
+
+
 def handle_agent_message(gw: Any, msg: Any) -> None:
     try:
         payload = msg if isinstance(msg, dict) else {"text": str(msg)}
+        raw_type = payload.get("event_type") or payload.get("type")
+        event_type = raw_type if raw_type in _AGENT_SSE_EVENT_TYPES else "agent_message"
+        if event_type == "agent_turn":
+            gw.push_event(
+                {
+                    "type": "agent_turn",
+                    "conversation_id": str(payload.get("conversation_id") or ""),
+                    "turn": dict(payload["turn"]) if isinstance(payload.get("turn"), dict) else {},
+                    "ts": float(payload.get("ts", time.time())),
+                }
+            )
+            return
+        if event_type == "agent_approval":
+            gw.push_event(
+                {
+                    "type": "agent_approval",
+                    "conversation_id": str(payload.get("conversation_id") or ""),
+                    "approval": dict(payload["approval"]) if isinstance(payload.get("approval"), dict) else {},
+                    "ts": float(payload.get("ts", time.time())),
+                }
+            )
+            return
         gw.push_event(
             {
                 "type": "agent_message",

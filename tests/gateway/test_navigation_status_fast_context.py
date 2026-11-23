@@ -17,27 +17,11 @@ from gateway.services.runtime_status import compiled_session_context
 @pytest.fixture
 def native_gateway(monkeypatch, tmp_path):
     gateway = GatewayModule()
-    parameter_names = (
-        "PATH_FOLLOWER_MAX_SPEED_MPS",
-        "PATH_FOLLOWER_MIN_SPEED_MPS",
-        "PATH_FOLLOWER_MAX_ACCEL_MPS2",
-        "PATH_FOLLOWER_LOOKAHEAD_M",
-        "PATH_FOLLOWER_GOAL_TOLERANCE_M",
-        "WAYPOINT_REACHED_M",
-        "GOAL_REACHED_M",
-        "CORRIDOR_LOOKAHEAD_M",
-        "TELEOP_PLANNER_HORIZON_M",
-        "TELEOP_PLANNER_MAX_DEVIATION_DEG",
-    )
     gateway._compiled_run_plan = SimpleNamespace(
         product="nav",
         lifecycle={"product": "nav", "session_mode": "navigating", "slam_mode": "localization", "requires_map": True},
         native_nav={"control_mode": "autonomy", "global_planner": "octoplanner3d"},
         required_capabilities=(),
-        native_process_environment={
-            (f"LINGTU_{name}" if name.startswith("TELEOP_") else f"LINGTU_NAV_{name}"): "1.0"
-            for name in parameter_names
-        },
         has_process=lambda role: role == "nav",
     )
     gateway._compiled_product = "nav"

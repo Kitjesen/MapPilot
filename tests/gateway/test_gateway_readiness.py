@@ -748,7 +748,7 @@ def test_readiness_does_not_repeat_static_calibration(monkeypatch):
     def unexpected_check(**_kwargs):
         raise AssertionError("readiness must not repeat startup calibration")
 
-    monkeypatch.setattr("runtime.utils.calibration_check.run_calibration_check", unexpected_check)
+    monkeypatch.setattr("lingtu.assembly.host.stacks.calibration_check.run_calibration_check", unexpected_check)
     gateway = GatewayModule()
     gateway._all_modules = {"host.bus": _HealthyModule()}
     _set_session_mode(gateway, "navigating")

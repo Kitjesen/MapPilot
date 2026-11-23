@@ -116,10 +116,7 @@ def _json_object(value: object, label: str) -> dict[str, Any]:
         return {}
     if not isinstance(value, Mapping):
         raise ValueError(f"{label} must be an object")
-    decoded = json.loads(_json_bytes(dict(value)))
-    if not isinstance(decoded, dict):
-        raise ValueError(f"{label} must be an object")
-    return decoded
+    return dict(value)
 
 
 def _event_object(value: object) -> dict[str, Any]:
@@ -546,7 +543,23 @@ class ExploreRuns:
             raise KeyError(f"unknown exploration run {exploration_run_id}") from exc
 
     def _snapshot(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        snapshot = json.loads(_json_bytes(dict(record)))
+        snapshot = dict(record)
+        identity = snapshot.get("identity")
+        if isinstance(identity, Mapping):
+            copied_identity = dict(identity)
+            if isinstance(copied_identity.get("map"), Mapping):
+                copied_identity["map"] = dict(copied_identity["map"])
+            snapshot["identity"] = copied_identity
+        for key in (
+            "motion_stop",
+            "native_cursor",
+            "last_native_event",
+            "transition",
+            "continuity",
+        ):
+            nested = snapshot.get(key)
+            if isinstance(nested, Mapping):
+                snapshot[key] = dict(nested)
         internal_state = snapshot.get("state")
         confirmed_state = snapshot.pop("confirmed_state", None)
         continuity = snapshot.get("continuity")

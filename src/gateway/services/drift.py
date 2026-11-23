@@ -140,26 +140,32 @@ def report_drift(
 
     gw.clear_localization_runtime_cache(reason="drift_watchdog")
 
-    plan = getattr(gw, "_compiled_run_plan", None)
+    controller = getattr(gw, "_mode_controller", None)
+    current_mode = (
+        controller.current_mode().mode
+        if controller is not None and callable(getattr(controller, "current_mode", None))
+        else str(getattr(getattr(gw, "_compiled_run_plan", None), "product", "") or "")
+    )
     event: dict[str, Any] = {
         "type": "slam_drift",
         "level": "error",
         "xy": max(xy, y_abs),
         "v": v,
         "action": (
-            "operator_product_switch_required"
-            if plan is not None
-            else "product_switch_unavailable"
+            "operator_mode_switch_required"
+            if current_mode
+            else "mode_switch_unavailable"
         ),
         "reason": (
-            "operator_product_control_required"
-            if plan is not None
-            else "current_product_missing"
+            "operator_mode_switch_required"
+            if current_mode
+            else "current_mode_missing"
         ),
         "count": incident,
     }
-    if plan is not None:
-        event["current_product"] = str(getattr(plan, "product", "") or "")
+    if current_mode:
+        event["current_mode"] = current_mode
+        event["current_product"] = current_mode
     if dump_path is not None:
         event["dump_path"] = str(dump_path)
     gw.push_event(event)

@@ -118,5 +118,73 @@ class TestGenerateMasks(unittest.TestCase):
         self.assertIsNotNone(masks[0])
 
 
+class TestPostprocessLogitPrefilter(unittest.TestCase):
+    @staticmethod
+    def _ref_postprocess(detector, outputs, scale, pad_x, pad_y, orig_h, orig_w, threshold):
+        all_boxes, all_scores, all_classes, all_mc = [], [], [], []
+        for i, stride in enumerate(detector.STRIDES):
+            cls_name, bbox_name, mask_name = detector._output_map[i]
+            cls_logits = outputs[cls_name][0]
+            bbox_raw = outputs[bbox_name][0]
+            cls_scores = 1.0 / (1.0 + np.exp(-cls_logits.astype(np.float32)))
+            max_scores = cls_scores.max(axis=-1)
+            mask = max_scores > threshold
+            if not mask.any():
+                continue
+            ys, xs = np.where(mask)
+            valid_cls = cls_scores[ys, xs]
+            valid_bbox = bbox_raw[ys, xs]
+            valid_max = max_scores[ys, xs]
+            valid_cids = valid_cls.argmax(axis=-1)
+            bbox_f = valid_bbox.astype(np.float32).reshape(-1, 4, 16)
+            bbox_exp = np.exp(bbox_f - bbox_f.max(axis=-1, keepdims=True))
+            dist = (bbox_exp / bbox_exp.sum(axis=-1, keepdims=True) * detector._dfl_weights).sum(axis=-1)
+            cx = (xs.astype(np.float32) + 0.5) * stride
+            cy = (ys.astype(np.float32) + 0.5) * stride
+            x1 = np.clip((cx - dist[:, 0] * stride - pad_x) / scale, 0, orig_w)
+            y1 = np.clip((cy - dist[:, 1] * stride - pad_y) / scale, 0, orig_h)
+            x2 = np.clip((cx + dist[:, 2] * stride - pad_x) / scale, 0, orig_w)
+            y2 = np.clip((cy + dist[:, 3] * stride - pad_y) / scale, 0, orig_h)
+            all_boxes.append(np.stack([x1, y1, x2, y2], axis=-1))
+            all_scores.append(valid_max)
+            all_classes.append(valid_cids)
+            if mask_name and mask_name in outputs:
+                all_mc.append(outputs[mask_name][0][ys, xs])
+        if not all_boxes:
+            return [], None
+        boxes = np.concatenate(all_boxes)
+        scores = np.concatenate(all_scores)
+        classes = np.concatenate(all_classes)
+        mc = np.concatenate(all_mc) if all_mc else None
+        keep = detector._sort_and_limit_indices(scores, detector._nms(boxes, scores, classes))
+        return [(boxes[i], scores[i], classes[i]) for i in keep], (mc[keep] if mc is not None else None)
+
+    # Logit prefiltering must match full-grid float32 sigmoid bit-for-bit across boundary thresholds.
+    def test_postprocess_logit_parity(self):
+        rng = np.random.default_rng(17)
+        det = BPUDetector(confidence=0.25, iou_threshold=0.45)
+        det._output_map = [("c80", "b80", None), ("c40", "b40", None), ("c20", "b20", None)]
+        outputs = {}
+        for gs in (80, 40, 20):
+            logits = rng.normal(-4.0, 1.8, size=(1, gs, gs, 80)).astype(np.float32)
+            # Inject exact threshold boundary values and float32-saturated logits.
+            logits[0, 0, 0, 3] = np.float32(-1.0986123)  # ~logit(0.25)
+            logits[0, 0, 1, 5] = np.float32(17.0)        # float32 sigmoid saturates to 1.0
+            logits[0, 1, 0, 2] = np.float32(30.0)
+            logits[0, 1, 0, 7] = np.float32(40.0)
+            outputs[f"c{gs}"] = logits
+            outputs[f"b{gs}"] = rng.normal(0.0, 1.0, size=(1, gs, gs, 64)).astype(np.float32)
+
+        for thr in (0.0, 1e-9, 0.25, 0.9999999, 1.0, 1.5, float("nan")):
+            got_res, got_mc = det._postprocess(outputs, 1.0, 0, 0, 640, 640, thr)
+            ref_res, ref_mc = self._ref_postprocess(det, outputs, 1.0, 0, 0, 640, 640, thr)
+            self.assertEqual(len(got_res), len(ref_res), f"len mismatch at thr={thr}")
+            self.assertIs(got_mc, ref_mc)
+            for (gb, gs_val, gc), (rb, rs_val, rc) in zip(got_res, ref_res, strict=True):
+                np.testing.assert_array_equal(gb, rb)
+                self.assertEqual(float(gs_val), float(rs_val))
+                self.assertEqual(int(gc), int(rc))
+
+
 if __name__ == "__main__":
     unittest.main()

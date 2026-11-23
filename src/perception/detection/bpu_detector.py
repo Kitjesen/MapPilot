@@ -619,6 +619,17 @@ class BPUDetector(DetectorBase):
     # ================================================================
 
     def _postprocess(self, outputs, scale, pad_x, pad_y, orig_h, orig_w, threshold):
+        thr = float(threshold)
+        if not (thr < 1.0):
+            return [], None
+        if thr <= 1e-37:
+            logit_thr = -np.inf
+        else:
+            # Cap upper clamp below float32 sigmoid saturation and apply a small margin
+            # so float32 rounding at the boundary is resolved by exact sigmoid below.
+            thr_safe = min(thr, 1.0 - 1e-6)
+            logit_thr = float(np.log(thr_safe / (1.0 - thr_safe)) - 1e-4)
+
         all_boxes = []
         all_scores = []
         all_classes = []
@@ -630,16 +641,25 @@ class BPUDetector(DetectorBase):
             bbox_raw = outputs[bbox_name][0]
             _H, _W = cls_logits.shape[:2]
 
-            cls_scores = 1.0 / (1.0 + np.exp(-cls_logits.astype(np.float32)))
-            max_scores = cls_scores.max(axis=-1)
-            mask = max_scores > threshold
+            max_logits = cls_logits.max(axis=-1)
+            mask = max_logits > logit_thr
             if not mask.any():
                 continue
 
             ys, xs = np.where(mask)
-            valid_cls = cls_scores[ys, xs]
+            valid_logits = cls_logits[ys, xs].astype(np.float32)
+            valid_cls = 1.0 / (1.0 + np.exp(-valid_logits))
+            valid_max = valid_cls.max(axis=-1)
+            exact = valid_max > threshold
+            if not exact.any():
+                continue
+            if not exact.all():
+                ys = ys[exact]
+                xs = xs[exact]
+                valid_cls = valid_cls[exact]
+                valid_max = valid_max[exact]
+
             valid_bbox = bbox_raw[ys, xs]
-            valid_max = max_scores[ys, xs]
             valid_cids = valid_cls.argmax(axis=-1)
 
             valid_mc = None

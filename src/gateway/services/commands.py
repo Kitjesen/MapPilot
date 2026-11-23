@@ -5,9 +5,23 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Mapping
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from fastapi.responses import JSONResponse
+if TYPE_CHECKING:
+    from fastapi.responses import JSONResponse
+
+
+def _json_response_type() -> type[JSONResponse]:
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse
+
+
+def _is_json_response(value: Any) -> bool:
+    import sys
+
+    responses = sys.modules.get("fastapi.responses")
+    return responses is not None and isinstance(value, responses.JSONResponse)
 
 COMMAND_IDEMPOTENCY_RETENTION_S = 120.0
 COMMAND_JOURNAL_MAX_ENTRIES = 512
@@ -146,7 +160,7 @@ class CommandJournal:
         client_id = _clean_client_id(client_id)
         if request_id is None or client_id == "unknown":
             response = action()
-            if isinstance(response, JSONResponse):
+            if _is_json_response(response):
                 return response
             if not isinstance(response, Mapping):
                 return self._invalid_action_receipt(
@@ -229,7 +243,7 @@ class CommandJournal:
                 pending.event.set()
             raise
 
-        if isinstance(response, JSONResponse):
+        if _is_json_response(response):
             with self._lock:
                 self._pending.pop(identity, None)
                 pending.result = response
@@ -551,7 +565,7 @@ def idempotency_conflict_response(
         },
     }
     publish_command_ack(gw, content, status_code=409)
-    return JSONResponse(status_code=409, content=content)
+    return _json_response_type()(status_code=409, content=content)
 
 
 def run_control_command(
@@ -599,6 +613,6 @@ def run_control_command(
             },
         )
         publish_command_ack(gw, response, status_code=409)
-        return JSONResponse(status_code=409, content=response)
+        return _json_response_type()(status_code=409, content=response)
     publish_command_ack(gw, response, status_code=success_status_code)
     return response

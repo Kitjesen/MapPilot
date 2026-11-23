@@ -949,6 +949,11 @@ def test_gateway_module_builds_split_routes_once():
     gateway.setup()
 
     counts = Counter(getattr(route, "path", "") for route in gateway._app.routes)
+    method_path_counts = Counter(
+        (method, getattr(route, "path", ""))
+        for route in gateway._app.routes
+        for method in (getattr(route, "methods", None) or ())
+    )
     assert counts["/api/v1/app/bootstrap"] == 1
     assert counts["/api/v1/bootstrap"] == 0
     assert counts["/api/v1/app/capabilities"] == 1
@@ -987,7 +992,10 @@ def test_gateway_module_builds_split_routes_once():
     assert counts["/api/v1/stop"] == 1
     assert counts["/api/v1/navigation/cancel"] == 1
     assert counts["/api/v1/instruction"] == 1
-    assert counts["/api/v1/mode"] == 1
+    assert method_path_counts[("GET", "/api/v1/mode")] == 1
+    assert method_path_counts[("POST", "/api/v1/mode")] == 1
+    assert method_path_counts[("POST", "/api/v1/mode/switch")] == 1
+    assert method_path_counts[("POST", "/api/v1/mode/stop")] == 1
     assert counts["/api/v1/lease"] == 1
     assert counts["/ws/teleop"] == 1
     assert counts["/ws/camera"] == 1

@@ -1,0 +1,208 @@
+"""Tests for direct /api/v1/mode HTTP routes on GatewayModule."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from gateway.routes.mode import register_mode_routes
+from lingtu.mode_controller import RuntimeModeController
+from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA
+
+
+class _FakeNav:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def stop_motion(self, reason: str = "stop") -> bool:
+        self.calls.append(("stop_motion", {"reason": reason}))
+        return True
+
+    def configure_mode(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("configure_mode", dict(kwargs)))
+        return {"accepted": True, "reason": "ok"}
+
+    def configure_exploration_route(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("configure_exploration_route", dict(kwargs)))
+        return {"accepted": True, "reason": "ok"}
+
+    def slam_command(self, action: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("slam_command", {"action": action, **kwargs}))
+        return {"success": True, "action": action, "message": "ok"}
+
+
+def _fake_map_activator(operation: str, map_name: str | None, _timeout_s: float) -> dict[str, Any]:
+    if operation == "clear":
+        return {
+            "schema_version": MAP_ACTIVATION_TOKEN_SCHEMA,
+            "operation": "clear",
+            "accepted": True,
+            "message": "cleared",
+        }
+    if operation == "stage":
+        assert map_name
+        identity = {
+            "present": True,
+            "map_id": map_name,
+            "content_epoch": 2,
+            "frame_id": "map",
+            "artifacts": [
+                {"type": "POINTCLOUD", "uri": f"file:///var/lib/lingtu/maps/{map_name}/map.pcd"},
+                {"type": "OCCUPANCY_2D", "uri": f"file:///var/lib/lingtu/maps/{map_name}/occupancy.bin"},
+            ],
+        }
+        return {
+            "schema_version": MAP_ACTIVATION_TOKEN_SCHEMA,
+            "operation": "stage",
+            "accepted": True,
+            "target": identity,
+            "active": identity,
+            "changed": True,
+        }
+    raise AssertionError(f"Unexpected map activation op: {operation}")
+
+
+class _FakeGateway:
+    def __init__(self, controller: RuntimeModeController) -> None:
+        self._mode_controller = controller
+        self._compiled_env = "sim"
+        self._compiled_product = ""
+        self._compiled_product_session_id = "persistent"
+        self._exploring = False
+        self.events: list[dict[str, Any]] = []
+
+    def push_event(self, event: dict[str, Any]) -> None:
+        self.events.append(event)
+
+
+def _make_client() -> tuple[TestClient, _FakeGateway, _FakeNav]:
+    nav = _FakeNav()
+    events: list[dict[str, Any]] = []
+    controller = RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands=nav,
+        map_activator=_fake_map_activator,
+        on_mode_changed=lambda s: events.append(s.to_dict()),
+        environment={"NAV_MAP_DIR": "/var/lib/lingtu/maps", "LINGTU_RECORDING_BIN": ""},
+    )
+    gw = _FakeGateway(controller)
+    app = FastAPI()
+    register_mode_routes(app, gw)
+    return TestClient(app), gw, nav
+
+
+def test_mode_routes_get_switch_and_stop():
+    client, _gw, nav = _make_client()
+
+    resp = client.get("/api/v1/mode")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["available"] is True
+    assert body["mode"] == "teleop_avoid"
+    assert body["teleop_avoid"] is True
+
+    # Switch to map with teleop_avoid enabled
+    resp_map = client.post("/api/v1/mode/switch", json={"mode": "map", "teleop_avoid": True})
+    assert resp_map.status_code == 200
+    assert resp_map.json()["ok"] is True
+    assert resp_map.json()["mode"] == "map"
+    assert resp_map.json()["map_save_allowed"] is True
+
+    # Switch to nav requiring map_name -> 400 when missing
+    resp_bad = client.post("/api/v1/mode/switch", json={"mode": "nav"})
+    assert resp_bad.status_code == 400
+    assert resp_bad.json()["error"] == "map_name_required"
+
+    # Switch to nav with map_name
+    resp_nav = client.post("/api/v1/mode/switch", json={"mode": "nav", "map_name": "hall"})
+    assert resp_nav.status_code == 200
+    assert resp_nav.json()["mode"] == "nav"
+    assert resp_nav.json()["active_map"] == "hall"
+
+    # Switch to explore (saved map)
+    resp_exp = client.post("/api/v1/mode/switch", json={"mode": "explore", "map_name": "hall"})
+    assert resp_exp.status_code == 200
+    assert resp_exp.json()["mode"] == "explore"
+    assert resp_exp.json()["explore_route"] == "map"
+
+    # Stop returns to teleop_avoid standby
+    resp_stop = client.post("/api/v1/mode/stop", json={"reason": "user_done"})
+    assert resp_stop.status_code == 200
+    assert resp_stop.json()["mode"] == "teleop_avoid"
+    assert resp_stop.json()["teleop_avoid"] is True
+    assert any(name == "configure_mode" for name, _ in nav.calls)
+
+
+def test_mode_routes_reject_invalid_payloads():
+    client, _gw, _nav = _make_client()
+    assert client.post("/api/v1/mode/switch", content=b"not-json").status_code == 400
+    assert client.post("/api/v1/mode/switch", json=[]).status_code == 400
+    assert client.post("/api/v1/mode/switch", json={}).status_code == 400
+    assert client.post("/api/v1/mode/switch", json={"mode": "bogus"}).status_code == 400
+
+
+def test_mode_routes_report_unavailable_when_nav_commands_missing():
+    controller = RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands_provider=lambda: None,
+        environment={"LINGTU_RECORDING_BIN": ""},
+    )
+    gw = _FakeGateway(controller)
+    app = FastAPI()
+    register_mode_routes(app, gw)
+    client = TestClient(app)
+
+    resp = client.get("/api/v1/mode")
+    assert resp.status_code == 200
+    assert resp.json()["available"] is False
+
+    switch_resp = client.post("/api/v1/mode/switch", json={"mode": "map"})
+    assert switch_resp.status_code == 503
+    assert switch_resp.json()["error"] == "nav_commands_unavailable"
+
+
+def test_mode_switch_cancels_gateway_visual_servo_module():
+    from gateway.routes.mode import ensure_mode_controller
+
+    nav = _FakeNav()
+    servo_reasons: list[str] = []
+
+    class _FakeVisualServo:
+        def cancel_for_mode_switch(self, reason: str = "mode_switch") -> bool:
+            servo_reasons.append(reason)
+            return True
+
+    class _GatewayWithServo:
+        def __init__(self) -> None:
+            self._mode_controller = None
+            self._compiled_env = "sim"
+            self._compiled_product = ""
+            self._compiled_product_session_id = "persistent"
+            self._exploring = False
+            self._all_modules = {
+                "nav.commands": nav,
+                "VisualServoModule": _FakeVisualServo(),
+            }
+            self.events: list[dict[str, Any]] = []
+
+        def push_event(self, event: dict[str, Any]) -> None:
+            self.events.append(event)
+
+    gw = _GatewayWithServo()
+    controller = ensure_mode_controller(gw)
+    controller._map_activator = _fake_map_activator
+    controller._environment = {"NAV_MAP_DIR": "/var/lib/lingtu/maps", "LINGTU_RECORDING_BIN": ""}
+
+    app = FastAPI()
+    register_mode_routes(app, gw)
+    client = TestClient(app)
+
+    resp = client.post("/api/v1/mode/switch", json={"mode": "teleop"})
+    assert resp.status_code == 200
+    assert resp.json()["mode"] == "teleop"
+    assert servo_reasons == ["mode_switch:teleop"]
+    assert nav.calls[0] == ("stop_motion", {"reason": "mode_switch:teleop"})

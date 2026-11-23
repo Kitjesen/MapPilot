@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias
 
@@ -566,19 +567,14 @@ def _match_detection(
 ) -> CoreDetection3D | None:
     best = None
     best_distance = 1.5
+    label_lower = label.lower() if label else ""
     for detection in detections:
-        if label and detection.label.lower() != label.lower():
+        if label_lower and detection.label.lower() != label_lower:
             continue
-        distance = float(
-            np.linalg.norm(
-                np.array(
-                    [
-                        detection.position.x - px,
-                        detection.position.y - py,
-                        detection.position.z - pz,
-                    ]
-                )
-            )
+        distance = math.hypot(
+            detection.position.x - px,
+            detection.position.y - py,
+            detection.position.z - pz,
         )
         if distance < best_distance:
             best_distance = distance

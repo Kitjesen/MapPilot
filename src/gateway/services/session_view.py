@@ -23,7 +23,31 @@ from runtime.runtime_policy import backend_capability_defaults
 
 
 def _runtime_projection(gw: Any) -> dict[str, Any]:
-    """Project Product session identity from RunPlan and native mapd."""
+    """Project session identity from the live RuntimeModeController or RunPlan."""
+
+    controller = getattr(gw, "_mode_controller", None)
+    if controller is not None and callable(getattr(controller, "current_mode", None)):
+        state = controller.current_mode()
+        saved_active_map = read_active_map(gw)
+        active_map = state.map_name or (
+            saved_active_map
+            if state.mode == "nav" or (state.mode == "explore" and state.explore_route == "map")
+            else None
+        )
+        return {
+            "env": state.env,
+            "product": state.mode,
+            "runtime_mode": state.mode,
+            "profile": state.profile,
+            "state": "active",
+            "product_session_id": state.session_id,
+            "mode": state.session_mode,
+            "slam_profile": state.slam_mode,
+            "teleop_avoid": state.teleop_avoid,
+            "explore_route": state.explore_route,
+            "active_map": active_map,
+            "saved_active_map": saved_active_map,
+        }
 
     context = compiled_session_context(gw) or {
         **runtime_identity(gw),
@@ -179,8 +203,11 @@ def session_snapshot(gw: Any) -> dict[str, Any]:
     if map_save_supported is None:
         map_save_supported = capability_defaults["map_save_supported"]
     if backend == "native_dds":
-        # Native SaveCoordinator accepts captures only in the committed map Product.
-        map_save_supported = bool(map_save_supported) and projection["product"] == "map"
+        # Native SaveCoordinator accepts captures in map mode or live exploration.
+        can_save_mode = projection["product"] == "map" or (
+            projection["product"] == "explore" and projection.get("explore_route") == "live"
+        )
+        map_save_supported = bool(map_save_supported) and can_save_mode
     map_save_source = localization_status.get("map_save_source")
     if map_save_source is None:
         map_save_source = capability_defaults["map_save_source"]
@@ -202,6 +229,10 @@ def session_snapshot(gw: Any) -> dict[str, Any]:
     )
     return {
         "mode": projection["mode"],
+        "runtime_mode": projection.get("runtime_mode") or projection["product"],
+        "profile": projection.get("profile"),
+        "teleop_avoid": projection.get("teleop_avoid"),
+        "explore_route": projection.get("explore_route"),
         "env": projection["env"],
         "product": projection["product"],
         "product_session_id": projection["product_session_id"],

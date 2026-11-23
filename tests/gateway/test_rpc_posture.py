@@ -32,6 +32,9 @@ class Controls:
     def sit(self, reason, *, request_id):
         return self.reply("sit", 12, reason, request_id)
 
+    def damp(self, reason, *, request_id):
+        return self.reply("damp", 12, reason, request_id)
+
     def enable_motors(self, reason, *, request_id):
         return self.reply("enable_motors", int(NavigationCommandKind.ENABLE_MOTORS), reason, request_id)
 
@@ -83,7 +86,7 @@ def command():
     return common_pb.Command(client_id="sdk", request_id="posture-1")
 
 
-@pytest.mark.parametrize(("method", "action"), [("StandUp", "stand"), ("SitDown", "sit")])
+@pytest.mark.parametrize(("method", "action"), [("StandUp", "stand"), ("SitDown", "sit"), ("Damp", "damp")])
 def test_posture_uses_native_receipt_once(method, action):
     robot, controls = gateway()
     with serve(robot) as stub:
@@ -317,3 +320,42 @@ def test_body_write_preserves_native_rejection_reason(method, action, stage):
     assert error.value.code() == grpc.StatusCode.FAILED_PRECONDITION
     assert error_detail(error.value).details["detail"]["reason"] == "source_permission_denied"
     assert len(controls.calls) == 1
+
+
+def test_gestures_and_clear_motor_fault_forward_to_brainstem_source():
+    from runtime.adapters.brainstem.generated.brainstem_api import cms_pb2 as source_pb
+
+    class FakeSource:
+        def __init__(self):
+            self.played = []
+            self.cleared = []
+
+        def list_gestures(self, timeout=5.0):
+            return source_pb.GestureList(gestures=[
+                source_pb.GestureInfo(name="bow", description="Bow", duration_ms=1800),
+            ])
+
+        def play_gesture(self, name, timeout=10.0):
+            self.played.append(name)
+
+        def clear_motor_fault(self, joint_ids, timeout=10.0):
+            self.cleared.append(list(joint_ids))
+
+    robot, _ = gateway()
+    source = FakeSource()
+    robot._observations = source
+    with serve(robot) as stub:
+        catalog = stub.ListGestures(common_pb.Empty(), timeout=3)
+        assert [(g.name, g.description, g.duration_ms) for g in catalog.gestures] == [("bow", "Bow", 1800)]
+        receipt = stub.PlayGesture(motion_pb.PlayGestureRequest(command=command(), name="bow"), timeout=3)
+        assert receipt.accepted and receipt.stage == "gesture_started"
+        cleared = stub.ClearMotorFault(motion_pb.ClearMotorFaultRequest(command=command(), joint_ids=[2, 15]), timeout=3)
+        assert cleared.accepted and cleared.stage == "motor_fault_cleared"
+        with pytest.raises(grpc.RpcError) as invalid_joint:
+            stub.ClearMotorFault(motion_pb.ClearMotorFaultRequest(command=command(), joint_ids=[16]), timeout=3)
+        assert invalid_joint.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        with pytest.raises(grpc.RpcError) as empty_gesture:
+            stub.PlayGesture(motion_pb.PlayGestureRequest(command=command(), name="  "), timeout=3)
+        assert empty_gesture.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert source.played == ["bow"]
+    assert source.cleared == [[2, 15]]

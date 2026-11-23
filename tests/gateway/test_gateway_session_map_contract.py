@@ -1396,7 +1396,7 @@ def test_service_status_exposes_catalog_readiness_contract(monkeypatch, tmp_path
 
 def test_service_status_default_names_follow_field_readiness_catalog():
     from gateway.gateway_module import GatewayModule
-    from runtime.service_catalogs.real import runtime_services
+    from lingtu.real.service_catalog import runtime_services
 
     expected = tuple(dict.fromkeys((*runtime_services(), "gateway")))
 

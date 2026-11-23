@@ -21,6 +21,7 @@ from gateway.navigation.actions import cancel as cancel_navigation
 from gateway.navigation.actions import control_task, go as start_navigation
 from gateway.navigation.tasks import query_navigation_task_status
 from gateway.routes.inspection import get_task, list_routes, start_task
+from gateway.routes.mode import ensure_mode_controller
 from gateway.schemas import (
     CancelRequest,
     GoalRequest,
@@ -35,7 +36,8 @@ from gateway.schemas import (
 from gateway.services import robot_tools
 from gateway.services.control_commands import ControlCommandService
 from gateway.services.telemetry_normalizers import build_locations_response
-from runtime.utils.python_analysis import run as run_python
+from gateway.services.python_analysis import run as run_python
+from lingtu.mode_controller import MODES, ModeSwitchError
 
 
 def workbench_tools(gw, *, client_id: str = "web"):
@@ -164,9 +166,49 @@ def workbench_tools(gw, *, client_id: str = "web"):
     tool("list_imu_records", "List saved or interrupted IMU monitoring records for review.", {})
     tool("read_imu_record", "Read a recorded IMU interval. Summary statistics use ALL received interval samples; chart samples are downsampled extrema, not suitable for exact means or derivatives. Data is available to run_python as data['imu_record'].",
          {"id": identity, "start": {"type": "number", "minimum": 0}, "end": {"type": "number", "minimum": 0}}, ["id"])
+    tool(
+        "get_runtime_mode",
+        "Read the current online runtime mode (teleop, teleop_avoid, map, nav, or explore), active map, control/SLAM mode, and switching status. Read-only.",
+        {},
+    )
+    tool(
+        "switch_runtime_mode",
+        "Switch the persistent runtime stack online between teleop, teleop_avoid, map, nav, and explore without restarting services. Preserves motion-safety gates (active SaveMap/recording checks and navd zero-speed stop confirmation). nav requires map_name.",
+        {
+            "mode": {"type": "string", "enum": list(MODES)},
+            "map_name": {
+                "type": ["string", "null"],
+                "default": None,
+                "description": "Saved map name; required for nav, optional for map/explore.",
+            },
+            "teleop_avoid": {
+                "type": ["boolean", "null"],
+                "default": None,
+                "description": "Optional obstacle-avoidance toggle inside map mode.",
+            },
+            "reason": {"type": "string", "default": "agent_mode_switch"},
+        },
+        ["mode"],
+        writes=True,
+    )
 
     async def invoke(name, args, *, run_id: str = "", conversation_id: str = "", turn_id: str = ""):
         try:
+            if name == "get_runtime_mode":
+                return ensure_mode_controller(gw).current_mode().to_dict()
+            if name == "switch_runtime_mode":
+                controller = ensure_mode_controller(gw)
+                try:
+                    state = await asyncio.to_thread(
+                        controller.switch_mode,
+                        args["mode"],
+                        map_name=args.get("map_name"),
+                        teleop_avoid=args.get("teleop_avoid"),
+                        reason=args.get("reason") or "agent_mode_switch",
+                    )
+                except ModeSwitchError as exc:
+                    return exc.to_dict()
+                return {"ok": True, **state.to_dict()}
             if name == "view_robot_card":
                 if args["view"] not in {"robot", "joints", "imu", "navigation"}:
                     raise ValueError("Unknown robot card")

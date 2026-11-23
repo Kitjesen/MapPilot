@@ -9,7 +9,7 @@ from gateway.services.control_commands import ControlCommandService
 
 
 def change(gateway, body, action):
-    unknown_code = "posture_ack_unknown" if action in {"stand", "sit"} else f"{action}_ack_unknown"
+    unknown_code = "posture_ack_unknown" if action in {"stand", "sit", "damp"} else f"{action}_ack_unknown"
 
     def publish():
         operation = getattr(navigation_commands(gateway), action, None)
@@ -40,7 +40,7 @@ def change(gateway, body, action):
         return {
             "accepted": True,
             "stage": {
-                "stand": "posture_requested", "sit": "posture_requested",
+                "stand": "posture_requested", "sit": "posture_requested", "damp": "posture_requested",
                 "enable_motors": "motor_power_acknowledged", "disable_motors": "motor_power_acknowledged",
                 "switch_profile": "profile_switch_acknowledged",
             }[action],

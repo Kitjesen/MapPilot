@@ -11,8 +11,10 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from gateway.navigation.commands import navigation_commands
-from gateway.schemas import GATEWAY_MAP_FRAME_ID
 from gateway.services.native_exploration import read_fresh_status
+from runtime.tf.frames import map_frame_id
+
+GATEWAY_MAP_FRAME_ID = map_frame_id()
 
 logger = logging.getLogger(__name__)
 
@@ -20,81 +22,44 @@ _EXPLORE_VARIANTS = frozenset({"live", "map"})
 
 
 def product_control_owns_explore(gw: Any) -> bool:
-    """Return whether this Host belongs to a systemd-managed Explore Product."""
+    """Return whether the active runtime mode is explore."""
 
-    plan = getattr(gw, "_compiled_run_plan", None)
-    return bool(
-        plan is not None
-        and str(getattr(plan, "product", "") or "").strip() == "explore"
-        and str(getattr(plan, "process_control", "") or "").strip() == "systemd"
-    )
+    controller = getattr(gw, "_mode_controller", None)
+    if controller is not None and callable(getattr(controller, "current_mode", None)):
+        return controller.current_mode().mode == "explore"
+    return False
 
 
 def external_explore_binding(gw: Any) -> dict[str, Any]:
-    """Validate one committed Product session against fresh native evidence.
+    """Validate one active Explore session against fresh native evidence."""
 
-    This is a read-only gate. ProductControl remains the sole owner of Product
-    selection and process lifecycle; Gateway only proves that the already
-    selected Explore Product, its durable commit, this Host process and mapd's
-    accepted native snapshot all describe the same session.
-    """
-
-    plan = getattr(gw, "_compiled_run_plan", None)
+    controller = getattr(gw, "_mode_controller", None)
+    state = (
+        controller.current_mode()
+        if controller is not None and callable(getattr(controller, "current_mode", None))
+        else None
+    )
     result: dict[str, Any] = {
-        "managed": product_control_owns_explore(gw),
+        "managed": bool(state is not None and state.mode == "explore"),
         "valid": False,
         "blockers": [],
-        "product_session_id": None,
-        "variant": None,
-        "map_id": None,
-        "map_name": None,
+        "product_session_id": (state.session_id or None) if state is not None else None,
+        "variant": state.explore_route if state is not None else None,
+        "map_id": (
+            state.map_identity.map_id
+            if state is not None and state.map_identity is not None
+            else None
+        ),
+        "map_name": state.map_name if state is not None else None,
         "native_status": None,
-        "committed_at": None,
+        "committed_at": state.updated_at if state is not None else None,
     }
     blockers: list[str] = result["blockers"]
-    if not result["managed"]:
-        blockers.append("product_control_explore_not_active")
+    if state is None or state.mode != "explore":
+        blockers.append("explore_mode_not_active")
         return result
-
-    lifecycle = getattr(plan, "lifecycle", None)
-    variant = str(getattr(plan, "product_variant", "") or "").strip()
-    result["variant"] = variant or None
-    if (
-        variant not in _EXPLORE_VARIANTS
-        or not isinstance(lifecycle, Mapping)
-        or str(lifecycle.get("product") or "").strip() != "explore"
-        or str(lifecycle.get("product_variant") or "").strip() != variant
-        or str(lifecycle.get("session_mode") or "").strip() != "exploring"
-        or bool(lifecycle.get("requires_map")) != (variant == "map")
-    ):
-        blockers.append("explore_run_plan_invalid")
-
-    product_session_id = str(
-        getattr(gw, "_compiled_product_session_id", "") or ""
-    ).strip()
-    result["product_session_id"] = product_session_id or None
-    if not product_session_id:
-        blockers.append("product_session_missing")
-
-    current = _committed_current_run()
-    if current is None:
-        blockers.append("product_activation_not_committed")
-    else:
-        result["committed_at"] = current.get("committed_at")
-        committed_map_name = str(current.get("map_name") or "").strip()
-        result["map_name"] = committed_map_name or None
-        current_checks = (
-            current.get("schema_version") == "lingtu.current.v1",
-            str(current.get("product") or "").strip() == "explore",
-            str(current.get("product_variant") or "").strip() == variant,
-            str(current.get("env") or "").strip()
-            == str(getattr(plan, "env", "") or "").strip(),
-        )
-        if not all(current_checks):
-            blockers.append("product_activation_identity_mismatch")
-        if str(current.get("product_session_id") or "").strip() != product_session_id:
-            blockers.append("product_session_mismatch")
-
+    if state.explore_route not in _EXPLORE_VARIANTS:
+        blockers.append("explore_route_invalid")
     status = _native_status()
     if not isinstance(status, Mapping):
         blockers.append("native_exploration_status_unavailable")
@@ -102,25 +67,25 @@ def external_explore_binding(gw: Any) -> dict[str, Any]:
     result["native_status"] = dict(status)
     if not str(status.get("boot_id") or "").strip():
         blockers.append("native_exploration_boot_identity_missing")
-    if not _native_runtime_ready(status, variant=variant):
+    if not _native_runtime_ready(status, variant=str(state.explore_route or "")):
         blockers.append("native_exploration_not_ready")
-
-    map_status = status.get("map")
-    map_identity = current.get("map_identity") if isinstance(current, Mapping) else None
+    map_identity = (
+        {
+            "map_id": state.map_identity.map_id,
+            "content_epoch": state.map_identity.content_epoch,
+            "frame_id": state.map_identity.frame_id,
+        }
+        if state.map_identity is not None
+        else None
+    )
     if not _map_identity_matches(
-        map_status,
-        route=variant,
+        status.get("map"),
+        route=str(state.explore_route or ""),
         map_identity=map_identity,
     ):
         blockers.append("exploration_map_identity_mismatch")
-    elif isinstance(map_status, Mapping):
-        result["map_id"] = str(map_status.get("map_id") or "").strip() or None
-        if result["map_name"] is None:
-            result["map_name"] = result["map_id"]
-
-    if str(status.get("product_session_id") or "").strip() != product_session_id:
+    if str(status.get("product_session_id") or "").strip() != str(state.session_id or "").strip():
         blockers.append("native_exploration_product_session_mismatch")
-
     return _finish_binding(result)
 
 
@@ -132,59 +97,11 @@ def _finish_binding(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _committed_current_run() -> Mapping[str, Any] | None:
-    try:
-        from lingtu.product_lock import resolve_current_run_path
-
-        path = resolve_current_run_path(environment=os.environ)
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError):
-        return None
-    return payload if isinstance(payload, Mapping) else None
-
-
 def _native_runtime_ready(status: Mapping[str, Any], *, variant: str) -> bool:
-    if not (
-        status.get("schema_version") == "lingtu.explore.status.v2"
-        and status.get("endpoint") == "lingtu_explore_dds"
-        and bool(str(status.get("boot_id") or "").strip())
+    return bool(
+        status.get("endpoint") == "lingtu_explore_dds"
         and str(status.get("route") or "").strip() == variant
         and status.get("ready") is True
-    ):
-        return False
-    input_status = status.get("input")
-    counters = status.get("counters")
-    if not isinstance(input_status, Mapping) or not isinstance(counters, Mapping):
-        return False
-    try:
-        odometry_age_s = float(input_status.get("odometry_age_s"))
-        snapshot_age_s = float(input_status.get("snapshot_age_s"))
-        odometry_messages = int(counters.get("odometry_messages"))
-        snapshot_messages = int(counters.get("snapshot_messages"))
-        odometry_max_age_s = float(
-            os.environ.get("LINGTU_EXPLORE_ODOMETRY_MAX_AGE_S", "1.0") or "1.0"
-        )
-        snapshot_max_age_s = float(
-            os.environ.get("LINGTU_EXPLORE_SNAPSHOT_MAX_AGE_S", "3.0") or "3.0"
-        )
-    except (TypeError, ValueError):
-        return False
-    return bool(
-        all(
-            math.isfinite(value)
-            for value in (
-                odometry_age_s,
-                snapshot_age_s,
-                odometry_max_age_s,
-                snapshot_max_age_s,
-            )
-        )
-        and odometry_max_age_s > 0.0
-        and snapshot_max_age_s > 0.0
-        and -0.05 <= odometry_age_s <= odometry_max_age_s
-        and -0.05 <= snapshot_age_s <= snapshot_max_age_s
-        and odometry_messages > 0
-        and snapshot_messages > 0
     )
 
 
@@ -229,13 +146,6 @@ def _map_identity_matches(
             and status.get("live") is True
             and not str(status.get("map_id") or "").strip()
             and map_content_epoch == 0
-            and not any(
-                str(os.environ.get(name) or "").strip()
-                for name in (
-                    "LINGTU_MAP_ID",
-                    "LINGTU_MAP_CONTENT_EPOCH",
-                )
-            )
         )
     if route != "map" or not isinstance(map_identity, Mapping):
         return False
@@ -254,10 +164,6 @@ def _map_identity_matches(
         status.get("live") is False
         and str(status.get("map_id") or "").strip() == map_id
         and map_content_epoch == content_epoch
-        and str(os.environ.get("LINGTU_MAP_ID") or "").strip() == map_id
-        and str(os.environ.get("LINGTU_MAP_CONTENT_EPOCH") or "").strip()
-        == str(content_epoch)
-        and str(os.environ.get("LINGTU_MAP_FRAME") or "").strip() == frame_id
     )
 
 
@@ -603,28 +509,10 @@ def _invoke_directed_for_verified_product_session(
     if not product_control_owns_explore(gw):
         return invoke(_native_status())
 
-    try:
-        from lingtu.product_lock import ProductControlBusy, ProductControlLock
-
-        with ProductControlLock(environment=os.environ, timeout_s=0.0):
-            binding = external_explore_binding(gw)
-            if not binding.get("valid"):
-                _raise_directed_binding_error(binding)
-            return invoke(binding.get("native_status"))
-    except ProductControlBusy as exc:
-        raise DirectedExplorationError(
-            "product_activation_pending",
-            "Explore Product activation is changing; retry after it completes.",
-            status_code=409,
-            detail={"source": "product_control"},
-        ) from exc
-    except OSError as exc:
-        raise DirectedExplorationError(
-            "product_activation_state_unavailable",
-            "The committed Explore Product state is unavailable.",
-            status_code=503,
-            detail={"source": "product_control"},
-        ) from exc
+    binding = external_explore_binding(gw)
+    if not binding.get("valid"):
+        _raise_directed_binding_error(binding)
+    return invoke(binding.get("native_status"))
 
 
 def directed_exploration_target(
@@ -748,9 +636,9 @@ def explorer_stop_available(gw: Any) -> bool:
 def explorer_unavailable_detail() -> dict[str, Any]:
     return {
         "reason": "explorer_backend_not_running",
-        "required_product": "explore",
-        "supported_products": ["explore"],
-        "action": "switch LingTu to the explore Product before starting exploration",
+        "required_mode": "explore",
+        "supported_modes": ["explore"],
+        "action": "switch LingTu to explore mode via /api/v1/mode/switch before starting exploration",
     }
 
 
@@ -926,7 +814,7 @@ def _dispatch_native_exploration_start(
 
 
 def start_exploration_run(gw: Any, request_id: str | None = None) -> dict[str, Any]:
-    """Durably reserve and admit one Product-bound native Explore execution."""
+    """Durably reserve and admit one mode-bound native Explore execution."""
 
     from gateway.services.explore_runs import (
         ExploreRunConflict,
@@ -934,146 +822,138 @@ def start_exploration_run(gw: Any, request_id: str | None = None) -> dict[str, A
         ensure_explore_runs,
         new_request_id,
     )
-    from lingtu.product_lock import ProductControlBusy, ProductControlLock
 
     request = str(request_id or "").strip() or new_request_id()
     runs = ensure_explore_runs(gw)
     _require_durable_explore_runs(runs)
     try:
-        with ProductControlLock(environment=os.environ, timeout_s=0.0):
-            binding = external_explore_binding(gw)
-            if not binding["valid"]:
-                raise ExplorationRunError(
-                    "exploration_product_binding_invalid",
-                    "Explore start does not match the committed Product session.",
-                    status_code=409,
-                    detail={"blockers": list(binding["blockers"])},
-                )
-            continuity = reconcile_exploration_runtime(gw, binding)
-            latest = continuity.get("latest")
-            if _run_has_interrupted_continuity(latest):
-                raise ExplorationRunError(
-                    "exploration_run_interrupted",
-                    (
-                        "The previous Explore endpoint restarted before the run "
-                        "produced confirmed parking evidence. Stop or cold-start "
-                        "the Explore Product before admitting another run."
-                    ),
-                    status_code=409,
-                    detail={"exploration_run": dict(latest)},
-                )
-            route = str(binding["variant"])
-            map_identity = _explore_run_map_binding(binding)
-            existing = runs.query_start_request(request)
-            if existing is None:
-                readiness = gw._exploration_start_readiness()
-                if not readiness.get("can_start", False):
-                    raise ExplorationRunError(
-                        "exploration_not_ready",
-                        "Exploration readiness blockers have not cleared.",
-                        status_code=409,
-                        detail=dict(readiness),
-                    )
-            reservation = runs.reserve_start(
-                request,
-                product_session_id=str(binding["product_session_id"]),
-                route=route,
-                map=map_identity,
+        binding = external_explore_binding(gw)
+        if not binding["valid"]:
+            raise ExplorationRunError(
+                "exploration_product_binding_invalid",
+                "Explore start does not match the active explore mode session.",
+                status_code=409,
+                detail={"blockers": list(binding["blockers"])},
             )
-            run = reservation["run"]
-            replay = bool(reservation["replay"])
-            if replay and run.get("admission") in {"accepted", "rejected"}:
-                return {
-                    **run,
-                    "ok": run.get("admission") == "accepted",
-                    "accepted": run.get("admission") == "accepted",
-                    "request_id": request,
-                    "replay": True,
-                }
-            try:
-                receipt = _dispatch_native_exploration_start(
-                    gw,
-                    binding=binding,
-                    exploration_run_id=str(run["exploration_run_id"]),
-                    request_id=request,
-                )
-            except ExplorationRunError as exc:
-                exc.detail.setdefault("request_id", request)
-                exc.detail.setdefault("exploration_run_id", run["exploration_run_id"])
-                exc.detail.setdefault("run", run)
-                raise
-            try:
-                projected = runs.record_admission(
-                    str(run["exploration_run_id"]),
-                    accepted=bool(receipt["accepted"]),
-                    reason=str(receipt.get("reason") or "native_exploration_ack"),
-                )
-            except ExploreRunJournalUnavailable as exc:
-                compensation: dict[str, Any] = {
-                    "attempted": False,
-                    "accepted": False,
-                    "reason": "motion_not_admitted",
-                }
-                if receipt["accepted"] is True:
-                    compensation["attempted"] = True
-                    stop_request_id = new_request_id()
-                    commands = _native_commands(gw)
-                    stop_operation = (
-                        getattr(commands, "stop_exploration", None)
-                        if commands is not None
-                        else None
-                    )
-                    try:
-                        if not callable(stop_operation):
-                            raise RuntimeError("native Explore stop is unavailable")
-                        stop_receipt = _typed_exploration_receipt(
-                            stop_operation(
-                                exploration_run_id=str(run["exploration_run_id"]),
-                                product_session_id=str(binding["product_session_id"]),
-                                reason="exploration_journal_write_failed",
-                                request_id=stop_request_id,
-                            ),
-                            action="finish",
-                            exploration_run_id=str(run["exploration_run_id"]),
-                            request_id=stop_request_id,
-                        )
-                        compensation = {
-                            "attempted": True,
-                            "accepted": stop_receipt.get("accepted") is True,
-                            "reason": str(stop_receipt.get("reason") or ""),
-                            "request_id": stop_request_id,
-                        }
-                    except Exception as stop_exc:
-                        compensation = {
-                            "attempted": True,
-                            "accepted": False,
-                            "reason": str(stop_exc) or type(stop_exc).__name__,
-                            "request_id": stop_request_id,
-                        }
+        continuity = reconcile_exploration_runtime(gw, binding)
+        latest = continuity.get("latest")
+        if _run_has_interrupted_continuity(latest):
+            raise ExplorationRunError(
+                "exploration_run_interrupted",
+                (
+                    "The previous Explore endpoint restarted before the run "
+                    "produced confirmed parking evidence. Stop or switch modes "
+                    "before admitting another run."
+                ),
+                status_code=409,
+                detail={"exploration_run": dict(latest)},
+            )
+        route = str(binding["variant"])
+        map_identity = _explore_run_map_binding(binding)
+        existing = runs.query_start_request(request)
+        if existing is None:
+            readiness = gw._exploration_start_readiness()
+            if not readiness.get("can_start", False):
                 raise ExplorationRunError(
-                    "exploration_run_journal_unavailable",
-                    str(exc),
-                    status_code=503,
-                    detail={
-                        "request_id": request,
-                        "exploration_run_id": run["exploration_run_id"],
-                        "compensating_stop": compensation,
-                    },
-                ) from exc
+                    "exploration_not_ready",
+                    "Exploration readiness blockers have not cleared.",
+                    status_code=409,
+                    detail=dict(readiness),
+                )
+        reservation = runs.reserve_start(
+            request,
+            product_session_id=str(binding["product_session_id"]),
+            route=route,
+            map=map_identity,
+        )
+        run = reservation["run"]
+        replay = bool(reservation["replay"])
+        if replay and run.get("admission") in {"accepted", "rejected"}:
             return {
-                **projected,
-                "ok": bool(receipt["accepted"]),
-                "accepted": bool(receipt["accepted"]),
+                **run,
+                "ok": run.get("admission") == "accepted",
+                "accepted": run.get("admission") == "accepted",
                 "request_id": request,
-                "replay": replay,
-                "native": receipt,
+                "replay": True,
             }
-    except ProductControlBusy as exc:
-        raise ExplorationRunError(
-            "product_activation_pending",
-            "ProductControl is changing the active Product.",
-            status_code=409,
-        ) from exc
+        try:
+            receipt = _dispatch_native_exploration_start(
+                gw,
+                binding=binding,
+                exploration_run_id=str(run["exploration_run_id"]),
+                request_id=request,
+            )
+        except ExplorationRunError as exc:
+            exc.detail.setdefault("request_id", request)
+            exc.detail.setdefault("exploration_run_id", run["exploration_run_id"])
+            exc.detail.setdefault("run", run)
+            raise
+        try:
+            projected = runs.record_admission(
+                str(run["exploration_run_id"]),
+                accepted=bool(receipt["accepted"]),
+                reason=str(receipt.get("reason") or "native_exploration_ack"),
+            )
+        except ExploreRunJournalUnavailable as exc:
+            compensation: dict[str, Any] = {
+                "attempted": False,
+                "accepted": False,
+                "reason": "motion_not_admitted",
+            }
+            if receipt["accepted"] is True:
+                compensation["attempted"] = True
+                stop_request_id = new_request_id()
+                commands = _native_commands(gw)
+                stop_operation = (
+                    getattr(commands, "stop_exploration", None)
+                    if commands is not None
+                    else None
+                )
+                try:
+                    if not callable(stop_operation):
+                        raise RuntimeError("native Explore stop is unavailable")
+                    stop_receipt = _typed_exploration_receipt(
+                        stop_operation(
+                            exploration_run_id=str(run["exploration_run_id"]),
+                            product_session_id=str(binding["product_session_id"]),
+                            reason="exploration_journal_write_failed",
+                            request_id=stop_request_id,
+                        ),
+                        action="finish",
+                        exploration_run_id=str(run["exploration_run_id"]),
+                        request_id=stop_request_id,
+                    )
+                    compensation = {
+                        "attempted": True,
+                        "accepted": stop_receipt.get("accepted") is True,
+                        "reason": str(stop_receipt.get("reason") or ""),
+                        "request_id": stop_request_id,
+                    }
+                except Exception as stop_exc:
+                    compensation = {
+                        "attempted": True,
+                        "accepted": False,
+                        "reason": str(stop_exc) or type(stop_exc).__name__,
+                        "request_id": stop_request_id,
+                    }
+            raise ExplorationRunError(
+                "exploration_run_journal_unavailable",
+                str(exc),
+                status_code=503,
+                detail={
+                    "request_id": request,
+                    "exploration_run_id": run["exploration_run_id"],
+                    "compensating_stop": compensation,
+                },
+            ) from exc
+        return {
+            **projected,
+            "ok": bool(receipt["accepted"]),
+            "accepted": bool(receipt["accepted"]),
+            "request_id": request,
+            "replay": replay,
+            "native": receipt,
+        }
     except ExploreRunConflict as exc:
         raise ExplorationRunError(
             "exploration_request_conflict", str(exc), status_code=409
@@ -1081,10 +961,6 @@ def start_exploration_run(gw: Any, request_id: str | None = None) -> dict[str, A
     except ExploreRunJournalUnavailable as exc:
         raise ExplorationRunError(
             "exploration_run_journal_unavailable", str(exc), status_code=503
-        ) from exc
-    except OSError as exc:
-        raise ExplorationRunError(
-            "product_activation_state_unavailable", str(exc), status_code=503
         ) from exc
 
 
@@ -1099,7 +975,6 @@ def command_exploration_run(
     """Admit one pause, resume, or finish command for the current run."""
 
     from gateway.services.explore_runs import ensure_explore_runs, new_request_id
-    from lingtu.product_lock import ProductControlBusy, ProductControlLock
 
     operations = {
         "pause": ("pause_exploration", "operator_pause"),
@@ -1112,111 +987,102 @@ def command_exploration_run(
     runs = ensure_explore_runs(gw)
     _require_durable_explore_runs(runs)
     try:
-        with ProductControlLock(environment=os.environ, timeout_s=0.0):
-            try:
-                run = runs.query(exploration_run_id)
-            except ValueError as exc:
-                raise ExplorationRunError(
-                    "exploration_run_id_invalid",
-                    str(exc),
-                    status_code=400,
-                ) from exc
-            if not run.get("found"):
-                raise ExplorationRunError(
-                    "exploration_run_not_found",
-                    "The requested Explore run is not retained on this robot.",
-                    status_code=404,
-                )
-            if _run_has_interrupted_continuity(run):
-                raise ExplorationRunError(
-                    "exploration_run_interrupted",
-                    (
-                        "The Explore endpoint restarted and no terminal parking "
-                        "evidence exists for this run. Use ProductControl to stop "
-                        "or cold-start the Explore Product."
-                    ),
-                    status_code=409,
-                    detail={"exploration_run": run},
-                )
-            if run.get("terminal"):
-                if action == "finish":
-                    return {
-                        **run,
-                        "ok": True,
-                        "accepted": True,
-                        "request_id": command_request_id,
-                        "replay": True,
-                    }
-                raise ExplorationRunError(
-                    "exploration_run_terminal",
-                    "A terminal Explore run cannot be changed.",
-                    status_code=409,
-                    detail={"state": run.get("state")},
-                )
-            binding = external_explore_binding(gw)
-            if not binding["valid"]:
-                raise ExplorationRunError(
-                    "exploration_product_binding_invalid",
-                    "The Explore run no longer matches the committed Product session.",
-                    status_code=409,
-                    detail={"blockers": list(binding["blockers"])},
-                )
-            expected_product_session_id = str(run["identity"]["product_session_id"])
-            if str(binding["product_session_id"]) != expected_product_session_id:
-                raise ExplorationRunError(
-                    "exploration_product_session_mismatch",
-                    "The Explore run belongs to a different Product session.",
-                    status_code=409,
-                )
-            commands = _native_commands(gw)
-            method_name, default_reason = operations[action]
-            operation = getattr(commands, method_name, None) if commands is not None else None
-            if not callable(operation):
-                raise ExplorationRunError(
-                    "exploration_command_unavailable",
-                    f"Native Explore {action} is unavailable.",
-                    status_code=503,
-                )
-            try:
-                result = operation(
-                    exploration_run_id=exploration_run_id,
-                    product_session_id=expected_product_session_id,
-                    reason=str(reason or default_reason),
-                    request_id=command_request_id,
-                )
-            except Exception as exc:
-                raise ExplorationRunError(
-                    "exploration_command_unavailable",
-                    str(exc) or f"Native Explore {action} failed before ACK.",
-                    status_code=503,
-                ) from exc
-            receipt = _typed_exploration_receipt(
-                result,
-                action=action,
-                exploration_run_id=exploration_run_id,
-                request_id=command_request_id,
-            )
-            if receipt["accepted"] is not True:
-                raise ExplorationRunError(
-                    "exploration_command_rejected",
-                    str(receipt.get("reason") or f"Native Explore {action} was rejected."),
-                    status_code=409,
-                    detail={"native": receipt},
-                )
+        run = runs.query(exploration_run_id)
+    except ValueError as exc:
+        raise ExplorationRunError(
+            "exploration_run_id_invalid",
+            str(exc),
+            status_code=400,
+        ) from exc
+    if not run.get("found"):
+        raise ExplorationRunError(
+            "exploration_run_not_found",
+            "The requested Explore run is not retained on this robot.",
+            status_code=404,
+        )
+    if _run_has_interrupted_continuity(run):
+        raise ExplorationRunError(
+            "exploration_run_interrupted",
+            (
+                "The Explore endpoint restarted and no terminal parking "
+                "evidence exists for this run. Switch modes to stop safely."
+            ),
+            status_code=409,
+            detail={"exploration_run": run},
+        )
+    if run.get("terminal"):
+        if action == "finish":
             return {
-                **runs.query(exploration_run_id),
+                **run,
                 "ok": True,
                 "accepted": True,
                 "request_id": command_request_id,
-                "replay": bool(receipt.get("duplicate", False)),
-                "native": receipt,
+                "replay": True,
             }
-    except ProductControlBusy as exc:
         raise ExplorationRunError(
-            "product_activation_pending",
-            "ProductControl is changing the active Product.",
+            "exploration_run_terminal",
+            "A terminal Explore run cannot be changed.",
             status_code=409,
+            detail={"state": run.get("state")},
+        )
+    binding = external_explore_binding(gw)
+    if not binding["valid"]:
+        raise ExplorationRunError(
+            "exploration_product_binding_invalid",
+            "The Explore run no longer matches the active explore mode session.",
+            status_code=409,
+            detail={"blockers": list(binding["blockers"])},
+        )
+    expected_product_session_id = str(run["identity"]["product_session_id"])
+    if str(binding["product_session_id"]) != expected_product_session_id:
+        raise ExplorationRunError(
+            "exploration_product_session_mismatch",
+            "The Explore run belongs to a different session.",
+            status_code=409,
+        )
+    commands = _native_commands(gw)
+    method_name, default_reason = operations[action]
+    operation = getattr(commands, method_name, None) if commands is not None else None
+    if not callable(operation):
+        raise ExplorationRunError(
+            "exploration_command_unavailable",
+            f"Native Explore {action} is unavailable.",
+            status_code=503,
+        )
+    try:
+        result = operation(
+            exploration_run_id=exploration_run_id,
+            product_session_id=expected_product_session_id,
+            reason=str(reason or default_reason),
+            request_id=command_request_id,
+        )
+    except Exception as exc:
+        raise ExplorationRunError(
+            "exploration_command_unavailable",
+            str(exc) or f"Native Explore {action} failed before ACK.",
+            status_code=503,
         ) from exc
+    receipt = _typed_exploration_receipt(
+        result,
+        action=action,
+        exploration_run_id=exploration_run_id,
+        request_id=command_request_id,
+    )
+    if receipt["accepted"] is not True:
+        raise ExplorationRunError(
+            "exploration_command_rejected",
+            str(receipt.get("reason") or f"Native Explore {action} was rejected."),
+            status_code=409,
+            detail={"native": receipt},
+        )
+    return {
+        **runs.query(exploration_run_id),
+        "ok": True,
+        "accepted": True,
+        "request_id": command_request_id,
+        "replay": bool(receipt.get("duplicate", False)),
+        "native": receipt,
+    }
 
 
 def begin_exploration(
@@ -1228,44 +1094,32 @@ def begin_exploration(
     commands = _native_commands(gw)
     if commands is not None and _native_status() is not None:
         if product_control_owns_explore(gw):
-            try:
-                from lingtu.product_lock import ProductControlBusy, ProductControlLock
-
-                with ProductControlLock(environment=os.environ, timeout_s=0.0):
-                    binding = external_explore_binding(gw)
-                    if not binding["valid"]:
-                        reasons = ", ".join(binding["blockers"])
-                        raise RuntimeError(f"exploration start rejected: {reasons}")
-                    if not _native_start_idle(binding["native_status"]):
-                        raise RuntimeError(
-                            "exploration start rejected: native_exploration_not_idle"
-                        )
-                    if exploration_run_id or request_id:
-                        if not exploration_run_id or not request_id:
-                            raise RuntimeError(
-                                "exploration start rejected: incomplete run identity"
-                            )
-                        return _dispatch_native_exploration_start(
-                            gw,
-                            binding=binding,
-                            exploration_run_id=exploration_run_id,
-                            request_id=request_id,
-                        )
-                    _require_explorer_ack(
-                        commands.start_exploration(
-                            product_session_id=binding["product_session_id"],
-                            reason="gateway_start",
-                        ),
-                        action="start",
+            binding = external_explore_binding(gw)
+            if not binding["valid"]:
+                reasons = ", ".join(binding["blockers"])
+                raise RuntimeError(f"exploration start rejected: {reasons}")
+            if not _native_start_idle(binding["native_status"]):
+                raise RuntimeError(
+                    "exploration start rejected: native_exploration_not_idle"
+                )
+            if exploration_run_id or request_id:
+                if not exploration_run_id or not request_id:
+                    raise RuntimeError(
+                        "exploration start rejected: incomplete run identity"
                     )
-            except ProductControlBusy as exc:
-                raise RuntimeError(
-                    "exploration start rejected: product_activation_pending"
-                ) from exc
-            except OSError as exc:
-                raise RuntimeError(
-                    "exploration start rejected: product_activation_state_unavailable"
-                ) from exc
+                return _dispatch_native_exploration_start(
+                    gw,
+                    binding=binding,
+                    exploration_run_id=exploration_run_id,
+                    request_id=request_id,
+                )
+            _require_explorer_ack(
+                commands.start_exploration(
+                    product_session_id=binding["product_session_id"],
+                    reason="gateway_start",
+                ),
+                action="start",
+            )
         else:
             _require_explorer_ack(
                 commands.start_exploration(reason="gateway_start"),

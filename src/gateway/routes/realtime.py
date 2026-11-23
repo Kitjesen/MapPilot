@@ -15,7 +15,6 @@ from starlette.websockets import WebSocket as StarletteWebSocket
 from starlette.websockets import WebSocketDisconnect as StarletteWebSocketDisconnect
 
 from gateway.schemas import SSEEventEnvelope
-from gateway.services.runtime_dataflow import build_runtime_dataflow_topic_detail
 from gateway.services.safety_status import safety_stop_active
 from gateway.services.sse import subscribe_with_event_id, unsubscribe
 from gateway.services.state_snapshot import build_state_snapshot
@@ -483,6 +482,8 @@ def register_realtime_routes(app, gw) -> None:
         selected_event_types: set[str] | None = None
         subscription_payload: dict[str, Any] | None = None
         if topic_filter:
+            from gateway.services.runtime_dataflow import build_runtime_dataflow_topic_detail
+
             detail = build_runtime_dataflow_topic_detail(gw, topic_filter)
             inspection = detail.get("inspection") if isinstance(detail.get("inspection"), Mapping) else {}
             stream_interfaces = [

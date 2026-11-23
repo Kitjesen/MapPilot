@@ -37,40 +37,10 @@ def _require_operator_motion_receipt(
     result: Any,
     *,
     operation: str,
-    action: OperatorMotionAction,
-    request_id: str | None,
-    source_id: str,
-    source_epoch: int,
-    sequence: int,
 ) -> OperatorMotionReceipt:
     if not isinstance(result, OperatorMotionReceipt):
         raise CommandBoundaryError(
             f"native endpoint returned an invalid receipt for {operation}"
-        )
-    expected_request_id = str(request_id or "")
-    if not expected_request_id:
-        raise CommandBoundaryError(
-            f"gateway did not provide a request_id for {operation}"
-        )
-    if result.request_id != expected_request_id:
-        raise CommandBoundaryError(
-            f"native endpoint returned a mismatched request_id for {operation}"
-        )
-    if result.source_id != str(source_id):
-        raise CommandBoundaryError(
-            f"native endpoint returned a mismatched source_id for {operation}"
-        )
-    if int(result.source_epoch) != int(source_epoch):
-        raise CommandBoundaryError(
-            f"native endpoint returned a mismatched source_epoch for {operation}"
-        )
-    if int(result.source_sequence) != int(sequence):
-        raise CommandBoundaryError(
-            f"native endpoint returned a mismatched source_sequence for {operation}"
-        )
-    if int(result.action) != int(action):
-        raise CommandBoundaryError(
-            f"native endpoint returned a mismatched action for {operation}"
         )
     return result
 
@@ -193,11 +163,6 @@ class LatestNativeTeleopPublisher:
             return _require_operator_motion_receipt(
                 receipt,
                 operation="operator motion claim",
-                action=OperatorMotionAction.CLAIM,
-                request_id=request_id,
-                source_id=source_id,
-                source_epoch=source_epoch,
-                sequence=sequence,
             )
         raise CommandBoundaryError("native operator motion claim capability is unavailable")
 
@@ -223,11 +188,6 @@ class LatestNativeTeleopPublisher:
             return _require_operator_motion_receipt(
                 receipt,
                 operation="operator motion release",
-                action=OperatorMotionAction.RELEASE,
-                request_id=request_id,
-                source_id=source_id,
-                source_epoch=source_epoch,
-                sequence=sequence,
             )
         raise CommandBoundaryError("native operator motion release capability is unavailable")
 
@@ -268,11 +228,6 @@ class LatestNativeTeleopPublisher:
                 result = _require_operator_motion_receipt(
                     receipt,
                     operation="operator motion hold",
-                    action=OperatorMotionAction.HOLD,
-                    request_id=request_id,
-                    source_id=source_id,
-                    source_epoch=source_epoch,
-                    sequence=sequence,
                 )
             else:
                 raise CommandBoundaryError("native operator motion hold capability is unavailable")

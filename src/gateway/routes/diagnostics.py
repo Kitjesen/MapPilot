@@ -7,7 +7,6 @@ import json
 import os
 import pathlib
 import subprocess
-import tarfile
 import tempfile
 import time
 from collections.abc import Mapping
@@ -16,7 +15,6 @@ from typing import Annotated, Any
 
 from fastapi import Query
 
-from gateway.maps.locations import location_entries
 from gateway.schemas import (
     InspectionAcceptanceRequest,
     InspectionAcceptanceResponse,
@@ -29,11 +27,6 @@ from gateway.schemas import (
     RuntimeDataflowSubscribeRequest,
     RuntimeDataflowSubscribeResponse,
     RuntimeDataflowTopicDetailResponse,
-)
-from gateway.services.runtime_dataflow import (
-    build_runtime_dataflow_snapshot,
-    build_runtime_dataflow_subscription,
-    build_runtime_dataflow_topic_detail,
 )
 
 # Simple TTL cache for expensive diagnostic builders.
@@ -589,6 +582,7 @@ def _frame_contract_snapshot(gw: Any) -> dict[str, Any]:
 
 
 def _build_app_web_snapshots(gw: Any) -> dict[str, dict[str, Any]]:
+    from gateway.maps.locations import location_entries
     from gateway.navigation.status import build_navigation_status
     from gateway.services.app_bootstrap import (
         build_app_bootstrap,
@@ -814,6 +808,7 @@ def inspection_check(gw: Any, body: Any) -> dict[str, Any]:
         build_inspection_acceptance,
         inspection_targets_from_payload,
     )
+    from gateway.maps.locations import location_entries
     from gateway.services.telemetry_normalizers import build_locations_response
 
     product_check = field_check(gw, body)
@@ -899,6 +894,8 @@ def register_diagnostic_routes(app, gw) -> None:
         responses={200: {"content": {"application/gzip": {"schema": {"type": "string", "format": "binary"}}}}},
     )
     async def diagnostic_pack():
+        import tarfile
+
         repo_root = pathlib.Path(__file__).resolve().parents[3]
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         tmp_path = pathlib.Path(tempfile.gettempdir()) / f"diag_{stamp}.tar.gz"
@@ -1036,6 +1033,8 @@ def register_diagnostic_routes(app, gw) -> None:
         response_model=RuntimeDataflowResponse,
     )
     async def get_runtime_dataflow():
+        from gateway.services.runtime_dataflow import build_runtime_dataflow_snapshot
+
         return build_runtime_dataflow_snapshot(gw)
 
     @app.get(
@@ -1046,6 +1045,8 @@ def register_diagnostic_routes(app, gw) -> None:
     async def get_runtime_dataflow_topic(
         topic: Annotated[str, Query(description="Canonical topic or short alias")],
     ):
+        from gateway.services.runtime_dataflow import build_runtime_dataflow_topic_detail
+
         return build_runtime_dataflow_topic_detail(gw, topic)
 
     @app.post(
@@ -1056,4 +1057,6 @@ def register_diagnostic_routes(app, gw) -> None:
     async def post_runtime_dataflow_subscribe(
         request: RuntimeDataflowSubscribeRequest,
     ):
+        from gateway.services.runtime_dataflow import build_runtime_dataflow_subscription
+
         return build_runtime_dataflow_subscription(gw, request)

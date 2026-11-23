@@ -14,6 +14,7 @@ from gateway.navigation.commands import (
 )
 from gateway.schemas import (
     AgentTaskCancelRequest,
+    BotProfileRequest,
     CancelRequest,
     ControlCommandResponse,
     ConversationApprovalRequest,
@@ -29,6 +30,7 @@ from gateway.schemas import (
     LeaseRequest,
     LeaseResponse,
     ModeRequest,
+    ModelConnectionTestRequest,
     StopRequest,
     VisualServoRequest,
 )
@@ -87,6 +89,27 @@ def register_command_routes(app, gw) -> None:
     @app.delete("/api/v1/agent/connections/codex")
     async def disconnect_codex():
         return await asyncio.to_thread(conversations.call, gw, "codex_connection", "disconnect")
+
+    @app.post("/api/v1/agent/connections/test")
+    async def test_model_connection(body: ModelConnectionTestRequest):
+        result = await asyncio.to_thread(
+            conversations.call, gw, "test_model_connection", body.provider, body.model
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/agent/bots")
+    async def list_bots():
+        return await asyncio.to_thread(conversations.call, gw, "list_bots")
+
+    @app.put("/api/v1/agent/bots/{bot_id}")
+    async def save_bot(bot_id: str, body: BotProfileRequest):
+        return await asyncio.to_thread(
+            conversations.call, gw, "save_bot", bot_id, body.model_dump(mode="json")
+        )
+
+    @app.delete("/api/v1/agent/bots/{bot_id}")
+    async def delete_bot(bot_id: str):
+        return await asyncio.to_thread(conversations.call, gw, "delete_bot", bot_id)
 
     @app.post("/api/v1/agent/conversations", status_code=201)
     async def create_conversation(bot_id: str | None = Query(default=None, min_length=1, max_length=120)):
@@ -167,6 +190,12 @@ def register_command_routes(app, gw) -> None:
     @app.get("/api/v1/agent/conversations/{conversation_id}/turns/{turn_id}")
     async def get_conversation_turn(conversation_id: str, turn_id: str):
         return await asyncio.to_thread(conversations.call, gw, "get_conversation_turn", conversation_id, turn_id)
+
+    @app.post("/api/v1/agent/conversations/{conversation_id}/turns/{turn_id}/cancel")
+    async def cancel_conversation_turn(conversation_id: str, turn_id: str):
+        return await asyncio.to_thread(
+            conversations.call, gw, "cancel_conversation_turn", conversation_id, turn_id
+        )
 
 
     @app.post(

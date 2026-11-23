@@ -260,3 +260,206 @@ async def test_observation_cards_do_not_read_or_mutate_robot_until_opened():
     for view in ("robot", "joints", "imu", "navigation"):
         assert await invoke("view_robot_card", {"view": view}) == {"success": True, "observation_view": view, "read_only": True}
     assert (await invoke("view_robot_card", {"view": "unknown"}))["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_runtime_mode_tools_read_switch_and_preserve_safety_gates():
+    from lingtu.mode_controller import MODES, ModeSwitchError, RuntimeModeController
+    from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA
+
+    nav_calls = []
+
+    class FakeNav:
+        def __init__(self, *, fail_stop: bool = False):
+            self.fail_stop = fail_stop
+
+        def stop_motion(self, reason: str = "stop") -> bool:
+            nav_calls.append(("stop_motion", reason))
+            if self.fail_stop:
+                raise RuntimeError("navd stop timeout")
+            return True
+
+        def configure_mode(self, **kwargs):
+            nav_calls.append(("configure_mode", kwargs))
+            return {"accepted": True, "reason": "ok"}
+
+        def slam_command(self, action: str, **kwargs):
+            nav_calls.append(("slam_command", action, kwargs))
+            return {"success": True, "action": action, "message": "ok"}
+
+    def fake_map_activator(operation: str, map_name: str | None, _timeout_s: float):
+        if operation == "clear":
+            return {"schema_version": MAP_ACTIVATION_TOKEN_SCHEMA, "operation": "clear", "accepted": True}
+        identity = {
+            "present": True,
+            "map_id": map_name,
+            "content_epoch": 5,
+            "frame_id": "map",
+            "artifacts": [
+                {"type": "POINTCLOUD", "uri": f"file:///var/lib/lingtu/maps/{map_name}/map.pcd"},
+            ],
+        }
+        return {
+            "schema_version": MAP_ACTIVATION_TOKEN_SCHEMA,
+            "operation": "stage",
+            "accepted": True,
+            "target": identity,
+            "active": identity,
+        }
+
+    save_busy = False
+
+    def map_save_check():
+        if save_busy:
+            raise ModeSwitchError("map_save_in_progress", "SaveMap active", status_code=409)
+
+    nav = FakeNav()
+    controller = RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands=nav,
+        map_activator=fake_map_activator,
+        map_save_check=map_save_check,
+        environment={"LINGTU_RECORDING_BIN": ""},
+    )
+    gw = SimpleNamespace(_mode_controller=controller)
+    tools, invoke = workbench_tools(gw)
+    definitions = {tool["function"]["name"]: tool for tool in tools}
+    assert definitions["get_runtime_mode"]["writes"] is False
+    assert definitions["switch_runtime_mode"]["writes"] is True
+    assert definitions["switch_runtime_mode"]["function"]["parameters"]["properties"]["mode"]["enum"] == list(MODES)
+
+    current = await invoke("get_runtime_mode", {})
+    assert current["mode"] == "teleop_avoid"
+    assert current["available_modes"] == list(MODES)
+
+    switched = await invoke(
+        "switch_runtime_mode",
+        {"mode": "nav", "map_name": "warehouse", "reason": "operator_request"},
+    )
+    assert switched["ok"] is True
+    assert switched["mode"] == "nav"
+    assert switched["active_map"] == "warehouse"
+    assert any(call == ("stop_motion", "mode_switch:nav") for call in nav_calls)
+
+    # Validation error from RuntimeModeController is returned cleanly.
+    missing_map = await invoke("switch_runtime_mode", {"mode": "nav"})
+    assert missing_map["ok"] is False
+    assert missing_map["error"] == "map_name_required"
+    assert missing_map["message"]
+
+    # Active SaveMap safety gate blocks switching and returns structured error.
+    save_busy = True
+    blocked = await invoke("switch_runtime_mode", {"mode": "teleop_avoid"})
+    assert blocked == {"ok": False, "error": "map_save_in_progress", "message": "SaveMap active"}
+
+    # Failed navd zero-speed stop confirmation blocks switching cleanly.
+    save_busy = False
+    nav.fail_stop = True
+    stop_failed = await invoke("switch_runtime_mode", {"mode": "map", "teleop_avoid": False})
+    assert stop_failed["ok"] is False
+    assert stop_failed["error"] == "motion_stop_failed"
+    assert "navd stop timeout" in stop_failed["message"]
+
+
+def test_agent_command_routes_for_turn_cancel_connection_test_and_bots():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from gateway.routes.commands import register_command_routes
+
+    calls = []
+
+    class FakeAgent:
+        def cancel_conversation_turn(self, conversation_id: str, turn_id: str):
+            calls.append(("cancel_conversation_turn", conversation_id, turn_id))
+            return {"conversation_id": conversation_id, "turn_id": turn_id, "state": "cancelled"}
+
+        def test_model_connection(self, provider: str, model: str | None = None):
+            calls.append(("test_model_connection", provider, model))
+            return {"ok": True, "provider": provider, "model": model}
+
+        def list_bots(self):
+            calls.append(("list_bots",))
+            return {"bots": [{"id": "lingtu-default", "name": "LingTu"}]}
+
+        def save_bot(self, bot_id: str, profile: dict):
+            calls.append(("save_bot", bot_id, profile))
+            return {"id": bot_id, **profile}
+
+        def delete_bot(self, bot_id: str):
+            calls.append(("delete_bot", bot_id))
+            if bot_id == "missing":
+                raise ValueError("bot_not_found")
+            return {"deleted": True, "id": bot_id}
+
+    gw = SimpleNamespace(_all_modules={"AgentPlannerModule": FakeAgent()})
+    app = FastAPI()
+    register_command_routes(app, gw)
+    client = TestClient(app)
+
+    cancelled = client.post("/api/v1/agent/conversations/conv-1/turns/turn-9/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json() == {"conversation_id": "conv-1", "turn_id": "turn-9", "state": "cancelled"}
+
+    tested = client.post("/api/v1/agent/connections/test", json={"provider": "moonshot", "model": "kimi-k2.5"})
+    assert tested.status_code == 200
+    assert tested.headers["cache-control"] == "no-store"
+    assert tested.json() == {"ok": True, "provider": "moonshot", "model": "kimi-k2.5"}
+
+    tested_default = client.post("/api/v1/agent/connections/test", json={"provider": "codex"})
+    assert tested_default.status_code == 200
+    assert tested_default.headers["cache-control"] == "no-store"
+    assert client.post("/api/v1/agent/connections/test", json={"provider": " "}).status_code == 422
+
+    listed = client.get("/api/v1/agent/bots")
+    assert listed.status_code == 200
+    assert listed.json() == {"bots": [{"id": "lingtu-default", "name": "LingTu"}]}
+
+    saved = client.put(
+        "/api/v1/agent/bots/inspector",
+        json={
+            "id": "inspector",
+            "name": " 现场巡检 ",
+            "shape": "grok-blob",
+            "color": "blue",
+            "size": 64,
+            "instructions": " 关注异常记录 ",
+            "role": " 巡检与证据 ",
+            "capabilities": [" 巡检 ", "", "证据"],
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["id"] == "inspector"
+    assert calls[-1] == (
+        "save_bot",
+        "inspector",
+        {
+            "name": "现场巡检",
+            "shape": "grok-blob",
+            "color": "blue",
+            "size": 64,
+            "instructions": "关注异常记录",
+            "role": "巡检与证据",
+            "capabilities": ["巡检", "证据"],
+        },
+    )
+    assert client.put("/api/v1/agent/bots/bad", json={"name": " ", "size": 48}).status_code == 422
+    assert client.put("/api/v1/agent/bots/bad", json={"name": "Bot", "size": 32}).status_code == 422
+
+    deleted = client.delete("/api/v1/agent/bots/inspector")
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted": True, "id": "inspector"}
+    assert client.delete("/api/v1/agent/bots/missing").status_code == 404
+
+    assert calls[:4] == [
+        ("cancel_conversation_turn", "conv-1", "turn-9"),
+        ("test_model_connection", "moonshot", "kimi-k2.5"),
+        ("test_model_connection", "codex", None),
+        ("list_bots",),
+    ]
+
+    gw._all_modules = {}
+    assert client.get("/api/v1/agent/bots").status_code == 503
+    assert client.post("/api/v1/agent/connections/test", json={"provider": "moonshot"}).status_code == 503
+    assert client.post("/api/v1/agent/conversations/c/turns/t/cancel").status_code == 503

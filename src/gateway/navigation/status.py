@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -29,8 +28,6 @@ from gateway.services.safety_status import safety_stop_active
 logger = logging.getLogger(__name__)
 NAVIGATION_STATUS_SCHEMA_VERSION = 3
 _NATIVE_STATUS_UNSET = object()
-# Native endpoint status serializes parameters with six decimal places.
-_NATIVE_PARAMETER_ABS_TOL = 0.5e-6
 # These are transient input holds.  The native goal controller can queue the
 # goal while they recover; the same gate still holds every motion command at
 # zero.  Hard admission barriers (estop, takeover, driver, session and map
@@ -72,13 +69,6 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _finite_float(value: Any) -> float | None:
-    parsed = _as_float(value, None)
-    if parsed is None or not math.isfinite(parsed):
-        return None
-    return parsed
-
-
 def _session_mode(session: Mapping[str, Any]) -> str:
     mode = str(session.get("mode") or "unknown").strip().lower()
     return mode or "unknown"
@@ -91,8 +81,18 @@ def _native_endpoint_readiness(
     native_status: Mapping[str, Any] | None | object = _NATIVE_STATUS_UNSET,
 ) -> dict[str, Any]:
     plan = getattr(gw, "_compiled_run_plan", None) if gw is not None else None
+    mode_controller = getattr(gw, "_mode_controller", None) if gw is not None else None
+    live_mode = (
+        mode_controller.current_mode()
+        if mode_controller is not None and callable(getattr(mode_controller, "current_mode", None))
+        else None
+    )
     raw_product = str(
-        getattr(plan, "product", "") or session.get("product") or os.environ.get("LINGTU_PRODUCT") or ""
+        (live_mode.mode if live_mode is not None else "")
+        or getattr(plan, "product", "")
+        or session.get("product")
+        or os.environ.get("LINGTU_PRODUCT")
+        or ""
     ).strip()
     product = raw_product
     required_capabilities = tuple(getattr(plan, "required_capabilities", ()) if plan is not None else ())
@@ -105,13 +105,20 @@ def _native_endpoint_readiness(
     )
     native_nav = getattr(plan, "native_nav", {}) if plan is not None else {}
     expected_control_mode = (
-        str(native_nav.get("control_mode", "autonomy") if isinstance(native_nav, Mapping) else "autonomy")
+        live_mode.control_mode
+        if live_mode is not None
+        else str(native_nav.get("control_mode", "autonomy") if isinstance(native_nav, Mapping) else "autonomy")
         .strip()
         .lower()
     )
-    product_requires_native_endpoint = plan is not None and plan.has_process("nav")
+    product_requires_native_endpoint = (plan is not None and plan.has_process("nav")) or (
+        live_mode is not None and endpoint_only_enabled(gw)
+    )
     managed_run_plan_missing = bool(
-        plan is None and gw is not None and getattr(gw, "_compiled_command_output_mode", "") == "endpoint_only"
+        plan is None
+        and live_mode is None
+        and gw is not None
+        and getattr(gw, "_compiled_command_output_mode", "") == "endpoint_only"
     )
     legacy_runtime_requires_native_endpoint = (
         plan is None and endpoint_only_enabled(gw) and _session_mode(session) in {"navigating", "exploring"}
@@ -191,130 +198,31 @@ def _native_endpoint_readiness(
     if operator_takeover_latched or resume_required or active_cmd_source in {"teleop", "manual_hold"}:
         blockers.append("native_resume_required")
     control_mode = str(snapshot.get("control_mode") or "").strip().lower()
-    parameter_mismatches: dict[str, dict[str, float | None]] = {}
-    expected_parameters: dict[str, float] = {}
     observed_native_product = _mapping(snapshot.get("native_product"))
-    native_product_required = product_requires_native_endpoint
-    if native_product_required:
+    if product_requires_native_endpoint and live_mode is None:
         actual_product = str(observed_native_product.get("product") or "").strip()
         if actual_product != product:
             blockers.append("native_product_mismatch")
-
-        expected_environment = getattr(plan, "native_process_environment", {})
-        parameter_environment = (
-            ("path_follower_max_speed_mps", "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"),
-            ("path_follower_min_speed_mps", "LINGTU_NAV_PATH_FOLLOWER_MIN_SPEED_MPS"),
-            ("path_follower_max_accel_mps2", "LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2"),
-            ("path_follower_lookahead_m", "LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M"),
-            ("path_follower_goal_tolerance_m", "LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M"),
-            ("waypoint_reached_m", "LINGTU_NAV_WAYPOINT_REACHED_M"),
-            ("goal_reached_m", "LINGTU_NAV_GOAL_REACHED_M"),
-            ("corridor_lookahead_m", "LINGTU_NAV_CORRIDOR_LOOKAHEAD_M"),
-            ("teleop_planner_horizon_m", "LINGTU_TELEOP_PLANNER_HORIZON_M"),
-            ("teleop_planner_max_deviation_deg", "LINGTU_TELEOP_PLANNER_MAX_DEVIATION_DEG"),
-        )
-        for parameter, environment_name in parameter_environment:
-            value = _finite_float(expected_environment.get(environment_name))
-            if value is None:
-                expected_parameters.clear()
-                break
-            expected_parameters[parameter] = value
-        if not expected_parameters:
-            blockers.append("native_product_expectation_unavailable")
-        else:
-            observed_path_follower = _mapping(snapshot.get("path_follower"))
-            observed_nav_loop = _mapping(snapshot.get("nav_loop"))
-            observed_parameters = (
-                (
-                    "path_follower.max_speed_mps",
-                    observed_path_follower.get("max_speed_mps"),
-                    "path_follower_max_speed_mps",
-                ),
-                (
-                    "path_follower.min_speed_mps",
-                    observed_path_follower.get("min_speed_mps"),
-                    "path_follower_min_speed_mps",
-                ),
-                (
-                    "path_follower.max_accel_mps2",
-                    observed_path_follower.get("max_accel_mps2"),
-                    "path_follower_max_accel_mps2",
-                ),
-                (
-                    "path_follower.lookahead_m",
-                    observed_path_follower.get("lookahead_m"),
-                    "path_follower_lookahead_m",
-                ),
-                (
-                    "path_follower.goal_tolerance_m",
-                    observed_path_follower.get("goal_tolerance_m"),
-                    "path_follower_goal_tolerance_m",
-                ),
-                (
-                    "nav_loop.waypoint_reached_m",
-                    observed_nav_loop.get("waypoint_reached_m"),
-                    "waypoint_reached_m",
-                ),
-                (
-                    "nav_loop.goal_reached_m",
-                    observed_nav_loop.get("goal_reached_m"),
-                    "goal_reached_m",
-                ),
-                (
-                    "nav_loop.corridor_lookahead_m",
-                    observed_nav_loop.get("corridor_lookahead_m"),
-                    "corridor_lookahead_m",
-                ),
-            )
-            for field, raw_actual, expected_key in observed_parameters:
-                actual = _as_float(raw_actual, None)
-                expected = float(expected_parameters[expected_key])
-                if actual is None or not math.isclose(
-                    actual,
-                    expected,
-                    rel_tol=1e-9,
-                    abs_tol=_NATIVE_PARAMETER_ABS_TOL,
-                ):
-                    parameter_mismatches[field] = {
-                        "actual": actual,
-                        "expected": expected,
-                    }
-            if parameter_mismatches:
-                blockers.append("native_product_parameters_mismatch")
     if control_mode != expected_control_mode:
         blockers.append("native_control_mode_mismatch")
     global_planner = str(snapshot.get("global_planner") or "").strip().lower()
-    assisted_teleop_required = plan is not None and bool(
-        {
-            "operator_assisted_local_planner_control",
-            "operator_assisted_local_planner_takeover",
-        }
-        & set(required_capabilities)
+    assisted_teleop_required = (
+        bool(live_mode.teleop_avoid)
+        if live_mode is not None
+        else (
+            plan is not None
+            and bool(
+                {
+                    "operator_assisted_local_planner_control",
+                    "operator_assisted_local_planner_takeover",
+                }
+                & set(required_capabilities)
+            )
+        )
     )
     teleop_local_planner = _as_optional_bool(snapshot.get("teleop_local_planner"))
     check_obstacle = _as_optional_bool(snapshot.get("check_obstacle"))
     use_traversability_cost = _as_optional_bool(snapshot.get("use_traversability_cost"))
-    if assisted_teleop_required and expected_parameters:
-        for field, raw_actual, expected_key in (
-            (
-                "teleop_planner_horizon_m",
-                snapshot.get("teleop_planner_horizon_m"),
-                "teleop_planner_horizon_m",
-            ),
-            (
-                "teleop_planner_max_deviation_deg",
-                snapshot.get("teleop_planner_max_deviation_deg"),
-                "teleop_planner_max_deviation_deg",
-            ),
-        ):
-            actual = _as_float(raw_actual, None)
-            expected = float(expected_parameters[expected_key])
-            if actual is None or not math.isclose(
-                actual, expected, rel_tol=1e-9, abs_tol=_NATIVE_PARAMETER_ABS_TOL
-            ):
-                parameter_mismatches[field] = {"actual": actual, "expected": expected}
-        if parameter_mismatches and "native_product_parameters_mismatch" not in blockers:
-            blockers.append("native_product_parameters_mismatch")
     if assisted_teleop_required:
         if teleop_local_planner is not True:
             blockers.append("native_teleop_local_planner_disabled")
@@ -364,13 +272,21 @@ def _native_endpoint_readiness(
             if operator_motion.get("sample_evidence") != "status_sequences":
                 blockers.append("native_operator_motion_sample_evidence_invalid")
     lifecycle = getattr(plan, "lifecycle", {}) if plan is not None else {}
-    requires_map = bool(isinstance(lifecycle, Mapping) and lifecycle.get("requires_map") is True)
-    global_planner_required = (
-        plan is None
-        or requires_map
-        or bool({"global_planning", "octoplanner3d_global_planning"} & set(required_capabilities))
+    requires_map = (
+        bool(live_mode.mode == "nav" or (live_mode.mode == "explore" and live_mode.explore_route == "map"))
+        if live_mode is not None
+        else bool(isinstance(lifecycle, Mapping) and lifecycle.get("requires_map") is True)
     )
-    planner_map_required = plan is None or requires_map
+    global_planner_required = (
+        requires_map
+        if live_mode is not None
+        else (
+            plan is None
+            or requires_map
+            or bool({"global_planning", "octoplanner3d_global_planning"} & set(required_capabilities))
+        )
+    )
+    planner_map_required = requires_map if live_mode is not None else (plan is None or requires_map)
     if global_planner_required:
         if not global_planner:
             blockers.append("native_global_planner_missing")
@@ -403,7 +319,6 @@ def _native_endpoint_readiness(
         "control_mode": control_mode,
         "expected_control_mode": expected_control_mode,
         "native_product": observed_native_product,
-        "parameter_mismatches": parameter_mismatches,
         "global_planner": global_planner,
         "expected_global_planner": expected_global_planner,
         "publish_cmd_vel": publish_cmd_vel,

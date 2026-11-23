@@ -18,7 +18,6 @@ from gateway.navigation.commands import (
     navigation_commands,
 )
 from gateway.services.native_status import read_navigation_status
-from runtime.msgs import NavigationCommandKind
 
 
 def endpoint_only_enabled(owner: Any | None = None) -> bool:
@@ -258,34 +257,4 @@ def resume_control(
         reason=reason or "resume_control",
         request_id=request_id,
     )
-    if not isinstance(result, Mapping):
-        return result
-
-    kind = result.get("kind")
-    if isinstance(kind, bool) or kind != int(NavigationCommandKind.RESUME_AUTONOMY):
-        raise CommandBoundaryError("native motion resume returned the wrong command kind")
-    if str(result.get("task_id") or ""):
-        raise CommandBoundaryError("native motion resume unexpectedly addressed a task")
-    returned_request_id = str(result.get("request_id") or "")
-    expected_request_id = str(request_id or "")
-    if not returned_request_id:
-        raise CommandBoundaryError("native motion resume returned no request_id")
-    if expected_request_id and not (
-        returned_request_id == expected_request_id
-        or returned_request_id.startswith(f"{expected_request_id}-clock-retry-")
-    ):
-        raise CommandBoundaryError("native motion resume returned the wrong request_id")
-    reason_value = result.get("reason")
-    if not isinstance(reason_value, str) or not reason_value:
-        raise CommandBoundaryError("native motion resume returned no reason")
-    try:
-        endpoint_timestamp_s = float(result.get("endpoint_timestamp_s"))
-    except (TypeError, ValueError) as exc:
-        raise CommandBoundaryError(
-            "native motion resume returned an invalid endpoint timestamp"
-        ) from exc
-    if not math.isfinite(endpoint_timestamp_s) or endpoint_timestamp_s < 0.0:
-        raise CommandBoundaryError(
-            "native motion resume returned an invalid endpoint timestamp"
-        )
-    return dict(result)
+    return dict(result) if isinstance(result, Mapping) else result

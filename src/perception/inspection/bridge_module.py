@@ -312,15 +312,16 @@ class InspectionEvidenceModule(Module, layer=3):
         reason = "unknown"
         verdict = "inconclusive"
         try:
-            existing = self._existing_matching_result(normalized_request)
+            evidence_request = InspectionEvidenceRequest.from_value(normalized_request)
+            existing = self._existing_matching_result(evidence_request)
             if existing is not None:
                 persisted = True
                 reason = "persisted"
                 verdict = existing.analysis_verdict
-            elif now > float(normalized_request.get("deadline_s", 0.0)):
+            elif now >= evidence_request.deadline_s:
                 reason = "deadline_expired"
             else:
-                snapshot = self._snapshot(now)
+                snapshot = self._capture_snapshot(evidence_request, now)
                 if snapshot["blocker"]:
                     reason = str(snapshot["blocker"])
                 else:
@@ -367,14 +368,10 @@ class InspectionEvidenceModule(Module, layer=3):
         finding = None
         measurements: tuple[MeasurementArtifact, ...] = ()
         action = str(request["action"])
-        default_sensors = tuple(key for key, value in self._measurement_sensors.items()
-                                if action == f"capture:{value['modality']}" and value["modality"] != "semantic")
-        sensor_ids = self._capture_sensor_ids.get(action, default_sensors)
+        sensor_ids = self._sensor_ids_for_capture(action)
         if not sensor_ids and action in {"capture:thermal", "capture:acoustic"}:
             raise MeasurementUnavailable(f"measurement_not_configured:{action.split(':', 1)[1]}")
         if sensor_ids:
-            if snapshot["color"].message_ts_s is None:
-                raise MeasurementUnavailable("measurement_rgb_clock_missing")
             if snapshot["odom"].message_ts_s is None:
                 raise MeasurementUnavailable("measurement_odometry_clock_missing")
             with self._lock:
@@ -415,6 +412,37 @@ class InspectionEvidenceModule(Module, layer=3):
             finding=finding,
             measurements=measurements,
         )
+
+    def _sensor_ids_for_capture(self, action: str) -> tuple[str, ...]:
+        default_sensors = tuple(
+            key for key, value in self._measurement_sensors.items()
+            if action == f"capture:{value['modality']}" and value["modality"] != "semantic"
+        )
+        return self._capture_sensor_ids.get(action, default_sensors)
+
+    def _capture_snapshot(self, request: InspectionEvidenceRequest, now: float) -> dict[str, Any]:
+        snapshot = self._snapshot(now)
+        if snapshot["blocker"]:
+            return snapshot
+        while True:
+            if not snapshot["blocker"]:
+                rgb_ts = snapshot["color"].message_ts_s
+                if rgb_ts is None or not math.isfinite(rgb_ts):
+                    reason = ("measurement_rgb_clock_missing" if self._sensor_ids_for_capture(request.action)
+                              else "rgb_capture_clock_missing")
+                    return {"blocker": reason}
+                if rgb_ts >= request.requested_at_s:
+                    return snapshot
+            remaining = request.deadline_s - time.time()
+            if remaining <= 0:
+                return {"blocker": "rgb_after_request_timeout"}
+            self._heartbeat()
+            if self._stop_event.wait(min(self._poll_interval_s, remaining)):
+                return {"blocker": "evidence_worker_stopping"}
+            now = time.time()
+            if now >= request.deadline_s:
+                return {"blocker": "rgb_after_request_timeout"}
+            snapshot = self._snapshot(now)
 
     def _snapshot(self, now: float) -> dict[str, Any]:
         with self._lock:
@@ -524,17 +552,15 @@ class InspectionEvidenceModule(Module, layer=3):
 
     def _existing_matching_result(
         self,
-        request: Mapping[str, Any],
+        request: InspectionEvidenceRequest,
     ) -> InspectionEvidenceResult | None:
-        request_id = str(request.get("request_id", ""))
-        if not request_id or self._store is None:
+        if self._store is None:
             return None
         try:
-            expected = InspectionEvidenceRequest.from_value(request)
-            existing = self._store.get(request_id)
+            existing = self._store.get(request.request_id)
         except FileNotFoundError:
             return None
-        if existing.request != expected:
+        if existing.request != request:
             raise EvidenceConflictError(
                 "request_id already committed for a different audit identity"
             )

@@ -18,11 +18,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from lingtu.control import ProductControl
-from lingtu.product_lock import ProductControlBusy, ProductControlLock
-from lingtu.run_plan import RunPlan
-from lingtu.switch_contracts import is_product_session_id
-
 _ACTIVE_STATES = frozenset({"preparing", "recording", "stopping"})
 _TERMINAL_STATES = frozenset({"completed", "failed"})
 _ALL_STATES = _ACTIVE_STATES | _TERMINAL_STATES | {"idle"}
@@ -124,37 +119,6 @@ class RecordingSnapshot:
             "disk_total": self.disk_total,
             "error": self.error,
         }
-
-
-def _committed_host_recording_identity(
-    environment: Mapping[str, str], state_dir: Path
-) -> tuple[RunPlan, str]:
-    run_plan_path = Path(str(environment.get("LINGTU_RUN_PLAN") or "").strip()).expanduser()
-    if not run_plan_path.is_absolute():
-        raise RuntimeError("LINGTU_RUN_PLAN must be an absolute path")
-    declared_plan = RunPlan.load(run_plan_path)
-    expected_session_id = str(environment.get("LINGTU_PRODUCT_SESSION_ID") or "").strip()
-    if not is_product_session_id(expected_session_id):
-        raise RuntimeError("Host Product session is invalid")
-    plan, committed_path, committed_session_id = ProductControl(
-        env=declared_plan.env,
-        env_config={},
-        process_env=environment,
-    )._current_plan_and_path(state_dir)
-    if committed_path.resolve() != run_plan_path.resolve():
-        raise RuntimeError("Host RunPlan does not match committed current")
-    if committed_session_id != expected_session_id:
-        raise RuntimeError("Host Product session does not match committed current")
-    return plan, expected_session_id
-
-
-def _exact_inspection_recording_identity(
-    environment: Mapping[str, str], state_dir: Path
-) -> tuple[str, str]:
-    plan, session_id = _committed_host_recording_identity(environment, state_dir)
-    if plan.product != "inspection":
-        raise RuntimeError("evidence recording requires the committed inspection Product")
-    return plan.product, session_id
 
 
 class NativeRecordingService:
@@ -782,98 +746,61 @@ class NativeRecordingService:
                         "invalid_recording_topics", "selected topic is outside the native catalog", status_code=422
                     )
             topics = list(dict.fromkeys(topics))
-        try:
-            with ProductControlLock(
-                environment=self._environ,
-                timeout_s=0.0,
-            ) as product_lock:
-                product: str | None = None
-                product_session_id: str | None = None
-                robot_id: str | None = None
-                if capture_profile == "evidence":
-                    try:
-                        product, product_session_id = (
-                            _exact_inspection_recording_identity(
-                                self._environ, product_lock.state_dir
-                            )
-                        )
-                    except RuntimeError as exc:
-                        raise NativeRecordingError(
-                            "inspection_recording_identity_required",
-                            "evidence recording requires the exact committed inspection Product identity",
-                            status_code=409,
-                        ) from exc
-                elif self._environ.get("LINGTU_RUN_PLAN"):
-                    try:
-                        plan, product_session_id = _committed_host_recording_identity(
-                            self._environ, product_lock.state_dir
-                        )
-                        product = plan.product
-                        robot_id = self._environ.get("LINGTU_ROBOT_ID") or None
-                    except RuntimeError as exc:
-                        raise NativeRecordingError(
-                            "recording_product_identity_invalid",
-                            "recording Host identity does not match the committed Product",
-                            status_code=409,
-                        ) from exc
-                with self._lock:
-                    arguments = [
-                        str(binary),
-                        "start",
-                        "--root",
-                        str(self._root()),
-                        "--prefix",
-                        prefix,
-                        "--startup-timeout-ms",
-                        str(max(1, int(self._startup_timeout_s * 1000))),
-                        "--seconds",
-                        str(duration),
-                        "--dds",
-                        "off" if topics == [] else "on",
-                        "--camera",
-                        "on" if camera else "off",
-                        "--min-free-gib",
-                        str(minimum_free_gib),
-                    ]
-                    if topics != []:
-                        arguments.extend((
-                            "--dds-preset", preset,
-                            "--dds-domain", str(self._environ.get("LINGTU_DDS_DOMAIN_ID", "0")),
-                        ))
-                    if normalized_task_id is not None:
-                        arguments.extend(("--inspection-task-id", normalized_task_id))
-                    for topic in topics or []:
-                        arguments.extend(("--dds-topic", topic))
-                    if product is not None:
-                        arguments.extend(("--product", product))
-                    if product_session_id is not None:
-                        arguments.extend(("--product-session-id", product_session_id))
-                    if robot_id is not None:
-                        arguments.extend(("--robot-id", robot_id))
-                    result = self._command(
-                        arguments,
-                        timeout_s=self._startup_timeout_s + 2.0,
-                    )
-                    snapshot = self._decode_control(result, operation="start")
-                    if (
-                        result.returncode != 0
-                        or snapshot.state != "recording"
-                        or not snapshot.healthy
-                    ):
-                        raise NativeRecordingError(
-                            "native_recorder_start_failed",
-                            snapshot.error
-                            or "native recording manager did not become ready",
-                            status_code=503,
-                            detail=snapshot.as_payload(),
-                        )
-                    return snapshot
-        except ProductControlBusy as exc:
-            raise NativeRecordingError(
-                "product_transition_in_progress",
-                "recording cannot start during a Product transition",
-                status_code=409,
-            ) from exc
+        product = str(self._environ.get("LINGTU_MODE") or self._environ.get("LINGTU_PRODUCT") or "").strip() or None
+        product_session_id = str(self._environ.get("LINGTU_PRODUCT_SESSION_ID") or "").strip() or None
+        robot_id = str(self._environ.get("LINGTU_ROBOT_ID") or "").strip() or None
+        with self._lock:
+            arguments = [
+                str(binary),
+                "start",
+                "--root",
+                str(self._root()),
+                "--prefix",
+                prefix,
+                "--startup-timeout-ms",
+                str(max(1, int(self._startup_timeout_s * 1000))),
+                "--seconds",
+                str(duration),
+                "--dds",
+                "off" if topics == [] else "on",
+                "--camera",
+                "on" if camera else "off",
+                "--min-free-gib",
+                str(minimum_free_gib),
+            ]
+            if topics != []:
+                arguments.extend((
+                    "--dds-preset", preset,
+                    "--dds-domain", str(self._environ.get("LINGTU_DDS_DOMAIN_ID", "0")),
+                ))
+            if normalized_task_id is not None:
+                arguments.extend(("--inspection-task-id", normalized_task_id))
+            for topic in topics or []:
+                arguments.extend(("--dds-topic", topic))
+            if product is not None:
+                arguments.extend(("--product", product))
+            if product_session_id is not None:
+                arguments.extend(("--product-session-id", product_session_id))
+            if robot_id is not None:
+                arguments.extend(("--robot-id", robot_id))
+            result = self._command(
+                arguments,
+                timeout_s=self._startup_timeout_s + 2.0,
+            )
+            snapshot = self._decode_control(result, operation="start")
+            if (
+                result.returncode != 0
+                or snapshot.state != "recording"
+                or not snapshot.healthy
+            ):
+                raise NativeRecordingError(
+                    "native_recorder_start_failed",
+                    snapshot.error
+                    or "native recording manager did not become ready",
+                    status_code=503,
+                    detail=snapshot.as_payload(),
+                )
+            return snapshot
 
     def stop(
         self,

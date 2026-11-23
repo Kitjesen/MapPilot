@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tarfile
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -12,13 +11,36 @@ from typing import Any
 from fastapi import Query
 
 from gateway.services.recording import NativeRecordingError
-from gateway.services.recording_files import resolve_declared_artifact
-from gateway.services.recording_media import (
-    clear_recording_media_cache,
-    dds_scene_artifact,
-    recording_camera_frame,
-    recording_scene_info,
-)
+
+
+def resolve_declared_artifact(service, *, session_id: str, artifact_name: str):
+    from gateway.services.recording_files import resolve_declared_artifact as _resolve
+
+    return _resolve(service, session_id=session_id, artifact_name=artifact_name)
+
+
+def recording_scene_info(service, session_id: str):
+    from gateway.services.recording_media import recording_scene_info as _scene_info
+
+    return _scene_info(service, session_id)
+
+
+def dds_scene_artifact(service, session_id: str):
+    from gateway.services.recording_media import dds_scene_artifact as _dds_scene_artifact
+
+    return _dds_scene_artifact(service, session_id)
+
+
+def recording_camera_frame(service, session_id: str, **kwargs):
+    from gateway.services.recording_media import recording_camera_frame as _camera_frame
+
+    return _camera_frame(service, session_id, **kwargs)
+
+
+def clear_recording_media_cache() -> None:
+    from gateway.services.recording_media import clear_recording_media_cache as _clear
+
+    _clear()
 
 
 def _error(exc: NativeRecordingError):
@@ -118,6 +140,8 @@ def _archive_entries(service, session_id: str) -> tuple[dict[str, Any], list[tup
 
 def _tar_stream(session: dict[str, Any], entries: list[tuple[str, Path]]) -> Iterator[bytes]:
     """Stream already-authorized files without staging a second large archive."""
+    import tarfile
+
     prefix = str(session["session_id"])
     manifest = (json.dumps(session, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     info = tarfile.TarInfo(f"{prefix}/session.json")

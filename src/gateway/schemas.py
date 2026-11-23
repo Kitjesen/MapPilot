@@ -337,6 +337,7 @@ class ConversationMessageRequest(BaseModel):
     persona: str = Field(default="", max_length=2000)
     attachment_ids: list[str] = Field(default_factory=list, max_length=4)
     map_context: ConversationMapContext | None = None
+    workspace_id: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("message_id")
     @classmethod
@@ -344,6 +345,16 @@ class ConversationMessageRequest(BaseModel):
         if not value.strip():
             raise ValueError("must not be blank")
         return value
+
+    @field_validator("workspace_id")
+    @classmethod
+    def normalize_workspace_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("must not be blank")
+        return cleaned
 
     @model_validator(mode="after")
     def require_content(self) -> ConversationMessageRequest:
@@ -399,6 +410,71 @@ class ConversationAttachmentRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     mime_type: str = Field(min_length=1, max_length=128)
     data_base64: str = Field(max_length=13981016)
+
+
+class ModelConnectionTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64)
+    model: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("provider")
+    @classmethod
+    def reject_blank_provider(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("model")
+    @classmethod
+    def reject_blank_model(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("must not be blank")
+        return value
+
+
+class BotProfileRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    shape: str = Field(default="orb", min_length=1, max_length=64)
+    color: str = Field(default="graphite", min_length=1, max_length=64)
+    size: Literal[48, 64] = 48
+    instructions: str = Field(default="", max_length=2000)
+    role: str = Field(default="", max_length=120)
+    capabilities: list[str] = Field(default_factory=list, max_length=24)
+
+    @field_validator("name", "shape", "color")
+    @classmethod
+    def reject_blank_identity(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("instructions", "role", mode="before")
+    @classmethod
+    def coerce_none_text(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("instructions", "role")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("capabilities", mode="before")
+    @classmethod
+    def coerce_none_capabilities(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+    @field_validator("capabilities")
+    @classmethod
+    def clean_capabilities(cls, value: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in value if item.strip()]
+        if any(len(item) > 64 for item in cleaned):
+            raise ValueError("capability entry too long")
+        return cleaned
 
 
 class AgentWorkspaceCreateRequest(BaseModel):
@@ -2019,6 +2095,10 @@ class NavigationTaskStatusQueryResponse(GatewayResponseModel):
 
 class SessionResponse(GatewayResponseModel):
     mode: str
+    runtime_mode: str | None = None
+    profile: str | None = None
+    teleop_avoid: bool | None = None
+    explore_route: str | None = None
     env: Literal["real", "sim"] = "real"
     product: ProductName | None = None
     product_session_id: str | None = None

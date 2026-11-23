@@ -418,27 +418,14 @@ def test_exact_inspection_start_adopts_the_active_native_session(tmp_path: Path)
 
 def test_duplicate_environment_does_not_override_run_plan_context(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
     import gateway.services.recording as recording
 
+    assert not hasattr(recording, "ProductControl")
     harness = _NativeHarness(tmp_path / "recordings")
     service = _service(tmp_path, harness)
     service._environ = {**service._environ, "LINGTU_ENV": "real"}
     service._environ.pop("LINGTU_ENV_BACKEND")
-    seen: list[tuple[str, dict[str, str]]] = []
-    plan_path = Path(service._environ["LINGTU_RUN_PLAN"])
-    plan = RunPlan.load(plan_path)
-
-    class RealControl:
-        def __init__(self, *, env, env_config, process_env):
-            seen.append((env, dict(env_config)))
-            assert process_env is service._environ
-
-        def _current_plan_and_path(self, _state_dir):
-            return plan, plan_path, PRODUCT_SESSION_ID
-
-    monkeypatch.setattr(recording, "ProductControl", RealControl)
 
     started = service.start(
         duration=0,
@@ -448,34 +435,6 @@ def test_duplicate_environment_does_not_override_run_plan_context(
     )
 
     assert started.state == "recording"
-    assert seen == [("sim", {})]
-
-
-def test_recording_start_rejects_during_product_transition(tmp_path: Path) -> None:
-    harness = _NativeHarness(tmp_path / "recordings")
-    service = _service(tmp_path, harness)
-    state_dir = tmp_path / "runtime"
-    acquired = threading.Event()
-    release = threading.Event()
-
-    def hold_product_lock() -> None:
-        with ProductControlLock(state_dir, timeout_s=1.0):
-            acquired.set()
-            release.wait(timeout=5.0)
-
-    owner = threading.Thread(target=hold_product_lock)
-    owner.start()
-    assert acquired.wait(timeout=2.0)
-    try:
-        with pytest.raises(NativeRecordingError) as caught:
-            service.start(duration=60, prefix="field")
-    finally:
-        release.set()
-        owner.join(timeout=2.0)
-
-    assert caught.value.code == "product_transition_in_progress"
-    assert caught.value.status_code == 409
-    assert harness.commands == []
 
 
 def test_missing_native_binary_fails_closed(tmp_path: Path, monkeypatch) -> None:
@@ -641,70 +600,6 @@ def test_recording_service_rejects_native_invalid_task_id(
         )
 
     assert caught.value.code == "invalid_recording_task_id"
-    assert harness.commands == []
-
-
-@pytest.mark.parametrize(
-    "environment_override",
-    [
-        {"LINGTU_PRODUCT_SESSION_ID": ""},
-    ],
-)
-def test_evidence_recording_requires_exact_inspection_identity(
-    tmp_path: Path,
-    environment_override: dict[str, str],
-) -> None:
-    harness = _NativeHarness(tmp_path / "recordings")
-    service = _service(tmp_path, harness)
-    service._environ = {**service._environ, **environment_override}
-
-    with pytest.raises(NativeRecordingError) as caught:
-        service.start(
-            duration=60,
-            prefix="field",
-            capture_profile="evidence",
-            task_id="inspection-task-001",
-        )
-
-    assert caught.value.code == "inspection_recording_identity_required"
-    assert caught.value.status_code == 409
-    assert harness.commands == []
-
-
-@pytest.mark.parametrize(
-    "identity_fault",
-    ["no_current", "session_mismatch", "current_product_mismatch"],
-)
-def test_evidence_recording_rejects_uncommitted_or_stale_host_identity(
-    tmp_path: Path,
-    identity_fault: str,
-) -> None:
-    harness = _NativeHarness(tmp_path / "recordings")
-    service = _service(tmp_path, harness)
-    state_dir = Path(service._environ["LINGTU_SESSION_ROOT"])
-    current_path = state_dir / "current.json"
-    if identity_fault == "no_current":
-        current_path.unlink()
-    elif identity_fault == "session_mismatch":
-        service._environ = {
-            **service._environ,
-            "LINGTU_PRODUCT_SESSION_ID": "2" * 32,
-        }
-    else:
-        current = json.loads(current_path.read_text(encoding="utf-8"))
-        current["product"] = "nav"
-        current_path.write_text(json.dumps(current), encoding="utf-8")
-
-    with pytest.raises(NativeRecordingError) as caught:
-        service.start(
-            duration=60,
-            prefix="field",
-            capture_profile="evidence",
-            task_id="inspection-task-001",
-        )
-
-    assert caught.value.code == "inspection_recording_identity_required"
-    assert caught.value.status_code == 409
     assert harness.commands == []
 
 

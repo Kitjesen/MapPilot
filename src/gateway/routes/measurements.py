@@ -6,11 +6,7 @@ import json
 from io import BytesIO
 from typing import Any
 
-from runtime.msgs.numpy_compat import np
 from fastapi.responses import JSONResponse, Response
-
-from gateway.services.measurement_preview import measurement_preview
-from gateway.services.measurements import measurement_arrays
 
 
 def register_measurement_routes(app: Any, gw: Any = None) -> None:
@@ -54,6 +50,9 @@ def register_measurement_routes(app: Any, gw: Any = None) -> None:
                 status_code=503 if sample is None else 409,
                 headers={"Cache-Control": "no-store"},
             )
+        from gateway.services.measurements import measurement_arrays
+        from runtime.msgs.numpy_compat import np
+
         stream = BytesIO()
         payload: dict[str, Any] = dict(measurement_arrays(sample))
         payload["metadata_json"] = np.array(json.dumps(status, allow_nan=False))
@@ -72,6 +71,8 @@ def register_measurement_routes(app: Any, gw: Any = None) -> None:
                 status_code=503 if sample is None else 409,
                 headers={"Cache-Control": "no-store"},
             )
+        from gateway.services.measurement_preview import measurement_preview
+
         return JSONResponse(
             {"measurement": status, "display": measurement_preview(sample)},
             headers={"Cache-Control": "no-store"},

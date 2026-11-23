@@ -57,41 +57,52 @@ class SemanticLabeler:
             labels: list of str，长度 N
         """
         n = len(xyzrgb)
-        labels = [LABEL_BACKGROUND] * n
         if n == 0:
-            return labels
+            return []
 
         with self._lock:
             objects = list(self._objects)
 
         if not objects:
-            return labels
+            return [LABEL_BACKGROUND] * n
 
-        points = xyzrgb[:, :3]  # Nx3
+        points = xyzrgb[:, :3]
+        px = points[:, 0]
+        py = points[:, 1]
+        pz = points[:, 2]
 
-        # 对每个物体，找 radius 内的点打标签（后处理，更近的物体覆盖）
-        obj_positions = np.array([o["position"] for o in objects])  # Mx3
-        obj_radii = np.array([o["radius"] for o in objects])        # M
+        best_d2 = np.full(n, np.inf, dtype=np.float64)
+        best_id = np.full(n, -1, dtype=np.int32)
 
         for i, obj in enumerate(objects):
-            diffs = points - obj_positions[i]
-            dists = np.linalg.norm(diffs, axis=1)
-            mask = dists < obj_radii[i]
-            for j in np.where(mask)[0]:
-                # 若已有标签，只有距离更近时才覆盖
-                if labels[j] == LABEL_BACKGROUND:
-                    labels[j] = obj["label"]
-                else:
-                    # 找当前标签对应物体的距离
-                    prev_obj = next(
-                        (o for o in objects if o["label"] == labels[j]), None
-                    )
-                    if prev_obj is not None:
-                        prev_dist = np.linalg.norm(points[j] - prev_obj["position"])
-                        if dists[j] < prev_dist:
-                            labels[j] = obj["label"]
+            r = obj["radius"]
+            if r <= 0.0:
+                continue
+            pos = obj["position"]
+            cx = float(pos[0])
+            cy = float(pos[1])
+            cz = float(pos[2])
+            # Inclusive AABB prefilter avoids missing boundary points under float32 rounding.
+            in_box = (
+                (px >= cx - r) & (px <= cx + r)
+                & (py >= cy - r) & (py <= cy + r)
+                & (pz >= cz - r) & (pz <= cz + r)
+            )
+            cand = np.flatnonzero(in_box)
+            if len(cand) == 0:
+                continue
+            dx = px[cand].astype(np.float64) - cx
+            dy = py[cand].astype(np.float64) - cy
+            dz = pz[cand].astype(np.float64) - cz
+            d2 = dx * dx + dy * dy + dz * dz
+            better = (d2 < r * r) & (d2 < best_d2[cand])
+            if better.any():
+                hit = cand[better]
+                best_d2[hit] = d2[better]
+                best_id[hit] = i
 
-        return labels
+        palette = [LABEL_BACKGROUND, *(obj["label"] for obj in objects)]
+        return list(map(palette.__getitem__, (best_id + 1).tolist()))
 
     @property
     def object_count(self) -> int:
