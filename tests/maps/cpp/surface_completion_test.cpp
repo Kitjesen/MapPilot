@@ -168,10 +168,39 @@ void CoarseLeaves() {
     Require(index.regionOccupied(x,y,x,y,-1,-1)==occupied,"coarse leaves changed block occupancy");
   }
 }
+
+void LargeHoleEdtAndVerticalGap() {
+  octomap::OcTree tree(0.05);
+  for (int x = -14; x <= 14; ++x)
+    for (int y = -14; y <= 14; ++y)
+      if (std::abs(x) > 4 || std::abs(y) > 4) {
+        Hit(tree, x, y, -1);
+        Hit(tree, x, y, 119);
+      }
+  tree.updateInnerOccupancy();
+  SurfaceIndex exact(tree, .6, .25, 1.0);
+  Require(exact.inferred(0, 0, -1, -1) && exact.inferred(0, 0, 119, 119),
+          "large hole EDT missed exact boundary cell across vertical gap");
+  Require(exact.inferredSurfaces() == 162, "unexpected inferred count on 9x9 stacked holes");
+  SurfaceIndex tight(tree, .6, .23, 1.0);
+  Require(!tight.inferred(0, 0, -1, -1) && tight.inferred(1, 0, -1, -1),
+          "large hole EDT radius threshold drifted");
+  Require(tight.inferredSurfaces() == 160, "unexpected tight-radius inferred count");
+
+  // Diagonal rim check at radius=0.225 m: pillar (4,2) is sqrt(20)*0.05 = 0.2236 m <= 0.225 m.
+  Hit(tree, 4, 2, -1);
+  Hit(tree, 4, 2, 119);
+  tree.updateInnerOccupancy();
+  SurfaceIndex diag(tree, .6, .225, 1.0);
+  Require(diag.inferred(0, 0, -1, -1) && diag.inferred(0, 0, 119, 119),
+          "diagonal rim cell within Euclidean radius did not infer center");
+  Require(diag.inferredSurfaces() == 160, "unexpected diagonal-pillar inferred count");
+}
 }
 
 int main() try {
   FlatHole();
+  LargeHoleEdtAndVerticalGap();
   OpenAndLargeHoles();
   LayersAndSlope();
   ObservationEvidence();

@@ -1,7 +1,10 @@
 #include "core/dufo.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include <ufo/map/integration/integration.hpp>
@@ -26,7 +29,8 @@ struct DufoMap::Impl {
     params.ray_passthrough_hits = false;
     params.ray_casting_method = ufo::RayCastingMethod::PROPER;
     params.parallel = true;
-    params.num_threads = 2;
+    params.num_threads = static_cast<decltype(params.num_threads)>(
+        std::clamp<std::size_t>(std::thread::hardware_concurrency(), 2U, 8U));
   }
 
   Map map;
@@ -38,18 +42,20 @@ DufoMap::~DufoMap() = default;
 
 void DufoMap::observe(const std::vector<PointXYZI>& scan, const Pose& pose,
                       const std::array<float, 3>& sensor_origin) {
-  const auto origin = transformPoint({sensor_origin[0], sensor_origin[1], sensor_origin[2]}, pose);
+  const auto xform = PoseTransform::fromPose(pose);
+  const auto origin = xform.apply({sensor_origin[0], sensor_origin[1], sensor_origin[2]});
   if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z))
     throw std::runtime_error("transformed sensor origin is non-finite");
   const ufo::Point sensor{origin.x, origin.y, origin.z};
+  const float min_range_sq = impl_->params.min_range * impl_->params.min_range;
   ufo::PointCloud cloud;
   cloud.reserve(scan.size());
   for (const auto& local : scan) {
-    const auto point = transformPoint(local, pose);
+    const auto point = xform.apply(local);
     if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z))
       throw std::runtime_error("transformed scan point is non-finite");
     const ufo::Point world{point.x, point.y, point.z};
-    if (sensor.squaredDistance(world) >= impl_->params.min_range * impl_->params.min_range)
+    if (sensor.squaredDistance(world) >= min_range_sq)
       cloud.emplace_back(world);
   }
   // This overload expects both points and the calibrated sensor origin in map coordinates.

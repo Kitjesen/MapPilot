@@ -1,5 +1,6 @@
 #include "lingtu/maps/build/occupancy_snapshot.hpp"
 
+#include "lingtu/maps/build/grids.hpp"
 #include "lingtu/maps/io/pcd.hpp"
 #include "lingtu/maps/legacy/ground_surface.hpp"
 
@@ -35,18 +36,6 @@ OccupancySnapshotResult Error(const std::string& message) {
   result.ok = false;
   result.message = message;
   return result;
-}
-
-std::uint32_t Crc32(const std::vector<std::uint8_t>& data) {
-  std::uint32_t crc = 0xffffffffU;
-  for (const auto byte : data) {
-    crc ^= byte;
-    for (int bit = 0; bit < 8; ++bit) {
-      const std::uint32_t mask = 0U - (crc & 1U);
-      crc = (crc >> 1U) ^ (0xedb88320U & mask);
-    }
-  }
-  return ~crc;
 }
 
 void PushU16(std::vector<std::uint8_t>* out, std::uint16_t value) {
@@ -119,9 +108,14 @@ std::vector<std::uint8_t> MakeGridNpy(const std::vector<std::int8_t>& grid, int 
 
 bool WriteStoredZip(const std::filesystem::path& path, std::vector<ZipEntry> entries) {
   std::filesystem::create_directories(path.parent_path());
+  std::size_t total_size = 22U;
+  for (const auto& entry : entries) {
+    total_size += 30U + entry.name.size() + entry.data.size() + 46U + entry.name.size();
+  }
   std::vector<std::uint8_t> out;
+  out.reserve(total_size);
   for (auto& entry : entries) {
-    entry.crc = Crc32(entry.data);
+    entry.crc = Crc32(entry.data.data(), entry.data.size());
     entry.local_offset = static_cast<std::uint32_t>(out.size());
     PushU32(&out, 0x04034b50U);
     PushU16(&out, 20U);
@@ -184,17 +178,23 @@ bool WritePgm(const std::filesystem::path& path, const std::vector<std::int8_t>&
     return false;
   }
   file << "P5\n" << cols << " " << rows << "\n255\n";
+  std::vector<std::uint8_t> row_buf(static_cast<std::size_t>(cols));
   for (int row = rows - 1; row >= 0; --row) {
+    const std::int8_t* src =
+        grid.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(cols);
     for (int col = 0; col < cols; ++col) {
-      const auto value = grid[static_cast<size_t>(row * cols + col)];
+      const auto value = src[col];
       std::uint8_t out = 205U;
       if (value == 0) {
         out = 254U;
       } else if (value == 100) {
         out = 0U;
       }
-      file.write(reinterpret_cast<const char*>(&out), sizeof(out));
+      row_buf[static_cast<std::size_t>(col)] = out;
     }
+    file.write(
+        reinterpret_cast<const char*>(row_buf.data()),
+        static_cast<std::streamsize>(row_buf.size()));
   }
   file.flush();
   return file.good();
@@ -279,7 +279,9 @@ OccupancySnapshotResult BuildOccupancyProjectionSnapshot(
   float max_x = -std::numeric_limits<float>::infinity();
   float max_y = -std::numeric_limits<float>::infinity();
   for (const auto& point : loaded.points) {
-    xyz.insert(xyz.end(), {point.x, point.y, point.z});
+    xyz.push_back(point.x);
+    xyz.push_back(point.y);
+    xyz.push_back(point.z);
     min_x = std::min(min_x, point.x);
     min_y = std::min(min_y, point.y);
     max_x = std::max(max_x, point.x);
