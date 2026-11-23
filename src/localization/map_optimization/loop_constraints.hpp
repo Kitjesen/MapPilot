@@ -2,9 +2,13 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "localization/map_optimization/graph.hpp"
@@ -50,6 +54,58 @@ Matrix4x6 gravity_left_to_body_right_jacobian(const Pose &gravity_from_to,
 std::array<double, 21> body_right_information_upper(const Matrix4 &gravity_hessian, double sigma,
                                                     const Pose &gravity_from_to,
                                                     const Pose &gravity_body_to);
+
+class PointKdTree {
+ public:
+  void build(const std::vector<Point> &cloud);
+  bool empty() const { return points_.empty(); }
+  std::size_t size() const { return points_.size(); }
+
+  // Exact nearest neighbor with distance_sq < max_distance_sq (strict),
+  // breaking distance ties in favor of the smallest original point index.
+  bool nearest_within_strict(const Point &query, double max_distance_sq,
+                             std::size_t *best_index, double *best_distance_sq) const;
+
+  // All points with distance_sq <= radius_squared (inclusive).
+  void radius_search(const Point &query, double radius_squared,
+                     std::vector<std::size_t> &out_indices) const;
+
+ private:
+  struct KdPoint {
+    float x = 0.0F;
+    float y = 0.0F;
+    float z = 0.0F;
+    std::uint32_t original_index = 0;
+  };
+  struct Node {
+    float split_value = 0.0F;
+    std::uint32_t left_or_start = 0;
+    std::uint32_t right_or_end = 0;
+    std::uint8_t axis = 3;  // 0:x, 1:y, 2:z, 3:leaf
+  };
+  std::uint32_t build_node(std::uint32_t begin, std::uint32_t end);
+  std::vector<KdPoint> points_;
+  std::vector<Node> nodes_;
+};
+
+struct NormalEstimate {
+  std::array<double, 3> unit{};
+  bool valid = false;
+};
+
+struct PreparedCloud {
+  const std::vector<Point> *points = nullptr;
+  PointKdTree match_index;
+  std::vector<NormalEstimate> normals;
+};
+
+struct PreparedGravityPatch {
+  std::vector<Point> gravity_points;
+  PreparedCloud prepared;
+};
+
+void run_parallel(std::size_t count, const std::function<void(std::size_t)> &fn,
+                  std::size_t max_threads = 0);
 
 }  // namespace detail
 
@@ -199,5 +255,29 @@ LoopConstraintResult generate_loop_constraints(const Map &map,
 bool write_loop_constraints_report(const std::filesystem::path &path,
                                    const LoopConstraintResult &result,
                                    std::string *error = nullptr);
+
+namespace detail {
+
+std::optional<std::pair<std::string, std::string>> validate_loop_inputs(
+    const std::vector<Keyframe> &keyframes, const LoopConstraintOptions &options);
+
+std::unique_ptr<PreparedGravityPatch> make_prepared_gravity_patch(
+    const std::vector<Point> &body_cloud, const Pose &map_body_pose,
+    const LoopConstraintOptions &options);
+
+SequentialConstraintResult verify_sequential_prepared(
+    std::size_t from_index, std::size_t to_index,
+    const std::vector<Keyframe> &keyframes,
+    const PreparedCloud &prepared_target,
+    const std::vector<Point> &source_gravity,
+    const std::function<const PreparedCloud &()> &prepare_source,
+    const LoopConstraintOptions &options);
+
+LoopConstraintResult generate_loop_constraints_cached(
+    const std::vector<std::vector<Point>> &body_clouds,
+    const std::vector<Keyframe> &keyframes,
+    const LoopConstraintOptions &options);
+
+}  // namespace detail
 
 }  // namespace lingtu::localization::map_optimization

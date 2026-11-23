@@ -1,11 +1,13 @@
 #pragma once
 #include "commons.h"
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <vector>
 #include <pcl/io/pcd_io.h>
 #include <pcl/filters/voxel_grid.h>
-#include <pcl/kdtree/kdtree_flann.h>
 
 #ifdef LINGTU_ENABLE_SMALL_GICP
 #include <small_gicp/pcl/pcl_registration.hpp>
@@ -56,6 +58,27 @@ public:
                      double max_xy_m = 0.05,
                      double max_z_m = 0.03,
                      double max_yaw_rad = 0.008726646259971648);
+    struct PlanarAlignResult
+    {
+        bool ok = false;
+        M4F transform = M4F::Identity();
+        double fitness_score = -1.0;
+        int iterations = 0;
+        int inliers = -1;
+        int evaluated_points = 0;
+        double pos_cov_trace = -1.0;
+        bool converged = false;
+    };
+    // Thread-safe stateless planar refinement against the immutable map/input
+    // snapshots; callers may evaluate independent seeds concurrently.
+    PlanarAlignResult alignPlanarConst(
+        const M4F &guess,
+        double max_correspondence_distance_m,
+        int max_iterations = 5,
+        double max_xy_m = 0.05,
+        double max_z_m = 0.03,
+        double max_yaw_rad = 0.008726646259971648,
+        bool compute_covariance = true) const;
     // Score a fixed source-to-target transform without allowing 6-DoF GICP
     // to move it. This is used to preserve a high-quality gravity-aligned
     // seed when unconstrained GICP would otherwise fall into a tilted local
@@ -87,10 +110,39 @@ public:
     }
     int getLastEvaluatedPoints() const { return m_last_evaluated_points; }
 
+    // Flat immutable 3D KD-tree for lock-free concurrent bounded-radius NN queries.
+    class RefineKdTree
+    {
+    public:
+        void build(const CloudType &cloud);
+        bool empty() const { return m_nodes.empty(); }
+        bool nearestWithin(float qx, float qy, float qz, double max_distance_sq,
+                           std::size_t *best_index, double *best_distance_sq) const;
+
+    private:
+        struct KdPoint
+        {
+            float x = 0.0F;
+            float y = 0.0F;
+            float z = 0.0F;
+            std::uint32_t index = 0;
+        };
+        struct Node
+        {
+            float split_value = 0.0F;
+            std::uint32_t left_or_start = 0;
+            std::uint32_t right_or_end = 0;
+            std::uint8_t axis = 3;  // 0:x, 1:y, 2:z, 3:leaf
+        };
+        std::uint32_t buildNode(std::uint32_t begin, std::uint32_t end);
+        std::vector<KdPoint> m_points;
+        std::vector<Node> m_nodes;
+    };
+
 private:
     ICPConfig m_config;
     pcl::VoxelGrid<PointType> m_voxel_filter;
-    pcl::KdTreeFLANN<PointType> m_refine_tree;
+    RefineKdTree m_refine_tree;
     LingTuIcpBackend<PointType, PointType> m_refine_icp;
     LingTuIcpBackend<PointType, PointType> m_rough_icp;
     CloudType::Ptr m_refine_inp;

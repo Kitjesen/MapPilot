@@ -24,22 +24,57 @@ gtsam::Rot3 rotation(const Pose& value) {
 
 struct Measurement {
   gtsam::Pose3 relative;
-  gtsam::Rot3 from_reference, to_reference;
-  gtsam::Vector6 error(const State& from, const State& to) const {
-    return gtsam::Pose3::Logmap(relative.inverse().compose(
-        pose(from, from_reference).between(pose(to, to_reference))));
+  gtsam::Pose3 relative_inverse;
+  gtsam::Rot3 from_reference;
+  gtsam::Rot3 to_reference;
+  gtsam::Vector3 from_z_axis;
+  gtsam::Vector3 to_z_axis;
+
+  Measurement(const gtsam::Pose3& rel,
+              const gtsam::Rot3& from_ref,
+              const gtsam::Rot3& to_ref)
+      : relative(rel),
+        relative_inverse(rel.inverse()),
+        from_reference(from_ref),
+        to_reference(to_ref),
+        // R_z(theta) leaves e_z invariant, so R(theta)^T * e_z = R_ref^T * e_z.
+        from_z_axis(from_ref.matrix().row(2).transpose()),
+        to_z_axis(to_ref.matrix().row(2).transpose()) {}
+
+  static Eigen::Matrix<double, 6, 4> pose_jacobian(
+      const gtsam::Rot3& rot, const gtsam::Vector3& z_axis) {
+    Eigen::Matrix<double, 6, 4> H = Eigen::Matrix<double, 6, 4>::Zero();
+    H.block<3, 1>(0, 0) = z_axis;
+    H.block<3, 3>(3, 1) = rot.matrix().transpose();
+    return H;
   }
-  gtsam::Matrix derivative(const State& from, const State& to, bool first) const {
-    gtsam::Matrix result(6, 4);
-    constexpr double epsilon = 1e-6;
-    for (int k = 0; k < 4; ++k) {
-      State plus = first ? from : to, minus = plus;
-      plus[k] += epsilon;
-      minus[k] -= epsilon;
-      result.col(k) = (first ? error(plus, to) - error(minus, to)
-                            : error(from, plus) - error(from, minus)) / (2 * epsilon);
+
+  gtsam::Vector6 evaluate(const State& from, const State& to,
+                          gtsam::Matrix* h1 = nullptr,
+                          gtsam::Matrix* h2 = nullptr) const {
+    const gtsam::Rot3 from_rot = gtsam::Rot3::Rz(from[0]) * from_reference;
+    const gtsam::Rot3 to_rot = gtsam::Rot3::Rz(to[0]) * to_reference;
+    const gtsam::Pose3 p_from(from_rot, gtsam::Point3(from[1], from[2], from[3]));
+    const gtsam::Pose3 p_to(to_rot, gtsam::Point3(to[1], to[2], to[3]));
+
+    if (h1 == nullptr && h2 == nullptr) {
+      return gtsam::Pose3::Logmap(relative_inverse.compose(p_from.between(p_to)));
     }
-    return result;
+    gtsam::Matrix6 H_pred_from, H_pred_to, H_delta_pred, H_log;
+    const gtsam::Pose3 predicted = p_from.between(
+        p_to,
+        h1 != nullptr ? &H_pred_from : nullptr,
+        h2 != nullptr ? &H_pred_to : nullptr);
+    const gtsam::Pose3 delta = relative_inverse.compose(predicted, {}, &H_delta_pred);
+    const gtsam::Vector6 err = gtsam::Pose3::Logmap(delta, &H_log);
+    const gtsam::Matrix6 H_log_pred = H_log * H_delta_pred;
+    if (h1 != nullptr) {
+      *h1 = (H_log_pred * H_pred_from) * pose_jacobian(from_rot, from_z_axis);
+    }
+    if (h2 != nullptr) {
+      *h2 = (H_log_pred * H_pred_to) * pose_jacobian(to_rot, to_z_axis);
+    }
+    return err;
   }
 };
 
@@ -53,9 +88,7 @@ class RelativeFactor final : public gtsam::NoiseModelFactorN<State, State> {
   gtsam::Vector evaluateError(const State& from, const State& to,
       gtsam::Matrix* h1 = nullptr,
       gtsam::Matrix* h2 = nullptr) const override {
-    if (h1) *h1 = measurement_.derivative(from, to, true);
-    if (h2) *h2 = measurement_.derivative(from, to, false);
-    return measurement_.error(from, to);
+    return measurement_.evaluate(from, to, h1, h2);
   }
 };
 
@@ -72,13 +105,44 @@ class AnchorFactor final : public gtsam::NoiseModelFactorN<State> {
         anchor_(std::move(anchor)), from_fixed_(from_fixed) {}
   gtsam::Vector evaluateError(const State& value,
       gtsam::Matrix* h = nullptr) const override {
-    const State& from = from_fixed_ ? anchor_ : value;
-    const State& to = from_fixed_ ? value : anchor_;
-    if (h) *h = measurement_.derivative(from, to, !from_fixed_);
-    return measurement_.error(from, to);
+    if (from_fixed_) {
+      return measurement_.evaluate(anchor_, value, nullptr, h);
+    }
+    return measurement_.evaluate(value, anchor_, h, nullptr);
   }
 };
 }
+
+namespace detail {
+
+GravityRelativeEval evaluate_gravity_relative(
+    const Pose& relative,
+    const Pose& from_reference,
+    const Pose& to_reference,
+    const std::array<double, 4>& from_state,
+    const std::array<double, 4>& to_state) {
+  const Measurement measurement(
+      gtsam::Pose3(rotation(relative), gtsam::Point3(relative.x, relative.y, relative.z)),
+      rotation(from_reference), rotation(to_reference));
+  State from, to;
+  for (int i = 0; i < 4; ++i) {
+    from[i] = from_state[static_cast<std::size_t>(i)];
+    to[i] = to_state[static_cast<std::size_t>(i)];
+  }
+  gtsam::Matrix h1, h2;
+  const gtsam::Vector6 err = measurement.evaluate(from, to, &h1, &h2);
+  GravityRelativeEval out;
+  for (int r = 0; r < 6; ++r) {
+    out.error[static_cast<std::size_t>(r)] = err[r];
+    for (int c = 0; c < 4; ++c) {
+      out.h_from[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = h1(r, c);
+      out.h_to[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = h2(r, c);
+    }
+  }
+  return out;
+}
+
+}  // namespace detail
 
 GraphSolution optimize_gravity_graph(const std::vector<Keyframe>& keyframes,
                                      const std::vector<Keyframe>& gravity_reference,

@@ -346,5 +346,114 @@ int main()
             "planar search must improve partial correspondences");
     require(partial.getLastInliers() == 162 && partial_guess(0, 3) < -0.12F,
             "new correspondences must not stop a better planar registration");
+
+    // Verify RefineKdTree exact NN (including ties & inclusive max_distance_sq boundary)
+    // and verify alignPlanar carry-forward + once-at-convergence covariance matches evaluate().
+    {
+        CloudType tie_cloud;
+        for (float x : {-1.0F, 1.0F}) {
+            for (float y : {-1.0F, 1.0F}) {
+                PointType pt;
+                pt.x = x; pt.y = y; pt.z = 0.0F; pt.intensity = 1.0F;
+                tie_cloud.push_back(pt);
+            }
+        }
+        PointType dup = tie_cloud.points[0];
+        tie_cloud.push_back(dup);
+        std::uint32_t rng = 0x2468ACE1U;
+        auto next_coord = [&]() {
+            rng = rng * 1664525U + 1013904223U;
+            return -4.0F + 8.0F * (static_cast<float>(rng & 0xFFFFU) / 65535.0F);
+        };
+        for (int i = 0; i < 200; ++i) {
+            PointType pt;
+            pt.x = next_coord(); pt.y = next_coord(); pt.z = next_coord(); pt.intensity = 1.0F;
+            if (pt.x * pt.x + pt.y * pt.y + pt.z * pt.z < 2.25F ||
+                (pt.x + 1.0F) * (pt.x + 1.0F) + (pt.y + 1.0F) * (pt.y + 1.0F) + pt.z * pt.z < 0.04F) {
+                pt.x = pt.x >= 0.0F ? pt.x + 2.5F : pt.x - 2.5F;
+            }
+            tie_cloud.push_back(pt);
+        }
+        ICPLocalizer::RefineKdTree kd;
+        kd.build(tie_cloud);
+        std::size_t nn_idx = 999;
+        double nn_d2 = -1.0;
+        require(kd.nearestWithin(0.0F, 0.0F, 0.0F, 2.0, &nn_idx, &nn_d2) &&
+                    nn_idx == 0 && std::abs(nn_d2 - 2.0) < 1e-12,
+                "RefineKdTree must accept inclusive max_distance_sq and break ties by smallest index");
+        require(!kd.nearestWithin(0.0F, 0.0F, 0.0F, 1.999, &nn_idx, &nn_d2),
+                "RefineKdTree must reject points beyond max_distance_sq");
+        require(kd.nearestWithin(-1.0F, -1.0F, 0.0F, 0.01, &nn_idx, &nn_d2) &&
+                    nn_idx == 0 && nn_d2 == 0.0,
+                "RefineKdTree must pick smallest index on exact duplicate points");
+        // Verify multi-level KD-tree matches brute-force NN over 60 queries.
+        for (int q = 0; q < 60; ++q) {
+            const float qx = next_coord();
+            const float qy = next_coord();
+            const float qz = next_coord();
+            constexpr double max_d2 = 1.0;
+            bool bf_found = false;
+            std::size_t bf_idx = 0;
+            double bf_d2 = max_d2;
+            for (std::size_t i = 0; i < tie_cloud.size(); ++i) {
+                const auto &p = tie_cloud.points[i];
+                const double dx = static_cast<double>(p.x) - qx;
+                const double dy = static_cast<double>(p.y) - qy;
+                const double dz = static_cast<double>(p.z) - qz;
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < bf_d2 || (d2 == bf_d2 && !bf_found)) {
+                    bf_d2 = d2;
+                    bf_idx = i;
+                    bf_found = true;
+                }
+            }
+            std::size_t kd_idx = 0;
+            double kd_d2 = 0.0;
+            const bool kd_found = kd.nearestWithin(qx, qy, qz, max_d2, &kd_idx, &kd_d2);
+            require(kd_found == bf_found && (!bf_found || (kd_idx == bf_idx && kd_d2 == bf_d2)),
+                    "RefineKdTree multi-level NN diverged from brute force");
+        }
+
+        // Moved pose parity: alignPlanar final diagnostics must match fresh evaluate(final_pose).
+        M4F moved_guess = M4F::Identity();
+        moved_guess(0, 3) = 0.01F;
+        localizer.setInput(transformedCloud(cloud, true_pose.inverse()));
+        const auto const_res = localizer.alignPlanarConst(moved_guess, 0.3);
+        require(const_res.ok, "alignPlanarConst must converge on planar fixture");
+        M4F mut_guess = moved_guess;
+        require(localizer.alignPlanar(mut_guess, 0.3), "alignPlanar must converge");
+        require((mut_guess - const_res.transform).norm() == 0.0F &&
+                    localizer.getLastIterations() == const_res.iterations &&
+                    localizer.getLastInliers() == const_res.inliers &&
+                    localizer.getLastEvaluatedPoints() == const_res.evaluated_points &&
+                    localizer.getLastFitnessScore() == const_res.fitness_score &&
+                    localizer.getLastPosCovTrace() == const_res.pos_cov_trace,
+                "alignPlanar and alignPlanarConst must match bit-for-bit");
+        const double planar_fitness = localizer.getLastFitnessScore();
+        const int planar_inliers = localizer.getLastInliers();
+        const int planar_eval = localizer.getLastEvaluatedPoints();
+        const double planar_cov = localizer.getLastPosCovTrace();
+        require(std::isfinite(planar_cov) && planar_cov >= 0.0,
+                "alignPlanar must report valid final position covariance");
+        require(localizer.evaluate(mut_guess, 0.3), "evaluate at final planar pose must pass");
+        require(localizer.getLastInliers() == planar_inliers &&
+                    localizer.getLastEvaluatedPoints() == planar_eval &&
+                    std::abs(localizer.getLastFitnessScore() - planar_fitness) < 1e-12 &&
+                    std::abs(localizer.getLastPosCovTrace() - planar_cov) < 1e-12,
+                "carried-forward planar diagnostics/covariance must match fresh evaluate()");
+
+        // Deadband snap-to-seed parity: tiny offset snaps back to seed with exact seed covariance.
+        localizer.setInput(cloud);
+        M4F tiny_guess = M4F::Identity();
+        tiny_guess(0, 3) = 0.0005F;
+        require(localizer.alignPlanar(tiny_guess, 0.3), "deadband snap planar align must pass");
+        require(tiny_guess(0, 3) == 0.0005F, "sub-deadband update must snap back to seed");
+        const double snap_cov = localizer.getLastPosCovTrace();
+        const double snap_fit = localizer.getLastFitnessScore();
+        require(localizer.evaluate(tiny_guess, 0.3) &&
+                    std::abs(localizer.getLastFitnessScore() - snap_fit) < 1e-12 &&
+                    std::abs(localizer.getLastPosCovTrace() - snap_cov) < 1e-12,
+                "deadband-snapped planar diagnostics must match seed evaluate()");
+    }
     return 0;
 }
