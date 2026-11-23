@@ -177,7 +177,7 @@ class MapIdentity:
 
 
 def pointcloud_artifact(identity: MapIdentity) -> MapArtifactIdentity:
-    """Return the unique point-cloud artifact for one map identity."""
+    """Return the unique .pcd point-cloud artifact for one map identity."""
 
     matches = _map_artifacts(
         identity,
@@ -188,7 +188,13 @@ def pointcloud_artifact(identity: MapIdentity) -> MapArtifactIdentity:
             f"MapService map {identity.map_id!r} must have exactly one "
             "point-cloud artifact"
         )
-    return matches[0]
+    artifact = matches[0]
+    uri = required_text(artifact.uri, "MapService point-cloud artifact URI")
+    if not uri.lower().endswith(".pcd"):
+        raise RuntimeError(
+            f"MapService map {identity.map_id!r} has an unsupported point-cloud artifact"
+        )
+    return artifact
 
 
 def map_identity_environment(identity: MapIdentity) -> dict[str, str]:
@@ -307,30 +313,9 @@ def map_identity_from_record(value: Any, *, field_name: str) -> MapIdentity:
         frame_id=required_text(value.get("frame_id"), f"{field_name} frame ID"),
         artifacts=tuple(artifacts),
     )
-    # Every saved-map Product localizes against the point cloud.  The selected
-    # planner validates its own artifact when the runtime environment is built.
+    # Every saved-map Product localizes and plans against the validated .pcd point cloud.
     pointcloud_artifact(identity)
     return identity
-
-
-def octomap_artifact(identity: MapIdentity) -> MapArtifactIdentity:
-    """Return the unique supported 3D planning artifact."""
-
-    matches = _map_artifacts(
-        identity,
-        accepted_types={"OCTOMAP", "OCTOMAP3D", "OCTOMAP_3D"},
-    )
-    if len(matches) != 1:
-        raise RuntimeError(
-            f"MapService map {identity.map_id!r} must have exactly one 3D planning artifact"
-        )
-    artifact = matches[0]
-    uri = required_text(artifact.uri, "MapService 3D planning artifact URI")
-    if not uri.lower().endswith((".ot", ".bt")):
-        raise RuntimeError(
-            f"MapService map {identity.map_id!r} has an unsupported 3D planning artifact"
-        )
-    return artifact
 
 
 def occupancy_artifact(identity: MapIdentity) -> MapArtifactIdentity:
@@ -411,7 +396,6 @@ __all__ = [
     "map_identity_from_record",
     "new_product_session_id",
     "occupancy_artifact",
-    "octomap_artifact",
     "optional_map_identity_from_native",
     "pointcloud_artifact",
     "required_bool",

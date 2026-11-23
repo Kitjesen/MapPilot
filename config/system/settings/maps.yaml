@@ -51,7 +51,7 @@ maps:
     query_json_bytes: 4194304
   save:
     patches: true
-    build_octomap: true
+    build_octomap: false
     octomap_resolution_m: 0.10
     dynamic_filter: true
     dynamic_filter_required: true

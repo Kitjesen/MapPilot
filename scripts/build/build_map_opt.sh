@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Build and test the short-lived native saved-map optimizer tools.
-# Set LINGTU_POSE_GRAPH_OPT_LIBRARY to reuse a prebuilt Rust kernel library;
-# otherwise the standalone CMake project builds the kernel with Cargo.
 
 set -euo pipefail
 
@@ -15,11 +13,6 @@ CMAKE_ARGS=(
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
   -DBUILD_TESTING=ON
 )
-if [[ -n "${LINGTU_POSE_GRAPH_OPT_LIBRARY:-}" ]]; then
-  CMAKE_ARGS+=(
-    -DLINGTU_POSE_GRAPH_OPT_LIBRARY="${LINGTU_POSE_GRAPH_OPT_LIBRARY}"
-  )
-fi
 
 cmake -S "${ROOT}/src/localization/map_optimization" -B "${BUILD_DIR}" \
   "${CMAKE_ARGS[@]}"

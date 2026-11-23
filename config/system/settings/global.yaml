@@ -18,9 +18,9 @@ native_nav:
     search_resolution_m: 0.10  # Nominal XY spacing; exhausted searches retry at map resolution.
     surface_closing_radius_m: 0.20
 
-    # Global routes check support, steps, slope, no-go regions and occupancy
-    # at the route centre. Exact body-to-voxel contact is SCAN's job: it checks
-    # the body against live data. true restores the global body cylinder.
+    # Support, step and slope are encoded once in the prepared surface graph;
+    # route queries apply only bounds, no-go and temporary blocks. Exact
+    # body-to-voxel contact is SCAN's job against live data.
     body_collision: false
 
     # Direct-only mode requires observed support in the same column.
@@ -41,9 +41,9 @@ native_nav:
     preblocked_radius_cells: 3
     preblocked_weight: 0.0
     # Soft wall preference, preserved by smoothing; it never forbids a narrow passage.
-    # Cell counts use the saved map resolution (8 cells = 0.4 m at 0.05 m).
-    obstacle_clearance_radius_cells: 8
-    obstacle_clearance_weight: 2.0
+    # 2 cells = 0.40 m on the 0.20 m global planning voxel grid (aligned with DimOS).
+    obstacle_clearance_radius_cells: 2
+    obstacle_clearance_weight: 0.5
 
     # Per-query goal snapping limits; these do not rebuild the .nav profile.
     # Separate from task-arrival tolerances in follower.yaml.

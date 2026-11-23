@@ -57,9 +57,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _load_plan(environment: Mapping[str, str]) -> RunPlan:
     raw_path = environment.get("LINGTU_RUN_PLAN", "")
-    if not raw_path or raw_path != raw_path.strip():
-        raise RuntimeError("LINGTU_RUN_PLAN is required")
-    plan = RunPlan.load(raw_path)
+    if raw_path:
+        if raw_path != raw_path.strip():
+            raise RuntimeError("LINGTU_RUN_PLAN contains surrounding whitespace")
+        plan = RunPlan.load(raw_path)
+    else:
+        # Persistent systemd boot compiles the Host from robot + declared Profile.
+        from lingtu.assembly.compile_plan import compile_profile_run_plan
+        from lingtu.assembly.profiles import load_profile
+
+        robot = str(environment.get("LINGTU_ROBOT") or "").strip() or None
+        raw_profile = str(environment.get("LINGTU_PROFILE") or "standard").strip().lower()
+        profile_spec = load_profile(raw_profile if raw_profile in {"standard", "camera", "semantic"} else "standard")
+        plan = compile_profile_run_plan(
+            profile_spec.name,
+            "real",
+            robot=robot,
+        )
     if plan.env != "real":
         raise RuntimeError("real Host requires env=real")
     if plan.process_control != "systemd":

@@ -1,0 +1,7 @@
+[Unit]
+Description=LingTu persistent autonomous navigation stack
+After=network-online.target
+Wants=lt-lidar.service lt-driver.service lt-slam.service lt-maps.service lt-terrain.service lt-nav.service lt-explore.service lt-host.service
+
+[Install]
+WantedBy=multi-user.target

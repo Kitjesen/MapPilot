@@ -2,15 +2,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+INSTALLER="${ROOT}/scripts/deploy/thunder/install_catalog_service.sh"
 TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf -- "${TEST_ROOT}"' EXIT
+
+# Persistent-stack catalog installer must never enable or start units directly.
+! grep -Eq 'systemctl[[:space:]]+(enable|start)' "${INSTALLER}"
 
 # Exercise the installer's real boot policy without installing system files.
 BOOT_POLICY="$(awk '
   capture && /^echo "Installed Thunder runtime environment:/ { exit }
-  /^REQUESTED_ENABLE=/ { capture = 1 }
+  /^sudo systemctl disable "\$\{SERVICE_NAME\}"$/ { capture = 1 }
   capture { print }
-' "${ROOT}/scripts/deploy/thunder/install_catalog_service.sh")"
+' "${INSTALLER}")"
 test -n "${BOOT_POLICY}"
 
 sudo() {
@@ -18,10 +22,7 @@ sudo() {
   shift
   printf '%s\n' "$*" >> "${case_root}/calls"
   case "$*" in
-    "enable lt-driver.service")
-      ln -sf "${case_root}/lt-driver.service" "${case_root}/enabled"
-      ;;
-    "disable lt-driver.service")
+    "disable ${SERVICE_NAME}")
       rm -f -- "${case_root}/enabled"
       ;;
     *)
@@ -33,38 +34,32 @@ sudo() {
 
 run_case() {
   local case_root="${TEST_ROOT}/$1"
-  local CATALOG_ENABLE_DEFAULT="$2"
-  local ENABLE_DEFAULT="$3"
+  local SERVICE="$2"
+  local SERVICE_NAME="$3"
   local LINGTU_ENABLE_SERVICE="$4"
-  local initially_enabled="$5"
-  local expected_enabled="$6"
-  local expected_call="$7"
-  local SERVICE=driver
-  local SERVICE_NAME=lt-driver.service
+  local LINGTU_ENABLE_SERVICE_DEFAULT="$5"
+  local initially_enabled="$6"
   mkdir -p "${case_root}"
-  : > "${case_root}/lt-driver.service"
+  : > "${case_root}/${SERVICE_NAME}"
   : > "${case_root}/calls"
   if [[ "${initially_enabled}" == 1 ]]; then
-    ln -s "${case_root}/lt-driver.service" "${case_root}/enabled"
+    ln -s "${case_root}/${SERVICE_NAME}" "${case_root}/enabled"
   fi
-  source /dev/stdin <<< "${BOOT_POLICY}"
-  if [[ "${expected_enabled}" == 1 ]]; then
-    test -L "${case_root}/enabled"
-  else
-    test ! -L "${case_root}/enabled"
-  fi
-  test "$(<"${case_root}/calls")" = "${expected_call}"
+  source /dev/stdin <<< "${BOOT_POLICY}" >/dev/null
+  test ! -L "${case_root}/enabled"
+  test "$(<"${case_root}/calls")" = "disable ${SERVICE_NAME}"
 }
 
-# An upgrade clears old enablement even if an environment requests enablement.
-run_case driver-upgrade 0 0 '' 1 0 'disable lt-driver.service'
-run_case driver-explicit-enable 0 0 1 1 0 'disable lt-driver.service'
-run_case driver-default-override 0 1 '' 1 0 'disable lt-driver.service'
-run_case driver-already-disabled 0 0 '' 0 0 'disable lt-driver.service'
+# Every catalog service clears old boot enablement even if env vars request enablement.
+run_case driver-upgrade driver lt-driver.service '' '' 1
+run_case driver-explicit-enable driver lt-driver.service 1 '' 1
+run_case driver-default-override driver lt-driver.service '' 1 1
+run_case driver-already-disabled driver lt-driver.service '' '' 0
+run_case host-explicit-enable lingtu lt-host.service 1 1 1
+run_case nav-explicit-enable nav lt-nav.service 1 1 1
 
-# Catalog-authorized services retain the existing explicit-request semantics.
-run_case allowed-default 1 1 '' 0 1 'enable lt-driver.service'
-run_case allowed-explicit-enable 1 0 1 0 1 'enable lt-driver.service'
-run_case allowed-explicit-disable 1 1 0 1 1 ''
+# lt-host.service stays static (no boot [Install] section; pulled in via lt-stack.target Wants=).
+! grep -Eq '^[[:space:]]*(\[Install\]|WantedBy=)' "${ROOT}/scripts/deploy/thunder/lt-host.service"
+grep -Fq 'lt-host.service' "${ROOT}/scripts/deploy/thunder/lt-stack.target"
 
 echo "catalog boot enablement tests passed"

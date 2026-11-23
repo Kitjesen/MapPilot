@@ -41,9 +41,15 @@ Environment=LINGTU_CLOUD_VIEWER_MAX_HZ=2
 Environment=LINGTU_SCAN_VIEWER_MAX_HZ=10
 Environment=LINGTU_SCAN_VIEWER_MAX_POINTS=5000
 Environment=LINGTU_SLAM_LIDAR_SCAN_INTERVAL_S=0.005
-EnvironmentFile=/run/lingtu/session.env
+Environment=LINGTU_GATEWAY_PORT=5050
+Environment=LINGTU_PROFILE=standard
+Environment=LINGTU_MODE_DEFAULT=teleop_avoid
+Environment=LINGTU_PRODUCT_SESSION_ID=persistent
+EnvironmentFile=-/etc/lingtu/stack.env
+EnvironmentFile=-/run/lingtu/session.env
 EnvironmentFile=-/etc/doso/robot-cloud/agent/agent.env
-ExecStartPre=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh host
 ExecStart=/bin/bash -lc 'source /opt/lingtu/config/thunder-runtime-env.sh && exec "$${LINGTU_PYTHON}" -m lingtu.real.host'
+Restart=on-failure
+RestartSec=2
 KillSignal=SIGINT
 TimeoutStopSec=20

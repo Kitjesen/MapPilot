@@ -317,3 +317,34 @@ def test_source_does_not_import_or_call_runtime_graph() -> None:
     assert not any(name.startswith("lingtu.assembly.graph") for name in imported_modules)
     assert "load_runtime_graph" not in source
     assert "compile_run_plan" not in source
+
+
+def test_import_sim_host_keeps_assembly_and_readiness_lazy() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    code = textwrap.dedent(
+        """
+        import json
+        import sys
+        import lingtu.sim.host
+
+        forbidden = [
+            "lingtu.assembly.config.native_navigation",
+            "lingtu.assembly.graph",
+            "lingtu.sim.readiness",
+            "lingtu.switch_contracts",
+            "yaml",
+        ]
+        loaded = [name for name in forbidden if name in sys.modules]
+        print(json.dumps(loaded))
+        """
+    )
+    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout) == []

@@ -1,0 +1,11 @@
+schema_version: lingtu.runtime_graph.mode.v1
+name: map
+summary: Live mapping or resume mapping from a saved map, with toggleable SCAN obstacle avoidance.
+session_mode: mapping
+slam_mode: mapping
+control_mode: teleop_avoid
+teleop_local_planner: true
+teleop_avoid_toggleable: true
+requires_map: false
+optional_map_resume: true
+map_save_allowed: true

@@ -8,16 +8,15 @@ from __future__ import annotations
 
 import json
 import math
-import multiprocessing
 import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing import AuthenticationError
 from multiprocessing import connection as mp_connection
-from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 
@@ -30,8 +29,6 @@ RESPONSE_SCHEMA = "lingtu.sim_supervisor.response.v1"
 
 _DISCOVERY_MAX_BYTES = 4096
 _AUTH_KEY_BYTES = 32
-_WORKER_RESULT_MAX_BYTES = MAX_MESSAGE_BYTES + 128
-_WORKER_PROCESS_PREFIX = "lingtu-sim-supervisor-client-"
 _NONCE_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 _ERROR_CODE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _ACTIONS = frozenset({"apply", "quiesce", "stop", "status"})
@@ -515,69 +512,7 @@ class LocalRpcServer:
         self.close()
 
 
-def _send_worker_error(control: mp_connection.Connection, code: str) -> None:
-    try:
-        control.send_bytes(b"E" + code.encode("ascii"))
-    except (EOFError, OSError):
-        pass
-
-
-def _client_worker(
-    control: mp_connection.Connection,
-    address: str,
-    family: str,
-    authkey: bytes,
-    deadline: float,
-    request_raw: bytes,
-) -> None:
-    connection: mp_connection.Connection | None = None
-    try:
-        if time.monotonic() >= deadline:
-            _send_worker_error(control, "deadline_expired")
-            return
-        try:
-            connection = mp_connection.Client(
-                _connection_address(family, address),
-                family=family,
-                authkey=authkey,
-            )
-            connection.send_bytes(request_raw)
-        except (AuthenticationError, EOFError, OSError):
-            _send_worker_error(control, "connect_failed")
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not connection.poll(remaining):
-            _send_worker_error(control, "deadline_expired")
-            return
-        try:
-            response_raw = connection.recv_bytes(MAX_MESSAGE_BYTES)
-        except (EOFError, OSError):
-            _send_worker_error(control, "response_failed")
-            return
-        control.send_bytes(b"R" + response_raw)
-    except Exception:
-        _send_worker_error(control, "worker_failed")
-    finally:
-        if connection is not None:
-            connection.close()
-        control.close()
-
-
-def _terminate_worker(process: BaseProcess) -> None:
-    if process.pid is None:
-        return
-    if process.is_alive():
-        process.terminate()
-    process.join(timeout=0.5)
-    if process.is_alive():
-        process.kill()
-        process.join(timeout=0.5)
-    if process.is_alive():
-        raise SupervisorProtocolError("supervisor client worker did not terminate")
-    process.close()
-
-
-def _round_trip_inet(
+def _round_trip_once(
     discovery: SupervisorDiscovery,
     authkey: bytes,
     request_raw: bytes,
@@ -641,46 +576,28 @@ def round_trip(
     deadline = time.monotonic() + float(timeout_s)
     request_raw = request.to_bytes()
     if discovery.family == "AF_INET":
-        return _round_trip_inet(discovery, authkey, request_raw, deadline)
+        return _round_trip_once(discovery, authkey, request_raw, deadline)
 
-    context = multiprocessing.get_context("spawn")
-    parent_control, child_control = context.Pipe(duplex=False)
-    process = context.Process(
-        target=_client_worker,
-        args=(
-            child_control,
-            discovery.address,
-            discovery.family,
-            authkey,
-            deadline,
-            request_raw,
-        ),
-        name=f"{_WORKER_PROCESS_PREFIX}{request.action}",
-    )
-    started = False
-    try:
-        process.start()
-        started = True
-        child_control.close()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not parent_control.poll(remaining):
-            raise SupervisorProtocolError("supervisor response timed out")
+    outcome: list[SupervisorResponse | BaseException] = []
+
+    def _run() -> None:
         try:
-            worker_result = parent_control.recv_bytes(_WORKER_RESULT_MAX_BYTES)
-        except (EOFError, OSError) as exc:
-            raise SupervisorProtocolError("supervisor client worker failed") from exc
-        if not worker_result:
-            raise SupervisorProtocolError("supervisor client worker failed")
-        if worker_result[:1] == b"E":
-            code = worker_result[1:]
-            if code == b"deadline_expired":
-                raise SupervisorProtocolError("supervisor response timed out")
-            raise SupervisorProtocolError("supervisor connection failed")
-        if worker_result[:1] != b"R":
-            raise SupervisorProtocolError("supervisor client worker failed")
-        return SupervisorResponse.from_bytes(worker_result[1:])
-    finally:
-        parent_control.close()
-        if not started:
-            child_control.close()
-        _terminate_worker(process)
+            outcome.append(_round_trip_once(discovery, authkey, request_raw, deadline))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(
+        target=_run,
+        name=f"lingtu-sim-rpc-{request.action}",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        raise SupervisorProtocolError("supervisor response timed out")
+    if not outcome:
+        raise SupervisorProtocolError("supervisor connection failed")
+    result = outcome[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result

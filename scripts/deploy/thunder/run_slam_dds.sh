@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh slam
+: "${OMP_NUM_THREADS:=1}"
+: "${OPENBLAS_NUM_THREADS:=1}"
+: "${MKL_NUM_THREADS:=1}"
+export OMP_NUM_THREADS OPENBLAS_NUM_THREADS MKL_NUM_THREADS
 
 : "${LINGTU_REPO:=/opt/lingtu/current}"
 SLAM_BIN="${LINGTU_SLAM_BIN:-${LINGTU_REPO}/bin/slamd}"
-SLAM_CONFIG="${LINGTU_SLAM_CONFIG:?LINGTU_SLAM_CONFIG is required from the Product session}"
+SLAM_CONFIG="${LINGTU_SLAM_CONFIG:?LINGTU_SLAM_CONFIG is required}"
 if [ ! -x "$SLAM_BIN" ]; then
   echo "ERROR: native SLAM DDS runtime is missing or not executable: $SLAM_BIN" >&2
   echo "Build it with: LINGTU_SLAM_BUILD_DDS_RUNTIME=ON bash scripts/build/build_slam_core.sh" >&2
@@ -15,7 +18,7 @@ fi
 args=(
   "$SLAM_BIN"
   --backend "${LINGTU_SLAM_BACKEND:-ltlio}"
-  --mode "${LINGTU_SLAM_MODE:-mapping}"
+  --mode "${LINGTU_SLAM_MODE:-odometry}"
   --config "${SLAM_CONFIG}"
   --domain-id "${LINGTU_DDS_DOMAIN_ID:-0}"
   --status-json "${LINGTU_SLAM_STATUS_JSON:-/tmp/lingtu_slam_status.json}"

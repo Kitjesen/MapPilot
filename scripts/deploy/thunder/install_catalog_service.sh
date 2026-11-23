@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install one real service from runtime.service_catalogs.real.
+# Install one real service from lingtu.real.service_catalog.
 
 set -euo pipefail
 
@@ -15,18 +15,16 @@ export LINGTU_PYTHON="${PYTHON_BIN}"
 
 catalog() {
     PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" \
-        "${PYTHON_BIN}" -m runtime.service_catalogs.real "$@"
+        "${PYTHON_BIN}" -m lingtu.real.service_catalog "$@"
 }
 
 SERVICE_FILE="$(catalog install-unit "${SERVICE}")"
-CATALOG_ENABLE_DEFAULT="$(catalog install-enable-default "${SERVICE}")"
 if [ -z "${SERVICE_FILE}" ]; then
     echo "Unknown real catalog service: ${SERVICE}" >&2
     exit 2
 fi
 
 SERVICE_NAME="${SERVICE_FILE}"
-ENABLE_DEFAULT="${LINGTU_ENABLE_SERVICE_DEFAULT:-${CATALOG_ENABLE_DEFAULT}}"
 
 if ! getent passwd lingtu >/dev/null 2>&1; then
     sudo useradd --system --home-dir /var/lib/lingtu --create-home \
@@ -64,15 +62,8 @@ for unit in "${RETIRED_UNITS[@]}"; do
     fi
 done
 
-REQUESTED_ENABLE="${LINGTU_ENABLE_SERVICE:-${ENABLE_DEFAULT}}"
-if [ "${CATALOG_ENABLE_DEFAULT}" = "1" ]; then
-    if [ "${REQUESTED_ENABLE}" = "1" ]; then
-        sudo systemctl enable "${SERVICE_NAME}"
-    fi
-else
-    sudo systemctl disable "${SERVICE_NAME}"
-    echo "Disabled boot enablement for Thunder ${SERVICE}: ProductControl owns Product role activation."
-fi
+sudo systemctl disable "${SERVICE_NAME}"
+echo "Disabled boot enablement for Thunder ${SERVICE}: ProductControl owns Product role activation."
 
 echo "Installed Thunder runtime environment: ${CONFIG_DIR}/thunder-runtime-env.sh"
 echo "Installed transient runtime directory rule: ${TMPFILES_DIR}/lingtu.conf"

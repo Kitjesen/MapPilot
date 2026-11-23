@@ -7,23 +7,19 @@ import math
 import os
 import re
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
-from lingtu.assembly.config.native_navigation import (
-    NATIVE_NAV_ENVIRONMENT,
-    NATIVE_NAV_TEXT_FIELDS,
-    render_native_nav_environment,
-)
-from lingtu.assembly.graph import (
-    ProcessArtifact,
-    ProcessCommand,
-    ProcessReadiness,
-    ProcessShutdown,
-    ProcessSpec,
-)
+if TYPE_CHECKING:
+    from lingtu.assembly.graph import (
+        ProcessArtifact,
+        ProcessCommand,
+        ProcessReadiness,
+        ProcessShutdown,
+        ProcessSpec,
+    )
 
 RUN_PLAN_SCHEMA = "lingtu.run_plan.v11"
 CURRENT_RUN_SCHEMA = "lingtu.current.v1"
@@ -130,15 +126,7 @@ class RunPlan:
         )
         normalized_parameters = _resolved_parameters(parameters)
         normalized_native_nav = _normalized_native_nav(native_nav)
-        normalized_process_environment = _native_environment(process_environment or {})
-        duplicate_native_keys = sorted(
-            set(normalized_process_environment) & set(NATIVE_NAV_ENVIRONMENT.values())
-        )
-        if duplicate_native_keys:
-            raise ValueError(
-                "RunPlan process_environment duplicates native_nav: "
-                + ", ".join(duplicate_native_keys)
-            )
+        normalized_process_environment = _validated_process_environment(process_environment)
         return cls(
             schema_version=RUN_PLAN_SCHEMA,
             product=normalized_product,
@@ -233,6 +221,8 @@ class RunPlan:
     @property
     def native_process_environment(self) -> dict[str, str]:
         """Render the environment consumed by native process launchers."""
+        from lingtu.assembly.config.native_navigation import render_native_nav_environment
+
         environment = dict(self._process_environment)
         environment.update(render_native_nav_environment(self._native_nav))
         environment.update(_parameter_environment(self._parameters))
@@ -329,9 +319,10 @@ class RunPlan:
 
     def with_process_environment(self, process_environment: Mapping[str, str]) -> RunPlan:
         """Return a copy with different non-derived process settings."""
-        payload = self.as_dict()
-        payload["launch"]["process_environment"] = dict(process_environment)
-        return RunPlan.from_dict(payload)
+        return replace(
+            self,
+            _process_environment=_validated_process_environment(process_environment),
+        )
 
     def summary(self) -> dict[str, Any]:
         """Return the compact fields used by status and diagnostics."""
@@ -448,6 +439,23 @@ def _validate_product_variant_identity(
         raise ValueError("RunPlan lifecycle variant does not match identity.product_variant")
 
 
+def _validated_process_environment(
+    process_environment: Mapping[str, str] | None,
+) -> dict[str, str]:
+    from lingtu.assembly.config.native_navigation import NATIVE_NAV_ENVIRONMENT
+
+    normalized = _native_environment(process_environment or {})
+    duplicate_native_keys = sorted(
+        set(normalized) & set(NATIVE_NAV_ENVIRONMENT.values())
+    )
+    if duplicate_native_keys:
+        raise ValueError(
+            "RunPlan process_environment duplicates native_nav: "
+            + ", ".join(duplicate_native_keys)
+        )
+    return normalized
+
+
 def repository_relative_path(value: Any, *, field: str) -> str:
     """Return a validated repository-relative POSIX path."""
     raw_path = _required_value_text(value, field=field)
@@ -526,6 +534,8 @@ def _processes(value: Any, *, field: str) -> tuple[ProcessSpec, ...]:
 
 
 def _normalize_processes(value: Any, *, field: str) -> tuple[ProcessSpec, ...]:
+    from lingtu.assembly.graph import ProcessSpec
+
     if not isinstance(value, list | tuple) or any(not isinstance(process, ProcessSpec) for process in value):
         raise ValueError(f"RunPlan {field} must contain ProcessSpec values")
     processes = tuple(value)
@@ -569,6 +579,8 @@ def _validate_process_catalog(
 
 
 def _process(value: Any, *, field: str) -> ProcessSpec:
+    from lingtu.assembly.graph import ProcessSpec
+
     process = _object(value, field=f"{field} entry")
     manager = _required_text(process, "manager")
     expected = set(_PROCESS_FIELDS)
@@ -594,6 +606,8 @@ def _process(value: Any, *, field: str) -> ProcessSpec:
 
 
 def _process_command(value: Any, *, field: str) -> ProcessCommand:
+    from lingtu.assembly.graph import ProcessCommand
+
     command = _object(value, field=f"{field}.command")
     expected = {"argv", "cwd", "env", "artifact", "readiness"}
     expected.update(set(command) & {"dependencies", "shutdown"})
@@ -620,12 +634,16 @@ def _process_command(value: Any, *, field: str) -> ProcessCommand:
 
 
 def _process_artifact(value: Any, *, field: str) -> ProcessArtifact:
+    from lingtu.assembly.graph import ProcessArtifact
+
     artifact = _object(value, field=field)
     _require_fields(artifact, frozenset({"path"}), context=f"RunPlan {field}")
     return ProcessArtifact(path=artifact.get("path"))
 
 
 def _process_readiness(value: Any, *, field: str) -> ProcessReadiness:
+    from lingtu.assembly.graph import ProcessReadiness
+
     readiness = _object(value, field=field)
     kind = _required_text(readiness, "kind")
     expected = frozenset({"kind", "target"} if kind == "file" else {"kind"})
@@ -634,6 +652,8 @@ def _process_readiness(value: Any, *, field: str) -> ProcessReadiness:
 
 
 def _process_shutdown(value: Any, *, field: str) -> ProcessShutdown:
+    from lingtu.assembly.graph import ProcessShutdown
+
     shutdown = _object(value, field=field)
     kind = _required_text(shutdown, "kind")
     expected = frozenset({"kind", "target", "schema"} if kind == "file" else {"kind"})
@@ -655,6 +675,11 @@ def _native_environment(value: Any) -> dict[str, str]:
 
 
 def _normalized_native_nav(value: Mapping[str, Any] | None) -> dict[str, Any]:
+    from lingtu.assembly.config.native_navigation import (
+        NATIVE_NAV_ENVIRONMENT,
+        NATIVE_NAV_TEXT_FIELDS,
+    )
+
     if not isinstance(value, Mapping):
         raise ValueError("RunPlan launch.native_nav must be an object")
     native_nav = {**value, "local_planner": value.get("local_planner", "scan")}

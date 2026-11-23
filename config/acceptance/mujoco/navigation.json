@@ -33,7 +33,7 @@
   },
   "map_files": {
     "slam": "map.pcd",
-    "planner": "octomap.ot",
+    "planner": "map.pcd",
     "metadata": "metadata.json"
   },
   "paths": {

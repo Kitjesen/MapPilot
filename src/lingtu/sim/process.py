@@ -56,6 +56,7 @@ _WINDOWS_BOOTSTRAP_ENV = frozenset(
 _PROCESS_LOG_LIMIT_BYTES = 128 * 1024
 _PROCESS_LOG_READ_BYTES = 16 * 1024
 _CRITICAL_SIM_ROLES = frozenset({"driver", "lidar", "imu", "camera"})
+SIM_PYTHON_SITE_PACKAGES_ENV = "LINGTU_SIM_PYTHON_SITE_PACKAGES"
 
 
 def _repository_path(
@@ -957,7 +958,7 @@ class SimProcessManager:
                                 "LINGTU_SLAM_MODE"
                             )
                         )
-                        if expected_slam_mode not in {"mapping", "localization"}:
+                        if expected_slam_mode not in {"mapping", "localization", "odometry"}:
                             raise SimReadinessError(
                                 "bound RunPlan slam mode is invalid"
                             )
@@ -1083,12 +1084,11 @@ class SimProcessManager:
         Direct simulation children must be reproducible from the RunPlan.  This
         allowlist intentionally excludes arbitrary shell state such as
         PYTHONPATH, LD_PRELOAD, SSL_CERT_FILE, credentials, and ad-hoc local
-        variables.  POSIX PATH is fixed to ``os.defpath`` instead of copied from
-        the caller.  Windows keeps a small explicit process-creation allowlist
-        for system bootstrap; Python direct commands are rewritten to this
-        supervisor's exact ``sys.executable`` and native commands use the exact
-        artifact path, so ambient PATH/PATHEXT are not needed. LingTu identity
-        and product settings still come only from the RunPlan below.
+        variables. The supervisor may explicitly provide its own site-packages
+        path for Python children. POSIX PATH is fixed to ``os.defpath`` instead
+        of copied from the caller. Windows keeps a small explicit process-creation
+        allowlist for system bootstrap. LingTu identity and product settings
+        still come only from the RunPlan below.
         """
 
         if os.name != "nt":
@@ -1097,6 +1097,9 @@ class SimProcessManager:
                 value = os.environ.get(key)
                 if value:
                     result[key] = value
+            site_packages = os.environ.get(SIM_PYTHON_SITE_PACKAGES_ENV)
+            if site_packages and Path(site_packages).is_dir():
+                result["PYTHONPATH"] = site_packages
             return result
 
         allowed = _WINDOWS_BOOTSTRAP_ENV
@@ -1108,6 +1111,9 @@ class SimProcessManager:
                 continue
             if upper in allowed_upper:
                 result[key] = value
+        site_packages = os.environ.get(SIM_PYTHON_SITE_PACKAGES_ENV)
+        if site_packages and Path(site_packages).is_dir():
+            result["PYTHONPATH"] = site_packages
         return result
 
     def _persist_children(self) -> None:

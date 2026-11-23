@@ -192,14 +192,10 @@ def test_systemd_runner_applies_plan_in_order_and_restarts_active_mode_driver() 
     ]
 
 
-@pytest.mark.parametrize("operation", ["apply", "transition", "restore"])
 @pytest.mark.parametrize("localization_fails", [False, True])
-def test_localization_barrier_precedes_maps_and_driver(operation, localization_fails):
-    from lingtu.switch_contracts import ProcessReport
-
+def test_localization_barrier_precedes_maps_and_driver(localization_fails):
     plan = _field_product()
-    targets = {process.target for process in plan.processes}
-    control = FakeControl(targets if operation == "transition" else set())
+    control = FakeControl()
     localized = False
 
     class Readiness(FakeReadiness):
@@ -217,30 +213,20 @@ def test_localization_barrier_precedes_maps_and_driver(operation, localization_f
 
     runner = SystemdRunner(control, Readiness())
 
-    def invoke():
-        if operation == "apply":
-            return runner.apply_deferred(plan, on_process_ready=on_ready)
-        if operation == "transition":
-            return runner.transition(plan, plan, on_process_ready=on_ready)
-        transition = ProcessReport(product=plan.product, env=plan.env, action="transition", stopped=list(targets))
-        return runner.restore_transition_previous(plan, transition, on_process_ready=on_ready)
-
     if localization_fails:
         with pytest.raises(ProcessFailed, match="localization failed"):
-            invoke()
+            runner.apply(plan, on_process_ready=on_ready)
         assert "lt-maps.service" not in control.started
         assert "lt-driver.service" not in control.started
     else:
-        assert invoke().ok
+        assert runner.apply(plan, on_process_ready=on_ready).ok
         assert control.started.index("lt-slam.service") < control.started.index("lt-maps.service")
 
 
-@pytest.mark.parametrize("operation", ["apply", "transition"])
 @pytest.mark.parametrize("activation_fails", [False, True])
-def test_map_activation_precedes_map_observation_readiness(operation, activation_fails):
+def test_map_activation_precedes_map_observation_readiness(activation_fails):
     plan = _field_product()
-    targets = {process.target for process in plan.processes}
-    control = FakeControl(targets if operation == "transition" else set())
+    control = FakeControl()
     activated = False
 
     class Readiness(FakeReadiness):
@@ -259,17 +245,12 @@ def test_map_activation_precedes_map_observation_readiness(operation, activation
 
     runner = SystemdRunner(control, Readiness())
 
-    def invoke():
-        if operation == "apply":
-            return runner.apply_deferred(plan, on_process_started=on_started)
-        return runner.transition(plan, plan, on_process_started=on_started)
-
     if activation_fails:
         with pytest.raises(ProcessFailed, match="map activation failed"):
-            invoke()
+            runner.apply(plan, on_process_started=on_started)
         assert "lt-driver.service" not in control.started
     else:
-        assert invoke().ok
+        assert runner.apply(plan, on_process_started=on_started).ok
 
 
 def test_systemd_runner_rolls_back_only_processes_started_by_failed_transaction() -> None:
@@ -539,7 +520,7 @@ def test_service_http_rejects_unfinished_host(
 
 @pytest.mark.parametrize("service,blocked", [("driver", False), ("camera", False), ("maps", False), ("slam", False), ("gnss", False)])
 def test_service_startup_distinguishes_driver_motion_state(tmp_path, service, blocked):
-    from runtime.service_catalogs.real import service_spec
+    from lingtu.real.service_catalog import service_spec
 
     path = tmp_path / "status.json"
     path.write_text(json.dumps({"ready": False, "status": "error"}), encoding="utf-8")
@@ -553,7 +534,7 @@ def test_service_startup_distinguishes_driver_motion_state(tmp_path, service, bl
 
 
 def test_driver_startup_still_requires_current_status(tmp_path):
-    from runtime.service_catalogs.real import service_spec
+    from lingtu.real.service_catalog import service_spec
 
     path = tmp_path / "status.json"
     path.write_text(json.dumps({"ready": False, "status": "error"}), encoding="utf-8")

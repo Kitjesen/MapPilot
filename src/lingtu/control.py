@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import urllib.error
+import urllib.request
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -12,8 +14,9 @@ from pathlib import Path
 from typing import Any
 
 import lingtu.sim.switch as sim_switch
-from lingtu.assembly.compile_plan import compile_run_plan
+from lingtu.assembly.compile_plan import compile_profile_run_plan, compile_run_plan
 from lingtu.assembly.config.native_navigation import local_planner_name
+from lingtu.mode_controller import DEFAULT_MODE, DEFAULT_PROFILE, MODES, PROFILES, parse_initial_pose
 from lingtu.product_lock import (
     CURRENT_RUN_FILE_NAME,
     ProductControlLock,
@@ -21,8 +24,7 @@ from lingtu.product_lock import (
     resolve_product_state_dir,
 )
 from lingtu.products import product_name
-from lingtu.real.backend import FieldBackend, SwitchBackend
-from lingtu.real.switch import execute_switch
+from lingtu.real.switch import start_real_stack, stop_real_stack
 from lingtu.real.systemd import SystemdRunner
 from lingtu.run_plan import CURRENT_RUN_SCHEMA, RunPlan
 from lingtu.sim.daemon import ensure_sim_supervisor
@@ -43,19 +45,6 @@ _SIM_SUPERVISOR_START_TIMEOUT_S = 30.0
 
 class _CurrentProductNotFound(RuntimeError):
     pass
-
-
-class ExpectedProductMismatch(RuntimeError):
-    """The committed Product did not match a guarded lifecycle request."""
-
-    reason = "current_product_mismatch"
-
-    def __init__(self, *, expected_product: str, current_product: str) -> None:
-        self.expected_product = expected_product
-        self.current_product = current_product
-        super().__init__(
-            f"expected current Product {expected_product!r}, found {current_product!r}"
-        )
 
 
 class ProductControl:
@@ -139,6 +128,101 @@ class ProductControl:
         self._require_plan_robot(plan)
         return plan
 
+    def up(
+        self,
+        *,
+        profile: str = DEFAULT_PROFILE,
+        state_dir: str | Path | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Launch the persistent runtime stack once in default teleop_avoid mode."""
+
+        clean_profile = str(profile or DEFAULT_PROFILE).strip().lower()
+        if clean_profile not in PROFILES:
+            raise ValueError(f"profile must be one of {', '.join(PROFILES)}, got {profile!r}")
+        plan = compile_profile_run_plan(
+            clean_profile,
+            self.env,
+            robot=self.robot or None,
+            env_config=self._env_config or None,
+        )
+        self._require_plan_robot(plan)
+        report = self._switch(
+            SwitchRequest(
+                target_product=product_name(DEFAULT_MODE),
+                variant=clean_profile,
+            ),
+            state_dir=state_dir,
+            dry_run=dry_run,
+            resolved_plan=plan,
+        )
+        return {
+            "ok": report.ok,
+            "status": report.status,
+            "action": "up",
+            "profile": clean_profile,
+            "mode": DEFAULT_MODE,
+            "robot": self.robot,
+            "env": report.env,
+            "product": report.target_product,
+            "product_variant": report.product_variant,
+            "local_planner": report.local_planner,
+            "product_session_id": report.product_session_id,
+            "phases": list(report.phases),
+            "cleanup": list(report.cleanup),
+            "degraded": dict(report.degraded),
+            "readiness": (
+                dict(report.readiness) if report.readiness is not None else None
+            ),
+            "error": report.error,
+        }
+
+    def down(
+        self,
+        *,
+        state_dir: str | Path | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Safely stop motion and shut down the persistent runtime stack."""
+
+        result = self.stop(state_dir=state_dir, dry_run=dry_run)
+        return {**result, "action": "down"}
+
+    @staticmethod
+    def mode(
+        target_mode: str,
+        *,
+        map_name: str | None = None,
+        initial_pose: InitialPose | tuple[float, ...] | list[float] | None = None,
+        teleop_avoid: bool | None = None,
+        reset_map: bool = False,
+        reason: str = "cli_mode_switch",
+        gateway_url: str | None = None,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        """Switch the active runtime mode online through the persistent Gateway."""
+
+        clean_mode = str(target_mode or "").strip().lower()
+        if clean_mode not in MODES:
+            raise ValueError(f"mode must be one of {', '.join(MODES)}, got {target_mode!r}")
+        parsed_pose = parse_initial_pose(initial_pose)
+        body: dict[str, Any] = {"mode": clean_mode, "reason": reason}
+        if map_name is not None:
+            body["map_name"] = str(map_name).strip() or None
+        if parsed_pose is not None:
+            body["initial_pose"] = list(parsed_pose)
+        if teleop_avoid is not None:
+            body["teleop_avoid"] = bool(teleop_avoid)
+        if reset_map:
+            body["reset_map"] = True
+        return _gateway_json_request(
+            "POST",
+            "/api/v1/mode/switch",
+            body=body,
+            gateway_url=gateway_url,
+            timeout_s=timeout_s,
+        )
+
     def switch(
         self,
         product: str,
@@ -151,27 +235,25 @@ class ProductControl:
         parameter_overrides: Mapping[str, Any] | None = None,
         state_dir: str | Path | None = None,
         dry_run: bool = False,
-        expected_product_session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Switch to one Product and return the operator-facing state."""
+        """Launch a stack configuration (used by up() and MuJoCo acceptance harnesses)."""
 
         selected_local_planner = (
             local_planner_name(local_planner) if local_planner is not None else None
         )
-        with self._expected_session(expected_product_session_id, state_dir):
-            report = self._switch(
-                SwitchRequest(
-                    target_product=product_name(product),
-                    variant=variant,
-                    map_name=map_name,
-                    relocalize=relocalize,
-                    initial_pose=initial_pose,
-                    local_planner=selected_local_planner,
-                    parameter_overrides=dict(parameter_overrides or {}),
-                ),
-                state_dir=state_dir,
-                dry_run=dry_run,
-            )
+        report = self._switch(
+            SwitchRequest(
+                target_product=product_name(product),
+                variant=variant,
+                map_name=map_name,
+                relocalize=relocalize,
+                initial_pose=initial_pose,
+                local_planner=selected_local_planner,
+                parameter_overrides=dict(parameter_overrides or {}),
+            ),
+            state_dir=state_dir,
+            dry_run=dry_run,
+        )
         return {
             "ok": report.ok,
             "status": report.status,
@@ -190,44 +272,30 @@ class ProductControl:
             "error": report.error,
         }
 
-    @contextmanager
-    def _expected_session(self, expected: str | None, state_dir: str | Path | None) -> Iterator[None]:
-        if expected is None:
-            yield
-            return
-        with self._mutation(state_dir) as root:
-            try:
-                _, _, actual = self._current_plan_and_path(root)
-            except _CurrentProductNotFound:
-                actual = ""
-            if expected != actual:
-                raise RuntimeError("当前运行模式已改变，请刷新后重新切换")
-            yield
-
     def _switch(
         self,
         request: SwitchRequest,
         *,
-        backend: SwitchBackend | None = None,
         state_dir: str | Path | None = None,
         dry_run: bool = False,
+        resolved_plan: RunPlan | None = None,
     ) -> SwitchReport:
-        """Apply one complete fail-closed Product transition."""
+        """Apply one resolved persistent-stack start in real or sim."""
 
-        plan = self._resolve(
-            request.target_product,
-            product_variant=request.product_variant,
-            local_planner=request.local_planner,
-            parameter_overrides=request.parameter_overrides,
+        plan = (
+            resolved_plan
+            if resolved_plan is not None
+            else self._resolve(
+                request.target_product,
+                product_variant=request.product_variant,
+                local_planner=request.local_planner,
+                parameter_overrides=request.parameter_overrides,
+            )
         )
         if plan.process_control == "subprocess":
             if self.env != "sim" or plan.env != "sim":
                 raise RuntimeError(
-                    "subprocess Product switch requires ProductControl env=sim"
-                )
-            if backend is not None:
-                raise RuntimeError(
-                    "sim subprocess switch does not accept a field SwitchBackend"
+                    "subprocess stack launch requires ProductControl env=sim"
                 )
             if dry_run:
                 return sim_switch._plan_switch(request, resolved_plan=plan)
@@ -253,14 +321,13 @@ class ProductControl:
                     phases=["preflight"],
                 )
             raise RuntimeError(
-                "ProductControl.switch cannot execute a RunPlan controlled by "
+                "ProductControl cannot launch a RunPlan controlled by "
                 f"{plan.process_control!r}"
             )
         with nullcontext() if dry_run else self._mutation(state_dir):
-            return execute_switch(
+            return start_real_stack(
                 self,
                 request,
-                backend=backend,
                 environment=self._process_env,
                 state_dir=state_dir,
                 dry_run=dry_run,
@@ -302,6 +369,7 @@ class ProductControl:
                     plan_path,
                     product_session_id=product_session_id,
                     timeout_s=1.0,
+                    resolved_plan=plan,
                 )
             except SimulationSupervisorError as exc:
                 result.update(ok=False, status="failed", error=str(exc))
@@ -365,38 +433,15 @@ class ProductControl:
             "error": report.error,
         }
 
-    def _quiesce_plan_for_switch(
-        self,
-        plan: RunPlan,
-        *,
-        state_dir: str | Path | None = None,
-        dry_run: bool = False,
-    ) -> ProcessReport:
-        """Internal rollback primitive for one resolved switch target."""
-
-        if plan.process_control == "subprocess":
-            raise RuntimeError(
-                "subprocess lifecycle requires the committed current RunPlan"
-            )
-        with self._mutation(state_dir):
-            return self._systemd_runner().quiesce(plan, dry_run=dry_run)
-
     def _stop(
         self,
         *,
         expected_product: str | None = None,
         expected_product_session_id: str | None = None,
-        backend: SwitchBackend | None = None,
         state_dir: str | Path | None = None,
         dry_run: bool = False,
     ) -> ProcessReport:
-        """Safely stop the committed Product and remove its session config.
-
-        The optional expected identity fields form one compare-and-stop guard.
-        The trusted current Product is loaded, compared, and stopped while
-        holding the same mutation lock, so callers cannot stop a replacement
-        session even when it uses the same Product.
-        """
+        """Safely stop the running stack and remove its session state."""
 
         expected = (
             product_name(str(expected_product).strip())
@@ -415,19 +460,12 @@ class ProductControl:
             plan, plan_path, product_session_id = self._current_plan_and_path(root)
             current = product_name(plan.product)
             if expected is not None and current != expected:
-                raise ExpectedProductMismatch(
-                    expected_product=expected,
-                    current_product=current,
-                )
+                raise RuntimeError(f"expected active stack {expected!r}, found {current!r}")
             if expected_session is not None and product_session_id != expected_session:
                 raise RuntimeError(
-                    "current Product session does not match the compare-and-stop identity"
+                    "current session does not match the compare-and-stop identity"
                 )
             if plan.process_control == "subprocess" and plan.env == "sim":
-                if backend is not None:
-                    raise RuntimeError(
-                        "sim subprocess stop does not accept a field SwitchBackend"
-                    )
                 if dry_run:
                     return ProcessReport(
                         product=plan.product,
@@ -449,31 +487,19 @@ class ProductControl:
                     try:
                         plan_path.unlink(missing_ok=True)
                     except OSError:
-                        # The stopped Product is already gone; a stale plan is harmless.
                         pass
                 return report
             if plan.process_control != "systemd":
                 raise RuntimeError(
                     "stop requires process_control=systemd or sim subprocess"
                 )
-            active_backend: SwitchBackend | None = None
-            if not dry_run:
-                field_environment = dict(self._process_env)
-                field_environment["LINGTU_SESSION_ROOT"] = str(root)
-                active_backend = backend or FieldBackend(
-                    environment=field_environment,
-                    gateway_url=field_environment.get("GW")
-                    or f"http://127.0.0.1:{plan.host_config.get('gateway_port', 5050)}",
-                )
-                active_backend.stop_motion(current)
-            report = self._systemd_runner().stop(plan, dry_run=dry_run)
-            if report.ok and active_backend is not None:
-                active_backend.remove_session(plan)
-                resolve_current_run_path(
-                    root,
-                    environment=self._process_env,
-                ).unlink(missing_ok=True)
-            return report
+            return stop_real_stack(
+                self,
+                plan,
+                environment=self._process_env,
+                state_dir=root,
+                dry_run=dry_run,
+            )
 
     def _systemd_runner(self) -> SystemdRunner:
         """Return a SystemdRunner that evaluates the same release environment."""
@@ -527,7 +553,7 @@ class ProductControl:
             recorded_variant = recorded_variant.strip()
         if recorded_variant != plan.product_variant:
             raise RuntimeError("current Product variant does not match RunPlan")
-        if _current_text(current, "env") != plan.env:
+        if recorded_env != plan.env:
             raise RuntimeError("current Env does not match RunPlan")
         self._require_plan_robot(plan)
         product_session_id = _current_text(current, "product_session_id")
@@ -558,11 +584,7 @@ def _load_current_run(
 
 def _decode_current_run(raw: bytes, path: Path) -> Mapping[str, Any]:
     try:
-        payload = json.loads(
-            raw.decode("utf-8"),
-            object_pairs_hook=_strict_object_pairs,
-            parse_constant=_reject_json_constant,
-        )
+        payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise RuntimeError(f"current run record is invalid JSON: {path}") from exc
     if not isinstance(payload, Mapping):
@@ -570,19 +592,6 @@ def _decode_current_run(raw: bytes, path: Path) -> Mapping[str, Any]:
     if payload.get("schema_version") != CURRENT_RUN_SCHEMA:
         raise RuntimeError("current run record has unsupported schema")
     return payload
-
-
-def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if not isinstance(key, str) or key in result:
-            raise ValueError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
-def _reject_json_constant(value: str) -> Any:
-    raise ValueError(f"invalid JSON constant: {value}")
 
 
 def _current_text(payload: Mapping[str, Any], field: str) -> str:
@@ -599,19 +608,67 @@ def _env_name(value: Any) -> str:
     return env
 
 
+def _gateway_base_url(gateway_url: str | None = None) -> str:
+    raw = str(gateway_url or os.environ.get("GW") or "http://127.0.0.1:5050").strip().rstrip("/")
+    if not raw.startswith(("http://", "https://")):
+        raise ValueError(f"Gateway URL must start with http:// or https://, got {raw!r}")
+    return raw
+
+
+def _gateway_json_request(
+    method: str,
+    path: str,
+    *,
+    body: Mapping[str, Any] | None = None,
+    gateway_url: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    base = _gateway_base_url(gateway_url)
+    headers: dict[str, str] = {}
+    api_key = str(os.environ.get("LINGTU_API_KEY") or "").strip()
+    if api_key:
+        headers["X-API-Key"] = api_key
+    data = None
+    if body is not None:
+        data = json.dumps(body, allow_nan=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8") or "{}")
+            return dict(payload) if isinstance(payload, Mapping) else {"ok": True, "result": payload}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(raw)
+        except json.JSONDecodeError:
+            detail = {"message": raw or f"HTTP {exc.code}"}
+        message = str(detail.get("message") or detail.get("error") or f"HTTP {exc.code}")
+        raise RuntimeError(message) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Persistent Gateway unreachable at {base}: {exc}") from exc
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Manage the persistent LingTu runtime stack (up / mode / status / down)."
+    )
     parser.add_argument(
         "action",
-        choices=(
-            "switch",
-            "status",
-            "stop",
-            "serve",
-        ),
+        choices=("up", "mode", "status", "down"),
     )
-    parser.add_argument("product", nargs="?", help="Field Product name")
-    parser.add_argument("--variant", help="Declared Product variant, for example nav camera")
+    parser.add_argument(
+        "target_mode",
+        nargs="?",
+        help=f"Target runtime mode for 'mode': {', '.join(MODES)}",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=PROFILES,
+        default=os.environ.get("LINGTU_PROFILE") or DEFAULT_PROFILE,
+        help="Hardware/perception assembly profile for 'up' (standard, camera, semantic)",
+    )
     parser.add_argument(
         "--robot",
         default=os.environ.get("LINGTU_ROBOT"),
@@ -622,48 +679,24 @@ def _parser() -> argparse.ArgumentParser:
         choices=("real", "sim"),
         default=os.environ.get("LINGTU_ENV") or "real",
     )
+    parser.add_argument("--backend", help="Simulation backend for 'up --env sim', for example mujoco")
+    parser.add_argument("--viewer", action="store_true", help="Open MuJoCo viewer for 'up --env sim'")
+    parser.add_argument("--sim-session", help="Repository-relative simulation session YAML for 'up --env sim'")
+    parser.add_argument("--map", dest="map_name", help="Saved map name for nav, explore, or resume map")
     parser.add_argument(
-        "--backend",
-        help="Concrete simulation backend, for example mujoco",
+        "--initial-pose",
+        nargs="+",
+        type=float,
+        metavar="COORD",
+        help="Map-frame body seed: X Y Z YAW or X Y YAW.",
     )
-    parser.add_argument(
-        "--viewer",
-        action="store_true",
-        help="Open the MuJoCo viewer for a simulation Product",
-    )
-    parser.add_argument("--sim-session", help="Repository-relative simulation session YAML")
-    parser.add_argument(
-        "--local-planner",
-        choices=("scan",),
-        help="Select the local-planner backend without changing the Product",
-    )
-    parser.add_argument("--map", dest="map_name")
-    parser.add_argument(
-        "--expected-product",
-        help=(
-            "Stop only if this Product is still current; the comparison and "
-            "stop run under one ProductControl lock"
-        ),
-    )
+    avoid_group = parser.add_mutually_exclusive_group()
+    avoid_group.add_argument("--avoid", dest="teleop_avoid", action="store_true", help="Enable SCAN obstacle avoidance")
+    avoid_group.add_argument("--no-avoid", dest="teleop_avoid", action="store_false", help="Disable SCAN obstacle avoidance")
+    parser.set_defaults(teleop_avoid=None)
+    parser.add_argument("--reset-map", action="store_true", help="Reset live SLAM map when already in map mode")
+    parser.add_argument("--gateway", help="Persistent Gateway URL (default: http://127.0.0.1:5050)")
     parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--port", type=int, default=5051, help="Loopback control port for serve")
-    parser.add_argument("--public-port", type=int, help="Persistent Web/API port for serve (real 5050, sim 15050)")
-    parser.add_argument("--gateway-port", type=int, help="Product Host HTTP port for serve (real 5053, sim 5050)")
-    parser.add_argument(
-        "--initial-pose", nargs="+", type=float, metavar="COORD",
-        help="Map-frame body seed: X Y Z YAW; X Y YAW retains Z=0.",
-    )
-    parser.add_argument(
-        "--set",
-        action="append",
-        default=[],
-        metavar="KEY=VALUE",
-        help="Override one validated session parameter",
-    )
-    relocalize = parser.add_mutually_exclusive_group()
-    relocalize.add_argument("--relocalize", dest="relocalize", action="store_true")
-    relocalize.add_argument("--no-relocalize", dest="relocalize", action="store_false")
-    parser.set_defaults(relocalize=True)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
     return parser
@@ -673,96 +706,76 @@ def _print(payload: Mapping[str, Any], *, json_output: bool) -> None:
     if json_output:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
-    status = str(payload.get("status") or "planned")
-    product = str(
-        payload.get("product")
-        or payload.get("target_product")
-        or "unknown"
-    )
-    robot = str(payload.get("robot") or "unknown")
-    env = str(payload.get("env") or "unknown")
-    print(f"{status}: {product} on {robot} in {env}")
+    mode = str(payload.get("mode") or payload.get("product") or "stopped")
+    status = str(payload.get("status") or ("active" if payload.get("ok") else "failed"))
+    active_map = payload.get("active_map") or payload.get("map_name")
+    map_suffix = f" map={active_map}" if active_map else ""
+    avoid_flag = payload.get("teleop_avoid")
+    avoid_suffix = f" avoid={'on' if avoid_flag else 'off'}" if isinstance(avoid_flag, bool) else ""
+    print(f"{status}: mode={mode}{map_suffix}{avoid_suffix}")
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run Product control outside the managed Host process."""
+    """CLI entrypoint for persistent LingTu stack lifecycle and online mode switching."""
 
     args = _parser().parse_args(argv)
     control: ProductControl | None = None
     exit_code = 0
     try:
-        if args.local_planner and args.action != "switch":
-            raise ValueError("--local-planner is only valid with switch")
-        if args.variant and args.action not in {"switch", "serve"}:
-            raise ValueError("--variant is only valid with switch or serve")
-        if args.backend and (args.action not in {"switch", "serve"} or args.env != "sim"):
-            raise ValueError("--backend is only valid with switch/serve --env sim")
-        if args.viewer and (args.action != "switch" or args.env != "sim"):
-            raise ValueError("--viewer is only valid with switch --env sim")
-        env_config: dict[str, Any] = {}
-        if args.sim_session:
-            if args.action not in {"switch", "serve"} or args.env != "sim":
-                raise ValueError("--sim-session is only valid with switch/serve --env sim")
-            env_config["session"] = args.sim_session
-        if args.backend:
-            env_config["backend"] = args.backend
-        if args.viewer:
-            env_config["viewer"] = True
-        control = ProductControl(
-            robot=args.robot,
-            env=args.env,
-            env_config=env_config or None,
-        )
-        if args.expected_product and args.action != "stop":
-            raise ValueError("--expected-product is only valid with stop")
-        if args.action != "serve" and (args.public_port is not None or args.gateway_port is not None):
-            raise ValueError("--public-port and --gateway-port are only valid with serve")
-        if args.action in {"status", "stop"} and args.product:
-            raise ValueError(f"{args.action} does not accept a Product selector")
-        if args.action == "serve":
-            from lingtu.control_server import serve
-
-            if args.product or args.map_name or args.dry_run or args.initial_pose or args.set:
-                raise ValueError("serve accepts fixed robot/env configuration, not a switch request")
-            serve(control, state_dir=args.state_dir, port=args.port,
-                  public_port=args.public_port if args.public_port is not None else (5050 if args.env == "real" else 15050),
-                  gateway_port=args.gateway_port if args.gateway_port is not None else (5053 if args.env == "real" else 5050),
-                  variant=args.variant or os.environ.get("LINGTU_CONTROL_VARIANT"))
-            return 0
-        elif args.action == "switch":
+        if args.action == "mode":
+            if not args.target_mode:
+                raise ValueError(f"mode requires a target mode ({', '.join(MODES)})")
             initial_pose = tuple(args.initial_pose) if args.initial_pose is not None else None
-            requested_product = str(
-                args.product or os.environ.get("LINGTU_PRODUCT") or ""
-            ).strip()
-            if not requested_product:
-                raise ValueError("switch requires PRODUCT or LINGTU_PRODUCT")
-            payload = control.switch(
-                requested_product,
-                variant=args.variant,
+            payload = ProductControl.mode(
+                args.target_mode,
                 map_name=args.map_name,
-                relocalize=bool(args.relocalize),
                 initial_pose=initial_pose,
-                local_planner=args.local_planner,
-                parameter_overrides=_parameter_overrides(args.set),
+                teleop_avoid=args.teleop_avoid,
+                reset_map=bool(args.reset_map),
+                gateway_url=args.gateway,
+            )
+        elif args.action == "status":
+            if args.target_mode:
+                raise ValueError("status does not accept a positional mode argument")
+            try:
+                live = _gateway_json_request("GET", "/api/v1/mode", gateway_url=args.gateway, timeout_s=3.0)
+                payload = {"ok": True, "status": "active", **live}
+            except RuntimeError:
+                control = ProductControl(robot=args.robot, env=args.env)
+                payload = control.status(state_dir=args.state_dir)
+        elif args.action == "up":
+            if args.target_mode:
+                raise ValueError("up does not accept a positional mode; use 'lingtu mode <mode>' after startup")
+            env_config: dict[str, Any] = {}
+            if args.sim_session:
+                if args.env != "sim":
+                    raise ValueError("--sim-session is only valid with --env sim")
+                env_config["session"] = args.sim_session
+            if args.backend:
+                if args.env != "sim":
+                    raise ValueError("--backend is only valid with --env sim")
+                env_config["backend"] = args.backend
+            if args.viewer:
+                if args.env != "sim":
+                    raise ValueError("--viewer is only valid with --env sim")
+                env_config["viewer"] = True
+            control = ProductControl(
+                robot=args.robot,
+                env=args.env,
+                env_config=env_config or None,
+            )
+            payload = control.up(
+                profile=args.profile,
                 state_dir=args.state_dir,
                 dry_run=args.dry_run,
             )
-        elif args.action == "status":
-            payload = control.status(state_dir=args.state_dir)
-        elif args.action == "stop":
-            if args.expected_product:
-                payload = control._stop(
-                    expected_product=args.expected_product,
-                    state_dir=args.state_dir,
-                    dry_run=args.dry_run,
-                ).as_dict()
-            else:
-                payload = control.stop(
-                    state_dir=args.state_dir,
-                    dry_run=args.dry_run,
-                )
+        elif args.action == "down":
+            if args.target_mode:
+                raise ValueError("down does not accept a positional mode argument")
+            control = ProductControl(robot=args.robot, env=args.env)
+            payload = control.down(state_dir=args.state_dir, dry_run=args.dry_run)
         else:
-            raise AssertionError(f"unsupported ProductControl action: {args.action}")
+            raise AssertionError(f"unsupported action: {args.action}")
     except SwitchFailed as exc:
         report = exc.report
         payload = {
@@ -782,30 +795,11 @@ def main(argv: list[str] | None = None) -> int:
             "error": report.error,
         }
         exit_code = 1
-    except ExpectedProductMismatch as exc:
-        payload = {
-            "ok": False,
-            "reason": exc.reason,
-            "error": str(exc),
-            "expected_product": exc.expected_product,
-            "current_product": exc.current_product,
-        }
-        exit_code = 3
     except Exception as exc:
         payload = {"ok": False, "error": str(exc)}
         exit_code = 2
     _print(payload, json_output=args.json or exit_code != 0)
     return exit_code
-
-
-def _parameter_overrides(values: list[str]) -> dict[str, str]:
-    overrides: dict[str, str] = {}
-    for value in values:
-        key, separator, raw = value.partition("=")
-        if not separator or not key.strip() or not raw.strip():
-            raise ValueError(f"invalid parameter override: {value!r}")
-        overrides[key.strip()] = raw.strip()
-    return overrides
 
 
 if __name__ == "__main__":

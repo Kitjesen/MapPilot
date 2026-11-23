@@ -4,14 +4,53 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from functools import cache
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from lingtu.assembly.graph.loader import load_runtime_graph, resolve_product_variant_spec
+# Mirrors config/system/products/*.yaml so importing ProductName stays YAML-free.
+ProductName = Literal[
+    "explore",
+    "inspection",
+    "map",
+    "nav",
+    "teleop",
+    "teleop_avoid",
+    "tracking",
+]
 
-_PRODUCT_DEFINITIONS = load_runtime_graph().products
-_PRODUCT_NAMES = frozenset(_PRODUCT_DEFINITIONS)
-ProductName = Literal.__getitem__(tuple(sorted(_PRODUCT_NAMES)))
+if TYPE_CHECKING:
+    _PRODUCT_DEFINITIONS: dict[str, dict[str, Any]]
+    _PRODUCT_NAMES: frozenset[str]
+    OPERATOR_PRODUCT_LIFECYCLES: Mapping[str, ProductLifecycle]
+
+
+@cache
+def _product_definitions() -> dict[str, dict[str, Any]]:
+    from lingtu.assembly.graph.loader import load_runtime_graph
+
+    return load_runtime_graph().products
+
+
+@cache
+def _product_names() -> frozenset[str]:
+    return frozenset(_product_definitions())
+
+
+@cache
+def _operator_product_lifecycles() -> Mapping[str, ProductLifecycle]:
+    from lingtu.assembly.graph.loader import resolve_product_variant_spec
+
+    return MappingProxyType(
+        {
+            name: ProductLifecycle.from_spec(
+                product_name(name),
+                resolve_product_variant_spec(name, product),
+            )
+            for name, product in _product_definitions().items()
+            if product.get("operator_switchable") is True
+        }
+    )
 
 
 @dataclass(frozen=True)
@@ -58,7 +97,7 @@ class ProductLifecycle:
 def product_name(value: str) -> ProductName:
     """Validate and narrow one canonical Runtime Graph Product name."""
 
-    if value not in _PRODUCT_NAMES:
+    if value not in _product_names():
         raise ValueError(f"Unknown Product: {value}")
     return cast(ProductName, value)
 
@@ -71,18 +110,6 @@ def _required_text(product: Mapping[str, Any], field: str) -> str:
     return value
 
 
-OPERATOR_PRODUCT_LIFECYCLES: Mapping[str, ProductLifecycle] = MappingProxyType(
-    {
-        name: ProductLifecycle.from_spec(
-            product_name(name),
-            resolve_product_variant_spec(name, product),
-        )
-        for name, product in _PRODUCT_DEFINITIONS.items()
-        if product.get("operator_switchable") is True
-    }
-)
-
-
 def product_lifecycle(
     product: ProductName,
     *,
@@ -91,13 +118,25 @@ def product_lifecycle(
     """Return lifecycle policy for an operator-switchable Product."""
 
     if product_variant is None:
-        return OPERATOR_PRODUCT_LIFECYCLES[product]
+        return _operator_product_lifecycles()[product]
+    from lingtu.assembly.graph.loader import resolve_product_variant_spec
+
     resolved = resolve_product_variant_spec(
         product,
-        _PRODUCT_DEFINITIONS[product],
+        _product_definitions()[product],
         product_variant=product_variant,
     )
     return ProductLifecycle.from_spec(product, resolved)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_PRODUCT_DEFINITIONS":
+        return _product_definitions()
+    if name == "_PRODUCT_NAMES":
+        return _product_names()
+    if name == "OPERATOR_PRODUCT_LIFECYCLES":
+        return _operator_product_lifecycles()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

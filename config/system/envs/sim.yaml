@@ -446,7 +446,7 @@ backends:
           request: /maps/activation/request
           ack: /maps/activation/ack
           client_completion: matching_business_ack_required
-          operations: [stage, restore, verify]
+          operations: [stage, restore, verify, clear]
           request_identity_fields: [target, previous]
           stale_rollback_policy: reject_unless_active_exactly_matches_target
         local_path_role: dds_telemetry_and_preview

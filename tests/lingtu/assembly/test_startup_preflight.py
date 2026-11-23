@@ -11,7 +11,7 @@ def test_slam_preflight_does_not_require_camera_without_semantics(monkeypatch) -
         return SimpleNamespace(ok=True, errors=[])
 
     monkeypatch.setattr(
-        "runtime.utils.calibration_check.run_calibration_check",
+        "lingtu.assembly.host.stacks.calibration_check.run_calibration_check",
         fake_calibration_check,
     )
 
@@ -28,7 +28,7 @@ def test_semantic_preflight_still_requires_camera(monkeypatch) -> None:
         return SimpleNamespace(ok=True, errors=[])
 
     monkeypatch.setattr(
-        "runtime.utils.calibration_check.run_calibration_check",
+        "lingtu.assembly.host.stacks.calibration_check.run_calibration_check",
         fake_calibration_check,
     )
 

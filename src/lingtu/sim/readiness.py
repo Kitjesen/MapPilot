@@ -178,7 +178,7 @@ def load_typed_readiness(
     elif expected_control_mode is not None:
         raise SimReadinessError("control mode is only valid for nav readiness")
     if expectation.adapter == "slam_status":
-        if expected_slam_mode not in {"mapping", "localization"}:
+        if expected_slam_mode not in {"mapping", "localization", "odometry"}:
             raise SimReadinessError("slam readiness requires an exact mode")
     elif expected_slam_mode is not None:
         raise SimReadinessError("slam mode is only valid for slam readiness")
@@ -699,7 +699,7 @@ def _validate_slam_status(
     if observation_sequence <= 0:
         raise SimReadinessPending(f"{context} map observation is pending")
     map_points = _require_status_int(payload, "map_points", context=context)
-    if map_points <= 0:
+    if expected_mode != "odometry" and map_points <= 0:
         raise SimReadinessPending(f"{context} map output is pending")
 
     map_loaded = _require_status_bool(payload, "map_loaded", context=context)

@@ -2,18 +2,18 @@
 set -euo pipefail
 
 source /opt/lingtu/config/thunder-runtime-env.sh
-source /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh nav
 
 : "${LINGTU_REPO:=/opt/lingtu/current}"
 : "${LINGTU_NAV_DDS_BIN:=${LINGTU_REPO}/bin/navd}"
-: "${LINGTU_NAV_VEHICLE_LENGTH_M:?Product session is missing LINGTU_NAV_VEHICLE_LENGTH_M}"
-: "${LINGTU_NAV_VEHICLE_WIDTH_M:?Product session is missing LINGTU_NAV_VEHICLE_WIDTH_M}"
-: "${LINGTU_NAV_SENSOR_OFFSET_X_M:?Product session is missing LINGTU_NAV_SENSOR_OFFSET_X_M}"
-: "${LINGTU_NAV_SENSOR_OFFSET_Y_M:?Product session is missing LINGTU_NAV_SENSOR_OFFSET_Y_M}"
-: "${LINGTU_NAV_SENSOR_OFFSET_Z_M:?Product session is missing LINGTU_NAV_SENSOR_OFFSET_Z_M}"
-: "${LINGTU_NAV_LOCAL_PLANNER_BACKEND:?Product session is missing LINGTU_NAV_LOCAL_PLANNER_BACKEND}"
-: "${LINGTU_NAV_CONTROL_MODE:?Product session is missing LINGTU_NAV_CONTROL_MODE}"
-: "${LINGTU_TELEOP_LOCAL_PLANNER:?Product session is missing LINGTU_TELEOP_LOCAL_PLANNER}"
+: "${LINGTU_NAV_VEHICLE_LENGTH_M:?Stack config is missing LINGTU_NAV_VEHICLE_LENGTH_M}"
+: "${LINGTU_NAV_VEHICLE_WIDTH_M:?Stack config is missing LINGTU_NAV_VEHICLE_WIDTH_M}"
+: "${LINGTU_NAV_SENSOR_OFFSET_X_M:?Stack config is missing LINGTU_NAV_SENSOR_OFFSET_X_M}"
+: "${LINGTU_NAV_SENSOR_OFFSET_Y_M:?Stack config is missing LINGTU_NAV_SENSOR_OFFSET_Y_M}"
+: "${LINGTU_NAV_SENSOR_OFFSET_Z_M:?Stack config is missing LINGTU_NAV_SENSOR_OFFSET_Z_M}"
+: "${LINGTU_NAV_LOCAL_PLANNER_BACKEND:=scan}"
+: "${LINGTU_NAV_CONTROL_MODE:=teleop_avoid}"
+: "${LINGTU_TELEOP_LOCAL_PLANNER:=1}"
+: "${LINGTU_SLAM_MODE:=odometry}"
 if [ "${LINGTU_NAV_LOCAL_PLANNER_BACKEND}" != scan ]; then
     echo "ERROR: local planner must be scan, got ${LINGTU_NAV_LOCAL_PLANNER_BACKEND}" >&2
     exit 2
@@ -45,9 +45,9 @@ case "${LINGTU_SLAM_MODE}" in
                 ;;
         esac
         ;;
-    mapping|none)
+    odometry|mapping|none)
         # Persistent unit defaults must never leak a previous saved map into a
-        # map-free Product session.
+        # map-free boot.
         OCTOPLANNER_MAP_PATH=""
         ;;
     *)

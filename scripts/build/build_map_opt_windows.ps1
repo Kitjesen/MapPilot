@@ -11,11 +11,9 @@ if (!(Test-Path "$sdk/lib/libgtsam.lib")) {
 }
 $previousCL = $env:_CL_
 $previousReuse = $env:MSBUILDDISABLENODEREUSE
-$previousOffline = $env:CARGO_NET_OFFLINE
 try {
     $env:_CL_ = "/MP$Jobs"
     $env:MSBUILDDISABLENODEREUSE = '1'
-    $env:CARGO_NET_OFFLINE = 'true'
     New-Item -ItemType Directory -Force -Path $build | Out-Null
     & cmake -S "$repo/src/localization/map_optimization" -B $build `
         -G 'Visual Studio 17 2022' -A x64 -U GTSAM_INCLUDE_DIR `
@@ -39,5 +37,4 @@ try {
 } finally {
     $env:_CL_ = $previousCL
     $env:MSBUILDDISABLENODEREUSE = $previousReuse
-    $env:CARGO_NET_OFFLINE = $previousOffline
 }

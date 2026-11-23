@@ -8,13 +8,19 @@ Type=simple
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_SLAM_BACKEND=ltlio
-Environment=LINGTU_SLAM_MODE=localization
+Environment=LINGTU_SLAM_MODE=odometry
 Environment=LINGTU_DDS_DOMAIN_ID=0
 Environment=LINGTU_SLAM_STATUS_JSON=/tmp/lingtu_slam_status.json
 Environment=LINGTU_SLAM_CLOUD_SNAPSHOT_DIR=/dev/shm/lingtu_slam
 Environment=LINGTU_CYCLONEDDS_PREFIX=
-EnvironmentFile=/run/lingtu/session.env
-ExecStartPre=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh slam
+EnvironmentFile=-/etc/lingtu/stack.env
+EnvironmentFile=-/etc/lingtu/slam.env
+EnvironmentFile=-/run/lingtu/session.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_slam_dds.sh
+Restart=on-failure
+RestartSec=2
 KillSignal=SIGINT
 TimeoutStopSec=20
+
+[Install]
+WantedBy=lt-stack.target

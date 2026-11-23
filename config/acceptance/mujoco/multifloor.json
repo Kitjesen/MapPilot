@@ -14,15 +14,16 @@
   "scene_contract": {
     "world": "multifloor_stack_3@1.0.0"
   },
-  "start": [7.0, -0.8, 0.55, 3.141592653589793],
-  "goal": [7.4, 2.8, 4.15, 0.0],
-  "goal_world": [7.4, 2.8, 4.15],
+  "start": [7.0, -0.8, 0.46, 3.141592653589793],
+  "goal": [7.4, 2.8, 4.035, 0.0],
+  "goal_world": [7.4, 2.8, 4.035],
   "asset_builder": {
     "scene_preset": "multifloor_stack_3",
     "resolution": 0.09,
     "support_dilation_cells": 2,
     "map_source": "mujoco_lidar",
     "lidar_timeout_s": 90.0,
+    "build_timeout_s": 180.0,
     "mid360_samples_per_frame": 15000
   },
   "sensor_runtime": {
@@ -48,7 +49,7 @@
     "path_follower_goal_tolerance_m": 0.05,
     "path_follower_max_speed_mps": 0.5,
     "path_follower_min_speed_mps": 0.0,
-    "path_follower_max_accel_mps2": 0.30,
+    "path_follower_max_accel_mps2": 0.50,
     "path_follower_max_yaw_rate_rad_s": 1.0,
     "scan_follower": {
       "time_forward_s": 0.80,
@@ -73,8 +74,8 @@
     "ground_support": true,
     "direct_support_only": false,
     "support_depth_cells": 8,
-    "support_height_m": 0.55,
-    "support_height_tolerance_m": 0.05,
+    "support_height_m": 0.435,
+    "support_height_tolerance_m": 0.10,
     "support_patch_radius_cells": 0,
     "support_patch_min_samples": 0,
     "enable_preblocked_costmap": false,
@@ -83,7 +84,7 @@
     "lowest_traversable_only": false,
     "floor_change_penalty": 4.0,
     "max_step_height_m": 0.23,
-    "max_slope": 0.65,
+    "max_slope": 0.0,
     "same_floor_preference": true,
     "same_floor_z_tolerance_m": 0.75,
     "obstacle_clearance_radius_cells": 4,

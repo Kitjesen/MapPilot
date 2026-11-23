@@ -7,8 +7,13 @@
 
 set -euo pipefail
 
-source /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh lidar
 source /opt/lingtu/config/thunder-runtime-env.sh
+if [ -r /run/lingtu/session.env ]; then
+    set -a
+    # shellcheck disable=SC1091
+    source /run/lingtu/session.env
+    set +a
+fi
 
 : "${LINGTU_REPO:=/opt/lingtu/current}"
 : "${LINGTU_LIVOX_BIN:=${LINGTU_REPO}/bin/livox_sdk2_stream}"

@@ -231,10 +231,11 @@ def inspect(
     service_file: Path,
     gateway_env: Path,
     manifest: Path | None,
-    session_file: Path,
+    session_file: Path | None = None,
     expect_listening: bool = False,
     unit_state: Mapping[str, str] | None = None,
 ) -> list[Check]:
+    del session_file  # Persistent lt-host no longer requires a cold-restart Product session file.
     checks: list[Check] = []
     checks.append(Check(
         "current_root",
@@ -256,14 +257,14 @@ def inspect(
             service_text = service_file.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             read_error = type(exc).__name__
-    gated = (
-        "require_product_session.sh host" in service_text
-        and "EnvironmentFile=/run/lingtu/session.env" in service_text
+    persistent_host = (
+        "lingtu.real.host" in service_text
+        and "require_product_session.sh" not in service_text
     )
     checks.append(Check(
-        "product_session_gate",
-        gated,
-        read_error or ("present" if gated else "lt-host is not guarded by a ProductControl session"),
+        "persistent_host_unit",
+        persistent_host,
+        read_error or ("present" if persistent_host else "lt-host must launch persistent lingtu.real.host without require_product_session.sh"),
     ))
     boot_enabled = _boot_enabled(service_text) if service_text else True
     boot_ok = service_ok and not boot_enabled
@@ -289,13 +290,6 @@ def inspect(
     ))
 
     _credential_checks(gateway_env, checks)
-
-    session_ok = _regular_file(session_file)
-    checks.append(Check(
-        "product_session",
-        session_ok,
-        "present" if session_ok else f"missing: {session_file}",
-    ))
 
     if expect_listening:
         listening = False
