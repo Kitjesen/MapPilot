@@ -718,3 +718,106 @@ def test_plugin_lidar_reports_malformed_native_state(monkeypatch: pytest.MonkeyP
 
     with pytest.raises(RuntimeError, match=r"invalid MuJoCo LiDAR state.*lidar_mid360"):
         read_plugin_lidar(model, data)
+
+
+# Optimized self-occlusion culling must match unculled single-thread mj_multiRay bit-for-bit on thunderv4.
+@pytest.mark.parametrize(
+    ("body_name", "site_name"),
+    [("base_link", "lidar_site"), ("lidar1_link", "lidar1_link_site")],
+)
+def test_self_occlusion_thunderv4_parity(
+    body_name: str,
+    site_name: str,
+) -> None:
+    mujoco = pytest.importorskip("mujoco")
+    pytest.importorskip("mujoco_lidar")
+    from sim.compat.engine.mujoco.lidar import ROBOT_VISUAL_GEOM_GROUP
+
+    from drivers.sim.mujoco.runtime import build_engine
+
+    engine = build_engine(
+        world=ROOT / "sim/packages/worlds/open_field/1.1.0/physics/open_field.xml",
+        robot_xml=ROOT / "sim/packages/robots/doso/thunder_v4/mjcf/thunderv4.xml",
+        drive_mode="kinematic",
+        start=[0.0, 0.0, 0.0],
+        start_orientation_wxyz=[1.0, 0.0, 0.0, 0.0],
+        initial_keyframe="v4_nominal_stand",
+        mujoco_memory="",
+        base_body_name="base_link",
+        lidar_body_name=body_name,
+        lidar_site_name=site_name,
+        physics_timestep_s=0.001,
+        mid360_pattern=MID360_PATTERN,
+        mid360_samples_per_frame=20_000,
+        lidar_backend="mujoco_lidar",
+        mujoco_lidar_backend="cpu",
+        require_product_lidar_backend=True,
+    )
+    try:
+        lidar = engine._lidar
+        assert lidar is not None
+        theta, phi = lidar._next_pattern_angles(20_000)
+        distances = np.asarray(
+            lidar._mujoco_lidar.trace_rays(lidar._data, theta, phi, site_name=site_name),
+            dtype=np.float32,
+        )
+        hit_local = np.asarray(lidar._mujoco_lidar.get_hit_points(), dtype=np.float32)
+        valid = (
+            np.isfinite(hit_local).all(axis=1)
+            & np.isfinite(distances)
+            & (distances >= float(lidar._config.range_min))
+            & (distances <= float(lidar._config.range_max))
+        )
+        rot = np.asarray(lidar._mujoco_lidar.sensor_rotation, dtype=np.float32)
+        pos = np.asarray(lidar._mujoco_lidar.sensor_position, dtype=np.float32)
+        pts = (pos + hit_local[valid] @ rot.T).astype(np.float32, copy=False)
+
+        # Direct unculled single-thread mj_multiRay reference.
+        origin = lidar._sensor_origin().astype(np.float64)
+        vecs = pts.astype(np.float64) - origin
+        rngs = np.linalg.norm(vecs, axis=1)
+        dirs = np.ascontiguousarray(vecs / rngs[:, None])
+        ref_gids = np.full(len(pts), -1, dtype=np.int32)
+        ref_dists = np.full(len(pts), -1.0, dtype=np.float64)
+        og = np.zeros(6, dtype=np.uint8)
+        og[ROBOT_VISUAL_GEOM_GROUP] = 1
+        mujoco.mj_multiRay(
+            lidar._model, lidar._data, origin, dirs.ravel(), og,
+            True, -1, ref_gids, ref_dists, None, len(pts), float(lidar._config.range_max),
+        )
+        hits = ref_gids >= 0
+        robot_hits = np.zeros(len(pts), dtype=bool)
+        robot_hits[hits] = lidar._optical_robot_geoms[ref_gids[hits]]
+        ref_shadowed = robot_hits & (ref_dists >= 0.0) & (ref_dists <= rngs + 1e-6)
+        ref_pts = pts[~ref_shadowed]
+
+        lidar._self_shadowed_points = 0
+        got_pts = lidar._filter_self_occluded(pts)
+
+        np.testing.assert_array_equal(got_pts, ref_pts)
+        assert lidar._self_shadowed_points == int(np.count_nonzero(ref_shadowed))
+        lidar.close()
+        assert lidar._ray_pool is None
+    finally:
+        engine.close()
+
+
+# Ray-AABB slab test handles parallel rays on slab faces, reversed rays, and short ranges.
+def test_ray_aabb_boundary_cases() -> None:
+    origin = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    box_min = np.array([1.0, -1.0, 0.0], dtype=np.float64)
+    box_max = np.array([2.0, 1.0, 1.0], dtype=np.float64)
+    dirs = np.array(
+        [
+            [1.0, 0.0, 0.0],   # hits face x=1, on boundary z=0 (dir_z == 0)
+            [-1.0, 0.0, 0.0],  # opposite direction
+            [0.0, 1.0, 0.0],   # parallel to x slab, outside x in [1, 2]
+            [1.0, 0.0, 0.0],   # stops before x=1 (range=0.5)
+        ],
+        dtype=np.float64,
+    )
+    ranges = np.array([5.0, 5.0, 5.0, 0.5], dtype=np.float64)
+
+    cand = MuJoCoLidar._ray_aabb_candidates(origin, dirs, ranges, box_min, box_max, 10.0)
+
+    np.testing.assert_array_equal(cand, [True, False, False, False])

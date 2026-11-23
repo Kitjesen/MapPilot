@@ -13,6 +13,10 @@ from __future__ import annotations
 
 import importlib.metadata
 import math
+import os
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +67,12 @@ def _load_official_mujoco_lidar_wrapper() -> type:
     return mujoco_lidar.MjLidarWrapper
 
 
+_SELF_OCCLUSION_AABB_MARGIN_M = 1e-4
+_SELF_OCCLUSION_CUTOFF_MARGIN_M = 1e-2
+_SELF_OCCLUSION_THREAD_THRESHOLD = 512
+_SELF_OCCLUSION_MAX_WORKERS = 8
+
+
 class MuJoCoLidar:
     """MuJoCo LiDAR sensor wrapper returning world-frame XYZI point clouds."""
 
@@ -83,6 +93,8 @@ class MuJoCoLidar:
         self._optical_robot_geoms = np.zeros(int(model.ngeom), dtype=bool)
         self._sensor_housing_geoms: tuple[int, ...] = ()
         self._self_shadowed_points = 0
+        self._ray_pool: ThreadPoolExecutor | None = None
+        self._ray_pool_finalizer: weakref.finalize | None = None
 
         self._geomgroup = self._geomgroup_from_config(config)
         requested = self._normalize_backend(config.backend)
@@ -581,6 +593,82 @@ class MuJoCoLidar:
         pts = pos + hit_local[valid] @ rot.T
         return self._filter_self_occluded(pts.astype(np.float32, copy=False))
 
+    def _get_ray_pool(self) -> ThreadPoolExecutor | None:
+        pool = getattr(self, "_ray_pool", None)
+        if pool is not None:
+            return pool
+        max_workers = min(_SELF_OCCLUSION_MAX_WORKERS, os.cpu_count() or 1)
+        if max_workers <= 1:
+            return None
+        pool = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="mujoco_lidar_occ",
+        )
+        self._ray_pool = pool
+        self._ray_pool_finalizer = weakref.finalize(self, pool.shutdown, wait=False)
+        return pool
+
+    def close(self) -> None:
+        """Release worker threads owned by self-occlusion filtering."""
+
+        finalizer = getattr(self, "_ray_pool_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
+            self._ray_pool_finalizer = None
+        pool = getattr(self, "_ray_pool", None)
+        if pool is not None:
+            self._ray_pool = None
+            pool.shutdown(wait=True)
+
+    def _optical_union_aabb(
+        self, opt_ids: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return world-space union AABB enclosing all eligible optical robot geoms."""
+
+        aabb = self._model.geom_aabb[opt_ids]
+        centers = aabb[:, :3]
+        halfs = aabb[:, 3:]
+        if not np.all(np.isfinite(aabb)) or np.any(halfs < 0.0):
+            return None
+        xpos = self._data.geom_xpos[opt_ids]
+        xmat = self._data.geom_xmat[opt_ids].reshape(-1, 3, 3)
+        world_centers = xpos + np.einsum("gij,gj->gi", xmat, centers)
+        world_halfs = (
+            np.einsum("gij,gj->gi", np.abs(xmat), halfs) + _SELF_OCCLUSION_AABB_MARGIN_M
+        )
+        union_min = (world_centers - world_halfs).min(axis=0)
+        union_max = (world_centers + world_halfs).max(axis=0)
+        if not (np.all(np.isfinite(union_min)) and np.all(np.isfinite(union_max))):
+            return None
+        return union_min, union_max
+
+    @staticmethod
+    def _ray_aabb_candidates(
+        origin: np.ndarray,
+        dirs: np.ndarray,
+        ranges: np.ndarray,
+        box_min: np.ndarray,
+        box_max: np.ndarray,
+        cutoff: float,
+    ) -> np.ndarray:
+        """Vectorized ray-AABB slab test with safe parallel-ray and boundary tolerances."""
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            inv_d = 1.0 / dirs
+            t0 = (box_min - origin) * inv_d
+            t1 = (box_max - origin) * inv_d
+        tmin = np.minimum(t0, t1)
+        tmax = np.maximum(t0, t1)
+        zero_d = dirs == 0.0
+        if np.any(zero_d):
+            inside = (origin >= box_min) & (origin <= box_max)
+            tmin = np.where(zero_d, np.where(inside, -np.inf, np.inf), tmin)
+            tmax = np.where(zero_d, np.where(inside, np.inf, -np.inf), tmax)
+        t_enter = np.max(tmin, axis=1)
+        t_exit = np.min(tmax, axis=1)
+        t_limit = np.minimum(ranges + 1e-5, cutoff)
+        return (t_exit >= -1e-6) & (t_enter <= t_exit + 1e-9) & (t_enter <= t_limit)
+
     def _filter_self_occluded(self, points: np.ndarray) -> np.ndarray:
         """Discard environment returns whose ray first meets the robot."""
 
@@ -597,21 +685,94 @@ class MuJoCoLidar:
         points = points[valid]
         ranges = ranges[valid]
         vectors = np.ascontiguousarray(vectors[valid] / ranges[:, None])
-        geom_ids = np.full(len(points), -1, dtype=np.int32)
-        distances = np.full(len(points), -1.0, dtype=np.float64)
+
+        # Only geoms mapped into ROBOT_VISUAL_GEOM_GROUP (after MuJoCo's [0, 5] clamp)
+        # and marked in _optical_robot_geoms can shadow a return.
+        clamped_groups = np.clip(self._model.geom_group, 0, 5)
+        opt_ids = np.flatnonzero(
+            self._optical_robot_geoms & (clamped_groups == ROBOT_VISUAL_GEOM_GROUP)
+        )
+        if len(opt_ids) == 0:
+            return points
+
+        range_max = float(self._config.range_max)
+        cutoff = range_max
+        cand_idx: np.ndarray | None = None
+        bounds = self._optical_union_aabb(opt_ids)
+        if bounds is not None:
+            union_min, union_max = bounds
+            max_corner_dist = float(
+                np.linalg.norm(
+                    np.maximum(np.abs(union_min - origin), np.abs(union_max - origin))
+                )
+            )
+            if math.isfinite(max_corner_dist):
+                cutoff = min(range_max, max_corner_dist + _SELF_OCCLUSION_CUTOFF_MARGIN_M)
+            if not np.all((origin >= union_min) & (origin <= union_max)):
+                cand_idx = np.flatnonzero(
+                    self._ray_aabb_candidates(
+                        origin, vectors, ranges, union_min, union_max, cutoff
+                    )
+                )
+                if len(cand_idx) == 0:
+                    return points
+
+        if cand_idx is None:
+            cand_dirs = vectors
+            cand_ranges = ranges
+            n_cand = len(points)
+        else:
+            cand_dirs = np.ascontiguousarray(vectors[cand_idx])
+            cand_ranges = ranges[cand_idx]
+            n_cand = len(cand_idx)
+
+        geom_ids = np.full(n_cand, -1, dtype=np.int32)
+        distances = np.full(n_cand, -1.0, dtype=np.float64)
         optical_groups = np.zeros(6, dtype=np.uint8)
         optical_groups[ROBOT_VISUAL_GEOM_GROUP] = 1
-        mujoco.mj_multiRay(
-            self._model, self._data, origin, vectors.ravel(), optical_groups,
-            True, -1, geom_ids, distances, None, len(points), float(self._config.range_max),
-        )
+
+        pool = self._get_ray_pool() if n_cand >= _SELF_OCCLUSION_THREAD_THRESHOLD else None
+        if pool is not None:
+            n_workers = getattr(pool, "_max_workers", _SELF_OCCLUSION_MAX_WORKERS)
+            n_chunks = min(
+                n_workers * 4,
+                max(2, (n_cand + _SELF_OCCLUSION_THREAD_THRESHOLD - 1) // _SELF_OCCLUSION_THREAD_THRESHOLD),
+            )
+            model = self._model
+            data = self._data
+
+            def _cast_slice(start: int, end: int) -> None:
+                mujoco.mj_multiRay(
+                    model, data, origin, cand_dirs[start:end].ravel(), optical_groups,
+                    True, -1, geom_ids[start:end], distances[start:end], None, end - start, cutoff,
+                )
+
+            futures = [
+                pool.submit(_cast_slice, (i * n_cand) // n_chunks, ((i + 1) * n_cand) // n_chunks)
+                for i in range(n_chunks)
+                if ((i + 1) * n_cand) // n_chunks > (i * n_cand) // n_chunks
+            ]
+            # Wait for every worker before returning or raising so no thread touches MjData after exit.
+            wait_futures(futures)
+            for fut in futures:
+                fut.result()
+        else:
+            mujoco.mj_multiRay(
+                self._model, self._data, origin, cand_dirs.ravel(), optical_groups,
+                True, -1, geom_ids, distances, None, n_cand, cutoff,
+            )
+
         # Hits nearer than range_min still occlude; they must not expose the
         # environment behind a leg or a nearby mounting bracket.
         hits = geom_ids >= 0
-        robot_hits = np.zeros(len(points), dtype=bool)
+        robot_hits = np.zeros(n_cand, dtype=bool)
         robot_hits[hits] = self._optical_robot_geoms[geom_ids[hits]]
-        shadowed = robot_hits & (distances >= 0.0) & (distances <= ranges + 1e-6)
-        self._self_shadowed_points += int(np.count_nonzero(shadowed))
+        cand_shadowed = robot_hits & (distances >= 0.0) & (distances <= cand_ranges + 1e-6)
+        self._self_shadowed_points += int(np.count_nonzero(cand_shadowed))
+        if cand_idx is None:
+            return points[~cand_shadowed]
+        shadowed = np.zeros(len(points), dtype=bool)
+        shadowed[cand_idx] = cand_shadowed
         return points[~shadowed]
 
     def _scan_plugin(self) -> np.ndarray:
