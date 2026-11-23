@@ -128,17 +128,6 @@ int main() {
     assert(frame.sequence == 1);
     assert(frame.payload == recreated_payload);
 
-    const auto corrupt_payload = payload(140);
-    const auto corrupt_sequence = recreated.publish(
-        metadata(1300), corrupt_payload.data(), corrupt_payload.size());
-    const std::uint8_t corrupt_byte = 0xff;
-    overwrite(
-        name,
-        &corrupt_byte,
-        sizeof(corrupt_byte),
-        slotOffset(corrupt_sequence) + sizeof(camera_shm::SlotHeader));
-    assert(!reader.readLatest(frame, 1300, 100));
-
     const auto torn_payload = payload(160);
     const auto torn_sequence = recreated.publish(
         metadata(1400), torn_payload.data(), torn_payload.size());

@@ -23,7 +23,7 @@ for import_path in (ROOT, SRC):
         sys.path.insert(0, import_path_text)
 
 from lingtu.control import ProductControl  # noqa: E402
-from runtime.algorithm_gates import (  # noqa: E402
+from sim.diagnostics.algorithm_gates import (  # noqa: E402
     DIMOS_BENCHMARK_REQUIRED_GATES,
     G4_SERVER_FULL_SIM_REQUIRED_GATES,
     INSPECTION_MVP_REQUIRED_GATES,

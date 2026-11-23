@@ -45,6 +45,7 @@ export function BotStudio({ profile, state, permission, locked, onSave, onClose 
       try { if (onSave(draft, mode)) onClose(); else setError('保存失败，请重试') }
       catch (reason) { setError(reason instanceof Error ? reason.message : '保存失败') }
     }}>
+      <div className={styles.scrollBody}>
       <section className={styles.preview} aria-label="Bot 预览">
         <button type="button" className={styles.stage} aria-label="和 Bot 打招呼" title="移动鼠标看向你，点击或按回车打招呼"
           onPointerMove={event => {
@@ -58,7 +59,7 @@ export function BotStudio({ profile, state, permission, locked, onSave, onClose 
       </section>
       <section className={styles.settings} aria-label="Bot 外观设置">
         <label className={styles.nameField}>
-          <input aria-label="Bot 名字" placeholder="给 Bot 起个名字" maxLength={32} required value={draft.name} disabled={locked}
+          <input name="bot-name" aria-label="Bot 名字" placeholder="给 Bot 起个名字" maxLength={32} required value={draft.name} disabled={locked}
             onChange={event => setDraft({ ...draft, name: event.target.value })} />
         </label>
         <fieldset className={styles.shapeField} disabled={locked} aria-label="形象库">
@@ -75,10 +76,29 @@ export function BotStudio({ profile, state, permission, locked, onSave, onClose 
           <div className={styles.sectionHeading}><strong>颜色</strong></div>
           <div className={styles.colors}>{colorRows.map((row, rowIndex) => <div className={styles.colorRow} key={rowIndex}>{row.map(color => <button key={color} type="button" data-color={color} style={{ backgroundColor: BOT_COLORS[color].fill }} aria-label={BOT_COLORS[color].label} title={BOT_COLORS[color].label} aria-pressed={draft.color === color} onClick={() => setDraft({ ...draft, color })} />)}</div>)}</div>
         </fieldset>
+        <label className={styles.field}>
+          <span className={styles.sectionHeading}><strong>角色定位</strong></span>
+          <input type="text" name="bot-role" aria-label="角色定位" placeholder="例如：现场巡检、地图导航、设备维护" maxLength={80}
+            value={draft.role ?? ''} disabled={locked}
+            onChange={event => setDraft({ ...draft, role: event.target.value })} />
+        </label>
+        <label className={styles.field}>
+          <span className={styles.sectionHeading}>
+            <strong>角色说明 / 提示词</strong>
+            <small className={styles.counter} aria-live="off">{(draft.instructions ?? '').length} / 1600</small>
+          </span>
+          <textarea name="bot-instructions" aria-label="角色说明 / 提示词" placeholder="说明 Bot 的职责、回复风格和注意事项，将作为系统提示词随每轮对话发送…"
+            rows={3} maxLength={1600} value={draft.instructions ?? ''} disabled={locked}
+            onChange={event => setDraft({ ...draft, instructions: event.target.value })} />
+        </label>
         {error && <p className={styles.error} role="alert">{error}</p>}
-        <footer><button type="button" onClick={onClose}>取消</button><button className={styles.save} type="submit" disabled={locked}>保存</button></footer>
-        {locked && <span className={styles.note}>本轮结束后可修改</span>}
       </section>
+      </div>
+      <footer className={styles.footer}>
+        {locked && <span className={styles.note}>本轮结束后可修改</span>}
+        <button type="button" onClick={onClose}>取消</button>
+        <button className={styles.save} type="submit" disabled={locked}>保存</button>
+      </footer>
     </form>
   </ModalShell>
 }

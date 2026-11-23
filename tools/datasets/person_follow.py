@@ -316,7 +316,7 @@ def _create_chat(args: argparse.Namespace) -> tuple[Any, dict[str, Any]]:
 
         model = args.model
         if not model and args.backend.strip().lower() in {"kimi", "moonshot"}:
-            model = "kimi-k3"
+            model = "kimi-k2.5"
         module = LLMModule(
             backend=args.backend,
             model=model,

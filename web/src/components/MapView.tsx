@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { ArrowLeft, Ban, BoxSelect, BrushCleaning, Layers, MapPin, Navigation, Pencil, RefreshCw, Save, X } from 'lucide-react'
+import { ArrowLeft, Ban, BoxSelect, BrushCleaning, Compass, Layers, MapPin, Navigation, Pencil, PlusCircle, RefreshCw, Save, X } from 'lucide-react'
 import { useMapSettings } from '../hooks/useMapSettings.ts'
 import type { MapInfo, SessionEvent, ToastKind } from '../types'
 import * as api from '../services/api'
@@ -14,12 +14,13 @@ import { mapLibraryEntries, mapLibraryStatus } from '../services/mapSavePresenta
 import type { Locale } from '../i18n'
 import { isObservationMode } from '../services/observationMode.ts'
 import { parseInitialPose, type InitialPoseInput, type LocalizationInitialPose } from '../services/localizationInitialPose.ts'
-import { mapEditNameError } from '../services/mapEdit.ts'
 import styles from './MapView.module.css'
 
 interface MapViewProps {
   initialSelectedMap: string | null
   onUseMap: (name: string, initialPose?: LocalizationInitialPose) => void
+  onResumeMap?: (name: string, initialPose?: LocalizationInitialPose) => void
+  onExploreMap?: (name: string, initialPose?: LocalizationInitialPose) => void
   productSwitchAllowed: boolean
   productSwitchReason: string
   onReturnLive: () => void
@@ -34,6 +35,8 @@ interface MapViewProps {
 export function MapView({
   initialSelectedMap,
   onUseMap,
+  onResumeMap,
+  onExploreMap,
   productSwitchAllowed,
   productSwitchReason,
   onReturnLive,
@@ -70,12 +73,7 @@ export function MapView({
   // Modal state
   const [saveOpen,   setSaveOpen  ] = useState(false)
   const [autoProcess, setAutoProcess] = useState(true)
-  const [resolution, setResolution] = useState(0.1)
-  const [resolutionCopyOpen, setResolutionCopyOpen] = useState(false)
-  const [resolutionBuild, setResolutionBuild] = useState<{
-    source: string; name: string; options: Record<string, unknown>; state: 'copying' | 'building' | 'ready' | 'failed'; message: string
-  } | null>(null)
-  const [useMapFrom, setUseMapFrom] = useState<string | null>(null)
+  const [useMapTarget, setUseMapTarget] = useState<{ name: string; action: 'nav' | 'map' | 'explore' } | null>(null)
   const [useInitialPose, setUseInitialPose] = useState(false)
   const [initialPose, setInitialPose] = useState<InitialPoseInput>({ x: '0', y: '0', z: '0', yaw: '0' })
   useEffect(() => {
@@ -227,35 +225,6 @@ export function MapView({
     if (await loadMaps()) setPreviewRefresh(value => value + 1)
   }
 
-  const rebuildResolution = async (target: { source: string; name: string; options: Record<string, unknown> }) => {
-    setResolutionBuild({ ...target, state: 'building', message: '正在从保存的原始点云与射线重建导航地图…' })
-    try {
-      const result = await api.buildMapOctomap(target.name, target.options)
-      setResolutionBuild({ ...target, state: 'ready', message: `已生成 ${Number(result.resolution ?? target.options.resolution) * 100} cm 导航地图；使用此地图导航后生效。原图 ${target.source} 已保留。` })
-      hasAutoSelected.current = true
-      setSelectedMap(target.name)
-      await refreshMapsAndPreview()
-    } catch (reason) {
-      setResolutionBuild({ ...target, state: 'failed', message: `${target.name} 的源数据已保存，导航重建失败：${reason instanceof Error ? reason.message : String(reason)}` })
-      await loadMaps()
-    }
-  }
-
-  const createResolutionCopy = async (name: string) => {
-    if (!selectedMap || !selectedInfo?.content_epoch) return
-    setResolutionCopyOpen(false)
-    const target = { source: selectedMap, name, options: { resolution } }
-    setResolutionBuild({ ...target, state: 'copying', message: '正在复制地图源数据与测量射线…' })
-    try {
-      const copied = await api.saveEditedMap({ name: selectedMap, contentEpoch: selectedInfo.content_epoch }, name, [])
-      await rebuildResolution({ ...target, options: { ...copied.build_options, resolution } })
-    } catch (reason) {
-      setResolutionBuild(null)
-      showToast(`副本 ${name} 未确认保存：${reason instanceof Error ? reason.message : String(reason)}`, 'error')
-      await loadMaps()
-    }
-  }
-
   const saves = useMapSaves({
     refreshKey: `${session?.product_session_id ?? ''}:${saveStatus?.state ?? ''}`,
     currentOperationId: saveStatus && 'operation' in saveStatus ? saveStatus.operation?.operation_id : undefined,
@@ -308,7 +277,7 @@ export function MapView({
         <div className={styles.headerActions}>
           <button className={styles.quietButton} disabled={editing} onClick={() => void refreshMapsAndPreview()}
             aria-label="刷新地图" title="重新读取地图"><RefreshCw size={16} /></button>
-          {!observe && !editing && session?.product === 'map' && <button className={styles.primaryButton}
+          {!observe && !editing && (session?.product === 'map' || session?.runtime_mode === 'map' || ((session?.product === 'explore' || session?.runtime_mode === 'explore') && session?.explore_route === 'live')) && <button className={styles.primaryButton}
             onClick={handleSave} disabled={Boolean(saveBlockedReason) || saveStatus?.state === 'saving' || saveStatus?.state === 'pending'}
             title={saveBlockedReason || '保存当前建图并查看整图'}>
             <Save size={16} />{saveStatus?.state === 'saving' ? '保存中…' : '保存地图'}
@@ -316,23 +285,16 @@ export function MapView({
         </div>
       </header>
       {capacityNotice && <div className={styles.saveNotice} role="status">{capacityNotice}</div>}
-      {resolutionBuild && <div className={styles.saveNotice} role="status">
-        <span>{resolutionBuild.message}</span>
-        {resolutionBuild.state === 'failed' && <button className={styles.quietButton}
-          onClick={() => void rebuildResolution(resolutionBuild)}>重试导航重建</button>}
-        {(resolutionBuild.state === 'ready' || resolutionBuild.state === 'failed') && <button className={styles.iconButton}
-          aria-label="关闭导航地图重建提示" onClick={() => setResolutionBuild(null)}><X size={16} /></button>}
-      </div>}
-      <PromptModal open={resolutionCopyOpen} title="生成新分辨率导航地图"
-        message={`将 ${selectedMap ?? ''} 另存并重建为 ${resolution * 100} cm 导航地图。原地图和当前导航不受影响。`}
-        initialValue={`${(selectedMap ?? 'map').slice(0, 88)}-${Math.round(resolution * 100)}cm`}
-        validate={name => mapEditNameError(name, selectedMap ?? '')} confirmLabel="复制并重建"
-        onConfirm={name => void createResolutionCopy(name)} onCancel={() => setResolutionCopyOpen(false)} />
-      <ConfirmModal open={useMapFrom !== null} title="使用此地图导航"
+      <ConfirmModal open={useMapTarget !== null}
+        title={useMapTarget?.action === 'map' ? '基于此图续建图' : useMapTarget?.action === 'explore' ? '基于此图探索' : '使用此地图导航'}
         message={<>
-          <p>{session?.product === 'map'
-          ? '将结束本次建图并加载所选地图。请确认最新补扫已保存；随后在导航页选择目标并预览路线。'
-          : '将停止当前任务并加载所选地图，随后在导航页选择目标并预览路线。'}</p>
+          <p>{useMapTarget?.action === 'map'
+            ? '将加载所选地图并进入在线续建图模式，补扫后可保存为新图或覆盖原图。'
+            : useMapTarget?.action === 'explore'
+            ? '将加载所选地图并进入有图自主探索模式，基于先验占栅格继续覆盖未知区域。'
+            : session?.product === 'map'
+            ? '将结束本次建图并加载所选地图。请确认最新补扫已保存；随后在导航页选择目标并预览路线。'
+            : '将停止当前任务并加载所选地图，随后在导航页选择目标并预览路线。'}</p>
           <label className={styles.poseOption}>
             <input type="checkbox" checked={useInitialPose} onChange={event => setUseInitialPose(event.target.checked)} />
             指定初始位姿
@@ -348,13 +310,18 @@ export function MapView({
             </div>
           </> : <p>优先尝试此地图的上次定位；匹配失败后自动全局搜索。已知当前位置时可指定初值。</p>}
         </>}
-        confirmLabel="切换导航" onCancel={() => setUseMapFrom(null)}
+        confirmLabel={useMapTarget?.action === 'map' ? '开始续建图' : useMapTarget?.action === 'explore' ? '开始探索' : '切换导航'}
+        onCancel={() => setUseMapTarget(null)}
         onConfirm={() => {
           try {
             const pose = useInitialPose ? parseInitialPose(initialPose) : undefined
-            const name = useMapFrom
-            if (name) onUseMap(name, pose)
-            setUseMapFrom(null)
+            const target = useMapTarget
+            if (target) {
+              if (target.action === 'map') onResumeMap?.(target.name, pose)
+              else if (target.action === 'explore') onExploreMap?.(target.name, pose)
+              else onUseMap(target.name, pose)
+            }
+            setUseMapTarget(null)
           } catch (cause) { showToast(cause instanceof Error ? cause.message : String(cause), 'error') }
         }} />
       {saveStatus && !['archived', 'saved'].includes(saveStatus.state) && <div
@@ -393,21 +360,7 @@ export function MapView({
                     {selectedNavigationMap && <p>{selectedStatus.detail}</p>}
                     {selectedInfo && <dl className={styles.snapshotArtifacts}>
                       <div><dt>保存点云</dt><dd>{selectedInfo.has_pcd ? '已保存' : '缺失'}</dd></div>
-                      <div><dt>规划地图</dt><dd data-missing={!selectedInfo.has_octomap}>{selectedInfo.has_octomap ? '已保存' : '缺失'}</dd></div>
                     </dl>}
-                    {!observe && !editing && selectedInfo?.has_pcd && selectedInfo.content_epoch && <>
-                      <label className={styles.resolutionOption}>全局导航地图分辨率
-                        <select aria-label="全局导航地图分辨率" value={resolution} onChange={event => setResolution(Number(event.target.value))}>
-                          <option value={0.05}>5 cm</option>
-                          <option value={0.06}>6 cm</option>
-                          <option value={0.1}>10 cm</option>
-                          <option value={0.2}>20 cm</option>
-                        </select>
-                      </label>
-                      <button className={styles.quietButton} disabled={resolutionBuild?.state === 'copying' || resolutionBuild?.state === 'building'}
-                        onClick={() => setResolutionCopyOpen(true)}>另存为此分辨率导航地图</button>
-                      <p>重建全局规划实际读取的地图，实时局部避障保持原有精度。原图保留，生成后需使用新地图导航。</p>
-                    </>}
                     {!!selectedInfo?.activation_blockers?.length && <details>
                       <summary>服务原因</summary>
                       {selectedInfo.activation_blockers.map(blocker => <p key={blocker}>{blocker}</p>)}
@@ -420,8 +373,20 @@ export function MapView({
                 </details>}
                 {!observe && !editing && selectedMap && selectedInfo && mapIsActivationReady(selectedInfo) && !selectedNavigationMap && (
                   <button className={styles.primaryButton} disabled={!productSwitchAllowed}
-                    title={productSwitchReason || '加载这张地图并切换导航'} onClick={() => setUseMapFrom(selectedMap)}>
+                    title={productSwitchReason || '加载这张地图并切换导航'} onClick={() => setUseMapTarget({ name: selectedMap, action: 'nav' })}>
                     <Navigation size={16} />使用此地图导航
+                  </button>
+                )}
+                {!observe && !editing && selectedMap && selectedInfo?.has_pcd && onResumeMap && (
+                  <button className={styles.quietButton} disabled={!productSwitchAllowed}
+                    title={productSwitchReason || '基于此图继续建图补扫'} onClick={() => setUseMapTarget({ name: selectedMap, action: 'map' })}>
+                    <PlusCircle size={16} />续建图
+                  </button>
+                )}
+                {!observe && !editing && selectedMap && selectedInfo && mapIsActivationReady(selectedInfo) && onExploreMap && (
+                  <button className={styles.quietButton} disabled={!productSwitchAllowed}
+                    title={productSwitchReason || '加载此图并进入自主探索'} onClick={() => setUseMapTarget({ name: selectedMap, action: 'explore' })}>
+                    <Compass size={16} />基于此图探索
                   </button>
                 )}
                 {!observe && !editing && selectedNavigationMap && <button className={styles.primaryButton}

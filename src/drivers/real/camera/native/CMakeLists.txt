@@ -39,6 +39,9 @@ target_compile_options(lingtu_camera_dds PRIVATE
   -Wall
   -Wextra
   -Wpedantic)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64)$")
+  target_compile_options(lingtu_camera_dds PRIVATE -march=armv8-a+crc)
+endif()
 
 install(TARGETS lingtu_camera_dds
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

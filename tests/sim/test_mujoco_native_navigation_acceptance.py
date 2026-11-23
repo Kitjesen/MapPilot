@@ -74,7 +74,8 @@ def test_stair_manifest_uses_unified_policy():
     assert all(profile["artifact"] == policy["artifact"]
                and profile["manifest"] == policy["manifest"]
                for profile in policy["profiles"].values())
-    assert all(not leg.get("profile_sequence") for leg in manifest["goals"])
+    assert manifest["goals"][0]["profile_sequence"] == ["stairs_up", "restore"]
+    assert manifest["goals"][1]["profile_sequence"] == ["stairs_down", "restore"]
 
 
 def test_stair_height_without_profile_sequence():
@@ -85,6 +86,32 @@ def test_stair_height_without_profile_sequence():
     assert result["blockers"] == ["goal_height_error"]
     samples[0]["live"]["position_m"][2] = 1.155
     assert not acceptance._stair_leg_evidence(leg, samples, {}, "t", "v39.onnx", limits)["blockers"]
+
+
+def test_multifloor_fixture_writes_real_stair_poi_records(tmp_path):
+    count = saved_map_plan_gate._write_multifloor_stair_annotations(
+        tmp_path, "multifloor_stack_3", 123
+    )
+    assert count == 2
+    rows = (tmp_path / "pois.tsv").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 2
+    for row in rows:
+        fields = row.split("\t")
+        assert len(fields) == 8
+        assert fields[0].startswith("stair:multifloor_l")
+        tags = json.loads(fields[7])
+        stair = tags["stair"]
+        assert tags["schema_version"] == "lingtu.stair.v1"
+        assert stair["content_epoch"] == 123
+        assert stair["geometry"]["recognized"] is True
+        assert len(stair["geometry"]["surfaces"]) == 19
+        assert stair["geometry"]["surfaces"][0]["s_min"] == pytest.approx(-1.44)
+        assert stair["geometry"]["surfaces"][-1]["s_max"] == pytest.approx(
+            saved_map_plan_gate._multifloor_run_length(
+                saved_map_plan_gate.stair_scene_profile("multifloor_stack_3")
+            )
+            + 1.44
+        )
 
 
 def test_dynamic_pedestrian_is_physical_visible_and_moves_in_sim_time(tmp_path):
@@ -142,6 +169,9 @@ def test_dynamic_pedestrian_is_physical_visible_and_moves_in_sim_time(tmp_path):
     ("floor_level_2", "FR_foot", "FR_wheel"),
     ("fw_r2_site_paving_1", "FR_foot", "FR_wheel"),
     ("road_spine", "FR_foot", "FR_wheel"),
+    ("ramp", "FR_foot", "FR_wheel"),
+    ("west_ramp", "FR_foot", "FR_wheel"),
+    ("site_ramp_01", "FR_foot", "FR_wheel"),
     ("ground", "base_link", "front_support"),
     ("ground", "base_link", "rear_support"),
 ])
@@ -356,6 +386,90 @@ def test_physical_contact_detects_body_ground_and_foot_riser(surface, body, posi
     )
 
 
+@pytest.mark.parametrize(("surface", "normal_z"), [
+    ("step_01", 0.336),
+    ("step_12", 0.448),
+])
+def test_step_top_edge_wheel_rollover_is_support_without_disagreement(
+    monkeypatch, surface, normal_z,
+):
+    from sim.scripts.mujoco.formal_feeder import _PhysicalMotionEvidence
+
+    normal_x = -math.sqrt(1.0 - normal_z * normal_z)
+    model, data, _, _ = _recorded_box_contact(
+        monkeypatch,
+        point=(-1.0 + 1e-4, 0.0, -1e-4),
+        robot_center=(-1.05, 0.0, 0.06),
+        normal=(normal_x, 0.0, normal_z),
+        surface=surface,
+        body="FR_foot",
+    )
+    data.contact[0].dist = -0.002
+    evidence = _PhysicalMotionEvidence()
+    evidence.observe_contacts(model, data)
+    assert evidence.entity_contact_steps == 0
+    assert evidence.support_normal_disagreements == 0
+    assert evidence.first_contact is None
+
+
+@pytest.mark.parametrize(("surface", "point", "robot_center", "normal", "body"), [
+    # Head-on riser strike on step_stack_l1_01 (mid-riser, normal_z ~= 0, wheel below top).
+    ("step_stack_l1_01", (-1.0, 0.0, -0.025), (-1.08, 0.0, -0.025), (-1.0, 0.0, 0.0), "FR_foot"),
+    # Top-front edge strike with horizontal normal (normal_z ~= 0, wheel below top).
+    ("step_stack_l1_01", (-1.0 + 1e-4, 0.0, -1e-4), (-1.08, 0.0, -0.01), (-1.0, 0.0, 0.0), "FR_foot"),
+    # Edge contact with wheel center below step top plane fails condition (c).
+    ("step_01", (-1.0 + 1e-4, 0.0, -1e-4), (-1.05, 0.0, -0.005), (-0.894, 0.0, 0.448), "FR_foot"),
+    # Edge contact with normal_z <= 0.20 or downward normal fails condition (d).
+    ("step_01", (-1.0 + 1e-4, 0.0, -1e-4), (-1.05, 0.0, 0.06), (-0.98, 0.0, 0.20), "FR_foot"),
+    ("step_01", (-1.0 + 1e-4, 0.0, -1e-4), (-1.05, 0.0, 0.06), (0.0, 0.0, -0.448), "FR_foot"),
+    # Non-support body parts (calf / base_link) remain collisions on step edges and ramps.
+    ("step_01", (-1.0 + 1e-4, 0.0, -1e-4), (-1.05, 0.0, 0.06), (-0.894, 0.0, 0.448), "FR_calf"),
+    ("ramp", (3.0, 0.0, 0.0), (3.0, 0.0, 0.1), (0.0, 0.0, 1.0), "base_link"),
+    # Non-step box edges keep the strict normal_z > 0.5 rule.
+    ("floor", (-1.0 + 1e-4, 0.0, -1e-4), (-1.05, 0.0, 0.06), (-0.894, 0.0, 0.448), "FR_foot"),
+])
+def test_step_edge_and_riser_negative_contacts_remain_collisions(
+    monkeypatch, surface, point, robot_center, normal, body,
+):
+    from sim.scripts.mujoco.formal_feeder import _PhysicalMotionEvidence
+
+    model, data, _, _ = _recorded_box_contact(
+        monkeypatch,
+        point=point,
+        robot_center=robot_center,
+        normal=normal,
+        surface=surface,
+        body=body,
+    )
+    data.contact[0].dist = -0.002
+    evidence = _PhysicalMotionEvidence()
+    evidence.observe_contacts(model, data)
+    assert evidence.entity_contact_steps == 1
+    assert evidence.first_contact_geom == surface
+
+
+def test_nav_3d_course_ramp_slopes_upward_from_ground_to_raised_landing():
+    import mujoco
+
+    model = mujoco.MjModel.from_xml_path(
+        str(ROOT / "sim/packages/worlds/nav_3d_course/physics/nav_3d_course.xml")
+    )
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    ramp_id = model.geom("ramp").id
+    pos = data.geom_xpos[ramp_id]
+    rot = data.geom_xmat[ramp_id].reshape(3, 3)
+    sx, _, sz = model.geom_size[ramp_id]
+    west_top = pos + rot @ np.array([-sx, 0.0, sz])
+    east_top = pos + rot @ np.array([sx, 0.0, sz])
+    landing_id = model.geom("raised_landing").id
+    landing_top_z = float(data.geom_xpos[landing_id][2] + model.geom_size[landing_id][2])
+    assert west_top[0] == pytest.approx(15.7, abs=0.02)
+    assert east_top[0] == pytest.approx(19.3, abs=0.02)
+    assert west_top[2] == pytest.approx(0.0, abs=0.005)
+    assert east_top[2] == pytest.approx(landing_top_z, abs=0.005)
+
+
 def test_dynamic_acceptance_requires_actual_sensed_encounter_and_resumed_motion(tmp_path):
     manifest = {"dynamic_obstacle": {"enabled": True}, "start": [0, 0], "goal": [0, 4]}
     report = {"mocap_motion": {"motion_started": True, "motion_completed": True}}
@@ -376,7 +490,35 @@ def test_dynamic_acceptance_requires_actual_sensed_encounter_and_resumed_motion(
 
     assert evaluate()["blockers"] == []
     assert evaluate()["avoidance"] == "obstacle_stop"
-    rows[1]["local_diagnostics"]["final_safety"]["stopped"] = False
+    # Planner-owned local_blocked* zero commands leave final_safety.stopped=False.
+    rows[1]["local_diagnostics"] = {
+        "near_field_stop": False,
+        "reason": "local_blocked_replan",
+        "final_safety": {"stopped": False, "reason": "zero_command"},
+    }
+    assert evaluate()["blockers"] == []
+    assert evaluate()["avoidance"] == "obstacle_stop"
+    # SCAN predictive yield holds zero velocity while prediction_count > 0.
+    rows[1]["cmd"] = [0.0, 0.0, 0.0]
+    rows[1]["local_diagnostics"] = {
+        "near_field_stop": False,
+        "prediction_count": 1,
+        "reason": "spline_control_ready",
+        "final_safety": {"stopped": False, "reason": "accepted"},
+    }
+    assert evaluate()["blockers"] == []
+    assert evaluate()["avoidance"] == "obstacle_stop"
+    rows[1]["cmd"] = [0.5, 0.0, 0.0]
+    assert "dynamic_obstacle_avoidance_not_observed" in evaluate()["blockers"]
+    rows[1]["cmd"] = [0.0, 0.0, 0.0]
+    # Unrelated zero-speed rows without an obstacle stop reason must not pass.
+    rows[1]["local_diagnostics"] = {
+        "near_field_stop": False,
+        "reason": "following",
+        "final_safety": {"stopped": False, "reason": "zero_command"},
+    }
+    assert "dynamic_obstacle_avoidance_not_observed" in evaluate()["blockers"]
+    rows[1]["local_diagnostics"] = {"final_safety": {"stopped": False, "reason": "brake_blocked"}}
     rows[1]["x"] = 0.4
     rows[1]["odom_prior_velocity"]["velocity_mps"] = [.1, .3, 0]
     assert "dynamic_obstacle_avoidance_not_observed" in evaluate()["blockers"]
@@ -783,6 +925,7 @@ def test_asset_builder_locks_support_dilation(monkeypatch, tmp_path):
         "run_gate",
         lambda args: {
             "support_dilation_cells": args.support_dilation_cells,
+            "build_timeout": args.build_timeout,
             "lidar_body_name": args.lidar_body_name,
             "lidar_site_name": args.lidar_site_name,
         },
@@ -793,11 +936,13 @@ def test_asset_builder_locks_support_dilation(monkeypatch, tmp_path):
             "scene_preset": "multifloor_stack_3",
             "map_source": "mujoco_lidar",
             "support_dilation_cells": 2,
+            "build_timeout_s": 180.0,
         },
         tmp_path,
     )
 
     assert result["support_dilation_cells"] == 2
+    assert result["build_timeout"] == pytest.approx(180.0)
     assert result["lidar_body_name"] == "lidar1_link"
     assert result["lidar_site_name"] == "lidar1_link_site"
 
@@ -808,7 +953,7 @@ def test_multifloor_global_guide_uses_stair_compatible_support_model():
     )
     constraints = manifest["planner_constraints"]
 
-    assert manifest["start"] == [7.0, -0.8, 0.55, 3.141592653589793]
+    assert manifest["start"] == [7.0, -0.8, 0.46, 3.141592653589793]
     # navd derives the global body from the SCAN collision cylinder.
     assert "robot_radius_m" not in constraints
     assert constraints["direct_support_only"] is False
@@ -1353,6 +1498,42 @@ def test_scan_safety_contract_uses_map_collision_instead_of_raw_cloud() -> None:
 
     assert "stale_fail_safe_contract_missing:require_cloud" not in blockers
     assert "stale_fail_safe_contract_missing:map_collision" not in blockers
+    assert "terrain_cost_not_enabled" not in blockers
+    assert "stale_fail_safe_contract_missing:require_traversability" not in blockers
+    # Standalone traversability publication/cloud checks remain enforced when require_traversability=True.
+    assert "registered_cloud_not_consumed_by_traversability" in blockers
+    assert "traversability_not_published" in blockers
+
+
+def test_non_scan_safety_contract_still_requires_nav_traversability_cost() -> None:
+    evidence = acceptance.NativeEvidence(
+        max_registered_clouds=4,
+        max_traversability_published=4,
+        last_nav={
+            "control_mode": "autonomy",
+            "check_obstacle": True,
+            "local_planner": "cmu",
+            "use_traversability_cost": False,
+            "input_gate": {
+                "require_odom": True,
+                "require_localization_health": True,
+                "require_traversability": False,
+            },
+            "local_map": {"collision": {"complete": True, "generation": 1}},
+        },
+    )
+
+    _, blockers, _ = acceptance._evaluate_phase(
+        phase="no_motion",
+        phase_cfg={"publish_cmd_vel": False},
+        thresholds={"require_navigation_safety_contracts": True, "require_traversability": True},
+        evidence=evidence,
+        sensor_report={},
+        goal=[0.0, 0.0, 0.0, 0.0],
+    )
+
+    assert "terrain_cost_not_enabled" in blockers
+    assert "stale_fail_safe_contract_missing:require_traversability" in blockers
 
 
 def test_scan_acceptance_gives_navd_three_whole_cores_and_keeps_support_disjoint() -> None:
@@ -1968,15 +2149,15 @@ def test_native_runtime_requirement_follows_resolved_binary_platform(monkeypatch
 
 
 def test_native_path_argument_matches_worker_platform(monkeypatch, tmp_path):
-    asset = tmp_path / "map" / "octomap.ot"
-    monkeypatch.setattr(acceptance, "_wsl_path", lambda _path: "/mnt/d/map/octomap.ot")
+    asset = tmp_path / "map" / "map.pcd"
+    monkeypatch.setattr(acceptance, "_wsl_path", lambda _path: "/mnt/d/map/map.pcd")
 
     assert acceptance._native_path_arg(
         Path("navd.exe"), asset, platform_name="nt"
     ) == str(asset.resolve())
     assert acceptance._native_path_arg(
         Path("navd"), asset, platform_name="nt"
-    ) == "/mnt/d/map/octomap.ot"
+    ) == "/mnt/d/map/map.pcd"
 
 
 @pytest.mark.skipif(acceptance.os.name != "nt", reason="Windows candidate resolution")
@@ -2160,7 +2341,6 @@ def test_native_runtime_inputs_are_mirrored_to_ext4_artifacts(monkeypatch, tmp_p
     map_dir = source / "map"
     map_dir.mkdir(parents=True)
     (map_dir / "map.pcd").write_bytes(b"map")
-    (map_dir / "octomap.ot").write_bytes(b"octomap")
     (map_dir / "metadata.json").write_text("{}\n", encoding="utf-8")
     library = source / "paths"
     library.mkdir()
@@ -2170,7 +2350,7 @@ def test_native_runtime_inputs_are_mirrored_to_ext4_artifacts(monkeypatch, tmp_p
     paths = {
         "map_dir": map_dir,
         "slam": map_dir / "map.pcd",
-        "planner": map_dir / "octomap.ot",
+        "planner": map_dir / "map.pcd",
         "metadata": map_dir / "metadata.json",
         "path_library": library,
         "slam_config": slam_config,
@@ -2185,9 +2365,84 @@ def test_native_runtime_inputs_are_mirrored_to_ext4_artifacts(monkeypatch, tmp_p
     assert mirrored["map_dir"].name == "map"
     assert mirrored["map_dir"] != map_dir
     assert mirrored["slam"].read_bytes() == b"map"
-    assert mirrored["planner"].read_bytes() == b"octomap"
+    assert mirrored["planner"].read_bytes() == b"map"
     assert mirrored["path_library"].joinpath("default.path").read_text(encoding="utf-8") == "path\n"
     assert mirrored["slam_config"].read_text(encoding="utf-8") == "mode: localization\n"
+
+
+def test_native_runtime_inputs_mirror_preserves_map_directory_name(monkeypatch, tmp_path):
+    monkeypatch.setattr(acceptance, "os", _platform_os("nt"))
+    monkeypatch.setattr(
+        acceptance,
+        "_artifact_storage_probe",
+        lambda _path: (True, "wsl_ext4_unc"),
+    )
+    for name in (
+        "LINGTU_MAP_ID",
+        "LINGTU_MAP_CONTENT_EPOCH",
+        "LINGTU_MAP_FRAME",
+        "LINGTU_PRODUCT_SESSION_ID",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    source = tmp_path / "prepared_assets"
+    map_dir = source / "same_source_map"
+    map_dir.mkdir(parents=True)
+    (map_dir / "map.pcd").write_bytes(b"map")
+    (map_dir / "metadata.json").write_text(
+        json.dumps({"map_name": "same_source_map", "created_at": "12345"}) + "\n",
+        encoding="utf-8",
+    )
+    library = source / "paths"
+    library.mkdir()
+    (library / "default.path").write_text("path\n", encoding="utf-8")
+    paths = {
+        "map_dir": map_dir,
+        "slam": map_dir / "map.pcd",
+        "planner": map_dir / "map.pcd",
+        "metadata": map_dir / "metadata.json",
+        "path_library": library,
+    }
+
+    mirrored, report = acceptance._mirror_native_runtime_inputs(
+        paths, tmp_path / "run"
+    )
+    identity = acceptance._native_map_identity(
+        paths=mirrored,
+        phase="motion",
+        domain_id=228,
+        session_root=tmp_path / "run" / "motion",
+    )
+
+    assert report["ok"] is True
+    assert mirrored["map_dir"].name == "same_source_map"
+    assert mirrored["planner"].parent == mirrored["map_dir"]
+    assert mirrored["planner"].parent.name == identity["LINGTU_MAP_ID"]
+    assert mirrored["map_dir"].parent.name == "maps"
+    assert mirrored["map_dir"].parent != mirrored["path_library"].parent
+
+
+def test_prepare_dynamic_obstacle_stages_scene_xml_off_wsl_unc(monkeypatch, tmp_path):
+    import mujoco
+
+    monkeypatch.setattr(acceptance, "os", _platform_os("nt"))
+    world = tmp_path / "world.xml"
+    world.write_text('''<mujoco><worldbody>
+      <geom name="ground" type="plane" size="10 10 .1"/>
+      <body name="base_link" pos="0 0 .9"><freejoint/>
+        <geom name="robot" type="sphere" size=".2"/>
+      </body></worldbody></mujoco>''', encoding="utf-8")
+    manifest = acceptance._load_manifest(ROOT / "config/acceptance/mujoco/local_scan_pedestrian.json")
+    manifest["dynamic_obstacle"].update(start_xyz=[2, -1, 0], end_xyz=[2, 1, 0], start_s=0, duration_s=2)
+    unc_phase_dir = Path(r"\\wsl.localhost\Ubuntu\tmp\test_unc_phase\motion")
+
+    scene, arguments = acceptance._prepare_dynamic_obstacle(manifest, world, unc_phase_dir)
+
+    assert not str(scene).lower().startswith("\\\\wsl.localhost\\")
+    assert scene.is_file()
+    assert "--mocap-motion-body" in arguments
+    model = mujoco.MjModel.from_xml_path(str(scene))
+    body_name = arguments[arguments.index("--mocap-motion-body") + 1]
+    assert model.body(body_name).id >= 0
 
 
 def test_native_acceptance_stops_before_workers_when_wsl_is_unavailable(
@@ -3661,15 +3916,17 @@ def test_native_acceptance_manifest_declares_exact_product_chain():
 
 
 @pytest.mark.parametrize(
-    ("manifest_name", "apply_timeout_ms"),
+    ("manifest_name", "command_timeout_ms", "heartbeat_timeout_ms", "apply_timeout_ms"),
     [
-        ("navigation.json", 500),
-        ("multifloor.json", 1500),
-        ("industrial_park_60m.json", 500),
+        ("navigation.json", 200, 500, 500),
+        ("multifloor.json", 200, 500, 1500),
+        ("industrial_park_60m.json", 500, 10000, 30000),
     ],
 )
 def test_native_navigation_manifest_uses_physical_driver_bridge(
     manifest_name: str,
+    command_timeout_ms: int,
+    heartbeat_timeout_ms: int,
     apply_timeout_ms: int,
 ):
     manifest = acceptance._load_manifest(
@@ -3687,8 +3944,8 @@ def test_native_navigation_manifest_uses_physical_driver_bridge(
     assert manifest["driver_runtime"] == {
         "max_linear_mps": 1.0,
         "max_angular_rps": 1.0,
-        "command_timeout_ms": 200,
-        "heartbeat_timeout_ms": 500,
+        "command_timeout_ms": command_timeout_ms,
+        "heartbeat_timeout_ms": heartbeat_timeout_ms,
         "apply_timeout_ms": apply_timeout_ms,
     }
     assert manifest["contracts"]["locomotion_input"] == "rt/nav/cmd_vel"
@@ -3731,20 +3988,20 @@ def test_multifloor_merged_manifest_locks_runtime_octoplanner3d_constraints():
     assert manifest["asset_builder"]["scene_preset"] == "multifloor_stack_3"
     assert manifest["asset_builder"]["resolution"] == 0.09
     assert manifest["asset_builder"]["support_dilation_cells"] == 2
-    assert manifest["start"][:3] == [7.0, -0.8, 0.55]
+    assert manifest["start"][:3] == [7.0, -0.8, 0.46]
     assert math.isclose(manifest["start"][3], math.pi)
-    assert manifest["goal"][:3] == [7.4, 2.8, 4.15]
+    assert manifest["goal"][:3] == [7.4, 2.8, 4.035]
     start_args = acceptance._sensor_start_args(manifest["start"])
     assert start_args[start_args.index("--start-yaw-deg") + 1] == "180.0"
     constraints = manifest["planner_constraints"]
     assert constraints["obstacle_clearance_radius_cells"] == 4
     assert constraints["obstacle_clearance_weight"] == 2.0
-    assert constraints["support_height_m"] == 0.55
+    assert constraints["support_height_m"] == 0.435
     assert constraints["max_step_height_m"] == 0.23
-    assert constraints["max_slope"] == 0.65
+    assert constraints["max_slope"] == 0.0
     args = acceptance._planner_constraint_args(manifest)
     assert args[args.index("--octo-max-step-height-m") + 1] == "0.23"
-    assert args[args.index("--octo-support-height-m") + 1] == "0.55"
+    assert args[args.index("--octo-support-height-m") + 1] == "0.435"
     sensor_args = acceptance._sensor_runtime_args(manifest)
     assert sensor_args[sensor_args.index("--publish-hz") + 1] == "10.0"
     assert sensor_args[sensor_args.index("--mid360-samples-per-frame") + 1] == "6000"
@@ -3754,7 +4011,7 @@ def test_multifloor_merged_manifest_locks_runtime_octoplanner3d_constraints():
     assert manifest["thresholds"]["require_traversability"] is False
     runtime_args = acceptance._path_follower_args(manifest["navigation_runtime"])
     assert runtime_args[runtime_args.index("--path-follower-goal-tolerance-m") + 1] == "0.05"
-    assert runtime_args[runtime_args.index("--path-follower-max-accel-mps2") + 1] == "0.3"
+    assert runtime_args[runtime_args.index("--path-follower-max-accel-mps2") + 1] == "0.5"
     assert runtime_args[runtime_args.index("--goal-reached-m") + 1] == "0.1"
     assert runtime_args[runtime_args.index("--waypoint-reached-m") + 1] == "0.2"
     assert acceptance._scan_follower_environment(manifest["navigation_runtime"]) == {
@@ -3779,7 +4036,7 @@ def test_nav_3d_course_uses_surface_graph_constraints():
     assert constraints["support_height_m"] == 0.45
     assert constraints["support_height_tolerance_m"] == 0.11
     assert constraints["max_step_height_m"] == 0.25
-    assert constraints["max_slope"] == 0.65
+    assert constraints["max_slope"] == 0.0
     assert constraints["lowest_traversable_only"] is False
 
 
@@ -3843,7 +4100,12 @@ def test_industrial_park_navigation_matches_global_and_local_clearance_contracts
         ROOT / "src" / "nav" / "cpp" / "endpoint" / "nav" / "app" / "config" / "build.cpp"
     ).read_text(encoding="utf-8")
     assert "buildExecutorConfig(cfg)" in endpoint_source
-    assert "out.footprintPadding = 0.0;" in config_source
+    assert "buildLocalPlannerParams(cfg)" in endpoint_source
+    assert "out.scan.cylinderRadius = cfg.collision_cylinder_radius_m;" in config_source
+    assert "out.scan.cylinderOffset = cfg.collision_cylinder_offset_m;" in config_source
+    assert "octo.robot_radius = cfg.collision_cylinder_radius_m;" in config_source
+    assert "octo.body_offset_m = cfg.collision_cylinder_offset_m;" in config_source
+    assert "footprintPadding" not in config_source
     assert endpoint_source.count("auto safety_config = commandSafetyConfig(cfg);") == 1
 
 
@@ -4401,6 +4663,8 @@ def test_goal_command_timeout_covers_multifloor_plan(monkeypatch, tmp_path):
     option = captured["command"].index("--timeout-ms")
     assert captured["command"][option + 1] == "50000"
     assert captured["timeout"] == 55.0
+    request = captured["command"].index("--request-id")
+    assert captured["command"][request + 1] == result["request_id"] != ""
 
 
 def test_deferred_wsl_goal_command_prestarts_wsl_relay_before_trigger(
@@ -4421,12 +4685,14 @@ def test_deferred_wsl_goal_command_prestarts_wsl_relay_before_trigger(
         229,
         timeout_s=20.0,
         trigger_path=trigger,
+        request_id="test-request",
     )
 
     assert command[:4] == ["wsl.exe", "-e", "bash", "-lc"]
     assert 'while [ ! -f "$trigger" ]' in command[4]
     assert command[6] == acceptance._wsl_path(trigger)
     assert command[7:10] == ["/tmp/lingtu_nav_control", "goal", "60.0"]
+    assert command[-6:-4] == ["--request-id", "test-request"]
     assert command[-4:] == ["--domain-id", "229", "--timeout-ms", "20000"]
 
 
@@ -4439,17 +4705,17 @@ def test_multifloor_manifest_locks_runtime_octoplanner3d_constraints():
 
     assert manifest["asset_builder"]["scene_preset"] == "multifloor_stack_3"
     assert manifest["asset_builder"]["resolution"] == 0.09
-    assert manifest["start"][:3] == [7.0, -0.8, 0.55]
-    assert manifest["goal"][:3] == [7.4, 2.8, 4.15]
+    assert manifest["start"][:3] == [7.0, -0.8, 0.46]
+    assert manifest["goal"][:3] == [7.4, 2.8, 4.035]
     constraints = manifest["planner_constraints"]
     # The global body follows the SCAN collision cylinder, not a manifest key.
     assert "body_clearance_below_m" not in constraints
-    assert constraints["support_height_m"] == 0.55
+    assert constraints["support_height_m"] == 0.435
     assert constraints["max_step_height_m"] == 0.23
-    assert constraints["max_slope"] == 0.65
+    assert constraints["max_slope"] == 0.0
     args = acceptance._planner_constraint_args(manifest)
     assert args[args.index("--octo-max-step-height-m") + 1] == "0.23"
-    assert args[args.index("--octo-support-height-m") + 1] == "0.55"
+    assert args[args.index("--octo-support-height-m") + 1] == "0.435"
 
 
 def test_acceptance_prepares_same_source_assets_when_manifest_paths_are_empty(tmp_path, monkeypatch):
@@ -4526,18 +4792,12 @@ def test_preflight_validates_map_formats_and_metadata(tmp_path, monkeypatch):
     map_dir = tmp_path / "map"
     map_dir.mkdir()
     map_pcd = map_dir / "map.pcd"
-    octomap = map_dir / "octomap.ot"
     map_pcd.write_bytes(b"pcd")
-    octomap.write_bytes(b"octomap")
     (map_dir / "metadata.json").write_text(
         json.dumps(
             {
                 "artifacts": {
                     "map_pcd": {"path": "map.pcd", "frame_id": "map"},
-                    "octomap": {
-                        "path": "octomap.ot",
-                        "frame_id": "map",
-                    },
                 },
                 "frame_id": "map",
                 "schema_version": "lingtu.saved_map_artifacts.v1",
@@ -4561,7 +4821,7 @@ def test_preflight_validates_map_formats_and_metadata(tmp_path, monkeypatch):
     manifest = {
         "world": str(world),
         "map_dir": str(map_dir),
-        "map_files": {"slam": "map.pcd", "planner": "octomap.ot", "metadata": "metadata.json"},
+        "map_files": {"slam": "map.pcd", "planner": "map.pcd", "metadata": "metadata.json"},
         "source_identity": {
             "map_artifacts": {
                 "metadata_schema": "lingtu.saved_map_artifacts.v1",
@@ -4593,6 +4853,7 @@ def test_preflight_validates_map_formats_and_metadata(tmp_path, monkeypatch):
     assert not blockers
     assert set(binaries) == set(manifest["binaries"])
     assert paths["slam"] == map_pcd
+    assert paths["planner"] == map_pcd
     assert paths["policy"] == fake_policy
     assert provenance["map_format_ok"] is True
     assert provenance["planner_format_ok"] is True
@@ -4601,11 +4862,185 @@ def test_preflight_validates_map_formats_and_metadata(tmp_path, monkeypatch):
     }
 
     metadata = json.loads((map_dir / "metadata.json").read_text(encoding="utf-8"))
-    metadata["artifacts"]["octomap"]["frame_id"] = "odom"
+    metadata["artifacts"]["map_pcd"]["frame_id"] = "odom"
     (map_dir / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     _, _, blockers, _ = acceptance._preflight(manifest)
 
     assert "map_artifact_metadata_inconsistent" in blockers
+
+
+def test_validate_map_accepts_pcd_only_map_without_octomap_file_or_metadata(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("LINGTU_MUJOCO_MAP_DIR", raising=False)
+    map_dir = tmp_path / "pcd_only_map"
+    map_dir.mkdir()
+    map_pcd = map_dir / "map.pcd"
+    map_pcd.write_bytes(b"VERSION 0.7\nPOINTS 1\nDATA ascii\n0 0 0\n")
+    metadata_path = map_dir / "metadata.json"
+
+    def write_metadata(payload):
+        metadata_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    # 1. Explicit map_files.planner = "map.pcd" with no octomap.ot and no artifacts.octomap.
+    write_metadata(
+        {
+            "frame_id": "map",
+            "schema_version": "lingtu.saved_map_artifacts.v1",
+            "artifacts": {"map_pcd": {"path": "map.pcd", "frame_id": "map"}},
+        }
+    )
+    manifest = {
+        "map_dir": str(map_dir),
+        "map_files": {"slam": "map.pcd", "planner": "map.pcd", "metadata": "metadata.json"},
+    }
+    paths, blockers, provenance = acceptance._validate_map(manifest)
+    assert not blockers
+    assert paths["planner"] == map_pcd
+    assert provenance["map_format_ok"] is True
+    assert provenance["planner_format_ok"] is True
+
+    # 2. Omitted map_files.planner defaults to the .pcd map without requiring octomap.ot.
+    paths_default, blockers_default, _ = acceptance._validate_map({"map_dir": str(map_dir)})
+    assert not blockers_default
+    assert paths_default["planner"] == map_pcd
+
+    # 3. Alternate point_cloud / slam artifact keys and top-level frame_id fallback work.
+    for payload in (
+        {"frame_id": "map", "artifacts": {"point_cloud": {"path": "map.pcd", "frame_id": "map"}}},
+        {"frame_id": "map", "artifacts": {"slam": {"frame_id": "map"}}},
+        {"frame_id": "map"},
+    ):
+        write_metadata(payload)
+        _, variant_blockers, _ = acceptance._validate_map(manifest)
+        assert not variant_blockers
+
+    # 4. Frame mismatch on map_pcd or missing top-level frame_id is still rejected.
+    write_metadata(
+        {"frame_id": "map", "artifacts": {"map_pcd": {"path": "map.pcd", "frame_id": "odom"}}}
+    )
+    _, mismatch_blockers, _ = acceptance._validate_map(manifest)
+    assert "map_artifact_metadata_inconsistent" in mismatch_blockers
+
+    write_metadata({"artifacts": {"map_pcd": {"path": "map.pcd", "frame_id": "map"}}})
+    _, no_frame_blockers, _ = acceptance._validate_map(manifest)
+    assert "map_artifact_metadata_inconsistent" in no_frame_blockers
+
+    # 5. Empty .pcd planner file reports format failure without claiming octomap_format_invalid.
+    write_metadata(
+        {"frame_id": "map", "artifacts": {"map_pcd": {"path": "map.pcd", "frame_id": "map"}}}
+    )
+    map_pcd.write_bytes(b"")
+    _, empty_blockers, _ = acceptance._validate_map(manifest)
+    assert "map_format_invalid" in empty_blockers
+    assert "planner_map_format_invalid" in empty_blockers
+    assert "octomap_format_invalid" not in empty_blockers
+    map_pcd.write_bytes(b"VERSION 0.7\n")
+
+    # 6. Retired .ot/.bt planner artifacts are rejected even if file and metadata exist.
+    for retired_name in ("octomap.ot", "map.bt"):
+        (map_dir / retired_name).write_bytes(b"retired-octomap")
+        write_metadata(
+            {
+                "frame_id": "map",
+                "artifacts": {
+                    "map_pcd": {"path": "map.pcd", "frame_id": "map"},
+                    "octomap": {"path": retired_name, "frame_id": "map"},
+                },
+            }
+        )
+        retired_manifest = {
+            "map_dir": str(map_dir),
+            "map_files": {"slam": "map.pcd", "planner": retired_name, "metadata": "metadata.json"},
+        }
+        _, retired_blockers, retired_provenance = acceptance._validate_map(retired_manifest)
+        assert "planner_map_format_invalid" in retired_blockers
+        assert retired_provenance["planner_format_ok"] is False
+
+
+def test_native_runtime_inputs_mirror_and_wsl_arg_support_pcd_only_map(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(acceptance, "os", _platform_os("nt"))
+    monkeypatch.setattr(
+        acceptance,
+        "_artifact_storage_probe",
+        lambda _path: (True, "wsl_ext4_unc"),
+    )
+    monkeypatch.setattr(
+        acceptance,
+        "_wsl_path",
+        lambda path: "/tmp/mirrored/" + Path(path).as_posix().split("/")[-2] + "/" + Path(path).name,
+    )
+    map_dir = tmp_path / "prepared" / "same_source_map"
+    map_dir.mkdir(parents=True)
+    (map_dir / "map.pcd").write_bytes(b"pcd-only-map")
+    (map_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "map_name": "same_source_map",
+                "frame_id": "map",
+                "created_at": "12345",
+                "artifacts": {"map_pcd": {"path": "map.pcd", "frame_id": "map"}},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "map_dir": str(map_dir),
+        "map_files": {"slam": "map.pcd", "planner": "map.pcd", "metadata": "metadata.json"},
+    }
+    paths, blockers, _ = acceptance._validate_map(manifest)
+    assert not blockers
+
+    mirrored, report = acceptance._mirror_native_runtime_inputs(paths, tmp_path / "run")
+
+    assert report["ok"] is True
+    assert mirrored["planner"] == mirrored["map_dir"] / "map.pcd"
+    assert mirrored["planner"].read_bytes() == b"pcd-only-map"
+    assert not (mirrored["map_dir"] / "octomap.ot").exists()
+    assert acceptance._native_path_arg(
+        Path("build/nav_endpoint-current/navd"),
+        mirrored["planner"],
+        platform_name="nt",
+    ).endswith("/same_source_map/map.pcd")
+
+
+def test_saved_map_plan_gate_supports_stair_showcase_preset(tmp_path):
+    assert "stair_showcase" in saved_map_plan_gate.SCENE_PRESETS
+    parsed = saved_map_plan_gate.build_parser().parse_args(
+        ["--scene-preset", "stair_showcase", "--map-source", "synthetic_hits", "--skip-plan"]
+    )
+    assert saved_map_plan_gate.effective_start_goal(parsed) == (
+        [-1.0, 0.0, 0.465],
+        [5.9, 0.0, 1.155],
+    )
+
+    scene_xml = tmp_path / "scene.xml"
+    saved_map_plan_gate.generate_scene_xml(
+        scene_xml, length=10.0, width=6.0, scene_preset="stair_showcase"
+    )
+    assert 'model="thunderv4_stair_showcase"' in scene_xml.read_text(encoding="utf-8")
+
+    geoms = saved_map_plan_gate._stair_showcase_map_geoms()
+    geom_names = {geom["name"] for geom in geoms}
+    assert {"lower_landing", "mid_landing", "upper_landing", "step_01", "step_12"} <= geom_names
+    assert not any(name.startswith("edge_") or name.endswith("_marker") for name in geom_names)
+
+    points = saved_map_plan_gate.generate_stair_showcase_points(spacing=0.2, hits_per_cell=1)
+    assert points
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    zs = [p[2] for p in points]
+    assert min(xs) <= -2.5 + 1e-6 and max(xs) >= 7.1 - 1e-6
+    assert min(ys) <= -3.0 + 1e-6 and max(ys) >= 3.0 - 1e-6
+    assert min(zs) == pytest.approx(0.0)
+    assert max(zs) == pytest.approx(0.72)
+
+    stairs_pcd = acceptance._load_manifest(ROOT / "config/acceptance/mujoco/stairs_pcd.json")
+    assert stairs_pcd["asset_builder"]["scene_preset"] == "stair_showcase"
+    assert stairs_pcd["map_files"]["planner"] == "map.pcd"
 
 def test_phase_evaluator_proves_local_path_is_telemetry_and_follower_is_embedded():
     evidence = acceptance.NativeEvidence(
@@ -5598,7 +6033,19 @@ def test_phase_allows_degraded_slam_only_with_complete_navigation_isolation_evid
         assert "slam_not_tracking" in blockers, case_name
 
 
-def test_motion_strict_arrival_accepts_native_goal_and_pose_within_tolerance():
+@pytest.mark.parametrize(
+    "stop_state, committed_reason, acknowledged_request, accepted",
+    [
+        ("CONFIRMED", "", "", True),
+        ("NOT_REQUESTED", "goal_reached", "requested-goal", True),
+        ("NOT_REQUESTED", "", "requested-goal", False),
+        ("NOT_REQUESTED", "goal_reached", "different-goal", False),
+        ("PENDING", "goal_reached", "requested-goal", False),
+    ],
+)
+def test_motion_strict_arrival_accepts_native_goal_and_pose_within_tolerance(
+    stop_state, committed_reason, acknowledged_request, accepted,
+):
     evidence = acceptance.NativeEvidence(
         plan_accepted=True,
         local_path_found=True,
@@ -5617,7 +6064,13 @@ def test_motion_strict_arrival_accepts_native_goal_and_pose_within_tolerance():
         command_last_accepted=True,
         last_nav={
             "last_local": {"goal_reached": True},
-            "motion_stop_evidence": {"state": "CONFIRMED"},
+            "last_plan": {"reason": committed_reason},
+            "motion_stop_evidence": {"state": stop_state},
+            "command_boundary": {
+                "last_kind": "goal",
+                "last_accepted": True,
+                "last_request_id": acknowledged_request,
+            },
         },
         last_slam={"state": "TRACKING", "track_against_map": {"successes": 10}},
     )
@@ -5642,10 +6095,11 @@ def test_motion_strict_arrival_accepts_native_goal_and_pose_within_tolerance():
         evidence=evidence,
         sensor_report=sensor_report,
         goal=[56.0, 32.0, 0.3, 0.0],
+        goal_request_id="requested-goal",
     )
 
-    assert ok
-    assert not blockers
+    assert ok is accepted
+    assert blockers == ([] if accepted else ["native_goal_not_reached"])
     assert metrics["end_distance_m"] < 0.5
 
 
@@ -6001,10 +6455,11 @@ def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only(
     assert "dds.publish(OutputEvent{LocalPathOutput{path}})" in telemetry_helper
     assert "drainLocalPath" not in endpoint_loop
 
-    planner_index = executor.index("planLocal(")
-    route = (ROOT / "src/nav/cpp/navigation/route.cpp").read_text(encoding="utf-8")
-    assert "local_planner_.plan(request)" in route
-    follower_index = executor.index("follower_.follow(", planner_index)
+    route_tick_start = executor.index("ExecutionOutput Executor::tickRoute(")
+    route_tick_end = executor.index("ExecutionOutput Executor::tickRecovery(", route_tick_start)
+    route_tick = executor[route_tick_start:route_tick_end]
+    planner_index = route_tick.index("local_planner_.plan(")
+    follower_index = route_tick.index("follower_.follow(plan,", planner_index)
     assert planner_index < follower_index
 
 def test_policy_cpu_threads_are_bounded_and_reported(monkeypatch):

@@ -4,7 +4,6 @@ import * as THREE from 'three'
 import { CLOUD_HEIGHT_GLSL, HEIGHT_COLORS, cloudHeightRange, cloudColorRange, writeCloudHeightColor } from '../src/services/cloudHeightColor.ts'
 import { setHeightColorRange } from '../src/components/scene3d/layers/heightColor.ts'
 import { updateCloudHeightRange } from '../src/components/scene3d/layers/layerUtils.ts'
-import { createOctomapLayer } from '../src/components/scene3d/layers/octomapLayer.ts'
 import { upsertLiveCloudLayer } from '../src/components/scene3d/layers/liveCloudLayer.ts'
 import { createSavedMapLayer, SAVED_MAP_Z_CEIL, SAVED_MAP_Z_FLOOR } from '../src/components/scene3d/layers/savedMapLayer.ts'
 import type { BinaryCloud } from '../src/hooks/useBinaryCloud.ts'
@@ -87,31 +86,20 @@ test('display percentiles ignore isolated extreme heights without changing map b
   assert.equal(cloudColorRange([]), null)
 })
 
-test('saved point and voxel colors span the main heights while retaining isolated extremes', () => {
+test('saved point colors span the main heights while retaining isolated extremes', () => {
   const heights = [-100, ...Array.from({ length: 101 }, (_, i) => i / 25), 100]
   const source = heights.flatMap((z, i) => [i / 5, 0, z])
   const original = [...source]
   const range = cloudColorRange(source)!
   const points = createSavedMapLayer(source, SAVED_MAP_Z_FLOOR, SAVED_MAP_Z_CEIL)!
-  const cells = new Float32Array(heights.flatMap((z, i) => [i / 5, 0, z, .1]))
-  const mesh = createOctomapLayer({ resolution: .1, cells,
-    bounds: { min: [0, 0, -100], max: [11, 1, 100] } }, 0, 0, 'height', 1, Infinity)!
   assert.equal(points.geometry.getAttribute('position').count, heights.length)
-  assert.equal(mesh.count, heights.length)
   assert.deepEqual(source, original)
   const colors = points.geometry.getAttribute('color').array
   assert.deepEqual(Array.from(colors.slice(0, 3)), colorAt(range.min, range.min, range.max))
   const unique = new Set(heights.filter(z => z >= 0 && z <= 4)
     .map(z => colorAt(z, range.min, range.max).map(v => v.toFixed(2)).join(',')))
   assert.ok(unique.size > 90, 'main structure uses a continuous multicolor ramp')
-  for (let i = 0; i < mesh.count; i++) {
-    const color = new THREE.Color()
-    mesh.getColorAt(i, color)
-    const expected = colorAt(cells[i * 4 + 2], range.min, range.max)
-    assert.ok(color.toArray().every((v, channel) => Math.abs(v - expected[channel]) < .15))
-  }
   points.geometry.dispose(); (points.material as THREE.Material).dispose()
-  mesh.geometry.dispose(); (mesh.material as THREE.Material).dispose(); mesh.dispose()
 })
 
 test('CPU and GPU use the same height palette', () => {
@@ -122,31 +110,26 @@ test('CPU and GPU use the same height palette', () => {
   }
 })
 
-test('GPU height colors compose with fading and cube edges; range changes reuse geometry and shaders', () => {
+test('GPU height colors compose with fading; range changes reuse geometry and shaders', () => {
   const points = createSavedMapLayer([0, 0, 0, 0, 0, 2], SAVED_MAP_Z_FLOOR, SAVED_MAP_Z_CEIL)!
   updateCloudHeightRange(points, -1, 1, 'fade')
-  const mesh = createOctomapLayer({ resolution: .05, cells: new Float32Array([.025, .025, .025, .05]),
-    bounds: { min: [0, 0, 0], max: [.05, .05, .05] } }, 0, 0, 'height')!
-  for (const object of [points, mesh]) {
-    const material = object.material as THREE.Material
-    const geometry = object.geometry
-    setHeightColorRange(material, -1, 1, true)
-    const source = object === points ? THREE.ShaderLib.points : THREE.ShaderLib.basic
-    const shader = { uniforms: {}, vertexShader: source.vertexShader, fragmentShader: source.fragmentShader } as Parameters<THREE.Material['onBeforeCompile']>[0]
-    material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
-    const uniform = shader.uniforms.heightColorRange.value as THREE.Vector3
-    assert.deepEqual(uniform.toArray(), [-1, 1, 1])
-    assert.match(shader.vertexShader, /colorPosition = instanceMatrix \* colorPosition/)
-    assert.match(shader.vertexShader, /colorWorldHeight = \(modelMatrix \* colorPosition\)\.y/)
-    assert.match(shader.fragmentShader, object === points ? /diffuseColor\.a \*=/ : /diffuseColor\.rgb \*= 0\.55/)
-    const version = material.version, key = material.customProgramCacheKey()
-    setHeightColorRange(material, 2, 4, false)
-    assert.equal(shader.uniforms.heightColorRange.value, uniform)
-    assert.deepEqual(uniform.toArray(), [2, 4, 0])
-    assert.equal(material.version, version)
-    assert.equal(material.customProgramCacheKey(), key)
-    assert.equal(object.geometry, geometry)
-    geometry.dispose(); material.dispose()
-  }
-  mesh.dispose()
+  const material = points.material as THREE.Material
+  const geometry = points.geometry
+  setHeightColorRange(material, -1, 1, true)
+  const source = THREE.ShaderLib.points
+  const shader = { uniforms: {}, vertexShader: source.vertexShader, fragmentShader: source.fragmentShader } as Parameters<THREE.Material['onBeforeCompile']>[0]
+  material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+  const uniform = shader.uniforms.heightColorRange.value as THREE.Vector3
+  assert.deepEqual(uniform.toArray(), [-1, 1, 1])
+  assert.match(shader.vertexShader, /colorPosition = instanceMatrix \* colorPosition/)
+  assert.match(shader.vertexShader, /colorWorldHeight = \(modelMatrix \* colorPosition\)\.y/)
+  assert.match(shader.fragmentShader, /diffuseColor\.a \*=/)
+  const version = material.version, key = material.customProgramCacheKey()
+  setHeightColorRange(material, 2, 4, false)
+  assert.equal(shader.uniforms.heightColorRange.value, uniform)
+  assert.deepEqual(uniform.toArray(), [2, 4, 0])
+  assert.equal(material.version, version)
+  assert.equal(material.customProgramCacheKey(), key)
+  assert.equal(points.geometry, geometry)
+  geometry.dispose(); material.dispose()
 })

@@ -4,8 +4,7 @@ import type { RecordingCameraFrame, RecordingSceneInfoResponse, RecordingSceneQu
 import type { StairAnnotation, StairListResponse } from '../types/stairs.ts'
 import type { MapEditOperation, MapEditPreview, MapEditSource } from '../types/mapEdit.ts'
 import { MapEditSaveUnconfirmed, mapEditWireOperations } from './mapEdit.ts'
-import { fetchMapPreview } from './mapPreview.ts'
-import { parsePcd } from './pcdPreview.ts'
+import { decodePcdBuffer, fetchMapChunks, fetchMapPreview, type MapChunkFocus, type MapPcdLod } from './mapPreview.ts'
 // Centralized API service layer for LingTu web dashboard
 // All fetch() calls in one place.
 
@@ -62,7 +61,6 @@ import type {
   MapInfo,
   MapLifecycleResponse,
   MapListResponse,
-  MapPointsResponse,
   NavigationStatusResponse,
   NavigationDdsSnapshotResponse,
   NavigationTaskStatusQueryResponse,
@@ -110,12 +108,28 @@ export async function deleteMapStair(map: string, id: string, epoch: number): Pr
 type CommandResponse = ControlCommandResponse | LeaseResponse
 
 export interface SavedMapPointCloud {
-  points: number[]
+  points: Float32Array
   frameId: string
   epoch: number | null
   mapName: string
   contentEpoch: number | null
   timestamp: number
+  lod?: MapPcdLod
+  colorRange?: { min: number; max: number } | null
+  bounds?: { min: [number, number, number]; max: [number, number, number] } | null
+  chunked?: boolean
+  chunkCenter?: MapChunkFocus | null
+  chunkSizeM?: number | null
+}
+
+export interface FetchSavedMapPointCloudOptions {
+  lod?: MapPcdLod
+  contentEpoch?: number | null
+  signal?: AbortSignal
+  focus?: MapChunkFocus | null
+  streamChunks?: boolean
+  chunkRadius?: number
+  maxPoints?: number
 }
 
 let clientLinks: ClientLinks = {}
@@ -224,21 +238,6 @@ function apiPath(linkName: keyof ClientLinks, fallback: string): string {
     return link
   }
   return link
-}
-
-function mapPointsPath(name: string): string {
-  const encoded = encodeURIComponent(name)
-  const template =
-    clientLinks.saved_map_points ??
-    clientLinks.map_points ??
-    '/api/v1/maps/{name}/points?max_points=30000'
-  const withName = template.includes('{name}')
-    ? template.replace('{name}', encoded)
-    : `/api/v1/maps/${encoded}/points?max_points=30000`
-  const url = new URL(withName, window.location.origin)
-  // Only scene identity comes from JSON; geometry is loaded from the full PCD.
-  url.searchParams.set('max_points', '1')
-  return `${url.pathname}${url.search}`
 }
 
 function locationDetailPath(name: string): string {
@@ -1455,56 +1454,60 @@ export async function resetMapCloud(): Promise<MapLifecycleResponse> {
   return data
 }
 
-export async function fetchSavedMapPointsResponse(name: string): Promise<MapPointsResponse> {
-  return fetchJson<MapPointsResponse>(mapPointsPath(name))
-}
-
 export async function fetchMapEditCloud(name: string, contentEpoch: number, signal?: AbortSignal) {
-  const preview = await fetchMapPreview(name, contentEpoch, signal)
-  const points = parsePcd(preview.buffer)
-  if (!points || points.length < 3) throw new Error('地图点云为空或格式不支持')
-  return { points: Array.from(points), frameId: preview.frameId, contentEpoch: preview.contentEpoch }
+  const preview = await fetchMapPreview(name, contentEpoch, signal, 'full')
+  const cloud = await decodePcdBuffer(preview.buffer, signal)
+  return { points: cloud.positions, frameId: preview.frameId, contentEpoch: preview.contentEpoch }
 }
 
-export async function fetchSavedMapPointCloud(name: string): Promise<SavedMapPointCloud> {
-  const data = await fetchSavedMapPointsResponse(name)
-  const frameId = String(data.frame_id || '').trim().replace(/^\/+/, '')
+export async function fetchSavedMapPointCloud(
+  name: string,
+  options: FetchSavedMapPointCloudOptions = {},
+): Promise<SavedMapPointCloud> {
+  const lod = options.lod ?? 'preview'
+  if (options.streamChunks && lod !== 'full') {
+    const chunked = await fetchMapChunks(name, {
+      focus: options.focus,
+      radius: options.chunkRadius,
+      maxPoints: options.maxPoints,
+      signal: options.signal,
+    })
+    if (chunked) {
+      return {
+        points: chunked.cloud.positions,
+        frameId: chunked.frameId,
+        epoch: null,
+        mapName: chunked.meta.name || name,
+        contentEpoch: options.contentEpoch ?? null,
+        timestamp: Date.now() / 1000,
+        lod,
+        colorRange: chunked.cloud.colorRange,
+        bounds: chunked.cloud.bounds,
+        chunked: true,
+        chunkCenter: chunked.meta.center,
+        chunkSizeM: chunked.meta.chunk_size_m,
+      }
+    }
+  }
+  const preview = await fetchMapPreview(name, options.contentEpoch, options.signal, lod)
+  const frameId = preview.frameId.replace(/^\/+/, '')
   if (!frameId) throw new Error('Saved map response is missing frame_id')
-  let epoch: number | null = null
-  if (data.epoch != null) {
-    epoch = Number(data.epoch)
-    if (!Number.isInteger(epoch) || epoch < 1 || epoch > 0xffffffff) {
-      throw new Error('Saved map response is missing a valid scene epoch')
-    }
-  }
-  const mapName = String(data.name || name).trim()
-  if (mapName !== name) {
-    throw new Error(`Saved map response name mismatch: expected ${name}, got ${mapName}`)
-  }
-  let contentEpoch: number | null = null
-  if (data.content_epoch != null) {
-    contentEpoch = Number(data.content_epoch)
-    if (!Number.isSafeInteger(contentEpoch) || contentEpoch < 1) {
-      throw new Error('Saved map response is missing a valid content_epoch')
-    }
-  }
-  const preview = await fetchMapPreview(name, contentEpoch)
-  if (preview.frameId.replace(/^\/+/, '') !== frameId) {
-    throw new Error('Saved map frame changed while loading; retry')
-  }
-  const points = parsePcd(preview.buffer)
-  if (!points || points.length < 3) throw new Error('地图点云为空或格式不支持')
+  const cloud = await decodePcdBuffer(preview.buffer, options.signal)
   return {
-    points: Array.from(points),
+    points: cloud.positions,
     frameId,
-    epoch,
-    mapName,
+    epoch: null,
+    mapName: preview.mapId,
     contentEpoch: preview.contentEpoch,
-    timestamp: Number(data.ts) || 0,
+    timestamp: Date.now() / 1000,
+    lod,
+    colorRange: cloud.colorRange,
+    bounds: cloud.bounds,
+    chunked: false,
   }
 }
 
-export async function fetchSavedMapPoints(name: string): Promise<number[]> {
+export async function fetchSavedMapPoints(name: string): Promise<Float32Array> {
   return (await fetchSavedMapPointCloud(name)).points
 }
 

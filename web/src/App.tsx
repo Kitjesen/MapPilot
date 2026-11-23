@@ -4,7 +4,8 @@ import { lazy, Suspense, useState, useEffect, useCallback, useRef, useSyncExtern
 import { createPortal } from 'react-dom'
 import { useSSE } from './hooks/useSSE'
 import { useToast } from './hooks/useToast'
-import { useProductControl } from './hooks/useProductControl'
+import { useModeControl } from './hooks/useModeControl'
+import type { RuntimeMode } from './services/modeControl.ts'
 import { Topbar } from './components/Topbar'
 import { useMenuDismiss } from './components/menuEvents.ts'
 import { MapSettingsProvider } from './components/MapSettings.tsx'
@@ -84,18 +85,18 @@ function Dashboard() {
     if (mapEditorExitGuard.current) mapEditorExitGuard.current(proceed)
     else proceed()
   }, [])
-  const handleProductChanged = useCallback((product: 'map' | 'nav' | 'inspection', restoring: boolean) => {
+  const handleModeChanged = useCallback((mode: RuntimeMode, restoring: boolean) => {
     setActiveTab(current => {
       if (restoring && current !== 'scene') return current
-      return product === 'map' ? 'mapping' : 'scene'
+      return mode === 'map' ? 'mapping' : 'scene'
     })
   }, [])
-  const productControl = useProductControl(handleProductChanged)
-  const standby = productControl.available && productControl.current?.status === 'stopped' && !productControl.busy
   const sseState = useSSE(
     elevationSubscription ? '/api/v1/events?include_elevation=1' : '/api/v1/events',
-    !standby,
+    true,
   )
+  const modeControl = useModeControl(sseState.mode, handleModeChanged)
+  const standby = false
   const liveNavigation = liveNavigationStatus(sseState, nowMs / 1000)
   const activeTaskId = liveNavigation?.task.task_id
   const handleOpenSavedMap = useCallback((name: string | null) => {
@@ -153,7 +154,14 @@ function Dashboard() {
     motionStartBlockedReason,
   })
   const [activeBotId, setActiveBotId] = useState(readCurrentBotId)
-  const agentConversation = useAgentConversation(instructionTask.adopt, !standby, sseState.agentMessage, activeBotId)
+  const agentConversation = useAgentConversation(
+    instructionTask.adopt,
+    !standby,
+    sseState.agentMessage,
+    activeBotId,
+    sseState.subscribeAgentEvents,
+    sseState.connected,
+  )
   const handleBotChange = useCallback((botId: string) => {
     try { setActiveBotId(setCurrentBotId(botId).id) }
     catch { /* The roster can change in another tab; keep the current Bot. */ }
@@ -275,15 +283,77 @@ function Dashboard() {
         onLocaleChange={handleLocaleChange}
         onStop={handleStop}
         showToast={showToast}
+        agentOptions={agentConversation.options}
+        onAgentOptionsChanged={() => { void agentConversation.reconnect() }}
       />
 
       <main className="main-content" data-scene={sceneWorkspace} key={activeTab}>
-        {(productControl.message || standby) && <div className="product-transition" role="status">
-          <span>{productControl.message ? productControl.message : text(locale, 'Standby. Ready to start mapping.', '机器人待机中，可以开始建图。')}</span>
-          {standby && <button disabled={!productControl.allowed} onClick={() => void productControl.switchProduct('map')}>{text(locale, 'Start mapping', '开始建图')}</button>}
-          {!standby && !productControl.busy && <button onClick={productControl.dismiss} aria-label="关闭模式切换提示">关闭</button>}
+        {!isObservationMode() && (
+          <div className="mode-switcher-bar" role="toolbar" aria-label={text(locale, 'Runtime mode', '运行模式')}>
+            {([
+              { id: 'teleop', zh: '纯遥控', en: 'Teleop' },
+              { id: 'teleop_avoid', zh: '避障遥控', en: 'Avoid' },
+              { id: 'map', zh: '建图', en: 'Map' },
+              { id: 'nav', zh: '导航', en: 'Nav' },
+              { id: 'explore', zh: '探索', en: 'Explore' },
+            ] as const).map(item => (
+              <button
+                key={item.id}
+                type="button"
+                className={modeControl.mode === item.id ? 'mode-pill mode-pill-active' : 'mode-pill'}
+                aria-pressed={modeControl.mode === item.id}
+                disabled={!modeControl.allowed}
+                title={modeControl.reason || text(locale, `Switch to ${item.en}`, `切换到${item.zh}`)}
+                onClick={() => {
+                  if (item.id === 'nav') {
+                    const mapCandidate = modeControl.activeMap || sseState.session?.saved_active_map || null
+                    if (mapCandidate) {
+                      void modeControl.switchMode('nav', { mapName: mapCandidate })
+                    } else {
+                      handleOpenSavedMap(null)
+                    }
+                    return
+                  }
+                  void modeControl.switchMode(item.id)
+                }}
+              >
+                {text(locale, item.en, item.zh)}
+              </button>
+            ))}
+            {modeControl.mode === 'map' && (
+              <button
+                type="button"
+                className={modeControl.teleopAvoid ? 'mode-pill mode-pill-avoid-on' : 'mode-pill'}
+                aria-pressed={modeControl.teleopAvoid}
+                disabled={!modeControl.allowed}
+                title={text(locale, 'Toggle SCAN obstacle avoidance while mapping', '切换建图时是否开启 SCAN 遥控避障')}
+                onClick={() => void modeControl.toggleMapTeleopAvoid()}
+              >
+                {text(
+                  locale,
+                  modeControl.teleopAvoid ? 'Avoid: ON' : 'Avoid: OFF',
+                  modeControl.teleopAvoid ? '建图避障: 开' : '建图避障: 关',
+                )}
+              </button>
+            )}
+            {(modeControl.mode === 'map' || modeControl.mode === 'nav' || modeControl.mode === 'explore') && (
+              <button
+                type="button"
+                className="mode-pill mode-pill-stop"
+                disabled={!modeControl.allowed}
+                title={modeControl.reason || text(locale, 'Stop active task and return to obstacle-avoiding standby', '停止当前任务并返回避障待机')}
+                onClick={() => void modeControl.stopToStandby()}
+              >
+                {text(locale, 'Stop Task', '停止任务')}
+              </button>
+            )}
+          </div>
+        )}
+        {modeControl.message && <div className="product-transition" role="status">
+          <span>{modeControl.message}</span>
+          {!modeControl.busy && <button onClick={modeControl.dismiss} aria-label="关闭模式切换提示">关闭</button>}
         </div>}
-        {!standby && <Suspense fallback={<div className="view-loading" role="status">{text(locale, 'Loading view…', '正在打开视图…')}</div>}>
+        <Suspense fallback={<div className="view-loading" role="status">{text(locale, 'Loading view…', '正在打开视图…')}</div>}>
         {sceneWorkspace && (
           <>
           <SceneView
@@ -303,9 +373,9 @@ function Dashboard() {
             onElevationSubscriptionChange={setElevationSubscription}
             onOpenSavedMap={handleOpenSavedMap}
             onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
-            onStartMapping={() => void productControl.switchProduct('map')}
-            productSwitchAllowed={productControl.allowed}
-            productSwitchReason={productControl.reason}
+            onStartMapping={() => void modeControl.switchMode('map')}
+            productSwitchAllowed={modeControl.allowed}
+            productSwitchReason={modeControl.reason}
           />
           </>
         )}
@@ -313,9 +383,11 @@ function Dashboard() {
           <MapView
             initialSelectedMap={selectedSavedMap}
             onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
-            onUseMap={(name, pose) => void productControl.switchProduct('nav', name, pose)}
-            productSwitchAllowed={productControl.allowed}
-            productSwitchReason={productControl.reason}
+            onUseMap={(name, pose) => void modeControl.switchMode('nav', { mapName: name, initialPose: pose })}
+            onResumeMap={(name, pose) => void modeControl.switchMode('map', { mapName: name, initialPose: pose })}
+            onExploreMap={(name, pose) => void modeControl.switchMode('explore', { mapName: name, initialPose: pose })}
+            productSwitchAllowed={modeControl.allowed}
+            productSwitchReason={modeControl.reason}
             onReturnLive={() => handleTabChange(mapReturnTab)}
             returnLabel={mapReturnTab === 'mapping' ? text(locale, 'Mapping', '建图') : text(locale, 'Navigation', '导航')}
             session={sseState.session}
@@ -324,7 +396,7 @@ function Dashboard() {
             locale={locale}
           />
         )}
-        </Suspense>}
+        </Suspense>
       </main>
 
       <div data-chat-slot="global" className="global-task-slot" ref={setGlobalTaskPanelTarget} />

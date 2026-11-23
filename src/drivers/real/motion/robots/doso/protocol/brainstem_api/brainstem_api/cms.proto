@@ -3,7 +3,7 @@
 // RobotControl — brainstem 对外的主控 gRPC 服务。
 // 提供运动控制指令和实时传感器数据流。
 //
-// API Version: 2.1.0 (2026-07-15)
+// API Version: v0.0.1 (2026-11-21)
 //
 // 兼容性承诺 (within 2.x):
 //   - 现有 RPC 的签名和语义不会改变
@@ -22,6 +22,7 @@ syntax = "proto3";
 
 import "google/protobuf/empty.proto";
 import "brainstem_api/common.proto";
+import "brainstem_api/recovery.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/duration.proto";
 
@@ -47,7 +48,7 @@ service RobotControl {
 
   // ──── 运动指令（经仲裁器，可能被拒绝） ────
 
-  // 行走：传入方向向量 (x=前后, y=左右, z=旋转)，范围 [-1, 1]。
+  // 机身速度：x=前后 m/s，y=左右 m/s，z=旋转 rad/s。
   rpc Walk(Vector3) returns (google.protobuf.Empty);
   // Lease-aware walking command. Autonomous clients must use this RPC so a
   // transport-level OK can be distinguished from an accepted motor command.
@@ -59,6 +60,8 @@ service RobotControl {
   rpc StandUp(google.protobuf.Empty) returns (google.protobuf.Empty);
   // 从站立过渡到坐姿。
   rpc SitDown(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // 解析式阻尼软急停：12 腿轴 Kp=0 纯阻尼泄力，4 足轮零速制动，静止 1s 自动收敛至 Grounded。
+  rpc Damp(google.protobuf.Empty) returns (google.protobuf.Empty);
   // 设置速度模式。NORMAL=默认, HIGH_SPEED=高速模式(最大 2.5m/s)。
   rpc SetSpeedMode(SpeedModeRequest) returns (google.protobuf.Empty);
   // 获取当前速度模式。
@@ -91,7 +94,8 @@ service RobotControl {
 
   // ──── 策略切换 ────
 
-  // 切换到指定策略。机器人必须在 Grounded 状态。
+  // 切换到指定运动策略。Standing 或 Grounded（prone / 趴地）时允许；
+  // Walking 期间不允许，已选择 fall recovery 时也不允许。
   rpc SwitchProfile(ProfileRequest) returns (ProfileInfo);
   // 获取当前策略信息。
   rpc GetProfile(google.protobuf.Empty) returns (ProfileInfo);
@@ -190,6 +194,8 @@ message Imu {
   Quaternion quaternion = 2;
   // 相对于会话开始时间的时间戳。
   google.protobuf.Duration timestamp = 3;
+  // 线加速度 (m/s²)，body frame；旧服务端可能不提供该字段。
+  Vector3 linear_acceleration = 4;
 }
 
 // 关节数据（支持单关节上报和全关节快照两种模式）。
@@ -252,6 +258,8 @@ message ProfileInfo {
   repeated string descriptions = 3;
   // 当前策略的说明。
   string current_description = 4;
+  repeated RobotModeCapability mode_capabilities = 5;
+  string active_mode_id = 6;
 }
 
 // 运动指令。
@@ -261,6 +269,7 @@ enum CmsStateKind {
   CMS_STATE_KIND_STANDING = 2;
   CMS_STATE_KIND_WALKING = 3;
   CMS_STATE_KIND_TRANSITIONING = 4;
+  CMS_STATE_KIND_DAMPING = 5;
 }
 
 enum CmsTransitionKind {
@@ -314,6 +323,7 @@ message ControlLease {
 message WalkRequest {
   string token = 1;
   uint64 sequence = 2;
+  // Body-frame physical velocity: x/y in m/s, z in rad/s.
   Vector3 direction = 3;
 }
 
@@ -347,8 +357,10 @@ message Command {
     google.protobuf.Empty stand_up = 2;
     // 坐下：从站立平滑过渡到坐姿。
     google.protobuf.Empty sit_down = 3;
-    // 行走：(x=前后, y=左右, z=旋转)，范围 [-1, 1]。
+    // 机身速度：x=前后 m/s，y=左右 m/s，z=旋转 rad/s。
     Vector3 walk = 4;
+    // 阻尼软急停：腿轴零刚度纯阻尼，足轮零速阻尼制动。
+    google.protobuf.Empty damp = 5;
   }
 }
 

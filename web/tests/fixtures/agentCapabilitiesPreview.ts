@@ -28,11 +28,11 @@ export function createAgentPreviewFetch(): typeof fetch {
         default_permission_mode: 'read_only', permission_modes: ['read_only', 'default', 'full_access'],
         models: [
           { id: 'kimi-demo', label: 'Kimi · 演示', provider: 'moonshot', reasoning, image_input: false, configured: true },
-          { id: 'codex:gpt-6.1-sol', label: 'GPT-6.1 Sol · Codex', provider: 'codex', reasoning, image_input: true, configured: connected },
+          { id: 'codex:gpt-5.4', label: 'GPT-5.4 · Codex', provider: 'codex', reasoning, image_input: true, configured: connected },
           { id: 'claude-demo', label: 'Claude', provider: 'claude', reasoning, image_input: true, configured: false, key_env: 'ANTHROPIC_API_KEY' },
           { id: 'openai-demo', label: 'OpenAI API', provider: 'openai', reasoning, image_input: true, configured: false, key_env: 'OPENAI_API_KEY' },
           { id: 'qwen-demo', label: 'Qwen', provider: 'qwen', reasoning, image_input: false, configured: false, key_env: 'DASHSCOPE_API_KEY' },
-          { id: 'grok-4.7', label: 'Grok 4.7 · xAI', provider: 'grok', reasoning, image_input: false, configured: false, key_env: 'XAI_API_KEY' },
+          { id: 'grok-4', label: 'Grok 4 · xAI', provider: 'grok', reasoning, image_input: false, configured: false, key_env: 'XAI_API_KEY' },
           { id: 'acp:grok', label: 'Grok Build · ACP', provider: 'acp', reasoning: [{ id: 'default', label: '默认' }], image_input: false, configured: false },
         ], attachments: { accept: '.txt,.png', max_files: 4, max_file_bytes: 1000000 } }
       return json(options)

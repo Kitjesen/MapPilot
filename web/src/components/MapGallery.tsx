@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { Brush, CircleHelp, Image, LoaderCircle, Map, Pencil, Pin, PinOff, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react'
 import type { MapSaves } from '../hooks/useMapSaves.ts'
 import { useMapThumbnails, type Thumbnail } from '../hooks/useMapThumbnails.ts'
-import { useOctomap } from '../hooks/useOctomap.ts'
 import { useSavedCloud } from '../hooks/useSavedCloud.ts'
 import { useNoGo } from '../hooks/useNoGo.ts'
 import type { MapEditScene } from '../types/mapEdit.ts'
@@ -94,9 +93,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const [pickedPoint, setPickedPoint] = useState<{ key: string; point: XYZ } | null>(null)
   const [inspectionPoints, setInspectionPoints] = useState<{ key: string; points: LocationEntry[] } | null>(null)
   const [search, setSearch] = useState('')
-  const [representation, setRepresentation] = useState<'points' | 'voxels'>('points')
   const [pointSize, setPointSize] = useState(2)
-  const [voxelScale, setVoxelScale] = useState(1)
   const [opacity, setOpacity] = useState(.9)
   const [grid, setGrid] = useState(true)
   const [gridStep, setGridStep] = useState(1)
@@ -129,22 +126,18 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const thumbnail = thumbnails[key]
   const ready = thumbnail?.state === 'ready' ? thumbnail : null
   const status = current ? mapLibraryStatus(current.map, current.operations[0], Boolean(saves.error)) : null
-  const mode = editing || agentPreview ? 'points' : current?.map?.has_octomap ? representation : 'points'
-  const fullCloud = useSavedCloud(current?.name, current?.map?.content_epoch, open && mode === 'points' && Boolean(current?.map?.has_pcd))
+  const fullCloud = useSavedCloud(current?.name, current?.map?.content_epoch, open && Boolean(current?.map?.has_pcd))
   const cloud = fullCloud.status === 'ready' ? fullCloud.cloud : undefined
   const noGo = useNoGo(current?.name, current?.map?.content_epoch)
-  const voxels = useOctomap(current?.name, current?.map?.content_epoch, undefined, open && mode === 'voxels')
-  const octomap = voxels.status === 'ready' ? voxels.map : undefined
-  const previewStatus = mode === 'voxels' ? voxels.status : fullCloud.status
+  const previewStatus = fullCloud.status
   const points = useMemo(() => ready?.data.points.flat(), [ready])
   const bounds = useMemo(() => {
-    if (mode === 'voxels' && octomap) return { min: octomap.bounds.min[2], max: octomap.bounds.max[2] }
     if (cloud) return { min: cloud.bounds.min[2], max: cloud.bounds.max[2] }
     if (!points?.length) return null
     let min = Infinity, max = -Infinity
     for (let i = 2; i < points.length; i += 3) { min = Math.min(min, points[i]); max = Math.max(max, points[i]) }
     return { min, max }
-  }, [mode, octomap, cloud, points])
+  }, [cloud, points])
   const ceiling = height?.key === key ? height.value : null
   const minHeight = bounds ? Math.floor(bounds.min * 20) / 20 : 0
   const maxHeight = bounds ? Math.ceil(bounds.max * 20) / 20 : 0
@@ -154,8 +147,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   }, [open, current, selectedMap, onSelect])
   if (!open) return null
 
-  const previewMessage = error || (!current ? loading ? '正在读取地图…' : '选择一张地图' : mode === 'voxels'
-    ? voxels.status === 'error' ? voxels.message || '体素读取失败' : !octomap ? '正在读取体素地图…' : ''
+  const previewMessage = error || (!current ? loading ? '正在读取地图…' : '选择一张地图'
     : !current.map?.has_pcd ? '点云尚未保存' : fullCloud.status === 'error' ? fullCloud.message
       : !cloud ? '正在加载完整点云…' : '')
 
@@ -193,11 +185,8 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
         </div>)}
       </div>
       {current && status && <div className={styles.libraryFooter}>
-        <p className={styles.mapMetrics}>{mode === 'voxels'
-          ? octomap ? `${(octomap.cells.length / 4).toLocaleString()} 个原始体素`
-            : voxels.status === 'error' ? '体素读取失败' : '正在读取体素地图…'
-          : !current.map?.has_pcd ? '点云尚未保存' : cloud ? `${(cloud.positions.length / 3).toLocaleString()} 个点 · 完整点云`
-            : fullCloud.status === 'error' ? '完整点云读取失败' : '正在加载完整点云…'}</p>
+        <p className={styles.mapMetrics}>{!current.map?.has_pcd ? '点云尚未保存' : cloud ? `${(cloud.positions.length / 3).toLocaleString()} 个点 · 完整点云`
+          : fullCloud.status === 'error' ? '完整点云读取失败' : '正在加载完整点云…'}</p>
         <details key={current.name} className={styles.details} data-hover-menu>
           <summary>详情与操作</summary>
           <p>{status.detail}</p>
@@ -228,21 +217,12 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
           onClick={() => setSettingsPinned(value => !value)}>{settingsPinned ? <PinOff size={14} /> : <Pin size={14} />}</button>
       </div>
       <div className={styles.settingsBody}>
-      <div className={styles.modes} role="group" aria-label="地图显示类型">
-        <button type="button" aria-pressed={mode === 'points'} onClick={() => setRepresentation('points')}>点云地图</button>
-        <button type="button" aria-pressed={mode === 'voxels'} disabled={!current?.map?.has_octomap}
-          title={!current?.map?.has_octomap ? '该地图尚无体素数据' : undefined} onClick={() => setRepresentation('voxels')}>体素地图</button>
-      </div>
-      {mode === 'points' ? <label className={styles.slider}>
+      <label className={styles.slider}>
         <span>点大小</span>
         <input aria-label="地图点大小" type="range" min=".5" max="6" step=".5" value={pointSize}
           style={{ '--fill': `${(pointSize - .5) / 5.5 * 100}%` } as CSSProperties} onChange={event => setPointSize(Number(event.target.value))} />
         <output>{pointSize.toFixed(1)} <small>px</small></output>
-      </label> : <label className={styles.settingRow}><span>体素显示大小</span>
-        <select aria-label="体素显示大小" value={voxelScale} onChange={event => setVoxelScale(Number(event.target.value))}>
-          {[1, 2, 4, 8].map(scale => <option key={scale} value={scale}>{octomap ? `${Number((octomap.resolution * scale * 100).toFixed(2))} cm` : `${scale}×`}{scale === 1 ? ' · 原始' : ''}</option>)}
-        </select>
-      </label>}
+      </label>
       <label className={styles.slider}><span>不透明度</span>
         <input aria-label="地图不透明度" type="range" min="0" max="100" step="5" value={Math.round(opacity * 100)}
           style={{ '--fill': `${opacity * 100}%` } as CSSProperties} onChange={event => setOpacity(Number(event.target.value) / 100)} />
@@ -265,16 +245,15 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
 
     <figure className={styles.terrain} aria-label={current ? `${current.name} 地图` : '地图'}>
       <div className={styles.preview}>
-        {current && <MapGalleryScene key={key} name={current.name} points={mode === 'points' && !cloud ? points : undefined}
-          cloud={mode === 'points' ? cloud : undefined}
-          octomap={mode === 'voxels' ? octomap : undefined} voxelScale={voxelScale} pointSize={pointSize}
+        {current && <MapGalleryScene key={key} name={current.name} points={!cloud ? points : undefined}
+          cloud={cloud} pointSize={pointSize}
           opacity={opacity} ceiling={ceiling} grid={grid} gridStep={gridStep}
           mapEdit={agentPreview?.scene ?? (editing ? edit : null)} onReady={sceneReady}
           pointPicking={editing?.tool === 'point'} onPointPick={point => setPickedPoint({ key, point })}
           inspectionPoints={editing?.tool === 'point' && inspectionPoints?.key === key ? inspectionPoints.points : undefined}
           noGoRegions={noGo.map?.regions}
           onMapEditBounds={bounds => editor.current?.setBounds(bounds)} onMapEditAnchor={setAnchor} />}
-        {previewMessage && <div className={points?.length || cloud || octomap ? styles.loadingStatus : styles.placeholder}
+        {previewMessage && <div className={points?.length || cloud ? styles.loadingStatus : styles.placeholder}
           role={error || previewStatus === 'error' ? 'alert' : 'status'}>
           <LoaderCircle size={16} className={previewStatus === 'loading' ? styles.spinner : undefined} />
           <span>{previewMessage}</span>

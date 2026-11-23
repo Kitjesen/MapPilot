@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { QueuedMessages } from './agentConversation/QueuedMessages'
-import { Archive, ArchiveRestore, ArrowUp, ArrowUpRight, BrainCircuit, Check, ChevronDown, Copy, Ellipsis, GitBranch, History, Map as MapIcon, MessageCircle, Paperclip, Pencil, Plus, RotateCw, Scan, Search, Share2, ShieldCheck, SlidersHorizontal, X, Zap, CornerUpLeft, Maximize2, Minimize2, Download, FileText, Users } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowUp, ArrowUpRight, BrainCircuit, Check, ChevronDown, Copy, Ellipsis, FolderGit2, GitBranch, History, Map as MapIcon, MessageCircle, Paperclip, Pencil, Plus, RotateCw, Scan, Search, Share2, ShieldCheck, SlidersHorizontal, Square, X, Zap, CornerUpLeft, Maximize2, Minimize2, Download, FileText, Users } from 'lucide-react'
 import type { Locale } from '../i18n'
 import type { useAgentConversation } from '../hooks/useAgentConversation'
 import { renderMarkdown } from '../guide/markdown'
@@ -11,13 +11,14 @@ import { ConversationShareCard } from './ConversationShareCard'
 import { useMapSettings } from '../hooks/useMapSettings.ts'
 import { QuestionCard } from './agentConversation/QuestionCard.tsx'
 import { PlanCard } from './agentConversation/PlanCard.tsx'
-import { DecisionInbox } from './agentConversation/DecisionInbox.tsx'
 import { ToolActivityGroup } from './agentConversation/ToolActivity.tsx'
 import { Bot, type BotState } from './agentConversation/Bot.tsx'
 import { BotStudio } from './agentConversation/BotStudio'
 import { ModelConnections } from './agentConversation/ModelConnections'
+import { WorkspaceDrawer } from './agentConversation/WorkspaceDrawer'
 import { FullscreenViewer } from './agentConversation/FullscreenViewer'
-import { readBotProfile, readBotRoster, saveBotProfile } from '../services/botProfile.ts'
+import { listAgentWorkspaces, type AgentWorkspace } from '../services/agentWorkspace.ts'
+import { fetchBotRosterFromServer, readBotProfile, readBotRoster, saveBotProfile, saveBotRoster, saveBotProfileToServer } from '../services/botProfile.ts'
 import { addModelMarks } from './agentConversation/modelMentions.ts'
 import { replyMarkdownBlocks } from './agentConversation/markdownStreamBlocks.ts'
 import styles from './AgentConversation.module.css'
@@ -75,8 +76,10 @@ function TurnNotice({ turn, locale }: { turn: ConversationTurn; locale: Locale }
 }
 
 const ReplyBlock = memo(function ReplyBlock({ text }: { text: string }) {
-  return <div className={styles.markdownBlock} dangerouslySetInnerHTML={{ __html: addModelMarks(renderMarkdown(text,
-    { pageId: 'agent', resolveDocumentLink: () => undefined, renderImages: true })) }} />
+  return <div className={styles.markdownBlock} dangerouslySetInnerHTML={{
+    __html: addModelMarks(renderMarkdown(text,
+      { pageId: 'agent', resolveDocumentLink: () => undefined, renderImages: true }))
+  }} />
 })
 
 // Preserve the browser's text selection when the quote button or conversation status updates.
@@ -118,8 +121,10 @@ function ReplyQuote({ message, quote, locale, disabled, onClear }: {
     <details className={styles.quoteContent}>
       <summary title={locale === 'zh' ? '展开或收起引用' : 'Expand or collapse quote'}>
         <div className={styles.quoteSummary}>
-          {quote ? <p className={styles.quoteText}>{quote}</p> : message ? <div className={`${styles.richText} ${styles.quoteText}`} dangerouslySetInnerHTML={{ __html: renderMarkdown(message.text,
-            { pageId: 'quote', resolveDocumentLink: () => undefined }) }} />
+          {quote ? <p className={styles.quoteText}>{quote}</p> : message ? <div className={`${styles.richText} ${styles.quoteText}`} dangerouslySetInnerHTML={{
+            __html: renderMarkdown(message.text,
+              { pageId: 'quote', resolveDocumentLink: () => undefined })
+          }} />
             : <p>{locale === 'zh' ? '已引用一条回复' : 'A reply is quoted'}</p>}
         </div>
         <ChevronDown size={12} aria-hidden="true" />
@@ -178,31 +183,38 @@ function ReasoningIcon({ value }: { value: string }) {
   return level >= 0 ? <EffortGlyph count={5} filled={level + 1} /> : <SlidersHorizontal size={14} aria-hidden="true" />
 }
 
-function ComposerMenu({ label, value, options, disabled, reasoning = false, permission = false, placeholder, onChange,
+function ComposerMenu({ label, value, options, disabled, allowOpenWhenDisabled = false, reasoning = false, permission = false, placeholder, onChange,
   onManage, reasoningOptions, reasoningValue, onReasoning }: {
-  label: string
-  value: string
-  options: { id: string; label: string; provider?: string; configured?: boolean; key_env?: string; reasoning?: { id: string; label: string }[] }[]
-  disabled: boolean
-  reasoning?: boolean
-  permission?: boolean
-  placeholder?: string
-  onChange: (value: string) => void
-  onManage?: () => void
-  reasoningOptions?: { id: string; label: string }[]
-  reasoningValue?: string
-  onReasoning?: (value: string) => void
-}) {
+    label: string
+    value: string
+    options: { id: string; label: string; provider?: string; configured?: boolean; key_env?: string; reasoning?: { id: string; label: string }[] }[]
+    disabled: boolean
+    allowOpenWhenDisabled?: boolean
+    reasoning?: boolean
+    permission?: boolean
+    placeholder?: string
+    onChange: (value: string) => void
+    onManage?: () => void
+    reasoningOptions?: { id: string; label: string }[]
+    reasoningValue?: string
+    onReasoning?: (value: string) => void
+  }) {
   const menu = useRef<HTMLDetailsElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const triggerDisabled = disabled && !allowOpenWhenDisabled
   const selected = options.find(option => option.id === value)
-  const providerIcons: Record<string, string> = { openai: 'openai.svg', codex: 'openai.svg', anthropic: 'anthropic.png', claude: 'anthropic.png', moonshot: 'moonshot.ico', qwen: 'qwen.png',
+  const providerIcons: Record<string, string> = {
+    openai: 'openai.svg', codex: 'openai.svg', anthropic: 'anthropic.png', claude: 'anthropic.png', moonshot: 'moonshot.ico', qwen: 'qwen.png',
     google: 'google-gemini.png', gemini: 'google-gemini.png', deepseek: 'deepseek.ico', grok: 'grok.ico', mistral: 'mistral.ico',
-    meta: 'meta.ico', perplexity: 'perplexity.ico', minimax: 'minimax.ico', zhipu: 'zhipu.png', cohere: 'cohere.ico', baidu: 'baidu.ico' }
+    meta: 'meta.ico', perplexity: 'perplexity.ico', minimax: 'minimax.ico', zhipu: 'zhipu.png', cohere: 'cohere.ico', baidu: 'baidu.ico'
+  }
   return <details ref={menu} className={`${styles.selectMenu} ${reasoning ? styles.reasoningMenu : permission ? styles.permissionMenu : styles.modelMenu}`}
-    name="lingtu-menu" onBlur={event => {
+    name="lingtu-menu" onToggle={event => {
+      if (event.currentTarget.open && panelRef.current) panelRef.current.scrollTop = 0
+    }} onBlur={event => {
       if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
     }} onKeyDown={event => {
-      if (disabled) return
+      if (triggerDisabled) return
       const element = event.currentTarget
       if (event.key === 'Escape' && element.open) {
         event.preventDefault()
@@ -214,7 +226,7 @@ function ComposerMenu({ label, value, options, disabled, reasoning = false, perm
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
       event.preventDefault()
       element.open = true
-      const buttons = [...element.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)')]
+      const buttons = [...element.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled), button:not(:disabled)')]
       const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
       let next = index + (event.key === 'ArrowDown' ? 1 : -1)
       if (index < 0 || event.key === 'Home') next = 0
@@ -222,14 +234,14 @@ function ComposerMenu({ label, value, options, disabled, reasoning = false, perm
       buttons[(next + buttons.length) % buttons.length]?.focus()
     }}>
     <summary className={`${styles.menuTrigger} ${permission && value === 'full_access' ? styles.fullAccess : ''} ${reasoning && !['default', 'off'].includes(value) ? styles.reasoningActive : ''}`}
-      aria-label={label} aria-haspopup="menu" aria-disabled={disabled}
-      tabIndex={disabled ? -1 : 0} title={selected?.label ?? placeholder}
-      onClick={event => { if (disabled) event.preventDefault() }}>
+      aria-label={label} aria-haspopup="menu" aria-disabled={triggerDisabled}
+      tabIndex={triggerDisabled ? -1 : 0} title={selected?.label ?? placeholder}
+      onClick={event => { if (triggerDisabled) event.preventDefault() }}>
       {reasoning && <ReasoningIcon value={value} />}
       {permission && <ShieldCheck size={14} className={styles.permissionIcon} data-mode={value} aria-hidden="true" />}
       {!(reasoning && value === 'default') && <span>{selected?.label ?? placeholder ?? '—'}</span>}<ChevronDown size={12} aria-hidden="true" />
     </summary>
-    <div className={styles.selectPanel} role="menu" aria-label={label}>
+    <div ref={panelRef} className={styles.selectPanel} role="menu" aria-label={label}>
       <div className={styles.menuHeading}>{label}</div>
       {onManage && <button type="button" className={styles.menuAction} onClick={() => {
         onManage()
@@ -310,58 +322,58 @@ function ConversationSessions({ locale, controller: conversation, onShare }: Age
         {!conversation.searchBusy && !conversation.searchError && !conversation.searchResults?.length && <p className={styles.sessionEmpty} role="status">
           {text('No matching messages', '没有找到匹配的消息')}</p>}
         {conversation.searchResults?.map(result => <button type="button" key={`${result.conversation_id}:${result.message_id}`}
-          className={styles.searchResult} disabled={busy} onClick={() => { void conversation.openSearchResult(result).catch(() => {}) }}>
+          className={styles.searchResult} disabled={busy} onClick={() => { void conversation.openSearchResult(result).catch(() => { }) }}>
           <strong>{result.title || text('Conversation', '对话')}</strong>
           <span>{result.snippet}</span>
           <small>{result.role === 'user' ? text('You', '你') : 'LingTu'}</small>
         </button>)}
       </> : <>
-      {!sessions.length && <p className={styles.sessionEmpty}>{conversation.sessionsLoading
-        ? text('Loading…', '读取中…') : text('No conversations', '暂无会话')}</p>}
-      {sessions.map(session => <div key={session.conversation_id} className={styles.sessionRow}
-        data-session-id={session.conversation_id} data-current={session.conversation_id === currentId}>
-        {editing?.id === session.conversation_id ? <form className={styles.renameForm} onSubmit={async event => {
-          event.preventDefault()
-          if (!editing.title.trim()) return
-          try { await conversation.renameConversation(editing.id, editing.title.trim()); setEditing(null) }
-          catch { /* Keep the edited title available for retry. */ }
-        }}>
-          <input autoFocus aria-label={text('Conversation title', '会话名称')} maxLength={120} value={editing.title}
-            onChange={event => setEditing({ ...editing, title: event.target.value })}
-            onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setEditing(null) } }} />
-          <button type="submit" className={styles.iconButton} disabled={busy || !editing.title.trim()}
-            aria-label={text('Save title', '保存名称')}><Check size={16} /></button>
-          <button type="button" className={styles.iconButton} onClick={() => setEditing(null)}
-            aria-label={text('Cancel rename', '取消重命名')}><X size={16} /></button>
-        </form> : <>
-          <button type="button" className={styles.sessionSelect} disabled={busy}
-            aria-current={session.conversation_id === currentId ? 'true' : undefined} onClick={() => { void switchTo(session.conversation_id) }}>
-            <MessageCircle size={15} aria-hidden="true" /><span>{session.title || text('New conversation', '新会话')}</span>
-            {session.conversation_id === currentId && <Check size={14} aria-hidden="true" />}
-          </button>
-          <details className={styles.sessionActions} name="lingtu-menu">
-            <summary className={styles.iconButton} aria-label={text(`Actions for ${session.title}`, `${session.title}的更多操作`)}
-              aria-haspopup="menu"><Ellipsis size={17} /></summary>
-            <div className={styles.sessionActionPanel} role="menu" aria-label={text('Conversation actions', '会话操作')}>
-              <button type="button" role="menuitem" disabled={busy} onClick={event => {
-                event.currentTarget.closest('details')?.removeAttribute('open')
-                setEditing({ id: session.conversation_id, title: session.title })
-              }}><Pencil size={15} />{text('Rename', '重命名')}</button>
-              {session.conversation_id === currentId && <button type="button" role="menuitem" disabled={busy} onClick={event => {
-                const menu = event.currentTarget.closest('details')
-                menu?.removeAttribute('open')
-                menu?.querySelector('summary')?.focus()
-                onShare()
-              }}><Share2 size={15} />{text('Share', '分享')}</button>}
-              <button type="button" role="menuitem" disabled={busy} onClick={async event => {
-                event.currentTarget.closest('details')?.removeAttribute('open')
-                try { await conversation.archiveConversation(session.conversation_id, !session.archived) }
-                catch { /* The controller reports archive failures. */ }
-              }}>{session.archived ? <ArchiveRestore size={15} /> : <Archive size={15} />}{session.archived ? text('Restore', '恢复') : text('Archive', '归档')}</button>
-            </div>
-          </details>
-        </>}
-      </div>)}
+        {!sessions.length && <p className={styles.sessionEmpty}>{conversation.sessionsLoading
+          ? text('Loading…', '读取中…') : text('No conversations', '暂无会话')}</p>}
+        {sessions.map(session => <div key={session.conversation_id} className={styles.sessionRow}
+          data-session-id={session.conversation_id} data-current={session.conversation_id === currentId}>
+          {editing?.id === session.conversation_id ? <form className={styles.renameForm} onSubmit={async event => {
+            event.preventDefault()
+            if (!editing.title.trim()) return
+            try { await conversation.renameConversation(editing.id, editing.title.trim()); setEditing(null) }
+            catch { /* Keep the edited title available for retry. */ }
+          }}>
+            <input autoFocus aria-label={text('Conversation title', '会话名称')} maxLength={120} value={editing.title}
+              onChange={event => setEditing({ ...editing, title: event.target.value })}
+              onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setEditing(null) } }} />
+            <button type="submit" className={styles.iconButton} disabled={busy || !editing.title.trim()}
+              aria-label={text('Save title', '保存名称')}><Check size={16} /></button>
+            <button type="button" className={styles.iconButton} onClick={() => setEditing(null)}
+              aria-label={text('Cancel rename', '取消重命名')}><X size={16} /></button>
+          </form> : <>
+            <button type="button" className={styles.sessionSelect} disabled={busy}
+              aria-current={session.conversation_id === currentId ? 'true' : undefined} onClick={() => { void switchTo(session.conversation_id) }}>
+              <MessageCircle size={15} aria-hidden="true" /><span>{session.title || text('New conversation', '新会话')}</span>
+              {session.conversation_id === currentId && <Check size={14} aria-hidden="true" />}
+            </button>
+            <details className={styles.sessionActions} name="lingtu-menu">
+              <summary className={styles.iconButton} aria-label={text(`Actions for ${session.title}`, `${session.title}的更多操作`)}
+                aria-haspopup="menu"><Ellipsis size={17} /></summary>
+              <div className={styles.sessionActionPanel} role="menu" aria-label={text('Conversation actions', '会话操作')}>
+                <button type="button" role="menuitem" disabled={busy} onClick={event => {
+                  event.currentTarget.closest('details')?.removeAttribute('open')
+                  setEditing({ id: session.conversation_id, title: session.title })
+                }}><Pencil size={15} />{text('Rename', '重命名')}</button>
+                {session.conversation_id === currentId && <button type="button" role="menuitem" disabled={busy} onClick={event => {
+                  const menu = event.currentTarget.closest('details')
+                  menu?.removeAttribute('open')
+                  menu?.querySelector('summary')?.focus()
+                  onShare()
+                }}><Share2 size={15} />{text('Share', '分享')}</button>}
+                <button type="button" role="menuitem" disabled={busy} onClick={async event => {
+                  event.currentTarget.closest('details')?.removeAttribute('open')
+                  try { await conversation.archiveConversation(session.conversation_id, !session.archived) }
+                  catch { /* The controller reports archive failures. */ }
+                }}>{session.archived ? <ArchiveRestore size={15} /> : <Archive size={15} />}{session.archived ? text('Restore', '恢复') : text('Archive', '归档')}</button>
+              </div>
+            </details>
+          </>}
+        </div>)}
       </>}
     </div>
     {conversation.sessionBusy && <p className={styles.sessionFeedback} role="status">{text('Processing…', '处理中…')}</p>}
@@ -393,6 +405,9 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   const [botProfile, setBotProfile] = useState(() => readBotProfile(conversation.botId))
   const [botStudioOpen, setBotStudioOpen] = useState(false)
   const [connectionsOpen, setConnectionsOpen] = useState(false)
+  const [workspacesAvailable, setWorkspacesAvailable] = useState(false)
+  const [workspaces, setWorkspaces] = useState<AgentWorkspace[]>([])
+  const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const mapSettings = useMapSettings()
   const [expanded, setExpanded] = useState(false)
   const [sharingId, setSharingId] = useState<string | null>(null)
@@ -401,6 +416,40 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   useEffect(() => { setBotProfile(readBotProfile(conversation.botId)); setBotRoster(readBotRoster()) }, [conversation.botId])
   useEffect(() => { setSharingId(null) }, [currentId])
   useEffect(() => { setEditingTitle(null) }, [currentId])
+  const hasOptions = Boolean(conversation.options)
+  useEffect(() => {
+    if (!hasOptions || typeof fetchBotRosterFromServer !== 'function') return
+    let active = true
+    fetchBotRosterFromServer().then(remote => {
+      if (!active || !Array.isArray(remote) || remote.length === 0) return
+      const byId = new Map(readBotRoster().map(profile => [profile.id, profile]))
+      for (const bot of remote) byId.set(bot.id, bot)
+      const merged = [...byId.values()]
+      try { saveBotRoster(merged) } catch { /* Keep in-memory state if storage is unavailable. */ }
+      setBotRoster(merged)
+      setBotProfile(current => byId.get(current.id) ?? current)
+    }).catch(() => { })
+    return () => { active = false }
+  }, [hasOptions])
+  useEffect(() => {
+    if (!hasOptions || typeof listAgentWorkspaces !== 'function') {
+      setWorkspacesAvailable(false)
+      setWorkspaces([])
+      return
+    }
+    let active = true
+    listAgentWorkspaces().then(result => {
+      if (!active) return
+      const available = Boolean(result?.available)
+      setWorkspacesAvailable(available)
+      setWorkspaces(available && Array.isArray(result.workspaces) ? result.workspaces : [])
+    }).catch(() => {
+      if (!active) return
+      setWorkspacesAvailable(false)
+      setWorkspaces([])
+    })
+    return () => { active = false }
+  }, [hasOptions])
   const [anchorId, setAnchorId] = useState<string | null>(null)
   const root = useRef<HTMLElement>(null)
   const historyEnd = useRef<HTMLDivElement>(null)
@@ -425,9 +474,11 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
       }
       const rect = range.getBoundingClientRect()
       const bounds = root.current.getBoundingClientRect()
-      setSelectionQuote({ messageId: source.dataset.quoteSource!, text: selected,
+      setSelectionQuote({
+        messageId: source.dataset.quoteSource!, text: selected,
         left: Math.max(68, Math.min(rect.left + rect.width / 2 - bounds.left, bounds.width - 68)),
-        top: Math.max(8, rect.top - bounds.top - 38) })
+        top: Math.max(8, rect.top - bounds.top - 38)
+      })
     }
     function startSelection(event: PointerEvent) {
       if (!(event.target instanceof Element) || !event.target.closest('[data-quote-source]')) return
@@ -494,12 +545,6 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   const lastReplies = new Map(messages.filter(message => message.role === 'assistant').map(message => [message.turn_id, message.id]))
   const latestReply = messages.filter(message => message.role === 'assistant').at(-1)
   const approvals = conversation.snapshot?.approvals?.filter(approval => approval.state === 'pending') ?? []
-  const decisionItems = approvals.map(approval => {
-    const label = ({ run_python: '运行 Python 分析', save_map_copy: '另存地图副本' } as Record<string, string>)[approval.tool_name] ?? approval.tool_name
-    const detail = approval.tool_name === 'run_python' ? '将在 Host 执行本轮分析代码；此环境不是隔离沙箱。'
-      : Object.entries(approval.arguments).map(([name, value]) => `${name} ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(' · ')
-    return { id: approval.approval_id, title: `是否${label}？`, detail, primary: '允许执行', secondary: '拒绝' }
-  })
   const initialLoading = !conversation.snapshot && conversation.loading
   const archived = conversation.snapshot?.metadata?.archived === true
   const showHistory = !conversation.sessionListOpen && conversation.open && (messages.length > 0 || turns.length > 0 || conversation.active || initialLoading || approvals.length > 0 || archived)
@@ -560,11 +605,11 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   const botLabel = workStatus || (botState === 'processing' ? text('Thinking', '思考中')
     : botState === 'working' ? text('Working', '工作中') : botState === 'writing' ? text('Replying', '回复中')
       : botState === 'waiting' ? text('Waiting for you', '等待你的确认')
-      : botState === 'unavailable' ? text('Model unavailable', '模型未连接')
-        : botState === 'error' ? text('Connection error', '连接异常')
-        : botState === 'done' ? text('Reply complete', '回复完成') : botProfile.name)
+        : botState === 'unavailable' ? text('Model unavailable', '模型未连接')
+          : botState === 'error' ? text('Connection error', '连接异常')
+            : botState === 'done' ? text('Reply complete', '回复完成') : botProfile.name)
   const botHeaderDetails = [botProfile.role ?? text('General assistant', '通用助手'), botState === 'idle' ? text('Ready', '就绪') : botLabel,
-    ...(botProfile.capabilities ?? [])].join(' · ')
+  ...(botProfile.capabilities ?? [])].join(' · ')
   const botSwitcher = <details className={styles.botSwitcher}>
     <summary aria-label={text('Switch Bot', '切换 Bot')} title={text('Switch Bot', '切换 Bot')}>
       <Bot state={botState} shape={botProfile.shape} color={botProfile.color} size={32} activity={botActivity} />
@@ -632,8 +677,33 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     navigate_to_object: text('Navigate to object', '前往目标物体'),
     navigate_to_deg: text('Turn to heading', '转向目标方向'),
     find_object: text('Find object', '查找物体'),
+    start_navigation: text('Start navigation', '开始导航'),
+    cancel_navigation: text('Cancel navigation', '取消导航'),
+    pause_navigation: text('Pause navigation', '暂停导航'),
+    resume_navigation: text('Resume navigation', '恢复导航'),
+    set_navigation_speed: text('Set navigation speed', '调整导航速度'),
+    start_inspection_route: text('Start inspection route', '开始巡检路线'),
+    switch_runtime_mode: text('Switch runtime mode', '切换运行模式'),
+    get_runtime_mode: text('Check runtime mode', '查询运行模式'),
+    save_map_copy: text('Save map copy', '另存地图'),
+    set_navigation_region: text('Save navigation region', '保存导航区域'),
+    save_inspection_point: text('Save inspection point', '保存巡检点'),
+    run_python: text('Run Python analysis', '运行 Python 分析'),
+    start_imu_recording: text('Start IMU recording', '开始 IMU 记录'),
+    stop_imu_recording: text('Stop IMU recording', '停止并保存 IMU 记录'),
+    follow_person: text('Follow person', '跟随人员'),
+    cancel_agent_task: text('Cancel current task', '取消当前任务'),
     ...toolNames,
   } as Record<string, string>)[name] ?? name
+  const runtimeModeLabels: Record<string, string> = {
+    teleop: text('Teleop (teleop)', '遥控 (teleop)'),
+    teleop_avoid: text('Avoidance teleop (teleop_avoid)', '避障遥控 (teleop_avoid)'),
+    map: text('Mapping (map)', '建图 (map)'),
+    nav: text('Navigation (nav)', '导航 (nav)'),
+    explore: text('Explore (explore)', '自主探索 (explore)'),
+  }
+  const formatCoord = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
+    ? Number(value.toFixed(2)).toString() : String(value ?? '—')
   const approvalArguments = (arguments_: Record<string, unknown>) => Object.entries(arguments_)
     .map(([name, value]) => `${name} ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(' · ')
 
@@ -645,6 +715,16 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     if (kind === 'task_active') return text('Current task', '当前任务')
     return text('Reply', '回答')
   }
+  const activeWorkspace = workspacesAvailable && conversation.workspaceId
+    ? workspaces.find(item => item.workspace_id === conversation.workspaceId)
+    : undefined
+  const workspaceTrigger = workspacesAvailable ? (
+    <button type="button" className={styles.iconButton} data-workspace-trigger
+      aria-label="工作区" title="工作区" aria-expanded={workspaceOpen}
+      onClick={() => setWorkspaceOpen(true)}>
+      <FolderGit2 size={16} aria-hidden="true" />
+    </button>
+  ) : null
 
   return (
     <section ref={root} className={`${styles.conversation} ${mapSettings?.editing ? styles.editing : ''} ${expanded && conversation.open ? styles.expanded : ''}`} data-agent-conversation aria-label={text('Robot conversation', '机器人对话')}>
@@ -662,6 +742,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
           aria-label={text('Conversation history', '会话历史')} onClick={() => { conversation.setOpen(true); conversation.setSessionListOpen(true) }}>
           <History size={16} aria-hidden="true" />
         </button>
+        {workspaceTrigger}
         {botSwitcher}
       </div>}
       {showHistory && (
@@ -691,6 +772,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
             </button>}
             {editingTitle === null && botSwitcher}
             {editingTitle === null && workStatus && <span className={styles.botCapability} title={botHeaderDetails}>{workStatus}</span>}
+            {editingTitle === null && workspaceTrigger}
             <button type="button" className={styles.iconButton} aria-label={text('Share conversation', '分享对话')}
               title={text('Preview and share this conversation', '预览并分享当前会话')}
               disabled={!currentId || initialLoading || Boolean(conversation.sessionBusy || conversation.shareBusy || conversation.sending || conversation.uploading || conversation.approvalBusy)}
@@ -707,7 +789,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
             <button type="button" disabled={Boolean(conversation.sessionBusy || conversation.sending || conversation.uploading || conversation.approvalBusy || conversation.pending)}
               onClick={() => {
                 const origin = conversation.snapshot!.metadata!.forked_from!
-                void conversation.openSearchResult({ ...origin, role: 'assistant', snippet: '' }).catch(() => {})
+                void conversation.openSearchResult({ ...origin, role: 'assistant', snippet: '' }).catch(() => { })
               }}>{text('Original conversation', '回到原会话')}<ArrowUpRight size={12} aria-hidden="true" /></button>
           </div>}
           {visibleMessages.filter(message => message.role === 'user').length > 1 && <nav className={styles.conversationRail} aria-label="对话定位">
@@ -733,7 +815,6 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
             }}
             hidden={!messages.length && !turns.length && !conversation.active && !initialLoading && !approvals.length}>
             {initialLoading && <p className={styles.empty}>{text('Loading…', '读取中…')}</p>}
-            {decisionItems.length > 0 && <DecisionInbox decisions={decisionItems} onDecide={(decision, answer) => { void conversation.decideApproval(decision.id, answer === 'primary') }} />}
             {conversation.snapshot?.history_cursor != null && <button type="button" className={styles.iconButton}
               disabled={conversation.historyLoading} onClick={async () => {
                 followLatest.current = false
@@ -745,87 +826,100 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                 })
               }}>
               {conversation.historyLoading ? '正在读取…' : '更早的消息'}</button>}
-            {messageGroups.map(group => { const message = group[0]; return <article key={message.id}
-              className={`${styles.message} ${message.role === 'user' ? styles.user : message.role === 'tool' ? styles.tool : ''}`}
-              data-message-id={message.id} data-kind={message.kind} tabIndex={-1}
-              data-search-match={conversation.searchTarget?.conversationId === currentId && conversation.searchTarget?.messageId === message.id || undefined}
-              aria-label={message.role === 'user' ? text('You', '你')
-                : message.role === 'tool' ? text('Tool activity', '工具进展') : kindLabel(message.kind)}>
-              {message.role === 'assistant' && message.kind && !['reply', 'plan'].includes(message.kind) && <div className={styles.messageLabel}>{kindLabel(message.kind)}</div>}
-              {message.role === 'assistant' && message.metadata?.collaboration && <CollaborationCard collaboration={message.metadata.collaboration} />}
-              {message.role === 'assistant' && message.metadata?.card && <InlineBusinessCard card={message.metadata.card} />}
-              {message.role === 'assistant' && message.metadata?.plan
-                ? <PlanCard plan={message.metadata.plan} text={message.text} locale={locale} />
-                : message.role === 'assistant' && message.metadata?.choices?.length
-                ? <>
-                  <ReplyText id={`${message.id}-prompt`} text="请选择一个回答，也可以输入自定义内容。" locale={locale} />
-                  <QuestionCard message={message}
-                  answer={messages.find(item => item.role === 'user' && item.seq > message.seq)?.text}
-                  disabled={Boolean(archived || conversation.active || conversation.sending || conversation.pending || conversation.replyTo || conversation.uploading || conversation.sessionBusy || conversation.draft.trim() || conversation.attachments.length || messages.some(item => item.role === 'user' && item.seq > message.seq))}
-                  onAnswer={answer => { void conversation.answerQuestion(message.id, answer) }} />
-                </>
-                : message.role === 'assistant'
-                ? <ReplyText id={message.id} text={message.text} locale={locale}
-                    failureReason={message.kind === 'failed' ? turnsById.get(message.turn_id)?.failure_reason || message.text : undefined} />
-                : message.role === 'tool' ? <ToolActivityGroup messages={group} onSelectModel={conversation.setModel} onOpenConnections={() => setConnectionsOpen(true)} now={conversation.snapshot?.server_time} active={turnsById.get(message.turn_id)?.state === 'running'}
-                  awaiting={approvals.filter(approval => approval.turn_id === message.turn_id).map(approval => approval.tool_name)} /> : <>
-                    {(turnsById.get(message.turn_id)?.reply_to_message_id || turnsById.get(message.turn_id)?.reply_quote) && <ReplyQuote locale={locale}
-                      quote={turnsById.get(message.turn_id)?.reply_quote}
-                      message={messages.find(item => item.id === turnsById.get(message.turn_id)?.reply_to_message_id)} />}
-                    <p>{message.text}</p>
-                    {turnsById.get(message.turn_id)?.kind === 'queue' && <small>已取消 · 未执行</small>}
-                    {unreportedTurns.filter(turn => turn.turn_id === message.turn_id).map(turn => <TurnNotice key={turn.turn_id} turn={turn} locale={locale} />)}
-                  </>}
-              {(message.attachments?.length ?? 0) > 0 && <ul className={styles.messageAttachments}>
-                {message.attachments?.map(attachment => {
-                  const href = conversation.snapshot?.conversation_id ? conversationAttachmentUrl(conversation.snapshot.conversation_id, attachment.id) : '#'
-                  return <li key={attachment.id}>
-                    {attachment.mime_type.startsWith('image/') ? <a className={styles.messageImageAttachment} href={href} target="_blank" rel="noreferrer"><img src={href} alt={attachment.name} loading="lazy" /></a> : <FileText size={16} aria-hidden="true" />}
-                    <a className={styles.attachmentLink} href={href} target="_blank" rel="noreferrer"><span>{attachment.name}</span><small>{fileSize(attachment.size)}</small></a>
-                    <a className={styles.attachmentDownload} href={href} download={attachment.name} aria-label={`下载 ${attachment.name}`}><Download size={14} /></a>
-                  </li>
-                })}
-              </ul>}
-              {message.role === 'assistant' && <ReplyMeta message={message} locale={locale}
-                disabled={controlsDisabled || Boolean(conversation.pending)} regenerateDisabled={regenerateDisabled}
-                regenerate={message.id === latestReply?.id ? () => { void conversation.send(message.id) } : undefined}
-                fork={typeof conversation.forkConversation === 'function' && lastReplies.get(message.turn_id) === message.id
-                  && turnsById.has(message.turn_id) && !['running', 'queued'].includes(turnsById.get(message.turn_id)!.state)
-                  ? () => { void conversation.forkConversation(message.id).catch(() => {}) } : undefined}
-                forkDisabled={Boolean(conversation.sessionBusy || conversation.sending || conversation.uploading || conversation.approvalBusy || conversation.shareBusy || conversation.pending)}
-                onFollowup={prompt => {
-                  quoteReply(message.id, selectionQuote?.messageId === message.id ? selectionQuote.text : '')
-                  if (prompt) conversation.setDraft(`${conversation.draft ? `${conversation.draft}\n` : ''}${prompt}`.slice(0, 8000))
-                  draftInput.current?.focus()
-                }}
-                turn={lastReplies.get(message.turn_id) === message.id ? turnsById.get(message.turn_id) : undefined} />}
-            </article>})}
+            {messageGroups.map(group => {
+              const message = group[0]; return <article key={message.id}
+                className={`${styles.message} ${message.role === 'user' ? styles.user : message.role === 'tool' ? styles.tool : ''}`}
+                data-message-id={message.id} data-kind={message.kind} tabIndex={-1}
+                data-search-match={conversation.searchTarget?.conversationId === currentId && conversation.searchTarget?.messageId === message.id || undefined}
+                aria-label={message.role === 'user' ? text('You', '你')
+                  : message.role === 'tool' ? text('Tool activity', '工具进展') : kindLabel(message.kind)}>
+                {message.role === 'assistant' && message.kind && !['reply', 'plan'].includes(message.kind) && <div className={styles.messageLabel}>{kindLabel(message.kind)}</div>}
+                {message.role === 'assistant' && message.metadata?.collaboration && <CollaborationCard collaboration={message.metadata.collaboration} />}
+                {message.role === 'assistant' && message.metadata?.card && <InlineBusinessCard card={message.metadata.card} />}
+                {message.role === 'assistant' && message.metadata?.plan
+                  ? <PlanCard plan={message.metadata.plan} text={message.text} locale={locale} />
+                  : message.role === 'assistant' && message.metadata?.choices?.length
+                    ? <>
+                      <ReplyText id={`${message.id}-prompt`} text="请选择一个回答，也可以输入自定义内容。" locale={locale} />
+                      <QuestionCard message={message}
+                        answer={messages.find(item => item.role === 'user' && item.seq > message.seq)?.text}
+                        disabled={Boolean(archived || conversation.active || conversation.sending || conversation.pending || conversation.replyTo || conversation.uploading || conversation.sessionBusy || conversation.draft.trim() || conversation.attachments.length || messages.some(item => item.role === 'user' && item.seq > message.seq))}
+                        onAnswer={answer => { void conversation.answerQuestion(message.id, answer) }} />
+                    </>
+                    : message.role === 'assistant'
+                      ? <ReplyText id={message.id} text={message.text} locale={locale}
+                        failureReason={message.kind === 'failed' ? turnsById.get(message.turn_id)?.failure_reason || message.text : undefined} />
+                      : message.role === 'tool' ? <ToolActivityGroup messages={group} onSelectModel={conversation.setModel} onOpenConnections={() => setConnectionsOpen(true)} now={conversation.snapshot?.server_time} active={turnsById.get(message.turn_id)?.state === 'running'}
+                        awaiting={approvals.filter(approval => approval.turn_id === message.turn_id).map(approval => approval.tool_name)} /> : <>
+                        {(turnsById.get(message.turn_id)?.reply_to_message_id || turnsById.get(message.turn_id)?.reply_quote) && <ReplyQuote locale={locale}
+                          quote={turnsById.get(message.turn_id)?.reply_quote}
+                          message={messages.find(item => item.id === turnsById.get(message.turn_id)?.reply_to_message_id)} />}
+                        <p>{message.text}</p>
+                        {turnsById.get(message.turn_id)?.kind === 'queue' && <small>已取消 · 未执行</small>}
+                        {unreportedTurns.filter(turn => turn.turn_id === message.turn_id).map(turn => <TurnNotice key={turn.turn_id} turn={turn} locale={locale} />)}
+                      </>}
+                {(message.attachments?.length ?? 0) > 0 && <ul className={styles.messageAttachments}>
+                  {message.attachments?.map(attachment => {
+                    const href = conversation.snapshot?.conversation_id ? conversationAttachmentUrl(conversation.snapshot.conversation_id, attachment.id) : '#'
+                    return <li key={attachment.id}>
+                      {attachment.mime_type.startsWith('image/') ? <a className={styles.messageImageAttachment} href={href} target="_blank" rel="noreferrer"><img src={href} alt={attachment.name} loading="lazy" /></a> : <FileText size={16} aria-hidden="true" />}
+                      <a className={styles.attachmentLink} href={href} target="_blank" rel="noreferrer"><span>{attachment.name}</span><small>{fileSize(attachment.size)}</small></a>
+                      <a className={styles.attachmentDownload} href={href} download={attachment.name} aria-label={`下载 ${attachment.name}`}><Download size={14} /></a>
+                    </li>
+                  })}
+                </ul>}
+                {message.role === 'assistant' && <ReplyMeta message={message} locale={locale}
+                  disabled={controlsDisabled || Boolean(conversation.pending)} regenerateDisabled={regenerateDisabled}
+                  regenerate={message.id === latestReply?.id ? () => { void conversation.send(message.id) } : undefined}
+                  fork={typeof conversation.forkConversation === 'function' && lastReplies.get(message.turn_id) === message.id
+                    && turnsById.has(message.turn_id) && !['running', 'queued'].includes(turnsById.get(message.turn_id)!.state)
+                    ? () => { void conversation.forkConversation(message.id).catch(() => { }) } : undefined}
+                  forkDisabled={Boolean(conversation.sessionBusy || conversation.sending || conversation.uploading || conversation.approvalBusy || conversation.shareBusy || conversation.pending)}
+                  onFollowup={prompt => {
+                    quoteReply(message.id, selectionQuote?.messageId === message.id ? selectionQuote.text : '')
+                    if (prompt) conversation.setDraft(`${conversation.draft ? `${conversation.draft}\n` : ''}${prompt}`.slice(0, 8000))
+                    draftInput.current?.focus()
+                  }}
+                  turn={lastReplies.get(message.turn_id) === message.id ? turnsById.get(message.turn_id) : undefined} />}
+              </article>
+            })}
             {unreportedTurns.filter(turn => !messages.some(message => message.turn_id === turn.turn_id && message.role === 'user'))
               .map(turn => <TurnNotice key={turn.turn_id} turn={turn} locale={locale} />)}
             {(conversation.snapshot?.approvals?.length ?? 0) > 0 && <section className={styles.actionSequence} aria-label="动作流程">
               <header><ShieldCheck size={14} /><strong>动作流程</strong><span>{approvals.length ? `${approvals.length} 项待确认` : '确认记录'}</span></header>
-            {(conversation.snapshot?.approvals ?? []).map(approval => <section key={approval.approval_id} className={styles.approval}
-              data-state={approval.state} aria-busy={conversation.approvalBusy === approval.approval_id}
-              aria-label={text('Action approval', '动作确认')} data-approval-id={approval.approval_id}>
-              <div className={styles.approvalTitle}><ShieldCheck size={16} aria-hidden="true" />
-                <strong>{approvalAction(approval.tool_name)}</strong><span>{approval.state === 'pending' ? text('Awaiting approval', '等待确认')
-                  : approval.state === 'approved' ? text('Allowed', '已允许') : approval.state === 'denied' ? text('Denied', '已拒绝') : text('Closed', '已关闭')}</span></div>
-              {approval.tool_name === 'run_python' && <><p>将在 Host 运行 Python 分析，使用本轮读取的观测数据。此环境不是隔离沙箱。</p><pre className={styles.approvalArguments}>{String(approval.arguments.code ?? '')}</pre></>}
-              {approval.tool_name === 'save_map_copy' && <dl className={styles.approvalFields}>
-                <div><dt>原地图</dt><dd>{String(approval.arguments.map_id ?? '—')}</dd></div>
-                <div><dt>另存为</dt><dd>{String(approval.arguments.name ?? '—')}</dd></div>
-                <div><dt>修改</dt><dd>{Array.isArray(approval.arguments.operations) ? `${approval.arguments.operations.length} 项` : '—'}</dd></div>
-              </dl>}
-              {approval.tool_name !== 'run_python' && Object.keys(approval.arguments).length > 0 && <details className={styles.approvalParameters}><summary>操作参数</summary>
-                <p className={styles.approvalArguments}>{approvalArguments(approval.arguments)}</p></details>}
-              {approval.state === 'pending' && <div className={styles.approvalActions}>
-                <WorkTime turn={turnsById.get(approval.turn_id)} serverTime={conversation.snapshot?.server_time} locale={locale} />
-                <button type="button" disabled={conversation.approvalBusy === approval.approval_id || Boolean(conversation.sessionBusy)}
-                  onClick={() => { void conversation.decideApproval(approval.approval_id, false) }}>{text('Reject', '拒绝')}</button>
-                <button type="button" className={styles.approveButton} aria-busy={conversation.approvalBusy === approval.approval_id} disabled={conversation.approvalBusy === approval.approval_id || Boolean(conversation.sessionBusy)}
-                  onClick={() => { void conversation.decideApproval(approval.approval_id, true) }}>{text('Allow action', '允许执行')}</button>
-              </div>}
-            </section>)}
+              {(conversation.snapshot?.approvals ?? []).map(approval => <section key={approval.approval_id} className={styles.approval}
+                data-state={approval.state} aria-busy={conversation.approvalBusy === approval.approval_id}
+                aria-label={text('Action approval', '动作确认')} data-approval-id={approval.approval_id}>
+                <div className={styles.approvalTitle}><ShieldCheck size={16} aria-hidden="true" />
+                  <strong>{approvalAction(approval.tool_name)}</strong><span>{approval.state === 'pending' ? text('Awaiting approval', '等待确认')
+                    : approval.state === 'approved' ? text('Allowed', '已允许') : approval.state === 'denied' ? text('Denied', '已拒绝') : text('Closed', '已关闭')}</span></div>
+                {approval.tool_name === 'run_python' && <><p>将在 Host 运行 Python 分析，使用本轮读取的观测数据。此环境不是隔离沙箱。</p><pre className={styles.approvalArguments}>{String(approval.arguments.code ?? '')}</pre></>}
+                {approval.tool_name === 'save_map_copy' && <dl className={styles.approvalFields}>
+                  <div><dt>原地图</dt><dd>{String(approval.arguments.map_id ?? '—')}</dd></div>
+                  <div><dt>另存为</dt><dd>{String(approval.arguments.name ?? '—')}</dd></div>
+                  <div><dt>修改</dt><dd>{Array.isArray(approval.arguments.operations) ? `${approval.arguments.operations.length} 项` : '—'}</dd></div>
+                </dl>}
+                {approval.tool_name === 'switch_runtime_mode' && <dl className={styles.approvalFields}>
+                  <div><dt>{text('Target mode', '目标模式')}</dt><dd>{runtimeModeLabels[String(approval.arguments.mode ?? '')] ?? String(approval.arguments.mode ?? '—')}</dd></div>
+                  {approval.arguments.map_name != null && String(approval.arguments.map_name).trim() !== '' && (
+                    <div><dt>{text('Map', '地图')}</dt><dd>{String(approval.arguments.map_name)}</dd></div>
+                  )}
+                </dl>}
+                {approval.tool_name === 'start_navigation' && <dl className={styles.approvalFields}>
+                  <div><dt>{text('Target (m)', '目标坐标')}</dt><dd>{`x ${formatCoord(approval.arguments.x)} · y ${formatCoord(approval.arguments.y)} · z ${formatCoord(approval.arguments.z ?? 0)}`}</dd></div>
+                  {approval.arguments.yaw != null && <div><dt>{text('Heading', '朝向')}</dt><dd>{`${formatCoord(approval.arguments.yaw)} rad`}</dd></div>}
+                  {approval.arguments.max_speed_mps != null && <div><dt>{text('Max speed', '速度上限')}</dt><dd>{`${formatCoord(approval.arguments.max_speed_mps)} m/s`}</dd></div>}
+                </dl>}
+                {approval.tool_name !== 'run_python' && Object.keys(approval.arguments).length > 0 && <details className={styles.approvalParameters}><summary>操作参数</summary>
+                  <p className={styles.approvalArguments}>{approvalArguments(approval.arguments)}</p></details>}
+                {approval.state === 'pending' && <div className={styles.approvalActions}>
+                  <WorkTime turn={turnsById.get(approval.turn_id)} serverTime={conversation.snapshot?.server_time} locale={locale} />
+                  <button type="button" disabled={conversation.approvalBusy === approval.approval_id || Boolean(conversation.sessionBusy)}
+                    onClick={() => { void conversation.decideApproval(approval.approval_id, false) }}>{text('Reject', '拒绝')}</button>
+                  <button type="button" className={styles.approveButton} aria-busy={conversation.approvalBusy === approval.approval_id} disabled={conversation.approvalBusy === approval.approval_id || Boolean(conversation.sessionBusy)}
+                    onClick={() => { void conversation.decideApproval(approval.approval_id, true) }}>{text('Allow action', '允许执行')}</button>
+                </div>}
+              </section>)}
             </section>}
             <div ref={historyEnd} />
           </div>
@@ -837,7 +931,10 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
           {conversation.notice && <p className={styles.notice} role="status">{conversation.notice}</p>}
         </div>
       )}
-      {!conversation.sessionListOpen && (workStatus || !conversation.options) && <div className={styles.botStatus} role="status"
+      {!conversation.sessionListOpen
+        && (workStatus || !conversation.options)
+        && (conversation.open || Boolean(conversation.options) || Boolean(conversation.active) || approvals.length > 0 || conversation.sending || conversation.uploading)
+        && <div className={styles.botStatus} role="status"
         data-tone={botState === 'waiting' ? 'waiting' : botState === 'error' || botState === 'unavailable' ? 'error' : 'working'}>
         <div className={styles.botCaption}><span className={styles.workLabel} data-working={['processing', 'working', 'writing'].includes(botState)}
           title={conversation.optionsError || undefined}>{botLabel}</span>
@@ -865,13 +962,13 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
       {!messages.length && !conversation.active && !conversation.sessionListOpen && conversation.options && !archived && <div className={styles.suggestions}>
         {[text('Check robot status', '查看机器人状态'), mapSettings?.map
           ? text('Inspect this map', '检查当前地图') : text('What can you help with?', '你能帮我做什么')].map(prompt => <button
-          key={prompt} type="button" disabled={controlsDisabled} onClick={() => {
-            conversation.setDraft(prompt)
-            draftInput.current?.focus()
-          }}>{prompt}</button>)}
+            key={prompt} type="button" disabled={controlsDisabled} onClick={() => {
+              conversation.setDraft(prompt)
+              draftInput.current?.focus()
+            }}>{prompt}</button>)}
       </div>}
-      {conversation.context && <div className={styles.contextBar} aria-label={text('Context for this message', '本次消息的上下文')}>
-        {conversation.includeMapContext ? <>
+      {(conversation.context || activeWorkspace) && <div className={styles.contextBar} aria-label={text('Context for this message', '本次消息的上下文')}>
+        {conversation.context && (conversation.includeMapContext ? <>
           <div className={styles.contextChip}>
             <details><summary><MapIcon size={13} aria-hidden="true" /><span>{conversation.context.map_id}</span></summary>
               <div className={styles.contextDetails}><strong>{text('Map', '地图')} · {conversation.context.map_id}</strong></div>
@@ -890,7 +987,15 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
           </div> : <button type="button" className={styles.contextAdd} disabled={Boolean(conversation.pending) || !conversation.editable}
             onClick={() => conversation.setIncludeSelection(true)}><Plus size={12} aria-hidden="true" />{text('Attach selected area', '附加框选范围')}</button>)}
         </> : <button type="button" className={styles.contextAdd} disabled={Boolean(conversation.pending) || !conversation.editable}
-          onClick={() => conversation.setIncludeMapContext(true)}><Plus size={12} aria-hidden="true" />{text('Attach current map', '附加当前地图')}</button>}
+          onClick={() => conversation.setIncludeMapContext(true)}><Plus size={12} aria-hidden="true" />{text('Attach current map', '附加当前地图')}</button>)}
+        {activeWorkspace && <div className={styles.contextChip} data-workspace-chip>
+          <button type="button" className={styles.workspaceChipTrigger} onClick={() => setWorkspaceOpen(true)}
+            aria-label="切换工作区" title={activeWorkspace.name}>
+            <FolderGit2 size={13} aria-hidden="true" /><span>{activeWorkspace.name}</span>
+          </button>
+          <button type="button" disabled={Boolean(conversation.pending) || !conversation.editable || conversation.sending || Boolean(conversation.sessionBusy)}
+            aria-label="退出工作区" onClick={() => conversation.setWorkspaceId?.('')}><X size={12} aria-hidden="true" /></button>
+        </div>}
         {mapSettings?.agentPreview && <button type="button" className={styles.contextAdd} onClick={() => mapSettings.setAgentPreview(null)}>退出预览</button>}
       </div>}
       <QueuedMessages key={conversation.snapshot?.conversation_id} turns={turns} messages={messages}
@@ -902,26 +1007,26 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
           quote={conversation.replyQuote}
           disabled={Boolean(conversation.pending) || !conversation.editable} onClear={() => conversation.setReplyTo('')} />}
         <div className={styles.draftArea}>
-        <textarea ref={draftInput} value={conversation.draft} onChange={event => conversation.setDraft(event.target.value)} rows={1}
-          onFocus={() => { if (conversation.options) conversation.setOpen(true) }} readOnly={!conversation.editable || archived} disabled={conversation.sending || Boolean(conversation.sessionBusy)}
-          onKeyDown={event => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) {
-              if (event.key === 'Enter') event.preventDefault()
-              return
-            }
-            if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void conversation.send() }
-            if (event.key === 'Escape') { conversation.setOpen(false); event.currentTarget.blur() }
-          }}
-          placeholder={mapSettings?.map ? text('Edit this map or find an inspection point…', '补齐选区、标注玻璃、查找巡检点…') : text('Talk to the robot…', '与机器人对话…')} aria-label={text('Message to the robot', '与机器人对话')}
-          autoComplete="off" maxLength={8000} />
-        {conversation.attachments.length > 0 && <ul className={styles.attachments} aria-label={text('Message attachments', '待发送附件')}>
-          {conversation.attachments.map(attachment => <li key={attachment.id}>
-            <Paperclip size={14} aria-hidden="true" /><span className={styles.attachmentName} title={attachment.name}>{attachment.name}</span>
-            <span className={styles.fileSize}>{fileSize(attachment.size)}</span>
-            <button type="button" className={styles.iconButton} disabled={controlsDisabled}
-              onClick={() => conversation.removeAttachment(attachment.id)} aria-label={text(`Remove ${attachment.name}`, `移除 ${attachment.name}`)}><X size={14} /></button>
-          </li>)}
-        </ul>}
+          <textarea ref={draftInput} name="conversation-draft" value={conversation.draft} onChange={event => conversation.setDraft(event.target.value)} rows={1}
+            onFocus={() => { if (conversation.options) conversation.setOpen(true) }} readOnly={!conversation.editable || archived} disabled={conversation.sending || Boolean(conversation.sessionBusy)}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                if (event.key === 'Enter') event.preventDefault()
+                return
+              }
+              if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void conversation.send() }
+              if (event.key === 'Escape') { conversation.setOpen(false); event.currentTarget.blur() }
+            }}
+            placeholder={mapSettings?.map ? text('Edit this map or find an inspection point…', '补齐选区、标注玻璃、查找巡检点…') : text('Talk to the robot…', '与机器人对话…')} aria-label={text('Message to the robot', '与机器人对话')}
+            autoComplete="off" maxLength={8000} />
+          {conversation.attachments.length > 0 && <ul className={styles.attachments} aria-label={text('Message attachments', '待发送附件')}>
+            {conversation.attachments.map(attachment => <li key={attachment.id}>
+              <Paperclip size={14} aria-hidden="true" /><span className={styles.attachmentName} title={attachment.name}>{attachment.name}</span>
+              <span className={styles.fileSize}>{fileSize(attachment.size)}</span>
+              <button type="button" className={styles.iconButton} disabled={controlsDisabled}
+                onClick={() => conversation.removeAttachment(attachment.id)} aria-label={text(`Remove ${attachment.name}`, `移除 ${attachment.name}`)}><X size={14} /></button>
+            </li>)}
+          </ul>}
         </div>
         <div className={styles.toolbar}>
           <input ref={fileInput} type="file" className={styles.fileInput} multiple accept={model?.attachment_accept ?? conversation.options?.attachments.accept}
@@ -936,15 +1041,20 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
           <ComposerMenu label={text('Permissions', '权限')} value={conversation.permissionMode ?? 'default'} options={[
             { id: 'read_only', label: text('Read only', '只读') },
             { id: 'default', label: text('Ask before actions', '执行前确认') },
-            { id: 'full_access', label: 'Full access' },
+            { id: 'full_access', label: text('Full access', '自动执行') },
           ]} disabled={controlsDisabled} permission onChange={value => conversation.setPermissionMode(value as typeof conversation.permissionMode)} />
           {conversation.uploading && <span className={styles.uploading} role="status">{text('Uploading…', '上传中…')}</span>}
           <div className={styles.modelControls}>
             <ComposerMenu label={text('Model', '模型')} value={conversation.model} options={conversation.options?.models ?? knownConversationModels ?? []}
-              disabled={controlsDisabled} placeholder={conversation.optionsLoading ? text('Connecting…', '连接中…') : text('Disconnected', '未连接')}
+              disabled={controlsDisabled} allowOpenWhenDisabled={!conversation.options && !conversation.sending && !conversation.uploading && !conversation.sessionBusy && !conversation.pending}
+              placeholder={conversation.optionsLoading ? text('Connecting…', '连接中…') : text('Disconnected', '未连接')}
               onChange={conversation.setModel} onManage={() => setConnectionsOpen(true)}
               reasoningOptions={model?.reasoning} reasoningValue={conversation.reasoning} onReasoning={conversation.setReasoning} />
           </div>
+          {activeTurn && typeof conversation.cancelTurn === 'function' && <button type="button" className={styles.stopButton}
+            disabled={Boolean(conversation.cancelling)} onClick={() => { void conversation.cancelTurn?.() }}
+            aria-label={text('Stop current turn', '停止当前轮')} title={text('Stop current turn', '停止当前轮')}>
+            <Square size={12} fill="currentColor" aria-hidden="true" /></button>}
           <button type="submit" className={styles.sendButton} disabled={!conversation.options || model?.configured === false || conversation.sending || conversation.uploading || archived || Boolean(conversation.sessionBusy)
             || (!conversation.draft.trim() && !conversation.attachments.length && !conversation.pending)}
             aria-label={conversation.pending ? text('Retry original message', '重试原消息') : conversation.active ? text('Queue message', '加入待执行') : text('Send message', '发送消息')}>
@@ -958,12 +1068,22 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
         onCreate={conversation.shareCurrentConversation} onRevoke={conversation.revokeShare} onClose={() => setSharingId(null)} />}
       {connectionsOpen && <ModelConnections options={conversation.options} onClose={() => setConnectionsOpen(false)}
         onChanged={() => { void conversation.reconnect() }} />}
+      {workspacesAvailable && workspaceOpen && <WorkspaceDrawer
+        workspaces={workspaces}
+        activeWorkspaceId={conversation.workspaceId ?? ''}
+        conversationId={currentId}
+        disabled={controlsDisabled || Boolean(conversation.pending)}
+        onSelect={id => conversation.setWorkspaceId?.(id)}
+        onWorkspacesChange={setWorkspaces}
+        onUnavailable={() => { setWorkspacesAvailable(false); setWorkspaces([]); setWorkspaceOpen(false) }}
+        onClose={() => setWorkspaceOpen(false)} />}
       {botStudioOpen && <BotStudio profile={botProfile} state={botState} permission={conversation.permissionMode}
         permissionsAvailable={Boolean(conversation.options)} locked={Boolean(conversation.active || conversation.sending || conversation.pending || conversation.sessionBusy)}
         onClose={() => setBotStudioOpen(false)} onSave={(profile, permission) => {
           const saved = saveBotProfile(profile)
           setBotProfile(saved)
           setBotRoster(readBotRoster())
+          if (typeof saveBotProfileToServer === 'function') void saveBotProfileToServer(saved).catch(() => { })
           if (conversation.options && permission !== conversation.permissionMode) conversation.setPermissionMode(permission)
           return true
         }} />}

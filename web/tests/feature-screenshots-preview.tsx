@@ -34,7 +34,7 @@ export function Section({ id, title, children }: { id: string; title: string; ch
 
 export function ModelControls() {
   return <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-    <button className="feature-chip"><span>GPT-6.1 Sol · Codex</span><span>⌄</span></button>
+    <button className="feature-chip"><span>GPT-5.4 · Codex</span><span>⌄</span></button>
     <button className="feature-chip"><SlidersHorizontal size={14} /><span>高</span><span>⌄</span></button>
     <button className="feature-chip"><ShieldCheck size={14} /><span>执行前确认</span><span>⌄</span></button>
   </div>

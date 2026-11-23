@@ -620,7 +620,7 @@ def yaw_from_quat_xyzw(quat: Any) -> float:
         return 0.0
     x, y, z, w = [float(v) for v in q[:4]]
     siny_cosp = 2.0 * (w * z + x * y)
-    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    cosy_cosp = w * w + x * x - y * y - z * z
     return float(math.atan2(siny_cosp, cosy_cosp))
 
 

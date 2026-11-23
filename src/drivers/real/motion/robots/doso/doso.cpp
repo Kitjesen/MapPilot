@@ -54,6 +54,8 @@ const char *fsmName(brainstem::BodyStateKind kind) noexcept {
       return "standing";
     case brainstem::BodyStateKind::Walking:
       return "walking";
+    case brainstem::BodyStateKind::Damping:
+      return "damping";
     case brainstem::BodyStateKind::Transitioning:
       return "transitioning";
     case brainstem::BodyStateKind::Zero:
@@ -91,6 +93,8 @@ Posture posture(brainstem::BodyStateKind kind) noexcept {
       return Posture::Standing;
     case brainstem::BodyStateKind::Grounded:
       return Posture::Sitting;
+    case brainstem::BodyStateKind::Damping:
+      return Posture::Damping;
     case brainstem::BodyStateKind::Transitioning:
       return Posture::Transitioning;
     case brainstem::BodyStateKind::Zero:
@@ -228,7 +232,7 @@ Result Doso::act(BodyAction action) {
     return {false, true, false, state, state.reason, 0};
   }
 #endif
-  if (action == BodyAction::Recover || action == BodyAction::Damp) {
+  if (action == BodyAction::Recover) {
     ControlState state = impl_->last_control;
     state.ready = false;
     state.reason = std::string("unsupported_body_action:") + bodyActionName(action);
@@ -236,15 +240,17 @@ Result Doso::act(BodyAction action) {
   }
 
   const brainstem::Result sdk_result =
-      action == BodyAction::Stand ? impl_->client.standUp() : impl_->client.sitDown();
+      action == BodyAction::Stand
+          ? impl_->client.standUp()
+          : (action == BodyAction::Damp ? impl_->client.damp() : impl_->client.sitDown());
   return impl_->remember(sdk_result);
 }
 
 Capabilities Doso::capabilities() const noexcept {
 #if defined(LINGTU_BRAINSTEM_EXTERNAL_API)
-  return {true, true, false, false, true, true};
+  return {true, true, false, true, true, true};
 #else
-  return {true, true, false, false, true, false};
+  return {true, true, false, true, true, false};
 #endif
 }
 

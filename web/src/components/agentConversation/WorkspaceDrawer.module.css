@@ -1,0 +1,50 @@
+.dialog { --text: #253044; --text-dim: #687386; --border: #e1e6ee; --bg-layer-1: #fff; --bg-layer-2: #f4f6fa; --red: #a33e46; --accent: #2563eb; --accent-dark: #1d4ed8; --ok: #2e7d5b; width: min(460px, calc(100vw - 24px)); padding: 18px; border-radius: 16px; background: var(--bg-layer-1); color: var(--text); font-family: var(--font-ui); scrollbar-width: thin; overflow-x: hidden; box-sizing: border-box; }
+.dialog :is(button, input, code) { font-family: inherit; }
+.dialog :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dialog button:disabled { opacity: .45; cursor: default; }
+
+.headerActions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.iconBtn { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--text-dim); cursor: pointer; }
+.iconBtn:hover:not(:disabled) { background: var(--bg-layer-2); color: var(--text); }
+
+.section { display: grid; gap: 8px; }
+.section + .section { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.sectionHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sectionHead strong { font-size: 13px; font-weight: 600; color: var(--text); }
+
+.list { display: grid; gap: 6px; max-height: 210px; overflow-y: auto; scrollbar-width: thin; }
+.row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: #fafbfd; transition: border-color 140ms ease, background 140ms ease; }
+.row[data-active='true'] { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 5%, #fff); }
+.rowMain { flex: 1; min-width: 0; display: grid; gap: 2px; text-align: left; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; }
+.rowTitle { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; font-weight: 550; }
+.rowTitle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rowMeta { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-dim); font-size: 11px; }
+.rowMeta code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
+.badge { flex-shrink: 0; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-size: 10px; font-weight: 550; }
+
+.rowActions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.actionBtn, .primaryBtn, .dangerBtn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 28px; padding: 4px 9px; border: 1px solid var(--border); border-radius: 7px; background: #fff; color: var(--text); font-size: 12px; cursor: pointer; white-space: nowrap; transition: background 140ms ease, border-color 140ms ease; }
+.actionBtn:hover:not(:disabled) { background: var(--bg-layer-2); border-color: #c5d0df; }
+.primaryBtn { background: var(--accent); border-color: var(--accent); color: #fff; }
+.primaryBtn:hover:not(:disabled) { background: var(--accent-dark); border-color: var(--accent-dark); }
+.dangerBtn { border-color: color-mix(in srgb, var(--red) 35%, var(--border)); color: var(--red); }
+.dangerBtn:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 8%, #fff); border-color: var(--red); }
+
+.form { display: grid; gap: 8px; }
+.createFields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.createActions { display: flex; justify-content: flex-end; }
+.inlineForm { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.input { flex: 1; width: 100%; min-width: 0; min-height: 32px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: var(--text); font-size: 12px; box-sizing: border-box; }
+.input::placeholder { color: #8c96a8; }
+
+.confirmBar { display: flex; align-items: center; gap: 6px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--red) 30%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--red) 5%, #fff); font-size: 12px; color: var(--red); }
+.confirmBar > span { flex: 1; }
+
+.empty { margin: 0; padding: 6px 2px; color: var(--text-dim); font-size: 12px; }
+.status { margin: 8px 0 0; color: var(--ok); font-size: 12px; }
+.error { margin: 8px 0 0; color: var(--red); font-size: 12px; }
+
+@media (pointer: coarse) {
+  .iconBtn { width: 40px; height: 40px; }
+  .actionBtn, .primaryBtn, .dangerBtn { min-height: 36px; }
+}

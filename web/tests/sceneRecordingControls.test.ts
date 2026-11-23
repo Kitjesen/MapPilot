@@ -16,6 +16,10 @@ const sceneViewSource = readFileSync(
   new URL('../src/components/SceneView.tsx', import.meta.url),
   'utf8',
 )
+const inspectorSource = readFileSync(
+  new URL('../src/components/scene/SceneInspector.tsx', import.meta.url),
+  'utf8',
+)
 const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
 const topbarSource = readFileSync(new URL('../src/components/Topbar.tsx', import.meta.url), 'utf8')
 const recordingPanelSource = readFileSync(
@@ -28,22 +32,21 @@ const recordingApiSource = readFileSync(
 )
 
 test('recording is discoverable in scene tools and unavailable in observation mode', () => {
-  assert.match(sceneViewSource, /<CircleDot size=\{12\} \/>/)
-  assert.match(sceneViewSource, /setRecordingView\(view => view === 'record' \? null : 'record'\)/)
-  assert.match(sceneViewSource, /setRecordingView\(view => view === 'history' \? null : 'history'\)/)
-  assert.match(sceneViewSource, /view=\{recordingView \?\? 'record'\} onViewChange=\{setRecordingView\}/)
-  assert.match(sceneViewSource, /<div id="scene-recording">/)
-  assert.doesNotMatch(sceneViewSource, /<FloatingWidget/)
-  assert.match(sceneViewSource, /<RecordingPanel[\s\S]*embedded/)
-  assert.match(sceneViewSource, /!observe && <div[\s\S]*id="scene-panel-tools"[\s\S]*recordingPanelOpen/)
-  assert.doesNotMatch(sceneViewSource, /sceneDebugTools && !observe && recordingPanelOpen/)
+  assert.match(inspectorSource, /<CircleDot size=\{12\} \/>/)
+  assert.match(inspectorSource, /onRecordingViewChange\(recordingView === 'record' \? null : 'record'\)/)
+  assert.match(inspectorSource, /onRecordingViewChange\(recordingView === 'history' \? null : 'history'\)/)
+  assert.match(inspectorSource, /view=\{recordingView\}[\s\S]*onViewChange=\{onRecordingViewChange\}/)
+  assert.match(inspectorSource, /<div id="scene-recording">/)
+  assert.doesNotMatch(inspectorSource, /<FloatingWidget/)
+  assert.match(inspectorSource, /<RecordingPanel[\s\S]*embedded/)
+  assert.match(inspectorSource, /!observe && \(\s*<div[\s\S]*id="scene-panel-tools"[\s\S]*recordingView !== null/)
   assert.doesNotMatch(sceneViewSource, /运行概览|taskOverview|robotOverview/)
   assert.doesNotMatch(appSource, /RecordingPanel/)
   assert.doesNotMatch(topbarSource, /key: 'recording'/)
 })
 
 test('Scene owns one lightweight recording poll in the operating workspace', () => {
-  const statusFetches = [sceneViewSource, recordingPanelSource]
+  const statusFetches = [sceneViewSource, inspectorSource, recordingPanelSource]
     .flatMap(source => source.match(/api\.fetchRecordingStatus\(\)/g) ?? [])
 
   assert.equal(statusFetches.length, 1)
@@ -51,14 +54,14 @@ test('Scene owns one lightweight recording poll in the operating workspace', () 
   assert.match(sceneViewSource, /RECORDING_STATUS_POLL_MS/)
   assert.match(sceneViewSource, /if \(observe\) return\s+void refreshRecordingStatus\(\)/)
   assert.match(sceneViewSource, /window\.setInterval\([\s\S]*?refreshRecordingStatus\(\)/)
-  assert.match(sceneViewSource, /status=\{recordingStatus\}/)
+  assert.match(inspectorSource, /status=\{recordingStatus\}/)
   assert.doesNotMatch(recordingPanelSource, /fetchRecordingStatus/)
 })
 
 test('a stale last-good status cannot leave recording start enabled', () => {
   assert.ok(sceneViewSource.includes('const recordingToolbarState = recordingStatusError'))
   assert.ok(sceneViewSource.includes('recordingStatus === null'))
-  assert.ok(sceneViewSource.includes("? '状态未知'"))
+  assert.ok(sceneViewSource.includes("? '未知'"))
   assert.ok(recordingPanelSource.includes('const recorderReady = statusError === null'))
   assert.ok(recordingPanelSource.includes('const visibleState = statusError'))
   assert.ok(recordingPanelSource.includes('disabled={busy !== null || !active}'))

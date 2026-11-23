@@ -2,13 +2,39 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMapSettings } from './useMapSettings.ts'
 import { makeRequestId } from '../services/api'
 import { readBotProfile, botPersona } from '../services/botProfile.ts'
-import type { AgentMessageEvent } from '../types'
+import type { AgentMessageEvent, AgentStreamEvent } from '../types'
 import {
-  ConversationError, createConversation, createConversationShare, deleteConversationShare, fetchConversation, fetchConversationOptions,
-  isConversationAttachment, isConversationPermission, listConversations, searchConversations, parseConversationMessageEvent, mergeConversationMessages, resolveConversationApproval, editQueuedMessage, promoteQueuedMessage,
+  ConversationError, cancelConversationTurn, createConversation, createConversationShare, deleteConversationShare, fetchConversation, fetchConversationOptions,
+  isConversationAttachment, isConversationPermission, listConversations, searchConversations, parseConversationApprovalEvent, parseConversationMessageEvent, parseConversationTurnEvent, mergeConversationMessages, resolveConversationApproval, editQueuedMessage, promoteQueuedMessage,
   sendConversationMessage, updateConversation, uploadConversationAttachment, forkConversation as createConversationFork,
-  type ConversationAttachment, type ConversationMapContext, type ConversationMetadata, type ConversationOptions, type ConversationPermission, type ConversationSearchResult, type ConversationSnapshot, type ConversationSubmission,
+  type ConversationApproval, type ConversationAttachment, type ConversationMapContext, type ConversationMetadata, type ConversationOptions, type ConversationPermission, type ConversationSearchResult, type ConversationSnapshot, type ConversationSubmission, type ConversationTurn,
 } from '../services/agentConversation'
+
+function turnStateRank(state: ConversationTurn['state']): number {
+  if (state === 'queued') return 0
+  if (state === 'running') return 1
+  return 2
+}
+
+function mergeConversationTurns(previous: ConversationTurn[], incoming: ConversationTurn[]): ConversationTurn[] {
+  const byId = new Map(previous.map(turn => [turn.turn_id, turn]))
+  return incoming.map(turn => {
+    const current = byId.get(turn.turn_id)
+    return current && turnStateRank(current.state) > turnStateRank(turn.state) ? current : turn
+  })
+}
+
+function mergeConversationApprovals(
+  previous: ConversationApproval[] | undefined,
+  incoming: ConversationApproval[] | undefined,
+): ConversationApproval[] | undefined {
+  if (!incoming || !previous?.length) return incoming
+  const byId = new Map(previous.map(item => [item.approval_id, item]))
+  return incoming.map(item => {
+    const current = byId.get(item.approval_id)
+    return current && current.state !== 'pending' && item.state === 'pending' ? current : item
+  })
+}
 
 interface StoredConversation {
   conversation_id: string
@@ -24,6 +50,7 @@ interface StoredConversation {
   queuedEdit?: { id: string; text: string } | null
   includeMapContext: boolean
   includeSelection: boolean
+  workspaceId: string
 }
 
 function conversationStorageKey(botId: string): string {
@@ -39,6 +66,7 @@ function readStoredConversation(key = `lingtu.agent.conversation:${location.orig
       const pending = stored.pending
       return { conversation_id: stored.conversation_id, draft: stored.draft, replyTo: typeof stored.replyTo === 'string' ? stored.replyTo : '', editable: stored.editable === true,
         includeMapContext: stored.includeMapContext !== false, includeSelection: stored.includeSelection !== false,
+        workspaceId: typeof stored.workspaceId === 'string' ? stored.workspaceId : '',
         queuedEdit: stored.queuedEdit && typeof stored.queuedEdit.id === 'string' && typeof stored.queuedEdit.text === 'string'
           ? stored.queuedEdit : null,
         replyQuote: typeof stored.replyQuote === 'string' ? stored.replyQuote : '',
@@ -46,21 +74,29 @@ function readStoredConversation(key = `lingtu.agent.conversation:${location.orig
         permissionMode: isConversationPermission(stored.permissionMode) ? stored.permissionMode : 'default',
         attachments: Array.isArray(stored.attachments) ? stored.attachments.filter(isConversationAttachment) : [],
         pending: pending && typeof pending.message_id === 'string' && typeof pending.text === 'string'
-          && ['model', 'reasoning', 'reply_to_message_id', 'reply_quote'].every(key => pending[key] == null || typeof pending[key] === 'string')
+          && ['model', 'reasoning', 'reply_to_message_id', 'reply_quote', 'workspace_id'].every(key => pending[key] == null || typeof pending[key] === 'string')
           && (pending.persona == null || typeof pending.persona === 'string' && pending.persona.length <= 2000)
           && (pending.attachment_ids == null || (Array.isArray(pending.attachment_ids)
             && pending.attachment_ids.every((id: unknown) => typeof id === 'string')))
           ? { message_id: pending.message_id, text: pending.text, model: pending.model, reasoning: pending.reasoning, enqueue: pending.enqueue === true,
             ...(pending.persona ? { persona: pending.persona } : {}),
+            ...(pending.workspace_id ? { workspace_id: pending.workspace_id } : {}),
             reply_to_message_id: pending.reply_to_message_id, attachment_ids: pending.attachment_ids, map_context: pending.map_context,
             ...(pending.reply_quote ? { reply_quote: pending.reply_quote } : {}),
             permission_mode: isConversationPermission(pending.permission_mode) ? pending.permission_mode : 'default' } : null }
     }
   } catch { /* Storage can be unavailable in a browser privacy session. */ }
-  return { conversation_id: '', draft: '', replyTo: '', replyQuote: '', pending: null, model: '', reasoning: '', permissionMode: 'default', attachments: [], includeMapContext: true, includeSelection: true }
+  return { conversation_id: '', draft: '', replyTo: '', replyQuote: '', pending: null, model: '', reasoning: '', permissionMode: 'default', attachments: [], includeMapContext: true, includeSelection: true, workspaceId: '' }
 }
 
-export function useAgentConversation(onRunObserved?: (runId: string, instruction: string) => void, enabled = true, liveMessage?: AgentMessageEvent | null, botId = 'lingtu-default') {
+export function useAgentConversation(
+  onRunObserved?: (runId: string, instruction: string) => void,
+  enabled = true,
+  liveMessage?: AgentMessageEvent | null,
+  botId = 'lingtu-default',
+  subscribeAgentEvents?: ((listener: (event: AgentStreamEvent) => void) => () => void) | null,
+  sseConnected?: boolean,
+) {
   const mapSettings = useMapSettings()
   const mapContext = useRef<ConversationSubmission['map_context']>(null)
   const [stored, setStored] = useState(() => readStoredConversation(conversationStorageKey(botId)))
@@ -110,6 +146,8 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
   const [uploading, setUploading] = useState(false)
   const [approvalBusy, setApprovalBusy] = useState<string | null>(null)
   const approvalBusyRef = useRef<string | null>(null)
+  const [cancelling, setCancelling] = useState(false)
+  const cancellingRef = useRef(false)
   const uploadingRef = useRef(false)
   const mounted = useRef(true)
   const sendingRef = useRef(false)
@@ -178,6 +216,11 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
   }, [save])
 
   useEffect(() => { if (enabled) void loadOptions() }, [loadOptions, enabled])
+  useEffect(() => {
+    if (enabled && sseConnected === true && !optionsRef.current && !optionsRequest.current) {
+      void loadOptions()
+    }
+  }, [enabled, sseConnected, loadOptions])
 
   const refresh = useCallback(async () => {
     if (refreshRef.current) return refreshRef.current
@@ -208,8 +251,14 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
           next = await fetchConversation(id)
         }
         if (!mounted.current || epoch !== sessionEpoch.current || mutation !== mutationEpoch.current) return
-        next = { ...next, messages: mergeConversationMessages(snapshotRef.current?.messages ?? [], next.messages),
-          history_cursor: expandedHistory.current === id ? snapshotRef.current?.history_cursor : next.history_cursor }
+        const sameConversation = snapshotRef.current?.conversation_id === id
+        next = {
+          ...next,
+          messages: mergeConversationMessages(sameConversation ? snapshotRef.current?.messages ?? [] : [], next.messages),
+          turns: sameConversation ? mergeConversationTurns(snapshotRef.current?.turns ?? [], next.turns) : next.turns,
+          approvals: sameConversation ? mergeConversationApprovals(snapshotRef.current?.approvals, next.approvals) : next.approvals,
+          history_cursor: expandedHistory.current === id ? snapshotRef.current?.history_cursor : next.history_cursor,
+        }
         snapshotRef.current = next
         setSnapshot(next)
         const pending = storedRef.current.pending
@@ -265,21 +314,85 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
     }
   }, [])
 
-  useEffect(() => {
-    if (!enabled) return
-    const event = parseConversationMessageEvent(liveMessage)
-    if (!event || event.conversation_id !== storedRef.current.conversation_id) return
-    const current = snapshotRef.current ?? { conversation_id: event.conversation_id, messages: [], turns: [] }
-    const previous = current.messages.find(message => message.id === event.id)
-    if (previous && (previous.revision ?? 0) >= (event.revision ?? 0)) return
-    const turn = current.turns.find(item => item.turn_id === event.turn_id)
-    if (event.metadata?.status === 'streaming' && turn && turn.state !== 'running') return
-    snapshotRef.current = { ...current, messages: mergeConversationMessages(current.messages, [event]) }
-    setSnapshot(snapshotRef.current)
-  }, [enabled, liveMessage])
+  const applyAgentEvent = useCallback((rawEvent: AgentStreamEvent | null | undefined) => {
+    if (!rawEvent) return
+    const activeConversationId = storedRef.current.conversation_id
+    if (!activeConversationId) return
 
-  const active = snapshot?.turns.some(turn => turn.state === 'running') ?? false
+    if (rawEvent.type === 'agent_message') {
+      const event = parseConversationMessageEvent(rawEvent)
+      if (!event || event.conversation_id !== activeConversationId) return
+      const current = snapshotRef.current ?? { conversation_id: event.conversation_id, messages: [], turns: [] }
+      const previous = current.messages.find(message => message.id === event.id)
+      if (previous && (previous.revision ?? 0) >= (event.revision ?? 0)) return
+      const turn = current.turns.find(item => item.turn_id === event.turn_id)
+      if (event.metadata?.status === 'streaming' && turn && turn.state !== 'running') return
+      snapshotRef.current = { ...current, messages: mergeConversationMessages(current.messages, [event]) }
+      setSnapshot(snapshotRef.current)
+      return
+    }
+
+    if (rawEvent.type === 'agent_turn') {
+      const event = parseConversationTurnEvent(rawEvent)
+      if (!event || event.conversation_id !== activeConversationId) return
+      const current = snapshotRef.current ?? { conversation_id: event.conversation_id, messages: [], turns: [] }
+      const existingIndex = current.turns.findIndex(item => item.turn_id === event.turn.turn_id)
+      const existing = existingIndex >= 0 ? current.turns[existingIndex] : undefined
+      if (existing && turnStateRank(existing.state) > turnStateRank(event.turn.state)) return
+      const nextTurns = existingIndex >= 0
+        ? current.turns.map((item, idx) => idx === existingIndex ? event.turn : item)
+        : [...current.turns, event.turn]
+      const nextSnapshot: ConversationSnapshot = {
+        ...current,
+        turns: nextTurns,
+        ...(typeof event.ts === 'number' ? { server_time: Math.max(current.server_time ?? 0, event.ts) } : {}),
+      }
+      snapshotRef.current = nextSnapshot
+      setSnapshot(nextSnapshot)
+      const runId = event.turn.run_id
+      if (runId && !observedRuns.current.has(runId)) {
+        observedRuns.current.add(runId)
+        const instruction = nextSnapshot.active_run?.instruction
+          || nextSnapshot.messages.find(message => message.role === 'user' && message.turn_id === event.turn.turn_id)?.text
+          || '当前任务'
+        runObserver.current?.(runId, instruction)
+      }
+      return
+    }
+
+    if (rawEvent.type === 'agent_approval') {
+      const event = parseConversationApprovalEvent(rawEvent)
+      if (!event || event.conversation_id !== activeConversationId) return
+      const current = snapshotRef.current ?? { conversation_id: event.conversation_id, messages: [], turns: [] }
+      const existingApprovals = current.approvals ?? []
+      const existingIndex = existingApprovals.findIndex(item => item.approval_id === event.approval.approval_id)
+      const existing = existingIndex >= 0 ? existingApprovals[existingIndex] : undefined
+      if (existing && existing.state !== 'pending' && event.approval.state === 'pending') return
+      const nextApprovals = existingIndex >= 0
+        ? existingApprovals.map((item, idx) => idx === existingIndex ? event.approval : item)
+        : [...existingApprovals, event.approval]
+      snapshotRef.current = { ...current, approvals: nextApprovals }
+      setSnapshot(snapshotRef.current)
+    }
+  }, [])
+
   useEffect(() => {
+    if (!enabled || !subscribeAgentEvents) return
+    return subscribeAgentEvents(applyAgentEvent)
+  }, [enabled, subscribeAgentEvents, applyAgentEvent])
+
+  useEffect(() => {
+    if (!enabled || subscribeAgentEvents) return
+    applyAgentEvent(liveMessage)
+  }, [enabled, subscribeAgentEvents, liveMessage, applyAgentEvent])
+
+  const streamDriven = Boolean(subscribeAgentEvents) || typeof sseConnected === 'boolean'
+  const active = snapshot?.turns.some(turn => turn.state === 'running') ?? false
+  const hasPendingTurn = snapshot?.turns.some(turn => turn.state === 'running' || turn.state === 'queued') ?? false
+
+  // Legacy polling fallback when the caller does not wire SSE event delivery or connection status.
+  useEffect(() => {
+    if (streamDriven) return
     if (!enabled || !options) return
     if (!open && !storedRef.current.conversation_id && !active) return
     let disposed = false
@@ -292,7 +405,53 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
     }
     void poll()
     return () => { disposed = true; if (timer) clearTimeout(timer) }
-  }, [open, active, snapshot?.conversation_id, refresh, enabled, options])
+  }, [streamDriven, open, active, snapshot?.conversation_id, refresh, enabled, options])
+
+  // Stream-driven initial load, drawer reopen, standby resume, and Bot switch fetch.
+  const prevStreamFetchState = useRef<{ enabled: boolean; open: boolean; botId: string }>({ enabled: false, open: false, botId })
+  useEffect(() => {
+    const prev = prevStreamFetchState.current
+    prevStreamFetchState.current = { enabled, open, botId }
+    if (!streamDriven || !enabled || !options) return
+    const shouldFetch = !snapshotRef.current
+      || (open && !prev.open)
+      || (enabled && !prev.enabled)
+      || botId !== prev.botId
+    if (!shouldFetch) return
+    if (!open && !storedRef.current.conversation_id) return
+    void refresh()
+  }, [streamDriven, enabled, options, open, botId, refresh])
+
+  // Reconcile missed events once SSE transitions from disconnected back to connected.
+  const prevSseConnected = useRef<boolean | undefined>(sseConnected)
+  useEffect(() => {
+    const wasConnected = prevSseConnected.current
+    prevSseConnected.current = sseConnected
+    if (!streamDriven || !enabled || !options) return
+    if (wasConnected === false && sseConnected === true) {
+      if (open || storedRef.current.conversation_id || snapshotRef.current?.turns.some(turn => turn.state === 'running' || turn.state === 'queued')) {
+        void refresh()
+      }
+    }
+  }, [streamDriven, sseConnected, enabled, options, open, refresh])
+
+  // Slow 5s safety poll only when SSE is disconnected AND a turn is actively running or queued.
+  useEffect(() => {
+    if (!streamDriven || !enabled || !options) return
+    if (sseConnected !== false || !hasPendingTurn) return
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = () => {
+      timer = setTimeout(async () => {
+        await refresh()
+        if (!disposed && snapshotRef.current?.turns.some(turn => turn.state === 'running' || turn.state === 'queued')) {
+          schedule()
+        }
+      }, 5_000)
+    }
+    schedule()
+    return () => { disposed = true; if (timer) clearTimeout(timer) }
+  }, [streamDriven, enabled, options, sseConnected, hasPendingTurn, refresh])
 
   const loadSessions = useCallback(async (archived = archivedView) => {
     const requestId = ++sessionsRequest.current
@@ -327,7 +486,7 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
   }, [searchQuery, archivedView, sessionListOpen, enabled, options])
 
   const withSessionAction = useCallback(async (key: string, action: () => Promise<void>) => {
-    if (sessionBusyRef.current || sendingRef.current || uploadingRef.current || approvalBusyRef.current || shareBusyRef.current) {
+    if (sessionBusyRef.current || sendingRef.current || uploadingRef.current || approvalBusyRef.current || shareBusyRef.current || cancellingRef.current) {
       const busy = new Error('请等待当前操作完成。')
       setError(busy.message)
       throw busy
@@ -365,7 +524,8 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
     setNotice('')
     save({ ...draft, conversation_id: id, model: model?.id ?? '', reasoning,
       ...(fresh && !current.conversation_id ? { draft: current.draft, attachments: current.attachments,
-        includeMapContext: current.includeMapContext, includeSelection: current.includeSelection } : {}) })
+        includeMapContext: current.includeMapContext, includeSelection: current.includeSelection,
+        workspaceId: current.workspaceId } : {}) })
     setOpen(true)
     if (initialSnapshot) {
       snapshotRef.current = initialSnapshot
@@ -507,6 +667,12 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
     save({ ...current, includeSelection })
   }, [save])
 
+  const setWorkspaceId = useCallback((workspaceId: string) => {
+    const current = storedRef.current
+    if (sendingRef.current || sessionBusyRef.current || (current.pending && !current.editable)) return
+    save({ ...current, workspaceId: workspaceId.trim(), pending: null })
+  }, [save])
+
   const setQueuedEdit = useCallback((queuedEdit: StoredConversation['queuedEdit']) => {
     if (storedRef.current.conversation_id !== stored.conversation_id) return
     save({ ...storedRef.current, queuedEdit })
@@ -643,6 +809,7 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
         ...(replyId ? { reply_to_message_id: replyId } : {}),
         ...(!regenerateMessageId && !reply && current.replyQuote ? { reply_quote: current.replyQuote } : {}),
         ...(persona ? { persona } : {}),
+        ...(current.workspaceId ? { workspace_id: current.workspaceId } : {}),
         model: current.model, reasoning: current.reasoning, permission_mode: regenerateMessageId ? 'read_only' as const : current.permissionMode, map_context: mapContext.current,
         attachment_ids: current.attachments.map(item => item.id) }
       save({ ...current, pending, editable: false })
@@ -666,6 +833,50 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
     }
   }, [refresh, save])
 
+  const cancelTurn = useCallback(async () => {
+    const id = storedRef.current.conversation_id
+    const current = snapshotRef.current
+    const runningTurn = current?.turns.find(turn => turn.state === 'running')
+    if (!id || !runningTurn || cancellingRef.current) return
+    const epoch = sessionEpoch.current
+    cancellingRef.current = true
+    setCancelling(true)
+    setError('')
+    try {
+      const cancelled = await cancelConversationTurn(id, runningTurn.turn_id)
+      mutationEpoch.current++
+      if (!mounted.current || epoch !== sessionEpoch.current) return
+      const latest = snapshotRef.current
+      if (latest && latest.conversation_id === id) {
+        const nextTurns = latest.turns.some(turn => turn.turn_id === cancelled.turn_id)
+          ? latest.turns.map(turn => turn.turn_id === cancelled.turn_id ? cancelled : turn)
+          : [...latest.turns, cancelled]
+        const nextApprovals = latest.approvals?.map(approval =>
+          approval.turn_id === cancelled.turn_id && approval.state === 'pending'
+            ? { ...approval, state: 'cancelled' as const }
+            : approval,
+        )
+        const nextSnapshot: ConversationSnapshot = {
+          ...latest,
+          turns: nextTurns,
+          ...(nextApprovals ? { approvals: nextApprovals } : {}),
+          ...(latest.active_run?.run_id && cancelled.run_id && latest.active_run.run_id === cancelled.run_id
+            ? { active_run: null }
+            : {}),
+        }
+        snapshotRef.current = nextSnapshot
+        setSnapshot(nextSnapshot)
+      }
+    } catch (failure) {
+      if (mounted.current && epoch === sessionEpoch.current) {
+        setError(failure instanceof Error ? failure.message : String(failure))
+      }
+    } finally {
+      cancellingRef.current = false
+      if (mounted.current) setCancelling(false)
+    }
+  }, [])
+
   const reconnect = useCallback(async () => {
     await loadOptions()
     if (optionsRef.current) await refresh()
@@ -675,6 +886,7 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
     sessionListOpen, setSessionListOpen, conversations, archivedView, setArchivedView, sessionsLoading, sessionBusy,
     searchQuery, setSearchQuery, searchResults, searchBusy, searchError, openSearchResult, searchTarget,
     context, includeMapContext: stored.includeMapContext, includeSelection: stored.includeSelection, setIncludeMapContext, setIncludeSelection,
+    workspaceId: stored.workspaceId, setWorkspaceId,
     createNewConversation, switchConversation, renameConversation, archiveConversation, forkConversation,
     shareUrl, shareBusy, shareCurrentConversation, revokeShare,
     model: stored.model, reasoning: stored.reasoning, setModel, setReasoning, attachments: stored.attachments,
@@ -682,5 +894,5 @@ export function useAgentConversation(onRunObserved?: (runId: string, instruction
     addAttachments, removeAttachment, uploading, options, optionsLoading, optionsError,
     answerQuestion: (messageId: string, text: string) => send(undefined, { messageId, text }),
     queuedEdit: stored.queuedEdit ?? null, setQueuedEdit, loadHistory, historyLoading,
-    changeQueuedMessage, sending, loading, active, error: error || refreshError, notice, send, refresh, reconnect }
+    changeQueuedMessage, sending, loading, active, cancelTurn, cancelling, error: error || refreshError, notice, send, refresh, reconnect }
 }

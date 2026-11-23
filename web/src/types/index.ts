@@ -1925,6 +1925,10 @@ export interface SessionEvent {
   type: 'session'
   data: {
     mode: 'idle' | 'mapping' | 'navigating' | 'exploring'
+    runtime_mode?: 'teleop' | 'teleop_avoid' | 'map' | 'nav' | 'explore' | null
+    profile?: string | null
+    teleop_avoid?: boolean | null
+    explore_route?: 'live' | 'map' | null
     env: EnvName
     product?: ProductName | null
     product_session_id?: string | null
@@ -2030,11 +2034,32 @@ export interface AgentMessageEvent {
   ts: number
 }
 
+export interface AgentTurnEvent {
+  type: 'agent_turn'
+  conversation_id: string
+  turn: import('../services/agentConversation.ts').ConversationTurn
+  ts?: number
+}
+
+export interface AgentApprovalEvent {
+  type: 'agent_approval'
+  conversation_id: string
+  approval: import('../services/agentConversation.ts').ConversationApproval
+  ts?: number
+}
+
+export type AgentStreamEvent = AgentMessageEvent | AgentTurnEvent | AgentApprovalEvent
+
 export interface SSEEnvelopeFields {
   schema_version?: number
   event_id?: number
   reliable_seq?: number
   ts?: number
+}
+
+export interface ModeEvent {
+  type: 'mode'
+  data: import('../services/modeControl.ts').ModeSnapshot
 }
 
 export type SSEEvent = SSEEnvelopeFields & (
@@ -2065,8 +2090,11 @@ export type SSEEvent = SSEEnvelopeFields & (
   | MapCloudEvent
   | MapSceneEvent
   | SessionEvent
+  | ModeEvent
   | NativeTraversabilityEvent
   | AgentMessageEvent
+  | AgentTurnEvent
+  | AgentApprovalEvent
   | VisualServoStatusEvent
   | LocalPathEvent
 )
@@ -2074,6 +2102,8 @@ export type SSEEvent = SSEEnvelopeFields & (
 export interface SSEState {
   robotModel?: string | null
   jointTelemetry?: import('../services/jointTelemetryStream.ts').JointTelemetryStream
+  motionTelemetry?: import('../services/motionTelemetryStream.ts').MotionTelemetryStream
+  subscribeAgentEvents?: (listener: (event: AgentStreamEvent) => void) => () => void
   odometry: OdometryEvent | null
   safetyState: SafetyStateEvent | null
   sceneGraph: SceneGraphEvent | null
@@ -2084,6 +2114,7 @@ export interface SSEState {
   mapCloud: MapCloudEvent | null
   mapScene: MapSceneEvent | null
   session: SessionEvent['data'] | null
+  mode?: import('../services/modeControl.ts').ModeSnapshot | null
   navigationStatus: NavigationStatusResponse | null
   inspectionTaskEvent: InspectionTaskEvent | null
   lease: LeaseResponse | Record<string, unknown> | null

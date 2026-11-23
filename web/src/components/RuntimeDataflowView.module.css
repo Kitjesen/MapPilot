@@ -1,9 +1,10 @@
 .page {
-  flex: 1;
-  min-height: 0;
+  flex: 0 0 auto;
+  min-height: max-content;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding-bottom: 12px;
   color: var(--text);
 }
 
@@ -14,6 +15,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 .eyebrow,
@@ -162,28 +164,27 @@
 .metricWarn { color: var(--warn); }
 
 .content {
-  flex: 1;
-  min-height: 0;
+  flex: 0 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(360px, 0.8fr);
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.85fr);
+  align-items: start;
   gap: 12px;
 }
 
 .tablePanel,
 .detailPanel {
-  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
   padding: 14px;
   border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--glass-hi);
-  box-shadow: var(--shadow-md);
+  border-radius: var(--r-md);
+  background: var(--bg-layer-1);
+  box-shadow: var(--shadow-sm);
 }
 
 .table {
-  min-height: 0;
+  max-height: 360px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -191,14 +192,13 @@
 }
 
 .stageSection {
-  min-height: 0;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
 .stageTable {
-  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -320,14 +320,14 @@
 }
 
 .detailSection {
-  min-height: 0;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
 .list {
-  min-height: 0;
+  max-height: 180px;
   display: flex;
   flex-direction: column;
   gap: 6px;

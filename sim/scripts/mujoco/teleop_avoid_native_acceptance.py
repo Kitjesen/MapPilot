@@ -746,7 +746,7 @@ def _teleop_product_contract_evidence(
     if str(asset_builder.get("kind") or "") != "scene_only":
         blockers.append("teleop_asset_builder_not_scene_only")
     if str(manifest.get("extends") or ""):
-        blockers.append("teleop_manifest_must_not_inherit_navigation_acceptance")
+        blockers.append("teleop_inherits_nav_manifest")
     if str(manifest.get("map_dir") or "") or manifest.get("map_files"):
         blockers.append("teleop_saved_map_contract_forbidden")
     if manifest.get("goal"):

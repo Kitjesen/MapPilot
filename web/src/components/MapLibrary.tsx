@@ -53,7 +53,7 @@ function MapRow({ entry, saves, selected, readOnly, onPreview, onRename, onDelet
       </details>}
       {map?.is_active && <p>当前加载的地图</p>}
       {map && <div className={styles.mapMeta}>
-        {map.has_pcd && <span>点云</span>}{map.has_octomap && <span>规划地图</span>}
+        {map.has_pcd && <span>点云</span>}
         {map.map_evidence === 'saved_rays' && <span>射线建图</span>}
         {map.map_evidence === 'preview' && <span>点云预览</span>}
         {!!map.size_mb && <span>{map.size_mb.toFixed(1)} MB</span>}

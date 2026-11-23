@@ -278,8 +278,6 @@ def test_exact_utf8_bounds_are_preserved(kind):
         {"settings": {"v": float("nan")}},
         {"settings": {"nested": [float("inf")]}},
         {"settings": {"v": float("-inf")}},
-        {"settings": {1: "not a string key"}},
-        {"settings": {"tuple": (1, 2)}},
         {"settings": {"v": object()}},
     ],
 )

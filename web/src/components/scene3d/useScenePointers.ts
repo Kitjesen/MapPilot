@@ -1,0 +1,358 @@
+import { useCallback, useEffect, useRef, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
+import * as THREE from 'three'
+import type { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { threeToLingtu } from '../../services/coordinateFrame.ts'
+import type { MapEditScene } from '../../types/mapEdit.ts'
+import type { Bounds, StairTool, XYZ } from '../../types/stairs.ts'
+import { pickGoalHeading, pickNavigationPoint, type GoalPickMode } from './goalPicking.ts'
+import { updateHoverGoalReticle, type HoverGoalReticle } from './goalMarker.ts'
+import { alignMapEditTopView, mapEditDragBounds } from './mapEditing.ts'
+import { selectSavedMapBounds, type ScreenRectangle } from './stairAnnotations.ts'
+
+export interface UseScenePointersOptions {
+  cameraRef: RefObject<THREE.PerspectiveCamera | null>
+  rendererRef: RefObject<THREE.WebGLRenderer | null>
+  controlsRef: RefObject<OrbitControls | null>
+  gridRef: RefObject<THREE.GridHelper | null>
+  savedMapRef: RefObject<THREE.Points | null>
+  liveCloudRef: RefObject<THREE.Points | null>
+  scanCloudRef: RefObject<THREE.Points | null>
+  hoverGoalRef: RefObject<HoverGoalReticle | null>
+  hoverCoordsRef?: RefObject<HTMLSpanElement | null>
+  stairSelectionRef: RefObject<HTMLDivElement | null>
+  pendingGoalRadiusRef: RefObject<number>
+  savedMapFlat?: Float32Array | number[]
+  mapEdit: MapEditScene | null
+  mapEditSourceBounds: Bounds | null
+  stairTool: StairTool
+  goalPickMode: GoalPickMode
+  mappingObservationVisible: boolean
+  observationDisplayZ?: number
+  robotZ: number
+  pendingGoal?: { x: number; y: number; z?: number } | null
+  pendingGoalYaw?: number
+  goalHeadingEditing: boolean
+  onPendingGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => { x: number; y: number; z?: number } | void
+  onRelocalize?: (x: number, y: number) => void
+  onGoalHeadingChange?: (yaw: number | undefined) => void
+  onGoalHeadingComplete?: () => void
+  onMapEditBounds?: (bounds: Bounds) => void
+  onStairBounds?: (bounds: Bounds) => void
+  onStairPoint?: (point: XYZ) => void
+}
+
+export function useScenePointers(options: UseScenePointersOptions) {
+  const {
+    cameraRef, rendererRef, controlsRef, gridRef, savedMapRef, liveCloudRef, scanCloudRef,
+    hoverGoalRef, hoverCoordsRef, stairSelectionRef, pendingGoalRadiusRef, savedMapFlat,
+    mapEdit, mapEditSourceBounds, stairTool, goalPickMode, mappingObservationVisible,
+    observationDisplayZ, robotZ, pendingGoal, pendingGoalYaw, goalHeadingEditing,
+    onPendingGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
+    onMapEditBounds, onStairBounds, onStairPoint,
+  } = options
+
+  const raycaster = useRef(new THREE.Raycaster())
+  const stairPointerRef = useRef<{ pointerId: number; tool: 'bounds' | 'lower' | 'upper'; rectangle: ScreenRectangle } | null>(null)
+  const mapEditPointerRef = useRef<{ pointerId: number; rectangle: ScreenRectangle } | null>(null)
+  const goalHeadingPointerRef = useRef<{
+    pointerId: number; yaw: number | undefined; heading: number | undefined
+    goal: { x: number; y: number; z?: number }; x: number; y: number; element: HTMLDivElement; controlsEnabled: boolean
+  } | null>(null)
+  const mouseDownPos = useRef<{ x: number; y: number; shift: boolean; alt: boolean } | null>(null)
+  const hoverRafRef = useRef<number>(0)
+  const pendingHoverRef = useRef<{ clientX: number; clientY: number; altKey: boolean } | null>(null)
+
+  const clearGoalHeadingPointer = useCallback(() => {
+    const pointer = goalHeadingPointerRef.current
+    goalHeadingPointerRef.current = null
+    if (!pointer) return
+    if (pointer.element.hasPointerCapture(pointer.pointerId)) pointer.element.releasePointerCapture(pointer.pointerId)
+    if (controlsRef.current) controlsRef.current.enabled = pointer.controlsEnabled
+  }, [controlsRef])
+
+  const goalGestureEnabled = !!onPendingGoal && !!onGoalHeadingChange && !mapEdit && !stairTool
+  useEffect(() => clearGoalHeadingPointer, [clearGoalHeadingPointer, goalGestureEnabled])
+  useEffect(() => {
+    const pointer = goalHeadingPointerRef.current
+    if (pointer && pointer.goal !== pendingGoal) clearGoalHeadingPointer()
+  }, [pendingGoal, clearGoalHeadingPointer])
+
+  useEffect(() => {
+    stairPointerRef.current = null
+    if (stairSelectionRef.current) stairSelectionRef.current.style.display = 'none'
+  }, [stairTool, stairSelectionRef])
+
+  useEffect(() => {
+    mapEditPointerRef.current = null
+    if (stairSelectionRef.current) stairSelectionRef.current.style.display = 'none'
+  }, [mapEdit?.selecting, stairTool, stairSelectionRef])
+
+  const navigationPointAt = useCallback((clientX: number, clientY: number, mode: GoalPickMode) => {
+    const camera = cameraRef.current, renderer = rendererRef.current
+    if (!camera || !renderer) return null
+    const rect = renderer.domElement.getBoundingClientRect()
+    raycaster.current.setFromCamera(new THREE.Vector2(
+      (clientX - rect.left) / rect.width * 2 - 1, 1 - (clientY - rect.top) / rect.height * 2,
+    ), camera)
+    const pickingZ = mappingObservationVisible ? observationDisplayZ ?? robotZ : robotZ
+    const pickableClouds = mappingObservationVisible ? [] : [savedMapRef.current, liveCloudRef.current, scanCloudRef.current]
+      .filter((object): object is THREE.Points => Boolean(object?.visible))
+    return pickNavigationPoint(raycaster.current, pickableClouds, pickingZ, mode)
+  }, [cameraRef, rendererRef, mappingObservationVisible, observationDisplayZ, robotZ, savedMapRef, liveCloudRef, scanCloudRef])
+
+  const clearHoverGoal = useCallback(() => {
+    pendingHoverRef.current = null
+    if (hoverRafRef.current) {
+      cancelAnimationFrame(hoverRafRef.current)
+      hoverRafRef.current = 0
+    }
+    if (hoverGoalRef.current) hoverGoalRef.current.root.visible = false
+    if (hoverCoordsRef?.current && hoverCoordsRef.current.textContent) {
+      hoverCoordsRef.current.textContent = ''
+    }
+  }, [hoverGoalRef, hoverCoordsRef])
+
+  useEffect(() => {
+    if (!onPendingGoal || mapEdit || stairTool || goalHeadingEditing) clearHoverGoal()
+  }, [onPendingGoal, mapEdit, stairTool, goalHeadingEditing, clearHoverGoal])
+
+  useEffect(() => clearHoverGoal, [clearHoverGoal])
+
+  const clearMapEditPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+    mapEditPointerRef.current = null
+    mouseDownPos.current = null
+    if (stairSelectionRef.current) stairSelectionRef.current.style.display = 'none'
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+    if (controlsRef.current) controlsRef.current.enabled = mapEdit != null || !stairTool
+  }
+
+  const handleMapEditPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!mapEdit?.selecting) return
+    event.stopPropagation()
+    event.preventDefault()
+    if (event.button !== 0 || mapEditPointerRef.current) return
+    const renderer = rendererRef.current, camera = cameraRef.current, controls = controlsRef.current
+    if (!renderer || !camera || !controls || !mapEditSourceBounds) return
+    alignMapEditTopView(camera, controls.target)
+    controls.enabled = false
+    const rect = renderer.domElement.getBoundingClientRect()
+    const x = event.clientX - rect.left, y = event.clientY - rect.top
+    mapEditPointerRef.current = { pointerId: event.pointerId, rectangle: { x0: x, y0: y, x1: x, y1: y } }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    if (stairSelectionRef.current) Object.assign(stairSelectionRef.current.style,
+      { display: 'block', left: `${x}px`, top: `${y}px`, width: '0px', height: '0px' })
+  }
+
+  const handleMapEditPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const pointer = mapEditPointerRef.current, renderer = rendererRef.current
+    if (!pointer || pointer.pointerId !== event.pointerId || !renderer) return
+    event.stopPropagation()
+    const rect = renderer.domElement.getBoundingClientRect()
+    const selection = pointer.rectangle
+    selection.x1 = Math.max(0, Math.min(rect.width, event.clientX - rect.left))
+    selection.y1 = Math.max(0, Math.min(rect.height, event.clientY - rect.top))
+    if (stairSelectionRef.current) Object.assign(stairSelectionRef.current.style, {
+      left: `${Math.min(selection.x0, selection.x1)}px`, top: `${Math.min(selection.y0, selection.y1)}px`,
+      width: `${Math.abs(selection.x1 - selection.x0)}px`, height: `${Math.abs(selection.y1 - selection.y0)}px`,
+    })
+  }
+
+  const handleMapEditPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const pointer = mapEditPointerRef.current
+    if (!pointer || pointer.pointerId !== event.pointerId) return
+    event.stopPropagation(); event.preventDefault()
+    handleMapEditPointerMove(event)
+    clearMapEditPointer(event)
+    const renderer = rendererRef.current, camera = cameraRef.current
+    if (!mapEdit?.selecting || !renderer || !camera || !mapEditSourceBounds) return
+    const bounds = mapEditDragBounds(camera, renderer.domElement.getBoundingClientRect(), pointer.rectangle, mapEditSourceBounds)
+    if (bounds) onMapEditBounds?.(bounds)
+  }
+
+  const handleStairPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!stairTool) return
+    event.stopPropagation(); event.preventDefault()
+    if (controlsRef.current) controlsRef.current.enabled = false
+    if (event.button !== 0) return
+    const renderer = rendererRef.current
+    if (!renderer || !savedMapFlat || !savedMapRef.current?.visible) return
+    const rect = renderer.domElement.getBoundingClientRect()
+    const x = event.clientX - rect.left, y = event.clientY - rect.top
+    stairPointerRef.current = { pointerId: event.pointerId, tool: stairTool, rectangle: { x0: x, y0: y, x1: x, y1: y } }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    if (stairTool === 'bounds' && stairSelectionRef.current) {
+      Object.assign(stairSelectionRef.current.style, { display: 'block', left: `${x}px`, top: `${y}px`, width: '0px', height: '0px' })
+    }
+  }
+
+  const handleStairPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const pointer = stairPointerRef.current, renderer = rendererRef.current
+    if (!pointer || pointer.pointerId !== event.pointerId || !renderer) return
+    event.stopPropagation()
+    const rect = renderer.domElement.getBoundingClientRect()
+    const selection = pointer.rectangle
+    selection.x1 = Math.max(0, Math.min(rect.width, event.clientX - rect.left))
+    selection.y1 = Math.max(0, Math.min(rect.height, event.clientY - rect.top))
+    if (pointer.tool === 'bounds' && stairSelectionRef.current) {
+      Object.assign(stairSelectionRef.current.style, {
+        left: `${Math.min(selection.x0, selection.x1)}px`, top: `${Math.min(selection.y0, selection.y1)}px`,
+        width: `${Math.abs(selection.x1 - selection.x0)}px`, height: `${Math.abs(selection.y1 - selection.y0)}px`,
+      })
+    }
+  }
+
+  const clearStairPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+    stairPointerRef.current = null
+    if (stairSelectionRef.current) stairSelectionRef.current.style.display = 'none'
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+  }
+
+  const handleStairPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!stairTool) return
+    event.stopPropagation(); event.preventDefault()
+    const pointer = stairPointerRef.current
+    const renderer = rendererRef.current, camera = cameraRef.current, points = savedMapRef.current
+    clearStairPointer(event)
+    if (!pointer || pointer.pointerId !== event.pointerId || pointer.tool !== stairTool || !renderer || !camera || !points?.visible || !savedMapFlat) return
+    const rect = renderer.domElement.getBoundingClientRect()
+    const selection = pointer.rectangle
+    selection.x1 = Math.max(0, Math.min(rect.width, event.clientX - rect.left))
+    selection.y1 = Math.max(0, Math.min(rect.height, event.clientY - rect.top))
+    if (pointer.tool === 'bounds') {
+      if (Math.abs(selection.x1 - selection.x0) < 5 || Math.abs(selection.y1 - selection.y0) < 5) return
+      const bounds = selectSavedMapBounds(savedMapFlat, points, camera, rect, selection)
+      if (bounds) onStairBounds?.(bounds)
+      return
+    }
+    if (Math.hypot(selection.x1 - selection.x0, selection.y1 - selection.y0) >= 5) return
+    raycaster.current.setFromCamera(new THREE.Vector2(selection.x1 / rect.width * 2 - 1, 1 - selection.y1 / rect.height * 2), camera)
+    const point = pickNavigationPoint(raycaster.current, [points], robotZ, 'surface')
+    if (point) {
+      const [x, y, z] = threeToLingtu([point.x, point.y, point.z])
+      onStairPoint?.({ x, y, z })
+    }
+  }
+
+  const handleGoalHeadingPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const pointer = goalHeadingPointerRef.current
+    const camera = cameraRef.current, renderer = rendererRef.current
+    if (!pointer || pointer.pointerId !== event.pointerId || !camera || !renderer) return
+    event.preventDefault(); event.stopPropagation()
+    if (Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) < 6) return
+    const rect = renderer.domElement.getBoundingClientRect()
+    raycaster.current.setFromCamera(new THREE.Vector2(
+      (event.clientX - rect.left) / rect.width * 2 - 1, 1 - (event.clientY - rect.top) / rect.height * 2,
+    ), camera)
+    const heading = pickGoalHeading(raycaster.current, pointer.goal)
+    if (heading !== null) { pointer.heading = heading; onGoalHeadingChange?.(heading) }
+  }
+
+  const handleGoalHeadingPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!goalGestureEnabled || event.button !== 0 || event.shiftKey || event.altKey || goalHeadingPointerRef.current) return
+    event.preventDefault(); event.stopPropagation(); mouseDownPos.current = null
+    const adjusting = goalHeadingEditing && pendingGoal
+    let goal = adjusting ? pendingGoal : null
+    if (!goal) {
+      const point = navigationPointAt(event.clientX, event.clientY, goalPickMode)
+      if (!point) return
+      const [x, y, z] = threeToLingtu([point.x, point.y, point.z])
+      goal = onPendingGoal?.(x, y, z, goalPickMode) || null
+    }
+    if (!goal || !Number.isFinite(goal.z)) return
+    goalHeadingPointerRef.current = {
+      pointerId: event.pointerId, yaw: adjusting ? pendingGoalYaw : undefined,
+      heading: undefined, goal, x: event.clientX, y: event.clientY,
+      element: event.currentTarget, controlsEnabled: controlsRef.current?.enabled ?? true,
+    }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    if (controlsRef.current) controlsRef.current.enabled = false
+  }
+
+  const finishGoalHeading = (event: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const pointer = goalHeadingPointerRef.current
+    if (!pointer || pointer.pointerId !== event.pointerId) return
+    event.preventDefault(); event.stopPropagation()
+    if (!cancelled) handleGoalHeadingPointerMove(event)
+    else onGoalHeadingChange?.(pointer.yaw)
+    mouseDownPos.current = null
+    clearGoalHeadingPointer()
+    if ((cancelled ? pointer.yaw : pointer.heading) !== undefined) onGoalHeadingComplete?.()
+  }
+
+  // Coalesce raw mousemove events to at most one raycast per animation frame.
+  const flushHoverRaycast = useCallback(() => {
+    hoverRafRef.current = 0
+    const pending = pendingHoverRef.current
+    const reticle = hoverGoalRef.current
+    if (!pending || !reticle) return
+    const mode: GoalPickMode = mappingObservationVisible ? 'plane' : pending.altKey ? 'surface' : goalPickMode
+    const point = navigationPointAt(pending.clientX, pending.clientY, mode)
+    const floorY = gridRef.current?.position.y ?? 0
+    updateHoverGoalReticle(reticle, point, floorY, pendingGoalRadiusRef.current)
+    if (hoverCoordsRef?.current) {
+      if (!point) {
+        hoverCoordsRef.current.textContent = ''
+      } else {
+        const [wx, wy, wz] = threeToLingtu([point.x, point.y, point.z])
+        const elevated = Math.abs(point.y - floorY) > 0.12
+        hoverCoordsRef.current.textContent = elevated
+          ? `X ${wx.toFixed(2)} · Y ${wy.toFixed(2)} · Z ${wz.toFixed(2)}`
+          : `X ${wx.toFixed(2)} · Y ${wy.toFixed(2)}`
+      }
+    }
+  }, [goalPickMode, gridRef, hoverCoordsRef, hoverGoalRef, mappingObservationVisible, navigationPointAt, pendingGoalRadiusRef])
+
+  const handleMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!hoverGoalRef.current) return
+    if (!onPendingGoal || mapEdit || stairTool || goalHeadingEditing || goalHeadingPointerRef.current || mouseDownPos.current || e.buttons !== 0) {
+      clearHoverGoal()
+      return
+    }
+    pendingHoverRef.current = { clientX: e.clientX, clientY: e.clientY, altKey: e.altKey }
+    if (!hoverRafRef.current) {
+      hoverRafRef.current = requestAnimationFrame(flushHoverRaycast)
+    }
+  }
+
+  const handleMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (stairTool || mapEdit || e.button !== 0 || (goalGestureEnabled && !e.shiftKey && !e.altKey)) return
+    mouseDownPos.current = { x: e.clientX, y: e.clientY, shift: e.shiftKey, alt: e.altKey }
+  }
+
+  const handleMouseUp = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (stairTool || mapEdit) return
+    if (!onPendingGoal && !onRelocalize) return
+    const down = mouseDownPos.current
+    mouseDownPos.current = null
+    if (!down) return
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) return
+    const shiftDown = down.shift || e.shiftKey
+    const mode = mappingObservationVisible ? 'plane'
+      : shiftDown || down.alt || e.altKey ? 'surface' : goalPickMode
+    const p = navigationPointAt(e.clientX, e.clientY, mode)
+    if (!p) return
+    const [wx, wy, wz] = threeToLingtu([p.x, p.y, p.z])
+    if (shiftDown && onRelocalize) onRelocalize(wx, wy)
+    else onPendingGoal?.(wx, wy, wz, mode)
+  }
+
+  return {
+    goalGestureEnabled,
+    mapEditPointerRef,
+    goalHeadingPointerRef,
+    handlers: {
+      onPointerDownCapture: (event: ReactPointerEvent<HTMLDivElement>) => {
+        clearHoverGoal()
+        const handlePointer = mapEdit ? handleMapEditPointerDown : stairTool ? handleStairPointerDown : handleGoalHeadingPointerDown
+        handlePointer(event)
+      },
+      onPointerMoveCapture: mapEdit ? handleMapEditPointerMove : stairTool ? handleStairPointerMove : handleGoalHeadingPointerMove,
+      onPointerUpCapture: mapEdit ? handleMapEditPointerUp : stairTool ? handleStairPointerUp : (event: ReactPointerEvent<HTMLDivElement>) => finishGoalHeading(event, false),
+      onPointerCancel: mapEdit ? clearMapEditPointer : stairTool ? clearStairPointer : (event: ReactPointerEvent<HTMLDivElement>) => finishGoalHeading(event, true),
+      onMouseDown: (event: ReactMouseEvent<HTMLDivElement>) => { clearHoverGoal(); handleMouseDown(event) },
+      onMouseMove: handleMouseMove,
+      onMouseUp: handleMouseUp,
+      onMouseLeave: clearHoverGoal,
+    },
+  }
+}

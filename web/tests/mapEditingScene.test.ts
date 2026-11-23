@@ -71,15 +71,17 @@ test('contextual tools follow camera projection and disappear for selections beh
 
 const sceneSource = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
 const sceneFile = ts.createSourceFile('Scene3D.tsx', sceneSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+const pointerSource = readFileSync(new URL('../src/components/scene3d/useScenePointers.ts', import.meta.url), 'utf8')
+const pointerFile = ts.createSourceFile('useScenePointers.ts', pointerSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 function handler(name: string, context: Record<string, unknown>): (event: unknown) => void {
   let expression: ts.Expression | undefined
   const visit = (node: ts.Node) => {
-    if (ts.isVariableDeclaration(node) && node.name.getText(sceneFile) === name) expression = node.initializer
+    if (ts.isVariableDeclaration(node) && node.name.getText(pointerFile) === name) expression = node.initializer
     ts.forEachChild(node, visit)
   }
-  visit(sceneFile)
+  visit(pointerFile)
   assert.ok(expression)
-  const code = ts.transpileModule(`(${expression.getText(sceneFile)})`, {
+  const code = ts.transpileModule(`(${expression.getText(pointerFile)})`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText
   return runInNewContext(code, context)
@@ -187,7 +189,7 @@ test('entering selection preserves current target and zoom, including after zoom
     alignMapEditTopView, mapEditRef: { current: { selecting: true } },
     cameraRef: { current: camera }, controlsRef: { current: controls },
   }
-  const enter = effectContaining('Flush pending orbit damping', context)
+  const enter = effectContaining('alignMapEditTopView(camera, controls.target, distance)', context)
   enter()
   assert.deepEqual(target.toArray(), [12, 3, -7])
   assert.ok(Math.abs(camera.position.distanceTo(target) - 5) < 1e-9)

@@ -1,11 +1,11 @@
 .backdrop { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; background: rgb(35 32 26 / 8%); z-index: 100; animation: overlay-reveal var(--duration-ui) var(--ease-out); }
-.panel { width: min(640px, 100%); min-height: min(480px, calc(100dvh - 48px)); max-height: min(720px, calc(100dvh - 48px)); display: flex; flex-direction: column; overflow: hidden; padding: 6px; background: var(--bg-layer-2); border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow-lg); color: var(--text); animation: panel-reveal var(--duration-panel) var(--ease-out); }
+.panel { width: min(740px, 100%); min-height: min(480px, calc(100dvh - 48px)); max-height: min(720px, calc(100dvh - 48px)); display: flex; flex-direction: column; overflow: hidden; padding: 6px; background: var(--bg-layer-2); border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow-lg); color: var(--text); animation: panel-reveal var(--duration-panel) var(--ease-out); }
 .panel:has(.themeOptions) { min-height: 0; }
 .expandedPanel { width: min(1120px, 100%); height: min(820px, calc(100dvh - 48px)); max-height: calc(100dvh - 48px); }
 .diagnosticContent { display: flex; flex-direction: column; overflow: hidden; }
-.diagnosticToolbar { display: flex; align-items: center; gap: 16px; margin-bottom: 16px; }
-.diagnosticView { display: flex; flex: 1; min-height: 0; overflow: auto; }
-.diagnosticView > * { flex: 1; min-width: 0; }
+.diagnosticToolbar { display: flex; align-items: center; gap: 16px; margin-bottom: 14px; flex-shrink: 0; }
+.diagnosticView { display: block; flex: 1; min-height: 0; overflow: auto; padding-right: 2px; }
+.diagnosticView > * { min-width: 0; }
 .localizationDiagnostics { display: grid; align-content: start; }
 .localizationDiagnostics > details { margin: 0 20px 20px; }
 .localizationDiagnostics summary { padding: 12px 0; font-size: 14px; font-weight: 550; cursor: pointer; }
@@ -62,13 +62,14 @@
 .panel button:focus-visible, .panel a:focus-visible { outline: 2px solid var(--text); outline-offset: 4px; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.categories { --category-gap: 3px; position: relative; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); justify-self: start; min-width: 0; max-width: 100%; gap: var(--category-gap); margin: 0; padding: 3px; border: 1px solid var(--border); border-radius: 11px; background: var(--bg-layer-2); }
-.categories::before { content: ""; position: absolute; inset: 3px auto 3px 3px; width: calc((100% - 6px - var(--category-gap) * 4) / 5); border-radius: 8px; background: var(--bg-layer-1); box-shadow: 0 1px 4px rgb(0 0 0 / 9%); pointer-events: none; transition: transform 220ms var(--ease-out); }
+.categories { --category-gap: 3px; position: relative; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); justify-self: start; min-width: 0; max-width: 100%; gap: var(--category-gap); margin: 0; padding: 3px; border: 1px solid var(--border); border-radius: 11px; background: var(--bg-layer-2); }
+.categories::before { content: ""; position: absolute; inset: 3px auto 3px 3px; width: calc((100% - 6px - var(--category-gap) * 5) / 6); border-radius: 8px; background: var(--bg-layer-1); box-shadow: 0 1px 3px rgb(0 0 0 / 8%); pointer-events: none; transition: transform 220ms var(--ease-out); }
 .categories:has(button:nth-child(2)[aria-current="page"])::before { transform: translateX(calc(100% + var(--category-gap))); }
-.categories:has(button:nth-child(3)[aria-current="page"])::before { transform: translateX(calc(200% + var(--category-gap) + var(--category-gap))); }
+.categories:has(button:nth-child(3)[aria-current="page"])::before { transform: translateX(calc(200% + var(--category-gap) * 2)); }
 .categories:has(button:nth-child(4)[aria-current="page"])::before { transform: translateX(calc(300% + var(--category-gap) * 3)); }
 .categories:has(button:nth-child(5)[aria-current="page"])::before { transform: translateX(calc(400% + var(--category-gap) * 4)); }
-.categories button { position: relative; display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 8px 9px; border: 0; border-radius: 8px; background: transparent; color: var(--text-dim); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.categories:has(button:nth-child(6)[aria-current="page"])::before { transform: translateX(calc(500% + var(--category-gap) * 5)); }
+.categories button { position: relative; display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 36px; padding: 6px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--text-dim); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; }
 .categories button:hover { color: var(--text); }
 .categories button:hover:not([aria-current="page"]) { background: color-mix(in srgb, var(--bg-layer-1) 60%, transparent); }
 .categories button[aria-current="page"] { color: var(--text); }

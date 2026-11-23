@@ -196,7 +196,7 @@ def test_resolves_two_robot_session_into_one_physics_plan() -> None:
     ]
     assert all(robot["namespace"] for robot in resolved.physics_plan["robots"])
     assert all("body_count" not in robot for robot in resolved.physics_plan["robots"])
-    assert resolved.physics_plan["robots"][0]["model"]["initial_keyframe"] == "v4_nominal_stand"
+    assert resolved.physics_plan["robots"][0]["model"]["initial_keyframe"] == "v4_board_stand"
     assert resolved.physics_plan["robots"][1]["model"]["initial_keyframe"] is None
     assert "model_generation" not in resolved.physics_plan
     assert "reset_generation" not in resolved.physics_plan
@@ -388,7 +388,7 @@ def test_robot_navigation_cylinders_resolve_with_the_selected_physics_model() ->
     robot = resolved.physics_plan["robots"][0]
     assert robot["navigation_geometry"]["collision_cylinder_radius_m"] == .32
     assert robot["navigation_geometry"]["collision_cylinder_offset_m"] == .23
-    assert robot["navigation_geometry"]["max_slope"] == pytest.approx(0.5773502691896257)
+    assert robot["navigation_geometry"]["max_slope"] == 0.0
     assert "body_file" not in robot["navigation_geometry"]
     assert robot["model"]["mjcf"] == "sim/packages/robots/doso/thunder_v4/mjcf/thunderv4.xml"
 

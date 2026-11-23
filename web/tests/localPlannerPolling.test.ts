@@ -12,6 +12,14 @@ const sceneViewSource = readFileSync(
   new URL('../src/components/SceneView.tsx', import.meta.url),
   'utf8',
 )
+const inspectorSource = readFileSync(
+  new URL('../src/components/scene/SceneInspector.tsx', import.meta.url),
+  'utf8',
+)
+const hudSource = readFileSync(
+  new URL('../src/components/scene/SceneHud.tsx', import.meta.url),
+  'utf8',
+)
 
 test('diagnostic consumers can opt in through the layer or explicit debug mode', () => {
   assert.equal(shouldPollLocalPlannerDiagnostics(false, false), false)
@@ -25,10 +33,10 @@ test('enabled planner diagnostics stay in the requested low-rate 2-5 Hz band', (
 })
 
 test('scene view feeds only a fresh native snapshot to the diagnostic layer', () => {
-  assert.match(sceneViewSource, /k="localPlanner"/)
+  assert.match(inspectorSource, /k="localPlanner"/)
   assert.match(sceneViewSource, /api\.fetchNavigationDdsSnapshot\(\)/)
   assert.match(sceneViewSource, /localPlannerSnapshot=\{nativeFresh \? localPlannerSnapshot : null\}/)
-  assert.match(sceneViewSource, /局部安全诊断（采样）/)
+  assert.match(hudSource, /安全诊断图例/)
 })
 
 test('bounded local-planner output is explicitly disclosed as an incomplete sample', () => {

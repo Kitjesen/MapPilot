@@ -936,6 +936,187 @@ def test_driver_bridge_clears_authority_after_physical_stop(
     assert stats["fault"] == ""
 
 
+@pytest.mark.parametrize("requirement", ("stairs_up", "stairs_down", "restore", "hold"))
+def test_driver_bridge_accepts_profile_requests_and_publishes_state_without_state_lock(
+    monkeypatch, tmp_path, requirement
+):
+    source, _process, events, _launched = _make_driver_bridge(monkeypatch, tmp_path)
+
+    source._handle_stdout_line(
+        f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'b' * 32}\tnav-task-1\t{requirement}"
+    )
+
+    stats = source.stats()
+    assert stats["parse_errors"] == 0
+    assert stats["fault"] == ""
+    assert stats["profile_requests"] == 1
+    assert stats["last_profile_request"] == {"task_id": "nav-task-1", "requirement": requirement}
+    assert source.take_profile_request() == {"task_id": "nav-task-1", "requirement": requirement}
+    assert source.take_profile_request() is None
+
+    written = []
+
+    def write_without_state_lock(line):
+        assert source._condition._is_owned() is False
+        written.append(line)
+
+    source._write_control_line = write_without_state_lock
+    source.publish_profile_state(
+        task_id="nav-task-1",
+        requirement=requirement,
+        phase="waiting" if requirement == "hold" else "ready",
+        requested_profile="policy_cts_moe_v39_61128.onnx",
+        active_profile="policy_cts_moe_v39_61128.onnx",
+        reason="profile_paused" if requirement == "hold" else "policy_already_active",
+    )
+
+    expected_phase = "waiting" if requirement == "hold" else "ready"
+    expected_reason = "profile_paused" if requirement == "hold" else "policy_already_active"
+    assert written == [
+        f"LT_DRIVER_PROFILE_STATE_V1\t{'a' * 32}\t{'b' * 32}\tnav-task-1\t{requirement}"
+        f"\t{expected_phase}\tpolicy_cts_moe_v39_61128.onnx\tpolicy_cts_moe_v39_61128.onnx"
+        f"\t{expected_reason}"
+    ]
+
+    source.begin_deactivate()
+    written.clear()
+    source.publish_profile_state(
+        task_id="nav-task-1",
+        requirement=requirement,
+        phase="ready",
+        requested_profile="policy_cts_moe_v39_61128.onnx",
+        active_profile="policy_cts_moe_v39_61128.onnx",
+        reason="policy_already_active",
+    )
+    assert written == []
+    assert any(kind == "write" and "LT_DRIVER_ACTIVATE_V2" in value for kind, value in events)
+
+
+@pytest.mark.parametrize(
+    "line, match",
+    (
+        (
+            f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'b' * 32}\tnav-task-1",
+            "PROFILE_REQUEST is malformed",
+        ),
+        (
+            f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'b' * 32}\tnav-task-1\tstairs_up\textra",
+            "PROFILE_REQUEST is malformed",
+        ),
+        (
+            f"LT_DRIVER_PROFILE_REQUEST_V1\t{'c' * 32}\t{'b' * 32}\tnav-task-1\tstairs_up",
+            "PROFILE_REQUEST is malformed",
+        ),
+        (
+            f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'d' * 32}\tnav-task-1\tstairs_up",
+            "PROFILE_REQUEST is malformed",
+        ),
+        (
+            f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'b' * 32}\t-bad-task\tstairs_up",
+            "PROFILE_REQUEST is malformed",
+        ),
+        (
+            f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'b' * 32}\tnav-task-1\tjump",
+            "PROFILE_REQUEST is malformed",
+        ),
+        (
+            f"LT_DRIVER_UNKNOWN_V1\t{'a' * 32}\t{'b' * 32}\tnav-task-1\tstairs_up",
+            "unknown native driver bridge stdout record",
+        ),
+    ),
+)
+def test_driver_bridge_rejects_malformed_profile_requests_and_unknown_records(
+    monkeypatch, tmp_path, line, match
+):
+    source, process, _events, _launched = _make_driver_bridge(monkeypatch, tmp_path)
+
+    with pytest.raises(ValueError, match=match):
+        source._handle_stdout_line(line)
+
+    process.stdout = [line + "\n"]
+    source._read_stdout()
+    stats = source.stats()
+    assert stats["parse_errors"] == 1
+    assert stats["fault"] == "protocol_violation"
+
+
+def test_sync_driver_bridge_profile_state_acknowledges_and_refreshes(monkeypatch, tmp_path):
+    source, _process, events, _launched = _make_driver_bridge(monkeypatch, tmp_path)
+    label = bridge._driver_bridge_active_profile_label(
+        Path("sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_cts_moe_v39_61128.onnx"),
+        "policy",
+    )
+    assert label == "policy_cts_moe_v39_61128.onnx"
+
+    source._handle_stdout_line(
+        f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'b' * 32}\ttask-1\tstairs_up"
+    )
+    active, last_s = bridge._sync_driver_bridge_profile_state(
+        source,
+        active_profile=label,
+        active_request=None,
+        last_publish_s=-float("inf"),
+        now_s=10.0,
+    )
+    assert active == {"task_id": "task-1", "requirement": "stairs_up"}
+    assert last_s == pytest.approx(10.0)
+
+    # Throttled before refresh_period_s (0.2 s)
+    active, last_s = bridge._sync_driver_bridge_profile_state(
+        source,
+        active_profile=label,
+        active_request=active,
+        last_publish_s=last_s,
+        now_s=10.1,
+    )
+    assert last_s == pytest.approx(10.0)
+
+    # Refreshes at >= 0.2 s
+    active, last_s = bridge._sync_driver_bridge_profile_state(
+        source,
+        active_profile=label,
+        active_request=active,
+        last_publish_s=last_s,
+        now_s=10.25,
+    )
+    assert last_s == pytest.approx(10.25)
+
+    # Hold switches reported phase to waiting/profile_paused; restore returns to ready
+    source._handle_stdout_line(
+        f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'b' * 32}\ttask-1\thold"
+    )
+    active, last_s = bridge._sync_driver_bridge_profile_state(
+        source,
+        active_profile=label,
+        active_request=active,
+        last_publish_s=last_s,
+        now_s=10.26,
+    )
+    source._handle_stdout_line(
+        f"LT_DRIVER_PROFILE_REQUEST_V1\t{'a' * 32}\t{'b' * 32}\ttask-1\trestore"
+    )
+    active, last_s = bridge._sync_driver_bridge_profile_state(
+        source,
+        active_profile=label,
+        active_request=active,
+        last_publish_s=last_s,
+        now_s=10.27,
+    )
+    assert active == {"task_id": "task-1", "requirement": "restore"}
+
+    profile_writes = [
+        value.strip()
+        for kind, value in events
+        if kind == "write" and value.startswith("LT_DRIVER_PROFILE_STATE_V1\t")
+    ]
+    assert profile_writes == [
+        f"LT_DRIVER_PROFILE_STATE_V1\t{'a' * 32}\t{'b' * 32}\ttask-1\tstairs_up\tready\t{label}\t{label}\tpolicy_already_active",
+        f"LT_DRIVER_PROFILE_STATE_V1\t{'a' * 32}\t{'b' * 32}\ttask-1\tstairs_up\tready\t{label}\t{label}\tpolicy_already_active",
+        f"LT_DRIVER_PROFILE_STATE_V1\t{'a' * 32}\t{'b' * 32}\ttask-1\thold\twaiting\t{label}\t{label}\tprofile_paused",
+        f"LT_DRIVER_PROFILE_STATE_V1\t{'a' * 32}\t{'b' * 32}\ttask-1\trestore\tready\t{label}\t{label}\tpolicy_already_active",
+    ]
+
+
 @pytest.mark.parametrize("pending_safety", [False, True])
 def test_driver_bridge_shutdown_drains_pending_command_then_applies_terminal_zero(pending_safety):
     from sim.compat.engine.core.engine import VelocityCommand
@@ -1095,6 +1276,27 @@ def test_policy_anchor_keeps_requested_xy_and_physical_standing_height():
         policy_settled=False,
     )
     assert unconditioned.tolist() == pytest.approx([3.0, 4.0, 0.6])
+
+
+def test_requested_yaw_reaches_engine_initialization_without_anchoring(monkeypatch):
+    args = bridge._build_parser().parse_args(
+        ["--start-anchor", "off", "--start-yaw-deg", "180", "--publisher-write-mode", "sync"]
+    )
+    monkeypatch.setattr(bridge, "_resolve_publisher_bin", lambda _path: Path("publisher.exe"))
+    monkeypatch.setattr(bridge, "_start_native_publisher", lambda _args: object())
+    monkeypatch.setattr(bridge, "_resolve_policy_path_for_drive", lambda *_args: Path("policy.onnx"))
+    monkeypatch.setattr(bridge, "_configure_policy_cpu_threads", lambda *_args: {})
+    monkeypatch.setattr(bridge, "resolve_world", lambda _path: Path("world.xml"))
+    monkeypatch.setattr(bridge, "_cleanup_native_publisher", lambda *_args, **_kwargs: {"clean": True})
+
+    def stop_at_engine_initialization(*, start_orientation_wxyz=None, **_kwargs):
+        assert start_orientation_wxyz == pytest.approx([0.0, 0.0, 0.0, 1.0])
+        raise RuntimeError("engine_initialization_captured")
+
+    monkeypatch.setattr(bridge, "build_engine", stop_at_engine_initialization)
+
+    with pytest.raises(RuntimeError, match="engine_initialization_captured"):
+        bridge.run(args)
 
 
 def test_runtime_publisher_failure_preserves_loaded_policy_and_cleanup_report(monkeypatch):

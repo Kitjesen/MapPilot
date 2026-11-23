@@ -15,7 +15,6 @@ export default defineConfig({
   server: {
     port: 3000,
     fs: {
-      // Guide pages import the repository's Markdown source at build time.
       allow: [fileURLToPath(new URL('..', import.meta.url))],
     },
     proxy: {
@@ -33,7 +32,6 @@ export default defineConfig({
     rollupOptions: {
       input: {
         app: fileURLToPath(new URL('./index.html', import.meta.url)),
-        guide: fileURLToPath(new URL('./guide/index.html', import.meta.url)),
       },
     },
   },

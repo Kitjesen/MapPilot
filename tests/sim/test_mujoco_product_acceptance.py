@@ -2822,7 +2822,7 @@ class _ThreePointInspectionGateway:
             {
                 "kind": 5,
                 "task_id": self.task_id,
-                "request_id": self.request_id,
+                "request_id": f"evidence-{loop_index * len(route_points) + index}",
                 "route_id": self.route["id"],
                 "route_revision": 1,
                 "map_id": "saved-map",
@@ -2840,6 +2840,8 @@ class _ThreePointInspectionGateway:
             return [events[0], events[2]]
         if self.timeline_failure == "reordered_middle":
             return [events[0], events[2], events[1]]
+        if self.timeline_failure == "foreign_action":
+            events[1]["request_id"] = events[0]["request_id"]
         return events
 
     def _get(self, path: str) -> dict[str, object]:
@@ -3140,7 +3142,7 @@ def test_inspection_current_map_identity_requires_map_name_and_runplan_binding(
         )
 
 
-@pytest.mark.parametrize("timeline_failure", ("missing_middle", "reordered_middle"))
+@pytest.mark.parametrize("timeline_failure", ("missing_middle", "reordered_middle", "foreign_action"))
 def test_inspection_attached_runner_rejects_missing_or_reordered_middle_native_evidence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3322,7 +3324,7 @@ def test_inspection_attached_runner_fails_closed_and_cancels_only_own_task(
                         {
                             "kind": 5,
                             "task_id": self.task_id,
-                            "request_id": request_id,
+                            "request_id": "evidence-own",
                             "route_id": route_id,
                             "route_revision": 1,
                             "map_id": "saved-map",
@@ -3475,9 +3477,9 @@ def test_inspection_attached_runner_fails_closed_and_cancels_only_own_task(
         )
     cancel_paths = [path for path, _body in gateway.posts if path.endswith("/cancel")]
     expected_cancel_paths = (
-        []
-        if failure in {"route_error", "native_recording_error", "native_failed", "native_failed_recording"}
-        else [f"/api/v1/inspection/tasks/{gateway.task_id}/cancel"]
+        [f"/api/v1/inspection/tasks/{gateway.task_id}/cancel"]
+        if failure in {"ack", "response_lost", "cleanup", "cleanup_recording"}
+        else []
     )
     assert cancel_paths == expected_cancel_paths
 

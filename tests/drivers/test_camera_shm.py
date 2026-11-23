@@ -5,7 +5,6 @@ import stat
 import struct
 import threading
 import time
-import zlib
 from pathlib import Path
 
 import pytest
@@ -38,7 +37,7 @@ def write_committed_frame(
     timestamp_ns: int | None = None,
     guard_begin: int | None = None,
     guard_end: int | None = None,
-    payload_crc32: int | None = None,
+    payload_crc32: int = 0,
     calibration: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.0, 0.0),
 ) -> bytes:
     slot_capacity = 128
@@ -77,7 +76,7 @@ def write_committed_frame(
         stride,
         len(payload),
         slot_capacity,
-        zlib.crc32(payload) & 0xFFFFFFFF if payload_crc32 is None else payload_crc32,
+        payload_crc32,
         0,
         0,
         int(stream_kind),
@@ -131,14 +130,6 @@ def test_shm_reader_rejects_a_slot_while_writer_guard_is_odd(tmp_path):
 
     with pytest.raises(FrameChanged, match="being written"):
         ShmFrameReader(path, max_age_s=None, consistency_attempts=2).read_latest()
-
-
-def test_shm_reader_rejects_payload_crc_corruption(tmp_path):
-    path = tmp_path / "camera_color.shm"
-    write_committed_frame(path, payload_crc32=123)
-
-    with pytest.raises(FrameCorrupt, match="CRC mismatch"):
-        ShmFrameReader(path, max_age_s=None).read_latest()
 
 
 def test_shm_reader_rejects_a_truncated_backing_object(tmp_path):

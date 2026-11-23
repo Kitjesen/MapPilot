@@ -2,6 +2,7 @@ import { createPortal } from 'react-dom'
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { Check, ChevronDown, ChevronUp, GripVertical, Map, MapPinned, Navigation, Settings, Square, X } from 'lucide-react'
 import type { SSEState, Tab, ToastKind } from '../types'
+import type { ConversationOptions } from '../services/agentConversation.ts'
 import { isObservationMode } from '../services/observationMode.ts'
 import { mapLocalizationLabel, mapLocalizationState, shortMapLabel } from '../services/mapLabel.ts'
 import { SettingsMenu } from './SettingsMenu'
@@ -32,6 +33,8 @@ interface TopbarProps {
   onLocaleChange: (locale: Locale) => void
   onStop: () => void
   showToast: (message: string, kind?: ToastKind) => void
+  agentOptions?: ConversationOptions | null
+  onAgentOptionsChanged?: () => void
 }
 export function Topbar(props: TopbarProps) {
   const { sseState, activeTab, onTabChange, locale, standby = false } = props
@@ -332,7 +335,8 @@ export function Topbar(props: TopbarProps) {
         </div>
         <SettingsMenu open={settingsOpen} onClose={closeSettings} sseState={sseState} localNowS={props.localNowS} showToast={props.showToast}
           theme={props.theme} resolvedTheme={props.resolvedTheme} onThemeChange={props.onThemeChange}
-          locale={locale} onLocaleChange={props.onLocaleChange} />
+          locale={locale} onLocaleChange={props.onLocaleChange}
+          agentOptions={props.agentOptions} onAgentOptionsChanged={props.onAgentOptionsChanged} />
       </div>
       <div id="scene-actions-slot" className={styles.sceneActionsSlot}
         aria-label={text(locale, 'Workspace actions', '当前业务操作')} />

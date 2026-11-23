@@ -5,6 +5,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -845,6 +846,10 @@ int run(const Config &config) {
   bool fault_emitted = false;
   bool signal_stop_started = false;
   bool profile_transition = false;
+  const bool auto_profile_readback = [] {
+    const char *value = std::getenv("LINGTU_MUJOCO_AUTO_PROFILE_READBACK");
+    return value != nullptr && std::string_view(value) == "1";
+  }();
   std::optional<ProfileRequest> profile_request;
   std::uint64_t signal_zero_sequence = 0;
   const auto emit_runtime_command = [&](const std::optional<BridgeCommand> &command) {
@@ -930,6 +935,20 @@ int run(const Config &config) {
     if (const auto request = dds.takeProfileRequest(); request && !before_input.controller_boot_id.empty()) {
       controller.writeLine(lingtu::sim::driver_bridge::serializeProfileRequest(*request,
           config.bridge_boot_id, before_input.controller_boot_id));
+      if (auto_profile_readback) {
+        const std::string active_profile = request->requirement == "restore"
+            ? "ordinary" : request->requirement;
+        dds.publishProfileState(ProfileState{
+            config.bridge_boot_id,
+            before_input.controller_boot_id,
+            request->task_id,
+            request->requirement,
+            "ready",
+            active_profile,
+            active_profile,
+            "mujoco_profile_readback",
+        });
+      }
       if (!profile_request || request->task_id != profile_request->task_id ||
           request->requirement != profile_request->requirement) {
         if (request->requirement != "hold") profile_transition = true;

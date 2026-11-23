@@ -2440,6 +2440,37 @@ def _managed_wsl_command(
     ]
 
 
+_WSL_FORWARDED_ENV_NAMES = (
+    "LINGTU_MAP_ID",
+    "LINGTU_MAP_FRAME",
+    "LINGTU_MAP_CONTENT_EPOCH",
+    "LINGTU_PRODUCT_SESSION_ID",
+    "LINGTU_LIVOX_DDS_WRITE_DIAGNOSTICS",
+)
+
+
+def _with_wsl_forwarded_env(command: list[str]) -> list[str]:
+    if os.name != "nt" or len(command) < 3 or command[1] != "-e":
+        return command
+    env_args = [
+        f"{name}={os.environ[name]}"
+        for name in _WSL_FORWARDED_ENV_NAMES
+        if os.environ.get(name)
+    ]
+    session_root = os.environ.get("LINGTU_SESSION_ROOT", "")
+    if session_root:
+        root_path = Path(session_root)
+        wsl_root = (
+            _wsl_path(root_path)
+            if root_path.drive or session_root.startswith("\\\\")
+            else session_root
+        )
+        env_args.append(f"LINGTU_SESSION_ROOT={wsl_root}")
+    if not env_args:
+        return command
+    return [*command[:2], "env", *env_args, *command[2:]]
+
+
 def _read_process_line(
     stream: Any,
     *,
@@ -2865,7 +2896,10 @@ class NativeDriverBridge:
     _READY_PREFIX = "LT_DRIVER_READY_V2"
     _FAULT_PREFIX = "LT_DRIVER_FAULT_V2"
     _STOPPED_PREFIX = "LT_DRIVER_STOPPED_V2"
+    _PROFILE_REQUEST_PREFIX = "LT_DRIVER_PROFILE_REQUEST_V1"
+    _PROFILE_STATE_PREFIX = "LT_DRIVER_PROFILE_STATE_V1"
     _PID_PREFIX = "LT_PID_V1"
+    _PROFILE_REQUIREMENTS = frozenset({"stairs_up", "stairs_down", "restore", "hold"})
     _KINDS = {
         "activation_zero",
         "nav",
@@ -2940,6 +2974,9 @@ class NativeDriverBridge:
         self._deactivate_command_seq = 0
         self._deactivate_applied_step_seq = 0
         self._stopped_evidence: dict[str, Any] = {}
+        self._profile_request: dict[str, str] | None = None
+        self._last_profile_request: dict[str, str] = {}
+        self._profile_requests = 0
         self._waited_clean_exit = False
         self._closed = False
         self._samples = 0
@@ -3001,7 +3038,7 @@ class NativeDriverBridge:
                 self._pid_file = (runtime_dir / f"{runtime_stem}.pid").resolve()
             self._pid_file.parent.mkdir(parents=True, exist_ok=True)
             self._pid_file.unlink(missing_ok=True)
-            launch_command = _managed_wsl_command(command, self._pid_file)
+            launch_command = _managed_wsl_command(_with_wsl_forwarded_env(command), self._pid_file)
         else:
             self._pid_file = None
             launch_command = command
@@ -3012,7 +3049,7 @@ class NativeDriverBridge:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
-            errors="strict",
+            errors="replace",
             bufsize=1,
         )
         self.process._lingtu_publisher_kind = self._process_kind
@@ -3220,6 +3257,21 @@ class NativeDriverBridge:
                 self._last_ready_sequence = 0
                 self._condition.notify_all()
                 return
+            if prefix == self._PROFILE_REQUEST_PREFIX:
+                if (
+                    len(parts) != 5
+                    or parts[1] != self.bridge_boot_id
+                    or parts[2] != self.controller_boot_id
+                    or not _safe_protocol_token(parts[3])
+                    or parts[4] not in self._PROFILE_REQUIREMENTS
+                ):
+                    raise ValueError("driver bridge PROFILE_REQUEST is malformed")
+                request = {"task_id": parts[3], "requirement": parts[4]}
+                self._profile_request = request
+                self._last_profile_request = request
+                self._profile_requests += 1
+                self._condition.notify_all()
+                return
             if prefix == self._FAULT_PREFIX:
                 if (
                     len(parts) != 4
@@ -3399,6 +3451,44 @@ class NativeDriverBridge:
             self._write_control_or_fail(applied_line)
             self._write_control_or_fail(heartbeat_line)
 
+    def take_profile_request(self) -> dict[str, str] | None:
+        with self._condition:
+            request = self._profile_request
+            self._profile_request = None
+            return dict(request) if request is not None else None
+
+    def publish_profile_state(
+        self,
+        *,
+        task_id: str,
+        requirement: str,
+        phase: str,
+        requested_profile: str,
+        active_profile: str,
+        reason: str = "",
+    ) -> None:
+        values = (task_id, requirement, phase, requested_profile, active_profile, reason)
+        if (
+            not _safe_protocol_token(task_id)
+            or requirement not in self._PROFILE_REQUIREMENTS
+            or any("\t" in value or "\n" in value or "\r" in value for value in values)
+        ):
+            raise ValueError("driver bridge PROFILE_STATE is malformed")
+        with self._control_lock:
+            with self._condition:
+                self._raise_if_failed_locked()
+                if self._deactivate_requested:
+                    return
+                line = "\t".join(
+                    (
+                        self._PROFILE_STATE_PREFIX,
+                        self.bridge_boot_id,
+                        self.controller_boot_id,
+                        *(value or "-" for value in values),
+                    )
+                )
+            self._write_control_or_fail(line)
+
     def begin_deactivate(self) -> None:
         with self._control_lock:
             with self._condition:
@@ -3448,6 +3538,8 @@ class NativeDriverBridge:
                 "driver_ready_observed": self._ready_observed,
                 "accepted_sequence": self._last_ready_sequence,
                 "stopped_evidence": dict(self._stopped_evidence),
+                "profile_requests": self._profile_requests,
+                "last_profile_request": dict(self._last_profile_request),
                 "fault": self._fault,
                 "samples": self._samples,
                 "nonzero_samples": self._nonzero_samples,
@@ -3604,6 +3696,63 @@ def _ack_driver_bridge_step(bridge: Any, prepared: Any, *, step_seq: int) -> int
     else:
         bridge.complete_step(protocol, step_seq=next_step_seq)
     return next_step_seq
+
+
+def _driver_bridge_active_profile_label(policy_path: Path | None, drive_mode: str) -> str:
+    if policy_path is not None:
+        candidate = policy_path.name
+        if (
+            candidate
+            and len(candidate) <= 64
+            and candidate.isascii()
+            and not any(ch.isspace() for ch in candidate)
+        ):
+            return candidate
+        return "active_policy"
+    fallback = str(drive_mode or "").strip()
+    if (
+        fallback
+        and len(fallback) <= 64
+        and fallback.isascii()
+        and not any(ch.isspace() for ch in fallback)
+    ):
+        return fallback
+    return "active_controller"
+
+
+def _sync_driver_bridge_profile_state(
+    bridge: Any,
+    *,
+    active_profile: str,
+    active_request: dict[str, str] | None,
+    last_publish_s: float,
+    now_s: float,
+    refresh_period_s: float = 0.2,
+) -> tuple[dict[str, str] | None, float]:
+    """Reply to native driver-bridge profile requests so the single loaded policy releases the transition interlock."""
+
+    request = bridge.take_profile_request()
+    changed = request is not None
+    if request is not None:
+        active_request = request
+    if active_request is None:
+        return None, last_publish_s
+    if not changed and now_s - last_publish_s < refresh_period_s:
+        return active_request, last_publish_s
+    requirement = active_request["requirement"]
+    if requirement == "hold":
+        phase, reason = "waiting", "profile_paused"
+    else:
+        phase, reason = "ready", "policy_already_active"
+    bridge.publish_profile_state(
+        task_id=active_request["task_id"],
+        requirement=requirement,
+        phase=phase,
+        requested_profile=active_profile,
+        active_profile=active_profile,
+        reason=reason,
+    )
+    return active_request, now_s
 
 
 def _deactivate_driver_bridge(
@@ -4114,7 +4263,7 @@ def _start_native_publisher(args: argparse.Namespace) -> subprocess.Popen[bytes]
     else:
         pid_file = (_publisher_runtime_base(args) / f"mujoco_sensor_publisher_{os.getpid()}.pid").resolve()
     launch_command = _managed_wsl_command(
-        command,
+        _with_wsl_forwarded_env(command),
         pid_file,
         clock_handshake=clock_handshake,
     )
@@ -5290,10 +5439,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         physics_timestep_requested_s = float(args.physics_timestep_s)
         if not math.isfinite(physics_timestep_requested_s):
             raise ValueError("--physics-timestep-s must be finite")
+        start_orientation_wxyz = None
+        if requested_start_yaw_deg is not None:
+            yaw_half = 0.5 * math.radians(float(requested_start_yaw_deg))
+            start_orientation_wxyz = [math.cos(yaw_half), 0.0, 0.0, math.sin(yaw_half)]
         engine = build_engine(
             world=resolve_world(str(args.world)),
             drive_mode=str(args.drive_mode),
             start=requested_start,
+            start_orientation_wxyz=start_orientation_wxyz,
             mujoco_memory=str(args.mujoco_memory),
             mid360_pattern=args.mid360_pattern,
             mid360_samples_per_frame=int(args.mid360_samples_per_frame),
@@ -5358,12 +5512,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             policy_settled=policy_settled_before_anchor,
         )
         anchor_orientation = np.asarray(initial_state.orientation, dtype=np.float64)
-        if requested_start_yaw_deg is not None:
-            yaw_half = 0.5 * math.radians(float(requested_start_yaw_deg))
-            anchor_orientation = np.asarray(
-                [0.0, 0.0, math.sin(yaw_half), math.cos(yaw_half)],
-                dtype=np.float64,
-            )
+        if start_orientation_wxyz is not None:
+            anchor_orientation = np.roll(start_orientation_wxyz, -1)
 
         def apply_start_anchor() -> Any:
             engine.set_robot_pose(anchor_position, anchor_orientation)
@@ -5476,6 +5626,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         next_viewer_overlay_sim_s = sim_start_s
         previous_loop_end_wall_s: float | None = None
         driver_step_seq = 0
+        driver_active_profile = _driver_bridge_active_profile_label(policy_path, str(args.drive_mode))
+        active_driver_profile_request: dict[str, str] | None = None
+        last_driver_profile_publish_s = -math.inf
         if str(args.command_source) == "dds":
             if driver_bridge_path is None:
                 raise RuntimeError("driver bridge artifact was not resolved")
@@ -5654,6 +5807,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         imu_period_s=imu_period_s,
                         step_seq=driver_step_seq,
                     )
+                active_driver_profile_request, last_driver_profile_publish_s = (
+                    _sync_driver_bridge_profile_state(
+                        driver_bridge,
+                        active_profile=driver_active_profile,
+                        active_request=active_driver_profile_request,
+                        last_publish_s=last_driver_profile_publish_s,
+                        now_s=loop_start,
+                    )
+                )
             elif fast_static_clock:
                 sim_time_s = _advance_static_engine_clock_for_dropped_tick(
                     engine,
@@ -6342,7 +6504,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             driver_bridge_stats.get("driver_ready") is not False
             or int(driver_bridge_stats.get("accepted_sequence") or 0) != 0
         ):
-            gaps.append("native_driver_bridge_terminal_authority_not_cleared")
+            gaps.append("driver_terminal_authority_active")
         if bool(args.require_cmd_vel) and int(driver_bridge_stats.get("nonzero_samples") or 0) <= 0:
             gaps.append("native_cmd_vel_nonzero_missing")
     gaps.extend(_native_sensor_publisher_gaps(publisher_cleanup))

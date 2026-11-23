@@ -1,8 +1,8 @@
 import * as THREE from 'three'
 import type { MapSceneEvent, MapSceneLayer } from '../../../types'
 import { DEFAULT_POINT_SIZE, pointSizeToWorld } from './liveCloudLayer.ts'
-import { lingtuToThree } from '../../../services/coordinateFrame.ts'
 import { cloudColorRange, writeCloudHeightColor } from '../../../services/cloudHeightColor.ts'
+import { CHUNK_POINT_BYTES } from '../../../services/mapPreview.ts'
 
 export const SAVED_MAP_Z_FLOOR = Number.NEGATIVE_INFINITY
 export const SAVED_MAP_Z_CEIL = Number.POSITIVE_INFINITY
@@ -40,14 +40,18 @@ function semanticPointLayer(mapScene: MapSceneEvent | null | undefined, pointCou
   return null
 }
 
-export function createSavedMapLayer(
-  savedMapFlat: number[] | undefined,
+interface SavedMapBuffers {
+  positions: Float32Array
+  colors: Float32Array | null
+}
+
+function buildSavedMapBuffers(
+  savedMapFlat: ArrayLike<number> | undefined,
   zFloor: number,
   zCeil: number,
   mapScene?: MapSceneEvent | null,
-  pointSize = DEFAULT_POINT_SIZE,
   colorMode: 'height' | 'semantic' = 'height',
-): THREE.Points | null {
+): SavedMapBuffers | null {
   if (!savedMapFlat || savedMapFlat.length < 3) return null
 
   const totalTriples = Math.floor(savedMapFlat.length / 3)
@@ -63,7 +67,10 @@ export function createSavedMapLayer(
     const wz = savedMapFlat[i + 2]
     if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) continue
     if (wz < zFloor || wz > zCeil) continue
-    positions.set(lingtuToThree([wx, wy, wz]), length)
+    // Inline LingTu (x, y, z) -> Three.js (x, z, -y) to avoid per-point tuple allocation.
+    positions[length] = wx
+    positions[length + 1] = wz
+    positions[length + 2] = wy === 0 ? 0 : -wy
     if (semantic?.labels) {
       const label = semantic.labels[Math.floor(i / 3)] ?? 0
       const paletteColor = parseHexColor(semantic.palette?.[String(label)]?.color)
@@ -75,10 +82,17 @@ export function createSavedMapLayer(
   }
   if (length === 0) return null
   const vertexColors = Boolean(semantic || heightRange)
+  return {
+    positions: length === positions.length ? positions : positions.subarray(0, length),
+    colors: vertexColors ? (length === colors.length ? colors : colors.subarray(0, length)) : null,
+  }
+}
 
+function createPointsFromBuffers(buffers: SavedMapBuffers, pointSize: number): THREE.Points {
+  const vertexColors = buffers.colors !== null
   const geo = new THREE.BufferGeometry()
-  geo.setAttribute('position', new THREE.BufferAttribute(positions.subarray(0, length), 3))
-  if (vertexColors) geo.setAttribute('color', new THREE.BufferAttribute(colors.subarray(0, length), 3))
+  geo.setAttribute('position', new THREE.BufferAttribute(buffers.positions, 3))
+  if (buffers.colors) geo.setAttribute('color', new THREE.BufferAttribute(buffers.colors, 3))
   const mat = new THREE.PointsMaterial({
     size: pointSizeToWorld(pointSize) * 2,
     color: vertexColors ? 0xffffff : 0x7896af,
@@ -90,6 +104,95 @@ export function createSavedMapLayer(
     toneMapped: false,
   })
   return new THREE.Points(geo, mat)
+}
+
+export function createSavedMapLayer(
+  savedMapFlat: ArrayLike<number> | undefined,
+  zFloor: number,
+  zCeil: number,
+  mapScene?: MapSceneEvent | null,
+  pointSize = DEFAULT_POINT_SIZE,
+  colorMode: 'height' | 'semantic' = 'height',
+): THREE.Points | null {
+  const buffers = buildSavedMapBuffers(savedMapFlat, zFloor, zCeil, mapScene, colorMode)
+  return buffers ? createPointsFromBuffers(buffers, pointSize) : null
+}
+
+function heightRangeFromZValues(zValues: Float32Array, count: number): { min: number; max: number } | null {
+  if (count <= 0) return null
+  const step = Math.max(1, Math.ceil(count / 65536))
+  const heights: number[] = []
+  for (let i = 0; i < count; i += step) {
+    heights.push(zValues[i])
+  }
+  heights.sort((a, b) => a - b)
+  return {
+    min: heights[Math.floor((heights.length - 1) * 0.02)],
+    max: heights[Math.ceil((heights.length - 1) * 0.98)],
+  }
+}
+
+/** Build a Three.js Points layer directly from packed little-endian <4f [x, y, z, intensity] chunk bytes. */
+export function createSavedMapLayerFromChunks(
+  buffer: ArrayBuffer,
+  zFloor = SAVED_MAP_Z_FLOOR,
+  zCeil = SAVED_MAP_Z_CEIL,
+  pointSize = DEFAULT_POINT_SIZE,
+): THREE.Points | null {
+  const total = Math.floor(buffer.byteLength / CHUNK_POINT_BYTES)
+  if (total <= 0) return null
+
+  const view = new DataView(buffer)
+  const positions = new Float32Array(total * 3)
+  const zValues = new Float32Array(total)
+  let count = 0
+  for (let i = 0; i < total; i++) {
+    const offset = i * CHUNK_POINT_BYTES
+    const wx = view.getFloat32(offset, true)
+    const wy = view.getFloat32(offset + 4, true)
+    const wz = view.getFloat32(offset + 8, true)
+    if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) continue
+    if (wz < zFloor || wz > zCeil) continue
+    const idx = count * 3
+    positions[idx] = wx
+    positions[idx + 1] = wz
+    positions[idx + 2] = wy === 0 ? 0 : -wy
+    zValues[count++] = wz
+  }
+  if (count === 0) return null
+
+  const packedPositions = count === total ? positions : positions.subarray(0, count * 3)
+  const heightRange = heightRangeFromZValues(zValues, count)
+  let packedColors: Float32Array | null = null
+  if (heightRange) {
+    const colors = new Float32Array(count * 3)
+    for (let i = 0; i < count; i++) {
+      writeCloudHeightColor(zValues[i], colors, i * 3, heightRange.min, heightRange.max)
+    }
+    packedColors = colors
+  }
+  return createPointsFromBuffers({ positions: packedPositions, colors: packedColors }, pointSize)
+}
+
+/** Update an existing saved-map Points layer in place so streamed chunk refreshes preserve GPU material state. */
+export function updateSavedMapLayer(
+  points: THREE.Points,
+  savedMapFlat: ArrayLike<number> | undefined,
+  zFloor = SAVED_MAP_Z_FLOOR,
+  zCeil = SAVED_MAP_Z_CEIL,
+  mapScene?: MapSceneEvent | null,
+  colorMode: 'height' | 'semantic' = 'height',
+): boolean {
+  const buffers = buildSavedMapBuffers(savedMapFlat, zFloor, zCeil, mapScene, colorMode)
+  if (!buffers) return false
+
+  const geo = points.geometry
+  geo.setAttribute('position', new THREE.BufferAttribute(buffers.positions, 3))
+  if (buffers.colors) geo.setAttribute('color', new THREE.BufferAttribute(buffers.colors, 3))
+  else geo.deleteAttribute('color')
+  geo.boundingBox = null
+  geo.boundingSphere = null
+  return true
 }
 
 export function updateSavedMapPointSize(points: THREE.Points | null, pointSize: number): void {

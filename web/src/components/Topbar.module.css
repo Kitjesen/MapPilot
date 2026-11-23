@@ -1,5 +1,13 @@
 .topbar { position: fixed; z-index: 20; display: flex; align-items: center; gap: 6px; min-width: 0; max-width: calc(100vw - 16px); min-height: 48px; padding: 6px; border: 1px solid var(--border); border-radius: var(--r-full); background: var(--bg-layer-1); box-shadow: var(--shadow-md); transition: border-radius var(--duration-ui) var(--ease-out), box-shadow var(--duration-ui) var(--ease-out), background-color var(--duration-ui) var(--ease-out); }
 .topbar:not(.collapsed) { width: max-content; }
+@media (max-width: 1480px) and (min-width: 701px) {
+  .topbar:not(.collapsed) { flex-wrap: wrap; max-width: min(410px, calc(50vw - 196px)); border-radius: var(--r-lg); }
+  .topbar:not(.collapsed) .dockContent { width: 100%; }
+  .topbar:not(.collapsed) .right { margin-left: auto; gap: 4px; }
+  .topbar:not(.collapsed) .online, .topbar:not(.collapsed) .offline { font-size: 0; gap: 0; }
+  .topbar:not(.collapsed) .online::before, .topbar:not(.collapsed) .offline::before { width: 7px; height: 7px; }
+  .topbar:not(.collapsed) .sceneActionsSlot:not(:empty) { flex: 1 0 100%; border-left: 0; border-top: 1px solid var(--border); margin-left: 0; padding: 6px 4px 2px; }
+}
 .dockContent { position: relative; z-index: 2; display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; transition: opacity 140ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s; }
 .sceneActionsSlot { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; padding: 0 4px; flex: 1 1 auto; overflow: visible; transition: opacity 140ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s; }
 .sceneActionsSlot::-webkit-scrollbar { display: none; }

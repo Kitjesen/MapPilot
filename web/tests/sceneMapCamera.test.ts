@@ -31,8 +31,8 @@ test('fit map contains the full occupied bounds in narrow and wide viewports', (
     mesh.position.copy(bounds.getCenter(new THREE.Vector3()))
     const fitMap = runInNewContext(fit, { THREE, pcdCameraDistance,
       cameraRef: { current: camera }, controlsRef: { current: controls },
-      mappingObservationRef: { current: null }, octomapRef: { current: mesh },
-      savedMapRef: { current: null }, liveCloudRef: { current: null } }) as () => void
+      mappingObservationRef: { current: null },
+      savedMapRef: { current: mesh }, liveCloudRef: { current: null } }) as () => void
     fitMap()
     camera.updateMatrixWorld()
     for (const x of [bounds.min.x, bounds.max.x]) for (const y of [bounds.min.y, bounds.max.y]) {

@@ -3,8 +3,11 @@ import * as api from '../services/api'
 import { observeAuthoritativeTruth } from '../services/authoritativeTruth'
 import { latestNavigationStatus } from '../services/navigationStatus'
 import type {
+  AgentStreamEvent,
   AppBootstrapResponse,
   AppCapabilitiesResponse,
+  GlobalPathEvent,
+  LocalPathEvent,
   LocationsResponse,
   MapSceneEvent,
   OdometryEvent,
@@ -17,6 +20,7 @@ import type {
 } from '../types'
 import { mergeMapSceneElevation } from '../services/mapSceneState.ts'
 import { createJointTelemetryStream } from '../services/jointTelemetryStream.ts'
+import { createMotionTelemetryStream } from '../services/motionTelemetryStream.ts'
 
 // Re-export types for backward compatibility
 export type {
@@ -44,6 +48,9 @@ export type {
   MapSceneEvent,
   NativeTraversabilityEvent,
   AgentMessageEvent,
+  AgentTurnEvent,
+  AgentApprovalEvent,
+  AgentStreamEvent,
   PathPoint,
   SSEEvent,
   SSEState,
@@ -60,6 +67,7 @@ const INITIAL_STATE: SSEState = {
   mapCloud: null,
   mapScene: null,
   session: null,
+  mode: null,
   navigationStatus: null,
   inspectionTaskEvent: null,
   lease: null,
@@ -96,6 +104,7 @@ const INITIAL_STATE: SSEState = {
 
 const TRAFFIC_REFRESH_MS = 5000
 const AUTHORITATIVE_TRUTH_REFRESH_MS = 3000
+const HIGH_RATE_STATE_SYNC_MS = 500
 type SnapshotRefreshMode = 'full' | 'auxiliary' | 'truth'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -200,7 +209,10 @@ function snapshotSceneGraph(scene: Awaited<ReturnType<typeof api.fetchSceneGraph
 
 export function useSSE(url: string = '/api/v1/events', enabled = true) {
   const [jointTelemetry] = useState(createJointTelemetryStream)
-  const [state, setState] = useState<SSEState>(() => ({ ...INITIAL_STATE, jointTelemetry }))
+  const [motionTelemetry] = useState(createMotionTelemetryStream)
+  const [state, setState] = useState<SSEState>(() => ({ ...INITIAL_STATE, jointTelemetry, motionTelemetry }))
+  const lastOdomStateSyncRef = useRef(-Infinity)
+  const lastLocalPathStateSyncRef = useRef(-Infinity)
   const esRef = useRef<EventSource | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -218,8 +230,17 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
   const initialSnapshotSeenRef = useRef(false)
   const lastEventIdRef = useRef<number | null>(null)
   const lastReliableSeqRef = useRef<number | null>(null)
-  const connectRef = useRef<() => void>(() => {})
-  const refreshRef = useRef<(reason: string, mode?: SnapshotRefreshMode) => void>(() => {})
+  const connectRef = useRef<() => void>(() => { })
+  const refreshRef = useRef<(reason: string, mode?: SnapshotRefreshMode) => void>(() => { })
+  const agentListenersRef = useRef<Set<(event: AgentStreamEvent) => void> | null>(null)
+
+  const subscribeAgentEvents = useCallback((listener: (event: AgentStreamEvent) => void) => {
+    const listeners = agentListenersRef.current ?? (agentListenersRef.current = new Set())
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }, [])
 
   const refreshSnapshot = useCallback((
     reason: string,
@@ -235,9 +256,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
         let stateReceivedAt: number | null = null
         const statePromise: Promise<StateResponse | null> = includeState
           ? api.fetchState().then(snapshot => {
-              stateReceivedAt = Date.now()
-              return snapshot
-            })
+            stateReceivedAt = Date.now()
+            return snapshot
+          })
           : Promise.resolve(null)
         const [stateResult, pathResult, sceneResult, locationsResult] = await Promise.allSettled([
           statePromise,
@@ -257,28 +278,38 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           .filter(result => result.status === 'rejected').length
         const odometry = statePayload ? snapshotOdometry(statePayload) : null
         const safety = statePayload ? snapshotSafety(statePayload) : null
+        const snapshotGlobalPath: GlobalPathEvent | null = pathPayload
+          ? {
+            type: 'global_path',
+            points: pathPayload.path,
+            frame_id: pathPayload.frame_id ?? null,
+            stamp_s: pathPayload.ts ?? null,
+          }
+          : null
 
         const refreshedAt = Date.now()
+        if (statePayload) motionTelemetry.ingestOdometry(odometry, performance.now())
+        if (snapshotGlobalPath) motionTelemetry.ingestGlobalPath(snapshotGlobalPath)
         setState(prev => {
           if (statePayload && prev.stateSnapshot && statePayload.ts < prev.stateSnapshot.ts) return prev
           const truth = !includeState
             ? {
-                authoritativeStateSeen: prev.authoritativeStateSeen,
-                lastTruthAt: prev.lastTruthAt,
-                truthError: prev.truthError,
-              }
+              authoritativeStateSeen: prev.authoritativeStateSeen,
+              lastTruthAt: prev.lastTruthAt,
+              truthError: prev.truthError,
+            }
             : observeAuthoritativeTruth(
-                prev,
-                statePayload
-                  ? { ok: true }
-                  : {
-                      ok: false,
-                      error: stateResult.status === 'rejected'
-                        ? stateResult.reason
-                        : 'authoritative_state_missing',
-                    },
-                refreshedAt,
-              )
+              prev,
+              statePayload
+                ? { ok: true }
+                : {
+                  ok: false,
+                  error: stateResult.status === 'rejected'
+                    ? stateResult.reason
+                    : 'authoritative_state_missing',
+                },
+              refreshedAt,
+            )
           return {
             ...prev,
             ...truth,
@@ -290,14 +321,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             lease: statePayload?.lease ?? prev.lease,
             stateSnapshot: statePayload ?? prev.stateSnapshot,
             stateSnapshotReceivedAt: statePayload ? stateReceivedAt : prev.stateSnapshotReceivedAt,
-            globalPath: pathPayload
-              ? {
-                  type: 'global_path',
-                  points: pathPayload.path,
-                  frame_id: pathPayload.frame_id ?? null,
-                  stamp_s: pathPayload.ts ?? null,
-                }
-              : prev.globalPath,
+            globalPath: snapshotGlobalPath ?? prev.globalPath,
             sceneGraph: scenePayload ? snapshotSceneGraph(scenePayload) : prev.sceneGraph,
             locations: locationsPayload ?? prev.locations,
             lastRefreshAt: refreshedAt,
@@ -321,7 +345,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       }
     })()
     return refreshInFlight.current
-  }, [enabled])
+  }, [enabled, motionTelemetry])
 
   const refresh = useCallback(async () => {
     await refreshInFlight.current
@@ -412,6 +436,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       if (!mountedRef.current || esRef.current !== es) return
       lastReliableSeqRef.current = null
       jointTelemetry.setConnected(true)
+      motionTelemetry.setConnected(true)
       setState(prev => ({ ...prev, connected: true, lastError: null }))
       if (everConnectedRef.current) {
         queueRefresh('event_stream_reconnected')
@@ -450,9 +475,51 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           if (missedByEvent > 0) queueRefresh('event_id_gap')
           if (event.type === 'joint_state') {
             jointTelemetry.ingest(event, receivedAtMs)
-            if (missedByEvent > 0) setState(prev => ({ ...prev,
-              missedEvents: prev.missedEvents + missedByEvent, lastEventId: eventId ?? prev.lastEventId }))
+            if (missedByEvent > 0) setState(prev => ({
+              ...prev,
+              missedEvents: prev.missedEvents + missedByEvent, lastEventId: eventId ?? prev.lastEventId
+            }))
             continue
+          }
+          if (event.type === 'odometry') {
+            const evt = event as unknown as { reset?: boolean; data?: Record<string, unknown> | null;[k: string]: unknown }
+            const nextOdom: OdometryEvent | null = evt.reset === true || evt.data === null
+              ? null
+              : ({ type: 'odometry', ...(evt.data as object || evt) } as OdometryEvent)
+            const prevOdom = motionTelemetry.getSnapshot().odometry
+            motionTelemetry.ingestOdometry(nextOdom, receivedAtMs)
+            const transition = (prevOdom === null) !== (nextOdom === null)
+            if (missedByEvent === 0 && !transition && receivedAtMs - lastOdomStateSyncRef.current < HIGH_RATE_STATE_SYNC_MS) {
+              continue
+            }
+            lastOdomStateSyncRef.current = receivedAtMs
+          }
+          if (event.type === 'local_path') {
+            const prevLocal = motionTelemetry.getSnapshot().localPath
+            const nextLocal = event as LocalPathEvent
+            motionTelemetry.ingestLocalPath(nextLocal)
+            const prevNonEmpty = (prevLocal?.points?.length ?? 0) > 0
+            const nextNonEmpty = (nextLocal?.points?.length ?? 0) > 0
+            if (missedByEvent === 0 && prevNonEmpty === nextNonEmpty
+              && receivedAtMs - lastLocalPathStateSyncRef.current < HIGH_RATE_STATE_SYNC_MS) {
+              continue
+            }
+            lastLocalPathStateSyncRef.current = receivedAtMs
+          }
+          if (event.type === 'global_path') {
+            motionTelemetry.ingestGlobalPath(event as GlobalPathEvent)
+          }
+          if (event.type === 'agent_message' || event.type === 'agent_turn' || event.type === 'agent_approval') {
+            const listeners = agentListenersRef.current
+            if (listeners && listeners.size > 0) {
+              for (const listener of [...listeners]) {
+                try {
+                  listener(event as AgentStreamEvent)
+                } catch {
+                  // Isolate subscriber failures so SSE ingestion continues.
+                }
+              }
+            }
           }
           setState(prev => {
             const missedEvents = prev.missedEvents + missedByEvent
@@ -462,7 +529,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               lastEventId: eventId ?? prev.lastEventId,
               missedEvents,
             }
-            const evt = event as { type: string; data?: Record<string, unknown>; [k: string]: unknown }
+            const evt = event as { type: string; data?: Record<string, unknown>;[k: string]: unknown }
             switch (evt.type) {
               case 'snapshot': {
                 // Backend sends nested {type: snapshot, data: {odometry, safety, mission, ...}}
@@ -477,10 +544,12 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                 if (!isInitialSnapshot && prev.stateSnapshot && snapshot.ts < prev.stateSnapshot.ts) break
                 next.stateSnapshot = snapshot
                 next.stateSnapshotReceivedAt = Date.now()
-                next.odometry = snapshotOdometry(snapshot)
+                const snapOdom = snapshotOdometry(snapshot)
+                next.odometry = snapOdom
+                motionTelemetry.ingestOdometry(snapOdom, receivedAtMs)
                 const safety = snapshotSafety(snapshot)
                 if (safety) next.safetyState = safety
-                if (d.session)  next.session = d.session as never
+                if (d.session) next.session = d.session as never
                 if (snapshot.navigation) next.navigationStatus = isInitialSnapshot ? snapshot.navigation : latestNavigationStatus(prev.navigationStatus, snapshot.navigation)
                 if (d.visual_servo) next.visualServoStatus = d.visual_servo as never
                 if (d.lease) next.lease = d.lease as never
@@ -572,11 +641,17 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               case 'session':
                 next.session = (evt.data ?? evt) as never
                 break
+              case 'mode':
+                next.mode = (evt.data ?? evt) as never
+                break
               case 'native_traversability':
                 next.nativeTraversability = event as NativeTraversabilityEvent
                 break
               case 'agent_message':
                 next.agentMessage = event as never
+                break
+              case 'agent_turn':
+              case 'agent_approval':
                 break
               case 'visual_servo_status':
                 next.visualServoStatus = (evt.data ?? evt) as never
@@ -596,6 +671,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     es.onerror = () => {
       if (!mountedRef.current || esRef.current !== es) return
       jointTelemetry.setConnected(false)
+      motionTelemetry.setConnected(false)
       clearInitialSnapshotFallback()
       es.close()
       esRef.current = null
@@ -610,7 +686,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
         if (mountedRef.current) connectRef.current()
       }, 3000)
     }
-  }, [clearInitialSnapshotFallback, queueRefresh, url, jointTelemetry])
+  }, [clearInitialSnapshotFallback, queueRefresh, url, jointTelemetry, motionTelemetry])
 
   useEffect(() => {
     connectRef.current = connect
@@ -632,6 +708,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       trafficInFlight.current = false
       trafficDiscoveryInFlight.current = false
       jointTelemetry.setConnected(false)
+      motionTelemetry.setConnected(false)
       if (refreshTimer.current) clearTimeout(refreshTimer.current)
       refreshTimer.current = null
       clearInitialSnapshotFallback()
@@ -643,7 +720,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       }
       setState(prev => ({ ...prev, connected: false, authoritativeStateSeen: false, lastTruthAt: null }))
     }
-  }, [clearInitialSnapshotFallback, connect, jointTelemetry, enabled])
+  }, [clearInitialSnapshotFallback, connect, jointTelemetry, motionTelemetry, enabled])
 
   useEffect(() => {
     if (!enabled) return
@@ -678,5 +755,5 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     }
   }, [enabled])
 
-  return { ...(enabled ? state : INITIAL_STATE), jointTelemetry, refresh }
+  return { ...(enabled ? state : INITIAL_STATE), jointTelemetry, motionTelemetry, refresh, subscribeAgentEvents }
 }

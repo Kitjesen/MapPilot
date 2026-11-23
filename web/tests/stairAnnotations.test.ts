@@ -80,8 +80,8 @@ test('annotation render preserves map coordinates and makes the draft more visib
   assert.ok((draftBox.material as THREE.Material).opacity > (savedBox.material as THREE.Material).opacity)
 })
 
-const sceneSource = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
-const sceneFile = ts.createSourceFile('Scene3D.tsx', sceneSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+const sceneSource = readFileSync(new URL('../src/components/scene3d/useScenePointers.ts', import.meta.url), 'utf8')
+const sceneFile = ts.createSourceFile('useScenePointers.ts', sceneSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 function sceneHandler(name: string, context: Record<string, unknown>): (event: unknown) => void {
   let expression: ts.Expression | undefined
   const visit = (node: ts.Node) => {

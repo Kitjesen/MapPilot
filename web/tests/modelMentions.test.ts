@@ -6,7 +6,7 @@ import { renderMarkdown } from '../src/guide/markdown.ts'
 const render = (text: string) => addModelMarks(renderMarkdown(text, { pageId: 'agent', resolveDocumentLink: () => undefined, renderImages: true }))
 
 test('model mentions use retained icons and preserve labels and links', () => {
-  const html = render('可以选择 **Claude Opus 5.5**、[Codex](https://github.com/openai/codex)、GPT-6.1、Kimi、Qwen3、Gemini、DeepSeek、Grok、Mistral、Llama、Perplexity、MiniMax、GLM、Cohere 和通义千问。')
+  const html = render('可以选择 **Claude Opus 4.6**、[Codex](https://github.com/openai/codex)、GPT-5.4、Kimi、Qwen3、Gemini、DeepSeek、Grok、Mistral、Llama、Perplexity、MiniMax、GLM、Cohere 和通义千问。')
   assert.equal((html.match(/class="model-mention"/g) ?? []).length, 15)
   assert.match(html, /anthropic\.png/)
   assert.match(html, /moonshot\.ico/)
@@ -22,8 +22,8 @@ test('model mentions use retained icons and preserve labels and links', () => {
   assert.match(html, /cohere\.ico/)
   assert.match(html, /title="DeepSeek · 仅用于识别名称"/)
   assert.match(html, /href="https:\/\/github.com\/openai\/codex"/)
-  assert.match(html, />Claude<\/span> Opus 5.5/)
-  assert.match(html, />GPT-6.1<\/span>/)
+  assert.match(html, />Claude<\/span> Opus 4.6/)
+  assert.match(html, />GPT-5.4<\/span>/)
   assert.doesNotMatch(html, /undefined/)
 })
 

@@ -1,18 +1,17 @@
 .page {
-  flex: 1;
-  min-height: 0;
+  flex: 0 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(340px, 0.78fr);
+  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 0.82fr);
+  align-items: start;
   gap: 12px;
-  overflow: hidden;
+  padding-bottom: 12px;
+  overflow: visible;
 }
 
 .main,
 .side {
-  min-height: 0;
-  overflow: auto;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+  min-width: 0;
+  overflow: visible;
 }
 
 .main {
@@ -30,12 +29,10 @@
 .header,
 .group,
 .panel {
-  background: var(--glass);
-  backdrop-filter: blur(30px) saturate(120%);
-  -webkit-backdrop-filter: blur(30px) saturate(120%);
+  background: var(--bg-layer-1);
   border: 1px solid var(--border);
   border-radius: var(--r-md);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-sm);
 }
 
 .header {
@@ -195,13 +192,12 @@
 .paramRow {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  min-height: 176px;
-  padding: 13px;
-  background: rgba(255, 255, 255, 0.025);
+  gap: 10px;
+  min-height: 152px;
+  padding: 12px;
+  background: var(--bg-layer-2);
   border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  box-shadow: var(--inner-hi);
+  border-radius: var(--r-sm);
 }
 
 .paramHead {
@@ -236,10 +232,10 @@
 .slider {
   --fill: 50%;
   width: 100%;
-  height: 6px;
+  height: 5px;
   appearance: none;
   border-radius: var(--r-full);
-  background: linear-gradient(90deg, var(--accent) 0 var(--fill), rgba(255, 255, 255, 0.1) var(--fill) 100%);
+  background: linear-gradient(90deg, var(--accent) 0 var(--fill), var(--border-hi) var(--fill) 100%);
   outline: none;
 }
 
@@ -276,7 +272,7 @@
   width: 100%;
   height: 30px;
   color: var(--text);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--bg-layer-1);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
   padding: 0 8px;
@@ -463,7 +459,7 @@
   width: 100%;
   height: 32px;
   color: var(--text);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--bg-layer-2);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
   padding: 0 8px;
@@ -507,7 +503,7 @@
 .previewResult {
   margin-top: 10px;
   padding: 10px;
-  background: rgba(0, 0, 0, 0.16);
+  background: var(--bg-layer-2);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
 }
@@ -688,11 +684,11 @@
 
 .output {
   width: 100%;
-  min-height: 238px;
+  min-height: 220px;
   resize: vertical;
   padding: 10px;
   color: var(--text);
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--bg-layer-2);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
   font-family: var(--font-mono);

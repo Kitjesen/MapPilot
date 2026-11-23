@@ -181,6 +181,15 @@ function harness(options: { storage?: Map<string, string>; snapshot?: Conversati
     },
     mergeConversationMessages: merge,
     parseConversationMessageEvent: serviceExports.parseConversationMessageEvent,
+    parseConversationTurnEvent: serviceExports.parseConversationTurnEvent,
+    parseConversationApprovalEvent: serviceExports.parseConversationApprovalEvent,
+    cancelConversationTurn: async (id: string, turnId: string) => {
+      const snapshot = snapshots.get(id)!
+      const turn = snapshot.turns.find(item => item.turn_id === turnId) ?? { turn_id: turnId, state: 'cancelled' as const }
+      const cancelled = { ...turn, state: 'cancelled' as const }
+      setSnapshot({ ...snapshot, turns: snapshot.turns.map(item => item.turn_id === turnId ? cancelled : item) })
+      return cancelled
+    },
     searchConversations: async (query: string, archived: boolean) => {
       searches.push({ query, archived })
       return searchHandler(query, archived)

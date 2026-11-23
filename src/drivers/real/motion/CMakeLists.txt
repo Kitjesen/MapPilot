@@ -210,6 +210,7 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
       "${CMAKE_CURRENT_SOURCE_DIR}/robots/doso/protocol/brainstem_api")
     set(_PROTO_CMS_FILE "${_BRAINSTEM_API_ROOT}/brainstem_api/cms.proto")
     set(_PROTO_COMMON_FILE "${_BRAINSTEM_API_ROOT}/brainstem_api/common.proto")
+    set(_PROTO_RECOVERY_FILE "${_BRAINSTEM_API_ROOT}/brainstem_api/recovery.proto")
     set(_PROTO_OUT "${CMAKE_CURRENT_BINARY_DIR}/test_proto")
     set(_PROTO_GENERATED
       "${_PROTO_OUT}/brainstem_api/cms.pb.cc"
@@ -217,7 +218,9 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
       "${_PROTO_OUT}/brainstem_api/cms.grpc.pb.cc"
       "${_PROTO_OUT}/brainstem_api/cms.grpc.pb.h"
       "${_PROTO_OUT}/brainstem_api/common.pb.cc"
-      "${_PROTO_OUT}/brainstem_api/common.pb.h")
+      "${_PROTO_OUT}/brainstem_api/common.pb.h"
+      "${_PROTO_OUT}/brainstem_api/recovery.pb.cc"
+      "${_PROTO_OUT}/brainstem_api/recovery.pb.h")
     if(TARGET protobuf::protoc)
       set(_PROTOC "$<TARGET_FILE:protobuf::protoc>")
     else()
@@ -241,8 +244,9 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
         "--plugin=protoc-gen-grpc=${_GRPC_CPP_PLUGIN}"
         ${_PROTO_IMPORT_ARGS}
         "${_PROTO_COMMON_FILE}"
+        "${_PROTO_RECOVERY_FILE}"
         "${_PROTO_CMS_FILE}"
-      DEPENDS "${_PROTO_CMS_FILE}" "${_PROTO_COMMON_FILE}"
+      DEPENDS "${_PROTO_CMS_FILE}" "${_PROTO_COMMON_FILE}" "${_PROTO_RECOVERY_FILE}"
       VERBATIM)
     add_custom_target(lingtu_brainstem_test_protocol DEPENDS ${_PROTO_GENERATED})
 

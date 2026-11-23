@@ -6,23 +6,42 @@ import ts from 'typescript'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { pickGoalHeading, pickNavigationPoint } from '../src/components/scene3d/goalPicking.ts'
+import {
+  attachOrbitGoalMarker,
+  createActiveGoalMarker,
+  createHoverGoalReticle,
+  GOAL_MARKER_COLORS,
+  updateGoalBeaconVisuals,
+  updateHoverGoalReticle,
+} from '../src/components/scene3d/goalMarker.ts'
 import { lingtuToThree, threeToLingtu } from '../src/services/coordinateFrame.ts'
 
 const source = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
 const file = ts.createSourceFile('Scene3D.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
-function expression(predicate: (node: ts.Node) => ts.Node | undefined, context: Record<string, unknown>) {
+const pointerSource = readFileSync(new URL('../src/components/scene3d/useScenePointers.ts', import.meta.url), 'utf8')
+const pointerFile = ts.createSourceFile('useScenePointers.ts', pointerSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+function expressionIn(ast: ts.SourceFile, predicate: (node: ts.Node, ast: ts.SourceFile) => ts.Node | undefined, context: Record<string, unknown>) {
   let found: ts.Node | undefined
-  const visit = (node: ts.Node) => { found ??= predicate(node); ts.forEachChild(node, visit) }
-  visit(file)
+  const visit = (node: ts.Node) => { found ??= predicate(node, ast); ts.forEachChild(node, visit) }
+  visit(ast)
   assert.ok(found)
-  return runInNewContext(ts.transpileModule(`(${found.getText(file)})`, {
+  return runInNewContext(ts.transpileModule(`(${found.getText(ast)})`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText, context)
 }
+function expression(predicate: (node: ts.Node, ast: ts.SourceFile) => ts.Node | undefined, context: Record<string, unknown>) {
+  for (const ast of [pointerFile, file]) {
+    let found: ts.Node | undefined
+    const visit = (node: ts.Node) => { found ??= predicate(node, ast); ts.forEachChild(node, visit) }
+    visit(ast)
+    if (found) return expressionIn(ast, predicate, context)
+  }
+  assert.fail('expression not found in Scene3D.tsx or useScenePointers.ts')
+}
 function handler(name: string, context: Record<string, unknown>) {
-  return expression(node => {
-    if (!ts.isVariableDeclaration(node) || node.name.getText(file) !== name) return
-    return node.initializer && ts.isCallExpression(node.initializer) && node.initializer.expression.getText(file) === 'useCallback'
+  return expression((node, ast) => {
+    if (!ts.isVariableDeclaration(node) || node.name.getText(ast) !== name) return
+    return node.initializer && ts.isCallExpression(node.initializer) && node.initializer.expression.getText(ast) === 'useCallback'
       ? node.initializer.arguments[0] : node.initializer
   }, context)
 }
@@ -57,7 +76,7 @@ function interaction() {
     THREE, pickGoalHeading, pickNavigationPoint, threeToLingtu, goalGestureEnabled: true, goalHeadingEditing: true,
     pendingGoal: { x: 0, y: 0, z: .4 } as { x: number; y: number; z?: number } | null, pendingGoalYaw: .7 as number | undefined,
     goalPickMode: 'plane', mappingObservationVisible: false, robotZ: .4,
-    savedMapRef: { current: null }, liveCloudRef: { current: null }, scanCloudRef: { current: null }, octomapRef: { current: null },
+    savedMapRef: { current: null }, liveCloudRef: { current: null }, scanCloudRef: { current: null },
     mapEdit: null as unknown, stairTool: null as unknown,
     goalHeadingPointerRef: { current: null }, mouseDownPos: { current: null },
     raycaster: { current: new THREE.Raycaster() }, cameraRef: { current: camera },
@@ -68,7 +87,7 @@ function interaction() {
     onPendingGoal: (x: number, y: number, z?: number) => ({ x, y, z }),
     onRelocalize: () => assert.fail('heading must not relocalize'),
     handleGoalHeadingPointerMove: (_event: unknown) => { void _event },
-    clearGoalHeadingPointer() {}, navigationPointAt: () => null as THREE.Vector3 | null,
+    clearGoalHeadingPointer() { }, navigationPointAt: () => null as THREE.Vector3 | null,
   }
   context.onPendingGoal = (x, y, z) => { const goal = { x, y, z }; selected.push(goal); context.pendingGoal = goal; return goal }
   context.handleGoalHeadingPointerMove = handler('handleGoalHeadingPointerMove', context)
@@ -78,8 +97,10 @@ function interaction() {
     setPointerCapture() { captured = true }, hasPointerCapture() { return captured },
     releasePointerCapture() { captured = false },
   }
-  const event = (x = 75, y = 50) => ({ clientX: x, clientY: y, pointerId: 1, button: 0,
-    shiftKey: false, altKey: false, currentTarget: element, preventDefault() {}, stopPropagation() {} })
+  const event = (x = 75, y = 50) => ({
+    clientX: x, clientY: y, pointerId: 1, button: 0,
+    shiftKey: false, altKey: false, currentTarget: element, preventDefault() { }, stopPropagation() { }
+  })
   return { context, event, headings, selected, captured: () => captured, completed: () => completed }
 }
 
@@ -171,8 +192,8 @@ test('another pointer cannot overwrite or end the active drag', () => {
 
 test('mode/target changes and unmount release an unfinished drag', () => {
   const { context, event, captured } = interaction()
-  const effect = expression(node => ts.isCallExpression(node) && node.expression.getText(file) === 'useEffect'
-    && node.arguments[0]?.getText(file) === '() => clearGoalHeadingPointer' ? node.arguments[0] : undefined, context)
+  const effect = expression((node, ast) => ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect'
+    && node.arguments[0]?.getText(ast) === '() => clearGoalHeadingPointer' ? node.arguments[0] : undefined, context)
   const cleanup = effect()
   handler('handleGoalHeadingPointerDown', context)(event())
   cleanup()
@@ -188,8 +209,8 @@ test('a single press-drag-release selects the position and heading without a sec
   assert.equal(selected.length, 1)
   assert.equal(headings.length, 0)
   assert.equal(captured(), true)
-  const echoEffect = expression(node => ts.isCallExpression(node) && node.expression.getText(file) === 'useEffect'
-    && node.arguments[0]?.getText(file).includes('pointer.goal !== pendingGoal') ? node.arguments[0] : undefined, context)
+  const echoEffect = expression((node, ast) => ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect'
+    && node.arguments[0]?.getText(ast).includes('pointer.goal !== pendingGoal') ? node.arguments[0] : undefined, context)
   context.goalHeadingEditing = true
   echoEffect()
   assert.equal(captured(), true, 'new target echo must not cancel its own drag')
@@ -214,24 +235,75 @@ test('tap and cancelled first drag leave no fabricated direction or ready previe
   }
 })
 
-test('a goal renders as a small point with no acceptance ring or default heading arrow', () => {
+test('a goal renders as an Orbit-style target beacon with tolerance ring and no default heading arrow', () => {
   const scene = new THREE.Scene()
   const pendingGoalArrowRef = { current: null as THREE.ArrowHelper | null }
-  const cleanup = expression(node => ts.isCallExpression(node) && node.expression.getText(file) === 'useEffect'
-    && node.arguments[0]?.getText(file).includes('const marker = new THREE.Group()') ? node.arguments[0] : undefined, {
-    THREE, lingtuToThree, sceneRef: { current: scene }, pendingGoal: { x: 2, y: 3, z: .4 },
+  const pendingGoalVisualRef = { current: null as unknown }
+  const cleanup = expression((node, ast) => ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect'
+    && node.arguments[0]?.getText(ast).includes('const marker = new THREE.Group()') ? node.arguments[0] : undefined, {
+    THREE, lingtuToThree, attachOrbitGoalMarker, sceneRef: { current: scene }, gridRef: { current: { position: { y: 0 } } },
+    pendingGoal: { x: 2, y: 3, z: .4 }, pendingGoalStatus: 'ready', pendingGoalRadius: 0.45,
     underlayDisplayZ: undefined, plannedGoal: null, goalGestureEnabled: false, pendingGoalLabel: '点击目标',
-    pendingGoalArrowRef, makeGoalLabel: () => assert.fail('an ordinary point needs no oversized label'),
+    pendingGoalArrowRef, pendingGoalVisualRef, makeGoalLabel: () => assert.fail('an ordinary point needs no oversized label'),
     removeFrom: (parent: THREE.Scene, object: THREE.Object3D) => parent.remove(object),
   })()
   const marker = scene.children[0]
   assert.deepEqual(marker.position.toArray(), lingtuToThree([2, 3, .45]))
-  const meshes = marker.children.filter((child): child is THREE.Mesh => child instanceof THREE.Mesh)
-  assert.equal(meshes.length, 1)
-  assert.ok(meshes[0].geometry instanceof THREE.CircleGeometry)
-  assert.equal(meshes[0].geometry.parameters.radius, .03)
+  const meshes: THREE.Mesh[] = []
+  marker.traverse(child => { if (child instanceof THREE.Mesh) meshes.push(child) })
+  assert.ok(meshes.some(mesh => mesh.name === 'goal-tolerance-fill' && mesh.geometry instanceof THREE.CircleGeometry && mesh.geometry.parameters.radius === 0.45))
+  assert.ok(meshes.some(mesh => mesh.name === 'goal-pulse-ring'))
+  assert.ok(meshes.some(mesh => mesh.geometry instanceof THREE.SphereGeometry))
+  assert.ok(marker.getObjectByName('goal-drop-line'), 'elevated target renders a ground drop line')
   assert.equal(pendingGoalArrowRef.current!.visible, false)
   cleanup()
+  assert.equal(pendingGoalVisualRef.current, null)
+})
+
+test('Orbit goal marker encodes status color, pulse gating, drop line, and distance-scaled beacon', () => {
+  const readyRoot = new THREE.Group()
+  const ready = attachOrbitGoalMarker(readyRoot, { status: 'ready', toleranceRadius: 0.6, elevationDelta: 0.05 })
+  assert.ok(ready.visual.pulseRing, 'ready goal pulses')
+  assert.equal(readyRoot.getObjectByName('goal-drop-line'), undefined, 'flat ground goal omits drop line')
+  const readyMat = (readyRoot.getObjectByName('goal-tolerance-fill') as THREE.Mesh).material as THREE.MeshBasicMaterial
+  assert.equal(readyMat.color.getHex(), GOAL_MARKER_COLORS.ready)
+
+  const blockedRoot = new THREE.Group()
+  const blocked = attachOrbitGoalMarker(blockedRoot, { status: 'blocked', toleranceRadius: 0.45, elevationDelta: 1.2 })
+  assert.equal(blocked.visual.pulseRing, null, 'blocked goal does not pulse')
+  assert.ok(blockedRoot.getObjectByName('goal-drop-line'), 'elevated goal shows drop line')
+  assert.ok(blockedRoot.getObjectByName('goal-ground-projection'), 'elevated goal shows ground projection cross')
+
+  const errorRoot = new THREE.Group()
+  const errored = attachOrbitGoalMarker(errorRoot, { status: 'error' })
+  assert.equal(errored.visual.pulseRing, null, 'error goal does not pulse')
+  const errorMat = (errorRoot.getObjectByName('goal-tolerance-fill') as THREE.Mesh).material as THREE.MeshBasicMaterial
+  assert.equal(errorMat.color.getHex(), GOAL_MARKER_COLORS.error)
+
+  const camera = new THREE.PerspectiveCamera(48, 1, 0.1, 200)
+  camera.position.set(0, 3, 0)
+  updateGoalBeaconVisuals(ready.visual, camera, 300)
+  const nearScale = ready.visual.beacon.scale.x
+  camera.position.set(0, 40, 0)
+  updateGoalBeaconVisuals(ready.visual, camera, 900)
+  const farScale = ready.visual.beacon.scale.x
+  assert.ok(farScale > nearScale && farScale <= 2.6, 'core beacon scales up with camera distance')
+  assert.equal(readyRoot.getObjectByName('goal-tolerance-fill')!.scale.x, 1, 'physical tolerance footprint stays true scale')
+
+  const active = createActiveGoalMarker(0.5)
+  assert.ok(active.pulseRing, 'active navigation goal renders a pulsing beacon')
+
+  const reticle = createHoverGoalReticle()
+  assert.equal(reticle.root.visible, false)
+  updateHoverGoalReticle(reticle, new THREE.Vector3(2, 0, -1), 0, 0.6)
+  assert.equal(reticle.root.visible, true)
+  assert.equal(reticle.toleranceRing.scale.x, 0.6)
+  assert.equal(reticle.dropLine.visible, false)
+  updateHoverGoalReticle(reticle, new THREE.Vector3(2, 1.5, -1), 0, 0.6)
+  assert.equal(reticle.dropLine.visible, true)
+  assert.equal(reticle.groundCross.visible, true)
+  updateHoverGoalReticle(reticle, null, 0, 0.6)
+  assert.equal(reticle.root.visible, false)
 })
 
 test('direction updates reuse the marker and update the existing arrow', () => {

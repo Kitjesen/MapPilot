@@ -1,5 +1,6 @@
 import { SurfaceSettings } from './SurfaceSettings.tsx'
 import { ModelConnections } from './agentConversation/ModelConnections'
+import type { ConversationOptions } from '../services/agentConversation.ts'
 import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowLeft, Check, CheckCircle2, ChevronRight, CircleAlert, Download, LocateFixed, Map, Network, Palette, RefreshCw, SlidersHorizontal, Stethoscope, X } from 'lucide-react'
@@ -29,6 +30,8 @@ interface SettingsMenuProps {
   sseState: SSEState
   localNowS: number
   showToast: (message: string, kind?: ToastKind) => void
+  agentOptions?: ConversationOptions | null
+  onAgentOptionsChanged?: () => void
 }
 
 type Section = 'appearance' | 'map' | 'sensors' | 'diagnostics' | 'system' | 'agent'
@@ -150,7 +153,7 @@ function SystemSettings({ locale }: { locale: Locale }) {
   </>
 }
 
-export function SettingsMenu({ open, onClose, theme, resolvedTheme, onThemeChange, locale, onLocaleChange, sseState, localNowS, showToast }: SettingsMenuProps) {
+export function SettingsMenu({ open, onClose, theme, resolvedTheme, onThemeChange, locale, onLocaleChange, sseState, localNowS, showToast, agentOptions, onAgentOptionsChanged }: SettingsMenuProps) {
   const panel = useRef<HTMLElement>(null)
   const mapSettings = useMapSettings()
   const [selection, setSelection] = useState<{ section: Section; request: number }>({ section: 'appearance', request: 0 })
@@ -237,7 +240,7 @@ export function SettingsMenu({ open, onClose, theme, resolvedTheme, onThemeChang
               <button className={styles.actionButton} onClick={resetAllLayouts}><RefreshCw size={14} />{text(locale, 'Reset layout', '重置布局')}</button>
             </div>
           </>}
-          {section === 'agent' && <ModelConnections options={undefined} onClose={onClose} onChanged={() => undefined} />}
+          {section === 'agent' && <ModelConnections embedded options={agentOptions} onClose={onClose} onChanged={() => onAgentOptionsChanged?.()} />}
           {section === 'system' && <SystemSettings locale={locale} />}
           {section === 'sensors' && <Suspense fallback={<p role="status">正在加载传感器设置…</p>}><SensorSettings locale={locale} onOpen={onClose} /></Suspense>}
           {section === 'diagnostics' && (diagnosticEntry ? <>

@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <stdexcept>
@@ -36,6 +37,11 @@ void fillHeader(lingtu_dds_Header& header, double stamp_s, const char* frame_id)
 }
 
 std::string readHostBootId() {
+  if (const char* configured = std::getenv("LINGTU_HOST_BOOT_ID")) {
+    if (*configured != '\0') {
+      return std::string(configured);
+    }
+  }
   std::ifstream input("/proc/sys/kernel/random/boot_id");
   std::string value;
   std::getline(input, value);

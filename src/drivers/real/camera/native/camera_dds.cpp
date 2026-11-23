@@ -671,9 +671,11 @@ int main(int argc, char** argv) {
                  recordSourceName(cfg.record_source),
                  cfg.record_source == RecordSource::kStdin ? "stdin" : cfg.capture_bin.c_str());
 
+    std::vector<std::uint8_t> payload;
+    payload.reserve(cfg.shm_slot_capacity);
     while (g_running) {
       RecordHeader header{};
-      std::vector<std::uint8_t> payload;
+      payload.clear();
       try {
         const auto record_deadline =
             camera_record::makeRecordDeadline(cfg.capture_stale_timeout_ms);

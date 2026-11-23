@@ -202,8 +202,6 @@ struct ParsedReady {
   std::string bridge_boot_id;
   std::string controller_boot_id;
   std::uint64_t accepted_sequence{0};
-  std::string producer_boot_id;
-  std::uint64_t output_sequence{0};
 };
 
 ParsedReady parse_ready(const std::string &line) {

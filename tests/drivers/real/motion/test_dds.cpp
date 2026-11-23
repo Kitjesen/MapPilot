@@ -30,6 +30,10 @@ int main() {
     check(dds_qget_reliability(request_qos.get(), &reliability, &blocking) &&
               reliability == DDS_RELIABILITY_RELIABLE,
           "task requests must retain reliable delivery");
+    auto collision_qos = lingtu::dds::make_qos(lingtu::dds::QosProfile::LocalRiskGrid);
+    check(dds_qget_reliability(collision_qos.get(), &reliability, &blocking) &&
+              reliability == DDS_RELIABILITY_BEST_EFFORT && blocking == 0,
+          "local collision updates must not block mapd on reliable delivery");
     constexpr int domain = 94;
     participant = dds_create_participant(domain, nullptr, nullptr);
     check(participant > 0, "DDS test participant failed");

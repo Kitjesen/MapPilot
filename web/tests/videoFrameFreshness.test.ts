@@ -28,9 +28,9 @@ test('delayed ICE does not consume the connected first-frame window in either ca
   })
 
   const feed = readFileSync(new URL('../src/components/CameraFeed.tsx', import.meta.url), 'utf8')
-  const scene = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
+  const pip = readFileSync(new URL('../src/components/scene/CameraPip.tsx', import.meta.url), 'utf8')
   assert.match(feed, /useVideoFrame\(videoRef, whepStream, whepConnected\)/)
-  assert.match(scene, /useVideoFrame\(\s*cameraVideoRef,\s*whepStream,\s*cameraVisible && sseState\.connected && whepConnected,/)
+  assert.match(pip, /useVideoFrame\(\s*cameraVideoRef,\s*whepStream,\s*visible && connected && whepConnected,/)
 })
 
 test('a decoded stream becomes stalled after its last frame stops advancing', () => {

@@ -159,40 +159,14 @@ test('hover, focus and touch select one matching terrain and information without
   ;(height.props.onChange as (event: object) => void)({ target: { value: String(height.props.max) } })
   tree = render()
   assert.equal(tree.find(e => e.type === 'map-scene')!.props.ceiling, null, 'the slider maximum shows the whole map')
-  const voxelButton = tree.find(e => e.type === 'button' && e.props.children === '体素地图')!
-  ;(voxelButton.props.onClick as () => void)()
-  tree = render()
-  assert.equal(tree.find(e => e.type === 'map-scene')!.props.points, undefined)
-  assert.ok(tree.find(e => e.type === 'map-scene')!.props.octomap)
-  voxelStatus = 'loading'
-  tree = render()
-  const voxelLoading = tree.find(e => e.props.role === 'status')!
-  assert.ok(walk(voxelLoading).some(e => e.props.children === '正在读取体素地图…'))
-  assert.ok(walk(voxelLoading).some(e => e.props.className === 'spinner'))
-  assert.ok(!tree.some(e => e.props.children === '正在加载完整点云…'))
-  voxelStatus = 'error'
-  tree = render()
-  const voxelError = tree.find(e => e.props.role === 'alert')!
-  assert.ok(walk(voxelError).some(e => e.props.children === '体素解析失败'))
-  assert.ok(!walk(voxelError).some(e => e.props.className === 'spinner'))
-  ;(walk(voxelError).find(e => e.props.children === '重新读取')!.props.onClick as () => void)()
-  assert.equal(refreshes, 1, 'voxel failures retry through the existing refresh action')
-  voxelStatus = 'ready'
-  tree = render()
-  const scale = tree.find(e => e.type === 'select' && e.props['aria-label'] === '体素显示大小')!
-  ;(scale.props.onChange as (event: object) => void)({ target: { value: '4' } })
-  tree = render()
-  assert.equal(tree.find(e => e.type === 'map-scene')!.props.voxelScale, 4)
-  props.entries[1].map.has_octomap = false
-  tree = render()
-  assert.equal(tree.find(e => e.type === 'button' && e.props.children === '体素地图')!.props.disabled, true)
+  assert.equal(tree.find(e => e.type === 'button' && e.props.children === '体素地图'), undefined, 'gallery uses saved PCD directly without voxel toggle')
   assert.equal(tree.find(e => e.type === 'map-scene')!.props.octomap, undefined)
   cloudError = '点云解析失败'
   tree = render()
   const pointError = tree.find(e => e.props.role === 'alert')!
   assert.ok(walk(pointError).some(e => e.props.children === '点云解析失败'))
   ;(walk(pointError).find(e => e.props.children === '重新读取')!.props.onClick as () => void)()
-  assert.equal(refreshes, 2, 'point-cloud failures retain the same retry action')
+  assert.equal(refreshes, 1, 'point-cloud failures retain the same retry action')
   cloudError = ''
   complete = true
   tree = render()

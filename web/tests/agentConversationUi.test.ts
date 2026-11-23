@@ -192,6 +192,11 @@ test('an unavailable Agent has one stable notice without empty history panels', 
   assert.doesNotMatch(markup, /signal timed out|读取中|class="history"/)
   assert.match(markup, /title="Agent 未启用"/)
   assert.match(markup, /aria-label="刷新模型连接"/)
+  // Model dropdown remains clickable when disconnected so users can open 管理模型连接.
+  const modelSummary = markup.match(/<summary[^>]*aria-label="模型"[^>]*>/)?.[0] ?? ''
+  assert.ok(modelSummary)
+  assert.doesNotMatch(modelSummary, /aria-disabled="true"/)
+  assert.match(markup, /管理模型连接/)
 })
 
 test('the bot distinguishes processing, failed and terminal conversation states', () => {
@@ -409,7 +414,7 @@ test('the permission menu shows three modes and locks with an unconfirmed messag
   assert.match(markup, /aria-label="权限"/)
   assert.match(markup, /<span>只读<\/span>/)
   assert.match(markup, /<span>执行前确认<\/span>/)
-  assert.match(markup, /<span>Full access<\/span>/)
+  assert.match(markup, /<span>自动执行<\/span>/)
   assert.match(html({ editable: false, pending: { message_id: 'original' } }),
     /aria-label="权限"[^>]*aria-disabled="true"/)
 })
@@ -730,10 +735,10 @@ test('only pending approvals show actions and decisions retain the approval iden
 test('unconfigured providers are visible but cannot be selected', () => {
   const markup = html({ options: { models: [
     { id: 'test', label: 'Test model', reasoning: [{ id: 'default', label: '默认' }] },
-    { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', provider: 'openai', configured: false,
+    { id: 'gpt-5.4', label: 'GPT-5.4', provider: 'openai', configured: false,
       key_env: 'OPENAI_API_KEY', reasoning: [{ id: 'default', label: '默认' }] },
   ], attachments: { accept: '.txt', max_files: 4, max_file_bytes: 1000 } } })
-  assert.match(markup, /GPT-6.1 Sol/)
+  assert.match(markup, /GPT-5.4/)
   assert.match(markup, /alt="openai"/)
   assert.match(markup, /未配置/)
   assert.doesNotMatch(markup, /openai · 未配置/)
@@ -911,5 +916,134 @@ test('new sensor monitor tool results open once without replaying history or fai
   update([old, message('new', 'joints')]); assert.deepEqual(opened, ['joints'])
   update([old, message('new', 'joints'), message('bad', 'camera', false), message('unknown', 'missing')]); assert.deepEqual(opened, ['joints'])
   update([old, message('new', 'joints'), message('imu', 'imu'), message('all', 'catalog')]); assert.deepEqual(opened, ['joints','imu','catalog'])
+})
+
+test('stop current turn button appears while running, invokes cancelTurn, and disables while cancelling', () => {
+  const cancels: number[] = []
+  let sends = 0
+  const runningSnapshot = { messages: [], turns: [{ turn_id: 'turn-1', state: 'running' }], approvals: [] }
+  const idleMarkup = html({ active: false, cancelTurn: async () => { cancels.push(1) } })
+  assert.doesNotMatch(idleMarkup, /aria-label="停止当前轮"/)
+  const activeMarkup = html({
+    active: true,
+    draft: '下一条消息',
+    cancelTurn: async () => { cancels.push(1) },
+    cancelling: false,
+    snapshot: runningSnapshot,
+  })
+  assert.match(activeMarkup, /aria-label="停止当前轮"/)
+  assert.match(activeMarkup, /title="停止当前轮"/)
+  assert.match(activeMarkup, /aria-label="加入待执行"/)
+  assert.ok(activeMarkup.indexOf('aria-label="停止当前轮"') < activeMarkup.indexOf('aria-label="加入待执行"'))
+  const cancellingMarkup = html({
+    active: true,
+    cancelTurn: async () => { cancels.push(1) },
+    cancelling: true,
+    snapshot: runningSnapshot,
+  })
+  assert.match(cancellingMarkup, /disabled=""[^>]*aria-label="停止当前轮"/)
+  const cssProxy = new Proxy({}, { get: (_target, key) => key })
+  const render = component({
+    useRef: () => ({ current: null }),
+    useState: (initial: unknown) => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useEffect() {},
+    useLayoutEffect() {},
+  }, { './AgentConversation.module.css': { default: cssProxy, stopButton: 'stopButton' } })
+  type Node = { type?: unknown; props?: Record<string, unknown> }
+  const walk = (node: unknown): Node[] => Array.isArray(node) ? node.flatMap(walk)
+    : node && typeof node === 'object' ? [node as Node, ...walk((node as Node).props?.children)] : []
+  const tree = render({ locale: 'zh', controller: controller({
+    active: true,
+    snapshot: runningSnapshot,
+    cancelTurn: async () => { cancels.push(1) },
+    send: () => { sends++ },
+  }) })
+  const stopButton = walk(tree).find(node => node.type === 'button' && node.props?.['aria-label'] === '停止当前轮')
+  assert.ok(stopButton)
+  assert.equal(stopButton.props?.className, 'stopButton')
+  ;(stopButton.props!.onClick as () => void)()
+  assert.equal(cancels.length, 1)
+  assert.equal(sends, 0)
+})
+
+test('pending approvals render once without duplicate DecisionInbox and show Chinese labels and summaries', () => {
+  const markup = html({
+    active: true,
+    snapshot: {
+      messages: [],
+      turns: [{ turn_id: 't', state: 'running' }],
+      approvals: [
+        { approval_id: 'mode-1', turn_id: 't', tool_name: 'switch_runtime_mode', arguments: { mode: 'nav', map_name: 'office_floor_1' }, state: 'pending' },
+        { approval_id: 'nav-1', turn_id: 't', tool_name: 'start_navigation', arguments: { x: 1.5, y: -2.25, z: 0.2, yaw: 1.57, max_speed_mps: 0.8 }, state: 'pending' },
+        { approval_id: 'route-1', turn_id: 't', tool_name: 'start_inspection_route', arguments: { route_id: 'r1' }, state: 'pending' },
+      ],
+    },
+  })
+  assert.doesNotMatch(markup, /aria-label="决策收件箱"|决策收件箱/)
+  assert.equal((markup.match(/data-approval-id="/g) ?? []).length, 3)
+  assert.equal((markup.match(/>允许执行<\/button>/g) ?? []).length, 3)
+  assert.match(markup, /切换运行模式/)
+  assert.match(markup, /目标模式/)
+  assert.match(markup, /导航 \(nav\)/)
+  assert.match(markup, /office_floor_1/)
+  assert.match(markup, /发起导航|开始导航/)
+  assert.match(markup, /目标坐标/)
+  assert.match(markup, /x 1\.5 · y -2\.25 · z 0\.2/)
+  assert.match(markup, /1\.57 rad/)
+  assert.match(markup, /0\.8 m\/s/)
+  assert.match(markup, /启动巡检路线|开始巡检路线/)
+  assert.doesNotMatch(markup, />switch_runtime_mode<|>start_navigation<|>start_inspection_route</)
+})
+
+test('AgentConversation hydrates bot roster from server and syncs saves without throwing on offline errors', async () => {
+  const remoteBot = { id: 'inspection', name: '云端巡检', shape: 'grok-blob', color: 'blue', size: 48, role: '远程巡检', instructions: '保持简短汇报', capabilities: ['巡检'] }
+  let fetched = 0
+  const synced: unknown[] = []
+  const savedLocal: unknown[] = []
+  const stateValues: unknown[] = []
+  let stateCursor = 0
+  const effects: Array<() => void> = []
+  const BotStudioStub = () => null
+  const render = component({
+    useRef: () => ({ current: null }),
+    useLayoutEffect() {},
+    useEffect: (effect: () => void) => effects.push(effect),
+    useState(initial: unknown) {
+      const slot = stateCursor++
+      if (!(slot in stateValues)) stateValues[slot] = typeof initial === 'function' ? initial() : initial
+      return [stateValues[slot], (value: unknown) => {
+        stateValues[slot] = typeof value === 'function' ? (value as (prev: unknown) => unknown)(stateValues[slot]) : value
+      }]
+    },
+  }, {
+    '../services/botProfile.ts': {
+      readBotRoster: () => [{ id: 'inspection', name: '现场巡检', shape: 'grok-blob', color: 'blue', size: 48, role: '巡检', instructions: '', capabilities: [] }],
+      readBotProfile: () => ({ id: 'inspection', name: '现场巡检', shape: 'grok-blob', color: 'blue', size: 48, role: '巡检', instructions: '', capabilities: [] }),
+      saveBotProfile: (profile: unknown) => { savedLocal.push(profile); return profile },
+      saveBotRoster: (roster: unknown) => roster,
+      fetchBotRosterFromServer: async () => { fetched++; return [remoteBot] },
+      saveBotProfileToServer: async (profile: unknown) => { synced.push(profile); throw new Error('offline 503') },
+    },
+    './agentConversation/BotStudio': {
+      BotStudio: BotStudioStub,
+    },
+  })
+  // Open BotStudio (slot index 2 is botStudioOpen: 0=botRoster, 1=botProfile, 2=botStudioOpen)
+  stateValues[2] = true
+  const tree = render({ locale: 'zh', controller: controller({ botId: 'inspection' }) })
+  effects.forEach(effect => effect())
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(fetched, 1)
+  assert.equal((stateValues[1] as { name: string }).name, '云端巡检')
+  type Node = { type?: unknown; props?: Record<string, unknown> }
+  const walk = (node: unknown): Node[] => Array.isArray(node) ? node.flatMap(walk)
+    : node && typeof node === 'object' ? [node as Node, ...walk((node as Node).props?.children)] : []
+  const studio = walk(tree).find(node => node.type === BotStudioStub)
+  assert.ok(studio)
+  const onSave = studio.props!.onSave as (profile: unknown, permission: string) => boolean
+  assert.equal(onSave(remoteBot, 'default'), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(savedLocal.length, 1)
+  assert.equal(synced.length, 1)
 })
 

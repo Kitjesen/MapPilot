@@ -28,16 +28,16 @@ export interface ProductWaitOptions {
 
 export function mapSaveBlockedReason(session: SessionEvent['data'] | null): string {
   if (!session) return '等待连接'
-  if (session.product !== 'map') return '请先启动建图模式'
+  const liveExplore = session.product === 'explore' && session.explore_route === 'live'
+  if (session.product !== 'map' && !liveExplore) return '请先启动建图模式'
   if (session.map_save_supported !== true) return '当前建图服务不支持保存'
   return ''
 }
 
 export function mapIsActivationReady(
-  map: Pick<MapInfo, 'has_pcd' | 'has_octomap' | 'can_activate'>,
+  map: Pick<MapInfo, 'has_pcd' | 'can_activate'>,
 ): boolean {
   return map.has_pcd === true
-    && map.has_octomap === true
     && map.can_activate === true
 }
 
@@ -49,10 +49,9 @@ export function mapUseStatus(map: MapInfo | undefined, loadedForNavigation = fal
   if (!map) return { label: '读取中', detail: '正在读取地图状态。' }
   if (mapIsActivationReady(map)) return {
     label: '导航数据齐全',
-    detail: '地图制品齐全，加载后仍需完成定位与路线预览。',
+    detail: '保存点云已就绪，加载后仍需完成定位与路线预览。',
   }
   if (!map.has_pcd) return { label: '数据不完整', detail: '缺少保存点云，暂不能加载此地图。' }
-  if (!map.has_octomap) return { label: '仅可查看', detail: '缺少规划地图，当前只能查看保存点云。' }
   return {
     label: '仅可查看',
     detail: map.activation_blockers?.[0] || '地图服务尚未允许加载此地图导航。',
@@ -84,7 +83,6 @@ export function navigationGoalQueueReady(
     && NAVIGATION_PRODUCTS.has(session.product)
     && activeMap === mapName
     && session.map_has_pcd === true
-    && session.map_has_octomap === true
 }
 
 export function navigationRuntimeReady(
@@ -120,7 +118,6 @@ export function productReady(
     if (!expectedMap) return !session.active_map
     return session.active_map === expectedMap
       && session.map_has_pcd === true
-      && session.map_has_octomap === true
       && session.localizer_ready === true
       && session.pose_fresh === true
   }

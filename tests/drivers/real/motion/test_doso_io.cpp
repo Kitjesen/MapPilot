@@ -201,6 +201,15 @@ class WalkService final : public brainstem::api::v1::RobotControl::Service {
     return grpc::Status::OK;
   }
 
+  grpc::Status Damp(grpc::ServerContext *, const google::protobuf::Empty *,
+                    google::protobuf::Empty *) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++damp_calls_;
+    query_owner_ = brainstem::api::v1::CONTROL_OWNER_NONE;
+    fsm_kind_ = brainstem::api::v1::CMS_STATE_KIND_DAMPING;
+    return grpc::Status::OK;
+  }
+
   void rejectNextCommand() {
     std::lock_guard<std::mutex> lock(mutex_);
     reject_ = true;
@@ -250,6 +259,10 @@ class WalkService final : public brainstem::api::v1::RobotControl::Service {
     std::lock_guard<std::mutex> lock(mutex_);
     return sit_calls_;
   }
+  unsigned dampCalls() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return damp_calls_;
+  }
   unsigned enableCalls() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return enable_calls_;
@@ -293,6 +306,7 @@ class WalkService final : public brainstem::api::v1::RobotControl::Service {
   unsigned release_calls_{0};
   unsigned stand_calls_{0};
   unsigned sit_calls_{0};
+  unsigned damp_calls_{0};
   unsigned enable_calls_{0}, disable_calls_{0}, switch_calls_{0};
   bool motors_enabled_{true};
   brainstem::api::v1::CmsStateKind fsm_kind_{brainstem::api::v1::CMS_STATE_KIND_STANDING};
@@ -537,8 +551,10 @@ void testDosoStandAndSitUseBrainstem() {
         "Doso must expose Brainstem StandUp");
   check(capabilities.supports(lingtu::driver::BodyAction::Sit),
         "Doso must expose Brainstem SitDown");
-  check(!capabilities.supports(lingtu::driver::BodyAction::Damp),
-        "Doso must not advertise a missing damping action");
+  check(!capabilities.supports(lingtu::driver::BodyAction::Recover),
+        "Doso must not advertise an unimplemented recovery action");
+  check(capabilities.supports(lingtu::driver::BodyAction::Damp),
+        "Doso must expose Brainstem Damp");
 
   check(client.refresh().ok, "test lease must be acquired before SitDown");
   check(client.state().posture == lingtu::driver::Posture::Standing,
@@ -554,11 +570,11 @@ void testDosoStandAndSitUseBrainstem() {
   check(stand.ok && stand.accepted, "Doso StandUp must be accepted");
   check(service.standCalls() == 1, "Doso StandUp must call Brainstem once");
 
-  const auto result = client.act(lingtu::driver::BodyAction::Damp);
+  const auto result = client.act(lingtu::driver::BodyAction::Recover);
   check(!result.ok, "unsupported body action must not succeed");
   check(!result.accepted, "unsupported body action must not be accepted");
   check(result.calls == 0, "unsupported body action must not issue vendor I/O");
-  check(result.state.reason == "unsupported_body_action:damp",
+  check(result.state.reason == "unsupported_body_action:recover",
         "unsupported action reason must be explicit");
 
   service.setFsm(brainstem::api::v1::CMS_STATE_KIND_GROUNDED);
@@ -566,6 +582,21 @@ void testDosoStandAndSitUseBrainstem() {
   check(client.state().posture == lingtu::driver::Posture::Sitting,
         "Brainstem Grounded must map to the common sitting posture");
   check(client.stop().confirmsStop(), "grounded test lease must stop cleanly");
+
+  service.setFsm(brainstem::api::v1::CMS_STATE_KIND_STANDING);
+  check(client.refresh().ok, "standing lease must be re-acquired before Damp");
+  const unsigned releases_before_damp = service.releaseCalls();
+  const auto damp = client.act(lingtu::driver::BodyAction::Damp);
+  check(damp.ok && damp.accepted && damp.confirmsStop(),
+        "Doso Damp must succeed and confirm stop");
+  check(service.dampCalls() == 1, "Doso Damp must call Brainstem Damp once");
+  check(service.releaseCalls() == releases_before_damp,
+        "Doso Damp must not wait on stop/release beforehand");
+  check(damp.state.fsm == "damping", "accepted Damp must report damping FSM state");
+  check(damp.state.reason == "body_action_accepted:damp",
+        "Damp acceptance reason must be explicit");
+  check(client.state().posture == lingtu::driver::Posture::Damping,
+        "Brainstem Damping must map to Posture::Damping");
 
   server->Shutdown();
   server->Wait();

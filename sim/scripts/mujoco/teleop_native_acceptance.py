@@ -95,7 +95,7 @@ def _contract_evidence(manifest: Mapping[str, Any]) -> dict[str, Any]:
     if manifest.get("goal") or manifest.get("map_dir") or manifest.get("map_files"):
         blockers.append("teleop_navigation_asset_forbidden")
     if manifest.get("slam_runtime") or manifest.get("traversability_runtime"):
-        blockers.append("teleop_localization_or_traversability_runtime_forbidden")
+        blockers.append("teleop_forbidden_nav_runtime")
     return {
         "ok": not blockers,
         "expected": expected,

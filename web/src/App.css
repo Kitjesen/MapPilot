@@ -488,9 +488,9 @@ body {
 }
 /* Product switches can outlive the managed Host connection. */
 .product-transition {
-  position: absolute;
-  z-index: 40;
-  top: 80px;
+  position: fixed;
+  z-index: 45;
+  bottom: 92px;
   left: 50%;
   transform: translateX(-50%);
   display: flex;
@@ -498,20 +498,22 @@ body {
   justify-content: space-between;
   gap: 12px;
   align-self: center;
-  width: min(640px, calc(100% - 32px));
-  min-height: 52px;
-  padding: 10px 16px;
+  width: min(560px, calc(100% - 32px));
+  min-height: 46px;
+  padding: 9px 14px;
+  border: 1px solid var(--border);
   border-radius: var(--r-md);
   font-size: var(--type-secondary);
   line-height: var(--leading-body);
   color: var(--text);
-  background: var(--bg-layer-2);
+  background: var(--bg-layer-1);
+  box-shadow: var(--shadow-md);
 }
 .product-transition > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .product-transition button {
   flex-shrink: 0;
-  min-height: 40px;
-  padding: 8px 14px;
+  min-height: 32px;
+  padding: 5px 12px;
   border: 0;
   border-radius: var(--r-full);
   color: var(--text);
@@ -520,6 +522,50 @@ body {
 }
 .product-transition button:hover:not(:disabled) { background: var(--control-hover); }
 .product-transition button:disabled { opacity: .5; cursor: default; }
+
+/* Unified slim scrollbar across dialogs and floating panels. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text) 16%, transparent) transparent;
+}
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { border-radius: 999px; background: color-mix(in srgb, var(--text) 16%, transparent); }
+::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--text) 28%, transparent); }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+.mode-switcher-bar {
+  position: absolute;
+  z-index: 35;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--glass);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-sm);
+}
+.mode-pill {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--type-caption);
+  font-weight: 500;
+  cursor: pointer;
+}
+.mode-pill:hover:not(:disabled) { background: var(--control-hover); color: var(--text); }
+.mode-pill:disabled { opacity: .45; cursor: default; }
+.mode-pill-active { background: var(--accent); color: var(--on-accent); }
+.mode-pill-active:hover:not(:disabled) { background: var(--accent-dim); color: var(--on-accent); }
+.mode-pill-avoid-on { background: var(--signal-mint); color: #ffffff; }
+.mode-pill-stop { color: var(--red); background: var(--red-glow); }
+.mode-pill-stop:hover:not(:disabled) { background: var(--red); color: #ffffff; }
 @media (max-width: 480px) {
   .product-transition { flex-wrap: wrap; }
   .product-transition > span { flex-basis: 100%; }

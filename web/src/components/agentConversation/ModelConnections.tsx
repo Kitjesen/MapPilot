@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, Copy, ExternalLink, Link, LoaderCircle, X } from 'lucide-react'
+import { Check, Copy, ExternalLink, Link, LoaderCircle, RotateCw, Terminal, X } from 'lucide-react'
 import { ModalShell } from '../Modal'
 import { cancelCodexLogin, disconnectCodex, getCodexConnection, pollCodexLogin, startCodexLogin,
-  getAcpProviders, type AcpProviderStatus, type CodexConnection, type CodexLogin } from '../../services/modelConnections.ts'
+  getAcpProviders, testModelConnection, type AcpProviderStatus, type CodexConnection, type CodexLogin } from '../../services/modelConnections.ts'
 import { knownConversationModels, type ConversationOptions } from '../../services/agentConversation.ts'
 import styles from './ModelConnections.module.css'
 
-export function ModelConnections({ options, onClose, onChanged }: {
-  options?: ConversationOptions | null; onClose(): void; onChanged(): void
+export function ModelConnections({ options, onClose, onChanged, embedded = false }: {
+  options?: ConversationOptions | null; onClose(): void; onChanged(): void; embedded?: boolean
 }) {
   const [account, setAccount] = useState<CodexConnection | null>(null)
   const [login, setLogin] = useState<CodexLogin | null>(null)
@@ -17,6 +17,8 @@ export function ModelConnections({ options, onClose, onChanged }: {
   const [copyError, setCopyError] = useState('')
   const [provider, setProvider] = useState('codex')
   const [acpProviders, setAcpProviders] = useState<AcpProviderStatus[]>([])
+  const [testing, setTesting] = useState(false)
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; latency_ms?: number; error?: string | null }>>({})
   const changed = useRef(onChanged)
   useEffect(() => { changed.current = onChanged }, [onChanged])
   useEffect(() => {
@@ -72,7 +74,7 @@ export function ModelConnections({ options, onClose, onChanged }: {
     })
   }
   const providerOrder = ['moonshot', 'claude', 'openai', 'qwen', 'grok', 'acp']
-  const providers = ['codex', ...new Set([...(options?.models.map(model => model.provider).filter((id): id is string => Boolean(id)) ?? []), ...providerOrder])]
+  const providers = [...new Set(['codex', ...(options?.models.map(model => model.provider).filter((id): id is string => Boolean(id)) ?? []), ...providerOrder])]
   const labels: Record<string, string> = { codex: 'Codex', openai: 'OpenAI', moonshot: 'Kimi', claude: 'Claude', qwen: 'Qwen', grok: 'Grok · xAI', acp: '外部 Agent' }
   const icons: Record<string, string> = { codex: 'openai.svg', openai: 'openai.svg', moonshot: 'moonshot.ico', claude: 'anthropic.png', qwen: 'qwen.png', grok: 'grok.ico' }
   const models = (options?.models ?? knownConversationModels).filter(model => model.provider === provider)
@@ -82,8 +84,41 @@ export function ModelConnections({ options, onClose, onChanged }: {
     'acp:kiro': 'LINGTU_KIRO_COMMAND', 'acp:opencode': 'LINGTU_OPENCODE_COMMAND',
     'acp:registry': 'LINGTU_ACP_REGISTRY_COMMAND',
   }
-  return <ModalShell open title="选择模型厂商" onClose={close} className={styles.dialog}
-    headerAction={<button type="button" data-modal-cancel disabled={busy} className={styles.close} aria-label="关闭模型连接" onClick={close}><X size={17} /></button>}>
+  const currentTest = testResults[provider]
+  async function runTest() {
+    if (testing || busy || typeof testModelConnection !== 'function') return
+    const targetProvider = provider
+    const targetModel = models.find(model => model.configured)?.id ?? (provider === 'acp' ? undefined : models[0]?.id)
+    setTesting(true)
+    try {
+      const result = await testModelConnection(targetProvider, targetModel)
+      setTestResults({
+        ...testResults,
+        [targetProvider]: { ok: result.ok, latency_ms: result.latency_ms, error: result.error },
+      })
+    } catch (reason) {
+      setTestResults({
+        ...testResults,
+        [targetProvider]: { ok: false, error: reason instanceof Error ? reason.message : String(reason) },
+      })
+    } finally { setTesting(false) }
+  }
+  function refreshStatus() {
+    changed.current()
+    if (provider === 'codex' && typeof getCodexConnection === 'function') {
+      getCodexConnection().then(setAccount).catch(() => undefined)
+    } else if (provider === 'acp' && typeof getAcpProviders === 'function') {
+      getAcpProviders().then(setAcpProviders).catch(() => undefined)
+    }
+  }
+  const testResultNotice = currentTest ? (
+    <p className={currentTest.ok ? styles.testOk : styles.testFail} role="status">
+      {currentTest.ok
+        ? `连接正常${typeof currentTest.latency_ms === 'number' ? ` · ${Math.round(currentTest.latency_ms)} ms` : ''}`
+        : `测试失败：${currentTest.error || '连接不可用'}`}
+    </p>
+  ) : null
+  const body = <>
     <div className={styles.tabs} role="tablist" aria-label="模型提供商" onKeyDown={event => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
       event.preventDefault()
@@ -95,12 +130,15 @@ export function ModelConnections({ options, onClose, onChanged }: {
     }}>
       {providers.map(id => {
         const providerModels = (options?.models ?? knownConversationModels).filter(model => model.provider === id)
-        const providerReady = providerModels.some(model => model.configured === true)
+        const providerReady = id === 'codex'
+          ? Boolean(account?.connected || providerModels.some(model => model.configured === true))
+          : providerModels.some(model => model.configured === true)
         return <button key={id} id={`connection-tab-${id}`} role="tab" type="button"
         aria-selected={provider === id} aria-controls="model-connection-panel" tabIndex={provider === id ? 0 : -1}
         onClick={() => setProvider(id)}>
-        {icons[id] && <img src={`/assets/providers/${icons[id]}`} width={15} height={15} alt="" />}
-        <span>{labels[id] ?? id}<small>{providerReady ? '已配置' : '待连接'}</small></span>{id === 'codex' && pending && <i className={styles.tabPending} aria-label="正在等待授权" />}
+        {icons[id] ? <img src={`/assets/providers/${icons[id]}`} width={15} height={15} alt="" />
+          : <Terminal size={14} className={styles.tabFallbackIcon} aria-hidden="true" />}
+        <span>{labels[id] ?? id}<small data-ready={providerReady || undefined}>{providerReady ? '已配置' : '待连接'}</small></span>{id === 'codex' && pending && <i className={styles.tabPending} aria-label="正在等待授权" />}
       </button>
       })}
     </div>
@@ -128,12 +166,15 @@ export function ModelConnections({ options, onClose, onChanged }: {
         </> : <>
           <p className={styles.description}>{account?.connected ? '模型可用性以实际请求为准' : '使用 ChatGPT 订阅账号连接。'}</p>
           <div className={styles.actions}>
-            {account?.connected ? <button disabled={busy} onClick={() => void action(async () => {
+            <button type="button" disabled={busy || testing} onClick={refreshStatus}><RotateCw size={12} aria-hidden="true" />刷新状态</button>
+            <button type="button" disabled={busy || testing} onClick={() => void runTest()}>{testing ? '测试中…' : '测试连接'}</button>
+            {account?.connected ? <button type="button" disabled={busy} onClick={() => void action(async () => {
               setAccount(await disconnectCodex()); setLogin(null); changed.current()
-            })}>断开连接</button> : <button className={styles.primary} disabled={busy} onClick={() => void action(async () => {
+            })}>断开连接</button> : <button type="button" className={styles.primary} disabled={busy} onClick={() => void action(async () => {
               setCopied(''); setCopyError(''); setLogin(await startCodexLogin())
             })}>{busy ? '处理中…' : '登录'}</button>}
           </div>
+          {testResultNotice}
         </>}
         {login && !pending && <p className={styles.notice} role="status">{{ approved: '授权已保存，可回到对话选择 Codex。', expired: '验证码已过期，请重新登录。', cancelled: '已取消登录。', failed: '授权未完成，请重新登录。' }[login.state as Exclude<CodexLogin['state'], 'pending'>]}</p>}
         {error && <div className={styles.error} role="alert">{error}<button onClick={() => void action(async () => { setAccount(await getCodexConnection()) })}>重试</button></div>}
@@ -142,8 +183,13 @@ export function ModelConnections({ options, onClose, onChanged }: {
         <p className={styles.description}>{ready ? '可在对话中选择模型；可用性以实际请求为准。' : provider === 'acp' ? '安装后由 Agent 自己管理登录，LingTu 只负责连接 ACP。' : '请在 Host 服务端配置 API Key。'}</p>
         {!ready && provider !== 'acp' && <code className={styles.envKey}>{models[0]?.key_env || 'API Key'}</code>}
         {provider === 'acp' && <code className={styles.envKey}>命令由环境变量配置，状态以服务端探测为准</code>}
+        <div className={styles.actions}>
+          <button type="button" disabled={busy || testing} onClick={refreshStatus}><RotateCw size={12} aria-hidden="true" />刷新状态</button>
+          <button type="button" disabled={busy || testing} onClick={() => void runTest()}>{testing ? '测试中…' : '测试连接'}</button>
+        </div>
+        {testResultNotice}
         <details className={styles.help}><summary>查看模型 · {models.length}</summary><ul>{models.map(model => <li key={model.id}>
-          <span>{model.label}</span><small>{model.configured ? '命令可用' : provider === 'acp' ? `设置 ${acpCommandEnv[model.id] ?? 'ACP 命令'}` : '未配置'}</small>
+          <span>{model.label}</span><small>{model.configured ? (provider === 'acp' ? '命令可用' : '已配置') : provider === 'acp' ? `设置 ${acpCommandEnv[model.id] ?? 'ACP 命令'}` : '未配置'}</small>
         </li>)}</ul></details>
         {provider === 'acp' && <div className={styles.providerSetup}>
           {models.map(model => {
@@ -162,5 +208,12 @@ export function ModelConnections({ options, onClose, onChanged }: {
         </div>}
       </>}
     </section>
+  </>
+  if (embedded) {
+    return <div className={styles.embedded}>{body}</div>
+  }
+  return <ModalShell open title="选择模型厂商" onClose={close} className={styles.dialog}
+    headerAction={<button type="button" data-modal-cancel disabled={busy} className={styles.close} aria-label="关闭模型连接" onClick={close}><X size={17} /></button>}>
+    {body}
   </ModalShell>
 }

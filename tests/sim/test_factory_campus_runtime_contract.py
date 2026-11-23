@@ -28,7 +28,7 @@ def test_product_preset_selects_installed_campus_with_formal_robot(product):
     assert resolved.session["world"] == "factory_workshop@2.0.0"
     robot = resolved.physics_plan["robots"][0]
     assert robot["spawn"]["position_m"] == [61.0, 16.5, .02]
-    assert robot["model"]["initial_keyframe"] == "v4_nominal_stand"
+    assert robot["model"]["initial_keyframe"] == "v4_board_stand"
     assert "controller" not in resolved.session["robots"][0]
     assert resolved.control_plan["controllers"][0]["package"]["id"] == "thunderv4_cts_moe"
 

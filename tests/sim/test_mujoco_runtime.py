@@ -2838,6 +2838,20 @@ def test_mujoco_sensor_helper_preserves_signed_imu_gyro_z():
     assert msg.angular_velocity.z == pytest.approx(-0.25)
 
 
+def test_yaw_from_quat_xyzw_is_scale_invariant_for_unnormalized_quaternions():
+    from drivers.sim.mujoco.sensors import yaw_from_quat_xyzw
+
+    expected_yaw = math.pi / 2.0
+    unit_q90 = np.array([0.0, 0.0, math.sin(expected_yaw / 2.0), math.cos(expected_yaw / 2.0)])
+    for scale in (0.5, 1.0, 1.01, 2.0, -3.0):
+        assert yaw_from_quat_xyzw(unit_q90 * scale) == pytest.approx(expected_yaw, abs=1e-12)
+
+    tilted = np.array([0.15, -0.25, 0.65, 0.7017834423809099], dtype=np.float64)
+    tilted_yaw = yaw_from_quat_xyzw(tilted)
+    assert yaw_from_quat_xyzw(tilted * 2.5) == pytest.approx(tilted_yaw, abs=1e-12)
+    assert yaw_from_quat_xyzw(np.zeros(4, dtype=np.float64)) == 0.0
+
+
 def test_navigation_runtime_dataflow_documents_native_slam_and_truth_boundary():
     runtime = " ".join(Path("docs/runtime.md").read_text(encoding="utf-8").split())
     simulation = " ".join(Path("docs/simulation.md").read_text(encoding="utf-8").split())

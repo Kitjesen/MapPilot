@@ -274,10 +274,11 @@ void testBodyCapabilitiesAreExplicit() {
   check(go2.supports(BodyAction::Recover), "Go2 recover capability");
   check(go2.supports(BodyAction::Damp), "Go2 damp capability");
 
-  const Capabilities doso{true, true, false, false};
+  const Capabilities doso{true, true, false, true};
   check(doso.supports(BodyAction::Stand), "Doso stand capability");
   check(doso.supports(BodyAction::Sit), "Doso sit capability");
-  check(!doso.supports(BodyAction::Damp), "Doso damp must remain unavailable");
+  check(!doso.supports(BodyAction::Recover), "Doso recover must remain unavailable");
+  check(doso.supports(BodyAction::Damp), "Doso damp capability");
   check(std::string(lingtu::driver::bodyActionName(BodyAction::Damp)) == "damp",
         "body action status name");
 }
@@ -401,6 +402,47 @@ void testCmdVelWriterGateRequiresExactlyOneWriter() {
   check(!decision.requires_stop, "writer loss must not add a second stop path");
 }
 
+void testCrossBoardClockOffsetFreshness() {
+  CommandFreshnessGate gate(200ms, "*", true);
+  // Board B clock is 480s ahead of Board A clock; first sample anchors offset (-479990ms).
+  auto decision = gate.evaluate(CommandFreshnessInput{
+      "board-b-boot",
+      "producer-b",
+      500000ms,
+      20010ms,
+  });
+  check(decision.accepted, "initial cross-board sample must be accepted");
+
+  // Lower latency tightens anchored offset cleanly.
+  decision = gate.evaluate(CommandFreshnessInput{
+      "board-b-boot",
+      "producer-b",
+      500020ms,
+      20022ms,
+  });
+  check(decision.accepted, "subsequent lower-latency cross-board sample must be accepted");
+
+  // Delayed packet >= 200ms after anchored transit must expire.
+  decision = gate.evaluate(CommandFreshnessInput{
+      "board-b-boot",
+      "producer-b",
+      500040ms,
+      20260ms,
+  });
+  check(!decision.accepted && decision.reason == CommandFreshnessReason::Expired,
+        "stale cross-board sample must expire");
+
+  // Out-of-order replay with older source timestamp must be rejected.
+  decision = gate.evaluate(CommandFreshnessInput{
+      "board-b-boot",
+      "producer-b",
+      500010ms,
+      20040ms,
+  });
+  check(!decision.accepted && decision.reason == CommandFreshnessReason::Expired,
+        "regressing cross-board source timestamp must be rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -438,6 +480,7 @@ int main() {
     testGo2TiltCalibrationReachesTheDriver();
     testPollRateCanHonorLeaseRefreshCadence();
     testCmdVelWriterGateRequiresExactlyOneWriter();
+    testCrossBoardClockOffsetFreshness();
     std::cout << "test_driver_core: PASS\n";
     return 0;
   } catch (const std::exception &exc) {

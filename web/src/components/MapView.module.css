@@ -36,7 +36,7 @@
 .mapDetailsToggle { margin-bottom: 12px; }
 .mapDetailsToggle > summary { display: flex; align-items: center; min-height: 32px; cursor: pointer; }
 .mapDetailsBody { margin: 12px 0; line-height: 1.6; }
-.toolsBar { position: absolute; left: 50%; top: 14px; z-index: 15; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; max-width: calc(100% - 24px); padding: 3px; border: 1px solid #e6e9ef; border-radius: 10px; background: rgb(255 255 255 / 96%); color: #344154; box-shadow: 0 2px 8px rgb(25 40 65 / 3%); }
+.toolsBar { position: absolute; left: 50%; top: 66px; z-index: 15; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; max-width: calc(100% - 24px); padding: 3px; border: 1px solid #e6e9ef; border-radius: 10px; background: rgb(255 255 255 / 96%); color: #344154; box-shadow: 0 2px 8px rgb(25 40 65 / 3%); }
 .toolsBar > button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; gap: 7px; min-height: 32px; padding: 5px 11px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 13px; line-height: 20px; white-space: nowrap; cursor: pointer; transition: background 160ms ease, color 160ms ease; }
 .toolsBar > button:hover:enabled { background: #edf2f7; color: #1e2b3c; }
 .toolsBar > button:active:enabled { background: #e4ebf3; }

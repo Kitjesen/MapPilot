@@ -20,8 +20,12 @@ test('full-cloud worker retains every point beyond the thumbnail limit and conve
     source.setFloat32(i * 12 + 8, i % 5, true)
   }
   let result: { cloud?: pcd.PcdCloud; error?: string } = {}
+  let transferred: ArrayBuffer[] = []
   const self = { onmessage: undefined as ((event: { data: ArrayBuffer }) => void) | undefined,
-    postMessage(value: typeof result) { result = value } }
+    postMessage(value: typeof result, options?: { transfer?: ArrayBuffer[] }) {
+      result = value
+      transferred = options?.transfer ?? []
+    } }
   const script = readFileSync(new URL('../src/workers/pcd.worker.ts', import.meta.url), 'utf8')
   runInNewContext(ts.transpileModule(script, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
@@ -30,6 +34,9 @@ test('full-cloud worker retains every point beyond the thumbnail limit and conve
   self.onmessage!({ data: buffer })
   assert.equal(result.error, undefined)
   const cloud = result.cloud!
+  assert.equal(transferred.length, 1)
+  assert.equal(transferred[0], cloud.positions.buffer)
+  assert.notEqual(transferred[0], buffer)
   assert.equal(cloud.sourceCount, count)
   assert.equal(cloud.positions.length, count * 3)
   assert.deepEqual(Array.from(cloud.positions.slice(-3)), [count - 1, (count - 1) % 8, (count - 1) % 5])

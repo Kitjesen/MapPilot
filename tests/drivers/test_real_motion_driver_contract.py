@@ -6,7 +6,7 @@ import yaml
 
 from lingtu.assembly.compile_plan import compile_run_plan
 from runtime.config import load_config
-from runtime.utils.calibration_check import run_calibration_check
+from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -182,8 +182,8 @@ def test_driver_service_consumes_the_product_session_without_user_identity() -> 
     runner = _read("scripts/deploy/thunder/run_driver.sh")
 
     assert "Description=LingTu native field driver" in unit
-    assert "EnvironmentFile=/run/lingtu/session.env" in unit
-    assert "require_product_session.sh driver" in unit
+    assert "EnvironmentFile=-/run/lingtu/session.env" in unit
+    assert "require_product_session.sh" not in unit
     assert "brainstem.env" not in unit
     assert "User=lingtu" in unit
     assert "Group=lingtu" in unit

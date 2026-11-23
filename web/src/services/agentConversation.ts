@@ -44,14 +44,126 @@ export interface ConversationOptions {
   attachments: { accept: string; max_files: number; max_file_bytes: number }
 }
 export const knownConversationModels: ConversationOptions['models'] = [
-  ...([['gpt-6-astra', 'GPT-6 Astra'], ['gpt-6.1-sol', 'GPT-6.1 Sol'], ['gpt-6.1-terra', 'GPT-6.1 Terra'], ['gpt-6-luna', 'GPT-6 Luna']] as const).map(([id, label]) => ({ id: `codex:${id}`, label: `${label} · Codex`, provider: 'codex', configured: false, reasoning: [{ id: 'default', label: '默认' }, { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' }, { id: 'xhigh', label: '更高' }], image_input: true })),
-  { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', provider: 'openai', configured: false, key_env: 'OPENAI_API_KEY', reasoning: [{ id: 'default', label: '默认' }, { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' }, { id: 'xhigh', label: '更高' }, { id: 'max', label: '最高' }], image_input: true },
-  ...(['qwen-plus', 'qwen-flash', 'qwen3-max'] as const).map(id => ({ id, label: id === 'qwen3-max' ? 'Qwen3 Max' : id === 'qwen-flash' ? 'Qwen Flash' : 'Qwen Plus', provider: 'qwen', configured: false, key_env: 'DASHSCOPE_API_KEY', reasoning: [{ id: 'default', label: '默认' }, { id: 'off', label: '快速' }, { id: 'on', label: '深度思考' }], image_input: false })),
-  ...([['claude-sonnet-5-5', 'Claude Sonnet 5.5'], ['claude-opus-5-5', 'Claude Opus 5.5'], ['claude-haiku-5-5', 'Claude Haiku 5.5']] as const).map(([id, label]) => ({ id, label, provider: 'claude', configured: false, key_env: 'ANTHROPIC_API_KEY', reasoning: [{ id: 'default', label: '默认' }], image_input: true })),
-  { id: 'kimi-k2.6', label: 'Kimi K2.6', provider: 'moonshot', configured: false, key_env: 'MOONSHOT_API_KEY', reasoning: [{ id: 'default', label: '默认' }, { id: 'off', label: '快速' }, { id: 'on', label: '深度思考' }], image_input: true },
-  ...(['kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed'] as const).map(id => ({ id, label: id === 'kimi-k3' ? 'Kimi K3' : id === 'kimi-k3.1-pro' ? 'Kimi K3.1 Pro' : 'Kimi K3.1 Pro Highspeed', provider: 'moonshot', configured: false, key_env: 'MOONSHOT_API_KEY', reasoning: [{ id: 'default', label: '默认' }, { id: 'low', label: '低' }, { id: 'high', label: '高' }, { id: 'max', label: '最高' }], image_input: true })),
-  { id: 'grok-4.7', label: 'Grok 4.7 · xAI', provider: 'grok', configured: false, key_env: 'XAI_API_KEY', reasoning: [{ id: 'default', label: '默认' }], image_input: false },
-  ...(['acp:grok', 'acp:kilo', 'acp:kiro', 'acp:opencode', 'acp:registry'] as const).map(id => ({ id, label: id === 'acp:grok' ? 'Grok Build · ACP' : id === 'acp:kilo' ? 'Kilo Code · ACP' : id === 'acp:kiro' ? 'Kiro CLI · ACP' : id === 'acp:opencode' ? 'OpenCode · ACP' : 'ACP Registry Agent', provider: 'acp', configured: false, reasoning: [{ id: 'default', label: '默认' }], image_input: false })),
+  ...([
+    ['codex:gpt-5.4', 'GPT-5.4 · Codex'],
+    ['codex:gpt-5.3-codex', 'GPT-5.3 Codex'],
+    ['codex:gpt-5.4-mini', 'GPT-5.4 Mini · Codex'],
+  ] as const).map(([id, label]) => ({
+    id,
+    label,
+    provider: 'codex',
+    configured: false,
+    reasoning: [{ id: 'default', label: '默认' }, { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' }, { id: 'xhigh', label: '更高' }],
+    image_input: true,
+  })),
+  ...([
+    ['gpt-5.4', 'GPT-5.4'],
+    ['gpt-5.4-mini', 'GPT-5.4 Mini'],
+  ] as const).map(([id, label]) => ({
+    id,
+    label,
+    provider: 'openai',
+    configured: false,
+    key_env: 'OPENAI_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }, { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' }, { id: 'xhigh', label: '更高' }],
+    image_input: true,
+  })),
+  {
+    id: 'o3',
+    label: 'o3',
+    provider: 'openai',
+    configured: false,
+    key_env: 'OPENAI_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }, { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' }],
+    image_input: true,
+  },
+  ...([
+    ['claude-sonnet-4-6', 'Claude Sonnet 4.6'],
+    ['claude-opus-4-6', 'Claude Opus 4.6'],
+    ['claude-haiku-4-5', 'Claude Haiku 4.5'],
+  ] as const).map(([id, label]) => ({
+    id,
+    label,
+    provider: 'claude',
+    configured: false,
+    key_env: 'ANTHROPIC_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }],
+    image_input: true,
+  })),
+  {
+    id: 'kimi-k2.5',
+    label: 'Kimi K2.5',
+    provider: 'moonshot',
+    configured: false,
+    key_env: 'MOONSHOT_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }, { id: 'off', label: '快速' }, { id: 'on', label: '深度思考' }],
+    image_input: true,
+  },
+  {
+    id: 'kimi-k2-thinking',
+    label: 'Kimi K2 Thinking',
+    provider: 'moonshot',
+    configured: false,
+    key_env: 'MOONSHOT_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }, { id: 'low', label: '低' }, { id: 'high', label: '高' }, { id: 'max', label: '最高' }],
+    image_input: false,
+  },
+  {
+    id: 'kimi-k2-0905-preview',
+    label: 'Kimi K2',
+    provider: 'moonshot',
+    configured: false,
+    key_env: 'MOONSHOT_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }],
+    image_input: false,
+  },
+  {
+    id: 'qwen3-max',
+    label: 'Qwen3 Max',
+    provider: 'qwen',
+    configured: false,
+    key_env: 'DASHSCOPE_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }],
+    image_input: false,
+  },
+  ...([
+    ['qwen-plus', 'Qwen Plus'],
+    ['qwen-flash', 'Qwen Flash'],
+  ] as const).map(([id, label]) => ({
+    id,
+    label,
+    provider: 'qwen',
+    configured: false,
+    key_env: 'DASHSCOPE_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }, { id: 'off', label: '快速' }, { id: 'on', label: '深度思考' }],
+    image_input: false,
+  })),
+  ...([
+    ['grok-4', 'Grok 4 · xAI'],
+    ['grok-3-mini', 'Grok 3 Mini · xAI'],
+  ] as const).map(([id, label]) => ({
+    id,
+    label,
+    provider: 'grok',
+    configured: false,
+    key_env: 'XAI_API_KEY',
+    reasoning: [{ id: 'default', label: '默认' }],
+    image_input: false,
+  })),
+  ...([
+    ['acp:grok', 'Grok Build · ACP'],
+    ['acp:kilo', 'Kilo Code · ACP'],
+    ['acp:kiro', 'Kiro CLI · ACP'],
+    ['acp:opencode', 'OpenCode · ACP'],
+    ['acp:registry', 'ACP Registry Agent'],
+  ] as const).map(([id, label]) => ({
+    id,
+    label,
+    provider: 'acp',
+    configured: false,
+    reasoning: [{ id: 'default', label: '默认' }],
+    image_input: false,
+  })),
 ]
 
 
@@ -192,6 +304,7 @@ export interface ConversationSubmission {
   enqueue?: boolean
   persona?: string
   map_context?: ConversationMapContext | null
+  workspace_id?: string
   message_id: string
   text: string
   reply_to_message_id?: string
@@ -223,6 +336,8 @@ async function request(url: string, body?: object, timeout = 15_000, method = bo
       conversation_active: '会话仍有执行中的任务，请先结束任务并等待停止确认。',
       conversation_archived: '此会话已归档，恢复后可以继续对话。',
       share_empty: '暂无可分享的已结束对话。',
+      workspace_not_found: '工作区不存在',
+      workspace_unavailable: '工作区不可用',
     }
     throw new ConversationError(known[reason] ?? (reason === 'map_edit_only' ? '当前工作区仅支持地图编辑，未启用对话。'
       : response.status === 503 ? 'Agent 未启用，当前无法对话。'
@@ -342,6 +457,48 @@ export function parseConversationMessageEvent(value: unknown): (ConversationMess
   return event as unknown as ConversationMessage & { conversation_id: string }
 }
 
+const TURN_STATES: readonly ConversationTurn['state'][] = ['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']
+
+function isConversationTurn(value: unknown): value is ConversationTurn {
+  if (!value || typeof value !== 'object') return false
+  const turn = value as Record<string, unknown>
+  return typeof turn.turn_id === 'string' && Boolean(turn.turn_id)
+    && (turn.queue_position == null || Number.isInteger(turn.queue_position))
+    && TURN_STATES.includes(turn.state as ConversationTurn['state'])
+    && (turn.permission_mode == null || isConversationPermission(turn.permission_mode))
+    && ['started_at', 'finished_at'].every(key => turn[key] == null || Number.isFinite(turn[key]))
+    && ['kind', 'text', 'run_id', 'message_id', 'reply_to_message_id', 'reply_quote', 'failure_reason', 'model', 'reasoning']
+      .every(key => turn[key] == null || typeof turn[key] === 'string')
+}
+
+export function parseConversationTurnEvent(value: unknown): { conversation_id: string; turn: ConversationTurn; ts?: number } | null {
+  if (!value || typeof value !== 'object') return null
+  const event = value as Record<string, unknown>
+  if (event.type !== 'agent_turn'
+    || typeof event.conversation_id !== 'string' || !event.conversation_id
+    || !isConversationTurn(event.turn)
+    || (event.ts != null && !Number.isFinite(event.ts))) return null
+  return {
+    conversation_id: event.conversation_id,
+    turn: event.turn,
+    ...(typeof event.ts === 'number' ? { ts: event.ts } : {}),
+  }
+}
+
+export function parseConversationApprovalEvent(value: unknown): { conversation_id: string; approval: ConversationApproval; ts?: number } | null {
+  if (!value || typeof value !== 'object') return null
+  const event = value as Record<string, unknown>
+  if (event.type !== 'agent_approval'
+    || typeof event.conversation_id !== 'string' || !event.conversation_id
+    || !isConversationApproval(event.approval)
+    || (event.ts != null && !Number.isFinite(event.ts))) return null
+  return {
+    conversation_id: event.conversation_id,
+    approval: event.approval,
+    ...(typeof event.ts === 'number' ? { ts: event.ts } : {}),
+  }
+}
+
 export async function updateConversation(id: string, changes: { title?: string; archived?: boolean }): Promise<ConversationMetadata> {
   const data = await request(`${path}/${encodeURIComponent(id)}`, changes, 15_000, 'PATCH')
   if (!isConversationMetadata(data) || data.conversation_id !== id) throw new Error('会话更新结果无效，请刷新后核对。')
@@ -380,12 +537,7 @@ export async function fetchConversation(id: string, beforeSeq?: number): Promise
       || (message.revision != null && (!Number.isInteger(message.revision) || message.revision < 1))
       || !isMessageMetadata(message.metadata)
       || ['run_id', 'kind'].some(key => message[key] != null && typeof message[key] !== 'string'))
-    || data.turns.some(turn => !turn || typeof turn.turn_id !== 'string'
-      || (turn.queue_position != null && !Number.isInteger(turn.queue_position))
-      || !['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted'].includes(turn.state)
-      || (turn.permission_mode != null && !isConversationPermission(turn.permission_mode))
-      || ['started_at', 'finished_at'].some(key => turn[key] != null && !Number.isFinite(turn[key]))
-      || ['kind', 'text', 'run_id', 'message_id', 'reply_to_message_id', 'reply_quote', 'failure_reason', 'model', 'reasoning'].some(key => turn[key] != null && typeof turn[key] !== 'string'))
+    || data.turns.some(turn => !isConversationTurn(turn))
     || (data.approvals != null && (!Array.isArray(data.approvals) || !data.approvals.every(isConversationApproval)))
     || (data.metadata != null && (!isConversationMetadata(data.metadata) || data.metadata.conversation_id !== id))
     || (data.share != null && !isConversationShare(data.share))
@@ -408,6 +560,15 @@ export async function sendConversationMessage(id: string, message: ConversationS
     throw new Error('消息受理结果未确认，请使用原消息重试。')
   }
   return data as unknown as ConversationTurn
+}
+
+export async function cancelConversationTurn(id: string, turnId: string): Promise<ConversationTurn> {
+  const data = await request(`${path}/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/cancel`, undefined, 15_000, 'POST')
+  if (!isConversationTurn(data) || data.turn_id !== turnId
+    || (data.conversation_id != null && data.conversation_id !== id)) {
+    throw new Error('取消轮次结果无效，请刷新后核对。')
+  }
+  return data
 }
 
 export async function resolveConversationApproval(id: string, approvalId: string, approved: boolean): Promise<ConversationApproval> {
@@ -473,4 +634,10 @@ export const conversationToolNames: Record<string, string> = {
   save_map_copy: '另存地图', set_navigation_region: '保存导航区域',
   save_inspection_point: '保存巡检点', get_agent_status: '查询任务状态',
   follow_person: '跟随人员', cancel_agent_task: '取消当前任务',
+  get_runtime_mode: '查看运行模式', switch_runtime_mode: '切换运行模式',
+  preview_navigation: '预览导航路径', start_navigation: '发起导航',
+  get_navigation_status: '查询导航状态', cancel_navigation: '取消导航',
+  pause_navigation: '暂停导航', resume_navigation: '恢复导航',
+  set_navigation_speed: '调整导航限速',
+  list_inspection_routes: '查询巡检路线', start_inspection_route: '启动巡检路线',
 }

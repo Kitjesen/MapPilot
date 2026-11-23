@@ -30,6 +30,7 @@ from sim.compat.engine.core.engine import VelocityCommand
 from sim.scripts.mujoco.stair_policy_probe import rpy
 from tools.bench.body_export import native_body_text
 from tools.bench.body_scenarios import prepare_world, read_dynamic_boxes
+from tools.bench.external_nav_route import read_map_route, write_native_route
 
 from drivers.sim.mujoco.runtime import build_engine
 
@@ -302,10 +303,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     dynamic_boxes = read_dynamic_boxes(getattr(args, "dynamic_obstacles", None))
     effective_world = prepare_world(args.world, args.scene, dynamic_boxes, args.out / "effective-world.xml")
     phase_started = time.perf_counter()
-    engine = build_engine(world=effective_world, drive_mode="policy", start=[0.0, 0.0, 0.58],
+    spawn = getattr(args, "spawn", None)
+    orientation = {} if spawn is None else {
+        "start_orientation_wxyz": [math.cos(spawn[3] / 2), 0.0, 0.0, math.sin(spawn[3] / 2)]
+    }
+    engine = build_engine(world=effective_world, drive_mode="policy", start=spawn[:3] if spawn else [0.0, 0.0, 0.58],
                           mujoco_memory="64M", robot_xml=robot_xml, policy_path=policy, policy_cpu_threads=1,
                           lidar_backend="mujoco_lidar", lidar_body_name="lidar1_link",
-                          lidar_site_name="lidar1_link_site", mid360_samples_per_frame=32)
+                          lidar_site_name="lidar1_link_site", mid360_samples_per_frame=32, **orientation)
     if args.ccd_tolerance is not None:
         engine.model.opt.ccd_tolerance = args.ccd_tolerance
     wall_timing_s["engine_initialization"] += time.perf_counter() - phase_started
@@ -352,7 +357,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         state = engine.get_robot_state()
         yaw = rpy(state.orientation)[2]
         route = requested_route(state.position, yaw, args.goal_offset, args.goal_yaw_offset_deg)
-        if args.waypoints:
+        if getattr(args, "map_route", None):
+            route = read_map_route(args.map_route, args.route_height_offset_m, yaw)
+        elif args.waypoints:
             offsets = json.loads(args.waypoints.read_text(encoding="utf-8-sig"))
             if len(offsets) < 2 or offsets[0] != [0, 0, 0]:
                 raise ValueError("Waypoints must start at [0,0,0] and contain at least two points")
@@ -363,8 +370,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 route.append([float(state.position[0]) + dx, float(state.position[1]) + dy,
                               float(state.position[2]), yaw + math.radians(heading_deg)])
         route_path = args.out / "route.txt"
-        route_path.write_text(str(len(route)) + "\n" + "\n".join(
-            " ".join(format(v, ".17g") for v in pose) for pose in route) + "\n", encoding="utf-8")
+        write_native_route(route_path, route)
         write_json(args.out / "initialization.json", {**report, "requested_route": route,
                                                       "rpy": rpy(state.orientation)})
         wall_timing_s["body_export_and_request"] += time.perf_counter() - phase_started
@@ -410,6 +416,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                                                   "obstacle_input_scope": "deterministic fixture ground truth; not LiDAR detections",
                                                   "scene": str(args.scene) if args.scene else None,
                                                   "waypoints": str(args.waypoints) if args.waypoints else None,
+                                                  "map_route": str(args.map_route) if getattr(args, "map_route", None) else None,
+                                                  "route_height_offset_m": getattr(args, "route_height_offset_m", None),
                                                   "settle_s": args.settle,
                                                   "mujoco_version": mujoco.__version__,
                                                   "wall_paced": args.pace,
@@ -639,8 +647,14 @@ def main() -> None:
     parser.add_argument("--world", type=Path, default=WORLD)
     parser.add_argument("--ccd-tolerance", type=float,
                         help="Explicit MuJoCo collision numerical tolerance for a matched physics experiment; default keeps the model setting")
-    parser.add_argument("--waypoints", type=Path,
+    routes = parser.add_mutually_exclusive_group()
+    routes.add_argument("--waypoints", type=Path,
                         help="JSON [world-dx,world-dy,yaw-offset-deg] points from the settled measured pose")
+    routes.add_argument("--map-route", type=Path, help="External map-frame X Y Z [yaw] route in metres and radians")
+    parser.add_argument("--route-height-offset-m", type=float,
+                        help="Explicit support-to-body offset for --map-route; zero for a body path")
+    parser.add_argument("--spawn", type=float, nargs=4, metavar=("X", "Y", "Z", "YAW"),
+                        help="Initial map-frame body position and heading for matched route comparisons")
     parser.add_argument("--goal-offset", nargs=2, type=float, default=DEFAULT_GOAL_OFFSET, metavar=("DX", "DY"),
                         help="World-frame XY offset from the settled measured start, in metres")
     parser.add_argument("--goal-yaw-offset-deg", type=float, default=DEFAULT_GOAL_YAW_OFFSET_DEG,
@@ -666,8 +680,12 @@ def main() -> None:
         parser.error("--goal-yaw-tolerance-deg must be in (0, 180]")
     if args.native is not None and args.map is None:
         parser.error("--native requires --map")
-    if args.waypoints and not args.use_route:
-        parser.error("--waypoints requires --use-route so intermediate points reach the executor")
+    if (args.waypoints or args.map_route) and not args.use_route:
+        parser.error("External waypoints require --use-route so intermediate points reach the executor")
+    if (args.map_route is None) != (args.route_height_offset_m is None):
+        parser.error("--map-route and --route-height-offset-m must be specified together")
+    if args.spawn and not all(map(math.isfinite, args.spawn)):
+        parser.error("--spawn requires finite coordinates and heading")
     try:
         summary = run(args)
     except Exception as exc:

@@ -125,6 +125,8 @@ export function conversationDependency(name: string) {
   if (name.endsWith('/agentConversation/botPresentation.ts')) return botPresentation
   if (name.endsWith('/agentConversation/BotStudio')) return { BotStudio: () => null }
   if (name.endsWith('/agentConversation/ModelConnections')) return { ModelConnections: () => null }
+  if (name.endsWith('/agentConversation/WorkspaceDrawer')) return { WorkspaceDrawer: () => null }
+  if (name.endsWith('/services/agentWorkspace.ts')) return { listAgentWorkspaces: async () => ({ available: false, workspaces: [] }) }
   if (name.endsWith('/agentConversation/Bot.tsx')) {
     const exports: Record<string, unknown> = {}
     runInNewContext(botSource, { exports, require: (dependency: string) => {

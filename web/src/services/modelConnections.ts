@@ -22,12 +22,27 @@ export interface AcpProviderStatus {
   login_command?: string
 }
 
+export interface ModelConnectionTestResult {
+  ok: boolean
+  provider: string
+  model?: string | null
+  latency_ms?: number
+  inference_verified: boolean
+  endpoint_verified?: boolean
+  error?: string | null
+}
+
 const path = '/api/v1/agent/connections/codex'
-async function request(url: string, method = 'GET') {
-  const response = await dashboardFetch(url, { method, signal: AbortSignal.timeout(20_000) })
+async function request(url: string, method = 'GET', body?: object) {
+  const response = await dashboardFetch(url, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(20_000),
+  })
   const data = await response.json().catch(() => null)
   if (!response.ok) {
-    const reason = data?.detail?.reason
+    const reason = data?.detail?.reason ?? data?.error ?? data?.message
     throw new Error(reason === 'agent_unavailable' ? '当前运行服务未启用对话功能，请先启动支持对话的运行模式。'
       : typeof reason === 'string' ? reason : `连接服务暂不可用（HTTP ${response.status}）`)
   }
@@ -59,4 +74,24 @@ export async function getAcpProviders(): Promise<AcpProviderStatus[]> {
       || typeof item.command_env !== 'string' || !Array.isArray(item.args)) throw new Error('Agent 提供商状态无效')
     return item
   })
+}
+
+export async function testModelConnection(provider: string, model?: string): Promise<ModelConnectionTestResult> {
+  const trimmedProvider = provider.trim()
+  if (!trimmedProvider) throw new Error('请选择需要测试的模型提供商')
+  const payload: { provider: string; model?: string } = { provider: trimmedProvider }
+  const trimmedModel = model?.trim()
+  if (trimmedModel) payload.model = trimmedModel
+  const data = await request('/api/v1/agent/connections/test', 'POST', payload)
+  if (!data || typeof data !== 'object'
+    || typeof data.ok !== 'boolean'
+    || typeof data.provider !== 'string'
+    || typeof data.inference_verified !== 'boolean'
+    || (data.model != null && typeof data.model !== 'string')
+    || (data.latency_ms != null && !Number.isFinite(data.latency_ms))
+    || (data.endpoint_verified != null && typeof data.endpoint_verified !== 'boolean')
+    || (data.error != null && typeof data.error !== 'string')) {
+    throw new Error('模型连接测试结果无效')
+  }
+  return data as ModelConnectionTestResult
 }

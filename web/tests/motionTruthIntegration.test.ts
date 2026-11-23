@@ -16,20 +16,21 @@ test('dashboard derives start and estop-reset permissions from one motion truth 
 
 test('direct motion surfaces keep the frontend gate while dialogue goes to the owner', () => {
   const scene = source('components/SceneView.tsx')
+  const goalCard = source('components/scene/GoalConfirmCard.tsx')
   const map = mapViewSource
-  const chat = source('components/ChatPanel.tsx')
+  const instructionBar = source('components/InstructionTaskBar.tsx')
 
   assert.match(scene, /motionStartAllowed/)
-  assert.match(scene, /disabled=\{[^}]*!motionStartAllowed/)
+  assert.match(goalCard, /disabled=\{[^}]*!motionStartAllowed/)
   // The saved-map library opens Scene, where preview and motion admission live.
   assert.match(map, /onClick=\{onReturnLive\}><Navigation size=\{16\} \/>返回\{returnLabel\}/)
   assert.doesNotMatch(map, /api\.(?:navigateClick|sendGoal|sendWaypoints)|onPick=/)
   const instructionController = source('hooks/useInstructionTask.ts')
-  assert.match(chat, /controller\.submit\(text\)/)
+  assert.match(instructionBar, /controller\.submit\(input\)/)
   assert.match(instructionController, /api\.sendInstruction\(text, current\?\.runId, controlOnly\)/)
   assert.match(instructionController, /const controlOnly = !motionStartAllowed \|\| Boolean\(current && !instructionTaskCanDismiss\(current\)\)/)
   assert.doesNotMatch(instructionController.slice(instructionController.indexOf('const rejection ='), instructionController.indexOf('if (rejection)')), /motionStartAllowed/)
-  assert.match(source('components/InstructionTaskBar.tsx'), /!motionStartAllowed/)
+  assert.match(instructionBar, /!motionStartAllowed/)
 })
 
 test('manual map dispatch respects the active instruction owner while read-only preview stays available', () => {
@@ -71,26 +72,27 @@ test('dashboard compares received state with the current render clock, not the p
 
 test('scene preview is read-only and single-goal admission belongs to navigation', () => {
   const scene = source('components/SceneView.tsx')
+  const previewHook = source('hooks/useGoalPreview.ts')
+  const goalCard = source('components/scene/GoalConfirmCard.tsx')
   const goalGate = scene.slice(scene.indexOf('const goalDisabledReason ='), scene.indexOf('const canSendGoal ='))
   assert.match(goalGate, /observe/)
   assert.match(goalGate, /instructionActive/)
   assert.doesNotMatch(goalGate, /canAcceptGoal|motionStartAllowed|resumeRequired/)
-  const preview = scene.slice(scene.indexOf('const handlePendingGoal ='), scene.indexOf('const handleSceneRelocalize ='))
+  const preview = previewHook.slice(previewHook.indexOf('const handlePendingGoal ='), previewHook.indexOf('const handleGoalHeadingChange ='))
   assert.match(preview, /if \(previewDisabledReason\)/)
   assert.doesNotMatch(preview, /canSendGoal|api\.sendGoal|showToast/)
   assert.match(preview, /window\.setTimeout\(\(\) => \{\s*void handlePendingGoal\(pendingGoal\.x, pendingGoal\.y, pendingGoal\.z\)\s*\}, 220\)/)
   assert.match(preview, /rawReason === 'empty_path'[\s\S]*?'未找到可行路线'/)
-  assert.match(scene, /event\.defaultPrevented \|\| goalSendPending \|\| document\.fullscreenElement\) return/)
-  assert.doesNotMatch(scene, /event\.defaultPrevented \|\| goalSendPending \|\| goalPreviewPending/)
-  const dispatch = scene.slice(scene.indexOf('const handleConfirmGoal ='), scene.indexOf('const handleDirectedExploration ='))
+  assert.match(goalCard, /event\.defaultPrevented \|\| goalSendPending \|\| document\.fullscreenElement\) return/)
+  assert.doesNotMatch(goalCard, /event\.defaultPrevented \|\| goalSendPending \|\| goalPreviewPending/)
+  const dispatch = previewHook.slice(previewHook.indexOf('const handleConfirmGoal ='), previewHook.indexOf('const handleDirectedExploration ='))
   assert.ok(dispatch.indexOf('if (!canSendGoal)') < dispatch.indexOf('api.sendGoal'))
   assert.match(dispatch, /if \(!res\.ok\)/)
-  const disabled = scene.match(/onClick=\{handleConfirmGoal\}\s+disabled=\{([^}]+)\}/)?.[1]
-  assert.ok(disabled)
-  for (const gate of ['goalSendPending', 'goalHeadingEditing', 'goalPreviewPending', '!previewCurrent', '!plannedGoal', '!canSendGoal']) {
-    assert.ok(disabled.includes(gate), `goal confirmation must retain ${gate}`)
+  const canConfirmExpr = goalCard.match(/const canConfirm =([\s\S]*?)\n\n/)?.[1] ?? ''
+  for (const gate of ['goalSendPending', 'goalHeadingEditing', 'goalPreviewPending', 'previewCurrent', 'plannedGoal', 'canSendGoal']) {
+    assert.ok(canConfirmExpr.includes(gate), `goal confirmation must retain ${gate}`)
   }
-  assert.ok(!disabled.includes('goalYaw === undefined'), 'an unspecified final heading must remain navigable')
-  assert.match(scene, /hasGoal \? '切换到此目标' : '开始导航'/)
-  assert.doesNotMatch(scene, />重新预览<|>预览路径</)
+  assert.ok(!canConfirmExpr.includes('goalYaw === undefined'), 'an unspecified final heading must remain navigable')
+  assert.match(goalCard, /hasGoal \? '切换到此目标' : '开始导航'/)
+  assert.doesNotMatch(goalCard, />重新预览<|>预览路径</)
 })
