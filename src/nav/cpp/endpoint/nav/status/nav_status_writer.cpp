@@ -7,6 +7,7 @@
 #include <ostream>
 #include <queue>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 #include "collision/body.hpp"
@@ -489,55 +490,15 @@ void writeMotionStopEvidenceJson(std::ostream &out,
 
 }  // namespace
 
-MotionStopEvidenceTracker::MotionStopEvidenceTracker(StopConfirmationConfig config) {
-  configure(config);
-}
-
-void MotionStopEvidenceTracker::configure(StopConfirmationConfig config) {
-  config_ = config;
-  snapshot_.linear_speed_threshold_mps = config_.linear_speed_threshold_mps;
-  snapshot_.angular_speed_threshold_radps = config_.angular_speed_threshold_radps;
-  snapshot_.required_quiet_odometry_samples =
-      config_.evidence_policy == StopConfirmationEvidencePolicy::ZeroOutputAndOdometry
-          ? config_.quiet_odometry_samples
-          : 0U;
-}
-
-void MotionStopEvidenceTracker::begin(std::uint64_t output_sequence, double updated_at_s) {
-  resetToNotRequested("awaiting_stop_confirmation", updated_at_s);
-  snapshot_.state = "PENDING";
-  snapshot_.confirmation_state = "pending";
+void MotionStopEvidenceTracker::confirmStop(std::uint64_t output_sequence, double updated_at_s) {
+  snapshot_ = {};
+  snapshot_.state = "CONFIRMED";
+  snapshot_.reason = "zero_output_confirmed";
   snapshot_.output_sequence = output_sequence;
-}
-
-void MotionStopEvidenceTracker::update(StopConfirmationState state,
-                                       const StopConfirmationDiagnostics &diagnostics,
-                                       double updated_at_s) {
-  switch (state) {
-    case StopConfirmationState::Pending:
-      snapshot_.state = "PENDING";
-      snapshot_.reason = "awaiting_stop_confirmation";
-      snapshot_.confirmation_state = "pending";
-      break;
-    case StopConfirmationState::Confirmed:
-      snapshot_.state = "CONFIRMED";
-      snapshot_.reason = diagnostics.quiet_odometry_required
-          ? "stop_confirmed" : "zero_output_confirmed";
-      snapshot_.confirmation_state = "confirmed";
-      break;
-    case StopConfirmationState::TimedOut:
-      snapshot_.state = "FAILED";
-      snapshot_.reason = "timed_out";
-      snapshot_.confirmation_state = "timed_out";
-      break;
-  }
   snapshot_.updated_at_s = updated_at_s;
-  snapshot_.driver_state_observed = diagnostics.driver_state_observed;
-  snapshot_.driver_zero_output = diagnostics.driver_zero_output;
-  snapshot_.quiet_odometry_samples = diagnostics.quiet_odometry_samples;
-  snapshot_.required_quiet_odometry_samples = diagnostics.required_quiet_odometry_samples;
-  snapshot_.last_linear_speed_mps = diagnostics.last_linear_speed_mps;
-  snapshot_.last_angular_speed_radps = diagnostics.last_angular_speed_radps;
+  snapshot_.confirmation_state = "confirmed";
+  snapshot_.driver_state_observed = true;
+  snapshot_.driver_zero_output = true;
 }
 
 void MotionStopEvidenceTracker::observePublishedFinalOutput(
@@ -547,254 +508,89 @@ void MotionStopEvidenceTracker::observePublishedFinalOutput(
       output_sequence <= snapshot_.output_sequence) {
     return;
   }
-  resetToNotRequested("nonzero_output_published", updated_at_s);
+  snapshot_ = {};
+  snapshot_.reason = "nonzero_output_published";
+  snapshot_.updated_at_s = updated_at_s;
 }
 
 const MotionStopEvidenceDiagnostics &MotionStopEvidenceTracker::snapshot() const noexcept {
   return snapshot_;
 }
 
-void MotionStopEvidenceTracker::resetToNotRequested(const std::string &reason,
-                                                    double updated_at_s) {
-  const double linear_threshold = config_.linear_speed_threshold_mps;
-  const double angular_threshold = config_.angular_speed_threshold_radps;
-  const std::size_t required_quiet_samples =
-      config_.evidence_policy == StopConfirmationEvidencePolicy::ZeroOutputAndOdometry
-          ? config_.quiet_odometry_samples
-          : 0U;
-  snapshot_ = {};
-  snapshot_.reason = reason;
-  snapshot_.updated_at_s = updated_at_s;
-  snapshot_.required_quiet_odometry_samples = required_quiet_samples;
-  snapshot_.linear_speed_threshold_mps = linear_threshold;
-  snapshot_.angular_speed_threshold_radps = angular_threshold;
-}
-
-std::string scanFailureSnapshotJson(const nav_kernel::ScanFailureSnapshot &failure,
-                                    const std::string &product_session_id) {
-  std::ostringstream out;
-  out << std::setprecision(17) << std::boolalpha;
-  const auto point = [&out](const nav_kernel::Vec3 &p) {
-    out << '[';
-    writeNumberJson(out, p.x); out << ", ";
-    writeNumberJson(out, p.y); out << ", ";
-    writeNumberJson(out, p.z); out << ']';
-  };
-  const auto points = [&out, &point](const std::vector<nav_kernel::Vec3> &values) {
-    out << '[';
-    for (std::size_t i = 0; i < values.size(); ++i) {
-      if (i != 0U) out << ", ";
-      point(values[i]);
-    }
-    out << ']';
-  };
-  const auto optionalNumber = [&out](const std::optional<double> value) {
-    if (value) writeNumberJson(out, *value);
-    else out << "null";
-  };
-  const auto body = [&out, &point](const std::shared_ptr<const collision::Body> &model) {
-    if (!model) {
-      out << "null";
-      return;
-    }
-    out << "{\"margin_m\": "; writeNumberJson(out, model->margin_m);
-    out << ", \"horizontal_margin_m\": "; writeNumberJson(out, model->horizontal_margin_m);
-    out << ", \"parts\": [";
-    for (std::size_t i = 0; i < model->parts.size(); ++i) {
-      if (i != 0U) out << ", ";
-      const auto &part = model->parts[i];
-      const char *shape = "box";
-      switch (part.shape) {
-        case collision::Shape::Box: shape = "box"; break;
-        case collision::Shape::Sphere: shape = "sphere"; break;
-        case collision::Shape::Cylinder: shape = "cylinder"; break;
-        case collision::Shape::Capsule: shape = "capsule"; break;
-      }
-      out << "{\"link\": \"" << jsonEscape(part.link) << "\", \"shape\": \""
-          << shape << "\", \"center\": ";
-      point({part.center.x, part.center.y, part.center.z});
-      out << ", \"rotation\": [";
-      for (std::size_t axis = 0; axis < part.rotation.size(); ++axis) {
-        if (axis != 0U) out << ", ";
-        writeNumberJson(out, part.rotation[axis]);
-      }
-      out << "], \"half_size\": ";
-      point({part.half_size.x, part.half_size.y, part.half_size.z});
-      out << ", \"radius_m\": "; writeNumberJson(out, part.radius_m);
-      out << ", \"half_length_m\": "; writeNumberJson(out, part.half_length_m);
-      out << ", \"support_contact\": " << part.support_contact << '}';
-    }
-    out << "]}";
-  };
-  constexpr char hex[] = "0123456789abcdef";
-  const auto bitmap = [&out, &hex](const std::uint8_t *bits, std::size_t size) {
-    if (bits == nullptr) {
-      out << "null";
-      return;
-    }
-    out << '"';
-    for (std::size_t i = 0; i < size; ++i)
-      out << hex[bits[i] >> 4U] << hex[bits[i] & 15U];
-    out << '"';
-  };
-  out << "{\"schema_version\": 1, \"product_session_id\": \""
-      << jsonEscape(product_session_id) << "\", \"sequence\": " << failure.sequence
-      << ", \"capture\": \"first_failed_fsm_tick_final_attempt\""
-      << ", \"coordinate_frame\": \"request_planning_frame\""
-      << ", \"attempt\": ";
-  writeScanAttemptJson(out, failure.attempt);
-  out << ", \"clock\": {\"timestamp_s\": " << failure.clock.timestampS
-      << ", \"execution_frozen\": " << failure.clock.executionFrozen
-      << ", \"mode\": \""
-      << (failure.clock.mode == nav_kernel::PlanClockMode::Steady ? "steady" : "external")
-      << "\"}, \"identity\": {\"frame_epoch\": " << failure.identity.frameEpoch
-      << ", \"obstacle_generation\": " << failure.identity.obstacleGeneration
-      << ", \"traversability_generation\": " << failure.identity.traversabilityGeneration
-      << "}, \"robot\": {\"position\": ";
-  point(failure.robot.pose.position);
-  out << ", \"yaw\": " << failure.robot.pose.yaw
-      << ", \"kinematics_valid\": " << failure.robot.kinematics.valid
-      << ", \"linear_velocity\": ";
-  point(failure.robot.kinematics.linearVelocity);
-  out << ", \"linear_acceleration\": ";
-  point(failure.robot.kinematics.linearAcceleration);
-  out << ", \"yaw_rate\": "; writeNumberJson(out, failure.robot.kinematics.yawRate);
-  out << "}, \"max_linear_speed_mps\": " << failure.maxLinearSpeedMps
-      << ", \"body_heading\": ";
-  if (failure.bodyHeading) writeNumberJson(out, *failure.bodyHeading);
-  else out << "null";
-  out << ", \"body\": "; body(failure.body);
-  out << ", \"observed_body\": "; body(failure.observedBody);
-  out << ", \"support_height_m\": "; optionalNumber(failure.supportHeightM);
-  out << ", \"support_height_tolerance_m\": "; optionalNumber(failure.supportHeightToleranceM);
-  out << ", \"check_obstacle\": " << failure.checkObstacle << ", \"params\": {";
-  const auto &p = failure.params;
-  bool first = true;
-  for (const auto &[name, value] : std::initializer_list<std::pair<const char *, double>>{
-      {"voxelResolution", p.voxelResolution},
-      {"bodyClearanceBelow", p.bodyClearanceBelow}, {"bodyClearanceAbove", p.bodyClearanceAbove},
-      {"cylinderOffset", p.cylinderOffset}, {"cylinderRadius", p.cylinderRadius},
-      {"controlPointSpacing", p.controlPointSpacing},
-      {"replanDistance", p.replanDistance}, {"noReplanDistance", p.noReplanDistance},
-      {"maxVelocity", p.maxVelocity}, {"maxAcceleration", p.maxAcceleration},
-      {"maxBodyVx", p.maxBodyVx}, {"maxBodyVy", p.maxBodyVy},
-      {"planningHorizon", p.planningHorizon}, {"smoothWeight", p.smoothWeight},
-      {"collisionWeight", p.collisionWeight}, {"feasibilityWeight", p.feasibilityWeight},
-      {"fitnessWeight", p.fitnessWeight}, {"feasibilityTolerance", p.feasibilityTolerance},
-      {"velocityTolerance", p.velocityTolerance}, {"accelerationTolerance", p.accelerationTolerance},
-      {"collisionDistance", p.collisionDistance}}) {
-    if (!first) out << ", ";
-    first = false;
-    out << '"' << name << "\": "; writeNumberJson(out, value);
-  }
-  out << "}, \"predictions\": {\"observed_at_s\": " << failure.predictionsObservedAtS
-      << ", \"horizon_s\": " << failure.predictionsHorizonS << ", \"volumes\": [";
-  for (std::size_t i = 0; i < failure.predictions.size(); ++i) {
-    if (i != 0U) out << ", ";
-    const auto &prediction = failure.predictions[i];
-    out << "{\"start\": "; point(prediction.start);
-    out << ", \"end\": "; point(prediction.end);
-    out << ", \"radius\": " << prediction.radius << ", \"min_z\": " << prediction.minZ
-        << ", \"max_z\": " << prediction.maxZ << '}';
-  }
-  out << "], \"expires_at_s\": " << failure.predictionsExpiresAtS
-      << "}, \"reference_generation\": " << failure.referenceGeneration
-      << ", \"reference\": ";
-  points(failure.reference);
-  out << ", \"intent\": ";
-  if (failure.intent) {
-    const auto &intent = *failure.intent;
-    out << "{\"direction_body_deg\": " << intent.directionBodyDeg
-        << ", \"speed_normalized\": " << intent.speedNormalized
-        << ", \"horizon_m\": " << intent.horizonM
-        << ", \"max_direction_deviation_deg\": " << intent.maxDirectionDeviationDeg << '}';
-  } else out << "null";
-  out << ", \"start_position\": "; point(failure.startPosition);
-  out << ", \"start_velocity\": "; point(failure.startVelocity);
-  out << ", \"start_acceleration\": "; point(failure.startAcceleration);
-  out << ", \"target_position\": "; point(failure.targetPosition);
-  out << ", \"target_velocity\": "; point(failure.targetVelocity);
-  out << ", \"poly_init\": " << failure.polyInit
-      << ", \"random_poly_init\": " << failure.randomPolyInit
-      << ", \"candidate_interval_s\": ";
-  writeNumberJson(out, failure.candidateIntervalS);
-  out << ", \"candidate_control_points\": "; points(failure.candidateControlPoints);
-  const auto &map = failure.collision;
-  out << ", \"collision_map\": {\"encoding\": \"packed_lsb0_hex\""
-      << ", \"linear_index\": \"(z * size_y + y) * size_x + x\""
-      << ", \"inflated_bytes\": " << map.inflatedBytes
-      << ", \"size\": [" << map.sizeX << ", " << map.sizeY << ", " << map.sizeZ << ']'
-      << ", \"resolution\": " << map.resolution << ", \"aabb_min\": ";
-  point(map.aabbMin);
-  out << ", \"aabb_max\": "; point(map.aabbMax);
-  out << ", \"reset_epoch\": " << map.resetEpoch
-      << ", \"observation_sequence\": " << map.observationSequence
-      << ", \"generation\": " << map.generation
-      << ", \"stamp_s\": " << map.stampS << ", \"receive_stamp_s\": " << map.receiveStampS
-      << ", \"complete\": " << map.complete << ", \"live\": " << map.live
-      << ", \"grid_from_planning_translation\": "; point(map.gridFromPlanningTranslation);
-  out << ", \"grid_from_planning_yaw\": " << map.gridFromPlanningYaw << ", \"bits\": ";
-  bitmap(map.inflatedBits, map.inflatedBytes);
-  out << ", \"measured_occupied_bits\": ";
-  bitmap(map.measuredOccupiedStorage ? map.measuredOccupiedStorage->data() : nullptr,
-         map.measuredOccupiedStorage ? map.measuredOccupiedStorage->size() : 0U);
-  out << ", \"known_free_bits\": ";
-  bitmap(map.knownFreeStorage ? map.knownFreeStorage->data() : nullptr,
-         map.knownFreeStorage ? map.knownFreeStorage->size() : 0U);
-  out << ", \"hit_bounds\": ";
-  const auto *hitBounds = map.terrain ? map.terrain->hitBounds() : nullptr;
-  if (!hitBounds) {
-    out << "null";
-  } else {
-    out << '[';
-    for (std::size_t i = 0; i < hitBounds->size(); ++i) {
-      if (i != 0U) out << ", ";
-      const auto &bound = (*hitBounds)[i];
-      out << "{\"center\": ";
-      point({bound.center.x, bound.center.y, bound.center.z});
-      out << ", \"half_size\": ";
-      point({bound.half_size.x, bound.half_size.y, bound.half_size.z});
-      out << '}';
-    }
-    out << ']';
-  }
-  out << "}}\n";
-  return out.str();
-}
-
-void writeStatusSnapshot(
-    StatusSnapshotFileWriter &snapshot_writer, const StatusWriterConfig &cfg, double stamp_s,
-    bool has_odom, bool has_map_odom_tf, bool has_path, bool estop_latched,
-    const std::string &estop_reason, const nav_kernel::Twist &final_cmd_vel,
-    const FinalOutputDiagnostics &final_output, const DriverControlDiagnostics &driver_control,
-    const MotionStopEvidenceDiagnostics &motion_stop_evidence,
-    bool has_traversability, bool has_terrain_map,
-    bool has_terrain_map_ext, const InputGateState &input_gate,
-    const CloudSyncDiagnostics &cloud_sync, const FrameDiagnostics &frames,
-    const CommandDiagnostics &commands,
-    const OperatorMotionTransportDiagnostics &operator_motion_transport, std::uint64_t odom_count,
-    std::uint64_t tf_count, std::uint64_t goal_count, std::uint64_t cancel_count,
-    std::uint64_t map_clearing_count, std::uint64_t cloud_clearing_count, std::uint64_t cloud_count,
-    std::uint64_t terrain_map_count, std::uint64_t terrain_map_ext_count,
-    std::uint64_t traversability_count, std::uint64_t teleop_cmd_count,
-    std::uint64_t teleop_output_count, std::uint64_t teleop_stop_count,
-    std::uint64_t teleop_slow_count, std::uint64_t teleop_limited_count, std::uint64_t path_count,
-    std::uint64_t plan_fail_count, std::uint64_t output_count, std::uint64_t cmd_vel_count,
-    std::size_t live_obstacle_cells, const MotionLayerStats &motion_layer,
-    const std::vector<DynamicCluster> &dynamic_clusters, const SensorOrigin &last_sensor_origin,
-    std::size_t obstacle_points, const PlanDiagnostics &plan, const LocalDiagnostics &local,
-    const TeleopDiagnostics &teleop, const TimingDiagnostics &timing,
-    const ControlLoopHealthSnapshot &control_loop_health,
-    const std::vector<nav_kernel::Vec3> &global_path,
-    const std::vector<nav_kernel::Vec3> &local_path,
-    const nav_kernel::LocalPlannerDebugSnapshot &local_planner_debug,
-    const std::vector<float> &local_map_obstacle_xyzh,
-    const TraversabilityGrid &local_map_traversability,
-    nav_kernel::LocalCollisionMapView local_collision_map,
-    StatusSnapshotWriterDiagnostics scan_failure_writer) {
-  if (cfg.status_file.empty()) {
+void writeStatusSnapshot(StatusSnapshotFileWriter &snapshot_writer,
+                         const StatusSnapshotInput &input) {
+  if (input.cfg.status_file.empty()) {
     return;
   }
+  if (input.runtime.input_gate == nullptr || input.runtime.cloud_sync == nullptr ||
+      input.runtime.frames == nullptr || input.runtime.operator_motion_transport == nullptr ||
+      input.runtime.last_sensor_origin == nullptr || input.runtime.plan == nullptr ||
+      input.runtime.local == nullptr || input.runtime.teleop == nullptr ||
+      input.runtime.global_path == nullptr || input.runtime.local_path == nullptr ||
+      input.runtime.local_planner_debug == nullptr ||
+      input.runtime.local_map_traversability == nullptr || input.commands == nullptr ||
+      input.dynamic_clusters == nullptr || input.timing == nullptr ||
+      input.local_map_obstacle_xyzh == nullptr) {
+    throw std::invalid_argument("writeStatusSnapshot received incomplete snapshot input");
+  }
+  // Copy every referenced/pointed view to stack locals before lambda capture so the
+  // async writer thread never dereferences caller-owned control-thread memory.
+  const StatusWriterConfig cfg = input.cfg;
+  const double stamp_s = input.stamp_s;
+  const bool has_odom = input.runtime.has_odom;
+  const bool has_map_odom_tf = input.runtime.has_map_odom_tf;
+  const bool has_path = input.runtime.path_active;
+  const bool estop_latched = input.runtime.estop_latched;
+  const std::string estop_reason = input.runtime.estop_reason;
+  const nav_kernel::Twist final_cmd_vel = input.final_cmd_vel;
+  const FinalOutputDiagnostics final_output = input.runtime.final_output;
+  const DriverControlDiagnostics driver_control = input.runtime.driver_control;
+  const MotionStopEvidenceDiagnostics motion_stop_evidence = input.runtime.motion_stop_evidence;
+  const bool has_traversability = input.has_traversability;
+  const bool has_terrain_map = input.has_terrain_map;
+  const bool has_terrain_map_ext = input.has_terrain_map_ext;
+  const InputGateState input_gate = *input.runtime.input_gate;
+  const CloudSyncDiagnostics cloud_sync = *input.runtime.cloud_sync;
+  const FrameDiagnostics frames = *input.runtime.frames;
+  const CommandDiagnostics commands = *input.commands;
+  const OperatorMotionTransportDiagnostics operator_motion_transport =
+      *input.runtime.operator_motion_transport;
+  const std::uint64_t odom_count = input.runtime.counters.odom;
+  const std::uint64_t tf_count = input.runtime.counters.tf;
+  const std::uint64_t goal_count = input.runtime.counters.goals;
+  const std::uint64_t cancel_count = input.runtime.counters.cancels;
+  const std::uint64_t map_clearing_count = input.runtime.counters.map_clearing;
+  const std::uint64_t cloud_clearing_count = input.runtime.counters.cloud_clearing;
+  const std::uint64_t cloud_count = input.runtime.counters.clouds;
+  const std::uint64_t terrain_map_count = input.runtime.counters.terrain_maps;
+  const std::uint64_t terrain_map_ext_count = input.runtime.counters.terrain_map_exts;
+  const std::uint64_t traversability_count = input.runtime.counters.traversability;
+  const std::uint64_t teleop_cmd_count = input.runtime.counters.teleop_commands;
+  const std::uint64_t teleop_output_count = input.runtime.counters.teleop_outputs;
+  const std::uint64_t teleop_stop_count = input.runtime.counters.teleop_stops;
+  const std::uint64_t teleop_slow_count = input.runtime.counters.teleop_slows;
+  const std::uint64_t teleop_limited_count = input.runtime.counters.teleop_limited;
+  const std::uint64_t path_count = input.runtime.counters.paths;
+  const std::uint64_t plan_fail_count = input.runtime.counters.plan_failures;
+  const std::uint64_t output_count = input.runtime.counters.outputs;
+  const std::uint64_t cmd_vel_count = input.runtime.counters.cmd_vel;
+  const std::size_t live_obstacle_cells = input.live_obstacle_cells;
+  const MotionLayerStats motion_layer = input.motion_layer;
+  const std::vector<DynamicCluster> dynamic_clusters = *input.dynamic_clusters;
+  const SensorOrigin last_sensor_origin = *input.runtime.last_sensor_origin;
+  const std::size_t obstacle_points = input.obstacle_points;
+  const PlanDiagnostics plan = *input.runtime.plan;
+  const LocalDiagnostics local = *input.runtime.local;
+  const TeleopDiagnostics teleop = *input.runtime.teleop;
+  const TimingDiagnostics timing = *input.timing;
+  const ControlLoopHealthSnapshot control_loop_health = input.control_loop_health;
+  const std::vector<nav_kernel::Vec3> global_path = *input.runtime.global_path;
+  const std::vector<nav_kernel::Vec3> local_path = *input.runtime.local_path;
+  const nav_kernel::LocalPlannerDebugSnapshot local_planner_debug =
+      *input.runtime.local_planner_debug;
+  const std::vector<float> local_map_obstacle_xyzh = *input.local_map_obstacle_xyzh;
+  const TraversabilityGrid local_map_traversability = *input.runtime.local_map_traversability;
+  nav_kernel::LocalCollisionMapView local_collision_map = input.runtime.local_collision_map;
   // Native DDS maps already own immutable storage. Borrowed views must keep
   // their bytes alive after this control-thread call returns.
   if (local_collision_map.valid() && !local_collision_map.inflatedStorage) {
@@ -1085,24 +881,7 @@ void writeStatusSnapshot(
         << (local_planner_debug.splineFallback ? "true" : "false")
         << ", \"last_scan_attempt\": ";
     writeScanAttemptJson(out, local_planner_debug.scanAttempt);
-    out << ", \"last_scan_failure\": ";
-    if (local_planner_debug.lastScanFailure) {
-      const auto &failure = *local_planner_debug.lastScanFailure;
-      out << "{\"sequence\": " << failure.sequence
-          << ", \"timestamp_s\": " << failure.clock.timestampS
-          << ", \"coordinate_frame\": \"request_planning_frame\""
-          << ", \"collision_generation\": " << failure.collision.generation
-          << ", \"snapshot_file\": \"" << jsonEscape(cfg.status_file + ".scan-failure.json")
-          << "\", \"writer\": {\"submitted\": " << scan_failure_writer.submitted
-          << ", \"written\": " << scan_failure_writer.written
-          << ", \"failures\": " << scan_failure_writer.failures
-          << ", \"dropped\": " << scan_failure_writer.dropped
-          << ", \"pending\": " << (scan_failure_writer.pending ? "true" : "false")
-          << ", \"writing\": " << (scan_failure_writer.writing ? "true" : "false")
-          << "}, \"attempt\": ";
-      writeScanAttemptJson(out, failure.attempt);
-      out << '}';
-    } else out << "null";
+    out << ", \"last_scan_failure\": null";
     out << "},\n  \"local_map\": ";
     writeLocalMapJson(out, cfg, local_map_obstacle_xyzh,
                       local_map_traversability, local_collision_map, local_collision_total_points,
@@ -1133,12 +912,6 @@ void writeStatusSnapshot(
         << "    \"near_field_stop\": " << (local.near_field_stop ? "true" : "false") << ",\n"
         << "    \"reason\": \"" << jsonEscape(local.reason) << "\",\n"
         << "    \"slow_down\": " << local.slow_down << ",\n"
-        << "    \"recovery_state\": " << local.recovery_state << ",\n"
-        << "    \"recovery_action\": " << local.recovery_action << ",\n"
-        << "    \"recovery_candidate_count\": " << local.recovery_candidate_count << ",\n"
-        << "    \"recovery_verified\": " << (local.recovery_verified ? "true" : "false") << ",\n"
-        << "    \"recovery_trigger\": \"" << jsonEscape(local.recovery_trigger) << "\",\n"
-        << "    \"recovery_reason\": \"" << jsonEscape(local.recovery_reason) << "\",\n"
         << "    \"target_index\": " << local.target_index << ",\n"
         << "    \"target_distance_m\": " << local.target_distance_m << ",\n"
         << "    \"local_path_points\": " << local.local_path_points << ",\n"
@@ -1190,16 +963,7 @@ void writeStatusSnapshot(
     out << ",\n"
         << "    \"output\": ";
     writeTwistJson(out, teleop.output);
-    out << ",\n    \"last_safety_replan\": {\"count\": "
-        << teleop.last_safety_replan.count
-        << ", \"stamp_steady_s\": " << teleop.last_safety_replan.stamp_steady_s
-        << ", \"reason\": \"" << jsonEscape(teleop.last_safety_replan.reason)
-        << "\", \"candidate_cmd_vel\": ";
-    writeTwistJson(out, teleop.last_safety_replan.candidate_cmd_vel);
-    out << ", \"final_cmd_vel\": ";
-    writeTwistJson(out, teleop.last_safety_replan.final_cmd_vel);
-    out << "}\n"
-        << "  },\n"
+    out << "\n  },\n"
         << "  \"status_snapshot_writer\": {"
         << "\"submitted\": " << snapshot_diagnostics.submitted << ", "
         << "\"written\": " << snapshot_diagnostics.written << ", "

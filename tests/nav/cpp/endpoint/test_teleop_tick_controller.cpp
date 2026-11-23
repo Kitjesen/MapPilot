@@ -23,12 +23,10 @@ using lingtu::nav::endpoint::FinalInput;
 using lingtu::nav::endpoint::FinalMode;
 using lingtu::nav::endpoint::InputGateState;
 using lingtu::nav::endpoint::TeleopDiagnostics;
-using lingtu::nav::endpoint::TeleopTickActions;
-using lingtu::nav::endpoint::TeleopTickController;
-using lingtu::nav::endpoint::TeleopTickInput;
-using lingtu::nav::endpoint::PlanView;
+using lingtu::nav::endpoint::TeleopActions;
+using lingtu::nav::endpoint::TeleopTick;
+using lingtu::nav::endpoint::TeleopInput;
 using lingtu::nav::endpoint::TimingDiagnostics;
-using lingtu::nav::endpoint::TraversabilityGrid;
 
 void require(bool condition, const char *message) {
   if (!condition) {
@@ -42,20 +40,15 @@ struct Fixture {
   std::optional<nav_kernel::Pose> map_body{nav_kernel::Pose{}};
   InputGateState gate;
   nav_kernel::Twist request{0.2, 0.0, 0.0};
-  std::vector<float> obstacles;
-  TraversabilityGrid traversability;
   TeleopDiagnostics previous;
   TimingDiagnostics timing;
-  PlanView planner_inputs;
   lingtu::nav::navigation::ExecutionOutput planner_output;
   std::vector<double> ages{0.1};
   std::size_t age_index{0};
   std::vector<double> now_values{10.0};
   std::size_t now_index{0};
-  int compute_calls{0};
   int planner_calls{0};
   int pause_calls{0};
-  int replan_calls{0};
   int stop_calls{0};
   int now_calls{0};
   int shape_calls{0};
@@ -74,7 +67,7 @@ struct Fixture {
   bool shape_from_mock_state{false};
   bool shape_valid{true};
   bool commit_succeeds{true};
-  TeleopTickActions actions;
+  TeleopActions actions;
   FinalActions final_actions;
   std::optional<FinalControl> final_control;
 
@@ -91,18 +84,12 @@ struct Fixture {
       const auto index = std::min(now_index++, now_values.size() - 1);
       return now_values[index];
     };
-    actions.read_plan = [&](double, TimingDiagnostics &) {
-      ++compute_calls;
-      return planner_inputs;
-    };
     actions.tick_teleop_intent = [&](const nav_kernel::Pose &, const nav_kernel::Twist &,
-                                     const float *, int, double,
-                                     lingtu::nav::navigation::TraversabilityGridView) {
+                                     double) {
       ++planner_calls;
       return planner_output;
     };
     actions.pause_linear_motion = [&] { ++pause_calls; };
-    actions.replan_motion = [&] { ++replan_calls; };
     actions.stop_linear_motion = [&] { ++stop_calls; };
     final_actions.command_safety = [&](const CommandSafetyConfig &config,
                                        const nav_kernel::Twist &command) {
@@ -140,10 +127,10 @@ struct Fixture {
     return *final_control;
   }
 
-  TeleopTickInput input(bool path_active = false, bool request_present = true) {
+  TeleopInput input(bool path_active = false, bool request_present = true) {
     return {
-        config,    safety,         map_body, gate,     request_present ? &request : nullptr, path_active,
-        obstacles, traversability, 9.5,      previous, timing,
+        config,   safety, map_body, gate, request_present ? &request : nullptr, path_active,
+        previous, timing,
     };
   }
 };
@@ -153,7 +140,7 @@ void testIdleTeleopPublishesAZeroHeartbeatForLateJoiningDriver() {
   fixture.config.control_mode = ControlMode::TeleopAvoid;
   fixture.config.publish_cmd_vel = true;
   fixture.previous.output = {0.2, 0.1, 0.3};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input(false, false));
 
@@ -168,7 +155,7 @@ void testIdleTeleopPublishesAZeroHeartbeatForLateJoiningDriver() {
           "idle diagnostics must not retain a previous nonzero output");
   require(result.delta.cmd_vel_count == 1 && result.delta.teleop_output_count == 0,
           "idle heartbeat must count only the final command publication");
-  require(fixture.compute_calls == 0 && fixture.planner_calls == 0 && fixture.stop_calls == 0,
+  require(fixture.planner_calls == 0 && fixture.stop_calls == 0,
           "idle heartbeat must not enter local planning");
 }
 
@@ -176,7 +163,7 @@ void testIdleAutonomyDoesNotPublishTeleopHeartbeat() {
   Fixture fixture;
   fixture.config.control_mode = ControlMode::Autonomy;
   fixture.config.publish_cmd_vel = true;
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input(false, false));
 
@@ -190,7 +177,7 @@ void testBlockedGatePausesPlannerWithoutCancellingIntent() {
   fixture.config.publish_cmd_vel = true;
   fixture.gate.ready = false;
   fixture.gate.reason = "input_cloud_stale";
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -209,8 +196,8 @@ void testBlockedGatePausesPlannerWithoutCancellingIntent() {
   require(result.delta.cmd_vel_count == 1 && result.delta.teleop_output_count == 1 &&
               result.delta.teleop_stop_count == 1 && result.delta.teleop_limited_count == 1,
           "blocked counters must match endpoint behavior");
-  require(fixture.pause_calls == 1 && fixture.replan_calls == 0 && fixture.stop_calls == 0 &&
-              fixture.compute_calls == 0 && fixture.planner_calls == 0,
+  require(fixture.pause_calls == 1 && fixture.stop_calls == 0 &&
+              fixture.planner_calls == 0,
           "a transient input outage must pause output without cancelling the teleop target");
   require(fixture.velocity_stop_calls == 1 &&
               fixture.velocity_stop_reason == "input_cloud_stale",
@@ -233,7 +220,7 @@ void testDirectCommandIsAcceptedOrLimitedWithoutPlannerSideEffects() {
     fixture.config.publish_cmd_vel = true;
     fixture.safety.max_speed_mps = 0.4;
     fixture.request.vx = sample.first;
-    TeleopTickController controller(fixture.actions, fixture.control());
+    TeleopTick controller(fixture.actions, fixture.control());
 
     const auto result = controller.tick(fixture.input());
 
@@ -249,7 +236,7 @@ void testDirectCommandIsAcceptedOrLimitedWithoutPlannerSideEffects() {
     require(result.delta.cmd_vel_count == 1 && result.delta.teleop_output_count == 1 &&
                 result.delta.teleop_limited_count == (sample.second ? 1U : 0U),
             "direct command counter mismatch");
-    require(fixture.compute_calls == 0 && fixture.planner_calls == 0 && fixture.stop_calls == 0,
+    require(fixture.planner_calls == 0 && fixture.stop_calls == 0,
             "direct command must not enter or stop an unused planner");
     require(fixture.age_index == 1 && fixture.safety_calls == 1,
             "direct command must sample publish age once and run final safety once");
@@ -264,7 +251,7 @@ void testDirectCommandMeasuresFinalControlWithoutInventingPlannerTime() {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     return safety(config,command);
   };
-  TeleopTickController controller(fixture.actions,fixture.control());
+  TeleopTick controller(fixture.actions,fixture.control());
   const auto result=controller.tick(fixture.input());
   require(result.timing.final_control_ms>=5,
           "direct commands must retain final-control latency independently of planning");
@@ -277,7 +264,7 @@ void testExpiredOperatorSampleStopsAfterPlanning() {
   fixture.config.publish_cmd_vel = true;
   fixture.config.teleop_cmd_max_age_s = 0.35;
   fixture.ages = {0.5};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -304,7 +291,7 @@ void testTransportAgeSurvivesAdmissionAndExpiresOnSteadyTime() {
   Fixture fixture;
   fixture.config.publish_cmd_vel = true;
   fixture.actions.teleop_receive_age_s = [&] { return freshness.age(now); };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
   auto input = fixture.input();
   input.sample_freshness_budget_s = freshness.budget_s;
   const auto fresh = controller.tick(input);
@@ -331,7 +318,7 @@ void testShortSampleBudgetIsRecheckedAfterPlanning() {
     fixture.planner_output.path_found = true;
     fixture.planner_output.cmd_vel = {0.2, 0.0, 0.0};
     fixture.planner_output.local_path_map = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}};
-    TeleopTickController controller(fixture.actions, fixture.control());
+    TeleopTick controller(fixture.actions, fixture.control());
     auto input = fixture.input();
     input.sample_freshness_budget_s = 0.10;
     const auto result = controller.tick(input);
@@ -347,7 +334,6 @@ void testAssistedPathReturnsPlannerArtifactsAndFinalSafetyIntent() {
   Fixture fixture;
   fixture.config.teleop_local_planner = true;
   fixture.config.publish_cmd_vel = true;
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "teleop_assisted";
@@ -369,11 +355,11 @@ void testAssistedPathReturnsPlannerArtifactsAndFinalSafetyIntent() {
       {0.0, 0.0, 0.0},
       {1.0, 0.0, 0.0},
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
-  require(fixture.compute_calls == 1 && fixture.planner_calls == 1 && fixture.stop_calls == 0,
+  require(fixture.planner_calls == 1 && fixture.stop_calls == 0,
           "assisted path action sequence mismatch");
   require(result.local.has_value() && result.local->path_found,
           "assisted local diagnostics missing");
@@ -405,8 +391,7 @@ void testAssistedDiagonalSurvivesAdmissionAndFinalCommand() {
   fixture.request = {1.0, 1.0, 0.0};
   fixture.actions.tick_teleop_intent =
       [&](const nav_kernel::Pose &, const nav_kernel::Twist &request,
-          const float *, int, double,
-          lingtu::nav::navigation::TraversabilityGridView) {
+          double) {
         ++fixture.planner_calls;
         require(request.vx == 1.0 && request.vy == 1.0,
                 "admission must pass both full axes into local planning");
@@ -417,7 +402,7 @@ void testAssistedDiagonalSurvivesAdmissionAndFinalCommand() {
         output.local_path_map = {{0.0, 0.0, 0.0}, {1.0, 1.0, 0.0}};
         return output;
       };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
   const auto result = controller.tick(fixture.input());
   require(fixture.planner_calls == 1 && result.publish.cmd_vel &&
               result.publish.command.vx == 1.0 && result.publish.command.vy == 1.0 &&
@@ -441,7 +426,7 @@ void testTakeoverUsesOperatorLimits() {
   fixture.safety.max_vx_mps = 1.2;
   fixture.safety.max_vy_mps = 1.0;
   fixture.request = {1.2, 0, 0};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
   const auto result = controller.tick(fixture.input());
   require(result.publish.cmd_vel && result.publish.command.vx == 0.4 &&
               fixture.committed_command.vx == 0.4,
@@ -458,8 +443,7 @@ void testManualModeBypassesUnavailablePlanningInputs() {
     fixture.gate.ready = false;
     fixture.gate.reason = reason;
     fixture.map_body.reset();
-    fixture.obstacles = {0.10F, 0.0F, 0.30F, 0.30F};
-    TeleopTickController controller(fixture.actions, fixture.control());
+    TeleopTick controller(fixture.actions, fixture.control());
     auto input = fixture.input();
     input.manual_mode = true;
 
@@ -471,7 +455,7 @@ void testManualModeBypassesUnavailablePlanningInputs() {
             "manual mode must allow a bounded nonzero command without planning inputs");
     require(result.teleop.manual_mode && result.teleop.reason == "manual_mode",
             "manual mode must be explicit in native diagnostics");
-    require(fixture.compute_calls == 0 && fixture.planner_calls == 0,
+    require(fixture.planner_calls == 0,
             "manual mode must not enter the local planner");
 
 
@@ -490,7 +474,7 @@ void testManualModeDoesNotBypassInvalidClock() {
   fixture.config.publish_cmd_vel = true;
   fixture.gate.ready = false;
   fixture.gate.reason = "input_clock_invalid";
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
   auto input = fixture.input();
   input.manual_mode = true;
 
@@ -509,8 +493,6 @@ void testCmuDetourPublishesTranslationAndYawWithoutRecovery() {
   Fixture fixture;
   fixture.config.teleop_local_planner = true;
   fixture.config.publish_cmd_vel = true;
-  fixture.obstacles = {0.20F, 0.0F, 0.30F, 0.30F};
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "teleop_assist_control_ready";
@@ -521,7 +503,7 @@ void testCmuDetourPublishesTranslationAndYawWithoutRecovery() {
       {0.5, -0.25, 0.0},
       {1.0, -0.5, 0.0},
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -533,51 +515,11 @@ void testCmuDetourPublishesTranslationAndYawWithoutRecovery() {
   require(!result.teleop.stopped &&
               result.teleop.reason == "teleop_assist_control_ready",
           "normal CMU detour must remain a path-following state");
-  require(result.local.has_value() && result.local->path_found &&
-              result.local->recovery_state == 0 &&
-              result.local->recovery_action ==
-                  static_cast<int>(nav_kernel::RecoveryAction::None),
-          "CMU detour must not be reported as Recovery");
-  require(fixture.pause_calls == 0 && fixture.replan_calls == 0 &&
+  require(result.local.has_value() && result.local->path_found,
+          "CMU detour must remain a path-following state");
+  require(fixture.pause_calls == 0 &&
               fixture.stop_calls == 0,
           "a safe selected CMU path must not trigger endpoint recovery side effects");
-}
-
-void testVerifiedTeleopRotationPublishesWithoutPath() {
-  Fixture fixture;
-  fixture.config.teleop_local_planner = true;
-  fixture.config.publish_cmd_vel = true;
-  fixture.obstacles = {0.20F, 0.0F, 0.30F, 0.30F};
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
-  fixture.planner_output.active = true;
-  fixture.planner_output.path_found = false;
-  fixture.planner_output.near_field_stop = true;
-  fixture.planner_output.reason = "recovery_rotation_active";
-  fixture.planner_output.recovery_state = 1;
-  fixture.planner_output.recovery_action =
-      static_cast<int>(nav_kernel::RecoveryAction::Rotate);
-  fixture.planner_output.recovery_verified = true;
-  fixture.planner_output.recovery_reason = "recovery_rotation_active";
-  fixture.planner_output.cmd_vel = {0.0, 0.0, 0.25};
-  TeleopTickController controller(fixture.actions, fixture.control());
-
-  const auto result = controller.tick(fixture.input());
-
-  require(result.publish.cmd_vel && result.publish.command.vx == 0.0 &&
-              result.publish.command.vy == 0.0 &&
-              std::abs(result.publish.command.wz - 0.25) < 1e-9,
-          "a verified rotate-first recovery must reach the final command boundary");
-  require(!result.teleop.stopped &&
-              result.teleop.reason == "recovery_rotation_active",
-          "verified rotation must not be downgraded to a no-path stop");
-  require(result.local.has_value() && result.local->recovery_state == 1 &&
-              result.local->recovery_action ==
-                  static_cast<int>(nav_kernel::RecoveryAction::Rotate) &&
-              result.local->recovery_verified,
-          "teleop diagnostics must expose the active verified rotation");
-  require(fixture.replan_calls == 0 && fixture.pause_calls == 0 &&
-              fixture.stop_calls == 0,
-          "an accepted rotation must not reset or cancel its yaw target");
 }
 
 void testPlannerSlowdownIsNotAppliedTwice() {
@@ -585,8 +527,6 @@ void testPlannerSlowdownIsNotAppliedTwice() {
   fixture.config.teleop_local_planner = true;
   fixture.config.publish_cmd_vel = true;
   fixture.request = {0.20, 0.0, 0.0};
-  fixture.obstacles = {0.90F, 0.0F, 0.30F, 0.30F};
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "teleop_assist_detour";
@@ -597,7 +537,7 @@ void testPlannerSlowdownIsNotAppliedTwice() {
       {0.6, 0.0, 0.0},
       {1.2, 0.0, 0.0},
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -618,15 +558,6 @@ void testPlannerTerrainSlowdownDoesNotResetSmootherRamp() {
   fixture.safety.max_speed_mps = 0.5;
   fixture.safety.min_motion_speed_mps = 0.03;
   fixture.request = {0.50, 0.0, 0.0};
-  fixture.override_shaped_command = true;
-  fixture.shaped_command = {0.05, 0.0, 0.0};
-  fixture.traversability.rows = 80;
-  fixture.traversability.cols = 80;
-  fixture.traversability.resolution = 0.2;
-  fixture.traversability.origin_x = -8.0;
-  fixture.traversability.origin_y = -8.0;
-  fixture.traversability.values.assign(80U * 80U, 44.0F);
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "terrain_slow";
@@ -637,7 +568,7 @@ void testPlannerTerrainSlowdownDoesNotResetSmootherRamp() {
       {1.0, 0.0, 0.0},
       {2.0, 0.0, 0.0},
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -645,48 +576,10 @@ void testPlannerTerrainSlowdownDoesNotResetSmootherRamp() {
           "soft terrain must not turn a valid assisted ramp into a hard stop");
   require(result.teleop.reason == "terrain_slow",
           "the planner terrain reason must reach teleop diagnostics");
-  require(std::abs(result.publish.command.vx - 0.05) < 1e-9,
-          "the smoother ramp already below the safety cap must pass unchanged");
-  require(fixture.velocity_stop_calls == 0 && fixture.commit_calls == 1,
-          "a valid composed ramp must advance instead of resetting smoother state");
-}
-
-void testVerifiedRecoveryTranslationFlagIsScopedToTranslation() {
-  Fixture fixture;
-  fixture.config.teleop_local_planner = true;
-  fixture.config.publish_cmd_vel = true;
-  fixture.planner_output.active = true;
-  fixture.planner_output.path_found = true;
-  fixture.planner_output.local_path_map = {{0.0, 0.0, 0.0}, {0.35, 0.0, 0.0}};
-  fixture.planner_output.cmd_vel = {0.1, 0.0, 0.0};
-  std::vector<bool> verified_translation_flags;
-  fixture.final_actions.command_safety = [&](const CommandSafetyConfig &config,
-                                             const nav_kernel::Twist &command) {
-    verified_translation_flags.push_back(config.verified_recovery_translation);
-    return lingtu::nav::endpoint::evaluateCommandSafety(config, command);
-  };
-  TeleopTickController controller(fixture.actions, fixture.control());
-
-  fixture.planner_output.recovery_verified = true;
-  fixture.planner_output.recovery_action =
-      static_cast<int>(nav_kernel::RecoveryAction::Translate);
-  const auto departure = controller.tick(fixture.input());
-  require(!departure.teleop.stopped && departure.publish.command.vx > 0.0,
-          "verified departure translation must reach final safety");
-
-  fixture.planner_output.recovery_action =
-      static_cast<int>(nav_kernel::RecoveryAction::Rotate);
-  controller.tick(fixture.input());
-  fixture.planner_output.recovery_verified = false;
-  fixture.planner_output.recovery_action =
-      static_cast<int>(nav_kernel::RecoveryAction::None);
-  controller.tick(fixture.input());
-
-  require(verified_translation_flags.size() == 3 &&
-              verified_translation_flags[0] &&
-              !verified_translation_flags[1] &&
-              !verified_translation_flags[2],
-          "final safety must receive the departure exception only for verified translation");
+  require(std::abs(result.publish.command.vx - 0.125) < 1e-9,
+          "assisted planner output below the safety cap must pass through kTeleopPath directly");
+  require(fixture.shape_calls == 0 && fixture.velocity_stop_calls == 0 && fixture.commit_calls == 1,
+          "kTeleopPath must skip VelocitySmoother shaping and commit the planner output");
 }
 
 void testPlannerRampBelowOperatorDeadbandKeepsAdvancing() {
@@ -695,7 +588,6 @@ void testPlannerRampBelowOperatorDeadbandKeepsAdvancing() {
   fixture.config.publish_cmd_vel = true;
   fixture.safety.min_motion_speed_mps = 0.03;
   fixture.request = {0.50, 0.50, 0.0};
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "teleop_assist_spline_ready";
@@ -704,7 +596,7 @@ void testPlannerRampBelowOperatorDeadbandKeepsAdvancing() {
       {0.0, 0.0, 0.0},
       {1.0, 1.0, 0.0},
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -713,8 +605,8 @@ void testPlannerRampBelowOperatorDeadbandKeepsAdvancing() {
   require(std::abs(result.publish.command.vx - 0.02) < 1e-9 &&
               std::abs(result.publish.command.vy - 0.01) < 1e-9,
           "the follower ramp must reach the command boundary unchanged");
-  require(fixture.replan_calls == 0 && fixture.velocity_stop_calls == 0,
-          "a valid follower ramp must keep its planner and acceleration state");
+  require(fixture.shape_calls == 0 && fixture.velocity_stop_calls == 0,
+          "a valid follower ramp must keep its acceleration state");
 }
 
 void testPlannerTerrainScalePassesThroughUnchanged() {
@@ -723,19 +615,6 @@ void testPlannerTerrainScalePassesThroughUnchanged() {
   fixture.config.publish_cmd_vel = true;
   fixture.safety.max_speed_mps = 0.5;
   fixture.request = {0.50, 0.0, 0.0};
-  fixture.override_shaped_command = true;
-  fixture.shaped_command = {0.41875, 0.0, 0.0};
-  fixture.traversability.rows = 80;
-  fixture.traversability.cols = 80;
-  fixture.traversability.resolution = 0.2;
-  fixture.traversability.origin_x = -8.0;
-  fixture.traversability.origin_y = -8.0;
-  fixture.traversability.values.assign(80U * 80U, 50.0F);
-  fixture.planner_inputs.traversability = {
-      fixture.traversability.values.data(), fixture.traversability.rows,
-      fixture.traversability.cols, fixture.traversability.resolution,
-      fixture.traversability.origin_x, fixture.traversability.origin_y, 1,
-  };
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "terrain_slow";
@@ -746,33 +625,32 @@ void testPlannerTerrainScalePassesThroughUnchanged() {
       {1.0, 0.0, 0.0},
       {2.0, 0.0, 0.0},
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
   require(!result.teleop.stopped && result.teleop.slowed,
           "soft terrain must remain a continuous slowdown");
-  require(std::abs(result.publish.command.vx - 0.41875) < 1e-9,
-          "assisted control must keep the measured soft-risk scale instead of the worst case");
+  require(fixture.shape_calls == 0 && std::abs(result.publish.command.vx - 0.41875) < 1e-9,
+          "assisted control must keep the measured soft-risk scale without smoother attenuation");
 }
 
 void testAssistedNoPathFailsClosedWithoutResettingPlanner() {
   Fixture fixture;
   fixture.config.teleop_local_planner = true;
   fixture.config.publish_cmd_vel = true;
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = false;
   fixture.planner_output.reason.clear();
   fixture.planner_output.tracking.active = true;
   fixture.planner_output.tracking.trajectoryId = 47;
   fixture.planner_output.tracking.executionTimeS = 1.25;
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
-  require(fixture.compute_calls == 1 && fixture.planner_calls == 1 &&
-              fixture.replan_calls == 0 && fixture.pause_calls == 1 && fixture.stop_calls == 0,
+  require(fixture.planner_calls == 1 &&
+              fixture.pause_calls == 1 && fixture.stop_calls == 0,
           "no-path assist must pause execution without cancelling the planner's work");
   require(result.teleop.stopped && result.teleop.limited &&
               result.teleop.reason == "teleop_assist_no_path",
@@ -803,7 +681,6 @@ void testPendingAssistedPlanCanBecomeReadyAcrossTicks() {
   nav_kernel::LocalPlanner planner(planner_params);
   require(planner.configure(), "native SCAN planner must configure without external resources");
   lingtu::nav::navigation::ExecutorConfig executor_config;
-  executor_config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
   lingtu::nav::navigation::Executor executor(executor_config, std::move(planner));
   const auto started = std::chrono::steady_clock::now();
   fixture.actions.steady_now_s = [&] {
@@ -811,26 +688,20 @@ void testPendingAssistedPlanCanBecomeReadyAcrossTicks() {
   };
   fixture.actions.tick_teleop_intent = [&](const nav_kernel::Pose &pose,
                                           const nav_kernel::Twist &intent,
-                                          const float *obstacles, int count, double now_s,
-                                          lingtu::nav::navigation::TraversabilityGridView traversability) {
+                                          double now_s) {
     ++fixture.planner_calls;
     return executor.tick(lingtu::nav::navigation::ExecutionInput{
-        lingtu::nav::navigation::ExecutionMode::MotionIntent, pose, pose, {},
-        obstacles, count, now_s, traversability, {}, intent});
+        lingtu::nav::navigation::ExecutionMode::MotionIntent, pose, now_s, {}, intent});
   };
   fixture.actions.pause_linear_motion = [&] {
     ++fixture.pause_calls;
     executor.pauseLinearMotion();
   };
-  fixture.actions.replan_motion = [&] {
-    ++fixture.replan_calls;
-    executor.replanTeleop();
-  };
   fixture.actions.stop_linear_motion = [&] {
     ++fixture.stop_calls;
     executor.stopLinearMotion();
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   int pending_ticks = 0;
   bool ready = false;
@@ -851,8 +722,7 @@ void testPendingAssistedPlanCanBecomeReadyAcrossTicks() {
 
   require(ready && pending_ticks > 0,
           "native SCAN initialization must produce its first spline after pending ticks");
-  require(fixture.pause_calls == pending_ticks &&
-              fixture.replan_calls == 0 && fixture.stop_calls == 0,
+  require(fixture.pause_calls == pending_ticks && fixture.stop_calls == 0,
           "pending ticks must let planner initialization continue to its first result");
 }
 
@@ -867,34 +737,39 @@ void testAssistedShapedZeroPausesWithoutRestartingPlanner() {
   fixture.planner_output.tracking.active = true;
   fixture.planner_output.tracking.trajectoryId = 47;
   fixture.planner_output.tracking.executionTimeS = 1.25;
-  fixture.override_shaped_command = true;
-  fixture.shaped_command = {};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  nav_kernel::Twist safety_cmd{};
+  fixture.final_actions.command_safety = [&](const CommandSafetyConfig &,
+                                            const nav_kernel::Twist &) {
+    lingtu::nav::endpoint::CommandSafetyDecision decision;
+    decision.should_publish = true;
+    decision.cmd = safety_cmd;
+    decision.reason = "accepted";
+    return decision;
+  };
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
   require(!result.teleop.stopped && result.publish.command.vx == 0.0 &&
-              fixture.pause_calls == 1 && fixture.replan_calls == 0 && fixture.stop_calls == 0,
-          "a valid shaped zero must pause execution without restarting asynchronous planning");
+              fixture.shape_calls == 0 && fixture.pause_calls == 1 && fixture.stop_calls == 0,
+          "linear suppression at final safety must pause execution without restarting planning");
   require(result.local && result.local->tracking.executionFrozen &&
               result.local->tracking.trajectoryId == 47 &&
               result.local->tracking.executionTimeS == 1.25,
-          "shaped zero must freeze the current trajectory while retaining its progress");
+          "linear suppression must freeze the current trajectory while retaining its progress");
 
-  fixture.shaped_command.wz = 0.2;
+  safety_cmd.wz = 0.2;
   const auto turning = controller.tick(fixture.input());
   require(turning.publish.command.vx == 0.0 && turning.publish.command.wz == 0.2 &&
-              fixture.pause_calls == 2 && fixture.replan_calls == 0 &&
+              fixture.pause_calls == 2 &&
               turning.local && turning.local->tracking.executionFrozen,
-          "a shaped rotation must retain allowed yaw while pausing linear trajectory execution");
+          "a rotation-only safety command must retain yaw while pausing linear trajectory execution");
 }
 
 void testPlannerAcceptedPathIsNotVetoedByDuplicateFinalSweep() {
   Fixture fixture;
   fixture.config.teleop_local_planner = true;
   fixture.config.publish_cmd_vel = true;
-  fixture.obstacles = {0.40F, 0.0F, 0.30F, 0.30F};
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "teleop_assist_control_ready";
@@ -903,7 +778,7 @@ void testPlannerAcceptedPathIsNotVetoedByDuplicateFinalSweep() {
       {0.0, 0.0, 0.0},
       {1.0, 0.0, 0.0},
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -911,8 +786,8 @@ void testPlannerAcceptedPathIsNotVetoedByDuplicateFinalSweep() {
           "an accepted planner path must not be rejected by a second collision sweep");
   require(std::abs(result.publish.command.vx - 0.20) < 1e-9,
           "the planner-approved command must reach the final command boundary");
-  require(fixture.replan_calls == 0 && fixture.pause_calls == 0 && fixture.stop_calls == 0,
-          "the final command boundary must not replan a planner-approved path");
+  require(fixture.pause_calls == 0 && fixture.stop_calls == 0,
+          "the final command boundary must not pause or stop a planner-approved path");
 }
 
 void testActiveAutonomyPathSuppressesTeleopPublishing() {
@@ -920,7 +795,7 @@ void testActiveAutonomyPathSuppressesTeleopPublishing() {
   fixture.previous.stopped = true;
   fixture.previous.limited = true;
   fixture.previous.output = {0.1, 0.2, 0.3};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input(true));
 
@@ -932,7 +807,7 @@ void testActiveAutonomyPathSuppressesTeleopPublishing() {
           "auto-active must preserve fields the endpoint did not overwrite");
   require(!result.publish.cmd_vel && !result.publish.local_path && !result.publish.waypoint,
           "auto-active branch must return no publish intents");
-  require(fixture.compute_calls == 0 && fixture.planner_calls == 0 && fixture.stop_calls == 0,
+  require(fixture.planner_calls == 0 && fixture.stop_calls == 0,
           "auto-active branch must not touch teleop planner state");
 }
 
@@ -942,7 +817,6 @@ void testAssistedPublishTimeStaleUpdatesLocalFinalSafety() {
   fixture.config.publish_cmd_vel = true;
   fixture.config.teleop_cmd_max_age_s = 0.35;
   fixture.ages = {0.5};
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "teleop_assisted";
@@ -954,7 +828,7 @@ void testAssistedPublishTimeStaleUpdatesLocalFinalSafety() {
       {0.0, 0.0, 0.0},
       {1.0, 0.0, 0.0},
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -995,14 +869,12 @@ void testAssistedRotationPausePreservesTrackingProgress() {
     decision.cmd.wz = 0.2;
     return decision;
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
-  require(fixture.pause_calls == 1 && fixture.replan_calls == 0 && fixture.stop_calls == 0,
+  require(fixture.pause_calls == 1 && fixture.stop_calls == 0,
           "a rotation-only final command must pause the existing trajectory");
-  require(result.teleop.last_safety_replan.count == 0,
-          "a rotation-only pause must not be reported as a safety replan");
   require(result.local && result.local->tracking.active &&
               result.local->tracking.executionFrozen &&
               result.local->tracking.trajectoryId == 47 &&
@@ -1010,7 +882,7 @@ void testAssistedRotationPausePreservesTrackingProgress() {
           "external pause must freeze diagnostics while preserving trajectory progress");
 }
 
-void testSafetyReplanEvidenceSurvivesReadyPendingAndInitializationFailure() {
+void testAssistedFinalSafetyStopPausesLinearMotion() {
   Fixture fixture;
   fixture.config.teleop_local_planner = true;
   fixture.config.publish_cmd_vel = true;
@@ -1019,7 +891,9 @@ void testSafetyReplanEvidenceSurvivesReadyPendingAndInitializationFailure() {
   fixture.planner_output.cmd_vel = {0.25, -0.1, 0.2};
   fixture.planner_output.local_path_map = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}};
   fixture.planner_output.reason = "teleop_assist_spline_ready";
-  fixture.now_values = {10.0, 10.01, 10.02, 10.03, 10.04};
+  fixture.planner_output.tracking.active = true;
+  fixture.planner_output.tracking.trajectoryId = 47;
+  fixture.planner_output.tracking.executionTimeS = 1.25;
   bool safety_blocked = true;
   fixture.final_actions.command_safety = [&](const CommandSafetyConfig &config,
                                             const nav_kernel::Twist &command) {
@@ -1028,87 +902,29 @@ void testSafetyReplanEvidenceSurvivesReadyPendingAndInitializationFailure() {
     lingtu::nav::endpoint::CommandSafetyDecision decision;
     decision.should_publish = true;
     decision.stopped = true;
+    decision.limited = true;
     decision.reason = "brake_blocked";
     return decision;
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto stopped = controller.tick(fixture.input());
-  const auto &first = stopped.teleop.last_safety_replan;
-  require(first.count == 1 && first.stamp_steady_s == 10.0 &&
-              first.reason == "brake_blocked",
-          "the first final-safety replan must retain its reason, sequence and tick time");
-  require(first.candidate_cmd_vel.vx == 0.25 && first.candidate_cmd_vel.vy == -0.1 &&
-              first.candidate_cmd_vel.wz == 0.2 && first.final_cmd_vel.vx == 0.0 &&
-              first.final_cmd_vel.vy == 0.0 && first.final_cmd_vel.wz == 0.0,
-          "safety replan evidence must pair the planner candidate with the applied stop");
-  require(stopped.teleop.stopped && fixture.replan_calls == 1 &&
-              fixture.pause_calls == 0 && fixture.stop_calls == 0 &&
-              fixture.velocity_stop_calls == 1,
-          "recording a safety replan must preserve the existing reset and zero-output actions");
+  require(stopped.teleop.stopped && stopped.teleop.reason == "brake_blocked",
+          "final safety stop must report stopped with its reason");
+  require(stopped.publish.command.vx == 0.0 && stopped.publish.command.vy == 0.0 &&
+              stopped.publish.command.wz == 0.0,
+          "final safety stop must output zero velocity");
+  require(fixture.pause_calls == 1 && fixture.stop_calls == 0 &&
+              fixture.velocity_stop_calls == 1 &&
+              stopped.local && stopped.local->near_field_stop &&
+              stopped.local->final_safety_stopped && stopped.local->tracking.executionFrozen,
+          "final safety stop on kTeleopPath must pause linear motion and freeze tracking");
 
   safety_blocked = false;
   const auto ready = controller.tick(fixture.input());
   require(!ready.teleop.stopped && ready.publish.command.vx != 0.0 &&
-              ready.teleop.last_safety_replan.count == 1 &&
-              ready.teleop.last_safety_replan.stamp_steady_s == 10.0 &&
-              ready.teleop.last_safety_replan.reason == first.reason,
-          "a subsequent ready tick must not erase the earlier safety-stop cause");
-
-  fixture.planner_output.path_found = false;
-  fixture.planner_output.local_path_map.clear();
-  for (const char *reason : {"local_intent_pending", "aegis_init_failed"}) {
-    fixture.planner_output.reason = reason;
-    const auto waiting = controller.tick(fixture.input());
-    const auto &retained = waiting.teleop.last_safety_replan;
-    require(waiting.teleop.stopped && waiting.teleop.reason == reason &&
-                retained.count == 1 && retained.stamp_steady_s == 10.0 &&
-                retained.reason == first.reason && retained.candidate_cmd_vel.vx == 0.25 &&
-                retained.candidate_cmd_vel.vy == -0.1 &&
-                retained.candidate_cmd_vel.wz == 0.2 && retained.final_cmd_vel.vx == 0.0 &&
-                retained.final_cmd_vel.vy == 0.0 && retained.final_cmd_vel.wz == 0.0,
-            "later pending or initialization failure must preserve the first safety replan");
-  }
-  require(fixture.replan_calls == 1 && fixture.pause_calls == 2 && fixture.stop_calls == 0,
-          "waiting for a replacement plan must not repeat the safety reset or event");
-
-  safety_blocked = true;
-  fixture.planner_output.path_found = true;
-  fixture.planner_output.local_path_map = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}};
-  fixture.planner_output.cmd_vel = {0.1, 0.2, -0.3};
-  const auto stopped_again = controller.tick(fixture.input());
-  require(stopped_again.teleop.last_safety_replan.count == 2 &&
-              stopped_again.teleop.last_safety_replan.stamp_steady_s == 10.04 &&
-              stopped_again.teleop.last_safety_replan.candidate_cmd_vel.vx == 0.1 &&
-              stopped_again.teleop.last_safety_replan.candidate_cmd_vel.vy == 0.2 &&
-              stopped_again.teleop.last_safety_replan.candidate_cmd_vel.wz == -0.3 &&
-              fixture.replan_calls == 2,
-          "a new actual safety replan must advance the event and update its candidate");
-
-  fixture.config.control_mode = ControlMode::TeleopAvoid;
-  const auto idle = controller.tick(fixture.input(false, false));
-  require(idle.teleop.reason == "idle" && idle.teleop.last_safety_replan.count == 2 &&
-              idle.teleop.last_safety_replan.stamp_steady_s == 10.04,
-          "idle heartbeats must preserve safety evidence for slower status sampling");
-}
-
-void testOrdinaryPendingDoesNotInventSafetyReplanEvidence() {
-  Fixture fixture;
-  fixture.config.teleop_local_planner = true;
-  fixture.config.publish_cmd_vel = true;
-  fixture.planner_output.active = true;
-  fixture.planner_output.reason = "local_intent_pending";
-  TeleopTickController controller(fixture.actions, fixture.control());
-
-  for (int tick = 0; tick < 3; ++tick) {
-    const auto result = controller.tick(fixture.input());
-    require(result.teleop.stopped && result.teleop.reason == "local_intent_pending" &&
-                result.teleop.last_safety_replan.count == 0 &&
-                result.teleop.last_safety_replan.reason.empty(),
-            "ordinary pending must not be mislabeled as an earlier final-safety rejection");
-  }
-  require(fixture.replan_calls == 0 && fixture.stop_calls == 0 && fixture.pause_calls == 3,
-          "ordinary pending must only pause the existing planner work");
+              ready.local && !ready.local->tracking.executionFrozen,
+          "assisted teleop must resume cleanly once final safety clears");
 }
 
 void testDirectSafetyEvaluatesShapedCommandAndCommitsAppliedValue() {
@@ -1118,7 +934,7 @@ void testDirectSafetyEvaluatesShapedCommandAndCommitsAppliedValue() {
   fixture.request = {0.6, 0.0, 0.0};
   fixture.override_shaped_command = true;
   fixture.shaped_command = {0.18, 0.0, 0.0};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -1136,33 +952,30 @@ void testAssistedSafetyEvaluatesShapedPlannerCommand() {
   Fixture fixture;
   fixture.config.teleop_local_planner = true;
   fixture.config.publish_cmd_vel = true;
-  fixture.planner_inputs.obstacles = &fixture.obstacles;
   fixture.planner_output.active = true;
   fixture.planner_output.path_found = true;
   fixture.planner_output.reason = "teleop_assisted";
   fixture.planner_output.cmd_vel = {0.3, 0.0, 0.0};
   fixture.planner_output.local_path_map = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}};
-  fixture.override_shaped_command = true;
-  fixture.shaped_command = {0.12, 0.0, 0.0};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
-  require(fixture.shape_calls == 1 && fixture.shape_input.vx == 0.3,
-          "assisted flow must shape the planner command");
-  require(result.publish.command.vx == 0.12 && result.local->cmd_vel.vx == 0.12,
+  require(fixture.shape_calls == 0 && fixture.safety_calls == 1,
+          "assisted flow must skip smoother shaping and evaluate safety directly");
+  require(result.publish.command.vx == 0.3 && result.local->cmd_vel.vx == 0.3,
           "the assisted planner command must pass through the limits-only command boundary");
-  require(fixture.commit_calls == 1 && fixture.committed_command.vx == 0.12,
+  require(fixture.commit_calls == 1 && fixture.committed_command.vx == 0.3,
           "assisted flow must commit the bounded planner command");
-  require(fixture.now_calls == 1 && fixture.shape_now_s == fixture.commit_now_s,
-          "assisted shape and commit must share one steady timestamp");
+  require(fixture.now_calls == 1 && fixture.commit_now_s == 10.0,
+          "assisted commit must use the tick steady timestamp");
 }
 
 void testCommitFailureFailsClosedAndStopsSmoother() {
   Fixture fixture;
   fixture.config.publish_cmd_vel = true;
   fixture.commit_succeeds = false;
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -1185,7 +998,7 @@ void testHardZeroResetsSmootherBeforeNextCommand() {
   fixture.ages = {0.5};
   fixture.shape_from_mock_state = true;
   fixture.smoother_state = {0.4, 0.0, 0.0};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   const auto stopped = controller.tick(fixture.input());
   require(stopped.teleop.reason == "stale" && fixture.velocity_stop_calls == 1,
@@ -1223,7 +1036,7 @@ void testRealSmootherTransitionalZeroRetainsTargetAcrossTicks() {
     ++fixture.velocity_stop_calls;
     (void)smoother.Stop(now_s, reason);
   };
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
 
   std::vector<double> outputs;
   std::vector<bool> published;
@@ -1256,7 +1069,7 @@ void testRotationClearsPreviousTranslationFailureAndPath() {
   fixture.config.publish_cmd_vel = true;
   fixture.planner_output.active = true;
   fixture.planner_output.reason = "aegis_goal_blocked";
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
   const auto blocked = controller.tick(fixture.input());
   require(blocked.local && blocked.local->reason == "aegis_goal_blocked",
           "fixture must first report the failed translation plan");
@@ -1314,7 +1127,7 @@ void testPureRotationUsesFinalControlWithoutATranslationPlan() {
         }
         return decision;
       };
-      TeleopTickController controller(fixture.actions, fixture.control());
+      TeleopTick controller(fixture.actions, fixture.control());
       double last_yaw_rate = 0.0;
       for (int tick = 0; tick < 10; ++tick) {
         const auto result = controller.tick(fixture.input());
@@ -1362,7 +1175,7 @@ void testDirectScanYawUsesOneAccelerationClockAndReversesContinuously() {
   fixture.request = {0.0, 0.0, 1.0};
   fixture.now_values = {10.0, 10.0, 10.05, 11.0, 11.05, 11.10, 11.15,
                         11.20, 11.20, 11.25};
-  TeleopTickController controller(fixture.actions, fixture.control());
+  TeleopTick controller(fixture.actions, fixture.control());
   const auto expect_yaw = [&](double expected) {
     const auto result = controller.tick(fixture.input());
     require(std::abs(result.publish.command.wz - expected) < 1e-9,
@@ -1478,7 +1291,7 @@ void testDirectYawSlewIsScopedToUnsmoothAssistedScan() {
     fixture.config.publish_cmd_vel = true;
     fixture.request = {0.0, 0.0, 0.8};
     if (bypass == 1) fixture.config.velocity_smoother_enabled = true;
-    TeleopTickController controller(fixture.actions, fixture.control());
+    TeleopTick controller(fixture.actions, fixture.control());
     auto input = fixture.input();
     input.manual_mode = bypass == 0;
     const auto result = controller.tick(input);
@@ -1491,7 +1304,7 @@ void testRawZeroStillHardStopsSmoother() {
   Fixture raw_zero;
   raw_zero.config.publish_cmd_vel = true;
   raw_zero.request = {};
-  TeleopTickController raw_zero_controller(raw_zero.actions, raw_zero.control());
+  TeleopTick raw_zero_controller(raw_zero.actions, raw_zero.control());
 
   const auto raw_zero_result = raw_zero_controller.tick(raw_zero.input());
 
@@ -1520,8 +1333,6 @@ int main() {
     testAssistedPathReturnsPlannerArtifactsAndFinalSafetyIntent();
     testAssistedDiagonalSurvivesAdmissionAndFinalCommand();
     testCmuDetourPublishesTranslationAndYawWithoutRecovery();
-    testVerifiedTeleopRotationPublishesWithoutPath();
-    testVerifiedRecoveryTranslationFlagIsScopedToTranslation();
     testPlannerSlowdownIsNotAppliedTwice();
     testPlannerTerrainSlowdownDoesNotResetSmootherRamp();
     testPlannerRampBelowOperatorDeadbandKeepsAdvancing();
@@ -1533,8 +1344,7 @@ int main() {
     testActiveAutonomyPathSuppressesTeleopPublishing();
     testAssistedPublishTimeStaleUpdatesLocalFinalSafety();
     testAssistedRotationPausePreservesTrackingProgress();
-    testSafetyReplanEvidenceSurvivesReadyPendingAndInitializationFailure();
-    testOrdinaryPendingDoesNotInventSafetyReplanEvidence();
+    testAssistedFinalSafetyStopPausesLinearMotion();
     testDirectSafetyEvaluatesShapedCommandAndCommitsAppliedValue();
     testAssistedSafetyEvaluatesShapedPlannerCommand();
     testCommitFailureFailsClosedAndStopsSmoother();

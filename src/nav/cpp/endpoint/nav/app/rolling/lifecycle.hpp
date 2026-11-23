@@ -4,7 +4,6 @@
 #include <deque>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -22,10 +21,6 @@ struct RollingSegmentRuntimeContext {
   bool generic_navigation_active{false};
   std::optional<lingtu::explore::Pose2D> robot_pose;
   std::optional<double> map_z;
-};
-
-struct RollingSegmentBeginTick {
-  double now_s{0.0};
 };
 
 struct RollingSegmentObserveExecutionGrid {
@@ -68,17 +63,10 @@ struct RollingSegmentMotionOutcome {
 
 struct RollingSegmentShutdown {};
 
-struct RollingSegmentEffectFeedback {
-  std::uint64_t effect_id{0U};
-  bool success{false};
-};
-
 using RollingSegmentEvent =
-    std::variant<RollingSegmentBeginTick, RollingSegmentObserveExecutionGrid,
-                 RollingSegmentObserveInvalidInput, RollingSegmentCommandEvent,
-                 RollingSegmentIngressRejected, RollingSegmentRevalidate,
-                 RollingSegmentGenericPreempt, RollingSegmentMotionOutcome, RollingSegmentShutdown,
-                 RollingSegmentEffectFeedback>;
+    std::variant<RollingSegmentObserveExecutionGrid, RollingSegmentObserveInvalidInput,
+                 RollingSegmentCommandEvent, RollingSegmentIngressRejected, RollingSegmentRevalidate,
+                 RollingSegmentGenericPreempt, RollingSegmentMotionOutcome, RollingSegmentShutdown>;
 
 struct RollingSegmentAck {
   // The transport adapter stamps the wire envelope when this effect is
@@ -94,8 +82,6 @@ struct RollingSegmentAck {
 };
 
 struct RollingSegmentStatus {
-  // Terminal retries retain the domain outcome while the transport adapter
-  // assigns a fresh wire timestamp for each publication attempt.
   std::string request_id;
   ExplorationSegmentState state{ExplorationSegmentState::kFailed};
   std::string session_id;
@@ -105,51 +91,31 @@ struct RollingSegmentStatus {
   std::string reason;
 };
 
-enum class RollingSegmentEffectFailurePolicy {
-  kIgnore,
-  kAbortBatch,
-  kFailClosedActiveSegment,
-  kRetryTerminalStatus,
-};
-
-struct RollingSegmentActivateAuthorityEffect {
-  std::uint64_t effect_id{0U};
-  RollingSegmentEffectFailurePolicy failure_policy{RollingSegmentEffectFailurePolicy::kAbortBatch};
-};
+struct RollingSegmentActivateAuthorityEffect {};
 
 struct RollingSegmentInstallPathEffect {
-  std::uint64_t effect_id{0U};
   std::vector<lingtu::explore::Pose2D> path;
   double map_z{0.0};
   double stamp_s{0.0};
 };
 
 struct RollingSegmentPublishPathEffect {
-  std::uint64_t effect_id{0U};
   std::vector<lingtu::explore::Pose2D> path;
   double map_z{0.0};
   double stamp_s{0.0};
 };
 
 struct RollingSegmentAckEffect {
-  std::uint64_t effect_id{0U};
-  RollingSegmentEffectFailurePolicy failure_policy{RollingSegmentEffectFailurePolicy::kIgnore};
   RollingSegmentAck ack;
 };
 
 struct RollingSegmentStatusEffect {
-  std::uint64_t effect_id{0U};
-  RollingSegmentEffectFailurePolicy failure_policy{RollingSegmentEffectFailurePolicy::kIgnore};
   RollingSegmentStatus status;
 };
 
-struct RollingSegmentStopAuthorityEffect {
-  std::uint64_t effect_id{0U};
-};
+struct RollingSegmentStopAuthorityEffect {};
 
 struct RollingSegmentClearMotionEffect {
-  std::uint64_t effect_id{0U};
-  RollingSegmentEffectFailurePolicy failure_policy{RollingSegmentEffectFailurePolicy::kAbortBatch};
   std::string reason;
 };
 
@@ -163,7 +129,6 @@ struct RollingSegmentLifecycleSnapshot {
   bool active{false};
   bool has_execution_grid{false};
   bool input_invalidated_this_tick{false};
-  bool terminal_delivery_pending{false};
   std::string input_error{"execution_grid_missing"};
 };
 
@@ -194,35 +159,8 @@ class RollingSegmentLifecycle {
     std::optional<ActiveSegment> execution;
     ExplorationSegmentState state{ExplorationSegmentState::kFailed};
     std::string reason;
-    bool status_delivered{false};
-    // The stored outcome is only an intent until stop-authority has run and
-    // clear-motion has positively acknowledged the fail-closed barrier.
-    bool motion_cleared{false};
   };
 
-  struct TerminalKey {
-    std::string request_id;
-    std::string session_id;
-    std::uint64_t reset_epoch{0U};
-    std::uint64_t minimum_generation{0U};
-  };
-
-  struct RejectedIngressReceipt {
-    std::string request_id;
-    std::int32_t kind{0};
-    std::string session_id;
-    std::uint64_t reset_epoch{0U};
-    std::uint64_t minimum_generation{0U};
-    RollingSegmentAck ack;
-  };
-
-  enum class PendingCriticalEffectKind {
-    kActivateAuthority,
-    kAcceptedAck,
-    kAdmissionStatus,
-  };
-
-  [[nodiscard]] RollingSegmentStepResult handle(const RollingSegmentBeginTick &event);
   [[nodiscard]] RollingSegmentStepResult handle(const RollingSegmentObserveExecutionGrid &event);
   [[nodiscard]] RollingSegmentStepResult handle(const RollingSegmentObserveInvalidInput &event);
   [[nodiscard]] RollingSegmentStepResult handle(const RollingSegmentCommandEvent &event);
@@ -231,24 +169,14 @@ class RollingSegmentLifecycle {
   [[nodiscard]] RollingSegmentStepResult handle(const RollingSegmentGenericPreempt &event);
   [[nodiscard]] RollingSegmentStepResult handle(const RollingSegmentMotionOutcome &event);
   [[nodiscard]] RollingSegmentStepResult handle(const RollingSegmentShutdown &event);
-  [[nodiscard]] RollingSegmentStepResult handle(const RollingSegmentEffectFeedback &event);
   [[nodiscard]] RollingSegmentStepResult handleCommand(const RollingSegmentCommand &command,
                                                        const RollingSegmentRuntimeContext &context,
                                                        const std::string *ingress_rejection_reason);
 
   [[nodiscard]] TerminalSegment *findTerminal(const RollingSegmentCommand &command);
-  [[nodiscard]] TerminalSegment *findTerminal(const TerminalKey &key);
   TerminalSegment &rememberTerminal(TerminalSegment terminal);
-  [[nodiscard]] const RejectedIngressReceipt *
-  findRejectedIngress(const RollingSegmentCommand &command) const;
-  RejectedIngressReceipt &rememberRejectedIngress(const RollingSegmentCommand &command,
-                                                  RollingSegmentAck ack);
-  [[nodiscard]] RollingSegmentStatusEffect makeTerminalStatusEffect(TerminalSegment &terminal);
-  [[nodiscard]] RollingSegmentStepResult makeSafeStopEffects(TerminalSegment &terminal);
-  [[nodiscard]] bool motionClearPending() const noexcept;
   [[nodiscard]] RollingSegmentStepResult terminateActive(ExplorationSegmentState state,
                                                          std::string reason);
-  [[nodiscard]] std::uint64_t nextEffectId() noexcept;
 
   rolling::MapInputPolicy map_input_policy_;
   rolling::SegmentExecutor executor_;
@@ -257,11 +185,6 @@ class RollingSegmentLifecycle {
   bool input_invalidated_this_tick_{false};
   std::optional<ActiveSegment> active_;
   std::deque<TerminalSegment> terminal_cache_;
-  std::deque<RejectedIngressReceipt> rejected_ingress_cache_;
-  std::unordered_map<std::uint64_t, TerminalKey> pending_motion_clears_;
-  std::unordered_map<std::uint64_t, TerminalKey> pending_terminal_statuses_;
-  std::unordered_map<std::uint64_t, PendingCriticalEffectKind> pending_critical_effects_;
-  std::uint64_t next_effect_id_{1U};
 };
 
 }  // namespace lingtu::nav::endpoint

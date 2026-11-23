@@ -140,6 +140,11 @@ struct FinalVelocityOutput {
   nav_kernel::Twist command{};
 };
 
+struct MotionProfileRequestOutput {
+  std::string task_id;
+  std::string requirement;
+};
+
 struct CommandAckOutput {
   std::string task_id;
   std::string request_id;
@@ -177,12 +182,12 @@ struct InspectionEvidenceRequestOutput {
 
 using OutputEvent =
     std::variant<LocalPathOutput, GlobalPathOutput, WaypointOutput, FinalVelocityOutput,
-                 OperatorMotionAckSample, OperatorMotionStatusSample, CommandAckOutput,
+                  OperatorMotionAckSample, OperatorMotionStatusSample, CommandAckOutput,
                  PlanResultSample, semantic::ViewResult, GeofenceCommandAckSample, GeofenceAlertSample,
                  NavigationGoalStatusOutput, NavigationStateSample, ExplorationSegmentAck,
                  ExplorationSegmentStatus, InspectionTaskAckOutput, InspectionStatusOutput,
                  InspectionTaskEventEnvelope, InspectionEvidenceRequestOutput,
-                 lingtu::message::PostureRequest>;
+                  MotionProfileRequestOutput, lingtu::message::PostureRequest>;
 
 struct PublishReceipt {
   bool published{false};
@@ -208,7 +213,8 @@ copyGeofenceCommand(const lingtu_dds_GeofenceCommandRequest &message);
 class Dds {
  public:
   explicit Dds(int domain_id, DdsStatus *status = nullptr,
-               bool read_obstacle_cloud = true, bool read_simulation_clock = false);
+               bool read_obstacle_cloud = true, bool read_simulation_clock = false,
+               bool read_local_collision = true);
   ~Dds();
 
   Dds(const Dds &) = delete;
@@ -219,164 +225,14 @@ class Dds {
   [[nodiscard]] PublishReceipt publish(const OutputEvent &output);
 
  private:
-  template <typename Handler>
-  void drainOdometry(Handler &&handler) {
-    drainReader<lingtu_dds_Odometry>(odom_reader_, lingtu_dds_Odometry_desc,
-                                     std::forward<Handler>(handler));
-  }
-
-  template <typename Handler>
-  void drainTf(Handler &&handler) {
-    drainReader<lingtu_dds_TFMessage>(tf_reader_, lingtu_dds_TFMessage_desc,
-                                      std::forward<Handler>(handler), DdsDrainProfile::kTransform);
-  }
-
-  template <typename Handler>
-  void drainCloud(Handler &&handler) {
-    drainReader<lingtu_dds_PointCloud2>(cloud_reader_, lingtu_dds_PointCloud2_desc,
-                                        std::forward<Handler>(handler), DdsDrainProfile::kDefault,
-                                        true);
-  }
-
-  template <typename Handler>
-  void drainTerrainMap(Handler &&handler) {
-    drainReader<lingtu_dds_PointCloud2>(terrain_map_reader_, lingtu_dds_PointCloud2_desc,
-                                        std::forward<Handler>(handler), DdsDrainProfile::kDefault,
-                                        true);
-  }
-
-  template <typename Handler>
-  void drainTerrainMapExt(Handler &&handler) {
-    drainReader<lingtu_dds_PointCloud2>(terrain_map_ext_reader_, lingtu_dds_PointCloud2_desc,
-                                        std::forward<Handler>(handler), DdsDrainProfile::kDefault,
-                                        true);
-  }
-
-  template <typename Handler>
-  void drainTraversability(Handler &&handler) {
-    drainReader<lingtu_dds_OccupancyGrid>(traversability_reader_, lingtu_dds_OccupancyGrid_desc,
-                                          std::forward<Handler>(handler), DdsDrainProfile::kDefault,
-                                          true);
-  }
-
-  template <typename Handler>
-  void drainLocalTraversability(Handler &&handler) {
-    drainReader<lingtu_dds_OccupancyGrid>(
-        local_traversability_reader_, lingtu_dds_OccupancyGrid_desc, std::forward<Handler>(handler),
-        DdsDrainProfile::kDefault, true);
-  }
-
-  template <typename Handler>
-  void drainLocalCollision(Handler &&handler) {
-    drainReader<lingtu_dds_MapCollisionLayer>(
-        local_collision_reader_, lingtu_dds_MapCollisionLayer_desc, std::forward<Handler>(handler),
-        DdsDrainProfile::kDefault, true);
-  }
-
-  template <typename Handler>
-  void drainLocalizationHealth(Handler &&handler) {
-    drainReader<lingtu_dds_Text>(localization_health_reader_, lingtu_dds_Text_desc,
-                                 std::forward<Handler>(handler), DdsDrainProfile::kDefault, true);
-  }
-
-  template <typename Handler>
-  void drainDriverControlState(Handler &&handler) {
-    drainReader<lingtu_dds_DriverControlState>(
-        driver_control_state_reader_, lingtu_dds_DriverControlState_desc,
-        std::forward<Handler>(handler), DdsDrainProfile::kDefault, true);
-  }
-
-  template <typename Handler>
-  void drainMapClearing(Handler &&handler) {
-    drainReader<lingtu_dds_Bool>(map_clearing_reader_, lingtu_dds_Bool_desc,
-                                 std::forward<Handler>(handler));
-  }
-
-  template <typename Handler>
-  void drainCloudClearing(Handler &&handler) {
-    drainReader<lingtu_dds_Bool>(cloud_clearing_reader_, lingtu_dds_Bool_desc,
-                                 std::forward<Handler>(handler));
-  }
-
-  template <typename Handler>
-  void drainCommandRequests(Handler &&handler) {
-    drainReader<lingtu_dds_NavigationCommandRequest>(command_request_reader_,
-                                                     lingtu_dds_NavigationCommandRequest_desc,
-                                                     std::forward<Handler>(handler));
-  }
-
-  template <typename Handler>
-  void drainPlanRequests(Handler &&handler) {
-    drainReader<lingtu_dds_PlanRequest>(plan_request_reader_, lingtu_dds_PlanRequest_desc,
-                                        std::forward<Handler>(handler));
-  }
-
-  template <typename Handler>
-  void drainGeofenceCommands(Handler &&handler) {
-    drainReader<lingtu_dds_GeofenceCommandRequest>(
-        geofence_command_reader_, lingtu_dds_GeofenceCommandRequest_desc,
-        [&handler](const lingtu_dds_GeofenceCommandRequest &message) {
-          handler(copyGeofenceCommand(message));
-        });
-  }
-
-  template <typename Handler>
-  void drainOperatorMotionControls(Handler &&handler) {
-    drainReader<lingtu_dds_OperatorMotionControl>(operator_motion_control_reader_,
-                                                  lingtu_dds_OperatorMotionControl_desc,
-                                                  std::forward<Handler>(handler));
-  }
-
-  template <typename Handler>
-  void drainOperatorMotionSamples(Handler &&handler) {
-    drainReader<lingtu_dds_OperatorMotionSample>(operator_motion_sample_reader_,
-                                                 lingtu_dds_OperatorMotionSample_desc,
-                                                 std::forward<Handler>(handler));
-  }
-
-  // Convert inside the DDS drain so no generated sample or sequence buffer can
-  // outlive the callback that receives this owning value.
-  template <typename Handler>
-  void drainExplorationExecutionGrids(Handler &&handler) {
-    drainReader<lingtu_dds_ExplorationExecutionGrid>(
-        exploration_execution_grid_reader_, lingtu_dds_ExplorationExecutionGrid_desc,
-        [&handler](const lingtu_dds_ExplorationExecutionGrid &message) {
-          handler(copyExplorationExecutionGrid(message));
-        },
-        DdsDrainProfile::kDefault, true);
-  }
-
-  template <typename Handler>
-  void drainExplorationSegmentRequests(Handler &&handler) {
-    drainReader<lingtu_dds_ExplorationSegmentRequest>(
-        exploration_segment_request_reader_, lingtu_dds_ExplorationSegmentRequest_desc,
-        [&handler](const lingtu_dds_ExplorationSegmentRequest &message) {
-          handler(copyExplorationSegmentRequest(message));
-        });
-  }
-
-  template <typename Handler>
-  void drainInspectionTaskRequests(Handler &&handler) {
-    drainReader<lingtu_dds_InspectionTaskRequest>(inspection_task_request_reader_,
-                                                  lingtu_dds_InspectionTaskRequest_desc,
-                                                  std::forward<Handler>(handler));
-  }
-
-  template <typename Handler>
-  void drainInspectionEvidenceResults(Handler &&handler) {
-    drainReader<lingtu_dds_InspectionEvidenceResult>(inspection_evidence_result_reader_,
-                                                     lingtu_dds_InspectionEvidenceResult_desc,
-                                                     std::forward<Handler>(handler));
-  }
-
   bool writeLocalPath(const std::vector<nav_kernel::Vec3> &path);
   bool writeGlobalPath(const std::vector<nav_kernel::Vec3> &path, double stamp_s);
   bool writeWayPoint(const nav_kernel::Vec3 &point);
   std::optional<FinalVelocityCommandReceipt> writeCmdVelSequenced(const nav_kernel::Twist &cmd);
-  bool writeCmdVel(const nav_kernel::Twist &cmd);
   bool writeOperatorMotionAck(const OperatorMotionAckSample &ack);
   bool writeOperatorMotionStatus(const OperatorMotionStatusSample &status);
   bool writePostureRequest(const lingtu::message::PostureRequest &request);
+  bool writeMotionProfileRequest(const MotionProfileRequestOutput &request);
   bool writeCommandAck(const char *task_id, const char *request_id,
                        lingtu::message::NavigationCommandKind kind, bool accepted,
                        const char *reason);
@@ -441,6 +297,7 @@ class Dds {
     });
   }
 
+  static bool writeChecked(dds_entity_t writer, const void *sample, const char *what);
   static void logDdsError(dds_return_t value, const char *what);
 
   dds_entity_t reader(const char *topic_name, const dds_topic_descriptor_t *desc,
@@ -499,6 +356,7 @@ class Dds {
   dds_entity_t inspection_status_writer_{0};
   dds_entity_t inspection_task_event_writer_{0};
   dds_entity_t inspection_evidence_request_writer_{0};
+  dds_entity_t motion_profile_request_writer_{0};
   std::string host_boot_id_;
   std::string producer_boot_id_;
   std::uint64_t output_seq_{0};

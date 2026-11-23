@@ -91,17 +91,6 @@ NavStatusPublisher::NavStatusPublisher(StatusWriterConfig config, double interva
   next_due_s_ = interval_s_ > 0.0 ? actions_.steady_now_s() + interval_s_ : 0.0;
 }
 
-NavStatusPublisher::NavStatusPublisher(StatusWriterConfig config, double interval_s,
-                                       NavStatusPublisherActions actions,
-                                       StatusSnapshotFileWriter::Sink sink)
-    : config_(std::move(config)),
-      interval_s_(interval_s),
-      actions_(normalizeActions(std::move(actions))),
-      snapshot_writer_(config_.status_file, sink),
-      failure_sink_(std::move(sink)) {
-  next_due_s_ = interval_s_ > 0.0 ? actions_.steady_now_s() + interval_s_ : 0.0;
-}
-
 bool NavStatusPublisher::publishIfDue(const StatusRuntimeState &state,
                                       const CommandDiagnostics &commands,
                                       const TimingDiagnostics &previous_timing,
@@ -140,51 +129,25 @@ bool NavStatusPublisher::publishIfDue(const StatusRuntimeState &state,
   current_timing.status_log_ms = elapsedMs(status_log_start);
 
   const auto status_snapshot_start = SteadyClock::now();
-  // Task reset can briefly publish an empty debug result while its worker
-  // restarts. Keep the previously submitted failure visible in status.
-  std::optional<nav_kernel::LocalPlannerDebugSnapshot> retained_debug;
-  const auto *local_debug = state.local_planner_debug;
-  if (!local_debug->lastScanFailure && last_submitted_failure_) {
-    retained_debug = *local_debug;
-    retained_debug->lastScanFailure = last_submitted_failure_;
-    local_debug = &*retained_debug;
-  }
-  const auto failure = state.local_planner_debug->lastScanFailure;
-  if (!config_.status_file.empty() && failure && failure != last_submitted_failure_) {
-    if (!failure_writer_) {
-      const std::string path = config_.status_file + ".scan-failure.json";
-      failure_writer_ = failure_sink_
-          ? std::make_unique<StatusSnapshotFileWriter>(path, failure_sink_)
-          : std::make_unique<StatusSnapshotFileWriter>(path);
-    }
-    // Serialize the immutable failure input off the control thread, once per
-    // failure episode. Periodic status carries only its small summary.
-    failure_writer_->submitFactory([failure, session = config_.product_session_id] {
-      return scanFailureSnapshotJson(*failure, session);
-    });
-    last_submitted_failure_ = failure;
-  }
   writeStatusSnapshot(
-      snapshot_writer_, config_, wall_now_s, state.has_odom, state.has_map_odom_tf,
-      state.path_active, state.estop_latched, state.estop_reason,
-      finalCommandVelocity(config_, state), state.final_output, state.driver_control,
-      state.motion_stop_evidence,
-      config_.check_obstacle && config_.use_traversability_cost && planner.traversability_fresh,
-      config_.check_obstacle && planner.terrain_map_fresh,
-      config_.check_obstacle && planner.terrain_ext_fresh, *state.input_gate, *state.cloud_sync,
-      *state.frames, commands, *state.operator_motion_transport, state.counters.odom,
-      state.counters.tf, state.counters.goals, state.counters.cancels, state.counters.map_clearing,
-      state.counters.cloud_clearing, state.counters.clouds, state.counters.terrain_maps,
-      state.counters.terrain_map_exts, state.counters.traversability,
-      state.counters.teleop_commands, state.counters.teleop_outputs, state.counters.teleop_stops,
-      state.counters.teleop_slows, state.counters.teleop_limited, state.counters.paths,
-      state.counters.plan_failures, state.counters.outputs, state.counters.cmd_vel,
-      motion.live_obstacle_cells, motion.stats, *motion.dynamic_clusters, *state.last_sensor_origin,
-      planner.obstacle_points, *state.plan, *state.local, *state.teleop, previous_timing,
-      loop_health, *state.global_path, *state.local_path, *local_debug,
-      *planner.local_map_obstacle_xyzh, *state.local_map_traversability,
-      state.local_collision_map,
-      failure_writer_ ? failure_writer_->diagnostics() : StatusSnapshotWriterDiagnostics{});
+      snapshot_writer_,
+      StatusSnapshotInput{
+          config_,
+          wall_now_s,
+          finalCommandVelocity(config_, state),
+          config_.check_obstacle && config_.use_traversability_cost && planner.traversability_fresh,
+          config_.check_obstacle && planner.terrain_map_fresh,
+          config_.check_obstacle && planner.terrain_ext_fresh,
+          state,
+          &commands,
+          motion.live_obstacle_cells,
+          motion.stats,
+          motion.dynamic_clusters,
+          planner.obstacle_points,
+          &previous_timing,
+          loop_health,
+          planner.local_map_obstacle_xyzh,
+      });
   current_timing.status_snapshot_ms = elapsedMs(status_snapshot_start);
   return true;
 }
@@ -195,7 +158,6 @@ void NavStatusPublisher::requestImmediate() {
 
 void NavStatusPublisher::flush() {
   snapshot_writer_.flush();
-  if (failure_writer_) failure_writer_->flush();
 }
 
 void NavStatusPublisher::validateRuntimeState(const StatusRuntimeState &state) const {

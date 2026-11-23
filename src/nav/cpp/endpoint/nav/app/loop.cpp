@@ -17,10 +17,7 @@
 #include "command/cancel.hpp"
 #include "command/goal.hpp"
 #include "command/ingress.hpp"
-#include "command/terminal.hpp"
 #include "app/config/config.hpp"
-#include "app/planner.hpp"
-#include "control/admission.hpp"
 #include "control/authority.hpp"
 #include "control/autonomy.hpp"
 #include "control/operator.hpp"
@@ -46,11 +43,8 @@
 #include "safety/geofence.hpp"
 #include "safety/stop.hpp"
 #include "status/control_loop_health.hpp"
-#include "status/goal_terminal_status_delivery.hpp"
 #include "status/inspection_status_file_writer.hpp"
-#include "status/nav_status_endpoint_adapter.hpp"
 #include "status/nav_status_publisher.hpp"
-#include "status/navigation_goal_status_outbox.hpp"
 #include "status/navigation_state.hpp"
 
 namespace {
@@ -63,6 +57,48 @@ using lingtu::nav::endpoint::nowSeconds;
 using lingtu::nav::endpoint::sourceStampError;
 using lingtu::nav::endpoint::steadySeconds;
 
+lingtu::nav::endpoint::StatusRuntimeState statusRuntimeStateFromEndpoint(
+    const lingtu::nav::endpoint::EndpointState &state) {
+  const lingtu::nav::endpoint::ControlAuthority &authority = state.control_authority;
+  lingtu::nav::endpoint::StatusRuntimeState result;
+  result.has_odom = state.map_body.has_value();
+  result.has_map_odom_tf = state.map_odom_tf.has_value();
+  result.path_active = authority.pathActive();
+  result.estop_latched = authority.estopLatched();
+  result.estop_reason = authority.estopReason();
+  result.operator_takeover_latched = authority.operatorHeld();
+  result.teleop_request_active = authority.teleopRequest().has_value();
+  result.hold_reason = authority.holdReason();
+  result.driver_control.received = state.driver_control_received;
+  result.driver_control.ready = state.driver_control_ready;
+  result.driver_control.reason = state.driver_control_reason;
+  result.driver_control.zero_output = state.driver_zero_output;
+  result.motion_stop_evidence = state.motion_stop_evidence.snapshot();
+  result.counters = {
+      state.odom_count,           state.tf_count,           state.goal_count,
+      state.cancel_count,         state.map_clearing_count, state.cloud_clearing_count,
+      state.cloud_count,          state.terrain_map_count,  state.terrain_map_ext_count,
+      state.traversability_count, state.teleop_cmd_count,   state.teleop_output_count,
+      state.teleop_stop_count,    state.teleop_slow_count,  state.teleop_limited_count,
+      state.path_count,           state.plan_fail_count,    state.output_count,
+      state.cmd_vel_count,
+  };
+  result.input_gate = &state.input_gate_state;
+  result.cloud_sync = &state.cloud_sync;
+  result.frames = &state.frames;
+  result.operator_motion_transport = &state.operator_motion_transport;
+  result.last_sensor_origin = &state.last_sensor_origin;
+  result.plan = &state.last_plan;
+  result.local = &state.last_local;
+  result.teleop = &state.last_teleop;
+  result.global_path = &state.last_global_path;
+  result.local_path = &state.last_local_path;
+  result.local_planner_debug = &state.last_local_planner_debug;
+  result.local_map_traversability = &state.local_traversability_grid;
+  result.local_collision_map = state.local_collision_map.view();
+  return result;
+}
+
 bool hasSensorData(const lingtu::nav::endpoint::SensorBatch &batch) {
   return batch.simulation_time_s.has_value() || !batch.transforms.empty() ||
          !batch.odometry.empty() || batch.driver_control.has_value() ||
@@ -74,7 +110,7 @@ bool hasSensorData(const lingtu::nav::endpoint::SensorBatch &batch) {
 }
 
 // DDS point-cloud decoding can copy a large payload. Keep that work outside
-// the 100 Hz control thread and publish only the newest sensor batch.
+// the 100 Hz control thread and coalesce batches until the control thread reads them.
 class SensorMailbox {
  public:
   explicit SensorMailbox(lingtu::nav::endpoint::Dds &dds)
@@ -108,7 +144,11 @@ class SensorMailbox {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_.load()) return;
-        latest_ = std::move(batch);
+        if (!latest_) {
+          latest_ = std::move(batch);
+        } else {
+          mergeSensorBatch(*latest_, std::move(batch));
+        }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -155,7 +195,7 @@ lingtu::nav::endpoint::GoalSample inspectionGoal(const lingtu::nav::inspection::
 
 namespace lingtu::nav::endpoint {
 
-int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
+int runLoop(LoopContext &ctx, const std::atomic_bool &running) {
   auto &cfg = ctx.cfg;
   auto &safety_config = ctx.safety_config;
   auto &operator_enabled = ctx.operator_motion_interface_enabled;
@@ -171,11 +211,8 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
   auto &inputs = ctx.inputs;
   auto &plan_preview = ctx.plan_preview;
   auto &goal_plan = ctx.goal_plan;
-  auto &replan = ctx.goal_replan_runtime;
+  auto &runtime = ctx.goal_runtime;
   auto &motion_stop = ctx.motion_stop;
-  auto &goal_outbox = ctx.goal_status_outbox;
-  auto &runtime = replan;
-  auto &terminal_delivery = ctx.goal_terminal_delivery;
   auto &inspection_runtime = ctx.inspection_runtime;
   auto &inspection_commands = ctx.inspection_command_coordinator;
 
@@ -200,9 +237,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
   auto &odom_body = state.odom_body;
   auto &map_body = state.map_body;
   auto &map_odom_tf = state.map_odom_tf;
-  auto &obstacle_xyzh = state.obstacle_xyzh;
-  auto &traversability_grid = state.traversability_grid;
-  auto &last_traversability_receive_s = state.last_traversability_receive_s;
   auto &last_odom_s = state.last_odom_s;
   auto &last_odom_linear_speed_mps = state.last_odom_linear_speed_mps;
   auto &last_odom_angular_speed_radps = state.last_odom_angular_speed_radps;
@@ -291,38 +325,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
   };
 
   std::optional<InspectionGoalDispatchIntent> staged_inspection_goal;
-  PlannerSelection planner_selection;
-  struct PendingPlanner {
-    CommandIngressRequest ingress;
-    std::string stop_key;
-    bool stopped{false};
-    std::optional<PreparedPlanner> prepared;
-  };
-  std::optional<PendingPlanner> pending_planner;
-  auto finish_planner = [&](bool accepted, const std::string &reason) {
-    if (!pending_planner) return;
-    const auto receipt = command_ingress.complete(pending_planner->ingress, {accepted, reason});
-    command_ingress.recordAckPublication(dds.publish(OutputEvent{CommandAckOutput{
-        receipt.task_id, receipt.request_id, receipt.kind, receipt.ack.accepted,
-        receipt.ack.reason}}).published);
-    if (pending_planner->prepared)
-      planner_selection.retire(std::move(pending_planner->prepared->executor));
-    pending_planner.reset();
-    nav_status.requestImmediate();
-  };
-  auto terminal_ingress = [&](GoalTerminalIngressKind kind) {
-    if ((pending_planner || planner_selection.busy()) &&
-        kind != GoalTerminalIngressKind::kTypedStop &&
-        kind != GoalTerminalIngressKind::kTypedEstop &&
-        kind != GoalTerminalIngressKind::kOperatorHold &&
-        kind != GoalTerminalIngressKind::kOperatorRelease &&
-        kind != GoalTerminalIngressKind::kTypedClientClockSync)
-      return GoalTerminalIngressVerdict{GoalTerminalIngressDecision::kReject, "planner_switch_pending"};
-    return evaluateGoalTerminalIngress(runtime.terminalPending()
-                                           ? GoalTerminalBarrierState::kTerminalPending
-                                           : GoalTerminalBarrierState::kOpen,
-                                       kind);
-  };
   struct PendingPreview {
     std::string request_id;
     nav_kernel::Vec3 start;
@@ -400,11 +402,9 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     admission.frame_epoch = frame_epoch;
     admission.rolling_segment_active = rolling_segment.snapshot().active;
     admission.planner_options = cfg.octoplanner_options;
-    const auto submission =
-        runtime.submitGoal(request, admission, steadySeconds());
-    const auto &result = submission.plan_result;
-    if (!result.accepted &&
-        (submission.preemption_terminal || result.reason == "goal_terminal_pending")) {
+    const auto submission = runtime.submitGoal(request, admission, steadySeconds());
+    const auto &result = submission.plan;
+    if (!result.accepted && (submission.preempted || result.reason == "goal_terminal_pending")) {
       nav_status.requestImmediate();
       return {false, "goal_terminal_pending"};
     }
@@ -451,21 +451,18 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     context.planner_map_configured = !cfg.map_path.empty();
     context.retained_path_ready = executor.hasRoute() && !last_global_path.empty();
     context.retained_path_reason = "retained_global_path_missing";
-    context.replan_pending = replan.replanPending();
+    context.replan_pending = runtime.replanPending();
     context.planner_map_missing_reason = "active_octomap_not_configured";
     context.frame_epoch = frame_epoch;
     context.rolling_segment_active = rolling_segment.snapshot().active;
     context.planner_options = cfg.octoplanner_options;
     return context;
   };
-  std::optional<CommandIngressRequest> deferred_control_ack;
   struct PendingPosture {
     CommandIngressRequest ingress;
     lingtu::message::PostureRequest request;
     SteadyClock::time_point deadline;
     SteadyClock::time_point retry_at;
-    std::string stop_key;
-    bool waiting_stop{false};
   };
   std::optional<PendingPosture> pending_posture;
   bool external_selected = false;
@@ -504,17 +501,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     (void)dds.publish(OutputEvent{request});
     finish_posture(false, reason);
   };
-  std::string deferred_control_key;
-  auto finish_deferred_control_ack = [&](CommandAck ack) {
-    if (!deferred_control_ack) return;
-    const auto receipt = command_ingress.complete(*deferred_control_ack, std::move(ack));
-    const bool published = dds.publish(OutputEvent{CommandAckOutput{
-        receipt.task_id, receipt.request_id, receipt.kind, receipt.ack.accepted,
-        receipt.ack.reason}}).published;
-    command_ingress.recordAckPublication(published);
-    deferred_control_ack.reset();
-    deferred_control_key.clear();
-  };
   auto resume_blocker = [&]() -> std::string {
     const auto operator_state = operator_authority.snapshot();
     const auto &manual = operator_state.active_sample;
@@ -535,7 +521,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
   auto handle_task_pause = [&](const std::string &task_id, const std::string &request_id,
                                const std::string &reason) {
     const auto result = runtime.pauseTask(task_id, request_id, reason);
-    if (result.first) finish_deferred_control_ack({false, "task_pause_pending"});
     sync_goal_diagnostics();
     nav_status.requestImmediate();
     return result;
@@ -546,37 +531,29 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
         task_resume_context(), resume_actions, resume_blocker());
   };
   auto handle_stop = [&](const std::string &) -> std::pair<bool, std::string> {
-    runtime.cancelResume();
     const auto interruption = runtime.interruptAndService(
-        GoalReplanRuntimeInterruption::kStop, steadySeconds());
+        GoalInterrupt::kStop, steadySeconds());
     if (interruption.terminal) {
-      const auto &terminal_result = *interruption.terminal;
-      return {terminal_result.action_committed || motion_stop.confirmationPending(),
-              motion_stop.confirmationPending() ? "stop_requested" : terminal_result.reason};
+      return {interruption.terminal->action_committed, interruption.terminal->reason};
     }
-    const auto physical_stop = motion_stop.stopWithoutTerminalCommit();
-    return {physical_stop.accepted || physical_stop.pending,
-            physical_stop.pending ? "stop_requested" : physical_stop.reason};
+    const auto physical_stop = motion_stop.stopWithoutCommit();
+    return {physical_stop.accepted, physical_stop.reason};
   };
   auto handle_estop = [&](const std::string &reason) -> std::pair<bool, std::string> {
-    runtime.cancelResume();
     const auto interruption = runtime.interruptAndService(
-        GoalReplanRuntimeInterruption::kEstop, steadySeconds(), reason);
+        GoalInterrupt::kEstop, steadySeconds(), reason);
     if (interruption.terminal) {
-      const auto &terminal_result = *interruption.terminal;
-      return {terminal_result.action_committed || motion_stop.confirmationPending(),
-              motion_stop.confirmationPending() ? "estop_requested" : terminal_result.reason};
+      return {interruption.terminal->action_committed, interruption.terminal->reason};
     }
-    const auto physical_estop = motion_stop.estopWithoutTerminalCommit(reason);
-    return {physical_estop.accepted || physical_estop.pending, physical_estop.pending ? "estop_requested" : physical_estop.reason};
+    const auto physical_estop = motion_stop.estopWithoutCommit(reason);
+    return {physical_estop.accepted, physical_estop.reason};
   };
   auto handle_clear_estop = [&](double source_stamp_s) -> std::pair<bool, std::string> {
     const std::string stamp_error =
         sourceStampError("clear_estop", source_stamp_s, nowSeconds(),
                          cfg.teleop_cmd_max_age_s, cfg.input_future_tolerance_s);
     const auto result = motion_stop.clearEstop(stamp_error);
-    return {result.accepted || result.pending,
-            result.pending ? "clear_estop_requested" : result.reason};
+    return {result.accepted, result.reason};
   };
   auto handle_resume_motion = [&](double source_stamp_s) -> std::pair<bool, std::string> {
     if (operator_authority.snapshot().has_active_authority) {
@@ -591,80 +568,41 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
         : sourceStampError("resume_autonomy", source_stamp_s, nowSeconds(),
                            cfg.teleop_cmd_max_age_s, cfg.input_future_tolerance_s);
     auto result = autonomy ? motion_stop.resumeAutonomy(request) : motion_stop.resumeTeleop(request);
-    return {result.accepted || result.pending,
-            result.pending ? "resume_requested" : result.reason};
+    return {result.accepted, result.reason};
   };
   auto handle_teleop = [&](const OperatorMotionInputSample &sample,
                            bool manual_mode) -> std::pair<bool, std::string> {
     ++teleop_cmd_count;
     const auto sample_receive_time = SteadyClock::now();
-    TeleopAdmissionRequest request;
     const auto decoded = parseMotion(sample);
     if (!decoded.ok()) {
-      request.decode_error = decoded.error;
-    } else {
-      request.command = decoded.value;
-      const double explicit_source_stamp_s = static_cast<double>(sample.source_stamp_ns) * 1e-9;
-      request.source_stamp_s = explicit_source_stamp_s > 0.0 &&
-          explicit_source_stamp_s < static_cast<double>(std::numeric_limits<std::int32_t>::max())
-          ? explicit_source_stamp_s : sample.stamp_s;
+      ++frames.teleop_rejected;
+      frames.last_error = decoded.error;
+      last_teleop.seen = true;
+      last_teleop.fresh = false;
+      last_teleop.stopped = true;
+      last_teleop.reason = decoded.error;
+      return {false, decoded.error};
     }
-    const auto admission = admitTeleop(request);
-    frames.teleop_rejected += admission.delta.frame_rejected;
-    teleop_output_count += admission.delta.output_count;
-    teleop_stop_count += admission.delta.stop_count;
-    teleop_limited_count += admission.delta.limited_count;
-    if (admission.delta.frame_error) {
-      frames.last_error = *admission.delta.frame_error;
-    }
-    const auto &observation = admission.observation;
-    if (observation.seen)
-      last_teleop.seen = *observation.seen;
-    if (observation.fresh)
-      last_teleop.fresh = *observation.fresh;
-    if (observation.published) {
-      last_teleop.published = *observation.published;
-    }
-    if (observation.stopped)
-      last_teleop.stopped = *observation.stopped;
-    if (observation.limited)
-      last_teleop.limited = *observation.limited;
-    if (observation.reason)
-      last_teleop.reason = *observation.reason;
-    if (observation.request)
-      last_teleop.request = *observation.request;
-    if (observation.output)
-      last_teleop.output = *observation.output;
-    if (observation.age_s)
-      last_teleop.age_s = *observation.age_s;
-    if (admission.reason.rfind("teleop_source_stamp_", 0) == 0) {
-      std::fprintf(stderr, "nav_native: reject teleop source stamp, reason=%s age_s=%.6f\n",
-                   admission.reason.c_str(), observation.age_s.value_or(0.0));
-    }
-    if (admission.update_receive_timestamp &&
-        (request.command.vx != 0.0 || request.command.vy != 0.0 || request.command.wz != 0.0)) {
-      motion_stop.cancelPendingResume();
-      runtime.cancelResume();
-      if (deferred_control_ack &&
-          deferred_control_ack->raw_kind == static_cast<int>(CommandKind::ResumeAutonomy)) {
-        finish_deferred_control_ack({false, "takeover_active"});
-      }
-    }
-    if (admission.update_receive_timestamp) {
-      // Preserve time already spent in transport and admission. Subsequent
-      // checks use the steady clock, so wall-clock adjustments cannot renew it.
-      state.teleop_freshness.record(sample_receive_time,
-                                   nowSeconds() - request.source_stamp_s,
-                                   static_cast<double>(sample.freshness_budget_ms) * 1e-3);
-    }
-    if (admission.accepted) {
-      control_authority.setTeleop(request.command);
-      control_authority.setTeleopManualMode(manual_mode);
-    }
-    return {admission.accepted, admission.reason};
+    const double explicit_source_stamp_s = static_cast<double>(sample.source_stamp_ns) * 1e-9;
+    const double source_stamp_s = explicit_source_stamp_s > 0.0 &&
+        explicit_source_stamp_s < static_cast<double>(std::numeric_limits<std::int32_t>::max())
+        ? explicit_source_stamp_s : sample.stamp_s;
+    last_teleop.seen = true;
+    last_teleop.fresh = true;
+    last_teleop.request = decoded.value;
+    // Preserve time already spent in transport and admission. Subsequent
+    // checks use the steady clock, so wall-clock adjustments cannot renew it.
+    state.teleop_freshness.record(sample_receive_time,
+                                  nowSeconds() - source_stamp_s,
+                                  static_cast<double>(sample.freshness_budget_ms) * 1e-3);
+    control_authority.setTeleop(decoded.value);
+    control_authority.setTeleopManualMode(manual_mode);
+    return {true, "accepted"};
   };
-  auto complete_operator_zero_barrier =
-      [&](const std::string &reason) -> std::pair<OperatorMotionReceipt, std::uint64_t> {
+  std::uint64_t last_operator_zero_output_sequence{0U};
+  operator_authority.setZeroPublisher([&](const char *reason_cstr) -> bool {
+    const std::string reason = reason_cstr != nullptr ? reason_cstr : "operator_zero";
     const bool owns_motion = cfg.control_mode != ControlMode::Autonomy ||
                              control_authority.operatorHeld();
     if (owns_motion && cfg.control_mode == ControlMode::Autonomy) {
@@ -679,19 +617,18 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     const auto &final_command = dds_status.final_output_command;
     const bool old_motion_cleared = !control_authority.teleopRequest().has_value() &&
                                     (!owns_motion || !control_authority.pathActive());
-    const bool final_is_zero = final_command.vx == 0.0 && final_command.vy == 0.0 && final_command.wz == 0.0;
+    const bool final_is_zero =
+        final_command.vx == 0.0 && final_command.vy == 0.0 && final_command.wz == 0.0;
     const bool zero_published = cfg.publish_cmd_vel && cleared && old_motion_cleared &&
                                 output_after > output_before && final_is_zero;
-    auto completion = operator_authority.completeZeroBarrier(zero_published);
-    const auto final_output_sequence = updateOperatorMotionOutputEvidence(
-        completion, operator_authority.snapshot(), output_after, final_command,
-        operator_motion_admitted_sequence, operator_motion_final_output_sequence);
     if (!zero_published) {
       frames.last_error = reason + ":operator_zero_barrier_failed";
-      return {std::move(completion), 0U};
+      last_operator_zero_output_sequence = 0U;
+      return false;
     }
-    return {std::move(completion), final_output_sequence};
-  };
+    last_operator_zero_output_sequence = output_after;
+    return true;
+  });
   auto write_operator_motion_ack = [&](const OperatorMotionControlSample &message,
                                        const OperatorMotionReceipt &receipt,
                                        std::uint64_t final_output_sequence) {
@@ -809,7 +746,7 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     const auto navigation_sample = nav_state.sample(NavigationStateContext{
         navigation_map_identity, control_authority.pathActive(), input_gate_state.ready,
         input_gate_state.reason, control_authority.estopLatched(), control_authority.estopReason(),
-        control_authority.operatorHeld(), last_local.recovery_state != 0,
+        control_authority.operatorHeld(), runtime.recovering(),
         navigation_authority, control_authority.holdReason()});
     (void)nav_state.publishIfDue(navigation_sample, steadySeconds(), [&](const auto &sample) {
       return dds.publish(OutputEvent{sample}).published;
@@ -867,54 +804,23 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
       (void)rolling_effects.apply(
           rolling_segment.step(RollingSegmentShutdown{}));
     }
-    constexpr int kSegmentStatusRetryLimit = 3;
-    for (int attempt = 0;
-         attempt < kSegmentStatusRetryLimit && rolling_segment.snapshot().terminal_delivery_pending;
-         ++attempt) {
-      (void)rolling_effects.apply(
-          rolling_segment.step(RollingSegmentBeginTick{nowSeconds()}));
+    if (process_shutdown_commands) {
+      process_shutdown_commands();
     }
-    if (rolling_segment.snapshot().terminal_delivery_pending) {
-      std::fprintf(stderr,
-                   "navd shutdown: rolling segment terminal status remained "
-                   "undelivered after %d retries\n",
-                   kSegmentStatusRetryLimit);
+    const auto interruption = runtime.interrupt(GoalInterrupt::kShutdown, steadySeconds());
+    const bool ok = motion_stop.shutdown("navd_shutdown");
+    if (interruption.terminal_intent && ok) {
+      goal_plan.applyTerminal(*interruption.terminal_intent);
+      sync_goal_diagnostics();
     }
-    constexpr auto kPendingLogInterval = std::chrono::seconds(5);
-    auto next_pending_log = SteadyClock::now();
-    while (true) {
-      auto batch = dds.takeSensors(steadySeconds());
-      if (ctx.observe_stop_inputs) ctx.observe_stop_inputs(batch);
-      TimingDiagnostics shutdown_timing;
-      inputs.apply(std::move(batch), shutdown_timing);
-      if (process_shutdown_commands) process_shutdown_commands();
-      const ShutdownTransactionResult transaction = advanceShutdownTransaction(
-          replan, motion_stop, terminal_delivery, steadySeconds());
-      if (transaction.decision.allow_exit) {
-        return 0;
-      }
-      const auto log_now = SteadyClock::now();
-      if (log_now >= next_pending_log) {
-        std::fprintf(stderr,
-                     "navd shutdown pending: %s "
-                     "(stop_confirmed=%d terminal_required=%d terminal_pending=%d "
-                     "delivery_acknowledged=%d terminal_flush=%d)\n",
-                     transaction.reason.c_str(), transaction.stop_confirmed ? 1 : 0,
-                     transaction.terminal_required ? 1 : 0,
-                     runtime.terminalPending() ? 1 : 0,
-                     transaction.delivery_acknowledged ? 1 : 0,
-                     static_cast<int>(transaction.terminal_flush));
-        next_pending_log = log_now + kPendingLogInterval;
-      }
-      (void)motion_stop.keepZeroFresh();
-      std::this_thread::sleep_for(tick_period);
-    }
+    flush_inspection_events();
+    operator_authority.setZeroPublisher({});
+    return (ok || !cfg.publish_cmd_vel) ? 0 : 1;
   };
   auto drain_sensors = [&](TimingDiagnostics &timing) {
     auto batch = sensor_mailbox.takeLatest();
     if (!batch) return;
     const auto apply_start = SteadyClock::now();
-    if (ctx.observe_stop_inputs) ctx.observe_stop_inputs(*batch);
     inputs.apply(std::move(*batch), timing);
     timing.sensor_apply_ms += elapsedMs(apply_start);
   };
@@ -935,20 +841,7 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
         write_operator_motion_ack(message, {false, "posture_pending", false, false}, 0U);
         return;
       }
-      if (known_action) {
-        GoalTerminalIngressKind ingress_kind = GoalTerminalIngressKind::kOperatorClaim;
-        if (action == OperatorMotionAction::Hold) {
-          ingress_kind = GoalTerminalIngressKind::kOperatorHold;
-        } else if (action == OperatorMotionAction::Release) {
-          ingress_kind = GoalTerminalIngressKind::kOperatorRelease;
-        }
-        const auto verdict = terminal_ingress(ingress_kind);
-        if (verdict.decision != GoalTerminalIngressDecision::kAllow) {
-          receipt = {false, std::string(verdict.reason), false, false};
-          write_operator_motion_ack(message, receipt, final_output_sequence);
-          return;
-        }
-      }
+      last_operator_zero_output_sequence = 0U;
       if (message.request_id.empty()) {
         receipt = {false, "request_id_empty", false, false};
       } else if (!known_action) {
@@ -965,7 +858,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
         if (receipt.accepted && receipt.authority_changed) {
           operator_motion_admitted_sequence = 0U;
           operator_motion_final_output_sequence = 0U;
-
         }
       } else {
         const OperatorMotionRelease control{message.source_id, message.source_epoch,
@@ -974,34 +866,23 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
                       ? operator_authority.release(control)
                       : operator_authority.hold(control);
       }
-      const bool accepted_zero_action =
-          receipt.accepted &&
-          (action == OperatorMotionAction::Release || action == OperatorMotionAction::Hold);
-      if (operator_authority.snapshot().zero_barrier_pending) {
-        auto zero_result = complete_operator_zero_barrier(
-            action == OperatorMotionAction::Release
-                ? "operator_motion_release"
-                : (action == OperatorMotionAction::Hold ? "operator_motion_hold"
-                                                        : "operator_motion_epoch_transition"));
-        if (accepted_zero_action) {
-          receipt = std::move(zero_result.first);
-          if (receipt.accepted) {
-            receipt.reason = action == OperatorMotionAction::Release ? "release_zero_published"
-                                                                     : "hold_zero_published";
-            final_output_sequence = zero_result.second;
-          }
+      if (receipt.accepted &&
+          (action == OperatorMotionAction::Release || action == OperatorMotionAction::Hold)) {
+        const auto authority_snapshot = operator_authority.snapshot();
+        if (last_operator_zero_output_sequence != 0U) {
+          final_output_sequence = updateOperatorMotionOutputEvidence(
+              receipt, authority_snapshot, last_operator_zero_output_sequence,
+              dds_status.final_output_command, operator_motion_admitted_sequence,
+              operator_motion_final_output_sequence);
+        } else if (!authority_snapshot.has_active_authority) {
+          operator_motion_admitted_sequence = 0U;
+          operator_motion_final_output_sequence = 0U;
         }
       }
       write_operator_motion_ack(message, receipt, final_output_sequence);
     };
     auto process_sample = [&](const OperatorMotionInputSample &message) {
       if (pending_posture || external_selected) return;
-      const auto verdict = terminal_ingress(GoalTerminalIngressKind::kOperatorMotionSample);
-      if (verdict.decision != GoalTerminalIngressDecision::kAllow) {
-        frames.last_error = verdict.reason;
-        nav_status.requestImmediate();
-        return;
-      }
       const double source_stamp_s = static_cast<double>(message.source_stamp_ns) * 1e-9;
       OperatorMotionSample sample;
       sample.source_id = message.source_id;
@@ -1013,19 +894,19 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
       sample.deadman = message.deadman;
       sample.manual_mode = message.manual_mode;
       sample.command = message.velocity;
-      if (sample.manual_mode && cfg.control_mode != ControlMode::TeleopAvoid) {
+      if (sample.manual_mode && !cfg.teleop_local_planner) {
         frames.last_error = "operator_motion_manual_mode_requires_teleop_avoid";
         return;
       }
+      last_operator_zero_output_sequence = 0U;
       const auto receipt = operator_authority.submit(sample, steadySeconds(), nowSeconds());
+      const auto authority_snapshot = operator_authority.snapshot();
+      if (!authority_snapshot.has_active_authority) {
+        operator_motion_admitted_sequence = 0U;
+        operator_motion_final_output_sequence = 0U;
+      }
       if (!receipt.accepted) {
         frames.last_error = "operator_motion_sample_" + receipt.reason;
-        return;
-      }
-      const auto authority_snapshot = operator_authority.snapshot();
-      if (authority_snapshot.zero_barrier_pending) {
-        (void)complete_operator_zero_barrier(message.deadman ? "operator_motion_lease_expired"
-                                                             : "operator_motion_deadman_hold");
         return;
       }
       if (!authority_snapshot.has_active_sample ||
@@ -1052,13 +933,14 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
         process_sample(*sample);
       }
     }
-    auto operator_snapshot = operator_authority.snapshot();
-    if (!operator_snapshot.zero_barrier_pending) {
-      (void)operator_authority.tick(steadySeconds());
-      operator_snapshot = operator_authority.snapshot();
-    }
-    if (operator_snapshot.zero_barrier_pending) {
-      (void)complete_operator_zero_barrier("operator_motion_lease_expired");
+    last_operator_zero_output_sequence = 0U;
+    const auto tick_receipt = operator_authority.tick(steadySeconds());
+    if (tick_receipt.accepted && !operator_authority.snapshot().has_active_authority &&
+        last_operator_zero_output_sequence != 0U) {
+      (void)updateOperatorMotionOutputEvidence(
+          tick_receipt, operator_authority.snapshot(), last_operator_zero_output_sequence,
+          dds_status.final_output_command, operator_motion_admitted_sequence,
+          operator_motion_final_output_sequence);
     }
   };
   auto drain_commands = [&]() {
@@ -1089,7 +971,7 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
           reason = completion->timed_out ? "preview_timeout" : "preview_cancelled";
         } else {
           const auto map = map_identity();
-          reason = globalPlanStaleReason(*completion, completion->context.goal_epoch, frame_epoch,
+          reason = globalPlanStaleReason(*completion, completion->context.goal_epoch,
                                          map.identity);
           if (reason.empty() && !completion->result.ok) {
             reason = completion->result.failure_reason.empty() ? "global_planner_failed"
@@ -1126,19 +1008,16 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
           pending_posture->ingress.request_id == ingress_request.request_id &&
           pending_posture->ingress.raw_kind == ingress_request.raw_kind &&
           pending_posture->ingress.payload.canonical() == ingress_request.payload.canonical()) return;
-      if (deferred_control_ack && deferred_control_ack->client_id == ingress_request.client_id &&
-          deferred_control_ack->request_id == ingress_request.request_id &&
-          deferred_control_ack->raw_kind == ingress_request.raw_kind &&
-          deferred_control_ack->payload.canonical() == ingress_request.payload.canonical()) return;
-      if (pending_planner && pending_planner->ingress.client_id == ingress_request.client_id &&
-          pending_planner->ingress.request_id == ingress_request.request_id &&
-          pending_planner->ingress.raw_kind == ingress_request.raw_kind &&
-          pending_planner->ingress.payload.canonical() == ingress_request.payload.canonical()) return;
       const auto ingress_result = command_ingress.handle(
           ingress_request, [&](CommandKind kind, const CommandPayload &payload) -> CommandAck {
+            if (kind == CommandKind::PrewarmMap) {
+              if (!ctx.prewarm_map) {
+                return {false, "prewarm_map_unavailable", false};
+              }
+              const auto res = ctx.prewarm_map(payload);
+              return {res.first, res.second, false};
+            }
             if (kind == CommandKind::Stop || kind == CommandKind::Estop) {
-              if (kind == CommandKind::Estop || payload.reason != "client_clock_sync")
-                finish_planner(false, "planner_switch_cancelled");
               cancel_posture("posture_cancel_requested");
               if (external_selected) {
                 external_stop_request = lingtu::message::PostureRequest{
@@ -1150,8 +1029,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
               }
             } else if (pending_posture) {
               return {false, "posture_pending"};
-            } else if (pending_planner || planner_selection.busy()) {
-              return {false, "planner_switch_pending"};
             }
             if (external_selected && kind != CommandKind::Stop && kind != CommandKind::Estop &&
                 kind != CommandKind::DisableMotors && kind != CommandKind::ExitExternal &&
@@ -1172,8 +1049,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
                   nowSeconds(), cfg.teleop_cmd_max_age_s, cfg.input_future_tolerance_s);
               if (!stamp_error.empty()) return {false, stamp_error};
               if (!disabling && !control_authority.motionAllowed()) return {false, "estop_latched"};
-              if (!disabling && (runtime.terminalPending() ||
-                  motion_stop.confirmationPending())) return {false, "stop_confirmation_pending"};
               if (!disabled_hold && (goal_plan.snapshot().busy || inspection_executor.active() ||
                   rolling_segment.snapshot().active || control_authority.pathActive())) {
                 return {false, "task_active"};
@@ -1193,85 +1068,11 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
                   {dds_status.producer_boot_id, ingress_request.client_id,
                    ingress_request.request_id, static_cast<int>(kind), 0, payload.profile_name,
                    payload.external_session_id},
-                  SteadyClock::now() + std::chrono::seconds(8), SteadyClock::now(), {}, false};
+                  SteadyClock::now() + std::chrono::seconds(8), SteadyClock::now()};
               send_posture();
               return {true, "posture_pending", true};
             }
-            GoalTerminalIngressKind ingress_kind = GoalTerminalIngressKind::kUnknown;
-            switch (kind) {
-              case CommandKind::Goal:
-                ingress_kind = GoalTerminalIngressKind::kTypedGoal;
-                break;
-              case CommandKind::TaskCancel:
-                ingress_kind = GoalTerminalIngressKind::kTypedTaskCancel;
-                break;
-              case CommandKind::TaskPause:
-                ingress_kind = GoalTerminalIngressKind::kTypedTaskPause;
-                break;
-              case CommandKind::TaskResume:
-                ingress_kind = GoalTerminalIngressKind::kTypedTaskResume;
-                break;
-              case CommandKind::TaskSpeedLimit:
-                ingress_kind = GoalTerminalIngressKind::kTypedTaskSpeedLimit;
-                break;
-              case CommandKind::SelectPlanner:
-                ingress_kind = GoalTerminalIngressKind::kTypedSelectPlanner;
-                break;
-              case CommandKind::Stop:
-                ingress_kind = payload.reason == "client_clock_sync"
-                                   ? GoalTerminalIngressKind::kTypedClientClockSync
-                                   : GoalTerminalIngressKind::kTypedStop;
-                break;
-              case CommandKind::Estop:
-                ingress_kind = GoalTerminalIngressKind::kTypedEstop;
-                break;
-              case CommandKind::ClearEstop:
-                ingress_kind = GoalTerminalIngressKind::kTypedClearEstop;
-                break;
-              case CommandKind::ResumeAutonomy:
-                ingress_kind = GoalTerminalIngressKind::kTypedResumeAutonomy;
-                break;
-              case CommandKind::Stand:
-              case CommandKind::Sit:
-              case CommandKind::EnableMotors:
-              case CommandKind::DisableMotors:
-              case CommandKind::SwitchProfile:
-              case CommandKind::EnterExternal:
-              case CommandKind::ExitExternal:
-              case CommandKind::EnableExternal:
-                break;
-            }
             const auto current_goal = goal_plan.snapshot();
-            const bool owns_cancel_target = kind == CommandKind::TaskCancel &&
-                (current_goal.active_task_id == ingress_request.task_id ||
-                 current_goal.planning_task_id == ingress_request.task_id ||
-                 current_goal.pending_task_id == ingress_request.task_id ||
-                 replan.replayPendingTerminal().terminal_task_id == ingress_request.task_id);
-            if (owns_cancel_target || kind == CommandKind::Estop ||
-                (kind == CommandKind::Stop && payload.reason != "client_clock_sync")) {
-              runtime.cancelResume();
-              finish_deferred_control_ack({false, kind == CommandKind::Estop ? "estop_latched" :
-                                                        kind == CommandKind::TaskCancel ? "cancelled" : "stopped"});
-            }
-            const auto terminal_verdict = terminal_ingress(ingress_kind);
-            if (terminal_verdict.decision == GoalTerminalIngressDecision::kReject) {
-              return {false, std::string(terminal_verdict.reason)};
-            }
-            if (terminal_verdict.decision == GoalTerminalIngressDecision::kSafetyStop) {
-              if (kind == CommandKind::TaskCancel &&
-                  replan.replayPendingTerminal().terminal_task_id != ingress_request.task_id) {
-                return {false, "task_not_active"};
-              }
-              const auto preserved = runtime.stopWhileTerminalPending();
-              return {preserved.accepted || preserved.pending,
-                      preserved.pending ? "stop_requested" : preserved.reason};
-            }
-            if (terminal_verdict.decision == GoalTerminalIngressDecision::kSafetyEstop) {
-              const auto preserved =
-                  runtime.estopWhileTerminalPending(payload.reason);
-              return {preserved.accepted || preserved.pending,
-                      preserved.pending ? "estop_requested" : preserved.reason};
-            }
             std::pair<bool, std::string> result;
             if (kind == CommandKind::SelectPlanner) {
               if (!current_goal.active_task_id.empty() || current_goal.busy ||
@@ -1280,20 +1081,37 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
                   staged_inspection_goal) return {false, "task_active"};
               if (operator_authority.snapshot().has_active_authority)
                 return {false, "operator_authority_active"};
-              if (motion_stop.confirmationPending()) return {false, "stop_confirmation_pending"};
-              if (payload.local_planner == nav_kernel::localPlannerBackendName(cfg.local_planner_backend))
-                return {true, "planner_unchanged"};
-              try {
-                const auto error = planner_selection.start(cfg, payload.local_planner);
-                if (!error.empty()) return {false, error};
-              } catch (const std::exception &error) {
-                return {false, error.what()};
+              if (payload.local_planner != nav_kernel::localPlannerBackendName(cfg.local_planner_backend))
+                return {false, "unknown_local_planner"};
+              if (cfg.control_mode != ControlMode::Autonomy) return {false, "autonomy_mode_required"};
+              return {true, "planner_unchanged"};
+            } else if (kind == CommandKind::ConfigureMode) {
+              if (operator_authority.snapshot().has_active_authority) {
+                return {false, "operator_authority_active"};
               }
-              const auto stop = motion_stop.stopWithoutTerminalCommit();
-              if (!stop.accepted && !stop.pending) return {false, stop.reason};
-              pending_planner.emplace(PendingPlanner{ingress_request,
-                  motion_stop.confirmationKey(), !stop.pending, std::nullopt});
-              return {true, "planner_switch_pending", true};
+              cancel_preview();
+              if (inspection_executor.active()) {
+                (void)inspection_executor.Cancel("mode_switch");
+                inspection_runtime.requestStatus();
+              }
+              const auto stopped =
+                  handle_stop(payload.reason.empty() ? "mode_switch" : payload.reason);
+              if (!stopped.first) {
+                return {false, stopped.second};
+              }
+              if (!ctx.configure_mode) {
+                return {false, "configure_mode_unavailable"};
+              }
+              result = ctx.configure_mode(payload);
+              if (result.first) {
+                operator_enabled =
+                    cfg.control_mode == ControlMode::Teleop ||
+                    cfg.control_mode == ControlMode::TeleopAvoid ||
+                    (cfg.control_mode == ControlMode::Autonomy && cfg.allow_teleop_takeover);
+                navigation_map_identity.reset();
+                last_navigation_map_identity_refresh_s = 0.0;
+                nav_status.requestImmediate();
+              }
             } else if (kind == CommandKind::Goal) {
               result = submit_goal(sample.goal, ingress_request.task_id,
                                    ingress_request.request_id,
@@ -1301,8 +1119,8 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
             } else if (kind == CommandKind::TaskCancel) {
               ++cancel_count;
               const CommandAck cancel_result = runtime.cancelTask(
-                  GoalTaskCancelRequest{ingress_request.task_id, ingress_request.request_id,
-                                        payload.reason, steadySeconds()});
+                  GoalCancelRequest{ingress_request.task_id, ingress_request.request_id,
+                                    payload.reason, steadySeconds()});
               result = {cancel_result.accepted, cancel_result.reason};
               nav_status.requestImmediate();
             } else if (kind == CommandKind::TaskPause) {
@@ -1330,26 +1148,9 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
             } else {
               result = {false, "unknown_command_kind"};
             }
-            const bool pending_control =
-                (kind == CommandKind::ResumeAutonomy || kind == CommandKind::ClearEstop) &&
-                motion_stop.confirmationPending() && result.first;
-            return {result.first, result.second, pending_control};
+            return {result.first, result.second, false};
           });
       if (ingress_result.ack.pending) {
-        if (ingress_result.kind == CommandKind::SelectPlanner) return;
-        if (ingress_result.kind == CommandKind::Stand || ingress_result.kind == CommandKind::Sit ||
-            ingress_result.kind == CommandKind::EnableMotors ||
-            ingress_result.kind == CommandKind::DisableMotors ||
-            ingress_result.kind == CommandKind::SwitchProfile ||
-            ingress_result.kind == CommandKind::EnterExternal ||
-            ingress_result.kind == CommandKind::ExitExternal ||
-            ingress_result.kind == CommandKind::EnableExternal) return;
-        if (deferred_control_ack &&
-            deferred_control_ack->request_id != ingress_request.request_id) {
-          finish_deferred_control_ack({false, "stop_confirmation_pending"});
-        }
-        deferred_control_ack = ingress_request;
-        deferred_control_key = motion_stop.confirmationKey();
         return;
       }
       const bool ack_published =
@@ -1469,11 +1270,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
         (void)inspection_commands.reject(request, "posture_pending");
         return;
       }
-      const auto verdict = terminal_ingress(GoalTerminalIngressKind::kInspectionCommand);
-      if (verdict.decision != GoalTerminalIngressDecision::kAllow) {
-        (void)inspection_commands.reject(request, std::string(verdict.reason));
-        return;
-      }
       (void)inspection_commands.handle(request);
     };
     auto process_geofence_command = [&](const GeofenceCommandView &request) {
@@ -1511,16 +1307,12 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
             pending_posture->request.action != ack->request.action ||
             pending_posture->request.profile_name != ack->request.profile_name ||
             pending_posture->request.external_session_id != ack->request.external_session_id ||
-            pending_posture->request.phase != ack->request.phase ||
-            pending_posture->waiting_stop) continue;
+            pending_posture->request.phase != ack->request.phase) continue;
         if (ack->final_result) {
           finish_posture(ack->accepted, ack->reason);
         } else if (ack->reason == "stop_required" && ack->request.phase == 0) {
-          const auto stop = motion_stop.stopWithoutTerminalCommit();
-          if (stop.pending) {
-            pending_posture->waiting_stop = true;
-            pending_posture->stop_key = motion_stop.confirmationKey();
-          } else if (stop.accepted) {
+          const auto stop = motion_stop.stopWithoutCommit();
+          if (stop.accepted) {
             pending_posture->request.phase = 1;
             send_posture();
           } else {
@@ -1567,13 +1359,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
             RollingSegmentIngressRejected{std::move(command), context, "posture_pending"}));
         return;
       }
-      const auto verdict = terminal_ingress(GoalTerminalIngressKind::kRollingCommand);
-      if (verdict.decision != GoalTerminalIngressDecision::kAllow) {
-        (void)rolling_effects.apply(
-            rolling_segment.step(RollingSegmentIngressRejected{std::move(command), context,
-                                                               std::string(verdict.reason)}));
-        return;
-      }
       (void)rolling_effects.apply(
           rolling_segment.step(RollingSegmentCommandEvent{std::move(command), context}));
     };
@@ -1595,13 +1380,31 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     }), events.end());
     drain_commands();
   };
+  auto finish_inspection_stop = [&](const MotionStopResult &stop) {
+    if (stop.accepted) {
+      if (!inspection_executor.CommitRouteCompletion(nowSeconds())) return;
+      if (!control_authority.held() && !control_authority.estopLatched()) {
+        control_authority.stop();
+      }
+    } else {
+      hold(stop.reason);
+      inspection_executor.MarkStopConfirmationFailed(stop.reason, nowSeconds());
+    }
+    inspection_runtime.requestStatus();
+    flush_inspection_events();
+  };
   auto advance_runtime = [&](const SteadyClock::time_point &input_start,
                              TimingDiagnostics &timing) -> double {
-    if (pending_posture || pending_planner || planner_selection.busy() || motion_stop.confirmationPending()) {
+    if (inspection_executor.routeCompletionPending()) {
+      const bool cleared = motion_stop.clearEndpointMotion("inspection_route_complete");
+      finish_inspection_stop(
+          cleared && cfg.publish_cmd_vel
+              ? MotionStopResult{true, "inspection_route_complete"}
+              : MotionStopResult{false, "inspection_route_zero_publish_failed"});
+      return nowSeconds();
+    }
+    if (pending_posture) {
       (void)motion_stop.keepZeroFresh();
-      if (runtime.terminalPending()) {
-        (void)runtime.completeTerminal(replan.replayPendingTerminal());
-      }
       return nowSeconds();
     }
     // Keep the inspection phase across a transient localization gap. The
@@ -1615,34 +1418,31 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
       staged_inspection_goal.reset();
       inspection_runtime.clearActivePoint();
     }
-    if (staged_inspection_goal && !runtime.terminalPending()) {
-      const auto verdict = terminal_ingress(GoalTerminalIngressKind::kInspectionGoalDispatch);
-      if (verdict.decision == GoalTerminalIngressDecision::kAllow) {
-        const auto dispatch_result =
-            submit_goal(inspectionGoal(staged_inspection_goal->point, nowSeconds()),
-                        staged_inspection_goal->task_id, staged_inspection_goal->request_id,
-                        GoalPlanOrigin::kInspection);
-        staged_inspection_goal.reset();
-        const auto completion = inspection_runtime.completeGoalDispatch(
-            dispatch_result.first, dispatch_result.second, nowSeconds());
-        if (completion.clear_motion_reason) {
-          if (!motion_stop.clearEndpointMotion(*completion.clear_motion_reason)) {
-            hold(*completion.clear_motion_reason + std::string(":zero_publish_failed"));
-          }
+    if (staged_inspection_goal) {
+      const auto dispatch_result =
+          submit_goal(inspectionGoal(staged_inspection_goal->point, nowSeconds()),
+                      staged_inspection_goal->task_id, staged_inspection_goal->request_id,
+                      GoalPlanOrigin::kInspection);
+      staged_inspection_goal.reset();
+      const auto completion = inspection_runtime.completeGoalDispatch(
+          dispatch_result.first, dispatch_result.second, nowSeconds());
+      if (completion.clear_motion_reason) {
+        if (!motion_stop.clearEndpointMotion(*completion.clear_motion_reason)) {
+          hold(*completion.clear_motion_reason + std::string(":zero_publish_failed"));
         }
       }
     }
-    GoalReplanRuntimeFrameInput runtime_frame;
+    GoalFrame runtime_frame;
     runtime_frame.steady_now_s = steadySeconds();
     runtime_frame.wall_now_s = nowSeconds();
     runtime_frame.fresh_admission = task_resume_context();
     runtime_frame.inspection_active = inspection_executor.active();
     runtime_frame.rolling_segment_active = rolling_segment.snapshot().active;
     bool path_active_for_tick = false;
-    AutonomyTickResult autonomy_result;
-    NavigationRuntimeFrameActions runtime_actions;
-    runtime_actions.complete_endpoint_work_before_autonomy =
-        [&](const GoalReplanRuntimeResult &runtime_advance_result) {
+    AutonomyResult autonomy_result;
+    GoalFrameActions runtime_actions;
+    runtime_actions.before_autonomy =
+        [&](const GoalStepResult &runtime_advance_result) {
           const auto &plan_advance = runtime_advance_result.plan_advance;
           if (plan_advance.completion_consumed || plan_advance.path_activated) {
             sync_goal_diagnostics();
@@ -1686,8 +1486,7 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
           inspection_tick_input.odom_generation = odom_generation;
           inspection_tick_input.arrival_sample = lingtu::nav::inspection::ArrivalSample{
               last_odom_s, last_odom_linear_speed_mps, last_odom_angular_speed_radps};
-          inspection_tick_input.goal_plan_busy =
-              goal_plan.snapshot().busy || runtime.terminalPending();
+          inspection_tick_input.goal_plan_busy = goal_plan.snapshot().busy;
           if (cfg.map_identity.valid()) {
             inspection_tick_input.active_map = InspectionRuntimeMapIdentity{
                 cfg.map_identity.map_id, cfg.map_identity.content_epoch};
@@ -1741,11 +1540,10 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
           }
           const auto &active_teleop_request = control_authority.teleopRequest();
           const bool path_active = control_authority.pathActive();
-          auto teleop_result = teleop_tick.tick(TeleopTickInput{
+          auto teleop_result = teleop_tick.tick(TeleopInput{
               cfg, safety_config, map_body, input_gate_state,
-              active_teleop_request ? &*active_teleop_request : nullptr, path_active, obstacle_xyzh,
-              traversability_grid, last_traversability_receive_s, last_teleop, timing,
-              control_authority.teleopManualMode(), state.teleop_freshness.budget_s});
+              active_teleop_request ? &*active_teleop_request : nullptr, path_active, last_teleop,
+              timing, control_authority.teleopManualMode(), state.teleop_freshness.budget_s});
           if (teleop_result.handled) {
             last_teleop = std::move(teleop_result.teleop);
             if (teleop_result.local) {
@@ -1812,24 +1610,20 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
         };
       }
       autonomy_result = autonomy_tick.tick(
-          AutonomyTickInput{safety_config, map_body, input_gate_state, path_active_for_tick,
-                            goal_snapshot_for_tick.active_map_identity,
-                            control_authority.motionAllowed(),
-                            rolling_active, cfg.publish_cmd_vel, traversability_grid, last_local,
-                            timing, active_goal_identity});
-      GoalReplanRuntimeFrameInput autonomy_frame = runtime_frame;
+          AutonomyInput{safety_config, map_body, input_gate_state, path_active_for_tick,
+                        control_authority.motionAllowed(),
+                        rolling_active, cfg.publish_cmd_vel, last_local,
+                        timing, active_goal_identity,
+                        runtime.recovering(), runtime.recoveryEnabled()});
+      GoalFrame autonomy_frame = runtime_frame;
       autonomy_frame.steady_now_s = steadySeconds();
       autonomy_frame.wall_now_s = nowSeconds();
       autonomy_frame.inspection_active = inspection_executor.active();
       autonomy_frame.rolling_segment_active = rolling_active;
-      autonomy_frame.map_drift =
-          autonomy_result.outcome.reason == "active_path_map_identity_missing" ||
-          autonomy_result.outcome.reason == "active_map_unavailable_during_navigation" ||
-          autonomy_result.outcome.reason == "active_map_changed_during_navigation";
-      return NavigationRuntimeAutonomyObservation{autonomy_frame, autonomy_result.outcome,
-                                                  inspection_executor.active(), rolling_active};
+      return GoalAutonomyStep{autonomy_frame, autonomy_result.outcome,
+                              inspection_executor.active(), rolling_active};
     };
-    runtime_actions.apply_autonomy_outputs = [&](const GoalReplanRuntimeResult &) {
+    runtime_actions.after_autonomy = [&](const GoalStepResult &) {
       if (autonomy_result.handled) {
         if (autonomy_result.local) {
           last_local = std::move(*autonomy_result.local);
@@ -1870,56 +1664,52 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
         }
         output_count += autonomy_result.delta.output_count;
         switch (autonomy_result.outcome.kind) {
-          case AutonomyTickOutcomeKind::kRollingPlanningFailed:
+          case AutonomyOutcomeKind::kRollingPlanningFailed:
             (void)rolling_effects.apply(rolling_segment.step(
                 RollingSegmentMotionOutcome{RollingSegmentMotionOutcomeKind::kPlanningFailed,
                                             autonomy_result.outcome.reason}));
             break;
-          case AutonomyTickOutcomeKind::kRollingReached:
+          case AutonomyOutcomeKind::kRollingReached:
             (void)rolling_effects.apply(
                 rolling_segment.step(RollingSegmentMotionOutcome{
                     RollingSegmentMotionOutcomeKind::kReached, autonomy_result.outcome.reason}));
             break;
-          case AutonomyTickOutcomeKind::kGoalFailed:
-          case AutonomyTickOutcomeKind::kGoalReached:
-          case AutonomyTickOutcomeKind::kNone:
+          case AutonomyOutcomeKind::kGoalFailed:
+          case AutonomyOutcomeKind::kGoalReached:
+          case AutonomyOutcomeKind::kNone:
             break;
         }
       }
     };
     const std::uint64_t output_before_runtime = dds_status.final_output_sequence;
-    const NavigationRuntimeFrameResult runtime_frame_result =
+    const GoalFrameResult runtime_frame_result =
         runtime.advanceFrame(runtime_frame, runtime_actions);
     const bool runtime_requests_zero =
-        runtime_frame_result.planning_result.zero_kept_fresh ||
-        runtime_frame_result.pending_result.zero_kept_fresh ||
-        (runtime_frame_result.autonomy_result &&
-         runtime_frame_result.autonomy_result->zero_kept_fresh);
+        runtime_frame_result.planning.zero_kept_fresh ||
+        runtime_frame_result.pending.zero_kept_fresh ||
+        (runtime_frame_result.autonomy &&
+         runtime_frame_result.autonomy->zero_kept_fresh);
     if (runtime_requests_zero && cfg.publish_cmd_vel &&
         dds_status.final_output_sequence == output_before_runtime) {
       (void)publish_final_velocity({}, timing, "runtime_zero_publish_failed");
     }
-    if (runtime_frame_result.inspection_completion) {
-      if (runtime_frame_result.inspection_completion->kind ==
-          AutonomyTickOutcomeKind::kGoalFailed) {
+    if (runtime_frame_result.inspection_done) {
+      if (runtime_frame_result.inspection_done->kind == AutonomyOutcomeKind::kGoalFailed) {
         (void)inspection_executor.OnNavigationFailed(
-            runtime_frame_result.inspection_completion->reason, nowSeconds());
-      } else if (runtime_frame_result.inspection_completion->kind ==
-                 AutonomyTickOutcomeKind::kGoalReached) {
+            runtime_frame_result.inspection_done->reason, nowSeconds());
+      } else if (runtime_frame_result.inspection_done->kind ==
+                 AutonomyOutcomeKind::kGoalReached) {
         inspection_runtime.onGoalReached(nowSeconds());
       }
       inspection_runtime.requestStatus();
     }
-    if (runtime_frame_result.pending_cycle_advanced &&
-        runtime_frame_result.pending_result.pending_resumed) {
+    if (runtime_frame_result.pending_advanced &&
+        runtime_frame_result.pending.pending_resumed) {
       sync_goal_diagnostics();
       nav_status.requestImmediate();
     }
     // Idle command expiry belongs to the driver watchdog. Navigation only
     // publishes zero when a controller or explicit stop transaction requests it.
-    if (!runtime.terminalPending()) {
-      (void)goal_outbox.flush();
-    }
     const double publish_now = nowSeconds();
     // Input freshness is a motion hold, not a task transition.  AutonomyTick
     // and the post-planning readiness check already publish a checked zero;
@@ -1944,8 +1734,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     current_timing = &timing;
     timing.motion_update_last_ms = last_timing.motion_update_last_ms;
     timing.obstacle_snapshot_last_ms = last_timing.obstacle_snapshot_last_ms;
-    (void)rolling_effects.apply(
-        rolling_segment.step(RollingSegmentBeginTick{nowSeconds()}));
     const auto input_start = SteadyClock::now();
     const auto sensor_drain_start = SteadyClock::now();
     drain_sensors(timing);
@@ -1957,48 +1745,6 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     const auto command_drain_start = SteadyClock::now();
     drain_commands();
     timing.command_drain_ms = elapsedMs(command_drain_start);
-    const std::string completing_stop_key = motion_stop.confirmationKey();
-    if (deferred_control_ack && completing_stop_key != deferred_control_key) {
-      finish_deferred_control_ack({false, "stop_confirmation_pending"});
-    }
-    if (auto stop_result = motion_stop.poll(); stop_result && !stop_result->pending) {
-      if (pending_planner && !pending_planner->stopped) {
-        if (completing_stop_key != pending_planner->stop_key || !stop_result->accepted)
-          finish_planner(false, stop_result->reason);
-        else
-          pending_planner->stopped = true;
-      }
-      if (pending_posture && pending_posture->waiting_stop) {
-        if (completing_stop_key != pending_posture->stop_key || !stop_result->accepted) {
-          finish_posture(false, stop_result->reason);
-        } else {
-          pending_posture->waiting_stop = false;
-          pending_posture->request.phase = 1;
-          send_posture();
-        }
-      }
-      finish_deferred_control_ack({stop_result->accepted, stop_result->reason});
-      sync_goal_diagnostics();
-      nav_status.requestImmediate();
-    }
-    try {
-      if (auto prepared = planner_selection.poll()) {
-        if (pending_planner)
-          pending_planner->prepared = std::move(prepared);
-        else
-          planner_selection.retire(std::move(prepared->executor));
-      }
-      if (pending_planner && pending_planner->stopped && pending_planner->prepared) {
-        ctx.apply_planner(*pending_planner->prepared);
-        last_local_path.clear();
-        last_local_planner_debug = {};
-        last_local_planner_debug.backend = cfg.local_planner_backend;
-        input_gate_state = evaluate_input_gate();
-        finish_planner(true, "planner_selected");
-      }
-    } catch (const std::exception &error) {
-      finish_planner(false, error.what());
-    }
     if (external_stop_request && SteadyClock::now() >= external_stop_retry) {
       (void)dds.publish(OutputEvent{*external_stop_request});
       external_stop_retry = SteadyClock::now() + std::chrono::milliseconds(100);
@@ -2006,12 +1752,10 @@ int runEndpointLoop(EndpointLoopContext &ctx, const std::atomic_bool &running) {
     if (pending_posture) {
       if (SteadyClock::now() >= pending_posture->deadline) {
         cancel_posture("posture_ack_timeout");
-      } else if (!pending_posture->waiting_stop &&
-                 SteadyClock::now() >= pending_posture->retry_at) {
+      } else if (SteadyClock::now() >= pending_posture->retry_at) {
         send_posture();
       }
     }
-    runtime.retryResume(task_resume_context, resume_actions, resume_blocker);
     const auto runtime_start = SteadyClock::now();
     const double publish_now = advance_runtime(input_start, timing);
     timing.runtime_ms = elapsedMs(runtime_start);

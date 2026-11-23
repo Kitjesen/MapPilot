@@ -10,7 +10,7 @@
 namespace {
 using lingtu::message::NavigationCommandKind;
 using lingtu::nav::endpoint::CommandAck;
-using lingtu::nav::endpoint::CommandIngressController;
+using lingtu::nav::endpoint::CommandIngress;
 using lingtu::nav::endpoint::CommandIngressRequest;
 using lingtu::nav::endpoint::CommandPayload;
 using namespace std::chrono_literals;
@@ -39,8 +39,8 @@ CommandIngressRequest request(std::string client, std::string id, NavigationComm
 }
 
 void testTaskPauseResumeCommandsAreDistinctUserActions() {
-  CommandIngressController controller;
-  const auto now = CommandIngressController::Clock::time_point{120s};
+  CommandIngress controller;
+  const auto now = CommandIngress::Clock::time_point{120s};
   int dispatches = 0;
   const auto dispatch = [&](NavigationCommandKind, const CommandPayload &) {
     ++dispatches;
@@ -74,7 +74,7 @@ void testTaskPauseResumeCommandsAreDistinctUserActions() {
 }
 
 void testValidationOrderAndDiagnostics() {
-  CommandIngressController controller;
+  CommandIngress controller;
   int dispatches = 0;
   const auto dispatch = [&](NavigationCommandKind, const CommandPayload &) {
     ++dispatches;
@@ -103,8 +103,8 @@ void testValidationOrderAndDiagnostics() {
 }
 
 void testReplayConflictAndPartitions() {
-  CommandIngressController controller;
-  const auto now = CommandIngressController::Clock::time_point{10s};
+  CommandIngress controller;
+  const auto now = CommandIngress::Clock::time_point{10s};
   int dispatches = 0;
   const auto dispatch = [&](NavigationCommandKind, const CommandPayload &payload) {
     ++dispatches;
@@ -165,8 +165,8 @@ void testNegativeCommandAcksAreNotCached() {
   };
 
   for (const auto &entry : cases) {
-    CommandIngressController controller;
-    const auto now = CommandIngressController::Clock::time_point{40s};
+    CommandIngress controller;
+    const auto now = CommandIngress::Clock::time_point{40s};
     int dispatches = 0;
     const auto dispatch = [&](NavigationCommandKind, const CommandPayload &) {
       ++dispatches;
@@ -190,8 +190,8 @@ void testNegativeCommandAcksAreNotCached() {
 }
 
 void testTypedEstopPositiveAckIsAcceptedEstopLatchedAndCached() {
-  CommandIngressController controller;
-  const auto now = CommandIngressController::Clock::time_point{50s};
+  CommandIngress controller;
+  const auto now = CommandIngress::Clock::time_point{50s};
   int dispatches = 0;
   const auto dispatch = [&](NavigationCommandKind kind, const CommandPayload &payload) {
     ++dispatches;
@@ -216,7 +216,7 @@ void testTypedEstopPositiveAckIsAcceptedEstopLatchedAndCached() {
 }
 
 void testRemovedCommandVelocityKindFailsClosed() {
-  CommandIngressController controller;
+  CommandIngress controller;
   int dispatches = 0;
   const auto dispatch = [&](NavigationCommandKind, const CommandPayload &) {
     ++dispatches;
@@ -238,8 +238,8 @@ void testRemovedCommandVelocityKindFailsClosed() {
 }
 
 void testTaskIdStableAcrossRequestRetries() {
-  CommandIngressController controller;
-  const auto now = CommandIngressController::Clock::time_point{90s};
+  CommandIngress controller;
+  const auto now = CommandIngress::Clock::time_point{90s};
   int dispatches = 0;
   const auto dispatch = [&](NavigationCommandKind, const CommandPayload &) {
     ++dispatches;
@@ -276,7 +276,7 @@ void testTaskIdStableAcrossRequestRetries() {
   require(dispatches == 1, "conflicting task identity dispatched work");
 }
 void testSpeedLimitUpdatesAreRequestScoped() {
-  CommandIngressController controller;
+  CommandIngress controller;
   int dispatches = 0;
   const auto dispatch = [&](NavigationCommandKind, const CommandPayload &) {
     ++dispatches;
@@ -300,7 +300,7 @@ void testSpeedLimitUpdatesAreRequestScoped() {
 }
 
 void testPendingControlReceiptCompletesWithOriginalRequest() {
-  CommandIngressController controller;
+  CommandIngress controller;
   const auto control = request("client-a", "resume-wait", NavigationCommandKind::ResumeAutonomy);
   int dispatches = 0;
   const auto waiting = controller.handle(control, [&](NavigationCommandKind, const CommandPayload &) {
@@ -324,7 +324,7 @@ void testPostureAdmissionAndCompletion() {
   for (const auto kind : {NavigationCommandKind::Stand, NavigationCommandKind::Sit,
        NavigationCommandKind::EnableMotors, NavigationCommandKind::DisableMotors,
        NavigationCommandKind::SwitchProfile}) {
-    CommandIngressController controller;
+    CommandIngress controller;
     const auto command = request("sdk-client", "posture-1", kind);
     const auto pending = controller.handle(command, [](auto, const auto &) {
       return CommandAck{true, "posture_pending", true};
@@ -343,7 +343,7 @@ void testPostureAdmissionAndCompletion() {
 }
 
 void testProfileNameIsPartOfRequestIdentity() {
-  CommandIngressController controller;
+  CommandIngress controller;
   auto command = request("sdk-client", "profile-1", NavigationCommandKind::SwitchProfile);
   command.payload.profile_name = "walk";
   const auto result = controller.handle(command, [](auto, const auto &payload) {
@@ -359,7 +359,7 @@ void testProfileNameIsPartOfRequestIdentity() {
 }
 
 void testPlannerSelectionIdentity() {
-  CommandIngressController controller;
+  CommandIngress controller;
   auto command = request("sdk-client", "planner-1", NavigationCommandKind::SelectPlanner);
   command.payload.local_planner = "scan";
   const auto result = controller.handle(command, [](auto, const auto &) {
@@ -372,6 +372,76 @@ void testPlannerSelectionIdentity() {
     throw std::runtime_error("changed planner target must not reuse the same request id");
   });
   require(conflict.ack.reason == "idempotency_conflict", "planner target alias was accepted");
+}
+
+void testConfigureModeIdentityAndReplay() {
+  CommandIngress controller;
+  int dispatches = 0;
+  auto command = request("mode-controller", "mode-1", NavigationCommandKind::ConfigureMode, "switch");
+  command.payload.control_mode = 1;  // TELEOP_AVOID
+  command.payload.teleop_local_planner = true;
+  command.payload.map_id = "plant-a";
+  command.payload.map_content_epoch = 7;
+  command.payload.map_path = "/maps/plant-a/map.pcd";
+  command.payload.map_frame = "map";
+
+  const auto first = controller.handle(command, [&](NavigationCommandKind kind, const CommandPayload &payload) {
+    ++dispatches;
+    require(kind == NavigationCommandKind::ConfigureMode, "ConfigureMode kind mismatch");
+    require(payload.control_mode == 1 && payload.teleop_local_planner, "ConfigureMode avoid flags lost");
+    require(payload.map_path == "/maps/plant-a/map.pcd", "ConfigureMode map_path lost");
+    return CommandAck{true, "mode_configured"};
+  });
+  require(first.dispatched && first.ack.accepted && first.ack.reason == "mode_configured",
+          "ConfigureMode must dispatch and succeed");
+
+  const auto replay = controller.handle(command, [&](NavigationCommandKind, const CommandPayload &) -> CommandAck {
+    throw std::runtime_error("identical ConfigureMode retry must replay");
+  });
+  require(replay.replayed && replay.ack.accepted && dispatches == 1,
+          "identical ConfigureMode retry did not replay");
+
+  auto changed = command;
+  changed.payload.teleop_local_planner = false;
+  const auto conflict = controller.handle(changed, [&](NavigationCommandKind, const CommandPayload &) -> CommandAck {
+    throw std::runtime_error("changed ConfigureMode payload must conflict");
+  });
+  require(!conflict.dispatched && conflict.ack.reason == "idempotency_conflict",
+          "changed ConfigureMode payload under same request_id was not rejected");
+}
+
+void testPrewarmMapIdentityAndReplay() {
+  CommandIngress controller;
+  int dispatches = 0;
+  auto command = request("gateway", "prewarm-1", NavigationCommandKind::PrewarmMap, "save_map_prewarm");
+  command.payload.map_id = "plant-a";
+  command.payload.map_content_epoch = 7;
+  command.payload.map_path = "/maps/plant-a/map.pcd";
+  command.payload.map_frame = "map";
+
+  const auto first = controller.handle(command, [&](NavigationCommandKind kind, const CommandPayload &payload) {
+    ++dispatches;
+    require(kind == NavigationCommandKind::PrewarmMap, "PrewarmMap kind mismatch");
+    require(payload.map_id == "plant-a" && payload.map_content_epoch == 7, "PrewarmMap identity lost");
+    require(payload.map_path == "/maps/plant-a/map.pcd", "PrewarmMap map_path lost");
+    return CommandAck{true, "prewarm_queued"};
+  });
+  require(first.dispatched && first.ack.accepted && first.ack.reason == "prewarm_queued",
+          "PrewarmMap must dispatch and succeed");
+
+  const auto replay = controller.handle(command, [&](NavigationCommandKind, const CommandPayload &) -> CommandAck {
+    throw std::runtime_error("identical PrewarmMap retry must replay");
+  });
+  require(replay.replayed && replay.ack.accepted && dispatches == 1,
+          "identical PrewarmMap retry did not replay");
+
+  auto changed = command;
+  changed.payload.map_content_epoch = 8;
+  const auto conflict = controller.handle(changed, [&](NavigationCommandKind, const CommandPayload &) -> CommandAck {
+    throw std::runtime_error("changed PrewarmMap payload must conflict");
+  });
+  require(!conflict.dispatched && conflict.ack.reason == "idempotency_conflict",
+          "changed PrewarmMap payload under same request_id was not rejected");
 }
 
 }  // namespace
@@ -390,6 +460,8 @@ int main() {
     testPostureAdmissionAndCompletion();
     testProfileNameIsPartOfRequestIdentity();
     testPlannerSelectionIdentity();
+    testConfigureModeIdentityAndReplay();
+    testPrewarmMapIdentityAndReplay();
   } catch (const std::exception &exc) {
     std::fprintf(stderr, "test_command_ingress_controller: FAIL: %s\n", exc.what());
     return 1;

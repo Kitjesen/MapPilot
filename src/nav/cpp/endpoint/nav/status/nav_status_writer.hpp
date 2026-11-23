@@ -14,13 +14,11 @@
 #include "nav_kernel/types.hpp"
 #include "planning/local/planner.hpp"
 #include "input/gate.hpp"
-#include "safety/stop.hpp"
 #include "status/control_loop_health.hpp"
 #include "status/status_snapshot_file_writer.hpp"
 #include "tracking/follower.hpp"
 
 namespace nav_kernel {
-struct ScanFailureSnapshot;
 struct LocalPlannerDebugSnapshot;
 }
 
@@ -118,12 +116,6 @@ struct LocalDiagnostics {
   bool near_field_stop{false};
   std::string reason{"not_seen"};
   int slow_down{0};
-  int recovery_state{0};
-  int recovery_action{0};
-  int recovery_candidate_count{0};
-  bool recovery_verified{false};
-  std::string recovery_trigger{"inactive"};
-  std::string recovery_reason{"inactive"};
   std::size_t target_index{0};
   double target_distance_m{0.0};
   std::size_t local_path_points{0};
@@ -140,14 +132,6 @@ struct LocalDiagnostics {
   nav_kernel::Twist cmd_vel{};
 };
 
-struct TeleopSafetyReplanDiagnostics {
-  std::uint64_t count{0};
-  double stamp_steady_s{0.0};
-  std::string reason;
-  nav_kernel::Twist candidate_cmd_vel{};
-  nav_kernel::Twist final_cmd_vel{};
-};
-
 struct TeleopDiagnostics {
   bool seen{false};
   bool fresh{false};
@@ -162,7 +146,6 @@ struct TeleopDiagnostics {
   double age_s{-1.0};
   double obstacle_distance_m{-1.0};
   double traversability_cost{-1.0};
-  TeleopSafetyReplanDiagnostics last_safety_replan{};
 };
 
 struct TimingDiagnostics {
@@ -281,55 +264,87 @@ struct MotionStopEvidenceDiagnostics {
 
 class MotionStopEvidenceTracker {
  public:
-  explicit MotionStopEvidenceTracker(StopConfirmationConfig config = {});
-
-  void configure(StopConfirmationConfig config);
-  void begin(std::uint64_t output_sequence, double updated_at_s);
-  void update(StopConfirmationState state, const StopConfirmationDiagnostics &diagnostics,
-              double updated_at_s);
+  void confirmStop(std::uint64_t output_sequence, double updated_at_s);
   void observePublishedFinalOutput(std::uint64_t output_sequence,
                                    const nav_kernel::Twist &command, double updated_at_s);
 
   [[nodiscard]] const MotionStopEvidenceDiagnostics &snapshot() const noexcept;
 
  private:
-  void resetToNotRequested(const std::string &reason, double updated_at_s);
-
-  StopConfirmationConfig config_{};
   MotionStopEvidenceDiagnostics snapshot_{};
 };
 
-std::string scanFailureSnapshotJson(const nav_kernel::ScanFailureSnapshot &failure,
-                                    const std::string &product_session_id);
+struct StatusCounters {
+  std::uint64_t odom{0};
+  std::uint64_t tf{0};
+  std::uint64_t goals{0};
+  std::uint64_t cancels{0};
+  std::uint64_t map_clearing{0};
+  std::uint64_t cloud_clearing{0};
+  std::uint64_t clouds{0};
+  std::uint64_t terrain_maps{0};
+  std::uint64_t terrain_map_exts{0};
+  std::uint64_t traversability{0};
+  std::uint64_t teleop_commands{0};
+  std::uint64_t teleop_outputs{0};
+  std::uint64_t teleop_stops{0};
+  std::uint64_t teleop_slows{0};
+  std::uint64_t teleop_limited{0};
+  std::uint64_t paths{0};
+  std::uint64_t plan_failures{0};
+  std::uint64_t outputs{0};
+  std::uint64_t cmd_vel{0};
+};
 
-void writeStatusSnapshot(
-    StatusSnapshotFileWriter &snapshot_writer, const StatusWriterConfig &cfg, double stamp_s,
-    bool has_odom, bool has_map_odom_tf, bool has_path, bool estop_latched,
-    const std::string &estop_reason, const nav_kernel::Twist &final_cmd_vel,
-    const FinalOutputDiagnostics &final_output, const DriverControlDiagnostics &driver_control,
-    const MotionStopEvidenceDiagnostics &motion_stop_evidence,
-    bool has_traversability, bool has_terrain_map, bool has_terrain_map_ext,
-    const InputGateState &input_gate, const CloudSyncDiagnostics &cloud_sync,
-    const FrameDiagnostics &frames, const CommandDiagnostics &commands,
-    const OperatorMotionTransportDiagnostics &operator_motion_transport, std::uint64_t odom_count,
-    std::uint64_t tf_count, std::uint64_t goal_count, std::uint64_t cancel_count,
-    std::uint64_t map_clearing_count, std::uint64_t cloud_clearing_count, std::uint64_t cloud_count,
-    std::uint64_t terrain_map_count, std::uint64_t terrain_map_ext_count,
-    std::uint64_t traversability_count, std::uint64_t teleop_cmd_count,
-    std::uint64_t teleop_output_count, std::uint64_t teleop_stop_count,
-    std::uint64_t teleop_slow_count, std::uint64_t teleop_limited_count, std::uint64_t path_count,
-    std::uint64_t plan_fail_count, std::uint64_t output_count, std::uint64_t cmd_vel_count,
-    std::size_t live_obstacle_cells, const MotionLayerStats &motion_layer,
-    const std::vector<DynamicCluster> &dynamic_clusters, const SensorOrigin &last_sensor_origin,
-    std::size_t obstacle_points, const PlanDiagnostics &plan, const LocalDiagnostics &local,
-    const TeleopDiagnostics &teleop, const TimingDiagnostics &timing,
-    const ControlLoopHealthSnapshot &control_loop_health,
-    const std::vector<nav_kernel::Vec3> &global_path,
-    const std::vector<nav_kernel::Vec3> &local_path,
-    const nav_kernel::LocalPlannerDebugSnapshot &local_planner_debug,
-    const std::vector<float> &local_map_obstacle_xyzh,
-    const TraversabilityGrid &local_map_traversability,
-    nav_kernel::LocalCollisionMapView local_collision_map,
-    StatusSnapshotWriterDiagnostics scan_failure_writer = {});
+// A transport-free view of the endpoint state needed by periodic status.
+// Large diagnostic and debug values remain caller-owned.
+struct StatusRuntimeState {
+  bool has_odom{false};
+  bool has_map_odom_tf{false};
+  bool path_active{false};
+  bool estop_latched{false};
+  std::string estop_reason{"clear"};
+  bool operator_takeover_latched{false};
+  bool teleop_request_active{false};
+  std::string hold_reason{};
+  FinalOutputDiagnostics final_output{};
+  DriverControlDiagnostics driver_control{};
+  MotionStopEvidenceDiagnostics motion_stop_evidence{};
+  StatusCounters counters{};
+  const InputGateState *input_gate{nullptr};
+  const CloudSyncDiagnostics *cloud_sync{nullptr};
+  const FrameDiagnostics *frames{nullptr};
+  const OperatorMotionTransportDiagnostics *operator_motion_transport{nullptr};
+  const SensorOrigin *last_sensor_origin{nullptr};
+  const PlanDiagnostics *plan{nullptr};
+  const LocalDiagnostics *local{nullptr};
+  const TeleopDiagnostics *teleop{nullptr};
+  const std::vector<nav_kernel::Vec3> *global_path{nullptr};
+  const std::vector<nav_kernel::Vec3> *local_path{nullptr};
+  const nav_kernel::LocalPlannerDebugSnapshot *local_planner_debug{nullptr};
+  const TraversabilityGrid *local_map_traversability{nullptr};
+  nav_kernel::LocalCollisionMapView local_collision_map{};
+};
+
+struct StatusSnapshotInput {
+  StatusWriterConfig cfg{};
+  double stamp_s{0.0};
+  nav_kernel::Twist final_cmd_vel{};
+  bool has_traversability{false};
+  bool has_terrain_map{false};
+  bool has_terrain_map_ext{false};
+  StatusRuntimeState runtime{};
+  const CommandDiagnostics *commands{nullptr};
+  std::size_t live_obstacle_cells{0};
+  MotionLayerStats motion_layer{};
+  const std::vector<DynamicCluster> *dynamic_clusters{nullptr};
+  std::size_t obstacle_points{0};
+  const TimingDiagnostics *timing{nullptr};
+  ControlLoopHealthSnapshot control_loop_health{};
+  const std::vector<float> *local_map_obstacle_xyzh{nullptr};
+};
+
+void writeStatusSnapshot(StatusSnapshotFileWriter &snapshot_writer,
+                         const StatusSnapshotInput &input);
 
 }  // namespace lingtu::nav::endpoint

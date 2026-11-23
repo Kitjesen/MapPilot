@@ -42,13 +42,13 @@ struct EndpointState {
   std::vector<float> obstacle_xyzh;
   // Future occupancy is kept separate so it can only add planner risk and
   // can never consume the measured-obstacle budget.
-  std::vector<float> predicted_obstacle_xyzh;
-  std::vector<nav_kernel::PredictedObstacle> predicted_obstacle_volumes;
-  double prediction_source_receive_s{0.0};
+  std::vector<float> predicted_cloud_xyzh;
+  std::vector<nav_kernel::PredictedObstacle> predicted_obstacles;
+  double prediction_receive_s{0.0};
   std::vector<float> terrain_xyzh;
   std::vector<float> terrain_ext_xyzh;
   const std::vector<float> empty_obstacles;
-  std::vector<DynamicCluster> latest_dynamic_clusters;
+  std::vector<DynamicCluster> dynamic_clusters;
   MotionLayerStats motion_layer_stats;
   SensorOrigin last_sensor_origin;
   // Legacy /nav/traversability remains a map-frame grid. The local odom
@@ -81,7 +81,6 @@ struct EndpointState {
   double last_odom_receive_s{0.0};
   double last_odom_linear_speed_mps{0.0};
   double last_odom_angular_speed_radps{0.0};
-  OdometrySpeedMonitor odom_speed_monitor;
   double last_tf_s{0.0};
   double last_tf_receive_s{0.0};
   double last_cloud_s{0.0};

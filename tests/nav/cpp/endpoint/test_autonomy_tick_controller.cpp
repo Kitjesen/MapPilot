@@ -17,23 +17,20 @@
 
 namespace {
 
-using lingtu::nav::endpoint::AutonomyTickActions;
-using lingtu::nav::endpoint::AutonomyTickController;
-using lingtu::nav::endpoint::AutonomyTickInput;
-using lingtu::nav::endpoint::AutonomyTickOutcomeKind;
-using lingtu::nav::endpoint::PlanView;
+using lingtu::nav::endpoint::AutonomyActions;
+using lingtu::nav::endpoint::AutonomyTick;
+using lingtu::nav::endpoint::AutonomyInput;
+using lingtu::nav::endpoint::AutonomyOutcomeKind;
 using lingtu::nav::endpoint::CommandSafetyConfig;
 using lingtu::nav::endpoint::CommandSafetyDecision;
 using lingtu::nav::endpoint::FinalControl;
 using lingtu::nav::endpoint::FinalActions;
-using lingtu::nav::endpoint::GoalPlanMapIdentityResult;
 using lingtu::nav::endpoint::GoalReplanIdentity;
 using lingtu::nav::endpoint::GoalReplanTrigger;
 using lingtu::nav::endpoint::GoalReplanTriggerKind;
 using lingtu::nav::endpoint::InputGateState;
 using lingtu::nav::endpoint::LocalDiagnostics;
 using lingtu::nav::endpoint::TimingDiagnostics;
-using lingtu::nav::endpoint::TraversabilityGrid;
 
 void require(bool condition, const char *message) {
   if (!condition) {
@@ -49,17 +46,12 @@ struct Fixture {
   CommandSafetyConfig safety;
   std::optional<nav_kernel::Pose> map_body{nav_kernel::Pose{}};
   InputGateState gate;
-  TraversabilityGrid traversability;
   LocalDiagnostics previous;
   lingtu::nav::plan::MapIdentity active_identity{"field", 7, "map"};
-  GoalPlanMapIdentityResult current_map{active_identity, {}};
   TimingDiagnostics timing;
-  std::vector<float> obstacles{1.0F, 2.0F, 0.3F, 1.0F, 3.0F, 4.0F, 0.4F, 1.0F};
   lingtu::nav::navigation::ExecutionOutput next_output;
   nav_kernel::VelocitySmootherOutput shaped_velocity;
-  int current_map_calls{0};
   int now_calls{0};
-  int compute_calls{0};
   int tick_calls{0};
   int command_safety_calls{0};
   int shape_calls{0};
@@ -67,31 +59,22 @@ struct Fixture {
   int velocity_stop_calls{0};
   int pause_calls{0};
   double now_s{42.0};
-  const float *tick_obstacles{nullptr};
-  int tick_obstacle_count{-1};
   double tick_stamp{-1.0};
   double shape_stamp{-1.0};
   double commit_stamp{-1.0};
   double stop_stamp{-1.0};
   nav_kernel::Twist shaped_input{};
   nav_kernel::Twist command_safety_input{};
-  bool verified_translation_seen{false};
   nav_kernel::Twist committed_command{};
   std::string velocity_stop_reason;
   bool commit_succeeds{true};
   bool shape_override{false};
-  std::uint64_t tick_traversability_generation{0};
-  AutonomyTickActions actions;
+  AutonomyActions actions;
   FinalActions final_actions;
   std::optional<FinalControl> final_control;
 
   Fixture() {
     gate.ready = true;
-    traversability.values = {10.0F};
-    traversability.rows = 1;
-    traversability.cols = 1;
-    traversability.resolution = 0.2;
-    traversability.generation = 7;
     previous.goal_reached = true;
     previous.target = {9.0, 8.0, 7.0};
     previous.slow_down = 3;
@@ -100,31 +83,14 @@ struct Fixture {
       ++now_calls;
       return now_s;
     };
-    actions.current_map_identity = [&] {
-      ++current_map_calls;
-      return current_map;
-    };
-    actions.read_plan = [&](double now_s, TimingDiagnostics &observed_timing) {
-      require(near(now_s, this->now_s), "planner input callback must receive the tick timestamp");
-      require(&observed_timing == &timing,
-              "planner input callback must receive the endpoint timing object");
-      ++compute_calls;
-      return PlanView{true, traversability.view(), &obstacles};
-    };
-    actions.tick_autonomy = [&](const nav_kernel::Pose &, const float *obstacle_data,
-                                int obstacle_count, double stamp,
-                                lingtu::nav::navigation::TraversabilityGridView view) {
+    actions.tick_autonomy = [&](const nav_kernel::Pose &, double stamp) {
       ++tick_calls;
-      tick_obstacles = obstacle_data;
-      tick_obstacle_count = obstacle_count;
       tick_stamp = stamp;
-      tick_traversability_generation = view.generation;
       return next_output;
     };
     final_actions.command_safety =
-        [&](const CommandSafetyConfig &config, const nav_kernel::Twist &command) {
+        [&](const CommandSafetyConfig &, const nav_kernel::Twist &command) {
       ++command_safety_calls;
-      verified_translation_seen = config.verified_recovery_translation;
       command_safety_input = command;
       CommandSafetyDecision decision;
       decision.should_publish = true;
@@ -161,18 +127,16 @@ struct Fixture {
     return *final_control;
   }
 
-  AutonomyTickInput input(bool path_active = true, bool motion_allowed = true, bool rolling = false,
-                          bool publish = true) {
+  AutonomyInput input(bool path_active = true, bool motion_allowed = true, bool rolling = false,
+                      bool publish = true) {
     return {
         safety,
         map_body,
         gate,
         path_active,
-        active_identity,
         motion_allowed,
         rolling,
         publish,
-        traversability,
         previous,
         timing,
         GoalReplanIdentity{"task-a", "request-a", 11U, active_identity},
@@ -182,16 +146,15 @@ struct Fixture {
 
 void testIdleAndAuthorityDeniedDoNothing() {
   Fixture fixture;
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
 
   const auto idle = controller.tick(fixture.input(false));
   const auto denied = controller.tick(fixture.input(true, false));
 
   require(!idle.handled && !denied.handled,
           "inactive or authority-denied paths must stay untouched");
-  require(fixture.current_map_calls == 0, "inactive branches must not read active map identity");
   require(fixture.pause_calls == 1, "authority denial pauses the retained trajectory");
-  require(fixture.compute_calls == 0 && fixture.tick_calls == 0,
+  require(fixture.tick_calls == 0,
           "inactive branches must not compute planner inputs");
 }
 
@@ -202,7 +165,7 @@ void testBlockedInputGateFailsClosedWithoutPlanning() {
   fixture.previous.tracking.active = true;
   fixture.previous.tracking.trajectoryId = 17;
   fixture.previous.tracking.executionTimeS = 1.25;
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -227,7 +190,7 @@ void testBlockedInputGateFailsClosedWithoutPlanning() {
           "blocked input must request exactly one zero command publish");
   require(near(result.publish.command.vx, 0.0) && near(result.publish.command.wz, 0.0),
           "blocked input must carry an explicit zero command intent");
-  require(fixture.compute_calls == 0 && fixture.tick_calls == 0,
+  require(fixture.tick_calls == 0,
           "blocked input must never run the planner");
   require(fixture.velocity_stop_calls == 1 &&
               fixture.velocity_stop_reason == "input_gate_input_cloud_stale",
@@ -238,29 +201,29 @@ void testLocalizationHoldRecoversWithoutTerminalState() {
   Fixture fixture;
   fixture.gate.ready = false;
   fixture.gate.reason = "localization_not_tracking";
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
 
   const auto held = controller.tick(fixture.input());
   require(held.handled && held.publish.cmd_vel && near(held.publish.command.vx, 0.0) &&
-              held.outcome.kind == AutonomyTickOutcomeKind::kNone && fixture.tick_calls == 0,
+              held.outcome.kind == AutonomyOutcomeKind::kNone && fixture.tick_calls == 0,
           "localization loss must hold motion without immediately terminating the goal");
   fixture.now_s += 20.0;
   fixture.gate.reason = "recovering";
-  require(controller.tick(fixture.input()).outcome.kind == AutonomyTickOutcomeKind::kNone,
+  require(controller.tick(fixture.input()).outcome.kind == AutonomyOutcomeKind::kNone,
           "a temporary input hold must not become a terminal state");
   fixture.now_s += 9.0;
   fixture.gate.ready = true;
   fixture.gate.reason.clear();
   fixture.next_output.cmd_vel = {0.2, 0.0, 0.0};
   const auto resumed = controller.tick(fixture.input());
-  require(resumed.outcome.kind == AutonomyTickOutcomeKind::kNone &&
+  require(resumed.outcome.kind == AutonomyOutcomeKind::kNone &&
               fixture.tick_calls == 1 && near(resumed.publish.command.vx, 0.2),
           "a healthy gate must resume through normal checked autonomy");
 
   fixture.now_s += 2.0;
   fixture.gate.ready = false;
   fixture.gate.reason = "localization_not_tracking";
-  require(controller.tick(fixture.input()).outcome.kind == AutonomyTickOutcomeKind::kNone,
+  require(controller.tick(fixture.input()).outcome.kind == AutonomyOutcomeKind::kNone,
           "a goal may hold again after a later localization loss");
 }
 
@@ -270,11 +233,11 @@ void testLocalizationHoldDoesNotExpireTheGoal() {
     Fixture fixture;
     fixture.gate.ready = false;
     fixture.gate.reason = "localization_not_tracking";
-    AutonomyTickController controller(fixture.actions, fixture.control());
+    AutonomyTick controller(fixture.actions, fixture.control());
     controller.tick(fixture.input());
     fixture.now_s += 20.0;
     fixture.gate.reason = "cloud_stale";
-    require(controller.tick(fixture.input()).outcome.kind == AutonomyTickOutcomeKind::kNone,
+    require(controller.tick(fixture.input()).outcome.kind == AutonomyOutcomeKind::kNone,
             "an intervening input gap must retain the localization recovery window");
     fixture.now_s += 10.0;
     fixture.gate.ready = gate_state == "ready";
@@ -282,11 +245,11 @@ void testLocalizationHoldDoesNotExpireTheGoal() {
     fixture.next_output.cmd_vel = {0.2, 0.0, 0.0};
     const auto held_or_resumed = controller.tick(fixture.input());
     if (gate_state == "ready") {
-      require(held_or_resumed.outcome.kind == AutonomyTickOutcomeKind::kNone &&
+      require(held_or_resumed.outcome.kind == AutonomyOutcomeKind::kNone &&
                   fixture.tick_calls == 1 && near(held_or_resumed.publish.command.vx, 0.2),
               "a recovered gate must resume the same goal after a long hold");
     } else {
-      require(held_or_resumed.outcome.kind == AutonomyTickOutcomeKind::kNone &&
+      require(held_or_resumed.outcome.kind == AutonomyOutcomeKind::kNone &&
                   held_or_resumed.publish.cmd_vel && near(held_or_resumed.publish.command.vx, 0.0) &&
                   fixture.tick_calls == 0 && fixture.commit_calls == 0 &&
                   held_or_resumed.clear_local_path && held_or_resumed.local &&
@@ -302,7 +265,7 @@ void testLocalizationHoldDoesNotCrossGoalOrControlChanges() {
     Fixture fixture;
     fixture.gate.ready = false;
     fixture.gate.reason = "localization_not_tracking";
-    AutonomyTickController controller(fixture.actions, fixture.control());
+    AutonomyTick controller(fixture.actions, fixture.control());
     controller.tick(fixture.input());
     fixture.now_s += 20.0;
     auto changed = fixture.input();
@@ -316,7 +279,7 @@ void testLocalizationHoldDoesNotCrossGoalOrControlChanges() {
     changed.path_active = true;
     changed.motion_allowed = true;
     fixture.gate.reason = "localization_not_tracking";
-    require(controller.tick(changed).outcome.kind == AutonomyTickOutcomeKind::kNone,
+    require(controller.tick(changed).outcome.kind == AutonomyOutcomeKind::kNone,
             "a new goal or control interruption must not inherit stale hold state");
   }
 }
@@ -326,95 +289,32 @@ void testLocalizationHoldDoesNotTerminalizeRollingOrUnownedPaths() {
     Fixture fixture;
     fixture.gate.ready = false;
     fixture.gate.reason = "localization_not_tracking";
-    AutonomyTickController controller(fixture.actions, fixture.control());
+    AutonomyTick controller(fixture.actions, fixture.control());
     auto input = fixture.input(true, true, rolling);
     if (!rolling) input.active_goal_identity.reset();
     controller.tick(input);
     fixture.now_s += 31.0;
-    require(controller.tick(input).outcome.kind == AutonomyTickOutcomeKind::kNone,
+    require(controller.tick(input).outcome.kind == AutonomyOutcomeKind::kNone,
             "a localization hold must not terminalize rolling or unowned paths");
   }
 }
 
-
-void testActiveMapIdentityGuardFailsClosedBeforePlanning() {
-  auto expect_blocked = [](Fixture &fixture, const char *expected_reason,
-                           bool terminal = true) {
-    fixture.next_output.cmd_vel = {0.3, 0.0, 0.0};
-    fixture.previous.tracking.active = true;
-    fixture.previous.tracking.trajectoryId = 17;
-    fixture.previous.tracking.executionTimeS = 1.25;
-    AutonomyTickController controller(fixture.actions, fixture.control());
-    const auto result = controller.tick(fixture.input());
-
-    require(result.handled, "map identity blocker must be handled");
-    require(result.clear_local_path && result.clear_local_planner_debug,
-            "map identity blocker must clear stale local products");
-    require(fixture.current_map_calls == 1,
-            "map identity blocker must read the current map directly");
-    require(fixture.compute_calls == 0 && fixture.tick_calls == 0 &&
-                fixture.command_safety_calls == 0,
-            "map identity blocker must not enter Executor or the command boundary");
-    require(result.publish.cmd_vel && near(result.publish.command.vx, 0.0) &&
-                near(result.publish.command.wz, 0.0),
-            "map identity blocker must publish only zero");
-    if (terminal) {
-      require(result.outcome.kind == AutonomyTickOutcomeKind::kGoalFailed &&
-                  result.outcome.reason == expected_reason,
-              "map identity blocker must fail the active goal with a stable reason");
-    } else {
-      require(result.outcome.kind == AutonomyTickOutcomeKind::kNone,
-              "a temporary map lookup gap must hold without terminating the active goal");
-    }
-    require(result.local.has_value() && result.local->reason == expected_reason &&
-                result.local->final_safety_reason == expected_reason &&
-                result.local->final_safety_stopped,
-            "map identity blocker diagnostics must retain stop evidence");
-    require(!result.local->tracking.active && result.local->tracking.trajectoryId == 0 &&
-                near(result.local->tracking.executionTimeS, 0.0),
-            "map identity failure must discard tracking diagnostics for the invalid route");
-    require(fixture.velocity_stop_calls == 1 && fixture.velocity_stop_reason == expected_reason,
-            "map identity blocker must reset smoother state");
-  };
-
-  Fixture missing_active;
-  missing_active.active_identity = {};
-  expect_blocked(missing_active, "active_path_map_identity_missing");
-
-  Fixture unavailable_current;
-  unavailable_current.current_map.identity.reset();
-  unavailable_current.current_map.reason = "active_map_lookup_failed";
-  expect_blocked(unavailable_current, "active_map_unavailable_during_navigation", false);
-
-  Fixture changed_map_id;
-  changed_map_id.current_map.identity->map_id = "field-b";
-  expect_blocked(changed_map_id, "active_map_changed_during_navigation");
-
-  Fixture changed_version;
-  changed_version.current_map.identity->content_epoch = 8;
-  expect_blocked(changed_version, "active_map_changed_during_navigation");
-
-  Fixture changed_frame;
-  changed_frame.current_map.identity->frame_id = "odom";
-  expect_blocked(changed_frame, "active_map_changed_during_navigation");
-}
 
 void testExecutorAndFinalControlHaveSeparateRuntimeTimings() {
   Fixture fixture;
   fixture.next_output.path_found = true;
   fixture.next_output.cmd_vel = {.2,0,0};
   const auto planner=fixture.actions.tick_autonomy;
-  fixture.actions.tick_autonomy=[planner](const auto &body, const float *points,
-                                        int count, double now, const auto &terrain) {
+  fixture.actions.tick_autonomy=[planner](const auto &body, double now) {
     std::this_thread::sleep_for(std::chrono::milliseconds(3));
-    return planner(body,points,count,now,terrain);
+    return planner(body,now);
   };
   const auto safety=fixture.final_actions.command_safety;
   fixture.final_actions.command_safety=[safety](const auto &config, const auto &command) {
     std::this_thread::sleep_for(std::chrono::milliseconds(7));
     return safety(config,command);
   };
-  AutonomyTickController controller(fixture.actions,fixture.control());
+  AutonomyTick controller(fixture.actions,fixture.control());
   const auto start=std::chrono::steady_clock::now();
   const auto result=controller.tick(fixture.input());
   const double total=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
@@ -432,11 +332,6 @@ void testNormalTickProducesBorrowedInputIntentsAndDiagnostics() {
   fixture.next_output.path_found = true;
   fixture.next_output.reason = "tracking";
   fixture.next_output.slow_down = 1;
-  fixture.next_output.recovery_state = 2;
-  fixture.next_output.recovery_action = 1;
-  fixture.next_output.recovery_candidate_count = 7;
-  fixture.next_output.recovery_verified = true;
-  fixture.next_output.recovery_reason = "recovery_translation_active";
   fixture.next_output.target_index = 4;
   fixture.next_output.target_distance_m = 1.25;
   fixture.next_output.target = {5.0, 6.0, 0.0};
@@ -444,42 +339,35 @@ void testNormalTickProducesBorrowedInputIntentsAndDiagnostics() {
   fixture.next_output.cmd_vel = {0.3, 0.0, 0.0};
   fixture.shape_override = true;
   fixture.shaped_velocity.command = {0.24, 0.0, 0.0};
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
   require(result.handled && result.output.has_value() && result.local.has_value(),
           "normal autonomy tick must expose its output");
   require(fixture.now_calls == 1, "one autonomy tick must capture monotonic time exactly once");
-  require(fixture.current_map_calls == 1 && fixture.compute_calls == 1 && fixture.tick_calls == 1 &&
+  require(fixture.tick_calls == 1 &&
               fixture.command_safety_calls == 1,
           "normal tick must plan once and apply command limits once");
-  require(fixture.tick_obstacles == fixture.obstacles.data() && fixture.tick_obstacle_count == 2,
-          "planner must borrow the XYZH cloud without copying it");
-  require(near(fixture.tick_stamp, 42.0) && fixture.tick_traversability_generation == 7,
-          "planner must receive the injected clock and grid view");
-  require(fixture.shape_calls == 1 && near(fixture.shaped_input.vx, 0.3) &&
-              near(fixture.shape_stamp, 42.0),
-          "raw autonomy command must be shaped with the tick timestamp before safety");
-  require(near(fixture.command_safety_input.vx, 0.24),
-          "planned motion must reach a limits-only command boundary");
-  require(fixture.commit_calls == 1 && near(fixture.committed_command.vx, 0.24) &&
+  require(near(fixture.tick_stamp, 42.0),
+          "planner must receive the injected clock");
+  require(fixture.shape_calls == 0,
+          "autonomous SCAN commands must bypass secondary velocity smoother shaping");
+  require(near(fixture.command_safety_input.vx, 0.3),
+          "planned motion must reach a limits-only command boundary directly");
+  require(fixture.commit_calls == 1 && near(fixture.committed_command.vx, 0.3) &&
               near(fixture.commit_stamp, 42.0),
-          "the limits-only command must be committed with the same tick timestamp");
+          "the limits-only command must be committed directly");
   require(fixture.pause_calls == 0,
           "accepted nonzero motion must keep the trajectory advancing");
-  require(near(result.local->path_follower_cmd_vel.vx, 0.3) && near(result.local->cmd_vel.vx, 0.24),
-          "diagnostics must distinguish follower and shaped commands");
+  require(near(result.local->path_follower_cmd_vel.vx, 0.3) && near(result.local->cmd_vel.vx, 0.3),
+          "diagnostics must preserve unshaped follower output through limits-only boundary");
   require(result.local->final_safety_applied && !result.local->final_safety_slowed &&
               result.local->final_safety_reason == "accepted",
           "command-boundary diagnostics must be projected");
-  require(result.local->recovery_state == 2 && result.local->recovery_action == 1 &&
-              result.local->recovery_candidate_count == 7 && result.local->recovery_verified &&
-              result.local->recovery_reason == "recovery_translation_active",
-          "recovery diagnostics must be projected without collapsing the legacy state");
   require(result.publish.local_path && result.publish.waypoint && result.publish.cmd_vel,
           "normal tick must emit all transport intents");
-  require(near(result.publish.command.vx, 0.24),
+  require(near(result.publish.command.vx, 0.3),
           "published command must carry the limits-only output");
   require(result.delta.cmd_vel_count == 1 && result.delta.output_count == 1 &&
               result.timing.nav_tick_measured,
@@ -490,7 +378,7 @@ void testZeroCommandSkipsFinalSafety() {
   Fixture fixture;
   fixture.next_output.reason = "holding";
   fixture.next_output.cmd_vel = {};
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input());
 
@@ -503,43 +391,18 @@ void testZeroCommandSkipsFinalSafety() {
           "zero command must retain the legacy diagnostic reason");
 }
 
-void testInvalidShapingAndCommitFailureFailClosed() {
-  Fixture invalid;
-  invalid.next_output.cmd_vel = {0.4, 0.0, 0.0};
-  invalid.shaped_velocity.valid = false;
-  invalid.shaped_velocity.timed_out = true;
-  invalid.shaped_velocity.reason = "target_timeout";
-  AutonomyTickController invalid_controller(invalid.actions, invalid.control());
-
-  const auto invalid_result = invalid_controller.tick(invalid.input());
-
-  require(invalid.shape_calls == 1 && invalid.command_safety_calls == 0 &&
-              invalid.commit_calls == 0 &&
-              invalid.velocity_stop_calls == 1 && invalid.velocity_stop_reason == "target_timeout",
-          "invalid or timed-out shaping must stop before the command boundary and commit");
-  require(invalid_result.output.has_value() && near(invalid_result.output->cmd_vel.vx, 0.0) &&
-              invalid_result.publish.cmd_vel && near(invalid_result.publish.command.vx, 0.0),
-          "invalid shaping must expose an immediate zero command");
-  require(invalid.pause_calls == 1 &&
-              invalid_result.output->trajectory_frozen &&
-              invalid_result.local->tracking.executionFrozen,
-          "invalid shaping must pause the retained trajectory without resetting it");
-  require(!invalid_result.local->final_safety_applied &&
-              invalid_result.local->final_safety_stopped &&
-              invalid_result.local->final_safety_reason == "target_timeout",
-          "pre-safety shaping failure must retain its final stop reason in diagnostics");
-
+void testCommitFailureFailsClosed() {
   Fixture commit_failure;
   commit_failure.next_output.cmd_vel = {0.4, 0.0, 0.0};
   commit_failure.commit_succeeds = false;
-  AutonomyTickController commit_controller(commit_failure.actions, commit_failure.control());
+  AutonomyTick commit_controller(commit_failure.actions, commit_failure.control());
 
   const auto commit_result = commit_controller.tick(commit_failure.input());
 
   require(commit_failure.commit_calls == 1 && near(commit_failure.committed_command.vx, 0.4) &&
               commit_failure.velocity_stop_calls == 1 &&
               commit_failure.velocity_stop_reason == "velocity_smoother_commit_failed",
-          "commit failure must hard-stop the smoother after attempting the actual safety command");
+          "commit failure must hard-stop after attempting the actual safety command");
   require(commit_result.output.has_value() && near(commit_result.output->cmd_vel.vx, 0.0) &&
               near(commit_result.publish.command.vx, 0.0) &&
               commit_result.local->final_safety_stopped &&
@@ -557,7 +420,7 @@ void testPlannedCrawlBypassesTeleopDeadbandAndKeepsMaximumLimits() {
   fixture.next_output.cmd_vel = {0.01, 0.0, 0.0};
   fixture.safety.min_motion_speed_mps = 0.03;
   fixture.final_actions.command_safety = lingtu::nav::endpoint::evaluateCommandSafety;
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
 
   const auto crawl = controller.tick(fixture.input());
 
@@ -582,7 +445,7 @@ void testFinalLinearStopPausesTrajectoryAndPreservesAllowedRotation() {
     fixture.next_output.cmd_vel = {0.2, 0.0, yaw_rate};
     fixture.safety.max_speed_mps = 0.0;
     fixture.final_actions.command_safety = lingtu::nav::endpoint::evaluateCommandSafety;
-    AutonomyTickController controller(fixture.actions, fixture.control());
+    AutonomyTick controller(fixture.actions, fixture.control());
 
     const auto result = controller.tick(fixture.input());
 
@@ -596,32 +459,16 @@ void testFinalLinearStopPausesTrajectoryAndPreservesAllowedRotation() {
   }
 }
 
-void testShapingToZeroPausesTrajectoryBeforeSafety() {
-  Fixture fixture;
-  fixture.next_output.cmd_vel = {0.4, 0.0, 0.0};
-  fixture.shape_override = true;
-  fixture.shaped_velocity.command = {};
-  AutonomyTickController controller(fixture.actions, fixture.control());
-
-  const auto result = controller.tick(fixture.input());
-
-  require(fixture.command_safety_calls == 0 && fixture.commit_calls == 0 &&
-              fixture.pause_calls == 1 &&
-              result.output.has_value() && result.output->trajectory_frozen &&
-              near(result.publish.command.vx, 0.0),
-          "valid zero shaping must pause trajectory time even without a stopped safety decision");
-}
-
 void testUnpublishedCommandDoesNotAdvanceSmootherCommit() {
   Fixture fixture;
   fixture.next_output.cmd_vel = {0.4, 0.0, 0.0};
   fixture.commit_succeeds = false;
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
 
   const auto result = controller.tick(fixture.input(true, true, false, false));
 
-  require(fixture.shape_calls == 1 && fixture.command_safety_calls == 1,
-          "unpublished autonomy commands must still be shaped and limited");
+  require(fixture.shape_calls == 0 && fixture.command_safety_calls == 1,
+          "unpublished autonomy commands must still apply command limits without smoother shaping");
   require(fixture.commit_calls == 0 && fixture.velocity_stop_calls == 0,
           "an unpublished command must neither advance smoother state nor fake a commit failure");
   require(result.output.has_value() && near(result.output->cmd_vel.vx, 0.4) &&
@@ -630,83 +477,22 @@ void testUnpublishedCommandDoesNotAdvanceSmootherCommit() {
           "unpublished final command must remain available for output diagnostics only");
 }
 
-void testVerifiedRecoveryCommandUsesPlannerDecision() {
-  Fixture fixture;
-  fixture.next_output.active = true;
-  fixture.next_output.path_found = true;
-  fixture.next_output.reason = "recovery_translation_active";
-  fixture.next_output.recovery_state = 2;
-  fixture.next_output.recovery_action = 1;
-  fixture.next_output.recovery_verified = true;
-  fixture.next_output.recovery_reason = "recovery_translation_active";
-  fixture.next_output.local_path_map = {{0.0, 0.0, 0.0}, {0.0, 0.5, 0.0}};
-  fixture.next_output.cmd_vel = {0.0, 0.2, 0.0};
-  AutonomyTickController controller(fixture.actions, fixture.control());
-
-  const auto result = controller.tick(fixture.input());
-
-  require(fixture.command_safety_calls == 1,
-          "verified recovery must use the planner decision and command limits only");
-  require(fixture.verified_translation_seen,
-          "final collision checking must know this is a verified translation");
-  require(fixture.velocity_stop_calls == 0,
-          "an accepted verified recovery must not reset smoother state");
-  require(result.output.has_value() && near(result.output->cmd_vel.vx, 0.0) &&
-              near(result.output->cmd_vel.vy, 0.2) && near(result.output->cmd_vel.wz, 0.0),
-          "verified recovery translation must pass through unchanged");
-  require(result.publish.cmd_vel && near(result.publish.command.vy, 0.2),
-          "the planner-approved recovery command must be published");
-  require(result.local.has_value() && result.local->recovery_verified &&
-              result.local->recovery_state == 2 && !result.local->final_safety_stopped,
-          "status must retain verified recovery without a duplicate veto");
-  fixture.next_output.recovery_verified = false;
-  controller.tick(fixture.input());
-  require(!fixture.verified_translation_seen,
-          "an unverified recovery must not receive boundary-departure admission");
-  fixture.next_output.recovery_verified = true;
-  fixture.next_output.recovery_action = static_cast<int>(nav_kernel::RecoveryAction::Rotate);
-  controller.tick(fixture.input());
-  require(!fixture.verified_translation_seen,
-          "rotation must not receive boundary-departure admission");
-}
-
 void testPlanningFailureDistinguishesRollingAndGenericGoals() {
   Fixture rolling;
   rolling.next_output.planning_failed = true;
   rolling.next_output.reason = "planner_stuck";
-  AutonomyTickController rolling_controller(rolling.actions, rolling.control());
+  AutonomyTick rolling_controller(rolling.actions, rolling.control());
   const auto rolling_result = rolling_controller.tick(rolling.input(true, true, true));
 
-  require(rolling_result.outcome.kind == AutonomyTickOutcomeKind::kRollingPlanningFailed &&
+  require(rolling_result.outcome.kind == AutonomyOutcomeKind::kRollingPlanningFailed &&
               rolling_result.outcome.reason == "planner_stuck" &&
               !rolling_result.outcome.replan_trigger.has_value(),
           "rolling planning failure must remain a segment outcome");
 }
 
-void testRecoveryMotionIsNotPreemptedByTaskReplanning() {
-  Fixture fixture;
-  fixture.next_output.active = true;
-  fixture.next_output.path_found = true;
-  fixture.next_output.recovery_state = 2;
-  fixture.next_output.recovery_verified = true;
-  fixture.next_output.cmd_vel = {0.1, 0.0, 0.0};
-  AutonomyTickController controller(fixture.actions, fixture.control());
-  const auto result = controller.tick(fixture.input());
-  require(result.output && result.output->recovery_state == 2,
-          "active recovery must execute through the normal autonomy tick");
-  require(result.outcome.kind == AutonomyTickOutcomeKind::kNone &&
-              !result.outcome.replan_trigger,
-          "active recovery must not request a global replacement");
-}
-
 void testBrakingStopReportsBothCauses() {
   for (const auto *reason : {"brake_blocked", "cmd_blocked"}) {
     Fixture fixture;
-    int blockage_reports = 0;
-    fixture.actions.report_final_motion_blocked = [&](bool blocked, double) {
-      require(blocked, "final braking rejection was reported as accepted motion");
-      ++blockage_reports;
-    };
     fixture.next_output.active = true;
     fixture.next_output.path_found = true;
     fixture.next_output.cmd_vel = {0.3, 0.0, 0.0};
@@ -717,7 +503,7 @@ void testBrakingStopReportsBothCauses() {
       decision.reason = reason;
       return decision;
     };
-    AutonomyTickController controller(fixture.actions, fixture.control());
+    AutonomyTick controller(fixture.actions, fixture.control());
     const auto result = controller.tick(fixture.input());
     require(fixture.pause_calls == 1,
             "final collision must hold execution while SCAN owns collision replanning");
@@ -726,83 +512,6 @@ void testBrakingStopReportsBothCauses() {
             "the blocked command must never be committed");
     require(result.local->final_safety_reason == reason,
             "collision rejection must be visible in navigation status");
-    require(blockage_reports == 1, "final braking rejection did not reach recovery");
-  }
-}
-
-void testActualPureYawBrakingStopsBeforeCommitAndAllowsClearTurn() {
-  for (const bool blocked : {true, false}) {
-    Fixture fixture;
-    fixture.map_body = nav_kernel::Pose{{.025, .025, .525}, 0};
-    fixture.next_output.active = true;
-    fixture.next_output.path_found = true;
-    fixture.next_output.cmd_vel = {0, 0, 1};
-    fixture.shape_override = true;
-    fixture.shaped_velocity.command = {0, 0, .8};
-    nav_kernel::LocalPlannerParams params;
-    params.scan.voxelResolution = .05;
-    params.scan.cylinderRadius = .25;
-    params.scan.cylinderOffset = .19;
-    params.scan.bodyClearanceBelow = .10;
-    params.scan.bodyClearanceAbove = .25;
-    lingtu::nav::tests::CollisionBitmap bitmap({-2, -2, -1}, {2, 2, 2}, .05);
-    if (blocked) {
-      // Both end orientations fit, but the front cylinder crosses this corner
-      // during the measured positive turn. Grid consumes an inflated bitmap.
-      bitmap.occupyInflated({.325F, .325F, .525F}, params.scan.cylinderRadius,
-                           params.scan.bodyClearanceAbove, params.scan.bodyClearanceBelow);
-    }
-    nav_kernel::LocalPlanRequest collision_request;
-    collision_request.environment.collision = bitmap.view();
-    const nav_kernel::local::scan::Grid grid(params, collision_request);
-    require(grid.valid(), "actual-turn fixture must provide a valid collision grid");
-    require(grid.inflatedOccupancy(fixture.map_body->position, 0) == 0 &&
-                grid.inflatedOccupancy(fixture.map_body->position, std::acos(-1.0) / 2) == 0,
-            "turn endpoints must be clear so only the intermediate sweep distinguishes the cases");
-    const nav_kernel::Twist measured{0, 0, 1};
-    require(grid.brakingOccupancy(*fixture.map_body, measured, .35, .5, 1) ==
-                (blocked ? 1 : 0),
-            "real measured-yaw braking sweep must distinguish the occupied corner");
-    lingtu::nav::endpoint::CliConfig config;
-    config.control_mode = lingtu::nav::endpoint::ControlMode::Autonomy;
-    config.velocity_smoother.x.deceleration = .5;
-    config.velocity_smoother.y.deceleration = .5;
-    config.velocity_smoother.yaw.deceleration = 1;
-    params.backend = nav_kernel::LocalPlannerBackend::Scan;
-    params.checkObstacle = true;
-    collision_request.robot.pose = *fixture.map_body;
-    lingtu::nav::endpoint::FinalSafetyInput safety_input{config, params, collision_request};
-    safety_input.has_pose = true;
-    safety_input.measured = measured;
-    safety_input.measured_velocity_valid = true;
-    fixture.final_actions.command_safety =
-        [&](const CommandSafetyConfig &config, const nav_kernel::Twist &command) {
-      ++fixture.command_safety_calls;
-      fixture.command_safety_input = command;
-      return lingtu::nav::endpoint::evaluateFinalSafety(safety_input, config, command);
-    };
-    AutonomyTickController controller(fixture.actions, fixture.control());
-    const auto result = controller.tick(fixture.input());
-    require(fixture.shape_calls == 1 && fixture.command_safety_calls == 1 &&
-                near(fixture.command_safety_input.wz, .8),
-            "real braking callback must evaluate the shaped pure-yaw command once");
-    require(result.handled && result.output.has_value() && result.local.has_value() &&
-                result.publish.cmd_vel,
-            "pure-yaw autonomy must publish the final safety decision");
-    if (blocked) {
-      require(fixture.commit_calls == 0 && near(result.publish.command.vx, 0) &&
-                  near(result.publish.command.vy, 0) && near(result.publish.command.wz, 0),
-              "unsafe actual rotation must publish exact zero without committing a command");
-      require(fixture.velocity_stop_calls == 1 && fixture.pause_calls == 1 &&
-                  result.local->final_safety_stopped &&
-                  result.local->final_safety_reason == "brake_blocked",
-              "actual rotation collision must stop execution and preserve its reason");
-    } else {
-      require(fixture.commit_calls == 1 && near(fixture.committed_command.wz, .8) &&
-                  near(result.publish.command.wz, .8) && fixture.velocity_stop_calls == 0 &&
-                  !result.local->final_safety_stopped,
-              "clear actual rotation must commit and publish the shaped nonzero command");
-    }
   }
 }
 
@@ -849,6 +558,8 @@ void testFinalSafetyUsesTheActiveTaskBudgetForDeadband() {
 
 void testTurnUsesFinalConfiguredBraking() {
   FinalSafetyFixture fixture;
+  fixture.config.control_mode = lingtu::nav::endpoint::ControlMode::TeleopAvoid;
+  fixture.config.teleop_local_planner = true;
   auto body = std::make_shared<lingtu::nav::collision::Body>();
   lingtu::nav::collision::Part part;
   part.link = "base";
@@ -915,108 +626,58 @@ struct RuntimeFinalFixture {
 
   lingtu::nav::endpoint::FinalResult finalize(const nav_kernel::Twist &command) {
     return control.finalize({lingtu::nav::endpoint::FinalMode::kAutonomyPath,
-                             geometry.safety, command, 0, 0, false, true, 42});
+                             geometry.safety, command, false, true, 42.0});
   }
 };
 
-void testRuntimeFinalControlUsesActiveRouteBody() {
-  RuntimeFinalFixture fixture;
-  fixture.geometry.params.scan.cylinderOffset = 0;
-  fixture.geometry.bitmap.occupy({.35, .45, .55});
-  fixture.replaceMap();
-  auto &map = fixture.state.local_collision_map;
-  map.measured_occupied_bits = map.inflated_occupied_bits;
-  map.known_free_bits = std::make_shared<const std::vector<std::uint8_t>>(
-      map.inflated_occupied_bits->size(), 255U);
-  require(!fixture.finalize({0, 0, .2}).decision.stopped,
-          "fixture obstacle must not collide with the fallback point body");
-  auto body = std::make_shared<lingtu::nav::collision::Body>();
-  lingtu::nav::collision::Part part;
-  part.link = "base";
-  part.half_size = {.4, .1, .1};
-  body->parts.push_back(part);
+void testAutonomousFinalControlBypassesGridBrakingAndSmoother() {
+  FinalSafetyFixture geometry;
+  geometry.config.control_mode = lingtu::nav::endpoint::ControlMode::Autonomy;
+  geometry.config.velocity_smoother_enabled = true;
+  geometry.config.velocity_smoother.x.acceleration = 0.1;
+  geometry.config.velocity_smoother.x.deceleration = 0.1;
+  geometry.config.velocity_smoother.y.acceleration = 0.1;
+  geometry.config.velocity_smoother.y.deceleration = 0.1;
+  geometry.config.velocity_smoother.yaw.acceleration = 0.1;
+  geometry.config.velocity_smoother.yaw.deceleration = 0.1;
+  geometry.safety.max_speed_mps = 1.0;
+  geometry.safety.max_vx_mps = 1.0;
+  geometry.safety.max_vy_mps = 1.0;
+  geometry.safety.max_yaw_rate = 1.0;
+  geometry.bitmap.occupy({0.25, 0.45, 0.55});
+
+  lingtu::nav::endpoint::EndpointState state;
+  state.map_body = geometry.request.robot.pose;
+  state.odom_velocity_valid = true;
+  const auto view = geometry.bitmap.view();
+  auto &map = state.local_collision_map;
+  map.inflated_occupied_bits = std::make_shared<const std::vector<std::uint8_t>>(
+      view.inflatedBits, view.inflatedBits + view.inflatedBytes);
+  map.size_x = view.sizeX;
+  map.size_y = view.sizeY;
+  map.size_z = view.sizeZ;
+  map.resolution = view.resolution;
+  map.aabb_min = view.aabbMin;
+  map.aabb_max = view.aabbMax;
+  map.complete = true;
+
+  lingtu::nav::navigation::ExecutorConfig exec_config;
+  exec_config.max_speed = 1.0;
+  lingtu::nav::navigation::Executor executor(
+      exec_config, nav_kernel::LocalPlanner{geometry.params});
   lingtu::nav::navigation::Route route;
-  route.body = body;
-  route.points = {{.05, .45, .55}, {1, .45, .55}};
-  fixture.executor.setRoute(std::move(route));
-  require(fixture.finalize({0, 0, .2}).decision.stopped,
-          "final braking must use the same active route body as local planning");
-}
+  route.points = {{0.05, 0.45, 0.55}, {2.0, 0.45, 0.55}};
+  route.maxSpeedMps = 0.6;
+  executor.setRoute(std::move(route));
 
-void testRuntimeFinalControlReadsCurrentPoseEachCycle() {
-  RuntimeFinalFixture fixture;
-  require(!fixture.finalize({-.5, 0, 0}).decision.stopped,
-          "a clear runtime pose must allow the checked command");
-  fixture.state.map_body.reset();
-  require(fixture.finalize({-.5, 0, 0}).decision.stopped,
-          "removing the runtime pose must invalidate the next command");
-  fixture.state.map_body = fixture.geometry.request.robot.pose;
-  require(!fixture.finalize({-.5, 0, 0}).decision.stopped,
-          "restoring the runtime pose must allow motion without rebuilding control");
-}
-
-void testRuntimeFinalControlUsesObservedBody() {
-  RuntimeFinalFixture fixture;
-  auto body = std::make_shared<lingtu::nav::collision::Body>();
-  body->margin_m = 0;
-  lingtu::nav::collision::Part part;
-  part.link = "base";
-  part.half_size = {.4, .1, .1};
-  body->parts.push_back(part);
-  lingtu::nav::navigation::Route route;
-  route.body = body;
-  route.points = {{.05, .45, .55}, {1, .45, .55}};
-  fixture.executor.setRoute(std::move(route));
-  const auto replace = [&] {
-    fixture.replaceMap();
-    auto &map = fixture.state.local_collision_map;
-    map.measured_occupied_bits = map.inflated_occupied_bits;
-    map.known_free_bits = std::make_shared<const std::vector<std::uint8_t>>(
-        map.inflated_occupied_bits->size(), 255U);
-  };
-  fixture.geometry.bitmap.occupy({.35, .45, .55});
-  replace();
-  require(fixture.finalize({0, 0, .2}).decision.stopped,
-          "nominal horizontal body must reproduce the low obstacle overlap");
-  auto observed = std::make_shared<lingtu::nav::collision::Body>(*body);
-  const double c = std::cos(.7), s = std::sin(.7);
-  observed->parts.front().rotation = {c, 0, -s, 0, 1, 0, s, 0, c};
-  fixture.state.observed_body = observed;
-  require(!fixture.finalize({0, 0, .2}).decision.stopped,
-          "final control must use measured tilt when the low obstacle is clear");
-  fixture.geometry.bitmap.occupy({.35, .45, .85});
-  replace();
-  require(fixture.finalize({0, 0, .2}).decision.stopped,
-          "measured body must still stop for an obstacle at its actual height");
-}
-
-void testRuntimeFinalControlUsesReplacedMapEachCycle() {
-  RuntimeFinalFixture fixture;
-  fixture.state.odom_linear_velocity_body.x = .5;
-  require(!fixture.finalize({-.5, 0, 0}).decision.stopped,
-          "an empty runtime map must allow measured forward braking");
-  fixture.geometry.bitmap.occupy({.70, .45, .55});
-  fixture.replaceMap();
-  const auto blocked = fixture.finalize({-.5, 0, 0});
-  require(blocked.decision.stopped &&
-              blocked.decision.reason == "brake_blocked",
-          "a replacement map must block unsafe measured momentum on the next cycle");
-  fixture.geometry.bitmap.clear();
-  fixture.replaceMap();
-  require(!fixture.finalize({-.5, 0, 0}).decision.stopped,
-          "a later clear map must release motion without retaining the old snapshot");
-}
-
-void testRuntimeFinalControlReadsMeasuredVelocityEachCycle() {
-  RuntimeFinalFixture fixture;
-  fixture.geometry.bitmap.occupy({.70, .45, .55});
-  fixture.replaceMap();
-  fixture.state.odom_linear_velocity_body.x = -.5;
-  require(!fixture.finalize({-.5, 0, 0}).decision.stopped,
-          "safe measured reverse motion must allow the reverse command");
-  fixture.state.odom_linear_velocity_body.x = .5;
-  require(fixture.finalize({-.5, 0, 0}).decision.stopped,
-          "a newly measured forward velocity must not reuse the old safe reverse state");
+  FinalControl control{geometry.config, geometry.params, state, executor};
+  const auto res = control.finalize({lingtu::nav::endpoint::FinalMode::kAutonomyPath,
+                                     geometry.safety, {0.8, 0.0, 0.2}, false, true, 42.0});
+  require(!res.decision.stopped && !res.decision.slowed && res.safety_applied,
+          "autonomous SCAN command must bypass secondary Grid braking and smoother");
+  require(near(res.decision.cmd.vx, 0.6) && near(res.decision.cmd.vy, 0.0) &&
+              near(res.decision.cmd.wz, 0.2),
+          "autonomous SCAN command must only enforce active route speed and axis limits");
 }
 
 void testRuntimeFinalControlStopRestartsYawWithOneAccelerationStep() {
@@ -1038,6 +699,8 @@ void testRuntimeFinalControlStopRestartsYawWithOneAccelerationStep() {
 
 void testFinalSafetyKeepsMeasuredAndCommandBrakingDistinct() {
   FinalSafetyFixture fixture;
+  fixture.config.control_mode = lingtu::nav::endpoint::ControlMode::TeleopAvoid;
+  fixture.config.teleop_local_planner = true;
   fixture.bitmap.occupy({.70,.45,.55});
   const nav_kernel::local::scan::Grid grid(fixture.params, fixture.request);
   const auto &pose = fixture.request.robot.pose;
@@ -1083,46 +746,6 @@ void testFinalSafetyKeepsMeasuredAndCommandBrakingDistinct() {
           "missing actual pose must not authorize a nonzero checked command");
 }
 
-void testFinalSafetyPreservesVerifiedBoundaryDeparture() {
-  FinalSafetyFixture fixture;
-  fixture.params.scan.voxelResolution = .1;
-  fixture.params.scan.cylinderOffset = 0;
-  fixture.config.recovery_translation_speed_mps = .2;
-  auto body = std::make_shared<lingtu::nav::collision::Body>();
-  body->horizontal_margin_m = .08;
-  lingtu::nav::collision::Part part;
-  part.link = "base";
-  part.half_size = {.3,.11,.1};
-  body->parts.push_back(part);
-  fixture.request.body = body;
-  fixture.request.robot.pose = {{.01,0,.5},0};
-  lingtu::nav::tests::CollisionBitmap raw{{-2,-2,-1},{2,2,2},.1};
-  raw.occupy({-.35,.05,.55});
-  fixture.request.environment.collision = raw.view();
-  auto &view = fixture.request.environment.collision;
-  view.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
-      view.inflatedBits, view.inflatedBits + view.inflatedBytes);
-  view.knownFreeStorage = std::make_shared<const std::vector<std::uint8_t>>(
-      view.inflatedBytes,255U);
-  fixture.input.measured = {.1,0,0};
-  const nav_kernel::local::scan::Grid grid(fixture.params,fixture.request);
-  require(grid.inflatedOccupancy(fixture.request.robot.pose.position,0) == 1 &&
-              grid.boundaryDepartureMotionFree(fixture.request.robot.pose,
-                  {.1,0,0},fixture.input.measured,.2,.35,.5,1),
-          "fixture must overlap only a clearance margin with a checked departure");
-
-  const auto unverified = fixture.evaluate({.1,0,0});
-  require(unverified.stopped, "ordinary motion cannot use the recovery departure exception");
-  fixture.safety.verified_recovery_translation = true;
-  const auto verified = fixture.evaluate({.1,0,0});
-  require(!verified.stopped && verified.reason == "aegis_exit" &&
-              near(verified.cmd.vx,.1),
-          "a verified collision-checked departure must remain executable");
-  fixture.input.measured_velocity_valid = false;
-  require(fixture.evaluate({.1,0,0}).stopped,
-          "boundary departure requires the measured motion used for its sweep");
-}
-
 void testFinalSafetyRetainsRouteLimitAndManualScope() {
   FinalSafetyFixture fixture;
   fixture.input.has_route = true;
@@ -1142,6 +765,8 @@ void testFinalSafetyRetainsRouteLimitAndManualScope() {
 
 void testFinalNoGoUsesSharedPolicyWithoutObstacleChecks() {
   FinalSafetyFixture fixture;
+  fixture.config.control_mode = lingtu::nav::endpoint::ControlMode::TeleopAvoid;
+  fixture.config.teleop_local_planner = true;
   fixture.params.checkObstacle = false;
   fixture.request.environment.no_go_regions =
       std::make_shared<const std::vector<lingtu::maps::NoGoRegion>>(
@@ -1157,11 +782,6 @@ void testFinalNoGoUsesSharedPolicyWithoutObstacleChecks() {
 
 void testBrakingSlowdownRetainsActiveTrajectory() {
   Fixture fixture;
-  int accepted_reports = 0;
-  fixture.actions.report_final_motion_blocked = [&](bool blocked, double) {
-    require(!blocked, "safe limited motion must clear prior final blockage");
-    ++accepted_reports;
-  };
   fixture.next_output.active = true;
   fixture.next_output.path_found = true;
   fixture.next_output.cmd_vel = {0.75, 0.0, 0.0};
@@ -1175,9 +795,8 @@ void testBrakingSlowdownRetainsActiveTrajectory() {
     decision.reason = "cmd_limited";
     return decision;
   };
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
   const auto result = controller.tick(fixture.input());
-  require(accepted_reports == 1, "accepted motion did not clear prior final blockage");
   require(fixture.pause_calls == 0,
           "a safe lower speed must not discard or freeze the active trajectory");
   require(near(result.publish.command.vx, 0.25) && fixture.commit_calls == 1,
@@ -1190,22 +809,22 @@ void testBrakingSlowdownRetainsActiveTrajectory() {
 void testReachedOutcomesDistinguishInspectionArrival() {
   Fixture generic;
   generic.next_output.goal_reached = true;
-  AutonomyTickController generic_controller(generic.actions, generic.control());
+  AutonomyTick generic_controller(generic.actions, generic.control());
   const auto generic_result = generic_controller.tick(generic.input());
 
   Fixture rolling;
   rolling.next_output.goal_reached = true;
-  AutonomyTickController rolling_controller(rolling.actions, rolling.control());
+  AutonomyTick rolling_controller(rolling.actions, rolling.control());
   const auto rolling_result = rolling_controller.tick(rolling.input(true, true, true));
 
-  require(generic_result.outcome.kind == AutonomyTickOutcomeKind::kGoalReached &&
+  require(generic_result.outcome.kind == AutonomyOutcomeKind::kGoalReached &&
               generic_result.outcome.reason == "goal_reached" &&
               generic_result.outcome.inspection_arrival_intent,
           "generic reach must expose the inspection arrival intent");
   require(generic.velocity_stop_calls == 1 && generic.velocity_stop_reason == "goal_reached" &&
               generic.shape_calls == 0 && generic.command_safety_calls == 0,
           "goal reached must hard-stop without shaping or safety evaluation");
-  require(rolling_result.outcome.kind == AutonomyTickOutcomeKind::kRollingReached &&
+  require(rolling_result.outcome.kind == AutonomyOutcomeKind::kRollingReached &&
               rolling_result.outcome.reason == "segment_reached" &&
               !rolling_result.outcome.inspection_arrival_intent,
           "rolling reach must not notify inspection as a generic arrival");
@@ -1216,9 +835,9 @@ void testUnlocatedPlannerExhaustionTerminatesWithoutGlobalRetry() {
   fixture.next_output.active = true;
   fixture.next_output.planning_failed = true;
   fixture.next_output.reason = "local_no_path";
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
   const auto result = controller.tick(fixture.input(true, true, false));
-  require(result.outcome.kind == AutonomyTickOutcomeKind::kGoalFailed &&
+  require(result.outcome.kind == AutonomyOutcomeKind::kGoalFailed &&
               result.outcome.terminal_failure_intent && !result.outcome.replan_trigger,
           "unlocated SCAN exhaustion must terminate: a replan would return the same route");
   require(near(result.publish.command.vx,0) && near(result.publish.command.vy,0) &&
@@ -1231,14 +850,17 @@ void testLocatedPlannerExhaustionRequestsBlockedReplan() {
   fixture.next_output.planning_failed = true;
   fixture.next_output.reason = "local_no_path";
   fixture.next_output.blocked_point = nav_kernel::Vec3{3.0, 0.5, 0.35};
+  fixture.next_output.blocked_radius_m = 0.75;
   fixture.next_output.blocked_obstacle_generation = 7U;
-  AutonomyTickController controller(fixture.actions, fixture.control());
+  AutonomyTick controller(fixture.actions, fixture.control());
   const auto result = controller.tick(fixture.input(true, true, false));
-  require(result.outcome.kind == AutonomyTickOutcomeKind::kGoalFailed &&
+  require(result.outcome.kind == AutonomyOutcomeKind::kGoalFailed &&
               !result.outcome.terminal_failure_intent && result.outcome.replan_trigger &&
               result.outcome.replan_trigger->kind == GoalReplanTriggerKind::kLocalPlanningBlocked &&
               result.outcome.replan_trigger->blocked_point &&
               near(result.outcome.replan_trigger->blocked_point->x, 3.0) &&
+              result.outcome.replan_trigger->blocked_radius_m &&
+              near(*result.outcome.replan_trigger->blocked_radius_m, 0.75) &&
               result.outcome.replan_trigger->obstacle_generation == 7U,
           "located SCAN exhaustion must request a replan around the blockage");
   require(near(result.publish.command.vx,0) && near(result.publish.command.vy,0) &&
@@ -1246,11 +868,88 @@ void testLocatedPlannerExhaustionRequestsBlockedReplan() {
 
   Fixture rolling;
   rolling.next_output = fixture.next_output;
-  AutonomyTickController rolling_controller(rolling.actions, rolling.control());
+  AutonomyTick rolling_controller(rolling.actions, rolling.control());
   const auto rolling_result = rolling_controller.tick(rolling.input(true, true, true));
-  require(rolling_result.outcome.kind == AutonomyTickOutcomeKind::kRollingPlanningFailed &&
+  require(rolling_result.outcome.kind == AutonomyOutcomeKind::kRollingPlanningFailed &&
               !rolling_result.outcome.replan_trigger,
           "rolling segments keep their own exhaustion handling");
+}
+
+void testUnlocatedBlockageRequestsRecoveryWhenEnabled() {
+  Fixture fixture;
+  fixture.next_output.active = true;
+  fixture.next_output.planning_failed = true;
+  fixture.next_output.reason = "local_blocked_stuck";
+  AutonomyTick controller(fixture.actions, fixture.control());
+  auto in = fixture.input(true, true, false);
+  in.recovery_enabled = true;
+  const auto result = controller.tick(in);
+  require(result.outcome.kind == AutonomyOutcomeKind::kGoalFailed &&
+              !result.outcome.terminal_failure_intent && result.outcome.replan_trigger &&
+              result.outcome.replan_trigger->kind == GoalReplanTriggerKind::kUnlocatedBlocked &&
+              result.outcome.replan_trigger->reason == "local_blocked_stuck",
+          "unlocated blockage with recovery enabled must emit kUnlocatedBlocked trigger");
+}
+
+void testRecoveryModeTicksRotateAndEmitsDoneOrBlocked() {
+  Fixture fixture;
+  int recovery_calls = 0;
+  lingtu::nav::navigation::ExecutionOutput recovery_out;
+  fixture.actions.tick_recovery = [&](const nav_kernel::Pose &, double) {
+    ++recovery_calls;
+    return recovery_out;
+  };
+  AutonomyTick controller(fixture.actions, fixture.control());
+
+  // 1. Running recovery publishes pure rotation through FinalControl without failing goal.
+  recovery_out.active = true;
+  recovery_out.recovery = lingtu::nav::navigation::RecoveryStatus::Running;
+  recovery_out.cmd_vel = {0.0, 0.0, 0.45};
+  recovery_out.reason = "rotate_recovery_running";
+  auto in = fixture.input(true, true, false);
+  in.recovery_active = true;
+  in.recovery_enabled = true;
+  const auto running = controller.tick(in);
+  require(recovery_calls == 1 && fixture.tick_calls == 0 &&
+              running.outcome.kind == AutonomyOutcomeKind::kNone &&
+              near(running.publish.command.vx, 0.0) &&
+              near(running.publish.command.wz, 0.45),
+          "running recovery must step tick_recovery and publish safe yaw rate");
+
+  // 2. Completed recovery emits kRecoveryDone replan trigger.
+  recovery_out.recovery = lingtu::nav::navigation::RecoveryStatus::Done;
+  recovery_out.cmd_vel = {};
+  recovery_out.reason = "rotate_recovery_done";
+  const auto done = controller.tick(in);
+  require(done.outcome.kind == AutonomyOutcomeKind::kGoalFailed &&
+              !done.outcome.terminal_failure_intent && done.outcome.replan_trigger &&
+              done.outcome.replan_trigger->kind == GoalReplanTriggerKind::kRecoveryDone,
+          "completed recovery must emit kRecoveryDone trigger");
+
+  // 3. Blocked 3D turn hands back kRecoveryDone so NavFsm can retry after backoff.
+  recovery_out.recovery = lingtu::nav::navigation::RecoveryStatus::Blocked;
+  recovery_out.reason = "recovery_turn_blocked";
+  const auto turn_blocked = controller.tick(in);
+  require(turn_blocked.outcome.kind == AutonomyOutcomeKind::kGoalFailed &&
+              !turn_blocked.outcome.terminal_failure_intent &&
+              turn_blocked.outcome.replan_trigger &&
+              turn_blocked.outcome.replan_trigger->kind == GoalReplanTriggerKind::kRecoveryDone &&
+              turn_blocked.outcome.replan_trigger->reason == "recovery_turn_blocked" &&
+              turn_blocked.outcome.reason == "recovery_turn_blocked",
+          "recovery_turn_blocked must emit kRecoveryDone instead of terminal failure");
+
+  // 4. Hard recovery blockers keep immediate terminal failure intent.
+  for (const char *hard_reason :
+       {"recovery_on_stairs_blocked", "recovery_invalid_input", "recovery_clock_regression"}) {
+    recovery_out.recovery = lingtu::nav::navigation::RecoveryStatus::Blocked;
+    recovery_out.reason = hard_reason;
+    const auto hard_blocked = controller.tick(in);
+    require(hard_blocked.outcome.kind == AutonomyOutcomeKind::kGoalFailed &&
+                hard_blocked.outcome.terminal_failure_intent &&
+                !hard_blocked.outcome.replan_trigger &&
+                hard_blocked.outcome.reason == hard_reason,
+            "hard recovery blocker must emit immediate terminal failure intent");
+  }
 }
 
 }  // namespace
@@ -1263,34 +962,26 @@ int main() {
     testLocalizationHoldDoesNotExpireTheGoal();
     testLocalizationHoldDoesNotCrossGoalOrControlChanges();
     testLocalizationHoldDoesNotTerminalizeRollingOrUnownedPaths();
-    testActiveMapIdentityGuardFailsClosedBeforePlanning();
     testNormalTickProducesBorrowedInputIntentsAndDiagnostics();
     testExecutorAndFinalControlHaveSeparateRuntimeTimings();
     testZeroCommandSkipsFinalSafety();
-    testInvalidShapingAndCommitFailureFailClosed();
+    testCommitFailureFailsClosed();
     testPlannedCrawlBypassesTeleopDeadbandAndKeepsMaximumLimits();
     testFinalLinearStopPausesTrajectoryAndPreservesAllowedRotation();
-    testShapingToZeroPausesTrajectoryBeforeSafety();
     testUnpublishedCommandDoesNotAdvanceSmootherCommit();
-    testVerifiedRecoveryCommandUsesPlannerDecision();
     testPlanningFailureDistinguishesRollingAndGenericGoals();
     testUnlocatedPlannerExhaustionTerminatesWithoutGlobalRetry();
     testLocatedPlannerExhaustionRequestsBlockedReplan();
-    testRecoveryMotionIsNotPreemptedByTaskReplanning();
+    testUnlocatedBlockageRequestsRecoveryWhenEnabled();
+    testRecoveryModeTicksRotateAndEmitsDoneOrBlocked();
     testReachedOutcomesDistinguishInspectionArrival();
     testBrakingStopReportsBothCauses();
-    testActualPureYawBrakingStopsBeforeCommitAndAllowsClearTurn();
-    testRuntimeFinalControlUsesActiveRouteBody();
-    testRuntimeFinalControlUsesObservedBody();
+    testAutonomousFinalControlBypassesGridBrakingAndSmoother();
     testTurnUsesFinalConfiguredBraking();
     testFinalSafetyKeepsMeasuredAndCommandBrakingDistinct();
-    testFinalSafetyPreservesVerifiedBoundaryDeparture();
     testFinalSafetyRetainsRouteLimitAndManualScope();
     testFinalNoGoUsesSharedPolicyWithoutObstacleChecks();
     testFinalSafetyUsesTheActiveTaskBudgetForDeadband();
-    testRuntimeFinalControlReadsCurrentPoseEachCycle();
-    testRuntimeFinalControlUsesReplacedMapEachCycle();
-    testRuntimeFinalControlReadsMeasuredVelocityEachCycle();
     testRuntimeFinalControlStopRestartsYawWithOneAccelerationStep();
     testBrakingSlowdownRetainsActiveTrajectory();
   } catch (const std::exception &error) {

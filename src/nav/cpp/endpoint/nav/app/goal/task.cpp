@@ -10,35 +10,20 @@ namespace lingtu::nav::endpoint {
 
 std::string
 globalPlanStaleReason(const GlobalPlanCompletion &completion, std::uint64_t current_goal_epoch,
-                      std::uint64_t current_frame_epoch,
                       const std::optional<lingtu::nav::plan::MapIdentity> &current_map) {
   if (completion.context.goal_epoch != current_goal_epoch) {
     return "goal_superseded_during_planning";
   }
-  if (completion.context.frame_epoch != current_frame_epoch) {
-    return "planning_frame_changed_during_planning";
-  }
-  if (!completion.error.empty() || completion.result.cancelled) {
+  // A relocalization frame epoch does not invalidate a map-frame route, and
+  // overlay bookkeeping is not a reason to discard a found path.
+  if (!completion.error.empty() || completion.result.cancelled || !completion.result.ok) {
     return {};
-  }
-  const auto &overlay = completion.context.request.temporary_overlay;
-  const bool result_has_overlay_identity =
-      completion.result.overlay_revision != 0U || completion.result.overlay_frame_epoch != 0U ||
-      completion.result.overlay_obstacle_generation != 0U;
-  if (overlay.empty()) {
-    if (result_has_overlay_identity) {
-      return "unexpected_temporary_overlay_identity";
-    }
-  } else if (completion.result.overlay_revision != overlay.revision ||
-             completion.result.overlay_frame_epoch != overlay.frame_epoch ||
-             completion.result.overlay_obstacle_generation != overlay.obstacle_generation) {
-    return "temporary_overlay_identity_mismatch";
   }
   if (!completion.result.map_identity.valid()) {
     return "planner_map_identity_missing";
   }
-  // Preserve a map-bound result across a temporary identity lookup gap.
-  // Autonomy verifies the current map before issuing any motion command.
+  // A completed route is compared with the active map once here; autonomy
+  // also stops if the active map changes while the route is executing.
   if (current_map && current_map->valid() &&
       !lingtu::nav::plan::sameMapIdentity(completion.result.map_identity, *current_map)) {
     return "active_map_changed_during_planning";

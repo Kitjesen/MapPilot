@@ -1,173 +1,211 @@
-#include <iostream>
 #include "planning/local/scan/upstream/traj_utils/polynomial_traj.h"
 
+#include <cmath>
+#include <cstddef>
+#include <utility>
+#include <vector>
+
 namespace nav_kernel::local::scan::upstream {
+namespace {
+
+struct KnotState {
+  double l00{0.0};
+  double l10{0.0};
+  double l11{0.0};
+  double w00{0.0};
+  double w01{0.0};
+  double w10{0.0};
+  double w11{0.0};
+  Eigen::Vector3d v{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d a{Eigen::Vector3d::Zero()};
+};
+
+// Closed-form descending-order quintic coefficients [c5..c0] matching
+// p(0)=p0, p'(0)=v0, p''(0)=a0 and p(T)=p1, p'(T)=v1, p''(T)=a1.
+void computeQuinticCoeffs(const Eigen::Vector3d &p0, const Eigen::Vector3d &v0,
+                          const Eigen::Vector3d &a0, const Eigen::Vector3d &p1,
+                          const Eigen::Vector3d &v1, const Eigen::Vector3d &a1,
+                          double duration, std::vector<double> &cx,
+                          std::vector<double> &cy, std::vector<double> &cz) {
+  cx.resize(6);
+  cy.resize(6);
+  cz.resize(6);
+  if (!(duration > 0.0) || !std::isfinite(duration)) {
+    for (int axis = 0; axis < 3; ++axis) {
+      auto &c = axis == 0 ? cx : (axis == 1 ? cy : cz);
+      c[0] = 0.0;
+      c[1] = 0.0;
+      c[2] = 0.0;
+      c[3] = 0.5 * a0(axis);
+      c[4] = v0(axis);
+      c[5] = p0(axis);
+    }
+    return;
+  }
+
+  const double t = duration;
+  const double t2 = t * t;
+  const double r = 1.0 / t;
+  const double r2 = r * r;
+  const double r3 = r2 * r;
+  const double r4 = r2 * r2;
+  const double r5 = r4 * r;
+
+  const Eigen::Vector3d d0 = (p1 - p0) - v0 * t - (0.5 * t2) * a0;
+  const Eigen::Vector3d d1 = ((v1 - v0) - a0 * t) * t;
+  const Eigen::Vector3d d2 = (a1 - a0) * t2;
+
+  const Eigen::Vector3d c3 = (10.0 * d0 - 4.0 * d1 + 0.5 * d2) * r3;
+  const Eigen::Vector3d c4 = (-15.0 * d0 + 7.0 * d1 - d2) * r4;
+  const Eigen::Vector3d c5 = (6.0 * d0 - 3.0 * d1 + 0.5 * d2) * r5;
+
+  for (int axis = 0; axis < 3; ++axis) {
+    auto &c = axis == 0 ? cx : (axis == 1 ? cy : cz);
+    c[0] = c5(axis);
+    c[1] = c4(axis);
+    c[2] = c3(axis);
+    c[3] = 0.5 * a0(axis);
+    c[4] = v0(axis);
+    c[5] = p0(axis);
+  }
+}
+
+}  // namespace
 
 PolynomialTraj PolynomialTraj::minSnapTraj(const Eigen::MatrixXd &Pos, const Eigen::Vector3d &start_vel,
                                            const Eigen::Vector3d &end_vel, const Eigen::Vector3d &start_acc,
                                            const Eigen::Vector3d &end_acc, const Eigen::VectorXd &Time)
 {
-  int seg_num = Time.size();
-  Eigen::MatrixXd poly_coeff(seg_num, 3 * 6);
+  const int seg_num = static_cast<int>(Time.size());
+  if (seg_num <= 0 || Pos.rows() < 3 || Pos.cols() < seg_num + 1)
+    return {};
+  if (seg_num == 1) {
+    return one_segment_traj_gen(Pos.col(0).head<3>(), start_vel, start_acc,
+                                Pos.col(1).head<3>(), end_vel, end_acc, Time(0));
+  }
+  for (int k = 0; k < seg_num; ++k) {
+    if (!(Time(k) > 0.0) || !std::isfinite(Time(k)))
+      return {};
+  }
 
-  int num_f, num_p; // number of fixed and free variables
-  int num_d;        // number of all segments' derivatives
+  // Exact O(N) 2x2 block-tridiagonal Cholesky solve for the interior (v, a)
+  // unknowns of the minimum-jerk (quintic) objective:
+  //   sum_k int_0^{T_k} (p_k'''(tau))^2 dtau.
+  // Each segment k contributes closed-form Hessian blocks in 1/T_k, so the
+  // reduced normal matrix Rpp is strictly SPD and block-tridiagonal with
+  // 2x2 diagonal blocks D_m and upper off-diagonal blocks U_m = H_LR^(m+1).
+  const int interior = seg_num - 1;
+  std::vector<KnotState> knots(static_cast<std::size_t>(interior));
 
-  const static auto Factorial = [](int x) {
-    int fac = 1;
-    for (int i = x; i > 0; i--)
-      fac = fac * i;
-    return fac;
-  };
+  double rL = 1.0 / Time(0);
+  double rL2 = rL * rL;
+  double rL3 = rL2 * rL;
+  double rL4 = rL2 * rL2;
+  Eigen::Vector3d dpL = Pos.col(1).head<3>() - Pos.col(0).head<3>();
 
-  /* ---------- end point derivative ---------- */
-  Eigen::VectorXd Dx = Eigen::VectorXd::Zero(seg_num * 6);
-  Eigen::VectorXd Dy = Eigen::VectorXd::Zero(seg_num * 6);
-  Eigen::VectorXd Dz = Eigen::VectorXd::Zero(seg_num * 6);
+  for (int m = 0; m < interior; ++m) {
+    const double rR = 1.0 / Time(m + 1);
+    const double rR2 = rR * rR;
+    const double rR3 = rR2 * rR;
+    const double rR4 = rR2 * rR2;
+    const Eigen::Vector3d dpR = Pos.col(m + 2).head<3>() - Pos.col(m + 1).head<3>();
 
-  for (int k = 0; k < seg_num; k++)
-  {
-    /* position to derivative */
-    Dx(k * 6) = Pos(0, k);
-    Dx(k * 6 + 1) = Pos(0, k + 1);
-    Dy(k * 6) = Pos(1, k);
-    Dy(k * 6 + 1) = Pos(1, k + 1);
-    Dz(k * 6) = Pos(2, k);
-    Dz(k * 6 + 1) = Pos(2, k + 1);
+    double d00 = 192.0 * (rL3 + rR3);
+    double d01 = 36.0 * (rR2 - rL2);
+    double d11 = 9.0 * (rL + rR);
 
-    if (k == 0)
-    {
-      Dx(k * 6 + 2) = start_vel(0);
-      Dy(k * 6 + 2) = start_vel(1);
-      Dz(k * 6 + 2) = start_vel(2);
+    Eigen::Vector3d bv = (360.0 * rL4) * dpL + (360.0 * rR4) * dpR;
+    Eigen::Vector3d ba = (-60.0 * rL3) * dpL + (60.0 * rR3) * dpR;
 
-      Dx(k * 6 + 4) = start_acc(0);
-      Dy(k * 6 + 4) = start_acc(1);
-      Dz(k * 6 + 4) = start_acc(2);
+    if (m == 0) {
+      bv -= (168.0 * rL3) * start_vel;
+      bv -= (24.0 * rL2) * start_acc;
+      ba += (24.0 * rL2) * start_vel;
+      ba += (3.0 * rL) * start_acc;
     }
-    else if (k == seg_num - 1)
-    {
-      Dx(k * 6 + 3) = end_vel(0);
-      Dy(k * 6 + 3) = end_vel(1);
-      Dz(k * 6 + 3) = end_vel(2);
-
-      Dx(k * 6 + 5) = end_acc(0);
-      Dy(k * 6 + 5) = end_acc(1);
-      Dz(k * 6 + 5) = end_acc(2);
+    if (m == interior - 1) {
+      bv -= (168.0 * rR3) * end_vel;
+      bv += (24.0 * rR2) * end_acc;
+      ba -= (24.0 * rR2) * end_vel;
+      ba += (3.0 * rR) * end_acc;
     }
-  }
 
-  /* ---------- Mapping Matrix A ---------- */
-  using SegmentMatrix = Eigen::Matrix<double, 6, 6>;
-  std::vector<SegmentMatrix> inverse_mapping;
-  inverse_mapping.reserve(seg_num);
-
-  for (int k = 0; k < seg_num; k++)
-  {
-    SegmentMatrix Ab = SegmentMatrix::Zero();
-    for (int i = 0; i < 3; i++)
-    {
-      Ab(2 * i, i) = Factorial(i);
-      for (int j = i; j < 6; j++)
-        Ab(2 * i + 1, j) = Factorial(j) / Factorial(j - i) * pow(Time(k), j - i);
+    if (m > 0) {
+      const KnotState &prev = knots[static_cast<std::size_t>(m - 1)];
+      d00 -= prev.w00 * prev.w00 + prev.w10 * prev.w10;
+      d01 -= prev.w00 * prev.w01 + prev.w10 * prev.w11;
+      d11 -= prev.w01 * prev.w01 + prev.w11 * prev.w11;
+      bv -= prev.w00 * prev.v + prev.w10 * prev.a;
+      ba -= prev.w01 * prev.v + prev.w11 * prev.a;
     }
-    // A is block diagonal. Invert each endpoint mapping once rather than
-    // repeatedly factoring the complete 6N by 6N matrix for each axis.
-    inverse_mapping.push_back(Ab.inverse());
-  }
 
-  /* ---------- Produce Selection Matrix C' ---------- */
-  Eigen::MatrixXd Ct, C;
+    if (!(d00 > 0.0))
+      return {};
+    const double l00 = std::sqrt(d00);
+    const double invL00 = 1.0 / l00;
+    const double l10 = d01 * invL00;
+    const double s11 = d11 - l10 * l10;
+    if (!(s11 > 0.0))
+      return {};
+    const double l11 = std::sqrt(s11);
+    const double invL11 = 1.0 / l11;
 
-  num_f = 2 * seg_num + 4; // 3 + 3 + (seg_num - 1) * 2 = 2m + 4
-  num_p = 2 * seg_num - 2; //(seg_num - 1) * 2 = 2m - 2
-  num_d = 6 * seg_num;
-  Ct = Eigen::MatrixXd::Zero(num_d, num_f + num_p);
-  Ct(0, 0) = 1;
-  Ct(2, 1) = 1;
-  Ct(4, 2) = 1; // stack the start point
-  Ct(1, 3) = 1;
-  Ct(3, 2 * seg_num + 4) = 1;
-  Ct(5, 2 * seg_num + 5) = 1;
+    KnotState &cur = knots[static_cast<std::size_t>(m)];
+    cur.l00 = l00;
+    cur.l10 = l10;
+    cur.l11 = l11;
+    cur.v = bv * invL00;
+    cur.a = (ba - l10 * cur.v) * invL11;
 
-  Ct(6 * (seg_num - 1) + 0, 2 * seg_num + 0) = 1;
-  Ct(6 * (seg_num - 1) + 1, 2 * seg_num + 1) = 1; // Stack the end point
-  Ct(6 * (seg_num - 1) + 2, 4 * seg_num + 0) = 1;
-  Ct(6 * (seg_num - 1) + 3, 2 * seg_num + 2) = 1; // Stack the end point
-  Ct(6 * (seg_num - 1) + 4, 4 * seg_num + 1) = 1;
-  Ct(6 * (seg_num - 1) + 5, 2 * seg_num + 3) = 1; // Stack the end point
-
-  for (int j = 2; j < seg_num; j++)
-  {
-    Ct(6 * (j - 1) + 0, 2 + 2 * (j - 1) + 0) = 1;
-    Ct(6 * (j - 1) + 1, 2 + 2 * (j - 1) + 1) = 1;
-    Ct(6 * (j - 1) + 2, 2 * seg_num + 4 + 2 * (j - 2) + 0) = 1;
-    Ct(6 * (j - 1) + 3, 2 * seg_num + 4 + 2 * (j - 1) + 0) = 1;
-    Ct(6 * (j - 1) + 4, 2 * seg_num + 4 + 2 * (j - 2) + 1) = 1;
-    Ct(6 * (j - 1) + 5, 2 * seg_num + 4 + 2 * (j - 1) + 1) = 1;
-  }
-
-  C = Ct.transpose();
-
-  Eigen::MatrixXd derivatives(num_f + num_p, 3);
-  derivatives.col(0) = C * Dx;
-  derivatives.col(1) = C * Dy;
-  derivatives.col(2) = C * Dz;
-
-  /* ---------- minimum snap matrix ---------- */
-  Eigen::MatrixXd R = Eigen::MatrixXd::Zero(num_f + num_p, num_f + num_p);
-
-  for (int k = 0; k < seg_num; k++)
-  {
-    SegmentMatrix Q = SegmentMatrix::Zero();
-    for (int i = 3; i < 6; i++)
-    {
-      for (int j = 3; j < 6; j++)
-      {
-        Q(i, j) =
-            i * (i - 1) * (i - 2) * j * (j - 1) * (j - 2) / (i + j - 5) * pow(Time(k), (i + j - 5));
-      }
+    if (m + 1 < interior) {
+      const double u00 = 168.0 * rR3;
+      const double u01 = -24.0 * rR2;
+      const double u10 = 24.0 * rR2;
+      const double u11 = -3.0 * rR;
+      cur.w00 = u00 * invL00;
+      cur.w01 = u01 * invL00;
+      cur.w10 = (u10 - l10 * cur.w00) * invL11;
+      cur.w11 = (u11 - l10 * cur.w01) * invL11;
     }
-    const SegmentMatrix cost = inverse_mapping[k].transpose() * Q * inverse_mapping[k];
-    Eigen::Index selected[6];
-    for (int i = 0; i < 6; ++i)
-      Ct.row(k * 6 + i).maxCoeff(&selected[i]);
-    // Each row of Ct selects one endpoint derivative. Scatter the segment's
-    // contribution to the same reduced objective without dense zero blocks.
-    for (int i = 0; i < 6; ++i)
-      for (int j = 0; j < 6; ++j)
-        R(selected[i], selected[j]) += cost(i, j);
+
+    rL = rR;
+    rL2 = rR2;
+    rL3 = rR3;
+    rL4 = rR4;
+    dpL = dpR;
   }
 
-  /* ---------- close form solution, shared by XYZ ---------- */
-  const Eigen::MatrixXd Rfp = R.block(0, num_f, num_f, num_p);
-  const Eigen::MatrixXd Rpp = R.block(num_f, num_f, num_p, num_p);
-  const Eigen::PartialPivLU<Eigen::MatrixXd> solver(Rpp);
-  derivatives.bottomRows(num_p) =
-      solver.solve((-Rfp.transpose() * derivatives.topRows(num_f)).eval());
-
-  for (int i = 0; i < seg_num; i++)
-  {
-    const Eigen::Matrix<double, 6, 3> coefficients =
-        inverse_mapping[i] * Ct.middleRows(i * 6, 6) * derivatives;
-    for (int axis = 0; axis < 3; ++axis)
-      poly_coeff.block(i, axis * 6, 1, 6) = coefficients.col(axis).transpose();
+  for (int m = interior - 1; m >= 0; --m) {
+    KnotState &cur = knots[static_cast<std::size_t>(m)];
+    if (m + 1 < interior) {
+      const KnotState &next = knots[static_cast<std::size_t>(m + 1)];
+      cur.v -= cur.w00 * next.v + cur.w01 * next.a;
+      cur.a -= cur.w10 * next.v + cur.w11 * next.a;
+    }
+    cur.a /= cur.l11;
+    cur.v = (cur.v - cur.l10 * cur.a) / cur.l00;
   }
 
-  /* ---------- use polynomials ---------- */
   PolynomialTraj poly_traj;
-  for (int i = 0; i < poly_coeff.rows(); ++i)
-  {
-    vector<double> cx(6), cy(6), cz(6);
-    for (int j = 0; j < 6; ++j)
-    {
-      cx[j] = poly_coeff(i, j), cy[j] = poly_coeff(i, j + 6), cz[j] = poly_coeff(i, j + 12);
-    }
-    reverse(cx.begin(), cx.end());
-    reverse(cy.begin(), cy.end());
-    reverse(cz.begin(), cz.end());
-    double ts = Time(i);
-    poly_traj.addSegment(cx, cy, cz, ts);
+  poly_traj.times.reserve(static_cast<std::size_t>(seg_num));
+  poly_traj.cxs.reserve(static_cast<std::size_t>(seg_num));
+  poly_traj.cys.reserve(static_cast<std::size_t>(seg_num));
+  poly_traj.czs.reserve(static_cast<std::size_t>(seg_num));
+
+  for (int k = 0; k < seg_num; ++k) {
+    const Eigen::Vector3d p0 = Pos.col(k).head<3>();
+    const Eigen::Vector3d p1 = Pos.col(k + 1).head<3>();
+    const Eigen::Vector3d &v0 =
+        k == 0 ? start_vel : knots[static_cast<std::size_t>(k - 1)].v;
+    const Eigen::Vector3d &a0 =
+        k == 0 ? start_acc : knots[static_cast<std::size_t>(k - 1)].a;
+    const Eigen::Vector3d &v1 =
+        k == seg_num - 1 ? end_vel : knots[static_cast<std::size_t>(k)].v;
+    const Eigen::Vector3d &a1 =
+        k == seg_num - 1 ? end_acc : knots[static_cast<std::size_t>(k)].a;
+    vector<double> cx, cy, cz;
+    computeQuinticCoeffs(p0, v0, a0, p1, v1, a1, Time(k), cx, cy, cz);
+    poly_traj.addSegment(std::move(cx), std::move(cy), std::move(cz), Time(k));
   }
 
   return poly_traj;
@@ -177,38 +215,11 @@ PolynomialTraj PolynomialTraj::one_segment_traj_gen(const Eigen::Vector3d &start
                                                     const Eigen::Vector3d &end_pt, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc,
                                                     double t)
 {
-  Eigen::MatrixXd C = Eigen::MatrixXd::Zero(6, 6), Crow(1, 6);
-  Eigen::VectorXd Bx(6), By(6), Bz(6);
-
-  C(0, 5) = 1;
-  C(1, 4) = 1;
-  C(2, 3) = 2;
-  Crow << pow(t, 5), pow(t, 4), pow(t, 3), pow(t, 2), t, 1;
-  C.row(3) = Crow;
-  Crow << 5 * pow(t, 4), 4 * pow(t, 3), 3 * pow(t, 2), 2 * t, 1, 0;
-  C.row(4) = Crow;
-  Crow << 20 * pow(t, 3), 12 * pow(t, 2), 6 * t, 2, 0, 0;
-  C.row(5) = Crow;
-
-  Bx << start_pt(0), start_vel(0), start_acc(0), end_pt(0), end_vel(0), end_acc(0);
-  By << start_pt(1), start_vel(1), start_acc(1), end_pt(1), end_vel(1), end_acc(1);
-  Bz << start_pt(2), start_vel(2), start_acc(2), end_pt(2), end_vel(2), end_acc(2);
-
-  Eigen::VectorXd Cofx = C.colPivHouseholderQr().solve(Bx);
-  Eigen::VectorXd Cofy = C.colPivHouseholderQr().solve(By);
-  Eigen::VectorXd Cofz = C.colPivHouseholderQr().solve(Bz);
-
-  vector<double> cx(6), cy(6), cz(6);
-  for (int i = 0; i < 6; i++)
-  {
-    cx[i] = Cofx(i);
-    cy[i] = Cofy(i);
-    cz[i] = Cofz(i);
-  }
-
+  vector<double> cx, cy, cz;
+  computeQuinticCoeffs(start_pt, start_vel, start_acc,
+                       end_pt, end_vel, end_acc, t, cx, cy, cz);
   PolynomialTraj poly_traj;
-  poly_traj.addSegment(cx, cy, cz, t);
-
+  poly_traj.addSegment(std::move(cx), std::move(cy), std::move(cz), t);
   return poly_traj;
 }
 

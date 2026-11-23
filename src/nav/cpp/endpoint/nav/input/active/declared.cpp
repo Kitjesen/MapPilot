@@ -38,13 +38,23 @@ ActiveOctomapGate::ActiveOctomapGate(lingtu::nav::plan::MapIdentity identity)
 ActiveOctomapIdentityResult ActiveOctomapGate::currentIdentity(
     const std::filesystem::path &configured_octomap_path) const {
   const auto extension = configured_octomap_path.extension().string();
-  if (extension != ".ot" && extension != ".OT" && extension != ".bt" && extension != ".BT") {
+  if (extension != ".pcd" && extension != ".PCD") {
     return {std::nullopt,
-            "configured octomap must be a validated .ot or .bt artifact; PCD preview input is "
-            "not a navigation map"};
+            "configured navigation map must be a validated .pcd artifact"};
   }
-  return boundIdentity<ActiveOctomapIdentityResult>(configured_octomap_path, identity_,
+  lingtu::nav::plan::MapIdentity identity_copy;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    identity_copy = identity_;
+  }
+  return boundIdentity<ActiveOctomapIdentityResult>(configured_octomap_path, identity_copy,
                                                      "octomap");
+}
+
+void ActiveOctomapGate::reconfigure(lingtu::nav::plan::MapIdentity identity) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  identity_ = std::move(identity);
+  cached_artifact_.reset();
 }
 
 ActiveOccupancyGate::ActiveOccupancyGate(plan::MapIdentity identity)

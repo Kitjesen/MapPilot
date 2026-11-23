@@ -2,10 +2,8 @@
 
 #include <lingtu/settings.hpp>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <string>
 #include <string_view>
 
@@ -36,7 +34,6 @@ struct InputGateConfig {
   double odom_max_age_s{::lingtu::settings::control::native_nav::odom_max_age_s};
   double tf_max_age_s{::lingtu::settings::control::native_nav::tf_max_age_s};
   double cloud_max_age_s{::lingtu::settings::control::native_nav::cloud_max_age_s};
-  double future_tolerance_s{::lingtu::settings::control::native_nav::input_future_tolerance_s};
   bool require_odom{true};
   bool require_cloud{true};
   double traversability_max_age_s{::lingtu::settings::local::native_nav::traversability_max_age_s};
@@ -44,7 +41,6 @@ struct InputGateConfig {
   double driver_control_max_age_s{::lingtu::settings::control::native_nav::driver_control_max_age_s};
   bool require_traversability{false};
   bool require_localization_health{false};
-  double odom_max_speed_mps{3.0};
   double local_collision_max_age_s{::lingtu::settings::local::parameters::local_collision_max_age_s};
   bool require_local_collision{false};
 };
@@ -54,7 +50,6 @@ struct InputSnapshot {
   double odom_stamp_s{0.0};
   double odom_receive_s{0.0};
   std::uint64_t odom_generation{0};
-  double odom_linear_speed_mps{0.0};
   double tf_stamp_s{0.0};
   double tf_receive_s{0.0};
   std::uint64_t tf_generation{0};
@@ -96,41 +91,6 @@ bool isHealthyLocalizationState(std::string_view state);
 bool isCatastrophicLocalizationReason(std::string_view reason);
 LocalizationHealthSample decodeLocalizationHealth(std::string_view json);
 
-enum class OdometrySpeedEvidence {
-  ReportedTwistAndPose,
-  PoseDerivedPlanar,
-};
-
-inline constexpr double kOdometryMinimumStampAdvanceS = 1e-6;
-
-class OdometrySpeedMonitor {
- public:
-  explicit OdometrySpeedMonitor(
-      OdometrySpeedEvidence evidence = OdometrySpeedEvidence::ReportedTwistAndPose);
-
-  double observe(double stamp_s, std::string_view frame_id, double x, double y, double z, double vx,
-                 double vy, double vz);
-  void reset();
-
- private:
-  struct PoseSample {
-    double stamp_s{0.0};
-    std::array<double, 3> position{};
-  };
-
-  static double planarDistance(const std::array<double, 3> &lhs,
-                               const std::array<double, 3> &rhs);
-  std::array<double, 3> medianPosition() const;
-  void resetPoseHistory(std::string_view frame_id);
-  void appendSample(const PoseSample &sample);
-
-  OdometrySpeedEvidence evidence_{OdometrySpeedEvidence::ReportedTwistAndPose};
-  std::string previous_frame_;
-  std::array<PoseSample, 5> samples_{};
-  std::size_t sample_count_{0};
-  std::deque<PoseSample> filtered_samples_;
-};
-
 struct InputGateState {
   bool ready{false};
   std::string reason{"not_evaluated"};
@@ -146,7 +106,6 @@ struct InputGateState {
   std::string localization_reason;
   bool driver_control_ready{false};
   std::string driver_control_reason;
-  double odom_linear_speed_mps{0.0};
   bool driver_control_fresh{false};
 };
 
@@ -165,6 +124,8 @@ class InputGate {
  public:
   explicit InputGate(InputGateConfig config = {});
 
+  void configure(InputGateConfig config);
+  [[nodiscard]] const InputGateConfig &config() const noexcept { return config_; }
   InputGateState evaluate(const InputSnapshot &inputs);
 
  private:

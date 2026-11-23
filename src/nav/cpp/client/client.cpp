@@ -770,39 +770,50 @@ bool diagnosticsEnabled() {
   return !value.empty() && value != "0" && value != "false" && value != "off";
 }
 
-std::string makeRequestId(CommandKind kind) {
+std::string makeGeneratedId(const std::string& prefix) {
   static std::atomic<std::uint64_t> sequence{0};
   const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
-  return "nav-" + std::to_string(static_cast<std::int32_t>(kind)) + "-" +
-      std::to_string(lingtu::nav::platform::processId()) + "-" +
+  return prefix + "-" + std::to_string(lingtu::nav::platform::processId()) + "-" +
       std::to_string(ticks) + "-" + std::to_string(++sequence);
+}
+
+std::string makeRequestId(CommandKind kind) {
+  return makeGeneratedId("nav-" + std::to_string(static_cast<std::int32_t>(kind)));
 }
 
 std::string makePlanRequestId() {
-  static std::atomic<std::uint64_t> sequence{0};
-  const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  return "plan-" + std::to_string(lingtu::nav::platform::processId()) + "-" +
-      std::to_string(ticks) + "-" + std::to_string(++sequence);
+  return makeGeneratedId("plan");
 }
 
 std::string makeSemanticViewRequestId() {
-  static std::atomic<std::uint64_t> sequence{0};
-  const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  return "semantic-view-" +
-      std::to_string(lingtu::nav::platform::processId()) + "-" +
-      std::to_string(ticks) + "-" + std::to_string(++sequence);
+  return makeGeneratedId("semantic-view");
+}
+
+std::string makeSlamCommandRequestId() {
+  return makeGeneratedId("slam-cmd");
+}
+
+std::string normalizeSlamAction(std::string action) {
+  if (action == "load" || action == "load-map") return "load_map";
+  if (action == "relocalize" || action == "relocalize-saved-map" ||
+      action == "relocalize_saved_map") return "seeded_relocalize";
+  if (action == "global-relocalize" || action == "global_relocalize") return "global_relocalize";
+  if (action == "status" || action == "query-status" || action == "query_status") return "query_status";
+  if (action == "track-against-map" || action == "track_against_map") return "track_against_map";
+  for (const auto* candidate : {
+           "pause-mapping", "resume-mapping", "restore-mapping",
+           "start-mapping", "start-localization", "start-odometry"}) {
+    if (action == candidate) {
+      std::replace(action.begin(), action.end(), '-', '_');
+      return action;
+    }
+  }
+  return action;
 }
 
 std::string makeTaskId(CommandKind kind) {
-  static std::atomic<std::uint64_t> sequence{0};
-  const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  return "nav-task-" + std::to_string(static_cast<std::int32_t>(kind)) + "-" +
-      std::to_string(lingtu::nav::platform::processId()) + "-" +
-      std::to_string(ticks) + "-" + std::to_string(++sequence);
+  return makeGeneratedId("nav-task-" + std::to_string(static_cast<std::int32_t>(kind)));
 }
 
 std::string makeClientId() {
@@ -813,41 +824,21 @@ std::string makeClientId() {
 }
 
 std::string makeExplorationRequestId(ExplorationKind kind) {
-  static std::atomic<std::uint64_t> sequence{0};
-  const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  return "explore-" + std::to_string(static_cast<std::int32_t>(kind)) + "-" +
-      std::to_string(lingtu::nav::platform::processId()) + "-" +
-      std::to_string(ticks) + "-" + std::to_string(++sequence);
+  return makeGeneratedId("explore-" + std::to_string(static_cast<std::int32_t>(kind)));
 }
 
 std::string makeInspectionRequestId(
     lingtu::message::InspectionCommandKind kind) {
-  static std::atomic<std::uint64_t> sequence{0};
-  const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  return "inspection-" + std::to_string(static_cast<std::int32_t>(kind)) + "-" +
-      std::to_string(lingtu::nav::platform::processId()) + "-" +
-      std::to_string(ticks) + "-" + std::to_string(++sequence);
+  return makeGeneratedId("inspection-" + std::to_string(static_cast<std::int32_t>(kind)));
 }
 
 std::string makeOperatorMotionRequestId(OperatorMotionAction action) {
-  static std::atomic<std::uint64_t> sequence{0};
-  const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  return "operator-motion-" +
-      std::to_string(static_cast<std::int32_t>(action)) + "-" +
-      std::to_string(lingtu::nav::platform::processId()) + "-" +
-      std::to_string(ticks) + "-" + std::to_string(++sequence);
+  return makeGeneratedId(
+      "operator-motion-" + std::to_string(static_cast<std::int32_t>(action)));
 }
 
 std::string makeOperatorMotionSampleRequestId() {
-  static std::atomic<std::uint64_t> sequence{0};
-  const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  return "operator-motion-sample-" +
-      std::to_string(lingtu::nav::platform::processId()) + "-" +
-      std::to_string(ticks) + "-" + std::to_string(++sequence);
+  return makeGeneratedId("operator-motion-sample");
 }
 
 std::uint64_t sourceStampNs(double stamp_s) {
@@ -952,6 +943,10 @@ struct Client::Impl {
 
   struct PendingSemanticViewResult {
     std::optional<SemanticViewResult> result;
+  };
+
+  struct PendingSlamCommand {
+    std::optional<SlamCommandResponse> response;
   };
 
   explicit Impl(int domain_id) {
@@ -1062,6 +1057,14 @@ struct Client::Impl {
           lingtu::message::kMapsState,
           &lingtu_dds_MapRuntimeState_desc,
           "map_state");
+      slam_relocalization_writer = createWriter(
+          lingtu::message::kSlamRelocalizationRequest,
+          &lingtu_dds_RelocalizationRequest_desc,
+          "slam_relocalization_request");
+      slam_relocalization_reader = createReader(
+          lingtu::message::kSlamRelocalizationResponse,
+          &lingtu_dds_RelocalizationResponse_desc,
+          "slam_relocalization_response");
       ack_receiver = std::thread([this]() { ackReceiverLoop(); });
     } catch (...) {
       dds_delete(participant);
@@ -1255,93 +1258,182 @@ struct Client::Impl {
   using OperatorMotionPending = std::shared_ptr<PendingOperatorMotionAck>;
   using PlanPending = std::shared_ptr<PendingPlanResult>;
   using SemanticViewPending = std::shared_ptr<PendingSemanticViewResult>;
+  using SlamCommandPending = std::shared_ptr<PendingSlamCommand>;
 
-  PlanPending registerPlan(const std::string& request_id) const {
-    auto pending = std::make_shared<PendingPlanResult>();
+  template <typename Entry>
+  std::shared_ptr<Entry> registerPending(
+      std::unordered_map<std::string, std::shared_ptr<Entry>>& table,
+      const std::string& request_id,
+      Entry&& initial,
+      const char* duplicate_label) const {
+    auto pending = std::make_shared<Entry>(std::forward<Entry>(initial));
     std::lock_guard<std::mutex> lock(ack_mutex);
     if (!ack_receiver_error.empty()) {
       throw std::runtime_error(ack_receiver_error);
     }
-    if (!pending_plans.emplace(request_id, pending).second) {
-      throw std::runtime_error("duplicate in-flight plan request id: " + request_id);
+    if (!table.emplace(request_id, pending).second) {
+      throw std::runtime_error(std::string(duplicate_label) + ": " + request_id);
     }
     return pending;
+  }
+
+  template <typename Entry>
+  void unregisterPending(
+      std::unordered_map<std::string, std::shared_ptr<Entry>>& table,
+      const std::string& request_id,
+      const std::shared_ptr<Entry>& pending) const {
+    std::lock_guard<std::mutex> lock(ack_mutex);
+    const auto it = table.find(request_id);
+    if (it != table.end() && it->second == pending) {
+      table.erase(it);
+    }
+  }
+
+  template <typename Entry, typename Value>
+  std::optional<Value> waitForPendingUntil(
+      std::unordered_map<std::string, std::shared_ptr<Entry>>& table,
+      const std::string& request_id,
+      const std::shared_ptr<Entry>& pending,
+      std::optional<Value> Entry::* field,
+      SteadyClock::time_point deadline,
+      bool unregister_on_timeout) const {
+    std::unique_lock<std::mutex> lock(ack_mutex);
+    const bool ready = ack_cv.wait_until(lock, deadline, [&]() {
+      return (pending.get()->*field).has_value() || !ack_receiver_error.empty();
+    });
+    if (ready || unregister_on_timeout) {
+      const auto it = table.find(request_id);
+      if (it != table.end() && it->second == pending) {
+        table.erase(it);
+      }
+    }
+    if (!ready) {
+      return std::nullopt;
+    }
+    if (!(pending.get()->*field)) {
+      throw std::runtime_error(ack_receiver_error);
+    }
+    return std::move(*(pending.get()->*field));
+  }
+
+  template <typename Entry, typename Value>
+  Value waitForPending(
+      std::unordered_map<std::string, std::shared_ptr<Entry>>& table,
+      const std::string& request_id,
+      const std::shared_ptr<Entry>& pending,
+      std::optional<Value> Entry::* field,
+      int timeout_ms,
+      const char* timeout_label) const {
+    const auto deadline =
+        SteadyClock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+    auto value = waitForPendingUntil(table, request_id, pending, field, deadline, true);
+    if (!value) {
+      throw std::runtime_error(std::string(timeout_label) + ": " + request_id);
+    }
+    return std::move(*value);
+  }
+
+  struct LoanGuard {
+    dds_entity_t reader;
+    void** samples;
+    dds_return_t count;
+    bool released{false};
+    ~LoanGuard() {
+      if (!released && count > 0) {
+        dds_return_loan(reader, samples, count);
+      }
+    }
+    void releaseChecked(const char* label) {
+      released = true;
+      if (count > 0) {
+        checked(
+            dds_return_loan(reader, samples, count),
+            (std::string("dds_return_loan(") + label + ")").c_str());
+      }
+    }
+  };
+
+  template <std::size_t kMaxSamples, typename Callback>
+  bool takeDdsSamples(
+      dds_entity_t reader,
+      std::size_t max_samples,
+      const char* label,
+      Callback&& callback) {
+    const std::size_t limit = std::min(kMaxSamples, max_samples);
+    void* samples[kMaxSamples]{};
+    dds_sample_info_t infos[kMaxSamples]{};
+    const dds_return_t count = dds_take(reader, samples, infos, limit, limit);
+    if (count < 0) {
+      throw std::runtime_error(
+          std::string("dds_take(") + label + "): " + dds_strretcode(-count));
+    }
+    LoanGuard guard{reader, samples, count};
+    callback(samples, infos, count);
+    guard.releaseChecked(label);
+    return count > 0;
+  }
+
+  PlanPending registerPlan(const std::string& request_id) const {
+    return registerPending(
+        pending_plans, request_id, PendingPlanResult{},
+        "duplicate in-flight plan request id");
   }
 
   void unregisterPlan(
       const std::string& request_id,
       const PlanPending& pending) const {
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    const auto it = pending_plans.find(request_id);
-    if (it != pending_plans.end() && it->second == pending) {
-      pending_plans.erase(it);
-    }
+    unregisterPending(pending_plans, request_id, pending);
   }
 
   PlanResult waitForPlan(
       const std::string& request_id,
       const PlanPending& pending,
       int timeout_ms) const {
-    std::unique_lock<std::mutex> lock(ack_mutex);
-    const bool ready = ack_cv.wait_for(
-        lock,
-        std::chrono::milliseconds(std::max(1, timeout_ms)),
-        [&]() { return pending->result.has_value() || !ack_receiver_error.empty(); });
-    const auto it = pending_plans.find(request_id);
-    if (it != pending_plans.end() && it->second == pending) {
-      pending_plans.erase(it);
-    }
-    if (!ready) {
-      throw std::runtime_error("timed out waiting for plan result: " + request_id);
-    }
-    if (!pending->result) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    return std::move(*pending->result);
+    return waitForPending(
+        pending_plans, request_id, pending, &PendingPlanResult::result,
+        timeout_ms, "timed out waiting for plan result");
   }
 
   SemanticViewPending registerSemanticView(const std::string& request_id) const {
-    auto pending = std::make_shared<PendingSemanticViewResult>();
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    if (!ack_receiver_error.empty()) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    if (!pending_semantic_views.emplace(request_id, pending).second) {
-      throw std::runtime_error("duplicate in-flight semantic view request id: " + request_id);
-    }
-    return pending;
+    return registerPending(
+        pending_semantic_views, request_id, PendingSemanticViewResult{},
+        "duplicate in-flight semantic view request id");
   }
 
   void unregisterSemanticView(
       const std::string& request_id,
       const SemanticViewPending& pending) const {
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    const auto it = pending_semantic_views.find(request_id);
-    if (it != pending_semantic_views.end() && it->second == pending) {
-      pending_semantic_views.erase(it);
-    }
+    unregisterPending(pending_semantic_views, request_id, pending);
   }
 
   SemanticViewResult waitForSemanticView(
       const std::string& request_id,
       const SemanticViewPending& pending,
       int timeout_ms) const {
-    std::unique_lock<std::mutex> lock(ack_mutex);
-    const bool ready = ack_cv.wait_for(
-        lock,
-        std::chrono::milliseconds(std::max(1, timeout_ms)),
-        [&]() { return pending->result.has_value() || !ack_receiver_error.empty(); });
-    const auto it = pending_semantic_views.find(request_id);
-    if (it != pending_semantic_views.end() && it->second == pending) {
-      pending_semantic_views.erase(it);
-    }
-    if (!ready) {
-      throw std::runtime_error("timed out waiting for semantic view result: " + request_id);
-    }
-    if (!pending->result) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    return std::move(*pending->result);
+    return waitForPending(
+        pending_semantic_views, request_id, pending, &PendingSemanticViewResult::result,
+        timeout_ms, "timed out waiting for semantic view result");
+  }
+
+  SlamCommandPending registerSlamCommand(const std::string& request_id) const {
+    return registerPending(
+        pending_slam_commands, request_id, PendingSlamCommand{},
+        "duplicate in-flight slam command request id");
+  }
+
+  void unregisterSlamCommand(
+      const std::string& request_id,
+      const SlamCommandPending& pending) const {
+    unregisterPending(pending_slam_commands, request_id, pending);
+  }
+
+  SlamCommandResponse waitForSlamCommand(
+      const std::string& request_id,
+      const SlamCommandPending& pending,
+      int timeout_ms) const {
+    return waitForPending(
+        pending_slam_commands, request_id, pending, &PendingSlamCommand::response,
+        timeout_ms, "timed out waiting for SLAM command response");
   }
 
   NavigationPending registerNavigationAck(
@@ -1349,40 +1441,23 @@ struct Client::Impl {
       const std::string& task_id,
       CommandKind kind,
       SteadyClock::time_point sent_steady) const {
-    auto pending = std::make_shared<PendingNavigationAck>(
-        PendingNavigationAck{kind, task_id, sent_steady, std::nullopt});
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    if (!ack_receiver_error.empty()) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    if (!pending_navigation_acks.emplace(request_id, pending).second) {
-      throw std::runtime_error(
-          "duplicate in-flight navigation request id: " + request_id);
-    }
-    return pending;
+    return registerPending(
+        pending_navigation_acks, request_id,
+        PendingNavigationAck{kind, task_id, sent_steady, std::nullopt},
+        "duplicate in-flight navigation request id");
   }
 
   ExplorationPending registerExplorationAck(
       const std::string& request_id,
       ExplorationKind kind,
       const std::string& exploration_run_id,
-      const std::string&product_session_id,
+      const std::string& product_session_id,
       SteadyClock::time_point sent_steady) const {
-    auto pending = std::make_shared<PendingExplorationAck>(
+    return registerPending(
+        pending_exploration_acks, request_id,
         PendingExplorationAck{
-            kind,
-            exploration_run_id, product_session_id,
-            sent_steady,
-            std::nullopt});
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    if (!ack_receiver_error.empty()) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    if (!pending_exploration_acks.emplace(request_id, pending).second) {
-      throw std::runtime_error(
-          "duplicate in-flight exploration request id: " + request_id);
-    }
-    return pending;
+            kind, exploration_run_id, product_session_id, sent_steady, std::nullopt},
+        "duplicate in-flight exploration request id");
   }
 
   InspectionPending registerInspectionAck(
@@ -1390,17 +1465,10 @@ struct Client::Impl {
       lingtu::message::InspectionCommandKind kind,
       SteadyClock::time_point sent_steady,
       const std::string& task_id) const {
-    auto pending = std::make_shared<PendingInspectionAck>(
-        PendingInspectionAck{kind, task_id, sent_steady, std::nullopt});
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    if (!ack_receiver_error.empty()) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    if (!pending_inspection_acks.emplace(request_id, pending).second) {
-      throw std::runtime_error(
-          "duplicate in-flight inspection request id: " + request_id);
-    }
-    return pending;
+    return registerPending(
+        pending_inspection_acks, request_id,
+        PendingInspectionAck{kind, task_id, sent_steady, std::nullopt},
+        "duplicate in-flight inspection request id");
   }
 
   OperatorMotionPending registerOperatorMotionAck(
@@ -1410,754 +1478,561 @@ struct Client::Impl {
       std::uint64_t source_epoch,
       std::uint64_t sequence,
       SteadyClock::time_point sent_steady) const {
-    auto pending = std::make_shared<PendingOperatorMotionAck>(
+    return registerPending(
+        pending_operator_motion_acks, request_id,
         PendingOperatorMotionAck{
-            action,
-            source_id,
-            source_epoch,
-            sequence,
-            sent_steady,
-            std::nullopt});
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    if (!ack_receiver_error.empty()) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    if (!pending_operator_motion_acks.emplace(request_id, pending).second) {
-      throw std::runtime_error(
-          "duplicate in-flight operator motion request id: " + request_id);
-    }
-    return pending;
+            action, source_id, source_epoch, sequence, sent_steady, std::nullopt},
+        "duplicate in-flight operator motion request id");
   }
 
   void unregisterNavigationAck(
       const std::string& request_id,
       const NavigationPending& pending) const {
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    const auto it = pending_navigation_acks.find(request_id);
-    if (it != pending_navigation_acks.end() && it->second == pending) {
-      pending_navigation_acks.erase(it);
-    }
+    unregisterPending(pending_navigation_acks, request_id, pending);
   }
 
   void unregisterExplorationAck(
       const std::string& request_id,
       const ExplorationPending& pending) const {
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    const auto it = pending_exploration_acks.find(request_id);
-    if (it != pending_exploration_acks.end() && it->second == pending) {
-      pending_exploration_acks.erase(it);
-    }
+    unregisterPending(pending_exploration_acks, request_id, pending);
   }
 
   void unregisterInspectionAck(
       const std::string& request_id,
       const InspectionPending& pending) const {
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    const auto it = pending_inspection_acks.find(request_id);
-    if (it != pending_inspection_acks.end() && it->second == pending) {
-      pending_inspection_acks.erase(it);
-    }
+    unregisterPending(pending_inspection_acks, request_id, pending);
   }
 
   void unregisterOperatorMotionAck(
       const std::string& request_id,
       const OperatorMotionPending& pending) const {
-    std::lock_guard<std::mutex> lock(ack_mutex);
-    const auto it = pending_operator_motion_acks.find(request_id);
-    if (it != pending_operator_motion_acks.end() && it->second == pending) {
-      pending_operator_motion_acks.erase(it);
-    }
+    unregisterPending(pending_operator_motion_acks, request_id, pending);
   }
 
   std::optional<AckObservation> waitForAckUntil(
       const std::string& request_id,
       const NavigationPending& pending,
-                                                SteadyClock::time_point deadline,
-                                                bool unregister_on_timeout) const {
-    std::unique_lock<std::mutex> lock(ack_mutex);
-    const bool ready = ack_cv.wait_until(lock, deadline, [&]() {
-      return pending->observation.has_value() || !ack_receiver_error.empty();
-    });
-    if (ready || unregister_on_timeout) {
-      const auto it = pending_navigation_acks.find(request_id);
-    if (it != pending_navigation_acks.end() && it->second == pending) {
-      pending_navigation_acks.erase(it);
-    }
-    }
-    if (!ready) {
-      return std::nullopt;
-    }
-    if (!pending->observation) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    return *pending->observation;
+      SteadyClock::time_point deadline,
+      bool unregister_on_timeout) const {
+    return waitForPendingUntil(
+        pending_navigation_acks, request_id, pending,
+        &PendingNavigationAck::observation, deadline, unregister_on_timeout);
   }
 
-  AckObservation waitForAck(const std::string &request_id, const NavigationPending &pending,
+  AckObservation waitForAck(const std::string& request_id, const NavigationPending& pending,
                             int timeout_ms) const {
-    const auto deadline = SteadyClock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
-    const auto observation = waitForAckUntil(request_id, pending, deadline, true);
-    if (!observation) {
-      throw std::runtime_error("timed out waiting for navigation command ACK: " + request_id);
-    }
-    return *observation;
+    return waitForPending(
+        pending_navigation_acks, request_id, pending, &PendingNavigationAck::observation,
+        timeout_ms, "timed out waiting for navigation command ACK");
   }
 
   AckObservation waitForExplorationAck(
       const std::string& request_id,
       const ExplorationPending& pending,
       int timeout_ms) const {
-    const auto deadline = SteadyClock::now() +
-        std::chrono::milliseconds(std::max(1, timeout_ms));
-    std::unique_lock<std::mutex> lock(ack_mutex);
-    const bool ready = ack_cv.wait_until(lock, deadline, [&]() {
-      return pending->observation.has_value() || !ack_receiver_error.empty();
-    });
-    const auto it = pending_exploration_acks.find(request_id);
-    if (it != pending_exploration_acks.end() && it->second == pending) {
-      pending_exploration_acks.erase(it);
-    }
-    if (!ready) {
-      throw std::runtime_error(
-          "timed out waiting for exploration command ACK: " + request_id);
-    }
-    if (!pending->observation) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    return *pending->observation;
+    return waitForPending(
+        pending_exploration_acks, request_id, pending, &PendingExplorationAck::observation,
+        timeout_ms, "timed out waiting for exploration command ACK");
   }
 
   AckObservation waitForInspectionAck(
       const std::string& request_id,
       const InspectionPending& pending,
       int timeout_ms) const {
-    const auto deadline = SteadyClock::now() +
-        std::chrono::milliseconds(std::max(1, timeout_ms));
-    std::unique_lock<std::mutex> lock(ack_mutex);
-    const bool ready = ack_cv.wait_until(lock, deadline, [&]() {
-      return pending->observation.has_value() || !ack_receiver_error.empty();
-    });
-    const auto it = pending_inspection_acks.find(request_id);
-    if (it != pending_inspection_acks.end() && it->second == pending) {
-      pending_inspection_acks.erase(it);
-    }
-    if (!ready) {
-      throw std::runtime_error(
-          "timed out waiting for inspection command ACK: " + request_id);
-    }
-    if (!pending->observation) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    return *pending->observation;
+    return waitForPending(
+        pending_inspection_acks, request_id, pending, &PendingInspectionAck::observation,
+        timeout_ms, "timed out waiting for inspection command ACK");
   }
 
   OperatorMotionCommandReceipt waitForOperatorMotionAck(
       const std::string& request_id,
       const OperatorMotionPending& pending,
       int timeout_ms) const {
-    const auto deadline = SteadyClock::now() +
-        std::chrono::milliseconds(std::max(1, timeout_ms));
-    std::unique_lock<std::mutex> lock(ack_mutex);
-    const bool ready = ack_cv.wait_until(lock, deadline, [&]() {
-      return pending->receipt.has_value() || !ack_receiver_error.empty();
-    });
-    const auto it = pending_operator_motion_acks.find(request_id);
-    if (it != pending_operator_motion_acks.end() && it->second == pending) {
-      pending_operator_motion_acks.erase(it);
-    }
-    if (!ready) {
-      throw std::runtime_error(
-          "timed out waiting for operator motion ACK: " + request_id);
-    }
-    if (!pending->receipt) {
-      throw std::runtime_error(ack_receiver_error);
-    }
-    return *pending->receipt;
+    return waitForPending(
+        pending_operator_motion_acks, request_id, pending,
+        &PendingOperatorMotionAck::receipt, timeout_ms,
+        "timed out waiting for operator motion ACK");
   }
 
   bool takeNavigationAcks() {
-    constexpr std::size_t kMaxSamples = 16;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count =
-        dds_take(ack_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(nav_command_ack): ") + dds_strretcode(-count));
-    }
     bool matched = false;
     const auto received_steady = SteadyClock::now();
     const double local_receive_wall_s = nowSeconds();
-    {
-      std::lock_guard<std::mutex> lock(ack_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& ack =
-            *static_cast<lingtu_dds_NavigationCommandAck*>(samples[i]);
-        const auto it = pending_navigation_acks.find(text(ack.request_id));
-        if (it == pending_navigation_acks.end() || it->second->observation) {
-          continue;
-        }
-        auto& pending = *it->second;
-        AckObservation observation{
-            ack.accepted,
-            text(ack.task_id),
-            text(ack.request_id),
-            ack.kind,
-            text(ack.reason),
-            stampSeconds(ack.header.stamp),
-            local_receive_wall_s,
-            received_steady,
-            std::chrono::duration<double>(
-                received_steady - pending.sent_steady).count(),
-            "",
-        };
-        if (ack.kind != static_cast<std::int32_t>(pending.kind)) {
-          observation.accepted = false;
-          observation.reason = "command_ack_kind_mismatch";
-        }
-        if (text(ack.task_id) != pending.task_id) {
-          observation.accepted = false;
-          observation.reason = "command_ack_task_id_mismatch";
-        }
-        pending.observation = std::move(observation);
-        matched = true;
-      }
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(ack_reader, samples, count),
-          "dds_return_loan(nav_command_ack)");
-    }
+    const bool any = takeDdsSamples<16>(ack_reader, 16, "nav_command_ack",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(ack_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& ack =
+                *static_cast<lingtu_dds_NavigationCommandAck*>(samples[i]);
+            const auto it = pending_navigation_acks.find(text(ack.request_id));
+            if (it == pending_navigation_acks.end() || it->second->observation) {
+              continue;
+            }
+            auto& pending = *it->second;
+            AckObservation observation{
+                ack.accepted,
+                text(ack.task_id),
+                text(ack.request_id),
+                ack.kind,
+                text(ack.reason),
+                stampSeconds(ack.header.stamp),
+                local_receive_wall_s,
+                received_steady,
+                std::chrono::duration<double>(
+                    received_steady - pending.sent_steady).count(),
+                "",
+            };
+            if (ack.kind != static_cast<std::int32_t>(pending.kind)) {
+              observation.accepted = false;
+              observation.reason = "command_ack_kind_mismatch";
+            }
+            if (text(ack.task_id) != pending.task_id) {
+              observation.accepted = false;
+              observation.reason = "command_ack_task_id_mismatch";
+            }
+            pending.observation = std::move(observation);
+            matched = true;
+          }
+        });
     if (matched) {
       ack_cv.notify_all();
     }
-    return count > 0;
+    return any;
   }
 
   bool takeExplorationAcks() {
-    constexpr std::size_t kMaxSamples = 16;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        exploration_ack_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(exploration_ack): ") + dds_strretcode(-count));
-    }
     bool matched = false;
     const auto received_steady = SteadyClock::now();
     const double local_receive_wall_s = nowSeconds();
-    {
-      std::lock_guard<std::mutex> lock(ack_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& ack =
-            *static_cast<lingtu_dds_ExplorationCommandAck*>(samples[i]);
-        const auto it = pending_exploration_acks.find(text(ack.request_id));
-        if (it == pending_exploration_acks.end() || it->second->observation) {
-          continue;
-        }
-        auto& pending = *it->second;
-        AckObservation observation{
-            ack.accepted,
-            "",
-            text(ack.request_id),
-            ack.kind,
-            text(ack.reason),
-            stampSeconds(ack.header.stamp),
-            local_receive_wall_s,
-            received_steady,
-            std::chrono::duration<double>(
-                received_steady - pending.sent_steady).count(),
-            text(ack.exploration_run_id),
-        };
-        observation.duplicate = ack.duplicate;
-        if (ack.kind != static_cast<std::int32_t>(pending.kind)) {
-          observation.accepted = false;
-          observation.reason = "exploration_ack_kind_mismatch";
-          observation.correlation_valid = false;
-        }
-        if (text(ack.exploration_run_id) != pending.exploration_run_id) {
-          observation.accepted = false;
-          observation.reason = "exploration_ack_run_id_mismatch";
-          observation.correlation_valid = false;
-        }
-        if (text(ack.product_session_id) != pending.product_session_id) {
-          observation.accepted = false;
-          observation.reason = "exploration_ack_product_session_mismatch";
-          observation.correlation_valid = false;
-        }
-        pending.observation = std::move(observation);
-        matched = true;
-      }
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(exploration_ack_reader, samples, count),
-          "dds_return_loan(exploration_ack)");
-    }
+    const bool any = takeDdsSamples<16>(exploration_ack_reader, 16, "exploration_ack",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(ack_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& ack =
+                *static_cast<lingtu_dds_ExplorationCommandAck*>(samples[i]);
+            const auto it = pending_exploration_acks.find(text(ack.request_id));
+            if (it == pending_exploration_acks.end() || it->second->observation) {
+              continue;
+            }
+            auto& pending = *it->second;
+            AckObservation observation{
+                ack.accepted,
+                "",
+                text(ack.request_id),
+                ack.kind,
+                text(ack.reason),
+                stampSeconds(ack.header.stamp),
+                local_receive_wall_s,
+                received_steady,
+                std::chrono::duration<double>(
+                    received_steady - pending.sent_steady).count(),
+                text(ack.exploration_run_id),
+            };
+            observation.duplicate = ack.duplicate;
+            if (ack.kind != static_cast<std::int32_t>(pending.kind)) {
+              observation.accepted = false;
+              observation.reason = "exploration_ack_kind_mismatch";
+              observation.correlation_valid = false;
+            }
+            if (text(ack.exploration_run_id) != pending.exploration_run_id) {
+              observation.accepted = false;
+              observation.reason = "exploration_ack_run_id_mismatch";
+              observation.correlation_valid = false;
+            }
+            if (text(ack.product_session_id) != pending.product_session_id) {
+              observation.accepted = false;
+              observation.reason = "exploration_ack_product_session_mismatch";
+              observation.correlation_valid = false;
+            }
+            pending.observation = std::move(observation);
+            matched = true;
+          }
+        });
     if (matched) {
       ack_cv.notify_all();
     }
-    return count > 0;
+    return any;
   }
 
   bool takeInspectionTaskAcks() {
-    constexpr std::size_t kMaxSamples = 16;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        inspection_task_ack_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(inspection_task_ack): ") + dds_strretcode(-count));
-    }
     bool matched = false;
     const auto received_steady = SteadyClock::now();
     const double local_receive_wall_s = nowSeconds();
-    {
-      std::lock_guard<std::mutex> lock(ack_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& ack = *static_cast<lingtu_dds_InspectionTaskAck*>(samples[i]);
-        const auto it = pending_inspection_acks.find(text(ack.request_id));
-        if (it == pending_inspection_acks.end() || it->second->observation) {
-          continue;
-        }
-        auto& pending = *it->second;
-        AckObservation observation{
-            ack.accepted,
-            text(ack.task_id),
-            text(ack.request_id),
-            ack.kind,
-            text(ack.reason),
-            stampSeconds(ack.header.stamp),
-            local_receive_wall_s,
-            received_steady,
-            std::chrono::duration<double>(
-                received_steady - pending.sent_steady).count(),
-        };
-        if (ack.kind != static_cast<std::int32_t>(pending.kind)) {
-          observation.accepted = false;
-          observation.reason = "inspection_task_ack_kind_mismatch";
-        }
-        if (text(ack.task_id) != pending.task_id) {
-          observation.accepted = false;
-          observation.reason = "inspection_task_ack_task_id_mismatch";
-        }
-        pending.observation = std::move(observation);
-        matched = true;
-      }
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(inspection_task_ack_reader, samples, count),
-          "dds_return_loan(inspection_task_ack)");
-    }
+    const bool any = takeDdsSamples<16>(inspection_task_ack_reader, 16, "inspection_task_ack",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(ack_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& ack = *static_cast<lingtu_dds_InspectionTaskAck*>(samples[i]);
+            const auto it = pending_inspection_acks.find(text(ack.request_id));
+            if (it == pending_inspection_acks.end() || it->second->observation) {
+              continue;
+            }
+            auto& pending = *it->second;
+            AckObservation observation{
+                ack.accepted,
+                text(ack.task_id),
+                text(ack.request_id),
+                ack.kind,
+                text(ack.reason),
+                stampSeconds(ack.header.stamp),
+                local_receive_wall_s,
+                received_steady,
+                std::chrono::duration<double>(
+                    received_steady - pending.sent_steady).count(),
+                {},
+                false,
+                true,
+            };
+            if (ack.kind != static_cast<std::int32_t>(pending.kind)) {
+              observation.accepted = false;
+              observation.reason = "inspection_task_ack_kind_mismatch";
+            }
+            if (text(ack.task_id) != pending.task_id) {
+              observation.accepted = false;
+              observation.reason = "inspection_task_ack_task_id_mismatch";
+            }
+            pending.observation = std::move(observation);
+            matched = true;
+          }
+        });
     if (matched) {
       ack_cv.notify_all();
     }
-    return count > 0;
+    return any;
   }
 
   bool takeOperatorMotionAcks() {
-    constexpr std::size_t kMaxSamples = 16;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        operator_motion_ack_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(operator_motion_ack): ") +
-          dds_strretcode(-count));
-    }
     bool matched = false;
-    {
-      std::lock_guard<std::mutex> lock(ack_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& ack =
-            *static_cast<lingtu_dds_OperatorMotionAck*>(samples[i]);
-        const auto it = pending_operator_motion_acks.find(text(ack.request_id));
-        if (it == pending_operator_motion_acks.end() ||
-            it->second->receipt) {
-          continue;
-        }
-        auto& pending = *it->second;
-        if (ack.action != static_cast<std::int32_t>(pending.action) ||
-            text(ack.source_id) != pending.source_id ||
-            ack.source_epoch != pending.source_epoch ||
-            ack.source_sequence != pending.sequence) {
-          // request_id values are supplied by adapters and are not globally
-          // unique across DDS participants. A same-id ACK for another source
-          // must not complete (or reject) this caller's pending operation.
-          continue;
-        }
-        OperatorMotionCommandReceipt receipt{
-            ack.accepted,
-            ack.action,
-            text(ack.request_id),
-            text(ack.source_id),
-            ack.source_epoch,
-            ack.source_sequence,
-            ack.accepted_sequence,
-            ack.final_output_sequence,
-            stampSeconds(ack.header.stamp),
-            text(ack.reason),
-        };
-        pending.receipt = std::move(receipt);
-        matched = true;
-      }
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(operator_motion_ack_reader, samples, count),
-          "dds_return_loan(operator_motion_ack)");
-    }
+    const bool any = takeDdsSamples<16>(operator_motion_ack_reader, 16, "operator_motion_ack",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(ack_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& ack =
+                *static_cast<lingtu_dds_OperatorMotionAck*>(samples[i]);
+            const auto it = pending_operator_motion_acks.find(text(ack.request_id));
+            if (it == pending_operator_motion_acks.end() ||
+                it->second->receipt) {
+              continue;
+            }
+            auto& pending = *it->second;
+            if (ack.action != static_cast<std::int32_t>(pending.action) ||
+                text(ack.source_id) != pending.source_id ||
+                ack.source_epoch != pending.source_epoch ||
+                ack.source_sequence != pending.sequence) {
+              // request_id values are supplied by adapters and are not globally
+              // unique across DDS participants. A same-id ACK for another source
+              // must not complete (or reject) this caller's pending operation.
+              continue;
+            }
+            OperatorMotionCommandReceipt receipt{
+                ack.accepted,
+                ack.action,
+                text(ack.request_id),
+                text(ack.source_id),
+                ack.source_epoch,
+                ack.source_sequence,
+                ack.accepted_sequence,
+                ack.final_output_sequence,
+                stampSeconds(ack.header.stamp),
+                text(ack.reason),
+            };
+            pending.receipt = std::move(receipt);
+            matched = true;
+          }
+        });
     if (matched) {
       ack_cv.notify_all();
     }
-    return count > 0;
+    return any;
   }
 
   bool takePlanResults() {
-    constexpr std::size_t kMaxSamples = 8U;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        plan_result_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(nav_plan_result): ") + dds_strretcode(-count));
-    }
     bool matched = false;
-    try {
-      std::lock_guard<std::mutex> lock(ack_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& message = *static_cast<lingtu_dds_PlanResult*>(samples[i]);
-        const std::string request_id = text(message.request_id);
-        const auto it = pending_plans.find(request_id);
-        if (it == pending_plans.end() || it->second->result) {
-          continue;
-        }
-        const std::size_t point_count =
-            static_cast<std::size_t>(message.path._length);
-        if (point_count > kMaximumPathPointCount ||
-            (point_count > 0U && message.path._buffer == nullptr)) {
-          continue;
-        }
-        PlanResult result;
-        result.timestamp_s = stampSeconds(message.header.stamp);
-        result.frame_id = text(message.header.frame_id);
-        result.request_id = request_id;
-        result.feasible = message.feasible;
-        result.start_valid = message.start_valid;
-        result.reason = text(message.reason);
-        result.elapsed_ms = message.elapsed_ms;
-        result.planner = text(message.planner);
-        result.start = {message.start.x, message.start.y, message.start.z};
-        result.goal = {message.goal.x, message.goal.y, message.goal.z};
-        result.path.reserve(point_count);
-        for (std::size_t point_index = 0U; point_index < point_count; ++point_index) {
-          const auto& point = message.path._buffer[point_index];
-          result.path.push_back({point.x, point.y, point.z});
-        }
-        it->second->result = std::move(result);
-        matched = true;
-      }
-    } catch (...) {
-      if (count > 0) {
-        dds_return_loan(plan_result_reader, samples, count);
-      }
-      throw;
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(plan_result_reader, samples, count),
-          "dds_return_loan(nav_plan_result)");
-    }
+    const bool any = takeDdsSamples<8>(plan_result_reader, 8, "nav_plan_result",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(ack_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& message = *static_cast<lingtu_dds_PlanResult*>(samples[i]);
+            const std::string request_id = text(message.request_id);
+            const auto it = pending_plans.find(request_id);
+            if (it == pending_plans.end() || it->second->result) {
+              continue;
+            }
+            const std::size_t point_count =
+                static_cast<std::size_t>(message.path._length);
+            if (point_count > kMaximumPathPointCount ||
+                (point_count > 0U && message.path._buffer == nullptr)) {
+              continue;
+            }
+            PlanResult result;
+            result.timestamp_s = stampSeconds(message.header.stamp);
+            result.frame_id = text(message.header.frame_id);
+            result.request_id = request_id;
+            result.feasible = message.feasible;
+            result.start_valid = message.start_valid;
+            result.reason = text(message.reason);
+            result.elapsed_ms = message.elapsed_ms;
+            result.planner = text(message.planner);
+            result.start = {message.start.x, message.start.y, message.start.z};
+            result.goal = {message.goal.x, message.goal.y, message.goal.z};
+            result.path.reserve(point_count);
+            for (std::size_t point_index = 0U; point_index < point_count; ++point_index) {
+              const auto& point = message.path._buffer[point_index];
+              result.path.push_back({point.x, point.y, point.z});
+            }
+            it->second->result = std::move(result);
+            matched = true;
+          }
+        });
     if (matched) {
       ack_cv.notify_all();
     }
-    return count > 0;
+    return any;
   }
 
   bool takeSemanticViewResults() {
-    constexpr std::size_t kMaxSamples = 8U;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        semantic_view_result_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(semantic_view_result): ") + dds_strretcode(-count));
-    }
     bool matched = false;
-    try {
-      std::lock_guard<std::mutex> lock(ack_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) continue;
-        const auto& message = *static_cast<lingtu_dds_SemanticViewResult*>(samples[i]);
-        const std::string request_id = text(message.request_id);
-        const auto it = pending_semantic_views.find(request_id);
-        if (it == pending_semantic_views.end() || it->second->result) continue;
-        const std::size_t candidate_count = message.candidates._length;
-        if (candidate_count > 16U ||
-            (candidate_count > 0U && message.candidates._buffer == nullptr)) continue;
-        SemanticViewResult result;
-        result.timestamp_s = stampSeconds(message.header.stamp);
-        result.frame_id = text(message.header.frame_id);
-        result.request_id = request_id;
-        result.boot_id = text(message.boot_id);
-        result.map_id = text(message.map_id);
-        result.map_content_epoch = message.map_content_epoch;
-        result.frame_epoch = message.frame_epoch;
-        result.reference_z = message.reference_z;
-        result.available = message.available;
-        result.geometry_exhausted = message.geometry_exhausted;
-        result.reason = text(message.reason);
-        result.candidates.reserve(candidate_count);
-        for (std::size_t index = 0U; index < candidate_count; ++index) {
-          const auto& candidate = message.candidates._buffer[index];
-          result.candidates.push_back({
-              {candidate.position.x, candidate.position.y, candidate.position.z},
-              candidate.yaw, candidate.score, candidate.route_cost_m,
-              candidate.visible_cells});
-        }
-        it->second->result = std::move(result);
-        matched = true;
-      }
-    } catch (...) {
-      if (count > 0) dds_return_loan(semantic_view_result_reader, samples, count);
-      throw;
-    }
-    if (count > 0) {
-      checked(dds_return_loan(semantic_view_result_reader, samples, count),
-              "dds_return_loan(semantic_view_result)");
-    }
+    const bool any = takeDdsSamples<8>(semantic_view_result_reader, 8, "semantic_view_result",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(ack_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) continue;
+            const auto& message = *static_cast<lingtu_dds_SemanticViewResult*>(samples[i]);
+            const std::string request_id = text(message.request_id);
+            const auto it = pending_semantic_views.find(request_id);
+            if (it == pending_semantic_views.end() || it->second->result) continue;
+            const std::size_t candidate_count = message.candidates._length;
+            if (candidate_count > 16U ||
+                (candidate_count > 0U && message.candidates._buffer == nullptr)) continue;
+            SemanticViewResult result;
+            result.timestamp_s = stampSeconds(message.header.stamp);
+            result.frame_id = text(message.header.frame_id);
+            result.request_id = request_id;
+            result.boot_id = text(message.boot_id);
+            result.map_id = text(message.map_id);
+            result.map_content_epoch = message.map_content_epoch;
+            result.frame_epoch = message.frame_epoch;
+            result.reference_z = message.reference_z;
+            result.available = message.available;
+            result.geometry_exhausted = message.geometry_exhausted;
+            result.reason = text(message.reason);
+            result.candidates.reserve(candidate_count);
+            for (std::size_t index = 0U; index < candidate_count; ++index) {
+              const auto& candidate = message.candidates._buffer[index];
+              result.candidates.push_back({
+                  {candidate.position.x, candidate.position.y, candidate.position.z},
+                  candidate.yaw, candidate.score, candidate.route_cost_m,
+                  candidate.visible_cells});
+            }
+            it->second->result = std::move(result);
+            matched = true;
+          }
+        });
     if (matched) ack_cv.notify_all();
-    return count > 0;
+    return any;
+  }
+
+  bool takeSlamCommandResponses() {
+    bool matched = false;
+    const bool any = takeDdsSamples<16>(
+        slam_relocalization_reader, 16, "slam_relocalization_response",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(ack_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) continue;
+            const auto& msg = *static_cast<lingtu_dds_RelocalizationResponse*>(samples[i]);
+            const std::string request_id = text(msg.request_id);
+            const auto it = pending_slam_commands.find(request_id);
+            if (it == pending_slam_commands.end() || it->second->response) continue;
+            SlamCommandResponse resp;
+            resp.success = msg.success;
+            resp.map_loaded = msg.map_loaded;
+            resp.request_id = request_id;
+            resp.action = text(msg.action);
+            resp.engine = text(msg.engine);
+            resp.state = text(msg.state);
+            resp.message = text(msg.message);
+            resp.quality = msg.quality;
+            it->second->response = std::move(resp);
+            matched = true;
+          }
+        });
+    if (matched) ack_cv.notify_all();
+    return any;
   }
 
   bool takeOperatorMotionStatuses() {
-    constexpr std::size_t kMaxSamples = 16;
-    void *samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const auto count = dds_take(operator_motion_status_reader, samples, infos,
-                                kMaxSamples, kMaxSamples);
-    checked(count, "dds_take(operator_motion_status)");
     const bool one_writer =
         dds_get_matched_publications(operator_motion_status_reader, nullptr, 0) == 1;
-    {
-      std::lock_guard<std::mutex> lock(operator_motion_status_mutex);
-      if (!one_writer) latest_operator_motion_status.reset();
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!one_writer || !infos[i].valid_data) continue;
-        const auto &state = *static_cast<lingtu_dds_OperatorMotionStatus *>(samples[i]);
-        const auto stamp = stampSeconds(state.header.stamp);
-        const auto source = text(state.active_source_id);
-        if (!std::isfinite(stamp) || stamp <= 0.0 || text(state.header.frame_id) != "map" ||
-            (state.has_active_authority && (source.empty() || state.active_source_epoch == 0))) {
-          latest_operator_motion_status.reset();
-          continue;
-        }
-        if (latest_operator_motion_status && stamp < latest_operator_motion_status->timestamp_s) continue;
-        latest_operator_motion_status = OperatorMotionStatusSnapshot{
-            stamp, source, state.active_source_epoch, state.has_active_authority,
-            state.holding, state.has_active_sample, state.last_sample_sequence,
-            state.admitted_sequence, state.final_output_sequence,
-            text(state.authority_reason), text(state.input_gate_reason)};
-        operator_motion_status_received_at = SteadyClock::now();
-      }
-    }
-    if (count > 0) {
-      checked(dds_return_loan(operator_motion_status_reader, samples, count),
-              "dds_return_loan(operator_motion_status)");
-    }
-    return count > 0;
+    return takeDdsSamples<16>(operator_motion_status_reader, 16, "operator_motion_status",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(operator_motion_status_mutex);
+          if (!one_writer) latest_operator_motion_status.reset();
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!one_writer || !infos[i].valid_data) continue;
+            const auto& state = *static_cast<lingtu_dds_OperatorMotionStatus*>(samples[i]);
+            const auto stamp = stampSeconds(state.header.stamp);
+            const auto source = text(state.active_source_id);
+            if (!std::isfinite(stamp) || stamp <= 0.0 || text(state.header.frame_id) != "map" ||
+                (state.has_active_authority && (source.empty() || state.active_source_epoch == 0))) {
+              latest_operator_motion_status.reset();
+              continue;
+            }
+            if (latest_operator_motion_status && stamp < latest_operator_motion_status->timestamp_s) continue;
+            latest_operator_motion_status = OperatorMotionStatusSnapshot{
+                stamp, source, state.active_source_epoch, state.has_active_authority,
+                state.holding, state.has_active_sample, state.last_sample_sequence,
+                state.admitted_sequence, state.final_output_sequence,
+                text(state.authority_reason), text(state.input_gate_reason)};
+            operator_motion_status_received_at = SteadyClock::now();
+          }
+        });
   }
 
   bool takeExternalStates() {
-    void *samples[16]{};
-    dds_sample_info_t infos[16]{};
-    const auto count = dds_take(external_state_reader, samples, infos, 16, 16);
-    checked(count, "dds_take(external_state)");
     const bool one_writer = dds_get_matched_publications(external_state_reader, nullptr, 0) == 1;
-    {
-      std::lock_guard<std::mutex> lock(external_mutex);
-      if (!one_writer) latest_external_state.reset();
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!one_writer || !infos[i].valid_data) continue;
-        const auto &state = *static_cast<lingtu_dds_ExternalControlState *>(samples[i]);
-        latest_external_state = lingtu::message::ExternalState{
-            text(state.session_id), state.selected, state.active, state.motors_enabled,
-            state.last_sequence, text(state.reason), state.input_window,
-            state.fresh, state.joint_count, state.motor_disable_confirmed};
-        external_received_at = SteadyClock::now();
-        external_source_stamp = stampSeconds(state.header.stamp);
-      }
-    }
-    if (count > 0) checked(dds_return_loan(external_state_reader, samples, count),
-        "dds_return_loan(external_state)");
-    return count > 0;
+    return takeDdsSamples<16>(external_state_reader, 16, "external_state",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(external_mutex);
+          if (!one_writer) latest_external_state.reset();
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!one_writer || !infos[i].valid_data) continue;
+            const auto& state = *static_cast<lingtu_dds_ExternalControlState*>(samples[i]);
+            latest_external_state = lingtu::message::ExternalState{
+                text(state.session_id), state.selected, state.active, state.motors_enabled,
+                state.last_sequence, text(state.reason), state.input_window,
+                state.fresh, state.joint_count, state.motor_disable_confirmed};
+            external_received_at = SteadyClock::now();
+            external_source_stamp = stampSeconds(state.header.stamp);
+          }
+        });
   }
 
   bool takeNavigationStates() {
-    constexpr std::size_t kMaxSamples = 16;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        navigation_state_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(navigation_state): ") +
-          dds_strretcode(-count));
-    }
-    {
-      std::lock_guard<std::mutex> lock(navigation_state_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& state =
-            *static_cast<lingtu_dds_NavigationState*>(samples[i]);
-        const std::string boot_id = text(state.boot_id);
-        if (boot_id.empty() || state.state_sequence == 0U) {
-          continue;
-        }
-        if (latest_navigation_state.has_value() &&
-            latest_navigation_state->boot_id == boot_id &&
-            state.state_sequence <= latest_navigation_state->sequence) {
-          continue;
-        }
-        latest_navigation_state = NavigationStateSnapshot{
-            stampSeconds(state.header.stamp),
-            text(state.header.frame_id),
-            boot_id,
-            state.state_sequence,
-            state.control_mode,
-            state.lifecycle_state,
-            text(state.active_task_id),
-            text(state.active_request_id),
-            state.goal_epoch,
-            text(state.map_id),
-            state.map_content_epoch,
-            state.planning_state,
-            state.execution_state,
-            state.recovery_state,
-            state.progress,
-            text(state.authority),
-            text(state.hold_reason),
-            text(state.failure_code),
-        };
-      }
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(navigation_state_reader, samples, count),
-          "dds_return_loan(navigation_state)");
-    }
-    return count > 0;
+    return takeDdsSamples<16>(navigation_state_reader, 16, "navigation_state",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(navigation_state_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& state =
+                *static_cast<lingtu_dds_NavigationState*>(samples[i]);
+            const std::string boot_id = text(state.boot_id);
+            if (boot_id.empty() || state.state_sequence == 0U) {
+              continue;
+            }
+            if (latest_navigation_state.has_value() &&
+                latest_navigation_state->boot_id == boot_id &&
+                state.state_sequence <= latest_navigation_state->sequence) {
+              continue;
+            }
+            latest_navigation_state = NavigationStateSnapshot{
+                stampSeconds(state.header.stamp),
+                text(state.header.frame_id),
+                boot_id,
+                state.state_sequence,
+                state.control_mode,
+                state.teleop_local_planner,
+                state.lifecycle_state,
+                text(state.active_task_id),
+                text(state.active_request_id),
+                state.goal_epoch,
+                text(state.map_id),
+                state.map_content_epoch,
+                state.planning_state,
+                state.execution_state,
+                state.recovery_state,
+                state.progress,
+                text(state.authority),
+                text(state.hold_reason),
+                text(state.failure_code),
+            };
+          }
+        });
   }
 
   bool takeNavigationGoalStatuses() {
-    constexpr std::size_t kMaxSamples = 64;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        navigation_goal_status_reader,
-        samples,
-        infos,
-        kMaxSamples,
-        kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(navigation_goal_status): ") +
-          dds_strretcode(-count));
-    }
-    {
-      std::lock_guard<std::mutex> lock(navigation_goal_status_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& status =
-            *static_cast<lingtu_dds_NavigationGoalStatus*>(samples[i]);
-        const std::string boot_id = text(status.boot_id);
-        const std::string task_id = text(status.task_id);
-        const std::string request_id = text(status.request_id);
-        if (boot_id.empty() || task_id.empty() || request_id.empty() ||
-            status.event_sequence == 0U ||
-            !lingtu::message::isKnownNavigationGoalState(status.state)) {
-          continue;
-        }
-        auto& last_sequence = goal_status_sequences_by_boot[boot_id];
-        if (status.event_sequence <= last_sequence) {
-          continue;
-        }
-        last_sequence = status.event_sequence;
+    return takeDdsSamples<64>(navigation_goal_status_reader, 64, "navigation_goal_status",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(navigation_goal_status_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& status =
+                *static_cast<lingtu_dds_NavigationGoalStatus*>(samples[i]);
+            const std::string boot_id = text(status.boot_id);
+            const std::string task_id = text(status.task_id);
+            const std::string request_id = text(status.request_id);
+            if (boot_id.empty() || task_id.empty() || request_id.empty() ||
+                status.event_sequence == 0U ||
+                !lingtu::message::isKnownNavigationGoalState(status.state)) {
+              continue;
+            }
+            auto& last_sequence = goal_status_sequences_by_boot[boot_id];
+            if (status.event_sequence <= last_sequence) {
+              continue;
+            }
+            last_sequence = status.event_sequence;
 
-        NavigationGoalStatusSnapshot snapshot{
-            stampSeconds(status.header.stamp),
-            text(status.header.frame_id),
-            boot_id,
-            status.event_sequence,
-            task_id,
-            request_id,
-            status.state,
-            status.goal_epoch,
-            text(status.reason),
-        };
-        if (retained_goal_statuses.find(request_id) ==
-            retained_goal_statuses.end()) {
-          retained_goal_status_order.push_back(request_id);
-        }
-        retained_goal_statuses[request_id] = snapshot;
-        if (retained_task_goal_statuses.find(task_id) ==
-            retained_task_goal_statuses.end()) {
-          retained_task_goal_status_order.push_back(task_id);
-        }
-        retained_task_goal_statuses[task_id] = snapshot;
-        while (retained_goal_status_order.size() >
-               kGoalStatusRetentionCapacity) {
-          const std::string expired = retained_goal_status_order.front();
-          retained_goal_status_order.pop_front();
-          retained_goal_statuses.erase(expired);
-        }
-        while (retained_task_goal_status_order.size() >
-               kGoalStatusRetentionCapacity) {
-          const std::string expired = retained_task_goal_status_order.front();
-          retained_task_goal_status_order.pop_front();
-          retained_task_goal_statuses.erase(expired);
-        }
-        if (pending_goal_status_events.size() >= kGoalStatusEventCapacity) {
-          pending_goal_status_events.pop_front();
-        }
-        pending_goal_status_events.push_back(std::move(snapshot));
-      }
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(navigation_goal_status_reader, samples, count),
-          "dds_return_loan(navigation_goal_status)");
-    }
-    return count > 0;
+            NavigationGoalStatusSnapshot snapshot{
+                stampSeconds(status.header.stamp),
+                text(status.header.frame_id),
+                boot_id,
+                status.event_sequence,
+                task_id,
+                request_id,
+                status.state,
+                status.goal_epoch,
+                text(status.reason),
+            };
+            if (retained_goal_statuses.find(request_id) ==
+                retained_goal_statuses.end()) {
+              retained_goal_status_order.push_back(request_id);
+            }
+            retained_goal_statuses[request_id] = snapshot;
+            if (retained_task_goal_statuses.find(task_id) ==
+                retained_task_goal_statuses.end()) {
+              retained_task_goal_status_order.push_back(task_id);
+            }
+            retained_task_goal_statuses[task_id] = snapshot;
+            while (retained_goal_status_order.size() >
+                   kGoalStatusRetentionCapacity) {
+              const std::string expired = retained_goal_status_order.front();
+              retained_goal_status_order.pop_front();
+              retained_goal_statuses.erase(expired);
+            }
+            while (retained_task_goal_status_order.size() >
+                   kGoalStatusRetentionCapacity) {
+              const std::string expired = retained_task_goal_status_order.front();
+              retained_task_goal_status_order.pop_front();
+              retained_task_goal_statuses.erase(expired);
+            }
+            if (pending_goal_status_events.size() >= kGoalStatusEventCapacity) {
+              pending_goal_status_events.pop_front();
+            }
+            pending_goal_status_events.push_back(std::move(snapshot));
+          }
+        });
   }
 
   bool takeInspectionTaskEvents() {
-    constexpr std::size_t kMaxSamples = 64U;
     std::size_t capacity = 0U;
     {
       std::lock_guard<std::mutex> lock(inspection_task_event_mutex);
@@ -2171,80 +2046,60 @@ struct Client::Impl {
       capacity = kInspectionTaskEventCapacity -
           pending_inspection_task_events.size();
     }
-    const std::size_t max_samples = std::min(kMaxSamples, capacity);
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        inspection_task_event_reader,
-        samples,
-        infos,
-        max_samples,
-        max_samples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(inspection_task_event): ") +
-          dds_strretcode(-count));
-    }
-    {
-      std::lock_guard<std::mutex> lock(inspection_task_event_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& event =
-            *static_cast<lingtu_dds_InspectionTaskEvent*>(samples[i]);
-        const std::string boot_id = text(event.boot_id);
-        const std::string task_id = text(event.task_id);
-        const std::string request_id = text(event.request_id);
-        const std::string map_id = text(event.map_id);
-        const std::string route_id = text(event.route_id);
-        const bool known_kind = event.kind >= 1 && event.kind <= 5;
-        const bool known_state = event.state >= 0 && event.state <= 14;
-        if (boot_id.empty() || task_id.empty() || request_id.empty() ||
-            map_id.empty() || route_id.empty() ||
-            event.event_sequence == 0U || event.route_revision == 0U ||
-            event.map_content_epoch < 0 || !known_kind || !known_state) {
-          continue;
-        }
-        auto& last_sequence = inspection_task_event_sequences_by_boot[boot_id];
-        if (event.event_sequence <= last_sequence) {
-          continue;
-        }
-        last_sequence = event.event_sequence;
-        pending_inspection_task_events.push_back(InspectionTaskEventSnapshot{
-            stampSeconds(event.header.stamp),
-            text(event.header.frame_id),
-            boot_id,
-            event.event_sequence,
-            event.kind,
-            task_id,
-            request_id,
-            event.state,
-            map_id,
-            event.map_content_epoch,
-            route_id,
-            event.route_revision,
-            event.point_index,
-            event.point_count,
-            event.loop_index,
-            event.retry_count,
-            text(event.action),
-            text(event.action_request_id),
-            text(event.evidence_id),
-            text(event.reason),
+    return takeDdsSamples<64>(inspection_task_event_reader, capacity, "inspection_task_event",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(inspection_task_event_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& event =
+                *static_cast<lingtu_dds_InspectionTaskEvent*>(samples[i]);
+            const std::string boot_id = text(event.boot_id);
+            const std::string task_id = text(event.task_id);
+            const std::string request_id = text(event.request_id);
+            const std::string map_id = text(event.map_id);
+            const std::string route_id = text(event.route_id);
+            const bool known_kind = event.kind >= 1 && event.kind <= 5;
+            const bool known_state = event.state >= 0 && event.state <= 14;
+            if (boot_id.empty() || task_id.empty() || request_id.empty() ||
+                map_id.empty() || route_id.empty() ||
+                event.event_sequence == 0U || event.route_revision == 0U ||
+                event.map_content_epoch < 0 || !known_kind || !known_state) {
+              continue;
+            }
+            auto& last_sequence = inspection_task_event_sequences_by_boot[boot_id];
+            if (event.event_sequence <= last_sequence) {
+              continue;
+            }
+            last_sequence = event.event_sequence;
+            pending_inspection_task_events.push_back(InspectionTaskEventSnapshot{
+                stampSeconds(event.header.stamp),
+                text(event.header.frame_id),
+                boot_id,
+                event.event_sequence,
+                event.kind,
+                task_id,
+                request_id,
+                event.state,
+                map_id,
+                event.map_content_epoch,
+                route_id,
+                event.route_revision,
+                event.point_index,
+                event.point_count,
+                event.loop_index,
+                event.retry_count,
+                text(event.action),
+                text(event.action_request_id),
+                text(event.evidence_id),
+                text(event.reason),
+            });
+          }
         });
-      }
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(inspection_task_event_reader, samples, count),
-          "dds_return_loan(inspection_task_event)");
-    }
-    return count > 0;
   }
 
   bool takeExplorationRunEvents() {
-    constexpr std::size_t kMaxSamples = 64U;
     std::size_t capacity = 0U;
     {
       std::lock_guard<std::mutex> lock(exploration_run_event_mutex);
@@ -2255,111 +2110,92 @@ struct Client::Impl {
       capacity = kExplorationRunEventCapacity -
           pending_exploration_run_events.size();
     }
-    const std::size_t max_samples = std::min(kMaxSamples, capacity);
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        exploration_run_event_reader,
-        samples,
-        infos,
-        max_samples,
-        max_samples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(exploration_run_event): ") +
-          dds_strretcode(-count));
-    }
-    {
-      std::lock_guard<std::mutex> lock(exploration_run_event_mutex);
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& event =
-            *static_cast<lingtu_dds_ExplorationRunEvent*>(samples[i]);
-        const std::string frame_id = text(event.frame_id);
-        const std::string boot_id = text(event.boot_id);
-        const std::string exploration_run_id = text(event.exploration_run_id);
-        const std::string start_request_id = text(event.start_request_id);
-        const std::string command_request_id = text(event.command_request_id);
-        const std::string product_session_id = text(event.product_session_id);
-        const std::string route = text(event.route);
-        const std::string map_id = text(event.map_id);
-        const std::string reason = text(event.reason);
-        const std::string motion_stop_reason = text(event.motion_stop_reason);
-        const bool known_kind =
-            lingtu::message::isKnownExplorationRunEventKind(event.kind);
-        const bool known_state =
-            lingtu::message::isKnownExplorationRunState(event.state);
-        const bool route_valid =
-            (route == "live" && map_id.empty() && event.map_content_epoch == 0) ||
-            (route == "map" && !map_id.empty() && event.map_content_epoch > 0);
-        if (!std::isfinite(event.timestamp_s) || event.timestamp_s <= 0.0 ||
-            frame_id != "map" || boot_id.empty() || event.event_sequence == 0U ||
-            !known_kind || !known_state ||
-            !lingtu::message::isValidExplorationRunId(exploration_run_id) ||
-            start_request_id.empty() || command_request_id.empty() ||
-            product_session_id.empty() || reason.empty() || !route_valid ||
-            exploration_run_id == start_request_id ||
-            exploration_run_id == command_request_id) {
-          continue;
-        }
-        const auto kind = static_cast<lingtu::message::ExplorationRunEventKind>(
-            event.kind);
-        const auto state = static_cast<lingtu::message::ExplorationRunState>(
-            event.state);
-        const bool admitted_kind =
-            kind == lingtu::message::ExplorationRunEventKind::kAdmitted;
-        const bool admitted_state =
-            state == lingtu::message::ExplorationRunState::kAdmitted;
-        const bool stopped_state_parked =
-            !lingtu::message::explorationRunStateRequiresMotionStop(state) ||
-            (event.motion_stop_confirmed && !motion_stop_reason.empty());
-        const bool transition_not_prematurely_parked =
-            ((state != lingtu::message::ExplorationRunState::kPausing &&
-              state != lingtu::message::ExplorationRunState::kCancelling) ||
-             !event.motion_stop_confirmed);
-        const bool stop_failure_valid =
-            kind != lingtu::message::ExplorationRunEventKind::kStopConfirmationFailed ||
-            ((state == lingtu::message::ExplorationRunState::kPausing ||
-              state == lingtu::message::ExplorationRunState::kCancelling) &&
-             !event.motion_stop_confirmed && !motion_stop_reason.empty());
-        if (admitted_kind != admitted_state || !stopped_state_parked ||
-            !transition_not_prematurely_parked ||
-            !stop_failure_valid) {
-          continue;
-        }
-        auto& last_sequence = exploration_run_event_sequences_by_boot[boot_id];
-        if (event.event_sequence <= last_sequence) {
-          continue;
-        }
-        last_sequence = event.event_sequence;
-        pending_exploration_run_events.push_back(ExplorationRunEventSnapshot{
-            event.timestamp_s,
-            frame_id,
-            boot_id,
-            event.event_sequence,
-            event.kind,
-            exploration_run_id,
-            start_request_id,
-            command_request_id,
-            product_session_id,
-            event.state,
-            route,
-            map_id,
-            event.map_content_epoch,
-            reason,
-            event.motion_stop_confirmed,
-            motion_stop_reason,
+    return takeDdsSamples<64>(exploration_run_event_reader, capacity, "exploration_run_event",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          std::lock_guard<std::mutex> lock(exploration_run_event_mutex);
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& event =
+                *static_cast<lingtu_dds_ExplorationRunEvent*>(samples[i]);
+            const std::string frame_id = text(event.frame_id);
+            const std::string boot_id = text(event.boot_id);
+            const std::string exploration_run_id = text(event.exploration_run_id);
+            const std::string start_request_id = text(event.start_request_id);
+            const std::string command_request_id = text(event.command_request_id);
+            const std::string product_session_id = text(event.product_session_id);
+            const std::string route = text(event.route);
+            const std::string map_id = text(event.map_id);
+            const std::string reason = text(event.reason);
+            const std::string motion_stop_reason = text(event.motion_stop_reason);
+            const bool known_kind =
+                lingtu::message::isKnownExplorationRunEventKind(event.kind);
+            const bool known_state =
+                lingtu::message::isKnownExplorationRunState(event.state);
+            const bool route_valid =
+                (route == "live" && map_id.empty() && event.map_content_epoch == 0) ||
+                (route == "map" && !map_id.empty() && event.map_content_epoch > 0);
+            if (!std::isfinite(event.timestamp_s) || event.timestamp_s <= 0.0 ||
+                frame_id != "map" || boot_id.empty() || event.event_sequence == 0U ||
+                !known_kind || !known_state ||
+                !lingtu::message::isValidExplorationRunId(exploration_run_id) ||
+                start_request_id.empty() || command_request_id.empty() ||
+                product_session_id.empty() || reason.empty() || !route_valid ||
+                exploration_run_id == start_request_id ||
+                exploration_run_id == command_request_id) {
+              continue;
+            }
+            const auto kind = static_cast<lingtu::message::ExplorationRunEventKind>(
+                event.kind);
+            const auto state = static_cast<lingtu::message::ExplorationRunState>(
+                event.state);
+            const bool admitted_kind =
+                kind == lingtu::message::ExplorationRunEventKind::kAdmitted;
+            const bool admitted_state =
+                state == lingtu::message::ExplorationRunState::kAdmitted;
+            const bool stopped_state_parked =
+                !lingtu::message::explorationRunStateRequiresMotionStop(state) ||
+                (event.motion_stop_confirmed && !motion_stop_reason.empty());
+            const bool transition_not_prematurely_parked =
+                ((state != lingtu::message::ExplorationRunState::kPausing &&
+                  state != lingtu::message::ExplorationRunState::kCancelling) ||
+                 !event.motion_stop_confirmed);
+            const bool stop_failure_valid =
+                kind != lingtu::message::ExplorationRunEventKind::kStopConfirmationFailed ||
+                ((state == lingtu::message::ExplorationRunState::kPausing ||
+                  state == lingtu::message::ExplorationRunState::kCancelling) &&
+                 !event.motion_stop_confirmed && !motion_stop_reason.empty());
+            if (admitted_kind != admitted_state || !stopped_state_parked ||
+                !transition_not_prematurely_parked ||
+                !stop_failure_valid) {
+              continue;
+            }
+            auto& last_sequence = exploration_run_event_sequences_by_boot[boot_id];
+            if (event.event_sequence <= last_sequence) {
+              continue;
+            }
+            last_sequence = event.event_sequence;
+            pending_exploration_run_events.push_back(ExplorationRunEventSnapshot{
+                event.timestamp_s,
+                frame_id,
+                boot_id,
+                event.event_sequence,
+                event.kind,
+                exploration_run_id,
+                start_request_id,
+                command_request_id,
+                product_session_id,
+                event.state,
+                route,
+                map_id,
+                event.map_content_epoch,
+                reason,
+                event.motion_stop_confirmed,
+                motion_stop_reason,
+            });
+          }
         });
-      }
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(exploration_run_event_reader, samples, count),
-          "dds_return_loan(exploration_run_event)");
-    }
-    return count > 0;
   }
 
   bool takePathSamples(
@@ -2368,83 +2204,64 @@ struct Client::Impl {
       std::optional<PathSnapshot>& pending,
       std::uint64_t& receive_sequence,
       const char* label) {
-    constexpr std::size_t kMaxSamples = 8U;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count =
-        dds_take(reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(") + label + "): " +
-          dds_strretcode(-count));
-    }
-    try {
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        const auto& message = *static_cast<lingtu_dds_Path*>(samples[i]);
-        const std::size_t point_count =
-            static_cast<std::size_t>(message.poses._length);
-        if (point_count > kMaximumPathPointCount ||
-            (point_count > 0U && message.poses._buffer == nullptr)) {
-          continue;
-        }
-        PathSnapshot candidate;
-        candidate.timestamp_s = stampSeconds(message.header.stamp);
-        candidate.frame_id = text(message.header.frame_id);
-        if (candidate.frame_id.empty()) {
-          candidate.frame_id = "map";
-        }
-        candidate.points.reserve(point_count);
-        bool valid = std::isfinite(candidate.timestamp_s) &&
-            candidate.timestamp_s > 0.0;
-        for (std::size_t point_index = 0U;
-             valid && point_index < point_count;
-             ++point_index) {
-          const auto& position =
-              message.poses._buffer[point_index].pose.position;
-          valid = std::isfinite(position.x) &&
-              std::isfinite(position.y) &&
-              std::isfinite(position.z);
-          if (valid) {
-            candidate.points.push_back(
-                PathPoint{position.x, position.y, position.z});
+    return takeDdsSamples<8>(reader, 8, label,
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            const auto& message = *static_cast<lingtu_dds_Path*>(samples[i]);
+            const std::size_t point_count =
+                static_cast<std::size_t>(message.poses._length);
+            if (point_count > kMaximumPathPointCount ||
+                (point_count > 0U && message.poses._buffer == nullptr)) {
+              continue;
+            }
+            PathSnapshot candidate;
+            candidate.timestamp_s = stampSeconds(message.header.stamp);
+            candidate.frame_id = text(message.header.frame_id);
+            if (candidate.frame_id.empty()) {
+              candidate.frame_id = "map";
+            }
+            candidate.points.reserve(point_count);
+            bool valid = std::isfinite(candidate.timestamp_s) &&
+                candidate.timestamp_s > 0.0;
+            for (std::size_t point_index = 0U;
+                 valid && point_index < point_count;
+                 ++point_index) {
+              const auto& position =
+                  message.poses._buffer[point_index].pose.position;
+              valid = std::isfinite(position.x) &&
+                  std::isfinite(position.y) &&
+                  std::isfinite(position.z);
+              if (valid) {
+                candidate.points.push_back(
+                    PathPoint{position.x, position.y, position.z});
+              }
+            }
+            if (!valid ||
+                receive_sequence == std::numeric_limits<std::uint64_t>::max()) {
+              continue;
+            }
+            candidate.receive_sequence = ++receive_sequence;
+            std::lock_guard<std::mutex> lock(mutex);
+            pending = std::move(candidate);
           }
-        }
-        if (!valid ||
-            receive_sequence == std::numeric_limits<std::uint64_t>::max()) {
-          continue;
-        }
-        candidate.receive_sequence = ++receive_sequence;
-        std::lock_guard<std::mutex> lock(mutex);
-        pending = std::move(candidate);
-      }
-    } catch (...) {
-      if (count > 0) {
-        dds_return_loan(reader, samples, count);
-      }
-      throw;
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(reader, samples, count),
-          (std::string("dds_return_loan(") + label + ")").c_str());
-    }
-    return count > 0;
+        });
   }
 
   bool takeJointStateSamples() {
     constexpr std::size_t kMaxSamples = 8U;
-    void *samples[kMaxSamples]{};
+    void* samples[kMaxSamples]{};
     dds_sample_info_t infos[kMaxSamples]{};
     const dds_return_t count = dds_take(joint_state_reader, samples, infos, kMaxSamples, kMaxSamples);
     // Optional display telemetry must not stop command ACK reception.
     if (count <= 0) return false;
+    LoanGuard guard{joint_state_reader, samples, count};
     try {
       for (dds_return_t i = 0; i < count; ++i) {
         if (!infos[i].valid_data || samples[i] == nullptr) continue;
-        const auto &message = *static_cast<lingtu_dds_JointState *>(samples[i]);
+        const auto& message = *static_cast<lingtu_dds_JointState*>(samples[i]);
         const std::size_t size = message.names._length;
         if (size == 0 || size > LINGTU_NAV_JOINT_STATE_MAX_JOINTS ||
             message.names._buffer == nullptr || message.position._length != size ||
@@ -2482,214 +2299,159 @@ struct Client::Impl {
         pending_joint_state = std::move(candidate);
       }
     } catch (...) {
-      dds_return_loan(joint_state_reader, samples, count);
       return false;
     }
+    guard.released = true;
     dds_return_loan(joint_state_reader, samples, count);
     return true;
   }
 
   bool takeTraversabilitySamples() {
-    constexpr std::size_t kMaxSamples = 8U;
-    void *samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count =
-        dds_take(traversability_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(std::string("dds_take(traversability): ") + dds_strretcode(-count));
-    }
-    try {
-      for (dds_return_t i = 0; i < count; ++i) {
-        if (!infos[i].valid_data) {
-          continue;
-        }
-        TraversabilityGridSnapshot candidate;
-        std::string error;
-        if (!decodeTraversabilityGrid(*static_cast<lingtu_dds_OccupancyGrid *>(samples[i]),
-                                      &candidate, &error)) {
-          continue;
-        }
-        std::lock_guard<std::mutex> lock(traversability_mutex);
-        const bool timestamp_rewound = candidate.timestamp_s < last_traversability_timestamp_s;
-        if (timestamp_rewound) {
-          ++traversability_reset_epoch;
-        }
-        if (!timestamp_rewound && candidate.timestamp_s <= last_traversability_timestamp_s) {
-          continue;
-        }
-        if (traversability_receive_sequence == std::numeric_limits<std::uint64_t>::max()) {
-          continue;
-        }
-        candidate.receive_sequence = ++traversability_receive_sequence;
-        candidate.reset_epoch = traversability_reset_epoch;
-        last_traversability_timestamp_s = candidate.timestamp_s;
-        pending_traversability = std::move(candidate);
-      }
-    } catch (...) {
-      if (count > 0) {
-        dds_return_loan(traversability_reader, samples, count);
-      }
-      throw;
-    }
-    if (count > 0) {
-      checked(dds_return_loan(traversability_reader, samples, count),
-              "dds_return_loan(traversability)");
-    }
-    return count > 0;
+    return takeDdsSamples<8>(traversability_reader, 8, "traversability",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          for (dds_return_t i = 0; i < count; ++i) {
+            if (!infos[i].valid_data) {
+              continue;
+            }
+            TraversabilityGridSnapshot candidate;
+            std::string error;
+            if (!decodeTraversabilityGrid(*static_cast<lingtu_dds_OccupancyGrid*>(samples[i]),
+                                          &candidate, &error)) {
+              continue;
+            }
+            std::lock_guard<std::mutex> lock(traversability_mutex);
+            const bool timestamp_rewound = candidate.timestamp_s < last_traversability_timestamp_s;
+            if (timestamp_rewound) {
+              ++traversability_reset_epoch;
+            }
+            if (!timestamp_rewound && candidate.timestamp_s <= last_traversability_timestamp_s) {
+              continue;
+            }
+            if (traversability_receive_sequence == std::numeric_limits<std::uint64_t>::max()) {
+              continue;
+            }
+            candidate.receive_sequence = ++traversability_receive_sequence;
+            candidate.reset_epoch = traversability_reset_epoch;
+            last_traversability_timestamp_s = candidate.timestamp_s;
+            pending_traversability = std::move(candidate);
+          }
+        });
   }
 
   bool takeMapScenes() {
-    constexpr std::size_t kMaxSamples = 4U;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        map_scene_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(map_scene): ") + dds_strretcode(-count));
-    }
-    try {
-      for (dds_return_t index = 0; index < count; ++index) {
-        if (!infos[index].valid_data) {
-          continue;
-        }
-        MapSceneSnapshot candidate;
-        std::string error;
-        const auto result = decodeMapScene(
-            *static_cast<lingtu_dds_MapScene*>(samples[index]),
-            &candidate,
-            &error);
-        std::lock_guard<std::mutex> lock(map_scene_mutex);
-        ++map_scene_health.received_samples;
-        if (result != SceneDecodeResult::Valid) {
-          if (result == SceneDecodeResult::Capacity) {
-            ++map_scene_health.capacity_rejections;
-          } else {
-            ++map_scene_health.invalid_samples;
+    return takeDdsSamples<4>(map_scene_reader, 4, "map_scene",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          for (dds_return_t index = 0; index < count; ++index) {
+            if (!infos[index].valid_data) {
+              continue;
+            }
+            MapSceneSnapshot candidate;
+            std::string error;
+            const auto result = decodeMapScene(
+                *static_cast<lingtu_dds_MapScene*>(samples[index]),
+                &candidate,
+                &error);
+            std::lock_guard<std::mutex> lock(map_scene_mutex);
+            ++map_scene_health.received_samples;
+            if (result != SceneDecodeResult::Valid) {
+              if (result == SceneDecodeResult::Capacity) {
+                ++map_scene_health.capacity_rejections;
+              } else {
+                ++map_scene_health.invalid_samples;
+              }
+              map_scene_health.last_error =
+                  error.empty() ? "map scene sample was rejected" : error;
+              continue;
+            }
+            const bool stale =
+                candidate.producer_boot_id == last_map_scene_boot_id &&
+                (candidate.reset_epoch < last_map_scene_reset_epoch ||
+                 (candidate.reset_epoch == last_map_scene_reset_epoch &&
+                  candidate.generation <= last_map_scene_generation));
+            if (stale) {
+              ++map_scene_health.stale_samples;
+              continue;
+            }
+            if (map_scene_receive_sequence ==
+                std::numeric_limits<std::uint64_t>::max()) {
+              ++map_scene_health.invalid_samples;
+              map_scene_health.last_error =
+                  "map scene receive sequence exhausted";
+              continue;
+            }
+            candidate.receive_sequence = ++map_scene_receive_sequence;
+            if (pending_map_scene.has_value()) {
+              ++map_scene_health.replaced_samples;
+            }
+            last_map_scene_boot_id = candidate.producer_boot_id;
+            last_map_scene_reset_epoch = candidate.reset_epoch;
+            last_map_scene_generation = candidate.generation;
+            ++map_scene_health.valid_samples;
+            map_scene_health.last_receive_sequence =
+                candidate.receive_sequence;
+            map_scene_health.last_generation = candidate.generation;
+            map_scene_health.last_sample_timestamp_s =
+                candidate.timestamp_s;
+            map_scene_health.last_error.clear();
+            pending_map_scene = std::move(candidate);
           }
-          map_scene_health.last_error =
-              error.empty() ? "map scene sample was rejected" : error;
-          continue;
-        }
-        const bool stale =
-            candidate.producer_boot_id == last_map_scene_boot_id &&
-            (candidate.reset_epoch < last_map_scene_reset_epoch ||
-             (candidate.reset_epoch == last_map_scene_reset_epoch &&
-              candidate.generation <= last_map_scene_generation));
-        if (stale) {
-          ++map_scene_health.stale_samples;
-          continue;
-        }
-        if (map_scene_receive_sequence ==
-            std::numeric_limits<std::uint64_t>::max()) {
-          ++map_scene_health.invalid_samples;
-          map_scene_health.last_error =
-              "map scene receive sequence exhausted";
-          continue;
-        }
-        candidate.receive_sequence = ++map_scene_receive_sequence;
-        if (pending_map_scene.has_value()) {
-          ++map_scene_health.replaced_samples;
-        }
-        last_map_scene_boot_id = candidate.producer_boot_id;
-        last_map_scene_reset_epoch = candidate.reset_epoch;
-        last_map_scene_generation = candidate.generation;
-        ++map_scene_health.valid_samples;
-        map_scene_health.last_receive_sequence =
-            candidate.receive_sequence;
-        map_scene_health.last_generation = candidate.generation;
-        map_scene_health.last_sample_timestamp_s =
-            candidate.timestamp_s;
-        map_scene_health.last_error.clear();
-        pending_map_scene = std::move(candidate);
-      }
-    } catch (...) {
-      if (count > 0) {
-        dds_return_loan(map_scene_reader, samples, count);
-      }
-      throw;
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(map_scene_reader, samples, count),
-          "dds_return_loan(map_scene)");
-    }
-    return count > 0;
+        });
   }
 
   bool takeMapRuntimeStates() {
-    constexpr std::size_t kMaxSamples = 8U;
-    void* samples[kMaxSamples]{};
-    dds_sample_info_t infos[kMaxSamples]{};
-    const dds_return_t count = dds_take(
-        map_state_reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count < 0) {
-      throw std::runtime_error(
-          std::string("dds_take(map_state): ") + dds_strretcode(-count));
-    }
-    try {
-      for (dds_return_t index = 0; index < count; ++index) {
-        if (!infos[index].valid_data) {
-          continue;
-        }
-        MapSceneHealthSnapshot decoded;
-        std::int64_t stamp_ns = 0;
-        std::string error;
-        const bool valid = decodeMapRuntimeState(
-            *static_cast<lingtu_dds_MapRuntimeState*>(samples[index]),
-            &decoded,
-            &stamp_ns,
-            &error);
-        std::lock_guard<std::mutex> lock(map_scene_mutex);
-        ++map_scene_health.state_received_samples;
-        if (!valid) {
-          ++map_scene_health.state_invalid_samples;
-          map_scene_health.state_error =
-              error.empty() ? "map runtime state was rejected" : error;
-          continue;
-        }
-        const bool stale =
-            decoded.state_producer_boot_id == map_state_boot_id &&
-            stamp_ns <= map_state_stamp_ns;
-        if (stale) {
-          ++map_scene_health.state_stale_samples;
-          continue;
-        }
-        map_state_boot_id = decoded.state_producer_boot_id;
-        map_state_stamp_ns = stamp_ns;
-        ++map_scene_health.state_valid_samples;
-        map_scene_health.state_timestamp_s = decoded.state_timestamp_s;
-        map_scene_health.state_producer_boot_id =
-            std::move(decoded.state_producer_boot_id);
-        map_scene_health.state_received = decoded.state_received;
-        map_scene_health.state_running = decoded.state_running;
-        map_scene_health.state_live = decoded.state_live;
-        map_scene_health.state_required_publications_ready =
-            decoded.state_required_publications_ready;
-        map_scene_health.state_current_generation_published =
-            decoded.state_current_generation_published;
-        map_scene_health.state_capacity_limited =
-            decoded.state_capacity_limited;
-        map_scene_health.state_reset_epoch = decoded.state_reset_epoch;
-        map_scene_health.state_observation_sequence =
-            decoded.state_observation_sequence;
-        map_scene_health.state_generation = decoded.state_generation;
-        map_scene_health.state_scene_published_generation =
-            decoded.state_scene_published_generation;
-        map_scene_health.state_error = std::move(decoded.state_error);
-      }
-    } catch (...) {
-      if (count > 0) {
-        dds_return_loan(map_state_reader, samples, count);
-      }
-      throw;
-    }
-    if (count > 0) {
-      checked(
-          dds_return_loan(map_state_reader, samples, count),
-          "dds_return_loan(map_state)");
-    }
-    return count > 0;
+    return takeDdsSamples<8>(map_state_reader, 8, "map_state",
+        [&](void** samples, const dds_sample_info_t* infos, dds_return_t count) {
+          for (dds_return_t index = 0; index < count; ++index) {
+            if (!infos[index].valid_data) {
+              continue;
+            }
+            MapSceneHealthSnapshot decoded;
+            std::int64_t stamp_ns = 0;
+            std::string error;
+            const bool valid = decodeMapRuntimeState(
+                *static_cast<lingtu_dds_MapRuntimeState*>(samples[index]),
+                &decoded,
+                &stamp_ns,
+                &error);
+            std::lock_guard<std::mutex> lock(map_scene_mutex);
+            ++map_scene_health.state_received_samples;
+            if (!valid) {
+              ++map_scene_health.state_invalid_samples;
+              map_scene_health.state_error =
+                  error.empty() ? "map runtime state was rejected" : error;
+              continue;
+            }
+            const bool stale =
+                decoded.state_producer_boot_id == map_state_boot_id &&
+                stamp_ns <= map_state_stamp_ns;
+            if (stale) {
+              ++map_scene_health.state_stale_samples;
+              continue;
+            }
+            map_state_boot_id = decoded.state_producer_boot_id;
+            map_state_stamp_ns = stamp_ns;
+            ++map_scene_health.state_valid_samples;
+            map_scene_health.state_timestamp_s = decoded.state_timestamp_s;
+            map_scene_health.state_producer_boot_id =
+                std::move(decoded.state_producer_boot_id);
+            map_scene_health.state_received = decoded.state_received;
+            map_scene_health.state_running = decoded.state_running;
+            map_scene_health.state_live = decoded.state_live;
+            map_scene_health.state_required_publications_ready =
+                decoded.state_required_publications_ready;
+            map_scene_health.state_current_generation_published =
+                decoded.state_current_generation_published;
+            map_scene_health.state_capacity_limited =
+                decoded.state_capacity_limited;
+            map_scene_health.state_reset_epoch = decoded.state_reset_epoch;
+            map_scene_health.state_observation_sequence =
+                decoded.state_observation_sequence;
+            map_scene_health.state_generation = decoded.state_generation;
+            map_scene_health.state_scene_published_generation =
+                decoded.state_scene_published_generation;
+            map_scene_health.state_error = std::move(decoded.state_error);
+          }
+        });
   }
 
   void failAckReceiver(const std::string& reason) noexcept {
@@ -2709,6 +2471,7 @@ struct Client::Impl {
             takeNavigationAcks() | takeExplorationAcks() |
             takePlanResults() |
             takeSemanticViewResults() |
+            takeSlamCommandResponses() |
             takeInspectionTaskAcks() |
             takeOperatorMotionAcks() |
             takeOperatorMotionStatuses() |
@@ -2752,8 +2515,19 @@ struct Client::Impl {
       bool has_directed_target = false,
       double directed_target_x = 0.0,
       double directed_target_y = 0.0,
-      double directed_target_ttl_s = 0.0) const {
-    requireExplorationIdentity(exploration_run_id, product_session_id);
+      double directed_target_ttl_s = 0.0,
+      const std::string& route = {},
+      const std::string& map_id = {},
+      std::int64_t map_content_epoch = 0,
+      const std::string& map_frame = {},
+      const std::string& occupancy_path = {}) const {
+    if (kind == ExplorationKind::kConfigureRoute) {
+      if (product_session_id.empty()) {
+        throw std::invalid_argument("exploration product_session_id is required");
+      }
+    } else {
+      requireExplorationIdentity(exploration_run_id, product_session_id);
+    }
     const std::string request_id = requested_id.empty()
         ? makeExplorationRequestId(kind)
         : requested_id;
@@ -2773,6 +2547,11 @@ struct Client::Impl {
     message.directed_target_y = directed_target_y;
     message.directed_target_ttl_s = directed_target_ttl_s;
     message.reason = const_cast<char*>(reason.c_str());
+    message.route = const_cast<char*>(route.c_str());
+    message.map_id = const_cast<char*>(map_id.c_str());
+    message.map_content_epoch = map_content_epoch;
+    message.map_frame = const_cast<char*>(map_frame.c_str());
+    message.occupancy_path = const_cast<char*>(occupancy_path.c_str());
     const auto sent = SteadyClock::now();
     const auto pending = registerExplorationAck(
         request_id, kind, exploration_run_id, product_session_id, sent);
@@ -3349,6 +3128,78 @@ struct Client::Impl {
     }
   }
 
+  SlamCommandResponse slamCommand(
+      const std::string& raw_action,
+      const std::string& map_path,
+      bool has_initial_pose,
+      double x,
+      double y,
+      double z,
+      double yaw,
+      int timeout_ms,
+      const std::string& requested_id) const {
+    const std::string action = normalizeSlamAction(raw_action);
+    if (action.empty()) {
+      throw std::invalid_argument("slam command action is required");
+    }
+    if (has_initial_pose) {
+      requireFinite(x, "slam initial pose x");
+      requireFinite(y, "slam initial pose y");
+      requireFinite(z, "slam initial pose z");
+      requireFinite(yaw, "slam initial pose yaw");
+    }
+    const int effective_timeout_ms = std::max(100, timeout_ms);
+    const auto deadline = SteadyClock::now() + std::chrono::milliseconds(effective_timeout_ms);
+    const auto remaining_timeout_ms = [&]() -> int {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - SteadyClock::now()).count();
+      if (left <= 0) {
+        throw std::runtime_error("timed out waiting for SLAM command discovery");
+      }
+      return static_cast<int>(left);
+    };
+    waitForReader(slam_relocalization_writer, "slam_relocalization_request", remaining_timeout_ms());
+    waitForWriter(slam_relocalization_reader, "slam_relocalization_response", remaining_timeout_ms());
+
+    const std::string request_id =
+        requested_id.empty() ? makeSlamCommandRequestId() : requested_id;
+    const std::string engine = action == "global_relocalize"
+        ? "bbs3d_gicp"
+        : action == "seeded_relocalize" ? "seeded_gicp" : "auto";
+
+    lingtu_dds_RelocalizationRequest request{};
+    request.request_id = const_cast<char*>(request_id.c_str());
+    request.action = const_cast<char*>(action.c_str());
+    request.engine = const_cast<char*>(engine.c_str());
+    request.map_path = const_cast<char*>(map_path.c_str());
+    request.has_initial_pose = has_initial_pose;
+    if (has_initial_pose) {
+      request.initial_pose.position.x = x;
+      request.initial_pose.position.y = y;
+      request.initial_pose.position.z = z;
+      request.initial_pose.orientation = quaternionFromYaw(yaw);
+    } else {
+      request.initial_pose.orientation.w = 1.0;
+    }
+    request.timeout_s = std::max(1.0, static_cast<double>(effective_timeout_ms) / 1000.0);
+
+    const auto pending = registerSlamCommand(request_id);
+    try {
+      checked(
+          dds_write(slam_relocalization_writer, &request),
+          "dds_write(slam_relocalization_request)");
+    } catch (...) {
+      unregisterSlamCommand(request_id, pending);
+      throw;
+    }
+    try {
+      return waitForSlamCommand(request_id, pending, remaining_timeout_ms());
+    } catch (...) {
+      unregisterSlamCommand(request_id, pending);
+      throw;
+    }
+  }
+
   mutable std::mutex ack_mutex;
   mutable std::condition_variable ack_cv;
   mutable std::unordered_map<std::string, NavigationPending>
@@ -3361,6 +3212,7 @@ struct Client::Impl {
       pending_operator_motion_acks;
   mutable std::unordered_map<std::string, PlanPending> pending_plans;
   mutable std::unordered_map<std::string, SemanticViewPending> pending_semantic_views;
+  mutable std::unordered_map<std::string, SlamCommandPending> pending_slam_commands;
   mutable std::string ack_receiver_error;
   mutable std::mutex navigation_state_mutex;
   std::optional<NavigationStateSnapshot> latest_navigation_state;
@@ -3444,6 +3296,8 @@ struct Client::Impl {
   dds_entity_t joint_state_reader{0};
   dds_entity_t map_scene_reader{0};
   dds_entity_t map_state_reader{0};
+  dds_entity_t slam_relocalization_writer{0};
+  dds_entity_t slam_relocalization_reader{0};
   const std::string client_id{makeClientId()};
   bool diagnostics_enabled{diagnosticsEnabled()};
   mutable std::atomic<double> endpoint_clock_offset_s{
@@ -3478,6 +3332,20 @@ SemanticViewResult Client::querySemanticViews(
   return impl_->querySemanticViews(
       boot_id, map_id, map_content_epoch, frame_id, frame_epoch, reference_z,
       camera_range_m, camera_horizontal_fov_rad, views, timeout_ms);
+}
+
+SlamCommandResponse Client::slamCommand(
+    const std::string& action,
+    const std::string& map_path,
+    bool has_initial_pose,
+    double x,
+    double y,
+    double z,
+    double yaw,
+    int timeout_ms,
+    const std::string& request_id) {
+  return impl_->slamCommand(
+      action, map_path, has_initial_pose, x, y, z, yaw, timeout_ms, request_id);
 }
 
 std::optional<NavigationStateSnapshot> Client::latestNavigationState() const {
@@ -3826,6 +3694,61 @@ NavigationCommandReceipt Client::NavigationCommands::selectPlanner(
       message, "", request_id, CommandKind::SelectPlanner, timeout_ms);
 }
 
+NavigationCommandReceipt Client::NavigationCommands::configureMode(
+    std::int32_t control_mode,
+    bool teleop_local_planner,
+    const std::string& map_path,
+    const std::string& map_id,
+    std::int64_t map_content_epoch,
+    const std::string& map_frame,
+    const std::string& mode_name,
+    const std::string& reason,
+    int timeout_ms,
+    const std::string& requested_id) {
+  const std::string request_id = requested_id.empty()
+      ? makeRequestId(CommandKind::ConfigureMode) : requested_id;
+  const std::string text_reason = reason.empty() ? "mode_switch" : reason;
+  lingtu_dds_NavigationCommandRequest message{};
+  fillHeader(message.header, nowSeconds(), "map");
+  message.request_id = const_cast<char*>(request_id.c_str());
+  message.kind = static_cast<std::int32_t>(CommandKind::ConfigureMode);
+  message.control_mode = control_mode;
+  message.teleop_local_planner = teleop_local_planner;
+  message.map_path = const_cast<char*>(map_path.c_str());
+  message.map_id = const_cast<char*>(map_id.c_str());
+  message.map_content_epoch = map_content_epoch;
+  message.map_frame = const_cast<char*>(map_frame.c_str());
+  message.profile_name = const_cast<char*>(mode_name.c_str());
+  message.reason = const_cast<char*>(text_reason.c_str());
+  return owner_.impl_->writeCommandReceipt(
+      message, "", request_id, CommandKind::ConfigureMode, timeout_ms);
+}
+
+NavigationCommandReceipt Client::NavigationCommands::prewarmMap(
+    const std::string& map_path,
+    const std::string& map_id,
+    std::int64_t map_content_epoch,
+    const std::string& map_frame,
+    const std::string& reason,
+    int timeout_ms,
+    const std::string& requested_id) {
+  const std::string request_id = requested_id.empty()
+      ? makeRequestId(CommandKind::PrewarmMap) : requested_id;
+  const std::string text_reason = reason.empty() ? "save_map_prewarm" : reason;
+  const std::string frame = map_frame.empty() ? "map" : map_frame;
+  lingtu_dds_NavigationCommandRequest message{};
+  fillHeader(message.header, nowSeconds(), "map");
+  message.request_id = const_cast<char*>(request_id.c_str());
+  message.kind = static_cast<std::int32_t>(CommandKind::PrewarmMap);
+  message.map_path = const_cast<char*>(map_path.c_str());
+  message.map_id = const_cast<char*>(map_id.c_str());
+  message.map_content_epoch = map_content_epoch;
+  message.map_frame = const_cast<char*>(frame.c_str());
+  message.reason = const_cast<char*>(text_reason.c_str());
+  return owner_.impl_->writeCommandReceipt(
+      message, "", request_id, CommandKind::PrewarmMap, timeout_ms);
+}
+
 void Client::NavigationCommands::stop(
     const std::string& reason,
     int timeout_ms,
@@ -4008,6 +3931,33 @@ ExplorationCommandReceipt Client::ExplorationCommands::clearDirectedTarget(
       reason.empty() ? "operator_clear_directed_explore" : reason,
       timeout_ms,
       request_id);
+}
+
+ExplorationCommandReceipt Client::ExplorationCommands::configureRoute(
+    const std::string& route,
+    const std::string& product_session_id,
+    const std::string& map_id,
+    std::int64_t map_content_epoch,
+    const std::string& map_frame,
+    const std::string& occupancy_path,
+    const std::string& reason,
+    int timeout_ms,
+    const std::string& request_id) {
+  return owner_.impl_->writeExplorationCommand(
+      ExplorationKind::kConfigureRoute,
+      "", product_session_id,
+      reason.empty() ? "mode_switch" : reason,
+      timeout_ms,
+      request_id,
+      false,
+      0.0,
+      0.0,
+      0.0,
+      route,
+      map_id,
+      map_content_epoch,
+      map_frame,
+      occupancy_path);
 }
 
 InspectionTaskCommandReceipt Client::InspectionCommands::startTask(

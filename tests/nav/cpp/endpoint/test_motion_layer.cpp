@@ -758,6 +758,63 @@ void testInflatedCoarseReductionCannotReplaceNearHazardWithTallerFarPoint() {
           "coarse reduction must rank distance before obstacle height");
 }
 
+// One-sided corner unocclusion with grazing free evidence must not confirm a dynamic track.
+void testCornerWallNotDynamic() {
+  lingtu::nav::endpoint::MotionLayerConfig cfg;
+  cfg.voxel_size_m = 0.08;
+  cfg.decay_s = 0.45;
+  cfg.inflation_radius_m = 0.0;
+  cfg.ray_clear_max_range_m = 3.5;
+  cfg.ray_clearing_interval_s = 0.0;
+  cfg.max_clearing_rays = 512;
+  cfg.min_hits = 1;
+  cfg.static_min_frames = 3;
+  cfg.free_min_frames = 2;
+  cfg.static_free_min_frames = 4;
+  cfg.dynamic_min_cells = 8;
+  cfg.dynamic_confirm_frames = 4;
+  cfg.dynamic_free_min_frames = 3;
+  cfg.dynamic_min_speed_mps = 0.25;
+  cfg.ray_clearing_enabled = true;
+  lingtu::nav::endpoint::MotionLayer layer(cfg);
+  const lingtu::nav::endpoint::SensorOrigin origin{0.0, 0.56, 0.50, true};
+
+  // Grazing rays establish free space along y = 0.48 before the corner wall unoccludes.
+  std::vector<float> priming_rays;
+  for (int i = 0; i < 40; ++i) {
+    const float y = 0.30f + 0.01f * static_cast<float>(i);
+    for (int zi = 0; zi < 4; ++zi) {
+      const float z = 0.20f + 0.15f * static_cast<float>(zi);
+      priming_rays.insert(priming_rays.end(), {2.80f, y, z, z});
+    }
+  }
+  for (int frame = 0; frame < 3; ++frame) {
+    layer.updateFromScan(origin, priming_rays, 0.7 + 0.1 * frame);
+  }
+
+  // Static L-corner anchored at x = 0.52: north wall face along y = 0.48 unoccludes eastward
+  // and later shrinks while staying anchored on the west edge.
+  const float x_max_seq[6] = {0.68f, 0.90f, 1.16f, 1.52f, 1.76f, 1.30f};
+  for (int frame = 0; frame < 6; ++frame) {
+    std::vector<float> wall;
+    const float x_max = x_max_seq[frame];
+    for (float x = 0.52f; x <= x_max + 1e-4f; x += 0.06f) {
+      for (int zi = 0; zi < 5; ++zi) {
+        const float z = 0.20f + 0.12f * static_cast<float>(zi);
+        wall.insert(wall.end(), {x, 0.48f, z, z});
+      }
+    }
+    const double stamp = 1.0 + 0.1 * frame;
+    layer.updateFromScan(origin, wall, stamp);
+    require(layer.dynamicClusters(8, stamp).empty(),
+            "one-sided corner unocclusion with grazing free evidence must not confirm dynamic object");
+    require(layer.predictedVolumes(stamp).empty(),
+            "one-sided corner unocclusion must not emit predicted obstacle volumes");
+    require(!layer.snapshot(1000, stamp).empty(),
+            "static corner wall geometry must be preserved in obstacle snapshot");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -788,6 +845,7 @@ int main() {
   testBoundedSnapshotReranksAfterSensorMoves();
   testInflatedBoundedSnapshotPreservesNearestHazard();
   testInflatedCoarseReductionCannotReplaceNearHazardWithTallerFarPoint();
+  testCornerWallNotDynamic();
   std::cout << "test_motion_layer passed\n";
   return 0;
 }

@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -13,6 +15,7 @@
 #include "app/time.hpp"
 #include "nav_kernel/types.hpp"
 #include "input/gate.hpp"
+#include "input/local_map_worker.hpp"
 #include "input/obstacle.hpp"
 #include "input/motion_worker.hpp"
 #include "status/nav_status_writer.hpp"
@@ -30,6 +33,11 @@ struct InputConfig {
   std::size_t max_obstacle_points{::lingtu::settings::local::native_nav::max_obstacle_points};
   double support_height_m{0.0};
   double support_tolerance_m{0.0};
+  // When set, navd builds its 3D local collision volume in-process via Rust
+  // lingtu_nav_core directly from /slam/registered_cloud without cross-process
+  // mapd /maps/local_collision DDS copies; MotionWorker runs in predictions-only
+  // mode alongside it to supply dynamic obstacle swept volumes.
+  std::optional<LocalMapWorkerConfig> local_map;
 };
 
 struct InputActions {
@@ -76,6 +84,8 @@ class InputProjector {
     config_.support_height_m = height;
     config_.support_tolerance_m = tolerance;
   }
+  void setUseSimulationClock(bool enabled) { config_.use_simulation_clock = enabled; }
+  void setCheckObstacle(bool enabled) { config_.check_obstacle = enabled; }
 
  private:
   void projectTerrain(InputSample<PointCloudSample> sample, double receive_steady_s,
@@ -87,7 +97,8 @@ class InputProjector {
   InputGate &gate_;
   TransformBuffer &pose_buffer_;
   TransformBuffer &map_odom_buffer_;
-  MotionWorker obstacles_;
+  std::unique_ptr<LocalMapWorker> local_map_;
+  std::unique_ptr<MotionWorker> obstacles_;
   double last_submitted_cloud_s_{0.0};
   InputConfig config_;
   InputActions actions_;

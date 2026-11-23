@@ -12,8 +12,12 @@ namespace lingtu::nav::endpoint {
 // GoalPlan runtime. Absence of a trigger is represented by std::nullopt at the
 // producer boundary, so this enum intentionally has no untyped/unknown value.
 enum class GoalReplanTriggerKind {
-  // SCAN exhausted its local retries at an occupied point on the route.
+  // SCAN exhausted its local retries or timed out at an occupied route span.
   kLocalPlanningBlocked,
+  // Local planner failed or stalled without a located route span.
+  kUnlocatedBlocked,
+  // In-place recovery finished and requests a fresh global search.
+  kRecoveryDone,
 };
 
 // Stable identity of the active external goal for which a replan is requested.
@@ -41,8 +45,10 @@ struct GoalReplanTrigger {
   GoalReplanTriggerKind kind{GoalReplanTriggerKind::kLocalPlanningBlocked};
   std::string reason;
   GoalReplanIdentity goal{};
-  // Planning-frame point and the live obstacle generation that observed it.
+  // Planning-frame centre, optional clustered span radius, and the live
+  // obstacle generation that observed the blockage.
   std::optional<lingtu::nav::plan::GlobalPlanPoint> blocked_point{};
+  std::optional<double> blocked_radius_m{};
   std::uint64_t obstacle_generation{0U};
 };
 

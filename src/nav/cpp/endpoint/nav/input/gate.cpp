@@ -136,104 +136,12 @@ LocalizationHealthSample decodeLocalizationHealth(std::string_view json) {
   return out;
 }
 
-OdometrySpeedMonitor::OdometrySpeedMonitor(OdometrySpeedEvidence evidence) : evidence_(evidence) {}
-
-double OdometrySpeedMonitor::observe(double stamp_s, std::string_view frame_id, double x, double y,
-                                     double z, double vx, double vy, double vz) {
-  if (!std::isfinite(stamp_s) || stamp_s <= 0.0 || !std::isfinite(x) || !std::isfinite(y) ||
-      !std::isfinite(z) || !std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) {
-    return std::numeric_limits<double>::infinity();
-  }
-
-  double speed_mps = evidence_ == OdometrySpeedEvidence::ReportedTwistAndPose
-                         ? std::hypot(vx, vy, vz)
-                         : std::numeric_limits<double>::infinity();
-  if (previous_frame_ != frame_id) {
-    resetPoseHistory(frame_id);
-  } else if (sample_count_ > 0 &&
-             stamp_s - samples_[sample_count_ - 1].stamp_s <= kOdometryMinimumStampAdvanceS) {
-    return std::numeric_limits<double>::infinity();
-  }
-
-  appendSample({stamp_s, {x, y, z}});
-  if (filtered_samples_.empty()) {
-    filtered_samples_.push_back({stamp_s, {x, y, z}});
-  }
-
-  if (sample_count_ == samples_.size()) {
-    const double filtered_stamp_s = samples_[samples_.size() / 2].stamp_s;
-    const auto filtered_position = medianPosition();
-    if (!filtered_samples_.empty() &&
-        filtered_stamp_s - filtered_samples_.back().stamp_s <= 1e-6) {
-      return std::numeric_limits<double>::infinity();
-    }
-    filtered_samples_.push_back({filtered_stamp_s, filtered_position});
-
-    constexpr double kPoseChordMinSpanS = 0.05;
-    const PoseSample *baseline = nullptr;
-    for (const auto &sample : filtered_samples_) {
-      if (filtered_stamp_s - sample.stamp_s + 1e-9 < kPoseChordMinSpanS) {
-        break;
-      }
-      baseline = &sample;
-    }
-    if (baseline != nullptr) {
-      const double dt_s = filtered_stamp_s - baseline->stamp_s;
-      const double pose_speed_mps = planarDistance(filtered_position, baseline->position) / dt_s;
-      speed_mps = evidence_ == OdometrySpeedEvidence::ReportedTwistAndPose
-                      ? std::max(speed_mps, pose_speed_mps)
-                      : pose_speed_mps;
-    }
-
-    constexpr double kPoseHistoryS = 0.10;
-    while (filtered_samples_.size() > 2 &&
-           filtered_stamp_s - filtered_samples_[1].stamp_s > kPoseHistoryS) {
-      filtered_samples_.pop_front();
-    }
-  }
-  return speed_mps;
+InputGate::InputGate(InputGateConfig config) {
+  configure(config);
 }
 
-void OdometrySpeedMonitor::reset() {
-  previous_frame_.clear();
-  sample_count_ = 0;
-  filtered_samples_.clear();
-}
-
-double OdometrySpeedMonitor::planarDistance(const std::array<double, 3> &lhs,
-                                            const std::array<double, 3> &rhs) {
-  return std::hypot(lhs[0] - rhs[0], lhs[1] - rhs[1]);
-}
-
-std::array<double, 3> OdometrySpeedMonitor::medianPosition() const {
-  std::array<double, 3> result{};
-  for (std::size_t axis = 0; axis < result.size(); ++axis) {
-    std::array<double, 5> values{};
-    for (std::size_t index = 0; index < samples_.size(); ++index) {
-      values[index] = samples_[index].position[axis];
-    }
-    std::sort(values.begin(), values.end());
-    result[axis] = values[values.size() / 2];
-  }
-  return result;
-}
-
-void OdometrySpeedMonitor::resetPoseHistory(std::string_view frame_id) {
-  previous_frame_.assign(frame_id);
-  sample_count_ = 0;
-  filtered_samples_.clear();
-}
-
-void OdometrySpeedMonitor::appendSample(const PoseSample &sample) {
-  if (sample_count_ < samples_.size()) {
-    samples_[sample_count_++] = sample;
-    return;
-  }
-  std::move(samples_.begin() + 1, samples_.end(), samples_.begin());
-  samples_.back() = sample;
-}
-
-InputGate::InputGate(InputGateConfig config) : config_(config) {
+void InputGate::configure(InputGateConfig config) {
+  config_ = config;
   config_.odom_max_age_s = std::max(0.0, config_.odom_max_age_s);
   config_.tf_max_age_s = std::max(0.0, config_.tf_max_age_s);
   config_.cloud_max_age_s = std::max(0.0, config_.cloud_max_age_s);
@@ -241,8 +149,6 @@ InputGate::InputGate(InputGateConfig config) : config_(config) {
   config_.local_collision_max_age_s = std::max(0.0, config_.local_collision_max_age_s);
   config_.localization_health_max_age_s = std::max(0.0, config_.localization_health_max_age_s);
   config_.driver_control_max_age_s = std::max(0.0, config_.driver_control_max_age_s);
-  config_.odom_max_speed_mps = std::max(0.0, config_.odom_max_speed_mps);
-  config_.future_tolerance_s = std::max(0.0, config_.future_tolerance_s);
 }
 
 InputGateState InputGate::evaluate(const InputSnapshot &inputs) {
@@ -286,54 +192,38 @@ InputGateState InputGate::evaluate(const InputSnapshot &inputs) {
   state.driver_control_reason = inputs.driver_control_reason;
   state.driver_control_fresh = inputs.driver_control_stamp_s > 0.0 &&
       std::isfinite(state.driver_control_age_s) &&
-      state.driver_control_age_s >= -config_.future_tolerance_s &&
       (config_.driver_control_max_age_s <= 0.0 ||
        state.driver_control_age_s <= config_.driver_control_max_age_s);
-  state.odom_linear_speed_mps = inputs.odom_linear_speed_mps;
   const bool current_localization_health = config_.require_localization_health &&
       inputs.localization_health_stamp_s > 0.0 &&
-      state.localization_health_age_s >= -config_.future_tolerance_s &&
       (config_.localization_health_max_age_s <= 0.0 ||
        state.localization_health_age_s <= config_.localization_health_max_age_s);
   std::string localization_state = inputs.localization_state;
   std::transform(localization_state.begin(), localization_state.end(), localization_state.begin(),
                  [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
 
+  // Stream-driven admission: a recent pose and a recent collision map. Clock
+  // skew between processes is not a stop condition; a lost localizer is.
   std::string stop_reason;
   if (!std::isfinite(inputs.now_s) || inputs.now_s <= 0.0) {
     stop_reason = "input_clock_invalid";
   } else if (config_.require_odom && inputs.odom_stamp_s <= 0.0) {
     stop_reason = "odom_missing";
-  } else if (config_.require_odom && state.odom_age_s < -config_.future_tolerance_s) {
-    stop_reason = "odom_future";
   } else if (config_.require_odom && config_.odom_max_age_s > 0.0 &&
              state.odom_age_s > config_.odom_max_age_s) {
     stop_reason = "odom_stale";
-  } else if (config_.require_odom && !std::isfinite(inputs.odom_linear_speed_mps)) {
-    stop_reason = "odom_velocity_nonfinite";
-  } else if (config_.require_odom && config_.odom_max_speed_mps > 0.0 &&
-             inputs.odom_linear_speed_mps > config_.odom_max_speed_mps) {
-    stop_reason = "odom_velocity_out_of_bounds";
   } else if (config_.require_odom && inputs.odom_requires_tf && inputs.tf_stamp_s <= 0.0) {
     stop_reason = "tf_missing";
-  } else if (config_.require_odom && inputs.odom_requires_tf &&
-             state.tf_age_s < -config_.future_tolerance_s) {
-    stop_reason = "tf_future";
   } else if (config_.require_odom && inputs.odom_requires_tf && config_.tf_max_age_s > 0.0 &&
              state.tf_age_s > config_.tf_max_age_s) {
     stop_reason = "tf_stale";
   } else if (config_.require_cloud && inputs.cloud_stamp_s <= 0.0) {
     stop_reason = "cloud_missing";
-  } else if (config_.require_cloud && state.cloud_age_s < -config_.future_tolerance_s) {
-    stop_reason = "cloud_future";
   } else if (config_.require_cloud && config_.cloud_max_age_s > 0.0 &&
              state.cloud_age_s > config_.cloud_max_age_s) {
     stop_reason = "cloud_stale";
   } else if (config_.require_traversability && inputs.traversability_stamp_s <= 0.0) {
     stop_reason = "traversability_missing";
-  } else if (config_.require_traversability &&
-             state.traversability_age_s < -config_.future_tolerance_s) {
-    stop_reason = "traversability_future";
   } else if (config_.require_traversability && config_.traversability_max_age_s > 0.0 &&
              state.traversability_age_s > config_.traversability_max_age_s) {
     stop_reason = "traversability_stale";
@@ -344,9 +234,6 @@ InputGateState InputGate::evaluate(const InputSnapshot &inputs) {
     stop_reason = "localization_not_tracking";
   } else if (config_.require_local_collision && inputs.local_collision_stamp_s <= 0.0) {
     stop_reason = "local_collision_missing";
-  } else if (config_.require_local_collision &&
-             state.local_collision_age_s < -config_.future_tolerance_s) {
-    stop_reason = "local_collision_future";
   } else if (config_.require_local_collision && config_.local_collision_max_age_s > 0.0 &&
              state.local_collision_age_s > config_.local_collision_max_age_s) {
     stop_reason = "collision_stale";
@@ -363,7 +250,7 @@ InputGateState InputGate::evaluate(const InputSnapshot &inputs) {
 }
 
 double InputGate::age(double now_s, double last_s) {
-  return last_s <= 0.0 ? std::numeric_limits<double>::infinity() : now_s - last_s;
+  return last_s <= 0.0 ? std::numeric_limits<double>::infinity() : std::max(0.0, now_s - last_s);
 }
 
 double InputGate::receiveOrSource(double receive_s, double source_s) {

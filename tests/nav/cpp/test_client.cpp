@@ -854,15 +854,13 @@ void testExplorationCommands() {
 
   lingtu_nav_client_handle c_client = lingtu_nav_client_create(domain_id);
   check(c_client != nullptr, "C exploration receipt client creation failed");
-  lingtu_nav_exploration_command_receipt_v1 c_receipt{};
-  c_receipt.abi_version = LINGTU_NAV_EXPLORATION_COMMAND_RECEIPT_ABI_VERSION;
-  c_receipt.struct_size = sizeof(c_receipt);
+  lingtu_nav_exploration_command_receipt c_receipt{};
   sendExplorationAndReply(
       request_reader,
       ack_writer,
       [&]() {
         check(
-            lingtu_nav_client_stop_exploration_with_receipt_v1(
+            lingtu_nav_client_stop_exploration(
                 c_client,
                 "c-explore-stop",
                 exploration_run_id.c_str(),
@@ -877,10 +875,7 @@ void testExplorationCommands() {
       "stop_not_allowed",
       true);
   check(
-      c_receipt.abi_version ==
-              LINGTU_NAV_EXPLORATION_COMMAND_RECEIPT_ABI_VERSION &&
-          c_receipt.struct_size == sizeof(c_receipt) &&
-          c_receipt.accepted == 0 && c_receipt.duplicate != 0 &&
+      c_receipt.accepted == 0 && c_receipt.duplicate != 0 &&
           std::string(c_receipt.request_id) == "c-explore-stop" &&
           std::string(c_receipt.exploration_run_id) == exploration_run_id &&
           std::string(c_receipt.reason) == "stop_not_allowed",
@@ -989,20 +984,16 @@ void testExplorationRunEventReader() {
       "unparked terminal exploration event was not rejected");
 
   publish(5U, EventKind::kStateChanged, RunState::kCancelled, true, "parked");
-  lingtu_nav_exploration_run_event_v1 c_event{};
-  c_event.abi_version = LINGTU_NAV_EXPLORATION_RUN_EVENT_ABI_VERSION;
-  c_event.struct_size = sizeof(c_event);
+  lingtu_nav_exploration_run_event c_event{};
   int c_result = 0;
   for (int attempt = 0; attempt < 200 && c_result == 0; ++attempt) {
-    c_result = lingtu_nav_client_take_exploration_run_event_v1(c_client, &c_event);
+    c_result = lingtu_nav_client_take_exploration_run_event(c_client, &c_event);
     if (c_result == 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
   }
   check(
-      c_result == 1 && c_event.abi_version ==
-              LINGTU_NAV_EXPLORATION_RUN_EVENT_ABI_VERSION &&
-          c_event.struct_size == sizeof(c_event) && c_event.event_sequence > 0U &&
+      c_result == 1 && c_event.event_sequence > 0U &&
           std::string(c_event.exploration_run_id) == run_id &&
           std::string(c_event.product_session_id) == "product-session-a",
       "C exploration run event ABI did not return the native fact");
@@ -1404,6 +1395,7 @@ void testOperatorMotionReceiptApis() {
           77U,
           1U,
           2,
+          0,
           0.2,
           0.0,
           0.0,
@@ -1414,51 +1406,10 @@ void testOperatorMotionReceiptApis() {
       std::string(lingtu_nav_client_last_error(c_client)).find(
           "deadman must be 0 or 1") != std::string::npos,
       "C operator sample did not explain invalid deadman");
-  lingtu_nav_operator_motion_receipt_v1 invalid_version{};
-  invalid_version.abi_version =
-      LINGTU_NAV_OPERATOR_MOTION_RECEIPT_ABI_VERSION + 1U;
-  invalid_version.struct_size = sizeof(invalid_version);
-  check(
-      lingtu_nav_client_operator_motion_claim_with_receipt_v1(
-          c_client,
-          "invalid-version",
-          "c:receipt",
-          77U,
-          1U,
-          1000U,
-          1,
-          &invalid_version) == -1,
-      "C receipt ABI accepted an unsupported caller version");
-  check(
-      std::string(lingtu_nav_client_last_error(c_client)).find(
-          "ABI version mismatch") != std::string::npos,
-      "C receipt ABI did not explain a version mismatch");
-
-  lingtu_nav_operator_motion_receipt_v1 invalid_size{};
-  invalid_size.abi_version =
-      LINGTU_NAV_OPERATOR_MOTION_RECEIPT_ABI_VERSION;
-  invalid_size.struct_size = sizeof(invalid_size) - 1U;
-  check(
-      lingtu_nav_client_operator_motion_claim_with_receipt_v1(
-          c_client,
-          "invalid-size",
-          "c:receipt",
-          77U,
-          1U,
-          1000U,
-          1,
-          &invalid_size) == -1,
-      "C receipt ABI accepted an undersized caller buffer");
-  check(
-      std::string(lingtu_nav_client_last_error(c_client)).find(
-          "struct is too small") != std::string::npos,
-      "C receipt ABI did not explain an undersized buffer");
-  lingtu_nav_operator_motion_receipt_v1 c_receipt{};
-  c_receipt.abi_version = LINGTU_NAV_OPERATOR_MOTION_RECEIPT_ABI_VERSION;
-  c_receipt.struct_size = sizeof(c_receipt) + 64U;
+  lingtu_nav_operator_motion_receipt c_receipt{};
   int c_result = -2;
   std::thread c_sender([&]() {
-    c_result = lingtu_nav_client_operator_motion_claim_with_receipt_v1(
+    c_result = lingtu_nav_client_operator_motion_claim(
         c_client,
         nullptr,
         "c:receipt",
@@ -1484,10 +1435,7 @@ void testOperatorMotionReceiptApis() {
   c_sender.join();
   check(c_result == 0, "C receipt call failed for an accepted ACK");
   check(
-      c_receipt.abi_version ==
-              LINGTU_NAV_OPERATOR_MOTION_RECEIPT_ABI_VERSION &&
-          c_receipt.struct_size == sizeof(c_receipt) &&
-          c_receipt.accepted != 0 &&
+      c_receipt.accepted != 0 &&
           c_receipt.action ==
               static_cast<std::int32_t>(OperatorAction::Claim) &&
           std::string(c_receipt.request_id) == c_generated_request_id &&
@@ -1500,13 +1448,11 @@ void testOperatorMotionReceiptApis() {
           std::string(c_receipt.reason) == "authority_claimed",
       "C receipt out-parameter did not preserve the complete ACK");
 
-  lingtu_nav_operator_motion_receipt_v1 c_rejected{};
-  c_rejected.abi_version = LINGTU_NAV_OPERATOR_MOTION_RECEIPT_ABI_VERSION;
-  c_rejected.struct_size = sizeof(c_rejected);
+  lingtu_nav_operator_motion_receipt c_rejected{};
   int c_rejected_result = -2;
   std::thread c_rejected_sender([&]() {
     c_rejected_result =
-        lingtu_nav_client_operator_motion_release_with_receipt_v1(
+        lingtu_nav_client_operator_motion_release(
             c_client,
             "c-release-rejected",
             "c:receipt",
@@ -1571,12 +1517,9 @@ void testEstopBypassesGoalAckWait() {
   std::string goal_error;
   std::string estop_error;
   std::exception_ptr observation_error;
-  lingtu_nav_navigation_command_receipt_v1 goal_receipt{};
-  goal_receipt.abi_version =
-      LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  goal_receipt.struct_size = sizeof(goal_receipt);
+  lingtu_nav_navigation_command_receipt goal_receipt{};
   std::thread goal_sender([&]() {
-    goal_result = lingtu_nav_client_start_task_with_receipt_v2(
+    goal_result = lingtu_nav_client_start_task(
         client,
         "priority-task",
         "goal-without-ack",
@@ -1584,8 +1527,11 @@ void testEstopBypassesGoalAckWait() {
         2.0,
         0.0,
         0.0,
+        "",
+        0,
         0.2,
         0.3,
+        0,
         500,
         &goal_receipt);
     if (goal_result != 0) {
@@ -1605,7 +1551,7 @@ void testEstopBypassesGoalAckWait() {
   const auto estop_started = std::chrono::steady_clock::now();
   std::chrono::steady_clock::duration estop_wire_delay{};
   std::thread estop_sender([&]() {
-    estop_result = lingtu_nav_client_estop_with_id(
+    estop_result = lingtu_nav_client_estop(
         client, "priority-estop", "operator_estop", 500);
     if (estop_result != 0) {
       estop_error = lingtu_nav_client_last_error(client);
@@ -1657,7 +1603,7 @@ void testEstopBypassesGoalAckWait() {
 void testNavigationAckTimeoutReplaysSameRequestWithoutRedispatch() {
   using CommandKind = lingtu::message::NavigationCommandKind;
   using lingtu::nav::endpoint::CommandAck;
-  using lingtu::nav::endpoint::CommandIngressController;
+  using lingtu::nav::endpoint::CommandIngress;
   using lingtu::nav::endpoint::CommandIngressRequest;
 
   const int domain_id = testDomain(TestDomainSlot::kAckReplay);
@@ -1687,7 +1633,7 @@ void testNavigationAckTimeoutReplaysSameRequestWithoutRedispatch() {
     }
   });
 
-  CommandIngressController ingress;
+  CommandIngress ingress;
   int dispatch_count = 0;
   std::exception_ptr observation_error;
   try {
@@ -1894,11 +1840,9 @@ void runTest() {
   lingtu_nav_client_handle c_client = lingtu_nav_client_create(domain_id);
   check(c_client != nullptr, "C navigation client creation failed");
   for (const bool stand : {true, false}) {
-    lingtu_nav_navigation_command_receipt_v1 posture{};
-    posture.abi_version = LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-    posture.struct_size = sizeof(posture);
-    const auto call = stand ? lingtu_nav_client_stand_with_receipt_v1
-                            : lingtu_nav_client_sit_with_receipt_v1;
+    lingtu_nav_navigation_command_receipt posture{};
+    const auto call = stand ? lingtu_nav_client_stand
+                            : lingtu_nav_client_sit;
     const auto kind = stand ? CommandKind::Stand : CommandKind::Sit;
     const char *request_id = stand ? "c-stand-001" : "c-sit-001";
     sendAndReply(request_reader, ack_writer,
@@ -1918,11 +1862,9 @@ void runTest() {
           "C posture receipt must preserve the exact endpoint acceptance or rejection");
   }
   for (const bool enable : {true, false}) {
-    lingtu_nav_navigation_command_receipt_v1 power{};
-    power.abi_version = LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-    power.struct_size = sizeof(power);
-    const auto call = enable ? lingtu_nav_client_enable_motors_with_receipt_v1
-                             : lingtu_nav_client_disable_motors_with_receipt_v1;
+    lingtu_nav_navigation_command_receipt power{};
+    const auto call = enable ? lingtu_nav_client_enable_motors
+                             : lingtu_nav_client_disable_motors;
     const auto kind = enable ? CommandKind::EnableMotors : CommandKind::DisableMotors;
     const char *request_id = enable ? "c-enable-001" : "c-disable-001";
     sendAndReply(request_reader, ack_writer,
@@ -1938,12 +1880,10 @@ void runTest() {
     check(power.accepted && power.kind == static_cast<std::int32_t>(kind),
           "motor power receipt lost endpoint result");
   }
-  lingtu_nav_navigation_command_receipt_v1 profile{};
-  profile.abi_version = LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  profile.struct_size = sizeof(profile);
+  lingtu_nav_navigation_command_receipt profile{};
   sendAndReply(request_reader, ack_writer,
       [&] {
-        check(lingtu_nav_client_switch_profile_with_receipt_v1(
+        check(lingtu_nav_client_switch_profile(
                   c_client, "c-profile-001", "stairs", "operator_profile", 1000, &profile) == 0,
               "C profile switch receipt call failed");
       },
@@ -1957,15 +1897,11 @@ void runTest() {
             std::string(profile.request_id) == "c-profile-001" &&
             std::string(profile.reason) == "profile_requires_grounded",
         "profile rejection lost correlation");
-  lingtu_nav_navigation_command_receipt_v1 c_goal_receipt{};
-  lingtu_nav_navigation_command_receipt_v1 planner_receipt{};
-  check((lingtu_nav_client_capabilities() & LINGTU_NAV_CLIENT_CAP_PLANNER_SELECTION) != 0U,
-        "planner selection capability missing");
-  planner_receipt.abi_version = LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  planner_receipt.struct_size = sizeof(planner_receipt);
+  lingtu_nav_navigation_command_receipt c_goal_receipt{};
+  lingtu_nav_navigation_command_receipt planner_receipt{};
   sendAndReply(request_reader, ack_writer,
       [&] {
-        check(lingtu_nav_client_select_planner_with_receipt_v1(
+        check(lingtu_nav_client_select_planner(
                   c_client, "scan", "planner-1", 1000, &planner_receipt) == 0,
               "C planner selection receipt failed");
       },
@@ -1976,15 +1912,12 @@ void runTest() {
       }, false, "task_active");
   check(!planner_receipt.accepted && std::string(planner_receipt.reason) == "task_active",
         "planner rejection was reported as success");
-  c_goal_receipt.abi_version =
-      LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  c_goal_receipt.struct_size = sizeof(c_goal_receipt);
   sendAndReply(
       request_reader,
       ack_writer,
       [&]() {
         check(
-            lingtu_nav_client_start_task_with_receipt_v1(
+            lingtu_nav_client_start_task(
                 c_client,
                 "",
                 "c-goal-001",
@@ -1992,6 +1925,11 @@ void runTest() {
                 3.0,
                 0.0,
                 0.0,
+                "",
+                0,
+                0.0,
+                0.0,
+                0,
                 1000,
                 &c_goal_receipt) == 0,
             "C start task receipt call failed");
@@ -2007,16 +1945,13 @@ void runTest() {
           std::string(c_goal_receipt.task_id) != "c-goal-001",
       "C start task receipt did not preserve task/request identity");
 
-  lingtu_nav_navigation_command_receipt_v1 c_pause_receipt{};
-  c_pause_receipt.abi_version =
-      LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  c_pause_receipt.struct_size = sizeof(c_pause_receipt);
+  lingtu_nav_navigation_command_receipt c_pause_receipt{};
   sendAndReply(
       request_reader,
       ack_writer,
       [&]() {
         check(
-            lingtu_nav_client_pause_task_with_receipt_v1(
+            lingtu_nav_client_pause_task(
                 c_client,
                 c_goal_receipt.task_id,
                 "c-pause-001",
@@ -2044,16 +1979,13 @@ void runTest() {
           std::string(c_pause_receipt.request_id) == "c-pause-001",
       "C pause task receipt did not preserve task/request identity");
 
-  lingtu_nav_navigation_command_receipt_v1 c_resume_receipt{};
-  c_resume_receipt.abi_version =
-      LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  c_resume_receipt.struct_size = sizeof(c_resume_receipt);
+  lingtu_nav_navigation_command_receipt c_resume_receipt{};
   sendAndReply(
       request_reader,
       ack_writer,
       [&]() {
         check(
-            lingtu_nav_client_resume_task_with_receipt_v1(
+            lingtu_nav_client_resume_task(
                 c_client,
                 c_goal_receipt.task_id,
                 "c-resume-001",
@@ -2081,13 +2013,11 @@ void runTest() {
           std::string(c_resume_receipt.request_id) == "c-resume-001",
       "C resume task receipt did not preserve task/request identity");
 
-  lingtu_nav_navigation_command_receipt_v1 c_speed_receipt{};
-  c_speed_receipt.abi_version = LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  c_speed_receipt.struct_size = sizeof(c_speed_receipt);
+  lingtu_nav_navigation_command_receipt c_speed_receipt{};
   sendAndReply(
       request_reader, ack_writer,
       [&]() {
-        check(lingtu_nav_client_set_task_speed_limit_with_receipt_v1(
+        check(lingtu_nav_client_set_task_speed_limit(
                   c_client, c_goal_receipt.task_id, "c-speed-001", 0.4, 1000,
                   &c_speed_receipt) == 0,
               "C task speed call failed");
@@ -2102,16 +2032,13 @@ void runTest() {
             std::string(c_speed_receipt.request_id) == "c-speed-001",
         "C task speed receipt lost request identity");
 
-  lingtu_nav_navigation_command_receipt_v1 c_cancel_receipt{};
-  c_cancel_receipt.abi_version =
-      LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  c_cancel_receipt.struct_size = sizeof(c_cancel_receipt);
+  lingtu_nav_navigation_command_receipt c_cancel_receipt{};
   sendAndReply(
       request_reader,
       ack_writer,
       [&]() {
         check(
-            lingtu_nav_client_cancel_task_with_receipt_v1(
+            lingtu_nav_client_cancel_task(
                 c_client,
                 c_goal_receipt.task_id,
                 "c-cancel-001",
@@ -2130,15 +2057,13 @@ void runTest() {
           std::string(c_cancel_receipt.task_id) == c_goal_receipt.task_id,
       "C cancel task receipt did not target the original task");
 
-  lingtu_nav_navigation_command_receipt_v1 c_resume_autonomy_receipt{};
-  c_resume_autonomy_receipt.abi_version = LINGTU_NAV_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION;
-  c_resume_autonomy_receipt.struct_size = sizeof(c_resume_autonomy_receipt);
+  lingtu_nav_navigation_command_receipt c_resume_autonomy_receipt{};
   sendAndReply(
       request_reader, ack_writer,
       [&]() {
-        check(lingtu_nav_client_resume_autonomy_with_receipt_v1(c_client, "c-resume-autonomy-001",
-                                                                "operator_resume", 1000,
-                                                                &c_resume_autonomy_receipt) == 0,
+        check(lingtu_nav_client_resume_autonomy_with_receipt(c_client, "c-resume-autonomy-001",
+                                                             "operator_resume", 1000,
+                                                             &c_resume_autonomy_receipt) == 0,
               "C resume autonomy receipt call failed");
       },
       [&](const lingtu_dds_NavigationCommandRequest &request) {
@@ -2392,12 +2317,10 @@ void testNavigationGoalStatusReaderAndRetention() {
           retained_task_terminal->state == terminal->state &&
           retained_task_terminal->request_id == request_id,
       "retained task status does not match the latest event");
-  lingtu_nav_navigation_goal_status_v1 c_task_status{};
-  c_task_status.abi_version = LINGTU_NAV_NAVIGATION_GOAL_STATUS_ABI_VERSION;
-  c_task_status.struct_size = sizeof(c_task_status);
+  lingtu_nav_navigation_goal_status c_task_status{};
   bool c_terminal_status_found = false;
   for (int attempt = 0; attempt < 100 && !c_terminal_status_found; ++attempt) {
-    const int result = lingtu_nav_client_get_navigation_task_status_v1(
+    const int result = lingtu_nav_client_get_navigation_task_status(
         c_client, task_id.c_str(), &c_task_status);
     check(result >= 0, "C task status query failed");
     c_terminal_status_found = result == 1 && std::string(c_task_status.task_id) == task_id &&
@@ -2500,9 +2423,6 @@ void testNavigationPathTelemetry() {
 }
 
 void testPlanPreview() {
-  check(
-      (lingtu_nav_client_capabilities() & LINGTU_NAV_CLIENT_CAP_PLAN_PREVIEW) != 0U,
-      "plan preview client capability missing");
   const int domain_id = testDomain(TestDomainSlot::kPlanPreview);
   const dds_entity_t participant = checked(
       dds_create_participant(
@@ -2527,12 +2447,10 @@ void testPlanPreview() {
   lingtu_nav_client_handle client = lingtu_nav_client_create(domain_id);
   check(client != nullptr, "C plan preview client creation failed");
 
-  lingtu_nav_plan_result_v1 result{};
-  result.abi_version = LINGTU_NAV_PLAN_RESULT_ABI_VERSION;
-  result.struct_size = sizeof(result);
+  lingtu_nav_plan_result result{};
   int call_result = -1;
   std::thread caller([&]() {
-    call_result = lingtu_nav_client_preview_plan_v2(
+    call_result = lingtu_nav_client_preview_plan(
         client,
         "preview-001",
         4.0,
@@ -2587,7 +2505,7 @@ void testPlanPreview() {
           std::string(result.frame_id) == "map" &&
           std::string(result.planner) == "octoplanner3d" && result.elapsed_ms == 12.5,
       "plan preview result metadata was not preserved");
-  call_result = lingtu_nav_client_preview_plan_v2(
+  call_result = lingtu_nav_client_preview_plan(
       client,
       request_id.c_str(),
       4.0,
@@ -2604,7 +2522,7 @@ void testPlanPreview() {
               std::string::npos,
       "plan preview retry accepted a different request under the staged identity");
   std::vector<lingtu_nav_path_point> copied(result.point_count);
-  call_result = lingtu_nav_client_preview_plan_v2(
+  call_result = lingtu_nav_client_preview_plan(
       client,
       request_id.c_str(),
       4.0,
@@ -2625,10 +2543,6 @@ void testPlanPreview() {
 }
 
 void testSemanticViewQueryRoundtripAndTimeout() {
-  check(
-      (lingtu_nav_client_capabilities() &
-       LINGTU_NAV_CLIENT_CAP_SEMANTIC_VIEW_QUERY) != 0U,
-      "semantic view query client capability missing");
   const int domain_id = testDomain(TestDomainSlot::kSemanticViews);
   const dds_entity_t participant = checked(
       dds_create_participant(
@@ -2653,15 +2567,13 @@ void testSemanticViewQueryRoundtripAndTimeout() {
   lingtu_nav_client_handle client = lingtu_nav_client_create(domain_id);
   check(client != nullptr, "C semantic view client creation failed");
 
-  const lingtu_nav_semantic_camera_view_v1 history[] = {
+  const lingtu_nav_semantic_camera_view history[] = {
       {1.0, 2.0, 0.4, 4.0, 1.1},
   };
-  lingtu_nav_semantic_view_result_v1 result{};
-  result.abi_version = LINGTU_NAV_SEMANTIC_VIEW_ABI_VERSION;
-  result.struct_size = sizeof(result);
+  lingtu_nav_semantic_view_result result{};
   int call_result = -1;
   std::thread caller([&]() {
-    call_result = lingtu_nav_client_query_semantic_views_v1(
+    call_result = lingtu_nav_client_query_semantic_views(
         client,
         "nav-boot-7",
         "903room",
@@ -2732,14 +2644,12 @@ void testSemanticViewQueryRoundtripAndTimeout() {
           result.candidates[0].visible_cells == 17U,
       "semantic view result correlation or fixed C ABI copy failed");
 
-  lingtu_nav_semantic_view_result_v1 timeout_result{};
-  timeout_result.abi_version = LINGTU_NAV_SEMANTIC_VIEW_ABI_VERSION;
-  timeout_result.struct_size = sizeof(timeout_result);
+  lingtu_nav_semantic_view_result timeout_result{};
   int timeout_call_result = 0;
   std::string timeout_error;
   const auto timeout_started = std::chrono::steady_clock::now();
   std::thread timeout_caller([&]() {
-    timeout_call_result = lingtu_nav_client_query_semantic_views_v1(
+    timeout_call_result = lingtu_nav_client_query_semantic_views(
         client,
         "nav-boot-7",
         "903room",
@@ -2794,17 +2704,17 @@ void testMapSceneTelemetryAndCapacityGate() {
   lingtu_nav_client_handle client = lingtu_nav_client_create(domain_id);
   check(client != nullptr, "C MapScene client creation failed");
 
-  lingtu_nav_map_scene_header_v1 header{};
+  lingtu_nav_map_scene_header header{};
   int result = 0;
-  lingtu_nav_map_scene_health_v1 health{};
+  lingtu_nav_map_scene_health health{};
   for (int attempt = 0; attempt < 100; ++attempt) {
     writeMapRuntimeState(state_writer, 3U);
     writeMapScene(scene_writer, 3U);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    result = lingtu_nav_client_take_map_scene_v1(
+    result = lingtu_nav_client_take_map_scene(
         client, &header, nullptr);
     check(
-        lingtu_nav_client_read_map_scene_health_v1(client, &health) == 1,
+        lingtu_nav_client_read_map_scene_health(client, &health) == 1,
         "C MapScene health read failed");
     if (result == 2 && health.state_received != 0) {
       break;
@@ -2812,8 +2722,7 @@ void testMapSceneTelemetryAndCapacityGate() {
   }
   check(result == 2, "C MapScene probe did not retain a buffered sample");
   check(
-      header.abi_version == LINGTU_NAV_MAP_SCENE_ABI_VERSION &&
-          header.generation == 3U &&
+      header.generation == 3U &&
           header.live_point_count == 1U &&
           header.voxel_point_count == 1U &&
           header.accumulated_point_count == 2U,
@@ -2824,11 +2733,11 @@ void testMapSceneTelemetryAndCapacityGate() {
           health.state_scene_published_generation == 3U,
       "C MapScene health did not expose current mapd state evidence");
 
-  std::vector<lingtu_nav_map_scene_point_v1> live(
+  std::vector<lingtu_nav_map_scene_point> live(
       static_cast<std::size_t>(header.live_point_count));
-  std::vector<lingtu_nav_map_scene_point_v1> voxel(
+  std::vector<lingtu_nav_map_scene_point> voxel(
       static_cast<std::size_t>(header.voxel_point_count));
-  std::vector<lingtu_nav_map_scene_point_v1> accumulated(
+  std::vector<lingtu_nav_map_scene_point> accumulated(
       static_cast<std::size_t>(header.accumulated_point_count));
   std::vector<float> occupancy(header.occupancy.cell_count);
   std::vector<float> elevation(header.elevation.cell_count);
@@ -2837,9 +2746,7 @@ void testMapSceneTelemetryAndCapacityGate() {
   std::vector<float> ground_height(header.ground_height.cell_count);
   std::vector<float> ground_roughness(header.ground_roughness.cell_count);
   std::vector<float> ground_support(header.ground_support.cell_count);
-  lingtu_nav_map_scene_buffers_v1 buffers{};
-  buffers.abi_version = LINGTU_NAV_MAP_SCENE_ABI_VERSION;
-  buffers.struct_size = sizeof(buffers);
+  lingtu_nav_map_scene_buffers buffers{};
   buffers.live_points = live.data();
   buffers.live_point_capacity = live.size();
   buffers.voxel_points = voxel.data();
@@ -2860,7 +2767,7 @@ void testMapSceneTelemetryAndCapacityGate() {
   buffers.ground_roughness_cell_capacity = ground_roughness.size();
   buffers.ground_support_cells = ground_support.data();
   buffers.ground_support_cell_capacity = ground_support.size();
-  result = lingtu_nav_client_take_map_scene_v1(
+  result = lingtu_nav_client_take_map_scene(
       client, &header, &buffers);
   check(result == 1, "C MapScene buffered copy failed");
   check(
@@ -2875,7 +2782,7 @@ void testMapSceneTelemetryAndCapacityGate() {
     writeMapScene(scene_writer, 4U, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     check(
-        lingtu_nav_client_read_map_scene_health_v1(client, &health) == 1,
+        lingtu_nav_client_read_map_scene_health(client, &health) == 1,
         "C MapScene capacity health read failed");
     rejected = health.capacity_rejections > 0U;
   }
@@ -2883,7 +2790,7 @@ void testMapSceneTelemetryAndCapacityGate() {
   check(
       health.last_generation == 3U,
       "oversized MapScene advanced the accepted generation");
-  result = lingtu_nav_client_take_map_scene_v1(
+  result = lingtu_nav_client_take_map_scene(
       client, &header, nullptr);
   check(result == 0, "oversized MapScene leaked into the consumer queue");
 
@@ -3258,7 +3165,6 @@ void testJointStateTelemetry() {
   const auto writer = createWriter(participant, publisher, lingtu::message::kRobotJointStates, &lingtu_dds_JointState_desc);
   const auto client = lingtu_nav_client_create(domain_id);
   check(client != nullptr, "joint telemetry C client creation failed");
-  check((lingtu_nav_client_capabilities() & LINGTU_NAV_CLIENT_CAP_JOINT_STATE) != 0, "joint telemetry capability missing");
   std::array<std::string, 12> names;
   std::array<char *, 12> name_pointers{};
   std::array<double, 12> positions{}, velocities{}, efforts{};
@@ -3286,26 +3192,24 @@ void testJointStateTelemetry() {
     message.header.stamp.sec = static_cast<std::int32_t>(stamp);
     message.header.stamp.nanosec = static_cast<std::uint32_t>((stamp - message.header.stamp.sec) * 1e9);
   };
-  lingtu_nav_joint_state_v1 result{};
-  result.abi_version = LINGTU_NAV_JOINT_STATE_ABI_VERSION;
-  result.struct_size = sizeof(result);
+  lingtu_nav_joint_state result{};
   set_stamp(nowSeconds() - 0.25);
   const double original_stamp = stampSeconds(message.header.stamp);
   int received = 0;
   for (int attempt = 0; attempt < 100 && received == 0; ++attempt) {
     checked(dds_write(writer, &message), "joint test write");
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    received = lingtu_nav_client_take_joint_state_v1(client, &result);
+    received = lingtu_nav_client_take_joint_state(client, &result);
   }
   check(received == 1 && result.joint_count == 12, "joint telemetry did not cross DDS and C ABI");
   check(result.timestamp_s == original_stamp, "joint source timestamp was rebased");
   check(std::string(result.names[11]) == "RL_calf_joint", "joint names were reordered");
   check(result.position[11] == positions[11] && result.velocity[11] == velocities[11] && result.effort[11] == efforts[11], "joint vectors changed");
-  check(lingtu_nav_client_take_joint_state_v1(client, &result) == 0, "consumed joint sample repeated");
+  check(lingtu_nav_client_take_joint_state(client, &result) == 0, "consumed joint sample repeated");
   const auto rejected = [&]() {
     checked(dds_write(writer, &message), "invalid joint test write");
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
-    check(lingtu_nav_client_take_joint_state_v1(client, &result) == 0, "invalid/stale joint sample was accepted");
+    check(lingtu_nav_client_take_joint_state(client, &result) == 0, "invalid/stale joint sample was accepted");
   };
   set_stamp(nowSeconds() - 3.0);
   rejected();
@@ -3326,8 +3230,8 @@ void testJointStateTelemetry() {
   positions[0] = 2.0;
   checked(dds_write(writer, &message), "joint test latest write");
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
-  check(lingtu_nav_client_take_joint_state_v1(client, &result) == 1 && result.position[0] == 2.0, "joint pending queue did not keep newest sample");
-  check(lingtu_nav_client_take_joint_state_v1(client, &result) == 0, "joint older pending sample leaked through");
+  check(lingtu_nav_client_take_joint_state(client, &result) == 1 && result.position[0] == 2.0, "joint pending queue did not keep newest sample");
+  check(lingtu_nav_client_take_joint_state(client, &result) == 0, "joint older pending sample leaked through");
   lingtu_nav_client_destroy(client);
   dds_delete(participant);
 }
@@ -3367,10 +3271,8 @@ void testOperatorMotionStatusReader() {
                                     &lingtu_dds_OperatorMotionStatus_desc);
   try {
     check(!client.latestOperatorMotionStatus(), "status must be unknown before publication");
-    lingtu_nav_operator_motion_status_v1 output{};
-    output.abi_version = LINGTU_NAV_OPERATOR_MOTION_STATUS_ABI_VERSION;
-    output.struct_size = sizeof(output);
-    check(lingtu_nav_client_read_operator_motion_status_v1(handle, 250, &output) == 0,
+    lingtu_nav_operator_motion_status output{};
+    check(lingtu_nav_client_read_operator_motion_status(handle, 250, &output) == 0,
           "C status must be unknown before publication");
     lingtu_dds_OperatorMotionStatus sample{};
     sample.header.frame_id = const_cast<char *>("map");
@@ -3401,7 +3303,7 @@ void testOperatorMotionStatusReader() {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
       const auto state = client.latestOperatorMotionStatus();
       received = state && state->fresh && state->has_active_authority &&
-          lingtu_nav_client_read_operator_motion_status_v1(handle, 250, &output) == 1 && output.fresh;
+          lingtu_nav_client_read_operator_motion_status(handle, 250, &output) == 1 && output.fresh;
     }
     check(received, "fresh authority status was not received");
     check(output.active_source_epoch == 17 && std::string(output.active_source_id) == "sdk:status-test",
@@ -3409,7 +3311,7 @@ void testOperatorMotionStatusReader() {
     check(output.final_output_sequence == 400 && output.holding, "native status evidence was altered");
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     check(!client.latestOperatorMotionStatus(30)->fresh, "quiet status must expire by receipt age");
-    check(lingtu_nav_client_read_operator_motion_status_v1(handle, 30, &output) == 1 && !output.fresh,
+    check(lingtu_nav_client_read_operator_motion_status(handle, 30, &output) == 1 && !output.fresh,
           "C ABI must retain stale evidence with fresh=false");
     sample.has_active_authority = false;
     sample.active_source_id = const_cast<char *>("");
@@ -3443,10 +3345,8 @@ void testExternalDdsBridge() {
   const auto handle = lingtu_nav_client_create(domain);
   check(handle != nullptr, "external C client was not created");
   try {
-    lingtu_nav_external_state_v1 state{};
-    state.abi_version = 1;
-    state.struct_size = sizeof(state);
-    check(lingtu_nav_client_external_status_v1(handle, &state) == 0, "missing source must be unknown");
+    lingtu_nav_external_state state{};
+    check(lingtu_nav_client_external_status(handle, &state) == 0, "missing source must be unknown");
     lingtu_dds_ExternalControlState sample{};
     sample.session_id = const_cast<char *>("session-1");
     sample.selected = true;
@@ -3463,29 +3363,29 @@ void testExternalDdsBridge() {
       sample.header.stamp.nanosec = static_cast<std::uint32_t>((now - sample.header.stamp.sec) * 1e9);
       checked(dds_write(writer, &sample), "external state write");
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      (void)lingtu_nav_client_external_status_v1(handle, &state);
+      (void)lingtu_nav_client_external_status(handle, &state);
     }
     check(state.fresh && state.selected && state.input_window == 9001 && state.joint_count == 16 &&
         state.last_sequence == 5 && std::string(state.session_id) == "session-1" &&
         state.motor_disable_confirmed,
         "external state must preserve robot window and accepted sequence");
-    lingtu_nav_external_joint_v1 joints[16]{};
+    lingtu_nav_external_joint joints[16]{};
     for (int attempt = 0; attempt < 200 &&
         dds_get_matched_publications(reader, nullptr, 0) != 1; ++attempt) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     joints[0].q = 0.25;
     joints[15].tau = 1.75;
-    check(lingtu_nav_client_external_frame_v1(handle, "session-1", 7, 8999, joints, 16) == 0,
+    check(lingtu_nav_client_external_frame(handle, "session-1", 7, 8999, joints, 16) == 0,
         "external frame C call failed");
     auto *frame = takeOne<lingtu_dds_ExternalCommand>(reader, 2000);
     check(std::string(frame->session_id) == "session-1" && frame->frame_sequence == 7 &&
         frame->input_window == 8999 && frame->joints[0].q == 0.25 && frame->joints[15].tau == 1.75,
         "frame must carry its original window even after a newer status window arrives");
     returnLoan(reader, frame);
-    check(lingtu_nav_client_external_frame_v1(handle, "session-1", 8, 9001, joints, 15) == -1,
+    check(lingtu_nav_client_external_frame(handle, "session-1", 8, 9001, joints, 15) == -1,
         "partial joint frames must be rejected");
-    check(lingtu_nav_client_external_heartbeat_v1(handle, "session-1") == 0,
+    check(lingtu_nav_client_external_heartbeat(handle, "session-1") == 0,
         "external heartbeat C call failed");
     auto *heartbeat = takeOne<lingtu_dds_ExternalCommand>(reader, 2000);
     check(heartbeat->heartbeat && std::string(heartbeat->session_id) == "session-1",
@@ -3554,54 +3454,6 @@ int main(int argc, char **argv) {
     check(
         lingtu_nav_client_abi_version() == LINGTU_NAV_CLIENT_ABI_VERSION,
         "navigation client ABI version mismatch");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_NAVIGATION) != 0U,
-        "navigation client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_INSPECTION) != 0U,
-        "inspection client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_EXPLORATION) != 0U,
-        "exploration client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_DIRECTED_EXPLORATION) != 0U,
-        "directed exploration client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_GOAL_STATUS) != 0U,
-        "goal status client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_PATH_TELEMETRY) != 0U,
-        "path telemetry client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_MAP_SCENE) != 0U,
-        "map scene client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_OPERATOR_MOTION_RECEIPT) != 0U,
-        "operator motion receipt client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_NAVIGATION_COMMAND_RECEIPT) != 0U,
-        "navigation command receipt client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_NAVIGATION_TASK_STATUS) != 0U,
-        "navigation task status client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_SEMANTIC_VIEW_QUERY) != 0U,
-        "semantic view query client capability missing");
-    check(
-        (lingtu_nav_client_capabilities() &
-         LINGTU_NAV_CLIENT_CAP_EXPLORATION_RUN_EVENTS) != 0U,
-        "exploration run event client capability missing");
     testDdsDomainPortContract();
     runTest();
     testNavigationGoalStatusReaderAndRetention();

@@ -10,7 +10,7 @@
 namespace nav_kernel::local::scan::detail {
 
 inline std::vector<Eigen::Vector3d> adaptReferencePath(
-    const LocalRouteView &route, double bodyHeightM) {
+    const LocalRouteView &route, double bodyHeightM = 0.0) {
   std::vector<Eigen::Vector3d> reference;
   reference.reserve(static_cast<std::size_t>(route.count));
   for (int index = 0; index < route.count; ++index) {

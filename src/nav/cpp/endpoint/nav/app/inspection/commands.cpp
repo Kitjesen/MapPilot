@@ -60,9 +60,9 @@ InspectionCommandCoordinator::handle(const InspectionCommandRequest &request) {
         reason = "inspection_pause_not_allowed";
         break;
       }
-      const InspectionStopBarrierResult stop = actions_.stop_and_commit(
+      const InspectionStopResult stop = actions_.stop_and_commit(
           "inspection_pause_requested", [this]() { return executor_.CommitPause(actions_.now_s()); });
-      if (!stop.confirmed && !stop.pending) {
+      if (!stop.confirmed) {
         executor_.MarkStopConfirmationFailed(stop.reason, actions_.now_s());
       }
       accepted = true;
@@ -96,9 +96,9 @@ InspectionCommandCoordinator::handle(const InspectionCommandRequest &request) {
         reason = "inspection_cancel_not_allowed";
         break;
       }
-      const InspectionStopBarrierResult stop = actions_.stop_and_commit(
+      const InspectionStopResult stop = actions_.stop_and_commit(
           "inspection_cancel_requested", [this]() { return executor_.CommitCancel(actions_.now_s()); });
-      if (!stop.confirmed && !stop.pending) {
+      if (!stop.confirmed) {
         executor_.MarkStopConfirmationFailed(stop.reason, actions_.now_s());
       }
       accepted = true;

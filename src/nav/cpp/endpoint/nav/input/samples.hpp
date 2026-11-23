@@ -1,13 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "input/frame.hpp"
-#include "nav_kernel/types.hpp"
+#include "planning/local/planner.hpp"
 #include "app/rolling/contract.hpp"
 #include "safety/command.hpp"
 
@@ -153,5 +155,54 @@ struct SensorBatch {
   std::optional<InputSample<LocalCollisionMap>> local_collision;
   std::optional<std::string> localization_health;
 };
+
+// Preserve every queued sample while letting latest-value inputs coalesce.
+inline void mergeSensorBatch(SensorBatch &accumulated, SensorBatch incoming) {
+  accumulated.receive_steady_s = incoming.receive_steady_s;
+  accumulated.receive_wall_s = incoming.receive_wall_s;
+
+  if (incoming.simulation_time_s) {
+    accumulated.simulation_time_s = incoming.simulation_time_s;
+  }
+
+  const auto append = [](auto &destination, auto &source) {
+    destination.insert(destination.end(), std::make_move_iterator(source.begin()),
+                       std::make_move_iterator(source.end()));
+  };
+  append(accumulated.transforms, incoming.transforms);
+  append(accumulated.odometry, incoming.odometry);
+  append(accumulated.clears, incoming.clears);
+
+  if (incoming.driver_control) {
+    accumulated.driver_control = std::move(incoming.driver_control);
+  }
+  if (incoming.motion_profile) {
+    accumulated.motion_profile = std::move(incoming.motion_profile);
+  }
+  if (incoming.exploration_grid) {
+    accumulated.exploration_grid = std::move(incoming.exploration_grid);
+  }
+  if (incoming.obstacles) {
+    accumulated.obstacles = std::move(incoming.obstacles);
+  }
+  if (incoming.terrain) {
+    accumulated.terrain = std::move(incoming.terrain);
+  }
+  if (incoming.terrain_extended) {
+    accumulated.terrain_extended = std::move(incoming.terrain_extended);
+  }
+  if (incoming.traversability) {
+    accumulated.traversability = std::move(incoming.traversability);
+  }
+  if (incoming.local_traversability) {
+    accumulated.local_traversability = std::move(incoming.local_traversability);
+  }
+  if (incoming.local_collision) {
+    accumulated.local_collision = std::move(incoming.local_collision);
+  }
+  if (incoming.localization_health) {
+    accumulated.localization_health = std::move(incoming.localization_health);
+  }
+}
 
 }  // namespace lingtu::nav::endpoint

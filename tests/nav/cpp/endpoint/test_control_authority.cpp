@@ -113,30 +113,28 @@ void testStopTimeoutAndResume() {
   using namespace lingtu::nav::endpoint;
   ControlAuthority authority;
   authority.activatePath();
-  auto evidence = StopConfirmationState::TimedOut;
+  bool zero_ok = false;
   MotionStopActions actions;
   actions.hold = [&](const std::string &reason) { authority.hold(reason); };
   actions.stop_control = [&] { authority.stop(); };
   actions.cancel_inspection = [](const std::string &) {};
   actions.rolling_segment_active = [] { return false; };
-  actions.clear_motion_outputs = [](const std::string &) { return true; };
+  actions.clear_motion_outputs = [&](const std::string &) { return zero_ok; };
   actions.suspend_motion_outputs = actions.clear_motion_outputs;
-  actions.last_output_sequence = [] { return 1U; };
-  actions.confirm_zero = [&](auto, auto) { return evidence; };
   actions.resume_control = [&] { return authority.resume(); };
   double resumed_at = 0.0;
   actions.set_autonomy_request_not_before = [&](double value) { resumed_at = value; };
-  MotionStopBarrier stop(true, std::move(actions));
-  const auto failed = stop.stopWithoutTerminalCommit();
+  MotionStop stop(true, std::move(actions));
+  const auto failed = stop.stopWithoutCommit();
   require(!failed.accepted && authority.held() && !authority.operatorHeld(),
-          "an actual stop timeout must hold motion without inventing an operator");
+          "zero publish failure must hold motion without inventing an operator");
   require(authority.holdReason() == failed.reason && !authority.activatePath(),
           "stop failure must preserve its reason and block another route");
   require(!stop.resumeAutonomy({{}, authority.held(), 2.0}).accepted && authority.held(),
-          "unconfirmed resume must keep the hold");
-  evidence = StopConfirmationState::Confirmed;
+          "failed resume must keep the hold");
+  zero_ok = true;
   require(stop.resumeAutonomy({{}, authority.held(), 3.0}).accepted && !authority.held(),
-          "confirmed resume must clear the hold");
+          "resumed zero publish must clear the hold");
   require(resumed_at == 3.0 && !authority.pathActive() && !authority.teleopRequest(),
           "resume must require fresh commands instead of replaying old motion");
 }

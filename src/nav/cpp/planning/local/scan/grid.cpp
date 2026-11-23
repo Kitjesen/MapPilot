@@ -6,15 +6,52 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include "collision/body.hpp"
-#include "collision/query.hpp"
+#include "collision/terrain.hpp"
 #include "planning/local/grid_axis.hpp"
 
 namespace nav_kernel::local::scan {
 namespace {
 constexpr double bodySweepSpacingM = .01;
+
+inline unsigned countTrailingZeros64(std::uint64_t value) noexcept {
+#if defined(_MSC_VER) && defined(_M_X64)
+  unsigned long index = 0;
+  _BitScanForward64(&index, value);
+  return static_cast<unsigned>(index);
+#elif defined(__GNUC__) || defined(__clang__)
+  return static_cast<unsigned>(__builtin_ctzll(value));
+#else
+  unsigned count = 0;
+  while ((value & 1U) == 0U) {
+    value >>= 1U;
+    ++count;
+  }
+  return count;
+#endif
+}
+
+inline std::uint64_t loadLe64(const std::uint8_t *ptr) noexcept {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+  std::uint64_t value = 0;
+  for (unsigned i = 0; i < 8U; ++i) {
+    value |= static_cast<std::uint64_t>(ptr[i]) << (8U * i);
+  }
+  return value;
+#else
+  std::uint64_t value = 0;
+  std::memcpy(&value, ptr, sizeof(value));
+  return value;
+#endif
+}
 
 double pointSegmentSquared(const Vec3 &p, const Vec3 &a, const Vec3 &b) {
   const double dx = b.x-a.x, dy = b.y-a.y;
@@ -40,14 +77,24 @@ double segmentSquared(const Vec3 &a, const Vec3 &b, const Vec3 &c, const Vec3 &d
 
 Grid::Grid(const LocalPlannerParams &params, const LocalPlanRequest &input)
     : checkObstacle_(params.checkObstacle || input.body != nullptr || input.observedBody != nullptr),
+      allowBoundaryDeparture_(!input.intent() || !input.intent()->operatorTurning),
       configuredResolution_(params.scan.voxelResolution),
       cylinderOffset_(std::max(0.0, params.scan.cylinderOffset)),
       cylinderRadius_(std::max(0.0, params.scan.cylinderRadius)),
       clearanceBelow_(std::max(0.0, params.scan.bodyClearanceBelow)),
       clearanceAbove_(std::max(0.0, params.scan.bodyClearanceAbove)),
+      headingAlignThresholdRad_(std::max(0.0, params.scan.headingErrorThresholdRad)),
+      maxDepartureYawRateRadS_(
+          params.scan.maxYawRateRadS > 0.0 ? std::min(1.0, params.scan.maxYawRateRadS) : 1.0),
       robotYaw_(input.robot.pose.yaw),
       robotPosition_(input.robot.pose.position),
       collision_(input.environment.collision),
+      gridFromPlanningCos_(std::isfinite(input.environment.collision.gridFromPlanningYaw)
+                               ? std::cos(input.environment.collision.gridFromPlanningYaw)
+                               : 1.0),
+      gridFromPlanningSin_(std::isfinite(input.environment.collision.gridFromPlanningYaw)
+                               ? std::sin(input.environment.collision.gridFromPlanningYaw)
+                               : 0.0),
       body_(input.observedBody ? input.observedBody : input.body),
       no_go_regions_(input.environment.no_go_regions) {
   if (input.observedBody && !input.body) {
@@ -57,6 +104,9 @@ Grid::Grid(const LocalPlannerParams &params, const LocalPlanRequest &input)
   if (body_ && (body_->parts.empty() || !std::isfinite(robotYaw_))) {
     reason_ = "body_model_invalid";
     return;
+  }
+  if (body_) {
+    bodySweepRadius_ = lingtu::nav::collision::sweepRadius(*body_);
   }
   // Assisted translation preserves body heading instead of following the
   // spline tangent. Collision queries must use the same footprint.
@@ -205,8 +255,8 @@ bool Grid::obstacleFree(const Vec3 &center, double yaw) const noexcept {
 bool Grid::noGoPose(const Vec3 &center, double yaw, double padding) const noexcept {
   if (!no_go_regions_ || no_go_regions_->empty()) return false;
   namespace c = lingtu::nav::collision;
-  const double cosine = std::cos(collision_.gridFromPlanningYaw);
-  const double sine = std::sin(collision_.gridFromPlanningYaw);
+  const double cosine = gridFromPlanningCos_;
+  const double sine = gridFromPlanningSin_;
   const c::Pose pose{{collision_.gridFromPlanningTranslation.x + cosine*center.x - sine*center.y,
                       collision_.gridFromPlanningTranslation.y + sine*center.x + cosine*center.y,
                       collision_.gridFromPlanningTranslation.z + center.z},
@@ -242,7 +292,7 @@ bool Grid::noGoSweep(const Vec3 &start, double startYaw,
   if (!no_go_regions_ || no_go_regions_->empty()) return false;
   if (noGoPose(start, startYaw) || noGoPose(end, endYaw)) return true;
   const double angle = normalizeAngle(endYaw-startYaw);
-  const double travel = body_ ? lingtu::nav::collision::sweepBound(*body_,
+  const double travel = body_ ? lingtu::nav::collision::sweepBound(bodySweepRadius_,
       {{start.x,start.y,start.z}, startYaw}, {{end.x,end.y,end.z},endYaw})
       : std::sqrt(std::pow(end.x-start.x,2)+std::pow(end.y-start.y,2)+std::pow(end.z-start.z,2))
           + cylinderOffset_*std::abs(angle);
@@ -391,7 +441,7 @@ bool Grid::bodyPredictionIntersects(const Vec3 &start, double startYaw,
       from.position.y -= first.y;
       to.position.x -= last.x;
       to.position.y -= last.y;
-      const double distance = c::sweepBound(*body_, from, to);
+      const double distance = c::sweepBound(bodySweepRadius_, from, to);
       const double spacing = std::min(.01, .25 * resolution());
       const int samples = std::max(1, static_cast<int>(std::ceil(distance / spacing)));
       const double padding = distance / (2.0 * samples);
@@ -443,7 +493,8 @@ int Grid::trajectoryOccupancy(const Vec3 &start, const Vec3 &velocity,
                                const Vec3 &end, const Vec3 &endVelocity,
                                double startAheadS, double endAheadS,
                                bool checkPredictions,
-                               std::optional<double> *previousHeading) const noexcept {
+                               std::optional<double> *previousHeading,
+                               ClearanceDeparture *departure) const noexcept {
   if (!valid() || !std::isfinite(startAheadS) || !std::isfinite(endAheadS) ||
       startAheadS < 0.0 || endAheadS < startAheadS) return -1;
   const auto heading = [&](const Vec3 &v, double previousYaw) {
@@ -465,7 +516,30 @@ int Grid::trajectoryOccupancy(const Vec3 &start, const Vec3 &velocity,
   if (previousHeading) *previousHeading = endYaw;
   if (checkObstacle_ && checkPredictions &&
       timedPredictionIntersects(start, startYaw, end, endYaw, startAheadS, endAheadS)) return 1;
-  return measuredSegmentOccupancy(start, startYaw, end, endYaw, false);
+  const int state = measuredSegmentOccupancy(start, startYaw, end, endYaw, false);
+  if (departure == nullptr) return state;
+  return applyClearanceDeparture(
+      state, *departure, start, startYaw, end, endYaw,
+      startAheadS, endAheadS, checkPredictions);
+}
+
+bool Grid::trajectoryPredictionIntersects(
+    const Vec3 &start, const Vec3 &velocity,
+    const Vec3 &end, const Vec3 &endVelocity,
+    double startAheadS, double endAheadS,
+    std::optional<double> *previousHeading) const noexcept {
+  if (!valid() || !checkObstacle_ || predictions_.empty() ||
+      !std::isfinite(startAheadS) || !std::isfinite(endAheadS) ||
+      startAheadS < 0.0 || endAheadS < startAheadS) return false;
+  const auto heading = [&](const Vec3 &v, double previousYaw) {
+    return std::hypot(v.x, v.y) <= 0.03 ? previousYaw : std::atan2(v.y, v.x);
+  };
+  const double knownYaw = previousHeading ? previousHeading->value_or(robotYaw_) : robotYaw_;
+  const double startYaw = startAheadS <= 1e-9 && atRobotPosition(start)
+                              ? robotYaw_ : heading(velocity, knownYaw);
+  const double endYaw = heading(endVelocity, startYaw);
+  if (previousHeading) *previousHeading = bodyHeadings_.empty() ? endYaw : bodyHeadings_.back();
+  return timedPredictionIntersects(start, startYaw, end, endYaw, startAheadS, endAheadS);
 }
 
 int Grid::measuredSegmentOccupancy(const Vec3 &start, double startYaw,
@@ -484,8 +558,8 @@ int Grid::measuredSegmentOccupancy(const Vec3 &start, double startYaw,
     }
     return bodySweepOccupancy(start, startYaw, end, endYaw);
   }
-  const double c = std::cos(collision_.gridFromPlanningYaw);
-  const double s = std::sin(collision_.gridFromPlanningYaw);
+  const double c = gridFromPlanningCos_;
+  const double s = gridFromPlanningSin_;
   const auto toGrid = [&](const Vec3 &point) {
     return Vec3{
         collision_.gridFromPlanningTranslation.x + c * point.x - s * point.y,
@@ -525,13 +599,14 @@ int Grid::measuredSegmentOccupancy(const Vec3 &start, double startYaw,
 
 int Grid::bodyPoseOccupancy(const Vec3 &center, double yaw,
                              double extraMargin,
-                             std::vector<std::size_t> *occupiedCells) const noexcept {
+                             std::vector<std::size_t> *occupiedCells,
+                             PartSurfaceCache *partSurfaceCache) const noexcept {
   namespace c = lingtu::nav::collision;
   if (!valid() || !body_ || !std::isfinite(center.x) || !std::isfinite(center.y) ||
       !std::isfinite(center.z) || !std::isfinite(yaw)) return -1;
   if (noGoPose(center, yaw, extraMargin)) return 1;
-  const double cosine = std::cos(collision_.gridFromPlanningYaw);
-  const double sine = std::sin(collision_.gridFromPlanningYaw);
+  const double cosine = gridFromPlanningCos_;
+  const double sine = gridFromPlanningSin_;
   const c::Pose pose{{collision_.gridFromPlanningTranslation.x + cosine * center.x - sine * center.y,
                       collision_.gridFromPlanningTranslation.y + sine * center.x + cosine * center.y,
                       collision_.gridFromPlanningTranslation.z + center.z},
@@ -542,9 +617,13 @@ int Grid::bodyPoseOccupancy(const Vec3 &center, double yaw,
     return (bits[index / 8U] & static_cast<std::uint8_t>(1U << (index % 8U))) != 0U;
   };
   const double groundHeight = c::nominalGroundHeight(*body_, pose);
-  for (const auto &part : body_->parts) {
-    c::PartQuery query(part, pose, margin, body_->horizontal_margin_m, groundHeight);
-    const auto &bounds = query.geometry.bounds;
+  const c::Terrain *terrain = collision_.terrain.get();
+  const bool hasExcluded = !excludedCells_.empty();
+  for (std::size_t partIdx = 0; partIdx < body_->parts.size(); ++partIdx) {
+    const auto &part = body_->parts[partIdx];
+    const c::PreparedPart geometry =
+        c::preparePart(part, pose, margin, body_->horizontal_margin_m);
+    const auto &bounds = geometry.bounds;
     const c::Vec3 minimum{bounds.center.x - bounds.half_size.x,
                            bounds.center.y - bounds.half_size.y,
                            bounds.center.z - bounds.half_size.z};
@@ -565,6 +644,25 @@ int Grid::bodyPoseOccupancy(const Vec3 &center, double yaw,
     const int x1 = index(maximum.x + contact, collision_.aabbMin.x);
     const int y1 = index(maximum.y + contact, collision_.aabbMin.y);
     const int z1 = index(maximum.z + contact, collision_.aabbMin.z);
+    bool fittedSurface = false;
+    std::optional<c::TerrainSurface> surface;
+    const c::TerrainSurface *cachedSurface =
+        (terrain && partSurfaceCache && partIdx < partSurfaceCache->size() &&
+         (*partSurfaceCache)[partIdx].has_value())
+            ? &(*(*partSurfaceCache)[partIdx])
+            : nullptr;
+    if (cachedSurface) {
+      const auto &prim = geometry.primitive_bounds;
+      const auto &patch = cachedSurface->observed_bounds;
+      const double expected =
+          part.support_contact ? (prim.center.z - prim.half_size.z) : groundHeight;
+      if (std::abs(prim.center.x - patch.center.x) > patch.half_size.x ||
+          std::abs(prim.center.y - patch.center.y) > patch.half_size.y ||
+          std::abs(cachedSurface->heightAt(prim.center.x, prim.center.y) - expected) >
+              resolution + 0.03) {
+        cachedSurface = nullptr;
+      }
+    }
     for (int z = z0; z <= z1; ++z) for (int y = y0; y <= y1; ++y)
       for (int x = x0; x <= x1; ++x) {
         if (x < 0 || x >= collision_.sizeX || y < 0 || y >= collision_.sizeY ||
@@ -574,11 +672,36 @@ int Grid::bodyPoseOccupancy(const Vec3 &center, double yaw,
         const bool occupied = bit(*collision_.measuredOccupiedStorage, linear);
         // Live local queries test measured obstacles; unknown evidence stays unchanged.
         if (!occupied) continue;
+        if (hasExcluded &&
+            std::binary_search(excludedCells_.begin(), excludedCells_.end(), linear)) {
+          continue;
+        }
         const c::Aabb cell{{collision_.aabbMin.x + (x + .5) * resolution,
                             collision_.aabbMin.y + (y + .5) * resolution,
                             collision_.aabbMin.z + (z + .5) * resolution},
                            {resolution * .5, resolution * .5, resolution * .5}};
-        if (!query.collides(cell, collision_.terrain.get())) continue;
+        if (!c::intersects(geometry, cell) || c::allowsGroundContact(geometry, cell)) continue;
+        if (terrain) {
+          if (terrain->hitBoundsClear(geometry, cell)) continue;
+          if (cachedSurface &&
+              c::terrainCellClear(*terrain, part, pose, margin, cell, *cachedSurface,
+                                  body_->horizontal_margin_m)) {
+            continue;
+          }
+          if (!fittedSurface) {
+            cachedSurface = nullptr;
+            surface = c::partTerrainSurface(terrain, part, pose, groundHeight, resolution,
+                                            margin, body_->horizontal_margin_m);
+            fittedSurface = true;
+            if (partSurfaceCache && partIdx < partSurfaceCache->size() && surface) {
+              (*partSurfaceCache)[partIdx] = surface;
+            }
+          }
+          if (surface && c::terrainCellClear(*terrain, part, pose, margin, cell, *surface,
+                                             body_->horizontal_margin_m)) {
+            continue;
+          }
+        }
         if (!occupiedCells) return 1;
         occupiedCells->push_back(linear);
       }
@@ -594,10 +717,16 @@ int Grid::bodySweepOccupancy(const Vec3 &start, double startYaw,
       !std::isfinite(end.x) || !std::isfinite(end.y) || !std::isfinite(end.z)) return -1;
   const c::Pose from{{start.x, start.y, start.z}, startYaw};
   const c::Pose to{{end.x, end.y, end.z}, endYaw};
-  const double distance = c::sweepBound(*body_, from, to);
-  const int startState = bodyPoseOccupancy(start, startYaw);
+  const double distance = c::sweepBound(bodySweepRadius_, from, to);
+  PartSurfaceCache surfaceCache;
+  PartSurfaceCache *cachePtr = nullptr;
+  if (collision_.terrain) {
+    surfaceCache.resize(body_->parts.size());
+    cachePtr = &surfaceCache;
+  }
+  const int startState = bodyPoseOccupancy(start, startYaw, 0.0, nullptr, cachePtr);
   if (startState != 0 || distance <= 1e-12) return startState;
-  const int endState = bodyPoseOccupancy(end, endYaw);
+  const int endState = bodyPoseOccupancy(end, endYaw, 0.0, nullptr, cachePtr);
   if (endState != 0) return endState;
   const double spacing = std::min(bodySweepSpacingM, .25 * collision_.resolution);
   const int samples = std::max(1, static_cast<int>(std::ceil(distance / spacing)));
@@ -610,7 +739,7 @@ int Grid::bodySweepOccupancy(const Vec3 &start, double startYaw,
     const int state = bodyPoseOccupancy({start.x + t * (end.x - start.x),
                                         start.y + t * (end.y - start.y),
                                         start.z + t * (end.z - start.z)},
-                                       startYaw + t * yawDelta, padding);
+                                       startYaw + t * yawDelta, padding, nullptr, cachePtr);
     if (state != 0) return state;
   }
   return 0;
@@ -619,6 +748,20 @@ int Grid::bodySweepOccupancy(const Vec3 &start, double startYaw,
 int Grid::brakingOccupancy(const Pose &body, const Twist &command,
                            double reactionS, double linearDeceleration,
                            double yawDeceleration) const noexcept {
+  PartSurfaceCache surfaceCache;
+  PartSurfaceCache *cachePtr = nullptr;
+  if (body_ && collision_.terrain) {
+    surfaceCache.resize(body_->parts.size());
+    cachePtr = &surfaceCache;
+  }
+  return brakingOccupancyCached(body, command, reactionS, linearDeceleration, yawDeceleration,
+                                cachePtr);
+}
+
+int Grid::brakingOccupancyCached(const Pose &body, const Twist &command,
+                                 double reactionS, double linearDeceleration,
+                                 double yawDeceleration,
+                                 PartSurfaceCache *partSurfaceCache) const noexcept {
   if (!std::isfinite(command.vx) || !std::isfinite(command.vy) ||
       !std::isfinite(command.wz) || !std::isfinite(body.yaw) ||
       !std::isfinite(reactionS) || reactionS < 0.0 ||
@@ -626,7 +769,7 @@ int Grid::brakingOccupancy(const Pose &body, const Twist &command,
       !std::isfinite(yawDeceleration) || yawDeceleration <= 0.0 || !valid()) return -1;
   const double speed = std::hypot(command.vx, command.vy);
   if (body_ && speed == 0.0 && command.wz == 0.0 && predictions_.empty())
-    return bodyPoseOccupancy(body.position, body.yaw);
+    return bodyPoseOccupancy(body.position, body.yaw, 0.0, nullptr, partSurfaceCache);
   const double stopTime = std::max(speed / linearDeceleration,
                                     std::abs(command.wz) / yawDeceleration);
   // A linearly decreasing twist follows the same arc as a constant twist
@@ -636,10 +779,11 @@ int Grid::brakingOccupancy(const Pose &body, const Twist &command,
   const double sweptLength = (speed + cylinderOffset_ * std::abs(command.wz)) * effectiveDuration;
   std::optional<lingtu::nav::collision::TerrainSurface> brakingSurface;
   Vec3 bodyInGrid{};
+  double brakingOriginHeight = 0.0;
   if (body_ && collision_.terrain) {
     namespace c = lingtu::nav::collision;
-    const double cosine=std::cos(collision_.gridFromPlanningYaw);
-    const double sine=std::sin(collision_.gridFromPlanningYaw);
+    const double cosine = gridFromPlanningCos_;
+    const double sine = gridFromPlanningSin_;
     bodyInGrid={collision_.gridFromPlanningTranslation.x+cosine*body.position.x-sine*body.position.y,
                 collision_.gridFromPlanningTranslation.y+sine*body.position.x+cosine*body.position.y,
                 collision_.gridFromPlanningTranslation.z+body.position.z};
@@ -648,11 +792,13 @@ int Grid::brakingOccupancy(const Pose &body, const Twist &command,
     brakingSurface=collision_.terrain->surface(
         {bodyInGrid.x,bodyInGrid.y,c::nominalGroundHeight(*body_,current)},
         resolution()+.03,2*resolution());
+    if (brakingSurface) {
+      brakingOriginHeight = brakingSurface->heightAt(bodyInGrid.x, bodyInGrid.y);
+    }
   }
   double bodyPointSpeed = 0.0;
   if (body_) {
-    namespace c = lingtu::nav::collision;
-    const double radius = c::sweepBound(*body_, {{},0.0}, {{},1.0});
+    const double radius = bodySweepRadius_;
     const double slope = brakingSurface ?
         std::hypot(brakingSurface->normal.x,brakingSurface->normal.y)/brakingSurface->normal.z : 0;
     bodyPointSpeed = speed*std::hypot(1.,slope) + radius * std::abs(command.wz);
@@ -668,6 +814,8 @@ int Grid::brakingOccupancy(const Pose &body, const Twist &command,
   const int samples = std::max(1, static_cast<int>(std::ceil(
       std::max({samplingDistance / samplingSpacing, std::abs(command.wz) * effectiveDuration / 0.05,
                 spatialSampling ? 0.0 : duration / 0.01}))));
+  const double bodyCos = std::cos(body.yaw);
+  const double bodySin = std::sin(body.yaw);
   const auto poseAt = [&](double time) {
     const double angle = command.wz * time;
     double x = command.vx * time;
@@ -676,28 +824,28 @@ int Grid::brakingOccupancy(const Pose &body, const Twist &command,
       x = (command.vx * std::sin(angle) + command.vy * (std::cos(angle) - 1.0)) / command.wz;
       y = (command.vx * (1.0 - std::cos(angle)) + command.vy * std::sin(angle)) / command.wz;
     }
-    Pose predicted{{body.position.x + std::cos(body.yaw) * x - std::sin(body.yaw) * y,
-                     body.position.y + std::sin(body.yaw) * x + std::cos(body.yaw) * y,
+    Pose predicted{{body.position.x + bodyCos * x - bodySin * y,
+                     body.position.y + bodySin * x + bodyCos * y,
                      body.position.z}, body.yaw + angle};
     if (brakingSurface) {
-      const double cosine=std::cos(collision_.gridFromPlanningYaw);
-      const double sine=std::sin(collision_.gridFromPlanningYaw);
-      const double gridX=collision_.gridFromPlanningTranslation.x+
-          cosine*predicted.position.x-sine*predicted.position.y;
-      const double gridY=collision_.gridFromPlanningTranslation.y+
-          sine*predicted.position.x+cosine*predicted.position.y;
+      const double gridX = collision_.gridFromPlanningTranslation.x +
+          gridFromPlanningCos_ * predicted.position.x -
+          gridFromPlanningSin_ * predicted.position.y;
+      const double gridY = collision_.gridFromPlanningTranslation.y +
+          gridFromPlanningSin_ * predicted.position.x +
+          gridFromPlanningCos_ * predicted.position.y;
       // shortcut: predict a locally planar base response; field use still needs
       // locomotion validation. Every part/contact retains its 3-D map query.
-      predicted.position.z += brakingSurface->heightAt(gridX,gridY)-
-          brakingSurface->heightAt(bodyInGrid.x,bodyInGrid.y);
+      predicted.position.z += brakingSurface->heightAt(gridX, gridY) - brakingOriginHeight;
     }
     return predicted;
   };
   if (body_) {
-    const int startState = bodyPoseOccupancy(body.position, body.yaw);
+    const int startState = bodyPoseOccupancy(body.position, body.yaw, 0.0, nullptr,
+                                             partSurfaceCache);
     if (startState != 0) return startState;
     const auto end = poseAt(effectiveDuration);
-    const int endState = bodyPoseOccupancy(end.position, end.yaw);
+    const int endState = bodyPoseOccupancy(end.position, end.yaw, 0.0, nullptr, partSurfaceCache);
     if (endState != 0) return endState;
   }
   Pose previous = body;
@@ -718,7 +866,8 @@ int Grid::brakingOccupancy(const Pose &body, const Twist &command,
       const double padding = spatialSampling ? .5 * samplingDistance / samples
           : .5 * bodyPointSpeed * (time - previousEffectiveTime);
       const auto midpoint = poseAt(.5 * (time + previousEffectiveTime));
-      occupied = bodyPoseOccupancy(midpoint.position, midpoint.yaw, padding);
+      occupied = bodyPoseOccupancy(midpoint.position, midpoint.yaw, padding, nullptr,
+                                   partSurfaceCache);
     } else {
       occupied = measuredSegmentOccupancy(previous.position, previous.yaw,
                                            next.position, next.yaw, false);
@@ -734,9 +883,17 @@ int Grid::brakingOccupancy(const Pose &body, const Twist &command,
 double Grid::brakingScale(const Pose &body, const Twist &command,
                            double reactionS, double linearDeceleration,
                            double yawDeceleration) const noexcept {
-  if (brakingOccupancy(body, command, reactionS, linearDeceleration, yawDeceleration) == 0)
+  PartSurfaceCache surfaceCache;
+  PartSurfaceCache *cachePtr = nullptr;
+  if (body_ && collision_.terrain) {
+    surfaceCache.resize(body_->parts.size());
+    cachePtr = &surfaceCache;
+  }
+  if (brakingOccupancyCached(body, command, reactionS, linearDeceleration, yawDeceleration,
+                             cachePtr) == 0)
     return 1.0;
-  if (brakingOccupancy(body, {}, reactionS, linearDeceleration, yawDeceleration) != 0)
+  if (brakingOccupancyCached(body, {}, reactionS, linearDeceleration, yawDeceleration,
+                             cachePtr) != 0)
     return 0.0;
 
   // Scaling shortens the same braking arc. Height starts at the measured base;
@@ -746,7 +903,8 @@ double Grid::brakingScale(const Pose &body, const Twist &command,
   for (int iteration = 0; iteration < 8; ++iteration) {
     const double scale = (safe + blocked) * 0.5;
     const Twist candidate{command.vx * scale, command.vy * scale, command.wz * scale};
-    if (brakingOccupancy(body, candidate, reactionS, linearDeceleration, yawDeceleration) == 0)
+    if (brakingOccupancyCached(body, candidate, reactionS, linearDeceleration, yawDeceleration,
+                               cachePtr) == 0)
       safe = scale;
     else
       blocked = scale;
@@ -760,8 +918,8 @@ int Grid::occupiedState(const Vec3 &planningPoint) const noexcept {
     return -1;
   }
 
-  const double c = std::cos(collision_.gridFromPlanningYaw);
-  const double s = std::sin(collision_.gridFromPlanningYaw);
+  const double c = gridFromPlanningCos_;
+  const double s = gridFromPlanningSin_;
   const Vec3 point{
       collision_.gridFromPlanningTranslation.x + c * planningPoint.x - s * planningPoint.y,
       collision_.gridFromPlanningTranslation.y + s * planningPoint.x + c * planningPoint.y,
@@ -801,53 +959,503 @@ int Grid::occupiedGridState(const Vec3 &point) const noexcept {
   return collision_.occupiedLinear(linear) ? 1 : 0;
 }
 
-bool Grid::boundaryDepartureMotionFree(const Pose &body, const Twist &command,
-                                        const Twist &measured, double maxSpeed,
-                                        double reactionS, double deceleration,
-                                        double yawDeceleration) const noexcept {
-  const double speed = std::hypot(command.vx, command.vy);
-  const double measuredSpeed = std::hypot(measured.vx, measured.vy);
-  if (!std::isfinite(speed) || !std::isfinite(command.wz) ||
-      !std::isfinite(measuredSpeed) || !std::isfinite(measured.wz) ||
-      !std::isfinite(maxSpeed) || maxSpeed <= 0.0 ||
-      !std::isfinite(reactionS) || reactionS < 0.0 ||
-      !std::isfinite(deceleration) || deceleration <= 0.0 ||
-      !std::isfinite(yawDeceleration) || yawDeceleration <= 0.0 ||
-      speed <= 1e-6 || speed > maxSpeed + 1e-6 || std::abs(command.wz) >= 1e-6 ||
-      measuredSpeed > maxSpeed || std::abs(measured.wz) > 0.08) return false;
-  constexpr double exitDistance = 0.35;
-  // The entire reaction and braking distance must fit the checked exit.
-  for (const auto &twist : {command,measured}) {
-    const double linear = std::hypot(twist.vx,twist.vy);
-    const double stop = std::max(linear/deceleration,std::abs(twist.wz)/yawDeceleration);
-    if (linear * (reactionS + .5*stop) > exitDistance) return false;
+const std::vector<std::uint64_t> &Grid::measuredBand2D(int z0, int z1) const noexcept {
+  for (const auto &entry : measuredBandCache_) {
+    if (entry.z0 == z0 && entry.z1 == z1) {
+      return entry.bits;
+    }
   }
-  const auto clearDirection = [&](const Twist &twist) {
-    const double angle = body.yaw + std::atan2(twist.vy, twist.vx);
-    return boundaryDepartureFree(body, {body.position.x + exitDistance * std::cos(angle),
-                                        body.position.y + exitDistance * std::sin(angle),
-                                        body.position.z});
+  auto &slot = measuredBandCache_[measuredBandNext_];
+  measuredBandNext_ = (measuredBandNext_ + 1U) & (measuredBandCache_.size() - 1U);
+  slot.z0 = z0;
+  slot.z1 = z1;
+
+  const std::size_t planeBits =
+      static_cast<std::size_t>(collision_.sizeX) * static_cast<std::size_t>(collision_.sizeY);
+  const std::size_t planeWords = (planeBits + 63U) / 64U;
+  slot.bits.assign(planeWords, 0ULL);
+  if (planeWords == 0U || z0 > z1) {
+    return slot.bits;
+  }
+
+  const auto &measured = *collision_.measuredOccupiedStorage;
+  const std::uint8_t *src = measured.data();
+  const std::size_t srcBytes = measured.size();
+  std::uint64_t *dst = slot.bits.data();
+
+  for (int z = z0; z <= z1; ++z) {
+    const std::size_t srcBitStart = static_cast<std::size_t>(z) * planeBits;
+    const std::size_t byteOffset = srcBitStart >> 3U;
+    const unsigned bitShift = static_cast<unsigned>(srcBitStart & 7U);
+    if (bitShift == 0U) {
+      const std::size_t safeWords =
+          srcBytes >= byteOffset + 8U
+              ? std::min(planeWords, (srcBytes - byteOffset - 8U) / 8U + 1U)
+              : 0U;
+      for (std::size_t w = 0; w < safeWords; ++w) {
+        dst[w] |= loadLe64(src + byteOffset + 8U * w);
+      }
+      for (std::size_t w = safeWords; w < planeWords; ++w) {
+        const std::size_t bitsInWord = std::min<std::size_t>(64U, planeBits - 64U * w);
+        const std::size_t bPos = byteOffset + 8U * w;
+        const std::size_t nBytes = (bitsInWord + 7U) >> 3U;
+        std::uint64_t word = 0U;
+        for (std::size_t b = 0; b < nBytes; ++b) {
+          word |= static_cast<std::uint64_t>(src[bPos + b]) << (8U * b);
+        }
+        dst[w] |= word;
+      }
+    } else {
+      const unsigned invShift = 64U - bitShift;
+      const std::size_t safeWords =
+          srcBytes >= byteOffset + 9U
+              ? std::min(planeWords, (srcBytes - byteOffset - 9U) / 8U + 1U)
+              : 0U;
+      for (std::size_t w = 0; w < safeWords; ++w) {
+        const std::size_t bPos = byteOffset + 8U * w;
+        const std::uint64_t lo = loadLe64(src + bPos);
+        const std::uint64_t hi = static_cast<std::uint64_t>(src[bPos + 8U]);
+        dst[w] |= (lo >> bitShift) | (hi << invShift);
+      }
+      for (std::size_t w = safeWords; w < planeWords; ++w) {
+        const std::size_t bitsInWord = std::min<std::size_t>(64U, planeBits - 64U * w);
+        const std::size_t bPos = byteOffset + 8U * w;
+        const std::size_t nBytes = (bitShift + bitsInWord + 7U) >> 3U;
+        std::uint64_t lo = 0U;
+        const std::size_t loBytes = std::min<std::size_t>(8U, nBytes);
+        for (std::size_t b = 0; b < loBytes; ++b) {
+          lo |= static_cast<std::uint64_t>(src[bPos + b]) << (8U * b);
+        }
+        std::uint64_t word = lo >> bitShift;
+        if (nBytes == 9U) {
+          word |= static_cast<std::uint64_t>(src[bPos + 8U]) << invShift;
+        }
+        dst[w] |= word;
+      }
+    }
+  }
+
+  const unsigned tailBits = static_cast<unsigned>(planeBits & 63U);
+  if (tailBits != 0U) {
+    dst[planeWords - 1U] &= (std::uint64_t{1} << tailBits) - 1U;
+  }
+  return slot.bits;
+}
+
+double Grid::measuredCylinderClearance(const Vec3 &center, double yaw) const noexcept {
+  if (!valid() || !checkObstacle_ || body_ || cylinderRadius_ <= 0.0 ||
+      !collision_.measuredOccupiedStorage ||
+      collision_.measuredOccupiedStorage->size() != (collision_.cellCount() + 7U) / 8U ||
+      !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+      !std::isfinite(yaw)) {
+    return -1.0;
+  }
+  if (!bodyHeadings_.empty()) yaw = bodyHeadings_.back();
+
+  const double c = gridFromPlanningCos_;
+  const double s = gridFromPlanningSin_;
+  const Vec3 gridCenter{
+      collision_.gridFromPlanningTranslation.x + c * center.x - s * center.y,
+      collision_.gridFromPlanningTranslation.y + s * center.x + c * center.y,
+      collision_.gridFromPlanningTranslation.z + center.z,
   };
-  // A valid commanded exit cannot excuse a controller moving into another cell.
-  // Below the stop-evidence quiet threshold the commanded direction starts motion.
-  if (!clearDirection(command) || (measuredSpeed > 0.03 && !clearDirection(measured)))
+  const double gridYaw = yaw + collision_.gridFromPlanningYaw;
+  const double ox = cylinderOffset_ * std::cos(gridYaw);
+  const double oy = cylinderOffset_ * std::sin(gridYaw);
+
+  const double res = collision_.resolution;
+  const double halfRes = 0.5 * res;
+  const double searchR = cylinderRadius_ + res;
+  const GridAxis axisX(collision_.aabbMin.x, res);
+  const GridAxis axisY(collision_.aabbMin.y, res);
+  const GridAxis axisZ(collision_.aabbMin.z, res);
+  const std::size_t strideX = static_cast<std::size_t>(collision_.sizeX);
+
+  double minDistSq = std::numeric_limits<double>::infinity();
+  for (const double sign : {1.0, -1.0}) {
+    const Vec3 cyl{gridCenter.x + sign * ox, gridCenter.y + sign * oy, gridCenter.z};
+    if (occupiedGridState(cyl) < 0) return -1.0;
+
+    const int x0 = std::max<int>(0, static_cast<int>(axisX.index(cyl.x - searchR)));
+    const int x1 = std::min<int>(collision_.sizeX - 1,
+                                 static_cast<int>(axisX.index(cyl.x + searchR)));
+    const int y0 = std::max<int>(0, static_cast<int>(axisY.index(cyl.y - searchR)));
+    const int y1 = std::min<int>(collision_.sizeY - 1,
+                                 static_cast<int>(axisY.index(cyl.y + searchR)));
+    const int z0 = std::max<int>(
+        0, static_cast<int>(axisZ.index(cyl.z - clearanceBelow_ - halfRes)));
+    const int z1 = std::min<int>(
+        collision_.sizeZ - 1, static_cast<int>(axisZ.index(cyl.z + clearanceAbove_ + halfRes)));
+
+    if (x0 <= x1 && y0 <= y1 && z0 <= z1) {
+      const auto &band = measuredBand2D(z0, z1);
+      const std::uint64_t *mask = band.data();
+      for (int y = y0; y <= y1; ++y) {
+        const double vy = collision_.aabbMin.y + (static_cast<double>(y) + 0.5) * res;
+        const double dy = std::max(0.0, std::abs(cyl.y - vy) - halfRes);
+        const double dySq = dy * dy;
+        if (dySq >= minDistSq) continue;
+        const std::size_t rowBase = static_cast<std::size_t>(y) * strideX;
+        const std::size_t bitBegin = rowBase + static_cast<std::size_t>(x0);
+        const std::size_t bitEnd = rowBase + static_cast<std::size_t>(x1) + 1U;
+        std::size_t wordIdx = bitBegin >> 6U;
+        const std::size_t lastWordIdx = (bitEnd - 1U) >> 6U;
+        for (; wordIdx <= lastWordIdx; ++wordIdx) {
+          std::uint64_t word = mask[wordIdx];
+          if (word == 0U) continue;
+          const std::size_t wordBitBase = wordIdx << 6U;
+          if (wordBitBase < bitBegin) {
+            word &= (~std::uint64_t{0}) << (bitBegin - wordBitBase);
+          }
+          if (wordBitBase + 64U > bitEnd) {
+            const unsigned keep = static_cast<unsigned>(bitEnd - wordBitBase);
+            word &= (std::uint64_t{1} << keep) - 1U;
+          }
+          while (word != 0U) {
+            const unsigned bit = countTrailingZeros64(word);
+            word &= word - 1U;
+            const int x = static_cast<int>((wordBitBase + bit) - rowBase);
+            const double vx = collision_.aabbMin.x + (static_cast<double>(x) + 0.5) * res;
+            const double dx = std::max(0.0, std::abs(cyl.x - vx) - halfRes);
+            const double distSq = dx * dx + dySq;
+            if (distSq < minDistSq) {
+              minDistSq = distSq;
+              if (minDistSq <= 0.0) return 0.0;
+            }
+          }
+        }
+      }
+    }
+    if (cylinderOffset_ == 0.0) break;
+  }
+  return std::sqrt(minDistSq);
+}
+
+int Grid::measuredClearanceHits(
+    const Vec3 &center, double yaw, double clearanceM,
+    std::array<ClearanceSample, 4> &hits) const noexcept {
+  const bool hasMeasured =
+      collision_.measuredOccupiedStorage &&
+      collision_.measuredOccupiedStorage->size() == (collision_.cellCount() + 7U) / 8U;
+  const bool hasNoGo = no_go_regions_ && !no_go_regions_->empty();
+  if (!valid() || (!checkObstacle_ && !hasNoGo) || body_ || cylinderRadius_ <= 0.0 ||
+      !std::isfinite(clearanceM) || clearanceM <= 0.0 ||
+      (!hasMeasured && !hasNoGo) ||
+      !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+      !std::isfinite(yaw)) {
+    return 0;
+  }
+  if (!bodyHeadings_.empty()) yaw = bodyHeadings_.back();
+
+  const double c = gridFromPlanningCos_;
+  const double s = gridFromPlanningSin_;
+  const Vec3 gridCenter{
+      collision_.gridFromPlanningTranslation.x + c * center.x - s * center.y,
+      collision_.gridFromPlanningTranslation.y + s * center.x + c * center.y,
+      collision_.gridFromPlanningTranslation.z + center.z,
+  };
+  const double gridYaw = yaw + collision_.gridFromPlanningYaw;
+  const double ox = cylinderOffset_ * std::cos(gridYaw);
+  const double oy = cylinderOffset_ * std::sin(gridYaw);
+
+  const double res = collision_.resolution;
+  const double halfRes = 0.5 * res;
+  const double searchR = cylinderRadius_ + clearanceM;
+  const double searchRSq = searchR * searchR;
+  const std::size_t strideX = static_cast<std::size_t>(collision_.sizeX);
+
+  struct OctantHit {
+    double distSq{std::numeric_limits<double>::infinity()};
+    double rx{0.0};
+    double ry{0.0};
+  };
+
+  int count = 0;
+  for (const double sign : {1.0, -1.0}) {
+    const Vec3 cyl{gridCenter.x + sign * ox, gridCenter.y + sign * oy, gridCenter.z};
+    std::array<OctantHit, 8> octants{};
+    bool insideOccupied = false;
+
+    if (hasMeasured && checkObstacle_ && occupiedGridState(cyl) >= 0) {
+      const GridAxis axisX(collision_.aabbMin.x, res);
+      const GridAxis axisY(collision_.aabbMin.y, res);
+      const GridAxis axisZ(collision_.aabbMin.z, res);
+
+      const int x0 = std::max<int>(0, static_cast<int>(axisX.index(cyl.x - searchR)));
+      const int x1 = std::min<int>(collision_.sizeX - 1,
+                                   static_cast<int>(axisX.index(cyl.x + searchR)));
+      const int y0 = std::max<int>(0, static_cast<int>(axisY.index(cyl.y - searchR)));
+      const int y1 = std::min<int>(collision_.sizeY - 1,
+                                   static_cast<int>(axisY.index(cyl.y + searchR)));
+      const int z0 = std::max<int>(
+          0, static_cast<int>(axisZ.index(cyl.z - clearanceBelow_ - halfRes)));
+      const int z1 = std::min<int>(
+          collision_.sizeZ - 1, static_cast<int>(axisZ.index(cyl.z + clearanceAbove_ + halfRes)));
+
+      if (x0 <= x1 && y0 <= y1 && z0 <= z1) {
+        const auto &band = measuredBand2D(z0, z1);
+        const std::uint64_t *mask = band.data();
+        for (int y = y0; y <= y1 && !insideOccupied; ++y) {
+          const double vy = collision_.aabbMin.y + (static_cast<double>(y) + 0.5) * res;
+          const double cy = std::clamp(cyl.y, vy - halfRes, vy + halfRes);
+          const double ry = cyl.y - cy;
+          const double rySq = ry * ry;
+          if (rySq >= searchRSq) continue;
+          const std::size_t rowBase = static_cast<std::size_t>(y) * strideX;
+          const std::size_t bitBegin = rowBase + static_cast<std::size_t>(x0);
+          const std::size_t bitEnd = rowBase + static_cast<std::size_t>(x1) + 1U;
+          std::size_t wordIdx = bitBegin >> 6U;
+          const std::size_t lastWordIdx = (bitEnd - 1U) >> 6U;
+          for (; wordIdx <= lastWordIdx && !insideOccupied; ++wordIdx) {
+            std::uint64_t word = mask[wordIdx];
+            if (word == 0U) continue;
+            const std::size_t wordBitBase = wordIdx << 6U;
+            if (wordBitBase < bitBegin) {
+              word &= (~std::uint64_t{0}) << (bitBegin - wordBitBase);
+            }
+            if (wordBitBase + 64U > bitEnd) {
+              const unsigned keep = static_cast<unsigned>(bitEnd - wordBitBase);
+              word &= (std::uint64_t{1} << keep) - 1U;
+            }
+            while (word != 0U) {
+              const unsigned bit = countTrailingZeros64(word);
+              word &= word - 1U;
+              const int x = static_cast<int>((wordBitBase + bit) - rowBase);
+              const double vx = collision_.aabbMin.x + (static_cast<double>(x) + 0.5) * res;
+              const double cx = std::clamp(cyl.x, vx - halfRes, vx + halfRes);
+              const double rx = cyl.x - cx;
+              const double distSq = rx * rx + rySq;
+              if (distSq <= 1e-12) {
+                // Cylinder center is inside a measured obstacle; avoid interior voxel chatter.
+                insideOccupied = true;
+                break;
+              }
+              if (distSq < searchRSq) {
+                const int oct = (ry < 0.0 ? 4 : 0) | (rx < 0.0 ? 2 : 0) |
+                                (std::abs(ry) > std::abs(rx) ? 1 : 0);
+                if (distSq < octants[static_cast<std::size_t>(oct)].distSq) {
+                  octants[static_cast<std::size_t>(oct)] = {distSq, rx, ry};
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (hasNoGo && !insideOccupied) {
+      for (const auto &region : *no_go_regions_) {
+        if (cyl.z + clearanceAbove_ < region.min[2] ||
+            cyl.z - clearanceBelow_ > region.max[2]) {
+          continue;
+        }
+        const double cx = std::clamp(cyl.x, region.min[0], region.max[0]);
+        const double cy = std::clamp(cyl.y, region.min[1], region.max[1]);
+        const double rx = cyl.x - cx;
+        const double ry = cyl.y - cy;
+        const double distSq = rx * rx + ry * ry;
+        if (distSq <= 1e-12) {
+          insideOccupied = true;
+          break;
+        }
+        if (distSq < searchRSq) {
+          const int oct = (ry < 0.0 ? 4 : 0) | (rx < 0.0 ? 2 : 0) |
+                          (std::abs(ry) > std::abs(rx) ? 1 : 0);
+          if (distSq < octants[static_cast<std::size_t>(oct)].distSq) {
+            octants[static_cast<std::size_t>(oct)] = {distSq, rx, ry};
+          }
+        }
+      }
+    }
+    if (insideOccupied) {
+      if (cylinderOffset_ == 0.0) break;
+      continue;
+    }
+
+    int best1 = -1;
+    double best1Sq = std::numeric_limits<double>::infinity();
+    for (int k = 0; k < 8; ++k) {
+      if (octants[static_cast<std::size_t>(k)].distSq < best1Sq) {
+        best1Sq = octants[static_cast<std::size_t>(k)].distSq;
+        best1 = k;
+      }
+    }
+    if (best1 >= 0) {
+      const auto &h1 = octants[static_cast<std::size_t>(best1)];
+      const double d1 = std::sqrt(h1.distSq);
+      const double ngx1 = h1.rx / d1;
+      const double ngy1 = h1.ry / d1;
+      hits[static_cast<std::size_t>(count++)] = {
+          d1 - cylinderRadius_, c * ngx1 + s * ngy1, -s * ngx1 + c * ngy1};
+
+      // Also include the closest orthogonal/opposing obstacle so narrow
+      // corridors stay C1-smooth and centered instead of chattering.
+      int best2 = -1;
+      double best2Sq = std::numeric_limits<double>::infinity();
+      for (int k = 0; k < 8; ++k) {
+        if (k == best1) continue;
+        const auto &hk = octants[static_cast<std::size_t>(k)];
+        if (!std::isfinite(hk.distSq) || hk.distSq >= best2Sq) continue;
+        if (hk.rx * ngx1 + hk.ry * ngy1 <= 1e-6) {
+          best2Sq = hk.distSq;
+          best2 = k;
+        }
+      }
+      if (best2 >= 0) {
+        const auto &h2 = octants[static_cast<std::size_t>(best2)];
+        const double d2 = std::sqrt(h2.distSq);
+        const double ngx2 = h2.rx / d2;
+        const double ngy2 = h2.ry / d2;
+        hits[static_cast<std::size_t>(count++)] = {
+            d2 - cylinderRadius_, c * ngx2 + s * ngy2, -s * ngx2 + c * ngy2};
+      }
+    }
+
+    if (cylinderOffset_ == 0.0) break;
+  }
+  return count;
+}
+
+std::optional<Grid::ClearanceDeparture> Grid::beginClearanceDeparture(
+    const Vec3 &position, double yaw, double startAheadS,
+    bool checkPredictions, std::optional<double> previewYaw) const noexcept {
+  if (!allowBoundaryDeparture_ || body_ || !valid() || !checkObstacle_ ||
+      cylinderRadius_ <= 0.0) {
+    return std::nullopt;
+  }
+  if (!bodyHeadings_.empty()) yaw = bodyHeadings_.back();
+  if (noGoPose(position, yaw)) return std::nullopt;
+  if (checkPredictions &&
+      timedPredictionIntersects(position, yaw, position, yaw, startAheadS, startAheadS)) {
+    return std::nullopt;
+  }
+  const double d0 = measuredCylinderClearance(position, yaw);
+  // Require raw measured evidence within inflation range so unmeasured or
+  // synthetic inflated obstacles are never excused as a clearance buffer.
+  if (!std::isfinite(d0) || d0 < 0.0 || d0 > cylinderRadius_ + collision_.resolution) {
+    return std::nullopt;
+  }
+  const double floorM = std::max(0.5 * cylinderRadius_, collision_.resolution);
+  if (d0 < floorM) return std::nullopt;
+
+  ClearanceDeparture departure;
+  departure.origin = position;
+  departure.currentYaw = yaw;
+  departure.minClearanceM = std::max(floorM, d0 - collision_.resolution);
+  departure.maxDistanceM = std::max(0.5, 1.5 * cylinderRadius_ + cylinderOffset_);
+  departure.previewYaw = previewYaw;
+  departure.started = true;
+  departure.active = true;
+
+  // Match ClosedLoopController's configured alignment gate: if the preview
+  // exceeds it, translation freezes while turning in place to release yaw.
+  if (bodyHeadings_.empty() && previewYaw && std::isfinite(*previewYaw)) {
+    const double yawError = normalizeAngle(*previewYaw - yaw);
+    if (std::abs(yawError) > headingAlignThresholdRad_) {
+      const double releaseYaw =
+          normalizeAngle(*previewYaw - std::copysign(headingAlignThresholdRad_, yawError));
+      if (!clearanceDepartureStep(departure, position, yaw, position, releaseYaw,
+                                  startAheadS, startAheadS, checkPredictions)) {
+        return std::nullopt;
+      }
+    }
+  }
+  return departure;
+}
+
+bool Grid::clearanceDepartureStep(
+    ClearanceDeparture &departure, const Vec3 &start, double startYaw,
+    const Vec3 &end, double endYaw, double startAheadS, double endAheadS,
+    bool checkPredictions) const noexcept {
+  static_cast<void>(startYaw);
+  if (!departure.active || !valid() || body_) return false;
+  if (distance2D(departure.origin, end) > departure.maxDistanceM) return false;
+  if (std::abs(end.z - departure.origin.z) > std::max(0.15, collision_.resolution)) return false;
+
+  // A holonomic quadruped cannot teleport yaw when rest-to-moving velocity crosses
+  // 0.03 m/s; track physically rate-limited body yaw matching ClosedLoopController.
+  // Zero dt checks an in-place turn.
+  const double dt = std::max(0.0, endAheadS - startAheadS);
+  const double targetYaw = bodyHeadings_.empty() ? endYaw : bodyHeadings_.back();
+  const double yawFrom = departure.currentYaw;
+  const double yawError = normalizeAngle(targetYaw - yawFrom);
+  const double maxTurn = maxDepartureYawRateRadS_ * dt;
+  const double yawDelta =
+      (dt > 0.0 && std::abs(yawError) > maxTurn) ? std::copysign(maxTurn, yawError) : yawError;
+  const double yawTo = normalizeAngle(yawFrom + yawDelta);
+
+  if (noGoSweep(start, yawFrom, end, yawTo)) return false;
+  if (checkPredictions &&
+      timedPredictionIntersects(start, yawFrom, end, yawTo, startAheadS, endAheadS)) {
     return false;
-  if (!body_) return true;
-  const Grid source = sourceBodyGrid();
-  std::vector<std::size_t> initialCells;
-  const int startState = bodyPoseOccupancy(body.position,body.yaw);
-  if (startState < 0) return false;
-  if (startState > 0) {
-    const double padding = .5 * std::min(bodySweepSpacingM, .25 * resolution());
-    if (bodyPoseOccupancy(body.position,body.yaw,padding,&initialCells) < 0) return false;
   }
-  const Grid departure = excludingCells(initialCells);
-  for (const auto &twist : {command,measured}) {
-    if (source.brakingOccupancy(body,twist,reactionS,deceleration,yawDeceleration) != 0 ||
-        departure.brakingOccupancy(body,twist,reactionS,deceleration,yawDeceleration) != 0)
-      return false;
+  const double stepTravel =
+      std::hypot(end.x - start.x, end.y - start.y) + cylinderOffset_ * std::abs(yawDelta);
+  const int samples = std::max(
+      1, static_cast<int>(std::ceil(stepTravel / (0.5 * collision_.resolution))));
+  const double halfStepPad = 0.5 * stepTravel / static_cast<double>(samples);
+  const double requiredClearance = departure.minClearanceM + halfStepPad;
+  for (int i = 0; i < samples; ++i) {
+    const double t = (static_cast<double>(i) + 0.5) / static_cast<double>(samples);
+    const Vec3 samplePos{
+        start.x + t * (end.x - start.x),
+        start.y + t * (end.y - start.y),
+        start.z + t * (end.z - start.z),
+    };
+    const double sampleYaw = yawFrom + t * yawDelta;
+    const double clearance = measuredCylinderClearance(samplePos, sampleYaw);
+    if (clearance < requiredClearance) return false;
   }
+  departure.currentYaw = yawTo;
   return true;
+}
+
+int Grid::applyClearanceDeparture(
+    int state, ClearanceDeparture &departure,
+    const Vec3 &start, double startYaw, const Vec3 &end, double endYaw,
+    double startAheadS, double endAheadS, bool checkPredictions) const noexcept {
+  const bool allowStart = departure.canStart;
+  departure.canStart = false;
+  if (state == 0) {
+    departure.active = false;
+    if (departure.started) {
+      if (cylinderOffset_ <= 0.0 ||
+          distance2D(departure.origin, end) > departure.maxDistanceM) {
+        departure.started = false;
+      } else {
+        // Keep rate-limited body yaw advancing across a twin-cylinder straddle gap
+        // between the front cylinder clearing a narrow corner and the rear passing it.
+        const double dt = std::max(0.0, endAheadS - startAheadS);
+        const double targetYaw = bodyHeadings_.empty() ? endYaw : bodyHeadings_.back();
+        const double yawError = normalizeAngle(targetYaw - departure.currentYaw);
+        const double maxTurn = maxDepartureYawRateRadS_ * dt;
+        const double yawDelta =
+            (dt > 0.0 && std::abs(yawError) > maxTurn)
+                ? std::copysign(maxTurn, yawError)
+                : yawError;
+        departure.currentYaw = normalizeAngle(departure.currentYaw + yawDelta);
+      }
+    }
+    return 0;
+  }
+  if (state < 0) return state;
+  if (allowStart && !departure.started) {
+    if (auto started = beginClearanceDeparture(
+            start, startYaw, startAheadS, checkPredictions, departure.previewYaw)) {
+      departure = *started;
+    }
+  } else if (!departure.active && departure.started &&
+             allowBoundaryDeparture_ && !body_ && valid() && checkObstacle_ &&
+             (allowStart || cylinderOffset_ > 0.0)) {
+    departure.active = true;
+  }
+  if (departure.active &&
+      clearanceDepartureStep(departure, start, startYaw, end, endYaw,
+                             startAheadS, endAheadS, checkPredictions)) {
+    return 0;
+  }
+  departure.active = false;
+  return state;
 }
 
 Grid Grid::sourceBodyGrid() const {
@@ -855,17 +1463,22 @@ Grid Grid::sourceBodyGrid() const {
   auto body = std::make_shared<lingtu::nav::collision::Body>(*body_);
   body->margin_m = 0;
   body->horizontal_margin_m = 0;
+  result.bodySweepRadius_ = lingtu::nav::collision::sweepRadius(*body);
   result.body_ = std::move(body);
   return result;
 }
 
 Grid Grid::excludingCells(const std::vector<std::size_t> &cells) const {
   Grid result = *this;
-  auto remaining = std::make_shared<std::vector<std::uint8_t>>(
-      *collision_.measuredOccupiedStorage);
-  for (const auto cell : cells)
-    (*remaining)[cell / 8U] &= static_cast<std::uint8_t>(~(1U << (cell % 8U)));
-  result.collision_.measuredOccupiedStorage = std::move(remaining);
+  result.excludedCells_.insert(result.excludedCells_.end(), cells.begin(), cells.end());
+  std::sort(result.excludedCells_.begin(), result.excludedCells_.end());
+  result.excludedCells_.erase(
+      std::unique(result.excludedCells_.begin(), result.excludedCells_.end()),
+      result.excludedCells_.end());
+  for (auto &band : result.measuredBandCache_) {
+    band.z0 = -1;
+    band.z1 = -1;
+  }
   return result;
 }
 
@@ -904,8 +1517,8 @@ bool Grid::boundaryDepartureFree(const Pose &start, const Vec3 &end) const noexc
       std::abs(start.position.z - end.z) > 1e-6 ||
       distance2D(start.position, end) > 0.5 ||
       inflatedOccupancy(end, start.yaw) != 0) return false;
-  const double c = std::cos(collision_.gridFromPlanningYaw);
-  const double s = std::sin(collision_.gridFromPlanningYaw);
+  const double c = gridFromPlanningCos_;
+  const double s = gridFromPlanningSin_;
   const auto toGrid = [&](const Vec3 &p, double sign) {
     const double x = p.x + sign * cylinderOffset_ * std::cos(start.yaw);
     const double y = p.y + sign * cylinderOffset_ * std::sin(start.yaw);

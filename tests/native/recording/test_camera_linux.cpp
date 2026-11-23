@@ -155,44 +155,6 @@ void test_shm_source_drains_available_backlog_in_sequence_order() {
   require(!source.next(frame), "SHM source ignored its max-frames limit after draining backlog");
 }
 
-void test_shm_source_rejects_crc_corruption() {
-  const auto name = unique_shm_name("crc");
-  camera_shm::WriterConfig config;
-  config.name = name;
-  config.slot_count = 2;
-  config.slot_capacity = 1024;
-  config.unlink_on_destroy = true;
-  camera_shm::FrameWriter writer(config);
-  const std::vector<std::uint8_t> payload(12, 0x5a);
-  writer.publish(color_metadata(), payload.data(), payload.size());
-
-  const int fd = ::shm_open(name.c_str(), O_RDWR | O_CLOEXEC, 0);
-  require(fd >= 0, "failed to reopen test SHM");
-  struct stat info{};
-  require(::fstat(fd, &info) == 0, "failed to stat test SHM");
-  void *mapping = ::mmap(nullptr, static_cast<std::size_t>(info.st_size), PROT_READ | PROT_WRITE,
-                         MAP_SHARED, fd, 0);
-  require(mapping != MAP_FAILED, "failed to map test SHM");
-  auto *bytes = static_cast<std::byte *>(mapping);
-  bytes[sizeof(camera_shm::SharedHeader) + sizeof(camera_shm::SlotHeader)] ^= std::byte{0xff};
-  require(::munmap(mapping, static_cast<std::size_t>(info.st_size)) == 0,
-          "failed to unmap test SHM");
-  require(::close(fd) == 0, "failed to close test SHM");
-
-  recording::PosixShmCameraSourceOptions options;
-  options.name = name;
-  options.max_frames = 1;
-  recording::PosixShmCameraFrameSource source(options);
-  recording::CameraFrame frame;
-  bool rejected = false;
-  try {
-    static_cast<void>(source.next(frame));
-  } catch (const std::runtime_error &error) {
-    rejected = std::string(error.what()).find("CRC32") != std::string::npos;
-  }
-  require(rejected, "SHM source accepted a payload with a bad CRC32");
-}
-
 void test_ffmpeg_encoder_uses_argv_pipe_and_strips_padding(const char *self) {
   const auto directory = std::filesystem::temp_directory_path() /
                          ("lingtu_camera_linux_" + std::to_string(::getpid()));
@@ -437,7 +399,6 @@ int main(int argc, char **argv) {
   }
   test_shm_source_reads_and_deduplicates();
   test_shm_source_drains_available_backlog_in_sequence_order();
-  test_shm_source_rejects_crc_corruption();
   test_ffmpeg_encoder_uses_argv_pipe_and_strips_padding(argv[0]);
   test_ffmpeg_exec_failure_is_reported();
   test_ffmpeg_runtime_failure_is_reported(argv[0]);

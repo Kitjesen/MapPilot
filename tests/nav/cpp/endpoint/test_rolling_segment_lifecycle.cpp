@@ -15,12 +15,9 @@ using lingtu::nav::endpoint::ExplorationSegmentCommandKind;
 using lingtu::nav::endpoint::ExplorationSegmentState;
 using lingtu::nav::endpoint::RollingSegmentAckEffect;
 using lingtu::nav::endpoint::RollingSegmentActivateAuthorityEffect;
-using lingtu::nav::endpoint::RollingSegmentBeginTick;
 using lingtu::nav::endpoint::RollingSegmentClearMotionEffect;
 using lingtu::nav::endpoint::RollingSegmentCommand;
 using lingtu::nav::endpoint::RollingSegmentCommandEvent;
-using lingtu::nav::endpoint::RollingSegmentEffectFailurePolicy;
-using lingtu::nav::endpoint::RollingSegmentEffectFeedback;
 using lingtu::nav::endpoint::RollingSegmentExecutionGrid;
 using lingtu::nav::endpoint::RollingSegmentGenericPreempt;
 using lingtu::nav::endpoint::RollingSegmentIngressRejected;
@@ -90,34 +87,28 @@ RollingSegmentCommand executeCommand(double stamp_s = 10.0) {
 }
 
 RollingSegmentStatusEffect
-confirmSafeStop(RollingSegmentLifecycle &lifecycle,
-                const lingtu::nav::endpoint::RollingSegmentStepResult &result) {
+confirmSafeStop(const lingtu::nav::endpoint::RollingSegmentStepResult &result,
+                std::size_t expected_prefix_count = 0U) {
   std::optional<std::size_t> stop_index;
   std::optional<std::size_t> clear_index;
-  for (std::size_t index = 0U; index < result.effects.size(); ++index) {
-    require(!std::holds_alternative<RollingSegmentStatusEffect>(result.effects[index]),
-            "terminal status must not be present before successful motion clear feedback");
+  std::optional<std::size_t> status_index;
+  for (std::size_t index = expected_prefix_count; index < result.effects.size(); ++index) {
     if (std::holds_alternative<RollingSegmentStopAuthorityEffect>(result.effects[index])) {
       stop_index = index;
-    }
-    if (std::holds_alternative<RollingSegmentClearMotionEffect>(result.effects[index])) {
+    } else if (std::holds_alternative<RollingSegmentClearMotionEffect>(result.effects[index])) {
       clear_index = index;
+    } else if (std::holds_alternative<RollingSegmentStatusEffect>(result.effects[index])) {
+      status_index = index;
     }
   }
-  require(stop_index.has_value() && clear_index.has_value() && *stop_index < *clear_index,
-          "safe-stop effects must revoke authority before clearing motion");
-  const auto clear_id =
-      std::get<RollingSegmentClearMotionEffect>(result.effects[*clear_index]).effect_id;
-  const auto terminal = lifecycle.step(RollingSegmentEffectFeedback{clear_id, true});
-  require(terminal.effects.size() == 1U &&
-              std::holds_alternative<RollingSegmentStatusEffect>(terminal.effects.front()),
-          "successful motion clear must release exactly one terminal status");
-  return std::get<RollingSegmentStatusEffect>(terminal.effects.front());
+  require(stop_index.has_value() && clear_index.has_value() && status_index.has_value() &&
+              *stop_index < *clear_index && *clear_index < *status_index,
+          "safe-stop effects must revoke authority, clear motion, then publish terminal status");
+  return std::get<RollingSegmentStatusEffect>(result.effects[*status_index]);
 }
 
 void testFreshExecuteFromCurrentMapProducesOrderedAdmissionEffects() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   const auto observed = lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   require(observed.effects.empty(), "a valid grid must not emit motion effects");
 
@@ -126,9 +117,6 @@ void testFreshExecuteFromCurrentMapProducesOrderedAdmissionEffects() {
   require(result.effects.size() == 6U, "accepted execute effect count changed");
   require(std::holds_alternative<RollingSegmentActivateAuthorityEffect>(result.effects[0]),
           "path authority must be acquired before installing a segment");
-  require(std::get<RollingSegmentActivateAuthorityEffect>(result.effects[0]).failure_policy ==
-              RollingSegmentEffectFailurePolicy::kAbortBatch,
-          "authority failure must abort admission before path installation");
   require(std::holds_alternative<RollingSegmentInstallPathEffect>(result.effects[1]),
           "segment path must be installed after authority");
   require(std::holds_alternative<RollingSegmentPublishPathEffect>(result.effects[2]),
@@ -146,20 +134,12 @@ void testFreshExecuteFromCurrentMapProducesOrderedAdmissionEffects() {
           "path echo and path telemetry must share one source timestamp");
 
   const auto &ack = std::get<RollingSegmentAckEffect>(result.effects[3]).ack;
-  require(std::get<RollingSegmentAckEffect>(result.effects[3]).failure_policy ==
-              RollingSegmentEffectFailurePolicy::kFailClosedActiveSegment,
-          "accepted ACK failure must fail the active segment closed");
   require(ack.accepted, "fresh current-map execute must be accepted");
   require(ack.generation == 3U && ack.live,
           "accepted ACK must pin the exact live execution generation");
 
   const auto &accepted = std::get<RollingSegmentStatusEffect>(result.effects[4]).status;
   const auto &executing = std::get<RollingSegmentStatusEffect>(result.effects[5]).status;
-  require(std::get<RollingSegmentStatusEffect>(result.effects[4]).failure_policy ==
-                  RollingSegmentEffectFailurePolicy::kFailClosedActiveSegment &&
-              std::get<RollingSegmentStatusEffect>(result.effects[5]).failure_policy ==
-                  RollingSegmentEffectFailurePolicy::kFailClosedActiveSegment,
-          "admission status failure must fail the active segment closed");
   require(accepted.state == ExplorationSegmentState::kAccepted &&
               executing.state == ExplorationSegmentState::kExecuting,
           "accepted execute status ordering changed");
@@ -168,7 +148,6 @@ void testFreshExecuteFromCurrentMapProducesOrderedAdmissionEffects() {
 
 void testTerminalPrebindRejectionIsReplayableAfterRequestExpires() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   const auto first = lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
   require(first.effects.size() == 1U, "missing grid must only reject admission");
   const auto &rejected = std::get<RollingSegmentAckEffect>(first.effects.front()).ack;
@@ -187,7 +166,6 @@ void testTerminalPrebindRejectionIsReplayableAfterRequestExpires() {
 
 void testTerminalBarrierRejectsFreshExecuteWithoutMotionEffects() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
 
   const auto result = lifecycle.step(RollingSegmentIngressRejected{
@@ -205,50 +183,12 @@ void testTerminalBarrierRejectsFreshExecuteWithoutMotionEffects() {
               ack.generation == 2U && !ack.live,
           "terminal barrier execute ACK must retain the requested immutable binding");
   const auto state = lifecycle.snapshot();
-  require(!state.active && state.has_execution_grid && !state.terminal_delivery_pending,
-          "terminal barrier must not acquire authority, execute, or create terminal status");
-  require(lifecycle.step(RollingSegmentBeginTick{10.1}).effects.empty(),
-          "terminal barrier rejection must not schedule deferred rolling status");
-}
-
-void testTerminalBarrierExecuteReceiptSurvivesAckFailureAndExpiry() {
-  RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
-  (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
-
-  const auto rejected = lifecycle.step(RollingSegmentIngressRejected{
-      executeCommand(),
-      readyContext(),
-      "goal_terminal_pending",
-  });
-  const auto &first_effect = std::get<RollingSegmentAckEffect>(rejected.effects.front());
-  require(lifecycle
-              .step(RollingSegmentEffectFeedback{
-                  first_effect.effect_id,
-                  false,
-              })
-              .effects.empty(),
-          "failed barrier ACK feedback must not create terminal compensation");
-
-  const auto replay =
-      lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext(30.0)});
-  require(replay.effects.size() == 1U &&
-              std::holds_alternative<RollingSegmentAckEffect>(replay.effects.front()),
-          "expired barrier receipt must replay only its negative ACK");
-  const auto &ack = std::get<RollingSegmentAckEffect>(replay.effects.front()).ack;
-  require(!ack.accepted && ack.reason == "goal_terminal_pending" &&
-              ack.request_id == first_effect.ack.request_id &&
-              ack.session_id == first_effect.ack.session_id &&
-              ack.reset_epoch == first_effect.ack.reset_epoch &&
-              ack.generation == first_effect.ack.generation && ack.live == first_effect.ack.live,
-          "barrier retry must preserve the exact first negative ACK");
-  require(!lifecycle.snapshot().active && !lifecycle.snapshot().terminal_delivery_pending,
-          "barrier retry must not plan, activate, or create rolling terminal state");
+  require(!state.active && state.has_execution_grid,
+          "terminal barrier must not acquire authority or activate execution");
 }
 
 void testTerminalBarrierRejectsExactActiveCancelWithPinnedBinding() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -270,24 +210,10 @@ void testTerminalBarrierRejectsExactActiveCancelWithPinnedBinding() {
           "terminal barrier cancel ACK must expose the real active execution binding");
   require(lifecycle.snapshot().active,
           "terminal barrier cancel must preserve the active rolling segment");
-
-  (void)lifecycle.step(RollingSegmentEffectFeedback{first_effect.effect_id, false});
-  const auto replay = lifecycle.step(RollingSegmentCommandEvent{cancel, readyContext(30.0)});
-  require(replay.effects.size() == 1U &&
-              std::holds_alternative<RollingSegmentAckEffect>(replay.effects.front()),
-          "exact cancel retry must only replay its barrier receipt");
-  const auto &ack = std::get<RollingSegmentAckEffect>(replay.effects.front()).ack;
-  require(!ack.accepted && ack.reason == first_effect.ack.reason &&
-              ack.generation == first_effect.ack.generation && ack.live == first_effect.ack.live,
-          "exact cancel retry must preserve the original negative ACK");
-  require(lifecycle.snapshot().active &&
-              lifecycle.step(RollingSegmentBeginTick{30.1}).effects.empty(),
-          "barrier-cached cancel must not terminate or schedule terminal status");
 }
 
 void testTerminalBarrierReceiptCannotMaskCancelBindingMismatch() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -318,15 +244,13 @@ void testTerminalBarrierReceiptCannotMaskCancelBindingMismatch() {
 
 void testRollingTerminalReplayTakesPriorityOverGoalTerminalBarrier() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
   const auto stop = lifecycle.step(RollingSegmentMotionOutcome{
       RollingSegmentMotionOutcomeKind::kReached,
       "segment_reached_for_replay",
   });
-  const auto delivered_after_stop = confirmSafeStop(lifecycle, stop);
-  (void)lifecycle.step(RollingSegmentEffectFeedback{delivered_after_stop.effect_id, true});
+  (void)confirmSafeStop(stop);
 
   const auto replay = lifecycle.step(RollingSegmentIngressRejected{
       executeCommand(),
@@ -378,7 +302,6 @@ void testGoalTerminalBarrierPreservesRollingValidationPriority() {
 
   for (const auto &test_case : cases) {
     RollingSegmentLifecycle lifecycle;
-    (void)lifecycle.step(RollingSegmentBeginTick{10.0});
     (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
     const auto result = lifecycle.step(RollingSegmentIngressRejected{
         test_case.command,
@@ -398,7 +321,6 @@ void testGoalTerminalBarrierPreservesRollingValidationPriority() {
 
 void testGoalTerminalBarrierEmptyReasonFailsClosedAndReplays() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
 
   const auto rejected = lifecycle.step(RollingSegmentIngressRejected{
@@ -411,22 +333,10 @@ void testGoalTerminalBarrierEmptyReasonFailsClosedAndReplays() {
   const auto &first = std::get<RollingSegmentAckEffect>(rejected.effects.front()).ack;
   require(!first.accepted && first.reason == "goal_terminal_pending",
           "empty barrier reason must use the stable fail-closed fallback");
-
-  const auto replay =
-      lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext(10.1)});
-  require(replay.effects.size() == 1U,
-          "fallback barrier receipt must replay without rolling admission effects");
-  const auto &second = std::get<RollingSegmentAckEffect>(replay.effects.front()).ack;
-  require(!second.accepted && second.reason == first.reason &&
-              second.request_id == first.request_id && second.generation == first.generation,
-          "fallback barrier receipt must remain exact across normal retries");
-  require(!lifecycle.snapshot().active,
-          "fallback barrier receipt must prevent later execution of the same binding");
 }
 
 void testDuplicateActiveExecuteIsIdempotent() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   const auto admitted =
       lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
@@ -446,7 +356,6 @@ void testDuplicateActiveExecuteIsIdempotent() {
 
 void testStaleExactBindingRemainsIdempotentAndCancellable() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -462,19 +371,18 @@ void testStaleExactBindingRemainsIdempotentAndCancellable() {
   delayed_cancel.kind = static_cast<std::int32_t>(ExplorationSegmentCommandKind::kCancel);
   const auto cancelled =
       lifecycle.step(RollingSegmentCommandEvent{delayed_cancel, readyContext(30.0)});
-  require(cancelled.effects.size() == 3U,
+  require(cancelled.effects.size() == 4U,
           "an exact active cancel must remain fail-safe after expiry");
   require(std::holds_alternative<RollingSegmentStopAuthorityEffect>(cancelled.effects[1]) &&
               std::holds_alternative<RollingSegmentClearMotionEffect>(cancelled.effects[2]) &&
               !lifecycle.snapshot().active,
-          "a delayed exact cancel must stop and clear before terminalizing");
-  require(confirmSafeStop(lifecycle, cancelled).status.state == ExplorationSegmentState::kCancelled,
-          "a delayed exact cancel must terminalize only after motion clear succeeds");
+          "a delayed exact cancel must stop, clear, and terminalize");
+  require(confirmSafeStop(cancelled, 1U).status.state == ExplorationSegmentState::kCancelled,
+          "a delayed exact cancel must terminalize after motion clear");
 }
 
 void testCancelRequiresExactActiveBinding() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -491,7 +399,7 @@ void testCancelRequiresExactActiveBinding() {
   auto cancel = executeCommand();
   cancel.kind = static_cast<std::int32_t>(ExplorationSegmentCommandKind::kCancel);
   const auto accepted = lifecycle.step(RollingSegmentCommandEvent{cancel, readyContext()});
-  require(accepted.effects.size() == 3U, "accepted cancel must ACK, stop, then clear");
+  require(accepted.effects.size() == 4U, "accepted cancel must ACK, stop, clear, then terminalize");
   require(std::holds_alternative<RollingSegmentAckEffect>(accepted.effects[0]) &&
               std::get<RollingSegmentAckEffect>(accepted.effects[0]).ack.accepted,
           "matching cancel must ACK before changing motion state");
@@ -499,32 +407,31 @@ void testCancelRequiresExactActiveBinding() {
           "matching cancel must stop path authority");
   require(std::holds_alternative<RollingSegmentClearMotionEffect>(accepted.effects[2]),
           "matching cancel must clear motion after stopping authority");
-  require(confirmSafeStop(lifecycle, accepted).status.state == ExplorationSegmentState::kCancelled,
-          "matching cancel must publish its terminal only after motion clear succeeds");
+  require(confirmSafeStop(accepted, 1U).status.state == ExplorationSegmentState::kCancelled,
+          "matching cancel must publish its terminal after motion clear");
   require(!lifecycle.snapshot().active, "matching cancel must release ownership");
 }
 
 void testInvalidExecutionGridFailsClosedForActiveSegment() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
   auto invalid = freeGrid(4U, 10.1);
   invalid.payload_complete = false;
   const auto result = lifecycle.step(RollingSegmentObserveExecutionGrid{std::move(invalid)});
-  require(result.effects.size() == 2U,
-          "invalid grid must stop and clear an active segment before terminalizing");
+  require(result.effects.size() == 3U,
+          "invalid grid must stop, clear, and terminalize an active segment");
   require(std::holds_alternative<RollingSegmentStopAuthorityEffect>(result.effects[0]) &&
               std::holds_alternative<RollingSegmentClearMotionEffect>(result.effects[1]),
           "invalid-grid fail-closed effect order changed");
-  const auto status = confirmSafeStop(lifecycle, result).status;
+  const auto status = confirmSafeStop(result).status;
   require(status.state == ExplorationSegmentState::kStaleBinding &&
               status.reason == "execution_grid_payload_incomplete",
           "invalid grid must report a stale execution binding");
   require(!lifecycle.snapshot().active && lifecycle.snapshot().input_invalidated_this_tick &&
               lifecycle.snapshot().input_error == "execution_grid_payload_incomplete",
-          "invalid grid must latch until the next tick");
+          "invalid grid must preserve invalidation error");
 }
 
 void testExecutionGridDecoderRejectsInvalidBoundaryValues() {
@@ -565,7 +472,6 @@ void testExecutionGridDecoderRejectsInvalidBoundaryValues() {
 
   for (auto &[invalid_grid, expected_reason] : cases) {
     RollingSegmentLifecycle lifecycle;
-    (void)lifecycle.step(RollingSegmentBeginTick{10.0});
     const auto result = lifecycle.step(RollingSegmentObserveExecutionGrid{std::move(invalid_grid)});
     const auto state = lifecycle.snapshot();
     require(result.effects.empty() && !state.has_execution_grid &&
@@ -576,7 +482,6 @@ void testExecutionGridDecoderRejectsInvalidBoundaryValues() {
 
 void testUnsafeForwardSuffixFailsBeforeMotionTick() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -588,8 +493,8 @@ void testUnsafeForwardSuffixFailsBeforeMotionTick() {
 
   auto context = readyContext(10.1);
   const auto result = lifecycle.step(RollingSegmentRevalidate{context});
-  require(result.effects.size() == 2U, "unsafe forward suffix must stop and clear before Executor");
-  const auto status = confirmSafeStop(lifecycle, result).status;
+  require(result.effects.size() == 3U, "unsafe forward suffix must stop, clear, and terminalize");
+  const auto status = confirmSafeStop(result).status;
   require(status.state == ExplorationSegmentState::kFailed &&
               status.reason == "segment_path_no_longer_safe",
           "unsafe forward suffix must be a failed segment, not stale binding");
@@ -598,7 +503,6 @@ void testUnsafeForwardSuffixFailsBeforeMotionTick() {
 
 void testNewerSameEpochRevisionRevalidatesActiveBinding() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -619,16 +523,15 @@ void testNewerSameEpochRevisionRevalidatesActiveBinding() {
 
 void testEqualStampDifferentPayloadRevokesActiveBinding() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
   auto conflict = freeGrid();
   conflict.occupancy[0U] = 255U;
   const auto result = lifecycle.step(RollingSegmentObserveExecutionGrid{std::move(conflict)});
-  require(result.effects.size() == 2U,
-          "equal stamp with conflicting payload must stop and clear before terminalizing");
-  const auto terminal = confirmSafeStop(lifecycle, result).status;
+  require(result.effects.size() == 3U,
+          "equal stamp with conflicting payload must stop, clear, and terminalize");
+  const auto terminal = confirmSafeStop(result).status;
   require(terminal.state == ExplorationSegmentState::kStaleBinding &&
               terminal.reason == "execution_grid_stamp_payload_conflict" &&
               !lifecycle.snapshot().active && !lifecycle.snapshot().has_execution_grid,
@@ -637,16 +540,15 @@ void testEqualStampDifferentPayloadRevokesActiveBinding() {
 
 void testEpochMismatchImmediatelyRevokesActiveBinding() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
   auto next_epoch = freeGrid(1U, 10.1);
   next_epoch.reset_epoch = 8U;
   const auto result = lifecycle.step(RollingSegmentObserveExecutionGrid{std::move(next_epoch)});
-  require(result.effects.size() == 2U,
-          "map epoch mismatch must immediately stop and clear before terminalizing");
-  const auto terminal = confirmSafeStop(lifecycle, result).status;
+  require(result.effects.size() == 3U,
+          "map epoch mismatch must immediately stop, clear, and terminalize");
+  const auto terminal = confirmSafeStop(result).status;
   require(terminal.state == ExplorationSegmentState::kStaleBinding &&
               terminal.reason == "segment_map_epoch_changed" && !lifecycle.snapshot().active &&
               lifecycle.snapshot().has_execution_grid,
@@ -655,14 +557,13 @@ void testEpochMismatchImmediatelyRevokesActiveBinding() {
 
 void testGenericNavigationPreemptionProducesReplayableCancellation() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
   const auto preempted = lifecycle.step(RollingSegmentGenericPreempt{"superseded_by_generic_goal"});
-  require(preempted.effects.size() == 2U,
-          "generic navigation must stop and clear the segment before terminalizing");
-  const auto terminal = confirmSafeStop(lifecycle, preempted).status;
+  require(preempted.effects.size() == 3U,
+          "generic navigation must stop, clear, and terminalize the segment");
+  const auto terminal = confirmSafeStop(preempted).status;
   require(terminal.state == ExplorationSegmentState::kCancelled &&
               terminal.reason == "superseded_by_generic_goal",
           "generic goal must retain the segment cancellation reason");
@@ -681,7 +582,6 @@ void testGenericNavigationPreemptionProducesReplayableCancellation() {
 
 void testReachedMotionOutcomeTerminatesSegment() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -689,15 +589,14 @@ void testReachedMotionOutcomeTerminatesSegment() {
       RollingSegmentMotionOutcomeKind::kReached,
       {},
   });
-  require(reached.effects.size() == 2U, "reached segment must stop and clear before terminalizing");
-  const auto status = confirmSafeStop(lifecycle, reached).status;
+  require(reached.effects.size() == 3U, "reached segment must stop, clear, and terminalize");
+  const auto status = confirmSafeStop(reached).status;
   require(status.state == ExplorationSegmentState::kReached && status.reason == "segment_reached",
           "reached motion outcome must use the product terminal contract");
 }
 
 void testRecoveryFailureTerminatesSegment() {
   RollingSegmentLifecycle recovery_lifecycle;
-  (void)recovery_lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)recovery_lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)recovery_lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -705,133 +604,30 @@ void testRecoveryFailureTerminatesSegment() {
       RollingSegmentMotionOutcomeKind::kPlanningFailed,
       "oscillation",
   });
-  const auto recovery_terminal = confirmSafeStop(recovery_lifecycle, recovery).status;
-  require(recovery.effects.size() == 2U &&
+  const auto recovery_terminal = confirmSafeStop(recovery).status;
+  require(recovery.effects.size() == 3U &&
               recovery_terminal.state == ExplorationSegmentState::kFailed &&
               recovery_terminal.reason == "segment_local_planning_failed:oscillation" &&
               !recovery_lifecycle.snapshot().active,
           "local planning failure must fail and release the active segment");
-
 }
 
-void testShutdownCancellationRetriesTerminalStatusUntilDelivered() {
+void testShutdownCancellationProducesCancelledTerminal() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
   const auto shutdown = lifecycle.step(RollingSegmentShutdown{});
-  require(shutdown.effects.size() == 2U,
-          "shutdown must stop and clear before publishing its terminal");
-  require(std::get<RollingSegmentClearMotionEffect>(shutdown.effects[1]).failure_policy ==
-              RollingSegmentEffectFailurePolicy::kAbortBatch,
-          "shutdown clear failure must abort terminal delivery");
-  const auto terminal = confirmSafeStop(lifecycle, shutdown);
-  require(terminal.status.state == ExplorationSegmentState::kCancelled &&
-              terminal.status.reason == "navd_shutdown" &&
-              terminal.failure_policy == RollingSegmentEffectFailurePolicy::kRetryTerminalStatus,
+  require(shutdown.effects.size() == 3U,
+          "shutdown must stop, clear, and publish its terminal");
+  const auto terminal = confirmSafeStop(shutdown).status;
+  require(terminal.state == ExplorationSegmentState::kCancelled &&
+              terminal.reason == "navd_shutdown",
           "shutdown must publish the product cancellation outcome");
-
-  (void)lifecycle.step(RollingSegmentEffectFeedback{
-      terminal.effect_id,
-      false,
-  });
-  require(lifecycle.snapshot().terminal_delivery_pending,
-          "failed terminal delivery must remain visible to shutdown orchestration");
-  const auto retry = lifecycle.step(RollingSegmentBeginTick{10.1});
-  require(retry.effects.size() == 1U &&
-              std::holds_alternative<RollingSegmentStatusEffect>(retry.effects.front()),
-          "undelivered terminal status must retry at the next lifecycle boundary");
-  const auto retry_id = std::get<RollingSegmentStatusEffect>(retry.effects.front()).effect_id;
-  (void)lifecycle.step(RollingSegmentEffectFeedback{retry_id, true});
-  require(!lifecycle.snapshot().terminal_delivery_pending,
-          "successful terminal delivery must clear the observable retry state");
-  require(lifecycle.step(RollingSegmentBeginTick{10.2}).effects.empty(),
-          "delivered terminal status must not be published again");
-}
-
-void testClearFailureRetriesSafeStopBeforeTerminalDelivery() {
-  RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
-  (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
-  (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
-
-  const auto terminal_intent = lifecycle.step(RollingSegmentMotionOutcome{
-      RollingSegmentMotionOutcomeKind::kReached,
-      "segment_reached_after_retry",
-  });
-  require(
-      terminal_intent.effects.size() == 2U &&
-          std::holds_alternative<RollingSegmentStopAuthorityEffect>(terminal_intent.effects[0]) &&
-          std::holds_alternative<RollingSegmentClearMotionEffect>(terminal_intent.effects[1]),
-      "terminal intent must contain only stop and clear effects");
-  const auto first_clear_id =
-      std::get<RollingSegmentClearMotionEffect>(terminal_intent.effects[1]).effect_id;
-  require(lifecycle.step(RollingSegmentEffectFeedback{first_clear_id, false}).effects.empty(),
-          "failed motion clear must not release a terminal status");
-
-  const auto exact_retry =
-      lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext(30.0)});
-  require(exact_retry.effects.size() == 3U &&
-              std::holds_alternative<RollingSegmentAckEffect>(exact_retry.effects[0]) &&
-              std::get<RollingSegmentAckEffect>(exact_retry.effects[0]).ack.reason ==
-                  "segment_terminal_stop_pending" &&
-              std::holds_alternative<RollingSegmentStopAuthorityEffect>(exact_retry.effects[1]) &&
-              std::holds_alternative<RollingSegmentClearMotionEffect>(exact_retry.effects[2]),
-          "exact retries must report stop pending and retry safe-stop effects, not fake terminal");
-
-  auto next = executeCommand(10.1);
-  next.request_id = "segment-2";
-  const auto blocked = lifecycle.step(RollingSegmentCommandEvent{next, readyContext(10.1)});
-  require(blocked.effects.size() == 1U &&
-              std::holds_alternative<RollingSegmentAckEffect>(blocked.effects.front()) &&
-              std::get<RollingSegmentAckEffect>(blocked.effects.front()).ack.reason ==
-                  "segment_motion_clear_pending",
-          "a failed clear must block new segment motion ownership");
-
-  const auto retry = lifecycle.step(RollingSegmentBeginTick{10.2});
-  require(retry.effects.size() == 2U &&
-              std::holds_alternative<RollingSegmentStopAuthorityEffect>(retry.effects[0]) &&
-              std::holds_alternative<RollingSegmentClearMotionEffect>(retry.effects[1]),
-          "the next tick must retry authority stop and motion clear without a terminal status");
-  const auto retry_clear_id = std::get<RollingSegmentClearMotionEffect>(retry.effects[1]).effect_id;
-  const auto terminal = lifecycle.step(RollingSegmentEffectFeedback{retry_clear_id, true});
-  require(terminal.effects.size() == 1U &&
-              std::holds_alternative<RollingSegmentStatusEffect>(terminal.effects.front()) &&
-              std::get<RollingSegmentStatusEffect>(terminal.effects.front()).status.state ==
-                  ExplorationSegmentState::kReached,
-          "only successful retry clear may release the retained terminal outcome");
-
-  const auto terminal_id = std::get<RollingSegmentStatusEffect>(terminal.effects.front()).effect_id;
-  (void)lifecycle.step(RollingSegmentEffectFeedback{terminal_id, false});
-  const auto dds_retry = lifecycle.step(RollingSegmentBeginTick{10.3});
-  require(dds_retry.effects.size() == 1U &&
-              std::holds_alternative<RollingSegmentStatusEffect>(dds_retry.effects.front()),
-          "terminal DDS failure must retry status without repeating the successful safe stop");
-}
-
-void testAcceptedAckFailureFailsClosed() {
-  RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
-  (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
-  const auto admission =
-      lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
-  const auto ack_id = std::get<RollingSegmentAckEffect>(admission.effects[3]).effect_id;
-
-  const auto compensation = lifecycle.step(RollingSegmentEffectFeedback{ack_id, false});
-  require(compensation.effects.size() == 2U,
-          "failed accepted ACK must stop and clear before terminalizing");
-  const auto terminal = confirmSafeStop(lifecycle, compensation).status;
-  require(terminal.state == ExplorationSegmentState::kFailed &&
-              terminal.reason == "segment_ack_publish_failed",
-          "ACK publication failure must become a correlated failed terminal");
-  require(!lifecycle.snapshot().active,
-          "ACK publication failure must revoke segment motion ownership");
 }
 
 void testExecutionGridProvenanceCannotRegress() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid(4U, 10.0)});
 
   const auto result = lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid(3U, 10.1)});
@@ -844,7 +640,6 @@ void testExecutionGridProvenanceCannotRegress() {
 
 void testExternalMapInvalidationRevokesActiveBinding() {
   RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
   (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
   (void)lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
 
@@ -852,50 +647,11 @@ void testExternalMapInvalidationRevokesActiveBinding() {
       "execution_grid_epoch_reset:tf_jump",
       {},
   });
-  require(result.effects.size() == 2U, "map epoch invalidation must revoke active segment motion");
-  const auto terminal = confirmSafeStop(lifecycle, result).status;
+  require(result.effects.size() == 3U, "map epoch invalidation must revoke active segment motion");
+  const auto terminal = confirmSafeStop(result).status;
   require(terminal.state == ExplorationSegmentState::kStaleBinding &&
               terminal.reason == "execution_grid_epoch_reset:tf_jump",
           "map epoch invalidation must preserve its stale-binding evidence");
-}
-
-void testAuthorityActivationFailureRejectsBeforeMotion() {
-  RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
-  (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
-  const auto admission =
-      lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
-  const auto activation_id =
-      std::get<RollingSegmentActivateAuthorityEffect>(admission.effects.front()).effect_id;
-
-  const auto rejected = lifecycle.step(RollingSegmentEffectFeedback{activation_id, false});
-  require(rejected.effects.size() == 1U &&
-              std::holds_alternative<RollingSegmentAckEffect>(rejected.effects.front()),
-          "authority rejection must stop the admission batch before path install");
-  const auto &ack = std::get<RollingSegmentAckEffect>(rejected.effects.front()).ack;
-  require(!ack.accepted && ack.reason == "segment_control_authority_rejected" && !ack.live &&
-              ack.generation == 2U,
-          "authority rejection must remain a non-live pre-bind outcome");
-  require(!lifecycle.snapshot().active,
-          "authority rejection must release the provisional lifecycle binding");
-}
-
-void testAdmissionStatusFailureFailsClosed() {
-  RollingSegmentLifecycle lifecycle;
-  (void)lifecycle.step(RollingSegmentBeginTick{10.0});
-  (void)lifecycle.step(RollingSegmentObserveExecutionGrid{freeGrid()});
-  const auto admission =
-      lifecycle.step(RollingSegmentCommandEvent{executeCommand(), readyContext()});
-  const auto accepted_status_id =
-      std::get<RollingSegmentStatusEffect>(admission.effects[4]).effect_id;
-
-  const auto compensation = lifecycle.step(RollingSegmentEffectFeedback{accepted_status_id, false});
-  require(compensation.effects.size() == 2U,
-          "failed admission status must stop and clear before terminalizing");
-  const auto terminal = confirmSafeStop(lifecycle, compensation).status;
-  require(terminal.state == ExplorationSegmentState::kFailed &&
-              terminal.reason == "segment_status_publish_failed",
-          "admission status failure must become a failed terminal");
 }
 
 }  // namespace
@@ -904,7 +660,6 @@ int main() {
   testFreshExecuteFromCurrentMapProducesOrderedAdmissionEffects();
   testTerminalPrebindRejectionIsReplayableAfterRequestExpires();
   testTerminalBarrierRejectsFreshExecuteWithoutMotionEffects();
-  testTerminalBarrierExecuteReceiptSurvivesAckFailureAndExpiry();
   testTerminalBarrierRejectsExactActiveCancelWithPinnedBinding();
   testTerminalBarrierReceiptCannotMaskCancelBindingMismatch();
   testRollingTerminalReplayTakesPriorityOverGoalTerminalBarrier();
@@ -922,13 +677,9 @@ int main() {
   testGenericNavigationPreemptionProducesReplayableCancellation();
   testReachedMotionOutcomeTerminatesSegment();
   testRecoveryFailureTerminatesSegment();
-  testShutdownCancellationRetriesTerminalStatusUntilDelivered();
-  testClearFailureRetriesSafeStopBeforeTerminalDelivery();
-  testAcceptedAckFailureFailsClosed();
+  testShutdownCancellationProducesCancelledTerminal();
   testExecutionGridProvenanceCannotRegress();
   testExternalMapInvalidationRevokesActiveBinding();
-  testAuthorityActivationFailureRejectsBeforeMotion();
-  testAdmissionStatusFailureFailsClosed();
   std::cout << "test_rolling_segment_lifecycle passed\n";
   return 0;
 }

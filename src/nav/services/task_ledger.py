@@ -99,10 +99,7 @@ def _evidence_dict(value: Any, label: str) -> dict[str, Any]:
         value = to_dict()
     if not isinstance(value, Mapping):
         raise TypeError(f"{label} must be a mapping or expose to_dict()")
-    decoded = _decode_json(_canonical_json(dict(value), label=label))
-    if not isinstance(decoded, dict):
-        raise ValueError(f"{label} must encode a JSON object")
-    return decoded
+    return dict(value)
 
 
 def _positive_timestamp(value: object, label: str) -> float:
@@ -115,54 +112,64 @@ def _positive_timestamp(value: object, label: str) -> float:
     return result
 
 
-def _goal_status_state(value: object) -> str:
+def _lookup_enum_state(
+    value: object,
+    int_map: Mapping[int, str],
+    aliases: Mapping[str, str],
+    *,
+    bool_error: str,
+    unknown_label: str,
+) -> str:
     if isinstance(value, bool):
-        raise ValueError("goal status state is invalid")
+        raise ValueError(bool_error)
     if isinstance(value, int):
         try:
-            return _GOAL_STATUS_STATES[value]
+            return int_map[value]
         except KeyError as exc:
-            raise ValueError(f"unknown goal status state {value!r}") from exc
+            raise ValueError(f"unknown {unknown_label} {value!r}") from exc
     normalized = str(value or "").strip().lower()
-    aliases = {
-        "path_active": "executing",
-        "reached": "reached",
-        "failed": "failed",
-        "cancelled": "cancelled",
-        "planning": "planning",
-        "executing": "executing",
-        "paused": "paused",
-    }
     try:
         return aliases[normalized]
     except KeyError as exc:
-        raise ValueError(f"unknown goal status state {value!r}") from exc
+        raise ValueError(f"unknown {unknown_label} {value!r}") from exc
+
+
+def _goal_status_state(value: object) -> str:
+    return _lookup_enum_state(
+        value,
+        _GOAL_STATUS_STATES,
+        {
+            "path_active": "executing",
+            "reached": "reached",
+            "failed": "failed",
+            "cancelled": "cancelled",
+            "planning": "planning",
+            "executing": "executing",
+            "paused": "paused",
+        },
+        bool_error="goal status state is invalid",
+        unknown_label="goal status state",
+    )
 
 
 def _navigation_lifecycle_state(value: object) -> str:
-    if isinstance(value, bool):
-        raise ValueError("navigation_state.lifecycle_state is invalid")
-    if isinstance(value, int):
-        try:
-            return _NAVIGATION_LIFECYCLE_STATES[value]
-        except KeyError as exc:
-            raise ValueError(f"unknown navigation lifecycle state {value!r}") from exc
-    normalized = str(value or "").strip().lower()
-    aliases = {
-        "idle": "idle",
-        "planning": "planning",
-        "executing": "executing",
-        "paused": "paused",
-        "recovering": "recovering",
-        "success": "reached",
-        "reached": "reached",
-        "failed": "failed",
-        "cancelled": "cancelled",
-    }
-    try:
-        return aliases[normalized]
-    except KeyError as exc:
-        raise ValueError(f"unknown navigation lifecycle state {value!r}") from exc
+    return _lookup_enum_state(
+        value,
+        _NAVIGATION_LIFECYCLE_STATES,
+        {
+            "idle": "idle",
+            "planning": "planning",
+            "executing": "executing",
+            "paused": "paused",
+            "recovering": "recovering",
+            "success": "reached",
+            "reached": "reached",
+            "failed": "failed",
+            "cancelled": "cancelled",
+        },
+        bool_error="navigation_state.lifecycle_state is invalid",
+        unknown_label="navigation lifecycle state",
+    )
 
 
 def _command_kind(value: object) -> str:
@@ -288,19 +295,15 @@ class NavigationTaskLedger:
                 """
             )
 
-    def lookup_admission(
-        self,
+    @staticmethod
+    def _parse_attempt_inputs(
         task_id: str,
         request_id: str,
         kind: str,
         payload: Any,
-        *,
-        target: Any = None,
-        product_session_id: str = "",
-        map_identity: Any = None,
-    ) -> dict[str, Any] | None:
-        """Return an exact prior admission without changing task history."""
-
+        target: Any,
+        map_identity: Any,
+    ) -> tuple[str, str, str, str, str, str]:
         task = _required_identity(task_id, "task_id")
         request = _required_identity(request_id, "request_id")
         if task == request:
@@ -314,20 +317,41 @@ class NavigationTaskLedger:
         payload_json = _canonical_json(payload, label="payload")
         target_json = _canonical_json(target, label="target")
         map_json = _canonical_json(map_identity, label="map_identity")
+        return task, request, attempt_kind, payload_json, target_json, map_json
+
+    def _query_existing_attempt(self, task: str, request: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            """
+            SELECT attempts.kind, attempts.payload_json,
+                   tasks.target_json, tasks.product_session_id,
+                   tasks.map_identity_json
+            FROM navigation_task_attempts AS attempts
+            JOIN navigation_tasks AS tasks ON tasks.task_id = attempts.task_id
+            WHERE attempts.task_id = ? AND attempts.request_id = ?
+            """,
+            (task, request),
+        ).fetchone()
+
+    def lookup_admission(
+        self,
+        task_id: str,
+        request_id: str,
+        kind: str,
+        payload: Any,
+        *,
+        target: Any = None,
+        product_session_id: str = "",
+        map_identity: Any = None,
+    ) -> dict[str, Any] | None:
+        """Return an exact prior admission without changing task history."""
+
+        task, request, attempt_kind, payload_json, target_json, map_json = (
+            self._parse_attempt_inputs(task_id, request_id, kind, payload, target, map_identity)
+        )
 
         with self._lock:
             self._require_open()
-            row = self._conn.execute(
-                """
-                SELECT attempts.kind, attempts.payload_json,
-                       tasks.target_json, tasks.product_session_id,
-                       tasks.map_identity_json
-                FROM navigation_task_attempts AS attempts
-                JOIN navigation_tasks AS tasks ON tasks.task_id = attempts.task_id
-                WHERE attempts.task_id = ? AND attempts.request_id = ?
-                """,
-                (task, request),
-            ).fetchone()
+            row = self._query_existing_attempt(task, request)
             if row is None:
                 return None
             self._validate_existing_admission(
@@ -387,34 +411,14 @@ class NavigationTaskLedger:
     ) -> dict[str, Any]:
         """Persist one immutable attempt before it is dispatched."""
 
-        task = _required_identity(task_id, "task_id")
-        request = _required_identity(request_id, "request_id")
-        if task == request:
-            raise ValueError("task_id and request_id must be distinct")
-        if "-clock-retry-" in request:
-            raise ValueError("request_id uses the reserved native clock-retry namespace")
-
-        attempt_kind = _required_identity(kind, "kind").lower()
-        if attempt_kind not in {"goal", "cancel", "pause", "resume"}:
-            raise ValueError("kind must be goal, cancel, pause or resume")
-        payload_json = _canonical_json(payload, label="payload")
-        target_json = _canonical_json(target, label="target")
-        map_json = _canonical_json(map_identity, label="map_identity")
+        task, request, attempt_kind, payload_json, target_json, map_json = (
+            self._parse_attempt_inputs(task_id, request_id, kind, payload, target, map_identity)
+        )
         now = float(self._clock())
 
         with self._lock, self._conn:
             self._require_open()
-            existing_attempt = self._conn.execute(
-                """
-                SELECT attempts.kind, attempts.payload_json,
-                       tasks.target_json, tasks.product_session_id,
-                       tasks.map_identity_json
-                FROM navigation_task_attempts AS attempts
-                JOIN navigation_tasks AS tasks ON tasks.task_id = attempts.task_id
-                WHERE attempts.task_id = ? AND attempts.request_id = ?
-                """,
-                (task, request),
-            ).fetchone()
+            existing_attempt = self._query_existing_attempt(task, request)
             if existing_attempt is not None:
                 self._validate_existing_admission(
                     existing_attempt,

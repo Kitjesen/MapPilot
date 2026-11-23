@@ -130,7 +130,6 @@ struct CliConfig {
   double sensor_offset_z_m{0.0};
   lingtu::nav::plan::GlobalPlannerOptions octoplanner_options{};
   lingtu::nav::plan::MapIdentity map_identity{};
-  std::string path_library_dir;
   std::string map_path;
   std::string inspection_dir;
   std::string status_file;

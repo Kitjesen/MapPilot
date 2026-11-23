@@ -40,18 +40,13 @@ class NativeNavigationClient:
             library=library,
         )
         self._owns_session = True
-        try:
-            self._session.ensure_navigation_abi()
-        except Exception:
-            self._session.close()
-            raise
 
     @classmethod
     def _from_session(cls, session: NativeCommandSession) -> NativeNavigationClient:
         instance = cls.__new__(cls)
         instance._session = session
         instance._owns_session = False
-        session.ensure_navigation_abi()
+        session.require_open()
         return instance
 
     def start_task(
@@ -144,6 +139,77 @@ class NativeNavigationClient:
     def select_planner(self, name: str, *, request_id: str | None = None) -> dict[str, object]:
         return self._session.select_navigation_planner(name, request_id or "")
 
+    def configure_mode(
+        self,
+        *,
+        control_mode: int,
+        teleop_local_planner: bool,
+        map_path: str = "",
+        map_id: str = "",
+        map_content_epoch: int = 0,
+        map_frame: str = "map",
+        mode_name: str = "",
+        reason: str = "mode_switch",
+        timeout_ms: int = 10000,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        """Reconfigure navd control mode, obstacle-avoidance toggle, and active map online."""
+
+        return self._session.configure_navigation_mode(
+            control_mode=control_mode,
+            teleop_local_planner=teleop_local_planner,
+            map_path=map_path,
+            map_id=map_id,
+            map_content_epoch=map_content_epoch,
+            map_frame=map_frame,
+            mode_name=mode_name,
+            request_id=request_id or "",
+            reason=reason,
+            timeout_ms=timeout_ms,
+        )
+
+    def prewarm_map(
+        self,
+        *,
+        map_path: str,
+        map_id: str,
+        map_content_epoch: int,
+        map_frame: str = "map",
+        reason: str = "save_map_prewarm",
+        timeout_ms: int = 2000,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        """Queue asynchronous .nav cache preparation in navd without disrupting motion."""
+
+        return self._session.prewarm_navigation_map(
+            map_path=map_path,
+            map_id=map_id,
+            map_content_epoch=map_content_epoch,
+            map_frame=map_frame,
+            request_id=request_id or "",
+            reason=reason,
+            timeout_ms=timeout_ms,
+        )
+
+    def slam_command(
+        self,
+        action: str,
+        *,
+        map_path: str = "",
+        initial_pose: tuple[float, ...] | None = None,
+        timeout_ms: int = 20000,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        """Execute a SLAM mode or relocalization command over the resident DDS session."""
+
+        return self._session.slam_command(
+            action,
+            map_path=map_path,
+            initial_pose=initial_pose,
+            timeout_ms=timeout_ms,
+            request_id=request_id or "",
+        )
+
     def set_task_speed_limit(
         self, task_id: str, max_speed_mps: float, *, request_id: str | None = None,
     ) -> NavigationCommandReceipt:
@@ -197,12 +263,12 @@ class NativeNavigationClient:
     def stop(self, reason: str = "stop", *, request_id: str | None = None) -> None:
         """Immediately clear active motion without latching estop."""
 
-        self._send_reason_command("lingtu_nav_client_stop_with_id", reason or "stop", request_id)
+        self._send_reason_command("lingtu_nav_client_stop", reason or "stop", request_id)
 
     def estop(self, reason: str = "estop", *, request_id: str | None = None) -> None:
         """Latch the native endpoint in a software emergency-stop state."""
 
-        self._send_reason_command("lingtu_nav_client_estop_with_id", reason or "estop", request_id)
+        self._send_reason_command("lingtu_nav_client_estop", reason or "estop", request_id)
 
     def clear_estop(
         self,
@@ -213,7 +279,7 @@ class NativeNavigationClient:
         """Release the estop latch without restoring prior motion."""
 
         self._send_reason_command(
-            "lingtu_nav_client_clear_estop_with_id",
+            "lingtu_nav_client_clear_estop",
             reason or "clear_estop",
             request_id,
         )
@@ -227,7 +293,7 @@ class NativeNavigationClient:
         """Release manual takeover without restoring an old path."""
 
         self._send_reason_command(
-            "lingtu_nav_client_resume_autonomy_with_id",
+            "lingtu_nav_client_resume_autonomy",
             reason or "resume_autonomy",
             request_id,
         )

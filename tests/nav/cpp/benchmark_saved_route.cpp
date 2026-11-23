@@ -55,15 +55,12 @@ void point(std::ostream& out, const Vec3& p) {
   out << '[' << p.x << ',' << p.y << ',' << p.z << ']';
 }
 
-void routeCsv(const fs::path& path, const std::vector<Vec3>& route,
-              const std::vector<lingtu::nav::navigation::PoseRoutePoint>* poses = nullptr) {
+void routeCsv(const fs::path& path, const std::vector<Vec3>& route) {
   auto stream = output(path);
-  stream << "index,x_m,y_m,z_m" << (poses ? ",yaw_rad\n" : "\n");
+  stream << "index,x_m,y_m,z_m\n";
   for (std::size_t index = 0; index < route.size(); ++index) {
     const auto& p = route[index];
-    stream << index << ',' << p.x << ',' << p.y << ',' << p.z;
-    if (poses) stream << ',' << (*poses)[index].yaw;
-    stream << '\n';
+    stream << index << ',' << p.x << ',' << p.y << ',' << p.z << '\n';
   }
 }
 
@@ -297,7 +294,7 @@ class StaticCollision {
 };
 
 void saveSpline(const fs::path& folder, const nav_kernel::LocalPlan& plan) {
-  const auto* spline = std::get_if<nav_kernel::SplineTarget>(&plan.target());
+  const auto* spline = plan.spline();
   if (!spline) return;
   auto out = output(folder / "first-spline.json");
   out << "{\"order\":" << spline->order << ",\"trajectory_id\":" << spline->trajectoryId
@@ -481,7 +478,7 @@ int run(int argc, char** argv) {
   local.robot.pose = body;
   local.objective = nav_kernel::RouteTarget{{route.data(),static_cast<int>(route.size()),1}};
   local.reference = {route.data(),static_cast<int>(route.size()),1};
-  local.identity = {1,1,0};
+  local.identity = {1,1};
   local.clock.mode = nav_kernel::PlanClockMode::External;
   local.maxLinearSpeedMps = executor_config.max_speed;
   auto ticks = output(folder / "local-planning.csv");
@@ -544,7 +541,7 @@ int run(int argc, char** argv) {
     executor.setRoute(std::move(active));
     nav_kernel::Twist measured{};
     auto feedback = output(folder / "feedback.csv");
-    feedback << "tick,time_s,x_m,y_m,z_m,yaw_rad,vx_mps,vy_mps,wz_rps,tick_ms,trajectory_id,tracking_active,position_error_m,goal_reached,reason,collision_state,raw_vx_mps,raw_vy_mps,raw_wz_rps,final_braking_scale,final_geometry_reason,executor_ms,final_geometry_ms,pose_stage_index,pose_stage_count\n";
+    feedback << "tick,time_s,x_m,y_m,z_m,yaw_rad,vx_mps,vy_mps,wz_rps,tick_ms,trajectory_id,tracking_active,position_error_m,goal_reached,reason,collision_state,raw_vx_mps,raw_vy_mps,raw_wz_rps,final_braking_scale,final_geometry_reason,executor_ms,final_geometry_ms\n";
     auto paths = output(folder / "feedback-previews.csv");
     paths << "tick,trajectory_id,index,x_m,y_m,z_m\n";
     const double dt = .01;
@@ -558,7 +555,7 @@ int run(int argc, char** argv) {
       const auto observation_sequence = static_cast<std::uint64_t>(1 + tick/20);
       const double observation_time = 200 + (tick/20)*.2;
       lingtu::nav::navigation::ExecutionInput input;
-      input.mapBody = input.odomBody = body;
+      input.mapBody = body;
       input.timestampS = now;
       input.observation.frame_epoch = 1;
       input.observation.cloud_generation = observation_sequence;
@@ -609,11 +606,7 @@ int run(int argc, char** argv) {
         final_reason = "cmd_limited";
         ++final_limited_ticks;
       }
-      // Match FinalControl's applied-command feedback and AutonomyTick's stop pause.
-      executor.commitApplied(applied_command);
-      if (final_scale <= 0.0 || std::hypot(applied_command.vx, applied_command.vy) > 1e-6 ||
-          std::abs(applied_command.wz) > 1e-6)
-        executor.reportFinalMotionBlocked(final_scale <= 0.0);
+      // Match AutonomyTick's stop pause when FinalControl blocks motion.
       if (final_scale <= 0.0) executor.pauseLinearMotion();
       const double final_geometry_ms = milliseconds(final_start);
       if (raw_command.vx != 0 || raw_command.vy != 0 || raw_command.wz != 0) ++raw_motion_ticks;
@@ -627,8 +620,7 @@ int run(int argc, char** argv) {
           << out.tracking.positionErrorM << ',' << out.goal_reached << ',' << out.reason
           << ',' << collision_state << ',' << raw_command.vx << ',' << raw_command.vy << ','
           << raw_command.wz << ',' << final_scale << ',' << final_reason << ','
-          << executor_ms << ',' << final_geometry_ms << ',' << out.pose_stage_index << ','
-          << out.pose_stage_count << '\n';
+          << executor_ms << ',' << final_geometry_ms << '\n';
       for (std::size_t index=0; index<out.local_path_map.size(); ++index) {
         const auto& p = out.local_path_map[index];
         paths << tick << ',' << out.tracking.trajectoryId << ',' << index << ','
@@ -648,7 +640,7 @@ int run(int argc, char** argv) {
       std::this_thread::sleep_until(wall_start + std::chrono::microseconds((tick+1)*10000));
     }
     executor.clear();
-    last_input.mapBody = last_input.odomBody = body;
+    last_input.mapBody = body;
     last_input.timestampS = last_time + dt;
     last_input.observation.odom_stamp_s = last_input.timestampS;
     const auto cancelled = executor.tick(last_input);

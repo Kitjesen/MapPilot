@@ -75,9 +75,9 @@ def test_navd_observes_each_completed_tick() -> None:
 
     assert '#include "status/control_loop_health.hpp"' in bootstrap
     assert re.search(r"ControlLoopHealth\s+control_loop_health\s*[({]", bootstrap)
-    wiring = _block_after(bootstrap, "EndpointLoopContext loop_ctx{", "};")
+    wiring = _block_after(bootstrap, "LoopContext loop_ctx{", "};")
     assert "control_loop_health" in wiring
-    assert "return runEndpointLoop(loop_ctx, g_running);" in bootstrap
+    assert "return runLoop(loop_ctx, g_running);" in bootstrap
 
     observation = re.search(
         r"loop_health\.observe\s*\(\s*"
@@ -113,7 +113,7 @@ def test_status_publisher_samples_health_and_writer_emits_full_public_json() -> 
     assert "loop_health" in publisher_source[write_at:]
 
     assert '#include "status/control_loop_health.hpp"' in writer_header
-    assert re.search(r"const\s+ControlLoopHealthSnapshot\s*&", writer_header)
+    assert re.search(r"ControlLoopHealthSnapshot\s+control_loop_health\b", writer_header)
 
     for json_key in (
         "control_loop_health",

@@ -124,35 +124,57 @@ void testSamplesMustBeFreshAndInDeadline() {
 }
 
 void testDeadmanFalseIsExplicitHold() {
-  OperatorMotionAuthority authority;
+  int zero_calls = 0;
+  bool zero_ok = false;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return zero_ok;
+  });
   require(authority.claim(claim("board", 1)).accepted, "claim failed");
   require(submitSample(authority, sample("board", 1, 2), 10.02).accepted, "moving sample failed");
 
   auto hold = sample("board", 1, 3);
   hold.deadman = false;
-  const auto result = submitSample(authority, hold, 10.03);
-  require(result.accepted, "deadman release must be processed");
-  require(result.reason == "deadman_released_hold", "deadman reason mismatch");
-  const auto snapshot = authority.snapshot();
-  require(!snapshot.has_active_sample, "deadman release must clear active sample");
-  require(snapshot.holding, "deadman release must expose hold state");
-  require(snapshot.zero_required, "deadman release must require a zero barrier");
-  require(snapshot.zero_barrier_pending, "deadman release must block source switches");
+  const auto failed_hold = submitSample(authority, hold, 10.03);
+  require(!failed_hold.accepted && failed_hold.reason == "zero_publish_failed" && zero_calls == 1,
+          "deadman release with failed zero must reject fail-closed");
+  require(authority.snapshot().zero_unconfirmed && authority.snapshot().holding &&
+              !authority.snapshot().has_active_sample,
+          "failed deadman zero must latch zero_unconfirmed and holding");
   require(!submitSample(authority, sample("board", 1, 4), 10.04).accepted,
-          "pending zero barrier must reject new samples");
-  require(authority.completeZeroBarrier(true).accepted, "confirmed zero barrier must complete");
-  require(authority.snapshot().has_active_authority, "hold zero barrier must retain authority");
-  require(authority.snapshot().holding, "hold zero barrier must retain holding state");
+          "unconfirmed zero must reject new samples");
+
+  zero_ok = true;
+  const auto confirmed = authority.tick(10.05);
+  require(confirmed.accepted && confirmed.reason == "zero_confirmed" && zero_calls == 2,
+          "tick retry must confirm pending zero");
+  require(authority.snapshot().has_active_authority && !authority.snapshot().zero_unconfirmed &&
+              authority.snapshot().holding,
+          "confirmed hold must retain authority and holding state");
   auto resumed = sample("board", 1, 4);
-  resumed.source_stamp_wall_s = 10.05;
+  resumed.source_stamp_wall_s = 10.06;
   resumed.deadline_wall_s = 10.30;
-  require(authority.submit(resumed, 10.05, 10.05).accepted,
+  require(authority.submit(resumed, 10.06, 10.06).accepted,
           "same source epoch must resume after hold zero confirmation");
   require(authority.snapshot().has_active_sample, "resumed sample must become active");
+
+  auto sync_hold = sample("board", 1, 5);
+  sync_hold.deadman = false;
+  const auto synced = submitSample(authority, sync_hold, 10.07);
+  require(synced.accepted && synced.reason == "deadman_released_hold" && zero_calls == 3,
+          "synchronous deadman hold must publish zero immediately");
+  require(authority.snapshot().has_active_authority && authority.snapshot().holding &&
+              !authority.snapshot().has_active_sample && !authority.snapshot().zero_unconfirmed,
+          "synchronous deadman hold must clear sample cleanly");
 }
 
 void testReleaseRequiresZeroBarrierBeforeSourceSwitch() {
-  OperatorMotionAuthority authority;
+  int zero_calls = 0;
+  bool zero_ok = false;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return zero_ok;
+  });
   require(authority.claim(claim("board", 1)).accepted, "claim failed");
   require(submitSample(authority, sample("board", 1, 2), 10.02).accepted, "moving sample failed");
   require(!authority.claim(claim("websocket", 1)).accepted,
@@ -162,95 +184,100 @@ void testReleaseRequiresZeroBarrierBeforeSourceSwitch() {
   require(!wrong_release.accepted, "wrong source release must reject");
   require(wrong_release.reason == "not_active_source", "wrong release reason mismatch");
 
-  const auto release = authority.release({"board", 1, 3});
-  require(release.accepted, "active source release failed");
-  require(release.reason == "released_zero_required", "release reason mismatch");
-  require(authority.snapshot().has_active_authority,
-          "release must keep authority until zero is confirmed");
+  const auto release_fail = authority.release({"board", 1, 3});
+  require(!release_fail.accepted && release_fail.reason == "zero_publish_failed" && zero_calls == 1,
+          "release must fail closed when zero publication fails");
+  require(authority.snapshot().has_active_authority && authority.snapshot().zero_unconfirmed,
+          "failed release zero must keep authority and latch zero_unconfirmed");
   require(!authority.claim(claim("websocket", 1)).accepted,
-          "source switch before zero confirmation must reject");
-  require(!authority.completeZeroBarrier(false).accepted,
-          "failed zero publication must keep barrier pending");
-  require(!authority.claim(claim("websocket", 1)).accepted,
-          "source switch after failed zero must reject");
-  require(authority.completeZeroBarrier(true).accepted, "zero confirmation must complete release");
-  require(!authority.snapshot().has_active_authority, "zero confirmation must clear authority");
+          "source switch while zero_unconfirmed must reject");
+
+  zero_ok = true;
+  require(authority.tick(10.05).accepted && zero_calls == 2,
+          "tick retry must complete deferred release zero");
+  require(!authority.snapshot().has_active_authority && !authority.snapshot().zero_unconfirmed,
+          "zero confirmation must clear authority");
   require(authority.claim(claim("websocket", 1)).accepted,
           "released authority must allow source switch");
-  require(submitSample(authority, sample("websocket", 1, 2), 10.02).accepted,
+  require(submitSample(authority, sample("websocket", 1, 2), 10.06).accepted,
           "new source sample failed");
   require(authority.snapshot().active_source_id == "websocket", "source switch mismatch");
+
+  const auto sync_release = authority.release({"websocket", 1, 3});
+  require(sync_release.accepted && sync_release.reason == "release_zero_published" && zero_calls == 3,
+          "synchronous release must publish zero and release authority immediately");
+  require(!authority.snapshot().has_active_authority, "synchronous release must clear authority");
 }
 
 void testTickExpiresSilentAuthorityIntoZeroBarrier() {
-  OperatorMotionAuthority authority;
+  int zero_calls = 0;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return true;
+  });
   require(authority.claim(claim("board", 1)).accepted, "claim failed");
   require(submitSample(authority, sample("board", 1, 2), 10.02).accepted, "moving sample failed");
-  require(authority.tick(10.50).accepted, "live authority tick failed");
+  require(authority.tick(10.50).accepted && zero_calls == 0, "live authority tick failed");
 
   const auto expired = authority.tick(11.61);
-  require(expired.accepted, "expired authority must enter safe hold");
-  require(expired.reason == "authority_lease_expired", "expiry reason mismatch");
-  require(authority.snapshot().zero_required, "expiry must require zero");
-  require(!authority.claim(claim("websocket", 1)).accepted,
-          "expired authority must not switch source before zero");
-  require(authority.completeZeroBarrier(true).accepted, "expiry zero barrier confirmation failed");
+  require(expired.accepted && expired.reason == "authority_lease_expired" && zero_calls == 1,
+          "expired authority must publish zero synchronously");
+  require(!authority.snapshot().has_active_authority && !authority.snapshot().zero_unconfirmed,
+          "expired authority must clear after confirmed zero");
   require(authority.claim(claim("websocket", 1)).accepted,
-          "source switch after expiry zero confirmation failed");
+          "source switch after expiry zero failed");
 }
 
 void testClaimChangesCannotBypassZeroBarrier() {
-  OperatorMotionAuthority authority;
+  int zero_calls = 0;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return true;
+  });
   require(authority.claim(claim("board", 1)).accepted, "claim failed");
   require(submitSample(authority, sample("board", 1, 2), 10.02).accepted, "sample failed");
 
   const auto contender = authority.claim(claim("websocket", 1));
   require(!contender.accepted, "different live source must reject");
   require(contender.reason == "authority_busy", "different source reason mismatch");
-  require(!authority.snapshot().zero_barrier_pending,
-          "different live source must not force active operator into zero barrier");
-  require(authority.snapshot().has_active_sample,
-          "different live source must not clear active sample");
+  require(zero_calls == 0 && authority.snapshot().has_active_sample,
+          "different live source must not clear active sample or zero");
 
   const auto stale_same_source = authority.claim(claim("board", 0));
-  require(!stale_same_source.accepted, "zero epoch must reject");
-  require(!authority.snapshot().zero_barrier_pending,
-          "invalid same-source epoch must not force zero barrier");
+  require(!stale_same_source.accepted && stale_same_source.reason == "epoch_zero",
+          "invalid same-source epoch must reject");
 
   const auto same_source_new_epoch = authority.claim(claim("board", 2));
-  require(!same_source_new_epoch.accepted, "epoch switch must not bypass zero");
-  require(same_source_new_epoch.reason == "authority_change_requires_zero_barrier",
-          "epoch switch reason mismatch");
-  require(authority.snapshot().zero_barrier_pending, "epoch switch must require zero barrier");
-  require(!authority.claim(claim("websocket", 1)).accepted,
-          "different source must remain blocked while zero is pending");
-  require(authority.completeZeroBarrier(true).accepted, "zero completion failed");
-  require(authority.claim(claim("board", 2)).accepted,
-          "new epoch may claim only after zero completion");
+  require(same_source_new_epoch.accepted && same_source_new_epoch.authority_changed && zero_calls == 1,
+          "epoch switch must publish zero and claim epoch 2 synchronously");
   const auto lower_same_source = authority.claim(claim("board", 1));
   require(!lower_same_source.accepted, "same-source lower epoch must reject");
   require(lower_same_source.reason == "stale_epoch", "lower epoch reason mismatch");
-  require(!authority.snapshot().zero_barrier_pending,
-          "same-source lower epoch must not force zero barrier");
+  require(!authority.snapshot().zero_unconfirmed,
+          "same-source lower epoch must not force unconfirmed zero");
 }
 
-void testExpiredLeaseClaimCannotBypassTick() {
-  OperatorMotionAuthority authority;
+void testExpiredLeaseClaimPublishesZeroSynchronously() {
+  int zero_calls = 0;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return true;
+  });
   require(authority.claim(claim("board", 1)).accepted, "claim failed");
   require(submitSample(authority, sample("board", 1, 2), 10.0).accepted, "moving sample failed");
 
   auto late = claim("websocket", 1);
   late.now_monotonic_s = 11.01;
   const auto result = authority.claim(late);
-  require(!result.accepted, "claim after expired lease must not steal authority");
-  require(result.reason == "authority_lease_expired", "expired claim reason mismatch");
-  require(authority.snapshot().zero_required, "expired claim must require zero");
-  require(!authority.claim(late).accepted, "zero-pending expired claim must still reject");
-  require(authority.completeZeroBarrier(true).accepted, "zero completion failed");
-  require(authority.claim(late).accepted, "claim after zero completion failed");
+  require(!result.accepted, "claim after expired lease must reject the first attempt");
+  require(result.reason == "authority_lease_expired" && zero_calls == 1,
+          "expired claim must publish zero synchronously");
+  require(!authority.snapshot().has_active_authority && !authority.snapshot().zero_unconfirmed,
+          "expired claim zero must release authority");
+  require(authority.claim(late).accepted, "fresh claim after expiry zero must succeed");
 }
 
-void testLeaseTtlIsBoundedAndEpochCannotReplayAfterRelease() {
+void testLeaseTtlIsBoundedAndLiveEpochCannotRegress() {
   OperatorMotionAuthority authority;
   auto too_long = claim("board", 1);
   too_long.lease_ttl_s = 5.0;
@@ -258,30 +285,13 @@ void testLeaseTtlIsBoundedAndEpochCannotReplayAfterRelease() {
   require(!rejected_ttl.accepted, "overlong lease must reject");
   require(rejected_ttl.reason == "lease_ttl_too_long", "overlong lease reason mismatch");
 
-  require(authority.claim(claim("board", 1)).accepted, "claim failed");
-  require(authority.release({"board", 1, 2}).accepted, "release failed");
-  require(!authority.snapshot().zero_barrier_pending, "unused release must not request motion zero");
-  const auto replay = authority.claim(claim("board", 1));
-  require(!replay.accepted, "released source epoch must not replay");
-  require(replay.reason == "stale_epoch", "released epoch replay reason mismatch");
-  require(authority.claim(claim("board", 2)).accepted,
-          "new source epoch after release must be accepted");
-}
-
-void testPerSourceEpochHighWaterSurvivesSourceSwitches() {
-  OperatorMotionAuthority authority;
-  require(authority.claim(claim("board", 1)).accepted, "board claim failed");
-  require(authority.release({"board", 1, 2}).accepted, "board release failed");
-  require(!authority.snapshot().zero_barrier_pending, "unused board release must not request zero");
-  require(authority.claim(claim("websocket", 1)).accepted, "websocket claim failed");
-  require(authority.release({"websocket", 1, 2}).accepted, "websocket release failed");
-  require(!authority.snapshot().zero_barrier_pending, "unused websocket release must not request zero");
-
-  const auto old_board = authority.claim(claim("board", 1));
-  require(!old_board.accepted, "old board epoch must not replay after A->B->A");
-  require(old_board.reason == "stale_epoch", "old board reason mismatch");
-  require(authority.claim(claim("board", 2)).accepted,
-          "new board epoch must be accepted after source switch");
+  require(authority.claim(claim("board", 2)).accepted, "claim failed");
+  const auto replay = authority.claim(claim("board", 1, 2));
+  require(!replay.accepted, "live source epoch must not regress");
+  require(replay.reason == "stale_epoch", "live epoch regression reason mismatch");
+  require(authority.release({"board", 2, 2}).accepted, "release failed");
+  require(!authority.snapshot().zero_unconfirmed && !authority.snapshot().has_active_authority,
+          "unused release must clear authority cleanly");
 }
 
 void testSourceIdLengthIsBounded() {
@@ -312,39 +322,12 @@ void testSourceIdLengthIsBounded() {
           "maximum-length control source ID must be accepted");
 }
 
-void testRetainedSourceIdentityCapacityEvictsOldestInactiveSource() {
-  lingtu::nav::endpoint::OperatorMotionAuthorityOptions options;
-  options.max_retained_source_identities = 2;
-  OperatorMotionAuthority authority(options);
-
-  require(authority.claim(claim("alpha", 1)).accepted, "first source claim failed");
-  require(authority.release({"alpha", 1, 2}).accepted, "first source release failed");
-  require(!authority.snapshot().has_active_authority, "unused first source must release permission");
-  require(authority.claim(claim("beta", 1)).accepted, "second source claim failed");
-  require(authority.release({"beta", 1, 2}).accepted, "second source release failed");
-  require(!authority.snapshot().has_active_authority, "unused second source must release permission");
-
-  const auto new_source = authority.claim(claim("gamma", 1));
-  require(new_source.accepted, "new source must evict the oldest inactive identity at capacity");
-  require(authority.snapshot().active_source_id == "gamma",
-          "new source must become owner after inactive eviction");
-  const auto busy = authority.claim(claim("delta", 1));
-  require(!busy.accepted && busy.reason == "authority_busy",
-          "capacity handling must preserve the current owner");
-  require(submitSample(authority, sample("gamma", 1, 2), 10.02).accepted,
-          "preserved current owner must remain able to submit");
-  require(authority.release({"gamma", 1, 3}).accepted, "new source release failed");
-  require(authority.completeZeroBarrier(true).accepted, "new source zero failed");
-
-  const auto retained_beta = authority.claim(claim("beta", 1));
-  require(!retained_beta.accepted && retained_beta.reason == "stale_epoch",
-          "newer inactive identity must retain its epoch high-water");
-  require(authority.claim(claim("alpha", 1)).accepted,
-          "evicted oldest inactive identity must be claimable again");
-}
-
 void testWallClockStepsDoNotChangeLeaseLiveness() {
-  OperatorMotionAuthority authority;
+  int zero_calls = 0;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return true;
+  });
   require(authority.claim(claim("board", 1)).accepted, "claim failed");
 
   auto forward_wall = sample("board", 1, 2);
@@ -352,7 +335,7 @@ void testWallClockStepsDoNotChangeLeaseLiveness() {
   forward_wall.deadline_wall_s = 1000.2;
   require(authority.submit(forward_wall, 10.02, 1000.01).accepted,
           "valid wall-adjusted sample after wall step must be accepted");
-  require(authority.tick(10.50).accepted, "wall step must not expire live lease");
+  require(authority.tick(10.50).accepted && zero_calls == 0, "wall step must not expire live lease");
 
   auto backward_wall = sample("board", 1, 3);
   backward_wall.source_stamp_wall_s = 5.0;
@@ -361,14 +344,16 @@ void testWallClockStepsDoNotChangeLeaseLiveness() {
           "valid wall-adjusted sample after backward wall step must be accepted");
 
   const auto expired = authority.tick(11.61);
-  require(expired.accepted, "steady timeout must enter zero barrier");
-  require(expired.reason == "authority_lease_expired", "steady timeout reason mismatch");
-  require(authority.snapshot().zero_barrier_pending,
-          "steady timeout must require zero regardless of wall time");
+  require(expired.accepted && expired.reason == "authority_lease_expired" && zero_calls == 1,
+          "steady timeout must zero synchronously regardless of wall time");
 }
 
 void testFreshSamplesRefreshLeasePastInitialClaimDeadline() {
-  OperatorMotionAuthority authority;
+  int zero_calls = 0;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return true;
+  });
   require(authority.claim(claim("board", 1)).accepted, "claim failed");
   require(authority.snapshot().lease_until_monotonic_s == 11.0, "initial lease mismatch");
 
@@ -380,26 +365,27 @@ void testFreshSamplesRefreshLeasePastInitialClaimDeadline() {
   require(authority.snapshot().lease_until_monotonic_s == 12.60,
           "second sample must refresh lease");
 
-  require(authority.tick(12.50).accepted, "lease should still be live");
-  require(!authority.snapshot().zero_barrier_pending, "live refreshed lease must not require zero");
+  require(authority.tick(12.50).accepted && zero_calls == 0, "lease should still be live");
   const auto expired = authority.tick(12.61);
-  require(expired.accepted, "expired refreshed lease must enter zero barrier");
-  require(expired.reason == "authority_lease_expired", "refreshed expiry reason mismatch");
-  require(authority.snapshot().zero_barrier_pending,
-          "expired refreshed lease must require zero barrier");
+  require(expired.accepted && expired.reason == "authority_lease_expired" && zero_calls == 1,
+          "expired refreshed lease must zero synchronously");
 }
 
 void testDeadmanFalseRefreshesLeaseBeforeHolding() {
-  OperatorMotionAuthority authority;
+  int zero_calls = 0;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return true;
+  });
   require(authority.claim(claim("board", 1)).accepted, "claim failed");
   require(authority.submit(freshSample("board", 1, 2, 100.0), 10.70, 100.0).accepted,
           "moving sample failed");
   auto hold = freshSample("board", 1, 3, 100.0);
   hold.deadman = false;
-  require(authority.submit(hold, 10.80, 100.0).accepted, "fresh hold sample failed");
+  require(authority.submit(hold, 10.80, 100.0).accepted && zero_calls == 1,
+          "fresh hold sample failed");
   require(authority.snapshot().lease_until_monotonic_s == 11.80,
-          "hold sample must refresh lease before zero barrier");
-  require(authority.completeZeroBarrier(true).accepted, "hold zero completion failed");
+          "hold sample must refresh lease before zeroing");
   require(authority.tick(11.70).accepted, "held authority should still be live");
   const auto resumed = authority.submit(freshSample("board", 1, 4, 101.0), 11.75, 101.0);
   require(resumed.accepted, "held authority must resume with fresh sample");
@@ -435,59 +421,69 @@ void testControlAndSamplesShareOneMonotonicSequence() {
 }
 
 void testPendingBarrierDispositionCannotBeOverwritten() {
-  OperatorMotionAuthority authority;
+  bool zero_ok = false;
+  OperatorMotionAuthority authority({}, [&](const char *) { return zero_ok; });
   require(authority.claim(claim("board", 1, 1)).accepted, "claim failed");
   require(submitSample(authority, sample("board", 1, 2), 10.02).accepted, "moving sample failed");
-  require(authority.hold({"board", 1, 3}).accepted, "hold failed");
-  const auto release_while_hold_pending = authority.release({"board", 1, 4});
-  require(!release_while_hold_pending.accepted,
-          "release must not overwrite a pending hold barrier");
-  require(release_while_hold_pending.reason == "zero_barrier_pending",
-          "pending hold override reason mismatch");
-  require(authority.completeZeroBarrier(true).accepted, "hold zero failed");
+  const auto failed_hold = authority.hold({"board", 1, 3});
+  require(!failed_hold.accepted && failed_hold.reason == "zero_publish_failed", "hold failed");
+  const auto release_while_unconfirmed = authority.release({"board", 1, 4});
+  require(!release_while_unconfirmed.accepted &&
+              release_while_unconfirmed.reason == "zero_unconfirmed",
+          "release must not overwrite unconfirmed hold zero");
+  zero_ok = true;
+  require(authority.tick(10.03).accepted, "hold zero retry failed");
   require(authority.snapshot().has_active_authority,
           "completed hold must retain authority despite rejected release");
 
-  require(authority.release({"board", 1, 4}).accepted, "release failed");
-  const auto hold_while_release_pending = authority.hold({"board", 1, 5});
-  require(!hold_while_release_pending.accepted,
-          "hold must not overwrite a pending release barrier");
-  require(hold_while_release_pending.reason == "zero_barrier_pending",
-          "pending release override reason mismatch");
-  require(authority.completeZeroBarrier(true).accepted, "release zero failed");
+  zero_ok = false;
+  const auto failed_release = authority.release({"board", 1, 4});
+  require(!failed_release.accepted && failed_release.reason == "zero_publish_failed",
+          "release failed");
+  const auto hold_while_unconfirmed = authority.hold({"board", 1, 5});
+  require(!hold_while_unconfirmed.accepted && hold_while_unconfirmed.reason == "zero_unconfirmed",
+          "hold must not overwrite unconfirmed release zero");
+  zero_ok = true;
+  require(authority.tick(10.04).accepted, "release zero retry failed");
   require(!authority.snapshot().has_active_authority,
           "completed release must clear authority despite rejected hold");
 }
 
 void testInnerTeleopRequestIsClearedBeforeOuterZeroCompletes() {
-  OperatorMotionAuthority outer;
   ControlAuthority inner;
+  bool inner_cleared_in_zero_cb = false;
+  OperatorMotionAuthority outer({}, [&](const char *) {
+    inner.holdOperator();
+    inner_cleared_in_zero_cb = !inner.teleopRequest().has_value() && !inner.pathActive();
+    return true;
+  });
   require(outer.claim(claim("board", 1, 1)).accepted, "outer claim failed");
   require(submitSample(outer, sample("board", 1, 2), 10.02).accepted, "outer sample failed");
   require(inner.acceptTeleop({0.3, 0.0, 0.1}), "inner teleop admission failed");
   require(inner.teleopRequest().has_value(), "inner teleop request missing");
 
-  require(outer.hold({"board", 1, 3}).accepted, "outer hold failed");
-  inner.holdOperator();
-  require(!inner.teleopRequest().has_value(),
-          "inner request must be cleared before publishing the zero barrier");
-  require(!inner.pathActive(), "inner path must be inactive before publishing the zero barrier");
-  require(outer.completeZeroBarrier(true).accepted, "outer zero completion failed");
+  require(outer.hold({"board", 1, 3}).accepted && inner_cleared_in_zero_cb,
+          "inner request must be cleared when synchronous hold zeroes");
   require(!inner.teleopRequest().has_value(),
           "old teleop request must not revive after zero completion");
 }
 
 void testUnusedClaimsCloseWithoutMotionZero() {
   for (const auto &action : {std::string("hold"), std::string("release"), std::string("expiry")}) {
-    OperatorMotionAuthority authority;
+    int zero_calls = 0;
+    OperatorMotionAuthority authority({}, [&](const char *) {
+      ++zero_calls;
+      return true;
+    });
     require(authority.claim(claim("websocket", 1)).accepted, "claim failed");
     const auto result = action == "hold" ? authority.hold({"websocket", 1, 2})
                         : action == "release" ? authority.release({"websocket", 1, 2})
                                               : authority.tick(11.1);
-    require(result.accepted && result.authority_changed, "unused permission must close successfully");
+    require(result.accepted && result.authority_changed && zero_calls == 0,
+            "unused permission must close without motion zero");
     require(!result.sample_changed, "closing unused permission must not change a motion sample");
     const auto closed = authority.snapshot();
-    require(!closed.has_active_authority && !closed.zero_required && !closed.zero_barrier_pending,
+    require(!closed.has_active_authority && !closed.zero_unconfirmed,
             "an input source that never moved must not stop the current autonomous command");
     require(result.reason == (action == "hold" ? "hold_no_motion"
                               : action == "release" ? "release_no_motion"
@@ -497,15 +493,20 @@ void testUnusedClaimsCloseWithoutMotionZero() {
             "another source must be able to claim after unused permission closes");
   }
 
-  OperatorMotionAuthority authority;
+  int zero_calls = 0;
+  OperatorMotionAuthority authority({}, [&](const char *) {
+    ++zero_calls;
+    return true;
+  });
   require(authority.claim(claim("websocket", 1)).accepted, "claim failed");
   require(authority.claim(claim("websocket", 2)).accepted,
           "an unused permission may change its epoch without inserting motion zero");
-  require(!authority.snapshot().zero_barrier_pending, "unused epoch transition must not request zero");
+  require(zero_calls == 0, "unused epoch transition must not request zero");
   auto late = claim("board", 1);
   late.now_monotonic_s = 11.1;
   require(!authority.claim(late).accepted, "expired claim must still reject the first renewal attempt");
-  require(!authority.snapshot().has_active_authority && !authority.snapshot().zero_barrier_pending,
+  require(!authority.snapshot().has_active_authority && !authority.snapshot().zero_unconfirmed &&
+              zero_calls == 0,
           "expiry discovered by a new claim must release only the unused permission");
   require(authority.claim(late).accepted, "a fresh retry must claim the now-unowned permission");
 }
@@ -540,11 +541,9 @@ int main() {
     testReleaseRequiresZeroBarrierBeforeSourceSwitch();
     testTickExpiresSilentAuthorityIntoZeroBarrier();
     testClaimChangesCannotBypassZeroBarrier();
-    testExpiredLeaseClaimCannotBypassTick();
-    testLeaseTtlIsBoundedAndEpochCannotReplayAfterRelease();
-    testPerSourceEpochHighWaterSurvivesSourceSwitches();
+    testExpiredLeaseClaimPublishesZeroSynchronously();
+    testLeaseTtlIsBoundedAndLiveEpochCannotRegress();
     testSourceIdLengthIsBounded();
-    testRetainedSourceIdentityCapacityEvictsOldestInactiveSource();
     testWallClockStepsDoNotChangeLeaseLiveness();
     testFreshSamplesRefreshLeasePastInitialClaimDeadline();
     testDeadmanFalseRefreshesLeaseBeforeHolding();

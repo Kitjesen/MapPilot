@@ -360,9 +360,8 @@ int runTests() {
     require(waiting.snapshot().pending_plan_queued, "retry interruption fixture lost pending goal");
 
     if (interruption == "cancel") {
-      auto cancelled = waiting.deferCancelPending(request.task_id, "cancel-retry", "operator_cancel");
-      require(cancelled.accepted && cancelled.commit, "waiting goal could not be cancelled");
-      cancelled.commit();
+      const auto cancelled = waiting.cancelPending(request.task_id, "cancel-retry", "operator_cancel");
+      require(cancelled.first, "waiting goal could not be cancelled");
       require(!waiting.resumePending(context, 31.0).accepted && planner_calls == 1 &&
                   !waiting.snapshot().pending_plan_queued && activations.empty() &&
                   observed.back().state == NavigationGoalState::Cancelled,
@@ -496,31 +495,10 @@ int runTests() {
   blocked_context = context;
   blocked_context.map_position.reset();
   blocked_context.odometry_ready = true;
-  auto inspection_request = request;
-  inspection_request.origin = GoalPlanOrigin::kInspection;
-  expect_admission_rejection(inspection_request, blocked_context, "map_odom_tf_not_ready", false,
-                             false);
+  expect_admission_rejection(request, blocked_context, "map_odom_tf_not_ready", false, false);
 
   blocked_context.odometry_ready = false;
-  expect_admission_rejection(inspection_request, blocked_context, "odometry_not_ready", false, false);
-  {
-    std::vector<GoalPlanStatus> queued_statuses;
-    bool preempted = false;
-    GoalPlanController queued(
-        planImmediately, make_admission_actions(&queued_statuses, &preempted, true));
-    const auto result = queued.submit(request, blocked_context);
-    const auto queued_snapshot = queued.snapshot();
-    require(result.accepted && result.reason == "planning_queued" && !queued_snapshot.busy,
-            "external goal must wait for pose without starting search");
-    require(queued_snapshot.pending_plan_queued && queued_snapshot.goal_epoch == 1U &&
-                queued_snapshot.pending_task_id == request.task_id &&
-                queued_snapshot.pending_request_id == request.request_id,
-            "waiting for pose must preserve the pending goal identity");
-    require(queued_statuses.size() == 1U &&
-                queued_statuses.front().state == NavigationGoalState::Planning &&
-                queued_statuses.front().reason == "planning_queued",
-            "queued goal must publish its waiting state");
-  }
+  expect_admission_rejection(request, blocked_context, "odometry_not_ready", false, false);
 
   blocked_context = context;
   blocked_context.planner_map_configured = false;
@@ -656,20 +634,21 @@ int runTests() {
           "accepted plan diagnostics reason changed");
 
   const auto premature_resume =
-      success_controller.deferResume(request.task_id, "resume-too-early", context);
+      success_controller.canResume(request.task_id, "resume-too-early", context);
   require(!premature_resume.accepted && premature_resume.reason == "task_not_paused",
           "an executing task resumed without a confirmed pause");
 
   const auto wrong_pause =
-      success_controller.deferPause("another-task", "pause-wrong", "operator_pause");
-  require(!wrong_pause.accepted && wrong_pause.reason == "task_not_active",
+      success_controller.canPause("another-task", "pause-wrong");
+  require(!wrong_pause.first && wrong_pause.second == "task_not_active",
           "task pause accepted the wrong active task");
 
-  auto deferred_pause = success_controller.deferPause(request.task_id, "pause-1", "operator_pause");
-  require(deferred_pause.accepted && deferred_pause.reason == "pause_ready",
+  const auto pause_check = success_controller.canPause(request.task_id, "pause-1");
+  require(pause_check.first && pause_check.second == "pause_ready",
           "active task pause was not prepared");
-  require(success_statuses.size() == 2U, "pause published state before stop evidence");
-  deferred_pause.commit();
+  require(success_statuses.size() == 2U, "canPause mutated state before applyPause");
+  require(success_controller.applyPause(request.task_id, "pause-1", "operator_pause"),
+          "confirmed pause did not apply");
   require(success_statuses.size() == 3U, "confirmed pause did not publish state");
   require(success_statuses.back().state == NavigationGoalState::Paused,
           "confirmed pause used the wrong lifecycle state");
@@ -679,14 +658,14 @@ int runTests() {
   require(success_controller.snapshot().active_paused,
           "confirmed pause did not retain a resumable task");
 
-  const auto wrong_resume = success_controller.deferResume("another-task", "resume-wrong", context);
+  const auto wrong_resume = success_controller.canResume("another-task", "resume-wrong", context);
   require(!wrong_resume.accepted && wrong_resume.reason == "task_not_active",
           "task resume accepted the wrong paused task");
 
   const auto expect_resume_rejection = [&](GoalPlanAdmissionContext candidate_context,
                                            const std::string &expected_reason) {
     const auto result =
-        success_controller.deferResume(request.task_id, "resume-blocked", candidate_context);
+        success_controller.canResume(request.task_id, "resume-blocked", candidate_context);
     require(!result.accepted && result.reason == expected_reason,
             "task resume admission returned the wrong rejection");
     require(success_controller.snapshot().active_paused,
@@ -698,13 +677,13 @@ int runTests() {
     const auto previous = success_controller.snapshot();
     const auto status_count = success_statuses.size();
     const auto result =
-        success_controller.deferResume(request.task_id, "resume-wait", candidate_context);
-    require(result.accepted && result.reason == expected_reason && result.commit,
-            "recoverable resume gap must retain a deferred transition");
+        success_controller.canResume(request.task_id, "resume-wait", candidate_context);
+    require(result.accepted && result.reason == expected_reason,
+            "recoverable resume gap must remain resumable");
     const auto waiting = success_controller.snapshot();
     require(waiting.active_paused && waiting.active_request_id == previous.active_request_id &&
                 success_statuses.size() == status_count,
-            "preparing a waiting resume must not commit execution state");
+            "checking a waiting resume must not commit execution state");
   };
 
   auto blocked_resume_context = context;
@@ -755,10 +734,13 @@ int runTests() {
   expect_resume_rejection(context, "active_map_changed_before_resume");
   success_current_map = lingtu::nav::plan::MapIdentity{"field", 7, "map"};
 
-  auto deferred_resume = success_controller.deferResume(request.task_id, "resume-1", context);
-  require(deferred_resume.accepted && deferred_resume.reason == "resume_ready",
+  const auto resume_check = success_controller.canResume(request.task_id, "resume-1", context);
+  require(resume_check.accepted && resume_check.reason == "resume_ready",
           "paused task was not resumable");
-  deferred_resume.commit();
+  require(success_controller.applyResume(request.task_id, "resume-1",
+                                         context.autonomy_request_not_before_s,
+                                         resume_check.waiting_for_replan),
+          "confirmed resume failed");
   require(success_statuses.size() == 4U &&
               success_statuses.back().state == NavigationGoalState::PathActive,
           "confirmed resume did not republish PathActive");
@@ -886,9 +868,8 @@ int runTests() {
 
     require(body_activations.size() == 1U && body_activations.front().body == body &&
                 body_activations.front().path.size() == 2U &&
-                body_activations.front().pose_points.empty() &&
                 body_activations.front().goal_yaw == 0.25,
-            "XYZ activation must retain the local body and terminal yaw without pose stages");
+            "XYZ activation must retain the local body and terminal yaw");
 
     auto fresh_body = std::make_shared<lingtu::nav::collision::Body>(*body);
     fresh_body->margin_m = 0.03;
@@ -902,9 +883,8 @@ int runTests() {
             "body replan did not activate");
     require(body_requests.back().start.x == 2.0 &&
                 body_requests.back().start.yaw == -0.2 && body_requests.back().goal.yaw == 0.25 &&
-                body_activations.back().body == fresh_body &&
-                body_activations.back().pose_points.empty(),
-            "XYZ replan reused an old model or added mandatory heading stages");
+                body_activations.back().body == fresh_body,
+            "XYZ replan reused an old model");
 
 
     auto replacement = request;
@@ -914,17 +894,14 @@ int runTests() {
     require(body_controller.submit(replacement, body_context).accepted,
             "replacement body goal was rejected");
     auto replacement_completion = wait_body_completion();
-    require(replacement_completion.terminal_after_stop.has_value() &&
-                !replacement_completion.path_activated && body_activations.size() == 2U,
-            "replacement body route bypassed the active task stop barrier");
+    require(!replacement_completion.terminal_intent.has_value() &&
+                replacement_completion.path_activated && body_activations.size() == 3U,
+            "replacement body route did not activate directly");
     require(!body_requests.back().goal.yaw && body_requests.back().start.yaw == -0.2,
             "replacement global request lost the current heading or invented a terminal heading");
-    replacement_completion.terminal_after_stop->commit();
-    require(body_controller.activateDeferredReplacement(51.0, body_context).path_activated,
-            "deferred replacement body route did not activate after stop");
-    require(body_activations.size() == 3U && body_activations.back().body == fresh_body &&
-                !body_activations.back().goal_yaw && body_activations.back().pose_points.empty(),
-            "deferred XYZ replacement lost the local body or optional terminal yaw");
+    require(body_activations.back().body == fresh_body &&
+                !body_activations.back().goal_yaw,
+            "XYZ replacement lost the local body or optional terminal yaw");
 
     std::vector<GoalPlanStatus> invalid_statuses;
     bool invalid_preempted = false;
@@ -991,9 +968,7 @@ int runTests() {
                 waitForCompletion(speed_controller, context.frame_epoch, 62.0).path_activated &&
                 speed_activations.back().max_speed_mps == 0.3,
             "subsequent replan lost the task speed limit");
-    auto terminal = speed_controller.deferActiveTerminalWithTicket(
-        NavigationGoalState::Reached, "goal_reached");
-    terminal.commit();
+    speed_controller.completeActive(NavigationGoalState::Reached, "goal_reached");
     require(!speed_controller.setTaskSpeedLimit(request.task_id, 0.4, 1.0).first,
             "completed task accepted a speed update");
   }
@@ -1016,12 +991,10 @@ int runTests() {
       const auto epoch = blocked_controller.snapshot().active_goal_epoch;
       require(epoch > previous_epoch, "next waypoint reused the old planning epoch");
       previous_epoch = epoch;
-      auto terminal = blocked_controller.deferActiveTerminalWithTicket(
-          NavigationGoalState::Reached, "goal_reached");
-      require(terminal.ticket.statuses.size() == 1 &&
-                  terminal.ticket.statuses.front().origin == GoalPlanOrigin::kInspection,
-              "terminal barrier lost the inspection origin");
-      terminal.commit();
+      blocked_controller.completeActive(NavigationGoalState::Reached, "goal_reached");
+      require(!blocked_statuses.empty() &&
+                  blocked_statuses.back().origin == GoalPlanOrigin::kInspection,
+              "terminal status lost the inspection origin");
     }
     for (const auto &status : blocked_statuses) {
       require(status.task_id == leg.task_id && status.request_id == leg.request_id &&
@@ -1029,12 +1002,13 @@ int runTests() {
               "inspection leg published a separate task identity or lost its owner");
     }
     require(blocked_controller.submit(leg, context).accepted, "third inspection leg rejected");
-    auto cancelled = blocked_controller.deferAbortWithTicket("operator_cancel");
-    require(!cancelled.ticket.statuses.empty(), "cancel lost planning status");
-    for (const auto &status : cancelled.ticket.statuses) {
-      require(status.origin == GoalPlanOrigin::kInspection, "cancel lost inspection ownership");
+    const std::size_t before_cancel = blocked_statuses.size();
+    blocked_controller.abortAll("operator_cancel");
+    require(blocked_statuses.size() > before_cancel, "cancel lost planning status");
+    for (std::size_t idx = before_cancel; idx < blocked_statuses.size(); ++idx) {
+      require(blocked_statuses[idx].origin == GoalPlanOrigin::kInspection,
+              "cancel lost inspection ownership");
     }
-    cancelled.commit();
   }
   return 0;
 }

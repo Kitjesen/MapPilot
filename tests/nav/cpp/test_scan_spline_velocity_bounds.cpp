@@ -28,13 +28,12 @@ void expectMovingBoundaryPlan(const Eigen::Vector3d &start,
   request.robot.pose = {route.front(), 0.0};
   request.objective = nav_kernel::RouteTarget{
       {route.data(), static_cast<int>(route.size()), 1}};
-  request.identity = {1, 1, 0};
+  request.identity = {1, 1};
   request.clock.timestampS = 1.0;
   request.environment.collision = bitmap.view();
   nav_kernel::LocalPlannerParams params;
   params.backend = nav_kernel::LocalPlannerBackend::Scan;
   params.checkObstacle = true;
-  params.useTraversabilityCost = false;
   params.scan.voxelResolution = 0.1;
   params.scan.cylinderOffset = 0.0;
   nav_kernel::local::scan::Grid grid(params, request);
@@ -141,12 +140,11 @@ TEST(ScanSplineVelocityBounds, LowSpeedLongRouteAcceleratesBeforeStallWindow) {
     request.robot.pose = {route.front(), direction > 0.0 ? 0.0 : 3.141592653589793};
     request.objective = nav_kernel::RouteTarget{
         {route.data(), static_cast<int>(route.size()), 1}};
-    request.identity = {1, 1, 0};
+    request.identity = {1, 1};
     request.clock.timestampS = 1.0;
     request.environment.collision = bitmap.view();
     nav_kernel::LocalPlannerParams params;
     params.backend = nav_kernel::LocalPlannerBackend::Scan;
-    params.useTraversabilityCost = false;
     params.scan.voxelResolution = 0.1;
     nav_kernel::local::scan::Grid grid(params, request);
     PlanParameters plan;

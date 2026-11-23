@@ -300,11 +300,23 @@ MapCloudResult cloudToMapXyz(const lingtu_dds_PointCloud2 &msg,
   if (map_body && map_body->valid && self_filter_length_m > 0.0 && self_filter_width_m > 0.0) {
     body_from_map = nav_endpoint::inverseTransform(*map_body);
   }
+  const bool has_transform = transform.has_value();
+  const nav_endpoint::RotationMatrix transform_rot =
+      has_transform ? nav_endpoint::rotationMatrixFromQuaternion(transform->rotation)
+                    : nav_endpoint::RotationMatrix{};
+  const nav_kernel::Vec3 transform_trans =
+      has_transform ? transform->translation : nav_kernel::Vec3{};
+  const bool has_self_filter = body_from_map.has_value();
+  const nav_endpoint::RotationMatrix body_rot =
+      has_self_filter ? nav_endpoint::rotationMatrixFromQuaternion(body_from_map->rotation)
+                      : nav_endpoint::RotationMatrix{};
+  const nav_kernel::Vec3 body_trans =
+      has_self_filter ? body_from_map->translation : nav_kernel::Vec3{};
   result.xyz.reserve((count / stride + 1) * 3);
   for (std::size_t i = 0; i < count; i += stride) {
-    const std::size_t row = i / cols;
-    const std::size_t col = i % cols;
-    const auto *base = msg.data._buffer + row * row_step + col * point_step;
+    const auto *base =
+        rows == 1 ? (msg.data._buffer + i * point_step)
+                  : (msg.data._buffer + (i / cols) * row_step + (i % cols) * point_step);
     const float x = readFloat(base + offsets.x);
     const float y = readFloat(base + offsets.y);
     const float z = readFloat(base + offsets.z);
@@ -312,15 +324,27 @@ MapCloudResult cloudToMapXyz(const lingtu_dds_PointCloud2 &msg,
       continue;
     }
     nav_kernel::Vec3 map_point{x, y, z};
-    if (transform) {
-      map_point = nav_endpoint::transformPoint(*transform, map_point);
+    if (has_transform) {
+      const auto rotated = nav_endpoint::rotatePoint(transform_rot, map_point);
+      map_point = {
+          transform_trans.x + rotated.x,
+          transform_trans.y + rotated.y,
+          transform_trans.z + rotated.z,
+      };
     }
-    if (body_from_map && nav_endpoint::pointInsideRobotSelfFilterBody(
-                             nav_endpoint::transformPoint(*body_from_map, map_point),
-                             self_filter_length_m, self_filter_width_m,
-                             self_filter_padding_m)) {
-      ++result.self_filtered_points;
-      continue;
+    if (has_self_filter) {
+      const auto body_rot_pt = nav_endpoint::rotatePoint(body_rot, map_point);
+      const nav_kernel::Vec3 body_point{
+          body_trans.x + body_rot_pt.x,
+          body_trans.y + body_rot_pt.y,
+          body_trans.z + body_rot_pt.z,
+      };
+      if (nav_endpoint::pointInsideRobotSelfFilterBody(body_point, self_filter_length_m,
+                                                       self_filter_width_m,
+                                                       self_filter_padding_m)) {
+        ++result.self_filtered_points;
+        continue;
+      }
     }
     result.xyz.push_back(static_cast<float>(map_point.x));
     result.xyz.push_back(static_cast<float>(map_point.y));
@@ -336,6 +360,8 @@ struct CliConfig {
   std::string product;
   std::string product_session_id;
   double publish_hz{10.0};
+  double idle_publish_hz{0.5};
+  bool always_active{false};
   double slow_hz{1.0};
   double tick_hz{50.0};
   bool exploration_enabled{false};
@@ -486,7 +512,9 @@ CliConfig parseArgs(int argc, char **argv) {
   CliConfig cfg;
   cfg.product = envOrEmpty("LINGTU_PRODUCT");
   cfg.product_session_id = envOrEmpty("LINGTU_PRODUCT_SESSION_ID");
-  cfg.exploration_enabled = cfg.product == "explore";
+  cfg.always_active = parseBool(envOrEmpty("LINGTU_TRAVERSABILITY_ALWAYS_ACTIVE"));
+  cfg.exploration_enabled =
+      cfg.product == "explore" || cfg.product.empty() || cfg.product == "persistent";
   cfg.status_file = envOrEmpty("LINGTU_TRAVERSABILITY_STATUS_FILE");
   if (cfg.status_file.empty()) {
     const std::string session_root = envOrEmpty("LINGTU_SESSION_ROOT");
@@ -507,6 +535,10 @@ CliConfig parseArgs(int argc, char **argv) {
       cfg.domain_id = std::stoi(next());
     } else if (arg == "--publish-hz") {
       cfg.publish_hz = std::stod(next());
+    } else if (arg == "--idle-publish-hz") {
+      cfg.idle_publish_hz = std::stod(next());
+    } else if (arg == "--always-active") {
+      cfg.always_active = true;
     } else if (arg == "--slow-hz") {
       cfg.slow_hz = std::stod(next());
     } else if (arg == "--tick-hz") {
@@ -656,6 +688,7 @@ CliConfig parseArgs(int argc, char **argv) {
     }
   }
   cfg.publish_hz = std::max(0.2, cfg.publish_hz);
+  cfg.idle_publish_hz = std::clamp(cfg.idle_publish_hz, 0.1, cfg.publish_hz);
   cfg.slow_hz = std::max(0.1, cfg.slow_hz);
   cfg.tick_hz = std::max(1.0, cfg.tick_hz);
   cfg.cloud_pose_max_gap_s = std::max(0.0, cfg.cloud_pose_max_gap_s);
@@ -695,6 +728,9 @@ CliConfig parseArgs(int argc, char **argv) {
   cfg.terrain_cache_max_points =
       std::max<std::size_t>(cfg.max_points, cfg.terrain_cache_max_points);
   cfg.terrain_threads = std::clamp<std::size_t>(cfg.terrain_threads, 1, 4);
+  if (cfg.product_session_id.empty() && cfg.product.empty()) {
+    cfg.product_session_id = "persistent";
+  }
   if (envOrEmpty("LINGTU_ENV") == "sim" && cfg.product_session_id.empty()) {
     throw std::runtime_error("LINGTU_PRODUCT_SESSION_ID is required in simulation");
   }
@@ -714,7 +750,7 @@ nav_kernel::TerrainParams terrainParamsFromConfig(const CliConfig &cfg) {
   params.maxStoredPoints = cfg.terrain_cache_max_points;
   params.planarVoxelSize = cfg.resolution;
   params.planarVoxelHalfWidth =
-      std::max(1, static_cast<int>(std::ceil(cfg.radius / params.planarVoxelSize)));
+      std::max(1, static_cast<int>(std::ceil(cfg.radius / params.planarVoxelSize - 1e-9)));
   params.checkTerrainConnectivity = cfg.terrain_connectivity;
   params.terrainUnderVehicle = cfg.terrain_under_vehicle_m;
   params.terrainConnectionHeight = cfg.terrain_connection_height_m;
@@ -771,9 +807,9 @@ std::vector<float> xyzToXyzi(const std::vector<float> &xyz) {
 
 nav_endpoint::RollingExplorationConfig rollingExplorationConfig(const CliConfig &cfg) {
   nav_endpoint::RollingExplorationConfig out;
-  out.size_x = std::max(32, static_cast<int>(std::floor(2.0 * cfg.radius / cfg.resolution)));
+  out.size_x = std::max(32, static_cast<int>(std::floor(2.0 * cfg.radius / cfg.resolution + 1e-9)));
   out.size_y = out.size_x;
-  out.size_z = std::max(16, static_cast<int>(std::ceil(6.0 / cfg.resolution)));
+  out.size_z = std::max(16, static_cast<int>(std::ceil(6.0 / cfg.resolution - 1e-9)));
   out.resolution_m = static_cast<float>(cfg.resolution);
   out.max_ray_range_m = static_cast<float>(2.0 * cfg.radius);
   out.obstacle_min_z_m = static_cast<float>(cfg.obstacle_min_z);
@@ -843,21 +879,13 @@ map_layers::Grid2D buildOccupancyGrid(const std::vector<float> &xyz,
                                       const CliConfig &cfg, SafetyGridDiagnostics &diagnostics,
                                       std::vector<std::uint8_t> &observed_before_overlays,
                                       map_layers::Grid2D &occupancy_source_output) {
-  const int size = static_cast<int>(std::floor((2.0 * cfg.radius) / cfg.resolution));
+  const int size = static_cast<int>(std::floor((2.0 * cfg.radius) / cfg.resolution + 1e-9));
   const double origin_x = nav_endpoint::snappedSafetyGridOrigin(pose.x, cfg.radius, cfg.resolution);
   const double origin_y = nav_endpoint::snappedSafetyGridOrigin(pose.y, cfg.radius, cfg.resolution);
   map_layers::Grid2D grid =
       nav_endpoint::makeUnknownSafetyGrid(size, size, cfg.resolution, origin_x, origin_y, 100.0F);
   const std::size_t n = xyz.size() / 3;
-  for (std::size_t i = 0; i < n; ++i) {
-    const float x = xyz[i * 3 + 0];
-    const float y = xyz[i * 3 + 1];
-    const float z = xyz[i * 3 + 2];
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-      continue;
-    }
-    observed_free.observeRay(sensor_origin.x, sensor_origin.y, x, y, stamp_s, cfg.radius * 2.0);
-  }
+  observed_free.observeCloud(sensor_origin.x, sensor_origin.y, xyz, stamp_s, cfg.radius * 2.0);
   diagnostics = {};
   diagnostics.origin_x = grid.originX;
   diagnostics.origin_y = grid.originY;
@@ -871,13 +899,16 @@ map_layers::Grid2D buildOccupancyGrid(const std::vector<float> &xyz,
       observed_free.apply(grid, stamp_s, cfg.observed_free_ttl_s, 0.0F,
                           cfg.observed_free_inflation_radius_m);
   diagnostics.observed_free_cache_cells = observed_free.size();
-  diagnostics.observed_before_overlays_cells = static_cast<std::size_t>(std::count_if(
-      grid.data.begin(), grid.data.end(), [](float value) { return value < 100.0F; }));
+  observed_before_overlays.resize(grid.data.size());
+  std::size_t observed_count = 0U;
+  for (std::size_t i = 0; i < grid.data.size(); ++i) {
+    const bool observed = grid.data[i] < 100.0F;
+    observed_before_overlays[i] = observed ? 1U : 0U;
+    observed_count += observed ? 1U : 0U;
+  }
+  diagnostics.observed_before_overlays_cells = observed_count;
   diagnostics.unknown_before_overlays_cells =
       diagnostics.total_cells - diagnostics.observed_before_overlays_cells;
-  observed_before_overlays.resize(grid.data.size());
-  std::transform(grid.data.begin(), grid.data.end(), observed_before_overlays.begin(),
-                 [](float value) -> std::uint8_t { return value < 100.0F ? 1U : 0U; });
   map_layers::Grid2D occupancy_source =
       map_layers::makeGrid2D(size, size, cfg.resolution, origin_x, origin_y, 0.0F);
   for (std::size_t i = 0; i < n; ++i) {
@@ -911,7 +942,7 @@ map_layers::Grid2D buildOccupancyGrid(const std::vector<float> &xyz,
 map_layers::Grid2D buildTerrainRiskGrid(const std::vector<float> &terrain_xyzi,
                                         const nav_endpoint::TraversabilityPose &pose,
                                         const CliConfig &cfg) {
-  const int size = static_cast<int>(std::floor((2.0 * cfg.radius) / cfg.resolution));
+  const int size = static_cast<int>(std::floor((2.0 * cfg.radius) / cfg.resolution + 1e-9));
   const double origin_x = nav_endpoint::snappedSafetyGridOrigin(pose.x, cfg.radius, cfg.resolution);
   const double origin_y = nav_endpoint::snappedSafetyGridOrigin(pose.y, cfg.radius, cfg.resolution);
   map_layers::Grid2D raw =
@@ -1518,6 +1549,10 @@ class DdsRuntime {
                                   &lingtu_dds_Bool_desc, "map_clearing");
     cloud_clearing_reader_ = reader(lingtu::message::kNavCloudClearing.dds_topic.data(),
                                     &lingtu_dds_Bool_desc, "cloud_clearing");
+    map_state_reader_ = reader(lingtu::message::kMapsState.dds_topic.data(),
+                               &lingtu_dds_MapRuntimeState_desc, "map_state");
+    nav_state_reader_ = reader(lingtu::message::kNavState.dds_topic.data(),
+                               &lingtu_dds_NavigationState_desc, "nav_state");
     traversability_writer_ = writer(lingtu::message::kNavTraversability.dds_topic.data(),
                                     &lingtu_dds_OccupancyGrid_desc, "traversability");
     local_traversability_writer_ =
@@ -1571,6 +1606,18 @@ class DdsRuntime {
   void drainCloudClearing(Handler &&handler) {
     drainReader<lingtu_dds_Bool>(cloud_clearing_reader_, lingtu_dds_Bool_desc,
                                  std::forward<Handler>(handler));
+  }
+
+  template <typename Handler>
+  void drainMapState(Handler &&handler) {
+    drainReader<lingtu_dds_MapRuntimeState>(map_state_reader_, lingtu_dds_MapRuntimeState_desc,
+                                            std::forward<Handler>(handler));
+  }
+
+  template <typename Handler>
+  void drainNavState(Handler &&handler) {
+    drainReader<lingtu_dds_NavigationState>(nav_state_reader_, lingtu_dds_NavigationState_desc,
+                                            std::forward<Handler>(handler));
   }
 
   void writeTraversability(const map_layers::Grid2D &grid, double source_stamp_s) {
@@ -1659,6 +1706,8 @@ class DdsRuntime {
   dds_entity_t exploration_snapshot_writer_{0};
   dds_entity_t exploration_execution_snapshot_writer_{0};
   dds_entity_t cloud_clearing_reader_{0};
+  dds_entity_t map_state_reader_{0};
+  dds_entity_t nav_state_reader_{0};
   dds_entity_t traversability_writer_{0};
   dds_entity_t local_traversability_writer_{0};
   dds_entity_t exploration_grid_writer_{0};
@@ -1674,13 +1723,18 @@ int main(int argc, char **argv) {
     std::signal(SIGTERM, stopSignal);
 
     const CliConfig cfg = parseArgs(argc, argv);
-    const nav_endpoint::ExplorationSnapshotIdentity exploration_identity =
-        nav_endpoint::resolveExplorationSnapshotIdentity({
-            envOrEmpty("LINGTU_EXPLORE_ROUTE"),
-            envOrEmpty("LINGTU_PRODUCT_SESSION_ID"),
-            envOrEmpty("LINGTU_MAP_ID"),
-            envOrEmpty("LINGTU_MAP_CONTENT_EPOCH"),
-        });
+    const std::string route_env = envOrEmpty("LINGTU_EXPLORE_ROUTE");
+    const std::string session_env = envOrEmpty("LINGTU_PRODUCT_SESSION_ID");
+    const bool dynamic_map_identity = route_env.empty();
+    nav_endpoint::ExplorationSnapshotIdentity exploration_identity =
+        (route_env.empty() && session_env.empty())
+            ? nav_endpoint::ExplorationSnapshotIdentity{cfg.product_session_id, {}, 0, true}
+            : nav_endpoint::resolveExplorationSnapshotIdentity({
+                  route_env,
+                  session_env,
+                  envOrEmpty("LINGTU_MAP_ID"),
+                  envOrEmpty("LINGTU_MAP_CONTENT_EPOCH"),
+              });
     DdsRuntime dds(cfg.domain_id);
 
     std::optional<nav_endpoint::RigidTransform> odom_body;
@@ -1812,6 +1866,9 @@ int main(int argc, char **argv) {
     double last_publish = 0.0;
     double next_slow_publish = 0.0;
     double next_status = steadySeconds() + 5.0;
+    bool nav_state_seen = false;
+    std::int32_t latest_nav_control_mode = 0;
+    bool demand_idle = false;
     TimingDiagnostics last_timing;
     const auto tick_period = std::chrono::duration_cast<SteadyClock::duration>(
         std::chrono::duration<double>(1.0 / std::max(1.0, cfg.tick_hz)));
@@ -1919,6 +1976,47 @@ int main(int argc, char **argv) {
         clear_runtime_maps();
         ++cloud_clearing_count;
       });
+      dds.drainMapState([&](const lingtu_dds_MapRuntimeState &msg) {
+        if (!dynamic_map_identity) {
+          return;
+        }
+        if (msg.active_map.present && msg.active_map.map_id != nullptr &&
+            msg.active_map.map_id[0] != '\0' && msg.active_map.content_epoch > 0) {
+          const std::string next_map_id(msg.active_map.map_id);
+          const std::int64_t next_epoch = msg.active_map.content_epoch;
+          if (exploration_identity.live || exploration_identity.map_id != next_map_id ||
+              exploration_identity.map_content_epoch != next_epoch) {
+            exploration_identity.live = false;
+            exploration_identity.map_id = next_map_id;
+            exploration_identity.map_content_epoch = next_epoch;
+            clear_runtime_maps();
+          }
+        } else if (!msg.active_map.present) {
+          if (!exploration_identity.live || !exploration_identity.map_id.empty() ||
+              exploration_identity.map_content_epoch != 0) {
+            exploration_identity.live = true;
+            exploration_identity.map_id.clear();
+            exploration_identity.map_content_epoch = 0;
+            clear_runtime_maps();
+          }
+        }
+      });
+      dds.drainNavState([&](const lingtu_dds_NavigationState &msg) {
+        if (msg.control_mode != 0) {
+          nav_state_seen = true;
+          latest_nav_control_mode = msg.control_mode;
+        }
+      });
+      // After boot readiness has published at least one frame, throttle heavy
+      // terrain/occupancy updates when navd is not in AUTONOMY (mode 1).
+      const bool next_demand_idle =
+          !cfg.always_active && nav_state_seen &&
+          latest_nav_control_mode != 1 && publish_count >= 1;
+      if (demand_idle && !next_demand_idle) {
+        last_publish = 0.0;
+        next_slow_publish = 0.0;
+      }
+      demand_idle = next_demand_idle;
       dds.drainCloud([&](const lingtu_dds_PointCloud2 &msg) {
         ++cloud_count;
         const double schedule_now = steadySeconds();
@@ -1935,7 +2033,8 @@ int main(int argc, char **argv) {
           last_frame_error = "source_clock_rebase";
         }
         last_cloud_stamp_s = cloud_stamp_s;
-        const double publish_period_s = 1.0 / cfg.publish_hz;
+        const double active_publish_hz = demand_idle ? cfg.idle_publish_hz : cfg.publish_hz;
+        const double publish_period_s = 1.0 / active_publish_hz;
         if (last_publish > 0.0 && schedule_now - last_publish < publish_period_s * 0.75) {
           return;
         }
@@ -1999,7 +2098,7 @@ int main(int argc, char **argv) {
                 last_grid_diagnostics, observed_before_overlays, occupancy_source_grid);
             timing.fast_occupancy_ms += elapsedMs(occupancy_start);
             std::optional<map_layers::ExplorationGridSnapshot> execution_snapshot;
-            if (rolling_exploration) {
+            if (rolling_exploration && (!demand_idle || exploration_snapshot_count == 0U)) {
               try {
                 auto exploration = rolling_exploration->Update(
                     fast_xyz, static_cast<float>(cloud_sensor_origin->x),
@@ -2037,7 +2136,8 @@ int main(int argc, char **argv) {
             if (next_slow_publish <= 0.0) {
               next_slow_publish = schedule_now;
             }
-            if (schedule_now + slow_tolerance_s >= next_slow_publish) {
+            if ((!demand_idle || slow_publish_count == 0U) &&
+                schedule_now + slow_tolerance_s >= next_slow_publish) {
               do {
                 next_slow_publish += slow_period_s;
               } while (next_slow_publish <= schedule_now - slow_period_s);
@@ -2147,14 +2247,15 @@ int main(int argc, char **argv) {
         std::fprintf(
             stderr,
             "traversability_dds: odom=%llu registered_clouds=%llu published=%llu slow=%llu "
-            "errors=%llu clock_rebases=%llu points=%zu timing(loop=%.2f input=%.2f convert=%.2f "
+            "errors=%llu clock_rebases=%llu demand_idle=%d points=%zu timing(loop=%.2f input=%.2f convert=%.2f "
             "occ=%.2f slow=%.2f core=%.2f clear=%.2f pack=%.2f write=%.2f overrun=%.2f)\n",
             static_cast<unsigned long long>(odom_count),
             static_cast<unsigned long long>(cloud_count),
             static_cast<unsigned long long>(publish_count),
             static_cast<unsigned long long>(slow_publish_count),
             static_cast<unsigned long long>(error_count),
-            static_cast<unsigned long long>(clock_rebase_count), last_points, last_timing.loop_ms,
+            static_cast<unsigned long long>(clock_rebase_count),
+            demand_idle ? 1 : 0, last_points, last_timing.loop_ms,
             last_timing.input_callbacks_ms, last_timing.cloud_convert_ms,
             last_timing.fast_occupancy_ms, last_timing.slow_terrain_ms, last_timing.terrain_core_ms,
             last_timing.dynamic_clear_ms, last_timing.terrain_pack_ms, last_timing.dds_write_ms,

@@ -7,7 +7,7 @@ namespace lingtu::nav::endpoint {
 
 double quaternionYaw(const Quaternion &q) {
   const double siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
-  const double cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+  const double cosy_cosp = q.w * q.w + q.x * q.x - q.y * q.y - q.z * q.z;
   return std::atan2(siny_cosp, cosy_cosp);
 }
 
@@ -57,6 +57,30 @@ Quaternion multiplyQuaternions(const Quaternion &raw_lhs, const Quaternion &raw_
   out.z = lhs.w * rhs.z + lhs.x * rhs.y - lhs.y * rhs.x + lhs.z * rhs.w;
   out.w = lhs.w * rhs.w - lhs.x * rhs.x - lhs.y * rhs.y - lhs.z * rhs.z;
   return normalizeQuaternion(out);
+}
+
+RotationMatrix rotationMatrixFromQuaternion(Quaternion raw_q) {
+  const auto q = normalizeQuaternion(raw_q);
+  const double xx = q.x * q.x;
+  const double yy = q.y * q.y;
+  const double zz = q.z * q.z;
+  const double xy = q.x * q.y;
+  const double xz = q.x * q.z;
+  const double yz = q.y * q.z;
+  const double wx = q.w * q.x;
+  const double wy = q.w * q.y;
+  const double wz = q.w * q.z;
+  RotationMatrix out;
+  out.m[0][0] = 1.0 - 2.0 * (yy + zz);
+  out.m[0][1] = 2.0 * (xy - wz);
+  out.m[0][2] = 2.0 * (xz + wy);
+  out.m[1][0] = 2.0 * (xy + wz);
+  out.m[1][1] = 1.0 - 2.0 * (xx + zz);
+  out.m[1][2] = 2.0 * (yz - wx);
+  out.m[2][0] = 2.0 * (xz - wy);
+  out.m[2][1] = 2.0 * (yz + wx);
+  out.m[2][2] = 1.0 - 2.0 * (xx + yy);
+  return out;
 }
 
 nav_kernel::Vec3 rotatePoint(const Quaternion &raw_q, const nav_kernel::Vec3 &point) {

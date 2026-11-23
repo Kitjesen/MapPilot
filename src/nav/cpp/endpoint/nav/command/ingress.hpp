@@ -25,6 +25,10 @@ struct CommandPayload {
   std::string map_id{};
   std::int64_t map_content_epoch{0};
   bool continue_motion{false};
+  std::int32_t control_mode{0};
+  bool teleop_local_planner{false};
+  std::string map_path{};
+  std::string map_frame{};
 
   [[nodiscard]] std::string canonical() const;
 };
@@ -123,13 +127,13 @@ struct CommandIngressResult {
   bool dispatched{false};
 };
 
-class CommandIngressController {
+class CommandIngress {
  public:
   using Clock = CommandAckJournal::Clock;
   using CommandKind = lingtu::message::NavigationCommandKind;
   using Dispatcher = std::function<CommandAck(CommandKind, const CommandPayload &)>;
 
-  CommandIngressController();
+  CommandIngress();
 
   CommandIngressResult handle(const CommandIngressRequest &request, const Dispatcher &dispatch,
                               std::optional<Clock::time_point> now = std::nullopt);

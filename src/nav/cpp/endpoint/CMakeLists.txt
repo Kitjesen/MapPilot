@@ -150,21 +150,20 @@ if(_HAS_OCTOPLANNER3D_RUNTIME)
     "${_EXPLORE_CPP_DIR}/semantic_views.cpp"
     nav/input/pose.cpp
     nav/input/map.cpp
+    nav/input/local_map_worker.cpp
     nav/input/motion_worker.cpp
     nav/input/health.cpp
     nav/input/planner.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/nav/app/inspection/commands.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/nav/app/inspection/runtime.cpp"
     nav/app/goal/task.cpp
-    nav/app/goal/retry.cpp
+    nav/app/goal/fsm.cpp
     nav/app/goal/plan.cpp
     nav/app/goal/runtime.cpp
     nav/command/goal.cpp
-    nav/command/terminal.cpp
     nav/dds/runtime.cpp
     nav/app/config/parse.cpp
     nav/app/config/build.cpp
-    nav/app/planner.cpp
     nav/input/gate.cpp
     nav/dds/codec.cpp
     nav/dds/frame.cpp
@@ -174,9 +173,6 @@ if(_HAS_OCTOPLANNER3D_RUNTIME)
     nav/status/control_loop_health.cpp
     nav/status/nav_status_writer.cpp
     nav/status/nav_status_publisher.cpp
-    nav/status/nav_status_endpoint_adapter.cpp
-    nav/status/navigation_goal_status_outbox.cpp
-    nav/status/goal_terminal_status_delivery.cpp
     nav/status/navigation_state.cpp
     nav/status/status_snapshot_file_writer.cpp
     nav/status/inspection_status_file_writer.cpp
@@ -184,7 +180,6 @@ if(_HAS_OCTOPLANNER3D_RUNTIME)
     nav/command/ingress.cpp
     nav/safety/geofence.cpp
     nav/safety/stop.cpp
-    nav/control/admission.cpp
     nav/control/final.cpp
     nav/control/diagnostics.cpp
     nav/control/teleop.cpp
@@ -207,13 +202,12 @@ if(_HAS_OCTOPLANNER3D_RUNTIME)
     lingtu_inspection_core
     lingtu_maps_artifacts
     lingtu_maps
+    lingtu_nav_core
     lingtu_nav_navigation
     lingtu_nav_rolling_segment
     lingtu_nav_velocity_smoother
     lingtu_dds_messages
     octoplanner3d_runtime
-    octomap_vendor
-    octomath_vendor
     CycloneDDS::ddsc
     lingtu_dds_contracts
     Threads::Threads)

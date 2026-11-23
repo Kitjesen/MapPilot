@@ -36,14 +36,14 @@ double SCANPlannerManager::dynamicTimeRatio(
   // (D[i] + D[i+1])/2, D[i+1], (D[i+1] + D[i+2])/2. Interior averages are
   // bounded by the inner derivative controls. Include the actual endpoints;
   // the extrapolated first/last controls can exceed the curve's speed limit.
-  const Eigen::MatrixXd velocity_controls = velocity.getControlPoint();
+  const Eigen::MatrixXd &velocity_controls = velocity.controlPoints();
   double velocity_ratio = std::max(
-      params.speedRatio(velocity.evaluateDeBoorT(0.0)),
-      params.speedRatio(velocity.evaluateDeBoorT(position.getTimeSum())));
+      params.speedRatio(velocity.evaluateDeBoorT3d(0.0)),
+      params.speedRatio(velocity.evaluateDeBoorT3d(position.getTimeSum())));
   for (Eigen::Index i = 1; i + 1 < velocity_controls.cols(); ++i)
     velocity_ratio = std::max(velocity_ratio, params.speedRatio(velocity_controls.col(i)));
   const double acceleration_bound =
-      acceleration.getControlPoint().colwise().norm().maxCoeff();
+      acceleration.controlPoints().colwise().norm().maxCoeff();
   return std::max({1.0, velocity_ratio,
                    std::sqrt(acceleration_bound / params.max_acc_)});
 }
@@ -81,7 +81,7 @@ bool SCANPlannerManager::retime(
       // With zero endpoint velocity and acceleration, dilation preserves all
       // boundary controls and scales velocity by 1/h and acceleration by 1/h^2.
       ts *= dynamicTimeRatio(pos, pp_);
-      pos = UniformBspline(pos.getControlPoint(), 3, ts);
+      pos = UniformBspline(pos.controlPoints(), 3, ts);
     } else {
       feasible =
           pp_.speedRatio(start_end_derivatives[0]) <= 1.0 + 1e-9 &&
@@ -115,17 +115,18 @@ bool SCANPlannerManager::retime(
           }
           // XY refinement cannot repair a fixed vertical derivative violation.
           const auto velocity = pos.getDerivative();
-          const auto velocityControls = velocity.getControlPoint();
+          const auto &velocityControls = velocity.controlPoints();
           const double verticalSpeed = velocityControls.row(2)
               .segment(1, velocityControls.cols() - 2).cwiseAbs().maxCoeff();
           const double verticalAcceleration =
-              velocity.getDerivative().getControlPoint().row(2).cwiseAbs().maxCoeff();
+              velocity.getDerivative().controlPoints().row(2).cwiseAbs().maxCoeff();
           if (verticalSpeed <= pp_.max_vel_ + 1e-9 &&
               verticalAcceleration <= pp_.max_acc_ + 1e-9) {
             const int segments = static_cast<int>(controls.cols()) - 3;
             bspline_optimizer_rebound_->ref_pts_.clear();
+            bspline_optimizer_rebound_->ref_pts_.reserve(static_cast<std::size_t>(segments + 1));
             for (int segment = 0; segment <= segments; ++segment)
-              bspline_optimizer_rebound_->ref_pts_.push_back(pos.evaluateDeBoorT(ts * segment));
+              bspline_optimizer_rebound_->ref_pts_.push_back(pos.evaluateDeBoorT3d(ts * segment));
             feasible = bspline_optimizer_rebound_->refineConstrained(
                 controls, ts, controls, pp_.max_body_vx_, pp_.max_body_vy_, pp_.body_yaw_);
             static_cast<OptimizationDebug &>(rebound_debug_) =
@@ -188,7 +189,7 @@ bool SCANPlannerManager::refineTrajAlgo(
   const double t_step = traj.getTimeSum() / (ctrl_pts.cols() - 3);
   bspline_optimizer_rebound_->ref_pts_.clear();
   for (double t = 0; t < traj.getTimeSum() + 1e-4; t += t_step) {
-    bspline_optimizer_rebound_->ref_pts_.push_back(traj.evaluateDeBoorT(t));
+    bspline_optimizer_rebound_->ref_pts_.push_back(traj.evaluateDeBoorT3d(t));
   }
 
   return bspline_optimizer_rebound_->BsplineOptimizeTrajRefine(
@@ -207,7 +208,7 @@ bool SCANPlannerManager::checkDynamicFeasibility(
 
   for (double t = 0.0; t < duration + 1e-6; t += sample_dt) {
     const double tc = std::min(t, duration);
-    const Eigen::Vector3d vel = vel_traj.evaluateDeBoorT(tc);
+    const Eigen::Vector3d vel = vel_traj.evaluateDeBoorT3d(tc);
     if (vel.norm() > vel_limit) {
       rebound_debug_.stage = "dynamic_feasibility";
       rebound_debug_.reason = "speed_limit_exceeded";
@@ -219,7 +220,7 @@ bool SCANPlannerManager::checkDynamicFeasibility(
       return false;
     }
 
-    const Eigen::Vector3d acc = acc_traj.evaluateDeBoorT(tc);
+    const Eigen::Vector3d acc = acc_traj.evaluateDeBoorT3d(tc);
     if (acc.norm() > acc_limit) {
       rebound_debug_.stage = "dynamic_feasibility";
       rebound_debug_.reason = "acceleration_limit_exceeded";
@@ -238,15 +239,16 @@ void SCANPlannerManager::reparamBspline(
     UniformBspline &bspline,
     std::vector<Eigen::Vector3d> &start_end_derivative, double ratio,
     Eigen::MatrixXd &ctrl_pts, double &dt) {
-  const int seg_num = bspline.getControlPoint().cols() - 3;
+  const int seg_num = static_cast<int>(bspline.controlPoints().cols()) - 3;
 
   bspline.lengthenTime(ratio);
   const double duration = bspline.getTimeSum();
   dt = duration / static_cast<double>(seg_num);
 
   std::vector<Eigen::Vector3d> point_set;
+  point_set.reserve(static_cast<std::size_t>(seg_num + 2));
   for (double time = 0.0; time <= duration + 1e-4; time += dt) {
-    point_set.push_back(bspline.evaluateDeBoorT(time));
+    point_set.push_back(bspline.evaluateDeBoorT3d(time));
   }
   UniformBspline::parameterizeToBspline(dt, point_set,
                                         start_end_derivative, ctrl_pts);

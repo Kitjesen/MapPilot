@@ -1,6 +1,6 @@
-#include <cstdint>
-#include <cstdio>
-#include <memory>
+#include <chrono>
+#include <filesystem>
+#include <initializer_list>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -9,12 +9,11 @@
 #include "safety/stop.hpp"
 
 namespace {
+
+using lingtu::nav::endpoint::EstopLatchStore;
+using lingtu::nav::endpoint::MotionStop;
 using lingtu::nav::endpoint::MotionStopActions;
-using lingtu::nav::endpoint::MotionStopBarrier;
-using lingtu::nav::endpoint::MotionStopTerminalCommit;
 using lingtu::nav::endpoint::ResumeRequest;
-using lingtu::nav::endpoint::ResumeRequest;
-using lingtu::nav::endpoint::StopConfirmationState;
 
 void require(bool condition, const char *message) {
   if (!condition) {
@@ -23,49 +22,44 @@ void require(bool condition, const char *message) {
 }
 
 struct Fixture {
-  std::vector<std::string> order;
-  bool rolling_active{false};
-  bool rolling_preempt_ok{true};
-  bool clear_outputs_ok{true};
-  bool suspend_outputs_ok{true};
+  bool publish_cmd_vel{true};
+  bool rolling_segment_active{false};
+  bool preempt_rolling_ok{true};
+  bool clear_motion_outputs_ok{true};
+  bool suspend_motion_outputs_ok{true};
   bool persist_estop_ok{true};
   bool clear_persisted_estop_ok{true};
   bool clear_control_estop_ok{true};
   bool resume_autonomy_ok{true};
   bool publish_zero_ok{true};
-  bool stop_evidence_failure_latched{false};
-  std::uint64_t last_output_sequence{17U};
-  std::optional<std::uint64_t> sequenced_zero{23U};
-  StopConfirmationState confirmation{StopConfirmationState::Confirmed};
   bool estop_latched{false};
-  bool takeover_latched{true};
+  bool takeover_latched{false};
+  bool abort_executed{false};
+  std::vector<std::string> order;
   MotionStopActions actions;
 
   Fixture() {
-    actions.defer_goal_abort = [&](const std::string &reason) {
-      order.emplace_back("defer_abort:" + reason);
-      return [&, reason] { order.emplace_back("abort:" + reason); };
+    actions.abort_goals = [&](const std::string &reason) {
+      abort_executed = true;
+      order.emplace_back("abort_goals:" + reason);
     };
-    actions.hold = [&](const std::string &reason) {
-      order.emplace_back("stop_failure:" + reason);
-      stop_evidence_failure_latched = true;
-    };
-    actions.sync_goal_diagnostics = [&] { order.emplace_back("sync"); };
-    actions.rolling_segment_active = [&] {
-      order.emplace_back("rolling_active");
-      return rolling_active;
-    };
+    actions.hold = [&](const std::string &reason) { order.emplace_back("hold:" + reason); };
+    actions.sync_goal_diagnostics = [&] { order.emplace_back("sync_goal_diagnostics"); };
+    actions.rolling_segment_active = [&] { return rolling_segment_active; };
     actions.preempt_rolling_segment = [&](const std::string &reason) {
-      order.emplace_back("preempt:" + reason);
-      return rolling_preempt_ok;
+      order.emplace_back("preempt_rolling:" + reason);
+      if (preempt_rolling_ok) {
+        rolling_segment_active = false;
+      }
+      return preempt_rolling_ok;
     };
     actions.clear_motion_outputs = [&](const std::string &reason) {
-      order.emplace_back("clear_outputs:" + reason);
-      return clear_outputs_ok;
+      order.emplace_back("clear_motion_outputs:" + reason);
+      return clear_motion_outputs_ok;
     };
     actions.suspend_motion_outputs = [&](const std::string &reason) {
-      order.emplace_back("suspend_outputs:" + reason);
-      return suspend_outputs_ok;
+      order.emplace_back("suspend_motion_outputs:" + reason);
+      return suspend_motion_outputs_ok;
     };
     actions.cancel_control = [&] { order.emplace_back("cancel_control"); };
     actions.stop_control = [&] { order.emplace_back("stop_control"); };
@@ -91,7 +85,6 @@ struct Fixture {
     actions.cancel_inspection = [&](const std::string &reason) {
       order.emplace_back("cancel_inspection:" + reason);
     };
-
     actions.set_autonomy_request_not_before = [&](double stamp_s) {
       order.emplace_back("set_resume_stamp:" + std::to_string(stamp_s));
     };
@@ -110,1067 +103,264 @@ struct Fixture {
       order.emplace_back("publish_zero");
       return publish_zero_ok;
     };
-    actions.last_output_sequence = [&] {
-      order.emplace_back("last_sequence");
-      return last_output_sequence;
-    };
-    actions.publish_sequenced_zero = [&] {
-      order.emplace_back("publish_sequenced_zero");
-      return sequenced_zero;
-    };
-    actions.confirm_zero = [&](std::uint64_t sequence, auto) {
-      order.emplace_back("confirm_zero:" + std::to_string(sequence));
-      return confirmation;
-    };
     actions.clear_global_path = [&] { order.emplace_back("clear_global_path"); };
   }
 };
 
-void orderIs(const Fixture &fixture, std::initializer_list<const char *> expected) {
-  std::vector<std::string> wanted;
-  for (const char *item : expected) {
-    wanted.emplace_back(item);
-  }
-  require(fixture.order == wanted, "action order mismatch");
+void orderIs(const Fixture &fixture, std::initializer_list<std::string> wanted) {
+  require(fixture.order == std::vector<std::string>(wanted), "action order mismatch");
 }
 
-std::optional<std::size_t> actionIndex(const Fixture &fixture, const std::string &action) {
-  for (std::size_t index = 0; index < fixture.order.size(); ++index) {
-    if (fixture.order[index] == action) {
-      return index;
-    }
-  }
-  return std::nullopt;
-}
-
-void testClearEndpointMotionBranches() {
-  Fixture inactive;
-  MotionStopBarrier inactive_coordinator(true, inactive.actions);
-  require(inactive_coordinator.clearEndpointMotion("stopped"), "inactive clear must succeed");
-  orderIs(inactive, {"rolling_active", "clear_outputs:stopped"});
-
-  Fixture active;
-  active.rolling_active = true;
-  MotionStopBarrier active_coordinator(true, active.actions);
-  require(active_coordinator.clearEndpointMotion("cancelled"), "rolling preempt must succeed");
-  orderIs(active, {"rolling_active", "preempt:cancelled"});
-}
-
-void testEndpointHoldPreservesActiveRoute() {
-  Fixture inactive;
-  MotionStopBarrier inactive_coordinator(true, inactive.actions);
-  require(inactive_coordinator.holdEndpointMotion("driver_control_timeout"),
-          "inactive hold must succeed");
-  orderIs(inactive, {"suspend_outputs:driver_control_timeout"});
+void testClearAndHoldEndpointMotion() {
+  Fixture normal;
+  MotionStop stop_normal(true, normal.actions);
+  require(stop_normal.clearEndpointMotion("clear_a"), "clearEndpointMotion should succeed");
+  require(stop_normal.holdEndpointMotion("hold_a"), "holdEndpointMotion should succeed");
+  orderIs(normal, {"clear_motion_outputs:clear_a", "suspend_motion_outputs:hold_a"});
 
   Fixture rolling;
-  rolling.rolling_active = true;
-  MotionStopBarrier rolling_coordinator(true, rolling.actions);
-  require(rolling_coordinator.holdEndpointMotion("driver_control_timeout"),
-          "rolling hold must preserve the finite segment until recovery revalidation");
-  orderIs(rolling, {"suspend_outputs:driver_control_timeout"});
+  rolling.rolling_segment_active = true;
+  MotionStop stop_rolling(true, rolling.actions);
+  require(stop_rolling.clearEndpointMotion("rolling_a"),
+          "clearEndpointMotion should preempt active rolling segment");
+  orderIs(rolling, {"preempt_rolling:rolling_a"});
 }
 
-void testTaskPausePublishesStateOnlyAfterConfirmedStop() {
-  Fixture confirmed;
-  MotionStopBarrier coordinator(true, confirmed.actions);
-  const auto result =
-      coordinator.pauseTask([&] { confirmed.order.emplace_back("state:paused"); });
-  require(result.accepted && result.reason == "pause_requested",
-          "confirmed task pause result mismatch");
-  orderIs(confirmed,
-          {"stop_control", "suspend_outputs:task_paused", "last_sequence",
-           "confirm_zero:17", "state:paused"});
-  require(!actionIndex(confirmed, "clear_outputs:task_paused").has_value(),
-          "task pause must preserve the global path through the suspend output path");
+void testCancelFlowsAndFailures() {
+  Fixture synced;
+  MotionStop stop_synced(true, synced.actions);
+  const auto ok = stop_synced.cancel();
+  require(ok.accepted && ok.reason == "cancelled" && synced.abort_executed,
+          "default cancel did not execute synchronous goal abort after zero");
+  orderIs(synced, {"cancel_control", "cancel_inspection:navigation_cancelled",
+                   "clear_motion_outputs:cancelled", "abort_goals:cancelled",
+                   "sync_goal_diagnostics"});
 
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timeout_result =
-      timed_out_coordinator.pauseTask([&] { timed_out.order.emplace_back("state:paused"); });
-  require(!timeout_result.accepted && timeout_result.pending &&
-              timeout_result.reason == "stop_confirmation_timeout_pause_remains_stopped",
-          "task pause timeout mismatch");
-  require(!actionIndex(timed_out, "state:paused").has_value(),
-          "task must not publish PAUSED before stop confirmation");
-  require(timed_out.stop_evidence_failure_latched,
-          "task pause timeout must fail closed");
-  orderIs(timed_out, {"stop_control", "suspend_outputs:task_paused", "last_sequence",
-                      "confirm_zero:17",
-                      "stop_failure:stop_confirmation_timeout_pause_remains_stopped",
-                      "last_sequence"});
+  Fixture no_commit;
+  MotionStop stop_no_commit(true, no_commit.actions);
+  const auto no_commit_ok = stop_no_commit.cancelWithoutCommit();
+  require(no_commit_ok.accepted && !no_commit.abort_executed,
+          "cancelWithoutCommit must skip goal abort");
+  orderIs(no_commit, {"cancel_control", "cancel_inspection:navigation_cancelled",
+                      "clear_motion_outputs:cancelled"});
+
+  Fixture clear_fail;
+  clear_fail.clear_motion_outputs_ok = false;
+  MotionStop stop_clear_fail(true, clear_fail.actions);
+  const auto fail_clear = stop_clear_fail.cancel();
+  require(!fail_clear.accepted && fail_clear.reason == "zero_publish_failed" &&
+              !clear_fail.abort_executed,
+          "cancel must fail closed without committing terminal when zero clear fails");
+  orderIs(clear_fail, {"cancel_control", "cancel_inspection:navigation_cancelled",
+                       "clear_motion_outputs:cancelled", "hold:zero_publish_failed"});
+
+  Fixture no_pub;
+  no_pub.publish_cmd_vel = false;
+  MotionStop stop_no_pub(false, no_pub.actions);
+  const auto fail_pub = stop_no_pub.cancel();
+  require(!fail_pub.accepted &&
+              fail_pub.reason == "zero_publish_unavailable_cancel_remains_stopped" &&
+              !no_pub.abort_executed,
+          "cancel must fail closed when publish_cmd_vel is false");
+  orderIs(no_pub, {"cancel_control", "cancel_inspection:navigation_cancelled",
+                   "clear_motion_outputs:cancelled",
+                   "hold:zero_publish_unavailable_cancel_remains_stopped"});
 }
 
-void testPendingPauseCommitsOnceAndStaysZeroUntilAck() {
-  Fixture fixture;
-  fixture.confirmation = StopConfirmationState::Pending;
-  MotionStopBarrier coordinator(true, fixture.actions);
-  int paused_commits = 0;
+void testPauseAndResumeTask() {
+  Fixture ok_fix;
+  MotionStop stop_ok(true, ok_fix.actions);
+  const auto paused = stop_ok.pauseTask();
+  require(paused.accepted && paused.reason == "pause_requested",
+          "pauseTask should suspend motion synchronously");
+  orderIs(ok_fix, {"stop_control", "suspend_motion_outputs:task_paused"});
 
-  const auto pending = coordinator.pauseTask(
-      [&] {
-        ++paused_commits;
-        fixture.order.emplace_back("state:paused");
-      },
-      "operator:task-a:7");
-  require(!pending.accepted && pending.pending && pending.reason == "stop_confirmation_pending",
-          "pending task pause was reported as confirmed or failed");
-  require(paused_commits == 0 && !fixture.stop_evidence_failure_latched &&
-              coordinator.confirmationPending(),
-          "pending task pause committed state or failed closed before ACK");
-  require(coordinator.keepZeroFresh() && coordinator.keepZeroFresh(),
-          "pending task pause did not keep zero fresh");
-  const auto still_pending = coordinator.poll();
-  require(still_pending && still_pending->pending && paused_commits == 0,
-          "pending task pause committed before the driver ACK");
+  Fixture suspend_fail;
+  suspend_fail.suspend_motion_outputs_ok = false;
+  const auto pause_fail = MotionStop(true, suspend_fail.actions).pauseTask();
+  require(!pause_fail.accepted &&
+              pause_fail.reason == "zero_publish_failed_pause_remains_stopped",
+          "pauseTask must reject when suspend fails");
 
-  fixture.confirmation = StopConfirmationState::Confirmed;
-  const auto confirmed = coordinator.poll();
-  require(confirmed && confirmed->accepted && !confirmed->pending && paused_commits == 1 &&
-              !coordinator.confirmationPending(),
-          "confirmed task pause did not commit exactly once");
-  require(!coordinator.poll().has_value() && paused_commits == 1,
-          "completed task pause replayed its commit");
+  Fixture no_pub_pause;
+  const auto pause_no_pub = MotionStop(false, no_pub_pause.actions).pauseTask();
+  require(!pause_no_pub.accepted &&
+              pause_no_pub.reason == "zero_publish_unavailable_pause_remains_stopped",
+          "pauseTask must reject when publish_cmd_vel is false");
+
+  Fixture resume_ok_fix;
+  const auto resumed = MotionStop(true, resume_ok_fix.actions).resumeTask(42.5);
+  require(resumed.accepted && resumed.reason == "resume_requested",
+          "resumeTask should unhold and record autonomy stamp synchronously");
+  orderIs(resume_ok_fix, {"suspend_motion_outputs:task_resuming", "resume_control",
+                          "set_resume_stamp:" + std::to_string(42.5)});
+
+  Fixture resume_estop_fix;
+  resume_estop_fix.resume_autonomy_ok = false;
+  const auto resume_blocked = MotionStop(true, resume_estop_fix.actions).resumeTask(12.0);
+  require(!resume_blocked.accepted && resume_blocked.reason == "estop_latched",
+          "resumeTask must stay blocked if estop is latched");
 }
 
-void testPauseTimeoutRetriesFreshEvidenceAndCommitsOnce() {
-  Fixture fixture;
-  fixture.confirmation = StopConfirmationState::TimedOut;
-  fixture.actions.confirm_zero = [&](std::uint64_t sequence, auto) {
-    fixture.order.emplace_back("confirm_zero:" + std::to_string(sequence));
-    fixture.last_output_sequence = 29U;
-    return fixture.confirmation;
-  };
-  MotionStopBarrier coordinator(true, fixture.actions);
-  int paused_commits = 0;
+void testStopVariantsAndCommitGoalTerminalAfterStop() {
+  Fixture synced;
+  const auto stopped = MotionStop(true, synced.actions).stop();
+  require(stopped.accepted && stopped.reason == "stopped" && synced.abort_executed,
+          "stop() must execute synchronous goal abort after zero");
+  orderIs(synced, {"stop_control", "cancel_inspection:navigation_stopped",
+                   "clear_motion_outputs:stopped", "abort_goals:stopped",
+                   "sync_goal_diagnostics"});
 
-  const auto retrying = coordinator.pauseTask(
-      [&] { ++paused_commits; }, "operator:task-a:7");
-  require(!retrying.accepted && retrying.pending &&
-              retrying.reason == "stop_confirmation_timeout_pause_remains_stopped" &&
-              paused_commits == 0 && fixture.stop_evidence_failure_latched,
-          "pause timeout did not retain the task while recording real stop-evidence failure");
-  require(actionIndex(fixture, "confirm_zero:17").has_value(),
-          "pause timeout did not test the original zero sequence");
+  Fixture physical;
+  const auto phys = MotionStop(true, physical.actions).stopWithoutCommit();
+  require(phys.accepted && phys.reason == "stopped" && !physical.abort_executed,
+          "stopWithoutCommit must keep physical stop side effects only");
+  orderIs(physical, {"stop_control", "cancel_inspection:navigation_stopped",
+                     "clear_motion_outputs:stopped"});
 
-  fixture.confirmation = StopConfirmationState::Confirmed;
-  const auto confirmed = coordinator.poll();
-  require(confirmed && confirmed->accepted && !confirmed->pending && paused_commits == 1 &&
-              actionIndex(fixture, "confirm_zero:29").has_value(),
-          "pause retry did not use fresh zero evidence and commit exactly once");
-  require(!coordinator.poll().has_value() && paused_commits == 1,
-          "confirmed pause retry committed more than once");
+  Fixture fail_clear;
+  fail_clear.clear_motion_outputs_ok = false;
+  const auto fail_res = MotionStop(true, fail_clear.actions).stop();
+  require(!fail_res.accepted && fail_res.reason == "zero_publish_failed" &&
+              !fail_clear.abort_executed,
+          "stop() failure must hold and skip terminal commit");
+
+  Fixture no_pub;
+  const auto no_pub_res = MotionStop(false, no_pub.actions).stopWithoutCommit();
+  require(!no_pub_res.accepted &&
+              no_pub_res.reason == "zero_publish_unavailable_stop_remains_latched",
+          "stopWithoutCommit must report publish_cmd_vel unavailable");
+
+  Fixture terminal_ok;
+  const auto term_res = MotionStop(true, terminal_ok.actions)
+      .commitGoalTerminalAfterStop("goal_reached");
+  require(term_res.accepted && term_res.reason == "goal_reached",
+          "commitGoalTerminalAfterStop must succeed on zero clear");
+  orderIs(terminal_ok, {"stop_control", "clear_motion_outputs:goal_reached"});
+
+  Fixture terminal_fail;
+  terminal_fail.clear_motion_outputs_ok = false;
+  const auto term_fail = MotionStop(true, terminal_fail.actions)
+      .commitGoalTerminalAfterStop("goal_reached");
+  require(!term_fail.accepted &&
+              term_fail.reason == "zero_publish_failed_goal_terminal_pending",
+          "commitGoalTerminalAfterStop must hold when zero fails");
 }
 
-void testCancelAndEstopReplacePendingTaskTransitions() {
-  {
-    Fixture fixture;
-    fixture.confirmation = StopConfirmationState::Pending;
-    MotionStopBarrier coordinator(true, fixture.actions);
-    int pause_commits = 0;
-    require(coordinator.pauseTask([&] { ++pause_commits; }, "operator:task-a:7").pending,
-            "cancel replacement fixture did not start a pending pause");
-    fixture.confirmation = StopConfirmationState::Confirmed;
-    const auto cancelled = coordinator.cancel();
-    require(cancelled.accepted && cancelled.reason == "cancelled" && pause_commits == 0,
-            "cancel did not replace the pending pause transaction");
-    require(!coordinator.poll().has_value() && pause_commits == 0,
-            "replaced pause committed after cancel");
-  }
+void testEstopVariantsAndClearEstop() {
+  Fixture synced;
+  const auto ok = MotionStop(true, synced.actions).estop("manual_estop");
+  require(ok.accepted && ok.reason == "estop_latched" && synced.estop_latched &&
+              synced.abort_executed,
+          "estop() must latch, persist, zero, and abort goals");
+  orderIs(synced, {"latch_estop:manual_estop", "persist_estop:manual_estop", "cancel_control",
+                   "cancel_inspection:estop_latched", "clear_motion_outputs:estop_latched",
+                   "abort_goals:estop_latched", "sync_goal_diagnostics"});
 
-  {
-    Fixture fixture;
-    fixture.confirmation = StopConfirmationState::Pending;
-    MotionStopBarrier coordinator(true, fixture.actions);
-    int resume_commits = 0;
-    require(coordinator
-                .resumeTask([&] { ++resume_commits; }, 42.5, "operator:task-a:7")
-                .pending,
-            "estop replacement fixture did not start a pending resume");
-    fixture.confirmation = StopConfirmationState::Confirmed;
-    const auto estopped = coordinator.estop("operator_estop");
-    require(estopped.accepted && estopped.reason == "estop_latched" && resume_commits == 0 &&
-                fixture.estop_latched,
-            "estop did not replace the pending resume transaction");
-    require(!coordinator.poll().has_value() && resume_commits == 0,
-            "replaced resume committed after estop");
-  }
+  Fixture no_commit;
+  const auto phys = MotionStop(true, no_commit.actions).estopWithoutCommit("fault");
+  require(phys.accepted && phys.reason == "estop_latched" && no_commit.estop_latched &&
+              !no_commit.abort_executed,
+          "estopWithoutCommit must not commit goal terminal");
+
+  Fixture persist_fail;
+  persist_fail.persist_estop_ok = false;
+  const auto pf = MotionStop(true, persist_fail.actions).estop("fault");
+  require(!pf.accepted && pf.reason == "estop_latch_persist_failed_estop_remains_latched" &&
+              persist_fail.estop_latched && !persist_fail.abort_executed,
+          "estop persist failure must remain latched and skip terminal commit");
+
+  Fixture clear_blocked;
+  const auto pre_err = MotionStop(true, clear_blocked.actions).clearEstop("odometry_stale");
+  require(!pre_err.accepted && pre_err.reason == "odometry_stale",
+          "clearEstop must reject precondition error");
+  require(clear_blocked.order.empty(), "clearEstop precondition failure should touch nothing");
+
+  Fixture clear_persist_fail;
+  clear_persist_fail.clear_persisted_estop_ok = false;
+  const auto cpf = MotionStop(true, clear_persist_fail.actions).clearEstop({});
+  require(!cpf.accepted && cpf.reason == "estop_latch_clear_failed_estop_remains_latched",
+          "clearEstop must report persisted clear failure");
+
+  Fixture clear_ok;
+  const auto cleared = MotionStop(true, clear_ok.actions).clearEstop({});
+  require(cleared.accepted && cleared.reason == "estop_cleared" && !clear_ok.estop_latched &&
+              clear_ok.abort_executed,
+          "clearEstop should clear persisted and control estop");
+  orderIs(clear_ok, {"clear_motion_outputs:estop_cleared", "abort_goals:estop_cleared",
+                     "sync_goal_diagnostics", "clear_persisted_estop", "clear_control_estop"});
 }
 
-void testMotionStartInvalidatesCompletedStopReplay() {
-  Fixture fixture;
-  fixture.confirmation = StopConfirmationState::Pending;
-  MotionStopBarrier coordinator(true, fixture.actions);
-  const auto first = coordinator.confirmGoalReplanStop("goal_replan");
-  require(first.pending, "initial replan stop did not enter asynchronous confirmation");
-  fixture.confirmation = StopConfirmationState::Confirmed;
-  const auto confirmed = coordinator.poll();
-  require(confirmed && confirmed->accepted, "asynchronous replan stop did not confirm");
-  const auto action_count = fixture.order.size();
-  const auto replay = coordinator.confirmGoalReplanStop("goal_replan");
-  require(replay.accepted && fixture.order.size() == action_count,
-          "exact asynchronous replan stop replay repeated physical actions");
+void testResumeAutonomyAndTeleopKeepZeroAndShutdown() {
+  Fixture not_held;
+  const auto auto_noop = MotionStop(true, not_held.actions).resumeAutonomy(ResumeRequest{{}, false, 1.0});
+  require(auto_noop.accepted && auto_noop.reason == "autonomy_already_ready" &&
+              not_held.order.empty(),
+          "resumeAutonomy when not held should be no-op");
 
-  fixture.confirmation = StopConfirmationState::Pending;
-  require(coordinator.confirmGoalReplanStop("goal_replan").pending,
-          "second asynchronous replan stop did not start");
-  fixture.confirmation = StopConfirmationState::Confirmed;
-  require(coordinator.poll()->accepted, "second asynchronous replan stop did not confirm");
-  const auto before_motion = fixture.order.size();
-  coordinator.resetAfterMotionStart();
-  fixture.confirmation = StopConfirmationState::Pending;
-  const auto after_motion = coordinator.confirmGoalReplanStop("goal_replan");
-  require(after_motion.pending && fixture.order.size() > before_motion,
-          "new motion reused stop evidence from before motion started");
+  const auto auto_res =
+      MotionStop(true, not_held.actions).resumeAutonomy(ResumeRequest{{}, true, 15.0});
+  require(auto_res.accepted && auto_res.reason == "autonomy_resume_ready",
+          "resumeAutonomy should unsuspend and resume control");
+  orderIs(not_held, {"suspend_motion_outputs:autonomy_resume_ready", "resume_control",
+                     "set_resume_stamp:" + std::to_string(15.0)});
+
+  Fixture teleop_fix;
+  const auto teleop_res =
+      MotionStop(true, teleop_fix.actions).resumeTeleop(ResumeRequest{{}, true, 22.0});
+  require(teleop_res.accepted && teleop_res.reason == "teleop_resume_ready_reassert_command",
+          "resumeTeleop should clear motion outputs, record stamp, and resume control");
+  orderIs(teleop_fix, {"clear_motion_outputs:teleop_resume_ready",
+                       "set_teleop_stamp:" + std::to_string(22.0), "resume_control"});
+
+  Fixture zero_fix;
+  require(MotionStop(true, zero_fix.actions).keepZeroFresh(), "keepZeroFresh should forward");
+  orderIs(zero_fix, {"publish_zero"});
+
+  Fixture shut_ok;
+  require(MotionStop(true, shut_ok.actions).shutdown("navd_shutdown"),
+          "shutdown should stop, cancel inspection, and zero");
+  orderIs(shut_ok, {"stop_control", "cancel_inspection:navd_shutdown",
+                    "clear_motion_outputs:navd_shutdown"});
+
+  Fixture shut_fail;
+  shut_fail.clear_motion_outputs_ok = false;
+  require(!MotionStop(true, shut_fail.actions).shutdown("navd_shutdown"),
+          "shutdown must report failure when zero clear fails");
 }
 
-void testCancelStopAndConfirmationFailures() {
-  Fixture cancelled;
-  MotionStopBarrier cancel_coordinator(true, cancelled.actions);
-  const auto cancel_result = cancel_coordinator.cancel();
-  require(cancel_result.accepted && cancel_result.reason == "cancelled", "cancel result mismatch");
-  orderIs(cancelled,
-          {"cancel_control", "cancel_inspection:navigation_cancelled",
-           "defer_abort:cancelled", "sync", "rolling_active", "clear_outputs:cancelled",
-           "last_sequence", "confirm_zero:17", "abort:cancelled"});
-
-  Fixture stopped;
-  MotionStopBarrier stopped_coordinator(true, stopped.actions);
-  const auto stopped_result = stopped_coordinator.stop();
-  require(stopped_result.accepted && stopped_result.reason == "stopped", "stop result mismatch");
-  orderIs(stopped, {"stop_control", "cancel_inspection:navigation_stopped",
-                    "defer_abort:stopped", "sync", "rolling_active", "clear_outputs:stopped",
-                    "last_sequence", "confirm_zero:17", "abort:stopped"});
-
-  Fixture zero_failure;
-  zero_failure.clear_outputs_ok = false;
-  MotionStopBarrier zero_failure_coordinator(true, zero_failure.actions);
-  const auto zero_result = zero_failure_coordinator.stop();
-  require(!zero_result.accepted && zero_result.reason == "zero_publish_failed",
-          "zero publication failure mismatch");
-  orderIs(zero_failure,
-          {"stop_control", "cancel_inspection:navigation_stopped",
-           "defer_abort:stopped", "sync", "rolling_active", "clear_outputs:stopped",
-           "stop_failure:zero_publish_failed"});
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.cancel();
-  require(!rejected_result.accepted &&
-              rejected_result.reason == "stop_confirmation_timeout_cancel_remains_stopped",
-          "driver rejection reason mismatch");
-
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timeout_result = timed_out_coordinator.stop();
-  require(!timeout_result.accepted &&
-              timeout_result.reason == "stop_confirmation_timeout_stop_remains_latched",
-          "stop timeout reason mismatch");
-  require(timed_out.stop_evidence_failure_latched, "stop-confirmation timeout did not fail closed");
-  require(!actionIndex(timed_out, "abort:stopped").has_value(),
-          "stopped terminal must not publish when stop confirmation times out");
-
-  Fixture unavailable;
-  MotionStopBarrier unavailable_coordinator(false, unavailable.actions);
-  const auto unavailable_result = unavailable_coordinator.cancel();
-  require(!unavailable_result.accepted &&
-              unavailable_result.reason == "zero_publish_unavailable_cancel_remains_stopped",
-          "disabled writer reason mismatch");
-}
-
-void testCancelTerminalFollowsConfirmedStopEvidence() {
-  Fixture confirmed;
-  MotionStopBarrier confirmed_coordinator(true, confirmed.actions);
-  const auto confirmed_result = confirmed_coordinator.cancel();
-  require(confirmed_result.accepted && confirmed_result.reason == "cancelled",
-          "confirmed cancel result mismatch");
-  require(!confirmed.stop_evidence_failure_latched,
-          "confirmed cancel unexpectedly latched a stop-evidence failure");
-  const auto clear_index = actionIndex(confirmed, "clear_outputs:cancelled");
-  const auto confirmation_index = actionIndex(confirmed, "confirm_zero:17");
-  const auto terminal_index = actionIndex(confirmed, "abort:cancelled");
-  require(clear_index.has_value() && confirmation_index.has_value() && terminal_index.has_value(),
-          "confirmed cancel must clear motion, confirm zero, and publish terminal state");
-  require(*clear_index < *confirmation_index && *confirmation_index < *terminal_index,
-          "cancelled terminal must follow confirmed stop evidence");
-
-  Fixture zero_failed;
-  zero_failed.clear_outputs_ok = false;
-  MotionStopBarrier zero_failed_coordinator(true, zero_failed.actions);
-  const auto zero_failed_result = zero_failed_coordinator.cancel();
-  require(!zero_failed_result.accepted && zero_failed_result.reason == "zero_publish_failed",
-          "cancel zero-publication failure mismatch");
-  require(!actionIndex(zero_failed, "abort:cancelled").has_value(),
-          "cancelled terminal must not publish when zero publication fails");
-  require(zero_failed.stop_evidence_failure_latched,
-          "cancel zero-publication failure did not fail closed");
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.cancel();
-  require(!rejected_result.accepted &&
-              rejected_result.reason == "stop_confirmation_timeout_cancel_remains_stopped",
-          "cancel driver rejection mismatch");
-  require(!actionIndex(rejected, "abort:cancelled").has_value(),
-          "cancelled terminal must not publish when the driver rejects zero");
-  require(rejected.stop_evidence_failure_latched, "cancel driver rejection did not fail closed");
-
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timed_out_result = timed_out_coordinator.cancel();
-  require(!timed_out_result.accepted &&
-              timed_out_result.reason == "stop_confirmation_timeout_cancel_remains_stopped",
-          "cancel stop-confirmation timeout mismatch");
-  require(!actionIndex(timed_out, "abort:cancelled").has_value(),
-          "cancelled terminal must not publish when stop confirmation times out");
-  require(timed_out.stop_evidence_failure_latched,
-          "cancel stop-confirmation timeout did not fail closed");
-
-  Fixture unavailable;
-  MotionStopBarrier unavailable_coordinator(false, unavailable.actions);
-  const auto unavailable_result = unavailable_coordinator.cancel();
-  require(!unavailable_result.accepted &&
-              unavailable_result.reason == "zero_publish_unavailable_cancel_remains_stopped",
-          "cancel unavailable stop evidence mismatch");
-  require(!actionIndex(unavailable, "abort:cancelled").has_value(),
-          "cancelled terminal must not publish without a zero-output writer");
-  require(unavailable.stop_evidence_failure_latched,
-          "cancel without a zero-output writer did not fail closed");
-}
-
-void testStopPreservingGoalTerminalCommitsAfterConfirmedZero() {
-  Fixture fixture;
-  MotionStopBarrier coordinator(true, fixture.actions);
-  const auto result = coordinator.stopPreservingGoalTerminal(
-      [&] { fixture.order.emplace_back("terminal:preserved"); });
-
-  require(result.accepted && result.reason == "stopped" && result.terminal_committed,
-          "preserving stop success result mismatch");
-  orderIs(fixture, {"stop_control", "cancel_inspection:navigation_stopped",
-                    "rolling_active", "clear_outputs:stopped", "last_sequence", "confirm_zero:17",
-                    "terminal:preserved"});
-  require(!actionIndex(fixture, "defer_abort:stopped").has_value(),
-          "preserving stop must not defer a goal abort");
-  require(!actionIndex(fixture, "sync").has_value(),
-          "preserving stop must not sync goal diagnostics");
-}
-
-void testStopWithoutTerminalCommitKeepsPhysicalStopSideEffectsOnly() {
-  Fixture fixture;
-  MotionStopBarrier coordinator(true, fixture.actions);
-  const auto result = coordinator.stopWithoutTerminalCommit();
-
-  require(result.accepted && result.reason == "stopped", "physical-only stop result mismatch");
-  orderIs(fixture, {"stop_control", "cancel_inspection:navigation_stopped",
-                    "rolling_active", "clear_outputs:stopped", "last_sequence",
-                    "confirm_zero:17"});
-  require(!actionIndex(fixture, "defer_abort:stopped").has_value(),
-          "physical-only stop must not defer a goal abort");
-  require(!actionIndex(fixture, "abort:stopped").has_value(),
-          "physical-only stop must not publish a goal terminal");
-  require(!actionIndex(fixture, "sync").has_value(),
-          "physical-only stop must not sync goal diagnostics");
-}
-
-void testStopWithoutTerminalCommitFailsClosedWithoutConfirmedZero() {
-  Fixture zero_failed;
-  zero_failed.clear_outputs_ok = false;
-  MotionStopBarrier zero_failed_coordinator(true, zero_failed.actions);
-  const auto zero_failed_result = zero_failed_coordinator.stopWithoutTerminalCommit();
-  require(!zero_failed_result.accepted && zero_failed_result.reason == "zero_publish_failed",
-          "physical-only stop zero-publication failure mismatch");
-  require(zero_failed.stop_evidence_failure_latched,
-          "physical-only stop zero-publication failure must fail closed");
-  orderIs(zero_failed,
-          {"stop_control", "cancel_inspection:navigation_stopped",
-           "rolling_active", "clear_outputs:stopped", "stop_failure:zero_publish_failed"});
-
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timed_out_result = timed_out_coordinator.stopWithoutTerminalCommit();
-  require(!timed_out_result.accepted &&
-              timed_out_result.reason == "stop_confirmation_timeout_stop_remains_latched",
-          "physical-only stop timeout mismatch");
-  require(timed_out.stop_evidence_failure_latched, "physical-only stop timeout must fail closed");
-  orderIs(timed_out,
-          {"stop_control", "cancel_inspection:navigation_stopped",
-           "rolling_active", "clear_outputs:stopped", "last_sequence", "confirm_zero:17",
-           "stop_failure:stop_confirmation_timeout_stop_remains_latched"});
-}
-
-void testStopPreservingGoalTerminalDoesNotCommitWithoutConfirmedZero() {
-  Fixture zero_failed;
-  zero_failed.clear_outputs_ok = false;
-  MotionStopBarrier zero_failed_coordinator(true, zero_failed.actions);
-  const auto zero_failed_result = zero_failed_coordinator.stopPreservingGoalTerminal(
-      [&] { zero_failed.order.emplace_back("terminal:preserved"); });
-  require(!zero_failed_result.accepted && zero_failed_result.reason == "zero_publish_failed" &&
-              !zero_failed_result.terminal_committed,
-          "preserving stop zero-publication failure mismatch");
-  require(zero_failed.stop_evidence_failure_latched,
-          "preserving stop zero-publication failure must fail closed");
-  orderIs(zero_failed,
-          {"stop_control", "cancel_inspection:navigation_stopped",
-           "rolling_active", "clear_outputs:stopped", "stop_failure:zero_publish_failed"});
-
-  Fixture unavailable;
-  MotionStopBarrier unavailable_coordinator(false, unavailable.actions);
-  const auto unavailable_result = unavailable_coordinator.stopPreservingGoalTerminal(
-      [&] { unavailable.order.emplace_back("terminal:preserved"); });
-  require(!unavailable_result.accepted &&
-              unavailable_result.reason == "zero_publish_unavailable_stop_remains_latched" &&
-              !unavailable_result.terminal_committed,
-          "preserving stop unavailable confirmation mismatch");
-  require(unavailable.stop_evidence_failure_latched,
-          "preserving stop without a writer must fail closed");
-  orderIs(unavailable,
-          {"stop_control", "cancel_inspection:navigation_stopped",
-           "rolling_active", "clear_outputs:stopped",
-           "stop_failure:zero_publish_unavailable_stop_remains_latched"});
-
-  Fixture no_sequence;
-  no_sequence.last_output_sequence = 0U;
-  MotionStopBarrier no_sequence_coordinator(true, no_sequence.actions);
-  const auto no_sequence_result = no_sequence_coordinator.stopPreservingGoalTerminal(
-      [&] { no_sequence.order.emplace_back("terminal:preserved"); });
-  require(!no_sequence_result.accepted &&
-              no_sequence_result.reason == "zero_publish_unavailable_stop_remains_latched" &&
-              !no_sequence_result.terminal_committed,
-          "preserving stop missing sequence mismatch");
-  require(no_sequence.stop_evidence_failure_latched,
-          "preserving stop without an output sequence must fail closed");
-  orderIs(no_sequence,
-          {"stop_control", "cancel_inspection:navigation_stopped",
-           "rolling_active", "clear_outputs:stopped", "last_sequence",
-           "stop_failure:zero_publish_unavailable_stop_remains_latched"});
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.stopPreservingGoalTerminal(
-      [&] { rejected.order.emplace_back("terminal:preserved"); });
-  require(!rejected_result.accepted &&
-              rejected_result.reason == "stop_confirmation_timeout_stop_remains_latched" &&
-              !rejected_result.terminal_committed,
-          "preserving stop driver rejection mismatch");
-  require(rejected.stop_evidence_failure_latched,
-          "preserving stop driver rejection must fail closed");
-  orderIs(rejected,
-          {"stop_control", "cancel_inspection:navigation_stopped",
-           "rolling_active", "clear_outputs:stopped", "last_sequence", "confirm_zero:17",
-           "stop_failure:stop_confirmation_timeout_stop_remains_latched"});
-
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timed_out_result = timed_out_coordinator.stopPreservingGoalTerminal(
-      [&] { timed_out.order.emplace_back("terminal:preserved"); });
-  require(!timed_out_result.accepted &&
-              timed_out_result.reason == "stop_confirmation_timeout_stop_remains_latched" &&
-              !timed_out_result.terminal_committed,
-          "preserving stop timeout mismatch");
-  require(timed_out.stop_evidence_failure_latched, "preserving stop timeout must fail closed");
-  orderIs(timed_out,
-          {"stop_control", "cancel_inspection:navigation_stopped",
-           "rolling_active", "clear_outputs:stopped", "last_sequence", "confirm_zero:17",
-           "stop_failure:stop_confirmation_timeout_stop_remains_latched"});
-}
-
-void testEstopPreservingGoalTerminalCommitsAfterConfirmedZero() {
-  Fixture confirmed;
-  MotionStopBarrier confirmed_coordinator(true, confirmed.actions);
-  const auto confirmed_result = confirmed_coordinator.estopPreservingGoalTerminal(
-      "operator_request", [&] { confirmed.order.emplace_back("terminal:preserved"); });
-  require(confirmed_result.accepted && confirmed_result.reason == "estop_latched" &&
-              confirmed_result.terminal_committed,
-          "preserving estop success result mismatch");
-  require(confirmed.estop_latched, "preserving estop must latch control");
-  orderIs(confirmed, {"latch_estop:operator_request", "persist_estop:operator_request",
-                      "cancel_control",
-                      "cancel_inspection:estop_latched", "rolling_active",
-                      "clear_outputs:estop_latched", "last_sequence", "confirm_zero:17",
-                      "terminal:preserved"});
-  require(!actionIndex(confirmed, "defer_abort:estop_latched").has_value(),
-          "preserving estop must not defer a goal abort");
-  require(!actionIndex(confirmed, "sync").has_value(),
-          "preserving estop must not sync goal diagnostics");
-
-}
-
-void testEstopWithoutTerminalCommitKeepsPhysicalEstopSideEffectsOnly() {
-  Fixture fixture;
-  MotionStopBarrier coordinator(true, fixture.actions);
-
-  const auto result = coordinator.estopWithoutTerminalCommit("operator_request");
-
-  require(result.accepted && result.reason == "estop_latched",
-          "physical-only estop did not acknowledge the latched estop fact");
-  require(fixture.estop_latched, "physical-only estop must latch control");
-  orderIs(fixture, {"latch_estop:operator_request", "persist_estop:operator_request",
-                    "cancel_control",
-                    "cancel_inspection:estop_latched", "rolling_active",
-                    "clear_outputs:estop_latched", "last_sequence", "confirm_zero:17"});
-  require(!actionIndex(fixture, "defer_abort:estop_latched").has_value(),
-          "physical-only estop must not defer a goal terminal");
-  require(!actionIndex(fixture, "abort:estop_latched").has_value(),
-          "physical-only estop must not commit a goal terminal");
-  require(!actionIndex(fixture, "sync").has_value(),
-          "physical-only estop must not sync goal diagnostics");
-}
-
-void testEstopPersistFailureStillZerosButDoesNotCommitTerminal() {
-  Fixture persist_failed;
-  persist_failed.persist_estop_ok = false;
-  MotionStopBarrier persist_failed_coordinator(true, persist_failed.actions);
-  const auto persist_failed_result =
-      persist_failed_coordinator.estopPreservingGoalTerminal(
-          "operator_request",
-          [&] { persist_failed.order.emplace_back("terminal:preserved"); });
-
-  require(!persist_failed_result.accepted &&
-              persist_failed_result.reason ==
-                  "estop_latch_persist_failed_estop_remains_latched" &&
-              !persist_failed_result.terminal_committed,
-          "persist-failed estop must remain retryable without committing terminal");
-  require(persist_failed.estop_latched, "persist-failed estop must leave control latched");
-  orderIs(persist_failed, {"latch_estop:operator_request",
-                           "persist_estop:operator_request", "cancel_control",
-                           "cancel_inspection:estop_latched",
-                           "rolling_active",
-                           "clear_outputs:estop_latched", "last_sequence",
-                           "confirm_zero:17"});
-
-  Fixture unavailable;
-  MotionStopBarrier unavailable_coordinator(false, unavailable.actions);
-  const auto unavailable_result = unavailable_coordinator.estopWithoutTerminalCommit(
-      "operator_request");
-  require(!unavailable_result.accepted &&
-              unavailable_result.reason ==
-                  "zero_publish_unavailable_estop_remains_latched",
-          "physical-only estop without a zero writer must fail closed");
-  require(unavailable.estop_latched,
-          "physical-only estop without a zero writer must preserve the estop latch");
-  orderIs(unavailable, {"latch_estop:operator_request",
-                        "persist_estop:operator_request", "cancel_control",
-                        "cancel_inspection:estop_latched",
-                        "rolling_active",
-                        "clear_outputs:estop_latched"});
-}
-
-void testEstopPreservingGoalTerminalDoesNotCommitWithoutConfirmedZero() {
-  Fixture zero_failed;
-  zero_failed.clear_outputs_ok = false;
-  MotionStopBarrier zero_failed_coordinator(true, zero_failed.actions);
-  const auto zero_failed_result = zero_failed_coordinator.estopPreservingGoalTerminal(
-      "operator_request", [&] { zero_failed.order.emplace_back("terminal:preserved"); });
-  require(!zero_failed_result.accepted &&
-              zero_failed_result.reason == "zero_publish_failed_estop_remains_latched" &&
-              !zero_failed_result.terminal_committed,
-          "preserving estop zero-publication failure mismatch");
-  orderIs(zero_failed, {"latch_estop:operator_request", "persist_estop:operator_request",
-                        "cancel_control",
-                        "cancel_inspection:estop_latched", "rolling_active",
-                        "clear_outputs:estop_latched"});
-
-  Fixture unavailable;
-  MotionStopBarrier unavailable_coordinator(false, unavailable.actions);
-  const auto unavailable_result = unavailable_coordinator.estopPreservingGoalTerminal(
-      "operator_request", [&] { unavailable.order.emplace_back("terminal:preserved"); });
-  require(!unavailable_result.accepted &&
-              unavailable_result.reason == "zero_publish_unavailable_estop_remains_latched" &&
-              !unavailable_result.terminal_committed,
-          "preserving estop unavailable confirmation mismatch");
-  require(unavailable.estop_latched,
-          "preserving estop unavailable confirmation must preserve the estop latch");
-  orderIs(unavailable, {"latch_estop:operator_request", "persist_estop:operator_request",
-                        "cancel_control",
-                        "cancel_inspection:estop_latched", "rolling_active",
-                        "clear_outputs:estop_latched"});
-
-  Fixture no_sequence;
-  no_sequence.last_output_sequence = 0U;
-  MotionStopBarrier no_sequence_coordinator(true, no_sequence.actions);
-  const auto no_sequence_result = no_sequence_coordinator.estopPreservingGoalTerminal(
-      "operator_request", [&] { no_sequence.order.emplace_back("terminal:preserved"); });
-  require(!no_sequence_result.accepted &&
-              no_sequence_result.reason == "zero_publish_unavailable_estop_remains_latched" &&
-              !no_sequence_result.terminal_committed,
-          "preserving estop missing sequence mismatch");
-  orderIs(no_sequence, {"latch_estop:operator_request", "persist_estop:operator_request",
-                        "cancel_control",
-                        "cancel_inspection:estop_latched", "rolling_active",
-                        "clear_outputs:estop_latched", "last_sequence"});
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.estopPreservingGoalTerminal(
-      "operator_request", [&] { rejected.order.emplace_back("terminal:preserved"); });
-  require(!rejected_result.accepted &&
-              rejected_result.reason == "stop_confirmation_timeout_estop_remains_latched" &&
-              !rejected_result.terminal_committed,
-          "preserving estop driver rejection mismatch");
-  orderIs(rejected,
-          {"latch_estop:operator_request", "persist_estop:operator_request", "cancel_control",
-           "cancel_inspection:estop_latched", "rolling_active",
-           "clear_outputs:estop_latched", "last_sequence", "confirm_zero:17"});
-
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timed_out_result = timed_out_coordinator.estopPreservingGoalTerminal(
-      "operator_request", [&] { timed_out.order.emplace_back("terminal:preserved"); });
-  require(!timed_out_result.accepted &&
-              timed_out_result.reason == "stop_confirmation_timeout_estop_remains_latched" &&
-              !timed_out_result.terminal_committed,
-          "preserving estop timeout mismatch");
-  require(timed_out.estop_latched, "preserving estop timeout must preserve the estop latch");
-  orderIs(timed_out,
-          {"latch_estop:operator_request", "persist_estop:operator_request", "cancel_control",
-           "cancel_inspection:estop_latched", "rolling_active",
-           "clear_outputs:estop_latched", "last_sequence", "confirm_zero:17"});
-}
-
-void testPreservingStopReusesCopySafeTerminalCommitExactlyOnce() {
-  Fixture fixture;
-  MotionStopBarrier coordinator(true, fixture.actions);
-  const auto terminal_published = std::make_shared<bool>(false);
-  const auto publish_count = std::make_shared<std::size_t>(0U);
-  MotionStopTerminalCommit commit_terminal = [terminal_published, publish_count] {
-    if (*terminal_published) {
-      return;
-    }
-    *terminal_published = true;
-    ++*publish_count;
-  };
-  MotionStopTerminalCommit copied_commit = commit_terminal;
-
-  const auto first_result = coordinator.stopPreservingGoalTerminal(copied_commit);
-  const auto second_result = coordinator.stopPreservingGoalTerminal(commit_terminal);
-
-  require(first_result.accepted && first_result.terminal_committed && second_result.accepted &&
-              second_result.terminal_committed,
-          "copy-safe terminal commits must cross each confirmed stop barrier");
-  require(*publish_count == 1U,
-          "copies of an exact terminal commit must publish terminal state only once");
-  require(!actionIndex(fixture, "defer_abort:stopped").has_value(),
-          "repeated preserving stop must not defer a goal abort");
-  require(!actionIndex(fixture, "sync").has_value(),
-          "repeated preserving stop must not sync goal diagnostics");
-}
-
-void testGoalTerminalCommitRequiresConfirmedStopEvidence() {
-  Fixture confirmed;
-  MotionStopBarrier confirmed_coordinator(true, confirmed.actions);
-  const auto confirmed_result = confirmed_coordinator.commitGoalTerminalAfterStop(
-      "goal_reached", [&] { confirmed.order.emplace_back("terminal:reached"); });
-  require(confirmed_result.accepted && confirmed_result.reason == "goal_reached",
-          "confirmed goal-terminal result mismatch");
-  require(!confirmed.stop_evidence_failure_latched,
-          "confirmed goal terminal unexpectedly latched a stop-evidence failure");
-  orderIs(confirmed, {"stop_control", "rolling_active", "clear_outputs:goal_reached",
-                      "last_sequence", "confirm_zero:17", "terminal:reached"});
-
-  Fixture zero_failed;
-  zero_failed.clear_outputs_ok = false;
-  MotionStopBarrier zero_failed_coordinator(true, zero_failed.actions);
-  const auto zero_failed_result = zero_failed_coordinator.commitGoalTerminalAfterStop(
-      "goal_failed", [&] { zero_failed.order.emplace_back("terminal:failed"); });
-  require(!zero_failed_result.accepted &&
-              zero_failed_result.reason == "zero_publish_failed_goal_terminal_pending",
-          "goal-terminal zero-publication failure mismatch");
-  require(!actionIndex(zero_failed, "terminal:failed").has_value(),
-          "goal terminal must not publish when zero publication fails");
-  require(zero_failed.stop_evidence_failure_latched,
-          "goal-terminal zero-publication failure did not fail closed");
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.commitGoalTerminalAfterStop(
-      "goal_failed", [&] { rejected.order.emplace_back("terminal:failed"); });
-  require(!rejected_result.accepted &&
-              rejected_result.reason == "stop_confirmation_timeout_goal_terminal_pending",
-          "goal-terminal driver rejection mismatch");
-  require(!actionIndex(rejected, "terminal:failed").has_value(),
-          "goal terminal must not publish when the driver rejects zero");
-  require(rejected.stop_evidence_failure_latched,
-          "goal-terminal driver rejection did not fail closed");
-
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timed_out_result = timed_out_coordinator.commitGoalTerminalAfterStop(
-      "goal_failed", [&] { timed_out.order.emplace_back("terminal:failed"); });
-  require(!timed_out_result.accepted &&
-              timed_out_result.reason == "stop_confirmation_timeout_goal_terminal_pending",
-          "goal-terminal stop-confirmation timeout mismatch");
-  require(!actionIndex(timed_out, "terminal:failed").has_value(),
-          "goal terminal must not publish when stop confirmation times out");
-  require(timed_out.stop_evidence_failure_latched,
-          "goal-terminal stop-confirmation timeout did not fail closed");
-
-  Fixture unavailable;
-  MotionStopBarrier unavailable_coordinator(false, unavailable.actions);
-  const auto unavailable_result = unavailable_coordinator.commitGoalTerminalAfterStop(
-      "goal_failed", [&] { unavailable.order.emplace_back("terminal:failed"); });
-  require(!unavailable_result.accepted &&
-              unavailable_result.reason == "zero_publish_unavailable_goal_terminal_pending",
-          "goal-terminal unavailable stop evidence mismatch");
-  require(!actionIndex(unavailable, "terminal:failed").has_value(),
-          "goal terminal must not publish without a zero-output writer");
-  require(unavailable.stop_evidence_failure_latched,
-          "goal terminal without a zero-output writer did not fail closed");
-}
-
-void testGoalReplanStopConfirmsWithoutTerminalSideEffects() {
-  Fixture confirmed;
-  MotionStopBarrier confirmed_coordinator(true, confirmed.actions);
-  const auto confirmed_result = confirmed_coordinator.confirmGoalReplanStop("goal_replan");
-  require(confirmed_result.accepted && confirmed_result.reason == "replan_stop_confirmed",
-          "confirmed goal-replan stop result mismatch");
-  require(!confirmed.stop_evidence_failure_latched,
-          "confirmed goal-replan stop unexpectedly latched a stop-evidence failure");
-  orderIs(confirmed, {"stop_control", "rolling_active", "clear_outputs:goal_replan",
-                      "last_sequence", "confirm_zero:17"});
-  require(!actionIndex(confirmed, "defer_abort:goal_replan").has_value(),
-          "goal replan stop must not defer a goal abort");
-  require(!actionIndex(confirmed, "sync").has_value(),
-          "goal replan stop must not sync terminal diagnostics");
-
-  Fixture zero_failed;
-  zero_failed.clear_outputs_ok = false;
-  MotionStopBarrier zero_failed_coordinator(true, zero_failed.actions);
-  const auto zero_failed_result = zero_failed_coordinator.confirmGoalReplanStop("goal_replan");
-  require(!zero_failed_result.accepted &&
-              zero_failed_result.reason == "zero_publish_failed_goal_replan_pending",
-          "goal-replan zero-publication failure mismatch");
-  require(zero_failed.stop_evidence_failure_latched,
-          "goal-replan zero-publication failure did not fail closed");
-  orderIs(zero_failed, {"stop_control", "rolling_active", "clear_outputs:goal_replan",
-                        "stop_failure:zero_publish_failed_goal_replan_pending"});
-
-  Fixture disabled;
-  MotionStopBarrier disabled_coordinator(false, disabled.actions);
-  const auto disabled_result = disabled_coordinator.confirmGoalReplanStop("goal_replan");
-  require(!disabled_result.accepted &&
-              disabled_result.reason == "zero_publish_unavailable_goal_replan_pending",
-          "goal-replan disabled writer reason mismatch");
-  require(disabled.stop_evidence_failure_latched,
-          "goal replan without a zero-output writer did not fail closed");
-  orderIs(disabled, {"stop_control", "rolling_active", "clear_outputs:goal_replan",
-                     "stop_failure:zero_publish_unavailable_goal_replan_pending"});
-
-  Fixture no_sequence;
-  no_sequence.last_output_sequence = 0U;
-  MotionStopBarrier no_sequence_coordinator(true, no_sequence.actions);
-  const auto no_sequence_result = no_sequence_coordinator.confirmGoalReplanStop("goal_replan");
-  require(!no_sequence_result.accepted &&
-              no_sequence_result.reason == "zero_publish_unavailable_goal_replan_pending",
-          "goal-replan missing sequence reason mismatch");
-  require(no_sequence.stop_evidence_failure_latched,
-          "goal replan without an output sequence did not fail closed");
-  orderIs(no_sequence, {"stop_control", "rolling_active", "clear_outputs:goal_replan",
-                        "last_sequence",
-                        "stop_failure:zero_publish_unavailable_goal_replan_pending"});
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.confirmGoalReplanStop("goal_replan");
-  require(!rejected_result.accepted &&
-              rejected_result.reason == "stop_confirmation_timeout_goal_replan_pending",
-          "goal-replan driver rejection mismatch");
-  require(rejected.stop_evidence_failure_latched,
-          "goal-replan driver rejection did not fail closed");
-  orderIs(rejected, {"stop_control", "rolling_active", "clear_outputs:goal_replan",
-                     "last_sequence", "confirm_zero:17",
-                     "stop_failure:stop_confirmation_timeout_goal_replan_pending"});
-
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timed_out_result = timed_out_coordinator.confirmGoalReplanStop("goal_replan");
-  require(!timed_out_result.accepted &&
-              timed_out_result.reason == "stop_confirmation_timeout_goal_replan_pending",
-          "goal-replan stop-confirmation timeout mismatch");
-  require(timed_out.stop_evidence_failure_latched,
-          "goal-replan stop-confirmation timeout did not fail closed");
-  orderIs(timed_out, {"stop_control", "rolling_active", "clear_outputs:goal_replan",
-                      "last_sequence", "confirm_zero:17",
-                      "stop_failure:stop_confirmation_timeout_goal_replan_pending"});
-}
-
-void testEstopPersistFailureRemainsLatched() {
-  Fixture fixture;
-  fixture.persist_estop_ok = false;
-  MotionStopBarrier coordinator(true, fixture.actions);
-  const auto result = coordinator.estop("operator_request");
-  require(!result.accepted && result.reason == "estop_latch_persist_failed_estop_remains_latched",
-          "estop persistence failure mismatch");
-  require(fixture.estop_latched, "failed persistence must leave control latched");
-  require(!actionIndex(fixture, "abort:estop_latched").has_value(),
-          "persist-failed estop must not commit a terminal");
-  orderIs(fixture,
-          {"latch_estop:operator_request", "persist_estop:operator_request", "cancel_control",
-           "cancel_inspection:estop_latched", "rolling_active",
-           "clear_outputs:estop_latched", "last_sequence", "confirm_zero:17"});
-}
-
-void testClearEstopRequiresConfirmedZero() {
-  Fixture invalid;
-  MotionStopBarrier invalid_coordinator(true, invalid.actions);
-  const auto invalid_result = invalid_coordinator.clearEstop("clear_estop_source_stamp_stale");
-  require(!invalid_result.accepted && invalid_result.reason == "clear_estop_source_stamp_stale",
-          "clear-estop precondition mismatch");
-  orderIs(invalid, {});
-
-  Fixture timed_out;
-  timed_out.estop_latched = true;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timeout_result = timed_out_coordinator.clearEstop({});
-  require(!timeout_result.accepted &&
-              timeout_result.reason == "stop_confirmation_timeout_estop_remains_latched",
-          "clear-estop timeout mismatch");
-  require(timed_out.estop_latched, "unconfirmed zero must preserve control latch");
-  orderIs(timed_out, {"defer_abort:estop_cleared", "sync", "rolling_active",
-                      "clear_outputs:estop_cleared", "last_sequence", "confirm_zero:17"});
-
-  Fixture persist_failure;
-  persist_failure.estop_latched = true;
-  persist_failure.clear_persisted_estop_ok = false;
-  MotionStopBarrier persist_failure_coordinator(true, persist_failure.actions);
-  const auto persist_result = persist_failure_coordinator.clearEstop({});
-  require(!persist_result.accepted &&
-              persist_result.reason == "estop_latch_clear_failed_estop_remains_latched",
-          "persistent clear failure mismatch");
-  require(persist_failure.estop_latched, "persistent clear failure must preserve control latch");
-
-  Fixture confirmed;
-  confirmed.estop_latched = true;
-  MotionStopBarrier confirmed_coordinator(true, confirmed.actions);
-  const auto confirmed_result = confirmed_coordinator.clearEstop({});
-  require(confirmed_result.accepted && confirmed_result.reason == "estop_cleared",
-          "clear-estop success mismatch");
-  require(!confirmed.estop_latched, "confirmed zero must allow unlatching");
-  orderIs(confirmed,
-          {"defer_abort:estop_cleared", "sync", "rolling_active", "clear_outputs:estop_cleared",
-           "last_sequence", "confirm_zero:17", "abort:estop_cleared", "clear_persisted_estop",
-           "clear_control_estop"});
-}
-
-void testResumeOnlyUnlatchesAfterConfirmation() {
-  const ResumeRequest request{{}, true, 42.5};
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.resumeAutonomy(request);
-  require(!rejected_result.accepted &&
-              rejected_result.reason == "stop_confirmation_timeout_motion_remains_held",
-          "resume rejection mismatch");
-  require(rejected.takeover_latched, "unconfirmed resume must preserve takeover latch");
-  orderIs(rejected, {"suspend_outputs:autonomy_resume_ready", "last_sequence",
-                     "confirm_zero:17"});
-
-  Fixture confirmed;
-  MotionStopBarrier confirmed_coordinator(true, confirmed.actions);
-  const auto confirmed_result = confirmed_coordinator.resumeAutonomy(request);
-  require(confirmed_result.accepted && confirmed_result.reason == "autonomy_resume_ready",
-          "resume success mismatch");
-  require(!confirmed.takeover_latched, "confirmed resume must unlatch takeover");
-  orderIs(confirmed, {"suspend_outputs:autonomy_resume_ready", "last_sequence",
-                      "confirm_zero:17", "resume_control",
-                      "set_resume_stamp:42.500000"});
-  require(!actionIndex(confirmed, "defer_abort:autonomy_resume_ready").has_value() &&
-              !actionIndex(confirmed, "abort:autonomy_resume_ready").has_value(),
-          "autonomy resume must preserve the paused goal");
-
-  Fixture already_ready;
-  MotionStopBarrier already_ready_coordinator(true, already_ready.actions);
-  const auto ready_result = already_ready_coordinator.resumeAutonomy({{}, false, 1.0});
-  require(ready_result.accepted && ready_result.reason == "autonomy_already_ready",
-          "already-ready result mismatch");
-  orderIs(already_ready, {});
-
-  Fixture independent_hold;
-  independent_hold.takeover_latched = false;
-  MotionStopBarrier independent_coordinator(true, independent_hold.actions);
-  const auto independent_result = independent_coordinator.resumeAutonomy({{}, true, 42.5});
-  require(independent_result.accepted && independent_result.reason == "autonomy_resume_ready",
-          "independent resume requirement must not report already ready");
-  require(independent_hold.order == confirmed.order, "independent hold must use the full resume barrier");
-
-  Fixture independent_timeout;
-  independent_timeout.takeover_latched = false;
-  independent_timeout.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timeout_coordinator(true, independent_timeout.actions);
-  require(!timeout_coordinator.resumeAutonomy({{}, true, 42.5}).accepted,
-          "independent resume must still require confirmed zero");
-  require(independent_timeout.order == rejected.order, "unconfirmed independent hold must not clear resume");
-}
-
-void testTeleopResumeConfirmsZeroWithoutTouchingAutonomyGoal() {
-  const ResumeRequest request{{}, true, 42.5};
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.resumeTeleop(request);
-  require(!rejected_result.accepted &&
-              rejected_result.reason == "stop_confirmation_timeout_motion_remains_held",
-          "teleop resume timeout mismatch");
-  require(rejected.takeover_latched, "unconfirmed teleop resume must preserve the runtime hold");
-  orderIs(rejected, {"rolling_active", "clear_outputs:teleop_resume_ready", "last_sequence",
-                     "confirm_zero:17"});
-
-  Fixture confirmed;
-  MotionStopBarrier confirmed_coordinator(true, confirmed.actions);
-  const auto confirmed_result = confirmed_coordinator.resumeTeleop(request);
-  require(confirmed_result.accepted &&
-              confirmed_result.reason == "teleop_resume_ready_reassert_command",
-          "teleop resume success mismatch");
-  require(!confirmed.takeover_latched, "confirmed teleop resume must release the runtime hold");
-  orderIs(confirmed, {"rolling_active", "clear_outputs:teleop_resume_ready", "last_sequence",
-                      "confirm_zero:17", "set_teleop_stamp:42.500000", "resume_control"});
-
-  Fixture already_ready;
-  MotionStopBarrier already_ready_coordinator(true, already_ready.actions);
-  const auto ready_result = already_ready_coordinator.resumeTeleop({{}, false, 1.0});
-  require(ready_result.accepted && ready_result.reason == "teleop_already_ready",
-          "teleop already-ready result mismatch");
-  orderIs(already_ready, {});
-
-  Fixture independent_hold;
-  independent_hold.takeover_latched = false;
-  MotionStopBarrier independent_coordinator(true, independent_hold.actions);
-  const auto independent_result = independent_coordinator.resumeTeleop({{}, true, 42.5});
-  require(independent_result.accepted && independent_result.reason == "teleop_resume_ready_reassert_command",
-          "teleop independent resume requirement must not report already ready");
-  require(independent_hold.order == confirmed.order, "independent teleop hold must use the full resume barrier");
-
-  Fixture independent_timeout;
-  independent_timeout.takeover_latched = false;
-  independent_timeout.confirmation = StopConfirmationState::TimedOut;
-  MotionStopBarrier timeout_coordinator(true, independent_timeout.actions);
-  require(!timeout_coordinator.resumeTeleop({{}, true, 42.5}).accepted,
-          "teleop independent resume must still require confirmed zero");
-  require(independent_timeout.order == rejected.order, "unconfirmed independent teleop hold must not clear resume");
-}
-
-void testKeepZeroFresh() {
-  Fixture fixture;
-  MotionStopBarrier coordinator(true, fixture.actions);
-  require(coordinator.keepZeroFresh(), "fresh zero must report publication result");
-  orderIs(fixture, {"publish_zero"});
-}
-
-void testShutdownPhysicalOnlyAndTerminalPreservingPipelines() {
-  Fixture physical_only;
-  physical_only.estop_latched = true;
-  MotionStopBarrier physical_only_coordinator(true, physical_only.actions);
-  const auto physical_only_result =
-      physical_only_coordinator.finalShutdownWithoutTerminalCommit();
-  require(physical_only_result.success &&
-              physical_only_result.confirmation_state == StopConfirmationState::Confirmed,
-          "physical-only shutdown did not confirm the final zero");
-  require(physical_only.estop_latched,
-          "physical-only shutdown cleared an already-latched estop");
-  orderIs(physical_only, {"stop_control", "cancel_inspection:navd_shutdown", "rolling_active",
-                          "clear_outputs:navd_shutdown", "publish_sequenced_zero",
-                          "confirm_zero:23"});
-
-  Fixture preserving;
-  int terminal_commits = 0;
-  MotionStopBarrier preserving_coordinator(true, preserving.actions);
-  const auto preserving_result = preserving_coordinator.finalShutdownPreservingGoalTerminal([&] {
-    ++terminal_commits;
-    preserving.order.emplace_back("terminal:navd_shutdown");
-  });
-  require(preserving_result.success && terminal_commits == 1,
-          "confirmed shutdown did not commit the supplied terminal exactly once");
-  orderIs(preserving, {"stop_control", "cancel_inspection:navd_shutdown", "rolling_active",
-                       "clear_outputs:navd_shutdown", "publish_sequenced_zero",
-                       "confirm_zero:23", "terminal:navd_shutdown"});
-}
-
-void testShutdownZeroFailuresNeverCommitTerminal() {
-  Fixture publish_failed;
-  publish_failed.sequenced_zero.reset();
-  int publish_failed_commits = 0;
-  MotionStopBarrier publish_failed_coordinator(true, publish_failed.actions);
-  const auto publish_result = publish_failed_coordinator.finalShutdownPreservingGoalTerminal(
-      [&] { ++publish_failed_commits; });
-  require(!publish_result.success && !publish_result.confirmation_state.has_value() &&
-              publish_failed_commits == 0,
-          "shutdown publish failure committed the terminal or reported completion");
-  orderIs(publish_failed, {"stop_control", "cancel_inspection:navd_shutdown", "rolling_active",
-                           "clear_outputs:navd_shutdown", "publish_sequenced_zero"});
-
-  Fixture rejected;
-  rejected.confirmation = StopConfirmationState::TimedOut;
-  int rejected_commits = 0;
-  MotionStopBarrier rejected_coordinator(true, rejected.actions);
-  const auto rejected_result = rejected_coordinator.finalShutdownPreservingGoalTerminal(
-      [&] { ++rejected_commits; });
-  require(!rejected_result.success &&
-              rejected_result.confirmation_state == StopConfirmationState::TimedOut &&
-              rejected_commits == 0,
-          "driver-rejected shutdown zero committed the terminal");
-
-  Fixture timed_out;
-  timed_out.confirmation = StopConfirmationState::TimedOut;
-  int timed_out_commits = 0;
-  MotionStopBarrier timed_out_coordinator(true, timed_out.actions);
-  const auto timed_out_result = timed_out_coordinator.finalShutdownPreservingGoalTerminal(
-      [&] { ++timed_out_commits; });
-  require(!timed_out_result.success &&
-              timed_out_result.confirmation_state == StopConfirmationState::TimedOut &&
-              timed_out_commits == 0,
-          "timed-out shutdown zero committed the terminal");
+void testEstopLatchStoreRoundTrip() {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("lingtu_estop_store_test_" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto latch_path = dir / "nested" / "estop.latch";
+  EstopLatchStore store(latch_path.string());
+
+  require(!store.load().has_value(), "missing latch file must return nullopt");
+  require(store.persist("bench_estop\r\nignored"), "persist should create parent dirs and write");
+  const auto loaded = store.load();
+  require(loaded && *loaded == "bench_estop", "load should trim line endings");
+  require(store.clear(), "clear should remove latch file");
+  require(!store.load().has_value(), "cleared latch file must return nullopt");
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace
 
 int main() {
   try {
-    testClearEndpointMotionBranches();
-    testEndpointHoldPreservesActiveRoute();
-    testTaskPausePublishesStateOnlyAfterConfirmedStop();
-    testPendingPauseCommitsOnceAndStaysZeroUntilAck();
-    testPauseTimeoutRetriesFreshEvidenceAndCommitsOnce();
-    testCancelAndEstopReplacePendingTaskTransitions();
-    testCancelStopAndConfirmationFailures();
-    testCancelTerminalFollowsConfirmedStopEvidence();
-    testStopPreservingGoalTerminalCommitsAfterConfirmedZero();
-    testStopWithoutTerminalCommitKeepsPhysicalStopSideEffectsOnly();
-    testStopWithoutTerminalCommitFailsClosedWithoutConfirmedZero();
-    testStopPreservingGoalTerminalDoesNotCommitWithoutConfirmedZero();
-    testEstopWithoutTerminalCommitKeepsPhysicalEstopSideEffectsOnly();
-    testEstopPersistFailureStillZerosButDoesNotCommitTerminal();
-    testEstopPreservingGoalTerminalCommitsAfterConfirmedZero();
-    testEstopPreservingGoalTerminalDoesNotCommitWithoutConfirmedZero();
-    testPreservingStopReusesCopySafeTerminalCommitExactlyOnce();
-    testGoalTerminalCommitRequiresConfirmedStopEvidence();
-    testGoalReplanStopConfirmsWithoutTerminalSideEffects();
-    testEstopPersistFailureRemainsLatched();
-    testClearEstopRequiresConfirmedZero();
-    testResumeOnlyUnlatchesAfterConfirmation();
-    testTeleopResumeConfirmsZeroWithoutTouchingAutonomyGoal();
-    testKeepZeroFresh();
-    testShutdownPhysicalOnlyAndTerminalPreservingPipelines();
-    testShutdownZeroFailuresNeverCommitTerminal();
-    testMotionStartInvalidatesCompletedStopReplay();
+    testClearAndHoldEndpointMotion();
+    testCancelFlowsAndFailures();
+    testPauseAndResumeTask();
+    testStopVariantsAndCommitGoalTerminalAfterStop();
+    testEstopVariantsAndClearEstop();
+    testResumeAutonomyAndTeleopKeepZeroAndShutdown();
+    testEstopLatchStoreRoundTrip();
+    return 0;
   } catch (const std::exception &exc) {
     std::fprintf(stderr, "test_motion_stop_barrier: FAIL: %s\n", exc.what());
     return 1;
   }
-  return 0;
 }

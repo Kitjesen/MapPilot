@@ -88,7 +88,6 @@ InputGateConfig inputGateConfig(const CliConfig &cfg) {
   out.traversability_max_age_s = cfg.traversability_max_age_s;
   out.localization_health_max_age_s = cfg.localization_health_max_age_s;
   out.driver_control_max_age_s = cfg.driver_control_max_age_s;
-  out.future_tolerance_s = cfg.input_future_tolerance_s;
 
   if (cfg.control_mode == ControlMode::Teleop) {
     out.require_odom = false;
@@ -197,6 +196,12 @@ nav_kernel::LocalPlannerParams buildLocalPlannerParams(const CliConfig &cfg) {
   out.scan = cfg.scan_planner;
   out.scan.maxBodyVx = cfg.scan_follower.maxVx;
   out.scan.maxBodyVy = cfg.scan_follower.maxVy;
+  out.scan.headingPreviewTimeS = std::max(0.0, cfg.scan_follower.timeForward);
+  out.scan.headingErrorThresholdRad = std::max(0.0, cfg.scan_follower.headingErrorThreshold);
+  out.scan.maxYawRateRadS =
+      cfg.scan_follower.maxYawRateRadS > 0.0
+          ? std::min(1.0, cfg.scan_follower.maxYawRateRadS)
+          : 1.0;
   // OctoPlanner owns the global support, step-height, and slope checks.  The
   // upstream SCAN local planner consumes the live 3D collision volume and does
   // not require a second independently observed support patch at every local
@@ -204,28 +209,11 @@ nav_kernel::LocalPlannerParams buildLocalPlannerParams(const CliConfig &cfg) {
   // local collision snapshot reject a valid standing start before SCAN could
   // evaluate its swept body collision.
   out.localCollisionMaxAge = cfg.local_collision_max_age_s;
-  out.autonomySpeed = cfg.path_follower_max_speed_mps;
   out.maxSpeed = std::max(cfg.path_follower_max_speed_mps, 1e-9);
-  out.adjacentRange = cfg.corridor_lookahead_m;
-  out.vehicleLength = cfg.vehicle_length_m;
-  out.vehicleWidth = cfg.vehicle_width_m;
   out.scan.cylinderOffset = cfg.collision_cylinder_offset_m;
   out.scan.cylinderRadius = cfg.collision_cylinder_radius_m;
   out.scan.bodyClearanceBelow = cfg.collision_clearance_below_m;
   out.scan.bodyClearanceAbove = cfg.collision_clearance_above_m;
-  // Executor receives the map->body pose.  The LiDAR extrinsic is already
-  // applied when sensor-origin geometry is constructed and must not shift
-  // the body pose a second time inside the local Planner, which accepts no
-  // sensor-origin offset by design.
-  out.obstacleHeightThre = cfg.local_planner_obstacle_height_min_m;
-  out.obstacleHeightMax = cfg.local_planner_obstacle_height_max_m;
-  // SCAN's configured double cylinder is already the complete hard footprint.
-  out.footprintPadding = 0.0;
-  out.useTraversabilityCost = false;
-  out.traversabilityHardCost = cfg.traversability_hard_cost;
-  out.traversabilitySoftCost = cfg.traversability_soft_cost;
-  out.traversabilityWeight = cfg.traversability_weight;
-  out.scoringThreads = static_cast<int>(cfg.local_planner_threads);
   return out;
 }
 
@@ -234,8 +222,10 @@ void applyPlannerGeometry(CliConfig &cfg) {
   octo.robot_radius = cfg.collision_cylinder_radius_m;
   octo.body_offset_m = cfg.collision_cylinder_offset_m;
   const double resolution = cfg.scan_planner.voxelResolution;
-  octo.body_clearance_below_m = std::ceil(cfg.collision_clearance_below_m / resolution) * resolution;
-  octo.body_clearance_above_m = std::ceil(cfg.collision_clearance_above_m / resolution) * resolution;
+  octo.body_clearance_below_m =
+      std::max(0.0, std::ceil(cfg.collision_clearance_below_m / resolution - 1e-9)) * resolution;
+  octo.body_clearance_above_m =
+      std::max(0.0, std::ceil(cfg.collision_clearance_above_m / resolution - 1e-9)) * resolution;
 }
 
 /// Build ExecutorConfig from parsed CLI config.
@@ -243,7 +233,6 @@ void applyPlannerGeometry(CliConfig &cfg) {
 lingtu::nav::navigation::ExecutorConfig
 buildExecutorConfig(const CliConfig &cfg) {
   lingtu::nav::navigation::ExecutorConfig out;
-  out.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
   out.max_speed = cfg.path_follower_max_speed_mps;
   out.corridor_lookahead_m = cfg.corridor_lookahead_m;
   out.waypoint_reached_m = cfg.waypoint_reached_m;
@@ -257,7 +246,6 @@ buildExecutorConfig(const CliConfig &cfg) {
   out.stairs.bodyLength = cfg.vehicle_length_m;
   out.stairs.bodyWidth = cfg.vehicle_width_m;
   out.stairs.maxSpeed = std::min(0.15, cfg.path_follower_max_speed_mps);
-  out.recovery.translation_speed_mps = cfg.recovery_translation_speed_mps;
   return out;
 }
 

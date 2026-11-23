@@ -3,8 +3,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <vector>
 
 #include "traversability/local_risk_projection.hpp"
+#include "traversability/observed_free_cache.hpp"
 #include "traversability/observed_safety_grid.hpp"
 #include "traversability/traversability_geometry.hpp"
 
@@ -241,6 +244,62 @@ void testSurfaceRiskUsesConnectedGroundInsteadOfObstacleTops() {
               0.29F,
           "real support-surface height changes must remain visible to terrain risk");
 }
+
+// Verify flat-table ObservedFreeCache DDA, cloud endpoint dedup, unbounded coords,
+// backward-shift prune integrity, and aligned/misaligned inflation apply.
+void testObservedFreeCache() {
+  constexpr double kRes = 0.2;
+
+  // Unbounded distant coordinates + diagonal negative-axis DDA + partial prune.
+  lingtu::nav::endpoint::ObservedFreeCache cache(kRes);
+  cache.observeRay(12000.1, -9500.1, 11998.5, -9501.3, 10.0, 5.0);
+  const std::size_t first_size = cache.size();
+  require(first_size >= 10U, "diagonal DDA ray must mark traversed cells at distant coordinates");
+  cache.observeRay(0.05, 0.05, 1.45, 0.85, 10.5, 5.0);
+  require(cache.size() > first_size, "second disjoint ray must accumulate in unbounded cache");
+
+  cache.prune(10.8, 0.5);  // cutoff = 10.3: drops 10.0 ray, retains 10.5 ray
+  auto grid = lingtu::nav::endpoint::makeUnknownSafetyGrid(20, 20, kRes, -1.0, -1.0);
+  require(cache.apply(grid, 10.8, 0.5) > 0U, "retained ray must apply after backward-shift prune");
+  require(costAt(grid, 0.7, 0.45) == 0.0F, "diagonal DDA interior cell must be free");
+  require(costAt(grid, 1.45, 0.85) == 0.0F, "diagonal DDA endpoint cell must be free");
+  require(costAt(grid, -0.5, -0.5) == 100.0F, "unobserved rear cell must stay unknown");
+
+  // Re-insert into pruned table to verify probe chains remain intact.
+  for (int i = 0; i < 80; ++i) {
+    cache.observeRay(0.0, 0.0, 0.2 * (i % 10), 0.2 * (i / 10), 11.0 + 0.01 * i, 4.0);
+  }
+  cache.prune(11.6, 0.2);  // cutoff = 11.4
+  require(cache.size() > 0U, "fresh entries must survive mixed-age prune");
+  cache.prune(20.0, 0.2);
+  require(cache.size() == 0U, "all expired entries must be removed");
+
+  // observeCloud deduplicates stacked 3D hits and matches observeRay coverage.
+  std::vector<float> cloud;
+  for (int iz = 0; iz < 8; ++iz) {
+    for (int ix = 1; ix <= 6; ++ix) {
+      cloud.insert(cloud.end(), {0.2F * ix + 0.05F, 0.1F * ix, -0.2F + 0.15F * iz});
+    }
+  }
+  // Include a far clamped point and a NaN point.
+  cloud.insert(cloud.end(), {50.0F, 0.0F, 0.1F});
+  cloud.insert(cloud.end(), {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F});
+
+  lingtu::nav::endpoint::ObservedFreeCache ray_cache(kRes);
+  for (std::size_t i = 0; i < cloud.size(); i += 3U) {
+    if (std::isfinite(cloud[i]) && std::isfinite(cloud[i + 1U]) && std::isfinite(cloud[i + 2U])) {
+      ray_cache.observeRay(0.05, 0.05, cloud[i], cloud[i + 1U], 5.0, 2.0);
+    }
+  }
+  lingtu::nav::endpoint::ObservedFreeCache cloud_cache(kRes);
+  cloud_cache.observeCloud(0.05, 0.05, cloud, 5.0, 2.0);
+
+  auto g_ray = lingtu::nav::endpoint::makeUnknownSafetyGrid(30, 30, kRes, -1.0, -1.0);
+  auto g_cloud = lingtu::nav::endpoint::makeUnknownSafetyGrid(30, 30, kRes, -1.0, -1.0);
+  ray_cache.apply(g_ray, 5.0, 1.0, 0.0F, 0.2);
+  cloud_cache.apply(g_cloud, 5.0, 1.0, 0.0F, 0.2);
+  require(g_ray.data == g_cloud.data, "observeCloud must match observeRay coverage with inflation");
+}
 }  // namespace
 
 int main() {
@@ -253,6 +312,7 @@ int main() {
   testMapRiskProjectionRejectsInvalidTransform();
   testControlRiskKeepsTerrainSeparateFromOccupancy();
   testSurfaceRiskUsesConnectedGroundInsteadOfObstacleTops();
+  testObservedFreeCache();
   std::puts("test_traversability_geometry passed");
   return 0;
 }

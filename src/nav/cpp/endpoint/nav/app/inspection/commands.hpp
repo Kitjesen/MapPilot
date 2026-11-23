@@ -35,10 +35,9 @@ struct InspectionCommandResult {
 
 using InspectionCommandCommit = std::function<bool()>;
 
-struct InspectionStopBarrierResult {
+struct InspectionStopResult {
   bool confirmed{false};
   std::string reason;
-  bool pending{false};
 };
 
 struct InspectionCommandActions {
@@ -48,10 +47,10 @@ struct InspectionCommandActions {
                                                               const std::string &route_id)>
       load_route;
   std::function<bool()> motion_held;
-  // The native adapter must clear route motion, confirm final zero output,
+  // The native adapter must clear route motion and zero output,
   // and only then invoke commit. It is the task-control physical-stop seam.
-  std::function<InspectionStopBarrierResult(const std::string &reason,
-                                            InspectionCommandCommit commit)>
+  std::function<InspectionStopResult(const std::string &reason,
+                                     InspectionCommandCommit commit)>
       stop_and_commit;
   std::function<bool(const InspectionCommandAck &ack)> publish_ack;
   std::function<void()> request_status;

@@ -239,7 +239,8 @@ GeofenceCommandView copyGeofenceCommand(const lingtu_dds_GeofenceCommandRequest 
   return view;
 }
 
-Dds::Dds(int domain_id, DdsStatus *status, bool read_obstacle_cloud, bool read_simulation_clock)
+Dds::Dds(int domain_id, DdsStatus *status, bool read_obstacle_cloud, bool read_simulation_clock,
+         bool read_local_collision)
     : host_boot_id_(platform::hostBootId()),
       producer_boot_id_(platform::producerBootId(host_boot_id_, platform::bootTimeNanoseconds())),
       status_(status) {
@@ -272,8 +273,10 @@ Dds::Dds(int domain_id, DdsStatus *status, bool read_obstacle_cloud, bool read_s
                                   &lingtu_dds_OccupancyGrid_desc, "traversability");
   local_traversability_reader_ = reader(lingtu::message::kNavLocalTraversability.dds_topic.data(),
                                         &lingtu_dds_OccupancyGrid_desc, "local_traversability");
-  local_collision_reader_ = reader(lingtu::message::kMapsLocalCollision.dds_topic.data(),
-                                   &lingtu_dds_MapCollisionLayer_desc, "local_collision");
+  if (read_local_collision) {
+    local_collision_reader_ = reader(lingtu::message::kMapsLocalCollision.dds_topic.data(),
+                                     &lingtu_dds_MapCollisionLayer_desc, "local_collision");
+  }
   localization_health_reader_ = reader(lingtu::message::kSlamLocalizationHealth.dds_topic.data(),
                                        &lingtu_dds_Text_desc, "localization_health");
   motion_profile_state_reader_ = reader(lingtu::message::kMotionProfileState.dds_topic.data(),
@@ -363,6 +366,9 @@ Dds::Dds(int domain_id, DdsStatus *status, bool read_obstacle_cloud, bool read_s
   inspection_evidence_request_writer_ =
       writer(lingtu::message::kNavInspectionEvidenceRequest.dds_topic.data(),
              &lingtu_dds_InspectionEvidenceRequest_desc, "inspection_evidence_request");
+  motion_profile_request_writer_ = writer(
+      lingtu::message::kMotionProfileRequest.dds_topic.data(),
+      &lingtu_dds_MotionProfileRequest_desc, "motion_profile_request");
 }
 
 Dds::~Dds() {
@@ -645,6 +651,8 @@ PublishReceipt Dds::publish(const OutputEvent &output) {
         } else if constexpr (std::is_same_v<Event, InspectionEvidenceRequestOutput>) {
           receipt.published = writeInspectionEvidenceRequest(
               event.request, event.map_id, event.map_content_epoch, event.deadline_s);
+        } else if constexpr (std::is_same_v<Event, MotionProfileRequestOutput>) {
+          receipt.published = writeMotionProfileRequest(event);
         }
       },
       output);
@@ -653,9 +661,7 @@ PublishReceipt Dds::publish(const OutputEvent &output) {
 
 bool Dds::writeLocalPath(const std::vector<nav_kernel::Vec3> &path) {
   PathMessage msg = toDdsPath(path, "map");
-  const dds_return_t result = dds_write(local_path_writer_, &msg.msg);
-  logDdsError(result, "dds_write(local_path)");
-  return result >= 0;
+  return writeChecked(local_path_writer_, &msg.msg, "dds_write(local_path)");
 }
 
 bool Dds::writePostureRequest(const lingtu::message::PostureRequest &request) {
@@ -670,23 +676,26 @@ bool Dds::writePostureRequest(const lingtu::message::PostureRequest &request) {
   message.phase = request.phase;
   message.profile_name = const_cast<char *>(request.profile_name.c_str());
   message.external_session_id = const_cast<char *>(request.external_session_id.c_str());
-  const auto result = dds_write(posture_request_writer_, &message);
-  logDdsError(result, "dds_write(posture_request)");
-  return result >= 0;
+  return writeChecked(posture_request_writer_, &message, "dds_write(posture_request)");
+}
+
+bool Dds::writeMotionProfileRequest(const MotionProfileRequestOutput &request) {
+  lingtu_dds_MotionProfileRequest message{};
+  fillHeader(message.header, nowSeconds(), "base_link");
+  message.task_id = const_cast<char *>(request.task_id.c_str());
+  message.requirement = const_cast<char *>(request.requirement.c_str());
+  return writeChecked(motion_profile_request_writer_, &message,
+                      "dds_write(motion_profile_request)");
 }
 
 bool Dds::writeGlobalPath(const std::vector<nav_kernel::Vec3> &path, double stamp_s) {
   PathMessage msg = toDdsPath(path, "map", stamp_s);
-  const dds_return_t result = dds_write(global_path_writer_, &msg.msg);
-  logDdsError(result, "dds_write(global_path)");
-  return result >= 0;
+  return writeChecked(global_path_writer_, &msg.msg, "dds_write(global_path)");
 }
 
 bool Dds::writeWayPoint(const nav_kernel::Vec3 &point) {
   lingtu_dds_PoseStamped msg = toDdsPoseStamped(point, "map");
-  const dds_return_t result = dds_write(way_point_writer_, &msg);
-  logDdsError(result, "dds_write(way_point)");
-  return result >= 0;
+  return writeChecked(way_point_writer_, &msg, "dds_write(way_point)");
 }
 
 std::optional<FinalVelocityCommandReceipt>
@@ -698,9 +707,7 @@ Dds::writeCmdVelSequenced(const nav_kernel::Twist &cmd) {
   const std::uint64_t output_sequence = output_seq_ + 1U;
   lingtu_dds_FinalVelocityCommand msg =
       toDdsFinalVelocity(cmd, host_boot_id_, producer_boot_id_, output_sequence);
-  const dds_return_t result = dds_write(cmd_vel_writer_, &msg);
-  logDdsError(result, "dds_write(cmd_vel)");
-  if (result < 0) {
+  if (!writeChecked(cmd_vel_writer_, &msg, "dds_write(cmd_vel)")) {
     return std::nullopt;
   }
   output_seq_ = output_sequence;
@@ -711,10 +718,6 @@ Dds::writeCmdVelSequenced(const nav_kernel::Twist &cmd) {
     status_->final_output_command = last_output_command_;
   }
   return FinalVelocityCommandReceipt{output_sequence, msg.source_wall_ns};
-}
-
-bool Dds::writeCmdVel(const nav_kernel::Twist &cmd) {
-  return writeCmdVelSequenced(cmd).has_value();
 }
 
 bool Dds::writeOperatorMotionAck(const OperatorMotionAckSample &ack) {
@@ -732,9 +735,7 @@ bool Dds::writeOperatorMotionAck(const OperatorMotionAckSample &ack) {
   message.reason = const_cast<char *>(ack.reason.c_str());
   message.accepted_sequence = ack.accepted_sequence;
   message.final_output_sequence = ack.final_output_sequence;
-  const dds_return_t result = dds_write(operator_motion_ack_writer_, &message);
-  logDdsError(result, "dds_write(operator_motion_ack)");
-  return result >= 0;
+  return writeChecked(operator_motion_ack_writer_, &message, "dds_write(operator_motion_ack)");
 }
 
 bool Dds::writeOperatorMotionStatus(const OperatorMotionStatusSample &status) {
@@ -759,9 +760,8 @@ bool Dds::writeOperatorMotionStatus(const OperatorMotionStatusSample &status) {
   message.final_cmd_vel.linear.x = status.final_cmd_vel.vx;
   message.final_cmd_vel.linear.y = status.final_cmd_vel.vy;
   message.final_cmd_vel.angular.z = status.final_cmd_vel.wz;
-  const dds_return_t result = dds_write(operator_motion_status_writer_, &message);
-  logDdsError(result, "dds_write(operator_motion_status)");
-  return result >= 0;
+  return writeChecked(operator_motion_status_writer_, &message,
+                      "dds_write(operator_motion_status)");
 }
 
 bool Dds::writeCommandAck(const char *task_id, const char *request_id,
@@ -774,9 +774,7 @@ bool Dds::writeCommandAck(const char *task_id, const char *request_id,
   msg.kind = static_cast<std::int32_t>(kind);
   msg.accepted = accepted;
   msg.reason = const_cast<char *>(reason == nullptr ? "" : reason);
-  const dds_return_t result = dds_write(command_ack_writer_, &msg);
-  logDdsError(result, "dds_write(nav_command_ack)");
-  return result >= 0;
+  return writeChecked(command_ack_writer_, &msg, "dds_write(nav_command_ack)");
 }
 
 bool Dds::writePlanResult(const PlanResultSample &result) {
@@ -807,9 +805,7 @@ bool Dds::writePlanResult(const PlanResultSample &result) {
   message.path._length = static_cast<std::uint32_t>(path.size());
   message.path._buffer = path.data();
   message.path._release = false;
-  const dds_return_t write_result = dds_write(plan_result_writer_, &message);
-  logDdsError(write_result, "dds_write(nav_plan_result)");
-  return write_result >= 0;
+  return writeChecked(plan_result_writer_, &message, "dds_write(nav_plan_result)");
 }
 
 bool Dds::writeSemanticViews(const semantic::ViewResult &result) {
@@ -833,9 +829,7 @@ bool Dds::writeSemanticViews(const semantic::ViewResult &result) {
   message.candidates._maximum = message.candidates._length = static_cast<std::uint32_t>(candidates.size());
   message.candidates._buffer = candidates.data();
   message.candidates._release = false;
-  const auto written = dds_write(semantic_view_writer_, &message);
-  logDdsError(written, "dds_write(semantic_view_result)");
-  return written >= 0;
+  return writeChecked(semantic_view_writer_, &message, "dds_write(semantic_view_result)");
 }
 
 bool Dds::writeGeofenceAck(const GeofenceCommandAckSample &ack) {
@@ -859,9 +853,7 @@ bool Dds::writeGeofenceAck(const GeofenceCommandAckSample &ack) {
   message.zones._length = static_cast<std::uint32_t>(summaries.size());
   message.zones._buffer = summaries.data();
   message.zones._release = false;
-  const dds_return_t result = dds_write(geofence_response_writer_, &message);
-  logDdsError(result, "dds_write(geofence_response)");
-  return result >= 0;
+  return writeChecked(geofence_response_writer_, &message, "dds_write(geofence_response)");
 }
 
 bool Dds::writeGeofenceAlert(const GeofenceAlertSample &alert) {
@@ -877,9 +869,7 @@ bool Dds::writeGeofenceAlert(const GeofenceAlertSample &alert) {
   message.robot_position.z = alert.robot_z;
   message.revision = alert.revision;
   message.reason = const_cast<char *>(alert.reason.c_str());
-  const dds_return_t result = dds_write(geofence_alert_writer_, &message);
-  logDdsError(result, "dds_write(geofence_alert)");
-  return result >= 0;
+  return writeChecked(geofence_alert_writer_, &message, "dds_write(geofence_alert)");
 }
 
 bool Dds::writeNavigationGoalStatus(const char *task_id, const char *request_id,
@@ -898,13 +888,11 @@ bool Dds::writeNavigationGoalStatus(const char *task_id, const char *request_id,
   msg.state = static_cast<std::int32_t>(state);
   msg.goal_epoch = goal_epoch;
   msg.reason = const_cast<char *>(reason == nullptr ? "" : reason);
-  const dds_return_t result = dds_write(goal_status_writer_, &msg);
-  logDdsError(result, "dds_write(nav_goal_status)");
-  if (result >= 0) {
-    goal_status_seq_ = msg.event_sequence;
-    return true;
+  if (!writeChecked(goal_status_writer_, &msg, "dds_write(nav_goal_status)")) {
+    return false;
   }
-  return false;
+  goal_status_seq_ = msg.event_sequence;
+  return true;
 }
 
 bool Dds::writeNavigationState(const NavigationStateSample &state) {
@@ -917,6 +905,7 @@ bool Dds::writeNavigationState(const NavigationStateSample &state) {
   message.boot_id = const_cast<char *>(producer_boot_id_.c_str());
   message.state_sequence = navigation_state_seq_ + 1U;
   message.control_mode = state.control_mode;
+  message.teleop_local_planner = state.teleop_local_planner;
   message.lifecycle_state = state.lifecycle_state;
   message.active_task_id = const_cast<char *>(state.active_task_id.c_str());
   message.active_request_id = const_cast<char *>(state.active_request_id.c_str());
@@ -930,9 +919,7 @@ bool Dds::writeNavigationState(const NavigationStateSample &state) {
   message.authority = const_cast<char *>(state.authority.c_str());
   message.hold_reason = const_cast<char *>(state.hold_reason.c_str());
   message.failure_code = const_cast<char *>(state.failure_code.c_str());
-  const dds_return_t result = dds_write(navigation_state_writer_, &message);
-  logDdsError(result, "dds_write(navigation_state)");
-  if (result < 0) {
+  if (!writeChecked(navigation_state_writer_, &message, "dds_write(navigation_state)")) {
     return false;
   }
   navigation_state_seq_ = message.state_sequence;
@@ -954,9 +941,8 @@ bool Dds::writeExplorationSegmentAck(const ExplorationSegmentAck &ack) {
   message.generation = ack.generation;
   message.live = ack.live;
   message.reason = const_cast<char *>(ack.reason.c_str());
-  const dds_return_t result = dds_write(exploration_segment_ack_writer_, &message);
-  logDdsError(result, "dds_write(exploration_segment_ack)");
-  return result >= 0;
+  return writeChecked(exploration_segment_ack_writer_, &message,
+                      "dds_write(exploration_segment_ack)");
 }
 
 bool Dds::writeExplorationSegmentStatus(const ExplorationSegmentStatus &status) {
@@ -973,9 +959,8 @@ bool Dds::writeExplorationSegmentStatus(const ExplorationSegmentStatus &status) 
   message.generation = status.generation;
   message.live = status.live;
   message.reason = const_cast<char *>(status.reason.c_str());
-  const dds_return_t result = dds_write(exploration_segment_status_writer_, &message);
-  logDdsError(result, "dds_write(exploration_segment_status)");
-  return result >= 0;
+  return writeChecked(exploration_segment_status_writer_, &message,
+                      "dds_write(exploration_segment_status)");
 }
 
 bool Dds::writeInspectionTaskAck(const char *task_id, const char *request_id,
@@ -988,9 +973,7 @@ bool Dds::writeInspectionTaskAck(const char *task_id, const char *request_id,
   msg.kind = static_cast<std::int32_t>(kind);
   msg.accepted = accepted;
   msg.reason = const_cast<char *>(reason == nullptr ? "" : reason);
-  const dds_return_t result = dds_write(inspection_task_ack_writer_, &msg);
-  logDdsError(result, "dds_write(inspection_task_ack)");
-  return result >= 0;
+  return writeChecked(inspection_task_ack_writer_, &msg, "dds_write(inspection_task_ack)");
 }
 
 bool Dds::writeInspectionStatus(const lingtu::nav::inspection::RunStatus &status) {
@@ -1011,9 +994,7 @@ bool Dds::writeInspectionStatus(const lingtu::nav::inspection::RunStatus &status
   msg.stable_since = status.stable_since_s;
   msg.deadline = status.deadline_s;
   msg.reason = const_cast<char *>(status.reason.c_str());
-  const dds_return_t result = dds_write(inspection_status_writer_, &msg);
-  logDdsError(result, "dds_write(inspection_status)");
-  return result >= 0;
+  return writeChecked(inspection_status_writer_, &msg, "dds_write(inspection_status)");
 }
 
 bool Dds::writeInspectionTaskEvent(const InspectionTaskEventEnvelope &envelope) {
@@ -1042,9 +1023,7 @@ bool Dds::writeInspectionTaskEvent(const InspectionTaskEventEnvelope &envelope) 
   msg.action_request_id = const_cast<char *>(status.action_request_id.c_str());
   msg.evidence_id = const_cast<char *>(status.evidence_id.c_str());
   msg.reason = const_cast<char *>(status.reason.c_str());
-  const dds_return_t result = dds_write(inspection_task_event_writer_, &msg);
-  logDdsError(result, "dds_write(inspection_task_event)");
-  return result >= 0;
+  return writeChecked(inspection_task_event_writer_, &msg, "dds_write(inspection_task_event)");
 }
 
 bool Dds::inspectionEvidenceWorkerMatched() const noexcept {
@@ -1081,8 +1060,13 @@ bool Dds::writeInspectionEvidenceRequest(
   msg.point_index = static_cast<std::uint32_t>(request.point_index);
   msg.action = const_cast<char *>(request.action.c_str());
   msg.deadline_s = deadline_s;
-  const dds_return_t result = dds_write(inspection_evidence_request_writer_, &msg);
-  logDdsError(result, "dds_write(inspection_evidence_request)");
+  return writeChecked(inspection_evidence_request_writer_, &msg,
+                      "dds_write(inspection_evidence_request)");
+}
+
+bool Dds::writeChecked(dds_entity_t writer, const void *sample, const char *what) {
+  const dds_return_t result = dds_write(writer, sample);
+  logDdsError(result, what);
   return result >= 0;
 }
 

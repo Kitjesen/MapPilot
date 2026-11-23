@@ -74,16 +74,29 @@ void TestThreeCapturesAndThreeCleanRestarts() {
         assert(executor.status().point_index == point + 1);
       }
     }
+    assert(executor.routeCompletionPending());
+    assert(executor.active());
+    executor.MarkStopConfirmationFailed("stop_confirmation_timeout", base + 7.0);
+    assert(executor.routeCompletionPending());
+    assert(executor.status().reason == "route_stop_unconfirmed:stop_confirmation_timeout");
+    assert(executor.CommitRouteCompletion(base + 8.0));
+    assert(!executor.CommitRouteCompletion(base + 9.0));
     assert(executor.status().state == inspection::RunState::kSucceeded);
     assert(!executor.PendingGoal() && !executor.PendingAction());
     std::vector<std::size_t> completed;
+    int succeeded = 0;
     for (const auto& event : executor.TakeTaskEvents()) {
       assert(event.status.task_id == task);
       if (event.status.reason == "point_completed") {
         completed.push_back(event.status.point_index);
       }
+      if (event.status.state == inspection::RunState::kSucceeded) {
+        assert(event.timestamp_s == base + 8.0);
+        ++succeeded;
+      }
     }
     assert((completed == std::vector<std::size_t>{0, 1, 2}));
+    assert(succeeded == 1);
   }
   assert(operation_ids.size() == 9);
 }

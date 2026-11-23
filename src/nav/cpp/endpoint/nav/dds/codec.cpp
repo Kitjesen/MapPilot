@@ -95,6 +95,10 @@ commandIngressRequestFromDds(const lingtu_dds_NavigationCommandRequest &message)
   payload.map_id = stringValue(message.map_id);
   payload.map_content_epoch = message.map_content_epoch;
   payload.continue_motion = message.continue_motion;
+  payload.control_mode = message.control_mode;
+  payload.teleop_local_planner = message.teleop_local_planner;
+  payload.map_path = stringValue(message.map_path);
+  payload.map_frame = stringValue(message.map_frame);
   return request;
 }
 

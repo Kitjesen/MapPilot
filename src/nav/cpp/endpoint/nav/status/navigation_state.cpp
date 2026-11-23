@@ -9,16 +9,26 @@
 namespace lingtu::nav::endpoint {
 namespace {
 auto stateFields(const NavigationStateSample &state) {
-  return std::tie(state.control_mode, state.lifecycle_state, state.active_task_id,
-                  state.active_request_id, state.goal_epoch, state.map_id,
+  return std::tie(state.control_mode, state.teleop_local_planner, state.lifecycle_state,
+                  state.active_task_id, state.active_request_id, state.goal_epoch, state.map_id,
                   state.map_content_epoch, state.planning_state, state.execution_state,
                   state.recovery_state, state.progress, state.authority,
                   state.hold_reason, state.failure_code);
 }
 }  // namespace
 
-NavigationStateTracker::NavigationStateTracker(NavigationControlState control_mode) {
+NavigationStateTracker::NavigationStateTracker(NavigationControlState control_mode,
+                                               bool teleop_local_planner) {
   state_.control_mode = static_cast<std::int32_t>(control_mode);
+  state_.teleop_local_planner = teleop_local_planner;
+}
+
+void NavigationStateTracker::setControlMode(NavigationControlState control_mode,
+                                            bool teleop_local_planner) {
+  state_.control_mode = static_cast<std::int32_t>(control_mode);
+  state_.teleop_local_planner = teleop_local_planner;
+  state_.map_id.clear();
+  state_.map_content_epoch = 0;
 }
 
 void NavigationStateTracker::observe(const GoalPlanStatus &status) {

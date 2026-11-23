@@ -4,12 +4,12 @@
 #include <functional>
 #include <optional>
 #include <string>
-#include <vector>
 #include <utility>
+#include <vector>
 
-#include "message/protocol/navigation.hpp"
 #include "app/goal/task.hpp"
 #include "input/active/identity.hpp"
+#include "message/protocol/navigation.hpp"
 
 namespace lingtu::nav::endpoint {
 
@@ -77,10 +77,6 @@ struct GoalPlanStatus {
   GoalPlanOrigin origin{GoalPlanOrigin::kExternal};
 };
 
-struct GoalPlanTerminalDeliveryTicket {
-  std::vector<GoalPlanStatus> statuses;
-};
-
 struct GoalPlanPathTolerance {
   double position_m{0.0};
   double yaw_rad{0.0};
@@ -100,7 +96,6 @@ struct GoalPlanPathActivation {
   double stamp_s{0.0};
   std::optional<double> max_speed_mps{};
   std::optional<double> acceptance_radius_m{};
-  std::vector<lingtu::nav::navigation::PoseRoutePoint> pose_points;
   std::shared_ptr<const lingtu::nav::collision::Body> body{};
   std::optional<double> support_height_m{};
   std::optional<double> support_height_tolerance_m{};
@@ -131,28 +126,12 @@ struct GoalPlanActions {
   std::function<void(const GoalPlanPathActivation &)> activate_path;
 };
 
-using GoalPlanTerminalCommit = std::function<void()>;
-
-struct GoalPlanTerminalCommitWithTicket {
-  GoalPlanTerminalDeliveryTicket ticket;
-  GoalPlanTerminalCommit commit;
-};
-
-struct GoalPlanTaskTransition {
-  bool accepted{false};
-  std::string reason;
-  GoalPlanTerminalCommit commit;
-};
-
-struct GoalPlanTerminalAfterStop {
-  std::string reason;
-  GoalPlanTerminalDeliveryTicket delivery_ticket;
-  GoalPlanTerminalCommit commit;
-};
-
-struct GoalPlanActiveTerminalRequest {
+struct GoalTerminalIntent {
   lingtu::message::NavigationGoalState state{lingtu::message::NavigationGoalState::Cancelled};
   std::string reason;
+  bool invalidate_planning{false};
+  bool project_planning_to_navigation_state{true};
+  bool inspection_failed{false};
 };
 
 struct GoalPlanSubmitResult {
@@ -161,7 +140,6 @@ struct GoalPlanSubmitResult {
   bool counted_failure{false};
   bool count_frame_rejection{false};
   bool record_frame_error{false};
-  std::optional<GoalPlanActiveTerminalRequest> active_terminal_after_stop;
 };
 
 struct GoalPlanAdvanceResult {
@@ -170,9 +148,15 @@ struct GoalPlanAdvanceResult {
   bool record_frame_error{false};
   bool path_activated{false};
   bool inspection_status_changed{false};
-  std::optional<GoalPlanTerminalAfterStop> terminal_after_stop;
+  std::optional<GoalTerminalIntent> terminal_intent;
   double elapsed_ms{0.0};
   std::string map_identity_error;
+};
+
+struct GoalPlanResumeCheck {
+  bool accepted{false};
+  std::string reason;
+  bool waiting_for_replan{false};
 };
 
 struct GoalPlanSnapshot {
@@ -189,15 +173,11 @@ struct GoalPlanSnapshot {
   std::string pending_request_id;
   std::uint64_t pending_goal_epoch{0U};
   std::optional<GoalPlanOrigin> pending_origin;
-  std::string deferred_replacement_task_id;
-  std::string deferred_replacement_request_id;
-  std::uint64_t deferred_replacement_goal_epoch{0U};
   std::string active_task_id;
   std::string active_request_id;
   std::uint64_t active_goal_epoch{0U};
   std::optional<GoalPlanOrigin> active_origin;
   bool active_paused{false};
-  bool pause_pending{false};
   std::string paused_task_id;
   std::optional<lingtu::nav::plan::MapIdentity> active_map_identity;
   bool busy{false};
@@ -205,8 +185,7 @@ struct GoalPlanSnapshot {
 };
 
 [[nodiscard]] inline bool goalPlanAcceptsReplanTrigger(const GoalPlanSnapshot &snapshot) noexcept {
-  return !snapshot.pause_pending && !snapshot.active_paused && !snapshot.busy &&
-         !snapshot.pending_plan_queued;
+  return !snapshot.active_paused && !snapshot.busy && !snapshot.pending_plan_queued;
 }
 
 [[nodiscard]] bool goalPlanInputGapIsRecoverable(const std::string &reason) noexcept;
@@ -215,121 +194,99 @@ class GoalPlanController {
  public:
   GoalPlanController(GlobalPlanTask::Planner planner, GoalPlanActions actions);
 
+  [[nodiscard]] GoalPlanSubmitResult canSubmit(const GoalPlanRequest &request,
+                                               const GoalPlanAdmissionContext &context) const;
   [[nodiscard]] GoalPlanSubmitResult submit(const GoalPlanRequest &request,
                                             const GoalPlanAdmissionContext &context);
   [[nodiscard]] GoalPlanSubmitResult replanActive(const GoalPlanAdmissionContext &context);
   [[nodiscard]] GoalPlanSubmitResult resumePending(const GoalPlanAdmissionContext &fresh_context,
                                                    double now_s);
   [[nodiscard]] GoalPlanAdvanceResult advance(const GoalPlanAdvanceContext &context);
-  [[nodiscard]] GoalPlanAdvanceResult
-  activateDeferredReplacement(double now_s, const GoalPlanAdmissionContext &fresh_context);
-  [[nodiscard]] GoalPlanAdvanceResult
-  failDeferredReplacement(lingtu::message::NavigationGoalState state, const std::string &reason);
-  [[nodiscard]] GoalPlanTaskTransition
-  deferPause(const std::string &task_id, const std::string &request_id, const std::string &reason);
-  [[nodiscard]] GoalPlanTaskTransition deferResume(const std::string &task_id,
-                                                   const std::string &request_id,
-                                                   const GoalPlanAdmissionContext &context);
-  [[nodiscard]] GoalPlanTaskTransition deferCancelPending(const std::string &task_id,
-                                                          const std::string &request_id,
-                                                          const std::string &reason);
-  [[nodiscard]] GoalPlanTaskTransition deferCancelReplacementPlanning(const std::string &task_id,
-                                                                      const std::string &request_id,
-                                                                      const std::string &reason);
-  [[nodiscard]] GoalPlanTerminalCommit deferAbort(const std::string &reason,
-                                                  bool project_planning_to_navigation_state = true);
-  [[nodiscard]] GoalPlanTerminalCommit deferFailure(const std::string &reason);
-  [[nodiscard]] GoalPlanTerminalCommit
-  deferActiveTerminal(lingtu::message::NavigationGoalState state, const std::string &reason);
-  [[nodiscard]] GoalPlanTerminalCommitWithTicket
-  deferAbortWithTicket(const std::string &reason, bool project_planning_to_navigation_state = true);
-  [[nodiscard]] GoalPlanTerminalCommitWithTicket deferFailureWithTicket(const std::string &reason);
-  [[nodiscard]] GoalPlanTerminalCommitWithTicket
-  deferActiveTerminalWithTicket(lingtu::message::NavigationGoalState state,
+  [[nodiscard]] std::pair<bool, std::string>
+  canPause(const std::string &task_id, const std::string &request_id) const;
+  [[nodiscard]] bool applyPause(const std::string &task_id, const std::string &request_id,
                                 const std::string &reason);
+  [[nodiscard]] GoalPlanResumeCheck canResume(const std::string &task_id,
+                                                const std::string &request_id,
+                                                const GoalPlanAdmissionContext &context) const;
+  [[nodiscard]] bool applyResume(const std::string &task_id, const std::string &request_id,
+                                 double resume_source_stamp_s, bool waiting_for_replan);
+  [[nodiscard]] std::pair<bool, std::string> cancelPending(const std::string &task_id,
+                                                           const std::string &request_id,
+                                                           const std::string &reason);
+  [[nodiscard]] std::pair<bool, std::string> cancelReplacementPlanning(const std::string &task_id,
+                                                                       const std::string &request_id,
+                                                                       const std::string &reason);
+  void abortAll(const std::string &reason, bool project_planning_to_navigation_state = true);
+  void failAll(const std::string &reason);
+  void completeActive(lingtu::message::NavigationGoalState state, const std::string &reason);
+  void applyTerminal(const GoalTerminalIntent &intent);
   [[nodiscard]] std::pair<bool, std::string> setTaskSpeedLimit(
       const std::string &task_id, double max_speed_mps, double configured_max_speed_mps);
   void invalidateForHold(const std::string &reason);
   [[nodiscard]] GoalPlanSnapshot snapshot() const;
 
  private:
-  [[nodiscard]] static GoalPlanTerminalAfterStop
-  terminalAfterStop(std::string reason, GoalPlanTerminalCommitWithTicket terminal);
+  struct PlanningSlot {
+    std::string task_id;
+    std::string request_id;
+    std::uint64_t epoch{0U};
+    GoalPlanOrigin origin{GoalPlanOrigin::kExternal};
+    GoalPlanTarget target{};
+    double stamp_s{0.0};
+    bool is_replan{false};
+    bool project_state{true};
+    bool continue_motion{false};
+  };
+
+  struct ActiveSlot {
+    std::string task_id;
+    std::string request_id;
+    std::uint64_t epoch{0U};
+    GoalPlanOrigin origin{GoalPlanOrigin::kExternal};
+    GoalPlanTarget target{};
+    double stamp_s{0.0};
+    std::optional<lingtu::nav::plan::MapIdentity> map;
+    lingtu::nav::plan::GlobalPlannerOptions options{};
+  };
+
+  struct PendingSlot {
+    GoalPlanRequest request;
+    std::uint64_t epoch{0U};
+    bool project_state{false};
+    bool resumed{false};
+    double not_before_s{0.0};
+    std::optional<lingtu::nav::plan::MapIdentity> map;
+  };
+
+  [[nodiscard]] GoalPlanSubmitResult validateSubmit(const GoalPlanRequest &request,
+                                                    const GoalPlanAdmissionContext &context) const;
   [[nodiscard]] GoalPlanSubmitResult reject(std::string reason, bool count_frame_rejection = false,
                                             bool record_frame_error = false);
   void publishStatus(const std::string &task_id, const std::string &request_id,
                      std::uint64_t goal_epoch, lingtu::message::NavigationGoalState state,
                      const std::string &reason, bool project_to_navigation_state = true,
                      GoalPlanOrigin origin = GoalPlanOrigin::kExternal);
-  [[nodiscard]] GoalPlanTerminalCommit
-  terminalCommit(std::vector<GoalPlanStatus> pending_statuses) const;
-  [[nodiscard]] GoalPlanTerminalCommitWithTicket
-  deferPlanningAbortWithTicket(const std::string &reason,
-                               bool project_planning_to_navigation_state = true);
+  void abortPlanning(const std::string &reason, bool project_planning_to_navigation_state = true);
   [[nodiscard]] GoalPlanSubmitResult
   startPlanning(const std::string &task_id, const std::string &request_id,
                 const GoalPlanTarget &target, GoalPlanOrigin origin,
                 const GoalPlanAdmissionContext &context, const std::string &planning_reason,
                 bool is_replan, std::optional<std::uint64_t> reserved_goal_epoch = std::nullopt,
-                bool project_planning_to_navigation_state = true,
-                double source_stamp_s = 0.0);
+                bool project_planning_to_navigation_state = true, double source_stamp_s = 0.0);
   void invalidateForHold(const std::string &reason, bool close_pending_now);
   void finishPlanning(lingtu::message::NavigationGoalState state, const std::string &reason);
-  void finishActive(lingtu::message::NavigationGoalState state, const std::string &reason);
   void publishPendingTerminal(lingtu::message::NavigationGoalState state,
                               const std::string &reason);
-  [[nodiscard]] GoalPlanAdvanceResult
-  failDeferredReplacementLocked(lingtu::message::NavigationGoalState state,
-                                const std::string &reason);
-
-  struct DeferredPlanStart {
-    GoalPlanRequest request;
-    std::uint64_t goal_epoch{0U};
-    bool project_to_navigation_state{false};
-    bool resumed_after_pause{false};
-    double retry_not_before_s{0.0};
-    std::optional<lingtu::nav::plan::MapIdentity> map_identity;
-  };
-  struct DeferredReplacementActivation {
-    std::string task_id;
-    std::string request_id;
-    std::uint64_t goal_epoch{0U};
-    GoalPlanPathActivation activation;
-    GoalPlanTarget target;
-    GoalPlanOrigin origin{GoalPlanOrigin::kExternal};
-    double source_stamp_s{0.0};
-    lingtu::nav::plan::GlobalPlannerOptions planner_options{};
-    bool replan_after_input_gap{false};
-  };
-  void clearPlanningIdentity();
 
   GlobalPlanTask task_;
   GoalPlanActions actions_;
   std::uint64_t goal_epoch_{0U};
-  std::string planning_task_id_;
-  std::string planning_request_id_;
-  std::uint64_t planning_goal_epoch_{0U};
-  bool planning_is_replan_{false};
-  std::uint64_t planning_replan_attempt_{0U};
-  bool planning_projects_to_navigation_state_{true};
-  GoalPlanOrigin planning_origin_{GoalPlanOrigin::kExternal};
-  std::optional<GoalPlanTarget> planning_target_;
-  double planning_source_stamp_s_{0.0};
-  bool planning_continue_motion_{false};
-  std::string active_task_id_;
-  std::string active_request_id_;
-  std::uint64_t active_goal_epoch_{0U};
-  bool active_paused_{false};
-  bool pause_pending_{false};
-  std::string paused_task_id_;
-  std::optional<lingtu::nav::plan::MapIdentity> active_map_identity_;
-  std::optional<GoalPlanTarget> active_target_;
-  double active_source_stamp_s_{0.0};
-  GoalPlanOrigin active_origin_{GoalPlanOrigin::kExternal};
-  lingtu::nav::plan::GlobalPlannerOptions active_planner_options_{};
+  std::optional<PlanningSlot> planning_;
+  std::optional<ActiveSlot> active_;
+  std::optional<PendingSlot> pending_;
+  std::string paused_task_;
   std::uint64_t replan_attempt_{0U};
-  std::optional<DeferredPlanStart> pending_plan_start_;
-  std::optional<DeferredReplacementActivation> deferred_replacement_activation_;
   GoalPlanDiagnostics diagnostics_;
 };
 

@@ -70,9 +70,7 @@ def test_dds_runtime_reports_inspection_task_ack_write_success() -> None:
         "Dds::writeInspectionTaskAck(",
         "bool Dds::writeInspectionStatus",
     )
-    assert "const dds_return_t result = dds_write(inspection_task_ack_writer_, &msg)" in ack_body
-    assert 'logDdsError(result, "dds_write(inspection_task_ack)")' in ack_body
-    assert "return result >= 0;" in ack_body
+    assert 'writeChecked(inspection_task_ack_writer_, &msg, "dds_write(inspection_task_ack)")' in ack_body
 
 
 def test_endpoint_cmake_builds_coordinator_into_navd() -> None:
@@ -215,7 +213,7 @@ def test_taskless_inspection_client_and_endpoint_wire_are_removed() -> None:
         assert symbol not in c_api
 
     assert "startTask(" in client_header
-    assert "drainInspectionTaskRequests" in dds_runtime
+    assert "kNavInspectionTaskRequest" in dds_runtime
     assert "writeInspectionTaskAck" in dds_runtime
 
 

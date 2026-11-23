@@ -5,6 +5,7 @@
 // Velocity ramps and 3-D reference seeding are local adaptations.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "planning/local/scan/upstream/plan_env/grid_map.h"
 #include "planning/local/scan/upstream/plan_manage/plan_container.hpp"
 
 namespace nav_kernel::local::scan::upstream::seed {
@@ -28,9 +29,13 @@ void applyLinearZReference(std::vector<Eigen::Vector3d> &points,
 bool applyReferenceSeed(std::vector<Eigen::Vector3d> &points, double &interval,
                         GlobalTrajData &reference,
                         const std::pair<double,double> &window,
-                        const Eigen::Vector3d &start, const Eigen::Vector3d &target,
+                        const Eigen::Vector3d &start,
+                        const Eigen::Vector3d &startVelocity,
+                        const Eigen::Vector3d &target,
                         const double spacing,
                         const std::vector<Eigen::Vector3d> *planarReference,
+                        const GridMap *gridMap,
+                        bool randomRetry,
                         double &referenceProgress);
 
 }  // namespace nav_kernel::local::scan::upstream::seed

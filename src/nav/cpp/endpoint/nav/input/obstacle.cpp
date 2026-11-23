@@ -10,6 +10,19 @@ namespace {
 
 constexpr double kPredictionStepS = 0.25;
 constexpr std::size_t kMaxPredictedClusters = 32;
+constexpr double kPi = 3.14159265358979323846;
+
+const std::array<std::array<double, 2>, 16> &supportDirections() {
+  static const auto kDirs = []() {
+    std::array<std::array<double, 2>, 16> dirs{};
+    for (std::size_t k = 0; k < dirs.size(); ++k) {
+      const double angle = static_cast<double>(k) * (kPi / 8.0);
+      dirs[k] = {std::cos(angle), std::sin(angle)};
+    }
+    return dirs;
+  }();
+  return kDirs;
+}
 
 double positiveOr(double value, double fallback) {
   return std::isfinite(value) && value > 0.0 ? value : fallback;
@@ -119,6 +132,33 @@ MotionLayer::Cell MotionLayer::cellAtKey(const VoxelKey &key, double stamp_s) co
 
 bool MotionLayer::isObstacle(CellState state) {
   return state == CellState::Occupied || state == CellState::Static;
+}
+
+bool MotionLayer::hasRigidShift(const SupportProfile &start, const SupportProfile &end,
+                                double voxel_size_m) {
+  const double dx = end.cx - start.cx;
+  const double dy = end.cy - start.cy;
+  const double disp = std::hypot(dx, dy);
+  if (!std::isfinite(disp) || disp <= 1e-6) {
+    return false;
+  }
+  const int raw = static_cast<int>(std::lround(std::atan2(dy, dx) / (kPi / 8.0)));
+  const std::size_t dir = static_cast<std::size_t>(((raw % 16) + 16) % 16);
+  const std::size_t opp = (dir + 8U) % 16U;
+  const auto &dirs = supportDirections();
+  const double ek_disp = dx * dirs[dir][0] + dy * dirs[dir][1];
+  if (!std::isfinite(ek_disp) || ek_disp <= 1e-6) {
+    return false;
+  }
+  const double dmax = end.max_proj[dir] - start.max_proj[dir];
+  const double dmin = start.max_proj[opp] - end.max_proj[opp];
+  const double span_delta = std::abs(dmax - dmin);
+  // Rigid translation advances both leading and trailing boundaries with bounded
+  // span change; occlusion-edge wall growth/shrinkage pins one edge.
+  constexpr double kMinBoundaryAdvanceRatio = 0.45;
+  constexpr double kMaxSpanChangeRatio = 0.75;
+  return std::min(dmin, dmax) >= kMinBoundaryAdvanceRatio * ek_disp &&
+         span_delta <= kMaxSpanChangeRatio * ek_disp + voxel_size_m;
 }
 
 bool MotionLayer::isStale(const Cell &cell, double now_s) const {
@@ -558,6 +598,8 @@ std::vector<nav_kernel::PredictedObstacle> MotionLayer::predictedVolumes(double 
                       cluster.min_z + std::min(0.0, dz) - half_voxel,
                       cluster.max_z + std::max(0.0, dz) + half_voxel});
   }
+  stats_.prediction_clusters = result.size();
+  stats_.prediction_horizon_s = kDynamicPredictionHorizonS;
   return result;
 }
 
@@ -716,6 +758,7 @@ std::vector<DynamicCluster> MotionLayer::dynamicClusters(std::size_t max_cluster
     DynamicCluster cluster;
     std::vector<VoxelKey> keys;
     std::size_t prior_free_cells{0};
+    SupportProfile support;
   };
   std::vector<Candidate> candidates;
 
@@ -780,12 +823,21 @@ std::vector<DynamicCluster> MotionLayer::dynamicClusters(std::size_t max_cluster
     candidate.cluster.cells = candidate.keys.size();
     candidate.cluster.min_z = std::numeric_limits<double>::infinity();
     candidate.cluster.max_z = -std::numeric_limits<double>::infinity();
+    candidate.support.max_proj.fill(-std::numeric_limits<double>::infinity());
+    candidate.support.cx = candidate.cluster.x;
+    candidate.support.cy = candidate.cluster.y;
+    const auto &dirs = supportDirections();
     for (const auto &key : candidate.keys) {
       const auto cell_it = candidate_cells.find(key);
       if (cell_it == candidate_cells.end()) {
         continue;
       }
       const Cell &cell = *cell_it->second;
+      for (std::size_t d = 0; d < SupportProfile::kDirections; ++d) {
+        const double proj = static_cast<double>(cell.x) * dirs[d][0] +
+                            static_cast<double>(cell.y) * dirs[d][1];
+        candidate.support.max_proj[d] = std::max(candidate.support.max_proj[d], proj);
+      }
       candidate.cluster.radius_xy =
           std::max(candidate.cluster.radius_xy,
                    std::hypot(static_cast<double>(cell.x) - candidate.cluster.x,
@@ -866,10 +918,25 @@ std::vector<DynamicCluster> MotionLayer::dynamicClusters(std::size_t max_cluster
       track.moving_frames = plausible_motion ? previous.moving_frames + 1 : 0;
       track.free_evidence_frames = (plausible_motion ? previous.free_evidence_frames : 0U) +
                                    (has_free_evidence ? 1U : 0U);
+      if (plausible_motion) {
+        track.support_history = previous.support_history;
+        track.support_history.push_back(candidate.support);
+        while (track.support_history.size() > config_.dynamic_confirm_frames) {
+          track.support_history.pop_front();
+        }
+      } else {
+        track.support_history.push_back(candidate.support);
+      }
       const std::uint32_t required_motion_frames = config_.dynamic_confirm_frames - 1;
+      const bool support_translated =
+          track.support_history.size() >= config_.dynamic_confirm_frames &&
+          hasRigidShift(track.support_history.front(),
+                        track.support_history.back(),
+                        config_.voxel_size_m);
       track.confirmed = track.observations >= config_.dynamic_confirm_frames &&
                         track.moving_frames >= required_motion_frames &&
-                        track.free_evidence_frames >= config_.dynamic_free_min_frames;
+                        track.free_evidence_frames >= config_.dynamic_free_min_frames &&
+                        support_translated;
     } else {
       cluster.id = next_cluster_id_++;
       cluster.age_s = 0.0;
@@ -879,6 +946,7 @@ std::vector<DynamicCluster> MotionLayer::dynamicClusters(std::size_t max_cluster
       track.moving_frames = 0;
       track.free_evidence_frames = has_free_evidence ? 1U : 0U;
       track.confirmed = false;
+      track.support_history.push_back(candidate.support);
     }
     track.x = cluster.x;
     track.y = cluster.y;

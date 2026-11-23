@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "control/final.hpp"
-#include "input/planner.hpp"
 #include "nav_kernel/velocity_smoother.hpp"
 #include "app/config/config.hpp"
 #include "navigation/executor.hpp"
@@ -43,37 +42,31 @@ struct TeleopSampleFreshness {
   }
 };
 
-struct TeleopTickActions {
+struct TeleopActions {
   // Source age at admission plus elapsed steady time, including transport delay.
   std::function<double()> teleop_receive_age_s;
   std::function<double()> steady_now_s;
-  std::function<PlanView(double, TimingDiagnostics &)> read_plan;
   std::function<lingtu::nav::navigation::ExecutionOutput(const nav_kernel::Pose &,
-                                                 const nav_kernel::Twist &, const float *, int,
-                                                 double, lingtu::nav::navigation::TraversabilityGridView)>
+                                                 const nav_kernel::Twist &, double)>
       tick_teleop_intent;
   std::function<void()> pause_linear_motion;
-  std::function<void()> replan_motion;
   std::function<void()> stop_linear_motion;
 };
 
-struct TeleopTickInput {
+struct TeleopInput {
   const CliConfig &config;
   const CommandSafetyConfig &safety;
   const std::optional<nav_kernel::Pose> &map_body;
   const InputGateState &input_gate;
   const nav_kernel::Twist *active_request{nullptr};
   bool path_active{false};
-  const std::vector<float> &obstacle_xyzh;
-  const TraversabilityGrid &traversability;
-  double last_traversability_receive_s{0.0};
   const TeleopDiagnostics &previous_teleop;
   TimingDiagnostics &timing;
   bool manual_mode{false};
   std::optional<double> sample_freshness_budget_s{};
 };
 
-struct TeleopTickCounterDelta {
+struct TeleopCounterDelta {
   std::uint64_t cmd_vel_count{0};
   std::uint64_t teleop_output_count{0};
   std::uint64_t teleop_stop_count{0};
@@ -82,42 +75,41 @@ struct TeleopTickCounterDelta {
   std::uint64_t output_count{0};
 };
 
-struct TeleopTickTimingDelta {
+struct TeleopTimingDelta {
   bool nav_tick_measured{false};
   double nav_tick_ms{0.0};
   double final_control_ms{0.0};
   double teleop_gate_ms{0.0};
 };
 
-struct TeleopTickPublishIntents {
+struct TeleopPublishIntents {
   bool cmd_vel{false};
   nav_kernel::Twist command{};
   bool local_path{false};
   bool waypoint{false};
 };
 
-struct TeleopTickResult {
+struct TeleopResult {
   bool handled{false};
   TeleopDiagnostics teleop{};
   std::optional<LocalDiagnostics> local;
   std::vector<nav_kernel::Vec3> local_path;
   nav_kernel::LocalPlannerDebugSnapshot local_planner_debug;
   nav_kernel::Vec3 waypoint{};
-  TeleopTickPublishIntents publish;
-  TeleopTickCounterDelta delta;
-  TeleopTickTimingDelta timing;
+  TeleopPublishIntents publish;
+  TeleopCounterDelta delta;
+  TeleopTimingDelta timing;
 };
 
-class TeleopTickController {
+class TeleopTick {
  public:
-  TeleopTickController(TeleopTickActions actions, FinalControl &final_control);
+  TeleopTick(TeleopActions actions, FinalControl &final_control);
 
-  TeleopTickResult tick(const TeleopTickInput &input);
+  TeleopResult tick(const TeleopInput &input);
 
  private:
-  TeleopTickActions actions_;
+  TeleopActions actions_;
   FinalControl &final_control_;
-  TeleopSafetyReplanDiagnostics last_safety_replan_{};
 };
 
 }  // namespace lingtu::nav::endpoint

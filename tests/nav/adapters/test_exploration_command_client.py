@@ -4,7 +4,6 @@ import pytest
 
 from nav.adapters.native.abi import (
     NATIVE_COMMAND_ABI_VERSION,
-    NATIVE_COMMAND_CAP_EXPLORATION_RUN_EVENTS,
     NativeCommandClientError,
     NativeCommandSession,
 )
@@ -24,25 +23,24 @@ class _Function:
 
 
 class _Library:
-    def __init__(self, *, capabilities: int = 0x0F) -> None:
+    def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.exploration_receipts: list[dict[str, object]] = []
         self.exploration_run_events: list[dict[str, object]] = []
         self.lingtu_nav_client_abi_version = _Function(lambda: NATIVE_COMMAND_ABI_VERSION)
-        self.lingtu_nav_client_capabilities = _Function(lambda: capabilities)
         self.lingtu_nav_client_create = _Function(lambda _domain: 1)
         self.lingtu_nav_client_destroy = _Function(lambda _handle: None)
         self.lingtu_nav_client_last_error = _Function(lambda _handle: b"native failure")
         for name in (
-            "lingtu_nav_client_start_exploration_with_receipt_v1",
-            "lingtu_nav_client_pause_exploration_with_receipt_v1",
-            "lingtu_nav_client_resume_exploration_with_receipt_v1",
-            "lingtu_nav_client_stop_exploration_with_receipt_v1",
-            "lingtu_nav_client_set_directed_exploration_target_with_receipt_v1",
-            "lingtu_nav_client_clear_directed_exploration_target_with_receipt_v1",
+            "lingtu_nav_client_start_exploration",
+            "lingtu_nav_client_pause_exploration",
+            "lingtu_nav_client_resume_exploration",
+            "lingtu_nav_client_stop_exploration",
+            "lingtu_nav_client_set_directed_exploration_target",
+            "lingtu_nav_client_clear_directed_exploration_target",
         ):
             setattr(self, name, _Function(self._record(name)))
-        self.lingtu_nav_client_take_exploration_run_event_v1 = _Function(
+        self.lingtu_nav_client_take_exploration_run_event = _Function(
             self._take_exploration_run_event
         )
 
@@ -95,10 +93,10 @@ def test_exploration_client_uses_typed_native_abi() -> None:
     ]
 
     assert [name for name, _args in library.calls] == [
-        "lingtu_nav_client_start_exploration_with_receipt_v1",
-        "lingtu_nav_client_pause_exploration_with_receipt_v1",
-        "lingtu_nav_client_resume_exploration_with_receipt_v1",
-        "lingtu_nav_client_stop_exploration_with_receipt_v1",
+        "lingtu_nav_client_start_exploration",
+        "lingtu_nav_client_pause_exploration",
+        "lingtu_nav_client_resume_exploration",
+        "lingtu_nav_client_stop_exploration",
     ]
     assert receipts == [
         {
@@ -120,11 +118,6 @@ def test_exploration_client_uses_typed_native_abi() -> None:
         b"web_stop",
     )
     client.close()
-
-
-def test_exploration_client_requires_capability() -> None:
-    with pytest.raises(NativeCommandClientError, match="exploration commands capability"):
-        _client(_Library(capabilities=0x03))
 
 
 @pytest.mark.parametrize(
@@ -212,8 +205,8 @@ def test_exploration_client_sends_typed_directed_target_commands() -> None:
     )
 
     assert [name for name, _args in library.calls] == [
-        "lingtu_nav_client_set_directed_exploration_target_with_receipt_v1",
-        "lingtu_nav_client_clear_directed_exploration_target_with_receipt_v1",
+        "lingtu_nav_client_set_directed_exploration_target",
+        "lingtu_nav_client_clear_directed_exploration_target",
     ]
     assert library.calls[0][1][:-1] == (
         1,
@@ -276,11 +269,15 @@ def test_exploration_client_rejects_invalid_directed_target_before_native_call(
     client.close()
 
 
-def test_exploration_client_requires_directed_target_capability() -> None:
-    library = _Library(capabilities=0x07)
+def test_exploration_client_missing_directed_symbol_fails_closed() -> None:
+    library = _Library()
+    del library.lingtu_nav_client_set_directed_exploration_target
     client = _client(library)
 
-    with pytest.raises(NativeCommandClientError, match="directed exploration commands capability"):
+    with pytest.raises(
+        NativeCommandClientError,
+        match="lingtu_nav_client_set_directed_exploration_target",
+    ):
         client.set_directed_target(1.0, 2.0, 30.0, RUN_ID, "session-a")
 
     assert library.calls == []
@@ -288,7 +285,7 @@ def test_exploration_client_requires_directed_target_capability() -> None:
 
 
 def test_native_session_takes_full_exploration_run_event() -> None:
-    library = _Library(capabilities=0x0F | NATIVE_COMMAND_CAP_EXPLORATION_RUN_EVENTS)
+    library = _Library()
     library.exploration_run_events.append(
         {
             "timestamp_s": 123.5,

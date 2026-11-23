@@ -2,10 +2,120 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 #include "input/frame.hpp"
 
 namespace {
+
+std::vector<lingtu::nav::endpoint::LocalMapClearBox> dynamicClearBoxes(
+    const std::vector<lingtu::nav::endpoint::DynamicCluster> &clusters,
+    bool has_ground_floor, double ground_floor_z) {
+  std::vector<lingtu::nav::endpoint::LocalMapClearBox> boxes;
+  boxes.reserve(clusters.size());
+  for (const auto &cluster : clusters) {
+    if (!std::isfinite(cluster.x) || !std::isfinite(cluster.y) ||
+        !std::isfinite(cluster.vx) || !std::isfinite(cluster.vy) ||
+        !std::isfinite(cluster.radius_xy) || !std::isfinite(cluster.min_z) ||
+        !std::isfinite(cluster.max_z) || cluster.radius_xy < 0.0 ||
+        cluster.min_z > cluster.max_z) {
+      continue;
+    }
+    constexpr double kPadXyM = 0.12;
+    const double r = cluster.radius_xy + kPadXyM;
+    const double back_s = std::clamp(cluster.age_s, 0.25, 0.60);
+    const double prev_x = cluster.x - cluster.vx * back_s;
+    const double prev_y = cluster.y - cluster.vy * back_s;
+    const double next_x = cluster.x + cluster.vx * 0.15;
+    const double next_y = cluster.y + cluster.vy * 0.15;
+    double min_z = cluster.min_z - 0.05;
+    if (has_ground_floor) {
+      min_z = std::max(min_z, ground_floor_z + 0.10);
+    }
+    const double max_z = cluster.max_z + 0.10;
+    if (min_z > max_z) {
+      continue;
+    }
+    boxes.push_back(lingtu::nav::endpoint::LocalMapClearBox{
+        static_cast<float>(std::min({cluster.x, prev_x, next_x}) - r),
+        static_cast<float>(std::min({cluster.y, prev_y, next_y}) - r),
+        static_cast<float>(min_z),
+        static_cast<float>(std::max({cluster.x, prev_x, next_x}) + r),
+        static_cast<float>(std::max({cluster.y, prev_y, next_y}) + r),
+        static_cast<float>(max_z),
+    });
+  }
+  return boxes;
+}
+
+std::vector<lingtu::nav::endpoint::LocalMapClearBox> dynamicExclusionBoxes(
+    const std::vector<nav_kernel::PredictedObstacle> &volumes,
+    double prediction_age_s, bool has_ground_floor, double ground_floor_z) {
+  std::vector<lingtu::nav::endpoint::LocalMapClearBox> boxes;
+  boxes.reserve(volumes.size());
+  const double dt = std::clamp(prediction_age_s, 0.0, 0.30);
+  const double forward_frac = std::clamp(
+      (dt + 0.25) / lingtu::nav::endpoint::kDynamicPredictionHorizonS, 0.25, 0.45);
+  constexpr double kExcludePadXyM = 0.18;
+  for (const auto &vol : volumes) {
+    if (!std::isfinite(vol.start.x) || !std::isfinite(vol.start.y) ||
+        !std::isfinite(vol.end.x) || !std::isfinite(vol.end.y) ||
+        !std::isfinite(vol.radius) || !std::isfinite(vol.minZ) ||
+        !std::isfinite(vol.maxZ) || vol.radius < 0.0 || vol.minZ > vol.maxZ) {
+      continue;
+    }
+    const double now_x = vol.start.x + (vol.end.x - vol.start.x) * forward_frac;
+    const double now_y = vol.start.y + (vol.end.y - vol.start.y) * forward_frac;
+    const double r = vol.radius + kExcludePadXyM;
+    double min_z = vol.minZ - 0.05;
+    if (has_ground_floor) {
+      min_z = std::max(min_z, ground_floor_z + 0.10);
+    }
+    const double max_z = vol.maxZ + 0.15;
+    if (min_z > max_z) {
+      continue;
+    }
+    boxes.push_back(lingtu::nav::endpoint::LocalMapClearBox{
+        static_cast<float>(std::min(vol.start.x, now_x) - r),
+        static_cast<float>(std::min(vol.start.y, now_y) - r),
+        static_cast<float>(min_z),
+        static_cast<float>(std::max(vol.start.x, now_x) + r),
+        static_cast<float>(std::max(vol.start.y, now_y) + r),
+        static_cast<float>(max_z),
+    });
+  }
+  return boxes;
+}
+
+std::vector<float> filterPointsOutsideBoxes(
+    const std::vector<float> &xyzh,
+    const std::vector<lingtu::nav::endpoint::LocalMapClearBox> &boxes) {
+  if (boxes.empty()) {
+    return xyzh;
+  }
+  std::vector<float> filtered;
+  filtered.reserve(xyzh.size());
+  for (std::size_t i = 0; i + 3U < xyzh.size(); i += 4U) {
+    const float x = xyzh[i];
+    const float y = xyzh[i + 1U];
+    const float z = xyzh[i + 2U];
+    bool inside = false;
+    for (const auto &box : boxes) {
+      if (x >= box.min_x && x <= box.max_x && y >= box.min_y && y <= box.max_y &&
+          z >= box.min_z && z <= box.max_z) {
+        inside = true;
+        break;
+      }
+    }
+    if (!inside) {
+      filtered.push_back(x);
+      filtered.push_back(y);
+      filtered.push_back(z);
+      filtered.push_back(xyzh[i + 3U]);
+    }
+  }
+  return filtered;
+}
 
 lingtu::nav::endpoint::SensorOrigin
 sensorOriginFromBody(const lingtu::nav::endpoint::RigidTransform &body,
@@ -72,16 +182,24 @@ void InputProjector::projectCloud(InputSample<PointCloudSample> sample,
   }
   if (stamp_decision == SourceStampDecision::kClockRebase) {
     ++state_.frames.clock_rebases;
-    obstacles_.clear();
-    state_.latest_dynamic_clusters.clear();
+    if (local_map_) {
+      local_map_->clear();
+      state_.local_collision_map = LocalCollisionMap{};
+      state_.last_local_collision_s = 0.0;
+      state_.last_local_collision_receive_s = 0.0;
+    }
+    if (obstacles_) {
+      obstacles_->clear();
+    }
+    state_.dynamic_clusters.clear();
     state_.motion_layer_stats = {};
     last_submitted_cloud_s_ = 0.0;
     state_.last_cloud_s = 0.0;
     state_.last_cloud_receive_s = 0.0;
     state_.obstacle_xyzh.clear();
-    state_.predicted_obstacle_xyzh.clear();
-    state_.predicted_obstacle_volumes.clear();
-    state_.prediction_source_receive_s = 0.0;
+    state_.predicted_cloud_xyzh.clear();
+    state_.predicted_obstacles.clear();
+    state_.prediction_receive_s = 0.0;
   }
   if (!sample.ok()) {
     return;
@@ -122,15 +240,48 @@ void InputProjector::projectCloud(InputSample<PointCloudSample> sample,
     return;
   }
 
-  MotionObservation observation{std::move(xyzh),
-      sensorOriginFromBody(*cloud_pose, config_.sensor_offset), stamp_s, receive_steady_s};
-  observation.body_position = cloud_pose->translation;
-  observation.terrain = state_.local_collision_map.terrain;
-  if (config_.support_height_m > 0.0) {
-    observation.ground_layer_z = observation.body_position.z - config_.support_height_m;
-    observation.ground_tolerance_m = config_.support_tolerance_m;
+  const auto sensor_origin = sensorOriginFromBody(*cloud_pose, config_.sensor_offset);
+  if (local_map_) {
+    const bool has_ground_floor = config_.support_height_m > 0.0;
+    const double ground_floor_z = cloud_pose->translation.z - config_.support_height_m;
+    auto clear_boxes = dynamicClearBoxes(
+        state_.dynamic_clusters, has_ground_floor, ground_floor_z);
+    const double cloud_max_age_s = gate_.config().cloud_max_age_s;
+    const bool predictions_active =
+        config_.check_obstacle && !state_.predicted_obstacles.empty() &&
+        state_.prediction_receive_s > 0.0 &&
+        receive_steady_s >= state_.prediction_receive_s &&
+        (cloud_max_age_s <= 0.0 ||
+         receive_steady_s - state_.prediction_receive_s < cloud_max_age_s);
+    std::vector<float> map_xyzh;
+    if (predictions_active) {
+      auto exclude_boxes = dynamicExclusionBoxes(
+          state_.predicted_obstacles,
+          receive_steady_s - state_.prediction_receive_s,
+          has_ground_floor, ground_floor_z);
+      clear_boxes.insert(clear_boxes.end(), exclude_boxes.begin(), exclude_boxes.end());
+      map_xyzh = filterPointsOutsideBoxes(xyzh, exclude_boxes);
+    } else {
+      map_xyzh = obstacles_ ? xyzh : std::move(xyzh);
+    }
+    local_map_->submit(LocalMapObservation{
+        std::move(map_xyzh),
+        sensor_origin,
+        stamp_s,
+        receive_steady_s,
+        std::move(clear_boxes),
+    });
   }
-  obstacles_.submit(std::move(observation));
+  if (obstacles_) {
+    MotionObservation observation{std::move(xyzh), sensor_origin, stamp_s, receive_steady_s};
+    observation.body_position = cloud_pose->translation;
+    observation.terrain = state_.local_collision_map.terrain;
+    if (config_.support_height_m > 0.0) {
+      observation.ground_layer_z = observation.body_position.z - config_.support_height_m;
+      observation.ground_tolerance_m = config_.support_tolerance_m;
+    }
+    obstacles_->submit(std::move(observation));
+  }
   last_submitted_cloud_s_ = stamp_s;
 }
 
@@ -247,13 +398,18 @@ void InputProjector::clearPlannerInputs(const PlannerClearSample &sample) {
   }
 
   clearPlanState();
-  obstacles_.clear();
-  state_.latest_dynamic_clusters.clear();
+  if (local_map_) {
+    local_map_->clear();
+  }
+  if (obstacles_) {
+    obstacles_->clear();
+  }
+  state_.dynamic_clusters.clear();
   state_.motion_layer_stats = {};
   state_.obstacle_xyzh.clear();
-  state_.predicted_obstacle_xyzh.clear();
-  state_.predicted_obstacle_volumes.clear();
-  state_.prediction_source_receive_s = 0.0;
+  state_.predicted_cloud_xyzh.clear();
+  state_.predicted_obstacles.clear();
+  state_.prediction_receive_s = 0.0;
 
   const std::string reason = sample.source == ClearSource::Map ? "execution_grid_map_cleared"
                                                                : "execution_grid_cloud_cleared";
@@ -270,38 +426,74 @@ void InputProjector::clearPlannerInputs(const PlannerClearSample &sample) {
 }
 
 bool InputProjector::pollObstacles(TimingDiagnostics &timing) {
-  auto result = obstacles_.poll();
+  bool updated = false;
+  if (local_map_) {
+    if (auto result = local_map_->poll()) {
+      if (!result->error.empty()) {
+        state_.frames.motion_worker_error = result->error;
+        state_.frames.last_error = "local_map_processing_failed: " + result->error;
+        state_.last_cloud_s = 0.0;
+        state_.last_cloud_receive_s = 0.0;
+        state_.local_collision_map = LocalCollisionMap{};
+        state_.last_local_collision_s = 0.0;
+        state_.last_local_collision_receive_s = 0.0;
+      } else {
+        state_.local_collision_map = std::move(result->map);
+        state_.last_local_collision_s = result->stamp_s;
+        state_.last_local_collision_receive_s = result->receive_s;
+        ++state_.local_collision_count;
+        state_.frames.motion_worker_error.clear();
+        state_.last_sensor_origin = result->origin;
+        state_.last_cloud_s = result->stamp_s;
+        state_.last_cloud_receive_s = result->receive_s;
+        ++state_.cloud_generation;
+        timing.motion_update_last_ms = result->update_ms;
+        timing.obstacle_snapshot_last_ms = result->pack_ms;
+        updated = true;
+      }
+    }
+  }
+
+  if (!obstacles_) {
+    return updated;
+  }
+  auto result = obstacles_->poll();
   if (!result) {
-    return false;
+    return updated;
   }
   if (!result->error.empty()) {
     state_.frames.motion_worker_error = result->error;
     state_.frames.last_error = "motion_processing_failed: " + result->error;
-    state_.last_cloud_s = 0.0;
-    state_.last_cloud_receive_s = 0.0;
-    state_.prediction_source_receive_s = 0.0;
-    state_.obstacle_xyzh.clear();
-    state_.predicted_obstacle_xyzh.clear();
-    state_.predicted_obstacle_volumes.clear();
-    state_.latest_dynamic_clusters.clear();
+    state_.prediction_receive_s = 0.0;
+    state_.predicted_cloud_xyzh.clear();
+    state_.predicted_obstacles.clear();
+    state_.dynamic_clusters.clear();
     state_.motion_layer_stats = {};
-    return false;
+    if (!local_map_) {
+      state_.last_cloud_s = 0.0;
+      state_.last_cloud_receive_s = 0.0;
+      state_.obstacle_xyzh.clear();
+    }
+    return updated;
   }
-  state_.obstacle_xyzh = std::move(result->obstacles);
-  state_.predicted_obstacle_xyzh = std::move(result->predicted_points);
-  state_.predicted_obstacle_volumes = std::move(result->predictions);
-  state_.latest_dynamic_clusters = std::move(result->clusters);
+  state_.predicted_obstacles = std::move(result->predictions);
+  state_.dynamic_clusters = std::move(result->clusters);
   state_.motion_layer_stats = result->stats;
-  state_.frames.motion_worker_error.clear();
-  state_.last_sensor_origin = result->origin;
-  state_.last_cloud_s = result->stamp_s;
-  // Completion time must never make a delayed observation look fresh.
-  state_.last_cloud_receive_s = result->receive_s;
-  state_.prediction_source_receive_s = config_.check_obstacle ? result->receive_s : 0.0;
-  ++state_.cloud_generation;
-  timing.motion_update_last_ms = result->update_ms;
-  timing.obstacle_snapshot_last_ms = result->snapshot_ms;
-  return true;
+  state_.prediction_receive_s = config_.check_obstacle ? result->receive_s : 0.0;
+  if (!local_map_) {
+    state_.obstacle_xyzh = std::move(result->obstacles);
+    state_.predicted_cloud_xyzh = std::move(result->predicted_points);
+    state_.frames.motion_worker_error.clear();
+    state_.last_sensor_origin = result->origin;
+    state_.last_cloud_s = result->stamp_s;
+    // Completion time must never make a delayed observation look fresh.
+    state_.last_cloud_receive_s = result->receive_s;
+    ++state_.cloud_generation;
+    timing.motion_update_last_ms = result->update_ms;
+    timing.obstacle_snapshot_last_ms = result->snapshot_ms;
+    updated = true;
+  }
+  return updated;
 }
 
 void InputProjector::projectTraversability(InputSample<GridSample> sample,

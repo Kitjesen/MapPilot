@@ -84,11 +84,6 @@ PlanView makePlanView(const PlanConfig &config, PlanData &data, double now_s,
             .count();
   }
   out.obstacles = &data.planner_obstacles;
-
-  out.traversability =
-      config.check_obstacle && config.use_traversability && out.traversability_fresh
-          ? data.traversability.view()
-          : lingtu::nav::navigation::TraversabilityGridView{};
   return out;
 }
 

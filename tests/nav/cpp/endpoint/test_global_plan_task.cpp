@@ -78,24 +78,25 @@ int main() {
   require(first_result->result.ok, "first plan failed");
   require(first_result->result.path.size() == 2, "first plan returned wrong path");
   require(!task.busy(), "task remained busy after polling completion");
-  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 11, 4,
+  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 11,
                                                        first_result->result.map_identity)
               .empty(),
           "current plan was classified as stale");
-  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 12, 4,
+  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 12,
                                                        first_result->result.map_identity) ==
               "goal_superseded_during_planning",
           "superseded goal was not rejected");
-  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 11, 5,
-                                                       first_result->result.map_identity) ==
-              "planning_frame_changed_during_planning",
-          "changed planning frame was not rejected");
   auto changed_map = first_result->result.map_identity;
   changed_map.content_epoch += 1;
-  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 11, 4, changed_map) ==
+  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 11, changed_map) ==
               "active_map_changed_during_planning",
           "changed active map was not rejected");
-  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 11, 4, std::nullopt).empty(),
+  auto relabelled_frame = first_result->result.map_identity;
+  relabelled_frame.frame_id += "_relabelled";
+  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 11, relabelled_frame)
+              .empty(),
+          "a frame label alone must not discard a route on the same map content");
+  require(lingtu::nav::endpoint::globalPlanStaleReason(*first_result, 11, std::nullopt).empty(),
            "temporary active map lookup gap discarded a map-bound result");
 
   auto single_point = *first_result;
@@ -133,22 +134,15 @@ int main() {
   overlay_completion.result.overlay_revision = requested_overlay.revision;
   overlay_completion.result.overlay_frame_epoch = requested_overlay.frame_epoch;
   overlay_completion.result.overlay_obstacle_generation = requested_overlay.obstacle_generation;
-  require(lingtu::nav::endpoint::globalPlanStaleReason(overlay_completion, 11, 4,
+  require(lingtu::nav::endpoint::globalPlanStaleReason(overlay_completion, 11,
                                                        overlay_completion.result.map_identity)
               .empty(),
           "matching temporary-overlay identity was rejected");
   ++overlay_completion.result.overlay_obstacle_generation;
-  require(lingtu::nav::endpoint::globalPlanStaleReason(overlay_completion, 11, 4,
-                                                       overlay_completion.result.map_identity) ==
-              "temporary_overlay_identity_mismatch",
-          "mismatched temporary-overlay identity was accepted");
-
-  auto unexpected_overlay = *first_result;
-  unexpected_overlay.result.overlay_revision = 1U;
-  require(lingtu::nav::endpoint::globalPlanStaleReason(unexpected_overlay, 11, 4,
-                                                       unexpected_overlay.result.map_identity) ==
-              "unexpected_temporary_overlay_identity",
-          "planner result leaked an unrequested temporary-overlay identity");
+  require(lingtu::nav::endpoint::globalPlanStaleReason(overlay_completion, 11,
+                                                       overlay_completion.result.map_identity)
+              .empty(),
+          "overlay bookkeeping must not discard a route found on the active map");
 
   GlobalPlanContext cancelled;
   cancelled.request_id = "goal-2";

@@ -43,7 +43,8 @@ struct MotionResult {
 // observations and completed snapshots; it never waits for point-cloud work.
 class MotionWorker {
  public:
-  MotionWorker(MotionLayer layer, std::size_t max_points, bool snapshots_enabled = true);
+  MotionWorker(MotionLayer layer, std::size_t max_points, bool snapshots_enabled = true,
+               bool static_snapshot_enabled = true);
   ~MotionWorker();
   MotionWorker(const MotionWorker &) = delete;
   MotionWorker &operator=(const MotionWorker &) = delete;
@@ -59,6 +60,7 @@ class MotionWorker {
   MotionLayer layer_;
   const std::size_t max_points_;
   const bool snapshots_enabled_;
+  const bool static_snapshot_enabled_;
   std::mutex mutex_;
   std::condition_variable wake_;
   bool stopping_{false};

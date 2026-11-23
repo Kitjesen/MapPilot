@@ -18,6 +18,7 @@ struct NavigationStateSnapshot {
   std::string boot_id;
   std::uint64_t sequence{0U};
   std::int32_t control_mode{0};
+  bool teleop_local_planner{false};
   std::int32_t lifecycle_state{0};
   std::string active_task_id;
   std::string active_request_id;
@@ -43,6 +44,17 @@ struct NavigationGoalStatusSnapshot {
   std::int32_t state{0};
   std::uint64_t goal_epoch{0U};
   std::string reason;
+};
+
+struct SlamCommandResponse {
+  bool success{false};
+  bool map_loaded{false};
+  std::string request_id;
+  std::string action;
+  std::string engine;
+  std::string state;
+  std::string message;
+  double quality{-1.0};
 };
 
 struct NavigationCommandReceipt {
@@ -362,6 +374,25 @@ class LINGTU_NAV_CLIENT_API Client {
         const std::string& name,
         int timeout_ms = 10000,
         const std::string& request_id = {});
+    [[nodiscard]] NavigationCommandReceipt configureMode(
+        std::int32_t control_mode,
+        bool teleop_local_planner,
+        const std::string& map_path = {},
+        const std::string& map_id = {},
+        std::int64_t map_content_epoch = 0,
+        const std::string& map_frame = "map",
+        const std::string& mode_name = {},
+        const std::string& reason = "mode_switch",
+        int timeout_ms = 10000,
+        const std::string& request_id = {});
+    [[nodiscard]] NavigationCommandReceipt prewarmMap(
+        const std::string& map_path,
+        const std::string& map_id,
+        std::int64_t map_content_epoch,
+        const std::string& map_frame = "map",
+        const std::string& reason = "save_map_prewarm",
+        int timeout_ms = 2000,
+        const std::string& request_id = {});
     void stop(
         const std::string& reason,
         int timeout_ms = 1000,
@@ -443,6 +474,16 @@ class LINGTU_NAV_CLIENT_API Client {
         const std::string&product_session_id,
         const std::string& reason = "operator_clear_directed_explore",
         int timeout_ms = 1000,
+        const std::string& request_id = {});
+    ExplorationCommandReceipt configureRoute(
+        const std::string& route,
+        const std::string& product_session_id,
+        const std::string& map_id = {},
+        std::int64_t map_content_epoch = 0,
+        const std::string& map_frame = "map",
+        const std::string& occupancy_path = {},
+        const std::string& reason = "mode_switch",
+        int timeout_ms = 5000,
         const std::string& request_id = {});
 
    private:
@@ -589,6 +630,16 @@ class LINGTU_NAV_CLIENT_API Client {
       double camera_horizontal_fov_rad,
       const std::vector<SemanticCameraView>& views,
       int timeout_ms = 3000);
+  [[nodiscard]] SlamCommandResponse slamCommand(
+      const std::string& action,
+      const std::string& map_path = {},
+      bool has_initial_pose = false,
+      double x = 0.0,
+      double y = 0.0,
+      double z = 0.0,
+      double yaw = 0.0,
+      int timeout_ms = 20000,
+      const std::string& request_id = {});
 
  private:
   struct Impl;

@@ -28,17 +28,16 @@ class Library:
         self.flags = 1
         self.reads = []
         self.lingtu_nav_client_abi_version = Function(lambda: abi.NATIVE_COMMAND_ABI_VERSION)
-        self.lingtu_nav_client_capabilities = Function(lambda: abi.NATIVE_COMMAND_CAP_OPERATOR_MOTION_STATUS)
         self.lingtu_nav_client_create = Function(lambda domain: 41)
         self.lingtu_nav_client_destroy = Function(lambda handle: None)
         self.lingtu_nav_client_last_error = Function(lambda handle: b"read failed")
-        self.lingtu_nav_client_read_operator_motion_status_v1 = Function(self.read)
+        self.lingtu_nav_client_read_operator_motion_status = Function(self.read)
 
     def read(self, handle, age, output):
         self.reads.append((handle, age))
         if not self.available:
             return 0
-        state = ctypes.cast(output, ctypes.POINTER(abi._NativeOperatorMotionStatusV1)).contents
+        state = ctypes.cast(output, ctypes.POINTER(abi._NativeOperatorMotionStatus)).contents
         state.timestamp_s = time.time()
         state.active_source_id = self.owner
         state.active_source_epoch = 17
@@ -96,12 +95,12 @@ def test_invalid_native_status_is_not_authority(fault):
         session.close()
 
 
-def test_unsupported_status_is_lazy_and_commands_forward_read_only(monkeypatch):
+def test_missing_status_symbol_fails_closed_and_commands_forward_read_only(monkeypatch):
     library = Library()
-    library.lingtu_nav_client_capabilities = Function(lambda: 0)
+    del library.lingtu_nav_client_read_operator_motion_status
     session = abi.NativeCommandSession("unused", library=library)
     try:
-        with pytest.raises(abi.NativeCommandClientError, match="operator motion status"):
+        with pytest.raises(abi.NativeCommandClientError, match="read_operator_motion_status"):
             session.read_operator_motion_status()
         assert library.reads == []
     finally:

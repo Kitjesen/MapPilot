@@ -1,11 +1,10 @@
 #include "app/semantic/view_query.hpp"
 #include "dds/runtime.hpp"
 #include "dds/dds.h"
+#include "lingtu/maps/io/pcd.hpp"
 #include "messages.h"
 #include "message/generated/topics.hpp"
 #include "transport/dds/qos.hpp"
-
-#include <octomap/OcTree.h>
 
 #include <chrono>
 #include <cmath>
@@ -13,6 +12,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace {
 using lingtu::nav::endpoint::SemanticViewContext;
@@ -35,21 +35,21 @@ struct Fixture {
   std::filesystem::path root = std::filesystem::temp_directory_path() /
       ("lingtu-semantic-query-" + std::to_string(
           std::chrono::steady_clock::now().time_since_epoch().count()));
-  std::filesystem::path map_path = root / "semantic-map" / "octomap.ot";
+  std::filesystem::path map_path = root / "semantic-map" / "map.pcd";
   Fixture() {
     std::filesystem::create_directories(map_path.parent_path());
-    octomap::OcTree tree(0.2);
+    std::vector<lingtu::maps::PointXyz> points;
     for (int x = -15; x <= 15; ++x)
       for (int y = -15; y <= 15; ++y) {
         const float px = static_cast<float>((x + 0.5) * 0.2);
         const float py = static_cast<float>((y + 0.5) * 0.2);
         // Four missing columns leave a gap after the default one-cell
         // neighbouring-support fallback extends each observed floor edge.
-        if (x < 3 || x > 6) tree.updateNode(octomap::point3d(px, py, -0.1F), true);
-        for (const float z : {0.1F, 0.3F, 0.5F})
-          tree.updateNode(octomap::point3d(px, py, z), false);
+        if (x < 3 || x > 6) points.push_back({px, py, 0.0F});
       }
-    expect(tree.write(map_path.string()), "could not write OctoMap fixture");
+    std::string pcd_error;
+    expect(lingtu::maps::WriteBinaryXyzPcd(map_path, points, &pcd_error),
+           "could not write PCD fixture: " + pcd_error);
   }
   ~Fixture() { std::error_code error; std::filesystem::remove_all(root, error); }
 };
@@ -201,7 +201,7 @@ int main() {
         "cancelled query returned candidates");
     expect(run(context).available, "cancellation poisoned the next query");
     ddsRoundTrip(worker, context);
-    std::cout << "semantic OctoMap query, support, height, camera, identity and cancellation passed\n";
+    std::cout << "semantic PCD map query, support, height, camera, identity and cancellation passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

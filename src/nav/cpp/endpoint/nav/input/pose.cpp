@@ -1,6 +1,7 @@
 #include "input/projector.hpp"
 
 #include <cmath>
+#include <limits>
 #include <utility>
 
 #include "input/frame.hpp"
@@ -38,7 +39,11 @@ InputProjector::InputProjector(EndpointState &state, InputGate &gate,
       gate_(gate),
       pose_buffer_(pose_buffer),
       map_odom_buffer_(map_odom_buffer),
-      obstacles_(std::move(obstacles), config.max_obstacle_points, config.check_obstacle),
+      local_map_(config.local_map ? std::make_unique<LocalMapWorker>(*config.local_map) : nullptr),
+      obstacles_(std::make_unique<MotionWorker>(std::move(obstacles),
+                                                config.max_obstacle_points,
+                                                config.check_obstacle,
+                                                !config.local_map.has_value())),
       last_submitted_cloud_s_(state.last_cloud_s),
       config_(std::move(config)),
       actions_(std::move(actions)) {}
@@ -161,9 +166,10 @@ void InputProjector::projectOdometry(const InputSample<OdometrySample> &sample,
   const auto &message = sample.value;
   const double stamp_s = message.header.stamp_s;
   const std::string &frame_id = message.header.frame_id;
+  constexpr double kMinOdomStampAdvanceS = 1e-6;
 
   if (state_.last_odom_s > 0.0 &&
-      std::abs(stamp_s - state_.last_odom_s) <= kOdometryMinimumStampAdvanceS) {
+      std::abs(stamp_s - state_.last_odom_s) <= kMinOdomStampAdvanceS) {
     ++state_.frames.odom_rejected;
     state_.frames.last_error = "odom_stamp_not_advanced";
     return;
@@ -209,10 +215,11 @@ void InputProjector::projectOdometry(const InputSample<OdometrySample> &sample,
     map_body = composeTransforms(*map_odom, odom_body);
   }
 
-  const auto &position = odom_body.translation;
   const auto &linear = message.linear_velocity;
-  state_.last_odom_linear_speed_mps = state_.odom_speed_monitor.observe(
-      stamp_s, frame_id, position.x, position.y, position.z, linear.x, linear.y, linear.z);
+  state_.last_odom_linear_speed_mps =
+      (std::isfinite(linear.x) && std::isfinite(linear.y) && std::isfinite(linear.z))
+          ? std::hypot(linear.x, linear.y, linear.z)
+          : std::numeric_limits<double>::infinity();
   const auto &angular = message.angular_velocity;
   state_.last_odom_angular_speed_radps =
       std::sqrt(angular.x * angular.x + angular.y * angular.y + angular.z * angular.z);
@@ -245,12 +252,17 @@ void InputProjector::resetEpoch(double epoch_start_s, const std::string &reason,
   state_.map_body.reset();
   state_.map_body_transform.reset();
   clearPlanState();
-  obstacles_.clear();
-  state_.latest_dynamic_clusters.clear();
+  if (local_map_) {
+    local_map_->clear();
+  }
+  if (obstacles_) {
+    obstacles_->clear();
+  }
+  state_.dynamic_clusters.clear();
   state_.obstacle_xyzh.clear();
-  state_.predicted_obstacle_xyzh.clear();
-  state_.predicted_obstacle_volumes.clear();
-  state_.prediction_source_receive_s = 0.0;
+  state_.predicted_cloud_xyzh.clear();
+  state_.predicted_obstacles.clear();
+  state_.prediction_receive_s = 0.0;
   state_.motion_layer_stats = {};
   last_submitted_cloud_s_ = 0.0;
   state_.last_sensor_origin = SensorOrigin{};
@@ -263,7 +275,6 @@ void InputProjector::resetEpoch(double epoch_start_s, const std::string &reason,
   state_.odom_linear_velocity_body = {};
   state_.odom_yaw_rate = 0.0;
   state_.odom_velocity_valid = false;
-  state_.odom_speed_monitor.reset();
   state_.last_cloud_s = 0.0;
   state_.last_cloud_receive_s = 0.0;
   state_.cloud_sync = CloudSyncDiagnostics{};

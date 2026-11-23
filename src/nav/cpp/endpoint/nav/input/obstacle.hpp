@@ -2,6 +2,7 @@
 
 #include <lingtu/settings.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -164,6 +165,13 @@ class MotionLayer {
     float dynamic_height{0.0f};
   };
 
+  struct SupportProfile {
+    static constexpr std::size_t kDirections = 16;
+    std::array<double, kDirections> max_proj{};
+    double cx{0.0};
+    double cy{0.0};
+  };
+
   struct ClusterTrack {
     std::uint32_t id{0};
     double x{0.0};
@@ -184,6 +192,7 @@ class MotionLayer {
     float height{0.0f};
     double min_z{0.0};
     double max_z{0.0};
+    std::deque<SupportProfile> support_history;
   };
 
   struct RankedObstacle {
@@ -200,6 +209,8 @@ class MotionLayer {
   void markFree(const VoxelKey &key, double stamp_s);
   void refreshStats();
   static bool isObstacle(CellState state);
+  static bool hasRigidShift(const SupportProfile &start, const SupportProfile &end,
+                            double voxel_size_m);
   bool isStale(const Cell &cell, double now_s) const;
 
   MotionLayerConfig config_{};

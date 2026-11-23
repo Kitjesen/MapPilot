@@ -16,7 +16,7 @@ using lingtu::nav::endpoint::InspectionCommandActions;
 using lingtu::nav::endpoint::InspectionCommandCommit;
 using lingtu::nav::endpoint::InspectionCommandCoordinator;
 using lingtu::nav::endpoint::InspectionCommandRequest;
-using lingtu::nav::endpoint::InspectionStopBarrierResult;
+using lingtu::nav::endpoint::InspectionStopResult;
 using lingtu::nav::inspection::CommandKind;
 using lingtu::nav::inspection::Executor;
 using lingtu::nav::inspection::Point;
@@ -64,14 +64,12 @@ struct Harness {
   bool route_found{true};
   bool takeover{false};
   bool stop_confirmed{true};
-  bool stop_pending{false};
   bool ack_ok{true};
   double clock{42.0};
   int load_calls{0};
   int status_calls{0};
   std::vector<std::string> log;
   std::vector<InspectionCommandAck> acks;
-  std::optional<InspectionCommandCommit> pending_stop_commit;
 
   InspectionCommandActions actions() {
     InspectionCommandActions result;
@@ -94,24 +92,20 @@ struct Harness {
     };
     result.stop_and_commit = [&](const std::string &reason, InspectionCommandCommit commit) {
       log.emplace_back("stop:" + reason);
-      if (stop_pending) {
-        pending_stop_commit = std::move(commit);
-        return InspectionStopBarrierResult{false, "stop_confirmation_pending", true};
-      }
       if (!stop_confirmed) {
-        return InspectionStopBarrierResult{
+        return InspectionStopResult{
             false,
             "stop_confirmation_timeout_" + reason,
         };
       }
       if (!commit()) {
-        return InspectionStopBarrierResult{
+        return InspectionStopResult{
             false,
             "inspection_state_commit_failed",
         };
       }
       log.emplace_back("stop-confirmed");
-      return InspectionStopBarrierResult{true, "zero_confirmed"};
+      return InspectionStopResult{true, "zero_confirmed"};
     };
     result.publish_ack = [&](const InspectionCommandAck &ack) {
       log.emplace_back("ack:" + ack.reason);
@@ -134,15 +128,6 @@ struct Harness {
     require(executor.Start(
                 makeRoute(), run_id, "fixture-start", "map-a", 7, clock, &error),
             "fixture start must succeed");
-  }
-
-  bool confirmPendingStop() {
-    if (!pending_stop_commit) return false;
-    auto commit = std::move(*pending_stop_commit);
-    pending_stop_commit.reset();
-    const bool committed = commit();
-    if (committed) log.emplace_back("stop-confirmed");
-    return committed;
   }
 };
 
@@ -287,23 +272,6 @@ void testFifoCache() {
 }
 
 void testPauseAndCancelAwaitStopConfirmation() {
-  {
-    Harness h;
-    h.startDirect();
-    h.stop_pending = true;
-    InspectionCommandCoordinator coordinator(h.executor, h.actions());
-
-    const auto result = coordinator.handle(makeRequest("pause-pending", CommandKind::kPause));
-    requireAck(result.ack, "pause-pending", CommandKind::kPause, true, "pause_requested",
-               "existing-run");
-    require(h.executor.status().state == RunState::kPausing &&
-                h.executor.status().reason == "pause_requested" && h.pending_stop_commit,
-            "pending inspection pause published PAUSED or discarded its commit");
-    require(h.confirmPendingStop() && h.executor.status().state == RunState::kPaused,
-            "inspection pause did not commit after later stop confirmation");
-    require(!h.confirmPendingStop(), "inspection pause commit ran more than once");
-  }
-
   {
     Harness h;
     h.startDirect();

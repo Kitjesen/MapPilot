@@ -1,9 +1,7 @@
 #include "app/rolling/lifecycle.hpp"
 
 #include <cmath>
-#include <iterator>
 #include <limits>
-#include <type_traits>
 #include <utility>
 
 namespace lingtu::nav::endpoint {
@@ -14,7 +12,6 @@ constexpr double kRequestMaxAgeS = 1.0;
 constexpr double kRequestFutureToleranceS = 0.25;
 constexpr double kQuaternionNormTolerance = 1e-3;
 constexpr std::size_t kTerminalCacheLimit = 128U;
-constexpr std::size_t kRejectedIngressCacheLimit = 128U;
 
 struct DecodedGrid {
   std::optional<rolling::SegmentSnapshot> snapshot;
@@ -164,41 +161,17 @@ RollingSegmentStepResult RollingSegmentLifecycle::step(const RollingSegmentEvent
 }
 
 RollingSegmentLifecycleSnapshot RollingSegmentLifecycle::snapshot() const {
-  bool terminal_delivery_pending = false;
-  for (const auto &terminal : terminal_cache_) {
-    if (terminal.execution && !terminal.status_delivered) {
-      terminal_delivery_pending = true;
-      break;
-    }
-  }
   return {
       active_.has_value(),
       latest_input_.has_value(),
       input_invalidated_this_tick_,
-      terminal_delivery_pending,
       input_error_,
   };
 }
 
-RollingSegmentStepResult RollingSegmentLifecycle::handle(const RollingSegmentBeginTick &) {
-  input_invalidated_this_tick_ = false;
-  RollingSegmentStepResult result;
-  for (auto &terminal : terminal_cache_) {
-    if (!terminal.status_delivered && terminal.execution) {
-      if (terminal.motion_cleared) {
-        result.effects.emplace_back(makeTerminalStatusEffect(terminal));
-      } else {
-        auto stop = makeSafeStopEffects(terminal);
-        result.effects.insert(result.effects.end(), std::make_move_iterator(stop.effects.begin()),
-                              std::make_move_iterator(stop.effects.end()));
-      }
-    }
-  }
-  return result;
-}
-
 RollingSegmentStepResult
 RollingSegmentLifecycle::handle(const RollingSegmentObserveExecutionGrid &event) {
+  input_invalidated_this_tick_ = false;
   auto decoded = decodeGrid(event.grid, map_input_policy_.max_grid_cells);
   if (!decoded.snapshot) {
     latest_input_.reset();
@@ -307,13 +280,9 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
           std::nullopt,
           ExplorationSegmentState::kFailed,
           reason,
-          true,
       });
     }
-    RollingSegmentAckEffect effect;
-    effect.effect_id = nextEffectId();
-    effect.ack = rejection(command, std::move(reason));
-    result.effects.emplace_back(std::move(effect));
+    result.effects.emplace_back(RollingSegmentAckEffect{rejection(command, std::move(reason))});
   };
 
   if (command.request_id.empty()) {
@@ -335,16 +304,12 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
                                     command.reset_epoch == active_->identity.reset_epoch &&
                                     command.minimum_generation == active_->minimum_generation;
   TerminalSegment *terminal = findTerminal(command);
-  const RejectedIngressReceipt *rejected_ingress = findRejectedIngress(command);
-  if (!requestFresh(command, context.now_s) && terminal == nullptr && rejected_ingress == nullptr &&
-      !exact_active_binding) {
+  if (!requestFresh(command, context.now_s) && terminal == nullptr && !exact_active_binding) {
     reject("segment_request_stale_or_invalid");
     return result;
   }
   if (terminal != nullptr) {
-    RollingSegmentAckEffect effect;
-    effect.effect_id = nextEffectId();
-    effect.ack = {
+    result.effects.emplace_back(RollingSegmentAckEffect{RollingSegmentAck{
         command.request_id,
         command.kind,
         false,
@@ -352,18 +317,19 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
         terminal->execution ? terminal->execution->identity.reset_epoch : command.reset_epoch,
         terminal->execution ? terminal->execution->generation : command.minimum_generation,
         terminal->execution && terminal->execution->identity.live,
-        terminal->execution && !terminal->motion_cleared ? "segment_terminal_stop_pending"
-                                                         : "segment_terminal_replayed",
-    };
-    result.effects.emplace_back(std::move(effect));
+        "segment_terminal_replayed",
+    }});
     if (terminal->execution) {
-      if (terminal->motion_cleared) {
-        result.effects.emplace_back(makeTerminalStatusEffect(*terminal));
-      } else {
-        auto stop = makeSafeStopEffects(*terminal);
-        result.effects.insert(result.effects.end(), std::make_move_iterator(stop.effects.begin()),
-                              std::make_move_iterator(stop.effects.end()));
-      }
+      const auto &execution = *terminal->execution;
+      result.effects.emplace_back(RollingSegmentStatusEffect{RollingSegmentStatus{
+          execution.request_id,
+          terminal->state,
+          execution.identity.session_id,
+          execution.identity.reset_epoch,
+          execution.generation,
+          execution.identity.live,
+          terminal->reason,
+      }});
     }
     return result;
   }
@@ -376,15 +342,8 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
       reject("segment_cancel_binding_mismatch");
       return result;
     }
-    if (rejected_ingress != nullptr) {
-      RollingSegmentAckEffect effect;
-      effect.effect_id = nextEffectId();
-      effect.ack = rejected_ingress->ack;
-      result.effects.emplace_back(std::move(effect));
-      return result;
-    }
     if (ingress_rejection_reason != nullptr) {
-      RollingSegmentAck ack{
+      result.effects.emplace_back(RollingSegmentAckEffect{RollingSegmentAck{
           command.request_id,
           command.kind,
           false,
@@ -393,17 +352,10 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
           active_->generation,
           active_->identity.live,
           ingress_rejection_reason->empty() ? "goal_terminal_pending" : *ingress_rejection_reason,
-      };
-      const auto &receipt = rememberRejectedIngress(command, std::move(ack));
-      RollingSegmentAckEffect effect;
-      effect.effect_id = nextEffectId();
-      effect.ack = receipt.ack;
-      result.effects.emplace_back(std::move(effect));
+      }});
       return result;
     }
-    RollingSegmentAckEffect ack_effect;
-    ack_effect.effect_id = nextEffectId();
-    ack_effect.ack = {
+    result.effects.emplace_back(RollingSegmentAckEffect{RollingSegmentAck{
         command.request_id,
         command.kind,
         true,
@@ -412,13 +364,12 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
         active_->generation,
         active_->identity.live,
         "segment_cancel_accepted",
-    };
-    result.effects.emplace_back(std::move(ack_effect));
+    }});
     auto terminal_result =
         terminateActive(ExplorationSegmentState::kCancelled, "segment_cancelled");
-    result.effects.insert(result.effects.end(),
-                          std::make_move_iterator(terminal_result.effects.begin()),
-                          std::make_move_iterator(terminal_result.effects.end()));
+    for (auto &effect : terminal_result.effects) {
+      result.effects.push_back(std::move(effect));
+    }
     return result;
   }
   if (!std::isfinite(command.target.x) || !std::isfinite(command.target.y) ||
@@ -430,18 +381,12 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
     reject("segment_target_orientation_invalid");
     return result;
   }
-  if (motionClearPending()) {
-    reject("segment_motion_clear_pending");
-    return result;
-  }
   if (active_) {
     if (!exact_active_binding) {
       reject("segment_already_active");
       return result;
     }
-    RollingSegmentAckEffect ack_effect;
-    ack_effect.effect_id = nextEffectId();
-    ack_effect.ack = {
+    result.effects.emplace_back(RollingSegmentAckEffect{RollingSegmentAck{
         command.request_id,
         command.kind,
         true,
@@ -450,24 +395,16 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
         active_->generation,
         active_->identity.live,
         "segment_execute_idempotent",
-    };
-    result.effects.emplace_back(std::move(ack_effect));
-    RollingSegmentStatusEffect status_effect;
-    status_effect.effect_id = nextEffectId();
-    status_effect.status = {
-        active_->request_id,          ExplorationSegmentState::kExecuting,
-        active_->identity.session_id, active_->identity.reset_epoch,
-        active_->generation,          active_->identity.live,
+    }});
+    result.effects.emplace_back(RollingSegmentStatusEffect{RollingSegmentStatus{
+        active_->request_id,
+        ExplorationSegmentState::kExecuting,
+        active_->identity.session_id,
+        active_->identity.reset_epoch,
+        active_->generation,
+        active_->identity.live,
         "segment_executing",
-    };
-    result.effects.emplace_back(std::move(status_effect));
-    return result;
-  }
-  if (rejected_ingress != nullptr) {
-    RollingSegmentAckEffect effect;
-    effect.effect_id = nextEffectId();
-    effect.ack = rejected_ingress->ack;
-    result.effects.emplace_back(std::move(effect));
+    }});
     return result;
   }
   if (input_invalidated_this_tick_) {
@@ -485,14 +422,9 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
     return result;
   }
   if (ingress_rejection_reason != nullptr) {
-    RollingSegmentAck ack =
-        rejection(command, ingress_rejection_reason->empty() ? "goal_terminal_pending"
-                                                             : *ingress_rejection_reason);
-    const auto &receipt = rememberRejectedIngress(command, std::move(ack));
-    RollingSegmentAckEffect effect;
-    effect.effect_id = nextEffectId();
-    effect.ack = receipt.ack;
-    result.effects.emplace_back(std::move(effect));
+    result.effects.emplace_back(RollingSegmentAckEffect{rejection(
+        command, ingress_rejection_reason->empty() ? "goal_terminal_pending"
+                                                   : *ingress_rejection_reason)});
     return result;
   }
   if (context.generic_navigation_active) {
@@ -528,30 +460,18 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
       command.minimum_generation,
   };
 
-  const std::uint64_t activate_effect_id = nextEffectId();
-  pending_critical_effects_.insert_or_assign(activate_effect_id,
-                                             PendingCriticalEffectKind::kActivateAuthority);
-  result.effects.emplace_back(RollingSegmentActivateAuthorityEffect{
-      activate_effect_id,
-      RollingSegmentEffectFailurePolicy::kAbortBatch,
-  });
+  result.effects.emplace_back(RollingSegmentActivateAuthorityEffect{});
   result.effects.emplace_back(RollingSegmentInstallPathEffect{
-      nextEffectId(),
       decision.path,
       *context.map_z,
       context.now_s,
   });
   result.effects.emplace_back(RollingSegmentPublishPathEffect{
-      nextEffectId(),
       decision.path,
       *context.map_z,
       context.now_s,
   });
-
-  RollingSegmentAckEffect ack_effect;
-  ack_effect.effect_id = nextEffectId();
-  ack_effect.failure_policy = RollingSegmentEffectFailurePolicy::kFailClosedActiveSegment;
-  ack_effect.ack = {
+  result.effects.emplace_back(RollingSegmentAckEffect{RollingSegmentAck{
       command.request_id,
       command.kind,
       true,
@@ -560,19 +480,12 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
       decision.executed_revision,
       decision.executed_map.live,
       decision.reason,
-  };
-  pending_critical_effects_.insert_or_assign(ack_effect.effect_id,
-                                             PendingCriticalEffectKind::kAcceptedAck);
-  result.effects.emplace_back(std::move(ack_effect));
-
+  }});
   for (const auto &[state, reason] : {
            std::pair{ExplorationSegmentState::kAccepted, decision.reason},
            std::pair{ExplorationSegmentState::kExecuting, std::string{"segment_executing"}},
        }) {
-    RollingSegmentStatusEffect status_effect;
-    status_effect.effect_id = nextEffectId();
-    status_effect.failure_policy = RollingSegmentEffectFailurePolicy::kFailClosedActiveSegment;
-    status_effect.status = {
+    result.effects.emplace_back(RollingSegmentStatusEffect{RollingSegmentStatus{
         command.request_id,
         state,
         decision.executed_map.session_id,
@@ -580,10 +493,7 @@ RollingSegmentLifecycle::handleCommand(const RollingSegmentCommand &command,
         decision.executed_revision,
         decision.executed_map.live,
         reason,
-    };
-    pending_critical_effects_.insert_or_assign(status_effect.effect_id,
-                                               PendingCriticalEffectKind::kAdmissionStatus);
-    result.effects.emplace_back(std::move(status_effect));
+    }});
   }
   return result;
 }
@@ -642,113 +552,12 @@ RollingSegmentStepResult RollingSegmentLifecycle::handle(const RollingSegmentShu
   return terminateActive(ExplorationSegmentState::kCancelled, "navd_shutdown");
 }
 
-RollingSegmentStepResult
-RollingSegmentLifecycle::handle(const RollingSegmentEffectFeedback &event) {
-  const auto motion_clear_pending = pending_motion_clears_.find(event.effect_id);
-  if (motion_clear_pending != pending_motion_clears_.end()) {
-    const TerminalKey key = motion_clear_pending->second;
-    pending_motion_clears_.erase(motion_clear_pending);
-    if (!event.success) {
-      return {};
-    }
-    auto *terminal = findTerminal(key);
-    if (terminal == nullptr) {
-      return {};
-    }
-    terminal->motion_cleared = true;
-    for (auto it = pending_motion_clears_.begin(); it != pending_motion_clears_.end();) {
-      const auto &other = it->second;
-      if (other.request_id == key.request_id && other.session_id == key.session_id &&
-          other.reset_epoch == key.reset_epoch &&
-          other.minimum_generation == key.minimum_generation) {
-        it = pending_motion_clears_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    RollingSegmentStepResult result;
-    if (!terminal->status_delivered) {
-      result.effects.emplace_back(makeTerminalStatusEffect(*terminal));
-    }
-    return result;
-  }
-
-  const auto terminal_pending = pending_terminal_statuses_.find(event.effect_id);
-  if (terminal_pending != pending_terminal_statuses_.end()) {
-    if (event.success) {
-      if (auto *terminal = findTerminal(terminal_pending->second)) {
-        terminal->status_delivered = true;
-      }
-    }
-    pending_terminal_statuses_.erase(terminal_pending);
-    return {};
-  }
-
-  const auto critical_pending = pending_critical_effects_.find(event.effect_id);
-  if (critical_pending == pending_critical_effects_.end()) {
-    return {};
-  }
-  const PendingCriticalEffectKind kind = critical_pending->second;
-  pending_critical_effects_.erase(critical_pending);
-  if (event.success || !active_) {
-    return {};
-  }
-  if (kind == PendingCriticalEffectKind::kActivateAuthority) {
-    const ActiveSegment execution = *active_;
-    rememberTerminal(TerminalSegment{
-        execution.request_id,
-        execution.identity.session_id,
-        execution.identity.reset_epoch,
-        execution.minimum_generation,
-        std::nullopt,
-        ExplorationSegmentState::kFailed,
-        "segment_control_authority_rejected",
-        true,
-    });
-    active_.reset();
-    executor_.reset();
-    pending_critical_effects_.clear();
-    RollingSegmentAckEffect ack_effect;
-    ack_effect.effect_id = nextEffectId();
-    ack_effect.ack = {
-        execution.request_id,
-        static_cast<std::int32_t>(ExplorationSegmentCommandKind::kExecute),
-        false,
-        execution.identity.session_id,
-        execution.identity.reset_epoch,
-        execution.minimum_generation,
-        false,
-        "segment_control_authority_rejected",
-    };
-    RollingSegmentStepResult result;
-    result.effects.emplace_back(std::move(ack_effect));
-    return result;
-  }
-  return terminateActive(ExplorationSegmentState::kFailed,
-                         kind == PendingCriticalEffectKind::kAcceptedAck
-                             ? "segment_ack_publish_failed"
-                             : "segment_status_publish_failed");
-}
-
-std::uint64_t RollingSegmentLifecycle::nextEffectId() noexcept {
-  return next_effect_id_++;
-}
-
 RollingSegmentLifecycle::TerminalSegment *
 RollingSegmentLifecycle::findTerminal(const RollingSegmentCommand &command) {
-  return findTerminal(TerminalKey{
-      command.request_id,
-      command.session_id,
-      command.reset_epoch,
-      command.minimum_generation,
-  });
-}
-
-RollingSegmentLifecycle::TerminalSegment *
-RollingSegmentLifecycle::findTerminal(const TerminalKey &key) {
   for (auto it = terminal_cache_.rbegin(); it != terminal_cache_.rend(); ++it) {
-    if (it->request_id == key.request_id && it->session_id == key.session_id &&
-        it->reset_epoch == key.reset_epoch && it->minimum_generation == key.minimum_generation) {
+    if (it->request_id == command.request_id && it->session_id == command.session_id &&
+        it->reset_epoch == command.reset_epoch &&
+        it->minimum_generation == command.minimum_generation) {
       return &*it;
     }
   }
@@ -772,93 +581,6 @@ RollingSegmentLifecycle::rememberTerminal(TerminalSegment terminal) {
   return terminal_cache_.back();
 }
 
-const RollingSegmentLifecycle::RejectedIngressReceipt *
-RollingSegmentLifecycle::findRejectedIngress(const RollingSegmentCommand &command) const {
-  for (auto it = rejected_ingress_cache_.rbegin(); it != rejected_ingress_cache_.rend(); ++it) {
-    if (it->request_id == command.request_id && it->kind == command.kind &&
-        it->session_id == command.session_id && it->reset_epoch == command.reset_epoch &&
-        it->minimum_generation == command.minimum_generation) {
-      return &*it;
-    }
-  }
-  return nullptr;
-}
-
-RollingSegmentLifecycle::RejectedIngressReceipt &
-RollingSegmentLifecycle::rememberRejectedIngress(const RollingSegmentCommand &command,
-                                                 RollingSegmentAck ack) {
-  for (auto it = rejected_ingress_cache_.rbegin(); it != rejected_ingress_cache_.rend(); ++it) {
-    if (it->request_id == command.request_id && it->kind == command.kind &&
-        it->session_id == command.session_id && it->reset_epoch == command.reset_epoch &&
-        it->minimum_generation == command.minimum_generation) {
-      return *it;
-    }
-  }
-  if (rejected_ingress_cache_.size() >= kRejectedIngressCacheLimit) {
-    rejected_ingress_cache_.pop_front();
-  }
-  rejected_ingress_cache_.push_back(RejectedIngressReceipt{
-      command.request_id,
-      command.kind,
-      command.session_id,
-      command.reset_epoch,
-      command.minimum_generation,
-      std::move(ack),
-  });
-  return rejected_ingress_cache_.back();
-}
-
-RollingSegmentStatusEffect
-RollingSegmentLifecycle::makeTerminalStatusEffect(TerminalSegment &terminal) {
-  RollingSegmentStatusEffect effect;
-  effect.effect_id = nextEffectId();
-  effect.failure_policy = RollingSegmentEffectFailurePolicy::kRetryTerminalStatus;
-  const auto &execution = *terminal.execution;
-  effect.status = {
-      execution.request_id,
-      terminal.state,
-      execution.identity.session_id,
-      execution.identity.reset_epoch,
-      execution.generation,
-      execution.identity.live,
-      terminal.reason,
-  };
-  pending_terminal_statuses_.insert_or_assign(effect.effect_id, TerminalKey{
-                                                                    terminal.request_id,
-                                                                    terminal.session_id,
-                                                                    terminal.reset_epoch,
-                                                                    terminal.minimum_generation,
-                                                                });
-  return effect;
-}
-
-RollingSegmentStepResult RollingSegmentLifecycle::makeSafeStopEffects(TerminalSegment &terminal) {
-  RollingSegmentStepResult result;
-  result.effects.emplace_back(RollingSegmentStopAuthorityEffect{nextEffectId()});
-  const std::uint64_t clear_effect_id = nextEffectId();
-  pending_motion_clears_.insert_or_assign(clear_effect_id, TerminalKey{
-                                                               terminal.request_id,
-                                                               terminal.session_id,
-                                                               terminal.reset_epoch,
-                                                               terminal.minimum_generation,
-                                                           });
-  result.effects.emplace_back(RollingSegmentClearMotionEffect{
-      clear_effect_id,
-      RollingSegmentEffectFailurePolicy::kAbortBatch,
-      terminal.reason,
-  });
-  return result;
-}
-
-bool RollingSegmentLifecycle::motionClearPending() const noexcept {
-  for (const auto &terminal : terminal_cache_) {
-    if (terminal.execution && !terminal.motion_cleared) {
-      return true;
-    }
-  }
-  return false;
-}
-
 RollingSegmentStepResult RollingSegmentLifecycle::terminateActive(ExplorationSegmentState state,
                                                                   std::string reason) {
   RollingSegmentStepResult result;
@@ -866,7 +588,6 @@ RollingSegmentStepResult RollingSegmentLifecycle::terminateActive(ExplorationSeg
     return result;
   }
   const ActiveSegment execution = *active_;
-  pending_critical_effects_.clear();
   TerminalSegment &terminal = rememberTerminal(TerminalSegment{
       execution.request_id,
       execution.identity.session_id,
@@ -875,10 +596,19 @@ RollingSegmentStepResult RollingSegmentLifecycle::terminateActive(ExplorationSeg
       execution,
       state,
       std::move(reason),
-      false,
   });
 
-  result = makeSafeStopEffects(terminal);
+  result.effects.emplace_back(RollingSegmentStopAuthorityEffect{});
+  result.effects.emplace_back(RollingSegmentClearMotionEffect{terminal.reason});
+  result.effects.emplace_back(RollingSegmentStatusEffect{RollingSegmentStatus{
+      execution.request_id,
+      terminal.state,
+      execution.identity.session_id,
+      execution.identity.reset_epoch,
+      execution.generation,
+      execution.identity.live,
+      terminal.reason,
+  }});
   active_.reset();
   executor_.reset();
   return result;

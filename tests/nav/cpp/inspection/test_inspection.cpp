@@ -557,8 +557,10 @@ void TestPointCompletionAndSkipFactsAdvanceExactlyOnce() {
   last_completed.status.reason = "point_completed";
   inspection::Executor finished;
   const auto recovery = finished.Restore(route, last_completed, 200.0);
-  assert(recovery.ok && finished.status().state == inspection::RunState::kSucceeded);
+  assert(recovery.ok && finished.routeCompletionPending());
   assert(!finished.PendingGoal() && !finished.Resume("factory", 7, 201.0, "request-finished"));
+  assert(finished.CommitRouteCompletion(202.0));
+  assert(finished.status().state == inspection::RunState::kSucceeded);
 }
 
 inspection::Route MakeIntervalRoute() {
@@ -593,6 +595,7 @@ void TestLoopIntervalWaitsAndFinalLoopFinishes() {
   assert(executor.PendingGoal()->id == "camera_a");
   assert(executor.status().loop_index == 1U);
   FinishIntervalLoop(executor, 15.0);
+  assert(executor.CommitRouteCompletion(16.0));
   assert(executor.status().state == inspection::RunState::kSucceeded);
   assert(!executor.PendingGoal() && executor.status().deadline_s == 0.0);
   executor.Tick(100.0);
@@ -787,6 +790,7 @@ void TestExecutor() {
   PlanAndReach(executor, 50.0);
   FeedSettled(executor, 50.1);
   executor.Tick(50.6);
+  assert(executor.CommitRouteCompletion(51.0));
   assert(executor.status().state == inspection::RunState::kSucceeded);
 }
 
@@ -971,6 +975,7 @@ void TestActionHandshakeAndEvidence() {
   assert(!executor.OnActionResult("wrong-request", true, "evidence-1", "", 2.0));
   assert(executor.OnActionResult(
       request->request_id, true, "evidence-1", "", 2.0));
+  assert(executor.CommitRouteCompletion(2.5));
   assert(executor.status().state == inspection::RunState::kSucceeded);
   assert(executor.status().evidence_id == "evidence-1");
 }

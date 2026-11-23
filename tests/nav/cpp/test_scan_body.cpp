@@ -12,6 +12,7 @@
 #include "planning/local/scan/grid.hpp"
 #include "planning/local/scan/upstream/bspline_opt/bspline_optimizer.h"
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
+#include "planning/local/scan/upstream/plan_manage/closed_loop_controller.h"
 
 namespace {
 namespace c = lingtu::nav::collision;
@@ -105,7 +106,7 @@ TEST_F(ScanBodyTest, ThunderCompoundClearsGroundAndRejectsBodyObstacles) {
   }
 }
 
-TEST_F(ScanBodyTest, ThunderMarginComparisonUsesSameMeasuredAndPredictedObstacles) {
+TEST_F(ScanBodyTest, ThunderMarginUsesSameMeasuredAndPreds) {
   std::ifstream input(LINGTU_TEST_THUNDER_BODY);
   ASSERT_TRUE(input.is_open());
   body = c::readBody(input);
@@ -238,6 +239,19 @@ TEST_F(ScanBodyTest, InflatedStartDoesNotTrapAClearBodyDepartureOrBraking) {
   EXPECT_EQ(Grid(params,request).inflatedOccupancy(start.position,0),1);
 }
 
+TEST_F(ScanBodyTest, CylinderDepartureLeavesAnOccupiedRobotCell) {
+  request.body.reset();
+  inflated.occupy({0, 0, .5});
+  snapshot();
+  Grid grid(params, request);
+  ASSERT_TRUE(grid.valid()) << grid.reason();
+  EXPECT_EQ(grid.inflatedOccupancy({0, 0, .5}, 0), 1);
+  EXPECT_TRUE(grid.boundaryDepartureFree({{0, 0, .5}, 0}, {.2, 0, .5}));
+  EXPECT_EQ(nav_kernel::local::scan::upstream::GridMap(grid)
+                .getInflateOccupancySegment({0, 0, .5}, 0, {.2, 0, .5}, 0),
+            0);
+}
+
 TEST_F(ScanBodyTest, DepartureCannotExcuseMeasuredContactAtEitherEndpoint) {
   raw.occupy({-.35,.05,.55});
   snapshot();
@@ -248,7 +262,7 @@ TEST_F(ScanBodyTest, DepartureCannotExcuseMeasuredContactAtEitherEndpoint) {
   EXPECT_EQ(grid.brakingOccupancy({{.0005,0,.5},0},{-.2,0,0},.1,1,1),1);
 }
 
-TEST_F(ScanBodyTest, ClearanceOnlyDepartureChecksTheWholeExitWithoutChangingNormalQueries) {
+TEST_F(ScanBodyTest, ClearanceDepartureChecksFullExitOnly) {
   body->parts.front().half_size = {.2,.1,.1};
   body->horizontal_margin_m = .08;
   raw.occupy({-.25,.05,.55});
@@ -259,17 +273,13 @@ TEST_F(ScanBodyTest, ClearanceOnlyDepartureChecksTheWholeExitWithoutChangingNorm
   ASSERT_EQ(grid.inflatedOccupancy(start.position,0),1);
   EXPECT_EQ(grid.brakingOccupancy(start,{.1,0,0},.1,1,1),1);
   EXPECT_TRUE(grid.boundaryDepartureFree(start,{.2005,0,.5}));
-  EXPECT_TRUE(grid.boundaryDepartureMotionFree(start,{.1,0,0},{},.2,.1,1));
   EXPECT_FALSE(grid.boundaryDepartureFree(start,{.0105,0,.5}));
-  EXPECT_FALSE(grid.boundaryDepartureMotionFree(start,{.1,0,0},{-.1,0,0},.2,.1,1));
-  EXPECT_FALSE(grid.boundaryDepartureMotionFree(start,{.1,0,.2},{},.2,.1,1));
-  EXPECT_FALSE(grid.boundaryDepartureMotionFree(start,{.5,0,0},{},.2,.1,1));
   EXPECT_EQ(grid.inflatedOccupancy(start.position,0),1);
   EXPECT_EQ(*request.environment.collision.measuredOccupiedStorage,evidence);
   EXPECT_DOUBLE_EQ(body->horizontal_margin_m,.08);
 }
 
-TEST_F(ScanBodyTest, ClearanceDepartureRejectsSourceCollisionAndNonplanarOrLongExits) {
+TEST_F(ScanBodyTest, ClearanceDepartureRejectsHitNonplanarLong) {
   body->parts.front().half_size = {.2,.1,.1};
   body->horizontal_margin_m = .08;
   raw.occupy({-.15,.05,.55});
@@ -295,24 +305,8 @@ TEST_F(ScanBodyTest, ClearanceDepartureSharesTheInitialSweepCoverage) {
   ASSERT_EQ(grid.inflatedOccupancy(start.position,0),1);
   ASSERT_EQ(grid.inflatedOccupancy({.3505,0,.5},0),0);
   EXPECT_TRUE(grid.boundaryDepartureFree(start,{.3505,0,.5}));
-  EXPECT_TRUE(grid.boundaryDepartureMotionFree(start,{.1,0,0},{},.2,.1,1));
   EXPECT_FALSE(grid.boundaryDepartureFree(start,{-.3495,0,.5}));
-  EXPECT_FALSE(grid.boundaryDepartureMotionFree(start,{.1,0,0},{-.1,0,0},.2,.1,1));
   EXPECT_EQ(*request.environment.collision.measuredOccupiedStorage,evidence);
-}
-
-TEST_F(ScanBodyTest, ClearStartCannotExcludeNearbyBufferDuringMeasuredBraking) {
-  body->parts.front().half_size = {.3,.11,.1};
-  body->horizontal_margin_m = .08;
-  raw.occupy({-.45,-.15,.55});
-  snapshot();
-  const nav_kernel::Pose start{{-.019,0,.5},0};
-  const nav_kernel::Twist measured{0,0,-.08};
-  Grid grid(params,request);
-  ASSERT_EQ(grid.inflatedOccupancy(start.position,0),0);
-  ASSERT_TRUE(grid.boundaryDepartureFree(start,{.331,0,.5}));
-  ASSERT_EQ(grid.brakingOccupancy(start,measured,.35,.5,1),1);
-  EXPECT_FALSE(grid.boundaryDepartureMotionFree(start,{.1,0,0},measured,.2,.35,.5,1));
 }
 
 TEST_F(ScanBodyTest, ClearanceDepartureCannotEnterAnotherObstaclesBuffer) {
@@ -329,7 +323,7 @@ TEST_F(ScanBodyTest, ClearanceDepartureCannotEnterAnotherObstaclesBuffer) {
   EXPECT_FALSE(grid.boundaryDepartureFree(start,{.5,0,.5}));
 }
 
-TEST_F(ScanBodyTest, ClearanceDepartureRetainsMeasuredHitGeometryAndDynamicObstacles) {
+TEST_F(ScanBodyTest, ClearanceDepartureKeepsHitGeomAndDynamic) {
   body->parts.front().half_size = {.2,.1,.1};
   body->horizontal_margin_m = .08;
   raw.occupy({-.25,.05,.55});
@@ -345,64 +339,9 @@ TEST_F(ScanBodyTest, ClearanceDepartureRetainsMeasuredHitGeometryAndDynamicObsta
   Grid heldHeading(params,request);
   EXPECT_TRUE(heldHeading.predictionIntersects(start.position,0,{.3,0,.5},0));
   EXPECT_TRUE(heldHeading.boundaryDepartureFree(start,{.3,0,.5}));
-  EXPECT_TRUE(heldHeading.boundaryDepartureMotionFree(start,{.1,0,0},{},.2,.1,1));
   const nav_kernel::PredictedObstacle crossing{{.3,-.4,.5},{.3,.4,.5},.04,.4,.6};
   request.environment.predictions = {&crossing,1,4,1,1};
   EXPECT_FALSE(Grid(params,request).boundaryDepartureFree(start,{.3,0,.5}));
-}
-
-TEST_F(ScanBodyTest, ClearanceDepartureChecksMeasuredYawDuringReactionAndBraking) {
-  body->parts.front().half_size = {.3,.094,.1};
-  body->horizontal_margin_m = .08;
-  raw.occupy({-.15,.15,.55});
-  snapshot();
-  const nav_kernel::Pose start{{0,0,.5},0};
-  const nav_kernel::Twist moving{.1,0,-.08};
-  Grid grid(params,request);
-  ASSERT_TRUE(grid.boundaryDepartureFree(start,{.35,0,.5}));
-  const auto padded = request.body;
-  auto source = std::make_shared<c::Body>(*body);
-  source->horizontal_margin_m = 0;
-  request.body = source;
-  ASSERT_EQ(Grid(params,request).brakingOccupancy(start,moving,.35,.5,1),1);
-  request.body = padded;
-  EXPECT_FALSE(grid.boundaryDepartureMotionFree(start,{.1,0,0},moving,.2,.35,.5));
-  EXPECT_TRUE(grid.boundaryDepartureMotionFree(start,{.1,0,0},{.1,0,0},.2,.35,.5));
-}
-
-TEST_F(ScanBodyTest, ClearanceDepartureBrakingKeepsNewObstacleBuffersAndPredictions) {
-  body->parts.front().half_size = {.3,.11,.1};
-  body->horizontal_margin_m = .08;
-  raw.occupy({-.35,.05,.55});
-  snapshot();
-  const nav_kernel::Pose start{{.01,0,.5},0};
-  const nav_kernel::Twist moving{.1,0,-.08};
-  ASSERT_TRUE(Grid(params,request).boundaryDepartureMotionFree(start,{.1,0,0},moving,.2,.35,.5,1));
-  raw.occupy({.45,-.25,.55});
-  snapshot();
-  Grid newBuffer(params,request);
-  ASSERT_TRUE(newBuffer.boundaryDepartureFree(start,{.36,0,.5}));
-  EXPECT_FALSE(newBuffer.boundaryDepartureMotionFree(start,{.1,0,0},moving,.2,.35,.5,1));
-  raw.clear();
-  raw.occupy({-.35,.05,.55});
-  snapshot();
-  const nav_kernel::PredictedObstacle beside{{.4,-.2,.5},{.4,-.2,.5},.001,.4,.6};
-  request.clock.timestampS = 1;
-  request.environment.predictions = {&beside,1,4,1,1};
-  Grid predicted(params,request);
-  ASSERT_TRUE(predicted.boundaryDepartureFree(start,{.36,0,.5}));
-  EXPECT_FALSE(predicted.boundaryDepartureMotionFree(start,{.1,0,0},moving,.2,.35,.5,1));
-}
-
-TEST_F(ScanBodyTest, ClearanceDepartureRetainsTheCoupledStopDistance) {
-  body->parts.front().half_size = {.2,.05,.1};
-  body->horizontal_margin_m = .08;
-  raw.occupy({-.25,.05,.55});
-  snapshot();
-  const nav_kernel::Pose start{{.01,0,.5},0};
-  const nav_kernel::Twist moving{.1,0,-.08};
-  ASSERT_TRUE(Grid(params,request).boundaryDepartureMotionFree(start,{.1,0,0},moving,.2,.35,.5,1));
-  EXPECT_FALSE(Grid(params,request).boundaryDepartureMotionFree(start,{.1,0,0},moving,.2,.35,.5,.01));
 }
 
 TEST_F(ScanBodyTest, OptionalFeetDoNotRequireFullBodyGroundColumns) {
@@ -484,7 +423,7 @@ TEST_F(ScanBodyTest, RejectsContactOnAllSixFacesAndAllowsSeparatedControls) {
   EXPECT_EQ(Grid(params,request).inflatedOccupancy({0,0,.5},0),0);
 }
 
-TEST_F(ScanBodyTest, RequiresRawEvidenceAndCompleteBodyCoverageWithoutPromotingUnknown) {
+TEST_F(ScanBodyTest, RequiresRawFullCoverageNoUnknownPromo) {
   snapshot();
   request.environment.collision.measuredOccupiedStorage.reset();
   Grid missing(params,request);
@@ -533,7 +472,7 @@ TEST_F(ScanBodyTest, OrientationAndIntermediateTurnUseParts) {
   EXPECT_EQ(Grid(params,request).inflatedOccupancy({0,0,.5},*request.bodyHeading),1);
 }
 
-TEST_F(ScanBodyTest, ExplicitGuideHeadingChecksActualTurnInsteadOfCandidateTangent) {
+TEST_F(ScanBodyTest, ExplicitGuideHeadingChecksActualTurn) {
   raw.occupy({.25,.25,.55});
   snapshot();
   request.bodyHeading = std::acos(-1.)/2;
@@ -547,7 +486,7 @@ TEST_F(ScanBodyTest, ExplicitGuideHeadingChecksActualTurnInsteadOfCandidateTange
                                                      {.01,0,.5},{.1,0,0},0,.1),0);
 }
 
-TEST_F(ScanBodyTest, FixedHeadingDoesNotRepeatAlignmentInsideFutureNarrowSegments) {
+TEST_F(ScanBodyTest, FixedHeadingNoRepeatAlignInNarrowSegs) {
   for (bool multipart : {true, false}) {
     SCOPED_TRACE(multipart);
     request.body = multipart ? body : nullptr;
@@ -685,7 +624,43 @@ TEST(ScanHeading, PreviewClampsAtEndpointAndFallsBackLikeController) {
   EXPECT_EQ(stopped.headingDirection(end,stopped.getDerivative(),.8).squaredNorm(),0);
 }
 
-TEST_F(ScanBodyTest, TranslationChecksBetweenFreeEndpointsAndBrakingUsesActualYaw) {
+TEST(ScanHeading, NearVerticalPreviewKeepsMeasuredHeading) {
+  using namespace nav_kernel::local::scan::upstream;
+  Eigen::MatrixXd controls(3, 6);
+  controls.row(0) << 0.0, -0.002, -0.004, -0.006, -0.008, -0.010;
+  controls.row(1).setZero();
+  controls.row(2) << 0.0, 0.1, 0.2, 0.3, 0.4, 0.5;
+  const UniformBspline curve(controls, 3, 0.5);
+
+  const Eigen::Vector3d heading =
+      curve.headingDirection(0.0, curve.getDerivative(), 0.8);
+  EXPECT_LT(heading.head<2>().norm(), 1e-12);
+}
+
+TEST(ScanHeading, NearVerticalControllerDoesNotFreeze) {
+  using namespace nav_kernel::local::scan::upstream;
+  Eigen::MatrixXd controls(3, 6);
+  controls.row(0) << 0.0, -0.002, -0.004, -0.006, -0.008, -0.010;
+  controls.row(1).setZero();
+  controls.row(2) << 0.0, 0.1, 0.2, 0.3, 0.4, 0.5;
+  const UniformBspline spline(controls, 3, 0.5);
+
+  BsplineTrajectory trajectory;
+  trajectory.positionPoints = controls;
+  trajectory.knots = spline.getKnot();
+  trajectory.order = 3;
+  ClosedLoopController controller;
+  ASSERT_TRUE(controller.setTrajectory(trajectory, 0.0));
+
+  ClosedLoopControllerState state;
+  state.nowS = 0.0;
+  ClosedLoopControllerParams params;
+  const auto output = controller.step(state, params);
+  EXPECT_FALSE(output.executionFrozen);
+  EXPECT_NEAR(output.yawError, 0.0, 1e-12);
+}
+
+TEST_F(ScanBodyTest, TranslationChecksMidAndBrakingActualYaw) {
   raw.occupy({.05,.05,.55});
   snapshot();
   Grid grid(params,request);
@@ -740,7 +715,7 @@ TEST_F(ScanBodyTest, DynamicPredictionUsesHorizontalMarginWithoutVerticalPadding
   EXPECT_EQ(Grid(params,request).inflatedOccupancy({.46,0,.8},0),0);
 }
 
-TEST_F(ScanBodyTest, NearbyPredictionDoesNotPadTheDepartureOutsideItsTimeInterval) {
+TEST_F(ScanBodyTest, NearbyPredNoDeparturePadOutsideInterval) {
   snapshot();
   const nav_kernel::PredictedObstacle obstacle{{-.351,0,.5},{-.351,0,.5},.05,.4,.6};
   request.clock.timestampS=1;
@@ -753,7 +728,7 @@ TEST_F(ScanBodyTest, NearbyPredictionDoesNotPadTheDepartureOutsideItsTimeInterva
   EXPECT_EQ(grid.trajectoryOccupancy({0,0,.5},{-.2,0,0},{-.2,0,.5},{-.2,0,0},0,1),1);
 }
 
-TEST_F(ScanBodyTest, DynamicCrossingUsesMatchedArrivalTimeAndRetainsHorizonEndpoint) {
+TEST_F(ScanBodyTest, DynamicCrossingMatchesArrivalKeepsEnd) {
   snapshot();
   const nav_kernel::PredictedObstacle crossing{{0,-.8,.5},{0,.8,.5},.04,.4,.6};
   request.clock.timestampS = 1;
@@ -784,7 +759,7 @@ TEST_F(ScanBodyTest, DynamicObstacleChecksIntermediateRotationAndBrakingMotion) 
   EXPECT_EQ(grid.brakingOccupancy({{0,0,.5},0},{0,0,1.5},.1,1,1),1);
 }
 
-TEST_F(ScanBodyTest, StationaryBrakingIncludesFreshCrossingAndAgedPredictionDoesNotReplayPast) {
+TEST_F(ScanBodyTest, StationaryBrakingUsesFreshCrossingNotAged) {
   snapshot();
   const nav_kernel::PredictedObstacle crossing{{0,-.4,.5},{0,.4,.5},.04,.4,.6};
   request.clock.timestampS = 1;
@@ -827,7 +802,7 @@ TEST_F(ScanBodyTest, BrakingRejectsAnObstacleBetweenFreeStartAndStoppedPoses) {
   EXPECT_EQ(grid.brakingOccupancy(start,{1.4,0,0},.1,1,1),1);
 }
 
-TEST_F(ScanBodyTest, BrakingRetainsUnknownEvidenceWithoutTreatingItAsMeasuredObstacle) {
+TEST_F(ScanBodyTest, BrakingKeepsUnknownSeparateFromObstacle) {
   snapshot();
   CollisionBitmap unknown({-2,-2,-1},{2,2,2},.1);
   unknown.occupy({-.25,.05,.55});

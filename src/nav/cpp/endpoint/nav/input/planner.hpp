@@ -4,8 +4,8 @@
 #include <optional>
 #include <vector>
 
-#include "navigation/executor.hpp"
 #include "input/frame.hpp"
+#include "planning/local/planner.hpp"
 
 namespace lingtu::nav::endpoint {
 
@@ -40,7 +40,6 @@ struct PlanData {
 /// Borrowed planner inputs valid until the next makePlanView call.
 struct PlanView {
   bool traversability_fresh{false};
-  lingtu::nav::navigation::TraversabilityGridView traversability{};
   const std::vector<float> *obstacles{nullptr};
   bool terrain_fresh{false};
   bool terrain_ext_fresh{false};

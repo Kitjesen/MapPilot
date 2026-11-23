@@ -19,16 +19,13 @@ struct RollingSegmentEffectActions {
 
 class RollingSegmentEffectCoordinator {
  public:
-  RollingSegmentEffectCoordinator(RollingSegmentLifecycle &lifecycle,
-                                  RollingSegmentEffectActions actions);
+  explicit RollingSegmentEffectCoordinator(RollingSegmentEffectActions actions);
 
   [[nodiscard]] bool apply(const RollingSegmentStepResult &step_result);
 
  private:
-  [[nodiscard]] bool applyEffect(const RollingSegmentEffect &effect, bool &abort_batch_on_failure);
   void validateActions() const;
 
-  RollingSegmentLifecycle &lifecycle_;
   RollingSegmentEffectActions actions_;
 };
 

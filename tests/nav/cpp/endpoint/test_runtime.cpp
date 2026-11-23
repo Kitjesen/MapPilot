@@ -349,10 +349,11 @@ void testEvidenceResultOrderingAndFallbackReason() {
     evidence.evidence_results.push_back(
         InspectionRuntimeEvidenceResult{request_id, true, "evidence-1", ""});
     const auto result = runtime.tick(evidence);
-    require(result.ordered_intents.size() == 1U &&
-                result.ordered_intents.front().kind == InspectionRuntimeIntentKind::kClearMotion &&
-                result.ordered_intents.front().reason == "route_complete",
-            "evidence transition clears motion before later dispatch intents");
+    require(result.ordered_intents.empty() && executor.routeCompletionPending(),
+            "final evidence waits for the endpoint stop transaction");
+    require(!result.goal_dispatch && !result.evidence_dispatch && executor.active(),
+            "motion or evidence cannot restart while the route finishes");
+    require(executor.CommitRouteCompletion(2.5), "confirmed stop completes the route");
     require(executor.status().state == RunState::kSucceeded,
             "persisted evidence completes single-point route");
   }

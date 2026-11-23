@@ -6,7 +6,6 @@
 // commit 348e8a590a50a5a6bbab8d8c6dcfd171f009be26.
 // ROS messages, timers and publishers are replaced by value inputs/outputs;
 // Teleoperation may supply body heading independently of travel direction.
-// Follower bounds command changes.
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>

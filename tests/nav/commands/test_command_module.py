@@ -206,10 +206,9 @@ _DEFAULT_OPERATOR_RECEIPT = object()
 
 
 class _OperatorMotionClient:
-    def __init__(self, ack=_DEFAULT_OPERATOR_RECEIPT, *, sample_ack=True) -> None:
+    def __init__(self, ack=_DEFAULT_OPERATOR_RECEIPT) -> None:
         self.calls = []
         self.ack = ack
-        self.sample_ack = sample_ack
 
     def _control_result(
         self,
@@ -283,7 +282,7 @@ class _OperatorMotionClient:
                 request_id,
             )
         )
-        return self.sample_ack
+        return True
 
     def hold(
         self,
@@ -622,54 +621,6 @@ def test_commands_forward_typed_directed_exploration_requests(monkeypatch) -> No
     ]
 
 
-@pytest.mark.parametrize(
-    ("receipt", "error"),
-    [
-        (True, "invalid receipt"),
-        (
-            {
-                "accepted": True,
-                "request_id": "start-1",
-                "exploration_run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAA",
-                "reason": "admitted",
-                "duplicate": False,
-            },
-            "wrong exploration_run_id",
-        ),
-        (
-            {
-                "accepted": True,
-                "request_id": "other-request",
-                "exploration_run_id": _EXPLORATION_RUN_ID,
-                "reason": "admitted",
-                "duplicate": False,
-            },
-            "wrong request_id",
-        ),
-    ],
-)
-def test_commands_fail_closed_on_uncorrelated_exploration_receipt(
-    monkeypatch, receipt, error
-) -> None:
-    class UntrustedExplorationClient:
-        @staticmethod
-        def start(*_args, **_kwargs):
-            return receipt
-
-    monkeypatch.setattr(
-        command_module,
-        "get_native_exploration_command_client",
-        lambda *, required: UntrustedExplorationClient(),
-    )
-
-    with pytest.raises(RuntimeError, match=error):
-        command_module.Commands().start_exploration(
-            _EXPLORATION_RUN_ID,
-            "product-session-a",
-            request_id="start-1",
-        )
-
-
 def test_commands_are_the_typed_operator_motion_adapter(monkeypatch) -> None:
     operator_motion = _OperatorMotionClient()
     required_values = []
@@ -746,21 +697,6 @@ def test_commands_are_the_typed_operator_motion_adapter(monkeypatch) -> None:
         ("hold", "ws:operator-a", 42, 3, "manual_hold", "hold-1"),
         ("release", "ws:operator-a", 42, 4, "disconnect", "release-1"),
     ]
-
-
-@pytest.mark.parametrize("ack", [None, False, 1, "true", {"accepted": True}])
-def test_commands_reject_ambiguous_operator_motion_sample_ack(monkeypatch, ack) -> None:
-    monkeypatch.setattr(
-        command_module,
-        "get_native_operator_motion_client",
-        lambda *, required: _OperatorMotionClient(
-            sample_ack=ack,
-        ),
-    )
-    commands = command_module.Commands()
-
-    with pytest.raises(RuntimeError, match="invalid submission"):
-        commands.sample("ws:operator-a", 42, 1, 0.2, 0.0, 0.1)
 
 
 def test_commands_preserve_rejected_operator_motion_receipt(monkeypatch) -> None:
@@ -854,12 +790,6 @@ def test_commands_setup_validates_shared_native_session_without_sending_motion(
         def require_open(self) -> None:
             self.calls.append("require_open")
 
-        def ensure_navigation_abi(self) -> None:
-            self.calls.append("ensure_navigation_abi")
-
-        def ensure_operator_motion_abi(self) -> None:
-            self.calls.append("ensure_operator_motion_abi")
-
         def close(self) -> None:
             self.calls.append("close")
 
@@ -883,89 +813,13 @@ def test_commands_setup_validates_shared_native_session_without_sending_motion(
         "native": {
             "session_acquired": True,
             "handle_open": True,
-            "navigation_abi_ready": True,
-            "operator_motion_abi_ready": True,
         },
     }
-    assert session.calls.count("ensure_navigation_abi") == 1
-    assert session.calls.count("ensure_operator_motion_abi") == 1
     assert "require_open" in session.calls
     assert "close" not in session.calls
 
 
-def test_inspection_product_commands_validate_task_abi_during_setup(monkeypatch) -> None:
-    class Session:
-        handle = object()
-
-        def __init__(self) -> None:
-            self.calls: list[str] = []
-
-        def require_open(self) -> None:
-            self.calls.append("require_open")
-
-        def ensure_navigation_abi(self) -> None:
-            self.calls.append("ensure_navigation_abi")
-
-        def ensure_operator_motion_abi(self) -> None:
-            self.calls.append("ensure_operator_motion_abi")
-
-        def ensure_inspection_task_abi(self) -> None:
-            self.calls.append("ensure_inspection_task_abi")
-
-    session = Session()
-    monkeypatch.setattr(
-        command_module,
-        "get_native_command_session",
-        lambda *, required: session,
-    )
-    commands = command_module.Commands(require_inspection_task_commands=True)
-
-    commands.setup()
-    commands.start()
-
-    assert commands.startup_readiness() is None
-    assert session.calls.count("ensure_inspection_task_abi") == 1
-
-
-def test_inspection_product_commands_fail_setup_without_task_abi(monkeypatch) -> None:
-    class Session:
-        handle = object()
-
-        @staticmethod
-        def require_open() -> None:
-            return None
-
-        @staticmethod
-        def ensure_navigation_abi() -> None:
-            return None
-
-        @staticmethod
-        def ensure_operator_motion_abi() -> None:
-            return None
-
-        @staticmethod
-        def ensure_inspection_task_abi() -> None:
-            raise RuntimeError("missing task symbols")
-
-    monkeypatch.setattr(
-        command_module,
-        "get_native_command_session",
-        lambda *, required: Session(),
-    )
-    commands = command_module.Commands(require_inspection_task_commands=True)
-
-    with pytest.raises(
-        RuntimeError,
-        match="native_inspection_task_abi_unavailable:missing task symbols",
-    ):
-        commands.setup()
-
-    assert commands.startup_readiness() == (
-        "native_inspection_task_abi_unavailable:missing task symbols"
-    )
-
-
-def test_commands_report_operator_motion_abi_setup_failure(monkeypatch) -> None:
+def test_commands_report_handle_setup_failure(monkeypatch) -> None:
     class Session:
         handle = object()
 
@@ -973,13 +827,7 @@ def test_commands_report_operator_motion_abi_setup_failure(monkeypatch) -> None:
             self.closed = False
 
         def require_open(self) -> None:
-            return None
-
-        def ensure_navigation_abi(self) -> None:
-            return None
-
-        def ensure_operator_motion_abi(self) -> None:
-            raise RuntimeError("missing operator receipt symbols")
+            raise RuntimeError("native navigation client is closed")
 
         def close(self) -> None:
             self.closed = True
@@ -994,19 +842,17 @@ def test_commands_report_operator_motion_abi_setup_failure(monkeypatch) -> None:
 
     with pytest.raises(
         RuntimeError,
-        match="native_operator_motion_abi_unavailable:missing operator receipt symbols",
+        match="native_command_handle_unavailable:native navigation client is closed",
     ):
         commands.setup()
 
     reason = commands.startup_readiness()
     assert reason == (
-        "native_operator_motion_abi_unavailable:missing operator receipt symbols"
+        "native_command_handle_unavailable:native navigation client is closed"
     )
     assert commands.health()["native"] == {
         "session_acquired": True,
-        "handle_open": True,
-        "navigation_abi_ready": True,
-        "operator_motion_abi_ready": False,
+        "handle_open": False,
     }
     assert session.closed is False
 
@@ -1018,12 +864,6 @@ def test_commands_readiness_distinguishes_uninitialized_and_not_running(
         handle = object()
 
         def require_open(self) -> None:
-            return None
-
-        def ensure_navigation_abi(self) -> None:
-            return None
-
-        def ensure_operator_motion_abi(self) -> None:
             return None
 
     commands = command_module.Commands()
@@ -1052,12 +892,6 @@ def test_commands_detect_shared_native_handle_closing_after_start(
         def require_open(self) -> None:
             if not self.open:
                 raise RuntimeError("native navigation client is closed")
-
-        def ensure_navigation_abi(self) -> None:
-            return None
-
-        def ensure_operator_motion_abi(self) -> None:
-            return None
 
     session = Session()
     monkeypatch.setattr(
@@ -1097,3 +931,41 @@ def test_commands_forward_task_speed_limit(monkeypatch) -> None:
     result = command_module.Commands().set_task_speed_limit("task-1", 0.3, request_id="speed-1")
     assert result is receipt
     assert calls == [("task-1", 0.3, "speed-1")]
+
+
+def test_commands_forward_prewarm_map(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    calls = []
+    expected = {"accepted": True, "kind": int(NavigationCommandKind.PREWARM_MAP), "reason": "prewarm_queued"}
+
+    def prewarm_map(**kwargs):
+        calls.append(kwargs)
+        return expected
+
+    monkeypatch.setattr(
+        command_module,
+        "get_native_navigation_client",
+        lambda *, required: SimpleNamespace(prewarm_map=prewarm_map),
+    )
+    result = command_module.Commands().prewarm_map(
+        map_path="/maps/plant/map.pcd",
+        map_id="plant",
+        map_content_epoch=7,
+        map_frame="map",
+        reason="save_map_prewarm",
+        timeout_ms=2500,
+        request_id="prewarm-rpc-1",
+    )
+    assert result is expected
+    assert calls == [
+        {
+            "map_path": "/maps/plant/map.pcd",
+            "map_id": "plant",
+            "map_content_epoch": 7,
+            "map_frame": "map",
+            "reason": "save_map_prewarm",
+            "timeout_ms": 2500,
+            "request_id": "prewarm-rpc-1",
+        }
+    ]

@@ -2,9 +2,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -17,7 +19,6 @@
 
 #include "command/ingress.hpp"
 #include "app/config/config.hpp"
-#include "control/admission.hpp"
 #include "control/authority.hpp"
 #include "control/autonomy.hpp"
 #include "control/final.hpp"
@@ -28,8 +29,10 @@
 #include "input/gate.hpp"
 #include "input/planner.hpp"
 #include "input/projector.hpp"
+#include "input/stairs.hpp"
 #include "app/inspection/commands.hpp"
 #include "app/inspection/runtime.hpp"
+#include "app/stair_profile.hpp"
 #include "messages.h"
 #include "nav/cpp/planning/global/octoplanner/octoplanner3d_core.hpp"
 #include "nav/inspection/inspection.hpp"
@@ -43,19 +46,15 @@
 #include "app/rolling/effects.hpp"
 #include "app/rolling/lifecycle.hpp"
 #include "app/loop.hpp"
-#include "app/planner.hpp"
 #include "app/state.hpp"
 #include "app/time.hpp"
 #include "safety/command.hpp"
 #include "safety/geofence.hpp"
 #include "safety/stop.hpp"
 #include "status/control_loop_health.hpp"
-#include "status/goal_terminal_status_delivery.hpp"
 #include "status/inspection_status_file_writer.hpp"
 #include "app/semantic/view_query.hpp"
-#include "status/nav_status_endpoint_adapter.hpp"
 #include "status/nav_status_publisher.hpp"
-#include "status/navigation_goal_status_outbox.hpp"
 #include "status/navigation_state.hpp"
 #include "traversability/transform_buffer.hpp"
 
@@ -67,10 +66,10 @@ std::atomic_bool g_running{true};
 // longer age.
 constexpr double kLocalTraversabilityMaxAgeS = 0.5;
 using lingtu::nav::endpoint::ActiveOctomapGate;
-using lingtu::nav::endpoint::AutonomyTickActions;
-using lingtu::nav::endpoint::AutonomyTickController;
+using lingtu::nav::endpoint::AutonomyActions;
+using lingtu::nav::endpoint::AutonomyTick;
 using lingtu::nav::endpoint::CliConfig;
-using lingtu::nav::endpoint::CommandIngressController;
+using lingtu::nav::endpoint::CommandIngress;
 using lingtu::nav::endpoint::commandSafetyConfig;
 using lingtu::nav::endpoint::ControlLoopHealth;
 using lingtu::nav::endpoint::ControlLoopHealthConfig;
@@ -90,9 +89,8 @@ using lingtu::nav::endpoint::GoalPlanMapIdentityResult;
 using lingtu::nav::endpoint::GoalPlanPathActivation;
 using lingtu::nav::endpoint::GoalPlanPathTolerance;
 using lingtu::nav::endpoint::GoalPlanStatus;
-using lingtu::nav::endpoint::GoalReplanRuntimeCoordinator;
-using lingtu::nav::endpoint::GoalReplanRuntimeInterruption;
-using lingtu::nav::endpoint::GoalTerminalStatusDelivery;
+using lingtu::nav::endpoint::GoalInterrupt;
+using lingtu::nav::endpoint::GoalRuntime;
 using lingtu::nav::endpoint::headerFrameId;
 using lingtu::nav::endpoint::headerStampSeconds;
 using lingtu::nav::endpoint::InputActions;
@@ -108,20 +106,17 @@ using lingtu::nav::endpoint::InspectionCommandCommit;
 using lingtu::nav::endpoint::InspectionCommandCoordinator;
 using lingtu::nav::endpoint::InspectionRuntimeController;
 using lingtu::nav::endpoint::InspectionStatusFileWriter;
-using lingtu::nav::endpoint::InspectionStopBarrierResult;
+using lingtu::nav::endpoint::InspectionStopResult;
 using lingtu::nav::endpoint::LocalDiagnostics;
 using lingtu::nav::endpoint::makePlanView;
 using lingtu::nav::endpoint::MotionLayer;
 using lingtu::nav::endpoint::MotionLayerConfig;
+using lingtu::nav::endpoint::MotionStop;
 using lingtu::nav::endpoint::MotionStopActions;
-using lingtu::nav::endpoint::MotionStopBarrier;
 using lingtu::nav::endpoint::NavigationControlState;
-using lingtu::nav::endpoint::NavigationGoalStatusOutbox;
 using lingtu::nav::endpoint::NavigationStateTracker;
 using lingtu::nav::endpoint::NavStatusPublisher;
 using lingtu::nav::endpoint::NavStatusPublisherActions;
-using lingtu::nav::endpoint::OdometrySpeedEvidence;
-using lingtu::nav::endpoint::OdometrySpeedMonitor;
 using lingtu::nav::endpoint::OperatorMotionAuthority;
 using lingtu::nav::endpoint::parseArgs;
 using lingtu::nav::endpoint::PlanConfig;
@@ -131,20 +126,14 @@ using lingtu::nav::endpoint::runWithActiveOctomap;
 using lingtu::nav::endpoint::StatusMotionLayerSample;
 using lingtu::nav::endpoint::StatusPlannerSample;
 using lingtu::nav::endpoint::StatusWriterConfig;
-using lingtu::nav::endpoint::StopConfirmation;
-using lingtu::nav::endpoint::StopConfirmationConfig;
-using lingtu::nav::endpoint::StopConfirmationDiagnostics;
-using lingtu::nav::endpoint::StopConfirmationEvidencePolicy;
-using lingtu::nav::endpoint::StopConfirmationState;
-using lingtu::nav::endpoint::TeleopTickActions;
-using lingtu::nav::endpoint::TeleopTickController;
+using lingtu::nav::endpoint::TeleopActions;
+using lingtu::nav::endpoint::TeleopTick;
 using lingtu::nav::endpoint::TimingDiagnostics;
 using lingtu::nav::endpoint::TransformBuffer;
 using CommandKind = lingtu::message::NavigationCommandKind;
 using ExplorationSegmentAck = lingtu::nav::endpoint::ExplorationSegmentAck;
 using ExplorationSegmentStatus = lingtu::nav::endpoint::ExplorationSegmentStatus;
 using RollingSegmentAck = lingtu::nav::endpoint::RollingSegmentAck;
-using RollingSegmentBeginTick = lingtu::nav::endpoint::RollingSegmentBeginTick;
 using RollingSegmentCommand = lingtu::nav::endpoint::RollingSegmentCommand;
 using RollingSegmentCommandEvent = lingtu::nav::endpoint::RollingSegmentCommandEvent;
 using RollingSegmentEffectActions = lingtu::nav::endpoint::RollingSegmentEffectActions;
@@ -184,11 +173,11 @@ NavigationControlState navigationControlState(ControlMode mode) {
 
 
 using lingtu::nav::endpoint::elapsedMs;
-using lingtu::nav::endpoint::EndpointLoopContext;
 using lingtu::nav::endpoint::EndpointState;
 using lingtu::nav::endpoint::kLayerInflationM;
+using lingtu::nav::endpoint::LoopContext;
 using lingtu::nav::endpoint::nowSeconds;
-using lingtu::nav::endpoint::runEndpointLoop;
+using lingtu::nav::endpoint::runLoop;
 using lingtu::nav::endpoint::SteadyClock;
 using lingtu::nav::endpoint::steadySeconds;
 using lingtu::nav::endpoint::stringValue;
@@ -202,6 +191,121 @@ rollingSegmentPathToNav(const std::vector<lingtu::explore::Pose2D> &path, double
   }
   return result;
 }
+
+class MapPrewarmWorker {
+ public:
+  explicit MapPrewarmWorker(lingtu::nav::plan::GlobalPlannerOptions options)
+      : options_(std::move(options)), thread_([this] { run(); }) {}
+
+  ~MapPrewarmWorker() { stop(); }
+
+  MapPrewarmWorker(const MapPrewarmWorker &) = delete;
+  MapPrewarmWorker &operator=(const MapPrewarmWorker &) = delete;
+
+  std::pair<bool, std::string> enqueue(const lingtu::nav::endpoint::CommandPayload &payload) {
+    if (payload.map_path.empty()) {
+      return {false, "map_path_required"};
+    }
+    if (payload.map_id.empty() || payload.map_content_epoch <= 0) {
+      return {false, "invalid_map_identity"};
+    }
+    lingtu::nav::plan::MapIdentity identity;
+    identity.map_id = payload.map_id;
+    identity.content_epoch = payload.map_content_epoch;
+    identity.frame_id = payload.map_frame.empty() ? "map" : payload.map_frame;
+
+    ActiveOctomapGate probe(identity);
+    const auto bound = probe.currentIdentity(payload.map_path);
+    if (!bound.ok()) {
+      return {false, "invalid_map_path:" + bound.reason};
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) {
+      return {false, "prewarm_stopping"};
+    }
+    if (busy_ || pending_.has_value()) {
+      return {true, "prewarm_already_running"};
+    }
+    pending_ = Job{payload.map_path, std::move(identity)};
+    cv_.notify_one();
+    return {true, "prewarm_queued"};
+  }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_) {
+        return;
+      }
+      stopping_ = true;
+      pending_.reset();
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+ private:
+  struct Job {
+    std::string map_path;
+    lingtu::nav::plan::MapIdentity identity;
+  };
+
+  void run() {
+    while (true) {
+      Job job;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return stopping_ || pending_.has_value(); });
+        if (stopping_) {
+          return;
+        }
+        job = std::move(*pending_);
+        pending_.reset();
+        busy_ = true;
+      }
+      try {
+        const auto started = std::chrono::steady_clock::now();
+        ActiveOctomapGate gate(job.identity);
+        const auto preflight = gate.prepare(job.map_path);
+        if (!preflight.ok()) {
+          std::fprintf(stderr, "navd prewarm: skipped map=%s reason=%s\n",
+                       job.identity.map_id.c_str(), preflight.reason.c_str());
+        } else {
+          const auto cache_dir =
+              std::filesystem::weakly_canonical(job.map_path).parent_path() / ".nav";
+          octoplanner3d::runtime::PlannerSession session(cache_dir);
+          session.prepare(preflight.artifact->loadPath(), preflight.artifact->identity(), options_);
+          const double elapsed_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - started).count();
+          std::fprintf(stderr, "navd prewarm: completed map=%s epoch=%lld duration_ms=%.1f\n",
+                       job.identity.map_id.c_str(),
+                       static_cast<long long>(job.identity.content_epoch), elapsed_ms);
+        }
+      } catch (const std::exception &exc) {
+        std::fprintf(stderr, "navd prewarm: failed map=%s error=%s\n",
+                     job.identity.map_id.c_str(), exc.what());
+      } catch (...) {
+        std::fprintf(stderr, "navd prewarm: failed map=%s error=unknown\n",
+                     job.identity.map_id.c_str());
+      }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        busy_ = false;
+      }
+    }
+  }
+
+  lingtu::nav::plan::GlobalPlannerOptions options_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::optional<Job> pending_;
+  bool busy_{false};
+  bool stopping_{false};
+  std::thread thread_;
+};
 
 }  // namespace
 
@@ -225,12 +329,13 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "navd startup: creating_dds_runtime\n");
     std::fflush(stderr);
     DdsStatus dds_status;
-    // SCAN assisted teleop consumes mapd collision cells. Its control path does
-    // not consume the separate point-cloud MotionLayer built in sensor drain.
-    const bool read_obstacle_cloud =
-        cfg.control_mode != ControlMode::TeleopAvoid ||
-        cfg.local_planner_backend != nav_kernel::LocalPlannerBackend::Scan;
-    Dds dds(cfg.domain_id, &dds_status, read_obstacle_cloud, cfg.use_simulation_clock);
+    // In-process Rust lingtu_nav_core builds the 3D rolling local obstacle map
+    // directly from /slam/registered_cloud; always subscribe so online mode
+    // switches from raw teleop into teleop_avoid/autonomy have live obstacles.
+    constexpr bool read_obstacle_cloud = true;
+    constexpr bool kReadDdsLocalCollision = false;
+    Dds dds(cfg.domain_id, &dds_status, read_obstacle_cloud, cfg.use_simulation_clock,
+            kReadDdsLocalCollision);
     std::fprintf(stderr, "navd startup: dds_runtime_ready\n");
     std::fflush(stderr);
     if (cfg.control_mode == ControlMode::Autonomy && !cfg.map_path.empty()) {
@@ -272,7 +377,8 @@ int main(int argc, char **argv) {
         cfg.tf_max_age_s > 0.0 ? std::min(cfg.cloud_pose_max_gap_s, cfg.tf_max_age_s)
                                : cfg.cloud_pose_max_gap_s;
     GeofenceManager geofence(cfg.geofence_file);
-    NavigationStateTracker navigation_state(navigationControlState(cfg.control_mode));
+    NavigationStateTracker navigation_state(
+        navigationControlState(cfg.control_mode), cfg.teleop_local_planner);
 
     auto safety_config = commandSafetyConfig(cfg);
     lingtu::nav::navigation::ExecutorConfig executor_config =
@@ -281,8 +387,7 @@ int main(int argc, char **argv) {
         buildLocalPlannerParams(cfg);
 
     nav_kernel::LocalPlanner local_planner(local_planner_params);
-    if ((cfg.control_mode == ControlMode::Autonomy || cfg.teleop_local_planner) &&
-        !local_planner.configure(cfg.path_library_dir)) {
+    if (!local_planner.configure()) {
       throw std::runtime_error(
           "failed to configure local planner backend: " +
           std::string(nav_kernel::localPlannerBackendName(cfg.local_planner_backend)));
@@ -290,15 +395,21 @@ int main(int argc, char **argv) {
     lingtu::nav::navigation::Executor executor(executor_config,
                                                 std::move(local_planner));
     auto planner_lock = std::make_shared<std::mutex>();
-    auto global_planner = [active_octomap_gate, octomap_planner,
+    auto active_map_path = std::make_shared<std::string>(cfg.map_path);
+    auto octomap_planner_slot =
+        std::make_shared<std::shared_ptr<octoplanner3d::runtime::PlannerSession>>(octomap_planner);
+    auto global_planner = [active_octomap_gate, octomap_planner_slot,
                            planner_lock,
-                           configured_map_path = cfg.map_path](const auto &request,
-                                                               const auto &cancel_check) {
+                           active_map_path](const auto &request,
+                                            const auto &cancel_check) {
       std::lock_guard<std::mutex> lock(*planner_lock);
-      return runWithActiveOctomap(*active_octomap_gate, configured_map_path, request, cancel_check,
-                                  [octomap_planner](const auto &map_path, const auto &map_identity,
-                                                    const auto &plan_request, const auto &cancel) {
-                                    return octomap_planner->run(map_path, map_identity,
+      auto planner_session = *octomap_planner_slot;
+      return runWithActiveOctomap(*active_octomap_gate, *active_map_path, request, cancel_check,
+                                  [planner_session](const auto &map_path,
+                                                    const auto &map_identity,
+                                                    const auto &plan_request,
+                                                    const auto &cancel) {
+                                    return planner_session->run(map_path, map_identity,
                                                                 plan_request, cancel);
                                   });
     };
@@ -378,7 +489,7 @@ int main(int argc, char **argv) {
 
     // -- Setup aliases shared by the controller wiring below ------------------
     auto &map_body = state.map_body;
-    auto &latest_dynamic_clusters = state.latest_dynamic_clusters;
+    auto &dynamic_clusters = state.dynamic_clusters;
     auto &last_plan = state.last_plan;
     auto &last_local = state.last_local;
     auto &last_teleop = state.last_teleop;
@@ -399,11 +510,11 @@ int main(int argc, char **argv) {
     PlanConfig plan_config{
         cfg.check_obstacle,        cfg.use_traversability_cost, cfg.traversability_max_age_s,
         cfg.terrain_map_max_age_s, cfg.max_obstacle_points,
-        local_planner_params.useTerrainAnalysis,
+        false,
     };
     PlanData plan_data{
         state.traversability_grid, state.last_traversability_receive_s,
-        state.obstacle_xyzh,       state.predicted_obstacle_xyzh,
+        state.obstacle_xyzh,       state.predicted_cloud_xyzh,
         state.terrain_xyzh,        state.last_terrain_map_receive_s,
         state.terrain_ext_xyzh,    state.last_terrain_ext_receive_s,
         planner_obstacles,
@@ -421,7 +532,7 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "nav_native: restored persisted software estop: %s\n",
                    persisted_estop->c_str());
     }
-    CommandIngressController command_ingress;
+    CommandIngress command_ingress;
     OperatorMotionAuthority operator_motion_authority(
         lingtu::nav::endpoint::operatorMotionAuthorityOptions(cfg));
     const bool operator_motion_interface_enabled =
@@ -454,7 +565,7 @@ int main(int argc, char **argv) {
       return StatusMotionLayerSample{
           state.motion_layer_stats.cells,
           state.motion_layer_stats,
-          &latest_dynamic_clusters,
+          &dynamic_clusters,
       };
     };
     nav_status_actions.sample_loop_health = [&]() { return control_loop_health.snapshot(true); };
@@ -465,8 +576,7 @@ int main(int argc, char **argv) {
       return state.teleop_freshness.age(SteadyClock::now());
     };
 
-    std::fprintf(stderr, "navd: domain=%d tick_hz=%.1f path_library=%s\n", cfg.domain_id,
-                 cfg.tick_hz, cfg.path_library_dir.c_str());
+    std::fprintf(stderr, "navd: domain=%d tick_hz=%.1f\n", cfg.domain_id, cfg.tick_hz);
     std::fprintf(stderr, "nav_native: velocity_smoother enabled=%d mode=%s\n",
                  cfg.velocity_smoother_enabled ? 1 : 0,
                  cfg.velocity_smoother.feedback_mode ==
@@ -483,14 +593,11 @@ int main(int argc, char **argv) {
     std::fprintf(stderr,
                  "nav_native: obstacle_voxel_size_m=%.3f live_obstacle_decay_s=%.2f "
                  "live_inflation=%.2f ray_clearing=%d ray_range=%.1f ray_interval=%.2f "
-                  "max_rays=%zu min_hits=%d planner_obstacles=%s max_points=%zu\n",
+                  "max_rays=%zu min_hits=%d planner_obstacles=registered_scan max_points=%zu\n",
                  cfg.obstacle_voxel_size_m, cfg.live_obstacle_decay_s,
                  cfg.live_obstacle_inflation_radius_m, cfg.live_obstacle_ray_clearing ? 1 : 0,
                   cfg.live_obstacle_ray_clear_max_range_m, cfg.live_obstacle_ray_clearing_interval_s,
                   cfg.live_obstacle_max_clearing_rays, cfg.live_obstacle_min_hits,
-                  local_planner_params.useTerrainAnalysis
-                      ? "fresh_terrain_map_else_registered_scan"
-                      : "registered_scan",
                   cfg.max_obstacle_points);
     std::fprintf(stderr,
                  "nav_native: lidar_sensor_offset_m=(%.3f, %.3f, %.3f) "
@@ -509,8 +616,6 @@ int main(int argc, char **argv) {
                  nav_kernel::localPlannerBackendName(cfg.local_planner_backend));
 
     TimingDiagnostics *current_timing = nullptr;
-    std::uint64_t last_zero_output_sequence = 0U;
-    std::uint64_t last_zero_source_wall_ns = 0U;
     FinalControl final_control(cfg, local_planner_params, state, executor);
     auto hold = [&](const std::string &reason) {
       const auto previous = control_authority.holdReason();
@@ -522,10 +627,6 @@ int main(int argc, char **argv) {
       nav_status.requestImmediate();
     };
 
-    std::optional<StopConfirmation> stop_confirmation;
-    std::optional<StopConfirmationEvidencePolicy> stop_confirmation_policy;
-    std::uint64_t stop_confirmation_sequence{0U};
-    OdometrySpeedMonitor stop_speed_monitor(OdometrySpeedEvidence::PoseDerivedPlanar);
     auto publish_zero_command = [&]() -> bool {
       final_control.stop(steadySeconds(), "zero_command");
       if (!cfg.publish_cmd_vel) {
@@ -541,35 +642,24 @@ int main(int argc, char **argv) {
       }
       if (receipt) {
         ++cmd_vel_count;
-        last_zero_output_sequence = receipt->output_sequence;
-        last_zero_source_wall_ns = receipt->source_wall_ns;
-        state.motion_stop_evidence.observePublishedFinalOutput(
-            receipt->output_sequence, {}, static_cast<double>(receipt->source_wall_ns) / 1e9);
+        state.motion_stop_evidence.confirmStop(
+            receipt->output_sequence, static_cast<double>(receipt->source_wall_ns) / 1e9);
       }
       return receipt.has_value();
     };
-    auto publish_sequenced_zero_command = [&]() -> std::optional<std::uint64_t> {
-      final_control.stop(steadySeconds(), "sequenced_zero_command");
-      const auto publish_receipt =
-          dds.publish(lingtu::nav::endpoint::OutputEvent{
-              lingtu::nav::endpoint::FinalVelocityOutput{}});
-      const auto &receipt = publish_receipt.final_velocity;
-      if (receipt) {
-        ++cmd_vel_count;
-        last_zero_output_sequence = receipt->output_sequence;
-        last_zero_source_wall_ns = receipt->source_wall_ns;
-        state.motion_stop_evidence.observePublishedFinalOutput(
-            receipt->output_sequence, {}, static_cast<double>(receipt->source_wall_ns) / 1e9);
-      } else {
-        hold("cmd_vel_shutdown_zero_publish_failed");
-      }
-      return receipt ? std::optional<std::uint64_t>{receipt->output_sequence} : std::nullopt;
-    };
 
-    auto clear_motion_outputs = [&](const std::string &reason) -> bool {
+    auto stop_motion_outputs = [&](const std::string &reason, bool clear_route) -> bool {
       final_control.stop(steadySeconds(), reason);
-      executor.clear();
-      last_global_path.clear();
+      if (clear_route) {
+        executor.clear();
+        last_global_path.clear();
+        last_plan.seen = true;
+        last_plan.accepted = false;
+        last_plan.reached_goal = false;
+        last_plan.reason = reason;
+      } else {
+        executor.resetMotion();
+      }
       last_local_path.clear();
       last_local_planner_debug = {};
       last_local_planner_debug.backend = cfg.local_planner_backend;
@@ -580,10 +670,6 @@ int main(int argc, char **argv) {
       last_local.reason = reason;
       last_local.final_safety_stopped = true;
       last_local.final_safety_reason = reason;
-      last_plan.seen = true;
-      last_plan.accepted = false;
-      last_plan.reached_goal = false;
-      last_plan.reason = reason;
       last_teleop.fresh = false;
       last_teleop.published = false;
       last_teleop.stopped = true;
@@ -594,30 +680,12 @@ int main(int argc, char **argv) {
       last_teleop.published = cfg.publish_cmd_vel && zero_published;
       nav_status.requestImmediate();
       return zero_published;
+    };
+    auto clear_motion_outputs = [&](const std::string &reason) -> bool {
+      return stop_motion_outputs(reason, true);
     };
     auto suspend_motion_outputs = [&](const std::string &reason) -> bool {
-      final_control.stop(steadySeconds(), reason);
-      executor.resetMotion();
-      last_local_path.clear();
-      last_local_planner_debug = {};
-      last_local_planner_debug.backend = cfg.local_planner_backend;
-      last_local = LocalDiagnostics{};
-      last_local.seen = true;
-      last_local.active = false;
-      last_local.near_field_stop = true;
-      last_local.reason = reason;
-      last_local.final_safety_stopped = true;
-      last_local.final_safety_reason = reason;
-      last_teleop.fresh = false;
-      last_teleop.published = false;
-      last_teleop.stopped = true;
-      last_teleop.slowed = false;
-      last_teleop.output = {};
-      last_teleop.reason = reason;
-      const bool zero_published = publish_zero_command();
-      last_teleop.published = cfg.publish_cmd_vel && zero_published;
-      nav_status.requestImmediate();
-      return zero_published;
+      return stop_motion_outputs(reason, false);
     };
 
     RollingSegmentEffectActions rolling_segment_effect_actions;
@@ -627,7 +695,17 @@ int main(int argc, char **argv) {
     rolling_segment_effect_actions.install_path =
         [&](const RollingSegmentInstallPathEffect &value) {
           const auto path = rollingSegmentPathToNav(value.path, value.map_z);
-          executor.setRoute(lingtu::nav::navigation::Route{path});
+          lingtu::nav::navigation::Route route{path};
+          if (!cfg.map_path.empty() && cfg.map_identity.content_epoch > 0 &&
+              cfg.octoplanner_options.support_height_m > 0.0 &&
+              std::isfinite(cfg.octoplanner_options.support_height_m)) {
+            route.stairs = lingtu::nav::navigation::resolveStairSegments(
+                path,
+                lingtu::nav::endpoint::readStairFlights(
+                    cfg.map_path, cfg.map_identity.content_epoch),
+                cfg.octoplanner_options.support_height_m);
+          }
+          executor.setRoute(std::move(route));
           last_global_path = path;
           last_local_path.clear();
           last_local_planner_debug = {};
@@ -679,7 +757,7 @@ int main(int argc, char **argv) {
     rolling_segment_effect_actions.stop_authority = [&]() { control_authority.stop(); };
     rolling_segment_effect_actions.clear_motion = clear_motion_outputs;
     RollingSegmentEffectCoordinator rolling_segment_effect_coordinator(
-        rolling_segment, std::move(rolling_segment_effect_actions));
+        std::move(rolling_segment_effect_actions));
 
     auto current_map_identity = [&]() {
       GoalPlanMapIdentityResult result;
@@ -689,18 +767,6 @@ int main(int argc, char **argv) {
       return result;
     };
 
-    NavigationGoalStatusOutbox goal_status_outbox(
-        [&](const GoalPlanStatus &status) { navigation_state.observe(status); },
-        [&](const GoalPlanStatus &status) {
-          return dds
-              .publish(lingtu::nav::endpoint::OutputEvent{
-                  lingtu::nav::endpoint::NavigationGoalStatusOutput{
-                      status.task_id, status.request_id, status.state, status.goal_epoch,
-                      status.reason}})
-              .published;
-        });
-
-    MotionStopBarrier *motion_stop_ptr = nullptr;
     GoalPlanActions goal_plan_actions;
     goal_plan_actions.preempt_rolling = [&](const std::string &reason) {
       if (!rolling_segment.snapshot().active) {
@@ -712,7 +778,18 @@ int main(int argc, char **argv) {
     goal_plan_actions.clear_external_inspection = [&]() { inspection_runtime.clearActivePoint(); };
     goal_plan_actions.current_map_identity = current_map_identity;
     goal_plan_actions.publish_status = [&](const GoalPlanStatus &status) {
-      (void)goal_status_outbox.record(status);
+      if (status.origin == lingtu::nav::endpoint::GoalPlanOrigin::kInspection) {
+        return;
+      }
+      navigation_state.observe(status);
+      if (!dds.publish(lingtu::nav::endpoint::OutputEvent{
+                           lingtu::nav::endpoint::NavigationGoalStatusOutput{
+                               status.task_id, status.request_id, status.state, status.goal_epoch,
+                               status.reason}})
+               .published) {
+        frames.last_error = "goal_status_publish_failed";
+        nav_status.requestImmediate();
+      }
     };
     goal_plan_actions.inspection_active = [&]() { return inspection_executor.active(); };
     goal_plan_actions.inspection_leg_failed = [&](const std::string &reason, double now_s) {
@@ -737,13 +814,22 @@ int main(int argc, char **argv) {
       return decision;
     };
     goal_plan_actions.activate_path = [&](const GoalPlanPathActivation &activation) {
-      if (motion_stop_ptr) motion_stop_ptr->resetAfterMotionStart();
-      lingtu::nav::navigation::Route route{activation.path,
-          activation.tolerance ? std::optional<double>{activation.tolerance->position_m} : activation.acceptance_radius_m,
-          activation.tolerance ? std::optional<double>{activation.tolerance->yaw_rad} : std::nullopt,
+      lingtu::nav::navigation::Route route{
+          activation.path,
+          activation.tolerance ? std::optional<double>{activation.tolerance->position_m}
+                               : activation.acceptance_radius_m,
           activation.max_speed_mps};
+      const auto map_identity = activation.map_identity.value_or(cfg.map_identity);
+      if (!cfg.map_path.empty() && map_identity.content_epoch > 0 &&
+          activation.support_height_m && std::isfinite(*activation.support_height_m)) {
+        route.stairs = lingtu::nav::navigation::resolveStairSegments(
+            activation.path,
+            lingtu::nav::endpoint::readStairFlights(cfg.map_path, map_identity.content_epoch),
+            *activation.support_height_m);
+      }
+      std::fprintf(stderr, "nav_native: route stair_segments=%zu path_points=%zu\n",
+                   route.stairs.size(), activation.path.size());
       route.body = activation.body;
-      route.posePoints = activation.pose_points;
       route.supportHeightM = activation.support_height_m;
       route.supportHeightToleranceM = activation.support_height_tolerance_m;
       route.requestedGoal = activation.requested_goal;
@@ -762,7 +848,7 @@ int main(int argc, char **argv) {
       last_local = LocalDiagnostics{};
     };
     GoalPlanController goal_plan(std::move(global_planner), std::move(goal_plan_actions));
-    GoalReplanRuntimeCoordinator *goal_replan_runtime_ptr = nullptr;
+    GoalRuntime *goal_runtime_ptr = nullptr;
     auto sync_goal_plan_diagnostics = [&]() {
       const auto snapshot = goal_plan.snapshot();
       const auto &diagnostics = snapshot.diagnostics;
@@ -790,9 +876,8 @@ int main(int argc, char **argv) {
       if (clear_motion) {
         (void)inspection_executor.Pause(reason);
         hold(reason);
-        if (goal_replan_runtime_ptr != nullptr) {
-          (void)goal_replan_runtime_ptr->interrupt(GoalReplanRuntimeInterruption::kControlHold,
-                                                   steadySeconds());
+        if (goal_runtime_ptr != nullptr) {
+          (void)goal_runtime_ptr->interrupt(GoalInterrupt::kControlHold, steadySeconds());
         }
         sync_goal_plan_diagnostics();
       }
@@ -831,8 +916,24 @@ int main(int argc, char **argv) {
         cfg.sensor_offset_y_m,
         cfg.sensor_offset_z_m,
     };
-    inputs_config.check_obstacle = cfg.check_obstacle;
+    inputs_config.check_obstacle = true;
     inputs_config.max_obstacle_points = cfg.max_obstacle_points;
+    {
+      lingtu::nav::endpoint::LocalMapWorkerConfig local_map_cfg;
+      local_map_cfg.resolution_m = cfg.scan_planner.voxelResolution;
+      local_map_cfg.size_x = ::lingtu::settings::maps::maps::occupancy::size_x;
+      local_map_cfg.size_y = ::lingtu::settings::maps::maps::occupancy::size_y;
+      local_map_cfg.size_z = ::lingtu::settings::maps::maps::occupancy::size_z;
+      local_map_cfg.max_ray_range_m = ::lingtu::settings::maps::maps::occupancy::ray_m;
+      local_map_cfg.min_range_m = ::lingtu::settings::maps::maps::input::min_range_m;
+      local_map_cfg.inflation_radius_m = cfg.collision_cylinder_radius_m;
+      // Expanding obstacles into body-centre positions reverses vertical extents:
+      // [z_occ - clearance_above, z_occ + clearance_below].
+      local_map_cfg.inflate_z_min_m = -cfg.collision_clearance_above_m;
+      local_map_cfg.inflate_z_max_m = cfg.collision_clearance_below_m;
+      local_map_cfg.roll_slide_m = ::lingtu::settings::maps::maps::occupancy::slide_m;
+      inputs_config.local_map = local_map_cfg;
+    }
     if (cfg.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan) {
       inputs_config.support_height_m = cfg.octoplanner_options.support_height_m;
       inputs_config.support_tolerance_m = cfg.octoplanner_options.support_height_tolerance_m;
@@ -840,91 +941,10 @@ int main(int argc, char **argv) {
     InputProjector inputs(state, input_gate, pose_buffer, map_odom_buffer, std::move(live_obstacles),
                           std::move(inputs_config), std::move(inputs_actions));
 
-    StopConfirmationConfig stop_confirmation_config;
-    stop_confirmation_config.timeout = std::chrono::milliseconds(
-        static_cast<std::int64_t>(std::llround(cfg.stop_confirmation_timeout_s * 1000.0)));
-    stop_confirmation_config.evidence_policy =
-        cfg.control_mode == ControlMode::Autonomy
-            ? StopConfirmationEvidencePolicy::ZeroOutputAndOdometry
-            : StopConfirmationEvidencePolicy::ZeroOutputOnly;
-    state.motion_stop_evidence.configure(stop_confirmation_config);
-    auto publish_motion_stop_evidence_status_if_due = [&]() {
-      auto runtime_state =
-          lingtu::nav::endpoint::statusRuntimeStateFromEndpoint(state);
-      runtime_state.final_output.producer_boot_id = dds_status.producer_boot_id;
-      runtime_state.final_output.output_sequence = dds_status.final_output_sequence;
-      const TimingDiagnostics previous_timing =
-          current_timing != nullptr ? *current_timing : TimingDiagnostics{};
-      TimingDiagnostics status_timing;
-      return nav_status.publishIfDue(runtime_state, command_ingress.diagnostics(), previous_timing,
-                                     status_timing);
-    };
-    auto publish_motion_stop_evidence_status = [&]() {
-      nav_status.requestImmediate();
-      if (publish_motion_stop_evidence_status_if_due()) {
-        nav_status.flush();
-      }
-    };
-    auto poll_stop_confirmation = [&](std::uint64_t output_sequence,
-        std::optional<StopConfirmationEvidencePolicy> evidence_policy) {
-      auto confirmation_config = stop_confirmation_config;
-      confirmation_config.evidence_policy = evidence_policy.value_or(
-          stop_confirmation_config.evidence_policy);
-      if (!stop_confirmation || output_sequence != stop_confirmation_sequence ||
-          stop_confirmation_policy != confirmation_config.evidence_policy) {
-        const double zero_wall_s = static_cast<double>(last_zero_source_wall_ns) / 1e9;
-        state.motion_stop_evidence.configure(confirmation_config);
-        state.motion_stop_evidence.begin(output_sequence, zero_wall_s);
-        if (output_sequence != last_zero_output_sequence || last_zero_source_wall_ns == 0U) {
-          state.motion_stop_evidence.update(StopConfirmationState::TimedOut, {}, nowSeconds());
-          publish_motion_stop_evidence_status();
-          return StopConfirmationState::TimedOut;
-        }
-        stop_confirmation.emplace(last_zero_source_wall_ns, StopConfirmation::Clock::now(),
-                                  confirmation_config);
-        stop_confirmation_sequence = output_sequence;
-        stop_confirmation_policy = confirmation_config.evidence_policy;
-        stop_speed_monitor = OdometrySpeedMonitor(OdometrySpeedEvidence::PoseDerivedPlanar);
-        publish_motion_stop_evidence_status();
-      }
-      const auto confirmation_state = stop_confirmation->state();
-      state.motion_stop_evidence.update(confirmation_state, stop_confirmation->diagnostics(),
-                                       nowSeconds());
-      if (confirmation_state == StopConfirmationState::Pending) {
-        (void)publish_motion_stop_evidence_status_if_due();
-      } else {
-        publish_motion_stop_evidence_status();
-      }
-      return confirmation_state;
-    };
-    auto observe_stop_inputs = [&](const lingtu::nav::endpoint::SensorBatch &batch) {
-      if (!stop_confirmation || stop_confirmation->state() != StopConfirmationState::Pending) return;
-      // Count odometry from a later batch than the zero-output observation.
-      for (const auto &sample : batch.odometry) {
-        if (!sample.ok()) continue;
-        const auto &msg = sample.value;
-        const auto &position = msg.body.translation;
-        const auto &linear = msg.linear_velocity;
-        const double linear_speed = stop_speed_monitor.observe(
-            msg.header.stamp_s, msg.header.frame_id, position.x, position.y, position.z,
-            linear.x, linear.y, linear.z);
-        const auto &angular = msg.angular_velocity;
-        const double angular_speed = std::sqrt(angular.x * angular.x + angular.y * angular.y +
-                                              angular.z * angular.z);
-        stop_confirmation->observeQuietOdometry(msg.header.stamp_s, linear_speed, angular_speed);
-      }
-      if (batch.driver_control) {
-        const auto &driver = *batch.driver_control;
-        stop_confirmation->observeDriverState(driver.zero_output, driver.stamp_ns);
-      }
-    };
-
     MotionStopActions motion_stop_actions;
-    // Ordinary operator safety transitions remain owned by MotionStopBarrier.
-    // Inspection task pause/cancel uses the ticketed coordinator path below so
-    // a GoalPlan terminal cannot bypass exact status delivery.
-    motion_stop_actions.defer_goal_abort = [&](const std::string &reason) {
-      return goal_plan.deferAbort(reason);
+    motion_stop_actions.abort_goals = [&](const std::string &reason) {
+      goal_plan.abortAll(reason);
+      sync_goal_plan_diagnostics();
     };
     motion_stop_actions.hold = hold;
     motion_stop_actions.sync_goal_diagnostics = sync_goal_plan_diagnostics;
@@ -959,20 +979,10 @@ int main(int argc, char **argv) {
     };
     motion_stop_actions.clear_persisted_estop_latch = [&]() { return estop_latch_store.clear(); };
     motion_stop_actions.publish_zero = publish_zero_command;
-    motion_stop_actions.last_output_sequence = [&]() {
-      return dds_status.final_output_sequence;
-    };
-    motion_stop_actions.publish_sequenced_zero = publish_sequenced_zero_command;
-    motion_stop_actions.confirm_zero = [&](std::uint64_t output_sequence,
-        std::optional<StopConfirmationEvidencePolicy> evidence_policy) {
-      return poll_stop_confirmation(output_sequence, evidence_policy);
-    };
     motion_stop_actions.clear_global_path = [&]() { executor.clear(); };
-    MotionStopBarrier motion_stop(cfg.publish_cmd_vel, std::move(motion_stop_actions));
-    motion_stop_ptr = &motion_stop;
-    GoalTerminalStatusDelivery goal_terminal_delivery(goal_status_outbox);
-    GoalReplanRuntimeCoordinator goal_replan_runtime(
-        goal_plan, motion_stop, goal_terminal_delivery,
+    MotionStop motion_stop(cfg.publish_cmd_vel, std::move(motion_stop_actions));
+    GoalRuntime goal_runtime(
+        goal_plan, motion_stop,
         lingtu::nav::endpoint::GoalTerminalActions{
             [&](const std::string &reason) { frames.last_error = reason; nav_status.requestImmediate(); },
             [&](const std::string &reason) {
@@ -981,8 +991,10 @@ int main(int argc, char **argv) {
                 inspection_runtime.requestStatus();
               }
             },
-            sync_goal_plan_diagnostics});
-    goal_replan_runtime_ptr = &goal_replan_runtime;
+            sync_goal_plan_diagnostics,
+            [&]() { executor.resetRecovery(); }},
+        lingtu::nav::endpoint::NavFsmConfig{0.5, 0.5, 3});
+    goal_runtime_ptr = &goal_runtime;
     InspectionCommandActions inspection_command_actions;
     inspection_command_actions.route_source_available = [&]() {
       return inspection_store != nullptr;
@@ -1007,11 +1019,11 @@ int main(int argc, char **argv) {
     inspection_command_actions.stop_and_commit = [&](const std::string &reason,
                                                      InspectionCommandCommit commit) {
       const auto interruption = reason == "inspection_cancel_requested"
-                                    ? GoalReplanRuntimeInterruption::kInspectionCancel
-                                    : GoalReplanRuntimeInterruption::kInspectionPause;
-      const auto result = goal_replan_runtime.interruptRelated(
+                                    ? GoalInterrupt::kInspectionCancel
+                                    : GoalInterrupt::kInspectionPause;
+      const auto result = goal_runtime.interruptRelated(
           interruption, steadySeconds(), reason, std::move(commit));
-      return InspectionStopBarrierResult{result.accepted, result.reason, result.pending};
+      return InspectionStopResult{result.accepted, result.reason};
     };
     inspection_command_actions.publish_ack = [&](const InspectionCommandAck &ack) {
       return dds
@@ -1025,16 +1037,13 @@ int main(int argc, char **argv) {
     InspectionCommandCoordinator inspection_command_coordinator(
         inspection_executor, std::move(inspection_command_actions));
 
-    const auto execution_observation = [&](bool local_traversability) {
+    const auto execution_observation = [&]() {
       state.observed_body = observedBody(executor.activeBody(), state.map_body_transform);
       lingtu::nav::navigation::ExecutionObservation observation{
           state.frame_epoch,
           state.cloud_generation,
-          local_traversability ? state.local_traversability_generation
-                               : state.traversability_generation,
           state.last_odom_s,
           state.last_cloud_s,
-          local_traversability ? state.last_local_traversability_s : state.last_traversability_s,
           state.odom_linear_velocity_body,
           state.odom_yaw_rate,
           state.odom_velocity_valid,
@@ -1043,8 +1052,8 @@ int main(int argc, char **argv) {
       observation.collision = state.local_collision_map.view();
       observation.no_go_regions = state.no_go_regions;
       const double prediction_now = steadySeconds();
-      observation.predictions = lingtu::nav::endpoint::makePredictionView(state.predicted_obstacle_volumes,
-          state.prediction_source_receive_s, prediction_now, cfg.cloud_max_age_s);
+      observation.predictions = lingtu::nav::endpoint::makePredictionView(state.predicted_obstacles,
+          state.prediction_receive_s, prediction_now, cfg.cloud_max_age_s);
       if (cfg.use_simulation_clock && observation.predictions.expiresAtS > 0.0) {
         const double offset = inputs.executionTime(prediction_now) - prediction_now;
         observation.predictions.expiresAtS += offset;
@@ -1061,23 +1070,75 @@ int main(int argc, char **argv) {
       return observation;
     };
 
-    TeleopTickActions teleop_tick_actions;
+    std::optional<lingtu::nav::navigation::StairProfile> simulated_stair_profile;
+    std::optional<std::pair<std::string, lingtu::nav::navigation::StairProfile>>
+        last_profile_request;
+    std::optional<lingtu::nav::navigation::StairPhase> last_stair_phase;
+    const bool synthetic_simulation_profile =
+        cfg.use_simulation_clock && std::getenv("LINGTU_MUJOCO_SYNTHETIC_STAIRS_PROFILE") != nullptr;
+    const auto stair_profile_feedback = [&](double execution_s) {
+      lingtu::nav::navigation::StairProfileFeedback feedback;
+      const auto goal = goal_plan.snapshot();
+      const auto task_id = goal.active_task_id;
+      const double steady_now = steadySeconds();
+      const double wall_now = nowSeconds();
+      if (state.motion_profile) {
+        const auto &sample = *state.motion_profile;
+        feedback = lingtu::nav::endpoint::stairProfileFeedback(
+            lingtu::nav::endpoint::StairProfileState{
+                sample.stamp_s, state.motion_profile_receive_s, sample.task_id,
+                sample.requirement, sample.phase, sample.requested_profile,
+                sample.active_profile, sample.reason},
+            task_id.empty() ? sample.task_id : task_id, wall_now, steady_now, execution_s);
+      }
+      if (synthetic_simulation_profile && simulated_stair_profile) {
+        feedback.requirement = *simulated_stair_profile;
+        feedback.ready = true;
+        feedback.activeProfile = stairProfileName(*simulated_stair_profile);
+        feedback.stampS = execution_s;
+      }
+      return feedback;
+    };
+    const auto publish_stair_profile_request =
+        [&](const lingtu::nav::navigation::ExecutionOutput &output) {
+          if (!last_stair_phase || *last_stair_phase != output.stairs.phase) {
+            std::fprintf(stderr, "nav_native: stairs phase=%s reason=%s flight=%s\n",
+                         lingtu::nav::navigation::stairPhaseName(output.stairs.phase),
+                         output.stairs.reason.c_str(), output.stairs.flightId.c_str());
+            last_stair_phase = output.stairs.phase;
+          }
+          const auto request = output.stairs.request;
+          const auto goal = goal_plan.snapshot();
+          if (request != lingtu::nav::navigation::StairProfile::None &&
+              !goal.active_task_id.empty() &&
+              (!last_profile_request || last_profile_request->first != goal.active_task_id ||
+               last_profile_request->second != request)) {
+            const std::string requirement = stairProfileName(request);
+            if (!requirement.empty()) {
+              std::fprintf(stderr, "nav_native: stairs profile request task=%s requirement=%s\n",
+                           goal.active_task_id.c_str(), requirement.c_str());
+              (void)dds.publish(lingtu::nav::endpoint::OutputEvent{
+                  lingtu::nav::endpoint::MotionProfileRequestOutput{
+                      goal.active_task_id, requirement}});
+              last_profile_request = std::make_pair(goal.active_task_id, request);
+            }
+          }
+          if (output.stairs.phase == lingtu::nav::navigation::StairPhase::Ordinary &&
+              !executor.hasStairTransition()) {
+            last_profile_request.reset();
+          }
+        };
+
+    TeleopActions teleop_tick_actions;
     teleop_tick_actions.teleop_receive_age_s = teleop_receive_age_s;
     teleop_tick_actions.steady_now_s = steadySeconds;
-    teleop_tick_actions.read_plan = read_plan;
     teleop_tick_actions.tick_teleop_intent =
-        [&](const nav_kernel::Pose &pose, const nav_kernel::Twist &intent, const float *obstacles,
-            int obstacle_count, double now_s,
-            lingtu::nav::navigation::TraversabilityGridView traversability) {
+        [&](const nav_kernel::Pose &pose, const nav_kernel::Twist &intent, double now_s) {
           lingtu::nav::navigation::ExecutionInput input;
           input.mode = lingtu::nav::navigation::ExecutionMode::MotionIntent;
           input.mapBody = pose;
-          input.odomBody = pose;
-          input.obstacleXyzhMap = obstacles;
-          input.obstacleCount = obstacle_count;
           input.timestampS = inputs.executionTime(now_s);
-          input.traversability = traversability;
-          input.observation = execution_observation(false);
+          input.observation = execution_observation();
           input.motionIntent = intent;
           return executor.tick(input);
         };
@@ -1085,71 +1146,50 @@ int main(int argc, char **argv) {
       executor.pauseLinearMotion();
       last_local.tracking.executionFrozen = last_local.tracking.active;
     };
-    teleop_tick_actions.replan_motion = [&]() {
-      executor.replanTeleop();
-      last_local.tracking = {};
-    };
     teleop_tick_actions.stop_linear_motion = [&]() {
       executor.stopLinearMotion();
       last_local.tracking = {};
     };
-    TeleopTickController teleop_tick(std::move(teleop_tick_actions), final_control);
+    TeleopTick teleop_tick(std::move(teleop_tick_actions), final_control);
 
-    AutonomyTickActions autonomy_tick_actions;
+    AutonomyActions autonomy_tick_actions;
     autonomy_tick_actions.steady_now_s = steadySeconds;
-    autonomy_tick_actions.current_map_identity = current_map_identity;
-    autonomy_tick_actions.read_plan = read_plan;
     autonomy_tick_actions.tick_autonomy =
-        [&](const nav_kernel::Pose &pose, const float *obstacles, int obstacle_count, double now_s,
-            lingtu::nav::navigation::TraversabilityGridView traversability) {
-          const auto local_traversability = state.local_traversability_grid.view();
-          const double local_traversability_max_age_s =
-              cfg.traversability_max_age_s > 0.0
-                  ? std::min(cfg.traversability_max_age_s, kLocalTraversabilityMaxAgeS)
-                  : kLocalTraversabilityMaxAgeS;
-          const bool local_traversability_fresh =
-              local_traversability.valid() && state.last_local_traversability_receive_s > 0.0 &&
-              now_s - state.last_local_traversability_receive_s <= local_traversability_max_age_s;
-          const bool use_odom_local_planning =
-              traversability.valid() && local_traversability_fresh && state.odom_requires_tf &&
-              state.odom_body && state.map_odom_tf && state.map_odom_tf->valid;
-          const auto observation = execution_observation(use_odom_local_planning);
-          if (use_odom_local_planning) {
-            const lingtu::nav::navigation::MapFromOdomTransform map_from_odom{
-                state.map_odom_tf->translation,
-                state.map_odom_tf->yaw,
-            };
-            return executor.tick(lingtu::nav::navigation::ExecutionInput{
-                lingtu::nav::navigation::ExecutionMode::Route,
-                pose,
-                *state.odom_body,
-                map_from_odom,
-                obstacles,
-                obstacle_count,
-                inputs.executionTime(now_s),
-                local_traversability,
-                observation,
-                {}});
-          }
-          return executor.tick(lingtu::nav::navigation::ExecutionInput{
+        [&](const nav_kernel::Pose &pose, double now_s) {
+          const double execution_s = inputs.executionTime(now_s);
+          auto output = executor.tick(lingtu::nav::navigation::ExecutionInput{
               lingtu::nav::navigation::ExecutionMode::Route,
               pose,
-              pose,
+              execution_s,
+              execution_observation(),
               {},
-              obstacles,
-              obstacle_count,
-              inputs.executionTime(now_s),
-              traversability,
-              observation,
-              {}});
+              stair_profile_feedback(execution_s)});
+          if (synthetic_simulation_profile &&
+              output.stairs.request != lingtu::nav::navigation::StairProfile::None) {
+            simulated_stair_profile = output.stairs.request;
+          } else if (synthetic_simulation_profile &&
+                     output.stairs.phase == lingtu::nav::navigation::StairPhase::Ordinary &&
+                     !executor.hasStairTransition()) {
+            simulated_stair_profile.reset();
+          }
+          publish_stair_profile_request(output);
+          return output;
         };
-    autonomy_tick_actions.report_final_motion_blocked = [&](bool blocked, double) {
-      executor.reportFinalMotionBlocked(blocked);
-    };
     autonomy_tick_actions.pause_linear_motion = [&]() { executor.pauseLinearMotion(); };
-    AutonomyTickController autonomy_tick(std::move(autonomy_tick_actions), final_control);
+    autonomy_tick_actions.tick_recovery =
+        [&](const nav_kernel::Pose &pose, double now_s) {
+          const double execution_s = inputs.executionTime(now_s);
+          return executor.tick(lingtu::nav::navigation::ExecutionInput{
+              lingtu::nav::navigation::ExecutionMode::Recovery,
+              pose,
+              execution_s,
+              execution_observation(),
+              {},
+              stair_profile_feedback(execution_s)});
+        };
+    AutonomyTick autonomy_tick(std::move(autonomy_tick_actions), final_control);
 
-    EndpointLoopContext loop_ctx{
+    LoopContext loop_ctx{
         cfg,
         safety_config,
         operator_motion_interface_enabled,
@@ -1164,10 +1204,8 @@ int main(int argc, char **argv) {
         inputs,
         plan_preview,
         goal_plan,
-        goal_replan_runtime,
+        goal_runtime,
         motion_stop,
-        goal_status_outbox,
-        goal_terminal_delivery,
         inspection_runtime,
         inspection_command_coordinator,
 
@@ -1186,19 +1224,105 @@ int main(int argc, char **argv) {
         &semantic_view_query,
     };
     loop_ctx.hold = hold;
-    loop_ctx.observe_stop_inputs = observe_stop_inputs;
-    loop_ctx.apply_planner = [&](lingtu::nav::endpoint::PreparedPlanner &prepared) {
-      std::swap(executor, prepared.executor);
-      cfg = std::move(prepared.config);
+    loop_ctx.configure_mode =
+        [&](const lingtu::nav::endpoint::CommandPayload &payload) -> std::pair<bool, std::string> {
+      ControlMode next_mode = cfg.control_mode;
+      const auto requested_mode = static_cast<NavigationControlState>(payload.control_mode);
+      if (requested_mode == NavigationControlState::kAutonomy) {
+        next_mode = ControlMode::Autonomy;
+      } else if (requested_mode == NavigationControlState::kTeleop) {
+        next_mode = ControlMode::Teleop;
+      } else if (requested_mode == NavigationControlState::kTeleopAvoid) {
+        next_mode = ControlMode::TeleopAvoid;
+      } else {
+        return {false, "invalid_control_mode"};
+      }
+      bool next_teleop_local_planner = payload.teleop_local_planner;
+      if (next_mode == ControlMode::Teleop && next_teleop_local_planner) {
+        return {false, "teleop_mode_forbids_local_planner"};
+      }
+      if (next_mode == ControlMode::TeleopAvoid) {
+        next_teleop_local_planner = true;
+      }
+      lingtu::nav::plan::MapIdentity next_identity;
+      std::shared_ptr<const std::vector<lingtu::maps::NoGoRegion>> next_no_go;
+      std::shared_ptr<octoplanner3d::runtime::PlannerSession> next_planner;
+      bool reuse_prepared_map = false;
+      if (!payload.map_path.empty()) {
+        if (payload.map_id.empty() || payload.map_content_epoch <= 0) {
+          return {false, "invalid_map_identity"};
+        }
+        next_identity.map_id = payload.map_id;
+        next_identity.content_epoch = payload.map_content_epoch;
+        next_identity.frame_id = payload.map_frame.empty() ? "map" : payload.map_frame;
+        if (payload.map_path == cfg.map_path &&
+            lingtu::nav::plan::sameMapIdentity(next_identity, cfg.map_identity) &&
+            next_identity.frame_id == cfg.map_identity.frame_id) {
+          std::lock_guard<std::mutex> lock(*planner_lock);
+          if (*octomap_planner_slot != nullptr) {
+            reuse_prepared_map = true;
+          }
+        }
+        if (!reuse_prepared_map) {
+          ActiveOctomapGate probe_gate(next_identity);
+          auto preflight = probe_gate.prepare(payload.map_path);
+          if (!preflight.ok()) {
+            return {false, "map_preflight_failed:" + preflight.reason};
+          }
+          next_no_go = preflight.artifact->noGoRegions();
+          const auto next_cache =
+              std::filesystem::weakly_canonical(payload.map_path).parent_path() / ".nav";
+          next_planner = std::make_shared<octoplanner3d::runtime::PlannerSession>(next_cache);
+          try {
+            next_planner->prepare(preflight.artifact->loadPath(), preflight.artifact->identity(),
+                                  cfg.octoplanner_options);
+          } catch (const std::exception &exc) {
+            return {false, std::string("map_prepare_failed:") + exc.what()};
+          }
+        }
+      } else {
+        next_planner =
+            std::make_shared<octoplanner3d::runtime::PlannerSession>(std::filesystem::path{});
+      }
+      if (!reuse_prepared_map) {
+        std::lock_guard<std::mutex> lock(*planner_lock);
+        active_octomap_gate->reconfigure(next_identity);
+        *active_map_path = payload.map_path;
+        *octomap_planner_slot = std::move(next_planner);
+      }
+      cfg.control_mode = next_mode;
+      cfg.teleop_local_planner = next_teleop_local_planner;
+      cfg.check_obstacle = next_mode != ControlMode::Teleop;
+      cfg.map_path = payload.map_path;
+      cfg.map_identity = next_identity;
+      if (!payload.profile_name.empty()) {
+        cfg.product = payload.profile_name;
+      }
+      if (!reuse_prepared_map) {
+        state.no_go_regions = std::move(next_no_go);
+      }
+      plan_config.check_obstacle = cfg.check_obstacle;
       safety_config = commandSafetyConfig(cfg);
-      input_gate = InputGate(inputGateConfig(cfg));
-      plan_config.use_terrain_cloud = false;
-      plan_config.use_traversability = false;
-      inputs.setSupportHeight(cfg.octoplanner_options.support_height_m,
-                              cfg.octoplanner_options.support_height_tolerance_m);
-      nav_status.configure(buildStatusWriterConfig(cfg, inputGateConfig(cfg)));
+      const InputGateConfig next_gate_cfg = inputGateConfig(cfg);
+      input_gate.configure(next_gate_cfg);
+      inputs.setUseSimulationClock(cfg.use_simulation_clock &&
+                                   cfg.control_mode != ControlMode::Teleop);
+      navigation_state.setControlMode(navigationControlState(cfg.control_mode),
+                                      cfg.teleop_local_planner);
+      nav_status.configure(buildStatusWriterConfig(cfg, next_gate_cfg));
+      semantic_view_query.setMapPath(cfg.map_path);
+      std::fprintf(stderr, "navd: configured mode=%s teleop_local_planner=%d map=%s\n",
+                   controlModeName(cfg.control_mode), cfg.teleop_local_planner ? 1 : 0,
+                   cfg.map_path.empty() ? "(none)" : cfg.map_path.c_str());
+      return {true, "mode_configured"};
     };
-    return runEndpointLoop(loop_ctx, g_running);
+    MapPrewarmWorker map_prewarm_worker(cfg.octoplanner_options);
+    loop_ctx.prewarm_map = [&](const lingtu::nav::endpoint::CommandPayload &payload) {
+      return map_prewarm_worker.enqueue(payload);
+    };
+    const int exit_code = runLoop(loop_ctx, g_running);
+    map_prewarm_worker.stop();
+    return exit_code;
   } catch (const std::exception &exc) {
     std::fprintf(stderr, "navd failed: %s\n", exc.what());
     return 1;

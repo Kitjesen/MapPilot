@@ -1,10 +1,12 @@
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
-#include <future>
+#include <fstream>
 #include <iostream>
 #include <limits>
-#include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -34,9 +36,6 @@ using lingtu::nav::endpoint::StatusMotionLayerSample;
 using lingtu::nav::endpoint::StatusPlannerSample;
 using lingtu::nav::endpoint::StatusRuntimeState;
 using lingtu::nav::endpoint::StatusWriterConfig;
-using lingtu::nav::endpoint::StopConfirmationConfig;
-using lingtu::nav::endpoint::StopConfirmationDiagnostics;
-using lingtu::nav::endpoint::StopConfirmationState;
 using lingtu::nav::endpoint::TeleopDiagnostics;
 using lingtu::nav::endpoint::TimingDiagnostics;
 using lingtu::nav::endpoint::TraversabilityGrid;
@@ -53,13 +52,27 @@ bool contains(const std::string &value, const std::string &expected) {
 }
 
 struct Fixture {
+  static std::filesystem::path makeTempFile() {
+    static std::atomic<int> counter{0};
+    const int id = counter.fetch_add(1, std::memory_order_relaxed);
+    return std::filesystem::temp_directory_path() /
+           ("lingtu_test_nav_status_" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+            "_" + std::to_string(id) + ".json");
+  }
+
+  std::filesystem::path temp_file{makeTempFile()};
   double steady_s{10.0};
   double wall_s{1234.5};
   double sampled_wall_s{-1.0};
   int planner_calls{0};
   int motion_calls{0};
   int log_calls{0};
-  std::vector<std::string> writes;
+
+  ~Fixture() {
+    std::error_code ec;
+    std::filesystem::remove(temp_file, ec);
+  }
 
   InputGateState input_gate;
   CloudSyncDiagnostics cloud_sync;
@@ -93,11 +106,6 @@ struct Fixture {
     input_gate.driver_control_fresh = true;
     input_gate.driver_control_reason = "ready";
     local.cmd_vel.vx = 0.31;
-    local.recovery_state = 2;
-    local.recovery_action = 1;
-    local.recovery_candidate_count = 7;
-    local.recovery_verified = true;
-    local.recovery_reason = "recovery_translation_active";
     teleop.manual_mode = true;
     teleop.output.vx = 0.77;
     motion_stats.dynamic_cells = 6;
@@ -181,7 +189,9 @@ struct Fixture {
     commands.ack_publish_failed = 1;
   }
 
-  StatusWriterConfig config(std::string path = "ignored.json") const {
+  StatusWriterConfig config() const { return config(temp_file.string()); }
+
+  StatusWriterConfig config(std::string path) const {
     StatusWriterConfig result;
     result.status_file = std::move(path);
     result.control_mode = "autonomy";
@@ -216,49 +226,31 @@ struct Fixture {
     return result;
   }
 
-  auto sink() {
-    return [this](const std::filesystem::path &, const std::string &snapshot) {
-      writes.push_back(snapshot);
-      return true;
-    };
+  std::string readSnapshot() const {
+    std::ifstream in(temp_file);
+    require(in.good(), "status snapshot file must exist");
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
   }
 };
 
 void testQueuedSnapshotOwnsCollisionBytesAfterInputChanges() {
   Fixture fixture;
-  std::promise<void> sink_started;
-  std::promise<void> release_sink;
-  auto started = sink_started.get_future();
-  auto released = release_sink.get_future();
-  NavStatusPublisher publisher(fixture.config(), 2.0, fixture.actions(),
-      [&](const std::filesystem::path &, const std::string &snapshot) {
-        if (fixture.writes.empty()) {
-          sink_started.set_value();
-          released.wait();
-        }
-        fixture.writes.push_back(snapshot);
-        return true;
-      });
+  NavStatusPublisher publisher(fixture.config(), 2.0, fixture.actions());
   TimingDiagnostics previous, current;
   publisher.requestImmediate();
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "first snapshot must reach the writer");
-  require(started.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
-          "snapshot writer must start before queuing its replacement");
-  publisher.requestImmediate();
-  require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "second snapshot must queue while the writer is busy");
+          "snapshot must submit to the writer");
   fixture.collision_bitmap.clear();
-  release_sink.set_value();
   publisher.flush();
-  require(fixture.writes.size() == 2U, "both snapshots must finish");
-  require(contains(fixture.writes.back(), "\"occupied_points_returned\": 1"),
+  require(contains(fixture.readSnapshot(), "\"occupied_points_returned\": 1"),
           "queued sampling must retain the captured collision bitmap");
 }
 
 void testCadenceImmediateDisabledAndEmptyFileLog() {
   Fixture fixture;
-  NavStatusPublisher publisher(fixture.config(), 2.0, fixture.actions(), fixture.sink());
+  NavStatusPublisher publisher(fixture.config(), 2.0, fixture.actions());
   TimingDiagnostics previous;
   TimingDiagnostics current;
 
@@ -272,7 +264,7 @@ void testCadenceImmediateDisabledAndEmptyFileLog() {
   require(fixture.motion_calls == 1, "due publish must sample motion once");
   require(std::abs(fixture.sampled_wall_s - fixture.wall_s) < 1e-9,
           "motion clusters must use the wall-clock status stamp");
-  require(fixture.writes.size() == 1, "due publish must submit one snapshot");
+  require(std::filesystem::exists(fixture.temp_file), "due publish must submit one snapshot");
 
   require(!publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "deadline must be scheduled before status work");
@@ -282,39 +274,37 @@ void testCadenceImmediateDisabledAndEmptyFileLog() {
   publisher.flush();
 
   Fixture disabled;
-  NavStatusPublisher disabled_publisher(disabled.config(), 0.0, disabled.actions(),
-                                        disabled.sink());
+  NavStatusPublisher disabled_publisher(disabled.config(), 0.0, disabled.actions());
   disabled_publisher.requestImmediate();
   require(!disabled_publisher.publishIfDue(disabled.state, disabled.commands, previous, current),
           "non-positive intervals must remain disabled");
   require(disabled.planner_calls == 0, "disabled publisher must do no work");
 
   Fixture log_only;
-  NavStatusPublisher log_only_publisher(log_only.config(""), 1.0, log_only.actions(),
-                                        log_only.sink());
+  NavStatusPublisher log_only_publisher(log_only.config(""), 1.0, log_only.actions());
   log_only.steady_s = 11.0;
   require(log_only_publisher.publishIfDue(log_only.state, log_only.commands, previous, current),
           "empty status file must not disable periodic status");
   log_only_publisher.flush();
   require(log_only.log_calls == 1, "empty status file must still emit the log");
-  require(log_only.writes.empty(), "empty status file must skip snapshot I/O");
+  require(!std::filesystem::exists(log_only.temp_file), "empty status file must skip snapshot I/O");
 }
 
 void testMissingCloudPoseSerializesUnavailableGap() {
   Fixture fixture;
   fixture.cloud_sync.last_pose_gap_s = std::numeric_limits<double>::infinity();
-  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions(), fixture.sink());
+  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions());
   TimingDiagnostics timing;
   publisher.requestImmediate();
   publisher.publishIfDue(fixture.state, fixture.commands, timing, timing);
   publisher.flush();
-  require(contains(fixture.writes.back(), "\"last_pose_gap_s\": -1.000000"),
+  require(contains(fixture.readSnapshot(), "\"last_pose_gap_s\": -1.000000"),
           "an empty pose buffer must produce valid JSON with an unavailable gap");
   fixture.cloud_sync.last_pose_gap_s = 0.125;
   publisher.requestImmediate();
   publisher.publishIfDue(fixture.state, fixture.commands, timing, timing);
   publisher.flush();
-  require(contains(fixture.writes.back(), "\"last_pose_gap_s\": 0.125000"),
+  require(contains(fixture.readSnapshot(), "\"last_pose_gap_s\": 0.125000"),
           "a finite pose gap must retain its measured value");
 }
 
@@ -322,7 +312,7 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
   Fixture fixture;
   auto config = fixture.config();
   config.publish_cmd_vel = true;
-  NavStatusPublisher publisher(config, 10.0, fixture.actions(), fixture.sink());
+  NavStatusPublisher publisher(config, 10.0, fixture.actions());
   TimingDiagnostics previous;
   previous.loop_ms = 12.5;
   previous.obstacle_merge_ms = 4.5;
@@ -336,7 +326,7 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "immediate autonomy snapshot must publish");
   publisher.flush();
-  const std::string autonomy = fixture.writes.back();
+  const std::string autonomy = fixture.readSnapshot();
   require(contains(autonomy, "\"product_session_id\": \"product-session-test\""),
           "status must expose the Product session identity");
   require(contains(autonomy, "\"owner\": \"scan_local_collision\"") &&
@@ -392,13 +382,6 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
           "autonomy final velocity must use local output");
   require(contains(autonomy, "\"manual_mode\": true"),
           "status must expose whether the active teleop sample requested manual escape");
-  require(contains(autonomy, "\"recovery_state\": 2") &&
-              contains(autonomy, "\"recovery_action\": 1") &&
-              contains(autonomy, "\"recovery_candidate_count\": 7") &&
-              contains(autonomy, "\"recovery_verified\": true") &&
-              contains(autonomy, "\"recovery_reason\": \"recovery_translation_active\"") &&
-              !contains(autonomy, "\"recovery_exhausted\""),
-          "last_local must expose the boundary-departure decision");
   require(contains(autonomy, "\"final_output\": {\"published\": true") &&
               contains(autonomy, "\"producer_boot_id\": \"endpoint-a:boot\"") &&
               contains(autonomy, "\"output_sequence\": 17"),
@@ -475,9 +458,10 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
     require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
             "performance diagnostic snapshot must publish");
     publisher.flush();
-    require(!contains(fixture.writes.back(), "\"control_loop_hold\"") &&
-                contains(fixture.writes.back(), "\"resume_required\": false") &&
-                contains(fixture.writes.back(), "\"navigation_ready\": true"),
+    const std::string perf_snapshot = fixture.readSnapshot();
+    require(!contains(perf_snapshot, "\"control_loop_hold\"") &&
+                contains(perf_snapshot, "\"resume_required\": false") &&
+                contains(perf_snapshot, "\"navigation_ready\": true"),
             "performance diagnostics must not block motion admission");
   }
   fixture.state.path_active = false;
@@ -487,7 +471,7 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "stale driver ACK snapshot must publish");
   publisher.flush();
-  require(contains(fixture.writes.back(), "\"fresh\": false"),
+  require(contains(fixture.readSnapshot(), "\"fresh\": false"),
           "an over-age driver sample must not acknowledge the final output");
 
   fixture.input_gate.driver_control_age_s = 0.1;
@@ -498,7 +482,7 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "stale input-gate reason snapshot must publish");
   publisher.flush();
-  require(contains(fixture.writes.back(), "\"fresh\": true"),
+  require(contains(fixture.readSnapshot(), "\"fresh\": true"),
           "status must copy freshness without confusing a current fault with stale data");
 
   fixture.input_gate.reason = "ready";
@@ -509,7 +493,7 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "fault hold snapshot must publish");
   publisher.flush();
-  const auto fault = fixture.writes.back();
+  const auto fault = fixture.readSnapshot();
   require(contains(fault, "\"operator_takeover_latched\": false") &&
               contains(fault, "\"active_cmd_source\": \"none\"") &&
               contains(fault, "\"hold_reason\": \"stop_confirmation_timeout_stop_remains_latched\"") &&
@@ -525,7 +509,7 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "manual-hold snapshot must publish");
   publisher.flush();
-  const std::string manual_hold = fixture.writes.back();
+  const std::string manual_hold = fixture.readSnapshot();
   require(contains(manual_hold, "\"active_cmd_source\": \"manual_hold\"") &&
               contains(manual_hold, "\"resume_required\": true"),
           "stale takeover must select manual_hold source");
@@ -537,7 +521,7 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "fresh teleop snapshot must publish");
   publisher.flush();
-  require(contains(fixture.writes.back(), "\"active_cmd_source\": \"teleop\""),
+  require(contains(fixture.readSnapshot(), "\"active_cmd_source\": \"teleop\""),
           "fresh takeover request must select teleop source");
 
   fixture.state.estop_latched = true;
@@ -546,7 +530,7 @@ void testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "estop snapshot must publish");
   publisher.flush();
-  const std::string estop = fixture.writes.back();
+  const std::string estop = fixture.readSnapshot();
   require(contains(estop, "\"active_cmd_source\": \"estop\""),
           "estop must have highest source precedence");
   require(contains(estop, "\"final_cmd_vel\": {\"vx\": 0.000000"),
@@ -566,16 +550,17 @@ void testTrackingSnapshotPreservesProgressAndErrors() {
   fixture.local.tracking.executionFrozen = true;
   fixture.local.tracking.finished = false;
   fixture.local.tracking.speedLimitMps = 0.35;
-  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions(), fixture.sink());
+  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions());
   TimingDiagnostics previous;
   TimingDiagnostics current;
   publisher.requestImmediate();
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "tracking status snapshot must publish");
   publisher.flush();
-  require(contains(fixture.writes.back(), "\"prediction_count\": 2"),
+  const std::string active_tracking = fixture.readSnapshot();
+  require(contains(active_tracking, "\"prediction_count\": 2"),
           "prediction decisions must survive asynchronous status publication");
-  require(contains(fixture.writes.back(),
+  require(contains(active_tracking,
                    "\"tracking\": {\"active\": true, \"trajectory_id\": 47, "
                    "\"execution_time_s\": 1.250000, \"duration_s\": 4.500000, "
                    "\"position_error_m\": 0.120000, \"heading_error_rad\": -0.200000, "
@@ -588,7 +573,7 @@ void testTrackingSnapshotPreservesProgressAndErrors() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "inactive tracking status snapshot must publish");
   publisher.flush();
-  require(contains(fixture.writes.back(),
+  require(contains(fixture.readSnapshot(),
                    "\"tracking\": {\"active\": false, \"trajectory_id\": 0, "
                    "\"execution_time_s\": 0.000000, \"duration_s\": 0.000000"),
           "inactive tracking must not retain the previous trajectory's progress");
@@ -599,7 +584,7 @@ void testOperatorMotionReadinessDeclarationFollowsProductMode() {
   StatusWriterConfig config = fixture.config();
   config.control_mode = "autonomy";
   config.allow_teleop_takeover = true;
-  NavStatusPublisher publisher(std::move(config), 10.0, fixture.actions(), fixture.sink());
+  NavStatusPublisher publisher(std::move(config), 10.0, fixture.actions());
   TimingDiagnostics previous;
   TimingDiagnostics current;
 
@@ -607,7 +592,7 @@ void testOperatorMotionReadinessDeclarationFollowsProductMode() {
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "takeover-enabled status snapshot must publish");
   publisher.flush();
-  const std::string status = fixture.writes.back();
+  const std::string status = fixture.readSnapshot();
   require(contains(status, "\"operator_motion\": {\"schema_version\": 1") &&
               contains(status, "\"interface_enabled\": true") &&
               contains(status, "\"control_mode\": \"autonomy\"") &&
@@ -617,23 +602,11 @@ void testOperatorMotionReadinessDeclarationFollowsProductMode() {
 
 void testConfirmedMotionStopEvidenceIsPublished() {
   Fixture fixture;
-  StopConfirmationConfig config;
-  config.linear_speed_threshold_mps = 0.03;
-  config.angular_speed_threshold_radps = 0.08;
-  config.quiet_odometry_samples = 3U;
-  MotionStopEvidenceTracker evidence(config);
-  evidence.begin(23U, 1234.0);
-  StopConfirmationDiagnostics diagnostics;
-  diagnostics.driver_state_observed = true;
-  diagnostics.driver_zero_output = true;
-  diagnostics.quiet_odometry_samples = 3U;
-  diagnostics.required_quiet_odometry_samples = 3U;
-  diagnostics.last_linear_speed_mps = 0.012;
-  diagnostics.last_angular_speed_radps = 0.034;
-  evidence.update(StopConfirmationState::Confirmed, diagnostics, 1235.0);
+  MotionStopEvidenceTracker evidence;
+  evidence.confirmStop(23U, 1235.0);
   fixture.state.motion_stop_evidence = evidence.snapshot();
 
-  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions(), fixture.sink());
+  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions());
   TimingDiagnostics previous;
   TimingDiagnostics current;
   publisher.requestImmediate();
@@ -641,181 +614,39 @@ void testConfirmedMotionStopEvidenceIsPublished() {
           "confirmed stop-evidence snapshot must publish");
   publisher.flush();
 
-  const std::string &status = fixture.writes.back();
+  const std::string status = fixture.readSnapshot();
   require(contains(status,
                    "\"motion_stop_evidence\": {\"state\": \"CONFIRMED\", "
-                   "\"reason\": \"stop_confirmed\", \"output_sequence\": 23, "
+                   "\"reason\": \"zero_output_confirmed\", \"output_sequence\": 23, "
                    "\"updated_at_s\": 1235.000000, "
                    "\"confirmation_state\": \"confirmed\", "
                    "\"driver_state_observed\": true, \"driver_zero_output\": true, "
-                   "\"quiet_odometry_samples\": 3, "
-                   "\"required_quiet_odometry_samples\": 3, "
-                   "\"last_linear_speed_mps\": 0.012000, "
-                   "\"last_angular_speed_radps\": 0.034000, "
-                   "\"linear_speed_threshold_mps\": 0.030000, "
-                   "\"angular_speed_threshold_radps\": 0.080000}"),
-          "confirmed stop evidence must identify the zero-output state and quiet-odometry proof");
-}
-
-void testAckOnlyConfirmationDoesNotClaimOdometryStopEvidence() {
-  StopConfirmationConfig config;
-  config.evidence_policy = lingtu::nav::endpoint::StopConfirmationEvidencePolicy::ZeroOutputOnly;
-  MotionStopEvidenceTracker evidence(config);
-  evidence.begin(23U, 1234.0);
-  StopConfirmationDiagnostics diagnostics;
-  diagnostics.driver_state_observed = diagnostics.driver_zero_output = true;
-  diagnostics.quiet_odometry_required = false;
-  evidence.update(StopConfirmationState::Confirmed, diagnostics, 1235.0);
-  const auto &snapshot = evidence.snapshot();
-  require(snapshot.state == "CONFIRMED" && snapshot.reason == "zero_output_confirmed" &&
-              snapshot.required_quiet_odometry_samples == 0U &&
-              snapshot.quiet_odometry_samples == 0U,
-          "ACK-only confirmation must distinguish command acceptance from physical stop proof");
-}
-
-void testPendingMotionStopEvidenceIsPublished() {
-  Fixture fixture;
-  StopConfirmationConfig config;
-  config.linear_speed_threshold_mps = 0.04;
-  config.angular_speed_threshold_radps = 0.09;
-  config.quiet_odometry_samples = 4U;
-  MotionStopEvidenceTracker evidence(config);
-  evidence.begin(22U, 1234.25);
-  fixture.state.motion_stop_evidence = evidence.snapshot();
-
-  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions(), fixture.sink());
-  TimingDiagnostics previous;
-  TimingDiagnostics current;
-  publisher.requestImmediate();
-  require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "pending stop-evidence snapshot must publish");
-  publisher.flush();
-  require(contains(fixture.writes.back(),
-                   "\"motion_stop_evidence\": {\"state\": \"PENDING\", "
-                   "\"reason\": \"awaiting_stop_confirmation\", "
-                   "\"output_sequence\": 22, \"updated_at_s\": 1234.250000, "
-                   "\"confirmation_state\": \"pending\", "
-                   "\"driver_state_observed\": false, \"driver_zero_output\": false, "
                    "\"quiet_odometry_samples\": 0, "
-                   "\"required_quiet_odometry_samples\": 4, "
+                   "\"required_quiet_odometry_samples\": 0, "
                    "\"last_linear_speed_mps\": null, "
                    "\"last_angular_speed_radps\": null, "
-                   "\"linear_speed_threshold_mps\": 0.040000, "
-                   "\"angular_speed_threshold_radps\": 0.090000}"),
-          "pending stop evidence must identify the sequenced zero and active thresholds");
-}
-
-void testPendingMotionStopEvidenceRefreshesAtStatusCadence() {
-  Fixture fixture;
-  StopConfirmationConfig config;
-  config.quiet_odometry_samples = 3U;
-  MotionStopEvidenceTracker evidence(config);
-  evidence.begin(24U, 1234.0);
-  fixture.state.motion_stop_evidence = evidence.snapshot();
-
-  NavStatusPublisher publisher(fixture.config(), 0.2, fixture.actions(), fixture.sink());
-  TimingDiagnostics previous;
-  TimingDiagnostics current;
-  publisher.requestImmediate();
-  require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "pending stop-evidence entry must publish immediately");
-  publisher.flush();
-
-  StopConfirmationDiagnostics diagnostics;
-  diagnostics.driver_state_observed = true;
-  diagnostics.driver_zero_output = true;
-  diagnostics.quiet_odometry_samples = 2U;
-  diagnostics.required_quiet_odometry_samples = 3U;
-  diagnostics.last_linear_speed_mps = 0.01;
-  diagnostics.last_angular_speed_radps = 0.02;
-  evidence.update(StopConfirmationState::Pending, diagnostics, 1234.15);
-  fixture.state.motion_stop_evidence = evidence.snapshot();
-
-  fixture.steady_s = 10.19;
-  require(!publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "pending progress must preserve the normal status cadence");
-  fixture.steady_s = 10.2;
-  require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "pending progress must refresh at the field status cadence");
-  publisher.flush();
-
-  require(fixture.writes.size() == 2U,
-          "pending refresh must add exactly one cadence-limited snapshot");
-  require(contains(fixture.writes.back(),
-                   "\"motion_stop_evidence\": {\"state\": \"PENDING\", ") &&
-              contains(fixture.writes.back(), "\"driver_state_observed\": true") &&
-              contains(fixture.writes.back(), "\"quiet_odometry_samples\": 2"),
-          "pending refresh must expose current driver state and quiet-odometry progress");
-}
-
-void testFailedMotionStopEvidenceKeepsExactFailure() {
-  Fixture fixture;
-  StopConfirmationConfig config;
-  config.quiet_odometry_samples = 2U;
-  MotionStopEvidenceTracker evidence(config);
-  StopConfirmationDiagnostics diagnostics;
-  diagnostics.driver_state_observed = true;
-  diagnostics.driver_zero_output = false;
-  diagnostics.required_quiet_odometry_samples = 2U;
-
-  evidence.begin(31U, 2000.0);
-  evidence.update(StopConfirmationState::TimedOut, diagnostics, 2000.1);
-  fixture.state.motion_stop_evidence = evidence.snapshot();
-  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions(), fixture.sink());
-  TimingDiagnostics previous;
-  TimingDiagnostics current;
-  publisher.requestImmediate();
-  require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "driver-rejected stop-evidence snapshot must publish");
-  publisher.flush();
-  require(contains(fixture.writes.back(),
-                   "\"motion_stop_evidence\": {\"state\": \"FAILED\", "
-                   "\"reason\": \"timed_out\", \"output_sequence\": 31") &&
-              contains(fixture.writes.back(),
-                       "\"confirmation_state\": \"timed_out\", "
-                       "\"driver_state_observed\": true, \"driver_zero_output\": false"),
-          "nonzero driver state must remain visible when stop confirmation times out");
-
-  diagnostics.driver_state_observed = false;
-  evidence.begin(32U, 2001.0);
-  evidence.update(StopConfirmationState::TimedOut, diagnostics, 2005.0);
-  fixture.state.motion_stop_evidence = evidence.snapshot();
-  publisher.requestImmediate();
-  require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "timed-out stop-evidence snapshot must publish");
-  publisher.flush();
-  require(contains(fixture.writes.back(),
-                   "\"motion_stop_evidence\": {\"state\": \"FAILED\", "
-                   "\"reason\": \"timed_out\", \"output_sequence\": 32") &&
-              contains(fixture.writes.back(), "\"confirmation_state\": \"timed_out\""),
-          "stop timeout must remain distinct from driver rejection");
+                   "\"linear_speed_threshold_mps\": 0.000000, "
+                   "\"angular_speed_threshold_radps\": 0.000000}"),
+          "confirmed stop evidence must identify the zero-output state");
 }
 
 void testZeroKeepalivePreservesConfirmedMotionStopEvidence() {
   Fixture fixture;
   MotionStopEvidenceTracker evidence;
-  StopConfirmationDiagnostics diagnostics;
-  diagnostics.driver_state_observed = true;
-  diagnostics.driver_zero_output = true;
-  diagnostics.quiet_odometry_samples = 8U;
-  diagnostics.required_quiet_odometry_samples = 8U;
-  diagnostics.last_linear_speed_mps = 0.0;
-  diagnostics.last_angular_speed_radps = 0.0;
-  evidence.begin(40U, 3000.0);
-  evidence.update(StopConfirmationState::Confirmed, diagnostics, 3000.5);
+  evidence.confirmStop(40U, 3000.5);
   evidence.observePublishedFinalOutput(41U, nav_kernel::Twist{}, 3001.0);
   fixture.state.motion_stop_evidence = evidence.snapshot();
 
-  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions(), fixture.sink());
+  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions());
   TimingDiagnostics previous;
   TimingDiagnostics current;
   publisher.requestImmediate();
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "zero-keepalive stop-evidence snapshot must publish");
   publisher.flush();
-  require(contains(fixture.writes.back(),
+  require(contains(fixture.readSnapshot(),
                    "\"motion_stop_evidence\": {\"state\": \"CONFIRMED\", "
-                   "\"reason\": \"stop_confirmed\", \"output_sequence\": 40, "
+                   "\"reason\": \"zero_output_confirmed\", \"output_sequence\": 40, "
                    "\"updated_at_s\": 3000.500000"),
           "a later zero keepalive must preserve the completed confirmation identity and time");
 }
@@ -823,28 +654,20 @@ void testZeroKeepalivePreservesConfirmedMotionStopEvidence() {
 void testNonzeroOutputInvalidatesConfirmedMotionStopEvidence() {
   Fixture fixture;
   MotionStopEvidenceTracker evidence;
-  StopConfirmationDiagnostics diagnostics;
-  diagnostics.driver_state_observed = true;
-  diagnostics.driver_zero_output = true;
-  diagnostics.quiet_odometry_samples = 8U;
-  diagnostics.required_quiet_odometry_samples = 8U;
-  diagnostics.last_linear_speed_mps = 0.01;
-  diagnostics.last_angular_speed_radps = 0.02;
-  evidence.begin(50U, 4000.0);
-  evidence.update(StopConfirmationState::Confirmed, diagnostics, 4000.5);
+  evidence.confirmStop(50U, 4000.5);
   nav_kernel::Twist moving;
   moving.vx = 0.2;
   evidence.observePublishedFinalOutput(51U, moving, 4001.0);
   fixture.state.motion_stop_evidence = evidence.snapshot();
 
-  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions(), fixture.sink());
+  NavStatusPublisher publisher(fixture.config(), 10.0, fixture.actions());
   TimingDiagnostics previous;
   TimingDiagnostics current;
   publisher.requestImmediate();
   require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
           "nonzero-output stop-evidence snapshot must publish");
   publisher.flush();
-  require(contains(fixture.writes.back(),
+  require(contains(fixture.readSnapshot(),
                    "\"motion_stop_evidence\": {\"state\": \"NOT_REQUESTED\", "
                    "\"reason\": \"nonzero_output_published\", \"output_sequence\": 0, "
                    "\"updated_at_s\": 4001.000000, "
@@ -854,158 +677,16 @@ void testNonzeroOutputInvalidatesConfirmedMotionStopEvidence() {
           "a later nonzero final output must invalidate all evidence from the prior stop");
 }
 
-void testScanFailureCaptureAndSafetyReasonSurviveStatusReset() {
-  Fixture fixture;
-  fixture.local_debug.backend = nav_kernel::LocalPlannerBackend::Scan;
-  auto failure = std::make_shared<nav_kernel::ScanFailureSnapshot>();
-  failure->sequence = 7U;
-  failure->clock.timestampS = 12.0;
-  failure->params.maxBodyVx = .75;
-  failure->params.maxBodyVy = .375;
-  failure->attempt.attempted = true;
-  failure->attempt.attemptId = 3U;
-  failure->attempt.stage = "dynamic_feasibility";
-  failure->attempt.reason = "velocity_limit_exceeded";
-  failure->attempt.dynamicViolationValid = true;
-  failure->attempt.dynamicQuantity = "speed";
-  failure->attempt.dynamicValue = 1.1;
-  failure->attempt.dynamicLimit = 0.8;
-  failure->attempt.dynamicTimeS = 0.0;
-  failure->collision = fixture.state.local_collision_map;
-  failure->collision.inflatedStorage = std::make_shared<const std::vector<std::uint8_t>>(
-      failure->collision.inflatedBits,
-      failure->collision.inflatedBits + failure->collision.inflatedBytes);
-  failure->collision.inflatedBits = failure->collision.inflatedStorage->data();
-  failure->collision.gridFromPlanningTranslation = {3.0, 4.0, 1.0};
-  failure->collision.gridFromPlanningYaw = 0.5;
-  // Failure evidence must not inherit the 512-point periodic path preview cap.
-  failure->reference.assign(514U, {1.0, 2.0, 3.0});
-  failure->reference.back() = {123.0, 456.0, 789.0};
-  failure->candidateControlPoints = {{0.0, 0.0, 0.4}, {1.0, 0.0, 0.4}};
-    failure->candidateIntervalS = 0.2;
-    failure->predictions = {{{1,2,.5},{2,2,.5},.25,.1,1.2}};
-    failure->predictionsObservedAtS = 11.9;
-    failure->predictionsHorizonS = 1.0;
-  fixture.local_debug.scanAttempt = failure->attempt;
-  fixture.local_debug.lastScanFailure = failure;
-  fixture.teleop.last_safety_replan.count = 2U;
-  fixture.teleop.last_safety_replan.stamp_steady_s = 11.5;
-  fixture.teleop.last_safety_replan.reason = "scan_measured_braking_collision";
-  fixture.teleop.last_safety_replan.candidate_cmd_vel.vx = 0.3;
-
-  std::mutex writes_mutex;
-  std::vector<std::string> failure_writes;
-  auto sink = [&](const std::filesystem::path &path, const std::string &snapshot) {
-    std::lock_guard<std::mutex> lock(writes_mutex);
-    if (path.extension() == ".json" && contains(path.string(), ".scan-failure.json"))
-      failure_writes.push_back(snapshot);
-    else fixture.writes.push_back(snapshot);
-    return true;
-  };
-  auto config = fixture.config();
-  config.local_planner = "scan";
-  NavStatusPublisher publisher(config, 1.0, fixture.actions(), sink);
-  TimingDiagnostics previous, current;
-  publisher.requestImmediate();
-  require(publisher.publishIfDue(fixture.state, fixture.commands, previous, current),
-          "failed SCAN tick must publish status and its immutable input");
-  fixture.collision_bitmap.clear();
-  publisher.flush();
-  require(failure_writes.size() == 1U, "first failure must write a separate snapshot");
-  const auto &saved = failure_writes.front();
-  require(contains(saved, "\"maxBodyVx\": 0.75") &&
-              contains(saved, "\"maxBodyVy\": 0.375"),
-          "failure snapshot must preserve the executor body-axis speed capabilities");
-  require(contains(saved, "\"product_session_id\": \"product-session-test\"") &&
-              contains(saved, "\"coordinate_frame\": \"request_planning_frame\"") &&
-              contains(saved, "\"grid_from_planning_translation\": [3, 4, 1]") &&
-              contains(saved, "\"grid_from_planning_yaw\": 0.5"),
-          "failure snapshot must preserve session and request-to-grid transform");
-  require(contains(saved, "[123, 456, 789]") &&
-              contains(saved, "\"candidate_control_points\": [[0, 0,") &&
-              contains(saved, "\"quantity\": \"speed\", \"value\": 1.1"),
-          "failure input must retain full reference, candidate and measured violation");
-    const auto bits_start = saved.find("\"bits\": \"") + std::string("\"bits\": \"").size();
-    require(contains(saved, "\"predictions\": {\"observed_at_s\": 11.9") &&
-                contains(saved, "\"horizon_s\": 1, \"volumes\": [{\"start\": [1, 2, 0.5]") &&
-                contains(saved, "\"radius\": 0.25") && contains(saved, "\"cylinderRadius\":"),
-            "failure evidence must retain timed prediction geometry and body radius");
-  const auto bits_end = saved.find('"', bits_start);
-  const auto bits = saved.substr(bits_start, bits_end - bits_start);
-  require(bits.size() == failure->collision.inflatedBytes * 2U,
-          "captured bitmap must serialize every byte");
-  constexpr char hex[] = "0123456789abcdef";
-  for (std::size_t i = 0; i < failure->collision.inflatedBytes; ++i) {
-    const auto byte = failure->collision.inflatedBits[i];
-    require(bits[2U * i] == hex[byte >> 4U] && bits[2U * i + 1U] == hex[byte & 15U],
-            "bitmap encoding must preserve exact immutable bytes after live map mutation");
-  }
-  require(!contains(fixture.writes.back(), "\"bits\":") &&
-              contains(fixture.writes.back(), "\"search_ms\": null") &&
-              contains(fixture.writes.back(), "\"optimizer_evaluations\": null") &&
-              contains(fixture.writes.back(), "\"last_safety_replan\": {\"count\": 2") &&
-              contains(fixture.writes.back(), "scan_measured_braking_collision"),
-          "periodic status must keep the stop cause and not fabricate SCAN measurements or repeat the bitmap");
-
-  fixture.local_debug = {};
-  publisher.requestImmediate();
-  publisher.publishIfDue(fixture.state, fixture.commands, previous, current);
-  publisher.flush();
-  require(failure_writes.size() == 1U &&
-              contains(fixture.writes.back(), "\"last_scan_failure\": {\"sequence\": 7"),
-          "asynchronous Task reset must retain the failure summary without rewriting its map");
-
-  auto next = std::make_shared<nav_kernel::ScanFailureSnapshot>(*failure);
-  next->sequence = 8U;
-  next->attempt.stage = "rebound_optimization";
-  next->attempt.reason = "start_segment_collision";
-  next->attempt.dynamicViolationValid = false;
-  next->attempt.collisionValid = true;
-  next->attempt.collisionPosition = {2.0, 3.0, 0.4};
-  next->attempt.collisionState = 1;
-  next->attempt.collisionTimeS = -1.0;
-  fixture.local_debug.lastScanFailure = next;
-  publisher.requestImmediate();
-  publisher.publishIfDue(fixture.state, fixture.commands, previous, current);
-  publisher.flush();
-  require(failure_writes.size() == 2U && contains(failure_writes.back(), "\"sequence\": 8") &&
-              contains(failure_writes.back(), "\"trajectory_time_s\": null, \"state\": 1") &&
-              contains(failure_writes.back(), "\"dynamic_violation\": null"),
-          "a new episode must replace saved evidence and distinguish collision from dynamic limits");
-}
-
-void testScanFailureNonfiniteValueIsJsonNull() {
-  nav_kernel::ScanFailureSnapshot failure;
-  failure.bodyHeading = 0.5;
-  failure.attempt.attempted = true;
-  failure.attempt.dynamicViolationValid = true;
-  failure.attempt.dynamicValue = std::numeric_limits<double>::quiet_NaN();
-  failure.attempt.collisionValid = true;
-  failure.attempt.collisionPosition.x = std::numeric_limits<double>::quiet_NaN();
-  const auto json = lingtu::nav::endpoint::scanFailureSnapshotJson(failure, "test");
-  require(contains(json, "\"body_heading\": 0.5"),
-          "failure evidence must retain the body heading used for candidate collision checks");
-  require(contains(json, "\"value\": null") && contains(json, "\"position\": [null, 0, 0]") &&
-              !contains(json, ": nan"),
-          "nonfinite optimizer evidence must remain valid JSON without becoming a measured zero");
-}
-
 }  // namespace
 
 int main() {
-  testAckOnlyConfirmationDoesNotClaimOdometryStopEvidence();
-  testScanFailureCaptureAndSafetyReasonSurviveStatusReset();
-  testScanFailureNonfiniteValueIsJsonNull();
   testQueuedSnapshotOwnsCollisionBytesAfterInputChanges();
   testCadenceImmediateDisabledAndEmptyFileLog();
   testMissingCloudPoseSerializesUnavailableGap();
   testStatusSnapshotPreservesPrecedenceCountersFreshnessAndTiming();
   testTrackingSnapshotPreservesProgressAndErrors();
   testOperatorMotionReadinessDeclarationFollowsProductMode();
-  testPendingMotionStopEvidenceIsPublished();
-  testPendingMotionStopEvidenceRefreshesAtStatusCadence();
   testConfirmedMotionStopEvidenceIsPublished();
-  testFailedMotionStopEvidenceKeepsExactFailure();
   testZeroKeepalivePreservesConfirmedMotionStopEvidence();
   testNonzeroOutputInvalidatesConfirmedMotionStopEvidence();
   return 0;

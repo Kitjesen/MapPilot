@@ -76,7 +76,7 @@ class FinalControl {
  public:
   explicit FinalControl(FinalActions actions);
   FinalControl(const CliConfig &config, const nav_kernel::LocalPlannerParams &planner,
-               const EndpointState &state, navigation::Executor &executor);
+               const EndpointState &state, const navigation::Executor &executor);
 
   [[nodiscard]] FinalResult finalize(const FinalInput &input);
   void stop(double now_s, const std::string &reason);

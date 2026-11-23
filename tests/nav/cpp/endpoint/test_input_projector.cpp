@@ -373,7 +373,7 @@ void testEpochResetClearsInputsBeforeSynchronousEffectsAndAcceptsTriggeringTf() 
   state.last_cloud_s = 10.0;
   state.last_cloud_receive_s = 100.0;
   state.cloud_generation = 7;
-  state.prediction_source_receive_s = 100.0;
+  state.prediction_receive_s = 100.0;
 
   auto jumped = tfMessage(transform, 11.0, 0.6);
   projector.projectTf(jumped, 101.0);
@@ -740,7 +740,7 @@ void testPlannerClearingUsesDistinctSynchronousReasonsWithoutResettingCloudEpoch
   clear.data = true;
   projector.clearPlannerInputs(clear, ClearSource::Map);
   require(state.map_clearing_count == 1, "map clear must increment only map counter");
-  require(state.prediction_source_receive_s == 0.0,
+  require(state.prediction_receive_s == 0.0,
           "clearing predictions must not claim a new clear observation from the previous cloud");
   require(state.cloud_clearing_count == 0, "map clear must not increment cloud counter");
   require(invalidation_reasons.size() == 1 &&
@@ -836,11 +836,11 @@ void testCloudClockRebaseClearsOldMotionLayerAndDerivedSnapshots() {
   TimingDiagnostics timing;
   projector.projectCloud(old_cloud.message, 100.0, 1000.0, timing);
   require(waitForObstacles(projector, timing), "old cloud must materialize an obstacle");
-  require(state.prediction_source_receive_s == 100.0,
+  require(state.prediction_receive_s == 100.0,
           "prediction expiry must use the materialized cloud receive time");
   require(containsNearXy(state.obstacle_xyzh, 1.0f, 0.0f, 0.11f),
           "old obstacle fixture must be present before clock rebase");
-  state.predicted_obstacle_xyzh = {1.0f, 0.0f, 0.2f, 0.4f};
+  state.predicted_cloud_xyzh = {1.0f, 0.0f, 0.2f, 0.4f};
 
   pose_buffer.clear();
   auto rebased_odom = odometryMessage(10.0, "map", 0.0);
@@ -851,12 +851,12 @@ void testCloudClockRebaseClearsOldMotionLayerAndDerivedSnapshots() {
   projector.projectCloud(rebased_cloud.message, 101.0, 1001.0, timing);
 
   require(state.frames.clock_rebases == 1, "accepted cloud rollback must count as a clock rebase");
-  require(state.prediction_source_receive_s == 0.0,
+  require(state.prediction_receive_s == 0.0,
           "clock rebase must invalidate prediction freshness before rematerialization");
-  require(state.obstacle_xyzh.empty() && state.predicted_obstacle_xyzh.empty(),
+  require(state.obstacle_xyzh.empty() && state.predicted_cloud_xyzh.empty(),
           "cloud clock rebase must clear all derived obstacle snapshots before rematerialization");
   require(waitForObstacles(projector, timing), "rebased cloud must materialize a new snapshot");
-  require(state.prediction_source_receive_s == 101.0,
+  require(state.prediction_receive_s == 101.0,
           "new prediction snapshot must retain its accepted receive time");
   require(!containsNearXy(state.obstacle_xyzh, 1.0f, 0.0f, 0.11f),
           "pre-rebase obstacle must not survive the new source clock");
@@ -973,12 +973,12 @@ void testObstacleMaterializationKeepsMeasuredBudgetSeparateFromPrediction() {
           "dirty obstacle state must materialize a fused planner snapshot");
   require(state.obstacle_xyzh.size() / 4 == config.max_obstacle_points,
           "prediction must not consume any measured-obstacle budget");
-  require(!state.predicted_obstacle_xyzh.empty() &&
-              state.predicted_obstacle_xyzh.size() / 4 <= kMaxDynamicPredictionPoints,
+  require(!state.predicted_cloud_xyzh.empty() &&
+              state.predicted_cloud_xyzh.size() / 4 <= kMaxDynamicPredictionPoints,
           "future occupancy must remain a separate bounded input");
   require(containsNearXy(state.obstacle_xyzh, 0.25f, -0.55f, 0.12f),
           "bounded measured snapshot must retain the nearest current hazard");
-  require(containsNearXy(state.predicted_obstacle_xyzh, 1.60f, 0.60f, 0.20f),
+  require(containsNearXy(state.predicted_cloud_xyzh, 1.60f, 0.60f, 0.20f),
           "future dynamic occupancy must be present without replacing a measurement");
 }
 
@@ -1010,7 +1010,7 @@ void testObstacleMaterializationUsesFullCurrentBudgetWhenNothingIsPredicted() {
           "static current obstacle state must materialize");
   require(state.obstacle_xyzh.size() / 4 == config.max_obstacle_points,
           "unused prediction reserve must return to the current obstacle budget");
-  require(state.predicted_obstacle_xyzh.empty(),
+  require(state.predicted_cloud_xyzh.empty(),
           "static current obstacles must not create a future-occupancy input");
   require(containsNearXy(state.obstacle_xyzh, 0.25f, 0.0f, 0.06f),
           "full current budget must retain the nearest measured hazard");
@@ -1054,12 +1054,12 @@ void testPlanViewUsesTickTime() {
           "remaining planner budget must admit the first predicted obstacle");
   require(!containsNearXy(merged, 11.0f, 0.0f, 0.01f),
           "planner input must not exceed its total point budget");
-  require(view.traversability_fresh && view.traversability.generation == 7,
+  require(view.traversability_fresh,
           "planner freshness must use the caller's tick timestamp");
 
   traversability_received_s = 9.0;
   const auto stale = lingtu::nav::endpoint::makePlanView(config, data, 10.0, timing);
-  require(!stale.traversability_fresh && stale.traversability.values == nullptr,
+  require(!stale.traversability_fresh,
           "stale traversability must not enter the planner view");
 
   const auto collision_view =
@@ -1169,6 +1169,47 @@ void testEpochRecoveryBaselinesBeforeTriggeringTfGeneration() {
   auto gate_state = projector.evaluateGate(101.1, steadyTime(101.1));
   require(gate_state.ready,
           "triggering TF generation must count toward recovery because baseline precedes it");
+}
+
+void testSensorBatchMergeKeepsQueuedSamplesAndLatestValues() {
+  using namespace lingtu::nav::endpoint;
+  SensorBatch accumulated;
+  accumulated.receive_steady_s = 1.0;
+  accumulated.receive_wall_s = 11.0;
+  accumulated.transforms.push_back({});
+  accumulated.odometry.push_back({});
+  accumulated.driver_control = DriverControlSample{};
+  accumulated.driver_control->reason = "old";
+  accumulated.local_collision = InputSample<LocalCollisionMap>{};
+  accumulated.clears.push_back({ClearSource::Map, true});
+
+  SensorBatch incoming;
+  incoming.receive_steady_s = 2.0;
+  incoming.receive_wall_s = 12.0;
+  incoming.simulation_time_s = 3.0;
+  incoming.transforms.push_back({});
+  incoming.odometry.push_back({});
+  incoming.driver_control = DriverControlSample{};
+  incoming.driver_control->reason = "new";
+  incoming.terrain = InputSample<PointCloudSample>{};
+  incoming.clears.push_back({ClearSource::Cloud, true});
+  incoming.localization_health = "healthy";
+  mergeSensorBatch(accumulated, std::move(incoming));
+
+  require(accumulated.receive_steady_s == 2.0 && accumulated.receive_wall_s == 12.0,
+          "sensor batch merge must retain the newest receive clocks");
+  require(accumulated.transforms.size() == 2 && accumulated.odometry.size() == 2,
+          "sensor batch merge must preserve queued vector samples");
+  require(accumulated.clears.size() == 2,
+          "sensor batch merge must preserve queued planner clears");
+  require(accumulated.driver_control && accumulated.driver_control->reason == "new",
+          "sensor batch merge must keep the newest optional value");
+  require(accumulated.simulation_time_s && *accumulated.simulation_time_s == 3.0,
+          "sensor batch merge must keep incoming simulation time");
+  require(accumulated.terrain && accumulated.localization_health == "healthy",
+          "sensor batch merge must keep incoming optional inputs");
+  require(accumulated.local_collision.has_value(),
+          "sensor batch merge must retain a collision layer until it is applied");
 }
 
 void testSensorBatchOwnsDdsSamplesAndAppliesInFrameOrder() {
@@ -1429,6 +1470,7 @@ int main() {
   testLocalTraversabilityProjectionKeepsOdomSeparateFromMap();
   testPlannerClearingUsesDistinctSynchronousReasonsWithoutResettingCloudEpoch();
   testEpochRecoveryBaselinesBeforeTriggeringTfGeneration();
+  testSensorBatchMergeKeepsQueuedSamplesAndLatestValues();
   testSensorBatchOwnsDdsSamplesAndAppliesInFrameOrder();
   testSimulationClockSeparatesExecutionAndFreshness();
   testMotionProfileBatchPreservesSourceAndReceiveClocks();

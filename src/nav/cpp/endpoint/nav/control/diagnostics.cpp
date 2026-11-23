@@ -14,12 +14,6 @@ LocalDiagnostics makeLocalDiagnostics(
   local.near_field_stop = output.near_field_stop;
   local.reason = output.reason;
   local.slow_down = output.slow_down;
-  local.recovery_state = output.recovery_state;
-  local.recovery_action = output.recovery_action;
-  local.recovery_candidate_count = output.recovery_candidate_count;
-  local.recovery_verified = output.recovery_verified;
-  local.recovery_trigger = output.recovery_trigger;
-  local.recovery_reason = output.recovery_reason;
   local.prediction_count = output.prediction_count;
   local.target_index = output.target_index;
   local.target_distance_m = output.target_distance_m;

@@ -20,8 +20,6 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <queue>
-#include <unordered_map>
 #include <vector>
 
 #if defined(_OPENMP)
@@ -137,14 +135,14 @@ public:
     planarVoxelElev_.resize(planarVoxelNum_, 0.0f);
     planarGradientX_.resize(planarVoxelNum_, 0.0f);
     planarGradientY_.resize(planarVoxelNum_, 0.0f);
-    planarObserved_.resize(planarVoxelNum_, false);
+    planarObserved_.resize(planarVoxelNum_, 0);
     planarVoxelEdge_.resize(planarVoxelNum_, 0);
     planarVoxelDyObs_.resize(planarVoxelNum_, 0);
-    planarVoxelOutOfFov_.resize(planarVoxelNum_, 0);
     planarVoxelConn_.resize(planarVoxelNum_, 0);
-    planarPointElev_.resize(planarVoxelNum_);
-    planarCellElev_.resize(planarVoxelNum_);
-    planarCellPoints_.resize(planarVoxelNum_);
+    planarPointCount_.resize(planarVoxelNum_, 0);
+    paddedCellCount_.resize((planarVoxelWidth_ + 2) * (planarVoxelWidth_ + 2), 0);
+    cellOffsets_.resize(planarVoxelNum_ + 1, 0);
+    cellWritePos_.resize(planarVoxelNum_, 0);
   }
 
   /// Update vehicle pose (call before process)
@@ -182,6 +180,10 @@ public:
   TerrainResult process(const float* cloud_xyzi, int n_points, double timestamp) {
     if (!systemInited_) {
       systemInitTime_ = timestamp;
+      terrainVoxelShiftX_ =
+          static_cast<int>(std::llround(vx_ / p_.terrainVoxelSize));
+      terrainVoxelShiftY_ =
+          static_cast<int>(std::llround(vy_ / p_.terrainVoxelSize));
       systemInited_ = true;
     }
     double relTime = timestamp - systemInitTime_;
@@ -230,14 +232,12 @@ public:
     // 2. Rolling voxel grid shift
     shiftGrid();
 
-    // 3. Stack cropped points into voxels
+    // 3. Stack cropped points into voxels anchored at world-snapped grid center
+    const double cenX = p_.terrainVoxelSize * terrainVoxelShiftX_;
+    const double cenY = p_.terrainVoxelSize * terrainVoxelShiftY_;
     for (auto& pt : cropped_) {
-      int ix = (int)((pt.x - vx_ + p_.terrainVoxelSize / 2) / p_.terrainVoxelSize)
-               + p_.terrainVoxelHalfWidth;
-      int iy = (int)((pt.y - vy_ + p_.terrainVoxelSize / 2) / p_.terrainVoxelSize)
-               + p_.terrainVoxelHalfWidth;
-      if (pt.x - vx_ + p_.terrainVoxelSize / 2 < 0) ix--;
-      if (pt.y - vy_ + p_.terrainVoxelSize / 2 < 0) iy--;
+      const int ix = voxelIndex(pt.x, cenX, p_.terrainVoxelSize, p_.terrainVoxelHalfWidth);
+      const int iy = voxelIndex(pt.y, cenY, p_.terrainVoxelSize, p_.terrainVoxelHalfWidth);
       if (ix >= 0 && ix < terrainVoxelWidth_ && iy >= 0 && iy < terrainVoxelWidth_) {
         int idx = terrainVoxelWidth_ * ix + iy;
         terrainVoxelCloud_[idx].push_back(pt);
@@ -248,22 +248,10 @@ public:
     // 4. Filter voxels (downsample + decay)
     filterVoxels(relTime);
 
-    // 5. Merge nearby voxels
-    merged_.clear();
-    int hw = p_.terrainVoxelHalfWidth;
-    for (int ix = hw - 5; ix <= hw + 5; ix++) {
-      for (int iy = hw - 5; iy <= hw + 5; iy++) {
-        if (ix >= 0 && ix < terrainVoxelWidth_ && iy >= 0 && iy < terrainVoxelWidth_) {
-          auto& vc = terrainVoxelCloud_[terrainVoxelWidth_ * ix + iy];
-          merged_.insert(merged_.end(), vc.begin(), vc.end());
-        }
-      }
-    }
-
-    // 6. Ground estimation
+    // 5. Ground estimation (iterates nearby +/-5 voxels directly)
     estimateGround();
 
-    // 7. Generate terrain result
+    // 6. Generate terrain result
     return generateResult(relTime);
   }
 
@@ -291,28 +279,32 @@ public:
 private:
   struct Point4 { float x, y, z, t; };
 
-  struct ScanVoxelKey {
-    int x = 0;
-    int y = 0;
-    int z = 0;
+  struct CompactEntry {
+    int kx = 0;
+    int ky = 0;
+    int kz = 0;
+    std::uint32_t idx = 0;
 
-    bool operator==(const ScanVoxelKey& other) const {
-      return x == other.x && y == other.y && z == other.z;
+    bool operator<(const CompactEntry& other) const {
+      if (kx != other.kx) return kx < other.kx;
+      if (ky != other.ky) return ky < other.ky;
+      if (kz != other.kz) return kz < other.kz;
+      return idx < other.idx;
     }
   };
 
-  struct ScanVoxelHash {
-    std::size_t operator()(const ScanVoxelKey& key) const {
-      std::size_t h = 1469598103934665603ULL;
-      auto mix = [&](int value) {
-        h ^= static_cast<std::uint64_t>(static_cast<std::int64_t>(value));
-        h *= 1099511628211ULL;
-      };
-      mix(key.x);
-      mix(key.y);
-      mix(key.z);
-      return h;
-    }
+  struct CellEntry {
+    int ix = 0;
+    int iy = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+  };
+
+  struct NeighborSample {
+    double x{0.0};
+    double y{0.0};
+    double z{0.0};
   };
 
   TerrainParams p_;
@@ -334,14 +326,18 @@ private:
   std::vector<float> planarVoxelElev_;
   std::vector<float> planarGradientX_;
   std::vector<float> planarGradientY_;
-  std::vector<bool> planarObserved_;
+  std::vector<std::uint8_t> planarObserved_;
   std::vector<int> planarVoxelEdge_;
   std::vector<int> planarVoxelDyObs_;
-  std::vector<int> planarVoxelOutOfFov_;
   std::vector<std::int8_t> planarVoxelConn_;
-  std::vector<std::vector<float>> planarPointElev_;
-  std::vector<std::vector<float>> planarCellElev_;
-  std::vector<std::vector<std::array<double, 3>>> planarCellPoints_;
+  std::vector<int> planarPointCount_;
+  std::vector<int> paddedCellCount_;
+  std::vector<int> cellOffsets_;
+  std::vector<int> cellWritePos_;
+  std::vector<std::array<float, 3>> flatCellPoints_;
+  std::vector<CellEntry> cellEntries_;
+  std::vector<float> medianScratch_;
+  std::vector<int> bfsQueue_;
 
   // Vehicle state
   double vx_ = 0, vy_ = 0, vz_ = 0;
@@ -361,24 +357,8 @@ private:
 
   // Scratch buffers
   std::vector<Point4> cropped_;
-  std::vector<Point4> merged_;
 
-  struct GroundPoint {
-    double x{0.0};
-    double y{0.0};
-    double z{0.0};
-  };
-
-  struct GroundPlane {
-    double x{0.0};
-    double y{0.0};
-    double z{0.0};
-    bool valid{false};
-
-    double At(double px, double py) const { return x * px + y * py + z; }
-  };
-
-  static float median(std::vector<float> values) {
+  static float median(std::vector<float>& values) {
     if (values.empty()) return std::numeric_limits<float>::quiet_NaN();
     const auto middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2U);
     std::nth_element(values.begin(), middle, values.end());
@@ -387,32 +367,64 @@ private:
     return 0.5F * (*lower + *middle);
   }
 
-  static GroundPlane fitGroundPlane(const std::vector<GroundPoint>& points) {
-    GroundPlane plane;
-    if (points.size() < 3U) return plane;
-
+  // Two-pass centered planar least-squares fit with zero heap allocations.
+  static bool fitCellGroundPlane(
+      const std::array<float, 3>* cell_begin,
+      const std::array<float, 3>* cell_end,
+      double center_x,
+      double center_y,
+      double cell_elev,
+      double height_thre,
+      const NeighborSample* neighbors,
+      int neighbor_count,
+      float& out_grad_x,
+      float& out_grad_y) {
     double mx = 0.0;
     double my = 0.0;
     double mz = 0.0;
-    for (const auto& point : points) {
-      mx += point.x;
-      my += point.y;
-      mz += point.z;
+    int count = 0;
+    for (const auto* it = cell_begin; it != cell_end; ++it) {
+      const double pz = static_cast<double>((*it)[2]);
+      if (std::abs(pz - cell_elev) > height_thre) continue;
+      mx += static_cast<double>((*it)[0]) - center_x;
+      my += static_cast<double>((*it)[1]) - center_y;
+      mz += pz;
+      ++count;
     }
-    const double count = static_cast<double>(points.size());
-    mx /= count;
-    my /= count;
-    mz /= count;
+    for (int j = 0; j < neighbor_count; ++j) {
+      mx += neighbors[j].x;
+      my += neighbors[j].y;
+      mz += neighbors[j].z;
+      ++count;
+    }
+    if (count < 3) return false;
+
+    const double dcount = static_cast<double>(count);
+    mx /= dcount;
+    my /= dcount;
+    mz /= dcount;
 
     double xx = 0.0;
     double yy = 0.0;
     double xy = 0.0;
     double xz = 0.0;
     double yz = 0.0;
-    for (const auto& point : points) {
-      const double x = point.x - mx;
-      const double y = point.y - my;
-      const double z = point.z - mz;
+    for (const auto* it = cell_begin; it != cell_end; ++it) {
+      const double pz = static_cast<double>((*it)[2]);
+      if (std::abs(pz - cell_elev) > height_thre) continue;
+      const double x = (static_cast<double>((*it)[0]) - center_x) - mx;
+      const double y = (static_cast<double>((*it)[1]) - center_y) - my;
+      const double z = pz - mz;
+      xx += x * x;
+      yy += y * y;
+      xy += x * y;
+      xz += x * z;
+      yz += y * z;
+    }
+    for (int j = 0; j < neighbor_count; ++j) {
+      const double x = neighbors[j].x - mx;
+      const double y = neighbors[j].y - my;
+      const double z = neighbors[j].z - mz;
       xx += x * x;
       yy += y * y;
       xy += x * y;
@@ -420,62 +432,98 @@ private:
       yz += y * z;
     }
     const double determinant = xx * yy - xy * xy;
-    if (determinant < 1e-9) return plane;
-    plane.x = (xz * yy - yz * xy) / determinant;
-    plane.y = (yz * xx - xz * xy) / determinant;
-    plane.z = mz - plane.x * mx - plane.y * my;
-    plane.valid = std::isfinite(plane.x) && std::isfinite(plane.y) &&
-                  std::isfinite(plane.z);
-    return plane;
+    if (determinant < 1e-9) return false;
+    const double gx = (xz * yy - yz * xy) / determinant;
+    const double gy = (yz * xx - xz * xy) / determinant;
+    const double gz = mz - gx * mx - gy * my;
+    if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) return false;
+    out_grad_x = static_cast<float>(gx);
+    out_grad_y = static_cast<float>(gy);
+    return true;
   }
+  static int voxelIndex(double coord, double origin, double size, int half_width) {
+    return static_cast<int>(std::floor((coord - origin + 0.5 * size) / size)) + half_width;
+  }
+
   void shiftGrid() {
-    float cenX = static_cast<float>(p_.terrainVoxelSize * terrainVoxelShiftX_);
-    float cenY = static_cast<float>(p_.terrainVoxelSize * terrainVoxelShiftY_);
+    double cenX = p_.terrainVoxelSize * terrainVoxelShiftX_;
+    double cenY = p_.terrainVoxelSize * terrainVoxelShiftY_;
     int w = terrainVoxelWidth_;
 
     while (vx_ - cenX < -p_.terrainVoxelSize) {
       for (int iy = 0; iy < w; iy++) {
-        auto tmp = std::move(terrainVoxelCloud_[w*(w-1)+iy]);
-        for (int ix = w-1; ix >= 1; ix--)
-          terrainVoxelCloud_[w*ix+iy] = std::move(terrainVoxelCloud_[w*(ix-1)+iy]);
+        auto tmp = std::move(terrainVoxelCloud_[w * (w - 1) + iy]);
+        for (int ix = w - 1; ix >= 1; ix--) {
+          const int dst = w * ix + iy;
+          const int src = w * (ix - 1) + iy;
+          terrainVoxelCloud_[dst] = std::move(terrainVoxelCloud_[src]);
+          terrainVoxelUpdateNum_[dst] = terrainVoxelUpdateNum_[src];
+          terrainVoxelUpdateTime_[dst] = terrainVoxelUpdateTime_[src];
+        }
         tmp.clear();
         terrainVoxelCloud_[iy] = std::move(tmp);
+        terrainVoxelUpdateNum_[iy] = 0;
+        terrainVoxelUpdateTime_[iy] = 0.0;
       }
       terrainVoxelShiftX_--;
-      cenX = static_cast<float>(p_.terrainVoxelSize * terrainVoxelShiftX_);
+      cenX = p_.terrainVoxelSize * terrainVoxelShiftX_;
     }
     while (vx_ - cenX > p_.terrainVoxelSize) {
       for (int iy = 0; iy < w; iy++) {
         auto tmp = std::move(terrainVoxelCloud_[iy]);
-        for (int ix = 0; ix < w-1; ix++)
-          terrainVoxelCloud_[w*ix+iy] = std::move(terrainVoxelCloud_[w*(ix+1)+iy]);
+        for (int ix = 0; ix < w - 1; ix++) {
+          const int dst = w * ix + iy;
+          const int src = w * (ix + 1) + iy;
+          terrainVoxelCloud_[dst] = std::move(terrainVoxelCloud_[src]);
+          terrainVoxelUpdateNum_[dst] = terrainVoxelUpdateNum_[src];
+          terrainVoxelUpdateTime_[dst] = terrainVoxelUpdateTime_[src];
+        }
         tmp.clear();
-        terrainVoxelCloud_[w*(w-1)+iy] = std::move(tmp);
+        const int edge = w * (w - 1) + iy;
+        terrainVoxelCloud_[edge] = std::move(tmp);
+        terrainVoxelUpdateNum_[edge] = 0;
+        terrainVoxelUpdateTime_[edge] = 0.0;
       }
       terrainVoxelShiftX_++;
-      cenX = static_cast<float>(p_.terrainVoxelSize * terrainVoxelShiftX_);
+      cenX = p_.terrainVoxelSize * terrainVoxelShiftX_;
     }
     while (vy_ - cenY < -p_.terrainVoxelSize) {
       for (int ix = 0; ix < w; ix++) {
-        auto tmp = std::move(terrainVoxelCloud_[w*ix+(w-1)]);
-        for (int iy = w-1; iy >= 1; iy--)
-          terrainVoxelCloud_[w*ix+iy] = std::move(terrainVoxelCloud_[w*ix+(iy-1)]);
+        auto tmp = std::move(terrainVoxelCloud_[w * ix + (w - 1)]);
+        for (int iy = w - 1; iy >= 1; iy--) {
+          const int dst = w * ix + iy;
+          const int src = w * ix + (iy - 1);
+          terrainVoxelCloud_[dst] = std::move(terrainVoxelCloud_[src]);
+          terrainVoxelUpdateNum_[dst] = terrainVoxelUpdateNum_[src];
+          terrainVoxelUpdateTime_[dst] = terrainVoxelUpdateTime_[src];
+        }
         tmp.clear();
-        terrainVoxelCloud_[w*ix] = std::move(tmp);
+        const int edge = w * ix;
+        terrainVoxelCloud_[edge] = std::move(tmp);
+        terrainVoxelUpdateNum_[edge] = 0;
+        terrainVoxelUpdateTime_[edge] = 0.0;
       }
       terrainVoxelShiftY_--;
-      cenY = static_cast<float>(p_.terrainVoxelSize * terrainVoxelShiftY_);
+      cenY = p_.terrainVoxelSize * terrainVoxelShiftY_;
     }
     while (vy_ - cenY > p_.terrainVoxelSize) {
       for (int ix = 0; ix < w; ix++) {
-        auto tmp = std::move(terrainVoxelCloud_[w*ix]);
-        for (int iy = 0; iy < w-1; iy++)
-          terrainVoxelCloud_[w*ix+iy] = std::move(terrainVoxelCloud_[w*ix+(iy+1)]);
+        auto tmp = std::move(terrainVoxelCloud_[w * ix]);
+        for (int iy = 0; iy < w - 1; iy++) {
+          const int dst = w * ix + iy;
+          const int src = w * ix + (iy + 1);
+          terrainVoxelCloud_[dst] = std::move(terrainVoxelCloud_[src]);
+          terrainVoxelUpdateNum_[dst] = terrainVoxelUpdateNum_[src];
+          terrainVoxelUpdateTime_[dst] = terrainVoxelUpdateTime_[src];
+        }
         tmp.clear();
-        terrainVoxelCloud_[w*ix+(w-1)] = std::move(tmp);
+        const int edge = w * ix + (w - 1);
+        terrainVoxelCloud_[edge] = std::move(tmp);
+        terrainVoxelUpdateNum_[edge] = 0;
+        terrainVoxelUpdateTime_[edge] = 0.0;
       }
       terrainVoxelShiftY_++;
-      cenY = static_cast<float>(p_.terrainVoxelSize * terrainVoxelShiftY_);
+      cenY = p_.terrainVoxelSize * terrainVoxelShiftY_;
     }
   }
 
@@ -491,46 +539,64 @@ private:
     int pointThre = p_.voxelPointUpdateThre;
     double timeThre = p_.voxelTimeUpdateThre;
 
-    // Each voxel is independent -- parallel-safe (no shared writes)
+    // Each voxel is independent -- parallel-safe with thread-local scratch buffers.
     const int workerThreads = std::clamp(p_.workerThreads, 1, 4);
-    #pragma omp parallel for schedule(static, 16) num_threads(workerThreads) if(terrainVoxelNum_ >= 100 && workerThreads > 1)
-    for (int idx = 0; idx < terrainVoxelNum_; idx++) {
-      auto& vc = terrainVoxelCloud_[idx];
-      const bool over_limit =
-          p_.maxPointsPerVoxel > 0 && vc.size() > p_.maxPointsPerVoxel;
-      if (!over_limit && terrainVoxelUpdateNum_[idx] < pointThre &&
-          relTime - terrainVoxelUpdateTime_[idx] < timeThre)
-        continue;
-
+    (void)workerThreads;
+    #pragma omp parallel num_threads(workerThreads) if(terrainVoxelNum_ >= 100 && workerThreads > 1)
+    {
       std::vector<Point4> filtered;
-      filtered.reserve(vc.size());
-      for (auto& pt : vc) {
-        float dx = pt.x - fvx, dy = pt.y - fvy;
-        float disSq = dx * dx + dy * dy;
-        float dis = std::sqrt(disSq);
-        float relz = pt.z - fvz;
-        if (relz > minRelZ - disRatioZ * dis &&
-            relz < maxRelZ + disRatioZ * dis &&
-            (fRelTime - pt.t < decayTime || disSq < noDecayDisSq)) {
-          filtered.push_back(pt);
+      std::vector<CompactEntry> compact_scratch;
+      std::vector<Point4> compact_out;
+      #pragma omp for schedule(static, 16)
+      for (int idx = 0; idx < terrainVoxelNum_; idx++) {
+        auto& vc = terrainVoxelCloud_[idx];
+        const bool over_limit =
+            p_.maxPointsPerVoxel > 0 && vc.size() > p_.maxPointsPerVoxel;
+        if (!over_limit && terrainVoxelUpdateNum_[idx] < pointThre &&
+            relTime - terrainVoxelUpdateTime_[idx] < timeThre)
+          continue;
+
+        filtered.clear();
+        filtered.reserve(vc.size());
+        if (disRatioZ == 0.0f) {
+          for (const auto& pt : vc) {
+            float dx = pt.x - fvx, dy = pt.y - fvy;
+            float disSq = dx * dx + dy * dy;
+            if (fRelTime - pt.t >= decayTime && disSq >= noDecayDisSq) continue;
+            float relz = pt.z - fvz;
+            if (relz > minRelZ && relz < maxRelZ) {
+              filtered.push_back(pt);
+            }
+          }
+        } else {
+          for (const auto& pt : vc) {
+            float dx = pt.x - fvx, dy = pt.y - fvy;
+            float disSq = dx * dx + dy * dy;
+            if (fRelTime - pt.t >= decayTime && disSq >= noDecayDisSq) continue;
+            float dis = std::sqrt(disSq);
+            float relz = pt.z - fvz;
+            float margin = disRatioZ * dis;
+            if (relz > minRelZ - margin && relz < maxRelZ + margin) {
+              filtered.push_back(pt);
+            }
+          }
         }
+        compactPointsTo(filtered, p_.maxPointsPerVoxel, p_.maxPointsPerVoxel > 0,
+                        compact_scratch, compact_out);
+        vc.assign(filtered.begin(), filtered.end());
+        terrainVoxelUpdateNum_[idx] = 0;
+        terrainVoxelUpdateTime_[idx] = relTime;
       }
-      compactPoints(filtered);
-      vc = std::move(filtered);
-      terrainVoxelUpdateNum_[idx] = 0;
-      terrainVoxelUpdateTime_[idx] = relTime;
     }
     enforceGlobalPointLimit();
-  }
-
-  void compactPoints(std::vector<Point4>& points) const {
-    compactPointsTo(points, p_.maxPointsPerVoxel, p_.maxPointsPerVoxel > 0);
   }
 
   void compactPointsTo(
       std::vector<Point4>& points,
       std::size_t limit,
-      bool bounded) const {
+      bool bounded,
+      std::vector<CompactEntry>& scratch,
+      std::vector<Point4>& out) const {
     if (points.empty()) {
       return;
     }
@@ -539,41 +605,59 @@ private:
       return;
     }
     double leaf = std::max(0.01, p_.scanVoxelSize);
-    std::unordered_map<ScanVoxelKey, Point4, ScanVoxelHash> compact;
     std::size_t previous_size = std::numeric_limits<std::size_t>::max();
     for (;;) {
-      compact.clear();
-      compact.reserve(
-          bounded ? std::min(points.size(), limit * 2) : points.size());
       const double inv = 1.0 / leaf;
-      for (const auto& point : points) {
-        const ScanVoxelKey key{
+      scratch.resize(points.size());
+      for (std::size_t i = 0; i < points.size(); ++i) {
+        const auto& point = points[i];
+        scratch[i] = CompactEntry{
             static_cast<int>(std::floor(static_cast<double>(point.x) * inv)),
             static_cast<int>(std::floor(static_cast<double>(point.y) * inv)),
             static_cast<int>(std::floor(static_cast<double>(point.z) * inv)),
+            static_cast<std::uint32_t>(i),
         };
-        auto [it, inserted] = compact.emplace(key, point);
-        if (!inserted) {
-          const bool higher = point.z > it->second.z + 1e-4f;
-          const bool same_height = std::abs(point.z - it->second.z) <= 1e-4f;
-          if (higher || (same_height && point.t > it->second.t)) {
-            it->second = point;
-          }
+      }
+      std::sort(scratch.begin(), scratch.end());
+
+      std::size_t unique_count = 1;
+      for (std::size_t i = 1; i < scratch.size(); ++i) {
+        if (scratch[i].kx != scratch[i - 1].kx ||
+            scratch[i].ky != scratch[i - 1].ky ||
+            scratch[i].kz != scratch[i - 1].kz) {
+          ++unique_count;
         }
       }
-      if (!bounded || compact.size() <= limit) {
-        break;
+      if (!bounded || unique_count <= limit) {
+        out.clear();
+        out.reserve(unique_count);
+        std::size_t run_start = 0;
+        while (run_start < scratch.size()) {
+          const auto& first = scratch[run_start];
+          Point4 best = points[first.idx];
+          std::size_t i = run_start + 1;
+          while (i < scratch.size() &&
+                 scratch[i].kx == first.kx &&
+                 scratch[i].ky == first.ky &&
+                 scratch[i].kz == first.kz) {
+            const Point4& point = points[scratch[i].idx];
+            const bool higher = point.z > best.z + 1e-4f;
+            const bool same_height = std::abs(point.z - best.z) <= 1e-4f;
+            if (higher || (same_height && point.t > best.t)) {
+              best = point;
+            }
+            ++i;
+          }
+          out.push_back(best);
+          run_start = i;
+        }
+        points.swap(out);
+        return;
       }
       const double ratio = std::cbrt(
-          static_cast<double>(compact.size()) / static_cast<double>(limit));
-      leaf *= compact.size() >= previous_size ? 2.0 : std::max(1.15, ratio);
-      previous_size = compact.size();
-    }
-
-    points.clear();
-    points.reserve(compact.size());
-    for (const auto& entry : compact) {
-      points.push_back(entry.second);
+          static_cast<double>(unique_count) / static_cast<double>(limit));
+      leaf *= unique_count >= previous_size ? 2.0 : std::max(1.15, ratio);
+      previous_size = unique_count;
     }
   }
 
@@ -637,63 +721,84 @@ private:
       }
     }
 
+    std::vector<CompactEntry> compact_scratch;
+    std::vector<Point4> compact_out;
     for (const int idx : active) {
-      compactPointsTo(terrainVoxelCloud_[idx], targets[idx], true);
+      compactPointsTo(terrainVoxelCloud_[idx], targets[idx], true, compact_scratch, compact_out);
     }
   }
 
   void estimateGround() {
-    int pw = planarVoxelWidth_;
-    for (int i = 0; i < planarVoxelNum_; i++) {
-      planarVoxelElev_[i] = std::numeric_limits<float>::quiet_NaN();
-      planarGradientX_[i] = 0.0f;
-      planarGradientY_[i] = 0.0f;
-      planarObserved_[i] = false;
-      planarVoxelEdge_[i] = 0;
-      planarVoxelDyObs_[i] = 0;
-      planarVoxelOutOfFov_[i] = 0;
-      planarVoxelConn_[i] = 0;
-      planarPointElev_[i].clear();
-      planarCellElev_[i].clear();
-      planarCellPoints_[i].clear();
+    const int pw = planarVoxelWidth_;
+    const int paddedW = pw + 2;
+    std::fill(planarVoxelElev_.begin(), planarVoxelElev_.end(),
+              std::numeric_limits<float>::quiet_NaN());
+    std::fill(planarGradientX_.begin(), planarGradientX_.end(), 0.0f);
+    std::fill(planarGradientY_.begin(), planarGradientY_.end(), 0.0f);
+    std::fill(planarObserved_.begin(), planarObserved_.end(), std::uint8_t{0});
+    if (p_.clearDyObs) {
+      std::fill(planarVoxelDyObs_.begin(), planarVoxelDyObs_.end(), 0);
     }
+    std::fill(paddedCellCount_.begin(), paddedCellCount_.end(), 0);
+    cellEntries_.clear();
 
-    for (auto& pt : merged_) {
-      float relz = pt.z - (float)vz_;
-      if (relz <= p_.minRelZ || relz >= p_.maxRelZ) continue;
-      int ix = (int)((pt.x - vx_ + p_.planarVoxelSize / 2) / p_.planarVoxelSize) + p_.planarVoxelHalfWidth;
-      int iy = (int)((pt.y - vy_ + p_.planarVoxelSize / 2) / p_.planarVoxelSize) + p_.planarVoxelHalfWidth;
-      if (pt.x - vx_ + p_.planarVoxelSize / 2 < 0) ix--;
-      if (pt.y - vy_ + p_.planarVoxelSize / 2 < 0) iy--;
-      if (ix >= 0 && ix < pw && iy >= 0 && iy < pw) {
-        const int index = pw * ix + iy;
-        planarObserved_[index] = true;
-        planarCellElev_[index].push_back(pt.z);
-        planarCellPoints_[index].push_back({pt.x, pt.y, pt.z});
-      }
+    const int hw = p_.terrainVoxelHalfWidth;
+    const int ix_min = std::max(0, hw - 5);
+    const int ix_max = std::min(terrainVoxelWidth_ - 1, hw + 5);
+    const float fvz = static_cast<float>(vz_);
 
-      // Keep neighborhood density for obstacle evidence, but only direct cell
-      // observations can establish support.
-      for (int dx = -1; dx <= 1; dx++) {
-        for (int dy = -1; dy <= 1; dy++) {
-          int nx = ix + dx, ny = iy + dy;
-          if (nx >= 0 && nx < pw && ny >= 0 && ny < pw) {
-            planarPointElev_[pw * nx + ny].push_back(pt.z);
+    for (int vx_idx = ix_min; vx_idx <= ix_max; ++vx_idx) {
+      for (int vy_idx = ix_min; vy_idx <= ix_max; ++vy_idx) {
+        const auto& vc = terrainVoxelCloud_[terrainVoxelWidth_ * vx_idx + vy_idx];
+        for (const auto& pt : vc) {
+          const float relz = pt.z - fvz;
+          if (relz <= p_.minRelZ || relz >= p_.maxRelZ) continue;
+          const int ix = voxelIndex(pt.x, vx_, p_.planarVoxelSize, p_.planarVoxelHalfWidth);
+          const int iy = voxelIndex(pt.y, vy_, p_.planarVoxelSize, p_.planarVoxelHalfWidth);
+          // Count 1-cell border halo too so edge cells keep exact 3x3 neighborhood density.
+          if (ix >= -1 && ix <= pw && iy >= -1 && iy <= pw) {
+            paddedCellCount_[(ix + 1) * paddedW + (iy + 1)]++;
+          }
+          if (ix >= 0 && ix < pw && iy >= 0 && iy < pw) {
+            const int index = pw * ix + iy;
+            planarObserved_[index] = 1;
+            cellEntries_.push_back({ix, iy, pt.x, pt.y, pt.z});
+            if (p_.clearDyObs) {
+              accumulateDynamicObstacleEvidence(pt, index);
+            }
           }
         }
       }
+    }
 
-      if (p_.clearDyObs && ix >= 0 && ix < pw && iy >= 0 && iy < pw) {
-        accumulateDynamicObstacleEvidence(pt, pw * ix + iy);
+    int offset = 0;
+    for (int nx = 0; nx < pw; ++nx) {
+      const int r0 = nx * paddedW;
+      const int r1 = (nx + 1) * paddedW;
+      const int r2 = (nx + 2) * paddedW;
+      const int row_base = pw * nx;
+      for (int ny = 0; ny < pw; ++ny) {
+        const int idx = row_base + ny;
+        cellOffsets_[idx] = offset;
+        cellWritePos_[idx] = offset;
+        offset += paddedCellCount_[r1 + ny + 1];
+        planarPointCount_[idx] =
+            paddedCellCount_[r0 + ny] + paddedCellCount_[r0 + ny + 1] + paddedCellCount_[r0 + ny + 2] +
+            paddedCellCount_[r1 + ny] + paddedCellCount_[r1 + ny + 1] + paddedCellCount_[r1 + ny + 2] +
+            paddedCellCount_[r2 + ny] + paddedCellCount_[r2 + ny + 1] + paddedCellCount_[r2 + ny + 2];
       }
+    }
+    cellOffsets_[planarVoxelNum_] = offset;
+    flatCellPoints_.resize(static_cast<std::size_t>(offset));
+    for (const auto& entry : cellEntries_) {
+      const int idx = pw * entry.ix + entry.iy;
+      flatCellPoints_[static_cast<std::size_t>(cellWritePos_[idx]++)] = {entry.x, entry.y, entry.z};
     }
 
     if (p_.clearDyObs) {
       for (const auto& pt : cropped_) {
-        int ix = (int)((pt.x - vx_ + p_.planarVoxelSize / 2) / p_.planarVoxelSize) + p_.planarVoxelHalfWidth;
-        int iy = (int)((pt.y - vy_ + p_.planarVoxelSize / 2) / p_.planarVoxelSize) + p_.planarVoxelHalfWidth;
-        if (pt.x - vx_ + p_.planarVoxelSize / 2 < 0) ix--;
-        if (pt.y - vy_ + p_.planarVoxelSize / 2 < 0) iy--;
+        const int ix = voxelIndex(pt.x, vx_, p_.planarVoxelSize, p_.planarVoxelHalfWidth);
+        const int iy = voxelIndex(pt.y, vy_, p_.planarVoxelSize, p_.planarVoxelHalfWidth);
         if (ix < 0 || ix >= pw || iy < 0 || iy >= pw) continue;
 
         const float dx = pt.x - static_cast<float>(vx_);
@@ -710,8 +815,15 @@ private:
     }
 
     for (int i = 0; i < planarVoxelNum_; ++i) {
-      if (planarObserved_[i]) {
-        planarVoxelElev_[i] = median(planarCellElev_[i]);
+      if (planarObserved_[i] != 0) {
+        const int begin = cellOffsets_[i];
+        const int end = cellOffsets_[i + 1];
+        medianScratch_.resize(static_cast<std::size_t>(end - begin));
+        for (int k = begin; k < end; ++k) {
+          medianScratch_[static_cast<std::size_t>(k - begin)] =
+              flatCellPoints_[static_cast<std::size_t>(k)][2];
+        }
+        planarVoxelElev_[i] = median(medianScratch_);
       }
     }
 
@@ -719,18 +831,13 @@ private:
     // does not expose a second surface result or residual map.
     const int radius = 1;
     for (int index = 0; index < planarVoxelNum_; ++index) {
-      if (!planarObserved_[index] || !std::isfinite(planarVoxelElev_[index])) continue;
+      if (planarObserved_[index] == 0 || !std::isfinite(planarVoxelElev_[index])) continue;
       const int cell_x = index / pw;
       const int cell_y = index % pw;
       const double center_x = vx_ + (cell_x - p_.planarVoxelHalfWidth) * p_.planarVoxelSize;
       const double center_y = vy_ + (cell_y - p_.planarVoxelHalfWidth) * p_.planarVoxelSize;
-      std::vector<GroundPoint> points;
-      for (const auto& point : planarCellPoints_[index]) {
-        // Reuse the existing obstacle threshold instead of adding a second
-        // surface-cluster parameter.
-        if (std::abs(point[2] - planarVoxelElev_[index]) > p_.obstacleHeightThre) continue;
-        points.push_back({point[0] - center_x, point[1] - center_y, point[2]});
-      }
+      NeighborSample neighbors[8];
+      int neighbor_count = 0;
       for (int dx = -radius; dx <= radius; ++dx) {
         for (int dy = -radius; dy <= radius; ++dy) {
           if (dx == 0 && dy == 0) continue;
@@ -738,20 +845,29 @@ private:
           const int y = cell_y + dy;
           if (x < 0 || x >= pw || y < 0 || y >= pw) continue;
           const int neighbor = pw * x + y;
-          if (!planarObserved_[neighbor] || !std::isfinite(planarVoxelElev_[neighbor])) continue;
-          points.push_back({
+          if (planarObserved_[neighbor] == 0 || !std::isfinite(planarVoxelElev_[neighbor])) continue;
+          neighbors[neighbor_count++] = {
               static_cast<double>(dx) * p_.planarVoxelSize,
               static_cast<double>(dy) * p_.planarVoxelSize,
-              planarVoxelElev_[neighbor]});
+              static_cast<double>(planarVoxelElev_[neighbor]),
+          };
         }
       }
-      const GroundPlane plane = fitGroundPlane(points);
-      if (plane.valid) {
+      const std::array<float, 3>* cell_begin =
+          flatCellPoints_.data() + cellOffsets_[index];
+      const std::array<float, 3>* cell_end =
+          flatCellPoints_.data() + cellOffsets_[index + 1];
+      float gx = 0.0f;
+      float gy = 0.0f;
+      if (fitCellGroundPlane(
+              cell_begin, cell_end, center_x, center_y,
+              static_cast<double>(planarVoxelElev_[index]),
+              p_.obstacleHeightThre, neighbors, neighbor_count, gx, gy)) {
         // Keep the cell's observed median as the height anchor. The fit only
         // supplies the local direction, so one sparse return cannot pull the
         // whole support surface down or up.
-        planarGradientX_[index] = static_cast<float>(plane.x);
-        planarGradientY_[index] = static_cast<float>(plane.y);
+        planarGradientX_[index] = gx;
+        planarGradientY_[index] = gy;
       } else {
         planarVoxelElev_[index] = std::numeric_limits<float>::quiet_NaN();
       }
@@ -760,7 +876,7 @@ private:
   }
 
   bool hasGroundSupport(int index) const {
-    return planarObserved_[index] && std::isfinite(planarVoxelElev_[index]);
+    return planarObserved_[index] != 0 && std::isfinite(planarVoxelElev_[index]);
   }
 
   void computeTerrainConnectivity() {
@@ -812,12 +928,11 @@ private:
     const int radius_sq = radius * radius;
     const float max_step = static_cast<float>(
         std::max(0.0, p_.terrainConnectionHeight));
-    std::queue<int> pending;
+    bfsQueue_.clear();
     planarVoxelConn_[seed] = 1;
-    pending.push(seed);
-    while (!pending.empty()) {
-      const int current = pending.front();
-      pending.pop();
+    bfsQueue_.push_back(seed);
+    for (std::size_t head = 0; head < bfsQueue_.size(); ++head) {
+      const int current = bfsQueue_[head];
       const int current_x = current / width;
       const int current_y = current % width;
       for (int dx = -radius; dx <= radius; ++dx) {
@@ -837,7 +952,7 @@ private:
           if (std::fabs(planarVoxelElev_[current] - planarVoxelElev_[next]) <=
               max_step) {
             planarVoxelConn_[next] = 1;
-            pending.push(next);
+            bfsQueue_.push_back(next);
           }
         }
       }
@@ -903,52 +1018,45 @@ private:
       }
     }
 
-    for (auto& pt : merged_) {
-      float relz = pt.z - (float)vz_;
-      if (relz <= p_.minRelZ || relz >= p_.maxRelZ) continue;
+    res.terrain_points.reserve(cellEntries_.size() * 4U);
+    for (const auto& entry : cellEntries_) {
+      const int ix = entry.ix;
+      const int iy = entry.iy;
+      const int vidx = pw * ix + iy;
+      const bool unsupported = !hasGroundSupport(vidx);
+      if (!unsupported && p_.checkTerrainConnectivity && planarVoxelConn_[vidx] != 1) {
+        continue;
+      }
+      if (p_.clearDyObs && planarVoxelDyObs_[vidx] >= p_.minDyObsPointNum) {
+        continue;
+      }
+      float disZ;
+      if (unsupported) {
+        // A sparse return cannot certify ground, but remains obstacle
+        // evidence. Keep it separate from the observed support elevation.
+        const float height = entry.z - static_cast<float>(vz_ + p_.terrainUnderVehicle);
+        if (p_.checkTerrainConnectivity && height >= p_.ceilingFilteringHeight) continue;
+        disZ = std::max(static_cast<float>(p_.obstacleHeightThre),
+                       std::min(height, static_cast<float>(p_.vehicleHeight)));
+      } else {
+        const double center_x = vx_ + (ix - p_.planarVoxelHalfWidth) * p_.planarVoxelSize;
+        const double center_y = vy_ + (iy - p_.planarVoxelHalfWidth) * p_.planarVoxelSize;
+        const float ground_z = planarVoxelElev_[vidx] +
+            planarGradientX_[vidx] * static_cast<float>(entry.x - center_x) +
+            planarGradientY_[vidx] * static_cast<float>(entry.y - center_y);
+        disZ = entry.z - ground_z;
+        if (disZ < 0.0F && disZ >= -0.04F) disZ = 0.0F;
+        if (p_.considerDrop) disZ = std::fabs(disZ);
+      }
 
-      int ix = (int)((pt.x - vx_ + p_.planarVoxelSize / 2) / p_.planarVoxelSize) + p_.planarVoxelHalfWidth;
-      int iy = (int)((pt.y - vy_ + p_.planarVoxelSize / 2) / p_.planarVoxelSize) + p_.planarVoxelHalfWidth;
-      if (pt.x - vx_ + p_.planarVoxelSize / 2 < 0) ix--;
-      if (pt.y - vy_ + p_.planarVoxelSize / 2 < 0) iy--;
-
-      if (ix >= 0 && ix < pw && iy >= 0 && iy < pw) {
-        int vidx = pw * ix + iy;
-        const bool unsupported = !hasGroundSupport(vidx);
-        if (!unsupported && p_.checkTerrainConnectivity && planarVoxelConn_[vidx] != 1) {
-          continue;
-        }
-        if (p_.clearDyObs && planarVoxelDyObs_[vidx] >= p_.minDyObsPointNum) {
-          continue;
-        }
-        float disZ;
-        if (unsupported) {
-          // A sparse return cannot certify ground, but remains obstacle
-          // evidence. Keep it separate from the observed support elevation.
-          const float height = pt.z - static_cast<float>(vz_ + p_.terrainUnderVehicle);
-          if (p_.checkTerrainConnectivity && height >= p_.ceilingFilteringHeight) continue;
-          disZ = std::max(static_cast<float>(p_.obstacleHeightThre),
-                         std::min(height, static_cast<float>(p_.vehicleHeight)));
-        } else {
-          const double center_x = vx_ + (ix - p_.planarVoxelHalfWidth) * p_.planarVoxelSize;
-          const double center_y = vy_ + (iy - p_.planarVoxelHalfWidth) * p_.planarVoxelSize;
-          const float ground_z = planarVoxelElev_[vidx] +
-              planarGradientX_[vidx] * static_cast<float>(pt.x - center_x) +
-              planarGradientY_[vidx] * static_cast<float>(pt.y - center_y);
-          disZ = pt.z - ground_z;
-          if (disZ < 0.0F && disZ >= -0.04F) disZ = 0.0F;
-          if (p_.considerDrop) disZ = std::fabs(disZ);
-        }
-
-        int nPts = (int)planarPointElev_[vidx].size();
-        if (disZ >= 0 && (unsupported || disZ < p_.vehicleHeight) &&
-            nPts >= p_.minBlockPointNum) {
-          res.terrain_points.push_back(pt.x);
-          res.terrain_points.push_back(pt.y);
-          res.terrain_points.push_back(pt.z);
-          res.terrain_points.push_back(disZ);  // height above ground
-          res.n_points++;
-        }
+      const int nPts = planarPointCount_[vidx];
+      if (disZ >= 0 && (unsupported || disZ < p_.vehicleHeight) &&
+          nPts >= p_.minBlockPointNum) {
+        res.terrain_points.push_back(entry.x);
+        res.terrain_points.push_back(entry.y);
+        res.terrain_points.push_back(entry.z);
+        res.terrain_points.push_back(disZ);  // height above ground
+        res.n_points++;
       }
     }
     appendNoDataObstacles(res);
@@ -994,9 +1102,10 @@ private:
     if (!p_.noDataObstacle || noDataInited_ != 2) {
       return;
     }
+    std::fill(planarVoxelEdge_.begin(), planarVoxelEdge_.end(), 0);
     const int pw = planarVoxelWidth_;
     for (int i = 0; i < planarVoxelNum_; ++i) {
-      if (static_cast<int>(planarPointElev_[i].size()) < p_.minBlockPointNum) {
+      if (planarPointCount_[i] < p_.minBlockPointNum) {
         planarVoxelEdge_[i] = 1;
       }
     }

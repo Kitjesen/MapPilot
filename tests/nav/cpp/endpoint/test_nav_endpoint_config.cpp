@@ -250,8 +250,6 @@ void testCompiledProductMotionContractParses() {
               std::abs(status.follower_goal_tolerance_m - 0.05) < 1e-12 &&
               std::abs(status.nominal_dt_s - 1.0 / cfg.tick_hz) < 1e-12,
           "status must report the effective follower contract");
-  require(std::abs(executor_config.recovery.translation_speed_mps - 0.12) < 1e-12,
-          "compiled ExecutorConfig must retain the boundary-departure speed");
 }
 
 void testDynamicObstacleThresholdsParse() {
@@ -597,8 +595,6 @@ void testPureTeleopDoesNotRequirePlannerAssets() {
       "--path-follower-goal-tolerance-m", "0.2",
       "--path-follower-max-accel-mps2", "1.0",
   });
-  require(teleop.path_library_dir.empty(),
-          "pure teleop must start without a local planner path library");
   const auto status = buildStatusWriterConfig(teleop, inputGateConfig(teleop));
   require(std::abs(status.follower_lookahead_m - teleop.path_follower_lookahead_m) < 1e-12 &&
               std::abs(status.follower_goal_tolerance_m - teleop.path_follower_goal_tolerance_m) < 1e-12 &&
@@ -609,7 +605,8 @@ void testPureTeleopDoesNotRequirePlannerAssets() {
       "--control-mode",
       "teleop_avoid",
       });
-  require(avoid.path_library_dir.empty(), "stop-only teleop_avoid must not require planner assets");
+  require(avoid.control_mode == lingtu::nav::endpoint::ControlMode::TeleopAvoid,
+          "teleop_avoid mode must parse without planner assets");
 }
 
 void testLocalPlannerVisualizationIsExplicitAndBounded() {
@@ -737,11 +734,8 @@ void testGo2RunPlanGeometryEnvironmentParsesExactly() {
               std::abs(scan_cfg.collision_cylinder_offset_m - 0.18) < 1e-12,
           "Go2 double-cylinder geometry must parse from the compiled RunPlan environment");
   const auto scan = buildLocalPlannerParams(scan_cfg);
-  require(std::abs(scan.scan.cylinderOffset - 0.18) < 1e-12 &&
-              std::abs(scan.footprintPadding) < 1e-12,
-          "Go2 SCAN must use the complete double-cylinder envelope without extra padding");
-  require(!scan.useTerrainAnalysis,
-          "SCAN collision input must not inherit the CMU terrain-cloud interpretation");
+  require(std::abs(scan.scan.cylinderOffset - 0.18) < 1e-12,
+          "Go2 SCAN must use the configured double-cylinder offset");
   const auto body = buildExecutorConfig(scan_cfg).body;
   require(!body, "Go2 final control must not replace the SCAN cylinders with a box");
   require(std::abs(scan.scan.bodyClearanceBelow - .10) < 1e-12 &&
@@ -827,6 +821,7 @@ void testScanFollowerEnvironmentReachesExecutor() {
 
   const auto cfg = parse({"navd"});
   const auto executor_config = buildExecutorConfig(cfg);
+  const auto planner_params = buildLocalPlannerParams(cfg);
   require(std::abs(executor_config.follower.spline.timeForward - 0.65) < 1e-12,
           "SCAN look-ahead time must reach Executor");
   require(std::abs(executor_config.follower.spline.headingErrorThreshold - 0.70) < 1e-12,
@@ -840,6 +835,15 @@ void testScanFollowerEnvironmentReachesExecutor() {
           "SCAN body velocity limits must reach Executor");
   require(std::abs(executor_config.follower.spline.finishDistance - 0.07) < 1e-12,
           "SCAN finish distance must reach Executor independently");
+  require(std::abs(planner_params.scan.headingPreviewTimeS - 0.65) < 1e-12 &&
+              std::abs(planner_params.scan.headingErrorThresholdRad - 0.70) < 1e-12 &&
+              std::abs(planner_params.scan.maxYawRateRadS - 0.95) < 1e-12,
+          "SCAN heading preview, alignment gate, and yaw-rate limit must reach the local planner");
+
+  ScopedEnvironment high_yaw("LINGTU_NAV_SCAN_MAX_YAW_RATE_RAD_S", "1.50");
+  const auto clamped_planner = buildLocalPlannerParams(parse({"navd"}));
+  require(std::abs(clamped_planner.scan.maxYawRateRadS - 1.0) < 1e-12,
+          "SCAN local planner yaw-rate limit must match ClosedLoopController 1.0 rad/s cap");
 }
 
 void testGoalHeightToleranceIsIndependentOfLocalPlanner() {
@@ -923,11 +927,6 @@ void testScanIsTheOnlyLocalBackend() {
   require(
       defaults.local_planner_backend == nav_kernel::LocalPlannerBackend::Scan,
       "SCAN must be the default local backend");
-  require(buildExecutorConfig(defaults).planning_frame ==
-              lingtu::nav::navigation::PlanningFrame::Map,
-          "SCAN references and tracking must share the collision map frame");
-  require(defaults.path_library_dir.empty(),
-          "SCAN startup must not require a path library");
   require(
       buildLocalPlannerParams(defaults).backend ==
           nav_kernel::LocalPlannerBackend::Scan,
@@ -957,8 +956,8 @@ void testScanHasSingleCollisionEnvelope() {
   cfg.live_obstacle_inflation_radius_m = 0.12;
   cfg.local_planner_backend = nav_kernel::LocalPlannerBackend::Scan;
   const auto scan = buildLocalPlannerParams(cfg);
-  require(std::abs(scan.footprintPadding) < 1e-12,
-          "SCAN cylinder geometry already owns the complete hard envelope");
+  require(std::abs(scan.scan.cylinderRadius - cfg.collision_cylinder_radius_m) < 1e-12,
+          "SCAN cylinder geometry owns the complete hard envelope");
 }
 
 void testLocalPlannerUsesConfiguredTraversabilityPolicy() {
@@ -973,18 +972,13 @@ void testLocalPlannerUsesConfiguredTraversabilityPolicy() {
 
   cfg.local_planner_backend = nav_kernel::LocalPlannerBackend::Scan;
   const auto scan = buildLocalPlannerParams(cfg);
-  require(!scan.useTraversabilityCost,
+  require(scan.backend == nav_kernel::LocalPlannerBackend::Scan,
           "SCAN must use its 3D collision volume without the CMU terrain-cost grid");
   const auto scan_gate = inputGateConfig(cfg);
   require(!scan_gate.require_traversability && !scan_gate.require_cloud &&
               scan_gate.require_odom && scan_gate.require_local_collision &&
               scan_gate.require_localization_health,
           "SCAN must require authoritative collision and retain pose, localization and driver gates");
-
-  cfg.use_traversability_cost = false;
-  const auto disabled = buildLocalPlannerParams(cfg);
-  require(!disabled.useTraversabilityCost,
-          "local planning must not synthesize a traversability dependency when it is disabled");
 }
 
 void testCommandBoundaryUsesActiveControlModeMotionLimits() {
@@ -1364,23 +1358,22 @@ void testLocalPlannerUsesConfiguredObstacleEnvelope() {
   ScopedEnvironment legacy_maximum("LINGTU_TELEOP_OBSTACLE_HEIGHT_MAX_M", "1.20");
   ScopedEnvironment maximum("LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MAX_M", "0.80");
   const auto cfg = parse({"navd"});
-
-  const auto planner = buildLocalPlannerParams(cfg);
-  require(std::abs(planner.obstacleHeightThre - 0.10) < 1e-12,
-          "local planner must use the configured obstacle minimum");
-  require(std::abs(planner.obstacleHeightMax - 0.80) < 1e-12,
+  require(std::abs(cfg.local_planner_obstacle_height_min_m - 0.10) < 1e-12,
+          "obstacle height minimum must parse");
+  require(std::abs(cfg.local_planner_obstacle_height_max_m - 0.80) < 1e-12,
           "the local setting must own the planner obstacle maximum");
   const auto status = buildStatusWriterConfig(cfg, inputGateConfig(cfg));
-  require(status.planner_obstacle_height_min_m == planner.obstacleHeightThre &&
-              status.planner_obstacle_height_max_m == planner.obstacleHeightMax,
-          "the status preview must use the same obstacle interval as the planner");
+  require(status.planner_obstacle_height_min_m == cfg.local_planner_obstacle_height_min_m &&
+              status.planner_obstacle_height_max_m == cfg.local_planner_obstacle_height_max_m,
+          "the status preview must use the configured obstacle interval");
 
-  const auto low = buildLocalPlannerParams(parse({
+  const auto low = parse({
       "navd", "--local-planner-obstacle-height-min-m", "0.05",
       "--local-planner-obstacle-height-max-m", "0.10",
-  }));
-  require(low.obstacleHeightThre == 0.05 && low.obstacleHeightMax == 0.10,
-          "a valid low obstacle interval must reach the planner unchanged");
+  });
+  require(low.local_planner_obstacle_height_min_m == 0.05 &&
+              low.local_planner_obstacle_height_max_m == 0.10,
+          "a valid low obstacle interval must parse unchanged");
 
   for (const auto &[value, expected] :
        {std::pair{"-0.10", "local planner obstacle height minimum must be finite and non-negative"},
@@ -1494,6 +1487,27 @@ void testStairLandingUsesPhysicalFootprint() {
           "stair footprint mapping must retain the local collision envelope");
 }
 
+void testApplyPlannerGeometryExactMultipleDoesNotAddExtraVoxel() {
+  CliConfig cfg;
+  cfg.scan_planner.voxelResolution = 0.15;
+  // 1.05 / 0.15 = 7.000000000000001 and 1.35 / 0.15 = 9.000000000000002 in IEEE-754 double.
+  cfg.collision_clearance_below_m = 1.05;
+  cfg.collision_clearance_above_m = 1.35;
+  lingtu::nav::endpoint::applyPlannerGeometry(cfg);
+  require(std::abs(cfg.octoplanner_options.body_clearance_below_m - 1.05) < 1e-12,
+          "exact voxel multiple below clearance must not round up by one extra voxel");
+  require(std::abs(cfg.octoplanner_options.body_clearance_above_m - 1.35) < 1e-12,
+          "exact voxel multiple above clearance must not round up by one extra voxel");
+
+  cfg.collision_clearance_below_m = 0.0;
+  cfg.collision_clearance_above_m = 0.02;
+  lingtu::nav::endpoint::applyPlannerGeometry(cfg);
+  require(cfg.octoplanner_options.body_clearance_below_m == 0.0,
+          "zero clearance must clamp to zero");
+  require(std::abs(cfg.octoplanner_options.body_clearance_above_m - 0.15) < 1e-12,
+          "sub-voxel clearance must still round up to one voxel");
+}
+
 
 }  // namespace
 
@@ -1551,6 +1565,7 @@ int main() {
     testLocalPlannerUsesConfiguredObstacleEnvelope();
     testDriverControlFreshnessCannotBeDisabled();
     testRollingSegmentPoliciesAreConfigurableAndBounded();
+    testApplyPlannerGeometryExactMultipleDoesNotAddExtraVoxel();
     std::puts("test_nav_endpoint_config: PASS");
     return 0;
   } catch (const std::exception &exc) {

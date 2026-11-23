@@ -17,7 +17,7 @@ def test_performance_metrics_do_not_own_motion() -> None:
 def test_driver_status_does_not_interrupt_navigation() -> None:
     loop = (NAV / "app/loop.cpp").read_text(encoding="utf-8")
     assert "driver_authority_previous" not in loop
-    assert "GoalReplanRuntimeInterruption::kDriverAuthorityLost" not in loop
+    assert "GoalInterrupt::kDriverAuthorityLost" not in loop
 
 
 def test_resume_does_not_latch_temporary_input_gaps() -> None:

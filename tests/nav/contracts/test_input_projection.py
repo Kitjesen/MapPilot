@@ -115,7 +115,6 @@ def test_sensor_batch_delegates_projection_to_input_projector() -> None:
     _assert_in_order(sensors, [
         "auto batch = sensor_mailbox.takeLatest();",
         "if (!batch) return;",
-        "ctx.observe_stop_inputs(*batch)",
         "inputs.apply(std::move(*batch), timing);",
     ])
     assert "dds.drain" not in sensors
@@ -155,7 +154,7 @@ def test_endpoint_loop_uses_projector_and_only_typed_motion_inputs() -> None:
     ]:
         assert marker not in sensors
 
-    assert "runEndpointLoop(loop_ctx, g_running)" in main_body
+    assert "runLoop(loop_ctx, g_running)" in main_body
     for marker in (
         "CommandBatch command_batch",
         "command_batch.ordered",
@@ -179,29 +178,23 @@ def test_epoch_reset_keeps_synchronous_external_side_effects_in_main() -> None:
 
     assert "rolling_segment.step(RollingSegmentObserveInvalidInput" in reset_block
     assert "inspection_executor.Pause" in reset_block
-    assert "goal_replan_runtime_ptr->interrupt" in reset_block
+    assert "goal_runtime_ptr->interrupt" in reset_block
     assert "sync_goal_plan_diagnostics" in reset_block
     assert "clear_motion_outputs" in reset_block
     assert "PathEcho" not in main
     assert "path_echo" not in main
 
 
-def test_stop_confirm_loop_observes_driver_zero_state_and_keeps_sensor_inputs_current() -> None:
+def test_zero_publish_records_synchronous_stop_evidence() -> None:
     main = _read(MAIN_PATH)
-    stop_block = _block_after(
+    zero_block = _block_after(
         main,
-        "auto poll_stop_confirmation =",
-        "MotionStopActions motion_stop_actions;",
+        "auto publish_zero_command =",
+        "auto clear_motion_outputs =",
     )
 
-    assert "stop_speed_monitor = OdometrySpeedMonitor" in stop_block
-    assert "const auto confirmation_state = stop_confirmation->state();" in stop_block
-    assert "stop_confirmation->observeDriverState" in stop_block
-    _assert_in_order(stop_block, ["observeQuietOdometry", "observeDriverState"])
-    loop = _read(LOOP_PATH)
-    _assert_in_order(loop, ["ctx.observe_stop_inputs(batch)", "inputs.apply(std::move(batch)"])
-    assert "loop_ctx.observe_stop_inputs = observe_stop_inputs" in main
-    assert "projectOdometry" not in stop_block
+    assert "state.motion_stop_evidence.confirmStop(" in zero_block
+    assert "StopConfirmation" not in main
 
 
 def test_projector_owns_sensor_input_projection_only() -> None:

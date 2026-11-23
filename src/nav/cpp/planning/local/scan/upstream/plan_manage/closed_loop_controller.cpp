@@ -74,9 +74,9 @@ ClosedLoopControllerOutput ClosedLoopController::step(
 
   const double evaluationTime = std::min(executionTimeS_, durationS_);
   Eigen::Vector3d desiredPosition =
-      positionTrajectory_.evaluateDeBoorT(evaluationTime);
+      positionTrajectory_.evaluateDeBoorT3d(evaluationTime);
   Eigen::Vector3d desiredVelocity =
-      velocityTrajectory_.evaluateDeBoorT(evaluationTime);
+      velocityTrajectory_.evaluateDeBoorT3d(evaluationTime);
 
   const double desiredHeading = state.desiredHeading
       ? *state.desiredHeading
@@ -90,7 +90,7 @@ ClosedLoopControllerOutput ClosedLoopController::step(
   double yawFeedforward=0;
   if(hasAcceleration_ && params.timeForward<=0 && !state.desiredHeading && !state.desiredYawRate &&
      !aligning && desiredVelocity.head<2>().norm()>0.03) {
-    const Eigen::Vector3d acceleration=accelerationTrajectory_.evaluateDeBoorT(evaluationTime);
+    const Eigen::Vector3d acceleration=accelerationTrajectory_.evaluateDeBoorT3d(evaluationTime);
     yawFeedforward=(desiredVelocity.x()*acceleration.y()-desiredVelocity.y()*acceleration.x())/
         desiredVelocity.head<2>().squaredNorm();
   }
@@ -104,7 +104,7 @@ ClosedLoopControllerOutput ClosedLoopController::step(
       (desiredPosition.head<2>() - state.position.head<2>()).norm();
   output.executionTimeS = executionTimeS_;
   const Eigen::Vector3d endpoint =
-      positionTrajectory_.evaluateDeBoorT(durationS_);
+      positionTrajectory_.evaluateDeBoorT3d(durationS_);
   output.endDistance = (endpoint.head<2>() - state.position.head<2>()).norm();
 
   if (aligning) {
@@ -117,8 +117,8 @@ ClosedLoopControllerOutput ClosedLoopController::step(
   executionTimeS_ = std::min(durationS_, executionTimeS_ + dt);
   lastUpdateTimeS_ = state.nowS;
 
-  desiredPosition = positionTrajectory_.evaluateDeBoorT(executionTimeS_);
-  desiredVelocity = velocityTrajectory_.evaluateDeBoorT(executionTimeS_);
+  desiredPosition = positionTrajectory_.evaluateDeBoorT3d(executionTimeS_);
+  desiredVelocity = velocityTrajectory_.evaluateDeBoorT3d(executionTimeS_);
 
   const Eigen::Vector2d positionError =
       desiredPosition.head<2>() - state.position.head<2>();

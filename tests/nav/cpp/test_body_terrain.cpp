@@ -121,7 +121,7 @@ TEST(BodyTerrain, TruePrimitiveClearanceCanResolveAnIntersectingGroundCube) {
   EXPECT_LT(c::primitivePlaneClearance(calf,{},*surface),0);
 }
 
-TEST(BodyTerrain, HorizontalMarginRetainsSlopeCollisionWithoutAddingFlatFloorPadding) {
+TEST(BodyTerrain, HorizontalMarginKeepsSlopeNoFloorPad) {
   c::Terrain terrain(plane(.13,.4),.05);
   const auto surface=terrain.surface({.025,.025,.14},.06,.13);
   ASSERT_TRUE(surface);
@@ -204,7 +204,7 @@ TEST(BodyTerrain, PrimitiveSupportFunctionsRetainTheDeclaredBodyPadding) {
   EXPECT_NEAR(capsule-c::primitivePlaneClearance(part,{},inclined,.02),.02,1e-12);
 }
 
-TEST(BodyTerrain, ClearanceUsesTheActualPartRotationBodyYawAndWorldTranslation) {
+TEST(BodyTerrain, ClearanceUsesPartRotBodyYawWorldTrans) {
   c::Part part;
   part.shape=c::Shape::Box;
   part.center={.1,.2,.5};
@@ -218,7 +218,7 @@ TEST(BodyTerrain, ClearanceUsesTheActualPartRotationBodyYawAndWorldTranslation) 
   EXPECT_NEAR(c::primitivePlaneClearance(part,pose,surface),-.6*.5+.8*.7-.1-.22,1e-12);
 }
 
-TEST(BodyTerrain, InvalidSampleResolutionIsRejectedAndMissingObservationsStayMissing) {
+TEST(BodyTerrain, RejectsInvalidResolutionKeepsMissing) {
   EXPECT_THROW(c::Terrain(std::vector<c::Vec3>{},0),std::invalid_argument);
   c::Terrain empty(std::vector<c::Vec3>{{0,0,std::numeric_limits<double>::quiet_NaN()}},.05);
   EXPECT_FALSE(empty.surface({0,0,0},.1,.1));

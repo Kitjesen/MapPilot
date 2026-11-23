@@ -278,6 +278,8 @@ void testRequestStatusAndMatchedResultHandshake() {
         lingtu::nav::endpoint::applyInspectionEvidenceResult(executor, result, 1.90) || applied;
   }
   require(applied, "matching persisted evidence result must advance inspection");
+  require(executor.routeCompletionPending(), "matching evidence waits for stop confirmation");
+  require(executor.CommitRouteCompletion(1.95), "confirmed stop completes the route");
   require(executor.status().state == inspection::RunState::kSucceeded,
           "matching evidence must complete the single-point route");
   require(executor.status().evidence_id == "evidence-1", "evidence id retained");

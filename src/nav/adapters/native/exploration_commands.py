@@ -88,11 +88,6 @@ class NativeExplorationCommandClient:
             library=library,
         )
         self._owns_session = True
-        try:
-            self._session.ensure_exploration_abi()
-        except Exception:
-            self._session.close()
-            raise
 
     @classmethod
     def _from_session(
@@ -102,7 +97,7 @@ class NativeExplorationCommandClient:
         instance = cls.__new__(cls)
         instance._session = session
         instance._owns_session = False
-        session.ensure_exploration_abi()
+        session.require_open()
         return instance
 
     def start(
@@ -120,7 +115,7 @@ class NativeExplorationCommandClient:
             product_session_id,
         )
         return self._command(
-            "lingtu_nav_client_start_exploration_with_receipt_v1",
+            "lingtu_nav_client_start_exploration",
             run_id,
             request_id,
             str(request_id or "").encode("utf-8"),
@@ -139,7 +134,7 @@ class NativeExplorationCommandClient:
         request_id: str | None = None,
     ) -> dict[str, object]:
         return self._reason_command(
-            "lingtu_nav_client_pause_exploration_with_receipt_v1",
+            "lingtu_nav_client_pause_exploration",
             exploration_run_id,
             product_session_id,
             reason,
@@ -155,7 +150,7 @@ class NativeExplorationCommandClient:
         request_id: str | None = None,
     ) -> dict[str, object]:
         return self._reason_command(
-            "lingtu_nav_client_resume_exploration_with_receipt_v1",
+            "lingtu_nav_client_resume_exploration",
             exploration_run_id,
             product_session_id,
             reason,
@@ -171,7 +166,7 @@ class NativeExplorationCommandClient:
         request_id: str | None = None,
     ) -> dict[str, object]:
         return self._reason_command(
-            "lingtu_nav_client_stop_exploration_with_receipt_v1",
+            "lingtu_nav_client_stop_exploration",
             exploration_run_id,
             product_session_id,
             reason,
@@ -196,9 +191,8 @@ class NativeExplorationCommandClient:
             exploration_run_id,
             product_session_id,
         )
-        self._session.ensure_directed_exploration_abi()
         return self._command(
-            "lingtu_nav_client_set_directed_exploration_target_with_receipt_v1",
+            "lingtu_nav_client_set_directed_exploration_target",
             run_id,
             request_id,
             str(request_id or "").encode("utf-8"),
@@ -226,9 +220,8 @@ class NativeExplorationCommandClient:
             product_session_id,
         )
 
-        self._session.ensure_directed_exploration_abi()
         return self._command(
-            "lingtu_nav_client_clear_directed_exploration_target_with_receipt_v1",
+            "lingtu_nav_client_clear_directed_exploration_target",
             run_id,
             request_id,
             str(request_id or "").encode("utf-8"),
@@ -236,6 +229,36 @@ class NativeExplorationCommandClient:
             product_session_id.encode("utf-8"),
             str(reason or "operator_clear_directed_explore").encode("utf-8"),
             self._session.cancel_timeout_ms,
+        )
+
+    def configure_route(
+        self,
+        route: str,
+        product_session_id: str,
+        *,
+        map_id: str = "",
+        map_content_epoch: int = 0,
+        map_frame: str = "map",
+        occupancy_path: str = "",
+        reason: str = "mode_switch",
+        timeout_ms: int = 5000,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        """Reconfigure explore endpoint route (live or saved map) online."""
+
+        session_id = str(product_session_id or "").strip()
+        if not session_id:
+            raise ValueError("exploration product_session_id is required")
+        return self._session.configure_exploration_route(
+            route=route,
+            product_session_id=session_id,
+            map_id=map_id,
+            map_content_epoch=map_content_epoch,
+            map_frame=map_frame,
+            occupancy_path=occupancy_path,
+            request_id=request_id or "",
+            reason=reason,
+            timeout_ms=timeout_ms,
         )
 
     def _reason_command(

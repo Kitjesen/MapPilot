@@ -54,7 +54,6 @@ InputGateState InputProjector::evaluateGate(double now_steady_s, SteadyClock::ti
   input.odom_stamp_s = state_.last_odom_s;
   input.odom_receive_s = state_.last_odom_receive_s;
   input.odom_generation = state_.odom_generation;
-  input.odom_linear_speed_mps = state_.last_odom_linear_speed_mps;
   input.tf_stamp_s = state_.last_tf_s;
   input.tf_receive_s = state_.last_tf_receive_s;
   input.tf_generation = state_.tf_generation;

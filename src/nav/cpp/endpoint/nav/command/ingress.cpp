@@ -50,6 +50,10 @@ std::string CommandPayload::canonical() const {
   appendString(output, map_id);
   appendUint64(output, static_cast<std::uint64_t>(map_content_epoch));
   appendUint64(output, continue_motion ? 1U : 0U);
+  appendUint64(output, static_cast<std::uint64_t>(static_cast<std::uint32_t>(control_mode)));
+  appendUint64(output, teleop_local_planner ? 1U : 0U);
+  appendString(output, map_path);
+  appendString(output, map_frame);
   return output;
 }
 
@@ -166,10 +170,10 @@ void CommandAckJournal::prune(Clock::time_point now) {
   }
 }
 
-CommandIngressController::CommandIngressController()
+CommandIngress::CommandIngress()
     : business_journal_(kBusinessJournalCapacity, kBusinessJournalTtl) {}
 
-CommandIngressResult CommandIngressController::handle(const CommandIngressRequest &request,
+CommandIngressResult CommandIngress::handle(const CommandIngressRequest &request,
                                                       const Dispatcher &dispatch,
                                                       std::optional<Clock::time_point> now) {
   ++diagnostics_.received;
@@ -220,7 +224,7 @@ CommandIngressResult CommandIngressController::handle(const CommandIngressReques
   return finish(request.task_id, request.request_id, kind, std::move(ack), false, true);
 }
 
-CommandIngressResult CommandIngressController::finish(std::string task_id, std::string request_id,
+CommandIngressResult CommandIngress::finish(std::string task_id, std::string request_id,
                                                       CommandKind kind, CommandAck ack,
                                                       bool replayed, bool dispatched) {
   if (!ack.accepted && !ack.pending) {
@@ -236,7 +240,7 @@ CommandIngressResult CommandIngressController::finish(std::string task_id, std::
   };
 }
 
-CommandIngressResult CommandIngressController::complete(const CommandIngressRequest &request,
+CommandIngressResult CommandIngress::complete(const CommandIngressRequest &request,
                                                         CommandAck ack) {
   const auto kind = static_cast<CommandKind>(request.raw_kind);
   if (ack.accepted) {
@@ -246,7 +250,7 @@ CommandIngressResult CommandIngressController::complete(const CommandIngressRequ
   return finish(request.task_id, request.request_id, kind, std::move(ack), false, false);
 }
 
-void CommandIngressController::recordAckPublication(bool published) noexcept {
+void CommandIngress::recordAckPublication(bool published) noexcept {
   if (published) {
     ++diagnostics_.ack_sent;
   } else {

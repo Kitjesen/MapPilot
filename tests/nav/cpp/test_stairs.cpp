@@ -196,6 +196,13 @@ TEST(StairTraversal, StopsWholeFootprintOnLandingBeforeRequest) {
   EXPECT_TRUE(output.hold);
 }
 
+TEST(StairTraversal, RequestsProfileAtLandingWhenMeasuredBaseHeightDiffers) {
+  auto stairs = session();
+  const auto output = stairs.step(pose(-.4, .3), {}, true, 1, {});
+  EXPECT_EQ(output.request, StairProfile::Ascent);
+  EXPECT_EQ(output.phase, StairPhase::Switching);
+}
+
 TEST(StairTraversal, RejectsLandingShorterThanPhysicalFootprintAndEntryMargin) {
   auto short_landing = flight();
   short_landing.treads.front().begin = -1.05;
@@ -275,6 +282,13 @@ TEST(StairTraversal, RequiresFreshReadbackAndReadyNotAcknowledgment) {
   EXPECT_EQ(output.phase, StairPhase::Traversing);
   ASSERT_TRUE(output.bodyYaw);
   EXPECT_NEAR(*output.bodyYaw, 0, 1e-9);
+  ASSERT_TRUE(output.traverseTarget);
+  EXPECT_GT(output.traverseTarget->x, 1.2);
+  std::vector<nav_kernel::Vec3> uturn_ref{{0.5, 0.0, 0.7}, {0.9, 0.0, 1.0}, {1.6, 0.2, 1.0}, {1.6, 2.5, 1.0}, {0.2, 2.5, 1.4}};
+  const auto adapted = adaptStairReference(output, uturn_ref);
+  ASSERT_TRUE(adapted.has_value());
+  EXPECT_NEAR(uturn_ref.back().x, output.traverseTarget->x, 1e-9);
+  EXPECT_NEAR(uturn_ref.back().y, output.traverseTarget->y, 1e-9);
   EXPECT_TRUE(stairs.step(pose(0.4, 0.7), {}, true, 3, ready(StairProfile::Ascent)).hold);
   EXPECT_FALSE(stairs.step(pose(0.4, 0.7), {}, true, 3, ready(StairProfile::Ascent, 3)).hold);
 }
@@ -294,24 +308,7 @@ TEST(StairTraversal, DoesNotRestoreUntilRearFootprintClearsObservedLanding) {
   EXPECT_FALSE(stairs.pending());
 }
 
-TEST(StairTraversal, ExitGoalUsesObservedLandingWithinExistingGoalTolerance) {
-  auto stairs = session();
-  stairs.step(pose(-0.4, 0.4), {}, true, 1, {});
-  stairs.step(pose(-0.4, 0.4), {}, true, 1, ready(StairProfile::Ascent));
-  const auto outside = stairs.guideGoal({1.1, 0, 1}, 0.45, 0);
-  EXPECT_FALSE(outside.arrivalAllowed);
-  EXPECT_FALSE(outside.hold);
-  ASSERT_TRUE(outside.target);
-  EXPECT_NEAR(outside.target->x, 1.35, 1e-9);
-  EXPECT_TRUE(stairs.guideGoal({1.1, 0, 1}, 0.10, 0).hold);
-  EXPECT_TRUE(stairs.guideGoal({0.4, 0, 0.7}, 0.45, 0).arrivalAllowed);
-  stairs.step(pose(1.35, 1), {}, true, 1, ready(StairProfile::Ascent));
-  EXPECT_FALSE(stairs.guideGoal({1.1, 0, 1}, 0.45, 0).arrivalAllowed);
-  stairs.step(pose(1.35, 1), {}, true, 1, ready(StairProfile::Restore));
-  EXPECT_TRUE(stairs.guideGoal({1.1, 0, 1}, 0.45, 0).arrivalAllowed);
-}
-
-TEST(StairTraversal, ExitRestoreWaitsForMeasuredStopButRenewalSurvivesOdometryLoss) {
+TEST(StairTraversal, ExitRestoreWaitsStopSurvivesOdomLoss) {
   auto stairs = session();
   stairs.step(pose(-0.4, 0.4), {}, true, 1, {});
   stairs.step(pose(-0.4, 0.4), {}, true, 1, ready(StairProfile::Ascent));
@@ -334,16 +331,6 @@ TEST(StairTraversal, ExitRestoreWaitsForMeasuredStopButRenewalSurvivesOdometryLo
   output = stairs.step(pose(1.35, 1), {}, false, 1, ready(StairProfile::Restore));
   EXPECT_EQ(output.phase, StairPhase::Ordinary);
   EXPECT_FALSE(stairs.pending());
-}
-
-TEST(StairTraversal, ExitGuideNeverExtendsOutsideObservedLanding) {
-  auto narrow_landing = flight();
-  narrow_landing.treads.back().end = 1.5;
-  StairTraversal stairs;
-  stairs.setSegments(resolveStairSegments(path(), {narrow_landing}, 0.4));
-  stairs.step(pose(-0.4, 0.4), {}, true, 1, {});
-  stairs.step(pose(-0.4, 0.4), {}, true, 1, ready(StairProfile::Ascent));
-  EXPECT_TRUE(stairs.guideGoal({1.1, 0, 1}, 0.45, 0).hold);
 }
 
 TEST(StairTraversal, CancellationAndNewPathKeepProfileWhileOnFlight) {
@@ -395,63 +382,6 @@ TEST(StairTraversal, UnsupportedProfileOnlyHoldsAffectedStairRoute) {
   EXPECT_FALSE(ordinary.step(pose(0, 0.4), {}, true, 1, unsupported).hold);
 }
 
-TEST(StairTraversal, RejectsLateralLocalDetourOffObservedTreads) {
-  auto stairs = session();
-  stairs.step(pose(-0.4, 0.4), {}, true, 1, {});
-  stairs.step(pose(-0.4, 0.4), {}, true, 1, ready(StairProfile::Ascent));
-  EXPECT_TRUE(stairs.localPathAllowed({{0.3, 0, 0.7}, {0.6, 0, 0.85}}, 0));
-  EXPECT_FALSE(stairs.localPathAllowed({{0.3, 0, 0.7}, {0.6, 0.5, 0.85}}, 0));
-  // A lateral step retains the flight heading; its tangent is not body yaw.
-  EXPECT_TRUE(stairs.localPathAllowed({{0.3, 0.3, 0.7}, {0.31, 0.39, 0.7}}, 0));
-}
-
-TEST(StairTraversal, SideStepKeepsActualTurningFootprintInsideObservedWidth) {
-  const double pi = std::acos(-1.0);
-  for (bool ascending : {true, false}) {
-    auto observed = flight();
-    observed.lateralMin = -1.2983;
-    observed.lateralMax = 1.2979;
-    auto route = path();
-    if (!ascending) std::reverse(route.begin(), route.end());
-    StairTraversalConfig config;
-    config.bodyLength = 1.0;
-    config.bodyWidth = 0.6;
-    StairTraversal stairs(config);
-    stairs.setSegments(resolveStairSegments(route, {observed}, 0.4));
-    const auto entrance = ascending ? pose(-0.6, 0.4) : pose(1.5, 1.0, pi);
-    const auto profile = ascending ? StairProfile::Ascent : StairProfile::Descent;
-    stairs.step(entrance, {}, true, 1, {});
-    ASSERT_EQ(stairs.step(entrance, {}, true, 1, ready(profile)).phase,
-              StairPhase::Traversing);
-    // Real Thunder dimensions and measured flight width. The complete turn
-    // from .12 rad fits (outer edge 1.2577); tangent-as-yaw would give 1.40.
-    const double yaw = ascending ? 0.12 : -pi + 0.12;
-    EXPECT_TRUE(stairs.localPathAllowed({{0.4, 0.90, 0.7}, {0.4, 0.80, 0.7}}, yaw));
-    // The v12 rejected curve really leaves the observed flight, even aligned.
-    EXPECT_FALSE(stairs.localPathAllowed({{0.4, 1.2934, 0.7}, {0.5, 1.20, 0.7}},
-                                        ascending ? 0.0 : pi));
-  }
-}
-
-TEST(StairTraversal, WidthIncludesInteriorMaximumOfAlignmentTurn) {
-  auto observed = flight();
-  observed.lateralMin = -0.55;
-  observed.lateralMax = 0.55;
-  StairTraversalConfig config;
-  config.bodyLength = 1.0;
-  config.bodyWidth = 0.6;
-  StairTraversal stairs(config);
-  stairs.setSegments(resolveStairSegments(path(), {observed}, 0.4));
-  stairs.step(pose(-0.6, 0.4), {}, true, 1, {});
-  ASSERT_EQ(stairs.step(pose(-0.6, 0.4), {}, true, 1, ready(StairProfile::Ascent)).phase,
-            StairPhase::Traversing);
-  const std::vector<nav_kernel::Vec3> local{{0.4, 0.01, 0.7}, {0.5, 0.02, 0.7}};
-  EXPECT_TRUE(stairs.localPathAllowed(local, 0.0));
-  // Both end orientations fit, but the intermediate 59-degree footprint has
-  // a .5831 m half-width and cannot turn inside this 1.10 m flight.
-  EXPECT_FALSE(stairs.localPathAllowed(local, std::acos(-1.0) / 2));
-}
-
 TEST(StairTraversal, DescendingHasOwnRequestAndRestoresOnLowerLanding) {
   auto route = path();
   std::reverse(route.begin(), route.end());
@@ -493,7 +423,6 @@ TEST(StairTraversal, ConnectedFlightsKeepProfileAndAlignAtNextLanding) {
 TEST(StairExecutor, RequestsAtLandingAndKeepsRestorationAfterClear) {
   ExecutorConfig config;
   nav_kernel::LocalPlannerParams params;
-  params.vehicleWidth = 0.4;
   Executor executor(config, nav_kernel::LocalPlanner(params));
   Route route;
   route.points = path();
@@ -501,7 +430,6 @@ TEST(StairExecutor, RequestsAtLandingAndKeepsRestorationAfterClear) {
   executor.setRoute(route);
   ExecutionInput input;
   input.mapBody = pose(-0.4, 0.4);
-  input.odomBody = input.mapBody;
   input.timestampS = 1;
   input.observation.body_velocity_valid = true;
   auto output = executor.tick(input);
@@ -514,38 +442,6 @@ TEST(StairExecutor, RequestsAtLandingAndKeepsRestorationAfterClear) {
   EXPECT_FALSE(output.active);
 }
 
-TEST(StairExecutor, OutsideGoalCannotFinishUntilFootprintClearAndProfileRestored) {
-  ExecutorConfig config;
-  nav_kernel::LocalPlannerParams params;
-  Executor executor(config, nav_kernel::LocalPlanner(params));
-  Route route;
-  route.points = path();
-  route.points.back() = {1.1, 0, 1};
-  route.goalToleranceM = 0.45;
-  route.stairs = resolveStairSegments(route.points, {flight()}, 0.4);
-  executor.setRoute(route);
-  ExecutionInput input;
-  input.mapBody = input.odomBody = pose(-0.4, 0.4);
-  input.timestampS = 1;
-  input.observation.body_velocity_valid = true;
-  EXPECT_EQ(executor.tick(input).stairs.request, StairProfile::Ascent);
-  input.stairProfile = ready(StairProfile::Ascent);
-  input.mapBody = input.odomBody = pose(1.1, 1);
-  input.observation.odom_stamp_s = 1;
-  auto output = executor.tick(input);
-  EXPECT_FALSE(output.goal_reached);
-  EXPECT_NE(output.reason, "settling_at_goal");
-  input.mapBody = input.odomBody = pose(1.35, 1);
-  output = executor.tick(input);
-  EXPECT_EQ(output.stairs.request, StairProfile::Restore);
-  EXPECT_FALSE(output.goal_reached);
-  input.stairProfile = ready(StairProfile::Restore);
-  output = executor.tick(input);
-  EXPECT_EQ(output.reason, "goal_reached");
-  EXPECT_TRUE(output.goal_reached);
-  EXPECT_FALSE(executor.hasStairTransition());
-}
-
 TEST(StairExecutor, DeliberateOnFlightGoalRetainsStairProfile) {
   ExecutorConfig config;
   nav_kernel::LocalPlannerParams params;
@@ -556,12 +452,12 @@ TEST(StairExecutor, DeliberateOnFlightGoalRetainsStairProfile) {
   route.stairs = resolveStairSegments(route.points, {flight()}, 0.4);
   executor.setRoute(route);
   ExecutionInput input;
-  input.mapBody = input.odomBody = pose(-0.4, 0.4);
+  input.mapBody = pose(-0.4, 0.4);
   input.timestampS = 1;
   input.observation.body_velocity_valid = true;
   executor.tick(input);
   input.stairProfile = ready(StairProfile::Ascent);
-  input.mapBody = input.odomBody = pose(0.31, 0.7);
+  input.mapBody = pose(0.31, 0.7);
   ExecutionOutput output;
   for (int i = 0; i <= 6; ++i) {
     input.timestampS = input.observation.odom_stamp_s = 1 + 0.1 * i;

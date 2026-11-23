@@ -52,6 +52,42 @@ if(NOT TARGET lingtu_nav_body)
   target_compile_features(lingtu_nav_body PUBLIC cxx_std_17)
   target_include_directories(lingtu_nav_body PUBLIC "${LINGTU_NAV_CPP_ROOT}")
   set_target_properties(lingtu_nav_body PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  lingtu_nav_enable_performance(lingtu_nav_body)
+endif()
+
+if(NOT TARGET lingtu_nav_core)
+  set(LINGTU_NAV_CORE_DIR "${LINGTU_SRC_ROOT}/kernels/nav/nav_core")
+  find_program(CARGO_EXECUTABLE cargo REQUIRED)
+  set(LINGTU_NAV_CORE_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo-nav-core")
+  if(WIN32)
+    set(LINGTU_NAV_CORE_LIBRARY "${LINGTU_NAV_CORE_TARGET_DIR}/release/lingtu_nav_core.lib")
+  else()
+    set(LINGTU_NAV_CORE_LIBRARY "${LINGTU_NAV_CORE_TARGET_DIR}/release/liblingtu_nav_core.a")
+  endif()
+  add_custom_command(
+    OUTPUT "${LINGTU_NAV_CORE_LIBRARY}"
+    COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${LINGTU_NAV_CORE_TARGET_DIR}"
+            "${CARGO_EXECUTABLE}" build --release --manifest-path "${LINGTU_NAV_CORE_DIR}/Cargo.toml"
+    DEPENDS
+      "${LINGTU_NAV_CORE_DIR}/Cargo.toml"
+      "${LINGTU_NAV_CORE_DIR}/src/lib.rs"
+      "${LINGTU_NAV_CORE_DIR}/src/local_map.rs"
+      "${LINGTU_NAV_CORE_DIR}/include/lingtu_nav_core.h"
+    VERBATIM)
+  add_custom_target(lingtu_nav_core_build DEPENDS "${LINGTU_NAV_CORE_LIBRARY}")
+  add_library(lingtu_nav_core STATIC IMPORTED GLOBAL)
+  set_target_properties(lingtu_nav_core PROPERTIES
+    IMPORTED_LOCATION "${LINGTU_NAV_CORE_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${LINGTU_NAV_CORE_DIR}/include")
+  if(WIN32)
+    set_property(TARGET lingtu_nav_core APPEND PROPERTY
+      INTERFACE_LINK_LIBRARIES "ws2_32;userenv;bcrypt;ntdll")
+  elseif(UNIX)
+    find_package(Threads REQUIRED)
+    set_property(TARGET lingtu_nav_core APPEND PROPERTY
+      INTERFACE_LINK_LIBRARIES "dl;m" Threads::Threads)
+  endif()
+  add_dependencies(lingtu_nav_core lingtu_nav_core_build)
 endif()
 
 # Shared navigation source root consumed by endpoint and test targets.
@@ -88,7 +124,6 @@ if(NOT TARGET lingtu_nav_local_planner)
     "${LINGTU_NAV_LOCAL_PLANNING_DIR}/scan/upstream/plan_manage/planner_manager.cpp"
     "${LINGTU_NAV_LOCAL_PLANNING_DIR}/scan/upstream/plan_manage/seed.cpp"
     "${LINGTU_NAV_LOCAL_PLANNING_DIR}/scan/upstream/plan_manage/retiming.cpp"
-    "${LINGTU_NAV_LOCAL_PLANNING_DIR}/scan/upstream/plan_manage/planner_fsm.cpp"
     "${LINGTU_NAV_LOCAL_PLANNING_DIR}/scan/upstream/traj_utils/polynomial_traj.cpp")
   add_library(LingTuNav::local_planner ALIAS lingtu_nav_local_planner)
   add_library(local_planner_cpp ALIAS lingtu_nav_local_planner)
@@ -135,11 +170,9 @@ endif()
 if(NOT TARGET lingtu_nav_navigation)
   add_library(lingtu_nav_navigation STATIC
     "${LINGTU_NAV_NAVIGATION_DIR}/executor.cpp"
-    "${LINGTU_NAV_NAVIGATION_DIR}/intent.cpp"
-    "${LINGTU_NAV_NAVIGATION_DIR}/pose_route.cpp"
-    "${LINGTU_NAV_NAVIGATION_DIR}/route.cpp"
+    "${LINGTU_NAV_NAVIGATION_DIR}/recovery.cpp"
     "${LINGTU_NAV_NAVIGATION_DIR}/stairs.cpp"
-    "${LINGTU_NAV_NAVIGATION_DIR}/state.cpp")
+    "${LINGTU_NAV_NAVIGATION_DIR}/teleop_intent.cpp")
   add_library(LingTuNav::navigation ALIAS lingtu_nav_navigation)
   target_compile_features(lingtu_nav_navigation PUBLIC cxx_std_17)
   target_include_directories(lingtu_nav_navigation PUBLIC

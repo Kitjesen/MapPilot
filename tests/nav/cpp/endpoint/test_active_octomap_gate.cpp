@@ -8,8 +8,6 @@
 #include <string>
 #include <vector>
 
-#include <octomap/OcTree.h>
-
 #include "lingtu/maps/io/pcd.hpp"
 #include "lingtu/maps/no_go.hpp"
 #include "input/active/octomap.hpp"
@@ -70,26 +68,21 @@ std::string readFile(const std::filesystem::path &path) {
 std::filesystem::path writeValidMap(const std::filesystem::path &root) {
   const auto map_dir = root / "field";
   const auto map_pcd = map_dir / "map.pcd";
-  const auto octomap = map_dir / "octomap.ot";
   const std::vector<lingtu::maps::PointXyz> points = {
       {0.0F, 0.0F, 0.0F},
-      {1.0F, 1.0F, 0.5F},
+      {0.2F, 0.0F, 0.0F},
+      {1.0F, 1.0F, 0.0F},
   };
   std::string pcd_error;
   require(
       lingtu::maps::WriteBinaryXyzPcd(map_pcd, points, &pcd_error),
       "failed to write PCD fixture: " + pcd_error);
-  octomap::OcTree tree(0.2);
-  tree.updateNode(octomap::point3d(0.0F, 0.0F, 0.0F), true);
-  tree.updateInnerOccupancy();
-  require(tree.writeBinary(octomap.string()), "failed to write OctoMap fixture");
   writeFile(map_dir / "metadata.json",
             "{\"schema_version\":\"lingtu.saved_map_artifacts.v1\","
             "\"frame_id\":\"map\","
             "\"artifacts\":{"
-            "\"map_pcd\":{\"path\":\"map.pcd\"},"
-            "\"octomap\":{\"path\":\"octomap.ot\"}}}");
-  return octomap;
+            "\"map_pcd\":{\"path\":\"map.pcd\"}}}");
+  return map_pcd;
 }
 
 void testValidActiveMapGetsPrivateSnapshot() {
@@ -106,63 +99,60 @@ void testValidActiveMapGetsPrivateSnapshot() {
   require(result.artifact->identity().frame_id == "map", "prepared frame is invalid");
   require(result.artifact->loadPath() != configured,
           "planner must load a private snapshot, not the mutable active path");
+  require(result.artifact->loadPath().extension() == ".pcd",
+          "private snapshot lost .pcd extension");
   require(readFile(result.artifact->loadPath()) == readFile(configured),
           "private snapshot bytes differ from validated artifact");
   require(std::filesystem::last_write_time(result.artifact->loadPath()) ==
               std::filesystem::last_write_time(configured),
-          "private snapshot lost the source stamp used by prepared maps");
+          "private snapshot lost the source stamp");
   const auto current = gate.currentIdentity(configured);
   require(current.ok(), "current active map identity is unavailable: " + current.reason);
   require(lingtu::nav::plan::sameMapIdentity(*current.identity, result.artifact->identity()),
           "prepare and current identity disagree");
 }
 
-void testPreparedMapSurvivesNewSnapshot() {
+void testPreparedPcdSessionRunsOnPrivateSnapshot() {
   TempMapRoot root;
   const auto configured = writeValidMap(root.path());
-  const auto cache = configured.parent_path() / ".nav";
   lingtu::nav::plan::GlobalPlannerOptions options;
-  // Field requests supply body height; the standalone zero-height mode has no surface graph.
   options.support_height_m = .35;
   options.support_height_tolerance_m = .05;
-  {
-    ActiveOctomapGate gate(mapIdentity());
-    const auto prepared = gate.prepare(configured);
-    require(prepared.ok(), "first private snapshot failed");
-    octoplanner3d::runtime::PlannerSession session(cache);
-    session.prepare(prepared.artifact->loadPath(), prepared.artifact->identity(), options);
-    require(session.cacheLoadCount() == 0, "fresh fixture unexpectedly restored a cache");
-  }
   ActiveOctomapGate gate(mapIdentity());
   const auto prepared = gate.prepare(configured);
-  require(prepared.ok(), "second private snapshot failed");
-  octoplanner3d::runtime::PlannerSession session(cache);
+  require(prepared.ok(), "private snapshot failed");
+  octoplanner3d::runtime::PlannerSession session;
   session.prepare(prepared.artifact->loadPath(), prepared.artifact->identity(), options);
-  require(session.cacheLoadCount() == 1, "new private snapshot rebuilt the same map");
+  require(session.prepareCount() == 1 && session.mapLoadCount() == 1,
+          "PCD planner session did not prepare on private snapshot");
 }
 
 void testConfiguredPathMustBelongToActiveMap() {
   TempMapRoot root;
   (void)writeValidMap(root.path());
-  const auto other = root.path() / "other" / "octomap.ot";
+  const auto other = root.path() / "other" / "map.pcd";
   writeFile(other, "unrelated map\n");
   ActiveOctomapGate gate(mapIdentity());
 
   const auto result = gate.prepare(other);
 
-  require(!result.ok(), "non-active octomap path unexpectedly passed gate");
+  require(!result.ok(), "non-active map path unexpectedly passed gate");
 }
 
-void testPcdPreviewCannotEnterNavigationGate() {
+void testNonPcdArtifactsAreRejectedByNavigationGate() {
   TempMapRoot root;
   (void)writeValidMap(root.path());
   ActiveOctomapGate gate(mapIdentity());
 
-  const auto result = gate.currentIdentity(root.path() / "field" / "map.pcd");
+  const auto legacy_ot = root.path() / "field" / "octomap.ot";
+  writeFile(legacy_ot, "# legacy octomap\n");
+  require(!gate.currentIdentity(legacy_ot).ok(),
+          "legacy .ot artifact unexpectedly passed pure-PCD navigation gate");
 
-  require(!result.ok(), "point-cloud preview unexpectedly passed the OctoMap gate");
-  require(result.reason.find("PCD preview") != std::string::npos,
-          "PCD rejection did not explain the navigation artifact requirement");
+  const auto bogus = root.path() / "field" / "notes.txt";
+  writeFile(bogus, "not a map\n");
+  require(!gate.currentIdentity(bogus).ok(),
+          "unsupported .txt artifact unexpectedly passed navigation gate");
 }
 
 void testMissingArtifactNeverInvokesPlanner() {
@@ -230,29 +220,64 @@ void testRepeatedPrepareReusesValidatedSnapshot() {
 
 void testPolicySurvivesPrivateSnapshot() {
   TempMapRoot root;
-  const auto configured=writeValidMap(root.path());
-  const std::vector<lingtu::maps::NoGoRegion> regions{{"door",{1,2,0},{2,3,2}}};
-  writeFile(configured.parent_path()/lingtu::maps::kNoGoFilename,
+  const auto configured = writeValidMap(root.path());
+  const std::vector<lingtu::maps::NoGoRegion> regions{{"door", {1, 2, 0}, {2, 3, 2}}};
+  writeFile(configured.parent_path() / lingtu::maps::kNoGoFilename,
             lingtu::maps::NoGoRegionsJson(regions));
   ActiveOctomapGate gate(mapIdentity());
-  const auto prepared=gate.prepare(configured);
-  require(prepared.ok(),"policy map rejected");
-  require(prepared.artifact->noGoRegions() && prepared.artifact->noGoRegions()->size()==1,
+  const auto prepared = gate.prepare(configured);
+  require(prepared.ok(), "policy map rejected");
+  require(prepared.artifact->noGoRegions() && prepared.artifact->noGoRegions()->size() == 1,
           "private snapshot lost independent no-go policy");
-  require(prepared.artifact->noGoRegions()->front().id=="door","policy identity changed");
-  bool received=false;
+  require(prepared.artifact->noGoRegions()->front().id == "door", "policy identity changed");
+  bool received = false;
   lingtu::nav::plan::GlobalPlanRequest request;
-  runWithActiveOctomap(gate,configured,request,{},[&](const auto& path,const auto&,const auto& input,const auto&){
-    require(path!=configured,"policy test did not use private snapshot");
-    require(input.no_go_regions==prepared.artifact->noGoRegions(),"planner did not receive validated policy");
-    received=true; return lingtu::nav::plan::GlobalPlanResult{};
-  });
-  require(received,"planner not called");
+  runWithActiveOctomap(gate, configured, request, {},
+                       [&](const auto &path, const auto &, const auto &input, const auto &) {
+                         require(path != configured, "policy test did not use private snapshot");
+                         require(input.no_go_regions == prepared.artifact->noGoRegions(),
+                                 "planner did not receive validated policy");
+                         received = true;
+                         return lingtu::nav::plan::GlobalPlanResult{};
+                       });
+  require(received, "planner not called");
   ActiveOctomapGate malformed(mapIdentity());
-  writeFile(configured.parent_path()/lingtu::maps::kNoGoFilename,"{}");
-  const auto rejected=malformed.prepare(configured);
-  require(!rejected.ok() && rejected.reason.find("no-go")!=std::string::npos,
+  writeFile(configured.parent_path() / lingtu::maps::kNoGoFilename, "{}");
+  const auto rejected = malformed.prepare(configured);
+  require(!rejected.ok() && rejected.reason.find("no-go") != std::string::npos,
           "malformed user restrictions were ignored");
+}
+
+void testReconfigureSwitchesActiveMapAndInvalidatesCache() {
+  TempMapRoot root;
+  const auto first_pcd = writeValidMap(root.path());
+  const auto second_dir = root.path() / "plant_b";
+  std::filesystem::create_directories(second_dir);
+  const auto second_pcd = second_dir / "map.pcd";
+  std::string pcd_error;
+  require(
+      lingtu::maps::WriteBinaryXyzPcd(second_pcd, {{0.0F, 0.0F, 0.0F}, {0.5F, 0.0F, 0.0F}}, &pcd_error),
+      "failed to write second PCD fixture: " + pcd_error);
+  writeFile(second_dir / "metadata.json",
+            "{\"schema_version\":\"lingtu.saved_map_artifacts.v1\","
+            "\"frame_id\":\"map\","
+            "\"artifacts\":{\"map_pcd\":{\"path\":\"map.pcd\"}}}");
+
+  ActiveOctomapGate gate(mapIdentity("field"));
+  const auto prepared_first = gate.prepare(first_pcd);
+  require(prepared_first.ok() && prepared_first.artifact->mapId() == "field",
+          "initial active map prepare failed");
+
+  gate.reconfigure({"plant_b", 11, "map"});
+  require(!gate.prepare(first_pcd).ok(),
+          "old map must be rejected after ActiveOctomapGate::reconfigure");
+  const auto prepared_second = gate.prepare(second_pcd);
+  require(prepared_second.ok(), "new map failed after reconfigure: " + prepared_second.reason);
+  require(prepared_second.artifact->mapId() == "plant_b" &&
+              prepared_second.artifact->identity().content_epoch == 11,
+          "reconfigured map identity mismatch");
+  require(prepared_second.artifact.get() != prepared_first.artifact.get(),
+          "reconfigure must invalidate cached snapshot");
 }
 
 }  // namespace
@@ -260,13 +285,14 @@ void testPolicySurvivesPrivateSnapshot() {
 int main() {
   try {
     testValidActiveMapGetsPrivateSnapshot();
-    testPreparedMapSurvivesNewSnapshot();
+    testPreparedPcdSessionRunsOnPrivateSnapshot();
     testConfiguredPathMustBelongToActiveMap();
-    testPcdPreviewCannotEnterNavigationGate();
+    testNonPcdArtifactsAreRejectedByNavigationGate();
     testMissingArtifactNeverInvokesPlanner();
     testPlannerLoadsImmutableSnapshotAfterValidation();
     testRepeatedPrepareReusesValidatedSnapshot();
     testPolicySurvivesPrivateSnapshot();
+    testReconfigureSwitchesActiveMapAndInvalidatesCache();
     std::cout << "test_active_octomap_gate: PASS\n";
     return 0;
   } catch (const std::exception &exc) {

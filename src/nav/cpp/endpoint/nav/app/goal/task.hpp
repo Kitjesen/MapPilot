@@ -12,7 +12,6 @@
 
 #include "collision/body.hpp"
 #include "nav_kernel/types.hpp"
-#include "navigation/pose_route.hpp"
 #include "planning/global/contract.hpp"
 
 namespace lingtu::nav::endpoint {
@@ -44,7 +43,6 @@ struct GlobalPlanCompletion {
 
 std::string globalPlanStaleReason(const GlobalPlanCompletion &completion,
                                   std::uint64_t current_goal_epoch,
-                                  std::uint64_t current_frame_epoch,
                                   const std::optional<lingtu::nav::plan::MapIdentity> &current_map);
 
 std::vector<nav_kernel::Vec3> globalPlanPath(const GlobalPlanCompletion &completion);

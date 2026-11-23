@@ -45,6 +45,7 @@ struct NavigationStateContext {
 
 struct NavigationStateSample {
   std::int32_t control_mode{static_cast<std::int32_t>(NavigationControlState::kUnknown)};
+  bool teleop_local_planner{false};
   std::int32_t lifecycle_state{static_cast<std::int32_t>(NavigationLifecycleState::kIdle)};
   std::string active_task_id;
   std::string active_request_id;
@@ -62,8 +63,10 @@ struct NavigationStateSample {
 
 class NavigationStateTracker {
  public:
-  explicit NavigationStateTracker(NavigationControlState control_mode);
+  explicit NavigationStateTracker(NavigationControlState control_mode,
+                                  bool teleop_local_planner = false);
 
+  void setControlMode(NavigationControlState control_mode, bool teleop_local_planner);
   void observe(const GoalPlanStatus &status);
   void observeInspection(const inspection::RunStatus &status);
   [[nodiscard]] NavigationStateSample sample(const NavigationStateContext &context) const;

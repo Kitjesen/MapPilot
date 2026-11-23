@@ -247,6 +247,8 @@ class Executor {
       const std::string& request_id = {},
       double now_s = 0.0);
   bool CommitCancel(double now_s = 0.0);
+  bool routeCompletionPending() const noexcept { return route_completion_pending_; }
+  bool CommitRouteCompletion(double now_s);
   void MarkStopConfirmationFailed(std::string reason, double now_s = 0.0);
   bool Pause(const std::string& reason);
   bool Resume(
@@ -310,6 +312,7 @@ class Executor {
   void ResetPointPhase();
   bool AdvancePoint();
   void AdvanceOrFinish(double now_s, bool completed = true);
+  void AwaitRouteStop(std::size_t last_point, std::uint32_t last_loop);
   void Fail(std::string reason, double now_s = 0.0);
 
   Route route_;
@@ -322,6 +325,7 @@ class Executor {
   std::size_t stable_sample_count_{0U};
   std::uint64_t action_request_serial_{0U};
   bool action_started_{false};
+  bool route_completion_pending_{false};
   std::string pending_stop_reason_;
   bool waiting_next_loop_{false};
   double loop_wait_remaining_s_{0.0};

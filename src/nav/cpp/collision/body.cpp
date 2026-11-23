@@ -98,13 +98,17 @@ Aabb horizontalExpansion(Aabb box, double margin) {
   return box;
 }
 
-template <class Geometry>
+template <bool UnitAxis, class Geometry>
 bool separates(const Geometry &part, const Aabb &box, const Vec3 &difference,
                const Vec3 &axis, Shape shape, double primitive_radius) {
-  const double squared_norm = dot(axis, axis);
-  // Parallel edge pairs have no additional separating axis. Skipping a
-  // numerically vanishing cross axis is conservative rather than permissive.
-  if (squared_norm <= 1e-30) return false;
+  double norm = 1.0;
+  if constexpr (!UnitAxis) {
+    const double squared_norm = dot(axis, axis);
+    // Parallel edge pairs have no additional separating axis. Skipping a
+    // numerically vanishing cross axis is conservative rather than permissive.
+    if (squared_norm <= 1e-30) return false;
+    norm = std::sqrt(squared_norm);
+  }
   double radius = std::abs(axis.x) * box.half_size.x +
                   std::abs(axis.y) * box.half_size.y +
                   std::abs(axis.z) * box.half_size.z;
@@ -116,8 +120,7 @@ bool separates(const Geometry &part, const Aabb &box, const Vec3 &difference,
     for (std::size_t i = 0; i < part.axes.size(); ++i)
       radius += part.half_size[i] * std::abs(dot(axis, part.axes[i]));
   }
-  return std::abs(dot(difference, axis)) >
-         radius + kContactToleranceM * std::sqrt(squared_norm);
+  return std::abs(dot(difference, axis)) > radius + kContactToleranceM * norm;
 }
 
 Aabb sourceBounds(const Part &part, const WorldPart &world) {
@@ -152,14 +155,14 @@ bool geometryIntersects(const Geometry &world, Shape shape, double sphereRadius,
   const std::array<Vec3, 3> box_axes{{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0},
                                       {0.0, 0.0, 1.0}}};
   for (const auto &axis : world.axes) {
-    if (separates(world, box, difference, axis, shape, sphereRadius)) return false;
+    if (separates<true>(world, box, difference, axis, shape, sphereRadius)) return false;
   }
   for (const auto &axis : box_axes) {
-    if (separates(world, box, difference, axis, shape, sphereRadius)) return false;
+    if (separates<true>(world, box, difference, axis, shape, sphereRadius)) return false;
   }
   for (const auto &part_axis : world.axes) {
     for (const auto &box_axis : box_axes) {
-      if (separates(world, box, difference, cross(part_axis, box_axis), shape, sphereRadius)) return false;
+      if (separates<false>(world, box, difference, cross(part_axis, box_axis), shape, sphereRadius)) return false;
     }
   }
   if (shape == Shape::Cylinder) {
@@ -171,7 +174,7 @@ bool geometryIntersects(const Geometry &world, Shape shape, double sphereRadius,
     // A finite set of axes can retain false positives, never authorize overlap.
     for (const auto &candidate : {difference, nearest}) {
       const auto radial = subtract(candidate, scale(world.axes[2], dot(candidate, world.axes[2])));
-      if (separates(world, box, difference, radial, shape, sphereRadius)) return false;
+      if (separates<false>(world, box, difference, radial, shape, sphereRadius)) return false;
     }
   }
   return true;

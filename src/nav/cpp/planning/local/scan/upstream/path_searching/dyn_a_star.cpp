@@ -1,51 +1,77 @@
 #include "planning/local/scan/upstream/path_searching/dyn_a_star.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <utility>
 
 namespace nav_kernel::local::scan::upstream {
+namespace {
 
-AStar::~AStar() {
-  releaseGridNodes();
+constexpr double kSqrt2 = 1.41421356237309504880;
+constexpr double kSqrt3 = 1.73205080756887729353;
+
+struct NeighborOffset {
+  int dx;
+  int dy;
+  double yaw;
+  int xyDistSq;
+  double flatStepCost;
+  double dz1StepCost;
+};
+
+// Matches the upstream dx in [-1..1], dy in [-1..1] iteration order and exact
+// atan2 headings while eliminating repeated trig/sqrt calls in the search loop.
+const std::array<NeighborOffset, 8> &neighborOffsets() {
+  static const std::array<NeighborOffset, 8> offsets = {{
+      {-1, -1, std::atan2(-1.0, -1.0), 2, kSqrt2, kSqrt3},
+      {-1,  0, std::atan2( 0.0, -1.0), 1, 1.0,    kSqrt2},
+      {-1,  1, std::atan2( 1.0, -1.0), 2, kSqrt2, kSqrt3},
+      { 0, -1, std::atan2(-1.0,  0.0), 1, 1.0,    kSqrt2},
+      { 0,  1, std::atan2( 1.0,  0.0), 1, 1.0,    kSqrt2},
+      { 1, -1, std::atan2(-1.0,  1.0), 2, kSqrt2, kSqrt3},
+      { 1,  0, std::atan2( 0.0,  1.0), 1, 1.0,    kSqrt2},
+      { 1,  1, std::atan2( 1.0,  1.0), 2, kSqrt2, kSqrt3},
+  }};
+  return offsets;
 }
 
-void AStar::releaseGridNodes() noexcept {
-  if (gridNodeMap_ == nullptr) return;
-  for (int x = 0; x < poolSize_.x(); ++x) {
-    for (int y = 0; y < poolSize_.y(); ++y) {
-      for (int z = 0; z < poolSize_.z(); ++z) {
-        delete gridNodeMap_[x][y][z];
-      }
-      delete[] gridNodeMap_[x][y];
-    }
-    delete[] gridNodeMap_[x];
-  }
-  delete[] gridNodeMap_;
-  gridNodeMap_ = nullptr;
+}  // namespace
+
+GridNodePtr AStar::nodeAt(int x, int y) noexcept {
+  return &gridNodes_[static_cast<std::size_t>(x) *
+                         static_cast<std::size_t>(poolSize_.y()) +
+                     static_cast<std::size_t>(y)];
 }
 
 void AStar::initGridMap(GridMap::Ptr occupancyMap,
                         const Eigen::Vector3i &poolSize) {
-  if (gridNodeMap_ != nullptr && poolSize == poolSize_) {
+  if (poolSize.x() <= 0 || poolSize.y() <= 0 || poolSize.z() <= 0) {
+    gridNodes_.clear();
+    gridPath_.clear();
+    openSet_.clear();
+    poolSize_.setZero();
+    gridMap_ = std::move(occupancyMap);
+    return;
+  }
+  if (!gridNodes_.empty() && poolSize == poolSize_) {
     gridMap_ = std::move(occupancyMap);
     return;
   }
 
-  releaseGridNodes();
+  gridPath_.clear();
+  openSet_.clear();
   poolSize_ = poolSize;
   centerIndex_ = poolSize / 2;
-  gridNodeMap_ = new GridNodePtr **[poolSize_.x()];
-  for (int x = 0; x < poolSize_.x(); ++x) {
-    gridNodeMap_[x] = new GridNodePtr *[poolSize_.y()];
-    for (int y = 0; y < poolSize_.y(); ++y) {
-      gridNodeMap_[x][y] = new GridNodePtr[poolSize_.z()];
-      for (int z = 0; z < poolSize_.z(); ++z) {
-        gridNodeMap_[x][y][z] = new GridNode;
-      }
-    }
-  }
+  rounds_ = 0;
+  const std::size_t nodeCount =
+      static_cast<std::size_t>(poolSize_.x()) *
+      static_cast<std::size_t>(poolSize_.y());
+  gridNodes_.assign(nodeCount, GridNode{});
+  openSet_.reserve(std::min<std::size_t>(1024, nodeCount));
   gridMap_ = std::move(occupancyMap);
 }
 
@@ -59,28 +85,15 @@ void AStar::setTimeSource(std::function<double()> timeSource) {
 
 double AStar::getDiagHeuristic(GridNodePtr node1,
                                GridNodePtr node2) const {
-  double dx = std::abs(node1->index.x() - node2->index.x());
-  double dy = std::abs(node1->index.y() - node2->index.y());
-  double dz = std::abs(node1->index.z() - node2->index.z());
-  const double diagonal = std::min({dx, dy, dz});
-  dx -= diagonal;
-  dy -= diagonal;
-  dz -= diagonal;
-
-  double result = 0.0;
-  if (dx == 0.0) {
-    result = std::sqrt(3.0) * diagonal +
-             std::sqrt(2.0) * std::min(dy, dz) + std::abs(dy - dz);
-  }
-  if (dy == 0.0) {
-    result = std::sqrt(3.0) * diagonal +
-             std::sqrt(2.0) * std::min(dx, dz) + std::abs(dx - dz);
-  }
-  if (dz == 0.0) {
-    result = std::sqrt(3.0) * diagonal +
-             std::sqrt(2.0) * std::min(dx, dy) + std::abs(dx - dy);
-  }
-  return result;
+  int a = std::abs(node1->index.x() - node2->index.x());
+  int b = std::abs(node1->index.y() - node2->index.y());
+  int c = std::abs(node1->index.z() - node2->index.z());
+  if (a > b) std::swap(a, b);
+  if (b > c) std::swap(b, c);
+  if (a > b) std::swap(a, b);
+  return kSqrt3 * static_cast<double>(a) +
+         kSqrt2 * static_cast<double>(b - a) +
+         static_cast<double>(c - b);
 }
 
 double AStar::getHeuristic(GridNodePtr node1, GridNodePtr node2) const {
@@ -121,26 +134,62 @@ bool AStar::convertAndAdjust(Eigen::Vector3d start, Eigen::Vector3d end,
   const double pathYaw = std::atan2(direction.y(), direction.x());
   direction.normalize();
 
+  const Eigen::Vector3d originalStart = start;
+  const Eigen::Vector3i originalStartIndex = startIndex;
   int occupied = occupancy(indexToCoordinate(startIndex), pathYaw);
   if (occupied != 0) {
-    do {
+    bool found = false;
+    while (true) {
       start -= direction * stepSize_;
-      if (!coordinateToIndex(start, startIndex)) return false;
+      if (!coordinateToIndex(start, startIndex)) break;
       occupied = occupancy(indexToCoordinate(startIndex), pathYaw);
-      if (occupied == -1) return false;
-    } while (occupied != 0);
+      if (occupied == -1) break;
+      if (occupied == 0) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      // When the start sits in a wall's clearance halo parallel to the route,
+      // backing along -direction stays inside the halo; search nearby XY rings.
+      constexpr int kMaxAdjustRadiusCells = 12;
+      double bestDistSq = std::numeric_limits<double>::infinity();
+      for (int radius = 1; radius <= kMaxAdjustRadiusCells && !found; ++radius) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+          for (int dy = -radius; dy <= radius; ++dy) {
+            if (std::max(std::abs(dx), std::abs(dy)) != radius) continue;
+            const Eigen::Vector3i candidate(
+                originalStartIndex.x() + dx, originalStartIndex.y() + dy,
+                originalStartIndex.z());
+            if (candidate.x() < 1 || candidate.x() >= poolSize_.x() - 1 ||
+                candidate.y() < 1 || candidate.y() >= poolSize_.y() - 1 ||
+                candidate.z() < 0 || candidate.z() >= poolSize_.z()) {
+              continue;
+            }
+            const Eigen::Vector3d world = indexToCoordinate(candidate);
+            if (occupancy(world, pathYaw) != 0) continue;
+            const double distSq = (world - originalStart).head<2>().squaredNorm();
+            if (distSq < bestDistSq) {
+              bestDistSq = distSq;
+              startIndex = candidate;
+              found = true;
+            }
+          }
+        }
+      }
+      if (!found) return false;
+    }
   }
 
+  const auto &offsets = neighborOffsets();
   const auto endOccupancy = [&] {
     const auto point = indexToCoordinate(endIndex);
     const int state = occupancy(point, pathYaw);
     if (state != 0) return state;
     // A guide endpoint must also admit one of the search's eight incoming headings.
-    for (int dx = -1; dx <= 1; ++dx)
-      for (int dy = -1; dy <= 1; ++dy)
-        if ((dx != 0 || dy != 0) &&
-            occupancy(point, std::atan2(static_cast<double>(dy), static_cast<double>(dx))) == 0)
-          return 0;
+    for (const auto &offset : offsets)
+      if (occupancy(point, offset.yaw) == 0)
+        return 0;
     return 1;
   };
   occupied = endOccupancy();
@@ -167,15 +216,11 @@ std::vector<GridNodePtr> AStar::retrievePath(GridNodePtr current) const {
 
 AStarResult AStar::search(double stepSize, Eigen::Vector3d start,
                          Eigen::Vector3d end) {
-  const auto steadyStarted = std::chrono::steady_clock::now();
-  const auto nowS = [this, steadyStarted]() {
-    if (timeSource_)
-      return timeSource_();
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                         steadyStarted)
-        .count();
-  };
-  const double started = nowS();
+  const bool useCustomTime = static_cast<bool>(timeSource_);
+  const auto steadyStarted = useCustomTime
+                                 ? std::chrono::steady_clock::time_point{}
+                                 : std::chrono::steady_clock::now();
+  const double started = useCustomTime ? timeSource_() : 0.0;
   ++rounds_;
   expandedNodes_ = 0;
   gridPath_.clear();
@@ -185,7 +230,7 @@ AStarResult AStar::search(double stepSize, Eigen::Vector3d start,
 
   Eigen::Vector3i startIndex;
   Eigen::Vector3i endIndex;
-  if (gridNodeMap_ == nullptr || gridMap_ == nullptr || stepSize <= 0.0 ||
+  if (gridNodes_.empty() || gridMap_ == nullptr || stepSize <= 0.0 ||
       !convertAndAdjust(start, end, startIndex, endIndex)) {
     return AStarResult::InitError;
   }
@@ -195,38 +240,55 @@ AStarResult AStar::search(double stepSize, Eigen::Vector3d start,
   const Eigen::Vector2d searchStartXY = searchStart.head<2>();
   const Eigen::Vector2d searchDeltaXY = searchEnd.head<2>() - searchStartXY;
   const double searchLengthSquared = searchDeltaXY.squaredNorm();
+  const bool flatZ =
+      startIndex.z() == endIndex.z() || searchLengthSquared < 1e-8;
+  const double ratioScaleX =
+      flatZ ? 0.0 : searchDeltaXY.x() * (stepSize_ / searchLengthSquared);
+  const double ratioScaleY =
+      flatZ ? 0.0 : searchDeltaXY.y() * (stepSize_ / searchLengthSquared);
+  const double startZOffset =
+      static_cast<double>(startIndex.z() - centerIndex_.z());
+  const double deltaZIndex =
+      static_cast<double>(endIndex.z() - startIndex.z());
 
   const auto interpolateZIndex = [&](int xIndex, int yIndex) {
-    if (searchLengthSquared < 1e-8) return startIndex.z();
-    const Eigen::Vector3i sampleIndex(xIndex, yIndex, startIndex.z());
-    const Eigen::Vector2d sampleXY =
-        indexToCoordinate(sampleIndex).head<2>();
-    double ratio =
-        (sampleXY - searchStartXY).dot(searchDeltaXY) / searchLengthSquared;
-    ratio = std::clamp(ratio, 0.0, 1.0);
-    const double z = searchStart.z() + ratio * (searchEnd.z() - searchStart.z());
-    return static_cast<int>(std::round((z - center_.z()) * inverseStepSize_)) +
+    if (flatZ) return startIndex.z();
+    const double ratio = std::clamp(
+        static_cast<double>(xIndex - startIndex.x()) * ratioScaleX +
+            static_cast<double>(yIndex - startIndex.y()) * ratioScaleY,
+        0.0, 1.0);
+    return static_cast<int>(std::round(startZOffset + ratio * deltaZIndex)) +
            centerIndex_.z();
   };
 
-  GridNodePtr startNode =
-      gridNodeMap_[startIndex.x()][startIndex.y()][startIndex.z()];
-  GridNodePtr endNode = gridNodeMap_[endIndex.x()][endIndex.y()][endIndex.z()];
-  decltype(openSet_) empty;
-  openSet_.swap(empty);
+  GridNodePtr startNode = nodeAt(startIndex.x(), startIndex.y());
+  GridNode endNode{};
+  endNode.index = endIndex;
+  openSet_.clear();
 
-  endNode->index = endIndex;
+  const NodeComparator heapLess{};
+  const auto pushOpen = [&](GridNodePtr node, double fScore) {
+    openSet_.push_back({node, fScore});
+    std::push_heap(openSet_.begin(), openSet_.end(), heapLess);
+  };
+
   startNode->index = startIndex;
   startNode->rounds = rounds_;
   startNode->gScore = 0.0;
-  startNode->fScore = getHeuristic(startNode, endNode);
+  startNode->fScore = getHeuristic(startNode, &endNode);
   startNode->state = GridNode::State::OpenSet;
   startNode->cameFrom = nullptr;
-  openSet_.push({startNode, startNode->fScore});
+  pushOpen(startNode, startNode->fScore);
+
+  const auto &offsets = neighborOffsets();
+  const int maxX = poolSize_.x() - 1;
+  const int maxY = poolSize_.y() - 1;
+  const int maxZ = poolSize_.z() - 1;
 
   while (!openSet_.empty()) {
-    const OpenSetEntry entry = openSet_.top();
-    openSet_.pop();
+    const OpenSetEntry entry = openSet_.front();
+    std::pop_heap(openSet_.begin(), openSet_.end(), heapLess);
+    openSet_.pop_back();
     GridNodePtr current = entry.node;
     if (current->state == GridNode::State::ClosedSet ||
         entry.fScore != current->fScore) {
@@ -234,56 +296,58 @@ AStarResult AStar::search(double stepSize, Eigen::Vector3d start,
     }
     ++expandedNodes_;
 
-    if (current->index == endNode->index) {
+    if (current->index == endNode.index) {
       gridPath_ = retrievePath(current);
       return AStarResult::Success;
     }
     current->state = GridNode::State::ClosedSet;
 
-    for (int dx = -1; dx <= 1; ++dx) {
-      for (int dy = -1; dy <= 1; ++dy) {
-        if (dx == 0 && dy == 0) continue;
-        Eigen::Vector3i neighborIndex;
-        neighborIndex.x() = current->index.x() + dx;
-        neighborIndex.y() = current->index.y() + dy;
-        neighborIndex.z() =
-            interpolateZIndex(neighborIndex.x(), neighborIndex.y());
-        if (neighborIndex.x() < 1 || neighborIndex.x() >= poolSize_.x() - 1 ||
-            neighborIndex.y() < 1 || neighborIndex.y() >= poolSize_.y() - 1 ||
-            neighborIndex.z() < 1 || neighborIndex.z() >= poolSize_.z() - 1) {
-          continue;
-        }
+    for (const auto &offset : offsets) {
+      const int nx = current->index.x() + offset.dx;
+      const int ny = current->index.y() + offset.dy;
+      if (nx < 1 || nx >= maxX || ny < 1 || ny >= maxY) continue;
+      const int nz = interpolateZIndex(nx, ny);
+      if (nz < 1 || nz >= maxZ) continue;
 
-        GridNodePtr neighbor = gridNodeMap_[neighborIndex.x()][neighborIndex.y()]
-                                           [neighborIndex.z()];
+      GridNodePtr neighbor = nodeAt(nx, ny);
+      const bool explored = neighbor->rounds == rounds_;
+      if (explored && neighbor->state == GridNode::State::ClosedSet) continue;
+
+      const Eigen::Vector3i neighborIndex(nx, ny, nz);
+      if (occupancy(indexToCoordinate(neighborIndex), offset.yaw) != 0) continue;
+
+      const int absDz = std::abs(nz - current->index.z());
+      const double stepCost =
+          absDz == 0 ? offset.flatStepCost
+          : (absDz == 1 ? offset.dz1StepCost
+                        : std::sqrt(static_cast<double>(offset.xyDistSq +
+                                                        absDz * absDz)));
+      const double tentativeScore = current->gScore + stepCost;
+      if (!explored) {
         neighbor->index = neighborIndex;
-        const bool explored = neighbor->rounds == rounds_;
-        if (explored && neighbor->state == GridNode::State::ClosedSet) continue;
-        const double yaw = std::atan2(static_cast<double>(dy),
-                                      static_cast<double>(dx));
-        if (occupancy(indexToCoordinate(neighborIndex), yaw) != 0) continue;
-
-        const int dz = neighborIndex.z() - current->index.z();
-        const double stepCost =
-            std::sqrt(static_cast<double>(dx * dx + dy * dy + dz * dz));
-        const double tentativeScore = current->gScore + stepCost;
-        if (!explored) {
-          neighbor->rounds = rounds_;
-          neighbor->state = GridNode::State::OpenSet;
-          neighbor->cameFrom = current;
-          neighbor->gScore = tentativeScore;
-          neighbor->fScore = tentativeScore + getHeuristic(neighbor, endNode);
-          openSet_.push({neighbor, neighbor->fScore});
-        } else if (tentativeScore < neighbor->gScore) {
-          neighbor->cameFrom = current;
-          neighbor->gScore = tentativeScore;
-          neighbor->fScore = tentativeScore + getHeuristic(neighbor, endNode);
-          openSet_.push({neighbor, neighbor->fScore});
-        }
+        neighbor->rounds = rounds_;
+        neighbor->state = GridNode::State::OpenSet;
+        neighbor->cameFrom = current;
+        neighbor->gScore = tentativeScore;
+        neighbor->fScore = tentativeScore + getHeuristic(neighbor, &endNode);
+        pushOpen(neighbor, neighbor->fScore);
+      } else if (tentativeScore < neighbor->gScore) {
+        neighbor->cameFrom = current;
+        neighbor->gScore = tentativeScore;
+        neighbor->fScore = tentativeScore + getHeuristic(neighbor, &endNode);
+        pushOpen(neighbor, neighbor->fScore);
       }
     }
 
-    if (nowS() - started > 0.2) return AStarResult::SearchError;
+    if (useCustomTime) {
+      if (timeSource_() - started > 0.2) return AStarResult::SearchError;
+    } else if ((expandedNodes_ & 63) == 0) {
+      if (std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                        steadyStarted)
+              .count() > 0.2) {
+        return AStarResult::SearchError;
+      }
+    }
   }
   return AStarResult::SearchError;
 }

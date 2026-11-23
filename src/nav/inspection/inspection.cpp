@@ -514,16 +514,14 @@ RestartTaskEventResult Executor::Restore(
   action_request_serial_ = recovery.event.sequence;
   next_task_event_sequence_ = recovery.event.sequence + 1U;
 
-  const bool completed_point = checkpoint.kind == TaskEventKind::kEvidenceRecorded ||
+  const bool completed_point = saved.reason.rfind("route_stop_unconfirmed:", 0U) == 0U ||
+      checkpoint.kind == TaskEventKind::kEvidenceRecorded ||
       (checkpoint.kind == TaskEventKind::kMilestone &&
        (saved.reason == "point_completed" || saved.reason.rfind("point_skipped:", 0U) == 0U));
   const auto previous_loop = status_.loop_index;
   if (status_.state == RunState::kPaused && completed_point) {
     if (!AdvancePoint()) {
-      status_.state = RunState::kSucceeded;
-      status_.point_index = status_.point_count;
-      status_.action.clear();
-      status_.reason = "route_complete";
+      AwaitRouteStop(saved.point_index, previous_loop);
     } else if (previous_loop != status_.loop_index && route_.loop_interval_s > 0.0) {
       status_.reason = "restart_loop_wait_resume_required";
     }
@@ -543,7 +541,7 @@ bool Executor::RequestPause(
     const std::string& reason,
     const std::string& request_id,
     double now_s) {
-  if (!active() || status_.state == RunState::kPaused ||
+  if (!active() || route_completion_pending_ || status_.state == RunState::kPaused ||
       status_.state == RunState::kPausing || status_.state == RunState::kCancelling) {
     return false;
   }
@@ -599,6 +597,11 @@ bool Executor::CommitCancel(double now_s) {
 }
 
 void Executor::MarkStopConfirmationFailed(std::string reason, double now_s) {
+  if (route_completion_pending_) {
+    status_.reason = "route_stop_unconfirmed:" + reason;
+    RecordTaskEvent(TaskEventKind::kStateChanged, now_s);
+    return;
+  }
   if (status_.state != RunState::kPausing && status_.state != RunState::kCancelling) {
     return;
   }
@@ -616,7 +619,7 @@ bool Executor::Resume(
     std::int64_t active_map_content_epoch,
     double now_s,
     const std::string& request_id) {
-  if (status_.state != RunState::kPaused ||
+  if (status_.state != RunState::kPaused || route_completion_pending_ ||
       !MapMatches(active_map_id, active_map_content_epoch)) {
     return false;
   }
@@ -630,6 +633,7 @@ bool Executor::Cancel(const std::string& reason) {
 }
 
 std::optional<Point> Executor::PendingGoal() const {
+  if (route_completion_pending_) return std::nullopt;
   if (!has_route_ || status_.state != RunState::kPlanning || goal_submitted_ ||
       status_.point_index >= route_.points.size()) {
     return std::nullopt;
@@ -730,6 +734,7 @@ bool Executor::OnArrivalSample(const ArrivalSample& sample, double now_s) {
 }
 
 std::optional<ActionRequest> Executor::PendingAction() const {
+  if (route_completion_pending_) return std::nullopt;
   if (!has_route_ || status_.state != RunState::kActionPending || action_started_ ||
       status_.action_request_id.empty() || status_.point_index >= route_.points.size()) {
     return std::nullopt;
@@ -786,7 +791,7 @@ bool Executor::OnActionResult(
 }
 
 void Executor::Tick(double now_s) {
-  if (!Finite(now_s)) return;
+  if (!Finite(now_s) || route_completion_pending_) return;
   if (status_.state == RunState::kWaitingNextLoop && now_s >= status_.deadline_s) {
     (void)BeginPlanning(now_s, "next_loop");
     return;
@@ -1002,6 +1007,7 @@ void Executor::ResetPointPhase() {
   has_arrival_sample_ = false;
   stable_sample_count_ = 0U;
   action_started_ = false;
+  route_completion_pending_ = false;
   status_.action_request_id.clear();
   status_.phase_started_at_s = 0.0;
   status_.stable_since_s = 0.0;
@@ -1030,6 +1036,7 @@ void Executor::AdvanceOrFinish(double now_s, bool completed) {
     RecordTaskEvent(TaskEventKind::kMilestone, now_s);
   }
   ResetPointPhase();
+  const auto previous_point = status_.point_index;
   const auto previous_loop = status_.loop_index;
   if (AdvancePoint()) {
     if (previous_loop != status_.loop_index && route_.loop_interval_s > 0.0) {
@@ -1039,11 +1046,26 @@ void Executor::AdvanceOrFinish(double now_s, bool completed) {
     }
     return;
   }
+  AwaitRouteStop(previous_point, previous_loop);
+}
+
+void Executor::AwaitRouteStop(std::size_t last_point, std::uint32_t last_loop) {
+  status_.point_index = last_point;
+  status_.loop_index = last_loop;
+  status_.reason = "route_stop_requested";
+  route_completion_pending_ = true;
+}
+
+bool Executor::CommitRouteCompletion(double now_s) {
+  if (!route_completion_pending_) return false;
+  route_completion_pending_ = false;
   status_.state = RunState::kSucceeded;
   status_.point_index = status_.point_count;
+  status_.loop_index = route_.loop_count;
   status_.action.clear();
   status_.reason = "route_complete";
   RecordTaskEvent(TaskEventKind::kStateChanged, now_s);
+  return true;
 }
 
 void Executor::Fail(std::string reason, double now_s) {

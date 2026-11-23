@@ -12,6 +12,24 @@
 #include <utility>
 
 namespace nav_kernel::local::scan::upstream {
+namespace {
+
+// Upstream SCAN uses 100 cells at 0.10 m (10 m XY window); keep that
+// physical span on finer local grids.
+Eigen::Vector3i searchPoolSize(double resolution) {
+  constexpr double kPoolSpanM = 10.0;
+  constexpr int kMinCells = 100;
+  constexpr int kMaxCells = 256;
+  int xy = kMinCells;
+  if (resolution > 1e-6) {
+    xy = std::clamp(
+        static_cast<int>(std::ceil(kPoolSpanM / resolution)),
+        kMinCells, kMaxCells);
+  }
+  return Eigen::Vector3i(xy, xy, kMinCells);
+}
+
+}  // namespace
 
 void SCANPlannerManager::setTimeSource(std::function<double()> timeSource) {
   timeSource_ = std::move(timeSource);
@@ -42,7 +60,7 @@ void SCANPlannerManager::initPlanModules(
   bspline_optimizer_rebound_->setEnvironment(grid_map_);
   bspline_optimizer_rebound_->a_star_ = std::move(search);
   bspline_optimizer_rebound_->a_star_->initGridMap(
-      grid_map_, Eigen::Vector3i(100, 100, 100));
+      grid_map_, searchPoolSize(grid_map_ ? grid_map_->getResolution() : 0.0));
 }
 
 void SCANPlannerManager::updatePlanParameters(
@@ -296,10 +314,11 @@ bool SCANPlannerManager::reboundReplan(
     start_end_derivatives[3].setZero();
   }
   double referenceProgress=reference_progress_;
-  if (!referenceInterval || !seed::applyReferenceSeed(point_set,ts,global_data_,
-      *referenceInterval,start_pt,local_target_pt,pp_.ctrl_pt_dist,
-      !pp_.motion_intent_ ? &reference_waypoints_ : nullptr,
-      referenceProgress))
+  if (!referenceInterval || !seed::applyReferenceSeed(
+          point_set, ts, global_data_, *referenceInterval, start_pt,
+          start_end_derivatives[0], local_target_pt, pp_.ctrl_pt_dist,
+          !pp_.motion_intent_ ? &reference_waypoints_ : nullptr,
+          grid_map_.get(), flag_randomPolyTraj, referenceProgress))
     seed::applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
 
   Eigen::MatrixXd ctrl_pts;
@@ -309,6 +328,8 @@ bool SCANPlannerManager::reboundReplan(
     setSplineBoundary(ctrl_pts, ts, start_pt, local_target_pt,
                             start_end_derivatives);
 
+  bspline_optimizer_rebound_->a_star_->initGridMap(
+      grid_map_, searchPoolSize(grid_map_ ? grid_map_->getResolution() : 0.0));
   bspline_optimizer_rebound_->initControlPoints(ctrl_pts, true);
 
   const bool flag_step_1_success =
@@ -324,9 +345,83 @@ bool SCANPlannerManager::reboundReplan(
   }
 
   UniformBspline pos(ctrl_pts, 3, ts);
+  if (flag_randomPolyTraj &&
+      !bspline_optimizer_rebound_->checkTrajectoryCollisionFree(pos, true)) {
+    static_cast<OptimizationDebug &>(rebound_debug_) =
+        bspline_optimizer_rebound_->optimizationDebug();
+    rebound_debug_.candidateControlPoints = ctrl_pts;
+    rebound_debug_.candidateIntervalS = ts;
+    rebound_debug_.stage = "rebound_optimization";
+    rebound_debug_.reason = "random_tail_collision";
+    ++continuous_failures_count_;
+    return false;
+  }
+  if (!pp_.motion_intent_ && reference_waypoints_.size() >= 2U) {
+    // Reject local trajectories that retreat > 0.30 m opposite the active
+    // global segment into unreferenced space (e.g. backing around a blind-spot
+    // side wall inside a cul-de-sac), so Executor triggers global replanning.
+    double bestSegSq = std::numeric_limits<double>::infinity();
+    Eigen::Vector2d refDir = (local_target_pt - start_pt).head<2>();
+    for (std::size_t i = 0; i + 1 < reference_waypoints_.size(); ++i) {
+      const Eigen::Vector2d a = reference_waypoints_[i].head<2>();
+      const Eigen::Vector2d ab = reference_waypoints_[i + 1].head<2>() - a;
+      const double lenSq = ab.squaredNorm();
+      if (lenSq <= 1e-12) continue;
+      const double u = std::clamp((start_pt.head<2>() - a).dot(ab) / lenSq, 0.0, 1.0);
+      const double dSq = (start_pt.head<2>() - (a + u * ab)).squaredNorm();
+      if (dSq < bestSegSq) {
+        bestSegSq = dSq;
+        refDir = ab / std::sqrt(lenSq);
+      }
+    }
+    if (refDir.squaredNorm() > 0.5) {
+      refDir.normalize();
+      const double rawDur = pos.getTimeSum();
+      for (double t = 0.0; t < rawDur; t += 0.05) {
+        const Eigen::Vector2d pt = pos.evaluateDeBoorT3d(std::min(t + 0.05, rawDur)).head<2>();
+        if ((pt - start_pt.head<2>()).dot(refDir) >= -0.30) continue;
+        double refDistSq = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i + 1 < reference_waypoints_.size(); ++i) {
+          const Eigen::Vector2d a = reference_waypoints_[i].head<2>();
+          const Eigen::Vector2d ab = reference_waypoints_[i + 1].head<2>() - a;
+          const double lenSq = ab.squaredNorm();
+          const double u = lenSq > 1e-12 ? std::clamp((pt - a).dot(ab) / lenSq, 0.0, 1.0) : 0.0;
+          refDistSq = std::min(refDistSq, (pt - (a + u * ab)).squaredNorm());
+        }
+        if (refDistSq > 0.45 * 0.45) {
+          rebound_debug_.candidateControlPoints = ctrl_pts;
+          rebound_debug_.candidateIntervalS = ts;
+          rebound_debug_.stage = "detour_horizon";
+          rebound_debug_.reason = "reference_deadend_retreat";
+          ++continuous_failures_count_;
+          return false;
+        }
+      }
+    }
+  }
   if (!retime(pos, start_pt, local_target_pt, start_end_derivatives, ts, preserveBoundary)) {
     ++continuous_failures_count_;
     return false;
+  }
+
+  if (pp_.motion_intent_heading_) {
+    // Rebound can reach a forward target by first backing away from the stick direction.
+    const double heading = *pp_.motion_intent_heading_;
+    const Eigen::Vector2d direction(std::cos(heading), std::sin(heading));
+    const double tolerance = grid_map_->getResolution();
+    const double duration = pos.getTimeSum();
+    double furthest = 0.0;
+    for (double time = 0.0; time < duration; time += 0.01) {
+      const Eigen::Vector3d point = pos.evaluateDeBoorT(std::min(time + 0.01, duration));
+      const double progress = (point - start_pt).head<2>().dot(direction);
+      if (progress < furthest - tolerance) {
+        rebound_debug_.stage = "motion_intent_direction";
+        rebound_debug_.reason = "motion_intent_reverses";
+        ++continuous_failures_count_;
+        return false;
+      }
+      furthest = std::max(furthest, progress);
+    }
   }
 
   reference_progress_=referenceProgress;

@@ -11,6 +11,10 @@
 #include "planning/local/scan/upstream/path_searching/dyn_a_star.h"
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
 
+namespace lbfgs {
+struct lbfgs_workspace_t;
+}
+
 // Gradient and elastic band optimization
 
 // Input: occupancy queries and a sequence of control points
@@ -26,6 +30,7 @@ struct BsplineOptimizerParams {
   double dist0{-1.0};
   double max_vel{-1.0};
   double max_acc{-1.0};
+  double heading_preview_time_s{0.8};
   int order{3};
 };
 
@@ -71,8 +76,8 @@ class ControlPoints {
 
 class BsplineOptimizer {
  public:
-  BsplineOptimizer() {}
-  ~BsplineOptimizer() {}
+  BsplineOptimizer();
+  ~BsplineOptimizer();
 
   /* main API */
   void setEnvironment(const GridMap::Ptr &env);
@@ -98,7 +103,8 @@ class BsplineOptimizer {
                          Eigen::MatrixXd &optimal_points, double maxBodyVx,
                          double maxBodyVy, std::optional<double> bodyYaw);
   // Upstream refinement checks the closest two thirds; the FSM checks execution.
-  bool checkTrajectoryCollisionFree(const UniformBspline &trajectory);
+  bool checkTrajectoryCollisionFree(const UniformBspline &trajectory,
+                                    bool check_full_span = false);
 
   inline int getOrder(void) { return order_; }
 
@@ -135,6 +141,7 @@ class BsplineOptimizer {
   //
   double dist0_;              // safe distance
   double max_vel_, max_acc_;  // dynamic limits
+  double heading_preview_time_s_{0.8};
 
   int variable_num_;               // optimization variables
   int iter_num_;                   // iteration of the solver
@@ -142,6 +149,21 @@ class BsplineOptimizer {
   double min_cost_;                //
 
   ControlPoints cps_;
+  // Fixed headings captured at the start of each L-BFGS pass so the measured
+  // soft-clearance potential has an exact analytic gradient for line search.
+  std::vector<double> rebound_yaws_;
+  std::vector<double> rebound_preview_yaws_;
+  std::vector<bool> rebound_measured_;
+  bool polishing_{false};
+  // Reusable solver scratch (single-threaded per optimizer instance).
+  Eigen::MatrixXd g_smoothness_;
+  Eigen::MatrixXd g_distance_;
+  Eigen::MatrixXd g_feasibility_;
+  Eigen::MatrixXd g_fitness_;
+  Eigen::MatrixXd grad_3d_;
+  Eigen::MatrixXd refine_additional_;
+  std::vector<double> opt_vars_;
+  std::unique_ptr<lbfgs::lbfgs_workspace_t> lbfgs_workspace_;
 
   /* cost function */
   /* calculate each part of cost function with control points q as input */
@@ -163,6 +185,8 @@ class BsplineOptimizer {
   static double costFunctionRebound(void *func_data, const double *x, double *grad, const int n);
   static double costFunctionRefine(void *func_data, const double *x, double *grad, const int n);
 
+  void captureReboundYaws(bool allowGuided);
+  void polishClearance();
   bool rebound_optimize();
   bool refine_optimize();
   void combineCostRebound(const double *x, double *grad, double &f_combine, const int n);

@@ -45,23 +45,19 @@ CommandSafetyDecision evaluateFinalSafety(const FinalSafetyInput &input,
     safety.max_speed_mps = std::min(safety.max_speed_mps, input.active_max_speed_mps);
   }
   auto decision = evaluateCommandSafety(safety, command);
-  if (decision.stopped || input.planner.backend != nav_kernel::LocalPlannerBackend::Scan ||
-      (!input.planner.checkObstacle && !input.collision.environment.no_go_regions) || input.manual_mode ||
-      (cfg.control_mode != ControlMode::Autonomy && !cfg.teleop_local_planner)) return decision;
+  if (decision.stopped ||
+      (cfg.control_mode == ControlMode::Autonomy && !input.operator_takeover) ||
+      input.planner.backend != nav_kernel::LocalPlannerBackend::Scan ||
+      (!input.planner.checkObstacle && !input.collision.environment.no_go_regions) ||
+      input.manual_mode ||
+      (cfg.control_mode != ControlMode::Autonomy && !cfg.teleop_local_planner)) {
+    return decision;
+  }
   nav_kernel::local::scan::Grid grid(input.planner, input.collision);
   const double deceleration = std::min(
       cfg.velocity_smoother.x.deceleration, cfg.velocity_smoother.y.deceleration);
   // Preserve the braking horizon independently of command expiry.
   const double reaction = std::max(cfg.teleop_cmd_max_age_s, 1.0 / cfg.tick_hz);
-  if (input.has_pose && safety.verified_recovery_translation &&
-      grid.inflatedOccupancy(body.position, body.yaw) == 1 &&
-      input.measured_velocity_valid &&
-      grid.boundaryDepartureMotionFree(body, decision.cmd, input.measured,
-          std::min(cfg.recovery_translation_speed_mps, safety.max_speed_mps),
-          reaction, deceleration, cfg.velocity_smoother.yaw.deceleration)) {
-    decision.reason = "aegis_exit";
-    return decision;
-  }
   const bool measured_blocked = !input.has_pose ||
       (input.measured_velocity_valid &&
        grid.brakingOccupancy(body, input.measured, reaction, deceleration,
@@ -96,7 +92,7 @@ namespace {
 
 FinalActions runtimeActions(const CliConfig &config,
                             const nav_kernel::LocalPlannerParams &planner,
-                            const EndpointState &state, navigation::Executor &executor) {
+                            const EndpointState &state, const navigation::Executor &executor) {
   FinalActions actions;
   actions.command_safety = [&config, &planner, &state, &executor](
       const CommandSafetyConfig &safety, const nav_kernel::Twist &command) {
@@ -108,7 +104,7 @@ FinalActions runtimeActions(const CliConfig &config,
     collision.environment.no_go_regions = state.no_go_regions;
     collision.clock.timestampS = steadySeconds();
     collision.environment.predictions = makePredictionView(
-        state.predicted_obstacle_volumes, state.prediction_source_receive_s,
+        state.predicted_obstacles, state.prediction_receive_s,
         collision.clock.timestampS, config.cloud_max_age_s);
     return evaluateFinalSafety(
         FinalSafetyInput{config, planner, collision, state.map_body.has_value(),
@@ -122,8 +118,10 @@ FinalActions runtimeActions(const CliConfig &config,
   auto smoother = config.velocity_smoother_enabled
                       ? std::make_shared<nav_kernel::VelocitySmoother>(config.velocity_smoother)
                       : nullptr;
-  actions.shape = [smoother](const nav_kernel::Twist &target, double timestamp_s) {
+  auto smoother_shaped = std::make_shared<bool>(false);
+  actions.shape = [smoother, smoother_shaped](const nav_kernel::Twist &target, double timestamp_s) {
     if (!smoother) {
+      *smoother_shaped = false;
       nav_kernel::VelocitySmootherOutput output;
       output.command = target;
       output.valid = true;
@@ -132,19 +130,22 @@ FinalActions runtimeActions(const CliConfig &config,
     }
     std::string error;
     if (!smoother->SetTarget(target, timestamp_s, &error)) {
+      *smoother_shaped = false;
       nav_kernel::VelocitySmootherOutput output;
       output.reason = error.empty() ? "velocity_smoother_set_target_failed" : error;
       return output;
     }
+    *smoother_shaped = true;
     return smoother->Step(timestamp_s);
   };
-  actions.commit = [smoother, &executor](const nav_kernel::Twist &applied, double timestamp_s) {
-    if (smoother && !smoother->CommitApplied(applied, timestamp_s)) return false;
-    executor.commitApplied(applied);
-    return true;
+  actions.commit = [smoother, smoother_shaped](const nav_kernel::Twist &applied,
+                                               double timestamp_s) {
+    const bool shaped = *smoother_shaped;
+    *smoother_shaped = false;
+    return !(smoother && shaped && !smoother->CommitApplied(applied, timestamp_s));
   };
-  actions.stop = [smoother, &executor](double timestamp_s, const std::string &reason) {
-    executor.commitApplied({});
+  actions.stop = [smoother, smoother_shaped](double timestamp_s, const std::string &reason) {
+    *smoother_shaped = false;
     if (smoother) (void)smoother->Stop(timestamp_s, reason);
   };
   return actions;
@@ -154,11 +155,54 @@ FinalActions runtimeActions(const CliConfig &config,
 
 FinalControl::FinalControl(const CliConfig &config,
                            const nav_kernel::LocalPlannerParams &planner,
-                           const EndpointState &state, navigation::Executor &executor)
+                           const EndpointState &state, const navigation::Executor &executor)
     : FinalControl(runtimeActions(config, planner, state, executor)) {}
 
 FinalResult FinalControl::finalize(const FinalInput &input) {
   FinalResult result;
+  if (input.mode == FinalMode::kAutonomyPath || input.mode == FinalMode::kTeleopPath) {
+    if (isZeroCommand(input.candidate)) {
+      applied_yaw_rate_ = 0.0;
+      applied_yaw_stamp_s_ = input.now_s;
+      result.decision.should_publish = true;
+      result.decision.limited = input.mode == FinalMode::kTeleopPath && input.limited_before_final;
+      result.decision.reason = "zero";
+      return result;
+    }
+    result.decision = actions_.command_safety(input.safety, input.candidate);
+    result.safety_applied = true;
+    if (input.mode == FinalMode::kTeleopPath) {
+      result.decision.limited = result.decision.limited || input.limited_before_final;
+    }
+    if (result.decision.stopped) {
+      result.reason = result.decision.reason;
+      stop(input.now_s, result.reason);
+      result.smoother_stopped = true;
+      return result;
+    }
+    if (input.publish && !isZeroCommand(result.decision.cmd) &&
+        !actions_.commit(result.decision.cmd, input.now_s)) {
+      result.decision.cmd = {};
+      result.decision.stopped = true;
+      result.decision.reason = "velocity_smoother_commit_failed";
+      if (input.mode == FinalMode::kTeleopPath) {
+        result.decision.slowed = false;
+        result.decision.limited = true;
+      }
+      result.reason = result.decision.reason;
+      stop(input.now_s, result.reason);
+      result.smoother_stopped = true;
+      return result;
+    }
+    if (input.publish && result.decision.should_publish && !result.decision.stopped) {
+      applied_yaw_rate_ = result.decision.cmd.wz;
+      applied_yaw_stamp_s_ = applied_yaw_stamp_s_
+                                 ? std::max(*applied_yaw_stamp_s_, input.now_s)
+                                 : input.now_s;
+    }
+    return result;
+  }
+
   const auto shaped = actions_.shape(input.candidate, input.now_s);
   if (!shaped.valid || shaped.timed_out) {
     result.reason = shaped.reason.empty() ? "velocity_smoother_invalid" : shaped.reason;

@@ -58,6 +58,7 @@ class ActiveOctomapGate {
   ActiveOctomapGateResult prepare(const std::filesystem::path &configured_octomap_path) const;
   ActiveOctomapIdentityResult
   currentIdentity(const std::filesystem::path &configured_octomap_path) const;
+  void reconfigure(lingtu::nav::plan::MapIdentity identity);
  private:
   lingtu::nav::plan::MapIdentity identity_;
   mutable std::mutex mutex_;

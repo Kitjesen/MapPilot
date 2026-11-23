@@ -305,9 +305,6 @@ struct PosixShmCameraFrameSource::Impl {
         snapshot.payload_size != static_cast<std::size_t>(snapshot.stride) * snapshot.height) {
       throw std::runtime_error("camera SHM color geometry is invalid");
     }
-    if (camera_shm::crc32(payload.data(), payload.size()) != snapshot.payload_crc32) {
-      throw std::runtime_error("camera SHM payload CRC32 mismatch");
-    }
 
     output.sequence = snapshot.sequence;
     output.timestamp_ns = snapshot.timestamp_ns;

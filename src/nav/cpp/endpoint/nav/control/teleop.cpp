@@ -22,15 +22,6 @@ bool isZeroCommand(const nav_kernel::Twist &command) {
   return command.vx == 0.0 && command.vy == 0.0 && command.wz == 0.0;
 }
 
-bool isVerifiedRotation(
-    const lingtu::nav::navigation::ExecutionOutput &assisted) {
-  return assisted.recovery_state == 1 && assisted.recovery_verified &&
-         assisted.recovery_action ==
-             static_cast<int>(nav_kernel::RecoveryAction::Rotate) &&
-         linearSpeed(assisted.cmd_vel) <= 1e-6 &&
-         std::abs(assisted.cmd_vel.wz) > 1e-6;
-}
-
 CommandSafetyDecision failClosedDecision(const std::string &reason) {
   CommandSafetyDecision decision;
   decision.should_publish = true;
@@ -42,20 +33,18 @@ CommandSafetyDecision failClosedDecision(const std::string &reason) {
 
 }  // namespace
 
-TeleopTickController::TeleopTickController(TeleopTickActions actions,
-                                           FinalControl &final_control)
+TeleopTick::TeleopTick(TeleopActions actions, FinalControl &final_control)
     : actions_(std::move(actions)), final_control_(final_control) {
   if (!actions_.teleop_receive_age_s || !actions_.steady_now_s ||
-      !actions_.read_plan || !actions_.tick_teleop_intent ||
-      !actions_.pause_linear_motion || !actions_.replan_motion ||
-      !actions_.stop_linear_motion) {
+      !actions_.tick_teleop_intent ||
+      !actions_.pause_linear_motion || !actions_.stop_linear_motion) {
     throw std::invalid_argument("teleop tick actions must all be configured");
   }
 }
 
-TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
+TeleopResult TeleopTick::tick(const TeleopInput &input) {
   const auto tick_start = Clock::now();
-  TeleopTickResult result;
+  TeleopResult result;
   if (input.active_request == nullptr) {
     const bool idle_teleop =
         !input.path_active &&
@@ -78,7 +67,6 @@ TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
       result.publish.command = {};
       result.delta.cmd_vel_count = input.config.publish_cmd_vel ? 1U : 0U;
     }
-    result.teleop.last_safety_replan = last_safety_replan_;
     result.timing.teleop_gate_ms = elapsedMs(tick_start);
     return result;
   }
@@ -99,7 +87,6 @@ TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
   }
   bool velocity_stopped = false;
   bool linear_motion_paused = false;
-  bool motion_replan_requested = false;
   bool linear_motion_stopped = false;
   const auto stop_velocity = [&](const std::string &reason) {
     if (!velocity_stopped) {
@@ -120,20 +107,6 @@ TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
     if (!linear_motion_paused && !linear_motion_stopped) {
       actions_.pause_linear_motion();
       linear_motion_paused = true;
-    }
-  };
-  const auto replan_motion = [&](const nav_kernel::Twist &candidate,
-                                 const CommandSafetyDecision &decision) {
-    if (!motion_replan_requested && !linear_motion_stopped) {
-      ++last_safety_replan_.count;
-      last_safety_replan_.stamp_steady_s = tick_now;
-      last_safety_replan_.reason = decision.reason;
-      // Keep the pre-smoothing planner candidate with the final rejection.
-      last_safety_replan_.candidate_cmd_vel = candidate;
-      last_safety_replan_.final_cmd_vel = decision.cmd;
-      actions_.replan_motion();
-      linear_motion_paused = true;
-      motion_replan_requested = true;
     }
   };
   const bool manual_input_bypass =
@@ -170,27 +143,18 @@ TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
         !precheck.stopped && linearSpeed(precheck.cmd) > 1e-6 &&
         linearSpeed(precheck.cmd) >= input.config.teleop_min_motion_speed_mps;
     if (use_assisted_planner) {
-      const auto planner_inputs = actions_.read_plan(tick_now, input.timing);
-      const auto *planner_obstacles = planner_inputs.obstacles;
       const auto nav_tick_start = Clock::now();
       auto assisted = actions_.tick_teleop_intent(
-          *input.map_body, precheck.cmd,
-          planner_obstacles != nullptr ? planner_obstacles->data() : nullptr,
-          planner_obstacles != nullptr ? static_cast<int>(planner_obstacles->size() / 4) : 0,
-          tick_now, planner_inputs.traversability);
+          *input.map_body, precheck.cmd, tick_now);
       result.timing.nav_tick_measured = true;
       result.timing.nav_tick_ms = elapsedMs(nav_tick_start);
 
       const bool path_ready =
           assisted.path_found && assisted.local_path_map.size() >= 2;
-      const bool rotation_ready = isVerifiedRotation(assisted);
-      if (path_ready || rotation_ready) {
+      if (path_ready) {
         hard_zero_requested = isZeroCommand(assisted.cmd_vel);
         CommandSafetyConfig path_safety = sample_safety;
         path_safety.min_motion_speed_mps = 0.0;
-        path_safety.verified_recovery_translation =
-            assisted.recovery_verified && assisted.recovery_action ==
-                static_cast<int>(nav_kernel::RecoveryAction::Translate);
         const auto final_start = Clock::now();
         const auto final = final_control_.finalize(FinalInput{
             FinalMode::kTeleopPath,
@@ -204,11 +168,7 @@ TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
         decision = final.decision;
         velocity_stopped = velocity_stopped || final.smoother_stopped;
         if (decision.stopped) {
-          if (path_ready && std::abs(decision.cmd.wz) > 1e-6) {
-            pause_linear_motion();
-          } else {
-            replan_motion(assisted.cmd_vel, decision);
-          }
+          pause_linear_motion();
         } else if (linearSpeed(assisted.cmd_vel) > 1e-6 &&
                    linearSpeed(decision.cmd) <= 1e-6) {
           pause_linear_motion();
@@ -296,7 +256,7 @@ TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
     }
 
     if (result.local) {
-      if (linear_motion_stopped || motion_replan_requested) {
+      if (linear_motion_stopped) {
         result.local->tracking = {};
       } else if (linear_motion_paused && result.local->tracking.active) {
         result.local->tracking.executionFrozen = true;
@@ -331,7 +291,6 @@ TeleopTickResult TeleopTickController::tick(const TeleopTickInput &input) {
     result.teleop.reason = "auto_active";
   }
 
-  result.teleop.last_safety_replan = last_safety_replan_;
   result.timing.teleop_gate_ms = elapsedMs(tick_start);
   return result;
 }

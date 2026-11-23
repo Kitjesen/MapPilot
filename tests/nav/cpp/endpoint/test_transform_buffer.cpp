@@ -74,6 +74,51 @@ int main() {
       lingtu::nav::endpoint::transformJumpExceeds(transform(0.0, 0.0, 10.0), large_yaw, 0.50, 0.25),
       "large map-frame rotation must start a new epoch");
 
+  // Unnormalized quaternion yaw must be scale-invariant and handle zero cleanly.
+  constexpr double kHalfPi = 1.57079632679489661923;
+  const lingtu::nav::endpoint::Quaternion q90{0.0, 0.0, std::sin(kHalfPi * 0.5),
+                                              std::cos(kHalfPi * 0.5)};
+  for (const double scale : {0.5, 1.0, 1.01, 2.0, -3.0}) {
+    const lingtu::nav::endpoint::Quaternion scaled{q90.x * scale, q90.y * scale, q90.z * scale,
+                                                   q90.w * scale};
+    require(std::abs(lingtu::nav::endpoint::quaternionYaw(scaled) - kHalfPi) < 1e-12,
+            "quaternionYaw must be invariant to non-unit quaternion scaling");
+  }
+  const lingtu::nav::endpoint::Quaternion tilted_unit{0.15, -0.25, 0.65, 0.7017834423809099};
+  const double expected_tilted_yaw = lingtu::nav::endpoint::quaternionYaw(tilted_unit);
+  const lingtu::nav::endpoint::Quaternion tilted_scaled{
+      tilted_unit.x * 2.5, tilted_unit.y * 2.5, tilted_unit.z * 2.5, tilted_unit.w * 2.5};
+  require(std::abs(lingtu::nav::endpoint::quaternionYaw(tilted_scaled) - expected_tilted_yaw) <
+              1e-12,
+          "quaternionYaw must match for scaled 3D orientations");
+  require(lingtu::nav::endpoint::quaternionYaw({0.0, 0.0, 0.0, 0.0}) == 0.0,
+          "zero quaternion yaw must return 0.0");
+
+  // Precomputed RotationMatrix must match quaternion rotatePoint to < 1e-12.
+  const lingtu::nav::endpoint::Quaternion test_quats[] = {
+      {0.0, 0.0, 0.0, 1.0},
+      q90,
+      tilted_unit,
+      tilted_scaled,
+      {-tilted_unit.x * 0.4, -tilted_unit.y * 0.4, -tilted_unit.z * 0.4, -tilted_unit.w * 0.4},
+      {0.0, 0.0, 0.0, 0.0},
+  };
+  const nav_kernel::Vec3 test_vecs[] = {
+      {1.0, 0.0, 0.0},
+      {0.0, -2.5, 0.75},
+      {-3.2, 4.1, -1.9},
+  };
+  for (const auto &q : test_quats) {
+    const auto mat = lingtu::nav::endpoint::rotationMatrixFromQuaternion(q);
+    for (const auto &v : test_vecs) {
+      const auto ref = lingtu::nav::endpoint::rotatePoint(q, v);
+      const auto fast = lingtu::nav::endpoint::rotatePoint(mat, v);
+      require(std::abs(fast.x - ref.x) < 1e-12 && std::abs(fast.y - ref.y) < 1e-12 &&
+                  std::abs(fast.z - ref.z) < 1e-12,
+              "RotationMatrix rotatePoint must match Quaternion rotatePoint to < 1e-12");
+    }
+  }
+
   std::puts("test_transform_buffer passed");
   return 0;
 }
