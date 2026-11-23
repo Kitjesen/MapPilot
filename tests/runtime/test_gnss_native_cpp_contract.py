@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from runtime.service_catalogs.real import service_spec
+from lingtu.real.service_catalog import service_spec
 
 GNSS_ROOT = Path("src/drivers/real/gnss")
 

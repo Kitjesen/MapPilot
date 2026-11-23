@@ -1,7 +1,8 @@
 enum MapActivationOperation {
   MAP_ACTIVATION_STAGE,
   MAP_ACTIVATION_RESTORE,
-  MAP_ACTIVATION_VERIFY
+  MAP_ACTIVATION_VERIFY,
+  MAP_ACTIVATION_CLEAR
 };
 @final
 struct MapArtifactIdentity {

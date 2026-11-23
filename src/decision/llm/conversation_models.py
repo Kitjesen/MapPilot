@@ -4,24 +4,33 @@ import os
 from dataclasses import replace
 
 from decision.llm.acp import ACP_AGENTS
-from decision.llm.client import LLMConfig
+from decision.llm.client import LLMConfig, resolve_llm_backend
+
+KIMI_MODELS = {
+    "kimi-k2.5": "Kimi K2.5",
+    "kimi-k2-thinking": "Kimi K2 Thinking",
+    "kimi-k2-0905-preview": "Kimi K2",
+}
 
 PROVIDERS = {
     "qwen": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", {
+        "qwen3-max": "Qwen3 Max",
         "qwen-plus": "Qwen Plus",
         "qwen-flash": "Qwen Flash",
-        "qwen3-max": "Qwen3 Max",
     }),
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", {
-        "gpt-6.1-sol": "GPT-6.1 Sol",
+        "gpt-5.4": "GPT-5.4",
+        "gpt-5.4-mini": "GPT-5.4 Mini",
+        "o3": "o3",
     }),
     "claude": ("https://api.anthropic.com/v1/", "ANTHROPIC_API_KEY", {
-        "claude-sonnet-5-5": "Claude Sonnet 5.5",
-        "claude-opus-5-5": "Claude Opus 5.5",
-        "claude-haiku-5-5": "Claude Haiku 5.5",
+        "claude-sonnet-4-6": "Claude Sonnet 4.6",
+        "claude-opus-4-6": "Claude Opus 4.6",
+        "claude-haiku-4-5": "Claude Haiku 4.5",
     }),
     "grok": ("https://api.x.ai/v1", "XAI_API_KEY", {
-        "grok-4.7": "Grok 4.7 · xAI",
+        "grok-4": "Grok 4 · xAI",
+        "grok-3-mini": "Grok 3 Mini · xAI",
     }),
 }
 
@@ -39,6 +48,8 @@ def conversation_config(default: LLMConfig, model: str | None) -> LLMConfig:
         return acp_agent_config(default, model)
     if not model or model == default.model:
         return default
+    if resolve_llm_backend(default.backend) == "moonshot" and model in KIMI_MODELS:
+        return replace(default, model=model)
     for backend, (url, key, models) in PROVIDERS.items():
         if model in models:
             return replace(default, backend=backend, model=model, base_url=url,

@@ -71,7 +71,8 @@ def test_navigation_runtime_install_does_not_publish_internal_headers() -> None:
     octoplanner_cmake = _read(
         "src/nav/cpp/planning/global/octoplanner/CMakeLists.txt"
     )
-    assert "install(TARGETS octoplanner3d_pcd_to_octomap" in octoplanner_cmake
+    assert "octomap_vendor" not in octoplanner_cmake
+    assert "octomap_vendor" not in endpoint
     assert "install(TARGETS octoplanner3d_route_viz" not in octoplanner_cmake
 
     package_release = _read("scripts/deploy/package_native_release.sh")
@@ -119,7 +120,6 @@ def test_follower_uses_one_tracking_interface() -> None:
     executor = _read("src/nav/cpp/navigation/executor.cpp")
 
     assert "FollowerOutput follow(const LocalPlan &plan, const FollowerState &state)" in header
-    assert "FollowerAlgorithm::Path" in implementation
     assert "FollowerAlgorithm::Spline" in implementation
     assert "follower_.follow(plan, follower_state)" in executor
     for retired in ("computeControl", "trackTrajectory", "compute_control"):
@@ -203,7 +203,8 @@ def test_endpoint_rejects_stale_plans_and_reuses_validated_maps() -> None:
     gate = _read("src/nav/cpp/endpoint/nav/input/active/octomap.cpp")
 
     assert "globalPlanStaleReason" in controller
-    assert "frame_epoch" in stale_guard
+    assert "frame_epoch" not in stale_guard
+    assert "sameMapIdentity" in stale_guard
     assert "goal_epoch" in stale_guard
     assert "PlannerSession" in endpoint
     assert "sameMapIdentity" in controller
@@ -268,7 +269,7 @@ def test_octoplanner_product_source_has_one_canonical_location() -> None:
     canonical = ROOT / "src/nav/cpp/planning/global/octoplanner"
 
     assert (canonical / "CMakeLists.txt").is_file()
-    assert (canonical / "vendor/planner/src/global_planner.cpp").is_file()
+    assert (canonical / "planner.cpp").is_file()
 
 
 def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:

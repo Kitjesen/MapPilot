@@ -162,10 +162,10 @@ def test_kimi_defaults_accept_verification_images_using_platform_contract(transp
 
 
 @pytest.mark.parametrize("backend", ["kimi", "moonshot"])
-def test_k3_vision_uses_low_effort_and_returns_only_final_content(transport, backend):
+def test_k2_5_vision_disables_thinking_and_returns_only_final_content(transport, backend):
     transport.reasoning = "Considering candidates 1 and 3 before deciding"
     transport.text = "2"
-    module = LLMModule(backend=backend, model="kimi-k3")
+    module = LLMModule(backend=backend, model="kimi-k2.5")
     client = module._create_client()
     assert client.supports_vision is True
     messages = image_messages()
@@ -178,19 +178,18 @@ def test_k3_vision_uses_low_effort_and_returns_only_final_content(transport, bac
 
     asyncio.run(run())
     body = json.loads(transport.requests[0].content)
-    assert body["model"] == "kimi-k3"
+    assert body["model"] == "kimi-k2.5"
     assert body["messages"] == messages
-    assert body["reasoning_effort"] == "low"
-    assert body["max_completion_tokens"] == 4096
-    assert "thinking" not in body
+    assert body["thinking"] == {"type": "disabled"}
+    assert body["max_tokens"] == 4096
+    assert "reasoning_effort" not in body
     assert "temperature" not in body
-    assert "max_tokens" not in body
 
 
-def test_k3_truncated_person_number_cannot_lock_a_target(transport):
+def test_k2_5_truncated_person_number_cannot_lock_a_target(transport):
     transport.text = "1"
     transport.finish_reason = "length"
-    module = LLMModule(backend="kimi", model="kimi-k3")
+    module = LLMModule(backend="kimi", model="kimi-k2.5")
     module.setup()
     servo = VisualServoModule()
     servo.on_system_modules({"LLMModule": module})
@@ -418,7 +417,7 @@ def test_follow_selection_reuses_the_host_api_loop_and_sends_numbered_crops(
 ):
     loops = []
     transport.on_request = lambda: loops.append(asyncio.get_running_loop())
-    module = LLMModule(backend="kimi", model="kimi-k3", timeout_sec=1.0)
+    module = LLMModule(backend="kimi", model="kimi-k2.5", timeout_sec=1.0)
     module.setup()
     servo = VisualServoModule()
     servo.on_system_modules({"LLMModule": module})
@@ -460,9 +459,8 @@ def test_follow_selection_reuses_the_host_api_loop_and_sends_numbered_crops(
         selection_requests = transport.requests[1::requests_per_selection]
         for request in selection_requests:
             body = json.loads(request.content)
-            assert body["model"] == "kimi-k3"
-            assert body["reasoning_effort"] == "low"
-            assert "thinking" not in body
+            assert body["model"] == "kimi-k2.5"
+            assert body["thinking"] == {"type": "disabled"}
             assert "temperature" not in body
             content = body["messages"][0]["content"]
             assert "gray shirt and pink bag" in content[0]["text"]
@@ -484,7 +482,7 @@ def test_follow_selection_reuses_the_host_api_loop_and_sends_numbered_crops(
 
 
 def test_follow_reselection_requires_pair_match_against_original_crop(transport):
-    module = LLMModule(backend="kimi", model="kimi-k3", timeout_sec=1.0)
+    module = LLMModule(backend="kimi", model="kimi-k2.5", timeout_sec=1.0)
     module.setup()
     servo = VisualServoModule()
     servo.on_system_modules({"LLMModule": module})
@@ -529,7 +527,7 @@ def test_follow_reselection_requires_pair_match_against_original_crop(transport)
 
 def test_kimi_rejects_then_retries_one_confirmed_person(transport):
     transport.text = "0"
-    module = LLMModule(backend="kimi", model="kimi-k3")
+    module = LLMModule(backend="kimi", model="kimi-k2.5")
     module.setup()
     servo = VisualServoModule()
     servo.on_system_modules({"LLMModule": module})
@@ -601,7 +599,7 @@ def test_stop_discards_a_late_person_reply_and_host_shutdown_closes_it(transport
             closed.set()
 
     transport.reply_stream = PendingReply()
-    module = LLMModule(backend="kimi", model="kimi-k3")
+    module = LLMModule(backend="kimi", model="kimi-k2.5")
     module.setup()
     servo = VisualServoModule()
     servo.on_system_modules({"LLMModule": module})
@@ -646,7 +644,7 @@ def test_follow_api_deadline_releases_selection_and_closes_the_stream(transport)
             closed.set()
 
     transport.reply_stream = PendingReply()
-    module = LLMModule(backend="kimi", model="kimi-k3", timeout_sec=0.2)
+    module = LLMModule(backend="kimi", model="kimi-k2.5", timeout_sec=0.2)
     module.setup()
     servo = VisualServoModule()
     servo.on_system_modules({"LLMModule": module})

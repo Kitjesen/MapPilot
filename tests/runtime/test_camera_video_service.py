@@ -14,7 +14,7 @@ import yaml
 from lingtu.assembly.config.camera import camera_environment
 from lingtu.real.systemd import _ServiceInspector
 from runtime.config import CameraConfig
-from runtime.service_catalogs.real import service_spec
+from lingtu.real.service_catalog import service_spec
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -63,13 +63,13 @@ def test_video_service_catalog_and_unit_follow_product_lifecycle() -> None:
     )
 
     unit = _read("scripts/deploy/thunder/lt-video.service")
-    assert "EnvironmentFile=/run/lingtu/session.env" in unit
+    assert "EnvironmentFile=-/run/lingtu/session.env" in unit
     assert "EnvironmentFile=-/etc/lingtu/video.env" in unit
-    assert "require_product_session.sh video" in unit
+    assert "require_product_session.sh" not in unit
     assert "ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_video.sh" in unit
     assert "lt-camera.service" not in unit
-    assert "WantedBy=" not in unit
-    assert "Restart=" not in unit
+    assert "WantedBy=multi-user.target" not in unit
+    assert "Restart=on-failure" in unit
     assert "Watchdog" not in unit
 
 

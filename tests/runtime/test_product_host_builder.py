@@ -412,7 +412,7 @@ def test_tracking_product_builds_person_following_and_conversation(
     assert len(llm_entries) == 1
     assert llm_entries[0].config == {
         "backend": "kimi",
-        "model": "kimi-k3",
+        "model": "kimi-k2.5",
         "base_url": "https://api.moonshot.cn/v1",
         "api_key_env": "MOONSHOT_API_KEY",
         "timeout_sec": 30.0,

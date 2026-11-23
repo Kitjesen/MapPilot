@@ -32,7 +32,6 @@ __all__ = [
     "Module",
     "NoTransformError",
     "Out",
-    "ResourceMonitor",
     "RobotConfig",
     "SkillInfo",
     "StaticTransformBroadcaster",
@@ -84,7 +83,6 @@ _LAZY_EXPORTS = {
     "Out": (".stream", "Out"),
     "LocalTransport": (".transport.local", "LocalTransport"),
     "Transport": (".transport.local", "Transport"),
-    "ResourceMonitor": (".resource_monitor", "ResourceMonitor"),
 }
 
 def __getattr__(name: str) -> Any:

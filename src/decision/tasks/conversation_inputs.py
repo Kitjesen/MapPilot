@@ -5,10 +5,19 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 
 from decision.llm.client import LLMConfig, resolve_llm_backend
-from decision.llm.conversation_models import ACP_MODELS, PROVIDERS, conversation_config, provider_choices
+from decision.llm.conversation_models import (
+    ACP_MODELS,
+    KIMI_MODELS,
+    PROVIDERS,
+    conversation_config,
+    provider_choices,
+)
 
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_ATTACHMENTS = 4
@@ -16,44 +25,66 @@ MAX_DOCUMENT_CHARACTERS = 120_000
 TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".log", ".py", ".cpp", ".h", ".ts", ".js"}
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 DOCUMENT_TYPES = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".doc": "application/msword"}
-KIMI_MODELS = {
-    "kimi-k2.6": "Kimi K2.6",
-    "kimi-k3": "Kimi K3",
-    "kimi-k3.1-pro": "Kimi K3.1 Pro",
-    "kimi-k3.1-pro-highspeed": "Kimi K3.1 Pro Highspeed",
-}
+KIMI_VISION_MODELS = {"kimi-k2.5"}
+
+_MODELS_CACHE_TTL_SEC = 60.0
+_models_cache_lock = threading.Lock()
+_models_cache: dict[tuple[str, str], tuple[float, frozenset[str]]] = {}
 
 
 def _moonshot(config: LLMConfig) -> bool:
     return resolve_llm_backend(config.backend) == "moonshot"
 
 
+def _model_label(model: str) -> str:
+    if model in KIMI_MODELS:
+        return KIMI_MODELS[model]
+    if model in ACP_MODELS:
+        return ACP_MODELS[model]
+    for _, _, models in PROVIDERS.values():
+        if model in models:
+            return models[model]
+    return model
+
+
 def _model_option(config: LLMConfig, model: str) -> dict:
+    backend = resolve_llm_backend(config.backend)
     reasoning = [{"id": "default", "label": "默认"}]
-    if resolve_llm_backend(config.backend) == "qwen" and model in {"qwen-plus", "qwen-flash"}:
+    if backend == "qwen" and model in {"qwen-plus", "qwen-flash"}:
         reasoning += [{"id": "off", "label": "快速"}, {"id": "on", "label": "深度思考"}]
-    if _moonshot(config) and model == "kimi-k2.6":
+    elif _moonshot(config) and model == "kimi-k2.5":
         reasoning += [{"id": "off", "label": "快速"}, {"id": "on", "label": "深度思考"}]
-    elif _moonshot(config) and model in KIMI_MODELS:
+    elif _moonshot(config) and model == "kimi-k2-thinking":
         reasoning += [{"id": "low", "label": "低"}, {"id": "high", "label": "高"}, {"id": "max", "label": "最高"}]
     elif config.backend == "codex":
         reasoning += [{"id": key, "label": label} for key, label in
                       [("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "更高")]]
     elif config.backend == "acp":
         reasoning = [{"id": "default", "label": "默认"}]
-    elif resolve_llm_backend(config.backend) == "openai" and model in PROVIDERS["openai"][2]:
+    elif backend == "openai" and model in {"gpt-5.4", "gpt-5.4-mini"}:
         reasoning += [{"id": key, "label": label} for key, label in
-                      [("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "更高"), ("max", "最高")]]
-    extensions = TEXT_EXTENSIONS | set(IMAGE_TYPES)
+                      [("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "更高")]]
+    elif backend == "openai" and model == "o3":
+        reasoning += [{"id": key, "label": label} for key, label in
+                      [("low", "低"), ("medium", "中"), ("high", "高")]]
+    image_input = (
+        config.backend == "codex"
+        or (_moonshot(config) and model in KIMI_VISION_MODELS)
+        or any(model in entry[2] for provider, entry in PROVIDERS.items() if provider not in {"qwen", "grok"})
+    )
+    extensions = set(TEXT_EXTENSIONS)
+    if image_input:
+        extensions |= set(IMAGE_TYPES)
     if _moonshot(config):
-        extensions = extensions | set(DOCUMENT_TYPES)
-    if resolve_llm_backend(config.backend) == "qwen":
-        extensions = TEXT_EXTENSIONS
-    return {"attachment_accept": ",".join(sorted(extensions)), "id": model, "label": KIMI_MODELS.get(model, model), "reasoning": reasoning,
-            "provider": resolve_llm_backend(config.backend),
-            "image_input": config.backend == "codex" or (_moonshot(config) and model in KIMI_MODELS)
-                           or any(model in entry[2] for provider, entry in PROVIDERS.items()
-                                  if provider not in {"qwen", "grok"})}
+        extensions |= set(DOCUMENT_TYPES)
+    return {
+        "attachment_accept": ",".join(sorted(extensions)),
+        "id": model,
+        "label": _model_label(model),
+        "reasoning": reasoning,
+        "provider": backend,
+        "image_input": image_input,
+    }
 
 
 def _client(config: LLMConfig, timeout: float = 20):
@@ -65,31 +96,55 @@ def _client(config: LLMConfig, timeout: float = 20):
     return OpenAI(api_key=key, base_url=config.base_url or None, timeout=timeout, max_retries=0)
 
 
-def get_conversation_options(config: LLMConfig) -> dict:
+def _moonshot_available_models(config: LLMConfig, *, refresh: bool = False) -> set[str]:
+    key = (config.base_url or "", config.api_key_env or "")
+    now = time.monotonic()
+    if not refresh:
+        with _models_cache_lock:
+            cached = _models_cache.get(key)
+            if cached is not None and now - cached[0] < _MODELS_CACHE_TTL_SEC:
+                return set(cached[1])
+    try:
+        with _client(config) as client:
+            available = {model.id for model in client.models.list().data}
+    except Exception:
+        if refresh:
+            with _models_cache_lock:
+                _models_cache.pop(key, None)
+        raise
+    with _models_cache_lock:
+        _models_cache[key] = (time.monotonic(), frozenset(available))
+    return available
+
+
+def get_conversation_options(config: LLMConfig, *, refresh: bool = False) -> dict:
     models = [config.model]
     default_error = ""
     if _moonshot(config):
         from openai import OpenAIError
 
         try:
-            with _client(config) as client:
-                available = {model.id for model in client.models.list().data}
+            available = _moonshot_available_models(config, refresh=refresh)
             models = [model for model in KIMI_MODELS if model in available]
             if config.model not in models:
                 models.insert(0, config.model)
         except (ValueError, OpenAIError):
             default_error = "默认模型连接不可用，请在模型连接中配置或登录其他提供商。"
-    choices = [_model_option(config, model) for model in models]
+    default_configured = (
+        (not default_error) if _moonshot(config)
+        else (not config.api_key_env or bool(os.environ.get(config.api_key_env)))
+    )
+    choices = [{**_model_option(config, model), "configured": default_configured,
+                "key_env": config.api_key_env} for model in models]
     if default_error:
         for choice in choices:
-            choice.update(configured=False, connection_error=default_error)
+            choice["connection_error"] = default_error
     for connection, model, label, configured in provider_choices(config):
         if model not in models:
             choices.append({**_model_option(connection, model), "label": label,
                             "configured": configured, "key_env": connection.api_key_env})
     extensions = set(TEXT_EXTENSIONS) | set(IMAGE_TYPES)
     if _moonshot(config):
-        extensions.update(IMAGE_TYPES)
         extensions.update(DOCUMENT_TYPES)
     return {
         "available": True,
@@ -100,6 +155,100 @@ def get_conversation_options(config: LLMConfig) -> dict:
         "attachments": {"accept": ",".join(sorted(extensions)), "max_files": MAX_ATTACHMENTS,
                         "max_file_bytes": MAX_ATTACHMENT_BYTES},
     }
+
+
+def _sanitize_error(exc: Exception, secret: str = "") -> str:
+    text = str(exc).strip() or type(exc).__name__
+    if secret and secret in text:
+        text = text.replace(secret, "[redacted]")
+    return text.splitlines()[0][:300]
+
+
+def test_provider_connection(default: LLMConfig, provider: str, model: str | None = None) -> dict:
+    """Verify provider availability or API endpoint reachability without exposing credentials."""
+    started = time.monotonic()
+    raw = (provider or "").strip()
+    if raw.startswith("acp:"):
+        provider_name = "acp"
+        target_model = model or raw
+    else:
+        provider_name = resolve_llm_backend(raw) if raw else ""
+        target_model = model
+
+    def reply(ok: bool, resolved_model: str | None, *, inference_verified: bool = False,
+              endpoint_verified: bool = False, error: str | None = None) -> dict:
+        return {
+            "ok": ok,
+            "provider": provider_name,
+            "model": resolved_model,
+            "latency_ms": round((time.monotonic() - started) * 1000),
+            "inference_verified": inference_verified,
+            "endpoint_verified": endpoint_verified,
+            "error": error,
+        }
+
+    if provider_name == "codex":
+        from decision.llm.codex_app_server import app_server
+
+        try:
+            status = app_server.status()
+        except Exception as exc:
+            return reply(False, target_model, error=_sanitize_error(exc))
+        if status.get("connected"):
+            return reply(True, target_model,
+                         inference_verified=bool(status.get("inference_verified", False)),
+                         endpoint_verified=True)
+        return reply(False, target_model,
+                     error=str(status.get("error") or "Codex App Server 尚未登录 ChatGPT。"))
+
+    if provider_name == "acp":
+        from decision.llm.acp import ACP_AGENTS, acp_agent_status, acp_provider_statuses
+
+        if target_model:
+            agent_id = target_model if target_model.startswith("acp:") else f"acp:{target_model}"
+            if agent_id not in ACP_AGENTS:
+                return reply(False, target_model, error=f"未知 ACP Agent：{target_model}")
+            status = acp_agent_status(default, agent_id)
+            if status["available"]:
+                return reply(True, agent_id, inference_verified=False, endpoint_verified=True)
+            missing = status["command"] or status["command_env"]
+            return reply(False, agent_id, error=f"ACP 命令不可用：{missing}")
+        statuses = acp_provider_statuses(default)
+        first = next((item for item in statuses if item["available"]), None)
+        if first is not None:
+            return reply(True, first["id"], inference_verified=False, endpoint_verified=True)
+        return reply(False, None, error="未检测到可用的 ACP Agent 命令。")
+
+    if provider_name == "moonshot":
+        base_url = default.base_url or "https://api.moonshot.cn/v1" if _moonshot(default) else "https://api.moonshot.cn/v1"
+        api_key_env = default.api_key_env or "MOONSHOT_API_KEY" if _moonshot(default) else "MOONSHOT_API_KEY"
+        resolved_model = target_model or (default.model if _moonshot(default) else next(iter(KIMI_MODELS)))
+    elif provider_name in PROVIDERS:
+        url, key_env, models_map = PROVIDERS[provider_name]
+        same_default = (resolve_llm_backend(default.backend) == provider_name
+                        and (not target_model or target_model == default.model))
+        base_url = (default.base_url or url) if same_default else url
+        api_key_env = (default.api_key_env or key_env) if same_default else key_env
+        resolved_model = target_model or next(iter(models_map))
+    else:
+        return reply(False, target_model, error=f"不支持的提供商：{provider}")
+
+    api_key = os.environ.get(api_key_env, "")
+    if not api_key:
+        return reply(False, resolved_model, error=f"未配置环境变量 {api_key_env}。")
+
+    probe_config = replace(default, backend=provider_name, model=resolved_model,
+                           base_url=base_url, api_key_env=api_key_env, timeout_sec=10.0, max_retries=0)
+    try:
+        with _client(probe_config, timeout=10) as client:
+            listed = client.models.list()
+        if provider_name == "moonshot":
+            available = frozenset(item.id for item in getattr(listed, "data", []) or [] if getattr(item, "id", None))
+            with _models_cache_lock:
+                _models_cache[(base_url, api_key_env)] = (time.monotonic(), available)
+        return reply(True, resolved_model, inference_verified=False, endpoint_verified=True)
+    except Exception as exc:
+        return reply(False, resolved_model, error=_sanitize_error(exc, api_key))
 
 
 def validate_conversation_selection(config: LLMConfig, model: str | None, reasoning: str,
@@ -199,13 +348,14 @@ def conversation_model_settings(config: LLMConfig, model: str, reasoning: str):
         from openai.types.shared import Reasoning
         return ModelSettings(parallel_tool_calls=False,
                              reasoning=Reasoning(effort="medium" if reasoning == "default" else reasoning))
-    if _moonshot(config) and model in KIMI_MODELS:
-        if model == "kimi-k2.6":
-            thinking = {"type": "disabled"} if reasoning == "off" else {"type": "enabled", "keep": "all"}
-            extra = {"thinking": thinking}
-        else:
-            extra = {"reasoning_effort": "max" if reasoning == "default" else reasoning}
+    if _moonshot(config) and model == "kimi-k2.5":
+        thinking = {"type": "disabled"} if reasoning == "off" else {"type": "enabled"}
+        return ModelSettings(parallel_tool_calls=False, include_usage=True, extra_body={"thinking": thinking})
+    if _moonshot(config) and model == "kimi-k2-thinking":
+        extra = {"reasoning_effort": "max" if reasoning == "default" else reasoning}
         return ModelSettings(parallel_tool_calls=False, include_usage=True, extra_body=extra)
+    if _moonshot(config) and model == "kimi-k2-0905-preview":
+        return ModelSettings(temperature=config.temperature, parallel_tool_calls=False, include_usage=True)
     return ModelSettings(temperature=config.temperature, parallel_tool_calls=False)
 
 

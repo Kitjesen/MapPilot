@@ -9,19 +9,19 @@ from diagnostics.runtime_contract import (
 from message.topics import TOPICS
 from runtime.adapters.topics import adapter_aliases
 from runtime.contracts import (
+    CAMERA_ALIAS,
     CAMERA_BACKEND_DDS,
     CAMERA_BACKEND_ORBBEC,
-    CAMERA_BACKEND_REPLAY,
     CAMERA_BACKEND_SIM,
+    CAMERA_BACKENDS,
     CAMERA_CONFIG_FORCE,
-    CAMERA_CONTRACT,
     CAMERA_PORTS,
     CAMERA_ROLE,
+    LIDAR_ALIAS,
     LIDAR_BACKEND_DDS,
     LIDAR_BACKEND_MID360,
     LIDAR_BACKEND_MUJOCO,
-    LIDAR_BACKEND_REPLAY,
-    LIDAR_CONTRACT,
+    LIDAR_BACKENDS,
     LIDAR_PORTS,
     LIDAR_ROLE,
     ContractError,
@@ -33,41 +33,25 @@ from runtime.tf.frames import runtime_topic_allowed_frame_ids
 
 def test_camera_contract_defines_generic_stream_boundary():
     assert CAMERA_ROLE == "camera"
-    assert CAMERA_CONTRACT.alias == "camera"
-    assert CAMERA_CONTRACT.config_keys == (CAMERA_CONFIG_FORCE,)
-    assert "compat_aliases" not in CAMERA_CONTRACT.to_dict()
-    assert "compat_config_keys" not in CAMERA_CONTRACT.to_dict()
-    assert CAMERA_CONTRACT.backends == (
+    assert CAMERA_ALIAS == "camera"
+    assert CAMERA_CONFIG_FORCE == "force_camera"
+    assert CAMERA_BACKENDS == (
         CAMERA_BACKEND_ORBBEC,
-        CAMERA_BACKEND_REPLAY,
         CAMERA_BACKEND_SIM,
         CAMERA_BACKEND_DDS,
     )
     assert CAMERA_PORTS == ("color_image", "depth_image", "camera_info", "alive")
-    assert CAMERA_CONTRACT.to_dict()["stream_ports"] == [
-        "color_image",
-        "depth_image",
-        "camera_info",
-    ]
 
 
 def test_lidar_contract_defines_generic_raw_sensor_boundary():
     assert LIDAR_ROLE == "lidar"
-    assert LIDAR_CONTRACT.alias == "lidar"
-    assert "compat_aliases" not in LIDAR_CONTRACT.to_dict()
-    assert "compat_config_keys" not in LIDAR_CONTRACT.to_dict()
-    assert LIDAR_CONTRACT.backends == (
+    assert LIDAR_ALIAS == "lidar"
+    assert LIDAR_BACKENDS == (
         LIDAR_BACKEND_MID360,
         LIDAR_BACKEND_MUJOCO,
         LIDAR_BACKEND_DDS,
-        LIDAR_BACKEND_REPLAY,
     )
     assert LIDAR_PORTS == ("scan", "raw_scan", "imu", "alive")
-    assert LIDAR_CONTRACT.to_dict()["stream_ports"] == [
-        "scan",
-        "raw_scan",
-        "imu",
-    ]
 
 
 def test_mission_status_contract_accepts_navigation_payload():

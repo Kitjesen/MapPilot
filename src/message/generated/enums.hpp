@@ -102,6 +102,8 @@ enum class NavigationCommandKind : std::int32_t {
   ExitExternal = 17,
   EnableExternal = 18,
   SelectPlanner = 19,
+  ConfigureMode = 20,
+  PrewarmMap = 21,
 };
 enum class OperatorMotionAction : std::int32_t {
   Claim = 1,
@@ -115,6 +117,7 @@ enum class ExplorationCommandKind : std::int32_t {
   kStop = 4,
   kSetDirectedTarget = 5,
   kClearDirectedTarget = 6,
+  kConfigureRoute = 7,
 };
 enum class InspectionCommandKind : std::int32_t {
   kStart = 1,

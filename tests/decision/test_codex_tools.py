@@ -21,7 +21,7 @@ def tool_responses(peer):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reasoning", ["default", "low", "medium", "high", "xhigh"])
 async def test_codex_reasoning_selection_reaches_native_turn(codex_server, reasoning):
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", reasoning=reasoning)
+    result = await turn(None, selected_model="codex:gpt-5.4", reasoning=reasoning)
     assert result.kind == "reply"
     request = next(item for item in codex_server.messages() if item.get("method") == "turn/start")
     assert request["params"]["effort"] == ("medium" if reasoning == "default" else reasoning)
@@ -32,7 +32,7 @@ async def test_codex_asks_with_options_and_interrupts_native_turn(codex_server):
     codex_server.scenario.update(tool="ask_user", arguments={
         "question": "选择目标？", "options": ["入口", "出口"]})
     invoke = AsyncMock()
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke)
+    result = await turn(None, selected_model="codex:gpt-5.4", invoke_tool=invoke)
     assert result.kind == "clarification" and result.text == "选择目标？"
     assert result.choices == ["入口", "出口"]
     invoke.assert_not_awaited()
@@ -47,7 +47,7 @@ async def test_codex_asks_with_options_and_interrupts_native_turn(codex_server):
 async def test_codex_plan_uses_existing_plan_semantics(codex_server):
     codex_server.scenario.update(tool="propose_plan", arguments={
         "title": "巡检", "steps": [{"title": "检查入口"}]})
-    result = await turn(None, selected_model="codex:gpt-6.1-sol")
+    result = await turn(None, selected_model="codex:gpt-5.4")
     assert result.kind == "plan"
     assert result.plan == {"title": "巡检", "steps": [{"title": "检查入口"}]}
     assert tool_responses(codex_server)[0]["success"] is True
@@ -63,7 +63,7 @@ async def test_codex_done_checks_runtime_completion(codex_server, reason, kind, 
         checks.append(True)
         return reason
 
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", completion_check=check)
+    result = await turn(None, selected_model="codex:gpt-5.4", completion_check=check)
     assert result.kind == kind and checks == [True]
     assert tool_responses(codex_server)[0]["success"] is success
 
@@ -72,7 +72,7 @@ async def test_codex_done_checks_runtime_completion(codex_server, reason, kind, 
 async def test_codex_unknown_tool_is_rejected(codex_server):
     codex_server.scenario["tool"] = "unregistered_motion"
     invoke = AsyncMock()
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke)
+    result = await turn(None, selected_model="codex:gpt-5.4", invoke_tool=invoke)
     assert result.kind == "reply"
     invoke.assert_not_awaited()
     response = tool_responses(codex_server)[0]
@@ -84,7 +84,7 @@ async def test_codex_unknown_tool_is_rejected(codex_server):
 async def test_codex_tool_error_is_reported_and_not_reexecuted(codex_server):
     codex_server.scenario["duplicate"] = True
     invoke = AsyncMock(side_effect=RuntimeError("camera unavailable"))
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke)
+    result = await turn(None, selected_model="codex:gpt-5.4", invoke_tool=invoke)
     assert result.kind == "reply"
     invoke.assert_awaited_once()
     responses = tool_responses(codex_server)
@@ -97,11 +97,11 @@ async def test_codex_tool_error_is_reported_and_not_reexecuted(codex_server):
 async def test_codex_camera_tool_returns_native_image_and_replays_history(codex_server):
     image = "data:image/jpeg;base64,YWJj"
     invoke = AsyncMock(return_value={"success": True, "image_data_url": image})
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke)
+    result = await turn(None, selected_model="codex:gpt-5.4", invoke_tool=invoke)
     response = tool_responses(codex_server)[0]
     assert response["success"] is True
     assert response["contentItems"][1] == {"type": "inputImage", "imageUrl": image}
-    followup = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke, history=result.model_items)
+    followup = await turn(None, selected_model="codex:gpt-5.4", invoke_tool=invoke, history=result.model_items)
     assert followup.kind == "reply"
     inputs = [item["params"]["input"] for item in codex_server.messages() if item.get("method") == "turn/start"][-1]
     assert any(part["type"] == "localImage" for part in inputs)
@@ -117,13 +117,13 @@ async def test_codex_new_turn_ignores_late_cancelled_thread_events(codex_server)
         started.set()
         await asyncio.Future()
 
-    running = asyncio.create_task(turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=pending))
+    running = asyncio.create_task(turn(None, selected_model="codex:gpt-5.4", invoke_tool=pending))
     await asyncio.wait_for(started.wait(), timeout=10)
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(running, timeout=10)
     events = []
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", on_event=events.append)
+    result = await turn(None, selected_model="codex:gpt-5.4", on_event=events.append)
     assert result.kind == "reply" and result.text == "地图已检查"
     assert not any(event.get("delta") == "OLD CANCELLED REPLY"
                    or event.get("params", {}).get("threadId") == "thread-1" for event in events)
@@ -144,7 +144,7 @@ async def test_codex_cancel_interrupts_motion_and_settles_owned_tool(codex_serve
 
     invoke = AsyncMock(side_effect=motion)
     tool = {"type": "function", "function": {**TOOL["function"], "name": "navigate"}}
-    running = asyncio.create_task(turn(None, selected_model="codex:gpt-6.1-sol", tools=[tool], invoke_tool=invoke))
+    running = asyncio.create_task(turn(None, selected_model="codex:gpt-5.4", tools=[tool], invoke_tool=invoke))
     await asyncio.wait_for(started.wait(), timeout=10)
     running.cancel()
     with pytest.raises(asyncio.CancelledError):

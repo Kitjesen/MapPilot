@@ -94,6 +94,50 @@ def acp_command_available(config: LLMConfig | None = None) -> bool:
     return bool(command and (shutil.which(command[0]) or os.path.isfile(command[0])))
 
 
+def acp_agent_status(default: LLMConfig | None, model: str) -> dict:
+    """Return local availability and version probe for one configured ACP agent."""
+    base = default or LLMConfig(backend="acp")
+    spec = ACP_AGENTS[model]
+    config = acp_agent_config(base, model)
+    command = _command(config)
+    executable = command[0] if command else ""
+    available = acp_command_available(config)
+    version = None
+    if available:
+        try:
+            result = subprocess.run(
+                [executable, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            output = (result.stdout or result.stderr).strip()
+            if output:
+                version = output.splitlines()[0][:160]
+        except (OSError, subprocess.SubprocessError):
+            # A command can exist while its version probe is unavailable;
+            # that does not change command availability.
+            pass
+    return {
+        "id": model,
+        "label": spec["label"],
+        "kind": "acp",
+        "command": executable or None,
+        # Do not echo custom launch arguments; they can contain provider secrets.
+        "args": list(spec.get("args", ())),
+        "available": available,
+        "version": version,
+        "authenticated": None,
+        "auth_owner": "provider",
+        "command_env": spec["command_env"],
+        "args_env": spec["args_env"],
+        "install_url": spec.get("install_url"),
+        "install_command": spec.get("install_command"),
+        "login_command": spec.get("login_command"),
+    }
+
+
 def acp_provider_statuses(default: LLMConfig | None = None) -> list[dict]:
     """Return local ACP command status and copyable setup instructions.
 
@@ -101,48 +145,7 @@ def acp_provider_statuses(default: LLMConfig | None = None) -> list[dict]:
     is logged in.  ACP owns authentication; LingTu can only report whether the
     configured executable is present and what it reports for ``--version``.
     """
-    base = default or LLMConfig(backend="acp")
-    providers: list[dict] = []
-    for model, spec in ACP_AGENTS.items():
-        config = acp_agent_config(base, model)
-        command = _command(config)
-        executable = command[0] if command else ""
-        available = acp_command_available(config)
-        version = None
-        if available:
-            try:
-                result = subprocess.run(
-                    [executable, "--version"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                )
-                output = (result.stdout or result.stderr).strip()
-                if output:
-                    version = output.splitlines()[0][:160]
-            except (OSError, subprocess.SubprocessError):
-                # A command can exist while its version probe is unavailable;
-                # that does not change command availability.
-                pass
-        providers.append({
-            "id": model,
-            "label": spec["label"],
-            "kind": "acp",
-            "command": executable or None,
-            # Do not echo custom launch arguments; they can contain provider secrets.
-            "args": list(spec.get("args", ())),
-            "available": available,
-            "version": version,
-            "authenticated": None,
-            "auth_owner": "provider",
-            "command_env": spec["command_env"],
-            "args_env": spec["args_env"],
-            "install_url": spec.get("install_url"),
-            "install_command": spec.get("install_command"),
-            "login_command": spec.get("login_command"),
-        })
-    return providers
+    return [acp_agent_status(default, model) for model in ACP_AGENTS]
 
 
 def _text(value: object) -> str:
@@ -175,7 +178,8 @@ class AcpClient(LLMClientBase):
 
     async def chat(self, messages: list[dict], temperature: float | None = None,
                    *, permission_mode: str = "read_only",
-                   approval_handler: Callable[[dict], str] | None = None) -> str:
+                   approval_handler: Callable[[dict], str] | None = None,
+                   on_event: Callable[[dict], None] | None = None) -> str:
         command = _command(self.config)
         if not command:
             raise LLMError("未配置 ACP 命令。请设置 LINGTU_ACP_COMMAND，或配置 Grok Build CLI。")
@@ -268,10 +272,15 @@ class AcpClient(LLMClientBase):
                     continue
                 if message.get("method") == "session/update":
                     update = (message.get("params") or {}).get("update") or {}
-                    if update.get("sessionUpdate") == "agent_message_chunk":
+                    kind = update.get("sessionUpdate")
+                    if kind == "agent_message_chunk":
                         chunk = _text(update.get("content"))
                         if chunk:
                             chunks.append(chunk)
+                            if on_event is not None:
+                                on_event({"type": "text_delta", "delta": chunk})
+                    elif kind in {"tool_call", "tool_call_update"} and on_event is not None:
+                        on_event({"type": "acp_event", "method": kind, "params": update})
                     continue
                 if message.get("id") == prompt_id:
                     if "error" in message:

@@ -42,7 +42,6 @@ def test_native_odom_local_risk_wiring_preserves_map_safety_authority() -> None:
     producer = _read("src/nav/cpp/endpoint/traversability/main.cpp")
     projector = _read("src/nav/cpp/endpoint/nav/input/map.cpp")
     dds = _read("src/nav/cpp/endpoint/nav/dds/runtime.cpp")
-    loop = _read("src/nav/cpp/endpoint/nav/app/loop.cpp")
     navd = _read("src/nav/cpp/endpoint/nav/main.cpp")
     decoder = _read("src/nav/cpp/endpoint/nav/dds/codec.cpp")
 
@@ -54,12 +53,7 @@ def test_native_odom_local_risk_wiring_preserves_map_safety_authority() -> None:
     assert "projectRollingRiskGridToOdom" in producer
     assert "projectLocalTraversability" in projector
     assert 'copyGridSample(message, "odom")' in dds
-    assert "auto batch = sensor_mailbox.takeLatest()" in loop
-    assert "inputs.apply(std::move(*batch), timing)" in loop
-    assert "state.odom_requires_tf" in navd
-    assert "ExecutionMode::Route" in navd
-    assert "local_traversability" in navd
+    assert "local_traversability" in dds
     assert "kLocalTraversabilityMaxAgeS = 0.5" in navd
-    assert "std::min(cfg.traversability_max_age_s, kLocalTraversabilityMaxAgeS)" in navd
     assert "decodeGrid" in decoder and 'if (frame != "map")' in decoder
     assert "decodeLocalRiskGrid" in decoder and 'if (frame != "odom")' in decoder

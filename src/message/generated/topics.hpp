@@ -110,6 +110,9 @@ inline constexpr TopicContract kGnssStatus{
 inline constexpr TopicContract kImuRaw{
     "/imu/raw", "rt/imu/raw", "lingtu.dds.Imu",
     dds::QosProfile::SensorStream};
+inline constexpr TopicContract kImuBody{
+    "/imu/body", "rt/imu/body", "lingtu.dds.Imu",
+    dds::QosProfile::SensorStream};
 inline constexpr TopicContract kNavInspectionEvidenceRequest{
     "/nav/inspection/evidence/request", "rt/nav/inspection/evidence/request", "lingtu.dds.InspectionEvidenceRequest",
     dds::QosProfile::InspectionEvidence};
@@ -354,6 +357,7 @@ inline constexpr TopicContract kTopicContracts[] = {
     kGnssOdom,
     kGnssStatus,
     kImuRaw,
+    kImuBody,
     kNavInspectionEvidenceRequest,
     kNavInspectionEvidenceResult,
     kNavInspectionStatus,

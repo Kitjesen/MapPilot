@@ -804,7 +804,7 @@ def test_context_is_part_of_request_identity_and_model_history_is_portable(tmp_p
     store = ConversationStore(tmp_path / "context.db")
     cid = store.create()["conversation_id"]
     context = {"map_id": "garage", "content_epoch": 1, "selection": None}
-    receipt, _ = store.accept(cid, "same", "补齐", None, resolved_model="kimi-k3", map_context=context)
+    receipt, _ = store.accept(cid, "same", "补齐", None, resolved_model="kimi-k2.5", map_context=context)
     with pytest.raises(ConversationError, match="message_id_conflict"):
         store.accept(cid, "same", "补齐", None, map_context={**context, "content_epoch": 2})
     items = [{"type": "reasoning", "id": "provider-secret-reasoning", "summary": []},
@@ -812,10 +812,10 @@ def test_context_is_part_of_request_identity_and_model_history_is_portable(tmp_p
               "id": "provider-id", "provider_data": {"reasoning_content": "private"}},
              {"type": "function_call_output", "call_id": "call1", "output": "saved"}]
     store.finish(cid, receipt["turn_id"], state="completed", kind="reply", text="完成", model_items=items)
-    portable = store.history(cid, model="gpt-6.1-sol")
+    portable = store.history(cid, model="gpt-5.4")
     assert len(portable) == 2 and "provider_data" not in portable[0] and "id" not in portable[0]
     assert portable[1]["output"] == "saved"
-    assert store.history(cid, model="kimi-k3") == items
+    assert store.history(cid, model="kimi-k2.5") == items
     store.close()
 
 
@@ -831,7 +831,7 @@ def test_attachment_processing_uses_selected_provider_not_default(agent, monkeyp
 
     monkeypatch.setattr("decision.tasks.conversation_inputs.prepare_attachment", prepare)
     cid = agent.create_conversation()["conversation_id"]
-    agent.upload_conversation_attachment(cid, "file", "notes.txt", "text/plain", "aGVsbG8=", model="gpt-6.1-sol")
+    agent.upload_conversation_attachment(cid, "file", "notes.txt", "text/plain", "aGVsbG8=", model="gpt-5.4")
     assert seen == [("openai", "OPENAI_API_KEY")]
 
 
@@ -875,7 +875,7 @@ def test_connection_card_reads_real_catalog_without_secrets(agent, monkeypatch):
         return TurnResult("reply", "需要配置", history)
 
     monkeypatch.setattr(agent, "get_conversation_options", lambda: {"models": [
-        {"id": "gpt-6.1-sol", "label": "GPT", "configured": False, "key_env": "OPENAI_API_KEY"}]})
+        {"id": "gpt-5.4", "label": "GPT", "configured": False, "key_env": "OPENAI_API_KEY"}]})
     monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", runner)
     cid = agent.create_conversation()["conversation_id"]
     receipt = agent.submit_conversation_message(cid, "connections", "查看模型连接", permission_mode="read_only")
@@ -889,12 +889,12 @@ def test_switching_models_replays_output_messages_through_real_sdk_converter(tmp
 
     store = ConversationStore(tmp_path / "model-switch.db")
     cid = store.create()["conversation_id"]
-    receipt, _ = store.accept(cid, "one", "问题", None, resolved_model="kimi-k2.6")
+    receipt, _ = store.accept(cid, "one", "问题", None, resolved_model="kimi-k2.5")
     store.finish(cid, receipt["turn_id"], state="completed", kind="reply", text="回答", model_items=[
         {"type": "message", "role": "assistant", "id": "provider-message", "status": "completed",
          "content": [{"type": "output_text", "text": "第一段", "annotations": [], "logprobs": []},
                      {"type": "output_text", "text": "第二段", "annotations": []}]}])
-    history = store.history(cid, model="kimi-k3.1-pro-highspeed")
+    history = store.history(cid, model="kimi-k2-thinking")
     converted = Converter.items_to_messages(history)
     assert converted[0]["content"] == "第一段\n第二段"
     store.close()

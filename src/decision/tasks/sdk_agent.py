@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -121,6 +121,8 @@ async def run_turn(
     attachments: list[dict] | None = None,
     allow_specialists: bool = True,
     conversation_turn_id: str | None = None,
+    conversation_id: str | None = None,
+    workspace_cwd: str | None = None,
 ) -> TurnResult:
     """Return the complete replayable history, with no SDK-managed session."""
     from decision.llm.client import resolve_llm_backend
@@ -158,13 +160,26 @@ async def run_turn(
         if resolve_llm_backend(config.backend) == "acp":
             from decision.llm.acp import AcpClient
 
-            reply = await AcpClient(config).chat(input_items, permission_mode=permission_mode,
-                                                 approval_handler=approval_handler)
-            metrics["first_text_ms"] = round((time.monotonic() - started) * 1000) if reply else None
+            streamed_text = False
+
+            def acp_event(event: dict) -> None:
+                nonlocal streamed_text
+                if event.get("type") == "text_delta" and event.get("delta"):
+                    streamed_text = True
+                    if metrics["first_text_ms"] is None:
+                        metrics["first_text_ms"] = round((time.monotonic() - started) * 1000)
+                on_event(event)
+
+            acp_config = replace(config, cwd=workspace_cwd) if workspace_cwd else config
+            reply = await AcpClient(acp_config).chat(input_items, permission_mode=permission_mode,
+                                                     approval_handler=approval_handler, on_event=acp_event)
+            if reply and not streamed_text:
+                metrics["first_text_ms"] = round((time.monotonic() - started) * 1000)
+                on_event({"type": "text_delta", "delta": reply})
             metrics["model_responses"] = 1
             metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             if reply:
-                on_event({"type": "text_delta", "delta": reply})
+                input_items.append({"role": "assistant", "content": reply})
             return TurnResult("reply", reply, input_items, metrics=metrics)
         from agents import Agent, FunctionTool, RunConfig, Runner
         from agents.agent import ToolsToFinalOutputResult
@@ -351,10 +366,11 @@ async def run_turn(
                 return {"success": False, "contentItems": [{"type": "inputText", "text": "Conversation turn has ended"}]}
 
             codex_worker = asyncio.create_task(asyncio.to_thread(
-                app_server.chat, input_items, model=config.model, permission_mode=permission_mode,
-                reasoning=reasoning,
+                app_server.chat, input_items, model=config.model, cwd=workspace_cwd,
+                permission_mode=permission_mode, reasoning=reasoning,
                 on_event=on_event, approval_handler=approval_handler, tools=definitions,
-                instructions=instructions, invoke_tool=bridge, stop=codex_stop))
+                instructions=instructions, invoke_tool=bridge, stop=codex_stop,
+                conversation_id=conversation_id))
             try:
                 reply = await asyncio.wait_for(asyncio.shield(codex_worker), timeout=timeout)
             except LLMError:

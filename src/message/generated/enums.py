@@ -112,6 +112,8 @@ class NavigationCommandKind(IntEnum):
     EXIT_EXTERNAL = 17
     ENABLE_EXTERNAL = 18
     SELECT_PLANNER = 19
+    CONFIGURE_MODE = 20
+    PREWARM_MAP = 21
 
 
 class OperatorMotionAction(IntEnum):
@@ -127,6 +129,7 @@ class ExplorationCommandKind(IntEnum):
     STOP = 4
     SET_DIRECTED_TARGET = 5
     CLEAR_DIRECTED_TARGET = 6
+    CONFIGURE_ROUTE = 7
 
 
 class InspectionCommandKind(IntEnum):

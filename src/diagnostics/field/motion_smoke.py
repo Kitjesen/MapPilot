@@ -169,12 +169,15 @@ def run(args: argparse.Namespace) -> int:
         navigation = request_json(args.gateway_url, "/api/v1/navigation/status", timeout_s=5)
         require_no_control_authority(navigation, "motion-smoke before Product switch")
 
-        switch_args = ["switch", "nav", "--env", args.env, "--map", map_name]
-        if args.backend:
-            switch_args.extend(("--backend", args.backend))
-        if args.reuse_tracking:
-            switch_args.append("--no-relocalize")
-        else:
+        switch_args = [
+            "mode",
+            "nav",
+            "--map",
+            map_name,
+            "--gateway",
+            args.gateway_url,
+        ]
+        if not args.reuse_tracking:
             switch_args.extend(("--initial-pose", *(str(value) for value in args.initial_pose)))
         run_product_control(switch_args, artifact_dir / "product_switch.json")
         session_owned = True
@@ -219,7 +222,7 @@ def run(args: argparse.Namespace) -> int:
     finally:
         if session_owned:
             try:
-                stop_args = ["stop", "--env", args.env]
+                stop_args = ["mode", "teleop_avoid", "--gateway", args.gateway_url]
                 run_product_control(stop_args, artifact_dir / "stop.json")
             except GateError as exc:
                 failure = failure or str(exc)

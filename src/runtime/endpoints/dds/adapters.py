@@ -32,6 +32,7 @@ def navigation_state_from_dds(payload: Mapping[str, Any]) -> NavigationState:
         boot_id=str(payload["boot_id"]),
         sequence=int(payload["sequence"]),
         control_mode=int(payload["control_mode"]),
+        teleop_local_planner=bool(payload.get("teleop_local_planner", False)),
         lifecycle_state=int(payload["lifecycle_state"]),
         active_task_id=str(payload["active_task_id"]),
         active_request_id=str(payload["active_request_id"]),

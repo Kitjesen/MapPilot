@@ -175,6 +175,52 @@ class TestQuaternion:
         q = Quaternion(0.1, 0.2, 0.3, 0.927)
         assert Quaternion.from_dict(q.to_dict()) == q
 
+    # Non-unit quaternions must rotate vectors without norm^2 scaling.
+    def test_non_unit_rotate_vector(self):
+        v = Vector3(1.0, -2.0, 3.0)
+        q_scaled_id = Quaternion(0.0, 0.0, 0.0, 2.0)
+        assert q_scaled_id.rotate_vector(v) == v
+
+        q_unit = Quaternion.from_yaw(1.0)
+        q_scaled = Quaternion(q_unit.x * 2.0, q_unit.y * 2.0, q_unit.z * 2.0, q_unit.w * 2.0)
+        assert q_scaled.rotate_vector(v) == q_unit.rotate_vector(v)
+
+    # Non-unit quaternions must yield proper SO(3) rotation matrices.
+    def test_non_unit_rotation_matrix(self):
+        np.testing.assert_allclose(
+            Quaternion(0.0, 0.0, 0.0, 2.0).to_rotation_matrix(),
+            np.eye(3),
+            atol=1e-12,
+        )
+        q_unit = Quaternion.from_yaw(1.0)
+        q_scaled = Quaternion(q_unit.x * 2.0, q_unit.y * 2.0, q_unit.z * 2.0, q_unit.w * 2.0)
+        R = q_scaled.to_rotation_matrix()
+        np.testing.assert_allclose(R, q_unit.to_rotation_matrix(), atol=1e-12)
+        np.testing.assert_allclose(R.T @ R, np.eye(3), atol=1e-12)
+
+    # Non-unit quaternions must produce identical Euler angles to their normalized form.
+    def test_non_unit_to_euler(self):
+        assert Quaternion(0.0, 0.0, 0.0, 2.0).to_euler() == Vector3(0.0, 0.0, 0.0)
+        q_unit = Quaternion.from_yaw(1.0)
+        q_scaled = Quaternion(q_unit.x * 2.0, q_unit.y * 2.0, q_unit.z * 2.0, q_unit.w * 2.0)
+        assert q_scaled.to_euler() == q_unit.to_euler()
+        assert abs(q_scaled.yaw - 1.0) < 1e-12
+
+    # Zero-norm quaternion falls back cleanly to identity for rotation queries.
+    def test_zero_quaternion_safe_ops(self):
+        q0 = Quaternion(0.0, 0.0, 0.0, 0.0)
+        v = Vector3(1.0, 2.0, 3.0)
+        assert q0.rotate_vector(v) == v
+        assert q0.to_euler() == Vector3(0.0, 0.0, 0.0)
+        np.testing.assert_allclose(q0.to_rotation_matrix(), np.eye(3), atol=1e-12)
+
+    # Quaternion.inverse() must remain the multiplicative inverse for non-unit q.
+    def test_non_unit_inverse_product(self):
+        q_unit = Quaternion.from_yaw(1.0)
+        q_scaled = Quaternion(q_unit.x * 2.0, q_unit.y * 2.0, q_unit.z * 2.0, q_unit.w * 2.0)
+        assert q_scaled * q_scaled.inverse() == Quaternion()
+        assert Quaternion(0.0, 0.0, 0.0, 2.0) * Quaternion(0.0, 0.0, 0.0, 2.0).inverse() == Quaternion()
+
 
 # ---------------------------------------------------------------------------
 # Pose
@@ -346,3 +392,20 @@ class TestTransform:
         tf = Transform(translation=Vector3(2, 0, 0))
         result = pose + tf
         assert abs(result.x - 3.0) < 1e-10
+
+    # Transform.inverse() must produce unit rotation and exact -R^T t for non-unit input q.
+    def test_non_unit_transform_inverse(self):
+        t_vec = Vector3(1.5, -2.0, 0.75)
+        for q_unit in (Quaternion(), Quaternion.from_yaw(1.0)):
+            q_scaled = Quaternion(q_unit.x * 2.0, q_unit.y * 2.0, q_unit.z * 2.0, q_unit.w * 2.0)
+            tf = Transform(translation=t_vec, rotation=q_scaled, frame_id="map", child_frame_id="body")
+            inv = tf.inverse()
+
+            r_norm = math.sqrt(
+                inv.rotation.x ** 2 + inv.rotation.y ** 2 + inv.rotation.z ** 2 + inv.rotation.w ** 2
+            )
+            assert abs(r_norm - 1.0) < 1e-12
+            expected_t = -(q_unit.conjugate().rotate_vector(t_vec))
+            assert inv.translation == expected_t
+            np.testing.assert_allclose(tf.to_matrix() @ inv.to_matrix(), np.eye(4), atol=1e-12)
+            np.testing.assert_allclose(inv.to_matrix() @ tf.to_matrix(), np.eye(4), atol=1e-12)

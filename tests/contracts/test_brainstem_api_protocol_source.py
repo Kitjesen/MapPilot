@@ -16,14 +16,20 @@ TESTS = ROOT / "tests" / "drivers" / "real" / "motion"
 
 EXPECTED_SOURCE = {
     "url": "https://github.com/Kitjesen/brainstem_api.git",
-    "commit": "e252d4125c4ac5d045143148d999249d796e8f54",
-    "version": "2.1.0",
+    "commit": "v0.0.1",
+    "version": "0.0.1",
     "files": {
         "brainstem_api/cms.proto": (
-            "fbd9a858ab986eb6d72e85281cfa940712d01af886c5f84aab583ddbfa230aca"
+            "bb4ebbb2ee85884e81aac946327d65770b38e202d0637c4e4c2641f6253766f9"
         ),
         "brainstem_api/common.proto": (
             "b4b0616642bbe41111995b2d8efa2585889e609d9e11cb5acf9281cecfdd6efc"
+        ),
+        "brainstem_api/external.proto": (
+            "ff94c1a456d3ac1e5411fd77af3c682ba7d194e863535ba53491a9e1d1e7473b"
+        ),
+        "brainstem_api/recovery.proto": (
+            "cf012363d498dafd57b581f67a4cae2d9d950a07221c10f4c9047929851f5afa"
         ),
     },
 }
@@ -35,7 +41,7 @@ def _sha256(path: Path) -> str:
 
 def test_native_driver_uses_one_pinned_brainstem_api_snapshot() -> None:
     assert not (NATIVE / "brainstem.proto").exists()
-    assert (PROTOCOL / "VERSION").read_text(encoding="utf-8").strip() == "2.1.0"
+    assert (PROTOCOL / "VERSION").read_text(encoding="utf-8").strip() == "0.0.1"
 
     source = json.loads((PROTOCOL / "SOURCE.json").read_text(encoding="utf-8"))
     assert source == EXPECTED_SOURCE
@@ -54,6 +60,7 @@ def test_doso_uses_the_brainstem_client_sdk() -> None:
     assert "protocol/brainstem_api" in cmake
     assert "brainstem_api/cms.proto" in cmake
     assert "brainstem_api/common.proto" in cmake
+    assert "brainstem_api/recovery.proto" in cmake
     assert "brainstem.proto" not in cmake
     assert "class Doso final" in doso_header
     assert "DosoBackend" not in doso_header + doso

@@ -83,12 +83,12 @@ def native_transport(monkeypatch):
     return wire
 
 
-def _client(model="kimi-k3"):
+def _client(model="kimi-k2.5"):
     cls = OpenAIClient if model == "gpt-4o-mini" else MoonshotClient
     return cls(LLMConfig(model=model, max_retries=0))
 
 
-@pytest.mark.parametrize("model", ["gpt-4o-mini", "kimi-k2.6", "kimi-k3"])
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "kimi-k2.5", "kimi-k2.6"])
 def test_native_request_sends_tool_definitions_as_protocol_parameters(native_transport, model):
     native_transport.replies = [_reply(_call("inspect_task", '{"text":"door"}'))]
     client = _client(model)
@@ -109,12 +109,9 @@ def test_native_request_sends_tool_definitions_as_protocol_parameters(native_tra
     assert body["stream"] is True
     assert body["model"] == model
     assert native_transport.constructors[0]["max_retries"] == 0
-    if model == "kimi-k3":
-        assert body["reasoning_effort"] == "low"
-        assert body["max_completion_tokens"] == 4096
-        assert "temperature" not in body
-    elif model == "kimi-k2.6":
+    if model in {"kimi-k2.5", "kimi-k2.6"}:
         assert body["thinking"] == {"type": "disabled"}
+        assert body["max_tokens"] == 4096
         assert "temperature" not in body
 
 

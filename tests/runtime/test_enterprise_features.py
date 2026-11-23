@@ -1,61 +1,12 @@
-"""Tests for enterprise-grade features: redaction, graceful shutdown, port metrics."""
+"""Tests for graceful shutdown and port latency metrics."""
 
 from __future__ import annotations
 
-import logging
-import os
 import time
 import unittest
 
 from runtime.module import Module
 from runtime.stream import In, Out
-
-# ── RedactSecretsFilter ──────────────────────────────────────────────────────
-
-class TestRedactSecretsFilter(unittest.TestCase):
-
-    def test_redacts_known_secret(self):
-        from runtime.utils.redact import RedactSecretsFilter
-
-        os.environ["TEST_API_KEY"] = "super-secret-value-12345"
-        try:
-            f = RedactSecretsFilter()
-            record = logging.LogRecord(
-                "test", logging.INFO, "", 0,
-                "Calling API with key super-secret-value-12345", None, None,
-            )
-            f.filter(record)
-            self.assertNotIn("super-secret-value-12345", record.msg)
-            self.assertIn("***", record.msg)
-        finally:
-            del os.environ["TEST_API_KEY"]
-
-    def test_ignores_short_values(self):
-        from runtime.utils.redact import RedactSecretsFilter
-
-        os.environ["TEST_SECRET"] = "short"  # < 8 chars
-        try:
-            f = RedactSecretsFilter()
-            record = logging.LogRecord(
-                "test", logging.INFO, "", 0,
-                "value is short", None, None,
-            )
-            f.filter(record)
-            self.assertIn("short", record.msg)
-        finally:
-            del os.environ["TEST_SECRET"]
-
-    def test_passes_through_non_secret(self):
-        from runtime.utils.redact import RedactSecretsFilter
-
-        f = RedactSecretsFilter()
-        record = logging.LogRecord(
-            "test", logging.INFO, "", 0,
-            "Normal log message", None, None,
-        )
-        result = f.filter(record)
-        self.assertTrue(result)
-        self.assertEqual(record.getMessage(), "Normal log message")
 
 
 # ── Graceful shutdown with timeout ───────────────────────────────────────────

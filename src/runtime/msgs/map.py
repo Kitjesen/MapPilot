@@ -33,6 +33,11 @@ VALID_MAP_OBSERVATION_KINDS = frozenset({"INCREMENTAL"})
 _HEADER_LEN = struct.Struct("<I")
 
 
+def _encode_json_message(payload: dict[str, Any]) -> bytes:
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _HEADER_LEN.pack(len(encoded)) + encoded
+
+
 def _decode_json_message(data: bytes, name: str) -> dict[str, Any]:
     if len(data) < _HEADER_LEN.size:
         raise ValueError(f"encoded {name} is too short")
@@ -95,31 +100,24 @@ class MapControlRequest:
 
     def encode(self) -> bytes:
         """Encode this request for a routed transport."""
-        payload = json.dumps(
+        return _encode_json_message(
             {
                 "schema_version": self.schema_version,
                 "action": self.action,
                 "request_id": self.request_id,
                 "params": self.params,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return _HEADER_LEN.pack(len(payload)) + payload
+            }
+        )
 
     @classmethod
     def decode(cls, data: bytes) -> MapControlRequest:
         """Decode and validate one routed control request."""
         payload = _decode_json_message(data, "MapControlRequest")
-        if payload.get("schema_version") != MAP_CONTROL_REQUEST_SCHEMA:
-            raise ValueError("encoded MapControlRequest schema is unsupported")
-        params = payload.get("params")
-        if not isinstance(params, dict):
-            raise ValueError("encoded MapControlRequest params must be an object")
         return cls(
             action=str(payload.get("action") or ""),
-            params=params,
+            params=payload.get("params"),  # type: ignore[arg-type]
             request_id=str(payload.get("request_id") or ""),
+            schema_version=str(payload.get("schema_version") or ""),
         )
 
 
@@ -376,63 +374,6 @@ class MapObservationFrame:
             or self.map_sensor_transform.child_frame_id != self.sensor_frame_id
         ):
             raise ValueError("map_sensor_transform frame ids must match the observation")
-        origin = np.asarray(
-            [self.sensor_origin.x, self.sensor_origin.y, self.sensor_origin.z],
-            dtype=np.float64,
-        )
-        translation = np.asarray(
-            [
-                self.map_sensor_transform.translation.x,
-                self.map_sensor_transform.translation.y,
-                self.map_sensor_transform.translation.z,
-            ],
-            dtype=np.float64,
-        )
-        pose_translation = np.asarray(
-            [
-                self.map_sensor_pose.position.x,
-                self.map_sensor_pose.position.y,
-                self.map_sensor_pose.position.z,
-            ],
-            dtype=np.float64,
-        )
-        transform_quaternion = np.asarray(
-            [
-                self.map_sensor_transform.rotation.x,
-                self.map_sensor_transform.rotation.y,
-                self.map_sensor_transform.rotation.z,
-                self.map_sensor_transform.rotation.w,
-            ],
-            dtype=np.float64,
-        )
-        pose_quaternion = np.asarray(
-            [
-                self.map_sensor_pose.orientation.x,
-                self.map_sensor_pose.orientation.y,
-                self.map_sensor_pose.orientation.z,
-                self.map_sensor_pose.orientation.w,
-            ],
-            dtype=np.float64,
-        )
-        if not (
-            np.isfinite(origin).all()
-            and np.isfinite(translation).all()
-            and np.isfinite(pose_translation).all()
-            and np.isfinite(transform_quaternion).all()
-            and np.isfinite(pose_quaternion).all()
-        ):
-            raise ValueError("map_sensor pose and sensor origin must be finite")
-        transform_norm = float(np.linalg.norm(transform_quaternion))
-        pose_norm = float(np.linalg.norm(pose_quaternion))
-        if transform_norm <= 1e-9 or pose_norm <= 1e-9:
-            raise ValueError("map_sensor quaternion must be non-zero")
-        transform_quaternion /= transform_norm
-        pose_quaternion /= pose_norm
-        if not (
-            np.allclose(pose_translation, translation, atol=1e-5)
-            and abs(float(np.dot(transform_quaternion, pose_quaternion))) >= 1.0 - 1e-5
-        ):
-            raise ValueError("scan pose and transform must describe one transform")
 
         if not is_numpy_array(self.points):
             if self.points or numpy_import_is_safe():
@@ -443,8 +384,6 @@ class MapObservationFrame:
             if self.points.shape[0] <= 0:
                 raise ValueError("points must contain at least one accepted scan point")
             self.points = self.points.astype(np.float32, copy=False)
-            if not np.isfinite(self.points).all():
-                raise ValueError("points must be finite")
         elif self.points:
             raise ImportError("NumPy import is unsafe in this host interpreter")
         else:
@@ -714,29 +653,24 @@ class SemanticSaveRequest:
 
     def encode(self) -> bytes:
         """Encode the save request for routed runtime delivery."""
-        payload = json.dumps(
+        return _encode_json_message(
             {
                 "schema_version": self.schema_version,
                 "request_id": self.request_id,
                 "map_id": self.map_id,
                 "path": self.path,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return _HEADER_LEN.pack(len(payload)) + payload
+            }
+        )
 
     @classmethod
     def decode(cls, data: bytes) -> SemanticSaveRequest:
         """Decode a routed semantic save request."""
         payload = _decode_json_message(data, "SemanticSaveRequest")
-        if not all(isinstance(payload.get(key), str) for key in ("request_id", "map_id", "path", "schema_version")):
-            raise ValueError("encoded SemanticSaveRequest has invalid field types")
         return cls(
-            request_id=payload["request_id"],
-            map_id=payload["map_id"],
-            path=payload["path"],
-            schema_version=payload["schema_version"],
+            request_id=payload.get("request_id"),  # type: ignore[arg-type]
+            map_id=payload.get("map_id"),  # type: ignore[arg-type]
+            path=payload.get("path"),  # type: ignore[arg-type]
+            schema_version=payload.get("schema_version"),  # type: ignore[arg-type]
         )
 
 
@@ -788,7 +722,7 @@ class SemanticSaveResult:
 
     def encode(self) -> bytes:
         """Encode the save result for routed runtime delivery."""
-        payload = json.dumps(
+        return _encode_json_message(
             {
                 "schema_version": self.schema_version,
                 "request_id": self.request_id,
@@ -798,35 +732,22 @@ class SemanticSaveResult:
                 "generation": self.generation,
                 "voxel_count": self.voxel_count,
                 "message": self.message,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return _HEADER_LEN.pack(len(payload)) + payload
+            }
+        )
 
     @classmethod
     def decode(cls, data: bytes) -> SemanticSaveResult:
         """Decode a routed semantic save result."""
         payload = _decode_json_message(data, "SemanticSaveResult")
-        if not all(
-            isinstance(payload.get(key), str) for key in ("request_id", "map_id", "path", "message", "schema_version")
-        ):
-            raise ValueError("encoded SemanticSaveResult has invalid text fields")
-        if not isinstance(payload.get("success"), bool):
-            raise ValueError("encoded SemanticSaveResult success must be bool")
-        if not isinstance(payload.get("generation"), int) or isinstance(payload.get("generation"), bool):
-            raise ValueError("encoded SemanticSaveResult generation must be int")
-        if not isinstance(payload.get("voxel_count"), int) or isinstance(payload.get("voxel_count"), bool):
-            raise ValueError("encoded SemanticSaveResult voxel_count must be int")
         return cls(
-            request_id=payload["request_id"],
-            map_id=payload["map_id"],
-            path=payload["path"],
-            success=payload["success"],
-            generation=payload["generation"],
-            voxel_count=payload["voxel_count"],
-            message=payload["message"],
-            schema_version=payload["schema_version"],
+            request_id=payload.get("request_id"),  # type: ignore[arg-type]
+            map_id=payload.get("map_id"),  # type: ignore[arg-type]
+            path=payload.get("path"),  # type: ignore[arg-type]
+            success=payload.get("success"),  # type: ignore[arg-type]
+            generation=payload.get("generation"),  # type: ignore[arg-type]
+            voxel_count=payload.get("voxel_count"),  # type: ignore[arg-type]
+            message=payload.get("message"),  # type: ignore[arg-type]
+            schema_version=payload.get("schema_version"),  # type: ignore[arg-type]
         )
 
 
@@ -893,24 +814,11 @@ class MapSceneFrame:
         }
 
     def encode(self) -> bytes:
-        data = self.to_dict(include_payload=False)
-        header_bytes = json.dumps(
-            data,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return _HEADER_LEN.pack(len(header_bytes)) + header_bytes
+        return _encode_json_message(self.to_dict(include_payload=False))
 
     @classmethod
     def decode(cls, data: bytes) -> MapSceneFrame:
-        if len(data) < _HEADER_LEN.size:
-            raise ValueError("encoded MapSceneFrame is too short")
-        header_len = _HEADER_LEN.unpack_from(data, 0)[0]
-        start = _HEADER_LEN.size
-        end = start + header_len
-        if len(data) < end:
-            raise ValueError("encoded MapSceneFrame is truncated")
-        payload = json.loads(data[start:end].decode("utf-8"))
+        payload = _decode_json_message(data, "MapSceneFrame")
         return cls(
             layers=list(payload.get("layers") or []),
             ts=float(payload.get("ts", 0.0) or time.time()),

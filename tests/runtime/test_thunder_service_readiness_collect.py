@@ -50,7 +50,7 @@ def test_thunder_service_readiness_collector_is_read_only() -> None:
     assert binaries["driver"]["env"] == "LINGTU_DRIVER_BIN"
     assert binaries["traversability_dds"]["path"] == "/opt/lingtu/current/bin/lingtu_traversability_dds"
     assert binaries["traversability_dds"]["env"] == "LINGTU_TRAVERSABILITY_DDS_BIN"
-    assert "runtime.service_catalogs.real" in source
+    assert "lingtu.real.service_catalog" in source
     assert "/api/v1/services/status" in source
 
     for mutating in (

@@ -1934,6 +1934,18 @@ class VisualServoModule(Module, layer=4):
             self._cancel_tracking()
             return {"accepted": True, "reason": "stop_requested", "execution_confirmed": False}
 
+    def cancel_for_mode_switch(self, reason: str = "mode_switch") -> bool:
+        """Unconditionally cancel any active Follow or Find task during a mode switch."""
+        with self._state_lock:
+            task = self._follow_tasks.get(self._follow_task_id)
+            active_follow = task is not None and not task["terminal"]
+            if self._mode == MODE_IDLE and not active_follow and not self._navigation_tasks:
+                return False
+            if active_follow:
+                task["state"], task["reason"] = "cancelling", reason
+            self._cancel_tracking(reason=reason, publish_status=True)
+            return True
+
     @skill(
         description="Read the current visual task, target, navigation state, and machine-readable reason.",
         output_schema=_SERVO_STATUS_SCHEMA,

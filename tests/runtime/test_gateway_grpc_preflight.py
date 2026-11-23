@@ -18,8 +18,8 @@ _LOADED = {"LoadState": "loaded", "UnitFileState": "static"}
 
 def _service_text() -> str:
     return (
-        "EnvironmentFile=/run/lingtu/session.env\n"
-        "ExecStartPre=/opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh host\n"
+        "EnvironmentFile=-/run/lingtu/session.env\n"
+        'ExecStart=/bin/bash -lc \'exec "$${LINGTU_PYTHON}" -m lingtu.real.host\'\n'
     )
 
 
@@ -160,13 +160,15 @@ def test_preflight_blocks_missing_declared_library_and_private_key_mode(tmp_path
     assert "grpc_tls_private_key_mode" in failed
 
 
-def test_preflight_requires_an_existing_session_and_does_not_create_one(tmp_path: Path) -> None:
+def test_preflight_blocks_legacy_require_product_session_gate(tmp_path: Path) -> None:
     fixture = _fixture(tmp_path)
-    missing = tmp_path / "missing-session.env"
-    checks = _checks(fixture, session_file=missing)
+    fixture["service"].write_text(
+        "ExecStartPre=/opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh host\n",
+        encoding="utf-8",
+    )
+    checks = _checks(fixture)
 
-    assert any(check.name == "product_session" and not check.ok for check in checks)
-    assert not missing.exists()
+    assert any(check.name == "persistent_host_unit" and not check.ok for check in checks)
 
 
 def test_preflight_blocks_boot_enabled_host(tmp_path: Path) -> None:

@@ -21,7 +21,14 @@ from pathlib import Path
 from decision.llm.client import LLMError
 
 
+class _TurnStartFailed(LLMError):
+    """Raised when turn/start fails before the server accepts the turn."""
+
+
 class CodexAppServer:
+    _MAX_THREADS = 64
+    _STATUS_CACHE_TTL_S = 15.0
+
     def __init__(self, command: str | None = None, codex_home: str | None = None):
         self.command = command or os.environ.get("CODEX_BIN") or shutil.which("codex") or "codex"
         self.codex_home = codex_home or os.environ.get("CODEX_HOME", "")
@@ -30,13 +37,52 @@ class CodexAppServer:
         self._messages: queue.Queue[dict] = queue.Queue()
         self._write_lock = threading.Lock()
         self._rpc_lock = threading.RLock()
+        self._turn_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._turn_active = False
+        self._warming = False
+        self._last_account_status: dict | None = None
+        self._last_status_at = 0.0
+        self._threads: dict[str, str] = {}
+        self._thread_contexts: dict[str, tuple[str, str, str]] = {}
         self._next_id = 0
         self._initialized = False
         self._login: dict | None = None
 
+    def _cache_status(self, status: dict) -> None:
+        with self._status_lock:
+            self._last_account_status = {key: value for key, value in status.items() if key != "busy"}
+            self._last_status_at = time.monotonic()
+
+    def _remember_thread(self, conversation_id: str, thread_id: str, context: tuple[str, str, str]) -> None:
+        self._threads.pop(conversation_id, None)
+        self._threads[conversation_id] = thread_id
+        self._thread_contexts[conversation_id] = context
+        while len(self._threads) > self._MAX_THREADS:
+            oldest = next(iter(self._threads))
+            self._threads.pop(oldest, None)
+            self._thread_contexts.pop(oldest, None)
+
+    def _drop_thread(self, conversation_id: str | None) -> None:
+        if conversation_id:
+            self._threads.pop(conversation_id, None)
+            self._thread_contexts.pop(conversation_id, None)
+
+    def _clear_threads(self) -> None:
+        self._threads.clear()
+        self._thread_contexts.clear()
+
+    @staticmethod
+    def _latest_user_messages(messages: list[dict]) -> list[dict]:
+        for index in range(len(messages) - 1, -1, -1):
+            if messages[index].get("role") == "user":
+                return messages[index:]
+        return messages[-1:] if messages else []
+
     def _start(self) -> None:
         if self._process is not None and self._process.poll() is None:
             return
+        self._clear_threads()
         env = os.environ.copy()
         if self.codex_home:
             env["CODEX_HOME"] = self.codex_home
@@ -59,7 +105,7 @@ class CodexAppServer:
         self._request("initialize", {
             "clientInfo": {"name": "lingtu", "title": "LingTu", "version": "2.3.0"},
             "capabilities": {"experimentalApi": True, "optOutNotificationMethods": None},
-        })
+        }, timeout=8.0)
         self._notify("initialized", {})
         self._initialized = True
 
@@ -149,23 +195,86 @@ class CodexAppServer:
 
     def _account(self) -> dict:
         self._start()
-        return self._request("account/read", {})
+        return self._request("account/read", {}, timeout=5.0)
 
     @staticmethod
     def _account_connected(result: dict) -> bool:
         return isinstance(result.get("account"), dict) and bool(result["account"].get("type"))
 
-    def status(self) -> dict:
-        with self._rpc_lock:
+    def warm(self) -> None:
+        """Start a non-blocking background probe when the Codex CLI binary exists."""
+        if not (shutil.which(self.command) or os.path.isfile(self.command)):
+            return
+        with self._status_lock:
+            if self._warming or self._last_account_status is not None:
+                return
+            self._warming = True
+
+        def _probe() -> None:
+            try:
+                self.status(refresh=True)
+            except Exception:
+                pass
+            finally:
+                with self._status_lock:
+                    self._warming = False
+
+        threading.Thread(target=_probe, name="codex-status-warm", daemon=True).start()
+
+    def status(self, *, refresh: bool = False) -> dict:
+        with self._status_lock:
+            if self._turn_active:
+                cached = dict(self._last_account_status or {
+                    "provider": "codex",
+                    "connected": True,
+                    "inference_verified": False,
+                    "auth_mode": "app_server",
+                    "codex_home": self.codex_home or None,
+                })
+                cached["busy"] = True
+                return cached
+            if (
+                not refresh
+                and self._last_account_status is not None
+                and (time.monotonic() - self._last_status_at) < self._STATUS_CACHE_TTL_S
+            ):
+                return dict(self._last_account_status)
+            if not refresh and self._warming:
+                return {
+                    "provider": "codex",
+                    "connected": False,
+                    "inference_verified": False,
+                    "auth_mode": "app_server",
+                    "codex_home": self.codex_home or None,
+                    "busy": True,
+                }
+        if not self._rpc_lock.acquire(blocking=False):
+            with self._status_lock:
+                cached = dict(self._last_account_status or {
+                    "provider": "codex",
+                    "connected": False,
+                    "inference_verified": False,
+                    "auth_mode": "app_server",
+                    "codex_home": self.codex_home or None,
+                })
+                cached["busy"] = True
+                return cached
+        try:
             try:
                 result = self._account()
             except LLMError as exc:
-                return {"provider": "codex", "connected": False, "available": False,
-                        "inference_verified": False, "auth_mode": "app_server",
-                        "reason": "codex_unavailable", "error": str(exc)}
-            return {"provider": "codex", "connected": self._account_connected(result),
-                    "inference_verified": False, "auth_mode": "app_server",
-                    "codex_home": result.get("codexHome") or self.codex_home or None}
+                status = {"provider": "codex", "connected": False, "available": False,
+                          "inference_verified": False, "auth_mode": "app_server",
+                          "reason": "codex_unavailable", "error": str(exc)}
+                self._cache_status(status)
+                return status
+            status = {"provider": "codex", "connected": self._account_connected(result),
+                      "inference_verified": False, "auth_mode": "app_server",
+                      "codex_home": result.get("codexHome") or self.codex_home or None}
+            self._cache_status(status)
+            return status
+        finally:
+            self._rpc_lock.release()
 
     def start_login(self) -> dict:
         with self._rpc_lock:
@@ -188,8 +297,16 @@ class CodexAppServer:
             if time.time() >= self._login["expires_at"]:
                 self._login["state"] = "expired"
                 return dict(self._login)
-            if self._account_connected(self._account()):
+            account = self._account()
+            if self._account_connected(account):
                 self._login["state"] = "approved"
+                self._cache_status({
+                    "provider": "codex",
+                    "connected": True,
+                    "inference_verified": False,
+                    "auth_mode": "app_server",
+                    "codex_home": account.get("codexHome") or self.codex_home or None,
+                })
             return dict(self._login)
 
     def cancel_login(self, login_id: str) -> dict:
@@ -206,8 +323,10 @@ class CodexAppServer:
             self._start()
             self._request("account/logout", {})
             self._login = None
+            self._clear_threads()
             result = {"provider": "codex", "connected": False, "inference_verified": False,
                       "auth_mode": "app_server", "codex_home": self.codex_home or None}
+            self._cache_status(result)
             return result
 
     @staticmethod
@@ -248,6 +367,99 @@ class CodexAppServer:
                 inputs.append({"type": "localImage", "path": path})
         return inputs or [{"type": "text", "text": "user: "}], temporary
 
+    def _run_turn(self, thread_id: str, messages: list[dict], *,
+                  approval_policy: str, reasoning: str, sandbox: str,
+                  registered: set[str],
+                  on_event: Callable[[dict], None] | None,
+                  approval_handler: Callable[[dict], str] | None,
+                  invoke_tool: Callable[[str, dict, str], dict] | None,
+                  stop: threading.Event,
+                  reusing: bool) -> str:
+        self._next_id += 1
+        request_id = self._next_id
+        inputs, temporary = self._input(messages)
+        self._write({"jsonrpc": "2.0", "id": request_id, "method": "turn/start", "params": {
+            "threadId": thread_id, "input": inputs, "approvalPolicy": approval_policy,
+            "effort": "medium" if reasoning == "default" else reasoning,
+            "sandbox": sandbox,
+        }})
+        started = False
+        turn_id = None
+        results: dict[str, tuple[str, dict, dict]] = {}
+        chunks: list[str] = []
+        try:
+            while True:
+                try:
+                    message = self._take(120.0, approval_handler, stop)
+                except LLMError as exc:
+                    if reusing and not started and not stop.is_set():
+                        raise _TurnStartFailed(str(exc)) from exc
+                    raise
+                if message.get("id") == request_id and not message.get("method"):
+                    if "error" in message:
+                        raise _TurnStartFailed(str(message["error"].get("message", "Codex turn 启动失败")))
+                    started = True
+                    turn_id = ((message.get("result") or {}).get("turn") or {}).get("id")
+                    continue
+                method = message.get("method")
+                params = message.get("params") or {}
+                if method == "item/tool/call":
+                    name, arguments, call_id = params.get("tool"), params.get("arguments"), params.get("callId")
+                    try:
+                        if params.get("threadId") != thread_id or name not in registered or invoke_tool is None:
+                            raise ValueError("Tool is not registered for this conversation turn")
+                        if not isinstance(arguments, dict) or not isinstance(call_id, str) or not call_id:
+                            raise ValueError("Invalid dynamic tool call")
+                        if call_id in results:
+                            old_name, old_arguments, response = results[call_id]
+                            if name != old_name or arguments != old_arguments:
+                                raise ValueError("Conflicting dynamic tool call ID")
+                        else:
+                            try:
+                                response = invoke_tool(name, arguments, call_id)
+                            except Exception as exc:
+                                response = {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
+                            results[call_id] = (name, arguments, response)
+                    except Exception as exc:
+                        response = {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
+                    self._respond(message["id"], response)
+                elif method == "item/agentMessage/delta" and params.get("threadId", thread_id) == thread_id:
+                    delta = params.get("delta")
+                    if isinstance(delta, str):
+                        chunks.append(delta)
+                        if on_event:
+                            on_event({"type": "text_delta", "delta": delta})
+                elif method == "turn/completed" and params.get("threadId") == thread_id:
+                    turn = params.get("turn") or {}
+                    usage = turn.get("usage")
+                    if on_event and isinstance(usage, dict):
+                        on_event({"type": "codex_event", "method": "turn/usage/updated",
+                                  "params": {"threadId": thread_id, "usage": usage}})
+                    status_value = turn.get("status")
+                    status = (status_value.get("type") if isinstance(status_value, dict)
+                              else status_value)
+                    if status not in {None, "completed"}:
+                        raise LLMError(f"Codex turn 结束状态：{status}")
+                    return "".join(chunks)
+                elif method == "account/updated" and not started:
+                    continue
+                elif on_event and params.get("threadId", thread_id) == thread_id and method in {
+                    "item/started", "item/completed", "turn/started", "turn/plan/updated",
+                    "thread/status/changed", "mcpServer/startupStatus/updated",
+                }:
+                    on_event({"type": "codex_event", "method": method, "params": params})
+        finally:
+            if stop.is_set():
+                if turn_id:
+                    self._next_id += 1
+                    self._write({"jsonrpc": "2.0", "id": self._next_id, "method": "turn/interrupt",
+                                 "params": {"threadId": thread_id, "turnId": turn_id}})
+                elif self._process is not None and self._process.poll() is None:
+                    self._process.terminate()
+                    self._clear_threads()
+            for path in temporary:
+                Path(path).unlink(missing_ok=True)
+
     def chat(self, messages: list[dict], *, model: str, cwd: str | None = None,
              permission_mode: str = "default",
              reasoning: str = "default",
@@ -255,111 +467,91 @@ class CodexAppServer:
              approval_handler: Callable[[dict], str] | None = None,
              tools: list[dict] | None = None, instructions: str = "",
              invoke_tool: Callable[[str, dict, str], dict] | None = None,
-             stop: threading.Event | None = None) -> str:
-        with self._rpc_lock:
-            if not self._account_connected(self._account()):
-                raise LLMError("请先在 Codex App Server 中登录 ChatGPT。")
-            writable = permission_mode == "full_access"
-            approval_policy = "never" if writable else "on-request"
-            registered = {tool["name"] for tool in tools or []}
-            stop = stop or threading.Event()
-            thread = self._request("thread/start", {
-                "cwd": cwd or str(Path.cwd()), "model": model,
-                "approvalPolicy": approval_policy, "sandbox": "workspace-write" if permission_mode != "read_only" else "read-only",
-                "ephemeral": True, "threadSource": "lingtu",
-                "baseInstructions": instructions or None,
-                "dynamicTools": [{"type": "function", "name": tool["name"],
-                                  "description": tool.get("description", ""),
-                                  "inputSchema": tool.get("parameters", {"type": "object"})}
-                                 for tool in tools or []],
-            })
-            thread_id = (thread.get("thread") or {}).get("id")
-            if not isinstance(thread_id, str) or not thread_id:
-                raise LLMError("Codex App Server 没有返回 thread ID。")
-            self._next_id += 1
-            request_id = self._next_id
-            inputs, temporary = self._input(messages)
-            self._write({"jsonrpc": "2.0", "id": request_id, "method": "turn/start", "params": {
-                "threadId": thread_id, "input": inputs, "approvalPolicy": approval_policy,
-                "effort": "medium" if reasoning == "default" else reasoning,
-                "sandbox": "workspace-write" if permission_mode != "read_only" else "read-only",
-            }})
-            started = False
-            turn_id = None
-            results: dict[str, tuple[str, dict, dict]] = {}
-            chunks: list[str] = []
-            try:
-                while True:
-                    message = self._take(120.0, approval_handler, stop)
-                    if message.get("id") == request_id and not message.get("method"):
-                        if "error" in message:
-                            raise LLMError(str(message["error"].get("message", "Codex turn 启动失败")))
-                        started = True
-                        turn_id = ((message.get("result") or {}).get("turn") or {}).get("id")
-                        continue
-                    method = message.get("method")
-                    params = message.get("params") or {}
-                    if method == "item/tool/call":
-                        name, arguments, call_id = params.get("tool"), params.get("arguments"), params.get("callId")
+             stop: threading.Event | None = None,
+             conversation_id: str | None = None) -> str:
+        with self._turn_lock:
+            with self._rpc_lock:
+                account = self._account()
+                connected = self._account_connected(account)
+                self._cache_status({
+                    "provider": "codex",
+                    "connected": connected,
+                    "inference_verified": False,
+                    "auth_mode": "app_server",
+                    "codex_home": account.get("codexHome") or self.codex_home or None,
+                })
+                if not connected:
+                    raise LLMError("请先在 Codex App Server 中登录 ChatGPT。")
+                effective_cwd = cwd or str(Path.cwd())
+                writable = permission_mode == "full_access"
+                approval_policy = "never" if writable else "on-request"
+                sandbox = "workspace-write" if permission_mode != "read_only" else "read-only"
+                registered = {tool["name"] for tool in tools or []}
+                stop = stop or threading.Event()
+                context = (model, effective_cwd, permission_mode)
+
+                with self._status_lock:
+                    self._turn_active = True
+                try:
+                    reused_id = (
+                        self._threads.get(conversation_id)
+                        if conversation_id and self._thread_contexts.get(conversation_id) == context
+                        else None
+                    )
+                    attempts = [(reused_id, True), (None, False)] if reused_id else [(None, False)]
+                    for existing_id, reusing in attempts:
+                        if existing_id is not None:
+                            thread_id = existing_id
+                            turn_messages = self._latest_user_messages(messages)
+                        else:
+                            if self._process is not None and self._process.poll() is not None:
+                                self._start()
+                            thread = self._request("thread/start", {
+                                "cwd": effective_cwd, "model": model,
+                                "approvalPolicy": approval_policy, "sandbox": sandbox,
+                                "ephemeral": conversation_id is None, "threadSource": "lingtu",
+                                "baseInstructions": instructions or None,
+                                "dynamicTools": [{"type": "function", "name": tool["name"],
+                                                  "description": tool.get("description", ""),
+                                                  "inputSchema": tool.get("parameters", {"type": "object"})}
+                                                 for tool in tools or []],
+                            })
+                            thread_id = (thread.get("thread") or {}).get("id")
+                            if not isinstance(thread_id, str) or not thread_id:
+                                raise LLMError("Codex App Server 没有返回 thread ID。")
+                            turn_messages = messages
                         try:
-                            if params.get("threadId") != thread_id or name not in registered or invoke_tool is None:
-                                raise ValueError("Tool is not registered for this conversation turn")
-                            if not isinstance(arguments, dict) or not isinstance(call_id, str) or not call_id:
-                                raise ValueError("Invalid dynamic tool call")
-                            if call_id in results:
-                                old_name, old_arguments, response = results[call_id]
-                                if name != old_name or arguments != old_arguments:
-                                    raise ValueError("Conflicting dynamic tool call ID")
-                            else:
-                                try:
-                                    response = invoke_tool(name, arguments, call_id)
-                                except Exception as exc:
-                                    response = {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
-                                results[call_id] = (name, arguments, response)
-                        except Exception as exc:
-                            response = {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
-                        self._respond(message["id"], response)
-                    elif method == "item/agentMessage/delta" and params.get("threadId", thread_id) == thread_id:
-                        delta = params.get("delta")
-                        if isinstance(delta, str):
-                            chunks.append(delta)
-                            if on_event:
-                                on_event({"type": "text_delta", "delta": delta})
-                    elif method == "turn/completed" and params.get("threadId") == thread_id:
-                        turn = params.get("turn") or {}
-                        usage = turn.get("usage")
-                        if on_event and isinstance(usage, dict):
-                            on_event({"type": "codex_event", "method": "turn/usage/updated",
-                                      "params": {"threadId": thread_id, "usage": usage}})
-                        status_value = turn.get("status")
-                        status = (status_value.get("type") if isinstance(status_value, dict)
-                                  else status_value)
-                        if status not in {None, "completed"}:
-                            raise LLMError(f"Codex turn 结束状态：{status}")
-                        return "".join(chunks)
-                    elif method == "account/updated" and not started:
-                        continue
-                    elif on_event and params.get("threadId", thread_id) == thread_id and method in {
-                        "item/started", "item/completed", "turn/started", "turn/plan/updated",
-                        "thread/status/changed", "mcpServer/startupStatus/updated",
-                    }:
-                        on_event({"type": "codex_event", "method": method, "params": params})
-            finally:
-                if stop.is_set():
-                    if turn_id:
-                        self._next_id += 1
-                        self._write({"jsonrpc": "2.0", "id": self._next_id, "method": "turn/interrupt",
-                                     "params": {"threadId": thread_id, "turnId": turn_id}})
-                    elif self._process is not None and self._process.poll() is None:
-                        self._process.terminate()
-                for path in temporary:
-                    Path(path).unlink(missing_ok=True)
+                            reply = self._run_turn(
+                                thread_id, turn_messages, approval_policy=approval_policy,
+                                reasoning=reasoning, sandbox=sandbox, registered=registered,
+                                on_event=on_event, approval_handler=approval_handler,
+                                invoke_tool=invoke_tool, stop=stop, reusing=reusing,
+                            )
+                        except _TurnStartFailed:
+                            self._drop_thread(conversation_id)
+                            if reusing:
+                                continue
+                            raise
+                        except LLMError:
+                            self._drop_thread(conversation_id)
+                            raise
+                        if conversation_id:
+                            self._remember_thread(conversation_id, thread_id, context)
+                        return reply
+                    raise LLMError("Codex turn 启动失败")
+                finally:
+                    with self._status_lock:
+                        self._turn_active = False
 
     def close(self) -> None:
         with self._rpc_lock:
             process = self._process
             self._process = None
             self._initialized = False
+            self._clear_threads()
+            with self._status_lock:
+                self._last_account_status = None
+                self._last_status_at = 0.0
             if process is None or process.poll() is not None:
                 return
             process.terminate()

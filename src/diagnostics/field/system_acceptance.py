@@ -172,14 +172,17 @@ def run(args: argparse.Namespace) -> int:
             timeout_s=120,
         )
 
-        print("[4/5] Product switch and requested global plan preview")
-        switch_args = ["switch", "nav", "--env", args.env, "--map", map_name]
-        if args.backend:
-            switch_args.extend(("--backend", args.backend))
+        print("[4/5] Online mode switch to nav and requested global plan preview")
+        switch_args = [
+            "mode",
+            "nav",
+            "--map",
+            map_name,
+            "--gateway",
+            args.gateway_url,
+        ]
         if args.with_relocalization:
             switch_args.extend(("--initial-pose", *(str(value) for value in args.initial_pose)))
-        else:
-            switch_args.append("--no-relocalize")
         run_product_control(switch_args, root / "product_switch.json")
         session_owned = True
         if args.with_relocalization:
@@ -199,7 +202,7 @@ def run(args: argparse.Namespace) -> int:
     finally:
         if session_owned:
             try:
-                stop_args = ["stop", "--env", args.env]
+                stop_args = ["mode", "teleop_avoid", "--gateway", args.gateway_url]
                 run_product_control(stop_args, root / "stop.json")
             except GateError as exc:
                 failure = failure or str(exc)

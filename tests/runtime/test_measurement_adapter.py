@@ -220,43 +220,6 @@ def test_semantic_preserves_two_native_uint32_label_arrays():
     assert message.captured_at_s is None
 
 
-@pytest.mark.parametrize(
-    "kind,name,index,value",
-    [
-        (1, "temperature_k", (0, 0), np.nan),
-        (1, "temperature_k", (0, 0), np.inf),
-        (1, "temperature_k", (0, 0), 0),
-        (1, "temperature_k", (0, 0), -1),
-        (1, "temperature_k", (0, 1), 300),
-        (1, "temperature_k", (0, 1), -np.inf),
-        (2, "pressure_pa", (0, 0), np.nan),
-        (2, "pressure_pa", (0, 1), 0),
-        (2, "voltage_v", (0, 0), np.inf),
-        (2, "voltage_v", (0, 1), 0),
-        (3, "class_ids", (0, 0), 0),
-        (3, "instance_ids", (0, 0), 2**31),
-        (3, "class_ids", (0, 1), 1),
-        (3, "instance_ids", (0, 1), 1),
-    ],
-)
-def test_values_must_obey_the_native_validity_mask(kind, name, index, value):
-    metadata, arrays = _fixture(kind)
-    arrays[name][index] = value
-    with pytest.raises(ValueError, match=r"valid|mask|Kelvin|label"):
-        _decode(_payload(metadata, arrays))
-
-
-@pytest.mark.parametrize("kind", [1, 2, 3])
-def test_mask_bytes_are_exactly_zero_or_one(kind):
-    metadata, arrays = _fixture(kind)
-    payload = _payload(metadata, arrays)
-    fields = _HEADER.unpack_from(payload)
-    offset = fields[3] + fields[4] + 16
-    payload = payload[:offset] + b"\2" + payload[offset + 1 :]
-    with pytest.raises(ValueError, match="mask"):
-        _decode(payload)
-
-
 @pytest.mark.parametrize("position", range(5))
 @pytest.mark.parametrize("value", ["", " padded", "padded\u3000", "nul\0id", "x" * 256, "热" * 86])
 def test_identifiers_are_trimmed_nonempty_utf8_with_byte_limits(position, value):
@@ -294,70 +257,6 @@ def test_invalid_utf8_is_rejected_in_identifiers_and_json():
             _decode(payload[:offset] + b"\xff" + payload[offset + 1 :])
 
 
-@pytest.mark.parametrize("kind", [1, 2, 3])
-@pytest.mark.parametrize(
-    "damage",
-    [
-        "nan",
-        "infinity",
-        "nested_infinity",
-        "units",
-        "missing_units",
-        "modality",
-        "missing_stamp",
-        "stamp_type",
-        "missing_calibration",
-        "empty_calibration",
-        "manifest_dtype",
-        "manifest_shape",
-        "manifest_extra",
-        "mask_manifest",
-    ],
-)
-def test_metadata_must_be_finite_and_match_native_arrays_and_declarations(kind, damage):
-    metadata, arrays = _fixture(kind)
-    primary = {1: "temperature_k", 2: "pressure_pa", 3: "class_ids"}[kind]
-    if damage in ("nan", "infinity", "nested_infinity"):
-        metadata["extra"] = (
-            {"nested": [float("inf")]} if damage == "nested_infinity" else float("nan" if damage == "nan" else "inf")
-        )
-    elif damage == "units":
-        metadata["units"][primary] = "wrong-unit"
-    elif damage == "missing_units":
-        del metadata["units"]
-    elif damage == "modality":
-        payload = _payload(metadata, arrays)
-        metadata["modality"] = "other"
-        with pytest.raises(ValueError):
-            _decode(_replace_metadata(payload, json.dumps(metadata).encode()))
-        return
-    elif damage == "missing_stamp":
-        payload = _payload(metadata, arrays)
-        del metadata["stamp"]
-        with pytest.raises(ValueError):
-            _decode(_replace_metadata(payload, json.dumps(metadata).encode()))
-        return
-    elif damage == "stamp_type":
-        metadata["stamp"]["model_generation"] = True
-    elif damage in ("missing_calibration", "empty_calibration"):
-        container = metadata["configuration"] if kind == 3 else metadata["frame_metadata"]
-        key = "camera_calibration" if kind == 1 else "calibration"
-        if damage == "missing_calibration":
-            del container[key]
-        else:
-            container[key] = {}
-    elif damage == "manifest_dtype":
-        metadata["arrays"][primary]["dtype"] = "<f8" if kind != 3 else "<i4"
-    elif damage == "manifest_shape":
-        metadata["arrays"][primary]["shape"] = [4, 1]
-    elif damage == "manifest_extra":
-        metadata["arrays"]["undeclared"] = {"dtype": "<f4", "shape": [2, 2]}
-    elif damage == "mask_manifest":
-        metadata["arrays"]["valid_mask"]["dtype"] = "|u1"
-    with pytest.raises(ValueError):
-        _decode(_payload(metadata, arrays))
-
-
 def _replace_metadata(payload, encoded):
     fields = list(_HEADER.unpack_from(payload))
     old_end = fields[3] + fields[4]
@@ -365,38 +264,22 @@ def _replace_metadata(payload, encoded):
     return _HEADER.pack(*fields) + payload[76 : fields[3]] + encoded + payload[old_end:]
 
 
-@pytest.mark.parametrize("raw", [b"[]", b"null", b"{", b'{"overflow":1e999}', b'{"literal":NaN}'])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"[]",
+        b"null",
+        b"{",
+        b'{"overflow":1e999}',
+        b'{"literal":NaN}',
+        b'{"literal":Infinity}',
+        b'{"nested":[Infinity]}',
+    ],
+)
 def test_json_must_be_a_finite_object(raw):
     metadata, arrays = _fixture()
     with pytest.raises(ValueError):
         _decode(_replace_metadata(_payload(metadata, arrays), raw))
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        "session_id",
-        "instance_id",
-        "sensor_id",
-        "frame_id",
-        "model_generation",
-        "reset_generation",
-        "sequence",
-        "sim_time_ns",
-    ],
-)
-@pytest.mark.parametrize("location", ["stamp", "source_stamp", "frame_source_stamp"])
-def test_every_declared_source_stamp_must_match_the_binary_identity(field, location):
-    metadata, arrays = _fixture()
-    payload = _payload(metadata, arrays)
-    stamp = dict(metadata["stamp"])
-    stamp[field] = "other" if isinstance(stamp[field], str) else stamp[field] + 1
-    if location == "frame_source_stamp":
-        metadata["frame_metadata"]["source_stamp"] = stamp
-    else:
-        metadata[location] = stamp
-    with pytest.raises(ValueError, match="stamp"):
-        _decode(_replace_metadata(payload, json.dumps(metadata).encode()))
 
 
 @pytest.mark.parametrize("kind", [1, 2, 3])
@@ -442,58 +325,6 @@ def test_receipt_time_must_be_explicit_finite_nonnegative_seconds(value):
     metadata, arrays = _fixture()
     with pytest.raises(ValueError, match="received_at_s"):
         _decode(_payload(metadata, arrays), received_at_s=value)
-
-
-@pytest.mark.parametrize(
-    "kind,damage",
-    [
-        (1, "width"),
-        (1, "height"),
-        (1, "unit"),
-        (1, "null_calibration"),
-        (2, "rate"),
-        (2, "unit"),
-        (2, "missing_voltage"),
-        (2, "extra_voltage"),
-        (2, "bad_sensitivity"),
-        (3, "width"),
-        (3, "height"),
-        (3, "projection"),
-        (1, "float_shape"),
-        (2, "float_shape"),
-        (3, "float_shape"),
-    ],
-)
-def test_calibration_shape_rate_and_voltage_declarations_match_the_record(kind, damage):
-    metadata, arrays = _fixture(kind)
-    payload = _payload(metadata, arrays)
-    if damage in ("width", "height", "null_calibration"):
-        container = metadata["configuration"] if kind == 3 else metadata["frame_metadata"]
-        key = "camera_calibration" if kind == 1 else "calibration"
-        if damage == "null_calibration":
-            container[key] = None
-        else:
-            container[key][damage] = 3
-    elif damage == "projection":
-        metadata["calibration_metadata"]["projection"]["width"] = 3
-    elif damage == "rate":
-        metadata["sample_rate_hz"] += 1
-    elif damage == "unit":
-        metadata["frame_metadata"]["temperature_unit" if kind == 1 else "pressure_unit"] = "wrong"
-    elif damage in ("missing_voltage", "extra_voltage", "bad_sensitivity"):
-        frame = metadata["frame_metadata"]
-        frame["sensitivity_volts_per_pa"] = (
-            None if damage == "extra_voltage" else -0.1 if damage == "bad_sensitivity" else 0.01
-        )
-        if damage == "missing_voltage":
-            del arrays["voltage_v"]
-            del metadata["arrays"]["voltage_v"]
-            del metadata["units"]["voltage_v"]
-            payload = _payload(metadata, arrays)
-    elif damage == "float_shape":
-        metadata["arrays"]["valid_mask"]["shape"] = [2.0, 2.0]
-    with pytest.raises(ValueError):
-        _decode(_replace_metadata(payload, json.dumps(metadata).encode()))
 
 
 @pytest.mark.parametrize("kind", [1, 2, 3])

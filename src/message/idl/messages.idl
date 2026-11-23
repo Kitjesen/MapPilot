@@ -115,6 +115,8 @@ module NavigationCommandKind {
   const long EXIT_EXTERNAL = 17;
   const long ENABLE_EXTERNAL = 18;
   const long SELECT_PLANNER = 19;
+  const long CONFIGURE_MODE = 20;
+  const long PREWARM_MAP = 21;
 };
 
 module OperatorMotionAction {
@@ -130,6 +132,7 @@ module ExplorationCommandKind {
   const long STOP = 4;
   const long SET_DIRECTED_TARGET = 5;
   const long CLEAR_DIRECTED_TARGET = 6;
+  const long CONFIGURE_ROUTE = 7;
 };
 
 module InspectionCommandKind {
@@ -673,7 +676,8 @@ struct SlamMapSnapshotAck {
 enum MapActivationOperation {
   MAP_ACTIVATION_STAGE,
   MAP_ACTIVATION_RESTORE,
-  MAP_ACTIVATION_VERIFY
+  MAP_ACTIVATION_VERIFY,
+  MAP_ACTIVATION_CLEAR
 };
 @final
 struct MapArtifactIdentity {
@@ -863,6 +867,11 @@ struct NavigationCommandRequest {
   long long map_content_epoch;
   // Goal only: activate the replacement path without stopping the robot first.
   boolean continue_motion;
+  // Runtime mode configuration (CONFIGURE_MODE) and map pre-warming (PREWARM_MAP).
+  long control_mode;
+  boolean teleop_local_planner;
+  string map_path;
+  string map_frame;
 };
 @final
 struct NavigationCommandAck {
@@ -1043,6 +1052,7 @@ struct NavigationState {
   string boot_id;
   unsigned long long state_sequence;
   long control_mode;
+  boolean teleop_local_planner;
   long lifecycle_state;
   string active_task_id;
   string active_request_id;
@@ -1069,6 +1079,12 @@ struct ExplorationCommandRequest {
   double directed_target_y;
   double directed_target_ttl_s;
   string reason;
+  // Runtime route binding (CONFIGURE_ROUTE only).
+  string route;
+  string map_id;
+  long long map_content_epoch;
+  string map_frame;
+  string occupancy_path;
 };
 @final
 struct ExplorationCommandAck {

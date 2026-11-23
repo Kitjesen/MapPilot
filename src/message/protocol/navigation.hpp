@@ -26,7 +26,9 @@ inline bool isKnownNavigationCommandKind(std::int32_t value) noexcept {
       value == static_cast<std::int32_t>(NavigationCommandKind::EnterExternal) ||
       value == static_cast<std::int32_t>(NavigationCommandKind::ExitExternal) ||
       value == static_cast<std::int32_t>(NavigationCommandKind::EnableExternal) ||
-      value == static_cast<std::int32_t>(NavigationCommandKind::SelectPlanner);
+      value == static_cast<std::int32_t>(NavigationCommandKind::SelectPlanner) ||
+      value == static_cast<std::int32_t>(NavigationCommandKind::ConfigureMode) ||
+      value == static_cast<std::int32_t>(NavigationCommandKind::PrewarmMap);
 }
 
 inline const char* navigationCommandKindName(
@@ -68,6 +70,10 @@ inline const char* navigationCommandKindName(
       return "enable_external";
     case NavigationCommandKind::SelectPlanner:
       return "select_planner";
+    case NavigationCommandKind::ConfigureMode:
+      return "configure_mode";
+    case NavigationCommandKind::PrewarmMap:
+      return "prewarm_map";
   }
   return "unknown";
 }

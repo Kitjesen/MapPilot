@@ -10,6 +10,12 @@ struct ExplorationCommandRequest {
   double directed_target_y;
   double directed_target_ttl_s;
   string reason;
+  // Runtime route binding (CONFIGURE_ROUTE only).
+  string route;
+  string map_id;
+  long long map_content_epoch;
+  string map_frame;
+  string occupancy_path;
 };
 @final
 struct ExplorationCommandAck {
