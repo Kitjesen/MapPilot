@@ -101,8 +101,9 @@ class BsplineOptimizer {
   bool refineConstrained(const Eigen::MatrixXd &init_points, double ts,
                          Eigen::MatrixXd &optimal_points, double maxBodyVx,
                          double maxBodyVy, std::optional<double> bodyYaw);
-  // Upstream refinement checks the closest two thirds; the FSM checks execution.
-  bool checkTrajectoryCollisionFree(const UniformBspline &trajectory);
+  // Upstream refinement checks the closest two thirds; random retries check full span.
+  bool checkTrajectoryCollisionFree(const UniformBspline &trajectory,
+                                    bool check_full_span = false);
 
   inline int getOrder(void) { return order_; }
 

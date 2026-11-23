@@ -15,6 +15,10 @@
   `seed::applyReferenceSeed()` also yields on planar (`!curved_z`)
   `flag_randomPolyTraj` retries while keeping 3D `curved_z` height profiles
   intact.
+- `SCANPlannerManager::reboundReplan()` checks the full `[0, duration]` span
+  (`checkTrajectoryCollisionFree(pos, true)`, `random_tail_collision`) on
+  `flag_randomPolyTraj` retries (keeping upstream's `2/3` horizon prefix on
+  normal replans).
 
 ## 2026-11-17: tracking comparison and upstream control-law restoration
 

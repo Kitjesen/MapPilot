@@ -87,12 +87,14 @@ BsplineOptimizer::initControlPoints(Eigen::MatrixXd &init_points,
   int i_end = (int)init_points.cols() - order_ -
               ((int)init_points.cols() - 2 * order_) / 3;  // only check closed 2/3 points.
   for (int i = order_; i <= i_end; ++i) {
-    // Sample each control-point chord at <= resolution/2; global endpoint chord
-    // collapses on U-turns or closed loops and can skip interior obstacles.
+    // Sample each control-point chord half-open [col(i-1), col(i)) at <= resolution/2
+    // (closing at i == i_end) so shared control points are not double-counted in
+    // same_occ_state_times while U-turns/loops still keep per-segment resolution.
     const double seg_len = (init_points.col(i) - init_points.col(i - 1)).norm();
     const int steps = std::max(1, static_cast<int>(std::ceil(2.0 * seg_len / resolution)));
+    const int last_k = (i == i_end) ? steps : (steps - 1);
     const double sample_yaw = estimateSegmentYaw(init_points.col(i - 1), init_points.col(i));
-    for (int k = 0; k <= steps; ++k) {
+    for (int k = 0; k <= last_k; ++k) {
       const double a = 1.0 - static_cast<double>(k) / static_cast<double>(steps);
       Eigen::Vector3d sample_pt = a * init_points.col(i - 1) + (1 - a) * init_points.col(i);
       occ = grid_map_->getInflateOccupancy(sample_pt, sample_yaw) != 0;
@@ -1122,7 +1124,8 @@ bool BsplineOptimizer::rebound_optimize() {
   return success;
 }
 
-bool BsplineOptimizer::checkTrajectoryCollisionFree(const UniformBspline &traj) {
+bool BsplineOptimizer::checkTrajectoryCollisionFree(const UniformBspline &traj,
+                                                    bool check_full_span) {
   double tm, tmp;
   static_cast<void>(traj.getTimeSpan(tm, tmp));
   const auto velocity = traj.getDerivative();
@@ -1130,7 +1133,8 @@ bool BsplineOptimizer::checkTrajectoryCollisionFree(const UniformBspline &traj) 
   const double t_step = std::min(0.01, (tmp - tm) /
       ((traj.evaluateDeBoorT(tmp) - traj.evaluateDeBoorT(tm)).norm() /
        grid_map_->getResolution()));
-  for (double t = tm; t < tmp * 2.0 / 3.0; t += t_step) {
+  const double t_limit = check_full_span ? tmp : tmp * 2.0 / 3.0;
+  for (double t = tm; t < t_limit; t += t_step) {
     Eigen::Vector3d pos = traj.evaluateDeBoorT(t);
     const double next_t = std::min(t + t_step, tmp);
     const Eigen::Vector3d pos_next = traj.evaluateDeBoorT(next_t);

@@ -325,6 +325,17 @@ bool SCANPlannerManager::reboundReplan(
   }
 
   UniformBspline pos(ctrl_pts, 3, ts);
+  if (flag_randomPolyTraj &&
+      !bspline_optimizer_rebound_->checkTrajectoryCollisionFree(pos, true)) {
+    static_cast<OptimizationDebug &>(rebound_debug_) =
+        bspline_optimizer_rebound_->optimizationDebug();
+    rebound_debug_.candidateControlPoints = ctrl_pts;
+    rebound_debug_.candidateIntervalS = ts;
+    rebound_debug_.stage = "rebound_optimization";
+    rebound_debug_.reason = "random_tail_collision";
+    ++continuous_failures_count_;
+    return false;
+  }
   if (!retime(pos, start_pt, local_target_pt, start_end_derivatives, ts, preserveBoundary)) {
     ++continuous_failures_count_;
     return false;
