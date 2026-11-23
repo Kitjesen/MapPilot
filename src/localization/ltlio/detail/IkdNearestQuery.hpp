@@ -22,6 +22,14 @@ public:
         ctx_.ikdtree.Nearest_Search(query_point_world, k_nearest, nearest_points, distance_sq);
         return nearest_points.size() >= static_cast<size_t>(k_nearest);
     }
+    // Caller must hold a live KD_TREE<PointType>::SearchGuard on ctx_.ikdtree.
+    bool searchKnnGuarded(const PointType &query_point_world,
+                          int k_nearest,
+                          PointVector &nearest_points,
+                          std::vector<float> &distance_sq) const {
+        ctx_.ikdtree.Nearest_Search_Guarded(query_point_world, k_nearest, nearest_points, distance_sq);
+        return nearest_points.size() >= static_cast<size_t>(k_nearest);
+    }
 private:
     Context& ctx_;
 };

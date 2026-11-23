@@ -2,6 +2,7 @@
 
 #include "slam.hpp"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -25,6 +26,17 @@ struct NativeRelocalizationResult {
   double refine_pos_cov_trace = -1.0;
 };
 
+struct LoadedMapMetadata {
+  bool bounds_valid = false;
+  double min_x = 0.0;
+  double min_y = 0.0;
+  double min_z = 0.0;
+  double max_x = 0.0;
+  double max_y = 0.0;
+  double max_z = 0.0;
+  std::size_t point_count = 0U;
+};
+
 class NativeRelocalizer {
  public:
   NativeRelocalizer();
@@ -37,8 +49,14 @@ class NativeRelocalizer {
                const Cloud* saved_cloud = nullptr,
                const std::string& semantic_map_path = "");
   bool hasMap() const;
+  LoadedMapMetadata mapMetadata() const;
+  bool isChunked() const;
+  std::size_t activeWindowPoints() const;
+  void prefetchAround(double x, double y) const;
   bool supportsSeededRelocalization() const;
   bool supportsGlobalRelocalization() const;
+  void cancel() noexcept;
+  void resetCancel() noexcept;
 
   // Registration is safe to run on copied scan/pose inputs while the SLAM
   // estimator continues on its owning thread. MapIcp serializes its mutable

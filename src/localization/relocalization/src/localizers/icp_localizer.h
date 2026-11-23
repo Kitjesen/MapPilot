@@ -100,7 +100,6 @@ private:
     Eigen::Vector3f m_refine_min_bound{Eigen::Vector3f::Zero()};
     Eigen::Vector3f m_refine_max_bound{Eigen::Vector3f::Zero()};
     bool m_refine_bounds_valid{false};
-    std::string m_pcd_path;
     std::string m_backend_name{
 #ifdef LINGTU_ENABLE_SMALL_GICP
         "small_gicp"

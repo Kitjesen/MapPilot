@@ -98,10 +98,11 @@ and does not run the legacy save-time PGO on it. Explicit offline constraints
 conflicting with that snapshot are rejected instead of mixing two models.
 
 The explicit offline `lt_pgo` and old-map `--auto-constraints` paths use the
-saved-map graph utilities and Rust kernel. The unused `OnlinePoseGraph` interface
+saved-map graph utilities and GTSAM fixed-gravity solver (`gravity_graph.cpp`).
+The legacy Rust `pose_graph_opt` crate, unused `OnlinePoseGraph` interface,
 and its standalone test were removed. Online SLAM uses `online_mapping::Worker`
 and `Backend`; the offline tools do not link that worker or its PCL dependency.
-Offline gravity optimization still requires GTSAM. Shared point-cloud and pose
+Offline gravity optimization requires GTSAM. Shared point-cloud and pose
 reading is provided by `lingtu_mapping_io`.
 
 `lt_mapping_replay` requires original LIO poses and recorded keyframe timestamps.
@@ -124,7 +125,7 @@ colliding with the optimizer's own instantiations. This does not change the
 shared SDK or the binaries used by `slamd`, and does not suppress linker errors.
 Both SDKs use the version in `scripts/build/locks/gtsam.json`.
 
-From the repository root, with the existing Visual Studio, CMake, Rust cache,
+From the repository root, with the existing Visual Studio, CMake,
 GTSAM source tree and Windows Eigen/PCL dependencies available:
 
 ```powershell
@@ -141,8 +142,8 @@ optimizer build directory. Windows simulation declares this optimizer in its
 map process environment and artifact dependencies; it does not inherit a
 shell-provided optimizer or search path. Linux/field deployment is unchanged.
 
-For the native map transaction integration test, configure `src/maps` with
-OctoMap, build `lingtu_maps_real_pgo_save_reload_test`, then run:
+For the native map transaction integration test, configure `src/maps`, build
+`lingtu_maps_real_pgo_save_reload_test`, then run:
 
 ```powershell
 ./build/maps-pgo-save-windows/Release/lingtu_maps_real_pgo_save_reload_test.exe `
@@ -152,15 +153,15 @@ OctoMap, build `lingtu_maps_real_pgo_save_reload_test`, then run:
 An optional second argument selects a new evidence directory. Setting
 `LINGTU_MAPS_TEST_PGO_EXECUTABLE` to the absolute current optimizer path when
 configuring `src/maps` also registers this test with CTest. The test uses a
-synthetic closed trajectory, the real optimizer, native SaveMapEngine and
-OctoMap builder; it reopens the map store, validates/activates the saved payload
+synthetic closed trajectory, the real optimizer, and native SaveMapEngine;
+it reopens the map store, validates/activates the saved payload
 in that isolated test store, and checks that a failed replacement preserves
 the previous map. Static fixture cleanup is disabled explicitly. It is not a
 Product session, live SLAM capture, navigation run, or factory qualification.
 
 `lt_pgo` reads `poses.txt`, `patches/*.pcd`, and an explicit independent
 constraint file containing the complete factor graph (including adjacent
-odometry and loop factors), calls the portable `src/kernels/slam/pose_graph_opt` C ABI,
+odometry and loop factors), solves the fixed-gravity GTSAM pose graph,
 and writes a new self-contained bundle containing `map.pcd`, `poses.txt`,
 `patches/`, `patch_bundle.manifest`, and `map_optimization.json`. In-place output
 and any output below the source map directory are rejected. The executable is
@@ -200,8 +201,7 @@ The verifier uses:
    the same direction; one current scan matching two adjacent history scans
    is not independent evidence;
 8. bounded spatial-history sampling and hard physical parameter limits before
-   descriptor/ICP work, plus pre/post fingerprints so a changing map is
-   rejected.
+   descriptor/ICP work.
 
 The implementation is independent and informed by public loop-closure
 literature; it does not copy STD/LTA-OM code or claim their closed-source

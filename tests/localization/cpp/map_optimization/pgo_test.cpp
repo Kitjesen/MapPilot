@@ -1,3 +1,4 @@
+#include "localization/map_optimization/cloud.hpp"
 #include "localization/map_optimization/constraints.hpp"
 #include "localization/map_optimization/graph.hpp"
 #include "localization/map_optimization/map.hpp"
@@ -134,6 +135,13 @@ void test_optimization(const std::filesystem::path& root) {
           "loop factor did not improve over the odometry-only baseline");
   require(snapshot_tree(map_dir) == source_tree, "source map bundle changed");
   require(std::filesystem::is_regular_file(output / "map.pcd"), "bundle map missing");
+  const auto output_cloud = map_optimization::read_point_cloud(output / "map.pcd");
+  require(output_cloud.size() == optimized.size(),
+          "streamed map.pcd point count does not match transformed patches");
+  for (std::size_t i = 0; i < optimized.size(); ++i) {
+    require(std::abs(output_cloud[i].x - static_cast<float>(optimized[i].pose.x)) < 1e-4F,
+            "streamed map.pcd coordinates do not match optimized poses");
+  }
   require(std::filesystem::is_regular_file(output / "poses.txt"), "bundle poses missing");
   require(std::filesystem::is_regular_file(output / "patches" / "scan_000002.pcd"),
           "bundle patch missing");
@@ -144,6 +152,8 @@ void test_optimization(const std::filesystem::path& root) {
   require(std::filesystem::is_regular_file(output / "map_optimization.json"),
           "bundle report missing");
   const auto report = read_all(output / "map_optimization.json");
+  require(report.find("\"backend\": \"gtsam_gravity_lm\"") != std::string::npos,
+          "optimized bundle report must name the active GTSAM backend");
   require(report.find("\"performed\": true") != std::string::npos,
           "optimized bundle report must distinguish performed PGO from a successful skip");
 }

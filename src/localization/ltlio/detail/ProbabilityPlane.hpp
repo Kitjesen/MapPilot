@@ -30,7 +30,7 @@ inline Eigen::Matrix3d probabilitySkew(const Eigen::Vector3d& point) {
 
 inline Eigen::Matrix3d matchingPointPoseCovariance(
         const Eigen::Vector3d& point_imu, const Eigen::Matrix3d& rotation,
-        const Eigen::MatrixXd& state_covariance) {
+        const Eigen::Ref<const Eigen::MatrixXd>& state_covariance) {
     Eigen::Matrix<double, 3, 6> jacobian;
     jacobian.leftCols<3>() = -rotation * probabilitySkew(point_imu);
     jacobian.rightCols<3>().setIdentity();
@@ -86,24 +86,49 @@ inline bool fitProbabilityPlane(const std::vector<Eigen::Vector3d>& points,
     plane.center = center;
     plane.support_points = static_cast<std::size_t>(count);
     plane.radius = std::sqrt(std::max(0.0, eigenvalues[2]));
-    plane.covariance.setZero();
+    // Exploit rank-2 normal Jacobian J_n = u1 * r1 + u2 * r2 and J_c = (1/N) * I_3
+    // to accumulate scalar/row terms in the eigenbasis instead of 6x3 * 3x3 * 3x6 per point.
+    const Eigen::Vector3d u0 = eigenvectors.col(0);
+    const Eigen::Vector3d u1 = eigenvectors.col(1);
+    const Eigen::Vector3d u2 = eigenvectors.col(2);
+    const double inv_n = 1.0 / static_cast<double>(count);
+    const double c1 = sign * inv_n / (eigenvalues[0] - eigenvalues[1]);
+    const double c2 = sign * inv_n / (eigenvalues[0] - eigenvalues[2]);
+    double cov_nn_11 = 0.0;
+    double cov_nn_22 = 0.0;
+    double cov_nn_12 = 0.0;
+    double cov_nn_21 = 0.0;
+    Eigen::RowVector3d cov_nc_1 = Eigen::RowVector3d::Zero();
+    Eigen::RowVector3d cov_nc_2 = Eigen::RowVector3d::Zero();
+    Eigen::Matrix3d cov_cc = Eigen::Matrix3d::Zero();
     for (int i = 0; i < static_cast<int>(points.size()); ++i) {
         if (i == skip_index) continue;
-        Eigen::Matrix3d normal_jacobian = Eigen::Matrix3d::Zero();
         const Eigen::Vector3d delta = points[i] - center;
-        for (int axis = 1; axis < 3; ++axis) {
-            const Eigen::Vector3d tangent = eigenvectors.col(axis);
-            const Eigen::RowVector3d derivative = delta.transpose() *
-                (tangent * eigenvectors.col(0).transpose() +
-                 eigenvectors.col(0) * tangent.transpose()) /
-                (count * (eigenvalues[0] - eigenvalues[axis]));
-            normal_jacobian.noalias() += sign * tangent * derivative;
-        }
-        Eigen::Matrix<double, 6, 3> jacobian;
-        jacobian.topRows<3>() = normal_jacobian;
-        jacobian.bottomRows<3>() = Eigen::Matrix3d::Identity() / count;
-        plane.covariance.noalias() += jacobian * point_covariances[i] * jacobian.transpose();
+        const double d0 = u0.dot(delta);
+        const double d1 = u1.dot(delta);
+        const double d2 = u2.dot(delta);
+        const Eigen::RowVector3d r1 = c1 * (d1 * u0.transpose() + d0 * u1.transpose());
+        const Eigen::RowVector3d r2 = c2 * (d2 * u0.transpose() + d0 * u2.transpose());
+        const Eigen::Matrix3d& cov = point_covariances[i];
+        const Eigen::RowVector3d r1_cov = r1 * cov;
+        const Eigen::RowVector3d r2_cov = r2 * cov;
+        cov_nn_11 += r1_cov.dot(r1);
+        cov_nn_22 += r2_cov.dot(r2);
+        cov_nn_12 += r1_cov.dot(r2);
+        cov_nn_21 += r2_cov.dot(r1);
+        cov_nc_1.noalias() += r1_cov;
+        cov_nc_2.noalias() += r2_cov;
+        cov_cc.noalias() += cov;
     }
+    plane.covariance.topLeftCorner<3, 3>() =
+        cov_nn_11 * (u1 * u1.transpose()) +
+        cov_nn_12 * (u1 * u2.transpose()) +
+        cov_nn_21 * (u2 * u1.transpose()) +
+        cov_nn_22 * (u2 * u2.transpose());
+    const Eigen::Matrix3d cov_nc = inv_n * (u1 * cov_nc_1 + u2 * cov_nc_2);
+    plane.covariance.topRightCorner<3, 3>() = cov_nc;
+    plane.covariance.bottomLeftCorner<3, 3>() = cov_nc.transpose();
+    plane.covariance.bottomRightCorner<3, 3>() = (inv_n * inv_n) * cov_cc;
     return plane.covariance.allFinite();
 }
 

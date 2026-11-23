@@ -18,12 +18,12 @@ from runtime.backend_status import BackendStatus
 from runtime.contracts.localization import degeneracy_level
 from runtime.module import Module
 from runtime.msgs.geometry import Pose, Quaternion, Transform, Twist, Vector3
-from runtime.msgs.gnss import GnssOdom
 from runtime.msgs.map import MapCloudFrame, MapObservationFrame
 from runtime.msgs.nav import Odometry
-from runtime.msgs.sensor import Imu, PointCloud2
+from runtime.msgs.sensor import PointCloud2
 from runtime.registry import register
-from runtime.stream import In, Out
+from runtime.runtime_policy import backend_capability_defaults
+from runtime.stream import Out
 from runtime.tf.conversions import map_from_odom_transform_from_mapping, map_from_odom_transform_to_dict
 from runtime.tf.frames import body_frame_id, map_frame_id, odom_frame_id, topic_default_frame_id
 
@@ -33,7 +33,6 @@ STATUS_SNAPSHOT_SCHEMA = "lingtu.slam.status_snapshot.v1"
 DEFAULT_STATUS_SNAPSHOT_PATH = "/tmp/lingtu_slam_status.json"
 DEFAULT_CLOUD_SNAPSHOT_DIR = "/dev/shm/lingtu_slam"
 STATUS_SNAPSHOT_HEALTH_SOURCE = "slam_runtime"
-DEFAULT_MAX_REASONABLE_SPEED_MPS = 5.0
 SOURCE_RESET_REASONS = {
     "reset",
     "sensor_time_jump_reset_mapping",
@@ -41,21 +40,22 @@ SOURCE_RESET_REASONS = {
 }
 
 
+def _port_has_subscribers(port: Out[Any]) -> bool:
+    return port.callback_count > 0 or bool(port._transport_bindings)
+
+
 @register(
     "localization_adapter",
     "cpp_slam_status",
     description="Read LingTu C++ SLAM status snapshots into Module ports",
 )
-
 class CppSlamStatusAdapterModule(Module, layer=1):
     """Bridge the C++ SLAM runtime status snapshot into LingTu ports."""
 
     lidar_scan: Out[PointCloud2]
-    imu: Out[Imu]
     registered_cloud: Out[PointCloud2]
     map_observation: Out[MapObservationFrame]
     map_cloud_frame: Out[MapCloudFrame]
-    saved_map: Out[PointCloud2]
     odometry: Out[Odometry]
     localization_quality: Out[float]
     alive: Out[bool]
@@ -65,9 +65,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
     map_frame_jump_event: Out[dict]
     scene_mode: Out[str]
 
-    visual_odom: In[Odometry]
-    gnss_odom: In[GnssOdom]
-
     def __init__(
         self,
         backend_profile: str = "native_dds",
@@ -76,11 +73,11 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         status_snapshot_interval_s: float | None = None,
         lidar_scan_snapshot_interval_s: float | None = None,
         status_snapshot_stale_after_s: float | None = None,
-        max_reasonable_speed_mps: float | None = None,
         **kw: Any,
     ) -> None:
         super().__init__(**kw)
         self._backend_profile = str(backend_profile or "native_dds")
+        self._backend_capabilities = backend_capability_defaults(self._backend_profile)
         session_root = str(os.environ.get("LINGTU_SESSION_ROOT") or "").strip()
         session_status = (
             str(Path(session_root) / "slam.status.json")
@@ -113,18 +110,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             else os.environ.get("LINGTU_SLAM_STATUS_STALE_AFTER_S", "0.5")
         )
         self._status_snapshot_stale_after_s = max(0.1, float(stale_after))
-        speed_limit = (
-            max_reasonable_speed_mps
-            if max_reasonable_speed_mps is not None
-            else os.environ.get(
-                "LINGTU_SLAM_MAX_REASONABLE_SPEED_MPS",
-                str(DEFAULT_MAX_REASONABLE_SPEED_MPS),
-            )
-        )
-        try:
-            self._max_reasonable_speed_mps = max(0.1, float(speed_limit))
-        except (TypeError, ValueError):
-            self._max_reasonable_speed_mps = DEFAULT_MAX_REASONABLE_SPEED_MPS
         self._status_snapshot_thread: threading.Thread | None = None
         self._lidar_scan_snapshot_thread: threading.Thread | None = None
         self._status_snapshot_stop = threading.Event()
@@ -132,22 +117,19 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         self._cloud_snapshot_mtime_ns: dict[str, int] = {}
         self._status_snapshot_schema = ""
         self._status_snapshot_stale = True
-        self._status_snapshot_diverged = False
         self._stale_status_published = False
         self._message_counts: Counter[str] = Counter()
         self._decode_errors: Counter[str] = Counter()
         self._last_message_ts = 0.0
-        self._last_status_ts = 0.0
+        self._last_status_monotonic = 0.0
         self._last_map_odom_tf: dict[str, Any] | None = None
         self._latest_observation_status: dict[str, Any] | None = None
         self._latest_registered_cloud: PointCloud2 | None = None
         self._last_observation_sequence = 0
         self._last_published_observation_epoch = 0
         self._last_published_observation_sequence = 0
-        self._last_observation_runtime_id = ""
-        self._last_observation_source_epoch: int | None = None
-        self._source_progress_runtime_id: str | None = None
-        self._source_progress_epoch: int | None = None
+        self._last_observation_runtime_id: str | None = None
+        self._source_epoch: int | None = None
         self._last_source_observation_sequence = 0
         self._last_source_observation_stamp_s = 0.0
         self._last_source_progress_monotonic = 0.0
@@ -182,9 +164,14 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         super().stop()
 
     def health(self) -> dict[str, Any]:
-        snapshot_age_s = time.time() - self._last_status_ts if self._last_status_ts else None
+        now = time.monotonic()
+        snapshot_age_s = (
+            max(0.0, now - self._last_status_monotonic)
+            if self._last_status_monotonic
+            else None
+        )
         source_data_age_s = (
-            time.monotonic() - self._last_source_progress_monotonic
+            max(0.0, now - self._last_source_progress_monotonic)
             if self._last_source_progress_monotonic
             else None
         )
@@ -200,11 +187,9 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "lidar_scan_snapshot_interval_s": self._lidar_scan_snapshot_interval_s,
             "status_snapshot_age_s": snapshot_age_s,
             "status_snapshot_stale": self._status_snapshot_stale,
-            "status_snapshot_diverged": self._status_snapshot_diverged,
             "source_data_age_s": source_data_age_s,
             "source_data_stale": self._source_data_stale,
-            "source_epoch": self._source_progress_epoch,
-            "max_reasonable_speed_mps": self._max_reasonable_speed_mps,
+            "source_epoch": self._source_epoch,
             "payload_contract": "status_and_cloud_snapshots",
             "cloud_payloads": "binary_pointcloud2_snapshot",
             "message_counts": dict(self._message_counts),
@@ -243,6 +228,8 @@ class CppSlamStatusAdapterModule(Module, layer=1):
 
     def _lidar_scan_snapshot_loop(self) -> None:
         while not self._status_snapshot_stop.wait(self._lidar_scan_snapshot_interval_s):
+            if not _port_has_subscribers(self.lidar_scan):
+                continue
             self._poll_one_cloud_snapshot(
                 "lidar_scan",
                 "lidar_scan.bin",
@@ -252,11 +239,12 @@ class CppSlamStatusAdapterModule(Module, layer=1):
     def _publish_status_snapshot(self, payload: Mapping[str, Any]) -> None:
         reported_state = str(payload.get("state") or "UNKNOWN").upper()
         stamp_s = _float(payload.get("stamp_s"), time.time())
-        source_data_age_s, source_boundary_reason = self._update_source_progress(payload)
+        source_data_age_s, source_boundary_reason, runtime_id, source_epoch = (
+            self._update_source_progress(payload)
+        )
         quality = _float(payload.get("localization_quality", payload.get("confidence")), 0.0)
         ltlio_velocity = payload.get("ltlio_velocity")
         ltlio_speed_mps: float | None = None
-        runaway_velocity = False
         if isinstance(ltlio_velocity, Mapping):
             components = (
                 _float(ltlio_velocity.get("x"), math.nan),
@@ -265,28 +253,22 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             )
             if all(math.isfinite(value) for value in components):
                 ltlio_speed_mps = math.sqrt(sum(value * value for value in components))
-                runaway_velocity = ltlio_speed_mps > self._max_reasonable_speed_mps
-            else:
-                runaway_velocity = True
         source_stalled = (
             self._source_data_stale
             and bool(payload.get("alive", False))
             and reported_state not in {"LOST", "FAILED", "DIVERGED"}
         )
-        state = reported_state
-        reason = str(payload.get("reason") or "")
+        state = "STALE" if source_stalled else reported_state
+        reason = "slam_runtime_source_stale" if source_stalled else str(payload.get("reason") or "")
         if source_stalled:
-            state = "STALE"
-            reason = "slam_runtime_source_stale"
-        if runaway_velocity:
-            state = "DIVERGED"
-            reason = "ltlio_velocity_out_of_bounds"
-        if runaway_velocity or source_stalled:
             quality = 0.0
-        alive = bool(payload.get("alive", False)) and state not in {"LOST", "FAILED", "DIVERGED", "STALE"}
-        reported_ltlio_velocity = dict(ltlio_velocity) if isinstance(ltlio_velocity, Mapping) else None
-        if source_stalled:
-            reported_ltlio_velocity = None
+        faulted = state in {"LOST", "FAILED", "DIVERGED", "STALE"}
+        alive = bool(payload.get("alive", False)) and not faulted
+        reported_ltlio_velocity = (
+            None
+            if source_stalled
+            else (dict(ltlio_velocity) if isinstance(ltlio_velocity, Mapping) else None)
+        )
         ltlio_degeneracy = _ltlio_degeneracy(payload.get("ltlio_degeneracy"))
         ltlio_lidar_update = payload.get("ltlio_lidar_update")
         reported_ltlio_lidar_update = (
@@ -295,11 +277,11 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             else None
         )
         status = {
-            "runtime_instance_id": str(payload.get("runtime_instance_id") or ""),
-            "source_epoch": _int(payload.get("source_epoch")),
+            "runtime_instance_id": runtime_id,
+            "source_epoch": 0 if source_epoch is None else source_epoch,
             "state": state,
             "reported_state": reported_state,
-            "confidence": 0.0 if runaway_velocity or source_stalled else _float(payload.get("confidence"), quality),
+            "confidence": 0.0 if source_stalled else _float(payload.get("confidence"), quality),
             "quality": quality,
             "backend": str(payload.get("backend") or "cpp_cyclone_slam"),
             "mode": str(payload.get("mode") or ""),
@@ -309,7 +291,7 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "reason": reason,
             "ts": stamp_s,
             "alive": alive,
-            "has_odom": bool(payload.get("has_odom", False)) and not (runaway_velocity or source_stalled),
+            "has_odom": bool(payload.get("has_odom", False)) and not faulted,
             "source_data_age_s": source_data_age_s,
             "source_data_stale": source_stalled,
             "ltlio_velocity": reported_ltlio_velocity,
@@ -319,7 +301,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
                 {"ltlio_degeneracy": ltlio_degeneracy}
             ),
             "ltlio_lidar_update": reported_ltlio_lidar_update,
-            "max_reasonable_speed_mps": self._max_reasonable_speed_mps,
             "status_target_hz": _float(payload.get("status_target_hz"), 0.0),
             "imu_input_hz": 0.0 if source_stalled else _float(payload.get("imu_input_hz"), 0.0),
             "lidar_input_hz": 0.0 if source_stalled else _float(payload.get("lidar_input_hz"), 0.0),
@@ -383,9 +364,13 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             ),
             "relocalization_refine_converged": bool(payload.get("relocalization_refine_converged", False)),
             "relocalization_refine_pos_cov_trace": _float(payload.get("relocalization_refine_pos_cov_trace"), -1.0),
-            "restart_recovery_supported": False,
-            "map_save_supported": True,
-            "map_save_source": "native_slam_dds_control",
+            "restart_recovery_supported": bool(
+                self._backend_capabilities["restart_recovery_supported"]
+            ),
+            "map_save_supported": bool(
+                self._backend_capabilities["map_save_supported"]
+            ),
+            "map_save_source": self._backend_capabilities["map_save_source"],
         }
         if ltlio_degeneracy is not None:
             status.update(
@@ -401,27 +386,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
                     "ieskf_converged": ltlio_degeneracy["converged"],
                 }
             )
-        runtime_id = str(status.get("runtime_instance_id") or "").strip()
-        source_epoch_present = payload.get("source_epoch") is not None
-        source_epoch = _int(payload.get("source_epoch")) if source_epoch_present else None
-        source_epoch_changed = (
-            source_epoch is not None
-            and self._last_observation_source_epoch is not None
-            and source_epoch != self._last_observation_source_epoch
-        )
-        source_reset = (
-            _source_reset_reason(payload)
-            and _int(payload.get("observation_sequence")) < self._last_observation_sequence
-        )
-        if (
-            (runtime_id and runtime_id != self._last_observation_runtime_id)
-            or source_epoch_changed
-            or source_reset
-        ):
-            self._last_observation_runtime_id = runtime_id
-            self._last_observation_sequence = 0
-        if source_epoch is not None:
-            self._last_observation_source_epoch = source_epoch
         invalidation: dict[str, Any] | None = None
         if source_boundary_reason is not None:
             invalidation = self._invalidate_map_odom_tf(
@@ -460,8 +424,7 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             if jump_event:
                 status["map_frame_jump_event"] = jump_event
 
-        self._status_snapshot_diverged = runaway_velocity
-        odom = None if runaway_velocity or source_stalled else _odometry_from_status_snapshot(payload)
+        odom = None if faulted else _odometry_from_status_snapshot(payload)
         if odom is not None:
             self.odometry.publish(odom)
             self._record_message(TOPICS.odometry)
@@ -477,13 +440,13 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         if isinstance(status.get("map_frame_jump_event"), dict):
             self.map_frame_jump_event.publish(dict(status["map_frame_jump_event"]))
         self.scene_mode.publish(str(status["scene_mode"]))
-        if runaway_velocity or source_stalled:
+        if faulted:
             self._latest_observation_status = None
             self._latest_registered_cloud = None
         else:
             self._latest_observation_status = dict(payload)
             self._publish_map_observation_if_ready()
-        self._last_status_ts = time.time()
+        self._last_status_monotonic = time.monotonic()
         self._record_message(TOPICS.localization_health)
         self._status_snapshot_stale = False
         self._stale_status_published = False
@@ -491,7 +454,7 @@ class CppSlamStatusAdapterModule(Module, layer=1):
     def _update_source_progress(
         self,
         payload: Mapping[str, Any],
-    ) -> tuple[float, str | None]:
+    ) -> tuple[float, str | None, str, int | None]:
         runtime_id = str(payload.get("runtime_instance_id") or "").strip()
         source_epoch_present = payload.get("source_epoch") is not None
         source_epoch = _int(payload.get("source_epoch")) if source_epoch_present else None
@@ -505,12 +468,12 @@ class CppSlamStatusAdapterModule(Module, layer=1):
                 observation_stamp_s = _float(payload.get("stamp_s"), 0.0)
 
         now = time.monotonic()
-        first_snapshot = self._source_progress_runtime_id is None
-        runtime_changed = not first_snapshot and runtime_id != self._source_progress_runtime_id
+        first_snapshot = self._last_observation_runtime_id is None
+        runtime_changed = not first_snapshot and runtime_id != self._last_observation_runtime_id
         source_epoch_changed = (
             source_epoch is not None
-            and self._source_progress_epoch is not None
-            and source_epoch != self._source_progress_epoch
+            and self._source_epoch is not None
+            and source_epoch != self._source_epoch
         )
         source_timestamp_rollback = (
             observation_stamp_s > 0.0
@@ -532,6 +495,16 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         elif explicit_source_reset:
             source_boundary_reason = "source_reset"
         source_boundary_changed = source_boundary_reason is not None
+
+        if runtime_changed:
+            self._last_observation_sequence = 0
+            self._last_published_observation_epoch = 0
+            self._last_published_observation_sequence = 0
+        elif source_epoch_changed or explicit_source_reset:
+            self._last_observation_sequence = 0
+            if explicit_source_reset:
+                self._last_published_observation_sequence = 0
+
         has_source_marker = sequence > 0 or observation_stamp_s > 0.0
         marker_changed = (
             sequence != self._last_source_observation_sequence
@@ -543,15 +516,15 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             or observation_stamp_s > self._last_source_observation_stamp_s + 1e-6
             or (source_boundary_changed and has_source_marker and marker_changed)
         )
-        self._source_progress_runtime_id = runtime_id
+        self._last_observation_runtime_id = runtime_id
         if source_epoch is not None:
-            self._source_progress_epoch = source_epoch
+            self._source_epoch = source_epoch
         if progressed:
             self._last_source_observation_sequence = sequence
             self._last_source_observation_stamp_s = observation_stamp_s
             self._last_source_progress_monotonic = now
             self._source_data_stale = False
-            return 0.0, source_boundary_reason
+            return 0.0, source_boundary_reason, runtime_id, source_epoch
 
         if source_boundary_changed:
             self._last_source_observation_sequence = sequence
@@ -559,7 +532,7 @@ class CppSlamStatusAdapterModule(Module, layer=1):
 
         age_s = max(0.0, now - self._last_source_progress_monotonic)
         self._source_data_stale = age_s > self._status_snapshot_stale_after_s
-        return age_s, source_boundary_reason
+        return age_s, source_boundary_reason, runtime_id, source_epoch
 
     def _invalidate_map_odom_tf(
         self,
@@ -641,17 +614,20 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         return event
 
     def _poll_cloud_snapshots(self) -> None:
-        for attr_name, filename, topic in (
-            ("registered_cloud", "registered_cloud.bin", TOPICS.registered_cloud),
-            ("map_cloud_frame", "map_cloud.bin", TOPICS.map_cloud),
-            ("saved_map", "saved_map_cloud.bin", TOPICS.saved_map_cloud),
+        if _port_has_subscribers(self.registered_cloud) or _port_has_subscribers(
+            self.map_observation
         ):
-            if self._status_snapshot_diverged and attr_name in {
+            self._poll_one_cloud_snapshot(
                 "registered_cloud",
+                "registered_cloud.bin",
+                TOPICS.registered_cloud,
+            )
+        if _port_has_subscribers(self.map_cloud_frame):
+            self._poll_one_cloud_snapshot(
                 "map_cloud_frame",
-            }:
-                continue
-            self._poll_one_cloud_snapshot(attr_name, filename, topic)
+                "map_cloud.bin",
+                TOPICS.map_cloud,
+            )
 
     def _poll_one_cloud_snapshot(
         self,
@@ -779,9 +755,9 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         self._last_observation_sequence = sequence
 
     def _publish_stale_if_needed(self) -> None:
-        if not self._last_status_ts:
+        if not self._last_status_monotonic:
             return
-        age_s = time.time() - self._last_status_ts
+        age_s = max(0.0, time.monotonic() - self._last_status_monotonic)
         if age_s <= self._status_snapshot_stale_after_s or self._stale_status_published:
             return
         self._status_snapshot_stale = True

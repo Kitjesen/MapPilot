@@ -81,14 +81,17 @@ class AnchorFactor final : public gtsam::NoiseModelFactorN<State> {
 }
 
 GraphSolution optimize_gravity_graph(const std::vector<Keyframe>& keyframes,
+                                     const std::vector<Keyframe>& gravity_reference,
                                      const OptimizeOptions& options) {
   GraphSolution result;
   try {
     std::vector<State> states;
     std::vector<gtsam::Rot3> references;
+    states.reserve(keyframes.size());
+    references.reserve(keyframes.size());
     for (std::size_t i = 0; i < keyframes.size(); ++i) {
       const auto& estimate = keyframes[i].pose;
-      const auto& reference = options.gravity_reference[i].pose;
+      const auto& reference = gravity_reference[i].pose;
       State state;
       state << pose_rpy(estimate)[2] - pose_rpy(reference)[2], estimate.x, estimate.y, estimate.z;
       states.push_back(state);
@@ -134,8 +137,6 @@ GraphSolution optimize_gravity_graph(const std::vector<Keyframe>& keyframes,
     gtsam::LevenbergMarquardtOptimizer optimizer(graph, initial, parameters);
     const auto solved = optimizer.optimize();
     auto& report = result.report;
-    report.struct_size = sizeof(report);
-    report.version = LT_POSE_GRAPH_OPT_REPORT_VERSION;
     report.iterations = optimizer.iterations();
     report.initial_cost = graph.error(initial);
     report.final_cost = graph.error(solved);

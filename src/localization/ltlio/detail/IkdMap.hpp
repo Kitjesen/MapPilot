@@ -40,11 +40,6 @@ public:
     using KDTreeType = KD_TREE<PointType>;
     using KDPointVector = typename KDTreeType::PointVector;
 
-    struct NeighborCacheEntry {
-        KDPointVector points;
-        std::vector<float> distance_sq;
-    };
-
     struct PlaneBatch {
         std::vector<ProbabilityPlane> planes;
         std::vector<std::vector<std::size_t>> candidate_indices;
@@ -61,8 +56,6 @@ public:
         double local_map_detect_range = 200.0;
         double local_map_move_threshold = 1.5;
         double local_map_move_scale = 0.9;
-        double cache_quantization_scale = 100.0;
-        int cache_key_axis_bits = 21;
         std::size_t max_map_points = 0;
     };
 
@@ -106,27 +99,25 @@ public:
             return;
         }
 
-        KDPointVector points;
-        points.reserve(cloud->points.size());
-        for (const auto& p : cloud->points) {
-            points.push_back(p);
-        }
+        const auto& cloud_points = cloud->points;
 
         // 首次插入需要 Build，后续帧才使用 Add_Points 增量更新
         if (tree_ptr_->Root_Node == nullptr) {
-            for (std::size_t i = 0; i < points.size(); ++i)
-                point_covariances_.emplace(pointKey(points[i]), point_covariances[i]);
-            tree_ptr_->Build(points);
+            KDPointVector initial_points(cloud_points.begin(), cloud_points.end());
+            for (std::size_t i = 0; i < initial_points.size(); ++i)
+                point_covariances_.emplace(pointKey(initial_points[i]), point_covariances[i]);
+            tree_ptr_->Build(std::move(initial_points));
             enforcePointLimit();
             compactCovarianceStorage();
             return;
         }
 
-        KDPointVector points_need_downsample;
-        KDPointVector points_no_need_downsample;
-        std::vector<std::size_t> submitted_indices;
-        points_need_downsample.reserve(points.size());
-        points_no_need_downsample.reserve(points.size());
+        points_need_downsample_.clear();
+        points_no_need_downsample_.clear();
+        submitted_indices_.clear();
+        points_need_downsample_.reserve(cloud_points.size());
+        points_no_need_downsample_.reserve(cloud_points.size());
+        submitted_indices_.reserve(cloud_points.size());
 
         const int kNumMatchPoints = std::max(1, config_.knn);
         const double filter_size_map_min =
@@ -134,60 +125,64 @@ public:
         const double half_filter = config_.voxel_half_extent_ratio * filter_size_map_min;
         constexpr float kMinInsertDistanceSq = 0.02f * 0.02f; // 2cm
 
-        for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
-            const auto& world_point = points[point_index];
-            const NeighborCacheEntry& near = nearest(world_point, kNumMatchPoints);
-            const auto& points_near = near.points;
-            const auto& distance_sq = near.distance_sq;
+        {
+            // Hold one shared reader lease across the filtering pass; release before Add_Points.
+            typename KDTreeType::SearchGuard search_guard(*tree_ptr_);
+            for (std::size_t point_index = 0; point_index < cloud_points.size(); ++point_index) {
+                const auto& world_point = cloud_points[point_index];
+                tree_ptr_->Nearest_Search_Guarded(
+                        world_point, kNumMatchPoints, nearest_scratch_points_, nearest_scratch_dist_sq_);
+                const auto& points_near = nearest_scratch_points_;
+                const auto& distance_sq = nearest_scratch_dist_sq_;
 
-            if (!points_near.empty()) {
-                // 如果当前点离最近邻过近（<=2cm），则不再添加该点
-                if (!distance_sq.empty() && distance_sq[0] <= kMinInsertDistanceSq) {
-                    continue;
-                }
-
-                bool need_add = true;
-                const PointType mid_point = voxelCenter(world_point, filter_size_map_min, half_filter);
-                const float dist = dist2(world_point, mid_point);
-                if (std::fabs(points_near[0].x - mid_point.x) > half_filter &&
-                    std::fabs(points_near[0].y - mid_point.y) > half_filter &&
-                    std::fabs(points_near[0].z - mid_point.z) > half_filter) {
-                    points_no_need_downsample.push_back(world_point);
-                    submitted_indices.push_back(point_index);
-                    continue;
-                }
-
-                // 判断当前点的 NUM_MATCH_POINTS 个邻近点与包围盒中心的关系
-                for (int idx = 0; idx < kNumMatchPoints; ++idx) {
-                    if (static_cast<int>(points_near.size()) < kNumMatchPoints) {
-                        break; // 邻近点不足时直接保留 need_add=true
+                if (!points_near.empty()) {
+                    // 如果当前点离最近邻过近（<=2cm），则不再添加该点
+                    if (!distance_sq.empty() && distance_sq[0] <= kMinInsertDistanceSq) {
+                        continue;
                     }
-                    if (dist2(points_near[static_cast<size_t>(idx)], mid_point) < dist) {
-                        need_add = false;
-                        break;
+
+                    bool need_add = true;
+                    const PointType mid_point = voxelCenter(world_point, filter_size_map_min, half_filter);
+                    const float dist = dist2(world_point, mid_point);
+                    if (std::fabs(points_near[0].x - mid_point.x) > half_filter &&
+                        std::fabs(points_near[0].y - mid_point.y) > half_filter &&
+                        std::fabs(points_near[0].z - mid_point.z) > half_filter) {
+                        points_no_need_downsample_.push_back(world_point);
+                        submitted_indices_.push_back(point_index);
+                        continue;
                     }
+
+                    // 判断当前点的 NUM_MATCH_POINTS 个邻近点与包围盒中心的关系
+                    for (int idx = 0; idx < kNumMatchPoints; ++idx) {
+                        if (static_cast<int>(points_near.size()) < kNumMatchPoints) {
+                            break; // 邻近点不足时直接保留 need_add=true
+                        }
+                        if (dist2(points_near[static_cast<size_t>(idx)], mid_point) < dist) {
+                            need_add = false;
+                            break;
+                        }
+                    }
+                    if (need_add) {
+                        points_need_downsample_.push_back(world_point);
+                        submitted_indices_.push_back(point_index);
+                    }
+                } else {
+                    // 如果周围没有点，则加入到需要降采样集合
+                    points_need_downsample_.push_back(world_point);
+                    submitted_indices_.push_back(point_index);
                 }
-                if (need_add) {
-                    points_need_downsample.push_back(world_point);
-                    submitted_indices.push_back(point_index);
-                }
-            } else {
-                // 如果周围没有点，则加入到需要降采样集合
-                points_need_downsample.push_back(world_point);
-                submitted_indices.push_back(point_index);
             }
         }
 
-        tree_ptr_->Add_Points(points_need_downsample, true);
-        tree_ptr_->Add_Points(points_no_need_downsample, false);
+        tree_ptr_->Add_Points(points_need_downsample_, true);
+        tree_ptr_->Add_Points(points_no_need_downsample_, false);
         // Existing identical points are excluded by the insertion distance
         // gate. Assign only submitted points, so a previously deleted coordinate
         // reused by a new measurement receives that measurement's covariance.
-        for (const std::size_t i : submitted_indices)
-            point_covariances_.insert_or_assign(pointKey(points[i]), point_covariances[i]);
-        for (const auto& point : points_need_downsample) dirtyDownsampleRoots(point);
-        for (const auto& point : points_no_need_downsample) dirtyRoot(point);
-        nearest_cache_.clear(); // 地图已更新，旧近邻结果失效
+        for (const std::size_t i : submitted_indices_)
+            point_covariances_.insert_or_assign(pointKey(cloud_points[i]), point_covariances[i]);
+        for (const auto& point : points_need_downsample_) dirtyDownsampleRoots(point);
+        for (const auto& point : points_no_need_downsample_) dirtyRoot(point);
         enforcePointLimit();
         compactCovarianceStorage();
     }
@@ -263,8 +258,6 @@ public:
             RootKey key;
             CachedRoot* cached;
             bool empty;
-            std::vector<ProbabilityPlane> planes;
-            std::vector<HybridPointBucket> point_buckets;
         };
         std::vector<RootWork> work;
         std::unordered_map<RootKey, std::size_t, RootKeyHash> prepared;
@@ -281,7 +274,7 @@ public:
             }
             for (const auto& key : roots) {
                 const auto entry = prepared.emplace(key, work.size());
-                if (entry.second) work.push_back(RootWork{key, nullptr, false, {}, {}});
+                if (entry.second) work.push_back(RootWork{key, nullptr, false});
                 point_roots[i].push_back(entry.first->second);
             }
         }
@@ -290,47 +283,49 @@ public:
         plane_roots_.reserve(plane_roots_.size() + work.size());
         for (auto& item : work) item.cached = &plane_roots_.try_emplace(item.key).first->second;
         const auto work_count = static_cast<std::ptrdiff_t>(work.size());
+        {
+            typename KDTreeType::SearchGuard search_guard(*tree_ptr_);
 #ifdef MP_EN
-        #pragma omp parallel for schedule(guided, 1) num_threads(MP_PROC_NUM)
+            #pragma omp parallel for schedule(guided, 1) num_threads(MP_PROC_NUM)
 #endif
-        for (std::ptrdiff_t i = 0; i < work_count; ++i) {
-            auto& item = work[i];
-            auto& cached = *item.cached;
-            if (cached.dirty || cached.max_rmse != max_rmse ||
-                (include_point_candidates && !cached.point_candidates_ready)) {
-                KDPointVector retained;
-                tree_ptr_->Box_Search(rootBox(item.key), retained);
-                if (retained.empty()) {
-                    item.empty = true;
-                    continue;
+            for (std::ptrdiff_t i = 0; i < work_count; ++i) {
+                auto& item = work[i];
+                auto& cached = *item.cached;
+                if (cached.dirty || cached.max_rmse != max_rmse ||
+                    (include_point_candidates && !cached.point_candidates_ready)) {
+                    KDPointVector retained;
+                    tree_ptr_->Box_Search_Guarded(rootBox(item.key), retained);
+                    if (retained.empty()) {
+                        item.empty = true;
+                        continue;
+                    }
+                    refreshPlaneNode(cached.node, retained, rootBox(item.key), 0, max_rmse,
+                                     include_point_candidates);
+                    cached.dirty = false;
+                    cached.max_rmse = max_rmse;
+                    cached.point_candidates_ready = include_point_candidates;
                 }
-                refreshPlaneNode(cached.node, retained, rootBox(item.key), 0, max_rmse,
-                                 include_point_candidates);
-                cached.dirty = false;
-                cached.max_rmse = max_rmse;
-                cached.point_candidates_ready = include_point_candidates;
             }
-            collectPlanes(cached.node, item.planes);
-            if (include_point_candidates) collectPointBuckets(cached.node, item.point_buckets);
         }
 
-        std::size_t plane_count = 0;
-        for (const auto& item : work) plane_count += item.planes.size();
-        batch.planes.reserve(plane_count);
+        // Collect directly into batch storage once instead of copying through per-root vectors.
+        batch.planes.reserve(work.size());
         std::vector<std::pair<std::size_t, std::size_t>> ranges(work.size());
         std::vector<std::pair<std::size_t, std::size_t>> point_ranges(work.size());
         for (std::size_t i = 0; i < work.size(); ++i) {
             const auto& item = work[i];
-            if (item.empty) plane_roots_.erase(item.key);
             const std::size_t first = batch.planes.size();
-            batch.planes.insert(batch.planes.end(), item.planes.begin(), item.planes.end());
-            ranges[i] = std::make_pair(first, batch.planes.size());
-            if (include_point_candidates) {
-                const std::size_t first_point = batch.point_buckets.size();
-                batch.point_buckets.insert(batch.point_buckets.end(),
-                    item.point_buckets.begin(), item.point_buckets.end());
-                point_ranges[i] = std::make_pair(first_point, batch.point_buckets.size());
+            const std::size_t first_point = batch.point_buckets.size();
+            if (item.empty) {
+                plane_roots_.erase(item.key);
+            } else {
+                collectPlanes(item.cached->node, batch.planes);
+                if (include_point_candidates)
+                    collectPointBuckets(item.cached->node, batch.point_buckets);
             }
+            ranges[i] = std::make_pair(first, batch.planes.size());
+            if (include_point_candidates)
+                point_ranges[i] = std::make_pair(first_point, batch.point_buckets.size());
         }
         // Snapshot values own their lifetime; original candidate order sets ties.
         for (std::size_t i = 0; i < queries.size(); ++i) {
@@ -354,7 +349,6 @@ public:
         tree_ptr_->Build(empty_points);
         point_covariances_.clear();
         plane_roots_.clear();
-        nearest_cache_.clear();
         localmap_initialized_ = false;
         local_map_points_ = BoxPointType{};
     }
@@ -432,7 +426,6 @@ public:
                 else ++it;
             }
             purgeEmptyPlaneRoots();
-            nearest_cache_.clear(); // 地图已更新，旧近邻结果失效
         }
     }
 
@@ -726,19 +719,6 @@ private:
             dirtyRoot(point);
         }
         purgeEmptyPlaneRoots();
-        nearest_cache_.clear();
-    }
-
-    const NeighborCacheEntry& nearest(const PointType& point, int k) const {
-        const std::uint64_t cache_key = key(point);
-        const auto it = nearest_cache_.find(cache_key);
-        if (it != nearest_cache_.end() && static_cast<int>(it->second.points.size()) >= k) {
-            return it->second;
-        }
-
-        auto& out = nearest_cache_[cache_key];
-        tree_ptr_->Nearest_Search(point, k, out.points, out.distance_sq);
-        return out;
     }
 
     static PointType voxelCenter(const PointType& point, double size, double half) {
@@ -747,22 +727,6 @@ private:
         center.y = static_cast<float>(std::floor(point.y / size) * size + half);
         center.z = static_cast<float>(std::floor(point.z / size) * size + half);
         return center;
-    }
-
-    std::uint64_t key(const PointType& p) const {
-        const int axis_bits = std::max(1, std::min(21, config_.cache_key_axis_bits));
-        const std::uint64_t axis_mask = (1ULL << axis_bits) - 1ULL;
-        const int shift_y = axis_bits;
-        const int shift_x = axis_bits * 2;
-
-        const double q = (config_.cache_quantization_scale > 0.0) ? config_.cache_quantization_scale : 100.0;
-        const int64_t xi = static_cast<int64_t>(std::llround(static_cast<double>(p.x) * q));
-        const int64_t yi = static_cast<int64_t>(std::llround(static_cast<double>(p.y) * q));
-        const int64_t zi = static_cast<int64_t>(std::llround(static_cast<double>(p.z) * q));
-        const std::uint64_t ux = static_cast<std::uint64_t>(xi) & axis_mask;
-        const std::uint64_t uy = static_cast<std::uint64_t>(yi) & axis_mask;
-        const std::uint64_t uz = static_cast<std::uint64_t>(zi) & axis_mask;
-        return (ux << shift_x) | (uy << shift_y) | uz;
     }
 
     static float dist2(const PointType& p1, const PointType& p2) {
@@ -783,7 +747,11 @@ private:
     double det_range_;
     double mov_threshold_;
     Eigen::Vector3d current_position_ = Eigen::Vector3d::Zero();
-    mutable std::unordered_map<std::uint64_t, NeighborCacheEntry> nearest_cache_;
+    KDPointVector points_need_downsample_;
+    KDPointVector points_no_need_downsample_;
+    std::vector<std::size_t> submitted_indices_;
+    KDPointVector nearest_scratch_points_;
+    std::vector<float> nearest_scratch_dist_sq_;
     CovarianceStorage point_covariances_;
 };
 

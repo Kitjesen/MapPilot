@@ -20,25 +20,23 @@ void ElevatorProcess::processDoorDetector(const PointCloudXYZI& cloud,
     if (!ctx_.elevator_enable || !ctx_.elevator_door_detector_enable) return;
     if (!lidar_process_active) return;
 
-    if (!door_first_packet_received_) {
-        door_start_bag_time_ = timestamp;
-        door_first_packet_received_ = true;
-
-    }
-
-    std::vector<double> distances;
-    distances.reserve(cloud.points.size());
+    door_distances_sq_.clear();
+    door_distances_sq_.reserve(cloud.points.size());
     for (const auto& p : cloud.points) {
         if (p.x == 0.0f && p.y == 0.0f && p.z == 0.0f) continue;
-        distances.push_back(std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z));
+        door_distances_sq_.push_back(static_cast<double>(p.x) * p.x +
+                                     static_cast<double>(p.y) * p.y +
+                                     static_cast<double>(p.z) * p.z);
     }
-    if (distances.empty()) return;
+    if (door_distances_sq_.empty()) return;
 
-    std::sort(distances.begin(), distances.end());
-    int index = static_cast<int>(distances.size() * (1.0 - ctx_.elevator_door_filter_percent));
+    int index = static_cast<int>(door_distances_sq_.size() * (1.0 - ctx_.elevator_door_filter_percent));
     if (index < 0) index = 0;
-    if (index >= static_cast<int>(distances.size())) index = static_cast<int>(distances.size()) - 1;
-    const double filtered_max_d = distances[static_cast<size_t>(index)];
+    if (index >= static_cast<int>(door_distances_sq_.size()))
+        index = static_cast<int>(door_distances_sq_.size()) - 1;
+    const auto nth = door_distances_sq_.begin() + index;
+    std::nth_element(door_distances_sq_.begin(), nth, door_distances_sq_.end());
+    const double filtered_max_d = std::sqrt(*nth);
     door_last_filtered_max_distance_ = filtered_max_d;
 
     // Door entry is a temporal decision.  A duplicated or out-of-order cloud
@@ -50,8 +48,6 @@ void ElevatorProcess::processDoorDetector(const PointCloudXYZI& cloud,
     last_door_timestamp_ = timestamp;
 
     const bool door_closed_like = filtered_max_d > 0.1 && filtered_max_d < ctx_.elevator_door_dist_threshold;
-
-    door_low_distance_active_ = door_closed_like;
 
     if (!state.in_elevator && !ctx_.ELEVATOR_TRIGGER) {
         if ((timestamp - door_last_enter_trigger_time_) < ctx_.elevator_door_cooldown_time) return;
@@ -70,7 +66,6 @@ void ElevatorProcess::processDoorDetector(const PointCloudXYZI& cloud,
                 ctx_.ELEVATOR_TRIGGER = true;
                 door_closed_triggered_ = true;
                 door_last_enter_trigger_time_ = timestamp;
-
             }
         } else {
             door_low_dist_start_time_ = -1.0;
@@ -79,20 +74,10 @@ void ElevatorProcess::processDoorDetector(const PointCloudXYZI& cloud,
     }
 }
 
-double ElevatorProcess::doorCooldownRemaining(double timestamp) const
-{
-    double remaining = 0.0;
-    if (std::isfinite(door_last_enter_trigger_time_)) {
-        remaining = std::max(remaining, ctx_.elevator_door_cooldown_time - (timestamp - door_last_enter_trigger_time_));
-    }
-    return std::max(0.0, remaining);
-}
-
 /* ============================== 进入/退出模式 ============================== */
 
-void ElevatorProcess::ElevatorModeEnter(State& S, const Eigen::Vector3d& acc_b)
+void ElevatorProcess::ElevatorModeEnter(State& S, const Eigen::Vector3d&)
 {
-    (void)acc_b;
     // Manual and automatic entry consume the same closed-door episode.
     // A fresh open observation after exit must re-arm automatic entry.
     door_closed_triggered_ = true;
@@ -142,37 +127,6 @@ void ElevatorProcess::ElevatorModeExit(State& S)
     S.P(StateIndex::AZ, StateIndex::AZ) = 1e-2;
 
     S.P = 0.5 * (S.P + S.P.transpose()); // 可选
-}
-
-/* ============================== 1D 传播与绑定 ============================== */
-/**
- * @brief 在电梯模式下进行电梯状态的传播，并填充到协方差子块中
- * @param S 状态
- * @param dt 时间步长
- */
-void ElevatorProcess::stepProcess(State& S, double dt)
-{
-    if (!S.in_elevator || dt <= 0) return;
-    S.z  += S.vz * dt + 0.5 * S.az * dt * dt;
-    S.vz += S.az * dt;
-    Eigen::Matrix3d Phi, Qe;
-    Phi << 1, dt, 0.5*dt*dt,
-           0,  1, dt,
-           0,  0, 1;
-
-    const double dt2 = dt*dt, dt3 = dt2*dt, dt4 = dt3*dt, dt5 = dt4*dt;
-    Qe << dt5/20.0, dt4/8.0, dt3/6.0,
-          dt4/8.0,  dt3/3.0, dt2/2.0,
-          dt3/6.0,  dt2/2.0, dt;
-    Qe *= kJerkNoise;
-    auto P_EE = S.P.block<3,3>(StateIndex::Z, StateIndex::Z);
-    P_EE = Phi * P_EE * Phi.transpose() + Qe;
-    S.P.block<3,3>(StateIndex::Z, StateIndex::Z) = P_EE;
-    constexpr int N_INS = StateIndex::Z;            // 主块维度（Z 之前）
-    Eigen::Matrix<double, N_INS, 3> P_IE = S.P.block<N_INS,3>(0, StateIndex::Z);
-    S.P.block<N_INS,3>(0, StateIndex::Z) = P_IE * Phi.transpose();
-    S.P.block<3, N_INS>(StateIndex::Z, 0) = (P_IE * Phi.transpose()).transpose();
-    S.P = 0.5 * (S.P + S.P.transpose());
 }
 
 /**

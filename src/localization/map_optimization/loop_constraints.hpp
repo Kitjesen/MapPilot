@@ -4,8 +4,6 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
-#include <map>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -97,8 +95,6 @@ struct LoopConstraintOptions {
   double min_planar_inlier_ratio = 0.30;
   double min_point_to_plane_eigenvalue = 0.01;
   double max_point_to_plane_condition = 100.0;
-  // Retained as a diagnostic-only legacy point-to-point condition gate.
-  double max_hessian_condition = 1.0e6;
   double max_correction_xy_m = 3.0;
   double max_correction_z_m = 2.0;
   double max_correction_yaw_rad = 0.70;
@@ -128,7 +124,6 @@ struct LoopCandidateDiagnostic {
   double rmse_m = -1.0;
   double p50_m = -1.0;
   double p95_m = -1.0;
-  double hessian_condition = -1.0;
   std::size_t planar_inliers = 0;
   double planar_inlier_ratio = 0.0;
   std::array<double, 4> point_to_plane_eigenvalues{};
@@ -150,10 +145,7 @@ struct LoopConstraintReport {
   std::string information_convention =
       "body_right_tangent=[omega,upsilon];information_upper=row_major_6x6;"
       "forward_signed_point_to_plane_only";
-  std::string options_fingerprint;
   LoopConstraintOptions options;
-  std::string poses_fingerprint;
-  std::string patches_fingerprint;
   std::size_t pose_count = 0;
   std::size_t patch_count = 0;
   std::size_t candidate_count = 0;
@@ -182,18 +174,8 @@ struct SequentialConstraintResult {
 };
 
 // The caller owns an immutable, body-local cloud for each keyframe during a
-// verification call. Online and saved-map paths use the same geometric gates.
+// verification call.
 using PatchCloudSource = std::function<std::vector<Point>(std::size_t)>;
-
-// Append-only keyframes and fixed options for one mapping epoch. Only complete
-// submaps are cached; callers reset this object together with their keyframes.
-struct CachedLoopVerification {
-  std::optional<GeometricConstraint> measurement;
-  Pose correction;
-  LoopCandidateDiagnostic diagnostic;
-};
-using LoopVerificationCache =
-    std::map<std::pair<std::size_t, std::size_t>, CachedLoopVerification>;
 
 std::vector<Point> sample_mapping_cloud(const std::vector<Point> &cloud,
                                       double voxel_size_m, std::size_t max_points);
@@ -204,8 +186,7 @@ SequentialConstraintResult generate_sequential_constraint(
 
 LoopConstraintResult generate_loop_constraints(
     const PatchCloudSource &cloud_at, const std::vector<Keyframe> &keyframes,
-    const LoopConstraintOptions &options = {}, std::size_t first_to_index = 0,
-    LoopVerificationCache *cache = nullptr);
+    const LoopConstraintOptions &options = {});
 
 SequentialConstraintResult generate_sequential_constraint(
     const Map &map, const std::vector<Keyframe> &keyframes, std::size_t from_index,

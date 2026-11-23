@@ -53,7 +53,6 @@ struct SlamConfig {
   std::string map_frame = "map";
   std::string odom_frame = lingtu::settings::slam::slam::world_frame;
   std::string body_frame = lingtu::settings::slam::slam::body_frame;
-  bool publish_state_estimation_at_scan = false;
 };
 
 struct Pose3d {
@@ -234,6 +233,7 @@ struct SlamOutputs {
   bool map_frame_jump = false;
   std::uint64_t map_frame_jump_sequence = 0U;
   bool relocalization_supported = false;
+  bool global_relocalization_supported = false;
   bool saved_map_relocalization_supported = false;
   std::string relocalization_state = "unsupported";
   std::string last_relocalization_message;
@@ -346,6 +346,7 @@ class ISlamBackend {
   }
   virtual std::optional<Status> pollRelocalizeAsync() { return std::nullopt; }
   virtual bool relocalizeAsyncInFlight() const { return false; }
+  virtual void cancelRelocalizeAsync() {}
 
   virtual Status tick() = 0;
   // Prepare the SLAM point-cloud snapshot. mapd commits the product map bundle.

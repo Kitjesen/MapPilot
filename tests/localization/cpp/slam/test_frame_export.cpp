@@ -42,12 +42,23 @@ void checkMapObservationHealth(SlamOutputs out, const Pose3d& mount, bool stale)
 
 int main(int argc, char** argv) {
   SlamOutputs out;
+  for (int rejected = 0; rejected < 3; ++rejected) {
+    assert(mapTrackingSearch(out, true, rejected) == RelocalizationSearch::Automatic);
+  }
+  assert(!mapTrackingSearch(out, false, 0));
+  assert(!mapTrackingSearch(out, false, 3));
+  out.global_relocalization_supported = true;
+  assert(mapTrackingSearch(out, true, 2) == RelocalizationSearch::Automatic);
+  assert(mapTrackingSearch(out, false, 3) == RelocalizationSearch::Global);
+  assert(mapTrackingSearch(out, false, 0) == RelocalizationSearch::Global);
+  out.global_relocalization_supported = false;
   out.stamp_s = 123;
   out.source_epoch = 1;
   out.observation_sequence = 1;
   out.odometry_odom_body = Pose3d{2, 1, 0.5};
   out.state_estimation_at_scan = *out.odometry_odom_body;
   out.map_odom_tf = Transform3d{"map", "odom", {10, -2, 3, 0, 0, std::sqrt(0.5), std::sqrt(0.5)}};
+  assert(mapTrackingSearch(out, false, 0) == RelocalizationSearch::Automatic);
   out.odometry_twist_body = lingtu::slam::BodyTwist{0.5, 0.1, 0.2, 0.3, 0.4, 0.7};
   auto cloud = std::make_shared<Cloud>();
   cloud->stamp_s = out.stamp_s;

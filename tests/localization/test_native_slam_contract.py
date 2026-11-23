@@ -750,7 +750,7 @@ def test_native_slam_product_binary_names_hide_transport_details() -> None:
         Path("scripts/deploy/package_native_release.sh"),
         Path("scripts/deploy/thunder/run_slam_dds.sh"),
         Path("scripts/deploy/thunder/lt-slam.service"),
-        Path("src/runtime/service_catalogs/real.py"),
+        Path("src/lingtu/real/service_catalog.py"),
         Path("config/acceptance/mujoco/navigation.json"),
         Path("config/acceptance/mujoco/teleop_avoid.json"),
     )
@@ -799,8 +799,6 @@ def test_slam_relocalization_has_typed_dds_request_reply_contract() -> None:
     assert "--track-against-map-period-s" in cyclone_runtime
     assert "registered_cloud_stale" in cyclone_runtime
     assert "backend->startRelocalizeAsync(" in cyclone_runtime
-    assert "track_against_map_failures >= kTrackAgainstMapDegradedFailureCount" in cyclone_runtime
-    assert "? RelocalizationSearch::Global" in cyclone_runtime
     assert "backend->pollRelocalizeAsync()" in cyclone_runtime
     assert "backend->relocalize(track_against_map_seed)" not in cyclone_runtime
 
@@ -855,10 +853,6 @@ def test_slam_global_fallback_preserves_search_intent_and_commit_gates() -> None
     assert 'action == "global_relocalize"' in manual
     assert "RelocalizationSearch::Global" in manual
     assert "backend->relocalize(" not in runtime
-    periodic = runtime.split("backend->startRelocalizeAsync(", 1)[1].split(";", 1)[0]
-    assert "track_against_map_failures >= kTrackAgainstMapDegradedFailureCount" in periodic
-    assert "RelocalizationSearch::Global" in periodic
-    assert "RelocalizationSearch::Automatic" in periodic
 
     for method, following in (
         ("Status relocalize(", "Status startRelocalizeAsync("),

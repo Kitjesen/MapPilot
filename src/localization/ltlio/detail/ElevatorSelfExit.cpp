@@ -1,8 +1,5 @@
 
 #include "ElevatorSelfExit.h"
-#include "ElevatorProcess.h"
-#include "ESEKF.h"
-#include "IMUProcess.h"
 namespace lingtu::ltlio::detail {
 /*
  * Copyright (c) 2026 xiaofan
@@ -61,7 +58,6 @@ ElevatorSelfExit::ProcessResult ElevatorSelfExit::process(const ImuFrame& frame,
 
     if (!frame.in_elevator) {
         ele_state_ = IDLE;
-        stable_tick_ = 0;
         low_var_hold_s_ = 0.0;
         stop_check_lidar_zupt_count_ = 0;
         stop_check_confirmed_ = false;
@@ -111,7 +107,6 @@ ElevatorSelfExit::ProcessResult ElevatorSelfExit::process(const ImuFrame& frame,
     if (!variance_window_was_full && ele_state_ != IDLE &&
         current_stdDev < kStdLow && waiting_like) {
         ele_state_ = STOP_CHECK;
-        stable_tick_ = 0;
         low_var_hold_s_ = 0.0;
         stop_check_lidar_zupt_count_ = 0;
         stop_check_confirmed_ = false;
@@ -121,38 +116,32 @@ ElevatorSelfExit::ProcessResult ElevatorSelfExit::process(const ImuFrame& frame,
     case IDLE:
         if (abs_vel > kVelThresh && current_stdDev > kStdHigh) {
             ele_state_ = ACCELERATING;
-            ;
         }
         break;
 
     case ACCELERATING:
         if (abs_vel > kVelThresh && current_stdDev < kStdLow) {
             ele_state_ = CONSTANT_SPEED;
-            ;
         }
         break;
 
     case CONSTANT_SPEED:
         if (current_stdDev > kStdHigh) {
             ele_state_ = DECELERATING;
-            ;
         }
         break;
 
     case DECELERATING:
         if (current_stdDev < kStdLow && abs_vel < kStopVelProtect) {
             ele_state_ = STOP_CHECK;
-            stable_tick_ = 0;
             low_var_hold_s_ = 0.0;
             stop_check_lidar_zupt_count_ = 0;
             stop_check_confirmed_ = false;
-            ;
         }
         break;
 
     case STOP_CHECK:
         if (current_stdDev < kStdLow && abs_vel < kStopVelProtect) {
-            stable_tick_++;
             // The sample which first completes a fresh variance window starts
             // the hold. Only later contiguous intervals count toward 1.5 s.
             if (variance_window_was_full) low_var_hold_s_ += eval_dt;
@@ -160,16 +149,13 @@ ElevatorSelfExit::ProcessResult ElevatorSelfExit::process(const ImuFrame& frame,
                 stop_check_confirmed_ = true;
                 stop_check_lidar_zupt_count_ = 0;
                 result.stop_confirmed = true;
-                ;
             }
         } else {
-            stable_tick_ = 0;
             low_var_hold_s_ = 0.0;
             stop_check_confirmed_ = false;
             stop_check_lidar_zupt_count_ = 0;
             if (current_stdDev > kStdHigh) {
                 ele_state_ = DECELERATING;
-                ;
             }
         }
         break;
@@ -181,7 +167,6 @@ ElevatorSelfExit::ProcessResult ElevatorSelfExit::process(const ImuFrame& frame,
 }
 
 void ElevatorSelfExit::invalidateImuContinuity() {
-    stable_tick_ = 0;
     low_var_hold_s_ = 0.0;
     stop_check_lidar_zupt_count_ = 0;
     stop_check_confirmed_ = false;
@@ -194,7 +179,6 @@ void ElevatorSelfExit::invalidateImuContinuity() {
 
 void ElevatorSelfExit::reset() {
     ele_state_ = IDLE;
-    stable_tick_ = 0;
     low_var_hold_s_ = 0.0;
     stop_check_lidar_zupt_count_ = 0;
     stop_check_confirmed_ = false;

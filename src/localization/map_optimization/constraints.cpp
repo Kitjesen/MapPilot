@@ -13,13 +13,6 @@
 namespace lingtu::localization::map_optimization {
 namespace {
 
-constexpr const char* kHeader[] = {
-    "LINGTU_PGO_CONSTRAINTS_V1",
-    "T_from_to tx ty tz qw qx qy qz",
-    "RIGHT_TANGENT omega_x omega_y omega_z upsilon_x upsilon_y upsilon_z",
-    "UPPER_TRIANGLE row_major 21",
-};
-
 std::vector<std::string> tokens(const std::string& line) {
   std::istringstream input(line);
   std::vector<std::string> out;
@@ -122,20 +115,20 @@ std::vector<GeometricConstraint> read_constraints(const std::filesystem::path& p
     throw std::runtime_error("failed to open constraints file: " + path.string());
   }
   std::string line;
-  for (std::size_t i = 0; i < std::size(kHeader); ++i) {
+  for (std::size_t i = 0; i < kConstraintsHeader.size(); ++i) {
     if (!std::getline(input, line)) {
       throw std::runtime_error("constraints header is incomplete");
     }
     if (!line.empty() && line.back() == '\r') {
       line.pop_back();
     }
-    if (line != kHeader[i]) {
+    if (line != kConstraintsHeader[i]) {
       throw std::runtime_error("constraints header mismatch on line " + std::to_string(i + 1));
     }
   }
 
   std::vector<GeometricConstraint> constraints;
-  std::size_t line_number = std::size(kHeader);
+  std::size_t line_number = kConstraintsHeader.size();
   while (std::getline(input, line)) {
     ++line_number;
     if (!line.empty() && line.back() == '\r') {

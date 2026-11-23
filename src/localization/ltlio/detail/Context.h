@@ -5,24 +5,13 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
-#include <cassert>
-#include <chrono>
 #include <cmath>
 #include <deque>
-#include <iomanip>
-#include <iostream>
 #include <limits>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <vector>
 namespace lingtu::ltlio::detail {
-using std::cout;
-using std::cerr;
-using std::endl;
-using std::string;
-using std::vector;
-inline const Eigen::Matrix3d Eye3 = Eigen::Matrix3d::Identity();
 inline Eigen::Matrix3d skew3d(const Eigen::Vector3d &a) {
     Eigen::Matrix3d A;
     A << 0, -a(2), a(1),
@@ -60,7 +49,6 @@ double gyro_bias_noise_variance;
 Eigen::Vector3d imu_t_lidar = Eigen::Vector3d::Zero();
 Eigen::Matrix3d imu_R_lidar = Eigen::Matrix3d::Identity();
 std::string lidar_update_mode = "pose6";
-bool online_gravity_estimation_enable = false;
 int lidar_ieskf_max_iterations;
 double lidar_prior_scale;
 double max_update_translation_m;
@@ -75,22 +63,6 @@ double lidar_ieskf_rematch_pos_m = 2e-3;
 int ikdtree_match_knn;
 double ikdtree_plane_fit_rmse_threshold = 0.05;
 double ikdtree_neighbor_max_dist2 = 5.0;
-std::string ikdtree_gate_mode = "linear_range";
-double ikdtree_score_min = 0.95;
-double ikdtree_match_thresh_base = 0.03;
-double ikdtree_match_thresh_scale = 0.01;
-double elevator_exit_icp_z_max_correction_m = 0.3;
-int elevator_exit_icp_z_max_iterations = 5;
-int elevator_exit_icp_z_min_effective_points = 20;
-double elevator_exit_icp_z_min_information_ratio = 0.1;
-double elevator_exit_icp_z_max_neighbor_distance_m = 0.5;
-double elevator_exit_icp_z_min_abs_normal_z = 0.7;
-double elevator_exit_icp_z_max_residual_m = 0.3;
-double elevator_exit_icp_z_converge_m = 1e-3;
-bool time_log_enable = false;
-bool log_save_enable = false;
-bool res_wheel_log_enable = false;
-bool CovMatrix_vis = false;
 
 bool elevator_enable;
 bool ELEVATOR_TRIGGER = false;
@@ -98,8 +70,8 @@ bool EXIT_FROM_ELEVATOR = false;
 // Coordinate correction only: the same posterior remains authoritative for maps.
 Eigen::Isometry3d world_from_odom = Eigen::Isometry3d::Identity();
 
+// Retained for test_ltlio_elevator_transitions.cpp compatibility.
 bool elevator_strong_prior_enable = false;
-double elevator_strong_prior_acc_var = 0.001;
 bool elevator_zupt_enable = true;
 bool elevator_waiting_zupt_enable = true;
 bool self_exit_detector = true;
@@ -112,9 +84,7 @@ double elevator_door_dist_threshold;
 double elevator_door_cooldown_time = 5.0;
 double elevator_door_time_threshold;
 double elevator_entry_motion_m;
-int point_filter_num;
 double blind = 0.8;
-bool use_box_blind = false;
 
 float filter_size = 0.1f;
 bool downsample_adaptive_enabled = true;
@@ -131,22 +101,10 @@ double local_map_cube_len;
 double min_filter_size;
 double stationary_thresh;
 double map_detect_range;
-bool relocation_enable = false;
-bool global_map_pub_enable = false;
-bool elevator_rebuild_map_on_exit_enable = false;
-int elevator_rebuild_map_on_exit_frames = 5;
-int elevator_rebuild_map_on_exit_min_points = 2000;
-bool elevator_exit_icp_z_enable = false;
-bool high_frequency_odom = false;
-double lidar_frequency = 10.0;
-bool trajectory_log_enable = false;
 
     KD_TREE<PointType> ikdtree;
     std::shared_ptr<IkdMap<PointType>> ikd_map;
-    PointCloudXYZI::Ptr down_effect_cloud_lidar{new PointCloudXYZI};
-    PointCloudXYZI::Ptr down_reject_cloud_lidar{new PointCloudXYZI};
     std::deque<Frame> frames;
-    double lidar_end_time = 0.0;
     explicit Context(const ::lingtu::ltlio::Config& config) {
         acc_scale = config.acc_scale;
         acc_noise_variance = config.acc_noise_variance;
@@ -160,7 +118,6 @@ bool trajectory_log_enable = false;
         elevator_door_dist_threshold = config.elevator_entry_range_m;
         elevator_door_time_threshold = config.elevator_entry_hold_s;
         elevator_entry_motion_m = config.elevator_entry_motion_m;
-        point_filter_num = config.point_filter_num;
         blind = config.blind_m;
         scale_aware_sampling_enabled = config.scale_aware_sampling_enabled;
         hybrid_enabled = config.hybrid_enabled;

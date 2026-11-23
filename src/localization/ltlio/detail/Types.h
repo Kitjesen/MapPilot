@@ -1,7 +1,6 @@
 #pragma once
 
 #include "../frontend.hpp"
-#include <pcl/common/common.h>
 namespace lingtu::ltlio::detail {
 /*
  * Copyright (c) 2026 xiaofan
@@ -9,23 +8,6 @@ namespace lingtu::ltlio::detail {
  *
  * Common state, sensor, and point-cloud data types.
  */
-
-
-// 触发器枚举（判断来了哪一个数据）
-enum class Trigger {
-    Lidar = 0,
-    Image = 1,
-};
-
-// 轮速数据结构体，转化为了阿克曼模型，原有4个角度和4个速度均被缩减到的2个
-struct WheelData
-{
-    double timestamp; // 时间戳
-    double angle_L; // 左前轮角度
-    double angle_R; // 右前轮角度
-    double v_L ; // 左前轮速度
-    double v_R ; // 右前轮速度
-};
 
 
 enum StateIndex : int {
@@ -72,9 +54,10 @@ struct State {
     double az = 0.0;   // Active transport acceleration.
     // ------------ Book-keeping / flags ------------
     bool in_elevator = false;   // mode flag (enter/exit elevator)
-    // Full error-state covariance (dynamic sized)
-    Eigen::MatrixXd P;
-    double time;
+    // Full error-state covariance (fixed 21x21 to avoid per-IMU heap allocations).
+    Eigen::Matrix<double, STATE_TOTAL, STATE_TOTAL> P =
+        Eigen::Matrix<double, STATE_TOTAL, STATE_TOTAL>::Zero();
+    double time = 0.0;
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
@@ -94,14 +77,7 @@ struct Pose {
 /* =====  常用点云类型别名 ===== */
 using PointType = pcl::PointXYZINormal;
 using PointCloudXYZI = pcl::PointCloud<PointType>;
-using PointCloudXYZIPtr = PointCloudXYZI::Ptr; // 共享指针，不必担心局部定义而被被释放
+using PointCloudXYZIPtr = PointCloudXYZI::Ptr;
 using PointVector = std::vector<PointType, Eigen::aligned_allocator<PointType>>;
-/* =====  其他消息 / 图像别名（可按需增加） ===== */
-
-
-using StateVec = std::vector<State, Eigen::aligned_allocator<State>>;
-
-
-
 
 } // namespace lingtu::ltlio::detail

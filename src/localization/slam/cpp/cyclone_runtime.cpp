@@ -1,9 +1,11 @@
 #include "frames.hpp"
 #include "distance.hpp"
+#include "json_escape.hpp"
 #include "slam.hpp"
 #include "ltlio_geometry_json.hpp"
 #include "map_tracking_health.hpp"
 #include "manual_relocalization.hpp"
+#include "mode_switch.hpp"
 #include "imu_frame_contract.hpp"
 #include "message/generated/topics.hpp"
 #include "transport/dds/qos.hpp"
@@ -54,6 +56,7 @@ using lingtu::slam::SlamMode;
 using lingtu::slam::SlamOutputs;
 using lingtu::slam::Status;
 using lingtu::slam::Transform3d;
+using lingtu::slam::jsonEscape;
 using lingtu::slam::makeLtlioBackend;
 using lingtu::slam::modeFromString;
 using lingtu::slam::toString;
@@ -277,8 +280,6 @@ void fieldsFill(std::array<lingtu_dds_PointField, 4>& fields) {
   fields[3].count = 1;
 }
 
-std::string jsonEscape(const std::string& value);
-
 std::string simulationIdentityJson() {
   if (envOrEmpty("LINGTU_ENV") != "sim") {
     return {};
@@ -362,7 +363,8 @@ std::optional<MapObservationMessage> toDdsMapObservation(
     const SlamOutputs& out,
     const Pose3d& body_sensor,
     SlamMode mode,
-    const MapTrackingHealthProjection& health) {
+    const MapTrackingHealthProjection& health,
+    CloudMessage* prepacked_scan = nullptr) {
   // A transported cabin is not static building geometry. Registered body
   // scans still publish independently for local perception.
   if (out.elevator.active || out.source_epoch == 0U || out.observation_sequence == 0U ||
@@ -384,7 +386,7 @@ std::optional<MapObservationMessage> toDdsMapObservation(
   message.pose_state = mode == SlamMode::Mapping && health.state == lingtu::slam::SlamState::Tracking
       ? "MAPPING" : toString(health.state);
   message.pose_reason = health.reason;
-  message.scan = toDdsCloud(scan);
+  message.scan = prepacked_scan != nullptr ? std::move(*prepacked_scan) : toDdsCloud(scan);
 
   fillHeader(message.msg.header, scan.stamp_s, message.map_frame.c_str());
   message.msg.observation_sequence = out.observation_sequence;
@@ -454,6 +456,18 @@ std::string imuFrameInputJson(const ImuFrameInputStatus& status) {
       jsonEscape(status.last_rejection_reason) + "\"}";
 }
 
+constexpr int kTrackAgainstMapDegradedFailureCount = 3;
+
+std::optional<RelocalizationSearch> mapTrackingSearch(
+    const SlamOutputs& out, bool has_seed, int consecutive_failures) {
+  if (consecutive_failures < kTrackAgainstMapDegradedFailureCount &&
+      (has_seed || out.map_odom_tf.has_value())) {
+    return RelocalizationSearch::Automatic;
+  }
+  if (out.global_relocalization_supported) return RelocalizationSearch::Global;
+  return std::nullopt;
+}
+
 MapTrackingHealthProjection projectedHealth(
     const SlamOutputs& out,
     const RuntimeMapTrackingStatus& tracking) {
@@ -467,8 +481,26 @@ MapTrackingHealthProjection projectedHealth(
           tracking.consecutive_failures,
           tracking.successes,
           tracking.last_success_age_s,
-          3,
+          kTrackAgainstMapDegradedFailureCount,
           out.elevator.active});
+}
+
+std::string mapOdomTfJson(
+    const std::optional<Transform3d>& map_odom_tf,
+    double stamp_s) {
+  if (!map_odom_tf.has_value()) {
+    return "null";
+  }
+  return std::string("{\"valid\":true,\"frame_id\":\"") + jsonEscape(map_odom_tf->frame_id) +
+      "\",\"child_frame_id\":\"" + jsonEscape(map_odom_tf->child_frame_id) +
+      "\",\"tx\":" + std::to_string(map_odom_tf->pose.x) +
+      ",\"ty\":" + std::to_string(map_odom_tf->pose.y) +
+      ",\"tz\":" + std::to_string(map_odom_tf->pose.z) +
+      ",\"qx\":" + std::to_string(map_odom_tf->pose.qx) +
+      ",\"qy\":" + std::to_string(map_odom_tf->pose.qy) +
+      ",\"qz\":" + std::to_string(map_odom_tf->pose.qz) +
+      ",\"qw\":" + std::to_string(map_odom_tf->pose.qw) +
+      ",\"ts\":" + std::to_string(stamp_s) + "}";
 }
 
 std::string healthJson(
@@ -476,18 +508,7 @@ std::string healthJson(
     const RuntimeMapTrackingStatus& tracking,
     const ImuFrameInputStatus& imu_frame_input) {
   const MapTrackingHealthProjection health = projectedHealth(out, tracking);
-  const std::string tf_json = out.map_odom_tf.has_value()
-      ? std::string("{\"valid\":true,\"frame_id\":\"") + jsonEscape(out.map_odom_tf->frame_id) +
-          "\",\"child_frame_id\":\"" + jsonEscape(out.map_odom_tf->child_frame_id) +
-          "\",\"tx\":" + std::to_string(out.map_odom_tf->pose.x) +
-          ",\"ty\":" + std::to_string(out.map_odom_tf->pose.y) +
-          ",\"tz\":" + std::to_string(out.map_odom_tf->pose.z) +
-          ",\"qx\":" + std::to_string(out.map_odom_tf->pose.qx) +
-          ",\"qy\":" + std::to_string(out.map_odom_tf->pose.qy) +
-          ",\"qz\":" + std::to_string(out.map_odom_tf->pose.qz) +
-          ",\"qw\":" + std::to_string(out.map_odom_tf->pose.qw) +
-          ",\"ts\":" + std::to_string(out.stamp_s) + "}"
-      : "null";
+  const std::string tf_json = mapOdomTfJson(out.map_odom_tf, out.stamp_s);
   return std::string("{\"runtime_instance_id\":\"") +
       jsonEscape(runtimeInstanceId()) + "\",\"state\":\"" + toString(health.state) +
       "\",\"ts\":" + std::to_string(out.stamp_s) +
@@ -740,18 +761,7 @@ std::string statusSnapshotJson(
   const std::string relocalization_map_body_json = out.relocalization_map_body.has_value()
       ? poseJson(*out.relocalization_map_body)
       : "null";
-  const std::string tf_json = out.map_odom_tf.has_value()
-      ? std::string("{\"valid\":true,\"frame_id\":\"") + jsonEscape(out.map_odom_tf->frame_id) +
-          "\",\"child_frame_id\":\"" + jsonEscape(out.map_odom_tf->child_frame_id) +
-          "\",\"tx\":" + std::to_string(out.map_odom_tf->pose.x) +
-          ",\"ty\":" + std::to_string(out.map_odom_tf->pose.y) +
-          ",\"tz\":" + std::to_string(out.map_odom_tf->pose.z) +
-          ",\"qx\":" + std::to_string(out.map_odom_tf->pose.qx) +
-          ",\"qy\":" + std::to_string(out.map_odom_tf->pose.qy) +
-          ",\"qz\":" + std::to_string(out.map_odom_tf->pose.qz) +
-          ",\"qw\":" + std::to_string(out.map_odom_tf->pose.qw) +
-          ",\"ts\":" + std::to_string(out.stamp_s) + "}"
-      : "null";
+  const std::string tf_json = mapOdomTfJson(out.map_odom_tf, out.stamp_s);
   return std::string("{") +
       "\"schema_version\":\"lingtu.slam.status_snapshot.v1\"," +
       "\"runtime_instance_id\":\"" + jsonEscape(runtimeInstanceId()) + "\"," +
@@ -947,19 +957,22 @@ void appendFloat(std::string& out, float value) {
   out.append(reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
-bool writeCloudSnapshotAtomic(const std::string& path, const Cloud& cloud) {
-  const auto& points = cloud.points;
+bool writeCloudSnapshotAtomic(
+    const std::string& path,
+    double stamp_s,
+    const std::string& frame_id,
+    const std::vector<PointXYZIT>& points) {
   constexpr std::uint32_t kCols = 4;
   const auto n = static_cast<std::uint32_t>(points.size());
   std::string payload;
   payload.reserve(
-      sizeof(std::uint32_t) * 3 + sizeof(double) + cloud.frame_id.size() +
+      sizeof(std::uint32_t) * 3 + sizeof(double) + frame_id.size() +
       static_cast<std::size_t>(n) * kCols * sizeof(float));
   appendU32(payload, n);
   appendU32(payload, kCols);
-  appendDouble(payload, cloud.stamp_s);
-  appendU32(payload, static_cast<std::uint32_t>(cloud.frame_id.size()));
-  payload.append(cloud.frame_id);
+  appendDouble(payload, stamp_s);
+  appendU32(payload, static_cast<std::uint32_t>(frame_id.size()));
+  payload.append(frame_id);
   for (const auto& point : points) {
     appendFloat(payload, point.x);
     appendFloat(payload, point.y);
@@ -969,40 +982,12 @@ bool writeCloudSnapshotAtomic(const std::string& path, const Cloud& cloud) {
   return writeBytesAtomic(path, payload, "cloud_snapshot");
 }
 
-void writeLidarScanSnapshotAtomic(const std::string& path, const LidarFrame& frame) {
-  Cloud cloud;
-  cloud.stamp_s = frame.stamp_s;
-  cloud.frame_id = frame.frame_id;
-  cloud.points = frame.points;
-  writeCloudSnapshotAtomic(path, cloud);
+bool writeCloudSnapshotAtomic(const std::string& path, const Cloud& cloud) {
+  return writeCloudSnapshotAtomic(path, cloud.stamp_s, cloud.frame_id, cloud.points);
 }
 
-std::string jsonEscape(const std::string& value) {
-  std::string out;
-  out.reserve(value.size() + 8);
-  for (const char ch : value) {
-    switch (ch) {
-      case '\\':
-        out += "\\\\";
-        break;
-      case '"':
-        out += "\\\"";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out += ch;
-        break;
-    }
-  }
-  return out;
+void writeLidarScanSnapshotAtomic(const std::string& path, const LidarFrame& frame) {
+  writeCloudSnapshotAtomic(path, frame.stamp_s, frame.frame_id, frame.points);
 }
 
 std::optional<std::string> jsonStringValue(const std::string& json, const std::string& key) {
@@ -1236,7 +1221,10 @@ SlamMapSnapshotAckMessage snapshotAck(
   ack.message = message;
   ack.output_path = request.output_path ? request.output_path : "";
   ack.runtime_instance_id = runtimeInstanceId();
-  ack.product_session_id = productSessionId();
+  const std::string runtime_session = productSessionId();
+  ack.product_session_id = runtime_session.empty()
+      ? (request.product_session_id ? request.product_session_id : "")
+      : runtime_session;
   ack.state = toString(out.state);
 
   const Cloud* saved_cloud = out.saved_map_cloud_map
@@ -1289,16 +1277,6 @@ struct RelocalizationResponseMessage {
   std::string refine_backend;
 };
 
-void fillDdsPose(lingtu_dds_Pose& out, const Pose3d& pose) {
-  out.position.x = pose.x;
-  out.position.y = pose.y;
-  out.position.z = pose.z;
-  out.orientation.x = pose.qx;
-  out.orientation.y = pose.qy;
-  out.orientation.z = pose.qz;
-  out.orientation.w = pose.qw;
-}
-
 RelocalizationResponseMessage relocalizationResponse(
     const lingtu_dds_RelocalizationRequest& request,
     bool success,
@@ -1332,11 +1310,11 @@ RelocalizationResponseMessage relocalizationResponse(
   response.msg.map_loaded = out.map_loaded;
   response.msg.has_map_body = out.relocalization_map_body.has_value();
   if (out.relocalization_map_body.has_value()) {
-    fillDdsPose(response.msg.map_body, *out.relocalization_map_body);
+    response.msg.map_body = toDdsPose(*out.relocalization_map_body);
   }
   response.msg.has_map_odom = out.map_odom_tf.has_value();
   if (out.map_odom_tf.has_value()) {
-    fillDdsPose(response.msg.map_odom, out.map_odom_tf->pose);
+    response.msg.map_odom = toDdsPose(out.map_odom_tf->pose);
   }
   response.msg.state = const_cast<char*>(response.state.c_str());
   response.msg.refine_backend = const_cast<char*>(response.refine_backend.c_str());
@@ -1478,7 +1456,7 @@ CliConfig parseArgs(int argc, char** argv) {
     } else if (arg == "--help" || arg == "-h") {
       throw std::runtime_error(
           "usage: slamd [--backend ltlio] "
-          "[--mode mapping|localization] [--map PATH] [--config PATH] "
+          "[--mode mapping|localization|odometry] [--map PATH] [--config PATH] "
           "[--domain-id N] [--tick-hz HZ] [--log-status-s SECONDS] "
           "[--status-json PATH] [--status-json-hz HZ] "
           "[--cloud-snapshot-dir DIR] [--cloud-snapshot-hz HZ] "
@@ -1512,29 +1490,29 @@ void logDdsError(dds_return_t value, const char* what) {
 template <typename T, typename Handler>
 void drainReader(
     dds_entity_t reader,
-    const dds_topic_descriptor_t& descriptor,
+    const dds_topic_descriptor_t& /*descriptor*/,
     Handler&& handler,
     std::size_t max_batches = 1) {
   constexpr std::size_t kMaxSamples = 16;
   for (std::size_t batch = 0; batch < std::max<std::size_t>(1, max_batches); ++batch) {
-    void* samples[kMaxSamples];
-    dds_sample_info_t infos[kMaxSamples];
-    for (auto& sample : samples) {
-      sample = dds_alloc(sizeof(T));
-      std::memset(sample, 0, sizeof(T));
-    }
+    // Use CycloneDDS loaned buffers so empty polls allocate zero samples.
+    void* samples[kMaxSamples]{};
+    dds_sample_info_t infos[kMaxSamples]{};
     const dds_return_t count = dds_take(reader, samples, infos, kMaxSamples, kMaxSamples);
-    if (count >= 0) {
+    if (count > 0) {
+      struct LoanGuard {
+        dds_entity_t r;
+        void** s;
+        dds_return_t n;
+        ~LoanGuard() { logDdsError(dds_return_loan(r, s, n), "dds_return_loan"); }
+      } loan_guard{reader, samples, count};
       for (dds_return_t i = 0; i < count; ++i) {
         if (infos[i].valid_data) {
           handler(*static_cast<T*>(samples[i]));
         }
       }
-    } else {
+    } else if (count < 0) {
       logDdsError(count, "dds_take");
-    }
-    for (auto& sample : samples) {
-      dds_sample_free(sample, &descriptor, DDS_FREE_ALL);
     }
     if (count < 0 || count < static_cast<dds_return_t>(kMaxSamples)) {
       break;
@@ -1565,6 +1543,21 @@ class DdsSampleBatch {
   DdsSampleBatch(const DdsSampleBatch&) = delete;
   DdsSampleBatch& operator=(const DdsSampleBatch&) = delete;
 
+  void clearContents() {
+    for (dds_return_t i = 0; i < filled_count_; ++i) {
+      const auto index = static_cast<std::size_t>(i);
+      dds_sample_free(samples_[index], &descriptor_, DDS_FREE_CONTENTS);
+      std::memset(samples_[index], 0, sizeof(T));
+    }
+    filled_count_ = 0;
+  }
+
+  void setFilledCount(dds_return_t count) {
+    filled_count_ = count > 0
+        ? std::min(count, static_cast<dds_return_t>(samples_.size()))
+        : 0;
+  }
+
   void** samples() {
     return samples_.data();
   }
@@ -1577,6 +1570,7 @@ class DdsSampleBatch {
   const dds_topic_descriptor_t& descriptor_;
   std::array<void*, kSensorStreamBatchSamples> samples_{};
   std::array<dds_sample_info_t, kSensorStreamBatchSamples> infos_{};
+  dds_return_t filled_count_ = 0;
 };
 
 template <typename T, typename Handler>
@@ -1585,10 +1579,35 @@ void drainLatestReader(
     const dds_topic_descriptor_t& descriptor,
     Handler&& handler,
     std::size_t max_batches) {
+  // Reuse two pre-allocated sample batches across ticks to avoid per-tick dds_alloc/free churn.
+  thread_local std::array<std::unique_ptr<DdsSampleBatch<T>>, 2> batch_pool;
+  auto acquire_batch = [&]() {
+    for (auto& slot : batch_pool) {
+      if (slot) return std::move(slot);
+    }
+    return std::make_unique<DdsSampleBatch<T>>(descriptor);
+  };
+  auto release_batch = [&](std::unique_ptr<DdsSampleBatch<T>>& batch) {
+    if (!batch) return;
+    batch->clearContents();
+    for (auto& slot : batch_pool) {
+      if (!slot) {
+        slot = std::move(batch);
+        return;
+      }
+    }
+  };
   std::unique_ptr<DdsSampleBatch<T>> latest_batch;
+  struct BatchGuard {
+    std::unique_ptr<DdsSampleBatch<T>>& batch;
+    decltype(release_batch)& release;
+    ~BatchGuard() { release(batch); }
+  } latest_guard{latest_batch, release_batch};
+
   dds_return_t latest_index = -1;
   for (std::size_t batch = 0; batch < std::max<std::size_t>(1, max_batches); ++batch) {
-    auto current_batch = std::make_unique<DdsSampleBatch<T>>(descriptor);
+    auto current_batch = acquire_batch();
+    BatchGuard current_guard{current_batch, release_batch};
     const dds_return_t count = dds_take(
         reader,
         current_batch->samples(),
@@ -1596,6 +1615,7 @@ void drainLatestReader(
         kSensorStreamBatchSamples,
         kSensorStreamBatchSamples);
     if (count >= 0) {
+      current_batch->setFilledCount(count);
       dds_return_t current_latest_index = -1;
       for (dds_return_t i = 0; i < count; ++i) {
         if (current_batch->infos()[i].valid_data) {
@@ -1603,6 +1623,7 @@ void drainLatestReader(
         }
       }
       if (current_latest_index >= 0) {
+        release_batch(latest_batch);
         latest_index = current_latest_index;
         latest_batch = std::move(current_batch);
       }
@@ -1780,13 +1801,7 @@ class DdsRuntime {
     message.frozen_dir = const_cast<char*>(snapshot.frozen_dir.c_str());
     message.keyframe_count = snapshot.keyframe_count;
     message.captured_stamp_ns = snapshot.captured_stamp_ns;
-    message.map_body.position.x = snapshot.map_body.x;
-    message.map_body.position.y = snapshot.map_body.y;
-    message.map_body.position.z = snapshot.map_body.z;
-    message.map_body.orientation.x = snapshot.map_body.qx;
-    message.map_body.orientation.y = snapshot.map_body.qy;
-    message.map_body.orientation.z = snapshot.map_body.qz;
-    message.map_body.orientation.w = snapshot.map_body.qw;
+    message.map_body = toDdsPose(snapshot.map_body);
     message.sensor_origin_z_m = snapshot.sensor_origin_z_m;
     const auto result = dds_write(geometry_snapshot_writer_, &message);
     logDdsError(result, "dds_write(geometry_snapshot)");
@@ -1828,13 +1843,19 @@ class DdsRuntime {
     logDdsError(dds_write(map_writer_, &msg), "dds_write(map_cloud)");
   }
 
+  bool hasMapSubscribers() const { return hasSubscribers(map_writer_); }
+
   void writeGlobalMap(const lingtu_dds_PointCloud2& msg) {
     logDdsError(dds_write(global_map_writer_, &msg), "dds_write(cumulative_map_cloud)");
   }
 
+  bool hasGlobalMapSubscribers() const { return hasSubscribers(global_map_writer_); }
+
   void writeSavedMap(const lingtu_dds_PointCloud2& msg) {
     logDdsError(dds_write(saved_map_writer_, &msg), "dds_write(saved_map_cloud)");
   }
+
+  bool hasSavedMapSubscribers() const { return hasSubscribers(saved_map_writer_); }
 
   void writeMapSnapshotAck(SlamMapSnapshotAckMessage& ack) {
     ack.bindStorage();
@@ -1865,6 +1886,14 @@ class DdsRuntime {
   }
 
  private:
+  bool hasSubscribers(dds_entity_t writer) const {
+    dds_publication_matched_status_t status{};
+    if (dds_get_publication_matched_status(writer, &status) < 0) {
+      return true;
+    }
+    return status.current_count > 0;
+  }
+
   template <typename T>
   dds_entity_t reader(
       const char* topic_name,
@@ -1874,7 +1903,6 @@ class DdsRuntime {
     const dds_entity_t topic = checked(
         dds_create_topic(participant_, desc, topic_name, nullptr, nullptr),
         (std::string("dds_create_topic(") + label + ")").c_str());
-    topics_.push_back(topic);
     auto qos = make_qos(qos_kind);
     return checked(
         dds_create_reader(subscriber_, topic, qos.get(), nullptr),
@@ -1890,7 +1918,6 @@ class DdsRuntime {
     const dds_entity_t topic = checked(
         dds_create_topic(participant_, desc, topic_name, nullptr, nullptr),
         (std::string("dds_create_topic(") + label + ")").c_str());
-    topics_.push_back(topic);
     auto qos = make_qos(qos_kind);
     return checked(
         dds_create_writer(publisher_, topic, qos.get(), nullptr),
@@ -1922,7 +1949,6 @@ class DdsRuntime {
   dds_entity_t relocalization_response_writer_ = DDS_RETCODE_ERROR;
   dds_entity_t quality_writer_ = DDS_RETCODE_ERROR;
   dds_entity_t health_writer_ = DDS_RETCODE_ERROR;
-  std::vector<dds_entity_t> topics_;
 };
 
 }  // namespace
@@ -1942,15 +1968,6 @@ int main(int argc, char** argv) {
         0.0,
         1.0,
     };
-    const bool product_managed = !productSessionId().empty();
-    if (envOrEmpty("LINGTU_ENV") == "sim") {
-      if (envOrEmpty("LINGTU_PRODUCT").empty()) {
-        throw std::runtime_error("LINGTU_PRODUCT is required in simulation");
-      }
-      if (productSessionId().empty()) {
-        throw std::runtime_error("LINGTU_PRODUCT_SESSION_ID is required in simulation");
-      }
-    }
     auto backend = createBackend(cli.backend);
     SlamConfig config;
     config.backend = cli.backend;
@@ -1959,12 +1976,19 @@ int main(int argc, char** argv) {
     if (!status.ok) {
       throw std::runtime_error("SLAM configure failed: " + status.message);
     }
-    SlamMode runtime_mode = modeFromString(cli.mode);
-    bool resume_after_alignment = runtime_mode == SlamMode::Mapping && !cli.map_path.empty();
+    bool odometry_only = cli.mode == "odometry";
+    SlamMode runtime_mode = odometry_only ? SlamMode::Mapping : modeFromString(cli.mode);
+    bool resume_after_alignment = !odometry_only && runtime_mode == SlamMode::Mapping && !cli.map_path.empty();
     status = resume_after_alignment ? backend->restoreMapping(cli.map_path)
                                     : backend->setMode(runtime_mode, cli.map_path);
     if (!status.ok) {
       throw std::runtime_error("SLAM mode set failed: " + status.message);
+    }
+    if (odometry_only) {
+      status = backend->pauseMapping(true);
+      if (!status.ok) {
+        throw std::runtime_error("SLAM odometry mode pause failed: " + status.message);
+      }
     }
     if (resume_after_alignment) runtime_mode = SlamMode::Localization;
 
@@ -1983,7 +2007,6 @@ int main(int argc, char** argv) {
     std::uint64_t last_saved_snapshot_revision = 0;
     std::uint64_t last_global_dds_epoch = 0;
     std::uint64_t last_global_dds_revision = 0;
-    double last_lidar_scan_snapshot_s = 0.0;
     double last_registered_cloud_stamp_s = -1.0;
     double last_map_cloud_stamp_s = -1.0;
     double last_odometry_stamp_s = -1.0;
@@ -2017,9 +2040,7 @@ int main(int argc, char** argv) {
       startup_track_seed = loadTrackSeed(cli.track_against_map_seed_file, cli.map_path);
     }
     bool track_against_map_enabled =
-        runtime_mode == SlamMode::Localization &&
-        !cli.map_path.empty() &&
-        (resume_after_alignment || !product_managed || envOrEmpty("LINGTU_ENV") == "sim");
+        runtime_mode == SlamMode::Localization && !cli.map_path.empty();
     const bool repeat_track_against_map = cli.track_against_map_period_s > 0.0;
     std::string track_against_map_path = cli.map_path;
     std::optional<Pose3d> track_against_map_seed = startup_track_seed;
@@ -2032,7 +2053,6 @@ int main(int argc, char** argv) {
     double last_track_against_map_s = 0.0;
     double last_track_against_map_scan_s = -1.0;
     const double track_against_map_period_s = cli.track_against_map_period_s;
-    constexpr int kTrackAgainstMapDegradedFailureCount = 3;
     auto note_track_failure = [&](const std::string& message) {
       ++track_against_map_failures;
       ++track_against_map_rejections;
@@ -2044,7 +2064,7 @@ int main(int argc, char** argv) {
         track_against_map_seed.reset();
         std::fprintf(
             stderr,
-            "track_against_map degraded after repeated localization failures; falling back to global localization\n");
+            "track_against_map degraded after repeated localization failures; discarded saved seed\n");
       } else if (
           track_against_map_failures > kTrackAgainstMapDegradedFailureCount &&
           track_against_map_failures % 10 == 0) {
@@ -2068,6 +2088,19 @@ int main(int argc, char** argv) {
       track_against_map_seed.reset();
     };
     lingtu::slam::ManualRelocalization manual_relocalization;
+    auto write_manual_relocalization_reply = [&](
+        const lingtu::slam::ManualRelocalizationCompletion& completion,
+        const SlamOutputs& outputs) {
+      lingtu_dds_RelocalizationRequest pending_request{};
+      pending_request.request_id = const_cast<char*>(completion.request.request_id.c_str());
+      pending_request.action = const_cast<char*>(completion.request.action.c_str());
+      pending_request.engine = const_cast<char*>(completion.request.engine.c_str());
+      auto response = relocalizationResponse(
+          pending_request, completion.status.ok, completion.status.message, outputs,
+          runtime_mode == SlamMode::Localization,
+          track_against_map_enabled, track_against_map_failures);
+      dds.writeRelocalizationResponse(response.msg);
+    };
     lingtu::slam::TravelDistance travel_distance;
     auto next_tick = std::chrono::steady_clock::now();
     while (g_running) {
@@ -2106,7 +2139,6 @@ int main(int argc, char** argv) {
                              : frame.stamp_s - last_lidar_scan_snapshot_stamp_s;
           if (new_frame &&
               (first_snapshot || frame_dt_s >= lidar_scan_snapshot_period_s * 0.9)) {
-            last_lidar_scan_snapshot_s = nowSeconds();
             last_lidar_scan_snapshot_stamp_s = frame.stamp_s;
             writeLidarScanSnapshotAtomic(
                 cli.cloud_snapshot_dir + "/lidar_scan.bin",
@@ -2128,7 +2160,6 @@ int main(int argc, char** argv) {
         const std::string output_path = request.output_path ? request.output_path : "";
         const std::string requested_session =
             request.product_session_id ? request.product_session_id : "";
-        const std::string runtime_product = envOrEmpty("LINGTU_PRODUCT");
         const std::string runtime_session = productSessionId();
         auto reject = [&](const std::string& message) {
           const SlamOutputs out = backend->outputs();
@@ -2139,19 +2170,12 @@ int main(int argc, char** argv) {
           reject("missing_output_path");
           return;
         }
-        if (runtime_product != "map") {
-          reject("map_product_required");
+        if (runtime_mode != SlamMode::Mapping || odometry_only) {
+          reject("mapping_mode_required");
           return;
         }
-        if (runtime_session.empty()) {
-          reject("product_session_required");
-          return;
-        }
-        if (requested_session.empty()) {
-          reject("missing_product_session_id");
-          return;
-        }
-        if (requested_session != runtime_session) {
+        if (!runtime_session.empty() && !requested_session.empty() &&
+            requested_session != runtime_session) {
           reject("product_session_mismatch");
           return;
         }
@@ -2182,7 +2206,8 @@ int main(int argc, char** argv) {
           return;
         }
         const SlamOutputs out = backend->outputs();
-        if (command_status.ok && (out.saved_map_cloud_map != nullptr)) {
+        if (command_status.ok && (out.saved_map_cloud_map != nullptr) &&
+            dds.hasSavedMapSubscribers()) {
           auto saved_msg = toDdsCloud(*out.saved_map_cloud_map);
           saved_msg.bindStorage();
           dds.writeSavedMap(saved_msg.msg);
@@ -2211,42 +2236,41 @@ int main(int argc, char** argv) {
           dds.writeRelocalizationResponse(response.msg);
           return;
         }
-        if (action == "pause_mapping" || action == "resume_mapping" ||
-            action == "restore_mapping" || action == "start_mapping" || action == "start_localization") {
+        if (lingtu::slam::isSlamModeCommand(action)) {
           const std::string path = request.map_path ? request.map_path : "";
-          if (manual_relocalization.pending() || backend->relocalizeAsyncInFlight()) {
-            command_status = Status::Error("async_relocalization_in_progress");
-          } else if (product_managed && action != "pause_mapping" && action != "resume_mapping") {
-            command_status = Status::Error("product_control_mode_switch_required");
-          } else if ((action == "restore_mapping" || action == "start_localization") && path.empty()) {
-            command_status = Status::Error("missing_map_path");
-          } else if (action == "pause_mapping" || action == "resume_mapping") {
-            command_status = backend->pauseMapping(action == "pause_mapping");
-          } else if (action == "restore_mapping") {
-            command_status = backend->restoreMapping(path);
-            if (command_status.ok) {
-              runtime_mode = SlamMode::Localization;
-              resume_after_alignment = true;
-            }
-          } else {
-            const auto mode = action == "start_mapping" ? SlamMode::Mapping : SlamMode::Localization;
-            command_status = backend->setMode(mode, path);
-            if (command_status.ok) {
-              runtime_mode = mode;
-              resume_after_alignment = false;
-            }
-          }
-          if (command_status.ok && action != "pause_mapping" && action != "resume_mapping") {
-            track_against_map_path = path;
+          lingtu::slam::SlamModeRuntimeState mode_state{
+              runtime_mode, resume_after_alignment, odometry_only};
+          const auto mode_result = lingtu::slam::executeSlamModeCommand(
+              *backend,
+              manual_relocalization,
+              mode_state,
+              action,
+              path,
+              pending_map_snapshot.has_value(),
+              !track_against_map_path.empty());
+          runtime_mode = mode_state.runtime_mode;
+          resume_after_alignment = mode_state.resume_after_alignment;
+          odometry_only = mode_state.odometry_only;
+          command_status = mode_result.status;
+          if (mode_result.reset_map_tracking) {
+            track_against_map_path = (action == "start_localization" || action == "restore_mapping") ? path : "";
             track_against_map_seed = request.has_initial_pose
                 ? std::optional<Pose3d>{poseFromDds(request.initial_pose)} : std::nullopt;
+            if (!track_against_map_seed.has_value() && !track_against_map_path.empty()) {
+              track_against_map_seed = loadTrackSeed(
+                  cli.track_against_map_seed_file, track_against_map_path);
+            }
             track_against_map_enabled = runtime_mode == SlamMode::Localization;
             last_track_against_map_s = 0;
             last_track_against_map_scan_s = -1;
             track_against_map_failures = 0;
           }
+          const SlamOutputs out = backend->outputs();
+          if (mode_result.cancelled_relocalization) {
+            write_manual_relocalization_reply(*mode_result.cancelled_relocalization, out);
+          }
           auto response = relocalizationResponse(request, command_status.ok, command_status.message,
-              backend->outputs(), runtime_mode == SlamMode::Localization, track_against_map_enabled,
+              out, runtime_mode == SlamMode::Localization, track_against_map_enabled,
               track_against_map_failures);
           dds.writeRelocalizationResponse(response.msg);
           return;
@@ -2272,19 +2296,6 @@ int main(int argc, char** argv) {
                 "localization_mode_required",
                 out,
                 false);
-            dds.writeRelocalizationResponse(response.msg);
-            return;
-          }
-          if (product_managed && !map_path.empty()) {
-            const SlamOutputs out = backend->outputs();
-            auto response = relocalizationResponse(
-                request,
-                false,
-                "product_control_map_switch_required",
-                out,
-                true,
-                track_against_map_enabled,
-                track_against_map_failures);
             dds.writeRelocalizationResponse(response.msg);
             return;
           }
@@ -2345,16 +2356,6 @@ int main(int argc, char** argv) {
         }
 
         const std::string map_path = request.map_path ? request.map_path : "";
-        if (action == "load_map" && product_managed) {
-          const SlamOutputs out = backend->outputs();
-          auto response = relocalizationResponse(
-              request,
-              false,
-              "product_control_map_switch_required",
-              out);
-          dds.writeRelocalizationResponse(response.msg);
-          return;
-        }
         if (action == "load_map" && map_path.empty()) {
           const SlamOutputs out = backend->outputs();
           auto response = relocalizationResponse(request, false, "missing_map_path", out);
@@ -2391,16 +2392,6 @@ int main(int argc, char** argv) {
           }
         } else {
           if (!map_path.empty()) {
-            if (product_managed) {
-              const SlamOutputs out = backend->outputs();
-              auto response = relocalizationResponse(
-                  request,
-                  false,
-                  "product_control_map_switch_required",
-                  out);
-              dds.writeRelocalizationResponse(response.msg);
-              return;
-            }
             const Status load_status = backend->loadMap(map_path);
             if (!load_status.ok) {
               const SlamOutputs out = backend->outputs();
@@ -2427,11 +2418,6 @@ int main(int argc, char** argv) {
         }
 
         const SlamOutputs out = backend->outputs();
-        if (command_status.ok && (out.saved_map_cloud_map != nullptr)) {
-          auto saved_msg = toDdsCloud(*out.saved_map_cloud_map);
-          saved_msg.bindStorage();
-          dds.writeSavedMap(saved_msg.msg);
-        }
         auto response =
             relocalizationResponse(
                 request,
@@ -2460,7 +2446,8 @@ int main(int argc, char** argv) {
           request.request_id = pending_map_snapshot->request_id.data();
           request.map_id = pending_map_snapshot->map_id.data();
           request.output_path = pending_map_snapshot->output_path.data();
-          if (completed->ok && captured.saved_map_cloud_map) {
+          if (completed->ok && captured.saved_map_cloud_map &&
+              dds.hasSavedMapSubscribers()) {
             auto saved_msg = toDdsCloud(*captured.saved_map_cloud_map);
             saved_msg.bindStorage();
             dds.writeSavedMap(saved_msg.msg);
@@ -2479,21 +2466,8 @@ int main(int argc, char** argv) {
           if (track_against_map_path == cli.map_path) {
             saveTrackSeed(cli.track_against_map_seed_file, cli.map_path, out.relocalization_map_body);
           }
-          if (out.saved_map_cloud_map) {
-            auto saved_msg = toDdsCloud(*out.saved_map_cloud_map);
-            saved_msg.bindStorage();
-            dds.writeSavedMap(saved_msg.msg);
-          }
         }
-        lingtu_dds_RelocalizationRequest request{};
-        request.request_id = const_cast<char*>(completed->request.request_id.c_str());
-        request.action = const_cast<char*>(completed->request.action.c_str());
-        request.engine = const_cast<char*>(completed->request.engine.c_str());
-        auto response = relocalizationResponse(
-            request, completed->status.ok, completed->status.message, out,
-            runtime_mode == SlamMode::Localization,
-            track_against_map_enabled, track_against_map_failures);
-        dds.writeRelocalizationResponse(response.msg);
+        write_manual_relocalization_reply(*completed, out);
       }
       if (track_against_map_enabled && !manual_relocalization.pending()) {
         const double t = nowSeconds();
@@ -2530,19 +2504,14 @@ int main(int argc, char** argv) {
                          out.stamp_s -
                          last_track_against_map_scan_s) <= 1e-6) {
             note_track_wait("registered_cloud_stale");
-          } else {
+          } else if (const auto search = mapTrackingSearch(
+                         out, track_against_map_seed.has_value(), track_against_map_failures)) {
             // A time jump suppresses public clouds until alignment recovers.
             // The backend still owns fresh scans; use its observation progress
             // and let startRelocalizeAsync validate the private recovery input.
             last_track_against_map_scan_s = out.stamp_s;
             ++track_against_map_attempts;
-            const Status start_status =
-                backend->startRelocalizeAsync(
-                    track_against_map_seed,
-                    track_against_map_failures >= kTrackAgainstMapDegradedFailureCount ||
-                            (!out.map_odom_tf.has_value() && track_against_map_failures > 0)
-                        ? RelocalizationSearch::Global
-                        : RelocalizationSearch::Automatic);
+            const Status start_status = backend->startRelocalizeAsync(track_against_map_seed, *search);
             if (!start_status.ok && isTrackAgainstMapInputWait(start_status.message)) {
               note_track_wait(start_status.message);
             } else if (!start_status.ok) {
@@ -2554,6 +2523,9 @@ int main(int argc, char** argv) {
                   static_cast<unsigned long long>(out.observation_sequence),
                   out.stamp_s);
             }
+          } else {
+            last_track_against_map_scan_s = out.stamp_s;
+            note_track_wait("initial_pose_required");
           }
         }
       }
@@ -2616,13 +2588,14 @@ int main(int argc, char** argv) {
           dds.writeState(*msg);
         }
       }
+      std::optional<CloudMessage> packed_registered_cloud;
       if ((out.registered_cloud_body != nullptr) &&
           std::abs(
               out.registered_cloud_body->stamp_s - last_registered_cloud_stamp_s) > 1e-6) {
         last_registered_cloud_stamp_s = out.registered_cloud_body->stamp_s;
-        auto msg = toDdsCloud(*out.registered_cloud_body);
-        msg.bindStorage();
-        dds.writeRegistered(msg.msg);
+        packed_registered_cloud = toDdsCloud(*out.registered_cloud_body);
+        packed_registered_cloud->bindStorage();
+        dds.writeRegistered(packed_registered_cloud->msg);
       }
       const bool observation_is_new =
           out.source_epoch > last_map_observation_epoch ||
@@ -2630,7 +2603,10 @@ int main(int argc, char** argv) {
            out.observation_sequence > last_map_observation_sequence);
       if (out.source_epoch > 0U && out.observation_sequence > 0U &&
           observation_is_new) {
-        if (auto observation = toDdsMapObservation(out, body_sensor, runtime_mode, health); observation.has_value()) {
+        if (auto observation = toDdsMapObservation(
+                out, body_sensor, runtime_mode, health,
+                packed_registered_cloud ? &*packed_registered_cloud : nullptr);
+            observation.has_value()) {
           if (track_against_map_path != observation_reference_path) {
             observation_reference_path = track_against_map_path;
             observation_reference_id.clear();
@@ -2657,16 +2633,20 @@ int main(int argc, char** argv) {
           std::abs(out.map_cloud_map->stamp_s - last_map_cloud_stamp_s) >
               1e-6) {
         last_map_cloud_stamp_s = out.map_cloud_map->stamp_s;
-        auto msg = toDdsCloud(*out.map_cloud_map);
-        msg.bindStorage();
-        dds.writeMap(msg.msg);
+        if (dds.hasMapSubscribers()) {
+          auto msg = toDdsCloud(*out.map_cloud_map);
+          msg.bindStorage();
+          dds.writeMap(msg.msg);
+        }
         processed_scan_rate.mark(nowSeconds());
       }
       if (out.global_map_cloud && (last_global_dds_epoch != out.source_epoch ||
           last_global_dds_revision != out.global_map_revision)) {
-        auto msg = toDdsCloud(*out.global_map_cloud);
-        msg.bindStorage();
-        dds.writeGlobalMap(msg.msg);
+        if (dds.hasGlobalMapSubscribers()) {
+          auto msg = toDdsCloud(*out.global_map_cloud);
+          msg.bindStorage();
+          dds.writeGlobalMap(msg.msg);
+        }
         last_global_dds_epoch = out.source_epoch;
         last_global_dds_revision = out.global_map_revision;
       }
@@ -2725,7 +2705,7 @@ int main(int argc, char** argv) {
               statusSnapshotJson(
                   out,
                   config.backend,
-                  toString(runtime_mode),
+                  odometry_only ? "odometry" : toString(runtime_mode),
                   rates,
                   tracking_status,
                   imu_frame_input,

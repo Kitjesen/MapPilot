@@ -7,8 +7,10 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -16,13 +18,6 @@
 
 namespace lingtu::localization::map_optimization {
 namespace {
-
-constexpr const char *kHeader[] = {
-    "LINGTU_PGO_CONSTRAINTS_V1",
-    "T_from_to tx ty tz qw qx qy qz",
-    "RIGHT_TANGENT omega_x omega_y omega_z upsilon_x upsilon_y upsilon_z",
-    "UPPER_TRIANGLE row_major 21",
-};
 
 bool publish_replace(const std::filesystem::path &temporary,
                      const std::filesystem::path &destination, std::string &error) {
@@ -79,10 +74,27 @@ SequentialConstraintResult extend_sequential_graph(
   auto adjacent = generate_sequential_constraint(cloud_at, keyframes, to_index - 1, options);
   if (adjacent.ok) constraints.push_back(adjacent.constraint);
   else if (adjacent.code != "sequential_registration_rejected") return adjacent;
+  if (to_index < 2) return adjacent;
+
+  // Fast path: when adjacent edges form an unbroken tail back to to_index - max_gap,
+  // every bridge candidate in [2..max_gap] is already in to_index's component.
+  const std::size_t max_gap = std::min<std::size_t>(4, to_index);
+  if (adjacent.ok && constraints.size() >= max_gap) {
+    bool unbroken_tail = true;
+    for (std::size_t k = 0; k < max_gap; ++k) {
+      const auto& edge = constraints[constraints.size() - 1 - k];
+      if (edge.from_index != to_index - 1 - k || edge.to_index != to_index - k) {
+        unbroken_tail = false;
+        break;
+      }
+    }
+    if (unbroken_tail) return adjacent;
+  }
+
   // A fixed local window bounds extra registration work and avoids a stale anchor.
-  for (std::size_t gap = 2; gap <= 4 && gap <= to_index; ++gap) {
+  auto component = connected_pose_indices(keyframes.size(), constraints, to_index);
+  for (std::size_t gap = 2; gap <= max_gap; ++gap) {
     const auto from = to_index - gap;
-    const auto component = connected_pose_indices(keyframes.size(), constraints, to_index);
     if (std::binary_search(component.begin(), component.end(), from)) continue;
     const std::vector<Keyframe> pair{keyframes[from], keyframes[to_index]};
     auto bridge = generate_sequential_constraint([&](std::size_t i) {
@@ -92,6 +104,7 @@ SequentialConstraintResult extend_sequential_graph(
       bridge.constraint.from_index = from;
       bridge.constraint.to_index = to_index;
       constraints.push_back(bridge.constraint);
+      component = connected_pose_indices(keyframes.size(), constraints, to_index);
     } else if (bridge.code != "sequential_registration_rejected") return bridge;
   }
   return adjacent;
@@ -128,12 +141,44 @@ PoseGraphConstraintAssembly assemble_pose_graph_constraints(
     return result;
   }
 
+  std::vector<std::filesystem::path> referenced_patches;
+  referenced_patches.reserve(keyframes.size());
+  std::unordered_set<std::string> seen_patches;
+  seen_patches.reserve(keyframes.size());
+  for (std::size_t index = 0; index < keyframes.size(); ++index) {
+    const auto &name = keyframes[index].patch_name;
+    const std::filesystem::path requested(name);
+    const auto path = map.patches_dir / requested;
+    if (name.empty() || requested.is_absolute() || requested != requested.filename() ||
+        requested.extension() != ".pcd" || !std::filesystem::is_regular_file(path)) {
+      result.code = "patch_missing";
+      result.message = "invalid or missing named patch for keyframe " + std::to_string(index);
+      return result;
+    }
+    if (!seen_patches.insert(name).second) {
+      result.code = "duplicate_patch_name";
+      result.message = "duplicate named patch in poses.txt: " + name;
+      return result;
+    }
+    referenced_patches.push_back(path);
+  }
+
+  // Read and voxel-downsample each body-frame patch once across both sequential and loop phases.
+  std::vector<std::optional<std::vector<Point>>> body_cloud_cache(keyframes.size());
+  const PatchCloudSource cached_cloud_at = [&](std::size_t index) -> std::vector<Point> {
+    auto &slot = body_cloud_cache.at(index);
+    if (!slot.has_value()) {
+      slot = sample_mapping_cloud(read_point_cloud(referenced_patches.at(index)),
+                                  options.voxel_size_m, options.max_points_per_submap);
+    }
+    return *slot;
+  };
+
   std::vector<GeometricConstraint> sequential_constraints;
   sequential_constraints.reserve(keyframes.size() - 1);
   for (std::size_t from_index = 0; from_index + 1 < keyframes.size(); ++from_index) {
-    const auto sequential = extend_sequential_graph([&](std::size_t i) {
-      return read_point_cloud(map.patches_dir / keyframes.at(i).patch_name);
-    }, keyframes, from_index + 1, sequential_constraints, options);
+    const auto sequential = extend_sequential_graph(
+        cached_cloud_at, keyframes, from_index + 1, sequential_constraints, options);
     if (!sequential.ok) {
       // A rejected edge does not invalidate later measured edges or a loop bridge.
       if (sequential.code == "sequential_registration_rejected") continue;
@@ -147,7 +192,7 @@ PoseGraphConstraintAssembly assemble_pose_graph_constraints(
   }
   result.sequential_count = sequential_constraints.size();
 
-  const auto loops = generate_loop_constraints(map, keyframes, options);
+  const auto loops = generate_loop_constraints(cached_cloud_at, keyframes, options);
   if (!loops.ok) {
     result.code = "loop_verification_failed";
     result.message = loops.code + ": " + loops.message;
@@ -209,7 +254,7 @@ bool write_pose_graph_constraints_atomic(const std::filesystem::path &path,
       throw std::runtime_error("failed to open temporary constraints file");
     }
     output << std::setprecision(17);
-    for (const char *line : kHeader) {
+    for (const char *line : kConstraintsHeader) {
       output << line << '\n';
     }
     for (const auto &constraint : constraints) {

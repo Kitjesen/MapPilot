@@ -57,9 +57,9 @@ def test_sim_product_stops_map_icp_after_initial_alignment() -> None:
     )
 
 
-def test_rejected_saved_seed_falls_back_to_global_localization() -> None:
+def test_rejected_saved_seed_waits_without_global_backend() -> None:
     source = SLAMD_SOURCE.read_text(encoding="utf-8")
     degraded_branch = source[source.index("kTrackAgainstMapDegradedFailureCount"):]
 
     assert "track_against_map_seed.reset();" in degraded_branch
-    assert "falling back to global localization" in degraded_branch
+    assert 'note_track_wait("initial_pose_required")' in degraded_branch

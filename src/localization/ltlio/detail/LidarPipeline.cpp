@@ -1,14 +1,12 @@
-
 #include "LidarPipeline.h"
-#include "Context.h"
 #include "IMUProcess.h"
 #include "ESEKF.h"
 #include "ElevatorSelfExit.h"
 #include "IkdMap.hpp"
-#include "AdaptiveVoxelPController.hpp"
-#include <pcl/filters/voxel_grid.h>
-#include <sstream>
-#include <iomanip>
+
+#include <cstdint>
+#include <unordered_map>
+
 namespace lingtu::ltlio::detail {
 /*
  * Copyright (c) 2026 xiaofan
@@ -17,6 +15,41 @@ namespace lingtu::ltlio::detail {
  * LiDAR processing pipeline implementation.
  * Extracted from timer_500HZ_callback in main.cpp.
  */
+
+namespace {
+
+struct VoxelKey {
+    std::int64_t x;
+    std::int64_t y;
+    std::int64_t z;
+    bool operator==(const VoxelKey& other) const noexcept {
+        return x == other.x && y == other.y && z == other.z;
+    }
+};
+
+struct VoxelKeyHash {
+    std::size_t operator()(const VoxelKey& k) const noexcept {
+        const std::uint64_t ux = static_cast<std::uint64_t>(k.x);
+        const std::uint64_t uy = static_cast<std::uint64_t>(k.y);
+        const std::uint64_t uz = static_cast<std::uint64_t>(k.z);
+        return static_cast<std::size_t>(
+            ux * 73856093ULL ^ uy * 19349663ULL ^ uz * 83492791ULL);
+    }
+};
+
+struct VoxelAccum {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    double intensity = 0.0;
+    double normal_x = 0.0;
+    double normal_y = 0.0;
+    double normal_z = 0.0;
+    double curvature = 0.0;
+    std::uint32_t count = 0;
+};
+
+} // namespace
 
 LidarPipeline::LidarPipeline(Context& context,
                                std::shared_ptr<EskfEstimator> estimator,
@@ -28,14 +61,11 @@ LidarPipeline::LidarPipeline(Context& context,
     , imu_process_(imu_process)
     , elevator_self_exit_(elevator_self_exit)
     , ikd_map_(std::move(owned_map))
-    , raw_clouds_lidar_(new PointCloudXYZI)
     , cloud_init_accum_lidar_(new PointCloudXYZI)
     , cloud_init_lidar_(new PointCloudXYZI)
     , cloud_init_world_(new PointCloudXYZI)
-    , rebuild_map_accum_lidar_(new PointCloudXYZI)
     , downsampled_cloud_(new PointCloudXYZI)
     , mapping_cloud_(new PointCloudXYZI)
-    , blind_filtered_(new PointCloudXYZI)
     , scale_voxelizer_(context.filter_size)
 {
 }
@@ -98,21 +128,85 @@ void LidarPipeline::updateAdaptiveConfig(double end_time) {
 void LidarPipeline::applyVoxelFilter(const PointCloudXYZI::Ptr& in,
                                       PointCloudXYZI::Ptr& out,
                                       double blind_dist) {
-    out->clear();
-    if (!in || in->empty()) return;
-    blind_filtered_->clear();
-    const double blind_sq = blind_dist * blind_dist;
-    blind_filtered_->points.reserve(in->points.size());
-    for (const auto& pt : in->points) {
-        double r2 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
-        if (r2 < blind_sq) continue;
-        blind_filtered_->points.push_back(pt);
+    if (!in || in->empty()) {
+        out->clear();
+        return;
     }
-    if (blind_filtered_->empty()) return;
+    const double blind_sq = blind_dist * blind_dist;
+    const auto header = in->header;
+    if (!(current_voxel_ > 0.0) || !std::isfinite(current_voxel_)) {
+        PointCloudXYZI filtered;
+        filtered.points.reserve(in->points.size());
+        for (const auto& pt : in->points) {
+            const double r2 = static_cast<double>(pt.x) * pt.x +
+                              static_cast<double>(pt.y) * pt.y +
+                              static_cast<double>(pt.z) * pt.z;
+            if (!std::isfinite(r2) || r2 < blind_sq) continue;
+            filtered.points.push_back(pt);
+        }
+        out->points = std::move(filtered.points);
+        out->header = header;
+        out->width = static_cast<uint32_t>(out->points.size());
+        out->height = 1;
+        out->is_dense = true;
+        return;
+    }
 
-    uniform_voxel_.setLeafSize(current_voxel_, current_voxel_, current_voxel_);
-    uniform_voxel_.setInputCloud(blind_filtered_);
-    uniform_voxel_.filter(*out);
+    // Single-pass O(N) voxel centroid filter; first-seen accumulation order
+    // keeps output deterministic regardless of hash-table bucket order.
+    const double inv_leaf = 1.0 / current_voxel_;
+    const std::size_t reserve_hint = std::min<std::size_t>(in->points.size(), 8192);
+    std::unordered_map<VoxelKey, std::size_t, VoxelKeyHash> voxel_index;
+    voxel_index.reserve(reserve_hint);
+    std::vector<VoxelAccum> accums;
+    accums.reserve(reserve_hint);
+
+    for (const auto& pt : in->points) {
+        const double x = static_cast<double>(pt.x);
+        const double y = static_cast<double>(pt.y);
+        const double z = static_cast<double>(pt.z);
+        const double r2 = x * x + y * y + z * z;
+        if (!std::isfinite(r2) || r2 < blind_sq) continue;
+
+        const VoxelKey key{
+            static_cast<std::int64_t>(std::floor(x * inv_leaf)),
+            static_cast<std::int64_t>(std::floor(y * inv_leaf)),
+            static_cast<std::int64_t>(std::floor(z * inv_leaf))
+        };
+        auto [it, inserted] = voxel_index.emplace(key, accums.size());
+        if (inserted) {
+            accums.push_back(VoxelAccum{});
+        }
+        auto& acc = accums[it->second];
+        acc.x += x;
+        acc.y += y;
+        acc.z += z;
+        acc.intensity += static_cast<double>(pt.intensity);
+        acc.normal_x += static_cast<double>(pt.normal_x);
+        acc.normal_y += static_cast<double>(pt.normal_y);
+        acc.normal_z += static_cast<double>(pt.normal_z);
+        acc.curvature += static_cast<double>(pt.curvature);
+        ++acc.count;
+    }
+
+    out->points.resize(accums.size());
+    for (std::size_t i = 0; i < accums.size(); ++i) {
+        const auto& acc = accums[i];
+        const double inv_count = 1.0 / static_cast<double>(acc.count);
+        auto& dst = out->points[i];
+        dst.x = static_cast<float>(acc.x * inv_count);
+        dst.y = static_cast<float>(acc.y * inv_count);
+        dst.z = static_cast<float>(acc.z * inv_count);
+        dst.intensity = static_cast<float>(acc.intensity * inv_count);
+        dst.normal_x = static_cast<float>(acc.normal_x * inv_count);
+        dst.normal_y = static_cast<float>(acc.normal_y * inv_count);
+        dst.normal_z = static_cast<float>(acc.normal_z * inv_count);
+        dst.curvature = static_cast<float>(acc.curvature * inv_count);
+    }
+    out->header = header;
+    out->width = static_cast<uint32_t>(out->points.size());
+    out->height = 1;
+    out->is_dense = true;
 }
 
 bool LidarPipeline::dequeueFrame(FrameData& out) {
@@ -125,7 +219,7 @@ bool LidarPipeline::dequeueFrame(FrameData& out) {
 }
 
 bool LidarPipeline::handleFirstLidarInit(const FrameData& frame) {
-    if (!first_lidar_ || ctx_.relocation_enable) return false;
+    if (!first_lidar_) return false;
 
     cloud_init_accum_lidar_->points.insert(
         cloud_init_accum_lidar_->points.end(),
@@ -140,7 +234,6 @@ bool LidarPipeline::handleFirstLidarInit(const FrameData& frame) {
         return true; // still accumulating
     }
 
-    ctx_.ikdtree.set_downsample_param(ctx_.min_filter_size);
     if (ctx_.scale_aware_sampling_enabled) {
         auto sampled = scale_voxelizer_.process(*cloud_init_accum_lidar_, frame.end_time, ctx_.blind);
         *cloud_init_lidar_ = std::move(sampled.mapping);
@@ -157,43 +250,6 @@ bool LidarPipeline::handleFirstLidarInit(const FrameData& frame) {
     return true; // handled
 }
 
-bool LidarPipeline::handlePostElevatorRebuild(const FrameData& frame) {
-    if (!rebuild_map_pending_ || ctx_.relocation_enable) return false;
-
-    rebuild_map_accum_lidar_->points.insert(
-        rebuild_map_accum_lidar_->points.end(),
-        frame.raw_cloud->points.begin(), frame.raw_cloud->points.end());
-    rebuild_map_accum_lidar_->width = static_cast<uint32_t>(rebuild_map_accum_lidar_->points.size());
-    rebuild_map_accum_lidar_->height = 1;
-    rebuild_map_accum_lidar_->is_dense = false;
-    ++rebuild_map_accum_count_;
-
-    if (rebuild_map_accum_count_ < ctx_.elevator_rebuild_map_on_exit_frames ||
-        static_cast<int>(rebuild_map_accum_lidar_->points.size()) < ctx_.elevator_rebuild_map_on_exit_min_points) {
-        ctx_.frames.pop_front();
-        return true; // still accumulating
-    }
-
-    if (ctx_.scale_aware_sampling_enabled) {
-        auto sampled = scale_voxelizer_.process(*rebuild_map_accum_lidar_, frame.end_time, ctx_.blind);
-        *cloud_init_lidar_ = std::move(sampled.mapping);
-    } else {
-        applyVoxelFilter(rebuild_map_accum_lidar_, cloud_init_lidar_, ctx_.blind);
-    }
-    cloud_init_world_ = estimator_->transLidar2World(*cloud_init_lidar_);
-    if (ikd_map_) {
-        ikd_map_->reset();
-        ikd_map_->add(cloud_init_world_, estimator_->mapPointCovariances(*cloud_init_lidar_));
-    }
-
-    rebuild_map_pending_ = false;
-    rebuild_map_accum_count_ = 0;
-    rebuild_map_accum_lidar_->clear();
-
-    ctx_.frames.pop_front();
-    return true; // handled
-}
-
 void LidarPipeline::resolveFrameState(const FrameData& frame, State& out_state, bool& out_in_elevator) {
     imu_process_.get_state_at_t(out_state, frame.end_time);
     imu_process_.elev_process.processDoorDetector(
@@ -204,34 +260,47 @@ void LidarPipeline::resolveFrameState(const FrameData& frame, State& out_state, 
 
 bool LidarPipeline::undistortFrame(const FrameData& frame, State& lidar_end_state,
                                     PointCloudXYZI::Ptr& out_cloud) {
-    *out_cloud = *frame.raw_cloud;
+    if (out_cloud != frame.raw_cloud) {
+        *out_cloud = *frame.raw_cloud;
+    }
     if (exit_from_elevator_) return true;
 
     std::vector<Pose> imu_pose_vec;
     imu_process_.get_imu_pose_from_t1_to_t2(imu_pose_vec, frame.base_time, frame.end_time);
     if (imu_pose_vec.empty()) return false;
 
+    const Eigen::Matrix3d R_l_i = ctx_.imu_R_lidar.transpose();
+    const Eigen::Matrix3d R_le_w = R_l_i * lidar_end_state.q.inverse().toRotationMatrix();
+    const Eigen::Vector3d t_le_w = -R_le_w * lidar_end_state.p - R_l_i * ctx_.imu_t_lidar;
+
     auto it_pcl = out_cloud->points.begin();
     for (auto it_pose = imu_pose_vec.begin(); it_pose + 1 != imu_pose_vec.end(); ++it_pose) {
         const Pose& head = *it_pose;
         const Pose& tail = *(it_pose + 1);
-        const Eigen::Quaterniond q_imu = head.q;
-        const Eigen::Vector3d vel_imu = head.v;
-        const Eigen::Vector3d pos_imu = head.p;
-        const Eigen::Vector3d acc_imu = tail.acc;
-        const Eigen::Vector3d gyr_imu = tail.gyr;
+        const Eigen::Matrix3d R_le_imu = R_le_w * head.q.toRotationMatrix();
+        const Eigen::Vector3d pos_le = R_le_w * head.p + t_le_w;
+        const Eigen::Vector3d vel_le = R_le_w * head.v;
+        const Eigen::Vector3d half_acc_le = 0.5 * (R_le_w * tail.acc);
+        const double gyr_norm = tail.gyr.norm();
+        const bool has_rot = gyr_norm >= 1e-7;
+        const Eigen::Vector3d r_axis =
+            has_rot ? Eigen::Vector3d(tail.gyr / gyr_norm) : Eigen::Vector3d(0.0, 0.0, 0.0);
 
         for (; it_pcl != out_cloud->points.end(); ++it_pcl) {
-            double point_time = it_pcl->curvature / 1000.0;
+            const double point_time = it_pcl->curvature / 1000.0;
             if (point_time > tail.offset_time + 1e-6) break;
-            double dt = point_time - head.offset_time;
-            Eigen::Vector3d P_L(it_pcl->x, it_pcl->y, it_pcl->z);
-            Eigen::Vector3d P_I = ctx_.imu_R_lidar * P_L + ctx_.imu_t_lidar;
-            Eigen::Matrix3d R_I_W(q_imu * Exp(gyr_imu, dt));
-            Eigen::Vector3d T_I_W(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt);
-            Eigen::Vector3d P_W = R_I_W * P_I + T_I_W;
-            Eigen::Vector3d P_IE = lidar_end_state.q.inverse() * (P_W - lidar_end_state.p);
-            Eigen::Vector3d P_LE = ctx_.imu_R_lidar.transpose() * (P_IE - ctx_.imu_t_lidar);
+            const double dt = point_time - head.offset_time;
+            const Eigen::Vector3d P_L(it_pcl->x, it_pcl->y, it_pcl->z);
+            const Eigen::Vector3d P_I = ctx_.imu_R_lidar * P_L + ctx_.imu_t_lidar;
+            Eigen::Vector3d P_rot = P_I;
+            if (has_rot) {
+                const double r_ang = gyr_norm * dt;
+                const Eigen::Vector3d c1 = r_axis.cross(P_I);
+                const Eigen::Vector3d c2 = r_axis.cross(c1);
+                P_rot += std::sin(r_ang) * c1 + (1.0 - std::cos(r_ang)) * c2;
+            }
+            const Eigen::Vector3d P_LE =
+                R_le_imu * P_rot + pos_le + dt * (vel_le + dt * half_acc_le);
             it_pcl->x = static_cast<float>(P_LE.x());
             it_pcl->y = static_cast<float>(P_LE.y());
             it_pcl->z = static_cast<float>(P_LE.z());
@@ -268,11 +337,8 @@ void LidarPipeline::downsampleFrame(PointCloudXYZI::Ptr& cloud, double scan_end_
 }
 
 void LidarPipeline::runIeskfUpdate(State& post_state) {
-    estimator_->state_vector_prior_.clear();
-    estimator_->state_vector_prior_.push_back(post_state);
     estimator_->set_cur_state(post_state);
-    if (!estimator_->get_prior_states().empty())
-        ctx_.ikd_map->removeFar(estimator_->get_prior_states().back().p);
+    ctx_.ikd_map->removeFar(post_state.p);
     estimator_->UpdateByLidarIESKF(*downsampled_cloud_);
     post_state = estimator_->get_cur_state();
 }
@@ -291,12 +357,10 @@ void LidarPipeline::handleElevatorStop(State& post_state) {
         if (zupt_count >= 3) {
             ctx_.ELEVATOR_TRIGGER = false;
             elevator_self_exit_.reset();
-
         }
     } else if (!ctx_.elevator_zupt_enable) {
         ctx_.ELEVATOR_TRIGGER = false;
         elevator_self_exit_.reset();
-
     }
 }
 
@@ -310,38 +374,15 @@ bool LidarPipeline::handleElevatorExit(State& post_state) {
     // Commit position/velocity and their complete covariance once, returning
     // to the historical building map rather than discarding revisitable floors.
     imu_process_.elev_process.ElevatorModeExit(post_state);
-
-    if (ctx_.elevator_exit_icp_z_enable) {
-        const EskfEstimator::ZIcpResult icp_result =
-                estimator_->matchZByIcpAgainstIkdTree(*downsampled_cloud_, post_state);
-        if (icp_result.accepted) {
-            post_state.p(2) += icp_result.correction_z;
-
-        } else {
-
-        }
-    }
-
     estimator_->set_cur_state(post_state);
-
-    if (ctx_.elevator_rebuild_map_on_exit_enable && !ctx_.relocation_enable) {
-        rebuild_map_pending_ = true;
-        rebuild_map_accum_count_ = 0;
-        rebuild_map_accum_lidar_->clear();
-
-        return false;
-    }
     return true;
 }
 
 void LidarPipeline::commitFrame(const FrameData& frame, const State& post_state) {
-    ctx_.lidar_end_time = frame.end_time;
-    State corrected = post_state;
-    imu_process_.set_state_at_t(corrected, frame.end_time);
+    imu_process_.set_state_at_t(post_state, frame.end_time);
     ctx_.frames.pop_front();
     const auto& insertion_cloud = ctx_.scale_aware_sampling_enabled ? *mapping_cloud_ : *downsampled_cloud_;
-    if (!rebuild_map_pending_ && !ctx_.relocation_enable && !insertion_cloud.empty() &&
-        shouldInsertMap(post_state))
+    if (!insertion_cloud.empty() && shouldInsertMap(post_state))
         ctx_.ikd_map->add(estimator_->transLidar2World(insertion_cloud),
                           estimator_->mapPointCovariances(insertion_cloud));
 }
@@ -381,22 +422,17 @@ LidarPipeline::Result LidarPipeline::process(const std::function<void(State&)>& 
     if (handleFirstLidarInit(frame)) {
         return result;
     }
-    if (handlePostElevatorRebuild(frame)) {
-        return result;
-    }
     State lidar_end_state;
-    bool in_elevator;
+    bool in_elevator = false;
     resolveFrameState(frame, lidar_end_state, in_elevator);
-    raw_clouds_lidar_ = frame.raw_cloud;
-    if (in_elevator && !exit_from_elevator_) {
-    } else {
-        if (!undistortFrame(frame, lidar_end_state, raw_clouds_lidar_)) {
+    PointCloudXYZI::Ptr deskewed_cloud = frame.raw_cloud;
+    if (!in_elevator || exit_from_elevator_) {
+        if (!undistortFrame(frame, lidar_end_state, deskewed_cloud)) {
             ctx_.frames.pop_front();
-
             return result;
         }
     }
-    downsampleFrame(raw_clouds_lidar_, frame.end_time);
+    downsampleFrame(deskewed_cloud, frame.end_time);
     State post_state = lidar_end_state;
     runIeskfUpdate(post_state);
     if (!estimator_->lastUpdateAccepted()) {
@@ -405,7 +441,7 @@ LidarPipeline::Result LidarPipeline::process(const std::function<void(State&)>& 
         ctx_.frames.pop_front();
         result.processed = true;
         result.post_state = post_state;
-        result.dedistorted_cloud = raw_clouds_lidar_;
+        result.dedistorted_cloud = std::move(deskewed_cloud);
         return result;
     }
     handleElevatorStop(post_state);
@@ -418,7 +454,7 @@ LidarPipeline::Result LidarPipeline::process(const std::function<void(State&)>& 
         if (ctx_.scale_aware_sampling_enabled)
             *cloud_init_lidar_ = *mapping_cloud_;
         else
-            applyVoxelFilter(raw_clouds_lidar_, cloud_init_lidar_, ctx_.blind);
+            applyVoxelFilter(deskewed_cloud, cloud_init_lidar_, ctx_.blind);
         cloud_init_world_ = estimator_->transLidar2World(*cloud_init_lidar_);
         // Retain historical floor geometry for subsequent revisits.
         ikd_map_->removeFar(post_state.p);
@@ -428,7 +464,7 @@ LidarPipeline::Result LidarPipeline::process(const std::function<void(State&)>& 
     commitFrame(frame, post_state);
     result.processed = true;
     result.post_state = post_state;
-    result.dedistorted_cloud = raw_clouds_lidar_;
+    result.dedistorted_cloud = std::move(deskewed_cloud);
     return result;
 }
 

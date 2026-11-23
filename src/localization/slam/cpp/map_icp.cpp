@@ -12,13 +12,7 @@ namespace lingtu::slam {
 MapIcp::MapIcp(const ICPConfig &config)
     : config_(config), icp_(std::make_unique<ICPLocalizer>(config_)) {}
 
-bool MapIcp::loadMap(const std::string &pcd_path) {
-  auto staged = std::make_unique<ICPLocalizer>(config_);
-  if (!staged->loadMap(pcd_path)) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    last_error_ = "map_icp_pcd_load_failed";
-    return false;
-  }
+bool MapIcp::commitStagedMap(std::unique_ptr<ICPLocalizer> staged) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (map_generation_ == std::numeric_limits<std::uint64_t>::max()) {
     last_error_ = "map_icp_generation_exhausted";
@@ -27,10 +21,22 @@ bool MapIcp::loadMap(const std::string &pcd_path) {
   icp_.swap(staged);
   map_loaded_ = true;
   ++map_generation_;
-  artifact_generation_ = 0U;
-  map_source_ = "pcd";
   last_error_.clear();
   return true;
+}
+
+bool MapIcp::cancelled() const noexcept {
+  return cancel_ != nullptr && cancel_->load(std::memory_order_acquire);
+}
+
+bool MapIcp::setMap(const CloudType::Ptr &cloud) {
+  auto staged = std::make_unique<ICPLocalizer>(config_);
+  if (!staged->setMap(cloud)) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ = "map_icp_pcd_load_failed";
+    return false;
+  }
+  return commitStagedMap(std::move(staged));
 }
 
 bool MapIcp::setMap(
@@ -41,21 +47,12 @@ bool MapIcp::setMap(
     last_error_ = "map_icp_pcd_load_failed";
     return false;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (map_generation_ == std::numeric_limits<std::uint64_t>::max()) {
-    last_error_ = "map_icp_generation_exhausted";
-    return false;
-  }
-  icp_.swap(staged);
-  map_loaded_ = true;
-  ++map_generation_;
-  artifact_generation_ = 0U;
-  map_source_ = "pcd";
-  last_error_.clear();
-  return true;
+  return commitStagedMap(std::move(staged));
 }
 
-bool MapIcp::loadSemanticMap(const std::string &semantic_map_path) {
+bool MapIcp::loadSemanticMap(
+    const std::string &semantic_map_path,
+    CloudType::Ptr *loaded_cloud) {
   SemanticMapClient client;
   SemanticMapSnapshot snapshot;
   std::string error;
@@ -87,23 +84,13 @@ bool MapIcp::loadSemanticMap(const std::string &semantic_map_path) {
     last_error_ = "semantic_map_icp_target_empty";
     return false;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (map_generation_ == std::numeric_limits<std::uint64_t>::max()) {
-    last_error_ = "map_icp_generation_exhausted";
+  if (!commitStagedMap(std::move(staged))) {
     return false;
   }
-  icp_.swap(staged);
-  map_loaded_ = true;
-  ++map_generation_;
-  artifact_generation_ = snapshot.generation;
-  map_source_ = "semantic_map";
-  last_error_.clear();
+  if (loaded_cloud != nullptr) {
+    *loaded_cloud = std::move(cloud);
+  }
   return true;
-}
-
-bool MapIcp::hasMap() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return map_loaded_;
 }
 
 std::uint64_t MapIcp::mapGeneration() const {
@@ -116,9 +103,8 @@ std::string MapIcp::lastError() const {
   return last_error_;
 }
 
-std::string MapIcp::mapSource() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return map_source_;
+void MapIcp::setCancelFlag(const std::atomic<bool> *cancel) noexcept {
+  cancel_ = cancel;
 }
 
 MapIcpResult MapIcp::refine(const CloudType::Ptr &scan_body, const M4F &map_body_guess,
@@ -132,6 +118,10 @@ MapIcpResult MapIcp::refine(const CloudType::Ptr &scan_body, const M4F &map_body
   }
   if (expected_generation != map_generation_) {
     result.message = "map_icp_generation_mismatch";
+    return result;
+  }
+  if (cancelled()) {
+    result.message = "map_icp_cancelled";
     return result;
   }
   if (!scan_body || scan_body->empty()) {
@@ -154,27 +144,13 @@ MapIcpResult MapIcp::refine(const CloudType::Ptr &scan_body, const M4F &map_body
   return result;
 }
 
-MapIcpResult MapIcp::verifySeed(
-    const CloudType::Ptr &scan_body,
-    const M4F &map_body_guess,
-    std::uint64_t expected_generation) {
+MapIcpResult MapIcp::verifySeedLocked(const M4F &map_body_guess) {
   MapIcpResult result;
-  std::lock_guard<std::mutex> lock(mutex_);
   result.map_generation = map_generation_;
-  if (!map_loaded_) {
-    result.message = "map_icp_map_not_loaded";
-    return result;
-  }
-  if (expected_generation != map_generation_) {
-    result.message = "map_icp_generation_mismatch";
-    return result;
-  }
-  if (!scan_body || scan_body->empty() || !map_body_guess.allFinite()) {
+  if (!map_body_guess.allFinite()) {
     result.message = "map_icp_scan_or_seed_invalid";
     return result;
   }
-
-  icp_->setInput(scan_body);
   const double correspondence_distance = std::max(
       0.15,
       2.0 * std::max(
@@ -203,6 +179,11 @@ MapIcpResult MapIcp::verifySeed(
   double best_error = std::numeric_limits<double>::infinity();
   MapIcpResult best_result = result;
   for (const auto& offset : offsets) {
+    if (cancelled()) {
+      result.success = false;
+      result.message = "map_icp_cancelled";
+      return result;
+    }
     M4F refined = map_body_guess;
     refined(0, 3) += offset.x();
     refined(1, 3) += offset.y();
@@ -248,6 +229,79 @@ MapIcpResult MapIcp::verifySeed(
     best_result.message = "map_icp_seed_outside_search";
   }
   return best_result;
+}
+
+MapIcpResult MapIcp::verifySeed(
+    const CloudType::Ptr &scan_body,
+    const M4F &map_body_guess,
+    std::uint64_t expected_generation) {
+  MapIcpResult result;
+  std::lock_guard<std::mutex> lock(mutex_);
+  result.map_generation = map_generation_;
+  if (!map_loaded_) {
+    result.message = "map_icp_map_not_loaded";
+    return result;
+  }
+  if (expected_generation != map_generation_) {
+    result.message = "map_icp_generation_mismatch";
+    return result;
+  }
+  if (cancelled()) {
+    result.message = "map_icp_cancelled";
+    return result;
+  }
+  if (!scan_body || scan_body->empty() || !map_body_guess.allFinite()) {
+    result.message = "map_icp_scan_or_seed_invalid";
+    return result;
+  }
+
+  icp_->setInput(scan_body);
+  return verifySeedLocked(map_body_guess);
+}
+
+std::vector<MapIcpResult> MapIcp::verifySeeds(
+    const CloudType::Ptr &scan_body,
+    const std::vector<M4F> &map_body_guesses,
+    std::uint64_t expected_generation) {
+  std::vector<MapIcpResult> results;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (map_body_guesses.empty()) {
+    return results;
+  }
+  auto makeError = [&](const char *message) {
+    MapIcpResult error;
+    error.map_generation = map_generation_;
+    error.message = message;
+    results.push_back(std::move(error));
+    return results;
+  };
+  if (!map_loaded_) {
+    return makeError("map_icp_map_not_loaded");
+  }
+  if (expected_generation != map_generation_) {
+    return makeError("map_icp_generation_mismatch");
+  }
+  if (cancelled()) {
+    return makeError("map_icp_cancelled");
+  }
+  if (!scan_body || scan_body->empty()) {
+    return makeError("map_icp_scan_or_seed_invalid");
+  }
+
+  // Convert and voxelize the scan once for all saved pose candidates.
+  icp_->setInput(scan_body);
+  results.reserve(map_body_guesses.size());
+  for (const auto &guess : map_body_guesses) {
+    if (cancelled()) {
+      MapIcpResult error;
+      error.map_generation = map_generation_;
+      error.message = "map_icp_cancelled";
+      results.push_back(std::move(error));
+      break;
+    }
+    results.push_back(verifySeedLocked(guess));
+  }
+  return results;
 }
 
 void MapIcp::fillDiagnostics(MapIcpResult &result, const ICPLocalizer &icp) {

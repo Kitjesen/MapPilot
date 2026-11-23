@@ -52,6 +52,40 @@ inline std::array<double, 3> rotate_vector(const Pose &pose, double x, double y,
               (1.0 - 2.0 * (pose.qx * pose.qx + pose.qy * pose.qy)) * z};
 }
 
+struct RigidTransform {
+  double r00 = 1.0, r01 = 0.0, r02 = 0.0;
+  double r10 = 0.0, r11 = 1.0, r12 = 0.0;
+  double r20 = 0.0, r21 = 0.0, r22 = 1.0;
+  double tx = 0.0, ty = 0.0, tz = 0.0;
+
+  static RigidTransform from_pose(const Pose &input) {
+    const Pose p = normalize_pose(input);
+    const double xx = p.qx * p.qx;
+    const double yy = p.qy * p.qy;
+    const double zz = p.qz * p.qz;
+    const double xy = p.qx * p.qy;
+    const double xz = p.qx * p.qz;
+    const double yz = p.qy * p.qz;
+    const double wx = p.qw * p.qx;
+    const double wy = p.qw * p.qy;
+    const double wz = p.qw * p.qz;
+    return {
+        1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),       2.0 * (xz + wy),
+        2.0 * (xy + wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),
+        2.0 * (xz - wy),       2.0 * (yz + wx),       1.0 - 2.0 * (xx + yy),
+        p.x,                   p.y,                   p.z,
+    };
+  }
+
+  std::array<double, 3> apply(double x, double y, double z) const {
+    return {
+        r00 * x + r01 * y + r02 * z + tx,
+        r10 * x + r11 * y + r12 * z + ty,
+        r20 * x + r21 * y + r22 * z + tz,
+    };
+  }
+};
+
 inline Pose inverse_pose(const Pose &input) {
   const Pose pose = normalize_pose(input);
   Pose out;

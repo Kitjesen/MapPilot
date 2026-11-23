@@ -1,16 +1,16 @@
 #include "localization/map_optimization/poses.hpp"
 #include "localization/map_optimization/cloud.hpp"
+#include "localization/map_optimization/pose_math.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <iomanip>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
-#include <unordered_set>
 
 namespace lingtu::localization::map_optimization {
 namespace {
@@ -29,35 +29,10 @@ struct PcdHeader {
   std::string data;
 };
 
-bool is_finite(double value) {
-  return std::isfinite(value);
-}
-
-double sqr(double value) {
-  return value * value;
-}
-
-Pose normalized(Pose pose) {
-  const double norm = std::sqrt(
-      sqr(pose.qw) + sqr(pose.qx) + sqr(pose.qy) + sqr(pose.qz));
-  if (!is_finite(norm) || norm <= std::numeric_limits<double>::epsilon()) {
-    pose.qw = 1.0;
-    pose.qx = 0.0;
-    pose.qy = 0.0;
-    pose.qz = 0.0;
-    return pose;
-  }
-  pose.qw /= norm;
-  pose.qx /= norm;
-  pose.qy /= norm;
-  pose.qz /= norm;
-  return pose;
-}
-
 bool parse_double(const std::string& token, double& value) {
   char* end = nullptr;
   value = std::strtod(token.c_str(), &end);
-  return end != token.c_str() && end != nullptr && *end == '\0' && is_finite(value);
+  return end != token.c_str() && end != nullptr && *end == '\0' && std::isfinite(value);
 }
 
 std::vector<std::string> split_ws(const std::string& line) {
@@ -105,12 +80,12 @@ bool parse_pose_tokens(
   out.pose.qy = values[5];
   out.pose.qz = values[6];
   const double quaternion_norm = std::sqrt(
-      sqr(out.pose.qw) + sqr(out.pose.qx) +
-      sqr(out.pose.qy) + sqr(out.pose.qz));
-  if (!is_finite(quaternion_norm) || quaternion_norm < 0.9 || quaternion_norm > 1.1) {
+      square(out.pose.qw) + square(out.pose.qx) +
+      square(out.pose.qy) + square(out.pose.qz));
+  if (!std::isfinite(quaternion_norm) || quaternion_norm < 0.9 || quaternion_norm > 1.1) {
     return fail("invalid_pose_quaternion");
   }
-  out.pose = normalized(out.pose);
+  out.pose = normalize_pose(out.pose);
   return true;
 }
 
@@ -207,12 +182,12 @@ PcdHeader read_pcd_header(std::istream& in) {
   for (std::size_t i = 0; i < names.size(); ++i) {
     Field field;
     field.name = lower(names[i]);
-    field.size = sizes[i];
+    field.size = sizes[i] <= 0 ? 4 : sizes[i];
     field.type = types[i].empty() ? 'F' : types[i][0];
     field.count = counts[i] <= 0 ? 1 : counts[i];
     field.offset = offset;
     header.fields.push_back(field);
-    offset += static_cast<std::size_t>(field.size * field.count);
+    offset += static_cast<std::size_t>(field.size) * static_cast<std::size_t>(field.count);
   }
   header.point_step = offset;
   if (header.data.empty()) {
@@ -230,11 +205,11 @@ const Field* find_field(const PcdHeader& header, const std::string& name) {
   return nullptr;
 }
 
-double read_binary_scalar(const std::vector<char>& row, const Field* field) {
+double read_binary_scalar(const char* row, const Field* field) {
   if (field == nullptr) {
     return 0.0;
   }
-  const char* data = row.data() + field->offset;
+  const char* data = row + field->offset;
   if (field->type == 'F' && field->size == 4) {
     float value = 0.0F;
     std::memcpy(&value, data, sizeof(float));
@@ -275,29 +250,27 @@ std::vector<Point> read_pcd(const std::filesystem::path& path) {
   std::vector<Point> points;
   points.reserve(header.points);
   if (header.data == "ascii") {
+    const std::size_t ix = static_cast<std::size_t>(fx - header.fields.data());
+    const std::size_t iy = static_cast<std::size_t>(fy - header.fields.data());
+    const std::size_t iz = static_cast<std::size_t>(fz - header.fields.data());
+    const std::optional<std::size_t> ii =
+        fi == nullptr ? std::nullopt
+                      : std::optional<std::size_t>(static_cast<std::size_t>(fi - header.fields.data()));
+    auto parse_col = [](const std::vector<std::string>& tokens, std::size_t col) -> float {
+      double value = 0.0;
+      return parse_double(tokens[col], value) ? static_cast<float>(value) : 0.0F;
+    };
     std::string line;
     while (std::getline(in, line)) {
       const auto tokens = split_ws(line);
       if (tokens.size() < header.fields.size()) {
         continue;
       }
-      auto value_at = [&](const Field* field) -> float {
-        if (field == nullptr) {
-          return 0.0F;
-        }
-        for (std::size_t i = 0; i < header.fields.size(); ++i) {
-          if (&header.fields[i] == field && i < tokens.size()) {
-            double value = 0.0;
-            return parse_double(tokens[i], value) ? static_cast<float>(value) : 0.0F;
-          }
-        }
-        return 0.0F;
-      };
       points.push_back(Point{
-          value_at(fx),
-          value_at(fy),
-          value_at(fz),
-          value_at(fi),
+          parse_col(tokens, ix),
+          parse_col(tokens, iy),
+          parse_col(tokens, iz),
+          ii.has_value() ? parse_col(tokens, *ii) : 0.0F,
       });
     }
     return points;
@@ -305,12 +278,21 @@ std::vector<Point> read_pcd(const std::filesystem::path& path) {
   if (header.data != "binary") {
     throw std::runtime_error("unsupported pcd DATA mode: " + header.data);
   }
-  std::vector<char> row(header.point_step);
+  if (header.points == 0) {
+    return points;
+  }
+  if (header.point_step == 0 ||
+      header.points > std::numeric_limits<std::size_t>::max() / header.point_step) {
+    throw std::runtime_error("invalid binary pcd size: " + path.string());
+  }
+  const std::size_t total_bytes = header.points * header.point_step;
+  std::vector<char> buffer(total_bytes);
+  in.read(buffer.data(), static_cast<std::streamsize>(total_bytes));
+  if (in.gcount() != static_cast<std::streamsize>(total_bytes)) {
+    throw std::runtime_error("truncated binary pcd: " + path.string());
+  }
   for (std::size_t i = 0; i < header.points; ++i) {
-    in.read(row.data(), static_cast<std::streamsize>(row.size()));
-    if (in.gcount() != static_cast<std::streamsize>(row.size())) {
-      break;
-    }
+    const char* row = buffer.data() + i * header.point_step;
     points.push_back(Point{
         static_cast<float>(read_binary_scalar(row, fx)),
         static_cast<float>(read_binary_scalar(row, fy)),

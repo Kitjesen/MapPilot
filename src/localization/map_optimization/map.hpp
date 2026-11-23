@@ -33,4 +33,13 @@ Map files(
 
 Result check(const Map& map);
 
+namespace detail {
+
+std::string json_escape(const std::string& value);
+
+bool path_is_within(const std::filesystem::path& candidate,
+                    const std::filesystem::path& directory);
+
+}  // namespace detail
+
 }  // namespace lingtu::localization::map_optimization

@@ -3,18 +3,15 @@
 #include "IMUProcess.h"
 #include "Context.h"
 namespace lingtu::ltlio::detail {
-void IMUProcess::integration(Vector3d IMU_acc, Vector3d IMU_gyr, double time_stamp) {
+void IMUProcess::integration(Eigen::Vector3d IMU_acc, Eigen::Vector3d IMU_gyr, double time_stamp) {
 
     /* ---------- 1. 写入环形缓冲 ---------- */
     imu_acc_buffer[head_]  = std::move(IMU_acc);
     imu_gyr_buffer[head_]  = std::move(IMU_gyr);
     time_buffer[head_] = time_stamp;
 
-    /* ---------- 2. 第一帧：初始化 ---------- */
-    if (count_ == 0) {
-        if (!initialized)initialize(time_stamp);
-    }
-    else {
+    /* ---------- 2. 预积分（首帧复用 set_init_state） ---------- */
+    if (count_ > 0) {
         /* 2.1 上一帧索引与 Δt */
         int    prev = (head_ - 1 + MAX_LEN) % MAX_LEN;
         double dt   = time_stamp - time_buffer[prev];
@@ -36,7 +33,7 @@ void IMUProcess::integration(Vector3d IMU_acc, Vector3d IMU_gyr, double time_sta
             (ctx_.ELEVATOR_TRIGGER || states_imu[prev].in_elevator);
 
         if (!states_imu[prev].in_elevator && state_next.in_elevator) {
-            elev_process.ElevatorModeEnter(state_next, acc_avg);
+            elev_process.ElevatorModeEnter(state_next);
         }
 
         if (states_imu[prev].in_elevator && !ctx_.ELEVATOR_TRIGGER) {
@@ -44,8 +41,6 @@ void IMUProcess::integration(Vector3d IMU_acc, Vector3d IMU_gyr, double time_sta
         }
 
         states_imu[head_] = state_next;
-
-        /* 2.4 调试日志  */
     }
 
     /* ---------- 3. 更新环形指针 ---------- */
@@ -53,23 +48,21 @@ void IMUProcess::integration(Vector3d IMU_acc, Vector3d IMU_gyr, double time_sta
     count_ = std::min(count_ + 1, MAX_LEN);
 }
 
-void IMUProcess::set_init_state(State state_init ,double time_stamp) {
+void IMUProcess::set_init_state(const State &state_init, double time_stamp) {
     /* ---------- 填充环形缓冲 ---------- */
     std::fill(states_imu.begin(), states_imu.end(), state_init);
     std::fill(time_buffer.begin(), time_buffer.end(), time_stamp);
     std::fill(imu_acc_buffer.begin(),  imu_acc_buffer.end(),  Eigen::Vector3d::Zero());
     std::fill(imu_gyr_buffer.begin(),  imu_gyr_buffer.end(),  Eigen::Vector3d::Zero());
 
-    /* ---------- 过程噪声 Q (12×12) ---------- */
-    Q_.setZero(StateNoiseIndex::NOISE_TOTAL,StateNoiseIndex::NOISE_TOTAL);
+    /* ---------- 过程噪声 Q (16×16) ---------- */
+    Q_.setZero();
     Q_.block<3,3>(StateNoiseIndex::ACC_NOISE,        StateNoiseIndex::ACC_NOISE)         = ctx_.acc_noise_variance       * Eigen::Matrix3d::Identity();
     Q_.block<3,3>(StateNoiseIndex::GYRO_NOISE,       StateNoiseIndex::GYRO_NOISE)        = ctx_.gyro_noise_variance      * Eigen::Matrix3d::Identity();
     Q_.block<3,3>(StateNoiseIndex::ACC_RANDOM_WALK,  StateNoiseIndex::ACC_RANDOM_WALK)   = ctx_.acc_bias_noise_variance  * Eigen::Matrix3d::Identity();
     Q_.block<3,3>(StateNoiseIndex::GYRO_RANDOM_WALK, StateNoiseIndex::GYRO_RANDOM_WALK)  = ctx_.gyro_bias_noise_variance * Eigen::Matrix3d::Identity();
     Q_.block<3,3>(StateNoiseIndex::GRAVITY_NOISE, StateNoiseIndex::GRAVITY_NOISE)  = GRAVITY_NOISE_VAR * Eigen::Matrix3d::Identity();
     Q_(StateNoiseIndex::ELEVATOR_ACC_NOISE, StateNoiseIndex::ELEVATOR_ACC_NOISE)  = ELEVATOR_ACC_NOISE_VAR;
-
-    initialized = true;
 }
 
 /**
@@ -104,26 +97,12 @@ State IMUProcess::predictOnce(const State            &prev,
     nxt.q = (prev.q * dq).normalized();
 
     /* === 2. 世界系线加速度 === */
-    Eigen::Vector3d acc_w = nxt.q * (acc_b - prev.ba) + prev.g;
-    double elevator_acc = prev.az;
+    const Eigen::Matrix3d R_nxt = nxt.q.toRotationMatrix();
+    Eigen::Vector3d acc_w = R_nxt * (acc_b - prev.ba) + prev.g;
+    const double elevator_acc = prev.az;
 
     if (prev.in_elevator) {
         const Eigen::Vector3d ezu = ElevatorProcess::ezu_from_g(prev.g);
-        if (ctx_.elevator_strong_prior_enable) {
-            Eigen::Matrix<double, 1, StateIndex::STATE_TOTAL> H;
-            H.setZero();
-            H(0, StateIndex::AZ) = 1.0;
-
-            Eigen::Matrix<double, 1, 1> r;
-            r(0) = ezu.dot(acc_w) - nxt.az;
-
-            Eigen::Matrix<double, 1, 1> R;
-            R(0, 0) = ctx_.elevator_strong_prior_acc_var;
-            ekfUpdate<1>(nxt, H, r, R);
-
-            acc_w = nxt.q * (acc_b - nxt.ba) + nxt.g;
-            elevator_acc = nxt.az;
-        }
         acc_w -= elevator_acc * ezu;
     }
 
@@ -145,22 +124,16 @@ State IMUProcess::predictOnce(const State            &prev,
     A.block<3,3>(R, R) = -skew3d(gyr_b - prev.bw);
     A.block<3,3>(R, BW) = -Eigen::Matrix3d::Identity();
     A.block<3,3>(P, V) = Eigen::Matrix3d::Identity();
-    A.block<3,3>(V, R) = nxt.q.toRotationMatrix() * -skew3d(acc_b - prev.ba);
-    A.block<3,3>(V, BA) = -nxt.q.toRotationMatrix();
-    if (ctx_.online_gravity_estimation_enable) {
-        A.block<3,3>(V, G) = Eigen::Matrix3d::Identity();
-    }
+    A.block<3,3>(V, R) = R_nxt * -skew3d(acc_b - prev.ba);
+    A.block<3,3>(V, BA) = -R_nxt;
 
-    /* --- U (18×15) --- */
+    /* --- U (21×16) --- */
     Eigen::Matrix<double, STATE_TOTAL, NOISE_TOTAL> U;
     U.setZero();
     U.block<3,3>(R, GYRO_NOISE)   = -Eigen::Matrix3d::Identity();           // gyro-noise
-    U.block<3,3>(V, ACC_NOISE)   = -nxt.q.toRotationMatrix();              // acc-noise
-    U.block<3,3>(BW, GYRO_RANDOM_WALK) =  Eigen::Matrix3d::Identity();           // gyro-bias random walk
-    U.block<3,3>(BA, ACC_RANDOM_WALK) =  Eigen::Matrix3d::Identity();           // acc-bias random walk
-    if (ctx_.online_gravity_estimation_enable) {
-        U.block<3,3>(G, GRAVITY_NOISE) = Eigen::Matrix3d::Identity();
-    }
+    U.block<3,3>(V, ACC_NOISE)   = -R_nxt;                                  // acc-noise
+    U.block<3,3>(BW, GYRO_RANDOM_WALK) =  Eigen::Matrix3d::Identity();      // gyro-bias random walk
+    U.block<3,3>(BA, ACC_RANDOM_WALK) =  Eigen::Matrix3d::Identity();       // acc-bias random walk
 
     /* === 5. 离散化：F ≈ I + A·dt === */
     Eigen::Matrix<double, STATE_TOTAL, STATE_TOTAL> F =
@@ -174,8 +147,6 @@ State IMUProcess::predictOnce(const State            &prev,
         // errors create spurious cabin-position information at varying dt.
         F.block<3,3>(P, R) = 0.5 * dt2 * A.block<3,3>(V, R);
         F.block<3,3>(P, BA) = 0.5 * dt2 * A.block<3,3>(V, BA);
-        if (ctx_.online_gravity_estimation_enable)
-            F.block<3,3>(P, G) = 0.5 * dt2 * A.block<3,3>(V, G);
         F.block<3,1>(P, AZ) = -Eigen::Vector3d(0,0,0.5 * dt2);
         F.block<3,1>(V, AZ) = -Eigen::Vector3d(0,0,dt);
         F(Z, VZ) = dt;
@@ -190,62 +161,12 @@ State IMUProcess::predictOnce(const State            &prev,
     return nxt;
 }
 
-/* --------------------------------------------------------------------
- *  IMUProcess::initialize
- *  初始化环形缓冲、初始状态、协方差、过程噪声
- * ------------------------------------------------------------------*/
-void IMUProcess::initialize(double t0 )
-{
-    initialized = true;
-    /* ---------- 0. 初始 State ---------- */
-    State init;
-    init.q  = Eigen::Quaterniond::Identity();
-    init.p  = Eigen::Vector3d::Zero();
-    init.v  = Eigen::Vector3d::Zero();
-    init.bw = Eigen::Vector3d::Zero();
-    init.ba = Eigen::Vector3d::Zero();
-    init.g  = Eigen::Vector3d(0, 0, -G_m_s2);
-    init.z = 0.0;
-    init.vz = 0.0;
-    init.az = 0.0;
-    init.time = t0;
-
-    /* 协方差 P (18×18) */
-    init.P.setZero(StateIndex::STATE_TOTAL,StateIndex::STATE_TOTAL);
-    init.P.block<3,3>(StateIndex::R,  StateIndex::R)  = Eigen::Matrix3d::Identity() * 1e-4;
-    init.P.block<3,3>(StateIndex::P,  StateIndex::P)  = Eigen::Matrix3d::Identity() * 1e-2;
-    init.P.block<3,3>(StateIndex::V,  StateIndex::V)  = Eigen::Matrix3d::Identity() * 1e-2;
-    init.P.block<3,3>(StateIndex::BW, StateIndex::BW) = Eigen::Matrix3d::Identity() * 1e-6;
-    init.P.block<3,3>(StateIndex::BA, StateIndex::BA) = Eigen::Matrix3d::Identity() * 1e-6;
-    init.P.block<3,3>(StateIndex::G,  StateIndex::G)  = Eigen::Matrix3d::Identity() * 1e-4;
-    init.P(StateIndex::Z, StateIndex::Z) = 1e-3;
-    init.P(StateIndex::VZ, StateIndex::VZ) = 1e-2;
-    init.P(StateIndex::AZ, StateIndex::AZ) = 1e-1;
-
-    /* ---------- 1. 填充环形缓冲 ---------- */
-    std::fill(states_imu.begin(), states_imu.end(), init);
-    std::fill(time_buffer.begin(), time_buffer.end(), t0);
-    std::fill(imu_acc_buffer.begin(),  imu_acc_buffer.end(),  Eigen::Vector3d::Zero());
-    std::fill(imu_gyr_buffer.begin(),  imu_gyr_buffer.end(),  Eigen::Vector3d::Zero());
-
-    /* ---------- 2. 过程噪声 Q (12×12) ---------- */
-    Q_.setZero(StateNoiseIndex::NOISE_TOTAL,StateNoiseIndex::NOISE_TOTAL);
-    Q_.block<3,3>(StateNoiseIndex::ACC_NOISE,        StateNoiseIndex::ACC_NOISE)         = ctx_.acc_noise_variance       * Eigen::Matrix3d::Identity();
-    Q_.block<3,3>(StateNoiseIndex::GYRO_NOISE,       StateNoiseIndex::GYRO_NOISE)        = ctx_.gyro_noise_variance      * Eigen::Matrix3d::Identity();
-    Q_.block<3,3>(StateNoiseIndex::ACC_RANDOM_WALK,  StateNoiseIndex::ACC_RANDOM_WALK)   = ctx_.acc_bias_noise_variance  * Eigen::Matrix3d::Identity();
-    Q_.block<3,3>(StateNoiseIndex::GYRO_RANDOM_WALK, StateNoiseIndex::GYRO_RANDOM_WALK)  = ctx_.gyro_bias_noise_variance * Eigen::Matrix3d::Identity();
-    Q_.block<3,3>(StateNoiseIndex::GRAVITY_NOISE, StateNoiseIndex::GRAVITY_NOISE)  = GRAVITY_NOISE_VAR * Eigen::Matrix3d::Identity();
-    Q_(StateNoiseIndex::ELEVATOR_ACC_NOISE, StateNoiseIndex::ELEVATOR_ACC_NOISE) = ELEVATOR_ACC_NOISE_VAR;
-
-}
-
-/* ========= 静态 ofstream 定义 ========= */
 inline int IMUProcess::wrapIndex(int idx) const {
     idx %= MAX_LEN;
     return idx < 0 ? idx + MAX_LEN : idx;
 }
 
-void IMUProcess::set_state_at_t(State &state_in, double time_stamp) {
+void IMUProcess::set_state_at_t(const State &state_in, double time_stamp) {
     if (!containsTime(time_stamp)) return;
 
     int index = -1;
@@ -293,7 +214,7 @@ void IMUProcess::set_state_at_t(State &state_in, double time_stamp) {
         // A correction before entry must not erase an already observed future
         // transition. An exit posterior must not re-enter an old active tail.
         if (entered_at_sample && !states_imu[index_].in_elevator)
-            elev_process.ElevatorModeEnter(states_imu[index_], acc_avg);
+            elev_process.ElevatorModeEnter(states_imu[index_]);
     }
 }
 
@@ -306,30 +227,28 @@ bool IMUProcess::containsTime(double time_stamp) const {
 
 void IMUProcess::get_state_at_t(State &state_out, double time_stamp) {
     if (count_ <= 0) {
-
         return;
     }
-    state_out = states_imu[wrapIndex(head_ - 1)];
-
+    const int latest_index = wrapIndex(head_ - 1);
     if (count_ < 2) {
+        state_out = states_imu[latest_index];
         return;
     }
 
-    const double latest_t = time_buffer[wrapIndex(head_ - 1)];
-    const double oldest_t = time_buffer[wrapIndex(head_ - count_)];
-    if (std::abs(time_stamp - latest_t) < 1E-6) {
-        state_out = states_imu[wrapIndex(head_ - 1)];
+    const int oldest_index = wrapIndex(head_ - count_);
+    const double latest_t = time_buffer[latest_index];
+    const double oldest_t = time_buffer[oldest_index];
+    if (std::abs(time_stamp - latest_t) < 1E-6 ||
+        time_stamp >= latest_t + 1E-6 ||
+        time_stamp <= oldest_t - 1E-6) {
+        state_out = states_imu[latest_index];
         return;
     }
     if (std::abs(time_stamp - oldest_t) < 1E-6) {
-        state_out = states_imu[wrapIndex(head_ - count_)];
+        state_out = states_imu[oldest_index];
         return;
     }
-    if (time_stamp >= latest_t + 1E-6 ||
-        time_stamp <= oldest_t - 1E-6) {
 
-        return;
-    }
     int lower_index = -1;
     for (int i = 0; i < count_; ++i) {
         int time_index = wrapIndex(head_ - 1 - i);
@@ -340,50 +259,42 @@ void IMUProcess::get_state_at_t(State &state_out, double time_stamp) {
     }
 
     if (lower_index < 0) {
-        state_out = states_imu[wrapIndex(head_ - count_)];
+        state_out = states_imu[oldest_index];
         return;
     }
-    int next_index = wrapIndex(lower_index + 1);
-    bool replace = std::abs(time_buffer[next_index] - time_stamp) < 1E-6;
-
-     if (replace) {
+    const int next_index = wrapIndex(lower_index + 1);
+    if (std::abs(time_buffer[next_index] - time_stamp) < 1E-6) {
         state_out = states_imu[next_index];
-    }else {
-        state_out = states_imu[next_index]; // 补丁，不特别关注的量直接复制
-        int left_index = lower_index;
-        int right_index = next_index;
-        double t_left = time_buffer[left_index];
-        double t_right = time_buffer[right_index];
-        const State& left_state = states_imu[left_index];
-        const State& right_state = states_imu[right_index];
-        if (std::abs(t_right - t_left) < 1E-9) {
-            state_out = right_state;
-            return;
-        }
-        double ratio = (time_stamp - t_left) / (t_right - t_left);
-        // Propagate mean and covariance to the same query time and tangent frame.
-        // Mode changes and their covariance resets still occur at the IMU sample.
-        const Eigen::Vector3d acc_at_t = (1.0 - ratio) * imu_acc_buffer[left_index] +
-            ratio * imu_acc_buffer[right_index];
-        const Eigen::Vector3d gyr_at_t = (1.0 - ratio) * imu_gyr_buffer[left_index] +
-            ratio * imu_gyr_buffer[right_index];
-        state_out = predictOnce(left_state,
-            0.5 * (imu_acc_buffer[left_index] + acc_at_t),
-            0.5 * (imu_gyr_buffer[left_index] + gyr_at_t),
-            time_stamp - t_left, time_stamp);
+        return;
     }
+
+    const double t_left = time_buffer[lower_index];
+    const double t_right = time_buffer[next_index];
+    if (std::abs(t_right - t_left) < 1E-9) {
+        state_out = states_imu[next_index];
+        return;
+    }
+    const double ratio = (time_stamp - t_left) / (t_right - t_left);
+    // Propagate mean and covariance to the same query time and tangent frame.
+    // Mode changes and their covariance resets still occur at the IMU sample.
+    const Eigen::Vector3d acc_at_t = (1.0 - ratio) * imu_acc_buffer[lower_index] +
+        ratio * imu_acc_buffer[next_index];
+    const Eigen::Vector3d gyr_at_t = (1.0 - ratio) * imu_gyr_buffer[lower_index] +
+        ratio * imu_gyr_buffer[next_index];
+    state_out = predictOnce(states_imu[lower_index],
+        0.5 * (imu_acc_buffer[lower_index] + acc_at_t),
+        0.5 * (imu_gyr_buffer[lower_index] + gyr_at_t),
+        time_stamp - t_left, time_stamp);
 }
 
-inline Pose IMUProcess::get_pose(int index , double base_time) {
+inline Pose IMUProcess::get_pose(int index, double base_time) const {
     Pose IMU_Pose;
-    State state_ = states_imu[index];
+    const State &state_ = states_imu[index];
     IMU_Pose.q = state_.q;
     IMU_Pose.p = state_.p;
     IMU_Pose.v = state_.v;
-    Eigen::Vector3d acc_world = state_.q * (imu_acc_buffer[index] - state_.ba) + state_.g;
-    Eigen::Vector3d gyr = imu_gyr_buffer[index];
-    IMU_Pose.acc = acc_world ;
-    IMU_Pose.gyr = gyr - state_.bw;
+    IMU_Pose.acc = state_.q * (imu_acc_buffer[index] - state_.ba) + state_.g;
+    IMU_Pose.gyr = imu_gyr_buffer[index] - state_.bw;
     IMU_Pose.offset_time = time_buffer[index] - base_time;
     return IMU_Pose;
 }
@@ -499,7 +410,7 @@ bool IMUProcess::init(const ::lingtu::ltlio::ImuSample &msg, int init_imu_num,
     init_acc_buf_.push_back(cur_acc);
     init_gyr_buf_.push_back(cur_gyr);
 
-    if (init_acc_buf_.size() < init_imu_num) {
+    if (static_cast<int>(init_acc_buf_.size()) < init_imu_num) {
         return false;
     }
 
@@ -543,7 +454,7 @@ bool IMUProcess::init(const ::lingtu::ltlio::ImuSample &msg, int init_imu_num,
     state.az = 0.0;
     state.in_elevator = false;
 
-    state.P.setZero(StateIndex::STATE_TOTAL, StateIndex::STATE_TOTAL);
+    state.P.setZero();
     state.P.block<3, 3>(StateIndex::R, StateIndex::R) = Eigen::Matrix3d::Identity() * 1e-3;
     state.P.block<3, 3>(StateIndex::P, StateIndex::P) = Eigen::Matrix3d::Identity() * 1e-2;
     state.P.block<3, 3>(StateIndex::V, StateIndex::V) = Eigen::Matrix3d::Identity() * 1e-2;

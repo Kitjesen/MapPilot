@@ -133,22 +133,25 @@ struct Frontend::Impl {
             last_stationary_scan_s = result.scan_end_s;
             Eigen::Vector3d acc_mean = Eigen::Vector3d::Zero();
             Eigen::Vector3d gyro_mean = Eigen::Vector3d::Zero();
-            std::size_t count = 0;
-            for (const auto& recorded : causal_imus) {
-                const auto& sample = recorded.sample;
-                if (sample.stamp_s <= start || sample.stamp_s > result.scan_end_s) continue;
+            std::size_t range_end = causal_imus.size();
+            while (range_end > 0 && causal_imus[range_end - 1].sample.stamp_s > result.scan_end_s)
+                --range_end;
+            std::size_t range_begin = range_end;
+            while (range_begin > 0 && causal_imus[range_begin - 1].sample.stamp_s > start)
+                --range_begin;
+            const std::size_t count = range_end - range_begin;
+            for (std::size_t i = range_begin; i < range_end; ++i) {
+                const auto& sample = causal_imus[i].sample;
                 acc_mean += sample.acceleration * config.acc_scale;
                 gyro_mean += sample.angular_velocity_rps;
-                ++count;
             }
             bool quiet = count >= 2;
             if (quiet) {
                 acc_mean /= static_cast<double>(count);
                 gyro_mean /= static_cast<double>(count);
                 double acc_variance = 0.0, gyro_variance = 0.0;
-                for (const auto& recorded : causal_imus) {
-                    const auto& sample = recorded.sample;
-                    if (sample.stamp_s <= start || sample.stamp_s > result.scan_end_s) continue;
+                for (std::size_t i = range_begin; i < range_end; ++i) {
+                    const auto& sample = causal_imus[i].sample;
                     acc_variance += (sample.acceleration * config.acc_scale - acc_mean).squaredNorm();
                     gyro_variance += (sample.angular_velocity_rps - gyro_mean).squaredNorm();
                 }
@@ -237,8 +240,6 @@ struct Frontend::Impl {
                 if (imu.init(sample, static_cast<int>(config.imu_init_samples),
                              mean_acc, mean_gyro, state)) {
                     state.time = sample.stamp_s;
-                    estimator->mean_acc_ = mean_acc;
-                    estimator->mean_gyr_ = mean_gyro;
                     estimator->set_cur_state(state);
                     imu.set_init_state(state, sample.stamp_s);
                     initial_state = exportState(state);
@@ -257,9 +258,12 @@ struct Frontend::Impl {
         // IMU integration retains its right bracket and existing history.
         // Transport decisions consume only evidence available at this scan,
         // so later samples can neither confirm nor revoke its stop update.
-        for (auto& recorded : causal_imus) {
+        std::size_t start_idx = causal_imus.size();
+        while (start_idx > 0 && causal_imus[start_idx - 1].sample.stamp_s > last_detector_imu_time)
+            --start_idx;
+        for (std::size_t i = start_idx; i < causal_imus.size(); ++i) {
+            auto& recorded = causal_imus[i];
             const auto& sample = recorded.sample;
-            if (sample.stamp_s <= last_detector_imu_time) continue;
             if (recorded.gap_start_s && *recorded.gap_start_s <= scan_end_s) {
                 // Intake loss breaks continuous stop evidence at its own time,
                 // including scans inside the missing interval. The surviving
@@ -509,8 +513,7 @@ std::optional<Result> Frontend::processNext(
     }
     if (!result.accepted) impl_->clearStationary();
     impl_->populateResult(result, state, phase_before);
-    result.deskewed_cloud.reset(new Cloud(processed.dedistorted_cloud ?
-        *processed.dedistorted_cloud : *frame.cloud));
+    result.deskewed_cloud = processed.dedistorted_cloud ? processed.dedistorted_cloud : frame.cloud;
     return result;
 }
 

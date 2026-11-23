@@ -5,7 +5,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../../scripts/build/cmake/settings.cmake")
 
 option(LTLIO_ENABLE_INTERNAL_TEST_HOOKS "Build LTLIO tree lifecycle regressions" OFF)
 find_package(Eigen3 REQUIRED)
-find_package(PCL REQUIRED COMPONENTS common io filters kdtree)
+find_package(PCL REQUIRED COMPONENTS common)
 find_package(Threads REQUIRED)
 find_package(OpenMP QUIET)
 
@@ -31,8 +31,8 @@ if(OpenMP_CXX_FOUND)
   target_link_libraries(ltlio_core PUBLIC OpenMP::OpenMP_CXX)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  # Keep the pinned numerical reference's optimization and bounded Eigen build memory.
-  target_compile_options(ltlio_core PRIVATE -O1 -Wall -Wextra -Wpedantic)
+  # -O2 enables Eigen SIMD vectorization and inlining while keeping build memory bounded.
+  target_compile_options(ltlio_core PRIVATE -O2 -Wall -Wextra -Wpedantic)
 endif()
 
 if(LTLIO_ENABLE_INTERNAL_TEST_HOOKS)

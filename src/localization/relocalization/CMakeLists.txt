@@ -71,7 +71,6 @@ else()
 endif()
 
 add_library(relocalization STATIC
-  src/localizers/commons.cpp
   src/localizers/icp_localizer.cpp
   src/localizers/bbs3d_global_localizer.cpp)
 target_compile_features(relocalization PUBLIC cxx_std_17)

@@ -1,5 +1,6 @@
 #include "localization/map_optimization/map.hpp"
 
+#include <stdexcept>
 #include <system_error>
 
 namespace lingtu::localization::map_optimization {
@@ -80,5 +81,59 @@ Result check(const Map& map) {
   result.message = "native map artifacts are ready";
   return result;
 }
+
+namespace detail {
+
+std::string json_escape(const std::string& value) {
+  std::string out;
+  out.reserve(value.size());
+  for (char c : value) {
+    switch (c) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case '"':
+        out += "\\\"";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out.push_back(c);
+        break;
+    }
+  }
+  return out;
+}
+
+bool path_is_within(const std::filesystem::path& candidate,
+                    const std::filesystem::path& directory) {
+  std::error_code ec;
+  const auto child = std::filesystem::weakly_canonical(candidate, ec).lexically_normal();
+  if (ec) {
+    throw std::runtime_error("failed to normalize path " + candidate.string() + ": " +
+                             ec.message());
+  }
+  const auto parent = std::filesystem::weakly_canonical(directory, ec).lexically_normal();
+  if (ec) {
+    throw std::runtime_error("failed to normalize path " + directory.string() + ": " +
+                             ec.message());
+  }
+  auto child_it = child.begin();
+  for (auto parent_it = parent.begin(); parent_it != parent.end(); ++parent_it, ++child_it) {
+    if (child_it == child.end() || *child_it != *parent_it) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace detail
 
 }  // namespace lingtu::localization::map_optimization

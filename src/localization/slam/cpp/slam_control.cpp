@@ -1,3 +1,4 @@
+#include "json_escape.hpp"
 #include "message/generated/topics.hpp"
 #include "transport/dds/qos.hpp"
 
@@ -19,38 +20,11 @@ namespace {
 
 using lingtu::dds::QosProfile;
 using lingtu::dds::make_qos;
+using lingtu::slam::jsonEscape;
 
 double nowSeconds() {
   const auto now = std::chrono::system_clock::now().time_since_epoch();
   return std::chrono::duration<double>(now).count();
-}
-
-std::string jsonEscape(const std::string& value) {
-  std::string out;
-  out.reserve(value.size() + 8);
-  for (const char ch : value) {
-    switch (ch) {
-      case '\\':
-        out += "\\\\";
-        break;
-      case '"':
-        out += "\\\"";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out += ch;
-        break;
-    }
-  }
-  return out;
 }
 
 dds_entity_t checked(dds_entity_t entity, const char* what) {
@@ -87,7 +61,7 @@ std::string normalizedCommand(std::string command) {
   if (command == "track-against-map" || command == "track_against_map") {
     return "track_against_map";
   }
-  for (const auto* action : {"pause-mapping", "resume-mapping", "restore-mapping", "start-mapping", "start-localization"}) {
+  for (const auto* action : {"pause-mapping", "resume-mapping", "restore-mapping", "start-mapping", "start-localization", "start-odometry"}) {
     if (command == action) {
       std::replace(command.begin(), command.end(), '-', '_');
       return command;
@@ -100,7 +74,7 @@ CliConfig parseArgs(int argc, char** argv) {
   CliConfig cfg;
   if (argc < 2 || std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h") {
     throw std::runtime_error(
-        "usage: slamctl load-map PATH [--domain-id N] [--timeout-s SECONDS] (standalone only)\n"
+        "usage: slamctl load-map PATH [--domain-id N] [--timeout-s SECONDS]\n"
         "       slamctl relocalize --x X --y Y [--z Z] [--yaw YAW] "
         "[--domain-id N] [--timeout-s SECONDS]\n"
         "       slamctl global-relocalize [--domain-id N] "
@@ -109,8 +83,9 @@ CliConfig parseArgs(int argc, char** argv) {
         "       slamctl track-against-map [--domain-id N] "
         "[--timeout-s SECONDS]\n"
         "       slamctl pause-mapping|resume-mapping [--domain-id N]\n"
-        "       slamctl restore-mapping PATH [--x X --y Y --z Z --yaw YAW] (standalone only)\n"
-        "       slamctl start-mapping|start-localization PATH (standalone only)");
+        "       slamctl restore-mapping PATH [--x X --y Y --z Z --yaw YAW]\n"
+        "       slamctl start-odometry|start-mapping [--domain-id N]\n"
+        "       slamctl start-localization PATH [--x X --y Y --z Z --yaw YAW]");
   }
   cfg.command = normalizedCommand(argv[1]);
   if (cfg.command != "load_map" && cfg.command != "relocalize" &&
@@ -118,14 +93,15 @@ CliConfig parseArgs(int argc, char** argv) {
       cfg.command != "query_status" && cfg.command != "track_against_map" &&
       cfg.command != "pause_mapping" && cfg.command != "resume_mapping" &&
       cfg.command != "restore_mapping" && cfg.command != "start_mapping" &&
-      cfg.command != "start_localization") {
+      cfg.command != "start_localization" && cfg.command != "start_odometry") {
     throw std::runtime_error("unsupported command: " + cfg.command);
   }
   int i = 2;
   if (i < argc && std::string(argv[i]).rfind("--", 0) != 0) {
-    if (cfg.command != "load_map" && cfg.command != "restore_mapping" && cfg.command != "start_localization") {
-      throw std::runtime_error(
-          "map paths are selected by ProductControl; relocalization uses the map already loaded by slamd");
+    if (cfg.command != "load_map" && cfg.command != "restore_mapping" &&
+        cfg.command != "start_localization" && cfg.command != "relocalize" &&
+        cfg.command != "track_against_map") {
+      throw std::runtime_error("unexpected positional map path for command: " + cfg.command);
     }
     cfg.path = argv[i++];
   }

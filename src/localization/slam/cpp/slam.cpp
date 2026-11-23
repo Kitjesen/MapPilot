@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -44,7 +45,7 @@ Status writePcd(const std::filesystem::path& path, const Cloud& cloud) {
     return Status::Error("create_map_dir_failed: " + ec.message());
   }
 
-  std::ofstream out(path);
+  std::ofstream out(path, std::ios::binary);
   if (!out) {
     return Status::Error("open_map_pcd_failed");
   }
@@ -59,11 +60,27 @@ Status writePcd(const std::filesystem::path& path, const Cloud& cloud) {
   out << "HEIGHT 1\n";
   out << "VIEWPOINT 0 0 0 1 0 0 0\n";
   out << "POINTS " << cloud.points.size() << "\n";
-  out << "DATA ascii\n";
-  out << std::setprecision(9);
+  out << "DATA binary\n";
+  float chunk[4096 * 4];
+  std::size_t count = 0U;
   for (const auto& point : cloud.points) {
-    out << point.x << ' ' << point.y << ' ' << point.z << ' '
-        << point.intensity << '\n';
+    chunk[count++] = point.x;
+    chunk[count++] = point.y;
+    chunk[count++] = point.z;
+    chunk[count++] = point.intensity;
+    if (count == sizeof(chunk) / sizeof(float)) {
+      out.write(reinterpret_cast<const char*>(chunk),
+                static_cast<std::streamsize>(count * sizeof(float)));
+      count = 0U;
+    }
+  }
+  if (count > 0U) {
+    out.write(reinterpret_cast<const char*>(chunk),
+              static_cast<std::streamsize>(count * sizeof(float)));
+  }
+  out.flush();
+  if (!out) {
+    return Status::Error("write_map_pcd_failed");
   }
   return Status::Ok("map_pcd_written");
 }
@@ -100,7 +117,7 @@ Status writePcdBinary(const std::filesystem::path& path, const Cloud& cloud) {
 
 Status writeTrajectory(
     const std::filesystem::path& map_dir,
-    const std::vector<OdomSample>& pose_history) {
+    const std::deque<OdomSample>& pose_history) {
   if (pose_history.empty()) {
     return Status::Ok("no_pose_history");
   }
@@ -168,9 +185,8 @@ class ContractBackend final : public ISlamBackend {
     return Status::Ok(reason_);
   }
 
-  Status setMode(SlamMode mode, const std::string& map_path) override {
+  Status setMode(SlamMode mode, const std::string&) override {
     mode_ = mode;
-    map_path_ = map_path;
     state_ =
         mode_ == SlamMode::Mapping ? SlamState::Mapping : SlamState::Localizing;
     reason_ = "mode_set";
@@ -248,7 +264,7 @@ class ContractBackend final : public ISlamBackend {
     state_estimation_at_scan_ = sample.odom_body;
     pose_history_.push_back(sample);
     if (pose_history_.size() > 10000) {
-      pose_history_.erase(pose_history_.begin());
+      pose_history_.pop_front();
     }
     return Status::Ok("visual_odom_accepted");
   }
@@ -410,7 +426,6 @@ class ContractBackend final : public ISlamBackend {
   SlamState state_ = SlamState::Unconfigured;
   std::string reason_ = "unconfigured";
   std::string scene_mode_ = "unknown";
-  std::string map_path_;
   bool alive_ = false;
   bool map_loaded_ = false;
   bool map_frame_jump_ = false;
@@ -439,7 +454,7 @@ class ContractBackend final : public ISlamBackend {
   std::uint64_t saved_map_observation_sequence_ = 0;
   int saved_map_points_ = 0;
   GnssFusionHealth gnss_health_;
-  std::vector<OdomSample> pose_history_;
+  std::deque<OdomSample> pose_history_;
 };
 
 }  // namespace

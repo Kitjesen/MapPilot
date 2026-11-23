@@ -43,6 +43,17 @@ class ManualRelocalization {
     return completed;
   }
 
+  std::optional<ManualRelocalizationCompletion> cancel(
+      ISlamBackend& backend,
+      std::string reason = "relocalization_cancelled_by_mode_switch") {
+    backend.cancelRelocalizeAsync();
+    if (!request_) return std::nullopt;
+    ManualRelocalizationCompletion cancelled{
+        std::move(*request_), Status::Error(std::move(reason))};
+    request_.reset();
+    return cancelled;
+  }
+
  private:
   std::optional<RelocalizationRequestIdentity> request_;
 };

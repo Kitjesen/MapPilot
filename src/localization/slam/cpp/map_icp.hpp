@@ -1,9 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "icp_localizer.h"
 
@@ -34,20 +37,28 @@ class MapIcp {
  public:
   explicit MapIcp(const ICPConfig &config = ICPConfig{});
 
-  bool loadMap(const std::string &pcd_path);
+  bool setMap(const CloudType::Ptr &cloud);
   bool setMap(std::size_t count, const std::function<PointType(std::size_t)> &point_at);
-  bool loadSemanticMap(const std::string &semantic_map_path);
-  bool hasMap() const;
+  bool loadSemanticMap(
+      const std::string &semantic_map_path,
+      CloudType::Ptr *loaded_cloud = nullptr);
   std::uint64_t mapGeneration() const;
   std::string lastError() const;
-  std::string mapSource() const;
+  void setCancelFlag(const std::atomic<bool> *cancel) noexcept;
 
   MapIcpResult refine(const CloudType::Ptr &scan_body, const M4F &map_body_guess,
                       std::uint64_t expected_generation);
   MapIcpResult verifySeed(const CloudType::Ptr &scan_body, const M4F &map_body_guess,
                           std::uint64_t expected_generation);
+  std::vector<MapIcpResult> verifySeeds(
+      const CloudType::Ptr &scan_body,
+      const std::vector<M4F> &map_body_guesses,
+      std::uint64_t expected_generation);
 
  private:
+  bool commitStagedMap(std::unique_ptr<ICPLocalizer> staged);
+  bool cancelled() const noexcept;
+  MapIcpResult verifySeedLocked(const M4F &map_body_guess);
   static void fillDiagnostics(MapIcpResult &result, const ICPLocalizer &icp);
 
   mutable std::mutex mutex_;
@@ -55,9 +66,8 @@ class MapIcp {
   std::unique_ptr<ICPLocalizer> icp_;
   bool map_loaded_ = false;
   std::uint64_t map_generation_ = 0;
-  std::uint64_t artifact_generation_ = 0;
   std::string last_error_;
-  std::string map_source_;
+  const std::atomic<bool> *cancel_ = nullptr;
 };
 
 }  // namespace lingtu::slam

@@ -128,102 +128,6 @@ double positionCovarianceTrace(const Eigen::Matrix<double, 6, 6> &hessian)
 }
 
 }  // namespace
-#else
-namespace {
-
-struct PclRegistrationDiagnostics
-{
-    int inliers = -1;
-    double position_covariance_trace = -1.0;
-};
-
-PclRegistrationDiagnostics computePclDiagnostics(
-    const CloudType::ConstPtr &source,
-    const CloudType::ConstPtr &target,
-    const Eigen::Matrix4f &source_to_target,
-    double max_correspondence_distance_m)
-{
-    PclRegistrationDiagnostics diagnostics;
-    if (!source || !target || source->empty() || target->empty()) {
-        return diagnostics;
-    }
-
-    pcl::KdTreeFLANN<PointType> tree;
-    tree.setInputCloud(target);
-    const double max_distance_sq =
-        max_correspondence_distance_m * max_correspondence_distance_m;
-    Eigen::Matrix<double, 6, 6> hessian =
-        Eigen::Matrix<double, 6, 6>::Zero();
-    double squared_error = 0.0;
-    int inliers = 0;
-    std::vector<int> indices(1);
-    std::vector<float> distances_sq(1);
-
-    for (const PointType &source_point : source->points) {
-        if (!pcl::isFinite(source_point)) {
-            continue;
-        }
-        const Eigen::Vector4f homogeneous(
-            source_point.x, source_point.y, source_point.z, 1.0F);
-        const Eigen::Vector4f transformed = source_to_target * homogeneous;
-        if (!transformed.allFinite()) {
-            continue;
-        }
-        PointType query;
-        query.x = transformed.x();
-        query.y = transformed.y();
-        query.z = transformed.z();
-        if (tree.nearestKSearch(query, 1, indices, distances_sq) != 1 ||
-            !std::isfinite(distances_sq[0]) ||
-            static_cast<double>(distances_sq[0]) > max_distance_sq) {
-            continue;
-        }
-
-        const Eigen::Vector3d point(
-            static_cast<double>(query.x),
-            static_cast<double>(query.y),
-            static_cast<double>(query.z));
-        Eigen::Matrix<double, 3, 6> jacobian;
-        jacobian.block<3, 3>(0, 0) = -skew(point);
-        jacobian.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity();
-        hessian.noalias() += jacobian.transpose() * jacobian;
-        squared_error += static_cast<double>(distances_sq[0]);
-        ++inliers;
-    }
-
-    diagnostics.inliers = inliers;
-    if (inliers < 6 || !hessian.allFinite()) {
-        return diagnostics;
-    }
-
-    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> solver(hessian);
-    if (solver.info() != Eigen::Success) {
-        return diagnostics;
-    }
-    const auto eigenvalues = solver.eigenvalues();
-    const double min_eigenvalue = eigenvalues.minCoeff();
-    const double max_eigenvalue = eigenvalues.maxCoeff();
-    if (!std::isfinite(min_eigenvalue) || !std::isfinite(max_eigenvalue) ||
-        max_eigenvalue <= 0.0 || min_eigenvalue / max_eigenvalue < 1e-9) {
-        return diagnostics;
-    }
-
-    const double degrees_of_freedom = std::max(1, 3 * inliers - 6);
-    const double residual_variance =
-        std::max(1e-6, squared_error / degrees_of_freedom);
-    const Eigen::Matrix<double, 6, 6> inverse_hessian =
-        solver.eigenvectors() *
-        eigenvalues.cwiseInverse().asDiagonal() *
-        solver.eigenvectors().transpose();
-    const double trace =
-        (residual_variance * inverse_hessian).block<3, 3>(3, 3).trace();
-    if (std::isfinite(trace) && trace >= 0.0) {
-        diagnostics.position_covariance_trace = trace;
-    }
-    return diagnostics;
-}
-
-}  // namespace
 #endif
 
 namespace {
@@ -509,14 +413,6 @@ bool ICPLocalizer::align(M4F &guess)
         m_last_inliers = static_cast<int>(detail.num_inliers);
         m_last_converged = detail.converged;
         m_last_pos_cov_trace = positionCovarianceTrace(detail.H);
-#else
-        const PclRegistrationDiagnostics diagnostics = computePclDiagnostics(
-            m_refine_inp,
-            m_refine_tgt,
-            refine_transform,
-            correspondence_distance);
-        m_last_inliers = diagnostics.inliers;
-        m_last_pos_cov_trace = diagnostics.position_covariance_trace;
 #endif
         const FixedTransformDiagnostics support_diagnostics =
             evaluateFixedTransform(

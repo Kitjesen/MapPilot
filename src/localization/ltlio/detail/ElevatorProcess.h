@@ -3,6 +3,7 @@
 #include <limits>
 #include <cmath>
 #include <cassert>
+#include <vector>
 #include <Eigen/Dense>
 #include "Types.h"
 #include "Context.h"
@@ -16,13 +17,12 @@ namespace lingtu::ltlio::detail {
 
 
 /**
- * @brief 电梯门触发、模式切换辅助和 1D 电梯状态传播
+ * @brief 电梯门触发与模式切换辅助
  *
  * 约定：
  *  - 世界 z 轴向上为正，重力 g 指向下（模≈9.81）。因此 “向上单位向量”
  *    ezu = -g / ||g||。所有“水平/竖直”计算均以 ezu 为基准。
  *  - 进入/退出只会切换 S.in_elevator 开关，不改变状态维度；STATE_TOTAL 固定 21。
- *  - 1D 子状态 (z, vz, az) 的名义传播与 Q 注入在 stepProcess() 内完成。
  */
 class ElevatorProcess {
 public:
@@ -31,7 +31,7 @@ public:
     void applyZeroVelocityUpdateZ(State& S);
 
     // Exit re-anchors to the historical map using the upstream covariance reset.
-    void ElevatorModeEnter(State& S, const Eigen::Vector3d& acc_b);
+    void ElevatorModeEnter(State& S, const Eigen::Vector3d& = Eigen::Vector3d::Zero());
     void ElevatorModeExit(State& S);
 
     // LiDAR door-distance trigger used only to enter elevator mode.
@@ -39,12 +39,7 @@ public:
                              double timestamp,
                              const State& state,
                              bool lidar_process_active);
-    double doorCooldownRemaining(double timestamp) const;
     double doorLastFilteredMaxDistance() const { return door_last_filtered_max_distance_; }
-    bool doorLowDistanceActive() const { return door_low_distance_active_; }
-
-    // 电梯内：1D 传播 + Q 注入
-    void stepProcess(State& S, double dt);
 
     // 世界“向上”单位向量：由 g（向下）得到 ezu = -g/||g||
     static inline Eigen::Vector3d ezu_from_g(const Eigen::Vector3d& g){
@@ -61,20 +56,17 @@ public:
 
 private:
     Context& ctx_;
-    static constexpr double kJerkNoise = 0.5; // 竖直 jerk 噪声 [m/s^3/Hz]
 
-    bool door_first_packet_received_ = false;
     // Last timestamp accepted by the temporal door detector.  Point-cloud
     // geometry is still reported for duplicate/out-of-order frames, but those
     // frames must not advance the entry hold or cooldown timers.
     double last_door_timestamp_ = -std::numeric_limits<double>::infinity();
     bool door_closed_triggered_ = false;
-    double door_start_bag_time_ = 0.0;
     double door_low_dist_start_time_ = -1.0;
     Eigen::Vector3d door_entry_origin_ = Eigen::Vector3d::Zero();
     double door_last_enter_trigger_time_ = -std::numeric_limits<double>::infinity();
     double door_last_filtered_max_distance_ = -1.0;
-    bool door_low_distance_active_ = false;
+    std::vector<double> door_distances_sq_;
 };
 
 /**

@@ -19,68 +19,6 @@
 namespace lingtu::localization::map_optimization {
 namespace {
 
-bool is_finite(double value) {
-  return std::isfinite(value);
-}
-
-double sqr(double value) {
-  return value * value;
-}
-
-Pose normalized(Pose pose) {
-  const double norm = std::sqrt(
-      sqr(pose.qw) + sqr(pose.qx) + sqr(pose.qy) + sqr(pose.qz));
-  if (!is_finite(norm) || norm <= std::numeric_limits<double>::epsilon()) {
-    pose.qw = 1.0;
-    pose.qx = 0.0;
-    pose.qy = 0.0;
-    pose.qz = 0.0;
-    return pose;
-  }
-  pose.qw /= norm;
-  pose.qx /= norm;
-  pose.qy /= norm;
-  pose.qz /= norm;
-  return pose;
-}
-
-std::array<double, 3> rotate_point(const Pose& pose, double x, double y, double z) {
-  return {
-      (1.0 - 2.0 * (pose.qy * pose.qy + pose.qz * pose.qz)) * x +
-          2.0 * (pose.qx * pose.qy - pose.qz * pose.qw) * y +
-          2.0 * (pose.qx * pose.qz + pose.qy * pose.qw) * z,
-      2.0 * (pose.qx * pose.qy + pose.qz * pose.qw) * x +
-          (1.0 - 2.0 * (pose.qx * pose.qx + pose.qz * pose.qz)) * y +
-          2.0 * (pose.qy * pose.qz - pose.qx * pose.qw) * z,
-      2.0 * (pose.qx * pose.qz - pose.qy * pose.qw) * x +
-          2.0 * (pose.qy * pose.qz + pose.qx * pose.qw) * y +
-          (1.0 - 2.0 * (pose.qx * pose.qx + pose.qy * pose.qy)) * z};
-}
-
-lt_pose_graph_opt_pose3 to_kernel_pose(const Pose& pose) {
-  lt_pose_graph_opt_pose3 out{};
-  out.t_xyz[0] = pose.x;
-  out.t_xyz[1] = pose.y;
-  out.t_xyz[2] = pose.z;
-  out.q_wxyz[0] = pose.qw;
-  out.q_wxyz[1] = pose.qx;
-  out.q_wxyz[2] = pose.qy;
-  out.q_wxyz[3] = pose.qz;
-  return out;
-}
-
-Pose from_kernel_pose(const lt_pose_graph_opt_pose3& pose) {
-  return normalized(Pose{
-      pose.t_xyz[0],
-      pose.t_xyz[1],
-      pose.t_xyz[2],
-      pose.q_wxyz[0],
-      pose.q_wxyz[1],
-      pose.q_wxyz[2],
-      pose.q_wxyz[3],
-  });
-}
-
 std::vector<std::string> split_ws(const std::string& line) {
   std::stringstream ss(line);
   std::vector<std::string> tokens;
@@ -91,46 +29,79 @@ std::vector<std::string> split_ws(const std::string& line) {
   return tokens;
 }
 
-void write_pcd(const std::filesystem::path& path, const std::vector<Point>& points) {
-  std::ofstream out(path, std::ios::binary);
+// Fixed-width count fields allow streaming points and patching the header in place.
+std::string make_pcd_header(std::size_t point_count) {
+  auto padded = [](std::size_t value) {
+    std::string text = std::to_string(value);
+    if (text.size() < 20) {
+      text.append(20 - text.size(), ' ');
+    }
+    return text;
+  };
+  std::ostringstream header;
+  header << "# .PCD v0.7 - Point Cloud Data file format\n"
+         << "VERSION 0.7\n"
+         << "FIELDS x y z intensity\n"
+         << "SIZE 4 4 4 4\n"
+         << "TYPE F F F F\n"
+         << "COUNT 1 1 1 1\n"
+         << "WIDTH " << padded(point_count) << "\n"
+         << "HEIGHT 1\n"
+         << "VIEWPOINT 0 0 0 1 0 0 0\n"
+         << "POINTS " << padded(point_count) << "\n"
+         << "DATA binary\n";
+  return header.str();
+}
+
+void write_transformed_map_pcd(const std::filesystem::path& output_path,
+                               const std::filesystem::path& patches_dir,
+                               const std::vector<Keyframe>& keyframes) {
+  std::ofstream out(output_path, std::ios::binary | std::ios::trunc);
   if (!out.is_open()) {
-    throw std::runtime_error("failed to write pcd: " + path.string());
+    throw std::runtime_error("failed to write pcd: " + output_path.string());
   }
-  out << "# .PCD v0.7 - Point Cloud Data file format\n";
-  out << "VERSION 0.7\n";
-  out << "FIELDS x y z intensity\n";
-  out << "SIZE 4 4 4 4\n";
-  out << "TYPE F F F F\n";
-  out << "COUNT 1 1 1 1\n";
-  out << "WIDTH " << points.size() << "\n";
-  out << "HEIGHT 1\n";
-  out << "VIEWPOINT 0 0 0 1 0 0 0\n";
-  out << "POINTS " << points.size() << "\n";
-  out << "DATA binary\n";
-  for (const Point& point : points) {
-    const float row[4] = {point.x, point.y, point.z, point.intensity};
-    out.write(reinterpret_cast<const char*>(row), sizeof(row));
-  }
-}
+  const std::string placeholder = make_pcd_header(0);
+  out.write(placeholder.data(), static_cast<std::streamsize>(placeholder.size()));
 
-std::vector<Point> transform_points(const std::vector<Point>& points, const Pose& pose) {
-  std::vector<Point> out;
-  out.reserve(points.size());
-  for (const Point& point : points) {
-    const auto rotated = rotate_point(pose, point.x, point.y, point.z);
-    out.push_back(Point{
-        static_cast<float>(rotated[0] + pose.x),
-        static_cast<float>(rotated[1] + pose.y),
-        static_cast<float>(rotated[2] + pose.z),
-        point.intensity,
-    });
-  }
-  return out;
-}
+  constexpr std::size_t kBufferPoints = 4096;  // 64 KiB (4096 * 4 * sizeof(float))
+  std::vector<float> buffer;
+  buffer.reserve(kBufferPoints * 4);
+  auto flush_buffer = [&]() {
+    if (!buffer.empty()) {
+      out.write(reinterpret_cast<const char*>(buffer.data()),
+                static_cast<std::streamsize>(buffer.size() * sizeof(float)));
+      buffer.clear();
+    }
+  };
 
-void append_points(std::vector<Point>& dst, std::vector<Point>&& src) {
-  dst.reserve(dst.size() + src.size());
-  std::move(src.begin(), src.end(), std::back_inserter(dst));
+  std::size_t total_points = 0;
+  for (const Keyframe& keyframe : keyframes) {
+    const auto points = read_point_cloud(patches_dir / keyframe.patch_name);
+    const RigidTransform tf = RigidTransform::from_pose(keyframe.pose);
+    for (const Point& point : points) {
+      const auto transformed = tf.apply(point.x, point.y, point.z);
+      buffer.push_back(static_cast<float>(transformed[0]));
+      buffer.push_back(static_cast<float>(transformed[1]));
+      buffer.push_back(static_cast<float>(transformed[2]));
+      buffer.push_back(point.intensity);
+      if (buffer.size() == kBufferPoints * 4) {
+        flush_buffer();
+      }
+    }
+    total_points += points.size();
+  }
+  flush_buffer();
+
+  const std::string final_header = make_pcd_header(total_points);
+  if (final_header.size() != placeholder.size()) {
+    throw std::runtime_error("pcd header size changed during streaming");
+  }
+  out.seekp(0, std::ios::beg);
+  out.write(final_header.data(), static_cast<std::streamsize>(final_header.size()));
+  out.flush();
+  if (!out) {
+    throw std::runtime_error("failed while writing pcd: " + output_path.string());
+  }
 }
 
 void write_poses(const std::filesystem::path& path, const std::vector<Keyframe>& poses) {
@@ -149,23 +120,11 @@ void write_poses(const std::filesystem::path& path, const std::vector<Keyframe>&
   }
 }
 
-std::string json_escape(const std::string& value) {
-  std::string out;
-  out.reserve(value.size());
-  for (char c : value) {
-    if (c == '\\' || c == '"') {
-      out.push_back('\\');
-    }
-    out.push_back(c);
-  }
-  return out;
-}
-
 void write_report(
     const std::filesystem::path& path,
     const OptimizeOptions& options,
     const Result& result,
-    const lt_pose_graph_opt_report& report) {
+    const OptimizationReport& report) {
   std::ofstream out(path);
   if (!out.is_open()) {
     throw std::runtime_error("failed to write optimization report");
@@ -173,18 +132,16 @@ void write_report(
   out << std::setprecision(17);
   out << "{\n";
   out << "  \"schema\": \"lingtu.map_optimization.v1\",\n";
-  out << "  \"strategy\": \"" << json_escape(options.strategy) << "\",\n";
-  out << "  \"backend\": \"pose_graph_opt\",\n";
+  out << "  \"strategy\": \"" << detail::json_escape(options.strategy) << "\",\n";
+  out << "  \"backend\": \"gtsam_gravity_lm\",\n";
   out << "  \"success\": " << (result.ok ? "true" : "false") << ",\n";
   out << "  \"performed\": " << (result.ok && result.changed ? "true" : "false") << ",\n";
-  out << "  \"code\": \"" << json_escape(result.code) << "\",\n";
-  out << "  \"message\": \"" << json_escape(result.message) << "\",\n";
+  out << "  \"code\": \"" << detail::json_escape(result.code) << "\",\n";
+  out << "  \"message\": \"" << detail::json_escape(result.message) << "\",\n";
   out << "  \"pose_count\": " << result.pose_count << ",\n";
   out << "  \"patch_count\": " << result.patch_count << ",\n";
   out << "  \"factor_count\": " << result.factor_count << ",\n";
   out << "  \"iterations\": " << report.iterations << ",\n";
-  out << "  \"accepted_steps\": " << report.accepted_steps << ",\n";
-  out << "  \"rejected_steps\": " << report.rejected_steps << ",\n";
   out << "  \"converged\": " << (report.converged ? "true" : "false") << ",\n";
   out << "  \"initial_cost\": " << report.initial_cost << ",\n";
   out << "  \"final_cost\": " << report.final_cost << "\n";
@@ -300,11 +257,9 @@ std::vector<std::size_t> connected_pose_indices(
 GraphSolution optimize_graph(const std::vector<Keyframe>& keyframes,
                              const OptimizeOptions& options) {
   GraphSolution result;
-  if (keyframes.empty() || keyframes.size() > std::numeric_limits<uint32_t>::max() ||
-      options.max_iterations == 0 ||
-      options.max_iterations > std::numeric_limits<uint32_t>::max()) {
+  if (keyframes.empty() || options.max_iterations == 0) {
     result.code = "invalid_graph_input";
-    result.message = "graph requires poses and a representable positive iteration bound";
+    result.message = "graph requires poses and a positive iteration bound";
     return result;
   }
   if (options.geometric_constraints.empty()) {
@@ -313,9 +268,9 @@ GraphSolution optimize_graph(const std::vector<Keyframe>& keyframes,
     return result;
   }
   const auto valid_pose = [](const Pose& pose) {
-    const double norm = std::sqrt(sqr(pose.qw) + sqr(pose.qx) + sqr(pose.qy) + sqr(pose.qz));
-    return is_finite(pose.x) && is_finite(pose.y) && is_finite(pose.z) &&
-           is_finite(norm) && norm >= 0.9 && norm <= 1.1;
+    const double norm = std::sqrt(square(pose.qw) + square(pose.qx) + square(pose.qy) + square(pose.qz));
+    return std::isfinite(pose.x) && std::isfinite(pose.y) && std::isfinite(pose.z) &&
+           std::isfinite(norm) && norm >= 0.9 && norm <= 1.1;
   };
   for (const auto& keyframe : keyframes) {
     if (!valid_pose(keyframe.pose)) {
@@ -324,22 +279,12 @@ GraphSolution optimize_graph(const std::vector<Keyframe>& keyframes,
       return result;
     }
   }
-  for (const auto& constraint : options.geometric_constraints) {
+  for (const GeometricConstraint& constraint : options.geometric_constraints) {
     if (!valid_pose(constraint.pose_from_to)) {
       result.code = "geometric_constraint_invalid";
       result.message = "constraint transform must be finite with a unit quaternion";
       return result;
     }
-  }
-  std::vector<lt_pose_graph_opt_pose3> poses;
-  poses.reserve(keyframes.size());
-  for (const Keyframe& keyframe : keyframes) {
-    poses.push_back(to_kernel_pose(keyframe.pose));
-  }
-
-  std::vector<lt_pose_graph_opt_between3> betweens;
-  betweens.reserve(options.geometric_constraints.size());
-  for (const GeometricConstraint& constraint : options.geometric_constraints) {
     if (constraint.from_index >= keyframes.size() ||
         constraint.to_index >= keyframes.size() ||
         constraint.from_index == constraint.to_index ||
@@ -349,13 +294,6 @@ GraphSolution optimize_graph(const std::vector<Keyframe>& keyframes,
           "independent geometric constraint has invalid indices or information matrix";
       return result;
     }
-    lt_pose_graph_opt_between3 edge{};
-    edge.from_index = static_cast<uint32_t>(constraint.from_index);
-    edge.to_index = static_cast<uint32_t>(constraint.to_index);
-    edge.pose_from_to = to_kernel_pose(constraint.pose_from_to);
-    std::copy(constraint.information_upper.begin(), constraint.information_upper.end(),
-        std::begin(edge.information_upper));
-    betweens.push_back(edge);
   }
 
   if (connected_pose_indices(keyframes.size(), options.geometric_constraints).size() !=
@@ -365,9 +303,12 @@ GraphSolution optimize_graph(const std::vector<Keyframe>& keyframes,
     return result;
   }
 
+  if (!std::isfinite(options.max_gravity_error_rad) || options.max_gravity_error_rad <= 0.0) {
+    result.code = "invalid_gravity_reference";
+    return result;
+  }
   if (!options.gravity_reference.empty()) {
-    if (options.gravity_reference.size() != keyframes.size() ||
-        !std::isfinite(options.max_gravity_error_rad) || options.max_gravity_error_rad <= 0) {
+    if (options.gravity_reference.size() != keyframes.size()) {
       result.code = "invalid_gravity_reference";
       return result;
     }
@@ -378,78 +319,10 @@ GraphSolution optimize_graph(const std::vector<Keyframe>& keyframes,
         return result;
       }
     }
-    return optimize_gravity_graph(keyframes, options);
   }
-
-  lt_pose_graph_opt_config config{};
-  config.struct_size = sizeof(lt_pose_graph_opt_config);
-  config.version = LT_POSE_GRAPH_OPT_CONFIG_VERSION;
-  config.max_iterations = static_cast<uint32_t>(options.max_iterations);
-  config.method = 1;
-  config.fixed_pose_index = 0;
-  config.auto_anchor = 1;
-  config.initial_lambda = 1e-3;
-  config.tolerance = 1e-9;
-  config.numeric_epsilon = 1e-6;
-
-  lt_pose_graph_opt_handle* handle = lt_pose_graph_opt_create(&config);
-  if (handle == nullptr) {
-    result.ok = false;
-    result.code = "optimizer_create_failed";
-    result.message = "pose graph optimizer could not be created";
-    return result;
-  }
-
-  lt_pose_graph_opt_report report{};
-  const lt_pose_graph_opt_result status = lt_pose_graph_opt_process_se3(
-    handle,
-    poses.data(),
-    static_cast<uint64_t>(poses.size()),
-    nullptr,
-    0,
-    betweens.empty() ? nullptr : betweens.data(),
-    static_cast<uint64_t>(betweens.size()),
-    &report);
-  if (status != LT_POSE_GRAPH_OPT_OK) {
-    lt_pose_graph_opt_destroy(handle);
-    result.ok = false;
-    result.code = "optimizer_failed";
-    result.message = "pose graph optimizer failed: " + std::to_string(status);
-    return result;
-  }
-
-  uint64_t written = 0;
-  const lt_pose_graph_opt_result copy_status = lt_pose_graph_opt_copy_result_poses(
-    handle,
-    poses.data(),
-    static_cast<uint64_t>(poses.size()),
-    &written);
-  lt_pose_graph_opt_destroy(handle);
-  if (copy_status != LT_POSE_GRAPH_OPT_OK || written != poses.size()) {
-    result.ok = false;
-    result.code = "optimizer_copy_failed";
-    result.message = "pose graph optimizer did not return all poses";
-    return result;
-  }
-
-  if (!report.converged || !is_finite(report.initial_cost) ||
-      !is_finite(report.final_cost) || report.final_cost > report.initial_cost) {
-    result.code = "optimizer_quality_failed";
-    result.message = "pose graph optimizer did not converge to a finite non-increasing cost";
-    result.report = report;
-    return result;
-  }
-  result.keyframes = keyframes;
-  for (std::size_t i = 0; i < keyframes.size(); ++i) {
-    result.keyframes[i].pose = from_kernel_pose(poses[i]);
-  }
-
-  result.report = report;
-  result.ok = true;
-  result.code = "optimized";
-  result.message = "in-memory pose graph optimization completed";
-  return result;
-
+  const auto& gravity_reference =
+      options.gravity_reference.empty() ? keyframes : options.gravity_reference;
+  return optimize_gravity_graph(keyframes, gravity_reference, options);
 }
 
 Result optimize_map(const Map& map, const OptimizeOptions& options) {
@@ -525,24 +398,7 @@ Result optimize_map(const Map& map, const OptimizeOptions& options) {
       return result;
     }
 
-    std::error_code path_error;
-    const auto source = std::filesystem::weakly_canonical(map.map_dir, path_error);
-    if (path_error) {
-      throw std::runtime_error("failed to normalize source map directory");
-    }
-    const auto output = std::filesystem::weakly_canonical(map.output_dir, path_error);
-    if (path_error) {
-      throw std::runtime_error("failed to normalize output directory");
-    }
-    auto output_it = output.begin();
-    bool output_within_source = true;
-    for (auto source_it = source.begin(); source_it != source.end(); ++source_it, ++output_it) {
-      if (output_it == output.end() || *output_it != *source_it) {
-        output_within_source = false;
-        break;
-      }
-    }
-    if (output_within_source) {
+    if (detail::path_is_within(map.output_dir, map.map_dir)) {
       result.ok = false;
       result.code = "output_inside_input";
       result.message = "optimization output must be outside the source map directory";
@@ -574,7 +430,6 @@ Result optimize_map(const Map& map, const OptimizeOptions& options) {
     keyframes = solution.keyframes;
     const auto& report = solution.report;
 
-    std::vector<Point> map_points;
     for (const Keyframe& keyframe : keyframes) {
       const auto patch_path = map.patches_dir / keyframe.patch_name;
       if (!std::filesystem::is_regular_file(patch_path)) {
@@ -583,7 +438,6 @@ Result optimize_map(const Map& map, const OptimizeOptions& options) {
         result.message = "patch file missing: " + patch_path.string();
         return result;
       }
-      append_points(map_points, transform_points(read_point_cloud(patch_path), keyframe.pose));
     }
 
     staging = map.output_dir;
@@ -597,7 +451,7 @@ Result optimize_map(const Map& map, const OptimizeOptions& options) {
     std::filesystem::create_directories(staging / "patches");
     const std::filesystem::path out_map = staging / "map.pcd";
     const std::filesystem::path out_poses = staging / "poses.txt";
-    write_pcd(out_map, map_points);
+    write_transformed_map_pcd(out_map, map.patches_dir, keyframes);
     write_poses(out_poses, keyframes);
     for (const auto& patch : patches) {
       std::filesystem::copy_file(

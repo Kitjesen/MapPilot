@@ -3,6 +3,7 @@
 #if defined(LINGTU_HAS_LTLIO_BACKEND) && LINGTU_HAS_LTLIO_BACKEND
 
 #include "ltlio/frontend.hpp"
+#include "frames.hpp"
 #include "profile.hpp"
 #include "native_relocalizer.hpp"
 #include "relocalization_gate.hpp"
@@ -88,7 +89,6 @@ struct RuntimeConfig {
   bool odom_prior_bypass_ltlio = slam_defaults::odom_prior_bypass_ltlio;
   double odom_prior_max_age_s = slam_defaults::odom_prior_max_age_s;
   double odom_prior_map_resolution = slam_defaults::odom_prior_map_resolution;
-  double odom_prior_snap_translation_m = slam_defaults::odom_prior_snap_translation_m;
   std::size_t max_odom_prior_buffer = slam_defaults::max_odom_prior_buffer;
   std::size_t max_patch_snapshots = slam_defaults::max_patch_snapshots;
   // Keep bounded recording/save memory by default. Explicit zero enables
@@ -130,7 +130,7 @@ struct PatchSnapshot {
   std::uint64_t observation_sequence = 0;
   double stamp_s = 0.0;
   Pose3d pose;
-  Cloud cloud;
+  std::shared_ptr<const Cloud> cloud;
   bool relocalized = false;
 };
 
@@ -255,10 +255,6 @@ Status loadYamlConfig(
   readIfPresent(config, "odom_prior_map_resolution", runtime_config.odom_prior_map_resolution);
   readIfPresent(
       config,
-      "odom_prior_snap_translation_m",
-      runtime_config.odom_prior_snap_translation_m);
-  readIfPresent(
-      config,
       "max_odom_prior_buffer",
       runtime_config.max_odom_prior_buffer);
   readIfPresent(config, "max_patch_snapshots", runtime_config.max_patch_snapshots);
@@ -363,19 +359,21 @@ lio::TimedCloud toNativeCloud(const LidarFrame& frame) {
   return cloud;
 }
 
-CloudType::Ptr transformCloud(const CloudType::ConstPtr& cloud,
-                             const M3D& rotation, const V3D& translation) {
-  auto result = cloud->makeShared();
-  for (auto& point : result->points) {
+void transformCloudInPlace(CloudType& cloud, const M3D& rotation, const V3D& translation) {
+  for (auto& point : cloud.points) {
     const V3D transformed = rotation * V3D(point.x, point.y, point.z) + translation;
     point.x = static_cast<float>(transformed.x());
     point.y = static_cast<float>(transformed.y());
     point.z = static_cast<float>(transformed.z());
   }
-  return result;
 }
 
-Cloud toContractCloud(const CloudType::Ptr& cloud, double stamp_s, std::string frame_id) {
+Cloud transformToContractCloud(
+    const CloudType::ConstPtr& cloud,
+    const M3D& rotation,
+    const V3D& translation,
+    double stamp_s,
+    std::string frame_id) {
   Cloud out;
   out.stamp_s = stamp_s;
   out.frame_id = std::move(frame_id);
@@ -384,44 +382,15 @@ Cloud toContractCloud(const CloudType::Ptr& cloud, double stamp_s, std::string f
   }
   out.points.reserve(cloud->points.size());
   for (const auto& src : cloud->points) {
+    const V3D transformed = rotation * V3D(src.x, src.y, src.z) + translation;
     PointXYZIT point;
-    point.x = src.x;
-    point.y = src.y;
-    point.z = src.z;
+    point.x = static_cast<float>(transformed.x());
+    point.y = static_cast<float>(transformed.y());
+    point.z = static_cast<float>(transformed.z());
     point.intensity = src.intensity;
     point.offset_time_ns = static_cast<std::int64_t>(std::llround(src.curvature * 1e6));
     out.points.push_back(point);
   }
-  return out;
-}
-
-
-
-
-
-Pose3d composePoses(const Pose3d& lhs, const Pose3d& rhs) {
-  Eigen::Quaterniond lq(lhs.qw, lhs.qx, lhs.qy, lhs.qz);
-  Eigen::Quaterniond rq(rhs.qw, rhs.qx, rhs.qy, rhs.qz);
-  if (!std::isfinite(lq.norm()) || lq.norm() <= 0.0) {
-    lq = Eigen::Quaterniond::Identity();
-  }
-  if (!std::isfinite(rq.norm()) || rq.norm() <= 0.0) {
-    rq = Eigen::Quaterniond::Identity();
-  }
-  lq.normalize();
-  rq.normalize();
-  const Eigen::Vector3d translated =
-      Eigen::Vector3d(lhs.x, lhs.y, lhs.z) +
-      lq * Eigen::Vector3d(rhs.x, rhs.y, rhs.z);
-  const Eigen::Quaterniond q = (lq * rq).normalized();
-  Pose3d out;
-  out.x = translated.x();
-  out.y = translated.y();
-  out.z = translated.z();
-  out.qx = q.x();
-  out.qy = q.y();
-  out.qz = q.z();
-  out.qw = q.w();
   return out;
 }
 
@@ -471,22 +440,16 @@ Pose3d imuPoseFromNavigationBodyPose(
   return composePoses(odom_body, navigationBodyFromImuTransform(config));
 }
 
-
-
-CloudType::Ptr transformLidarCloudToNavigationBody(
-    const CloudType::ConstPtr& cloud,
+void lidarExtrinsicInNavigationBody(
     const Config& config,
-    const RuntimeConfig& runtime_config) {
-  const Eigen::Matrix3d r_bi = runtime_config.navigation_body_from_imu_rotation;
-  const Eigen::Vector3d t_bi = runtime_config.navigation_body_from_imu_translation;
-  const Eigen::Matrix3d r_bl = r_bi * config.imu_from_lidar_rotation;
-  const Eigen::Vector3d t_bl = t_bi + r_bi * config.imu_from_lidar_translation;
-  return transformCloud(cloud, r_bl, t_bl);
+    const RuntimeConfig& runtime_config,
+    M3D& r_bl,
+    V3D& t_bl) {
+  const Eigen::Matrix3d& r_bi = runtime_config.navigation_body_from_imu_rotation;
+  const Eigen::Vector3d& t_bi = runtime_config.navigation_body_from_imu_translation;
+  r_bl = r_bi * config.imu_from_lidar_rotation;
+  t_bl = t_bi + r_bi * config.imu_from_lidar_translation;
 }
-
-
-
-
 
 Eigen::Matrix3d rotationFromPose(const Pose3d& pose) {
   Eigen::Quaterniond q(pose.qw, pose.qx, pose.qy, pose.qz);
@@ -497,20 +460,32 @@ Eigen::Matrix3d rotationFromPose(const Pose3d& pose) {
   return q.toRotationMatrix();
 }
 
-CloudType::Ptr transformLidarCloudWithBodyPose(
+Cloud transformLidarCloudToNavigationBody(
+    const CloudType::ConstPtr& cloud,
+    const Config& config,
+    const RuntimeConfig& runtime_config,
+    double stamp_s,
+    std::string frame_id) {
+  M3D r_bl;
+  V3D t_bl;
+  lidarExtrinsicInNavigationBody(config, runtime_config, r_bl, t_bl);
+  return transformToContractCloud(cloud, r_bl, t_bl, stamp_s, std::move(frame_id));
+}
+
+Cloud transformLidarCloudWithBodyPose(
     const CloudType::ConstPtr& cloud,
     const Pose3d& body_pose,
     const Config& config,
-    const RuntimeConfig& runtime_config) {
+    const RuntimeConfig& runtime_config,
+    double stamp_s,
+    std::string frame_id) {
   const Eigen::Matrix3d r_wb = rotationFromPose(body_pose);
   const Eigen::Vector3d t_wb(body_pose.x, body_pose.y, body_pose.z);
-  const Eigen::Matrix3d r_bi = runtime_config.navigation_body_from_imu_rotation;
-  const Eigen::Vector3d t_bi = runtime_config.navigation_body_from_imu_translation;
-  const Eigen::Matrix3d r_bl = r_bi * config.imu_from_lidar_rotation;
-  const Eigen::Vector3d t_bl = t_bi + r_bi * config.imu_from_lidar_translation;
-  const Eigen::Matrix3d r_wl = r_wb * r_bl;
-  const Eigen::Vector3d t_wl = t_wb + r_wb * t_bl;
-  return transformCloud(cloud, r_wl, t_wl);
+  M3D r_bl;
+  V3D t_bl;
+  lidarExtrinsicInNavigationBody(config, runtime_config, r_bl, t_bl);
+  return transformToContractCloud(
+      cloud, r_wb * r_bl, t_wb + r_wb * t_bl, stamp_s, std::move(frame_id));
 }
 
 VoxelKey voxelKeyForPoint(const PointType& point, double resolution) {
@@ -523,7 +498,7 @@ VoxelKey voxelKeyForPoint(const PointType& point, double resolution) {
 
 Status writeTrajectory(
     const std::filesystem::path& map_dir,
-    const std::vector<OdomSample>& pose_history,
+    const std::deque<OdomSample>& pose_history,
     const char* filename = "trajectory.txt") {
   std::ofstream out(map_dir / filename);
   if (!out) {
@@ -595,16 +570,46 @@ Status writePatchBundle(
     const std::filesystem::path& map_dir,
     const std::vector<SavedPatch>& patches,
     std::uint64_t dropped_count,
-    const Eigen::Vector3d& lidar_origin_in_patch) {
+    const Eigen::Vector3d& lidar_origin_in_patch,
+    const std::filesystem::path& reuse_patches_dir = {},
+    const std::atomic<bool>* cancel = nullptr) {
   if (patches.empty()) {
     return Status::Ok("no_patches");
   }
+  const auto patches_dir = map_dir / "patches";
+  std::error_code dir_ec;
+  std::filesystem::create_directories(patches_dir, dir_ec);
+  if (dir_ec) {
+    return Status::Error("create_patch_dir_failed: " + dir_ec.message());
+  }
   for (const auto& patch : patches) {
-    if (patch.source->cloud.points.empty()) {
+    if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+      return Status::Error("map_snapshot_cancelled");
+    }
+    if (!patch.source->cloud || patch.source->cloud->points.empty()) {
       continue;
     }
-    const Status patch_status =
-        writeContractPcdBinary(map_dir / "patches" / patch.source->name, patch.source->cloud);
+    const auto target_path = patches_dir / patch.source->name;
+    if (!reuse_patches_dir.empty()) {
+      // Reuse immutable body-frame patch PCDs from a prior frozen export in the
+      // same epoch via hard link, falling back to file copy before re-encoding.
+      const auto existing_path = reuse_patches_dir / patch.source->name;
+      std::error_code link_ec;
+      if (std::filesystem::is_regular_file(existing_path, link_ec) && !link_ec) {
+        std::filesystem::create_hard_link(existing_path, target_path, link_ec);
+        if (!link_ec) {
+          continue;
+        }
+        std::error_code copy_ec;
+        if (std::filesystem::copy_file(
+                existing_path, target_path,
+                std::filesystem::copy_options::overwrite_existing, copy_ec) &&
+            !copy_ec) {
+          continue;
+        }
+      }
+    }
+    const Status patch_status = writeContractPcdBinary(target_path, *patch.source->cloud);
     if (!patch_status.ok) {
       return patch_status;
     }
@@ -638,9 +643,9 @@ Status writePatchBundle(
 
 struct SaveCapture {
   std::filesystem::path pcd;
-  std::filesystem::path semantic_map;
-  CloudType cloud;
-  std::vector<OdomSample> trajectory;
+  CloudType::Ptr cloud;
+  std::optional<Pose3d> cloud_transform;
+  std::deque<OdomSample> trajectory;
   std::vector<SavedPatch> patches;
   std::shared_ptr<const online_mapping::Snapshot> correction;
   std::shared_ptr<const online_mapping::Snapshot> evidence;
@@ -668,12 +673,24 @@ struct SaveComputeState {
   std::shared_ptr<Cloud> cloud;
   std::string pcd_path;
   TempDir staging;
+  std::atomic<bool> cancel{false};
   std::atomic<bool> ready{false};
 };
 
 Status writeCapturedCloud(SaveCapture& capture, SaveComputeState& result) {
-  std::size_t count = capture.cloud.size();
-  for (const auto& patch : capture.patches) count += patch.source->cloud.points.size();
+  if (result.cancel.load(std::memory_order_acquire)) {
+    return Status::Error("map_snapshot_cancelled");
+  }
+  if (capture.cloud && capture.cloud_transform) {
+    transformCloudInPlace(
+        *capture.cloud,
+        rotationFromPose(*capture.cloud_transform),
+        V3D(capture.cloud_transform->x, capture.cloud_transform->y, capture.cloud_transform->z));
+  }
+  std::size_t count = capture.cloud ? capture.cloud->size() : 0U;
+  for (const auto& patch : capture.patches) {
+    if (patch.source->cloud) count += patch.source->cloud->points.size();
+  }
   if (count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     return Status::Error("map_point_count_exceeds_supported_range");
   result.cloud = std::make_shared<Cloud>();
@@ -684,7 +701,9 @@ Status writeCapturedCloud(SaveCapture& capture, SaveComputeState& result) {
   if (!out) return Status::Error("open_map_pcd_failed");
   // Use PCL's field layout and header, omitting the same alignment padding as
   // savePCDFileBinary. Only the bounded write buffer uses the PCL point layout.
-  out << pcl::PCDWriter::generateHeader<PointType>(capture.cloud, static_cast<int>(count))
+  const CloudType empty_cloud;
+  out << pcl::PCDWriter::generateHeader<PointType>(
+             capture.cloud ? *capture.cloud : empty_cloud, static_cast<int>(count))
       << "DATA binary\n";
   struct Field {
     std::size_t offset;
@@ -720,11 +739,22 @@ Status writeCapturedCloud(SaveCapture& capture, SaveComputeState& result) {
     result.cloud->points.push_back(compact);
     return true;
   };
-  for (const auto& point : capture.cloud.points)
-    if (!append(point)) return Status::Error("map_pcd_write_failed");
+  if (capture.cloud) {
+    std::size_t written = 0;
+    for (const auto& point : capture.cloud->points) {
+      if ((written++ & 4095U) == 0U && result.cancel.load(std::memory_order_acquire)) {
+        return Status::Error("map_snapshot_cancelled");
+      }
+      if (!append(point)) return Status::Error("map_pcd_write_failed");
+    }
+  }
   for (const auto& patch : capture.patches) {
+    if (result.cancel.load(std::memory_order_acquire)) {
+      return Status::Error("map_snapshot_cancelled");
+    }
+    if (!patch.source->cloud) continue;
     const auto pose = graphPose(patch.pose);
-    for (const auto& point : patch.source->cloud.points) {
+    for (const auto& point : patch.source->cloud->points) {
       const auto xyz = map_optimization::rotate_vector(pose, point.x, point.y, point.z);
       PointType transformed;
       transformed.x = static_cast<float>(xyz[0] + pose.x);
@@ -739,11 +769,14 @@ Status writeCapturedCloud(SaveCapture& capture, SaveComputeState& result) {
   if (!out) return Status::Error("map_pcd_write_failed");
   out.close();
   if (!out) return Status::Error("map_pcd_close_failed");
-  capture.cloud = CloudType{};
+  capture.cloud.reset();
   return Status::Ok("map_pcd_written");
 }
 
 Status writeCapturedMapFiles(SaveCapture& capture, SaveComputeState& result) {
+  if (result.cancel.load(std::memory_order_acquire)) {
+    return Status::Error("map_snapshot_cancelled");
+  }
   std::error_code ec;
   std::filesystem::create_directories(capture.pcd.parent_path(), ec);
   if (ec) return Status::Error("create_map_dir_failed: " + ec.message());
@@ -760,9 +793,8 @@ Status writeCapturedMapFiles(SaveCapture& capture, SaveComputeState& result) {
   timestamps.flush();
   if (!timestamps) return Status::Error("write_keyframe_timestamps_failed");
 
-
   if (capture.correction) {
-    capture.cloud.clear();
+    capture.cloud.reset();
     for (std::size_t i = 0; i < capture.patches.size(); ++i) {
       const auto& pose = capture.correction->keyframes[i].pose;
       capture.patches[i].pose = slamPose(map_optimization::compose_pose(
@@ -801,7 +833,7 @@ Status writeCapturedMapFiles(SaveCapture& capture, SaveComputeState& result) {
   if (ec) return Status::Error("create_patches_dir_failed: " + ec.message());
   const Status patch_status = writePatchBundle(
       capture.pcd.parent_path(), capture.patches, capture.dropped_patches,
-      capture.lidar_origin);
+      capture.lidar_origin, {}, &result.cancel);
   if (!patch_status.ok) return patch_status;
   if (capture.sam_snapshot) {
     std::ofstream loops(capture.pcd.parent_path() / "sam_loops.json");
@@ -837,7 +869,6 @@ Status writeCapturedMapFiles(SaveCapture& capture, SaveComputeState& result) {
 
 Status stageCapturedMap(SaveCapture& capture, SaveComputeState& result) {
   const auto destination = capture.pcd;
-  capture.semantic_map = destination.parent_path() / "semantic_map.bin";
   auto staging = destination;
   staging += ".tmp";
   std::error_code ec;
@@ -952,6 +983,7 @@ bool pathInvalidatingCorrection(double translation_m, double yaw_rad) {
 
 struct AsyncRelocalizationComputeState {
   NativeRelocalizationResult result;
+  std::atomic<bool> cancel{false};
   std::atomic<bool> ready{false};
 };
 
@@ -964,18 +996,26 @@ struct AsyncRelocalizationJob {
   std::uint64_t elevator_exits = 0U;
   bool map_alignment_update = false;
   bool preserve_tracking_on_failure = false;
+  std::shared_ptr<NativeRelocalizer> relocalizer;
   std::shared_ptr<AsyncRelocalizationComputeState> compute;
+  std::thread worker;
 };
 
 struct AsyncSaveJob {
   std::uint64_t source_epoch = 0;
   std::uint64_t observation_sequence = 0;
   std::shared_ptr<SaveComputeState> compute;
+  std::thread worker;
 };
 
 class LtlioBackend final : public ISlamBackend {
  public:
-  ~LtlioBackend() override { clearGeometryExports(); }
+  ~LtlioBackend() override {
+    abandonAsyncRelocalization();
+    cancelAndJoinSaveWorker();
+    save_job_.reset();
+    clearGeometryExports();
+  }
 
   std::optional<MapGeometrySnapshot> mapGeometrySnapshot() override {
     if (mode_ != SlamMode::Mapping) return std::nullopt;
@@ -1023,12 +1063,15 @@ class LtlioBackend final : public ISlamBackend {
         const auto& anchor=descriptor.map_body;
         descriptor.sensor_origin_z_m = (rotationFromPose(anchor)*origin).z()+anchor.z;
         geometry_export_optimizations_ = global_mapping_->optimizations;
+        const std::filesystem::path reuse_patches_dir = geometry_confirmed_
+            ? std::filesystem::path(geometry_confirmed_->frozen_dir) / "patches"
+            : std::filesystem::path{};
         geometry_export_ = std::async(std::launch::async,
-            [descriptor, patches = std::move(patches), origin]() mutable {
+            [descriptor, patches = std::move(patches), origin, reuse_patches_dir]() mutable {
           Status status;
           try {
             std::filesystem::create_directories(std::filesystem::path(descriptor.frozen_dir) / "patches");
-            status = writePatchBundle(descriptor.frozen_dir, patches, 0U, origin);
+            status = writePatchBundle(descriptor.frozen_dir, patches, 0U, origin, reuse_patches_dir);
           } catch (const std::exception& error) { status = Status::Error(error.what()); }
           return std::make_pair(std::move(status), std::move(descriptor));
         });
@@ -1104,7 +1147,6 @@ class LtlioBackend final : public ISlamBackend {
     }
     advanceRelocalizationMapEpoch();
     mode_ = mode;
-    if (!map_path.empty()) map_path_ = map_path;
     mapping_paused_ = false;
     state_ = mode_ == SlamMode::Mapping ? SlamState::Mapping : SlamState::Localizing;
     reason_ = "mode_set";
@@ -1138,9 +1180,6 @@ class LtlioBackend final : public ISlamBackend {
       auto relocalizer = std::make_shared<NativeRelocalizer>();
       std::string message;
       if (!relocalizer->loadMap(pcd.string(), &message)) return Status::Error(message);
-      CloudType cloud;
-      if (pcl::io::loadPCDFile<PointType>(pcd.string(), cloud) < 0)
-        return Status::Error("map_pcd_load_failed");
       std::deque<std::shared_ptr<const PatchSnapshot>> patches;
       for (const auto& frame : archive.frames) {
         auto patch = std::make_shared<PatchSnapshot>();
@@ -1151,16 +1190,19 @@ class LtlioBackend final : public ISlamBackend {
         patch->stamp_s = frame.stamp_s;
         patch->pose = slamPose(frame.keyframe.pose);
         patch->relocalized = frame.relocalized;
-        patch->cloud.frame_id = config_.body_frame;
-        patch->cloud.stamp_s = frame.stamp_s;
+        auto patch_cloud = std::make_shared<Cloud>();
+        patch_cloud->frame_id = config_.body_frame;
+        patch_cloud->stamp_s = frame.stamp_s;
+        patch_cloud->points.reserve(frame.body_cloud.size());
         for (const auto& p : frame.body_cloud) {
           PointXYZIT point;
-          point.x=p.x; point.y=p.y; point.z=p.z; point.intensity=p.intensity;
-          patch->cloud.points.push_back(point);
+          point.x = p.x; point.y = p.y; point.z = p.z; point.intensity = p.intensity;
+          patch_cloud->points.push_back(point);
         }
+        patch->cloud = std::move(patch_cloud);
         patches.push_back(std::move(patch));
       }
-      std::vector<OdomSample> trajectory;
+      std::deque<OdomSample> trajectory;
       std::ifstream input(pcd.parent_path() / "trajectory.raw.txt");
       OdomSample sample;
       while (input >> sample.stamp_s >> sample.odom_body.x >> sample.odom_body.y >> sample.odom_body.z
@@ -1186,12 +1228,12 @@ class LtlioBackend final : public ISlamBackend {
       archive_from_saved_map_ = inversePose(slamPose(archive.info.map_from_archive));
       restore_needs_alignment_ = true;
       relocalizer_ = std::move(relocalizer);
-      updateMapBounds(cloud);
+      const auto metadata = relocalizer_->mapMetadata();
+      updateMapBounds(metadata);
       advanceRelocalizationMapEpoch();
       map_loaded_ = true;
       has_map_lio_pose_ = false;
-      saved_map_points_ = static_cast<int>(cloud.size());
-      map_path_ = pcd.string();
+      saved_map_points_ = static_cast<int>(metadata.point_count);
       mode_ = SlamMode::Localization;
       mapping_paused_ = true;
       state_ = SlamState::Localizing;
@@ -1290,7 +1332,6 @@ class LtlioBackend final : public ISlamBackend {
       while (odom_prior_buffer_.size() > max_buffer) {
         odom_prior_buffer_.pop_front();
       }
-      latest_odom_prior_ = odom_prior_buffer_.back();
       odom_prior_age_s_ = 0.0;
       reason_ = "odom_prior_accepted";
       return Status::Ok(reason_);
@@ -1318,10 +1359,9 @@ class LtlioBackend final : public ISlamBackend {
         return Status::Error("initial_pose_outside_imu_history");
       odometry_lio_body_ = composePoses(frontend_anchor_, frontendBodyPose(*frontend_result_));
       if (frontend_result_->deskewed_cloud) {
-        const auto world = transformLidarCloudWithBodyPose(
-            frontend_result_->deskewed_cloud->makeShared(), mapBodyPose(*odometry_lio_body_),
-            frontend_config_, runtime_config_);
-        map_cloud_map_ = std::make_shared<Cloud>(toContractCloud(world, last_stamp_s_, config_.map_frame));
+        map_cloud_map_ = std::make_shared<Cloud>(transformLidarCloudWithBodyPose(
+            frontend_result_->deskewed_cloud, mapBodyPose(*odometry_lio_body_),
+            frontend_config_, runtime_config_, last_stamp_s_, config_.map_frame));
       }
     } else {
       frontend_initial_pose_ = pose;
@@ -1352,11 +1392,8 @@ class LtlioBackend final : public ISlamBackend {
       return Status::Ok(reason_);
     }
 
-    if (elevatorTransportActive()) {
-      return waitForRelocalizationInput("waiting_for_elevator_exit");
-    }
-    if (relocalizationNeedsPostTransportScan()) {
-      return waitForRelocalizationInput("waiting_for_scan");
+    if (auto wait = checkRelocalizationTransportReady()) {
+      return *wait;
     }
 
     abandonAsyncRelocalization();
@@ -1367,34 +1404,19 @@ class LtlioBackend final : public ISlamBackend {
         (search == RelocalizationSearch::Global || !guess.has_value()) &&
         has_map_lio_pose_ && odometry_odom_body_.has_value();
     const std::string reason_before_relocalization = reason_;
-    if (!map_loaded_ || !relocalizer_ || !relocalizer_->hasMap()) {
-      return failRelocalization(
-          "map_not_loaded", "map_not_loaded", false, reason_before_relocalization);
-    }
     const bool global_search = search == RelocalizationSearch::Global;
     std::optional<Pose3d> effective_guess = global_search ? std::nullopt : guess;
     if (!global_search && !effective_guess.has_value() && has_map_lio_pose_ &&
         odometry_odom_body_.has_value()) {
       effective_guess = composePoses(mapOdomPose(), *odometry_odom_body_);
     }
-    if (!effective_guess.has_value() && !relocalizer_->supportsGlobalRelocalization()) {
-      return failRelocalization(
-          "initial_pose_required",
-          global_search ? "global_relocalization_unavailable" : "initial_pose_required",
-          preserve_tracking_on_relocalization_failure, reason_before_relocalization);
-    }
-    if (!(registered_cloud_body_ != nullptr) || registered_cloud_body_->points.empty()) {
-      return failRelocalization(
-          "waiting_for_scan",
-          "registered_cloud_unavailable",
-          preserve_tracking_on_relocalization_failure,
-          reason_before_relocalization);
-    }
-    if (!odometry_odom_body_.has_value()) {
-      return failRelocalization(
-          "waiting_for_odometry", "odometry_unavailable", false, reason_before_relocalization);
+    if (auto failure = validateRelocalizationInputs(
+            global_search, guess, effective_guess,
+            preserve_tracking_on_relocalization_failure, reason_before_relocalization)) {
+      return *failure;
     }
 
+    relocalizer_->resetCancel();
     const NativeRelocalizationResult result = effective_guess.has_value()
         ? relocalizer_->relocalize(*registered_cloud_body_, *effective_guess,
                                   *odometry_odom_body_, map_alignment_update)
@@ -1415,11 +1437,8 @@ class LtlioBackend final : public ISlamBackend {
     if (async_relocalization_job_.has_value()) {
       return Status::Error("async_relocalization_in_progress");
     }
-    if (elevatorTransportActive()) {
-      return waitForRelocalizationInput("waiting_for_elevator_exit");
-    }
-    if (relocalizationNeedsPostTransportScan()) {
-      return waitForRelocalizationInput("waiting_for_scan");
+    if (auto wait = checkRelocalizationTransportReady()) {
+      return *wait;
     }
     const bool preserve_tracking_on_failure =
         state_ == SlamState::Tracking && has_map_lio_pose_ && odometry_odom_body_.has_value();
@@ -1427,42 +1446,22 @@ class LtlioBackend final : public ISlamBackend {
         (search == RelocalizationSearch::Global || !guess.has_value()) &&
         has_map_lio_pose_ && odometry_odom_body_.has_value();
     const std::string reason_before_relocalization = reason_;
-    if (!map_loaded_ || !relocalizer_ || !relocalizer_->hasMap()) {
-      return failRelocalization(
-          "map_not_loaded", "map_not_loaded", false, reason_before_relocalization);
-    }
     const bool global_search = search == RelocalizationSearch::Global;
     std::optional<Pose3d> effective_guess = global_search ? std::nullopt : guess;
-    if (!global_search && runtime_config_.odom_prior_bypass_ltlio &&
-        guess.has_value() && odometry_odom_body_.has_value()) {
-      effective_guess = planarSeedWithOdomHeightAndTilt(
-          *guess, *odometry_odom_body_);
-    }
     if (!global_search && !effective_guess.has_value() && has_map_lio_pose_ &&
         odometry_odom_body_.has_value()) {
       effective_guess = composePoses(mapOdomPose(), *odometry_odom_body_);
     }
-    if (!effective_guess.has_value() && !relocalizer_->supportsGlobalRelocalization()) {
-      return failRelocalization(
-          "initial_pose_required",
-          global_search ? "global_relocalization_unavailable" : "initial_pose_required",
-          preserve_tracking_on_failure, reason_before_relocalization);
-    }
-    if (!(registered_cloud_body_ != nullptr) || registered_cloud_body_->points.empty()) {
-      return failRelocalization(
-          "waiting_for_scan",
-          "registered_cloud_unavailable",
-          preserve_tracking_on_failure,
-          reason_before_relocalization);
-    }
-    if (!odometry_odom_body_.has_value()) {
-      return failRelocalization(
-          "waiting_for_odometry", "odometry_unavailable", false, reason_before_relocalization);
+    if (auto failure = validateRelocalizationInputs(
+            global_search, guess, effective_guess,
+            preserve_tracking_on_failure, reason_before_relocalization)) {
+      return *failure;
     }
 
-    const Cloud scan = *registered_cloud_body_;
+    const std::shared_ptr<const Cloud> scan = registered_cloud_body_;
     const Pose3d odom_body = *odometry_odom_body_;
     const auto relocalizer = relocalizer_;
+    relocalizer->resetCancel();
     const auto compute = std::make_shared<AsyncRelocalizationComputeState>();
     AsyncRelocalizationJob job;
     job.job_sequence = ++async_relocalization_sequence_;
@@ -1473,10 +1472,11 @@ class LtlioBackend final : public ISlamBackend {
     job.elevator_exits = elevatorExits();
     job.map_alignment_update = map_alignment_update;
     job.preserve_tracking_on_failure = preserve_tracking_on_failure;
+    job.relocalizer = relocalizer;
     job.compute = compute;
 
     try {
-      std::thread worker([
+      job.worker = std::thread([
           compute,
           relocalizer,
           scan,
@@ -1484,9 +1484,13 @@ class LtlioBackend final : public ISlamBackend {
           odom_body,
           map_alignment_update]() mutable {
         try {
-          compute->result = effective_guess.has_value()
-              ? relocalizer->relocalize(scan, *effective_guess, odom_body, map_alignment_update)
-              : relocalizer->globalRelocalize(scan, odom_body);
+          if (compute->cancel.load(std::memory_order_acquire)) {
+            compute->result.message = "async_relocalization_cancelled";
+          } else {
+            compute->result = effective_guess.has_value()
+                ? relocalizer->relocalize(*scan, *effective_guess, odom_body, map_alignment_update)
+                : relocalizer->globalRelocalize(*scan, odom_body);
+          }
         } catch (const std::exception& error) {
           compute->result.message =
               std::string("async_relocalization_exception: ") + error.what();
@@ -1495,7 +1499,6 @@ class LtlioBackend final : public ISlamBackend {
         }
         compute->ready.store(true, std::memory_order_release);
       });
-      worker.detach();
     } catch (const std::exception& error) {
       return Status::Error(
           std::string("async_relocalization_start_failed: ") + error.what());
@@ -1517,6 +1520,9 @@ class LtlioBackend final : public ISlamBackend {
     }
     AsyncRelocalizationJob completed = std::move(*async_relocalization_job_);
     async_relocalization_job_.reset();
+    if (completed.worker.joinable()) {
+      completed.worker.join();
+    }
     const bool preserve_tracking =
         completed.preserve_tracking_on_failure ||
         (state_ == SlamState::Tracking && has_map_lio_pose_ && odometry_odom_body_.has_value());
@@ -1566,6 +1572,20 @@ class LtlioBackend final : public ISlamBackend {
 
   bool relocalizeAsyncInFlight() const override {
     return async_relocalization_job_.has_value();
+  }
+
+  void cancelRelocalizeAsync() override {
+    const bool had_job = async_relocalization_job_.has_value();
+    abandonAsyncRelocalization();
+    if (had_job) {
+      if (relocalization_state_ == "running") {
+        relocalization_state_ =
+            (mode_ == SlamMode::Localization && map_loaded_)
+                ? (has_map_lio_pose_ ? "tracking" : "required")
+                : "idle";
+      }
+      last_relocalization_message_ = "async_relocalization_cancelled";
+    }
   }
 
   Status setElevator(bool active) override {
@@ -1671,21 +1691,18 @@ class LtlioBackend final : public ISlamBackend {
     if (corrected_save) {
       capture.correction = global_mapping_;
     } else if (!capacity_reached && runtime_config_.odom_prior_enabled && !odom_prior_map_.empty()) {
-      capture.cloud = odomPriorMapPclCloud();
+      capture.cloud.reset(new CloudType(odomPriorMapPclCloud()));
       if (has_map_lio_pose_) {
-        CloudType::Ptr local(new CloudType(std::move(capture.cloud)));
-        capture.cloud = *transformCloud(local, rotationFromPose(map_lio_pose_),
-            V3D(map_lio_pose_.x, map_lio_pose_.y, map_lio_pose_.z));
+        capture.cloud_transform = map_lio_pose_;
       }
     } else if (!capacity_reached && frontend_) {
       // Static scan patches remain authoritative after any transport: the
       // upstream local matching tree may still contain cabin surfaces.
       if (frontend_result_ && !frontend_result_->state.in_elevator &&
           frontend_result_->elevator.entries == 0) {
-        const auto cloud = frontend_->mapSnapshot();
-        const auto transform = composePoses(has_map_lio_pose_ ? map_lio_pose_ : Pose3d{}, frontend_anchor_);
-        capture.cloud = *transformCloud(cloud, rotationFromPose(transform),
-            V3D(transform.x, transform.y, transform.z));
+        capture.cloud = frontend_->mapSnapshot();
+        capture.cloud_transform = composePoses(
+            has_map_lio_pose_ ? map_lio_pose_ : Pose3d{}, frontend_anchor_);
       }
     }
     // During transport, static patches are the save source. The cabin-relative
@@ -1700,7 +1717,7 @@ class LtlioBackend final : public ISlamBackend {
         ? patch_history_.back()->observation_sequence : observation_sequence_;
     job.compute = compute;
     try {
-      std::thread worker([compute, capture = std::move(capture)]() mutable {
+      job.worker = std::thread([compute, capture = std::move(capture)]() mutable {
         try {
           compute->status = stageCapturedMap(capture, *compute);
         } catch (const std::exception& error) {
@@ -1710,7 +1727,6 @@ class LtlioBackend final : public ISlamBackend {
         }
         compute->ready.store(true, std::memory_order_release);
       });
-      worker.detach();
     } catch (const std::exception& error) {
       return Status::Error(std::string("map_snapshot_start_failed: ") + error.what());
     }
@@ -1725,6 +1741,9 @@ class LtlioBackend final : public ISlamBackend {
       return std::nullopt;
     AsyncSaveJob job = std::move(*save_job_);
     save_job_.reset();
+    if (job.worker.joinable()) {
+      job.worker.join();
+    }
     if (job.source_epoch != source_epoch_)
       return Status::Error("map_snapshot_source_changed");
     auto& completed = *job.compute;
@@ -1748,10 +1767,6 @@ class LtlioBackend final : public ISlamBackend {
     if (!std::filesystem::exists(pcd)) {
       return Status::Error("map_pcd_missing");
     }
-    CloudType cloud;
-    if (pcl::io::loadPCDFile<PointType>(pcd.string(), cloud) < 0) {
-      return Status::Error("map_pcd_load_failed");
-    }
     auto candidate = std::make_shared<NativeRelocalizer>();
     std::string relocalizer_message;
     if (!candidate->loadMap(pcd.string(), &relocalizer_message)) {
@@ -1768,12 +1783,13 @@ class LtlioBackend final : public ISlamBackend {
     // A failed candidate must leave the current map, bounds and alignment usable.
     relocalizer_ = std::move(candidate);
     mapping_reference_compatible_ = compatible;
-    updateMapBounds(cloud);
+    const auto metadata = relocalizer_->mapMetadata();
+    updateMapBounds(metadata);
     advanceRelocalizationMapEpoch();
     saved_map_cloud_map_.reset();
     saved_map_observation_sequence_ = 0U;
     ++saved_map_revision_;
-    saved_map_points_ = static_cast<int>(cloud.size());
+    saved_map_points_ = static_cast<int>(metadata.point_count);
     map_loaded_ = true;
     relocalization_state_ = "idle";
     last_relocalization_message_ = relocalizer_message;
@@ -1844,9 +1860,9 @@ class LtlioBackend final : public ISlamBackend {
     out.map_loaded = map_loaded_;
     out.map_frame_jump = map_frame_jump_;
     out.map_frame_jump_sequence = map_frame_jump_sequence_;
-    out.relocalization_supported = relocalizer_ &&
-        (relocalizer_->supportsSeededRelocalization() ||
-         relocalizer_->supportsGlobalRelocalization());
+    out.global_relocalization_supported = relocalizer_ && relocalizer_->supportsGlobalRelocalization();
+    out.relocalization_supported = out.global_relocalization_supported ||
+        (relocalizer_ && relocalizer_->supportsSeededRelocalization());
     out.saved_map_relocalization_supported =
         out.relocalization_supported && map_loaded_ && relocalizer_ && relocalizer_->hasMap();
     out.relocalization_state = relocalization_state_;
@@ -2008,15 +2024,12 @@ class LtlioBackend final : public ISlamBackend {
     stored.stamp_s += archive_time_offset_s_;
     stored.odom_body = composePoses(archive_from_lio_, sample.odom_body);
     pose_history_.push_back(stored);
-    if (pose_history_.size() > 10000) pose_history_.erase(pose_history_.begin());
+    if (pose_history_.size() > 10000) pose_history_.pop_front();
   }
 
-  void publishScan(const CloudType::Ptr& body_cloud,
-                   const CloudType::Ptr& world_cloud, double stamp_s) {
-    registered_cloud_body_ = std::make_shared<Cloud>(
-        toContractCloud(body_cloud, stamp_s, config_.body_frame));
-    map_cloud_map_ = std::make_shared<Cloud>(
-        toContractCloud(world_cloud, stamp_s, config_.map_frame));
+  void publishScan(Cloud body_cloud, Cloud world_cloud, double stamp_s) {
+    registered_cloud_body_ = std::make_shared<Cloud>(std::move(body_cloud));
+    map_cloud_map_ = std::make_shared<Cloud>(std::move(world_cloud));
     last_stamp_s_ = stamp_s;
     ++observation_sequence_;
     recordTrajectory({stamp_s, *odometry_lio_body_});
@@ -2202,22 +2215,19 @@ class LtlioBackend final : public ISlamBackend {
       odometry_twist_body_ = BodyTwist{linear.x(), linear.y(), linear.z(),
                                       angular.x(), angular.y(), angular.z()};
     }
-    // Both transforms create their own output and leave the estimator's
-    // immutable scan untouched; no intermediate clone is needed.
+    // Transform directly into compact contract clouds in one pass per frame.
     const auto& lidar_cloud = result.deskewed_cloud;
-    const auto body_cloud = transformLidarCloudToNavigationBody(
-        lidar_cloud, frontend_config_, runtime_config_);
-    const auto world_cloud = transformLidarCloudWithBodyPose(
-        lidar_cloud, mapBodyPose(*odometry_lio_body_), frontend_config_, runtime_config_);
+    auto body_cloud = transformLidarCloudToNavigationBody(
+        lidar_cloud, frontend_config_, runtime_config_, result.scan_end_s, config_.body_frame);
+    auto world_cloud = transformLidarCloudWithBodyPose(
+        lidar_cloud, mapBodyPose(*odometry_lio_body_), frontend_config_, runtime_config_,
+        result.scan_end_s, config_.map_frame);
     const bool exited_transport = result.elevator.exits > last_published_elevator_exits_;
-    publishScan(body_cloud, world_cloud, result.scan_end_s);
+    publishScan(std::move(body_cloud), std::move(world_cloud), result.scan_end_s);
     last_published_elevator_exits_ = result.elevator.exits;
     if (exited_transport) elevator_exit_observation_sequence_ = observation_sequence_;
     if (prior && !result.state.in_elevator) {
-      const auto lio_cloud = has_map_lio_pose_
-          ? transformLidarCloudWithBodyPose(lidar_cloud, *odometry_lio_body_, frontend_config_, runtime_config_)
-          : world_cloud;
-      addOdomPriorMapCloud(lio_cloud);
+      addOdomPriorMapLidarCloud(lidar_cloud, *odometry_lio_body_);
     }
     if (!result.state.in_elevator) recordPatchSnapshot();
     if (catastrophic_health_fault_latched_) {
@@ -2238,6 +2248,10 @@ class LtlioBackend final : public ISlamBackend {
       confidence_ = localization_quality_ = result.sampled_points > 0
           ? std::min(1.0, static_cast<double>(result.effective_points) / result.sampled_points) : 0;
       reason_ = prior ? "tracking_with_odom_prior" : "tracking";
+      if (mode_ == SlamMode::Localization && has_map_lio_pose_ && relocalizer_) {
+        const Pose3d current_map_body = mapBodyPose(*odometry_lio_body_);
+        relocalizer_->prefetchAround(current_map_body.x, current_map_body.y);
+      }
     }
     return Status::Ok(reason_);
   }
@@ -2324,13 +2338,76 @@ class LtlioBackend final : public ISlamBackend {
     d.sampling_scale_m = r.sampling_scale_m;
   }
 
+  std::optional<Status> checkRelocalizationTransportReady() {
+    if (elevatorTransportActive()) {
+      return waitForRelocalizationInput("waiting_for_elevator_exit");
+    }
+    if (relocalizationNeedsPostTransportScan()) {
+      return waitForRelocalizationInput("waiting_for_scan");
+    }
+    return std::nullopt;
+  }
+
+  std::optional<Status> validateRelocalizationInputs(
+      bool global_search,
+      const std::optional<Pose3d>& guess,
+      std::optional<Pose3d>& effective_guess,
+      bool preserve_tracking_on_failure,
+      const std::string& reason_before_relocalization) {
+    if (!map_loaded_ || !relocalizer_ || !relocalizer_->hasMap()) {
+      return failRelocalization(
+          "map_not_loaded", "map_not_loaded", false, reason_before_relocalization);
+    }
+    if (!global_search && runtime_config_.odom_prior_bypass_ltlio &&
+        guess.has_value() && odometry_odom_body_.has_value()) {
+      effective_guess = planarSeedWithOdomHeightAndTilt(
+          *guess, *odometry_odom_body_);
+    }
+    if (!effective_guess.has_value() && !relocalizer_->supportsGlobalRelocalization()) {
+      return failRelocalization(
+          "initial_pose_required",
+          global_search ? "global_relocalization_unavailable" : "initial_pose_required",
+          preserve_tracking_on_failure, reason_before_relocalization);
+    }
+    if (!(registered_cloud_body_ != nullptr) || registered_cloud_body_->points.empty()) {
+      return failRelocalization(
+          "waiting_for_scan",
+          "registered_cloud_unavailable",
+          preserve_tracking_on_failure,
+          reason_before_relocalization);
+    }
+    if (!odometry_odom_body_.has_value()) {
+      return failRelocalization(
+          "waiting_for_odometry", "odometry_unavailable", false, reason_before_relocalization);
+    }
+    return std::nullopt;
+  }
+
   void invalidateAsyncRelocalization() {
     ++async_relocalization_sequence_;
   }
 
   void abandonAsyncRelocalization() {
     invalidateAsyncRelocalization();
-    async_relocalization_job_.reset();
+    if (async_relocalization_job_) {
+      async_relocalization_job_->compute->cancel.store(true, std::memory_order_release);
+      if (async_relocalization_job_->relocalizer) {
+        async_relocalization_job_->relocalizer->cancel();
+      }
+      if (async_relocalization_job_->worker.joinable()) {
+        async_relocalization_job_->worker.join();
+      }
+      async_relocalization_job_.reset();
+    }
+  }
+
+  void cancelAndJoinSaveWorker() {
+    if (save_job_) {
+      save_job_->compute->cancel.store(true, std::memory_order_release);
+      if (save_job_->worker.joinable()) {
+        save_job_->worker.join();
+      }
+    }
   }
 
   void advanceRelocalizationMapEpoch() {
@@ -2532,6 +2609,9 @@ class LtlioBackend final : public ISlamBackend {
     state_ = SlamState::Tracking;
     relocalization_state_ = "completed";
     reason_ = "relocalized";
+    if (relocalizer_) {
+      relocalizer_->prefetchAround(result.map_body.x, result.map_body.y);
+    }
     return Status::Ok(reason_);
   }
 
@@ -2617,6 +2697,7 @@ class LtlioBackend final : public ISlamBackend {
   }
 
   void resetCore() {
+    cancelAndJoinSaveWorker();
     clearGeometryExports();
     ++source_epoch_;
     archive_source_epoch_ = source_epoch_;
@@ -2661,7 +2742,6 @@ class LtlioBackend final : public ISlamBackend {
     patch_history_.clear();
     patch_history_dropped_count_ = 0;
     next_patch_to_queue_ = 0;
-    latest_odom_prior_.reset();
     odom_prior_buffer_.clear();
     odom_prior_active_ = false;
     odom_prior_age_s_ = -1.0;
@@ -2684,22 +2764,18 @@ class LtlioBackend final : public ISlamBackend {
     }
   }
 
-  template <typename MapCloud>
-  void updateMapBounds(const MapCloud& cloud) {
-    map_bounds_ready_ = false;
-    map_min_x_ = map_min_y_ = map_min_z_ = std::numeric_limits<double>::infinity();
-    map_max_x_ = map_max_y_ = map_max_z_ = -std::numeric_limits<double>::infinity();
-    for (const auto& point : cloud.points) {
-      if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
-        continue;
-      }
-      map_min_x_ = std::min(map_min_x_, static_cast<double>(point.x));
-      map_min_y_ = std::min(map_min_y_, static_cast<double>(point.y));
-      map_min_z_ = std::min(map_min_z_, static_cast<double>(point.z));
-      map_max_x_ = std::max(map_max_x_, static_cast<double>(point.x));
-      map_max_y_ = std::max(map_max_y_, static_cast<double>(point.y));
-      map_max_z_ = std::max(map_max_z_, static_cast<double>(point.z));
-      map_bounds_ready_ = true;
+  void updateMapBounds(const LoadedMapMetadata& metadata) {
+    map_bounds_ready_ = metadata.bounds_valid;
+    if (metadata.bounds_valid) {
+      map_min_x_ = metadata.min_x;
+      map_min_y_ = metadata.min_y;
+      map_min_z_ = metadata.min_z;
+      map_max_x_ = metadata.max_x;
+      map_max_y_ = metadata.max_y;
+      map_max_z_ = metadata.max_z;
+    } else {
+      map_min_x_ = map_min_y_ = map_min_z_ = 0.0;
+      map_max_x_ = map_max_y_ = map_max_z_ = 0.0;
     }
   }
 
@@ -2798,15 +2874,13 @@ class LtlioBackend final : public ISlamBackend {
     state_estimation_at_scan_ = odom_prior.odom_body;
     recordOdometryTwist(&odom_prior);
     auto body_cloud = transformLidarCloudToNavigationBody(
-        package_.cloud, frontend_config_, runtime_config_);
-    auto lio_cloud = transformLidarCloudWithBodyPose(
-        package_.cloud, odom_prior.odom_body, frontend_config_, runtime_config_);
-    auto world_cloud = has_map_lio_pose_
-        ? transformLidarCloudWithBodyPose(package_.cloud, mapBodyPose(odom_prior.odom_body),
-                                        frontend_config_, runtime_config_)
-        : lio_cloud;
-    publishScan(body_cloud, world_cloud, package_.cloud_end_time);
-    addOdomPriorMapCloud(lio_cloud);
+        package_.cloud, frontend_config_, runtime_config_,
+        package_.cloud_end_time, config_.body_frame);
+    auto world_cloud = transformLidarCloudWithBodyPose(
+        package_.cloud, mapBodyPose(odom_prior.odom_body), frontend_config_, runtime_config_,
+        package_.cloud_end_time, config_.map_frame);
+    publishScan(std::move(body_cloud), std::move(world_cloud), package_.cloud_end_time);
+    addOdomPriorMapLidarCloud(package_.cloud, odom_prior.odom_body);
     recordPatchSnapshot();
 
     if (catastrophic_health_fault_latched_) {
@@ -2919,7 +2993,7 @@ class LtlioBackend final : public ISlamBackend {
     patch->name = patchName(patch->sequence);
     patch->stamp_s = stamp;
     patch->pose = pose;
-    patch->cloud = *registered_cloud_body_;
+    patch->cloud = registered_cloud_body_;
     patch->relocalized = next_patch_relocalized_;
     next_patch_relocalized_ = false;
     patch_history_.push_back(std::move(patch));
@@ -3010,9 +3084,11 @@ class LtlioBackend final : public ISlamBackend {
       frame.keyframe = {patch.name, graphPose(patch.pose)};
       frame.stamp_s = patch.stamp_s;
       frame.relocalized = patch.relocalized;
-      frame.body_cloud.reserve(patch.cloud.points.size());
-      for (const auto& point : patch.cloud.points)
-        frame.body_cloud.push_back({point.x, point.y, point.z, point.intensity});
+      if (patch.cloud) {
+        frame.body_cloud.reserve(patch.cloud->points.size());
+        for (const auto& point : patch.cloud->points)
+          frame.body_cloud.push_back({point.x, point.y, point.z, point.intensity});
+      }
       const auto queued = online_mapping_.enqueue(std::move(frame));
       if (!queued.ok) {
         online_mapping_state_ = queued.code;
@@ -3057,14 +3133,29 @@ class LtlioBackend final : public ISlamBackend {
     return *selected;
   }
 
-  void addOdomPriorMapCloud(const CloudType::Ptr& world_cloud) {
-    if (!world_cloud || mappingCapacityReached()) {
+  void addOdomPriorMapLidarCloud(const CloudType::ConstPtr& lidar_cloud, const Pose3d& body_pose) {
+    if (!lidar_cloud || mappingCapacityReached()) {
       return;
     }
     const double resolution = runtime_config_.odom_prior_map_resolution > 0.0
         ? runtime_config_.odom_prior_map_resolution
         : frontend_config_.map_resolution;
-    for (const auto& point : world_cloud->points) {
+    const M3D r_wb = rotationFromPose(body_pose);
+    const V3D t_wb(body_pose.x, body_pose.y, body_pose.z);
+    M3D r_bl;
+    V3D t_bl;
+    lidarExtrinsicInNavigationBody(frontend_config_, runtime_config_, r_bl, t_bl);
+    const M3D r_wl = r_wb * r_bl;
+    const V3D t_wl = t_wb + r_wb * t_bl;
+    for (const auto& src : lidar_cloud->points) {
+      if (!std::isfinite(src.x) || !std::isfinite(src.y) || !std::isfinite(src.z)) {
+        continue;
+      }
+      PointType point = src;
+      const V3D transformed = r_wl * V3D(src.x, src.y, src.z) + t_wl;
+      point.x = static_cast<float>(transformed.x());
+      point.y = static_cast<float>(transformed.y());
+      point.z = static_cast<float>(transformed.z());
       if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
         continue;
       }
@@ -3084,13 +3175,6 @@ class LtlioBackend final : public ISlamBackend {
     return cloud;
   }
 
-  Cloud odomPriorMapContractCloud(double stamp_s) const {
-    CloudType::Ptr cloud(new CloudType(odomPriorMapPclCloud()));
-    return toContractCloud(cloud, stamp_s, config_.map_frame);
-  }
-
-
-
   SlamConfig config_;
   Config frontend_config_;
   RuntimeConfig runtime_config_;
@@ -3098,7 +3182,6 @@ class LtlioBackend final : public ISlamBackend {
   SlamState state_ = SlamState::Unconfigured;
   std::string reason_ = "unconfigured";
   std::string scene_mode_ = "unknown";
-  std::string map_path_;
   bool map_bounds_ready_ = false;
   double map_min_x_ = 0.0;
   double map_min_y_ = 0.0;
@@ -3200,14 +3283,13 @@ class LtlioBackend final : public ISlamBackend {
   std::shared_ptr<const Cloud> global_map_cloud_;
   std::string online_mapping_state_ = "waiting_for_keyframes";
   int saved_map_points_ = 0;
-  std::optional<OdomSample> latest_odom_prior_;
   std::deque<OdomSample> odom_prior_buffer_;
   bool odom_prior_active_ = false;
   double odom_prior_age_s_ = -1.0;
   double odom_prior_error_xy_m_ = -1.0;
   std::unordered_map<VoxelKey, PointType, VoxelKeyHash> odom_prior_map_;
   GnssFusionHealth gnss_health_;
-  std::vector<OdomSample> pose_history_;
+  std::deque<OdomSample> pose_history_;
   std::deque<std::shared_ptr<const PatchSnapshot>> patch_history_;
   std::uint64_t patch_history_dropped_count_ = 0;
   std::uint64_t patch_sequence_ = 0;

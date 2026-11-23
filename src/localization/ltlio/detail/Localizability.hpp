@@ -67,6 +67,9 @@ inline GeometryDiagnostics analyzeLocalizability(
     constexpr double kMinimumAlignment = 0.17364817766693033;  // cos(80 deg).
     constexpr double kUnobservableRelativeInformation = 1e-4;
     constexpr double kPartialRelativeInformation = 0.02;
+    std::vector<double> row_norms(static_cast<std::size_t>(scaled.rows()));
+    for (Eigen::Index row = 0; row < scaled.rows(); ++row)
+        row_norms[static_cast<std::size_t>(row)] = scaled.row(row).norm();
     for (int mode = 0; mode < 6; ++mode) {
         Eigen::Matrix<double, 6, 1> direction = eigen.eigenvectors().col(mode);
         Eigen::Index sign_axis;
@@ -74,7 +77,7 @@ inline GeometryDiagnostics analyzeLocalizability(
         if (direction(sign_axis) < 0.0) direction = -direction;
         double support = 0.0;
         for (Eigen::Index row = 0; row < scaled.rows(); ++row) {
-            const double norm = scaled.row(row).norm();
+            const double norm = row_norms[static_cast<std::size_t>(row)];
             if (norm > 0.0 && std::abs(scaled.row(row).dot(direction)) / norm >= kMinimumAlignment)
                 support += inverse_variances[static_cast<std::size_t>(row)];
         }

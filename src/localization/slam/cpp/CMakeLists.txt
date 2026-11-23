@@ -66,6 +66,7 @@ if(LINGTU_SLAM_LTLIO_BACKEND)
   endif()
 
   target_sources(messages_contract PRIVATE
+    map_chunks.cpp
     map_icp.cpp
     semantic_map_client.cpp
     native_relocalizer.cpp
@@ -116,6 +117,12 @@ if(LINGTU_SLAM_BUILD_TESTS)
     "${LINGTU_SLAM_TESTS_DIR}/test_manual_relocalization.cpp")
   target_link_libraries(test_manual_relocalization PRIVATE messages_contract)
   add_test(NAME messages_manual_relocalization COMMAND test_manual_relocalization)
+  add_executable(test_mode_switch_relocalization_cancel
+    "${LINGTU_SLAM_TESTS_DIR}/test_mode_switch_relocalization_cancel.cpp")
+  target_link_libraries(test_mode_switch_relocalization_cancel PRIVATE messages_contract)
+  add_test(
+    NAME messages_mode_switch_relocalization_cancel
+    COMMAND test_mode_switch_relocalization_cancel)
   add_executable(test_imu_frame_contract
     "${LINGTU_SLAM_TESTS_DIR}/test_imu_frame_contract.cpp")
   target_link_libraries(test_imu_frame_contract PRIVATE messages_contract)
@@ -231,6 +238,11 @@ if(LINGTU_SLAM_BUILD_TESTS)
       "${LINGTU_SLAM_TESTS_DIR}/test_map_icp_seed.cpp")
     target_link_libraries(test_map_icp_seed PRIVATE messages_contract relocalization)
     add_test(NAME messages_map_icp_seed COMMAND test_map_icp_seed)
+    add_executable(test_map_chunks
+      "${LINGTU_SLAM_TESTS_DIR}/test_map_chunks.cpp")
+    target_link_libraries(test_map_chunks PRIVATE messages_contract relocalization)
+    add_test(NAME messages_map_chunks COMMAND test_map_chunks)
+    set_tests_properties(messages_map_chunks PROPERTIES TIMEOUT 60)
     add_executable(test_imu_acceleration_scale
       "${LINGTU_SLAM_TESTS_DIR}/test_imu_acceleration_scale.cpp")
     target_link_libraries(test_imu_acceleration_scale PRIVATE

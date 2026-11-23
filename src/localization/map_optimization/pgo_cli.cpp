@@ -17,27 +17,6 @@ struct Args {
   bool auto_constraints = false;
 };
 
-std::filesystem::path normalized(const std::filesystem::path& path) {
-  std::error_code error;
-  const auto value = std::filesystem::weakly_canonical(path, error);
-  if (error) {
-    throw std::invalid_argument("failed to normalize path: " + path.string());
-  }
-  return value.lexically_normal();
-}
-
-bool within(const std::filesystem::path& candidate, const std::filesystem::path& parent) {
-  const auto child = normalized(candidate);
-  const auto directory = normalized(parent);
-  auto child_it = child.begin();
-  for (auto parent_it = directory.begin(); parent_it != directory.end(); ++parent_it, ++child_it) {
-    if (child_it == child.end() || *child_it != *parent_it) {
-      return false;
-    }
-  }
-  return true;
-}
-
 Args parse_args(int argc, char** argv) {
   Args args;
   for (int index = 1; index < argc; ++index) {
@@ -66,7 +45,7 @@ Args parse_args(int argc, char** argv) {
         "usage: lt_pgo --map MAP_DIR --out NEW_BUNDLE_DIR "
         "(--constraints CONSTRAINTS.txt | --auto-constraints)");
   }
-  if (within(args.out, args.map)) {
+  if (lingtu::localization::map_optimization::detail::path_is_within(args.out, args.map)) {
     throw std::invalid_argument("--out must be outside the source map directory");
   }
   if (std::filesystem::exists(args.out)) {
@@ -75,28 +54,14 @@ Args parse_args(int argc, char** argv) {
   return args;
 }
 
-std::string escape(const std::string& value) {
-  std::string out;
-  for (char c : value) {
-    switch (c) {
-      case '\\': out += "\\\\"; break;
-      case '"': out += "\\\""; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default: out.push_back(c); break;
-    }
-  }
-  return out;
-}
-
 void print_result(bool ok, bool performed, const std::string &code, const std::string &message,
                   std::size_t pose_count, std::size_t factor_count,
                   std::size_t sequential_count, std::size_t loop_count) {
+  using lingtu::localization::map_optimization::detail::json_escape;
   std::cout << "{\"ok\":" << (ok ? "true" : "false")
             << ",\"performed\":" << (performed ? "true" : "false")
-            << ",\"code\":\"" << escape(code) << "\""
-            << ",\"message\":\"" << escape(message) << "\""
+            << ",\"code\":\"" << json_escape(code) << "\""
+            << ",\"message\":\"" << json_escape(message) << "\""
             << ",\"pose_count\":" << pose_count << ",\"factor_count\":" << factor_count
             << ",\"sequential_count\":" << sequential_count << ",\"loop_count\":"
             << loop_count << "}" << std::endl;

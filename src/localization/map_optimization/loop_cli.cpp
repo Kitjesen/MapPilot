@@ -44,29 +44,6 @@ std::size_t parse_size_arg(const std::string &key, const std::string &value) {
   return static_cast<std::size_t>(parsed);
 }
 
-std::filesystem::path normalized_path(const std::filesystem::path &path) {
-  std::error_code error;
-  const auto normalized = std::filesystem::weakly_canonical(path, error);
-  if (error) {
-    throw std::invalid_argument("failed to normalize path " + path.string() + ": " +
-                                error.message());
-  }
-  return normalized.lexically_normal();
-}
-
-bool path_is_within(const std::filesystem::path &candidate,
-                    const std::filesystem::path &directory) {
-  const auto child = normalized_path(candidate);
-  const auto parent = normalized_path(directory);
-  auto child_it = child.begin();
-  for (auto parent_it = parent.begin(); parent_it != parent.end(); ++parent_it, ++child_it) {
-    if (child_it == child.end() || *child_it != *parent_it) {
-      return false;
-    }
-  }
-  return true;
-}
-
 Args parse_args(int argc, char **argv) {
   Args args;
   for (int index = 1; index < argc; ++index) {
@@ -110,21 +87,11 @@ Args parse_args(int argc, char **argv) {
   return args;
 }
 
-std::string escape(const std::string &value) {
-  std::string output;
-  output.reserve(value.size());
-  for (char character : value) {
-    if (character == '\\' || character == '"') {
-      output.push_back('\\');
-    }
-    output.push_back(character);
-  }
-  return output;
-}
-
 }  // namespace
 
 int main(int argc, char **argv) {
+  using lingtu::localization::map_optimization::detail::json_escape;
+  using lingtu::localization::map_optimization::detail::path_is_within;
   Args args;
   try {
     args = parse_args(argc, argv);
@@ -161,12 +128,12 @@ int main(int argc, char **argv) {
       args.report_path, result, &report_error);
   std::cout << "{\"ok\":" << (result.ok && report_written ? "true" : "false")
             << ",\"mode\":\"shadow\""
-            << ",\"code\":\"" << escape(result.code) << "\""
+            << ",\"code\":\"" << json_escape(result.code) << "\""
             << ",\"candidate_count\":" << result.report.candidate_count
             << ",\"verified_count\":" << result.report.geometrically_verified_count
             << ",\"accepted_constraint_count\":" << result.report.accepted_constraint_count
             << ",\"consensus_support_count\":" << result.report.consensus_support_count
-            << ",\"report\":\"" << escape(args.report_path.string()) << "\""
-            << ",\"report_error\":\"" << escape(report_error) << "\"}" << std::endl;
+            << ",\"report\":\"" << json_escape(args.report_path.string()) << "\""
+            << ",\"report_error\":\"" << json_escape(report_error) << "\"}" << std::endl;
   return result.ok && report_written ? 0 : 2;
 }

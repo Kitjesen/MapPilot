@@ -3,8 +3,6 @@
 #include "localization/map_optimization/map.hpp"
 #include "localization/map_optimization/poses.hpp"
 
-#include "lingtu_pose_graph_opt.h"
-
 #include <array>
 #include <filesystem>
 #include <string>
@@ -16,7 +14,7 @@ struct GeometricConstraint {
   std::size_t from_index = 0;
   std::size_t to_index = 0;
   Pose pose_from_to;
-  // SE(3) tangent information order is fixed by the pose-graph ABI:
+  // SE(3) tangent information order is fixed:
   // [omega_x, omega_y, omega_z, upsilon_x, upsilon_y, upsilon_z].
   // A caller must provide every axis explicitly; zero defaults fail closed.
   // Packed row-major upper triangle of the full 6x6 information matrix.
@@ -28,9 +26,16 @@ struct OptimizeOptions {
   std::size_t max_iterations = 30;
   std::vector<GeometricConstraint> geometric_constraints;
   // Original LIO attitudes, independent of warm-started optimizer estimates.
-  // Empty is reserved for generic graphs without gravity measurements.
+  // When empty, optimize_graph() uses the input keyframes as reference.
   std::vector<Keyframe> gravity_reference;
   double max_gravity_error_rad = 0.03;
+};
+
+struct OptimizationReport {
+  std::size_t iterations = 0;
+  bool converged = false;
+  double initial_cost = 0.0;
+  double final_cost = 0.0;
 };
 
 struct GraphSolution {
@@ -38,7 +43,7 @@ struct GraphSolution {
   std::string code;
   std::string message;
   std::vector<Keyframe> keyframes;
-  lt_pose_graph_opt_report report{};
+  OptimizationReport report{};
 };
 
 // Nodes reachable from the fixed first pose through measured edges only.

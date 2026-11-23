@@ -40,6 +40,12 @@ struct Backend : ISlamBackend {
     return result;
   }
   bool relocalizeAsyncInFlight() const override { return in_flight; }
+  void cancelRelocalizeAsync() override {
+    ++cancels;
+    in_flight = false;
+    completion.reset();
+  }
+  int cancels = 0;
   Status tick() override { ++ticks; return Status::Ok(); }
   Status saveMap(const std::string&) override { return Status::Ok(); }
   Status loadMap(const std::string&) override { return Status::Ok(); }
@@ -86,4 +92,19 @@ int main() {
   backend.start_status = Status::Error("registered_cloud_unavailable");
   require(!manual.start(backend, identity, {}, RelocalizationSearch::Global).ok && !manual.pending(),
           "failed start left a pending reply");
+
+  backend.start_status = Status::Ok();
+  RelocalizationRequestIdentity cancellable{"cancel-req", "global_relocalize", "bbs3d_gicp"};
+  require(manual.start(backend, cancellable, {}, RelocalizationSearch::Global).ok, "cancellable start failed");
+  backend.completion = Status::Ok("stale_result");
+  auto cancelled = manual.cancel(backend);
+  require(cancelled && !cancelled->status.ok &&
+          cancelled->status.message == "relocalization_cancelled_by_mode_switch" &&
+          cancelled->request.request_id == "cancel-req",
+          "manual cancel did not return cancelled reply");
+  require(!manual.pending() && !backend.relocalizeAsyncInFlight() && !backend.completion.has_value(),
+          "manual cancel did not clear backend state");
+  backend.in_flight = true;
+  require(!manual.cancel(backend).has_value() && !backend.relocalizeAsyncInFlight(),
+          "background cancel emitted manual reply or left worker active");
 }

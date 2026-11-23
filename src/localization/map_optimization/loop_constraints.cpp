@@ -1,5 +1,7 @@
 #include "localization/map_optimization/loop_constraints.hpp"
 
+#include <Eigen/Eigenvalues>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -13,7 +15,6 @@
 #include <numeric>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -29,8 +30,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
-constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
-constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
 
 struct VoxelKey {
   int x = 0;
@@ -89,7 +88,7 @@ struct Correspondence {
   std::array<double, 3> source_transformed{};
   std::array<double, 3> target{};
   std::size_t target_index = 0;
-  double distance = 0.0;
+  double distance_sq = 0.0;
 };
 
 struct RegistrationResult {
@@ -106,8 +105,6 @@ struct RegistrationResult {
   double p95_m = -1.0;
   double xy_span_m = 0.0;
   double z_span_m = 0.0;
-  double hessian_condition = -1.0;
-  std::array<double, 4> hessian_diagonal{};
   std::size_t planar_inliers = 0;
   double planar_inlier_ratio = 0.0;
   std::array<double, 4> point_to_plane_eigenvalues{};
@@ -176,9 +173,8 @@ std::optional<std::string> validate_loop_options(const LoopConstraintOptions &op
   }
   if (!finite_positive(options.max_rmse_m) || options.max_rmse_m > 10.0 ||
       !finite_positive(options.max_p95_m) || options.max_p95_m > 10.0 ||
-      !finite_nonnegative(options.min_xy_span_m) || !finite_nonnegative(options.min_z_span_m) ||
-      !std::isfinite(options.max_hessian_condition) || options.max_hessian_condition < 1.0) {
-    return "registration residual, span, and Hessian gates are invalid";
+      !finite_nonnegative(options.min_xy_span_m) || !finite_nonnegative(options.min_z_span_m)) {
+    return "registration residual and span gates are invalid";
   }
   if (!finite_positive(options.normal_radius_m) || options.normal_radius_m > 5.0 ||
       options.normal_min_neighbors < 3 || options.normal_min_neighbors > 256 ||
@@ -238,12 +234,12 @@ VoxelKey voxel_key(double x, double y, double z, double resolution) {
   };
 }
 
-Point transform_point(const Point &point, const Pose &transform) {
-  const auto rotated = rotate_vector(transform, point.x, point.y, point.z);
+Point apply_transform(const Point &point, const RigidTransform &transform) {
+  const auto transformed = transform.apply(point.x, point.y, point.z);
   return Point{
-      static_cast<float>(rotated[0] + transform.x),
-      static_cast<float>(rotated[1] + transform.y),
-      static_cast<float>(rotated[2] + transform.z),
+      static_cast<float>(transformed[0]),
+      static_cast<float>(transformed[1]),
+      static_cast<float>(transformed[2]),
       point.intensity,
   };
 }
@@ -299,27 +295,17 @@ std::vector<Point> voxel_downsample(const std::vector<Point> &input, double reso
   return output;
 }
 
-std::filesystem::path patch_path(const Map &map,
-                                 const std::vector<std::filesystem::path> &sorted_patches,
-                                 const Keyframe &keyframe, std::size_t index) {
-  if (!keyframe.patch_name.empty()) {
-    const std::filesystem::path requested(keyframe.patch_name);
-    if (requested.is_absolute() || requested != requested.filename() ||
-        requested.extension() != ".pcd") {
-      return {};
-    }
-    const auto named = map.patches_dir / requested;
-    if (std::filesystem::is_regular_file(named)) {
-      return named;
-    }
-    // A named patch is part of the pose/cloud contract. Falling back to the
-    // same ordinal position can silently attach a different cloud to a pose.
+std::filesystem::path patch_path(const Map &map, const Keyframe &keyframe) {
+  if (keyframe.patch_name.empty()) {
     return {};
   }
-  if (index < sorted_patches.size()) {
-    return sorted_patches[index];
+  const std::filesystem::path requested(keyframe.patch_name);
+  if (requested.is_absolute() || requested != requested.filename() ||
+      requested.extension() != ".pcd") {
+    return {};
   }
-  return {};
+  const auto named = map.patches_dir / requested;
+  return std::filesystem::is_regular_file(named) ? named : std::filesystem::path{};
 }
 
 std::vector<Point> build_submap(const PatchCloudSource &cloud_at, const std::vector<Keyframe> &keyframes,
@@ -329,12 +315,13 @@ std::vector<Point> build_submap(const PatchCloudSource &cloud_at, const std::vec
   const std::size_t end = std::min(keyframes.size() - 1, anchor + options.submap_half_window);
   std::vector<Point> accumulated;
   for (std::size_t index = begin; index <= end; ++index) {
-    const Pose neighbor_to_anchor = between_poses(keyframes[anchor].pose, keyframes[index].pose);
+    const RigidTransform neighbor_to_anchor =
+        RigidTransform::from_pose(between_poses(keyframes[anchor].pose, keyframes[index].pose));
     const auto cloud = cloud_at(index);
     accumulated.reserve(accumulated.size() + cloud.size());
     for (const Point &point : cloud) {
       if (finite_point(point)) {
-        accumulated.push_back(transform_point(point, neighbor_to_anchor));
+        accumulated.push_back(apply_transform(point, neighbor_to_anchor));
       }
     }
   }
@@ -352,11 +339,11 @@ Pose gravity_body_pose(const Pose &map_body) {
 
 std::vector<Point> gravity_aligned_cloud(const std::vector<Point> &body_cloud,
                                          const Pose &map_body) {
-  const Pose gravity_body = gravity_body_pose(map_body);
+  const RigidTransform gravity_body = RigidTransform::from_pose(gravity_body_pose(map_body));
   std::vector<Point> aligned;
   aligned.reserve(body_cloud.size());
   for (const Point &point : body_cloud) {
-    aligned.push_back(transform_point(point, gravity_body));
+    aligned.push_back(apply_transform(point, gravity_body));
   }
   return aligned;
 }
@@ -508,8 +495,7 @@ std::vector<double> cumulative_path(const std::vector<Keyframe> &keyframes) {
 
 std::vector<Candidate>
 generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraintOptions &options,
-                    const std::function<const Descriptor &(std::size_t)> &descriptor_at,
-                    std::size_t first_to_index = 0) {
+                    const std::function<const Descriptor &(std::size_t)> &descriptor_at) {
   std::vector<Candidate> candidates;
   if (keyframes.size() <= options.min_index_separation) {
     return candidates;
@@ -525,7 +511,7 @@ generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraint
       spatial[voxel_key(pose.x, pose.y, 0.0, cell_size)].push_back(next_history);
       ++next_history;
     }
-    if (spatial.empty() || to_index < first_to_index) {
+    if (spatial.empty()) {
       continue;
     }
 
@@ -665,16 +651,25 @@ VoxelIndex build_voxel_index(const std::vector<Point> &cloud, double cell_size) 
   return index;
 }
 
-std::vector<Correspondence> find_correspondences(const std::vector<Point> &source,
-                                                 const std::vector<Point> &target,
-                                                 const VoxelIndex &target_index,
-                                                 const Pose &source_to_target,
-                                                 double maximum_distance) {
-  std::vector<Correspondence> correspondences;
+bool correspondence_closer(const Correspondence &lhs, const Correspondence &rhs) {
+  if (lhs.distance_sq != rhs.distance_sq) {
+    return lhs.distance_sq < rhs.distance_sq;
+  }
+  return lhs.target_index < rhs.target_index;
+}
+
+void find_correspondences(const std::vector<Point> &source,
+                          const std::vector<Point> &target,
+                          const VoxelIndex &target_index,
+                          const Pose &source_to_target,
+                          double maximum_distance,
+                          std::vector<Correspondence> &correspondences) {
+  correspondences.clear();
   correspondences.reserve(source.size());
+  const RigidTransform transform = RigidTransform::from_pose(source_to_target);
   const double maximum_distance_sq = maximum_distance * maximum_distance;
   for (const Point &point : source) {
-    const Point transformed = transform_point(point, source_to_target);
+    const Point transformed = apply_transform(point, transform);
     const VoxelKey center =
         voxel_key(transformed.x, transformed.y, transformed.z, maximum_distance);
     double best_distance_sq = maximum_distance_sq;
@@ -708,90 +703,58 @@ std::vector<Correspondence> find_correspondences(const std::vector<Point> &sourc
           {transformed.x, transformed.y, transformed.z},
           {best->x, best->y, best->z},
           best_index,
-          std::sqrt(best_distance_sq),
+          best_distance_sq,
       });
     }
   }
-  std::sort(correspondences.begin(), correspondences.end(),
-            [](const auto &lhs, const auto &rhs) { return lhs.distance < rhs.distance; });
-  return correspondences;
 }
 
 void trim_correspondences(std::vector<Correspondence> &correspondences,
-                          const LoopConstraintOptions &options) {
+                          const LoopConstraintOptions &options,
+                          bool sort_kept = false) {
   const double fraction = std::clamp(options.trim_fraction, 0.1, 1.0);
   const std::size_t keep = std::max(
       std::min(options.min_inliers, correspondences.size()),
       static_cast<std::size_t>(std::floor(fraction * static_cast<double>(correspondences.size()))));
   if (correspondences.size() > keep) {
+    std::nth_element(correspondences.begin(),
+                     correspondences.begin() + static_cast<std::ptrdiff_t>(keep),
+                     correspondences.end(), correspondence_closer);
     correspondences.resize(keep);
+  }
+  if (sort_kept) {
+    std::sort(correspondences.begin(), correspondences.end(), correspondence_closer);
   }
 }
 
-template <std::size_t Size>
-struct SymmetricEigenResult {
-  std::array<double, Size> values{};
-  // Eigenvectors are stored as columns and sorted with the eigenvalues.
-  std::array<std::array<double, Size>, Size> vectors{};
+struct Eigen4Result {
+  bool valid = false;
+  std::array<double, 4> values{};
+  // Eigenvectors are stored as columns and sorted ascending with eigenvalues.
+  detail::Matrix4 vectors{};
 };
 
-template <std::size_t Size>
-SymmetricEigenResult<Size>
-symmetric_eigen_decomposition(std::array<std::array<double, Size>, Size> matrix) {
-  SymmetricEigenResult<Size> result;
-  for (std::size_t index = 0; index < Size; ++index) {
-    result.vectors[index][index] = 1.0;
-  }
-  for (int sweep = 0; sweep < 48; ++sweep) {
-    std::size_t p = 0;
-    std::size_t q = 1;
-    double largest = 0.0;
-    for (std::size_t row = 0; row < Size; ++row) {
-      for (std::size_t col = row + 1; col < Size; ++col) {
-        if (std::abs(matrix[row][col]) > largest) {
-          largest = std::abs(matrix[row][col]);
-          p = row;
-          q = col;
-        }
-      }
-    }
-    if (largest < 1.0e-10) {
-      break;
-    }
-    const double angle = 0.5 * std::atan2(2.0 * matrix[p][q], matrix[q][q] - matrix[p][p]);
-    const double cosine = std::cos(angle);
-    const double sine = std::sin(angle);
-    for (std::size_t index = 0; index < Size; ++index) {
-      if (index == p || index == q) {
-        continue;
-      }
-      const double mip = matrix[index][p];
-      const double miq = matrix[index][q];
-      matrix[index][p] = matrix[p][index] = cosine * mip - sine * miq;
-      matrix[index][q] = matrix[q][index] = sine * mip + cosine * miq;
-    }
-    const double mpp = matrix[p][p];
-    const double mqq = matrix[q][q];
-    const double mpq = matrix[p][q];
-    matrix[p][p] = cosine * cosine * mpp - 2.0 * sine * cosine * mpq + sine * sine * mqq;
-    matrix[q][q] = sine * sine * mpp + 2.0 * sine * cosine * mpq + cosine * cosine * mqq;
-    matrix[p][q] = matrix[q][p] = 0.0;
-    for (std::size_t row = 0; row < Size; ++row) {
-      const double vip = result.vectors[row][p];
-      const double viq = result.vectors[row][q];
-      result.vectors[row][p] = cosine * vip - sine * viq;
-      result.vectors[row][q] = sine * vip + cosine * viq;
+Eigen4Result symmetric_eigen_4x4(const detail::Matrix4 &input) {
+  Eigen::Matrix4d matrix;
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      matrix(row, col) = input[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)];
     }
   }
-  std::array<std::size_t, Size> order{};
-  std::iota(order.begin(), order.end(), 0);
-  std::sort(order.begin(), order.end(),
-            [&](std::size_t lhs, std::size_t rhs) { return matrix[lhs][lhs] < matrix[rhs][rhs]; });
-  const auto unsorted_vectors = result.vectors;
-  for (std::size_t sorted = 0; sorted < Size; ++sorted) {
-    result.values[sorted] = matrix[order[sorted]][order[sorted]];
-    for (std::size_t row = 0; row < Size; ++row) {
-      result.vectors[row][sorted] = unsorted_vectors[row][order[sorted]];
+  Eigen4Result result;
+  if (!matrix.allFinite()) {
+    return result;
+  }
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> solver(matrix);
+  if (solver.info() != Eigen::Success) {
+    return result;
+  }
+  result.valid = true;
+  for (int col = 0; col < 4; ++col) {
+    result.values[static_cast<std::size_t>(col)] = solver.eigenvalues()[col];
+    for (int row = 0; row < 4; ++row) {
+      result.vectors[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)] =
+          solver.eigenvectors()(row, col);
     }
   }
   return result;
@@ -816,11 +779,14 @@ PreparedCloud prepare_cloud(const std::vector<Point> &cloud, const LoopConstrain
   const VoxelIndex normal_index = build_voxel_index(cloud, options.normal_radius_m);
   const double radius_squared = square(options.normal_radius_m);
 
+  std::vector<std::size_t> neighbors;
+  neighbors.reserve(64);
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen_solver;
   for (std::size_t point_index = 0; point_index < cloud.size(); ++point_index) {
     const Point &center_point = cloud[point_index];
     const VoxelKey center =
         voxel_key(center_point.x, center_point.y, center_point.z, options.normal_radius_m);
-    std::vector<std::size_t> neighbors;
+    neighbors.clear();
     for (int dx = -1; dx <= 1; ++dx) {
       for (int dy = -1; dy <= 1; ++dy) {
         for (int dz = -1; dz <= 1; ++dz) {
@@ -857,44 +823,46 @@ PreparedCloud prepare_cloud(const std::vector<Point> &cloud, const LoopConstrain
     for (double &value : centroid) {
       value *= inverse_count;
     }
-    std::array<std::array<double, 3>, 3> covariance{};
+    Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
     for (std::size_t neighbor_index : neighbors) {
       const Point &neighbor = cloud[neighbor_index];
-      const std::array<double, 3> delta{
-          static_cast<double>(neighbor.x) - centroid[0],
-          static_cast<double>(neighbor.y) - centroid[1],
-          static_cast<double>(neighbor.z) - centroid[2],
-      };
-      for (std::size_t row = 0; row < 3; ++row) {
-        for (std::size_t col = row; col < 3; ++col) {
-          covariance[row][col] += delta[row] * delta[col] * inverse_count;
-          covariance[col][row] = covariance[row][col];
-        }
-      }
+      const double dx = static_cast<double>(neighbor.x) - centroid[0];
+      const double dy = static_cast<double>(neighbor.y) - centroid[1];
+      const double dz = static_cast<double>(neighbor.z) - centroid[2];
+      covariance(0, 0) += dx * dx;
+      covariance(0, 1) += dx * dy;
+      covariance(0, 2) += dx * dz;
+      covariance(1, 1) += dy * dy;
+      covariance(1, 2) += dy * dz;
+      covariance(2, 2) += dz * dz;
     }
-    const auto eigen = symmetric_eigen_decomposition<3>(covariance);
-    const double middle = eigen.values[1];
-    const double largest = eigen.values[2];
+    covariance *= inverse_count;
+    covariance(1, 0) = covariance(0, 1);
+    covariance(2, 0) = covariance(0, 2);
+    covariance(2, 1) = covariance(1, 2);
+    eigen_solver.computeDirect(covariance);
+    if (eigen_solver.info() != Eigen::Success) {
+      continue;
+    }
+    const auto &eigenvalues = eigen_solver.eigenvalues();
+    const double middle = eigenvalues[1];
+    const double largest = eigenvalues[2];
     if (middle < options.normal_min_middle_variance_m2 || largest <= 1.0e-12 ||
-        eigen.values[0] / middle > options.normal_max_small_to_middle_ratio ||
+        eigenvalues[0] / middle > options.normal_max_small_to_middle_ratio ||
         middle / largest < options.normal_min_middle_to_large_ratio) {
       continue;
     }
+    const auto normal_vec = eigen_solver.eigenvectors().col(0);
     NormalEstimate &normal = prepared.normals[point_index];
-    normal.unit = {
-        eigen.vectors[0][0],
-        eigen.vectors[1][0],
-        eigen.vectors[2][0],
-    };
+    normal.unit = {normal_vec[0], normal_vec[1], normal_vec[2]};
     normal.valid = true;
   }
   return prepared;
 }
 
-RegistrationResult register_4dof(const PreparedCloud &prepared_source,
+RegistrationResult register_4dof(const std::vector<Point> &source,
                                  const PreparedCloud &prepared_target, const Pose &initial,
                                  const LoopConstraintOptions &options) {
-  const std::vector<Point> &source = *prepared_source.points;
   const std::vector<Point> &target = *prepared_target.points;
   RegistrationResult result;
   result.transform = initial;
@@ -908,14 +876,16 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
   const VoxelIndex &target_index = prepared_target.match_index;
   const auto seed_rpy = pose_rpy(initial);
   Pose current = initial;
+  std::vector<Correspondence> correspondences;
+  correspondences.reserve(source.size());
   for (std::size_t iteration = 0; iteration < options.max_icp_iterations; ++iteration) {
-    auto correspondences = find_correspondences(source, target, target_index, current,
-                                                options.max_correspondence_distance_m);
+    find_correspondences(source, target, target_index, current,
+                         options.max_correspondence_distance_m, correspondences);
     if (correspondences.size() < options.min_inliers) {
       result.reason = "insufficient_correspondences";
       return result;
     }
-    trim_correspondences(correspondences, options);
+    trim_correspondences(correspondences, options, false);
     if (correspondences.size() < options.min_inliers) {
       result.reason = "insufficient_trimmed_correspondences";
       return result;
@@ -965,15 +935,15 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
     }
   }
 
-  auto all_correspondences = find_correspondences(source, target, target_index, current,
-                                                  options.max_correspondence_distance_m);
-  const std::size_t untrimmed_inliers = all_correspondences.size();
+  find_correspondences(source, target, target_index, current,
+                       options.max_correspondence_distance_m, correspondences);
+  const std::size_t untrimmed_inliers = correspondences.size();
   result.inlier_ratio =
       source.empty() ? 0.0
                      : static_cast<double>(untrimmed_inliers) / static_cast<double>(source.size());
-  trim_correspondences(all_correspondences, options);
-  result.inliers = all_correspondences.size();
-  if (all_correspondences.size() < options.min_inliers) {
+  trim_correspondences(correspondences, options, true);
+  result.inliers = correspondences.size();
+  if (correspondences.size() < options.min_inliers) {
     result.reason = "insufficient_final_inliers";
     return result;
   }
@@ -982,9 +952,9 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
   // point-to-plane objective that will provide the factor information. The
   // target associations are held fixed during this small local solve.
   std::vector<detail::PlaneSample> refinement_samples;
-  refinement_samples.reserve(all_correspondences.size());
+  refinement_samples.reserve(correspondences.size());
   std::vector<unsigned char> refinement_target_used(target.size(), 0);
-  for (const Correspondence &correspondence : all_correspondences) {
+  for (const Correspondence &correspondence : correspondences) {
     if (correspondence.target_index >= prepared_target.normals.size() ||
         refinement_target_used[correspondence.target_index] != 0 ||
         !prepared_target.normals[correspondence.target_index].valid) {
@@ -1002,13 +972,13 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
         detail::refine_plane_information(refinement_samples, current, 3);
     if (refinement.valid) {
       current = refinement.transform;
-      all_correspondences = find_correspondences(source, target, target_index, current,
-                                                 options.max_correspondence_distance_m);
+      find_correspondences(source, target, target_index, current,
+                           options.max_correspondence_distance_m, correspondences);
       result.inlier_ratio =
-          static_cast<double>(all_correspondences.size()) / static_cast<double>(source.size());
-      trim_correspondences(all_correspondences, options);
-      result.inliers = all_correspondences.size();
-      if (all_correspondences.size() < options.min_inliers) {
+          static_cast<double>(correspondences.size()) / static_cast<double>(source.size());
+      trim_correspondences(correspondences, options, true);
+      result.inliers = correspondences.size();
+      if (correspondences.size() < options.min_inliers) {
         result.reason = "insufficient_refined_inliers";
         return result;
       }
@@ -1016,72 +986,44 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
   }
 
   double squared_error = 0.0;
-  std::vector<double> residuals;
-  residuals.reserve(all_correspondences.size());
   double min_x = std::numeric_limits<double>::infinity();
   double max_x = -std::numeric_limits<double>::infinity();
   double min_y = std::numeric_limits<double>::infinity();
   double max_y = -std::numeric_limits<double>::infinity();
   double min_z = std::numeric_limits<double>::infinity();
   double max_z = -std::numeric_limits<double>::infinity();
-  std::array<std::array<double, 4>, 4> hessian{};
-  for (const Correspondence &correspondence : all_correspondences) {
-    squared_error += correspondence.distance * correspondence.distance;
-    residuals.push_back(correspondence.distance);
-    const double x = correspondence.source_transformed[0];
-    const double y = correspondence.source_transformed[1];
+  for (const Correspondence &correspondence : correspondences) {
+    squared_error += correspondence.distance_sq;
     min_x = std::min(min_x, correspondence.target[0]);
     max_x = std::max(max_x, correspondence.target[0]);
     min_y = std::min(min_y, correspondence.target[1]);
     max_y = std::max(max_y, correspondence.target[1]);
     min_z = std::min(min_z, correspondence.target[2]);
     max_z = std::max(max_z, correspondence.target[2]);
-    const std::array<std::array<double, 4>, 3> jacobian{{
-        {{-y, 1.0, 0.0, 0.0}},
-        {{x, 0.0, 1.0, 0.0}},
-        {{0.0, 0.0, 0.0, 1.0}},
-    }};
-    for (int row = 0; row < 4; ++row) {
-      for (int col = row; col < 4; ++col) {
-        for (int residual_axis = 0; residual_axis < 3; ++residual_axis) {
-          hessian[row][col] += jacobian[residual_axis][row] * jacobian[residual_axis][col];
-        }
-        hessian[col][row] = hessian[row][col];
-      }
-    }
   }
-  std::sort(residuals.begin(), residuals.end());
   auto percentile = [&](double fraction) {
-    if (residuals.empty()) {
+    if (correspondences.empty()) {
       return -1.0;
     }
     const std::size_t index = std::min(
-        residuals.size() - 1,
-        static_cast<std::size_t>(std::floor(fraction * static_cast<double>(residuals.size() - 1))));
-    return residuals[index];
+        correspondences.size() - 1,
+        static_cast<std::size_t>(
+            std::floor(fraction * static_cast<double>(correspondences.size() - 1))));
+    return std::sqrt(correspondences[index].distance_sq);
   };
-  result.rmse_m = std::sqrt(squared_error / static_cast<double>(residuals.size()));
+  result.rmse_m = std::sqrt(squared_error / static_cast<double>(correspondences.size()));
   result.p50_m = percentile(0.50);
   result.p95_m = percentile(0.95);
   result.xy_span_m = std::hypot(max_x - min_x, max_y - min_y);
   result.z_span_m = max_z - min_z;
-  for (int axis = 0; axis < 4; ++axis) {
-    result.hessian_diagonal[static_cast<std::size_t>(axis)] = hessian[axis][axis];
-  }
-  const auto point_eigen = symmetric_eigen_decomposition<4>(hessian);
-  const double minimum = point_eigen.values.front();
-  const double maximum = point_eigen.values.back();
-  result.hessian_condition =
-      minimum > 1.0e-9 ? maximum / minimum : std::numeric_limits<double>::infinity();
 
-  // Fixed-correspondence point-to-point Hessians make every translation
-  // direction appear observable. Build a target-normal point-to-plane Fisher
-  // matrix instead, with each target point contributing at most once.
+  // Build a target-normal point-to-plane Fisher matrix, with each target point
+  // contributing at most once (closest correspondence wins because kept matches are sorted).
   std::vector<const Correspondence *> planar_correspondences;
-  planar_correspondences.reserve(all_correspondences.size());
+  planar_correspondences.reserve(correspondences.size());
   std::vector<unsigned char> used_target(target.size(), 0);
   std::array<double, 2> planar_centroid{};
-  for (const Correspondence &correspondence : all_correspondences) {
+  for (const Correspondence &correspondence : correspondences) {
     if (correspondence.target_index >= prepared_target.normals.size() ||
         used_target[correspondence.target_index] != 0 ||
         !prepared_target.normals[correspondence.target_index].valid) {
@@ -1093,10 +1035,10 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
     planar_centroid[1] += correspondence.source_transformed[1];
   }
   result.planar_inliers = planar_correspondences.size();
-  result.planar_inlier_ratio = all_correspondences.empty()
+  result.planar_inlier_ratio = correspondences.empty()
                                    ? 0.0
                                    : static_cast<double>(result.planar_inliers) /
-                                         static_cast<double>(all_correspondences.size());
+                                         static_cast<double>(correspondences.size());
   if (!planar_correspondences.empty()) {
     const double inverse_planar_count = 1.0 / static_cast<double>(planar_correspondences.size());
     planar_centroid[0] *= inverse_planar_count;
@@ -1107,7 +1049,7 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
                        square(correspondence->source_transformed[1] - planar_centroid[1]);
     }
     const double lever = std::max(0.5, std::sqrt(lever_squared * inverse_planar_count));
-    std::array<std::array<double, 4>, 4> plane_hessian{};
+    detail::Matrix4 plane_hessian{};
     for (const Correspondence *correspondence : planar_correspondences) {
       const auto &normal = prepared_target.normals[correspondence->target_index].unit;
       const double centered_x = correspondence->source_transformed[0] - planar_centroid[0];
@@ -1125,16 +1067,20 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
         }
       }
     }
-    const auto plane_eigen = symmetric_eigen_decomposition<4>(plane_hessian);
-    result.point_to_plane_eigenvalues = plane_eigen.values;
-    for (std::size_t axis = 0; axis < 4; ++axis) {
-      result.point_to_plane_weak_mode[axis] = plane_eigen.vectors[axis][0];
+    const auto plane_eigen = symmetric_eigen_4x4(plane_hessian);
+    if (plane_eigen.valid) {
+      result.point_to_plane_eigenvalues = plane_eigen.values;
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        result.point_to_plane_weak_mode[axis] = plane_eigen.vectors[axis][0];
+      }
+      const double plane_minimum = plane_eigen.values.front();
+      const double plane_maximum = plane_eigen.values.back();
+      result.point_to_plane_condition = plane_minimum > 1.0e-12
+                                            ? plane_maximum / plane_minimum
+                                            : std::numeric_limits<double>::infinity();
+    } else {
+      result.point_to_plane_condition = std::numeric_limits<double>::infinity();
     }
-    const double plane_minimum = plane_eigen.values.front();
-    const double plane_maximum = plane_eigen.values.back();
-    result.point_to_plane_condition = plane_minimum > 1.0e-12
-                                          ? plane_maximum / plane_minimum
-                                          : std::numeric_limits<double>::infinity();
 
     std::vector<detail::PlaneSample> information_samples;
     information_samples.reserve(planar_correspondences.size());
@@ -1197,10 +1143,6 @@ bool registration_passes(const RegistrationResult &registration,
       registration.point_to_plane_condition > options.max_point_to_plane_condition) {
     return reject("point_to_plane_condition_gate");
   }
-  if (!std::isfinite(registration.hessian_condition) ||
-      registration.hessian_condition > options.max_hessian_condition) {
-    return reject("degeneracy_gate");
-  }
   if (require_information && !registration.information_valid) {
     return reject("information_noise_or_rank_gate");
   }
@@ -1232,9 +1174,6 @@ bool registration_is_better(const RegistrationResult &candidate,
   if (candidate.point_to_plane_condition != incumbent.point_to_plane_condition) {
     return candidate.point_to_plane_condition < incumbent.point_to_plane_condition;
   }
-  if (candidate.hessian_condition != incumbent.hessian_condition) {
-    return candidate.hessian_condition < incumbent.hessian_condition;
-  }
   return candidate.iterations < incumbent.iterations;
 }
 
@@ -1247,7 +1186,6 @@ void copy_registration_diagnostics(const RegistrationResult &registration,
   diagnostic.rmse_m = registration.rmse_m;
   diagnostic.p50_m = registration.p50_m;
   diagnostic.p95_m = registration.p95_m;
-  diagnostic.hessian_condition = registration.hessian_condition;
   diagnostic.planar_inliers = registration.planar_inliers;
   diagnostic.planar_inlier_ratio = registration.planar_inlier_ratio;
   diagnostic.point_to_plane_eigenvalues = registration.point_to_plane_eigenvalues;
@@ -1258,7 +1196,8 @@ void copy_registration_diagnostics(const RegistrationResult &registration,
 
 std::optional<VerifiedCandidate>
 verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyframes,
-                 const std::vector<Point> &target, const std::vector<Point> &source,
+                 const PreparedCloud &prepared_target, const std::vector<Point> &source,
+                 const std::function<const PreparedCloud &()> &prepare_source,
                  const LoopConstraintOptions &options, LoopCandidateDiagnostic &diagnostic) {
   diagnostic.from_index = candidate.from_index;
   diagnostic.to_index = candidate.to_index;
@@ -1270,8 +1209,6 @@ verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyfra
   const Pose gravity_seed =
       between_poses(map_gravity_pose(map_body_from), map_gravity_pose(map_body_to));
   const double seed_gravity_yaw = pose_rpy(gravity_seed)[2];
-  const PreparedCloud prepared_target = prepare_cloud(target, options);
-  const PreparedCloud prepared_source = prepare_cloud(source, options);
 
   std::vector<YawHypothesis> hypotheses = candidate.yaw_hypotheses;
   hypotheses.push_back(YawHypothesis{candidate.descriptor_score, seed_gravity_yaw, 0});
@@ -1297,7 +1234,7 @@ verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyfra
     }
     Pose initial = pose_with_rpy(gravity_seed, 0.0, 0.0, hypothesis.yaw_rad);
     const RegistrationResult registration =
-        register_4dof(prepared_source, prepared_target, initial, options);
+        register_4dof(source, prepared_target, initial, options);
     if (!registration.ok) {
       continue;
     }
@@ -1349,6 +1286,10 @@ verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyfra
     return std::nullopt;
   }
 
+  // Defer normal estimation and voxel indexing of the source cloud until forward
+  // registration and correction gates pass.
+  const PreparedCloud &prepared_source = prepare_source();
+  const std::vector<Point> &target_points = *prepared_target.points;
   RegistrationResult reverse;
   RegistrationResult reverse_rejected;
   bool has_reverse = false;
@@ -1364,7 +1305,7 @@ verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyfra
       continue;
     }
     const RegistrationResult registration =
-        register_4dof(prepared_target, prepared_source, reverse_initial, options);
+        register_4dof(target_points, prepared_source, reverse_initial, options);
     if (!registration.ok) {
       continue;
     }
@@ -1499,95 +1440,6 @@ void apply_consensus(std::vector<VerifiedCandidate> &verified, LoopConstraintRes
   }
 }
 
-std::uint64_t hash_bytes(std::uint64_t hash, const char *data, std::size_t size) {
-  for (std::size_t index = 0; index < size; ++index) {
-    hash ^= static_cast<unsigned char>(data[index]);
-    hash *= kFnvPrime;
-  }
-  return hash;
-}
-
-std::uint64_t hash_file(std::uint64_t hash, const std::filesystem::path &path) {
-  const std::string name = path.filename().generic_string();
-  hash = hash_bytes(hash, name.data(), name.size());
-  std::ifstream input(path, std::ios::binary);
-  if (!input.is_open()) {
-    return hash_bytes(hash, "missing", 7);
-  }
-  std::array<char, 64 * 1024> buffer{};
-  while (input) {
-    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    const auto count = input.gcount();
-    if (count > 0) {
-      hash = hash_bytes(hash, buffer.data(), static_cast<std::size_t>(count));
-    }
-  }
-  return hash;
-}
-
-std::string hash_hex(std::uint64_t value) {
-  std::ostringstream output;
-  output << "fnv1a64:" << std::hex << std::setw(16) << std::setfill('0') << value;
-  return output.str();
-}
-
-std::string loop_options_fingerprint(const LoopConstraintOptions &options) {
-  std::ostringstream value;
-  value << std::setprecision(17) << options.min_index_separation << '|'
-        << options.min_path_separation_m << '|' << options.candidate_xy_radius_m << '|'
-        << options.candidate_max_abs_z_m << '|' << options.submap_half_window << '|'
-        << options.voxel_size_m << '|' << options.max_points_per_submap << '|'
-        << options.angular_bins << '|' << options.radial_bins << '|' << options.height_bins << '|'
-        << options.descriptor_max_radius_m << '|' << options.descriptor_min_z_m << '|'
-        << options.descriptor_max_z_m << '|' << options.descriptor_min_similarity << '|'
-        << options.descriptor_min_margin << '|' << options.descriptor_min_yaw_margin << '|'
-        << options.yaw_hypotheses << '|' << options.max_spatial_candidates_per_anchor << '|'
-        << options.max_candidates_per_anchor << '|' << options.max_total_candidates << '|'
-        << options.max_correspondence_distance_m << '|' << options.max_icp_iterations << '|'
-        << options.trim_fraction << '|' << options.min_inliers << '|' << options.min_inlier_ratio
-        << '|' << options.max_rmse_m << '|' << options.max_p95_m << '|' << options.min_xy_span_m
-        << '|' << options.min_z_span_m << '|' << options.normal_radius_m << '|'
-        << options.normal_min_neighbors << '|' << options.normal_max_small_to_middle_ratio << '|'
-        << options.normal_min_middle_to_large_ratio << '|' << options.normal_min_middle_variance_m2
-        << '|' << options.min_planar_inliers << '|' << options.min_planar_inlier_ratio << '|'
-        << options.min_point_to_plane_eigenvalue << '|' << options.max_point_to_plane_condition
-        << '|' << options.max_hessian_condition << '|' << options.max_correction_xy_m << '|'
-        << options.max_correction_z_m << '|' << options.max_correction_yaw_rad << '|'
-        << options.max_inverse_translation_m << '|' << options.max_inverse_yaw_rad << '|'
-        << options.require_consensus << '|' << options.min_consistent_matches << '|'
-        << options.consensus_anchor_tolerance << '|' << options.consensus_step_tolerance << '|'
-        << options.consensus_translation_m << '|' << options.consensus_yaw_rad;
-  const std::string serialized = value.str();
-  return hash_hex(hash_bytes(kFnvOffset, serialized.data(), serialized.size()));
-}
-
-std::string json_escape(const std::string &value) {
-  std::ostringstream output;
-  for (char character : value) {
-    switch (character) {
-      case '\\':
-        output << "\\\\";
-        break;
-      case '"':
-        output << "\\\"";
-        break;
-      case '\n':
-        output << "\\n";
-        break;
-      case '\r':
-        output << "\\r";
-        break;
-      case '\t':
-        output << "\\t";
-        break;
-      default:
-        output << character;
-        break;
-    }
-  }
-  return output.str();
-}
-
 void write_json_number(std::ostream &output, double value) {
   if (std::isfinite(value)) {
     output << value;
@@ -1673,8 +1525,6 @@ void write_loop_options_json(std::ostream &output, const LoopConstraintOptions &
   write_json_number(output, options.min_point_to_plane_eigenvalue);
   output << ",\"max_point_to_plane_condition\":";
   write_json_number(output, options.max_point_to_plane_condition);
-  output << ",\"max_hessian_condition\":";
-  write_json_number(output, options.max_hessian_condition);
   output << ",\"max_correction_xy_m\":";
   write_json_number(output, options.max_correction_xy_m);
   output << ",\"max_correction_z_m\":";
@@ -1701,21 +1551,6 @@ void write_loop_options_json(std::ostream &output, const LoopConstraintOptions &
 namespace detail {
 namespace {
 
-std::array<std::array<double, 3>, 3> rotation_matrix(const Pose &pose_input) {
-  const Pose pose = normalize_pose(pose_input);
-  return {{
-      {{1.0 - 2.0 * (pose.qy * pose.qy + pose.qz * pose.qz),
-        2.0 * (pose.qx * pose.qy - pose.qz * pose.qw),
-        2.0 * (pose.qx * pose.qz + pose.qy * pose.qw)}},
-      {{2.0 * (pose.qx * pose.qy + pose.qz * pose.qw),
-        1.0 - 2.0 * (pose.qx * pose.qx + pose.qz * pose.qz),
-        2.0 * (pose.qy * pose.qz - pose.qx * pose.qw)}},
-      {{2.0 * (pose.qx * pose.qz - pose.qy * pose.qw),
-        2.0 * (pose.qy * pose.qz + pose.qx * pose.qw),
-        1.0 - 2.0 * (pose.qx * pose.qx + pose.qy * pose.qy)}},
-  }};
-}
-
 double median(std::vector<double> values) {
   if (values.empty()) {
     return 0.0;
@@ -1732,11 +1567,9 @@ void evaluate_plane_objective(const std::vector<PlaneSample> &samples, const Pos
   *gradient = {};
   residuals->clear();
   residuals->reserve(samples.size());
+  const RigidTransform tf = RigidTransform::from_pose(transform);
   for (const PlaneSample &sample : samples) {
-    const auto rotated =
-        rotate_vector(transform, sample.source[0], sample.source[1], sample.source[2]);
-    const std::array<double, 3> transformed{rotated[0] + transform.x, rotated[1] + transform.y,
-                                            rotated[2] + transform.z};
+    const auto transformed = tf.apply(sample.source[0], sample.source[1], sample.source[2]);
     const double residual = sample.normal[0] * (transformed[0] - sample.target[0]) +
                             sample.normal[1] * (transformed[1] - sample.target[1]) +
                             sample.normal[2] * (transformed[2] - sample.target[2]);
@@ -1752,7 +1585,10 @@ void evaluate_plane_objective(const std::vector<PlaneSample> &samples, const Pos
   }
 }
 
-std::size_t matrix_rank(const SymmetricEigenResult<4> &eigen) {
+std::size_t matrix_rank(const Eigen4Result &eigen) {
+  if (!eigen.valid) {
+    return 0;
+  }
   const double scale = std::max(1.0, eigen.values.back());
   const double tolerance = scale * 1.0e-10;
   return static_cast<std::size_t>(
@@ -1780,7 +1616,7 @@ PlaneInformation refine_plane_information(const std::vector<PlaneSample> &sample
   for (std::size_t iteration = 0; iteration < solve_iterations; ++iteration) {
     evaluate_plane_objective(samples, result.transform, &result.hessian, &result.gradient,
                              &result.residuals);
-    const auto eigen = symmetric_eigen_decomposition<4>(result.hessian);
+    const auto eigen = symmetric_eigen_4x4(result.hessian);
     result.rank = matrix_rank(eigen);
     if (result.rank == 0) {
       return result;
@@ -1821,7 +1657,7 @@ PlaneInformation measure_plane_information(const std::vector<PlaneSample> &sampl
   result.transform = transform;
   evaluate_plane_objective(samples, transform, &result.hessian, &result.gradient,
                            &result.residuals);
-  const auto eigen = symmetric_eigen_decomposition<4>(result.hessian);
+  const auto eigen = symmetric_eigen_4x4(result.hessian);
   result.rank = matrix_rank(eigen);
   if (result.rank == 0 || samples.size() <= result.rank) {
     return result;
@@ -1850,7 +1686,12 @@ PlaneInformation measure_plane_information(const std::vector<PlaneSample> &sampl
 Matrix4x6 gravity_left_to_body_right_jacobian(const Pose &gravity_from_to,
                                               const Pose &gravity_body_to) {
   const Pose tangent_transform = compose_pose(gravity_from_to, gravity_body_to);
-  const auto rotation = rotation_matrix(tangent_transform);
+  const RigidTransform tf = RigidTransform::from_pose(tangent_transform);
+  const std::array<std::array<double, 3>, 3> rotation{{
+      {{tf.r00, tf.r01, tf.r02}},
+      {{tf.r10, tf.r11, tf.r12}},
+      {{tf.r20, tf.r21, tf.r22}},
+  }};
   Matrix6 adjoint{};
   for (std::size_t row = 0; row < 3; ++row) {
     for (std::size_t col = 0; col < 3; ++col) {
@@ -1947,11 +1788,19 @@ SequentialConstraintResult generate_sequential_constraint(
         voxel_downsample(cloud_at(from_index + 1), options.voxel_size_m,
                          options.max_points_per_submap),
         keyframes[from_index + 1].pose);
+    const PreparedCloud prepared_target = prepare_cloud(target, options);
+    std::optional<PreparedCloud> prepared_source;
+    auto prepare_source = [&]() -> const PreparedCloud & {
+      if (!prepared_source.has_value()) {
+        prepared_source = prepare_cloud(source, options);
+      }
+      return *prepared_source;
+    };
     Candidate candidate;
     candidate.from_index = from_index;
     candidate.to_index = from_index + 1;
-    const auto verified = verify_candidate(candidate, keyframes, target, source, options,
-                                           result.diagnostic);
+    const auto verified = verify_candidate(candidate, keyframes, prepared_target, source,
+                                           prepare_source, options, result.diagnostic);
     if (!verified.has_value()) {
       result.code = "sequential_registration_rejected";
       result.message = result.diagnostic.reason.empty() ? "adjacent registration was rejected"
@@ -1982,7 +1831,7 @@ SequentialConstraintResult generate_sequential_constraint(
       return result;
     }
     return generate_sequential_constraint([&](std::size_t index) {
-      const auto path = patch_path(map, patches, keyframes.at(index), index);
+      const auto path = patch_path(map, keyframes.at(index));
       if (path.empty()) throw std::runtime_error("sequential_patch_missing");
       return read_point_cloud(path);
     }, keyframes, from_index, options);
@@ -1996,8 +1845,7 @@ SequentialConstraintResult generate_sequential_constraint(
 
 LoopConstraintResult generate_loop_constraints(const PatchCloudSource &cloud_at,
                                                const std::vector<Keyframe> &keyframes,
-                                               const LoopConstraintOptions &options, std::size_t first_to_index,
-                                               LoopVerificationCache *cache) {
+                                               const LoopConstraintOptions &options) {
   const auto started = std::chrono::steady_clock::now();
   LoopConstraintResult result;
   result.report.options = options;
@@ -2021,7 +1869,9 @@ LoopConstraintResult generate_loop_constraints(const PatchCloudSource &cloud_at,
   }
   result.report.patch_count = keyframes.size();
   try {
+    // Node-based std::map preserves &gravity_submaps[i] stability for PreparedCloud::points.
     std::map<std::size_t, std::vector<Point>> gravity_submaps;
+    std::map<std::size_t, PreparedCloud> prepared_submaps;
     std::map<std::size_t, Descriptor> descriptors;
     auto gravity_submap_at = [&](std::size_t index) -> const std::vector<Point> & {
       auto found = gravity_submaps.find(index);
@@ -2035,6 +1885,14 @@ LoopConstraintResult generate_loop_constraints(const PatchCloudSource &cloud_at,
       }
       return found->second;
     };
+    auto prepared_submap_at = [&](std::size_t index) -> const PreparedCloud & {
+      auto found = prepared_submaps.find(index);
+      if (found == prepared_submaps.end()) {
+        found =
+            prepared_submaps.emplace(index, prepare_cloud(gravity_submap_at(index), options)).first;
+      }
+      return found->second;
+    };
     auto descriptor_at = [&](std::size_t index) -> const Descriptor & {
       auto found = descriptors.find(index);
       if (found == descriptors.end()) {
@@ -2044,42 +1902,20 @@ LoopConstraintResult generate_loop_constraints(const PatchCloudSource &cloud_at,
       return found->second;
     };
 
-    auto candidates = generate_candidates(keyframes, options, descriptor_at, first_to_index);
-    if (cache) {
-      for (auto it = cache->begin(); it != cache->end();)
-        if (it->first.second < first_to_index) it = cache->erase(it); else ++it;
-      // Wait for the forward half-window once, rather than rerunning expensive
-      // ICP every time a still-growing submap gets another scan.
-      candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const Candidate& c) {
-        return c.to_index + options.submap_half_window >= keyframes.size();
-      }), candidates.end());
-    }
+    auto candidates = generate_candidates(keyframes, options, descriptor_at);
     result.report.candidate_count = candidates.size();
     std::vector<VerifiedCandidate> verified;
     verified.reserve(candidates.size());
     for (const Candidate &candidate : candidates) {
       LoopCandidateDiagnostic diagnostic;
       const std::size_t diagnostic_index = result.report.candidates.size();
-      std::optional<VerifiedCandidate> candidate_result;
-      const auto key = std::make_pair(candidate.from_index, candidate.to_index);
-      const auto found = cache ? cache->find(key) : LoopVerificationCache::iterator{};
-      if (cache && found != cache->end()) {
-        diagnostic = found->second.diagnostic;
-        if (found->second.measurement)
-          candidate_result = VerifiedCandidate{*found->second.measurement, 0, found->second.correction};
-      } else {
-        candidate_result = verify_candidate(candidate, keyframes,
-            gravity_submap_at(candidate.from_index), gravity_submap_at(candidate.to_index), options, diagnostic);
-        if (cache) {
-          CachedLoopVerification value;
-          value.diagnostic = diagnostic;
-          if (candidate_result) {
-            value.measurement = candidate_result->constraint;
-            value.correction = candidate_result->correction;
-          }
-          cache->emplace(key, std::move(value));
-        }
-      }
+      const auto &prepared_target = prepared_submap_at(candidate.from_index);
+      const auto &source_points = gravity_submap_at(candidate.to_index);
+      auto prepare_source = [&]() -> const PreparedCloud & {
+        return prepared_submap_at(candidate.to_index);
+      };
+      auto candidate_result = verify_candidate(
+          candidate, keyframes, prepared_target, source_points, prepare_source, options, diagnostic);
       result.report.candidates.push_back(diagnostic);
       if (candidate_result.has_value()) {
         candidate_result->diagnostic_index = diagnostic_index;
@@ -2119,7 +1955,6 @@ LoopConstraintResult generate_loop_constraints(const Map &map,
   const auto started = std::chrono::steady_clock::now();
   LoopConstraintResult result;
   result.report.options = options;
-  result.report.options_fingerprint = loop_options_fingerprint(options);
   result.report.pose_count = keyframes.size();
   auto record_elapsed = [&]() {
     result.report.elapsed_ms =
@@ -2168,7 +2003,7 @@ LoopConstraintResult generate_loop_constraints(const Map &map,
       if (keyframes[index].patch_name.empty()) {
         throw std::runtime_error("patch provenance requires a basename in every poses.txt row");
       }
-      const auto referenced = patch_path(map, sorted_patches, keyframes[index], index);
+      const auto referenced = patch_path(map, keyframes[index]);
       if (referenced.empty()) {
         throw std::runtime_error("invalid or missing named patch for keyframe " +
                                  std::to_string(index));
@@ -2179,37 +2014,18 @@ LoopConstraintResult generate_loop_constraints(const Map &map,
       }
       referenced_patches.push_back(referenced);
     }
-    result.report.poses_fingerprint = hash_hex(hash_file(kFnvOffset, map.poses_txt));
-    std::uint64_t patch_hash = kFnvOffset;
-    for (const auto &patch : referenced_patches) {
-      patch_hash = hash_file(patch_hash, patch);
-    }
-    result.report.patches_fingerprint = hash_hex(patch_hash);
 
-    auto verified_result = generate_loop_constraints([&](std::size_t index) {
-      return read_point_cloud(referenced_patches.at(index));
-    }, keyframes, options);
-    verified_result.report.options_fingerprint = result.report.options_fingerprint;
-    verified_result.report.poses_fingerprint = result.report.poses_fingerprint;
-    verified_result.report.patches_fingerprint = result.report.patches_fingerprint;
-    result = std::move(verified_result);
-    const std::string poses_after = hash_hex(hash_file(kFnvOffset, map.poses_txt));
-    std::uint64_t patch_hash_after = kFnvOffset;
-    for (const auto &patch : referenced_patches) {
-      patch_hash_after = hash_file(patch_hash_after, patch);
-    }
-    const std::string patches_after = hash_hex(patch_hash_after);
-    if (poses_after != result.report.poses_fingerprint ||
-        patches_after != result.report.patches_fingerprint) {
-      result.ok = false;
-      result.code = "map_changed_during_verification";
-      result.message = "poses.txt or a referenced patch changed during loop verification";
-      result.constraints.clear();
-      result.report.accepted_constraint_count = 0;
-      result.report.rejected_count = result.report.candidate_count;
-      record_elapsed();
-      return result;
-    }
+    std::vector<std::optional<std::vector<Point>>> body_cloud_cache(keyframes.size());
+    result = generate_loop_constraints(
+        [&](std::size_t index) -> std::vector<Point> {
+          auto &slot = body_cloud_cache.at(index);
+          if (!slot.has_value()) {
+            slot = sample_mapping_cloud(read_point_cloud(referenced_patches.at(index)),
+                                        options.voxel_size_m, options.max_points_per_submap);
+          }
+          return *slot;
+        },
+        keyframes, options);
   } catch (const std::exception &exception) {
     result.ok = false;
     result.code = "loop_verification_failed";
@@ -2250,27 +2066,21 @@ bool write_loop_constraints_report(const std::filesystem::path &path,
     }
     output << std::setprecision(17);
     output << "{\n"
-           << "  \"schema_version\":\"" << json_escape(result.report.schema_version) << "\",\n"
-           << "  \"algorithm_version\":\"" << json_escape(result.report.algorithm_version)
+           << "  \"schema_version\":\"" << detail::json_escape(result.report.schema_version) << "\",\n"
+           << "  \"algorithm_version\":\"" << detail::json_escape(result.report.algorithm_version)
            << "\",\n"
-           << "  \"threshold_version\":\"" << json_escape(result.report.threshold_version)
+           << "  \"threshold_version\":\"" << detail::json_escape(result.report.threshold_version)
            << "\",\n"
            << "  \"mode\":\"constraint_producer\",\n"
            << "  \"ok\":" << (result.ok ? "true" : "false") << ",\n"
-           << "  \"code\":\"" << json_escape(result.code) << "\",\n"
-           << "  \"message\":\"" << json_escape(result.message) << "\",\n"
-           << "  \"frame_convention\":\"" << json_escape(result.report.frame_convention) << "\",\n"
-           << "  \"information_convention\":\"" << json_escape(result.report.information_convention)
-           << "\",\n"
-           << "  \"options_fingerprint\":\"" << json_escape(result.report.options_fingerprint)
-           << "\",\n"
+           << "  \"code\":\"" << detail::json_escape(result.code) << "\",\n"
+           << "  \"message\":\"" << detail::json_escape(result.message) << "\",\n"
+           << "  \"frame_convention\":\"" << detail::json_escape(result.report.frame_convention) << "\",\n"
+           << "  \"information_convention\":\""
+           << detail::json_escape(result.report.information_convention) << "\",\n"
            << "  \"options\":";
     write_loop_options_json(output, result.report.options);
     output << ",\n"
-           << "  \"poses_fingerprint\":\"" << json_escape(result.report.poses_fingerprint)
-           << "\",\n"
-           << "  \"patches_fingerprint\":\"" << json_escape(result.report.patches_fingerprint)
-           << "\",\n"
            << "  \"pose_count\":" << result.report.pose_count << ",\n"
            << "  \"patch_count\":" << result.report.patch_count << ",\n"
            << "  \"candidate_count\":" << result.report.candidate_count << ",\n"
@@ -2307,7 +2117,7 @@ bool write_loop_constraints_report(const std::filesystem::path &path,
       const auto &candidate = result.report.candidates[index];
       output << "{\"from_index\":" << candidate.from_index << ",\"to_index\":" << candidate.to_index
              << ",\"accepted\":" << (candidate.accepted ? "true" : "false") << ",\"reason\":\""
-             << json_escape(candidate.reason) << "\""
+             << detail::json_escape(candidate.reason) << "\""
              << ",\"descriptor_score\":";
       write_json_number(output, candidate.descriptor_score);
       output << ",\"descriptor_margin\":";
@@ -2326,8 +2136,6 @@ bool write_loop_constraints_report(const std::filesystem::path &path,
       write_json_number(output, candidate.p50_m);
       output << ",\"p95_m\":";
       write_json_number(output, candidate.p95_m);
-      output << ",\"hessian_condition\":";
-      write_json_number(output, candidate.hessian_condition);
       output << ",\"planar_inliers\":" << candidate.planar_inliers << ",\"planar_inlier_ratio\":";
       write_json_number(output, candidate.planar_inlier_ratio);
       output << ",\"point_to_plane_eigenvalues\":[";

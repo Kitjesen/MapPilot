@@ -15,9 +15,6 @@ namespace lingtu::ltlio::detail {
  */
 
 
-class ElevatorProcess;
-class EskfEstimator;
-
 struct WindowStdDev {
     size_t kWinSize;
     double sum = 0.0;
@@ -73,7 +70,6 @@ private:
     int stop_check_lidar_zupt_count_ = 0;
     bool stop_check_confirmed_ = false;
 
-    int stable_tick_ = 0;
     double low_var_hold_s_ = 0.0;
     double last_exit_eval_time_ = -1.0;
     double last_waiting_zupt_time_ = -std::numeric_limits<double>::infinity();
