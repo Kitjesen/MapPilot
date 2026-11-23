@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -252,6 +254,105 @@ void test_rank4_loop_reduces_drift() {
   std::filesystem::remove_all(root, error);
 }
 
+void test_kdtree_exact_nn_and_ties() {
+  // Deterministic cloud with exact distance ties, duplicate coordinates, and non-finite entries.
+  std::vector<map_optimization::Point> cloud;
+  cloud.reserve(320);
+  // Symmetric cubic shell around origin -> 8-way and 6-way exact distance ties.
+  for (float x : {-1.0F, 1.0F}) {
+    for (float y : {-1.0F, 1.0F}) {
+      for (float z : {-1.0F, 1.0F}) {
+        cloud.push_back({x, y, z, 1.0F});
+      }
+    }
+  }
+  // Exact duplicates at later indices must lose tie-breaks to earlier indices.
+  cloud.push_back({-1.0F, -1.0F, -1.0F, 2.0F});
+  cloud.push_back({0.5F, 0.0F, 0.0F, 1.0F});
+  cloud.push_back({-0.5F, 0.0F, 0.0F, 1.0F});
+  cloud.push_back({0.0F, 0.5F, 0.0F, 1.0F});
+  cloud.push_back({0.0F, -0.5F, 0.0F, 1.0F});
+  cloud.push_back({std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F, 0.0F});
+  std::uint32_t rng = 0x13579BDFU;
+  auto next_coord = [&]() {
+    rng = rng * 1664525U + 1013904223U;
+    return -4.0F + 8.0F * (static_cast<float>(rng & 0xFFFFU) / 65535.0F);
+  };
+  for (int i = 0; i < 280; ++i) {
+    float x = next_coord();
+    float y = next_coord();
+    float z = next_coord();
+    // Keep random points clear of the deliberate origin and (-1,-1,-1) tie fixtures.
+    if (x * x + y * y + z * z < 1.21F ||
+        (x + 1.0F) * (x + 1.0F) + (y + 1.0F) * (y + 1.0F) + (z + 1.0F) * (z + 1.0F) < 0.04F) {
+      x = x >= 0.0F ? x + 2.0F : x - 2.0F;
+    }
+    cloud.push_back({x, y, z, 1.0F});
+  }
+
+  detail::PointKdTree tree;
+  tree.build(cloud);
+  require(tree.size() == cloud.size() - 1, "KD-tree must skip non-finite points");
+
+  // Strict max_distance_sq boundary: distance == 0.5 must be rejected.
+  std::size_t idx = 0;
+  double d2 = 0.0;
+  const map_optimization::Point origin{0.0F, 0.0F, 0.0F, 0.0F};
+  require(!tree.nearest_within_strict(origin, 0.25, &idx, &d2),
+          "nearest_within_strict accepted a point at exact max_distance");
+  // Slightly larger bound must pick index 9 (smallest index among the four at dist 0.5).
+  require(tree.nearest_within_strict(origin, 0.250001, &idx, &d2) && idx == 9 &&
+              std::abs(d2 - 0.25) < 1e-12,
+          "nearest_within_strict did not break exact ties by smallest target_index");
+  // Duplicate at (-1, -1, -1): index 0 must win over index 8.
+  require(tree.nearest_within_strict({-1.0F, -1.0F, -1.0F, 0.0F}, 0.01, &idx, &d2) &&
+              idx == 0 && d2 == 0.0,
+          "nearest_within_strict did not break zero-distance duplicate ties by smallest index");
+
+  // Compare KD-tree NN and radius search against brute-force scan over 120 queries.
+  std::vector<map_optimization::Point> queries{origin, {-1.0F, -1.0F, -1.0F, 0.0F}};
+  for (int q = 0; q < 120; ++q) {
+    queries.push_back({next_coord(), next_coord(), next_coord(), 0.0F});
+  }
+  const double max_d2 = 1.2 * 1.2;
+  const double rad_d2 = 0.65 * 0.65;
+  std::vector<std::size_t> kd_radius;
+  std::vector<std::size_t> bf_radius;
+  for (const auto &query : queries) {
+    bool bf_found = false;
+    std::size_t bf_idx = 0;
+    double bf_d2 = max_d2;
+    bf_radius.clear();
+    for (std::size_t i = 0; i < cloud.size(); ++i) {
+      const auto &p = cloud[i];
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+      const double dx = static_cast<double>(p.x) - query.x;
+      const double dy = static_cast<double>(p.y) - query.y;
+      const double dz = static_cast<double>(p.z) - query.z;
+      const double dist2 = dx * dx + dy * dy + dz * dz;
+      if (dist2 < bf_d2) {
+        bf_d2 = dist2;
+        bf_idx = i;
+        bf_found = true;
+      }
+      if (dist2 <= rad_d2) {
+        bf_radius.push_back(i);
+      }
+    }
+    std::size_t kd_idx = 0;
+    double kd_d2 = 0.0;
+    const bool kd_found = tree.nearest_within_strict(query, max_d2, &kd_idx, &kd_d2);
+    require(kd_found == bf_found, "KD-tree match presence differs from brute force");
+    if (bf_found) {
+      require(kd_idx == bf_idx && kd_d2 == bf_d2,
+              "KD-tree nearest neighbor or tie-break differs from brute force");
+    }
+    tree.radius_search(query, rad_d2, kd_radius);
+    std::sort(kd_radius.begin(), kd_radius.end());
+    require(kd_radius == bf_radius, "KD-tree radius search differs from brute force");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +362,7 @@ int main() {
     test_noise_fail_closed();
     test_near_level_rank_four_information();
     test_rank4_loop_reduces_drift();
+    test_kdtree_exact_nn_and_ties();
     std::cout << "loop_information_test: passed\n";
     return 0;
   } catch (const std::exception &exception) {

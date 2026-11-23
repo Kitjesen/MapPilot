@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "lingtu/maps/cloud.hpp"
+#include "lingtu/maps/layers/grid.hpp"
 
 namespace lingtu::maps::layers {
 
@@ -135,6 +136,7 @@ struct RollingOccupancyUpdateStats {
 class RollingOccupancyGrid final {
  public:
   explicit RollingOccupancyGrid(RollingOccupancyConfig config = {});
+  static void ValidateConfig(const RollingOccupancyConfig& config);
 
   RollingOccupancyGrid(const RollingOccupancyGrid&) = delete;
   RollingOccupancyGrid& operator=(const RollingOccupancyGrid&) = delete;
@@ -155,8 +157,42 @@ class RollingOccupancyGrid final {
   RollingOccupancyUpdateStats Update(const MapCloudFrame& frame);
   std::size_t Decay(std::int64_t now_ns);
 
+  class ObservedFreeQuery final {
+   public:
+    bool ContainsKey(std::int32_t vx, std::int32_t vy, std::int32_t vz) const noexcept {
+      return vx >= min_key_x_ && vx <= max_key_x_ &&
+             vy >= min_key_y_ && vy <= max_key_y_ &&
+             vz >= min_key_z_ && vz <= max_key_z_;
+    }
+    bool IsCenterFree(double x_m, double y_m, double z_m) const noexcept;
+
+   private:
+    friend class RollingOccupancyGrid;
+    ObservedFreeQuery(const RollingOccupancyGrid& grid, float voxel_size_m);
+
+    std::shared_lock<std::shared_mutex> lock_;
+    const RollingOccupancyGrid* grid_{nullptr};
+    double half_m_{0.0};
+    double min_bound_x_{0.0};
+    double min_bound_y_{0.0};
+    double min_bound_z_{0.0};
+    double max_bound_x_{0.0};
+    double max_bound_y_{0.0};
+    double max_bound_z_{0.0};
+    std::int64_t map_min_x_{0};
+    std::int64_t map_min_y_{0};
+    std::int64_t map_min_z_{0};
+    std::int32_t min_key_x_{1};
+    std::int32_t max_key_x_{0};
+    std::int32_t min_key_y_{1};
+    std::int32_t max_key_y_{0};
+    std::int32_t min_key_z_{1};
+    std::int32_t max_key_z_{0};
+  };
+
   OccupancyState StateAt(double x_m, double y_m, double z_m) const;
   // A surface voxel is removable only when its entire volume is observed free.
+  ObservedFreeQuery QueryObservedFree(float voxel_size_m) const;
   std::vector<std::uint8_t> ObservedFreeVoxels(
       const PointCloudView& centers, float voxel_size_m) const;
   double OccupancyProbability(double x_m, double y_m, double z_m) const;
@@ -164,6 +200,7 @@ class RollingOccupancyGrid final {
   bool InflatedContains(double x_m, double y_m, double z_m) const;
 
   RollingOccupancySnapshot Snapshot() const;
+  Grid2D Project2D(double min_z_m, double max_z_m) const;
   RollingInflatedSnapshot InflatedSnapshot() const;
   RollingOccupancyCellChunk ObservedCells() const;
   RollingOccupancyCellChunk LastRolledOut() const;
@@ -174,12 +211,12 @@ class RollingOccupancyGrid final {
  private:
   struct Cell {
     double log_odds{0.0};
-    std::int64_t last_observed_ns{0};
     std::uint16_t hits{0U};
     std::uint16_t misses{0U};
     bool observed{false};
     bool unresolved_hit{false};
     bool ray_free{false};
+    bool has_hit_bounds{false};
   };
 
   struct CellCoord {
@@ -192,12 +229,17 @@ class RollingOccupancyGrid final {
     }
   };
 
+  struct InflationSpan {
+    std::int32_t dy{0};
+    std::int32_t x_min{0};
+    std::int32_t x_max{0};
+  };
+
   struct RollResult {
     RollingOccupancyCellChunk chunk;
     bool rolled{false};
   };
 
-  static void ValidateConfig(const RollingOccupancyConfig& config);
   static double Probability(double log_odds);
   static std::uint16_t SaturatingIncrement(std::uint16_t value);
 
@@ -228,29 +270,29 @@ class RollingOccupancyGrid final {
       std::int64_t stamp_ns,
       std::uint64_t generation) const;
   RollingOccupancyCellChunk ObservedCellsLocked() const;
-  void TraceRay(
+  template <typename Callback>
+  void TraceRayFree(
       double origin_x_m,
       double origin_y_m,
       double origin_z_m,
+      const CellCoord& sensor,
       double end_x_m,
       double end_y_m,
       double end_z_m,
-      std::vector<CellCoord>* cells) const;
-  bool ClipRayToWindow(
-      double origin_x_m,
-      double origin_y_m,
-      double origin_z_m,
-      double* end_x_m,
-      double* end_y_m,
-      double* end_z_m) const;
+      const CellCoord& endpoint,
+      Callback&& callback) const;
   std::size_t DecayLocked(std::int64_t now_ns);
 
   RollingOccupancyConfig config_;
   double occupied_log_odds_threshold_{0.0};
   std::vector<Cell> cells_;
+  // Allocated only when decay_after_ns > 0 to avoid 8B/cell when decay is off.
+  std::vector<std::int64_t> last_observed_ns_;
   std::unordered_map<std::size_t, CollisionHitBounds> hit_bounds_;
   std::vector<std::uint32_t> ray_total_counts_;
   std::vector<std::uint32_t> ray_hit_counts_;
+  std::vector<std::size_t> touched_indices_;
+  std::vector<std::uint64_t> ray_endpoint_bits_;
   std::vector<std::uint64_t> observed_bits_;
   std::vector<std::uint64_t> measured_occupied_bits_;
   std::vector<std::uint64_t> known_free_bits_;
@@ -258,7 +300,9 @@ class RollingOccupancyGrid final {
   std::vector<std::uint64_t> occupied_bits_;
   std::vector<std::uint16_t> inflation_counts_;
   std::vector<std::uint64_t> inflated_bits_;
-  std::vector<CellCoord> inflation_offsets_;
+  std::vector<InflationSpan> inflation_spans_;
+  std::int32_t inflation_z_down_{0};
+  std::int32_t inflation_z_up_{0};
   bool collision_dirty_{false};
   std::int32_t ring_x_{0};
   std::int32_t ring_y_{0};

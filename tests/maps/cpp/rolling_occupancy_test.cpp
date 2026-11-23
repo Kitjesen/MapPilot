@@ -1083,6 +1083,157 @@ void TestNewHitIsMeasuredEvenWithFreeSpaceHistory() {
          (1U << (found->cell_index % 8U)));
 }
 
+void TestExactMultipleVerticalInflationDoesNotOvershootByOneVoxel() {
+  auto config = TestConfig();
+  config.size_x = 16;
+  config.size_y = 16;
+  config.size_z = 24;
+  config.resolution_m = 0.15;
+  config.auto_roll = false;
+  config.inflation_radius_m = 0.01;
+  // 1.05 / 0.15 == 7.000000000000001 in IEEE-754 double; bare ceil() would inflate 8 cells.
+  config.inflation_z_up_m = 1.05;
+  config.inflation_z_down_m = 1.05;
+  RollingOccupancyGrid grid(config);
+  grid.Reset("map", 0.0, 0.0, 0.0, 1);
+
+  grid.Update(Frame({0.075F, 0.075F, 0.075F}, 10));
+  assert(grid.InflatedContains(0.075, 0.075, 0.075 + 7.0 * 0.15));
+  assert(!grid.InflatedContains(0.075, 0.075, 0.075 + 8.0 * 0.15));
+  assert(grid.InflatedContains(0.075, 0.075, 0.075 - 7.0 * 0.15));
+  assert(!grid.InflatedContains(0.075, 0.075, 0.075 - 8.0 * 0.15));
+  AssertInflationMatchesFullRebuild(grid);
+}
+
+void TestOffsetDiagonalRayCornerContactDoesNotClearNeighbor() {
+  auto config = TestConfig();
+  config.size_x = 32;
+  config.size_y = 32;
+  config.size_z = 8;
+  config.resolution_m = 0.10;
+  config.auto_roll = false;
+  config.inflation_radius_m = 0.01;
+  config.inflation_z_up_m = 0.0;
+  config.inflation_z_down_m = 0.0;
+  RollingOccupancyGrid grid(config);
+  grid.Reset("map", 0.0, 1.0, 0.0, 1);
+
+  // Seed diagonal cells (1,11),(2,12),(3,13) and corner neighbors from z=0.25 so seed rays
+  // only touch z=0.05 at their endpoints.
+  const std::vector<float> seed{
+      0.15F, 1.15F, 0.05F,
+      0.25F, 1.25F, 0.05F,
+      0.35F, 1.35F, 0.05F,
+      0.35F, 1.45F, 0.05F,
+      0.45F, 1.35F, 0.05F,
+      0.25F, 1.35F, 0.05F,
+      0.35F, 1.25F, 0.05F,
+      0.15F, 1.25F, 0.05F,
+      0.25F, 1.15F, 0.05F,
+  };
+  grid.Update(Frame(seed, 10, 0.03F, 1.03F, 0.25F));
+  assert(grid.InflatedContains(0.25, 1.25, 0.05));
+  assert(grid.InflatedContains(0.35, 1.45, 0.05));
+  assert(grid.InflatedContains(0.45, 1.35, 0.05));
+
+  // Exact 45-degree ray in double precision with non-identical integer offsets:
+  // 0.43/0.10 = 4.3 vs 1.43/0.10 = 14.299999999999999 produces a ~2e-16 t_max difference.
+  const std::vector<float> endpoint_f32{0.43F, 1.43F, 0.05F};
+  const std::vector<double> endpoint_f64{0.43, 1.43, 0.05};
+  for (int scan = 0; scan < 3; ++scan) {
+    auto frame = Frame(endpoint_f32, 20 + scan);
+    frame.sensor_origin_x_m = 0.03;
+    frame.sensor_origin_y_m = 1.03;
+    frame.sensor_origin_z_m = 0.05;
+    frame.precise_xyz = {endpoint_f64.data(), endpoint_f64.size()};
+    grid.Update(frame);
+  }
+  assert(grid.StateAt(0.15, 1.15, 0.05) == OccupancyState::kFree);
+  assert(grid.StateAt(0.25, 1.25, 0.05) == OccupancyState::kFree);
+  assert(grid.StateAt(0.35, 1.35, 0.05) == OccupancyState::kFree);
+  assert(grid.InflatedContains(0.35, 1.45, 0.05));
+  assert(grid.InflatedContains(0.45, 1.35, 0.05));
+  assert(grid.InflatedContains(0.25, 1.35, 0.05));
+  assert(grid.InflatedContains(0.35, 1.25, 0.05));
+  assert(grid.InflatedContains(0.15, 1.25, 0.05));
+  assert(grid.InflatedContains(0.25, 1.15, 0.05));
+}
+
+void TestProject2DMatchesSnapshot() {
+  auto config = TestConfig();
+  config.size_x = 16;
+  config.size_y = 14;
+  config.size_z = 10;
+  config.resolution_m = 0.25;
+  config.roll_margin_x = 7;
+  config.roll_margin_y = 6;
+  config.roll_margin_z = 4;
+  config.auto_roll = false;
+  config.decay_after_ns = 50;
+  config.decay_factor = 0.0;
+  RollingOccupancyGrid grid(config);
+  grid.Reset("map", 0.0, 0.0, 0.0, 1);
+
+  const auto assert_parity = [&](double min_z, double max_z) {
+    const auto snap = grid.Snapshot();
+    const auto got = grid.Project2D(min_z, max_z);
+    assert(got.rows == snap.size_y);
+    assert(got.cols == snap.size_x);
+    assert(got.resolution == snap.resolution_m);
+    assert(got.originX == snap.origin_x_m);
+    assert(got.originY == snap.origin_y_m);
+    const double inv_res = 1.0 / snap.resolution_m;
+    const std::int32_t min_layer = std::clamp(
+        static_cast<std::int32_t>(std::ceil((min_z - snap.origin_z_m) * inv_res - 0.5)),
+        0, snap.size_z);
+    const std::int32_t max_layer_exclusive = std::clamp(
+        static_cast<std::int32_t>(std::floor((max_z - snap.origin_z_m) * inv_res - 0.5)) + 1,
+        0, snap.size_z);
+    for (std::int32_t y = 0; y < snap.size_y; ++y) {
+      for (std::int32_t x = 0; x < snap.size_x; ++x) {
+        bool free_seen = false;
+        bool occ_seen = false;
+        for (std::int32_t z = min_layer; z < max_layer_exclusive; ++z) {
+          const auto st = static_cast<OccupancyState>(snap.state[snap.Index(x, y, z)]);
+          occ_seen = occ_seen || st == OccupancyState::kOccupied;
+          free_seen = free_seen || st == OccupancyState::kFree;
+        }
+        const float expected = occ_seen ? 100.0F : (free_seen ? 0.0F : -1.0F);
+        assert(got.data[static_cast<std::size_t>(got.index(y, x))] == expected);
+      }
+    }
+  };
+
+  grid.Update(Frame({
+      1.30F, 0.10F, -0.80F,
+      1.30F, 0.10F, 0.10F,
+      1.30F, 0.85F, 0.85F,
+      -1.10F, -0.60F, 0.35F,
+      0.85F, -0.85F, -0.10F,
+  }, 10, 0.05F, 0.05F, 0.05F));
+  assert_parity(-0.5, 0.5);
+  assert_parity(0.0, 0.25);
+  assert_parity(5.0, 6.0);
+  assert_parity(1.0, -1.0);
+
+  // Exercise non-zero ring offsets on all three axes (including negative Y wrap).
+  const auto before_roll = grid.Snapshot();
+  grid.RollToCenter(0.75, -0.50, 0.50, 20);
+  const auto after_roll = grid.Snapshot();
+  assert(after_roll.origin_x_m != before_roll.origin_x_m);
+  assert(after_roll.origin_y_m != before_roll.origin_y_m);
+  assert(after_roll.origin_z_m != before_roll.origin_z_m);
+  grid.Update(Frame({
+      2.10F, -0.40F, 0.60F,
+      -0.40F, 0.60F, 0.20F,
+  }, 30, 0.75F, -0.50F, 0.50F));
+  assert_parity(-0.25, 1.0);
+  assert_parity(-2.0, 2.0);
+
+  grid.Decay(100);
+  assert_parity(-0.25, 1.0);
+}
+
 }  // namespace
 
 int main() {
@@ -1126,5 +1277,8 @@ int main() {
   TestOddWindowUsesOfficialInitialVoxelOrigin();
   TestZeroLengthReturnIsAnOfficialEndpointHit();
   TestConfiguredLocalUpdateRangeMatchesUpstreamFilter();
+  TestExactMultipleVerticalInflationDoesNotOvershootByOneVoxel();
+  TestOffsetDiagonalRayCornerContactDoesNotClearNeighbor();
+  TestProject2DMatchesSnapshot();
   return 0;
 }

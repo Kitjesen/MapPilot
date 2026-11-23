@@ -4,7 +4,7 @@
 
 namespace lingtu::map_cleaning {
 
-PointXYZI transformPoint(const PointXYZI &pt, const Pose &pose) {
+PoseTransform PoseTransform::fromPose(const Pose &pose) noexcept {
   const double norm =
       std::sqrt(pose.qw * pose.qw + pose.qx * pose.qx + pose.qy * pose.qy + pose.qz * pose.qz);
   const double qw = norm > 1e-12 ? pose.qw / norm : 1.0;
@@ -22,15 +22,24 @@ PointXYZI transformPoint(const PointXYZI &pt, const Pose &pose) {
   const double wy = qw * qy;
   const double wz = qw * qz;
 
-  PointXYZI out;
-  out.x = static_cast<float>((1.0 - 2.0 * (yy + zz)) * pt.x + 2.0 * (xy - wz) * pt.y +
-                             2.0 * (xz + wy) * pt.z + pose.tx);
-  out.y = static_cast<float>(2.0 * (xy + wz) * pt.x + (1.0 - 2.0 * (xx + zz)) * pt.y +
-                             2.0 * (yz - wx) * pt.z + pose.ty);
-  out.z = static_cast<float>(2.0 * (xz - wy) * pt.x + 2.0 * (yz + wx) * pt.y +
-                             (1.0 - 2.0 * (xx + yy)) * pt.z + pose.tz);
-  out.intensity = pt.intensity;
-  return out;
+  PoseTransform t;
+  t.r00 = 1.0 - 2.0 * (yy + zz);
+  t.r01 = 2.0 * (xy - wz);
+  t.r02 = 2.0 * (xz + wy);
+  t.tx = pose.tx;
+  t.r10 = 2.0 * (xy + wz);
+  t.r11 = 1.0 - 2.0 * (xx + zz);
+  t.r12 = 2.0 * (yz - wx);
+  t.ty = pose.ty;
+  t.r20 = 2.0 * (xz - wy);
+  t.r21 = 2.0 * (yz + wx);
+  t.r22 = 1.0 - 2.0 * (xx + yy);
+  t.tz = pose.tz;
+  return t;
+}
+
+PointXYZI transformPoint(const PointXYZI &pt, const Pose &pose) {
+  return PoseTransform::fromPose(pose).apply(pt);
 }
 
 }  // namespace lingtu::map_cleaning

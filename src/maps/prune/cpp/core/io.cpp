@@ -1,16 +1,29 @@
 #include "core/io.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
 
 #include "core/text.hpp"
 
 namespace lingtu::map_cleaning {
 namespace {
+
+static_assert(std::is_trivially_copyable_v<PointXYZI>);
+static_assert(sizeof(PointXYZI) == 4U * sizeof(float));
+static_assert(offsetof(PointXYZI, x) == 0U);
+static_assert(offsetof(PointXYZI, y) == sizeof(float));
+static_assert(offsetof(PointXYZI, z) == 2U * sizeof(float));
+static_assert(offsetof(PointXYZI, intensity) == 3U * sizeof(float));
+
+constexpr std::size_t kBulkReadChunkBytes = 4U * 1024U * 1024U;
+constexpr std::size_t kDirectIoChunkBytes = 64U * 1024U * 1024U;
+constexpr std::size_t kPartitionOutBufBytes = 1U * 1024U * 1024U;
 
 struct PcdHeader {
   std::vector<std::string> lines;
@@ -259,19 +272,84 @@ std::vector<PointXYZI> readPcd(const std::filesystem::path &path) {
 
   const auto stride = pointStride(header);
   const auto offsets = fieldOffsets(header, true);
-  std::vector<char> row(stride);
-  for (std::uint64_t i = 0; i < header.points; ++i) {
-    in.read(row.data(), static_cast<std::streamsize>(stride));
-    if (in.gcount() != static_cast<std::streamsize>(stride)) {
+  if (header.points == 0U) {
+    return points;
+  }
+
+  const auto is_f32 = [&](int idx) {
+    return idx >= 0 &&
+           header.types[static_cast<std::size_t>(idx)] == 'F' &&
+           header.sizes[static_cast<std::size_t>(idx)] == 4 &&
+           header.counts[static_cast<std::size_t>(idx)] == 1;
+  };
+  const bool tight_xyzi =
+      header.fields.size() == 4U && x_idx == 0 && y_idx == 1 && z_idx == 2 &&
+      intensity_idx == 3 && stride == sizeof(PointXYZI) &&
+      is_f32(0) && is_f32(1) && is_f32(2) && is_f32(3);
+
+  if (tight_xyzi) {
+    points.resize(static_cast<std::size_t>(header.points));
+    char *dst = reinterpret_cast<char *>(points.data());
+    std::uint64_t remaining_bytes = header.points * sizeof(PointXYZI);
+    while (remaining_bytes > 0U) {
+      const std::size_t chunk =
+          static_cast<std::size_t>(std::min<std::uint64_t>(remaining_bytes, kDirectIoChunkBytes));
+      in.read(dst, static_cast<std::streamsize>(chunk));
+      if (in.gcount() != static_cast<std::streamsize>(chunk)) {
+        throw std::runtime_error("truncated PCD point data: " + path.string());
+      }
+      dst += chunk;
+      remaining_bytes -= chunk;
+    }
+    return points;
+  }
+
+  const bool float32_geom =
+      is_f32(x_idx) && is_f32(y_idx) && is_f32(z_idx) &&
+      (intensity_idx < 0 || is_f32(intensity_idx));
+  const std::size_t x_off = offsets[static_cast<std::size_t>(x_idx)];
+  const std::size_t y_off = offsets[static_cast<std::size_t>(y_idx)];
+  const std::size_t z_off = offsets[static_cast<std::size_t>(z_idx)];
+  const std::size_t i_off =
+      intensity_idx >= 0 ? offsets[static_cast<std::size_t>(intensity_idx)] : 0U;
+
+  const std::size_t chunk_points = std::max<std::size_t>(1U, kBulkReadChunkBytes / stride);
+  std::vector<char> chunk_buf(
+      static_cast<std::size_t>(std::min<std::uint64_t>(header.points, chunk_points)) * stride);
+  std::uint64_t remaining = header.points;
+  while (remaining > 0U) {
+    const std::size_t batch =
+        static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk_points));
+    const std::size_t bytes = batch * stride;
+    in.read(chunk_buf.data(), static_cast<std::streamsize>(bytes));
+    if (in.gcount() != static_cast<std::streamsize>(bytes)) {
       throw std::runtime_error("truncated PCD point data: " + path.string());
     }
-    PointXYZI pt;
-    pt.x = readScalar(row.data(), header, offsets, x_idx);
-    pt.y = readScalar(row.data(), header, offsets, y_idx);
-    pt.z = readScalar(row.data(), header, offsets, z_idx);
-    pt.intensity =
-        intensity_idx >= 0 ? readScalar(row.data(), header, offsets, intensity_idx) : 1.0F;
-    points.push_back(pt);
+    const char *row = chunk_buf.data();
+    if (float32_geom) {
+      if (intensity_idx >= 0) {
+        for (std::size_t i = 0; i < batch; ++i, row += stride) {
+          points.push_back({readPod<float>(row + x_off), readPod<float>(row + y_off),
+                            readPod<float>(row + z_off), readPod<float>(row + i_off)});
+        }
+      } else {
+        for (std::size_t i = 0; i < batch; ++i, row += stride) {
+          points.push_back({readPod<float>(row + x_off), readPod<float>(row + y_off),
+                            readPod<float>(row + z_off), 1.0F});
+        }
+      }
+    } else {
+      for (std::size_t i = 0; i < batch; ++i, row += stride) {
+        PointXYZI pt;
+        pt.x = readScalar(row, header, offsets, x_idx);
+        pt.y = readScalar(row, header, offsets, y_idx);
+        pt.z = readScalar(row, header, offsets, z_idx);
+        pt.intensity =
+            intensity_idx >= 0 ? readScalar(row, header, offsets, intensity_idx) : 1.0F;
+        points.push_back(pt);
+      }
+    }
+    remaining -= batch;
   }
   return points;
 }
@@ -291,13 +369,62 @@ void partitionPcd(const std::filesystem::path &source, const std::filesystem::pa
   writePartitionHeader(clean_out, header, header.points - removed_count);
   writePartitionHeader(removed_out, header, removed_count);
   if (header.data == "binary") {
-    std::vector<char> row(pointStride(header));
-    for (const auto remove : remove_mask) {
-      in.read(row.data(), static_cast<std::streamsize>(row.size()));
-      if (in.gcount() != static_cast<std::streamsize>(row.size()))
-        throw std::runtime_error("truncated PCD point data: " + source.string());
-      auto &out = remove ? removed_out : clean_out;
-      out.write(row.data(), static_cast<std::streamsize>(row.size()));
+    const std::size_t stride = pointStride(header);
+    const std::size_t total = remove_mask.size();
+    if (total > 0U) {
+      const std::size_t chunk_points = std::max<std::size_t>(1U, kBulkReadChunkBytes / stride);
+      std::vector<char> in_buf(std::min(total, chunk_points) * stride);
+      std::vector<char> clean_buf;
+      std::vector<char> removed_buf;
+      clean_buf.reserve(kPartitionOutBufBytes);
+      removed_buf.reserve(kPartitionOutBufBytes);
+
+      const auto flush_buf = [](std::ofstream &out, std::vector<char> &buf) {
+        if (!buf.empty()) {
+          out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+          buf.clear();
+        }
+      };
+      const auto emit_run = [&](std::ofstream &out, std::vector<char> &buf,
+                                const char *src, std::size_t bytes) {
+        if (bytes >= kPartitionOutBufBytes) {
+          flush_buf(out, buf);
+          out.write(src, static_cast<std::streamsize>(bytes));
+        } else {
+          if (buf.size() + bytes > kPartitionOutBufBytes) {
+            flush_buf(out, buf);
+          }
+          buf.insert(buf.end(), src, src + bytes);
+        }
+      };
+
+      std::size_t offset = 0U;
+      while (offset < total) {
+        const std::size_t batch = std::min(total - offset, chunk_points);
+        const std::size_t bytes = batch * stride;
+        in.read(in_buf.data(), static_cast<std::streamsize>(bytes));
+        if (in.gcount() != static_cast<std::streamsize>(bytes))
+          throw std::runtime_error("truncated PCD point data: " + source.string());
+        std::size_t j = 0U;
+        while (j < batch) {
+          const std::uint8_t flag = remove_mask[offset + j];
+          std::size_t run_end = j + 1U;
+          while (run_end < batch && remove_mask[offset + run_end] == flag) {
+            ++run_end;
+          }
+          const char *src = in_buf.data() + j * stride;
+          const std::size_t run_bytes = (run_end - j) * stride;
+          if (flag) {
+            emit_run(removed_out, removed_buf, src, run_bytes);
+          } else {
+            emit_run(clean_out, clean_buf, src, run_bytes);
+          }
+          j = run_end;
+        }
+        offset += batch;
+      }
+      flush_buf(clean_out, clean_buf);
+      flush_buf(removed_out, removed_buf);
     }
   } else {
     std::string line;
@@ -332,9 +459,13 @@ void writePcd(const std::filesystem::path &path, const std::vector<PointXYZI> &p
   out << "VIEWPOINT 0 0 0 1 0 0 0\n";
   out << "POINTS " << points.size() << "\n";
   out << "DATA binary\n";
-  for (const PointXYZI &pt : points) {
-    const float row[4] = {pt.x, pt.y, pt.z, pt.intensity};
-    out.write(reinterpret_cast<const char *>(row), sizeof(row));
+  const char *src = reinterpret_cast<const char *>(points.data());
+  std::size_t remaining_bytes = points.size() * sizeof(PointXYZI);
+  while (remaining_bytes > 0U) {
+    const std::size_t chunk = std::min(remaining_bytes, kDirectIoChunkBytes);
+    out.write(src, static_cast<std::streamsize>(chunk));
+    src += chunk;
+    remaining_bytes -= chunk;
   }
   out.flush();
   if (!out) {

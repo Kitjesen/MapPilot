@@ -3,12 +3,15 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace lingtu::map_cleaning;
@@ -127,6 +130,80 @@ void applyAndBackup() {
           readPcd(fixture.options.map_pcd).size() == 1, "repeat apply replaced the first backup");
 }
 
+// Verify bulk float32-XYZI fast path, XYZ-only/reordered float32 path, mixed
+// scalar fallback path, and contiguous-run binary partitioning.
+void bulkBinaryParity() {
+  Fixture fixture;
+  constexpr std::size_t kCount = 50000U;
+  std::vector<PointXYZI> cloud;
+  cloud.reserve(kCount);
+  std::vector<std::uint8_t> mask;
+  mask.reserve(kCount);
+  for (std::size_t i = 0U; i < kCount; ++i) {
+    cloud.push_back({static_cast<float>(i) * 0.01F - 100.0F,
+                     static_cast<float>(i % 97U) * 0.25F,
+                     static_cast<float>(i % 13U) * -0.1F,
+                     static_cast<float>(i % 256U)});
+    // Mix long contiguous runs with alternating single-point toggles.
+    const bool rem = (i < 5000U) ? false : ((i < 6000U) ? (i % 2U == 1U) : (i % 17U == 0U));
+    mask.push_back(rem ? 1U : 0U);
+  }
+  writePcd(fixture.options.map_pcd, cloud);
+  const auto raw_payload = payload(fixture.options.map_pcd);
+  require(raw_payload.size() == kCount * sizeof(PointXYZI) &&
+              std::memcmp(raw_payload.data(), cloud.data(), raw_payload.size()) == 0,
+          "bulk writePcd payload bytes mismatched");
+  const auto loaded = readPcd(fixture.options.map_pcd);
+  require(loaded.size() == cloud.size() &&
+              std::memcmp(loaded.data(), cloud.data(), cloud.size() * sizeof(PointXYZI)) == 0,
+          "bulk float32-XYZI readPcd mismatched");
+
+  partitionPcd(fixture.options.map_pcd, fixture.options.clean_pcd,
+               fixture.options.removed_pcd, mask);
+  const auto clean = readPcd(fixture.options.clean_pcd);
+  const auto removed = readPcd(fixture.options.removed_pcd);
+  std::size_t ci = 0U, ri = 0U;
+  for (std::size_t i = 0U; i < kCount; ++i) {
+    const auto &got = mask[i] ? removed[ri++] : clean[ci++];
+    require(got.x == cloud[i].x && got.y == cloud[i].y &&
+                got.z == cloud[i].z && got.intensity == cloud[i].intensity,
+            "bulk partitionPcd changed point values or order");
+  }
+  require(ci == clean.size() && ri == removed.size(), "bulk partitionPcd point count mismatch");
+
+  // XYZ-only float32 binary PCD (fast path 2, default intensity 1.0F).
+  const auto xyz_path = fixture.root / "xyz_only.pcd";
+  {
+    std::ofstream out(xyz_path, std::ios::binary);
+    out << "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
+        << "WIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA binary\n";
+    const float raw[6] = {1.5F, -2.5F, 3.25F, -4.0F, 5.5F, 6.75F};
+    out.write(reinterpret_cast<const char *>(raw), sizeof(raw));
+  }
+  const auto xyz_pts = readPcd(xyz_path);
+  require(xyz_pts.size() == 2U && xyz_pts[0].x == 1.5F && xyz_pts[0].intensity == 1.0F &&
+              xyz_pts[1].z == 6.75F && xyz_pts[1].intensity == 1.0F,
+          "XYZ-only binary readPcd mismatched");
+
+  // Mixed float64/uint16 binary PCD (scalar fallback path).
+  const auto mixed_path = fixture.root / "mixed.pcd";
+  {
+    std::ofstream out(mixed_path, std::ios::binary);
+    out << "VERSION 0.7\nFIELDS intensity z y x\nSIZE 2 8 8 8\nTYPE U F F F\nCOUNT 1 1 1 1\n"
+        << "WIDTH 1\nHEIGHT 1\nPOINTS 1\nDATA binary\n";
+    const std::uint16_t inten = 42U;
+    const double z = 3.5, y = -2.25, x = 1.75;
+    out.write(reinterpret_cast<const char *>(&inten), sizeof(inten));
+    out.write(reinterpret_cast<const char *>(&z), sizeof(z));
+    out.write(reinterpret_cast<const char *>(&y), sizeof(y));
+    out.write(reinterpret_cast<const char *>(&x), sizeof(x));
+  }
+  const auto mixed_pts = readPcd(mixed_path);
+  require(mixed_pts.size() == 1U && mixed_pts[0].x == 1.75F && mixed_pts[0].y == -2.25F &&
+              mixed_pts[0].z == 3.5F && mixed_pts[0].intensity == 42.0F,
+          "mixed scalar binary readPcd mismatched");
+}
+
 }  // namespace
 
 int main() {
@@ -134,6 +211,7 @@ int main() {
     binaryFields();
     asciiCounts();
     applyAndBackup();
+    bulkBinaryParity();
     std::cout << "prune PCD partition tests passed\n";
     return 0;
   } catch (const std::exception &error) {

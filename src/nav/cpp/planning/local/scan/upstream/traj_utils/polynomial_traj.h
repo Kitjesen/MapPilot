@@ -6,6 +6,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <Eigen/Eigen>
+#include <cmath>
+#include <cstddef>
+#include <iostream>
+#include <utility>
 #include <vector>
 
 namespace nav_kernel::local::scan::upstream {
@@ -20,12 +24,71 @@ private:
   vector<vector<double>> cys; // coefficient of y of each segment
   vector<vector<double>> czs; // coefficient of z of each segment
 
-  double time_sum;
-  int num_seg;
+  double time_sum{0.0};
+  int num_seg{0};
 
   /* evaluation */
   vector<Eigen::Vector3d> traj_vec3d;
-  double length;
+  double length{0.0};
+
+  std::size_t findSegment(double &t) const
+  {
+    std::size_t idx = 0;
+    while (idx + 1 < times.size() && times[idx] + 1e-4 < t)
+    {
+      t -= times[idx];
+      ++idx;
+    }
+    return idx;
+  }
+
+  static Eigen::Vector3d evalPosSegment(const vector<double> &cx,
+                                        const vector<double> &cy,
+                                        const vector<double> &cz, double t)
+  {
+    double px = 0.0, py = 0.0, pz = 0.0;
+    const std::size_t order = cx.size();
+    for (std::size_t i = 0; i < order; ++i)
+    {
+      px = px * t + cx[i];
+      py = py * t + cy[i];
+      pz = pz * t + cz[i];
+    }
+    return Eigen::Vector3d(px, py, pz);
+  }
+
+  static Eigen::Vector3d evalVelSegment(const vector<double> &cx,
+                                        const vector<double> &cy,
+                                        const vector<double> &cz, double t)
+  {
+    double vx = 0.0, vy = 0.0, vz = 0.0;
+    const int order = static_cast<int>(cx.size());
+    for (int i = 0; i < order - 1; ++i)
+    {
+      const double w = static_cast<double>(order - 1 - i);
+      vx = vx * t + w * cx[i];
+      vy = vy * t + w * cy[i];
+      vz = vz * t + w * cz[i];
+    }
+    return Eigen::Vector3d(vx, vy, vz);
+  }
+
+  static Eigen::Vector3d evalAccSegment(const vector<double> &cx,
+                                        const vector<double> &cy,
+                                        const vector<double> &cz, double t)
+  {
+    double ax = 0.0, ay = 0.0, az = 0.0;
+    const int order = static_cast<int>(cx.size());
+    for (int i = 0; i < order - 2; ++i)
+    {
+      const int deg = order - 1 - i;
+      const double w = static_cast<double>(deg * (deg - 1));
+      ax = ax * t + w * cx[i];
+      ay = ay * t + w * cy[i];
+      az = az * t + w * cz[i];
+    }
+    return Eigen::Vector3d(ax, ay, az);
+  }
 
 public:
   PolynomialTraj(/* args */)
@@ -43,25 +106,28 @@ public:
 
   void addSegment(vector<double> cx, vector<double> cy, vector<double> cz, double t)
   {
-    cxs.push_back(cx), cys.push_back(cy), czs.push_back(cz), times.push_back(t);
+    cxs.push_back(std::move(cx));
+    cys.push_back(std::move(cy));
+    czs.push_back(std::move(cz));
+    times.push_back(t);
   }
 
   void init()
   {
-    num_seg = times.size();
+    num_seg = static_cast<int>(times.size());
     time_sum = 0.0;
-    for (int i = 0; i < times.size(); ++i)
+    for (std::size_t i = 0; i < times.size(); ++i)
     {
       time_sum += times[i];
     }
   }
 
-  vector<double> getTimes()
+  vector<double> getTimes() const
   {
     return times;
   }
 
-  vector<vector<double>> getCoef(int axis)
+  vector<vector<double>> getCoef(int axis) const
   {
     switch (axis)
     {
@@ -79,94 +145,32 @@ public:
     return empty;
   }
 
-  Eigen::Vector3d evaluate(double t)
+  Eigen::Vector3d evaluate(double t) const
   {
-    /* detetrmine segment num */
-    int idx = 0;
-    while (times[idx] + 1e-4 < t)
-    {
-      t -= times[idx];
-      ++idx;
-    }
-
-    /* evaluation */
-    int order = cxs[idx].size();
-    Eigen::VectorXd cx(order), cy(order), cz(order), tv(order);
-    for (int i = 0; i < order; ++i)
-    {
-      cx(i) = cxs[idx][i], cy(i) = cys[idx][i], cz(i) = czs[idx][i];
-      tv(order - 1 - i) = std::pow(t, double(i));
-    }
-
-    Eigen::Vector3d pt;
-    pt(0) = tv.dot(cx), pt(1) = tv.dot(cy), pt(2) = tv.dot(cz);
-    return pt;
+    if (times.empty())
+      return Eigen::Vector3d::Zero();
+    const std::size_t idx = findSegment(t);
+    return evalPosSegment(cxs[idx], cys[idx], czs[idx], t);
   }
 
-  Eigen::Vector3d evaluateVel(double t)
+  Eigen::Vector3d evaluateVel(double t) const
   {
-    /* detetrmine segment num */
-    int idx = 0;
-    while (times[idx] + 1e-4 < t)
-    {
-      t -= times[idx];
-      ++idx;
-    }
-
-    /* evaluation */
-    int order = cxs[idx].size();
-    Eigen::VectorXd vx(order - 1), vy(order - 1), vz(order - 1);
-
-    /* coef of vel */
-    for (int i = 0; i < order - 1; ++i)
-    {
-      vx(i) = double(i + 1) * cxs[idx][order - 2 - i];
-      vy(i) = double(i + 1) * cys[idx][order - 2 - i];
-      vz(i) = double(i + 1) * czs[idx][order - 2 - i];
-    }
-    double ts = t;
-    Eigen::VectorXd tv(order - 1);
-    for (int i = 0; i < order - 1; ++i)
-      tv(i) = pow(ts, i);
-
-    Eigen::Vector3d vel;
-    vel(0) = tv.dot(vx), vel(1) = tv.dot(vy), vel(2) = tv.dot(vz);
-    return vel;
+    if (times.empty())
+      return Eigen::Vector3d::Zero();
+    const std::size_t idx = findSegment(t);
+    return evalVelSegment(cxs[idx], cys[idx], czs[idx], t);
   }
 
-  Eigen::Vector3d evaluateAcc(double t)
+  Eigen::Vector3d evaluateAcc(double t) const
   {
-    /* detetrmine segment num */
-    int idx = 0;
-    while (times[idx] + 1e-4 < t)
-    {
-      t -= times[idx];
-      ++idx;
-    }
-
-    /* evaluation */
-    int order = cxs[idx].size();
-    Eigen::VectorXd ax(order - 2), ay(order - 2), az(order - 2);
-
-    /* coef of vel */
-    for (int i = 0; i < order - 2; ++i)
-    {
-      ax(i) = double((i + 2) * (i + 1)) * cxs[idx][order - 3 - i];
-      ay(i) = double((i + 2) * (i + 1)) * cys[idx][order - 3 - i];
-      az(i) = double((i + 2) * (i + 1)) * czs[idx][order - 3 - i];
-    }
-    double ts = t;
-    Eigen::VectorXd tv(order - 2);
-    for (int i = 0; i < order - 2; ++i)
-      tv(i) = pow(ts, i);
-
-    Eigen::Vector3d acc;
-    acc(0) = tv.dot(ax), acc(1) = tv.dot(ay), acc(2) = tv.dot(az);
-    return acc;
+    if (times.empty())
+      return Eigen::Vector3d::Zero();
+    const std::size_t idx = findSegment(t);
+    return evalAccSegment(cxs[idx], cys[idx], czs[idx], t);
   }
 
   /* for evaluating traj, should be called in sequence!!! */
-  double getTimeSum()
+  double getTimeSum() const
   {
     return this->time_sum;
   }
@@ -175,10 +179,11 @@ public:
   {
     double eval_t = 0.0;
     traj_vec3d.clear();
+    if (time_sum > 0.0)
+      traj_vec3d.reserve(static_cast<std::size_t>(time_sum / 0.01) + 2);
     while (eval_t < time_sum)
     {
-      Eigen::Vector3d pt = evaluate(eval_t);
-      traj_vec3d.push_back(pt);
+      traj_vec3d.push_back(evaluate(eval_t));
       eval_t += 0.01;
     }
     return traj_vec3d;
@@ -187,9 +192,11 @@ public:
   double getLength()
   {
     length = 0.0;
+    if (traj_vec3d.size() < 2)
+      return length;
 
     Eigen::Vector3d p_l = traj_vec3d[0], p_n;
-    for (int i = 1; i < traj_vec3d.size(); ++i)
+    for (std::size_t i = 1; i < traj_vec3d.size(); ++i)
     {
       p_n = traj_vec3d[i];
       length += (p_n - p_l).norm();
@@ -198,12 +205,12 @@ public:
     return length;
   }
 
-  double getMeanVel()
+  double getMeanVel() const
   {
     return length / time_sum;
   }
 
-  double getAccCost()
+  double getAccCost() const
   {
     double cost = 0.0;
     for (std::size_t s = 0; s < times.size(); ++s)
@@ -219,79 +226,57 @@ public:
               cys[s][first] * cys[s][second] +
               czs[s][first] * czs[s][second];
           cost += coefficient * i * (i - 1) * j * (j - 1) *
-                  pow(times[s], i + j - 3) / (i + j - 3);
+                  std::pow(times[s], i + j - 3) / (i + j - 3);
         }
     }
 
     return cost;
   }
 
-  double getJerk()
+  double getJerk() const
   {
     double jerk = 0.0;
-
-    /* evaluate jerk */
-    for (int s = 0; s < times.size(); ++s)
+    for (std::size_t s = 0; s < times.size(); ++s)
     {
-      Eigen::VectorXd cxv(cxs[s].size()), cyv(cys[s].size()), czv(czs[s].size());
-      /* convert coefficient */
-      int order = cxs[s].size();
-      for (int j = 0; j < order; ++j)
+      const int order = static_cast<int>(cxs[s].size());
+      const double ts = times[s];
+      for (int i = 3; i < order; ++i)
       {
-        cxv(j) = cxs[s][order - 1 - j], cyv(j) = cys[s][order - 1 - j], czv(j) = czs[s][order - 1 - j];
-      }
-      double ts = times[s];
-
-      /* jerk matrix */
-      Eigen::MatrixXd mat_jerk(order, order);
-      mat_jerk.setZero();
-      for (int i = 3; i < order; i += 1)
-        for (int j = 3; j < order; j += 1)
+        const double fi = static_cast<double>(i * (i - 1) * (i - 2));
+        const std::size_t first = static_cast<std::size_t>(order - 1 - i);
+        for (int j = 3; j < order; ++j)
         {
-          mat_jerk(i, j) =
-              i * (i - 1) * (i - 2) * j * (j - 1) * (j - 2) * pow(ts, i + j - 5) / (i + j - 5);
+          const double fj = static_cast<double>(j * (j - 1) * (j - 2));
+          const std::size_t second = static_cast<std::size_t>(order - 1 - j);
+          const double coefficient =
+              cxs[s][first] * cxs[s][second] +
+              cys[s][first] * cys[s][second] +
+              czs[s][first] * czs[s][second];
+          const int power = i + j - 5;
+          jerk += coefficient * (fi * fj / static_cast<double>(power)) *
+                  std::pow(ts, power);
         }
-
-      jerk += (cxv.transpose() * mat_jerk * cxv)(0, 0);
-      jerk += (cyv.transpose() * mat_jerk * cyv)(0, 0);
-      jerk += (czv.transpose() * mat_jerk * czv)(0, 0);
+      }
     }
 
     return jerk;
   }
 
-  void getMeanAndMaxVel(double &mean_v, double &max_v)
+  void getMeanAndMaxVel(double &mean_v, double &max_v) const
   {
     int num = 0;
     mean_v = 0.0, max_v = -1.0;
-    for (int s = 0; s < times.size(); ++s)
+    for (std::size_t s = 0; s < times.size(); ++s)
     {
-      int order = cxs[s].size();
-      Eigen::VectorXd vx(order - 1), vy(order - 1), vz(order - 1);
-
-      /* coef of vel */
-      for (int i = 0; i < order - 1; ++i)
-      {
-        vx(i) = double(i + 1) * cxs[s][order - 2 - i];
-        vy(i) = double(i + 1) * cys[s][order - 2 - i];
-        vz(i) = double(i + 1) * czs[s][order - 2 - i];
-      }
-      double ts = times[s];
-
+      const double ts = times[s];
       double eval_t = 0.0;
       while (eval_t < ts)
       {
-        Eigen::VectorXd tv(order - 1);
-        for (int i = 0; i < order - 1; ++i)
-          tv(i) = pow(eval_t, i);
-        Eigen::Vector3d vel;
-        vel(0) = tv.dot(vx), vel(1) = tv.dot(vy), vel(2) = tv.dot(vz);
-        double vn = vel.norm();
+        const double vn = evalVelSegment(cxs[s], cys[s], czs[s], eval_t).norm();
         mean_v += vn;
         if (vn > max_v)
           max_v = vn;
         ++num;
-
         eval_t += 0.01;
       }
     }
@@ -299,38 +284,21 @@ public:
     mean_v = mean_v / double(num);
   }
 
-  void getMeanAndMaxAcc(double &mean_a, double &max_a)
+  void getMeanAndMaxAcc(double &mean_a, double &max_a) const
   {
     int num = 0;
     mean_a = 0.0, max_a = -1.0;
-    for (int s = 0; s < times.size(); ++s)
+    for (std::size_t s = 0; s < times.size(); ++s)
     {
-      int order = cxs[s].size();
-      Eigen::VectorXd ax(order - 2), ay(order - 2), az(order - 2);
-
-      /* coef of acc */
-      for (int i = 0; i < order - 2; ++i)
-      {
-        ax(i) = double((i + 2) * (i + 1)) * cxs[s][order - 3 - i];
-        ay(i) = double((i + 2) * (i + 1)) * cys[s][order - 3 - i];
-        az(i) = double((i + 2) * (i + 1)) * czs[s][order - 3 - i];
-      }
-      double ts = times[s];
-
+      const double ts = times[s];
       double eval_t = 0.0;
       while (eval_t < ts)
       {
-        Eigen::VectorXd tv(order - 2);
-        for (int i = 0; i < order - 2; ++i)
-          tv(i) = pow(eval_t, i);
-        Eigen::Vector3d acc;
-        acc(0) = tv.dot(ax), acc(1) = tv.dot(ay), acc(2) = tv.dot(az);
-        double an = acc.norm();
+        const double an = evalAccSegment(cxs[s], cys[s], czs[s], eval_t).norm();
         mean_a += an;
         if (an > max_a)
           max_a = an;
         ++num;
-
         eval_t += 0.01;
       }
     }

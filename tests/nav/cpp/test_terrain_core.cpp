@@ -2,6 +2,7 @@
 
 #include "nav_kernel/terrain_core.hpp"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <vector>
@@ -414,4 +415,326 @@ TEST(TerrainCore, FiveCentimeterGridFitsObservedFloorAndPreservesFineHole) {
   }
   const int observed = result.map_width * (p.planarVoxelHalfWidth + 1) + p.planarVoxelHalfWidth - 1;
   EXPECT_NEAR(result.elevation_map[observed], -0.485f, 1e-5f);
+}
+
+// Obstacle at x=+4.6 m observed at vx=-0.99 m must stay in the +/-5 voxel merge
+// window after moving to vx=+0.50 m, both from cenX=0 and from frame-0 snap.
+TEST(TerrainCore, RollingVoxelKeepsOffsetObstacle) {
+  auto makeParams = []() {
+    TerrainParams p = smallTerrainParams();
+    p.terrainVoxelHalfWidth = 10;
+    p.terrainVoxelSize = 1.0;
+    p.planarVoxelHalfWidth = 25;
+    p.planarVoxelSize = 0.2;
+    p.decayTime = 100.0;
+    p.noDecayDis = 10.0;
+    p.minBlockPointNum = 1;
+    p.checkTerrainConnectivity = false;
+    return p;
+  };
+  const std::vector<float> obstacle_scan = {4.6f, 0.0f, 0.2f, 0.0f};
+  const std::vector<float> empty_scan;
+  auto hasObstacle = [](const TerrainResult& result) {
+    for (std::size_t i = 0; i < result.terrain_points.size(); i += 4) {
+      if (std::fabs(result.terrain_points[i] - 4.6f) < 1e-3f) return true;
+    }
+    return false;
+  };
+
+  {
+    TerrainAnalysisCore terrain(makeParams());
+    terrain.updateVehicle(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    terrain.process(empty_scan.data(), 0, 0.0);
+    terrain.updateVehicle(-0.99, 0.0, 0.0, 0.0, 0.0, 0.0);
+    terrain.process(obstacle_scan.data(), 1, 0.1);
+    terrain.updateVehicle(0.50, 0.0, 0.0, 0.0, 0.0, 0.0);
+    EXPECT_TRUE(hasObstacle(terrain.process(empty_scan.data(), 0, 0.2)));
+  }
+
+  {
+    TerrainAnalysisCore terrain(makeParams());
+    terrain.updateVehicle(-0.99, 0.0, 0.0, 0.0, 0.0, 0.0);
+    terrain.process(obstacle_scan.data(), 1, 0.0);
+    terrain.updateVehicle(0.50, 0.0, 0.0, 0.0, 0.0, 0.0);
+    EXPECT_TRUE(hasObstacle(terrain.process(empty_scan.data(), 0, 0.1)));
+  }
+}
+
+// shiftGrid must move UpdateTime and UpdateNum with terrainVoxelCloud_ in all
+// four directions and zero newly exposed edge slices.
+TEST(TerrainCore, ShiftGridMovesUpdateState) {
+  const std::array<std::array<int, 2>, 4> dirs = {{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+  const std::vector<float> empty_scan;
+
+  for (const auto& dir : dirs) {
+    const float dx = static_cast<float>(dir[0]);
+    const float dy = static_cast<float>(dir[1]);
+    SCOPED_TRACE(testing::Message() << "dir=(" << dir[0] << "," << dir[1] << ")");
+
+    // Shifted cell retains its older UpdateTime so stale points decay on schedule.
+    {
+      TerrainParams p = smallTerrainParams();
+      p.terrainVoxelHalfWidth = 3;
+      p.terrainVoxelSize = 1.0;
+      p.planarVoxelHalfWidth = 10;
+      p.planarVoxelSize = 0.5;
+      p.decayTime = 1.0;
+      p.noDecayDis = 0.0;
+      p.voxelPointUpdateThre = 100;
+      p.voxelTimeUpdateThre = 2.0;
+      p.minBlockPointNum = 1;
+      p.checkTerrainConnectivity = false;
+
+      TerrainAnalysisCore terrain(p);
+      terrain.updateVehicle(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+      const std::vector<float> stale_scan = {dx, dy, 0.0f, 0.0f};
+      terrain.process(stale_scan.data(), 1, 0.0);
+
+      std::vector<float> fresh_center_scan;
+      fresh_center_scan.reserve(100 * 4);
+      for (int i = 0; i < 100; ++i) appendPoint(fresh_center_scan, 0.0f, 0.0f, 0.0f);
+      terrain.process(fresh_center_scan.data(), 100, 1.5);
+
+      terrain.updateVehicle(dir[0] * 1.1, dir[1] * 1.1, 0.0, 0.0, 0.0, 0.0);
+      const TerrainResult result = terrain.process(empty_scan.data(), 0, 2.1);
+      EXPECT_EQ(terrain.storedPointCount(), 1u);
+      ASSERT_EQ(result.n_points, 1);
+      EXPECT_NEAR(result.terrain_points[0], 0.0f, 1e-4f);
+      EXPECT_NEAR(result.terrain_points[1], 0.0f, 1e-4f);
+    }
+
+    // Shifted cell retains UpdateNum while newly exposed edge slice starts at zero.
+    {
+      TerrainParams p = smallTerrainParams();
+      p.terrainVoxelHalfWidth = 1;
+      p.terrainVoxelSize = 1.0;
+      p.scanVoxelSize = 0.05;
+      p.decayTime = 1.0;
+      p.noDecayDis = 0.0;
+      p.voxelPointUpdateThre = 4;
+      p.voxelTimeUpdateThre = 100.0;
+      p.maxPointsPerVoxel = 512;
+
+      TerrainAnalysisCore terrain(p);
+      terrain.updateVehicle(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+      std::vector<float> seed_scan;
+      appendPoint(seed_scan, dx, dy, 0.0f);
+      appendPoint(seed_scan, dx, dy, 0.1f);
+      appendPoint(seed_scan, dx, dy, 0.2f);
+      terrain.process(seed_scan.data(), 3, 0.0);
+      ASSERT_EQ(terrain.storedPointCount(), 3u);
+
+      terrain.updateVehicle(dir[0] * 1.1, dir[1] * 1.1, 0.0, 0.0, 0.0, 0.0);
+      std::vector<float> edge_scan;
+      appendPoint(edge_scan, 2.0f * dx + 0.01f, 2.0f * dy, 0.0f);
+      appendPoint(edge_scan, 2.0f * dx + 0.02f, 2.0f * dy, 0.0f);
+      terrain.process(edge_scan.data(), 2, 2.0);
+      // Edge UpdateNum was zeroed (2 < 4), so both close edge points remain uncompacted.
+      EXPECT_EQ(terrain.storedPointCount(), 5u);
+
+      const std::vector<float> trigger_scan = {dx, dy, 0.0f, 0.0f};
+      terrain.process(trigger_scan.data(), 1, 2.1);
+      // Center inherited UpdateNum=3, so +1 hits threshold 4 and decays the 3 stale points.
+      EXPECT_EQ(terrain.storedPointCount(), 3u);
+    }
+  }
+}
+
+// Exact negative cell boundaries (e.g. -0.5 at 0.2 m or -5.5 at 1.0 m) must use
+// std::floor rather than truncating toward zero and subtracting one again.
+TEST(TerrainCore, NegativeBoundaryAvoidsDoubleStep) {
+  {
+    TerrainParams p = smallTerrainParams();
+    p.planarVoxelSize = 0.2;
+    p.planarVoxelHalfWidth = 5;
+    p.terrainVoxelSize = 1.0;
+    p.terrainVoxelHalfWidth = 5;
+    p.minBlockPointNum = 1;
+    p.checkTerrainConnectivity = false;
+
+    TerrainAnalysisCore terrain(p);
+    terrain.updateVehicle(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    std::vector<float> scan;
+    for (int ix = -4; ix <= 1; ++ix) {
+      for (int iy = -4; iy <= 1; ++iy) {
+        if ((iy == 0 && (ix == -3 || ix == -2)) || (ix == 0 && (iy == -3 || iy == -2))) {
+          continue;
+        }
+        appendPoint(scan, ix * 0.2f, iy * 0.2f, -0.5f);
+      }
+    }
+    appendPoint(scan, -0.5f, 0.0f, -0.5f);
+    appendPoint(scan, 0.0f, -0.5f, -0.5f);
+
+    const TerrainResult result =
+        terrain.process(scan.data(), static_cast<int>(scan.size() / 4), 0.0);
+    const int w = result.map_width;
+    const int hw = p.planarVoxelHalfWidth;
+    EXPECT_TRUE(std::isfinite(result.elevation_map[w * (hw - 2) + hw]));
+    EXPECT_TRUE(std::isnan(result.elevation_map[w * (hw - 3) + hw]));
+    EXPECT_TRUE(std::isfinite(result.elevation_map[w * hw + (hw - 2)]));
+    EXPECT_TRUE(std::isnan(result.elevation_map[w * hw + (hw - 3)]));
+  }
+
+  {
+    TerrainParams p = smallTerrainParams();
+    p.terrainVoxelSize = 1.0;
+    p.terrainVoxelHalfWidth = 10;
+    p.planarVoxelSize = 0.2;
+    p.planarVoxelHalfWidth = 30;
+    p.minBlockPointNum = 1;
+    p.checkTerrainConnectivity = false;
+
+    TerrainAnalysisCore terrain(p);
+    terrain.updateVehicle(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    std::vector<float> scan;
+    appendPoint(scan, -5.5f, 0.0f, 0.0f);
+    appendPoint(scan, 0.0f, -5.5f, 0.0f);
+    const TerrainResult result = terrain.process(scan.data(), 2, 0.0);
+    EXPECT_EQ(result.n_points, 2);
+  }
+}
+
+// Verify zero-alloc plane fitting keeps exact tilted gradient, excludes above-threshold
+// obstacle returns from the fit, and rejects sparse cells with fewer than 3 samples.
+TEST(TerrainCore, GroundPlaneFitParity) {
+  TerrainParams p = smallTerrainParams();
+  p.planarVoxelSize = 0.25;
+  p.planarVoxelHalfWidth = 6;
+  p.terrainVoxelHalfWidth = 4;
+  p.obstacleHeightThre = 0.20;
+  p.minBlockPointNum = 1;
+  p.checkTerrainConnectivity = false;
+
+  TerrainAnalysisCore terrain(p);
+  terrain.updateVehicle(1.0, -0.5, 0.0, 0.0, 0.0, 0.0);
+
+  std::vector<float> scan;
+  // Tilted ground patch with a missing corner neighbor and a vertical obstacle return.
+  for (int gx = -1; gx <= 1; ++gx) {
+    for (int gy = -1; gy <= 1; ++gy) {
+      if (gx == 1 && gy == 1) continue;
+      for (const float dx : {-0.06f, 0.06f}) {
+        for (const float dy : {-0.06f, 0.06f}) {
+          const float rx = gx * 0.25f + dx;
+          const float ry = gy * 0.25f + dy;
+          appendPoint(scan, 1.0f + rx, -0.5f + ry, -0.4f + 0.24f * rx - 0.16f * ry);
+        }
+      }
+    }
+  }
+  // Two center anchor points keep the cell median at -0.4 with the obstacle present.
+  appendPoint(scan, 1.0f, -0.5f, -0.4f);
+  appendPoint(scan, 1.0f, -0.5f, -0.4f);
+  // High obstacle return inside center cell (must not pull fitted plane).
+  appendPoint(scan, 1.04f, -0.46f, 0.35f);
+  // Isolated single-point cell far from patch (< 3 fit samples -> NaN elevation).
+  appendPoint(scan, 2.25f, -0.5f, -0.4f);
+
+  const TerrainResult result =
+      terrain.process(scan.data(), static_cast<int>(scan.size() / 4), 0.0);
+  const int w = result.map_width;
+  const int hw = p.planarVoxelHalfWidth;
+  EXPECT_NEAR(result.elevation_map[w * hw + hw], -0.4f, 1e-4f);
+  EXPECT_TRUE(std::isnan(result.elevation_map[w * (hw + 5) + hw]));
+
+  bool found_obstacle = false;
+  for (std::size_t i = 0; i < result.terrain_points.size(); i += 4) {
+    const float px = result.terrain_points[i];
+    const float py = result.terrain_points[i + 1];
+    const float pz = result.terrain_points[i + 2];
+    const float h = result.terrain_points[i + 3];
+    if (std::fabs(px - 1.04f) < 1e-4f && std::fabs(py + 0.46f) < 1e-4f && pz > 0.3f) {
+      found_obstacle = true;
+      const float expected_ground = -0.4f + 0.24f * 0.04f - 0.16f * 0.04f;
+      EXPECT_NEAR(h, 0.35f - expected_ground, 1e-4f);
+    } else if (px < 1.5f) {
+      EXPECT_NEAR(h, 0.0f, 1e-4f);
+    }
+  }
+  EXPECT_TRUE(found_obstacle);
+}
+
+// Points in the 1-cell halo outside [0, pw) must contribute to border cell 3x3 counts.
+TEST(TerrainCore, PlanarCountBorderParity) {
+  TerrainParams p = smallTerrainParams();
+  p.terrainVoxelHalfWidth = 4;
+  p.terrainVoxelSize = 1.0;
+  p.planarVoxelHalfWidth = 2;  // pw = 5, indices 0..4 cover [-1.25, +1.25)
+  p.planarVoxelSize = 0.5;
+  p.minBlockPointNum = 3;
+  p.checkTerrainConnectivity = false;
+
+  TerrainAnalysisCore terrain(p);
+  terrain.updateVehicle(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+  std::vector<float> scan;
+  // One point inside border cell ix=4 (x=1.0) plus two points in outer halo ix=5 (x=1.5).
+  appendPoint(scan, 1.0f, 0.0f, 0.0f);
+  appendPoint(scan, 1.5f, 0.0f, 0.0f);
+  appendPoint(scan, 1.5f, 0.05f, 0.0f);
+  // Isolated interior cell with only 2 points (< minBlockPointNum=3 -> excluded).
+  appendPoint(scan, -1.0f, 0.0f, 0.0f);
+  appendPoint(scan, -1.0f, 0.05f, 0.0f);
+
+  const TerrainResult result =
+      terrain.process(scan.data(), static_cast<int>(scan.size() / 4), 0.0);
+  ASSERT_EQ(result.n_points, 1);
+  EXPECT_NEAR(result.terrain_points[0], 1.0f, 1e-5f);
+}
+
+// Sort-based compaction must keep highest z, prefer newer timestamp on <=1e-4f ties,
+// and enforce per-voxel and global point limits safely across OpenMP worker threads.
+TEST(TerrainCore, CompactTieBreakAndLimit) {
+  TerrainParams p = smallTerrainParams();
+  p.terrainVoxelHalfWidth = 6;  // 169 voxels >= 100 exercises OpenMP parallel filterVoxels
+  p.planarVoxelHalfWidth = 10;
+  p.planarVoxelSize = 0.5;
+  p.scanVoxelSize = 0.1;
+  p.decayTime = 1.0;
+  p.noDecayDis = 0.0;
+  p.voxelPointUpdateThre = 1;
+  p.voxelTimeUpdateThre = 0.0;
+  p.maxPointsPerVoxel = 4;
+  p.maxStoredPoints = 32;
+  p.workerThreads = 2;
+  p.checkTerrainConnectivity = false;
+
+  TerrainAnalysisCore terrain(p);
+  terrain.updateVehicle(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+  // Frame 0: seed point at (0.01, 0.01, 0.20) with t=0.0.
+  std::vector<float> frame0;
+  appendPoint(frame0, 0.01f, 0.01f, 0.20f);
+  terrain.process(frame0.data(), 1, 0.0);
+
+  // Frame 1 at t=0.8: near-equal height (within 1e-4f) in same scan voxel must refresh timestamp,
+  // plus many spread points across voxels to trigger leaf coarsening and global limit.
+  std::vector<float> frame1;
+  appendPoint(frame1, 0.02f, 0.02f, 0.20005f);
+  for (int vx = -4; vx <= 4; ++vx) {
+    for (int vy = -4; vy <= 4; ++vy) {
+      if (vx == 0 && vy == 0) continue;
+      for (int k = 0; k < 12; ++k) {
+        appendPoint(frame1, vx + 0.15f * (k % 4) - 0.2f, vy + 0.15f * (k / 4) - 0.2f,
+                    0.05f * k - 0.2f);
+      }
+    }
+  }
+  terrain.process(frame1.data(), static_cast<int>(frame1.size() / 4), 0.8);
+  EXPECT_LE(terrain.storedPointCount(), p.maxStoredPoints);
+
+  // Frame 2 at t=1.2: t=0.0 would have decayed (1.2 - 0.0 >= 1.0), whereas refreshed t=0.8 survives.
+  const std::vector<float> empty_scan;
+  const TerrainResult after_decay = terrain.process(empty_scan.data(), 0, 1.2);
+  bool refreshed_survived = false;
+  for (std::size_t i = 0; i < after_decay.terrain_points.size(); i += 4) {
+    if (std::fabs(after_decay.terrain_points[i] - 0.02f) < 1e-4f &&
+        std::fabs(after_decay.terrain_points[i + 1] - 0.02f) < 1e-4f) {
+      refreshed_survived = true;
+    }
+  }
+  EXPECT_TRUE(refreshed_survived);
 }

@@ -1,5 +1,25 @@
 # SCAN-Planner upstream
 
+## 2026-11-23: off-route reference-seed guard
+
+- `seed::applyReferenceSeed()` (a LingTu reference-seeding extension absent from
+  upstream SCAN) skips planar (`!curved_z`) reference-bend replacement once the
+  start has already departed laterally by more than `ctrl_pt_dist` (`spacing`)
+  and either the rejoined reference polyline intersects `GridMap` inflated
+  occupancy or its initial connector snaps `> 30°` away from a moving
+  `startVelocity` (`|v_xy| >= 0.1 m/s`) worse than an already collision-free
+  direct target chord (keeping valid obstacle-wrapping global corners whose
+  direct chord is blocked). 3D height profiles (`curved_z`) and on-route starts
+  (`<= spacing`) retain exact reference seeding; skipped off-route planar
+  detours fall back to the C2 polynomial seed + `applyLinearZReference`.
+  `seed::applyReferenceSeed()` also yields on planar (`!curved_z`)
+  `flag_randomPolyTraj` retries while keeping 3D `curved_z` height profiles
+  intact.
+- `SCANPlannerManager::reboundReplan()` checks the full `[0, duration]` span
+  (`checkTrajectoryCollisionFree(pos, true)`, `random_tail_collision`) on
+  `flag_randomPolyTraj` retries (keeping upstream's `2/3` horizon prefix on
+  normal replans).
+
 ## 2026-11-17: tracking comparison and upstream control-law restoration
 
 Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Its

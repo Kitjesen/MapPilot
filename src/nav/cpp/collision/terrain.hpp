@@ -1,10 +1,10 @@
 #pragma once
 
-#include <cstddef>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 #include "collision/body.hpp"
@@ -51,15 +51,23 @@ class Terrain {
  private:
   struct Cell {
     int x, y, z;
-    bool operator==(const Cell &other) const {
+    bool operator==(const Cell &other) const noexcept {
       return x == other.x && y == other.y && z == other.z;
     }
+    bool operator<(const Cell &other) const noexcept {
+      if (x != other.x) return x < other.x;
+      if (y != other.y) return y < other.y;
+      return z < other.z;
+    }
   };
-  struct CellHash {
-    std::size_t operator()(const Cell &cell) const;
+  struct Bucket {
+    Cell key;
+    std::uint32_t begin;
+    std::uint32_t end;
   };
-  [[nodiscard]] Cell cell(const Vec3 &point) const;
-  [[nodiscard]] Cell hitCell(const Vec3 &point) const;
+  [[nodiscard]] Cell cell(const Vec3 &point) const noexcept;
+  [[nodiscard]] Cell hitCell(const Vec3 &point) const noexcept;
+  void buildIndices();
   [[nodiscard]] std::optional<TerrainSurface> fitSurface(
       const Vec3 &expected, double height_tolerance_m, double radius_m,
       double residual_tolerance_m, bool classification = false) const;
@@ -67,8 +75,10 @@ class Terrain {
   double resolution_m_;
   bool bounded_hits_{false};
   std::vector<Aabb> samples_;
-  std::unordered_map<Cell, std::vector<std::size_t>, CellHash> cells_;
-  std::unordered_multimap<Cell, std::size_t, CellHash> hit_cells_;
+  std::vector<Bucket> cell_buckets_;
+  std::vector<std::uint32_t> cell_indices_;
+  std::vector<Bucket> hit_buckets_;
+  std::vector<std::uint32_t> hit_indices_;
 };
 
 // Exact source-primitive support against an upward unit plane. Padding matches

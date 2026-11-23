@@ -1,5 +1,7 @@
 #include "lingtu/maps/io/pcd.hpp"
+#include "lingtu/maps/layers/surface.hpp"
 #include "lingtu/maps/octomap/rays.hpp"
+#include "lingtu/maps/octomap/sampled.hpp"
 
 #include <octomap/OcTree.h>
 
@@ -8,8 +10,10 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -269,6 +273,203 @@ void TestLineDoesNotEstablishProtectedSurface() {
   assert(stats.surface_guarded_miss_suppressions==0U);
 }
 
+// Verify batched markFreeEnvelopes matches per-key eager markFreeEnvelope
+// leaf-for-leaf and log-odds-for-log-odds across overlapping envelopes.
+void TestSampledEnvelopeParity() {
+  using namespace lingtu::maps::sampled_octomap;
+  std::vector<PointXyz> points;
+  for (int x = 0; x < 14; ++x) {
+    for (int y = 0; y < 10; ++y) {
+      points.push_back({x * 0.1F + 0.05F, y * 0.1F + 0.05F, 0.05F});
+    }
+  }
+  // Upper step and obstacle column to test dilation and occupied exclusion.
+  for (int x = 2; x < 6; ++x) {
+    for (int y = 2; y < 6; ++y) {
+      points.push_back({x * 0.1F + 0.05F, y * 0.1F + 0.05F, 0.35F});
+    }
+  }
+  points.push_back({0.55F, 0.55F, 0.25F});
+
+  octomap::OcTree ref_tree(0.1);
+  octomap::OcTree opt_tree(0.1);
+  octomap::OcTree lazy_tree(0.1);
+  std::unordered_set<VoxelKey, VoxelKeyHash> ref_supports;
+  std::unordered_set<VoxelKey, VoxelKeyHash> opt_supports;
+  const auto ref_occ = buildOccupiedKeys(points, ref_tree, 1, ref_supports);
+  const auto opt_occ = buildOccupiedKeys(points, opt_tree, 1, opt_supports);
+  assert(ref_occ == opt_occ && ref_supports == opt_supports && !ref_supports.empty());
+
+  for (const auto& key : ref_occ) {
+    octomap::OcTreeKey ok(static_cast<octomap::key_type>(key.x),
+                          static_cast<octomap::key_type>(key.y),
+                          static_cast<octomap::key_type>(key.z));
+    ref_tree.updateNode(ref_tree.keyToCoord(ok), true);
+    opt_tree.updateNode(ok, true, true);
+    lazy_tree.updateNode(ok, true, true);
+  }
+  for (const auto& key : ref_supports) {
+    markFreeEnvelope(ref_tree, key, 4, 2, ref_occ, false);
+    markFreeEnvelope(lazy_tree, key, 4, 2, ref_occ, true);
+  }
+  ref_tree.updateInnerOccupancy();
+  lazy_tree.updateInnerOccupancy();
+  lazy_tree.prune();
+  markFreeEnvelopes(opt_tree, opt_supports, 4, 2, opt_occ);
+
+  using LeafKey = std::tuple<unsigned, unsigned, unsigned, unsigned>;
+  const auto collect = [](const octomap::OcTree& t) {
+    std::map<LeafKey, float> out;
+    for (auto it = t.begin_leafs(), end = t.end_leafs(); it != end; ++it) {
+      const auto k = it.getKey();
+      out[{k[0], k[1], k[2], it.getDepth()}] = it->getLogOdds();
+    }
+    return out;
+  };
+  const auto assert_same_leaves = [&](const octomap::OcTree& other) {
+    const auto ref_leaves = collect(ref_tree);
+    const auto got_leaves = collect(other);
+    assert(ref_leaves.size() == got_leaves.size());
+    for (const auto& [k, ref_val] : ref_leaves) {
+      const auto it = got_leaves.find(k);
+      assert(it != got_leaves.end());
+      assert(std::abs(it->second - ref_val) < 1e-6F);
+    }
+  };
+  assert_same_leaves(opt_tree);
+  assert_same_leaves(lazy_tree);
+
+  // Also verify voxel-by-voxel search parity across occupied, free, and unknown space.
+  for (int x = -3; x <= 17; ++x) {
+    for (int y = -3; y <= 13; ++y) {
+      for (int z = -1; z <= 9; ++z) {
+        const octomap::point3d pt(x * 0.1F + 0.05F, y * 0.1F + 0.05F, z * 0.1F + 0.05F);
+        const auto* rn = ref_tree.search(pt);
+        const auto* on = opt_tree.search(pt);
+        const auto* ln = lazy_tree.search(pt);
+        assert((rn == nullptr) == (on == nullptr));
+        assert((rn == nullptr) == (ln == nullptr));
+        if (rn != nullptr) {
+          assert(std::abs(rn->getLogOdds() - on->getLogOdds()) < 1e-6F);
+          assert(std::abs(rn->getLogOdds() - ln->getLogOdds()) < 1e-6F);
+        }
+      }
+    }
+  }
+}
+
+// Verify SurfaceIndex active-Z pruning and exact 2D integer EDT on large 9x9
+// holes across a wide empty vertical gap, including exact diagonal rim
+// distances (hypot(4,2)*0.05 = 0.2236 m <= 0.225 m vs hypot(4,3)*0.05 = 0.25 m).
+void TestSurfaceEdtAndMultiFloorGap() {
+  const auto populate_floor = [](octomap::OcTree& tree, int pillar_x, int pillar_y,
+                                 bool has_pillar) {
+    const auto hit = [&](int x, int y, int z) {
+      tree.updateNode((x + 0.5) * 0.05, (y + 0.5) * 0.05, (z + 0.5) * 0.05, true, true);
+    };
+    for (int x = -14; x <= 14; ++x) {
+      for (int y = -14; y <= 14; ++y) {
+        if (std::abs(x) <= 4 && std::abs(y) <= 4 &&
+            !(has_pillar && x == pillar_x && y == pillar_y)) {
+          continue;
+        }
+        hit(x, y, -1);
+        hit(x, y, 119);
+      }
+    }
+    tree.updateInnerOccupancy();
+  };
+
+  // Pure 9x9 hole (width = 0.45 m): radius = 0.25 m fills all 81 cells/floor,
+  // while radius = 0.23 m (2*r = 0.46 m >= 0.45 m) excludes only center (0,0) at 0.25 m.
+  octomap::OcTree square(0.05);
+  populate_floor(square, 0, 0, false);
+  lingtu::maps::layers::SurfaceIndex full(square, 0.6, 0.25, 1.0);
+  assert(full.inferred(0, 0, -1, -1));
+  assert(full.inferred(0, 0, 119, 119));
+  assert(!full.inferred(0, 0, 10, 100));
+  assert(full.inferredSurfaces() == 162U);
+
+  lingtu::maps::layers::SurfaceIndex tight(square, 0.6, 0.23, 1.0);
+  assert(!tight.inferred(0, 0, -1, -1));
+  assert(!tight.inferred(0, 0, 119, 119));
+  assert(tight.inferred(1, 0, -1, -1));
+  assert(tight.inferred(0, 1, -1, -1));
+  assert(tight.inferredSurfaces() == 160U);
+
+  // Exact diagonal rim check at radius = 0.225 m (2*r = 0.45 m == hole width):
+  // Pillar at (4,2) has Euclidean dist sqrt(20)*0.05 = 0.2236 m <= 0.225 m (L1=6 -> 0.30 m),
+  // so (0,0) must be inferred. Pillar at (4,3) has Euclidean dist 5*0.05 = 0.25 m > 0.225 m
+  // (Linf=4 -> 0.20 m), so (0,0) must remain uninferred.
+  octomap::OcTree diag_in(0.05);
+  populate_floor(diag_in, 4, 2, true);
+  lingtu::maps::layers::SurfaceIndex diag_in_idx(diag_in, 0.6, 0.225, 1.0);
+  assert(diag_in_idx.inferred(0, 0, -1, -1));
+  assert(diag_in_idx.inferred(0, 0, 119, 119));
+  assert(diag_in_idx.inferredSurfaces() == 160U);
+
+  octomap::OcTree diag_out(0.05);
+  populate_floor(diag_out, 4, 3, true);
+  lingtu::maps::layers::SurfaceIndex diag_out_idx(diag_out, 0.6, 0.225, 1.0);
+  assert(!diag_out_idx.inferred(0, 0, -1, -1));
+  assert(!diag_out_idx.inferred(0, 0, 119, 119));
+  assert(diag_out_idx.inferredSurfaces() == 158U);
+}
+
+// Verify generation-stamped GenKeySet clears cleanly across many scans,
+// negative-coordinate CSR MatchBucket/SurfaceBucket lookups match exactly, and
+// FitSurface scratch reuse preserves plane fits across multiple distinct hits.
+void TestSavedRayMultiScanParity() {
+  TempDirectory directory("multi_scan_flat_parity");
+  std::vector<PointXyz> retained;
+  // Two symmetric negative-X floor patches crossed by grazing rays from origin
+  // (24.0, 0.0, 0.05) to (-6.05, +-1.75, -0.489): at x in [-2.5, -2.4], t in
+  // [0.8785, 0.8819], y in [-1.543, -1.537] (or +), z in [-0.425, -0.424],
+  // staying > 0.06 m above the flat surface at z = -0.489 inside the 0.1 m voxel.
+  const PointXyz floor_a{-2.45F, -1.55F, -0.489F};
+  const PointXyz floor_b{-2.45F, 1.55F, -0.489F};
+  const PointXyz end_a{-6.05F, -1.75F, -0.489F};
+  const PointXyz end_b{-6.05F, 1.75F, -0.489F};
+  retained.push_back(floor_a);
+  retained.push_back(floor_b);
+  retained.push_back(end_a);
+  retained.push_back(end_b);
+  for (int x = -6; x <= 6; ++x) {
+    for (int y = -6; y <= 6; ++y) {
+      retained.push_back({floor_a.x + 0.05F * x, floor_a.y + 0.05F * y, floor_a.z});
+      retained.push_back({floor_b.x + 0.05F * x, floor_b.y + 0.05F * y, floor_b.z});
+      // Add symmetric upper/lower distractors on one column to exercise tie-breaking.
+      if (x == 2 && y == 1) {
+        retained.push_back({floor_a.x + 0.05F * x, floor_a.y + 0.05F * y, floor_a.z + 0.12F});
+        retained.push_back({floor_a.x + 0.05F * x, floor_a.y + 0.05F * y, floor_a.z - 0.12F});
+      }
+    }
+  }
+  const PointXyz dynamic_drop{-1.05F, 0.05F, 0.05F};
+  std::vector<std::vector<PointXyz>> scans;
+  scans.push_back({floor_a, floor_b, dynamic_drop});
+  for (int i = 0; i < 8; ++i) {
+    scans.push_back({end_a, end_b});
+  }
+  WriteBundle(directory.path(), retained, scans);
+  WriteText(directory.path() / "scan_origin.txt", "lidar_origin_in_patch 24.0 0.0 0.05\n");
+
+  octomap::OcTree tree(0.1);
+  const auto stats = lingtu::maps::PopulateSavedRayOctomap(tree, directory.path());
+  assert(stats.valid_endpoints == 19U);
+  assert(stats.retained_endpoints == 18U);
+  assert(stats.dropped_endpoints == 1U);
+  assert(stats.hit_updates == 18U);
+  assert(stats.surface_guarded_miss_suppressions >= 16U);
+  const auto* na = NodeAt(tree, floor_a);
+  const auto* nb = NodeAt(tree, floor_b);
+  assert(na != nullptr && tree.isNodeOccupied(na));
+  assert(nb != nullptr && tree.isNodeOccupied(nb));
+  assert(std::abs(na->getLogOdds() - tree.getProbHitLog()) < 1e-6F);
+  assert(std::abs(nb->getLogOdds() - tree.getProbHitLog()) < 1e-6F);
+  assert(NodeAt(tree, dynamic_drop) == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -284,5 +485,8 @@ int main() {
   TestCrossingRayStillClearsStableSurface(false);
   TestCrossingRayStillClearsStableSurface(true);
   TestLineDoesNotEstablishProtectedSurface();
+  TestSampledEnvelopeParity();
+  TestSurfaceEdtAndMultiFloorGap();
+  TestSavedRayMultiScanParity();
   return 0;
 }

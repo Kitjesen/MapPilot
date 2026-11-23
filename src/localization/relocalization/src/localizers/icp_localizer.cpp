@@ -14,7 +14,6 @@
 #include <pcl/common/centroid.h>
 #include <pcl/common/point_tests.h>
 #include <Eigen/Eigenvalues>
-#include <pcl/kdtree/kdtree_flann.h>
 
 namespace {
 
@@ -226,7 +225,167 @@ PclRegistrationDiagnostics computePclDiagnostics(
 }  // namespace
 #endif
 
+void ICPLocalizer::RefineKdTree::build(const CloudType &cloud)
+{
+    m_points.clear();
+    m_nodes.clear();
+    m_points.reserve(cloud.size());
+    for (std::size_t i = 0; i < cloud.size(); ++i) {
+        const PointType &point = cloud.points[i];
+        if (pcl::isFinite(point)) {
+            m_points.push_back(KdPoint{
+                point.x, point.y, point.z, static_cast<std::uint32_t>(i)});
+        }
+    }
+    if (m_points.empty()) {
+        return;
+    }
+    m_nodes.reserve(std::max<std::size_t>(1U, (m_points.size() / 8U) + 1U));
+    buildNode(0U, static_cast<std::uint32_t>(m_points.size()));
+}
+
+std::uint32_t ICPLocalizer::RefineKdTree::buildNode(
+    std::uint32_t begin, std::uint32_t end)
+{
+    const std::uint32_t node_idx = static_cast<std::uint32_t>(m_nodes.size());
+    m_nodes.emplace_back();
+    constexpr std::uint32_t kLeafSize = 16U;
+    if (end - begin <= kLeafSize) {
+        m_nodes[node_idx] = Node{0.0F, begin, end, 3U};
+        return node_idx;
+    }
+    float min_x = m_points[begin].x, max_x = min_x;
+    float min_y = m_points[begin].y, max_y = min_y;
+    float min_z = m_points[begin].z, max_z = min_z;
+    for (std::uint32_t i = begin + 1U; i < end; ++i) {
+        const KdPoint &p = m_points[i];
+        if (p.x < min_x) min_x = p.x;
+        else if (p.x > max_x) max_x = p.x;
+        if (p.y < min_y) min_y = p.y;
+        else if (p.y > max_y) max_y = p.y;
+        if (p.z < min_z) min_z = p.z;
+        else if (p.z > max_z) max_z = p.z;
+    }
+    const double span_x = static_cast<double>(max_x) - static_cast<double>(min_x);
+    const double span_y = static_cast<double>(max_y) - static_cast<double>(min_y);
+    const double span_z = static_cast<double>(max_z) - static_cast<double>(min_z);
+    const std::uint8_t axis =
+        (span_x >= span_y && span_x >= span_z) ? 0U : (span_y >= span_z ? 1U : 2U);
+    const std::uint32_t mid = begin + (end - begin) / 2U;
+    auto axis_val = [axis](const KdPoint &p) {
+        return axis == 0U ? p.x : (axis == 1U ? p.y : p.z);
+    };
+    std::nth_element(
+        m_points.begin() + static_cast<std::ptrdiff_t>(begin),
+        m_points.begin() + static_cast<std::ptrdiff_t>(mid),
+        m_points.begin() + static_cast<std::ptrdiff_t>(end),
+        [&](const KdPoint &a, const KdPoint &b) {
+            const float va = axis_val(a);
+            const float vb = axis_val(b);
+            if (va != vb) return va < vb;
+            return a.index < b.index;
+        });
+    const float split_value = axis_val(m_points[mid]);
+    const std::uint32_t left = buildNode(begin, mid);
+    const std::uint32_t right = buildNode(mid, end);
+    m_nodes[node_idx] = Node{split_value, left, right, axis};
+    return node_idx;
+}
+
+bool ICPLocalizer::RefineKdTree::nearestWithin(
+    float qx_f, float qy_f, float qz_f, double max_distance_sq,
+    std::size_t *best_index, double *best_distance_sq) const
+{
+    if (m_nodes.empty() || !(max_distance_sq >= 0.0) ||
+        !std::isfinite(qx_f) || !std::isfinite(qy_f) || !std::isfinite(qz_f)) {
+        return false;
+    }
+    const double qx = static_cast<double>(qx_f);
+    const double qy = static_cast<double>(qy_f);
+    const double qz = static_cast<double>(qz_f);
+    const double q[3] = {qx, qy, qz};
+
+    double best_d2 = max_distance_sq;
+    std::size_t best_idx = 0;
+    bool found = false;
+
+    struct Frame
+    {
+        std::uint32_t node;
+        double min_d2;
+    };
+    Frame stack[64];
+    int sp = 0;
+    std::uint32_t curr = 0U;
+
+    for (;;) {
+        const Node &node = m_nodes[curr];
+        if (node.axis == 3U) {
+            for (std::uint32_t i = node.left_or_start; i < node.right_or_end; ++i) {
+                const KdPoint &p = m_points[i];
+                const double dx = static_cast<double>(p.x) - qx;
+                const double dy = static_cast<double>(p.y) - qy;
+                const double dz = static_cast<double>(p.z) - qz;
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2 ||
+                    (d2 == best_d2 &&
+                     (!found || static_cast<std::size_t>(p.index) < best_idx))) {
+                    best_d2 = d2;
+                    best_idx = static_cast<std::size_t>(p.index);
+                    found = true;
+                }
+            }
+            bool has_next = false;
+            while (sp > 0) {
+                const Frame f = stack[--sp];
+                if (f.min_d2 <= best_d2) {
+                    curr = f.node;
+                    has_next = true;
+                    break;
+                }
+            }
+            if (!has_next) {
+                break;
+            }
+        } else {
+            const double diff = q[node.axis] - static_cast<double>(node.split_value);
+            const double plane_d2 = diff * diff;
+            const std::uint32_t near_child =
+                diff < 0.0 ? node.left_or_start : node.right_or_end;
+            const std::uint32_t far_child =
+                diff < 0.0 ? node.right_or_end : node.left_or_start;
+            if (plane_d2 <= best_d2) {
+                stack[sp++] = Frame{far_child, plane_d2};
+            }
+            curr = near_child;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    *best_index = best_idx;
+    *best_distance_sq = best_d2;
+    return true;
+}
+
 namespace {
+
+struct CorrespondenceMatch
+{
+    std::size_t source_index = 0;
+    std::size_t target_index = 0;
+    Eigen::Vector3f query = Eigen::Vector3f::Zero();
+};
+
+struct CorrespondenceEval
+{
+    std::vector<CorrespondenceMatch> matches;
+    int evaluated_points = 0;
+    int inliers = -1;
+    double squared_error = 0.0;
+    double fitness = -1.0;
+    bool converged = false;
+};
 
 struct FixedTransformDiagnostics
 {
@@ -236,20 +395,26 @@ struct FixedTransformDiagnostics
     double position_covariance_trace = -1.0;
 };
 
-FixedTransformDiagnostics evaluateFixedTransform(
-    const CloudType::ConstPtr &source,
-    pcl::KdTreeFLANN<PointType> &tree,
+void evaluateCorrespondences(
+    const CloudType &source,
+    const CloudType &target,
+    const ICPLocalizer::RefineKdTree &tree,
     const Eigen::Matrix4f &source_to_target,
     double max_correspondence_distance_m,
     const Eigen::Vector3f &target_min_bound,
-    const Eigen::Vector3f &target_max_bound)
+    const Eigen::Vector3f &target_max_bound,
+    CorrespondenceEval &out)
 {
-    FixedTransformDiagnostics diagnostics;
-    const CloudType::ConstPtr target = tree.getInputCloud();
-    if (!source || !target || source->empty() || target->empty() ||
+    out.matches.clear();
+    out.evaluated_points = 0;
+    out.inliers = -1;
+    out.squared_error = 0.0;
+    out.fitness = -1.0;
+    out.converged = false;
+    if (source.empty() || target.empty() || tree.empty() ||
         !source_to_target.allFinite() || !(max_correspondence_distance_m > 0.0) ||
         !target_min_bound.allFinite() || !target_max_bound.allFinite()) {
-        return diagnostics;
+        return;
     }
 
     const double max_distance_sq =
@@ -258,80 +423,117 @@ FixedTransformDiagnostics evaluateFixedTransform(
         Eigen::Vector3f::Constant(static_cast<float>(max_correspondence_distance_m));
     const Eigen::Vector3f support_min = target_min_bound - support_margin;
     const Eigen::Vector3f support_max = target_max_bound + support_margin;
-    Eigen::Matrix<double, 6, 6> hessian =
-        Eigen::Matrix<double, 6, 6>::Zero();
-    double squared_error = 0.0;
-    int inliers = 0;
-    std::vector<int> indices(1);
-    std::vector<float> distances_sq(1);
+    const Eigen::Matrix3f rot = source_to_target.block<3, 3>(0, 0);
+    const Eigen::Vector3f trans = source_to_target.block<3, 1>(0, 3);
 
-    for (const PointType &source_point : source->points) {
+    out.matches.reserve(source.size());
+    double squared_error = 0.0;
+    int evaluated_points = 0;
+    int inliers = 0;
+
+    for (std::size_t src_idx = 0; src_idx < source.size(); ++src_idx) {
+        const PointType &source_point = source.points[src_idx];
         if (!pcl::isFinite(source_point)) {
             continue;
         }
-        const Eigen::Vector4f homogeneous(
-            source_point.x, source_point.y, source_point.z, 1.0F);
-        const Eigen::Vector4f transformed = source_to_target * homogeneous;
+        const Eigen::Vector3f transformed =
+            rot * Eigen::Vector3f(source_point.x, source_point.y, source_point.z) + trans;
         if (!transformed.allFinite()) {
             continue;
         }
-        PointType query;
-        query.x = transformed.x();
-        query.y = transformed.y();
-        query.z = transformed.z();
-        const Eigen::Vector3f query_position(query.x, query.y, query.z);
-        if ((query_position.array() < support_min.array()).any() ||
-            (query_position.array() > support_max.array()).any()) {
+        if ((transformed.array() < support_min.array()).any() ||
+            (transformed.array() > support_max.array()).any()) {
             continue;
         }
-        ++diagnostics.evaluated_points;
-        if (tree.nearestKSearch(query, 1, indices, distances_sq) != 1 ||
-            !std::isfinite(distances_sq[0]) ||
-            static_cast<double>(distances_sq[0]) > max_distance_sq) {
+        ++evaluated_points;
+        std::size_t target_idx = 0;
+        double distance_sq = 0.0;
+        if (!tree.nearestWithin(transformed.x(), transformed.y(), transformed.z(),
+                                max_distance_sq, &target_idx, &distance_sq) ||
+            !std::isfinite(distance_sq)) {
             continue;
         }
+        out.matches.push_back(CorrespondenceMatch{src_idx, target_idx, transformed});
+        squared_error += distance_sq;
+        ++inliers;
+    }
 
+    out.evaluated_points = evaluated_points;
+    out.inliers = inliers;
+    out.squared_error = squared_error;
+    if (inliers > 0) {
+        out.fitness = squared_error / static_cast<double>(inliers);
+    }
+    out.converged =
+        evaluated_points >= static_cast<int>(kMinGicpPoints) &&
+        inliers >= static_cast<int>(kMinGicpPoints) &&
+        std::isfinite(out.fitness) && out.fitness >= 0.0;
+}
+
+double computeFixedTransformCovariance(const CorrespondenceEval &eval)
+{
+    if (eval.inliers < 6) {
+        return -1.0;
+    }
+    Eigen::Matrix<double, 6, 6> hessian =
+        Eigen::Matrix<double, 6, 6>::Zero();
+    for (const CorrespondenceMatch &m : eval.matches) {
         const Eigen::Vector3d point(
-            static_cast<double>(query.x),
-            static_cast<double>(query.y),
-            static_cast<double>(query.z));
+            static_cast<double>(m.query.x()),
+            static_cast<double>(m.query.y()),
+            static_cast<double>(m.query.z()));
         Eigen::Matrix<double, 3, 6> jacobian;
         jacobian.block<3, 3>(0, 0) = -skew(point);
         jacobian.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity();
         hessian.noalias() += jacobian.transpose() * jacobian;
-        squared_error += static_cast<double>(distances_sq[0]);
-        ++inliers;
     }
-
-    diagnostics.inliers = inliers;
-    if (inliers <= 0) {
-        return diagnostics;
-    }
-    diagnostics.fitness = squared_error / static_cast<double>(inliers);
-    if (inliers < 6 || !hessian.allFinite()) {
-        return diagnostics;
+    if (!hessian.allFinite()) {
+        return -1.0;
     }
     const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> solver(hessian);
     if (solver.info() != Eigen::Success) {
-        return diagnostics;
+        return -1.0;
     }
     const auto eigenvalues = solver.eigenvalues();
     const double min_eigenvalue = eigenvalues.minCoeff();
     const double max_eigenvalue = eigenvalues.maxCoeff();
     if (!std::isfinite(min_eigenvalue) || !std::isfinite(max_eigenvalue) ||
         max_eigenvalue <= 0.0 || min_eigenvalue / max_eigenvalue < 1e-9) {
-        return diagnostics;
+        return -1.0;
     }
-    const double degrees_of_freedom = std::max(1, 3 * inliers - 6);
+    const double degrees_of_freedom = std::max(1, 3 * eval.inliers - 6);
     const double residual_variance =
-        std::max(1e-6, squared_error / degrees_of_freedom);
+        std::max(1e-6, eval.squared_error / degrees_of_freedom);
     const Eigen::Matrix<double, 6, 6> inverse_hessian =
         solver.eigenvectors() * eigenvalues.cwiseInverse().asDiagonal() *
         solver.eigenvectors().transpose();
     const double trace =
         (residual_variance * inverse_hessian).block<3, 3>(3, 3).trace();
-    if (std::isfinite(trace) && trace >= 0.0) {
-        diagnostics.position_covariance_trace = trace;
+    return (std::isfinite(trace) && trace >= 0.0) ? trace : -1.0;
+}
+
+FixedTransformDiagnostics evaluateFixedTransform(
+    const CloudType::ConstPtr &source,
+    const CloudType::ConstPtr &target,
+    const ICPLocalizer::RefineKdTree &tree,
+    const Eigen::Matrix4f &source_to_target,
+    double max_correspondence_distance_m,
+    const Eigen::Vector3f &target_min_bound,
+    const Eigen::Vector3f &target_max_bound)
+{
+    FixedTransformDiagnostics diagnostics;
+    if (!source || !target) {
+        return diagnostics;
+    }
+    CorrespondenceEval eval;
+    evaluateCorrespondences(
+        *source, *target, tree, source_to_target, max_correspondence_distance_m,
+        target_min_bound, target_max_bound, eval);
+    diagnostics.evaluated_points = eval.evaluated_points;
+    diagnostics.inliers = eval.inliers;
+    diagnostics.fitness = eval.fitness;
+    if (eval.inliers > 0) {
+        diagnostics.position_covariance_trace = computeFixedTransformCovariance(eval);
     }
     return diagnostics;
 }
@@ -412,7 +614,7 @@ bool ICPLocalizer::setMap(
     m_rough_icp.setInputTarget(m_rough_tgt);
     m_refine_icp.setMaximumIterations(m_config.refine_max_iteration);
     m_refine_icp.setInputTarget(m_refine_tgt);
-    m_refine_tree.setInputCloud(m_refine_tgt);
+    m_refine_tree.build(*m_refine_tgt);
     return true;
 }
 void ICPLocalizer::setInput(const CloudType::Ptr &cloud)
@@ -521,6 +723,7 @@ bool ICPLocalizer::align(M4F &guess)
         const FixedTransformDiagnostics support_diagnostics =
             evaluateFixedTransform(
                 m_refine_inp,
+                m_refine_tgt,
                 m_refine_tree,
                 refine_transform,
                 correspondence_distance,
@@ -573,6 +776,7 @@ bool ICPLocalizer::evaluate(
     }
     const FixedTransformDiagnostics diagnostics = evaluateFixedTransform(
         m_refine_inp,
+        m_refine_tgt,
         m_refine_tree,
         transform,
         max_correspondence_distance_m,
@@ -590,23 +794,42 @@ bool ICPLocalizer::evaluate(
     return m_last_converged;
 }
 
-bool ICPLocalizer::alignPlanar(
-    M4F &guess,
+ICPLocalizer::PlanarAlignResult ICPLocalizer::alignPlanarConst(
+    const M4F &guess,
     double max_correspondence_distance_m,
     int max_iterations,
     double max_xy_m,
     double max_z_m,
-    double max_yaw_rad)
+    double max_yaw_rad,
+    bool compute_covariance) const
 {
+    PlanarAlignResult out;
+    out.transform = guess;
     if (!guess.allFinite() || !(max_correspondence_distance_m > 0.0) ||
         max_iterations <= 0 || max_xy_m < 0.0 || max_z_m < 0.0 ||
-        max_yaw_rad < 0.0 ||
+        max_yaw_rad < 0.0 || !m_refine_bounds_valid ||
+        !m_refine_inp || !m_refine_tgt ||
         m_refine_inp->size() < kMinGicpPoints ||
         m_refine_tgt->size() < kMinGicpPoints) {
-        return false;
+        return out;
     }
-    if (!evaluate(guess, max_correspondence_distance_m)) {
-        return false;
+
+    const CloudType &source = *m_refine_inp;
+    const CloudType &target = *m_refine_tgt;
+    CorrespondenceEval seed_eval;
+    evaluateCorrespondences(
+        source, target, m_refine_tree, guess, max_correspondence_distance_m,
+        m_refine_min_bound, m_refine_max_bound, seed_eval);
+    if (!seed_eval.converged) {
+        out.evaluated_points = seed_eval.evaluated_points;
+        out.inliers = seed_eval.inliers;
+        out.fitness_score = seed_eval.fitness;
+        out.iterations = 0;
+        out.converged = false;
+        if (compute_covariance && seed_eval.inliers > 0) {
+            out.pos_cov_trace = computeFixedTransformCovariance(seed_eval);
+        }
+        return out;
     }
 
     const M4F seed = guess;
@@ -617,56 +840,41 @@ bool ICPLocalizer::alignPlanar(
     // Use the same capped residual as seed candidate selection. Inlier-only
     // MSE can rise when a better pose brings previously unmatched points into
     // correspondence; treating that as a regression traps the search early.
-    const auto capped_error = [&]() {
-        const double overlap = static_cast<double>(m_last_inliers) /
-            static_cast<double>(m_last_evaluated_points);
-        return overlap * m_last_fitness_score + (1.0 - overlap) * max_distance_sq;
+    const auto capped_error = [&](const CorrespondenceEval &eval) {
+        const double overlap = static_cast<double>(eval.inliers) /
+            static_cast<double>(eval.evaluated_points);
+        return overlap * eval.fitness + (1.0 - overlap) * max_distance_sq;
     };
-    double best_error = capped_error();
+
+    // Carry forward correspondences across candidate evaluation and the next
+    // Gauss-Newton step so each pose is queried against the KD-tree once.
+    CorrespondenceEval current_eval = seed_eval;
+    CorrespondenceEval candidate_eval;
+    double best_error = capped_error(current_eval);
     const double huber_threshold =
         std::max(0.02, 0.5 * max_correspondence_distance_m);
-    const CloudType::ConstPtr target = m_refine_tree.getInputCloud();
-    if (!target || target->empty()) {
-        return false;
-    }
 
     M4F current = seed;
     for (int iteration = 0; iteration < max_iterations; ++iteration) {
         Eigen::Matrix4d hessian = Eigen::Matrix4d::Zero();
         Eigen::Vector4d gradient = Eigen::Vector4d::Zero();
         double weighted_squared_error = 0.0;
-        int inliers = 0;
-        std::vector<int> indices(1);
-        std::vector<float> distances_sq(1);
+        const int inliers = static_cast<int>(current_eval.matches.size());
+        const Eigen::Matrix3f current_rot = current.block<3, 3>(0, 0);
 
-        for (const PointType &source_point : m_refine_inp->points) {
-            const Eigen::Vector4f homogeneous(
-                source_point.x, source_point.y, source_point.z, 1.0F);
-            const Eigen::Vector4f transformed = current * homogeneous;
-            if (!transformed.allFinite()) {
-                continue;
-            }
-            PointType query;
-            query.x = transformed.x();
-            query.y = transformed.y();
-            query.z = transformed.z();
-            if (m_refine_tree.nearestKSearch(query, 1, indices, distances_sq) != 1 ||
-                !std::isfinite(distances_sq[0]) ||
-                static_cast<double>(distances_sq[0]) > max_distance_sq) {
-                continue;
-            }
-
-            const PointType &match = target->points[static_cast<std::size_t>(indices[0])];
+        for (const CorrespondenceMatch &m : current_eval.matches) {
+            const PointType &source_point = source.points[m.source_index];
+            const PointType &match = target.points[m.target_index];
             const Eigen::Vector3d residual(
-                static_cast<double>(match.x - query.x),
-                static_cast<double>(match.y - query.y),
-                static_cast<double>(match.z - query.z));
+                static_cast<double>(match.x - m.query.x()),
+                static_cast<double>(match.y - m.query.y()),
+                static_cast<double>(match.z - m.query.z()));
             const double residual_norm = residual.norm();
             const double weight = residual_norm > huber_threshold
                 ? huber_threshold / residual_norm
                 : 1.0;
             const Eigen::Vector3f rotated =
-                current.block<3, 3>(0, 0) * homogeneous.head<3>();
+                current_rot * Eigen::Vector3f(source_point.x, source_point.y, source_point.z);
             Eigen::Matrix<double, 3, 4> jacobian;
             jacobian << -static_cast<double>(rotated.y()), 1.0, 0.0, 0.0,
                          static_cast<double>(rotated.x()), 0.0, 1.0, 0.0,
@@ -674,7 +882,6 @@ bool ICPLocalizer::alignPlanar(
             hessian.noalias() += weight * jacobian.transpose() * jacobian;
             gradient.noalias() += weight * jacobian.transpose() * residual;
             weighted_squared_error += weight * residual.squaredNorm();
-            ++inliers;
         }
 
         if (inliers < static_cast<int>(kMinGicpPoints) ||
@@ -752,15 +959,19 @@ bool ICPLocalizer::alignPlanar(
             std::abs(total_translation.z()) > max_z_m || correction_yaw > max_yaw_rad) {
             break;
         }
-        if (!evaluate(candidate, max_correspondence_distance_m)) {
+        evaluateCorrespondences(
+            source, target, m_refine_tree, candidate, max_correspondence_distance_m,
+            m_refine_min_bound, m_refine_max_bound, candidate_eval);
+        if (!candidate_eval.converged) {
             break;
         }
         ++completed_iterations;
-        const double candidate_error = capped_error();
+        const double candidate_error = capped_error(candidate_eval);
         if (candidate_error <= best_error) {
             best = candidate;
             best_error = candidate_error;
             current = candidate;
+            std::swap(current_eval, candidate_eval);
         } else {
             break;
         }
@@ -769,6 +980,7 @@ bool ICPLocalizer::alignPlanar(
         }
     }
 
+    bool snapped_to_seed = false;
     const Eigen::Vector3d best_translation =
         (best.block<3, 1>(0, 3) - seed.block<3, 1>(0, 3)).cast<double>();
     const Eigen::Matrix3f best_rotation =
@@ -780,11 +992,50 @@ bool ICPLocalizer::alignPlanar(
         std::abs(best_translation.z()) < 0.002 &&
         best_yaw < 0.00034906585039886593) {
         best = seed;
+        snapped_to_seed = true;
     }
-    guess = best;
-    if (!evaluate(best, max_correspondence_distance_m)) {
+
+    const CorrespondenceEval &final_eval = snapped_to_seed ? seed_eval : current_eval;
+    out.ok = final_eval.converged;
+    out.transform = best;
+    out.evaluated_points = final_eval.evaluated_points;
+    out.inliers = final_eval.inliers;
+    out.fitness_score = final_eval.fitness;
+    out.iterations = completed_iterations;
+    out.converged = final_eval.converged;
+    out.pos_cov_trace = compute_covariance
+        ? computeFixedTransformCovariance(final_eval)
+        : -1.0;
+    return out;
+}
+
+bool ICPLocalizer::alignPlanar(
+    M4F &guess,
+    double max_correspondence_distance_m,
+    int max_iterations,
+    double max_xy_m,
+    double max_z_m,
+    double max_yaw_rad)
+{
+    if (!guess.allFinite() || !(max_correspondence_distance_m > 0.0) ||
+        max_iterations <= 0 || max_xy_m < 0.0 || max_z_m < 0.0 ||
+        max_yaw_rad < 0.0 ||
+        m_refine_inp->size() < kMinGicpPoints ||
+        m_refine_tgt->size() < kMinGicpPoints) {
         return false;
     }
-    m_last_iterations = completed_iterations;
+    const PlanarAlignResult res = alignPlanarConst(
+        guess, max_correspondence_distance_m, max_iterations,
+        max_xy_m, max_z_m, max_yaw_rad, true);
+    m_last_evaluated_points = res.evaluated_points;
+    m_last_fitness_score = res.fitness_score;
+    m_last_iterations = res.iterations;
+    m_last_inliers = res.inliers;
+    m_last_pos_cov_trace = res.pos_cov_trace;
+    m_last_converged = res.converged;
+    if (!res.ok) {
+        return false;
+    }
+    guess = res.transform;
     return true;
 }

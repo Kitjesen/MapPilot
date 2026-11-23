@@ -2,10 +2,12 @@
 // Adapted in 2026 for LingTu; Apache-2.0. See src/maps/SURFACE_NOTICE.
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <limits>
 #include <map>
-#include <set>
+#include <utility>
 
 #include <octomap/OcTree.h>
 
@@ -16,7 +18,131 @@
 namespace lingtu::maps::layers {
 namespace {
 int block(int cell) { return cell >= 0 ? cell / 8 : (cell + 1) / 8 - 1; }
+
+struct EdtScratch {
+  std::vector<std::int64_t> row_sq;
+  std::vector<std::int64_t> dist_sq;
+  std::vector<int> features;
+  std::vector<int> v;
+  std::vector<double> z;
+};
+
+// Exact 2D separable squared Euclidean distance transform from `rim` over the
+// local bounding box [ox, ox+rw) x [oy, oy+rh). Populates dist_sq for all
+// interior hole coordinates ry in [1, rh-2], rx in [1, rw-2].
+void ComputeExactRimDistSq(
+    const std::vector<std::array<int, 2>>& rim,
+    int ox,
+    int oy,
+    int rw,
+    int rh,
+    EdtScratch& scratch) {
+  const std::size_t area = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh);
+  const std::int64_t inf =
+      static_cast<std::int64_t>(rw) * rw + static_cast<std::int64_t>(rh) * rh + 1LL;
+  scratch.row_sq.assign(area, inf);
+  scratch.dist_sq.assign(area, inf);
+  for (const auto& q : rim) {
+    const std::size_t rx = static_cast<std::size_t>(q[0] - ox);
+    const std::size_t ry = static_cast<std::size_t>(q[1] - oy);
+    scratch.row_sq[ry * static_cast<std::size_t>(rw) + rx] = 0LL;
+  }
+  for (int ry = 0; ry < rh; ++ry) {
+    auto* row = scratch.row_sq.data() + static_cast<std::size_t>(ry) * static_cast<std::size_t>(rw);
+    int last = -1;
+    for (int rx = 0; rx < rw; ++rx) {
+      if (row[rx] == 0LL) {
+        last = rx;
+      } else if (last >= 0) {
+        const std::int64_t dx = static_cast<std::int64_t>(rx - last);
+        row[rx] = dx * dx;
+      }
+    }
+    last = -1;
+    for (int rx = rw - 1; rx >= 0; --rx) {
+      if (row[rx] == 0LL) {
+        last = rx;
+      } else if (last >= 0) {
+        const std::int64_t dx = static_cast<std::int64_t>(last - rx);
+        const std::int64_t d2 = dx * dx;
+        if (d2 < row[rx]) row[rx] = d2;
+      }
+    }
+  }
+  if (scratch.v.size() < static_cast<std::size_t>(rh)) {
+    scratch.v.resize(static_cast<std::size_t>(rh));
+  }
+  if (scratch.z.size() < static_cast<std::size_t>(rh) + 1U) {
+    scratch.z.resize(static_cast<std::size_t>(rh) + 1U);
+  }
+  constexpr double kPosInf = std::numeric_limits<double>::infinity();
+  for (int rx = 1; rx < rw - 1; ++rx) {
+    scratch.features.clear();
+    for (int ry = 0; ry < rh; ++ry) {
+      if (scratch.row_sq[static_cast<std::size_t>(ry) * static_cast<std::size_t>(rw) +
+                         static_cast<std::size_t>(rx)] < inf) {
+        scratch.features.push_back(ry);
+      }
+    }
+    if (scratch.features.empty()) continue;
+    int* v = scratch.v.data();
+    double* z = scratch.z.data();
+    int k = 0;
+    v[0] = scratch.features[0];
+    z[0] = -kPosInf;
+    z[1] = kPosInf;
+    for (std::size_t qi = 1U; qi < scratch.features.size(); ++qi) {
+      const int q = scratch.features[qi];
+      const std::int64_t fq =
+          scratch.row_sq[static_cast<std::size_t>(q) * static_cast<std::size_t>(rw) +
+                         static_cast<std::size_t>(rx)];
+      double s = 0.0;
+      for (;;) {
+        const int vk = v[k];
+        const std::int64_t fvk =
+            scratch.row_sq[static_cast<std::size_t>(vk) * static_cast<std::size_t>(rw) +
+                           static_cast<std::size_t>(rx)];
+        s = static_cast<double>(fq - fvk) / (2.0 * static_cast<double>(q - vk)) +
+            0.5 * static_cast<double>(q + vk);
+        if (s <= z[k] && k > 0) {
+          --k;
+        } else {
+          break;
+        }
+      }
+      ++k;
+      v[k] = q;
+      z[k] = s;
+      z[k + 1] = kPosInf;
+    }
+    k = 0;
+    for (int ry = 1; ry < rh - 1; ++ry) {
+      const double dry = static_cast<double>(ry);
+      while (z[k + 1] < dry) ++k;
+      const int vk = v[k];
+      const std::int64_t dy = static_cast<std::int64_t>(ry - vk);
+      scratch.dist_sq[static_cast<std::size_t>(ry) * static_cast<std::size_t>(rw) +
+                      static_cast<std::size_t>(rx)] =
+          dy * dy +
+          scratch.row_sq[static_cast<std::size_t>(vk) * static_cast<std::size_t>(rw) +
+                         static_cast<std::size_t>(rx)];
+    }
+  }
 }
+
+std::int64_t DirectMinRimDistSq(
+    const std::array<int, 2>& p,
+    const std::vector<std::array<int, 2>>& rim) {
+  std::int64_t best = std::numeric_limits<std::int64_t>::max();
+  for (const auto& q : rim) {
+    const std::int64_t dx = static_cast<std::int64_t>(p[0] - q[0]);
+    const std::int64_t dy = static_cast<std::int64_t>(p[1] - q[1]);
+    const std::int64_t d2 = dx * dx + dy * dy;
+    if (d2 < best) best = d2;
+  }
+  return best;
+}
+}  // namespace
 
 void SurfaceIndex::write(BinaryWriter& out) const {
   out.value(resolution_);
@@ -175,128 +301,280 @@ SurfaceIndex::SurfaceIndex(const octomap::OcTree& tree, double headroom, double 
   resolution_ = resolution;
   for (auto it = tree.begin_leafs(); it != tree.end_leafs(); ++it) {
     if (!tree.isNodeOccupied(*it)) continue;
-    const int span = static_cast<int>(std::lround(it.getSize()/resolution));
-    const int x0 = static_cast<int>(std::lround((it.getX()-.5*it.getSize())/resolution));
-    const int y0 = static_cast<int>(std::lround((it.getY()-.5*it.getSize())/resolution));
-    const int z0 = static_cast<int>(std::lround((it.getZ()-.5*it.getSize())/resolution));
-    for (int x=x0; x<x0+span; ++x) for (int y=y0; y<y0+span; ++y) {
-      auto& column = occupied_[{x,y,0}];
-      for (int z=z0; z<z0+span; ++z) column.push_back(z);
+    const int span = static_cast<int>(std::lround(it.getSize() / resolution));
+    const int x0 = static_cast<int>(std::lround((it.getX() - .5 * it.getSize()) / resolution));
+    const int y0 = static_cast<int>(std::lround((it.getY() - .5 * it.getSize()) / resolution));
+    const int z0 = static_cast<int>(std::lround((it.getZ() - .5 * it.getSize()) / resolution));
+    if (span == 1) {
+      occupied_[{x0, y0, 0}].push_back(z0);
+    } else {
+      for (int x = x0; x < x0 + span; ++x)
+        for (int y = y0; y < y0 + span; ++y) {
+          auto& column = occupied_[{x, y, 0}];
+          for (int z = z0; z < z0 + span; ++z) column.push_back(z);
+        }
     }
   }
-  const int clearance = static_cast<int>(std::ceil(headroom/resolution));
-  std::map<int,std::vector<SurfaceCell>> observed;
-  for (auto& [key,column] : occupied_) {
-    std::sort(column.begin(),column.end());
-    column.erase(std::unique(column.begin(),column.end()),column.end());
-    const int bx=block(key.x), by=block(key.y);
-    const auto xy=std::uint64_t{1}<<((key.y-by*8)*8+key.x-bx*8);
-    auto& levels=blocks_[{bx,by,0}];
-    for (std::size_t i=0; i<column.size(); ++i) {
-      levels.push_back({column[i],xy});
-      if (i+1==column.size() || column[i+1]-column[i]>clearance) {
-        observed[column[i]].push_back({key.x,key.y,column[i]});
+  const int clearance = static_cast<int>(std::ceil(headroom / resolution));
+  std::map<int, std::vector<SurfaceCell>> observed;
+  for (auto& [key, column] : occupied_) {
+    std::sort(column.begin(), column.end());
+    column.erase(std::unique(column.begin(), column.end()), column.end());
+    const int bx = block(key.x), by = block(key.y);
+    const auto xy = std::uint64_t{1} << ((key.y - by * 8) * 8 + key.x - bx * 8);
+    auto& levels = blocks_[{bx, by, 0}];
+    for (std::size_t i = 0; i < column.size(); ++i) {
+      levels.push_back({column[i], xy});
+      if (i + 1 == column.size() || column[i + 1] - column[i] > clearance) {
+        observed[column[i]].push_back({key.x, key.y, column[i]});
         ++observed_surfaces_;
       }
     }
   }
-  for (auto& [key,levels] : blocks_) {
-    std::sort(levels.begin(),levels.end(),[](const auto& a,const auto& b){return a.z<b.z;});
-    std::size_t size=0;
+  for (auto& [key, levels] : blocks_) {
+    std::sort(levels.begin(), levels.end(), [](const auto& a, const auto& b) { return a.z < b.z; });
+    std::size_t size = 0;
     for (const auto level : levels) {
-      if (size && levels[size-1].z==level.z) levels[size-1].xy|=level.xy;
-      else levels[size++]=level;
+      if (size && levels[size - 1].z == level.z) levels[size - 1].xy |= level.xy;
+      else levels[size++] = level;
     }
     levels.resize(size);
   }
   if (radius <= 0 || max_hole_area_m2 <= 0 || observed.empty()) return;
 
-  const int band = static_cast<int>(std::ceil(radius*max_slope/resolution))+1;
+  struct ObservedBand {
+    int z{0};
+    int min_x{0};
+    int max_x{0};
+    int min_y{0};
+    int max_y{0};
+    std::vector<SurfaceCell> cells;
+  };
+  std::vector<ObservedBand> bands;
+  bands.reserve(observed.size());
+  for (auto& [bz, cells] : observed) {
+    if (cells.empty()) continue;
+    int min_x = cells.front().x, max_x = min_x;
+    int min_y = cells.front().y, max_y = min_y;
+    for (const auto& p : cells) {
+      min_x = std::min(min_x, p.x);
+      max_x = std::max(max_x, p.x);
+      min_y = std::min(min_y, p.y);
+      max_y = std::max(max_y, p.y);
+    }
+    bands.push_back({bz, min_x, max_x, min_y, max_y, std::move(cells)});
+  }
+  if (bands.empty()) return;
+
+  const int band = static_cast<int>(std::ceil(radius * max_slope / resolution)) + 1;
   const std::size_t max_cells = static_cast<std::size_t>(
-      std::floor(max_hole_area_m2/(resolution*resolution)+1e-7));
-  const int missing = std::numeric_limits<int>::min();
-  const std::array<std::array<int,2>,4> directions{{{{-1,0}},{{1,0}},{{0,-1}},{{0,1}}}};
-  // Each expected Z selects its nearest observed sheet, preserving stacked surfaces.
-  for (int z=observed.begin()->first; z<=observed.rbegin()->first; ++z) {
-    std::vector<SurfaceCell> samples;
-    for (auto it=observed.lower_bound(z-band); it!=observed.end() && it->first<=z+band; ++it)
-      samples.insert(samples.end(),it->second.begin(),it->second.end());
-    if (samples.empty()) continue;
-    int min_x=samples.front().x, max_x=min_x, min_y=samples.front().y, max_y=min_y;
-    for (const auto& p : samples) {
-      min_x=std::min(min_x,p.x); max_x=std::max(max_x,p.x);
-      min_y=std::min(min_y,p.y); max_y=std::max(max_y,p.y);
-    }
-    --min_x; --min_y; ++max_x; ++max_y;
-    const int cols=max_x-min_x+1, rows=max_y-min_y+1;
-    const auto index=[&](int x,int y){return static_cast<std::size_t>(y)*cols+x;};
-    std::vector<int> grid(static_cast<std::size_t>(cols)*rows,missing);
-    std::vector<bool> visited(grid.size(),false);
-    for (const auto& p : samples) {
-      auto& value=grid[index(p.x-min_x,p.y-min_y)];
-      if (value==missing || std::abs(p.z-z)<std::abs(value-z)) value=p.z;
-    }
-    for (int sy=0; sy<rows; ++sy) for (int sx=0; sx<cols; ++sx) {
-      if (grid[index(sx,sy)]!=missing || visited[index(sx,sy)]) continue;
-      std::vector<std::array<int,2>> hole{{sx,sy}};
-      std::set<std::array<int,2>> rim;
-      visited[index(sx,sy)]=true;
-      bool outside=false;
-      int low_x=sx,high_x=sx,low_y=sy,high_y=sy;
-      for (std::size_t next=0; next<hole.size(); ++next) {
-        const auto cell=hole[next];
-        low_x=std::min(low_x,cell[0]); high_x=std::max(high_x,cell[0]);
-        low_y=std::min(low_y,cell[1]); high_y=std::max(high_y,cell[1]);
-        if (cell[0]==0 || cell[1]==0 || cell[0]+1==cols || cell[1]+1==rows) outside=true;
-        for (const auto& direction : directions) {
-          const int x=cell[0]+direction[0], y=cell[1]+direction[1];
-          if (x<0 || y<0 || x>=cols || y>=rows) continue;
-          const auto i=index(x,y);
-          if (grid[i]!=missing) { rim.insert({x,y}); continue; }
-          if (!visited[i]) { visited[i]=true; hole.push_back({x,y}); }
-        }
-      }
-      if (outside || hole.size()>max_cells ||
-          (high_x-low_x+1)*resolution>2*radius+1e-7 ||
-          (high_y-low_y+1)*resolution>2*radius+1e-7) continue;
-      const double center_x=.5*(low_x+high_x), center_y=.5*(low_y+high_y);
-      std::vector<ground_detail::Point> boundary;
-      boundary.reserve(rim.size());
-      for (const auto& p : rim) boundary.push_back({
-          (p[0]-center_x)*resolution,(p[1]-center_y)*resolution,
-          (grid[index(p[0],p[1])]+.5)*resolution,p[0],p[1],{}});
-      const auto plane=ground_detail::Fit(boundary);
-      if (!plane.valid || std::hypot(plane.x,plane.y)>max_slope+1e-7 ||
-          plane.rms>.35*resolution) continue;
-      if (std::any_of(boundary.begin(),boundary.end(),[&](const auto& p){
-            return std::abs(p.z-plane.At(p.x,p.y))>.6*resolution;
-          })) continue;
-      bool matched=false,filled=false;
-      for (const auto& p : hole) {
-        const double fitted=plane.At((p[0]-center_x)*resolution,(p[1]-center_y)*resolution);
-        const int level=static_cast<int>(std::floor(fitted/resolution+1e-7));
-        if (level!=z) continue;
-        matched=true;
-        const bool nearby=std::any_of(rim.begin(),rim.end(),[&](const auto& q){
-          return std::hypot(static_cast<double>(p[0]-q[0]),static_cast<double>(p[1]-q[1]))
-              *resolution<=radius+1e-7;
-        });
-        if (!nearby) continue;
-        const int x=p[0]+min_x,y=p[1]+min_y;
-        const auto* evidence=tree.search((x+.5)*resolution,(y+.5)*resolution,(level+.5)*resolution);
-        if (evidence && !tree.isNodeOccupied(evidence)) { ++stats_.free_rejected; continue; }
-        if (occupied(x,y,level,level) || !headroomFree(x,y,level,clearance)) continue;
-        inferred_[{x,y,0}].push_back(level);
-        filled=true;
-      }
-      if (matched) ++stats_.bounded_holes;
-      if (filled) ++stats_.filled_holes;
+      std::floor(max_hole_area_m2 / (resolution * resolution) + 1e-7));
+  const std::array<std::array<int, 2>, 4> directions{{{{-1, 0}}, {{1, 0}}, {{0, -1}}, {{0, 1}}}};
+
+  // Merge active [z - band, z + band] intervals clamped to observed range so
+  // empty vertical gaps between floors are never scanned.
+  const std::int64_t z_first = bands.front().z;
+  const std::int64_t z_last = bands.back().z;
+  std::vector<std::pair<int, int>> active_intervals;
+  active_intervals.reserve(bands.size());
+  for (const auto& b : bands) {
+    const int lo_z = static_cast<int>(std::max(z_first, static_cast<std::int64_t>(b.z) - band));
+    const int hi_z = static_cast<int>(std::min(z_last, static_cast<std::int64_t>(b.z) + band));
+    if (!active_intervals.empty() && lo_z <= active_intervals.back().second + 1) {
+      active_intervals.back().second = std::max(active_intervals.back().second, hi_z);
+    } else {
+      active_intervals.emplace_back(lo_z, hi_z);
     }
   }
-  for (auto& [xy,levels] : inferred_) {
-    std::sort(levels.begin(),levels.end());
-    levels.erase(std::unique(levels.begin(),levels.end()),levels.end());
-    inferred_surfaces_+=levels.size();
+
+  std::vector<int> grid_val;
+  std::vector<std::uint32_t> grid_gen;
+  std::vector<std::uint32_t> visited_gen;
+  std::vector<std::uint32_t> rim_gen;
+  std::uint32_t slice_gen = 0U;
+  std::uint32_t hole_gen = 0U;
+  std::vector<std::array<int, 2>> hole;
+  std::vector<std::array<int, 2>> rim;
+  std::vector<ground_detail::Point> boundary;
+  EdtScratch edt_scratch;
+
+  // Each expected Z selects its nearest observed sheet, preserving stacked surfaces.
+  std::size_t lo = 0U, hi = 0U;
+  for (const auto& [interval_start, interval_end] : active_intervals) {
+    for (int z = interval_start; z <= interval_end; ++z) {
+      while (lo < bands.size() && bands[lo].z < z - band) ++lo;
+      if (hi < lo) hi = lo;
+      while (hi < bands.size() && bands[hi].z <= z + band) ++hi;
+      if (lo >= hi) continue;
+
+      const int min_sz = bands[lo].z;
+      const int max_sz = bands[hi - 1U].z;
+      // Every closed hole cell lies between two rim cells with |q.z - plane.At| <= 0.6*res,
+      // so fitted levels can only fall in [min_sz - 1, max_sz + 1], and equal-Z samples
+      // yield a constant plane at min_sz.
+      if (min_sz == max_sz && z != min_sz) continue;
+      if (z < min_sz - 1 || z > max_sz + 1) continue;
+
+      int min_x = bands[lo].min_x, max_x = bands[lo].max_x;
+      int min_y = bands[lo].min_y, max_y = bands[lo].max_y;
+      for (std::size_t bi = lo + 1U; bi < hi; ++bi) {
+        min_x = std::min(min_x, bands[bi].min_x);
+        max_x = std::max(max_x, bands[bi].max_x);
+        min_y = std::min(min_y, bands[bi].min_y);
+        max_y = std::max(max_y, bands[bi].max_y);
+      }
+      --min_x;
+      --min_y;
+      ++max_x;
+      ++max_y;
+      const int cols = max_x - min_x + 1, rows = max_y - min_y + 1;
+      const std::size_t grid_size = static_cast<std::size_t>(cols) * static_cast<std::size_t>(rows);
+      const auto index = [&](int x, int y) {
+        return static_cast<std::size_t>(y) * static_cast<std::size_t>(cols) +
+               static_cast<std::size_t>(x);
+      };
+
+      if (grid_val.size() < grid_size) {
+        grid_val.resize(grid_size, 0);
+        grid_gen.resize(grid_size, 0U);
+        visited_gen.resize(grid_size, 0U);
+        rim_gen.resize(grid_size, 0U);
+      }
+      if (++slice_gen == 0U) {
+        std::fill(grid_gen.begin(), grid_gen.end(), 0U);
+        std::fill(visited_gen.begin(), visited_gen.end(), 0U);
+        slice_gen = 1U;
+      }
+
+      for (std::size_t bi = lo; bi < hi; ++bi) {
+        const int pz = bands[bi].z;
+        const int abs_dz = std::abs(pz - z);
+        for (const auto& p : bands[bi].cells) {
+          const std::size_t idx = index(p.x - min_x, p.y - min_y);
+          if (grid_gen[idx] != slice_gen) {
+            grid_gen[idx] = slice_gen;
+            grid_val[idx] = pz;
+          } else if (abs_dz < std::abs(grid_val[idx] - z)) {
+            grid_val[idx] = pz;
+          }
+        }
+      }
+
+      for (int sy = 0; sy < rows; ++sy)
+        for (int sx = 0; sx < cols; ++sx) {
+          const std::size_t start_idx = index(sx, sy);
+          if (grid_gen[start_idx] == slice_gen || visited_gen[start_idx] == slice_gen) continue;
+          hole.clear();
+          rim.clear();
+          hole.push_back({sx, sy});
+          visited_gen[start_idx] = slice_gen;
+          if (++hole_gen == 0U) {
+            std::fill(rim_gen.begin(), rim_gen.end(), 0U);
+            hole_gen = 1U;
+          }
+          bool outside = (sx == 0 || sy == 0 || sx + 1 == cols || sy + 1 == rows);
+          bool reject = outside || hole.size() > max_cells;
+          int low_x = sx, high_x = sx, low_y = sy, high_y = sy;
+          for (std::size_t next = 0; next < hole.size(); ++next) {
+            const auto cell = hole[next];
+            low_x = std::min(low_x, cell[0]);
+            high_x = std::max(high_x, cell[0]);
+            low_y = std::min(low_y, cell[1]);
+            high_y = std::max(high_y, cell[1]);
+            if (cell[0] == 0 || cell[1] == 0 || cell[0] + 1 == cols || cell[1] + 1 == rows) {
+              outside = true;
+            }
+            if (!reject &&
+                (outside || hole.size() > max_cells ||
+                 (high_x - low_x + 1) * resolution > 2 * radius + 1e-7 ||
+                 (high_y - low_y + 1) * resolution > 2 * radius + 1e-7)) {
+              reject = true;
+            }
+            for (const auto& direction : directions) {
+              const int x = cell[0] + direction[0], y = cell[1] + direction[1];
+              if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+              const auto i = index(x, y);
+              if (grid_gen[i] == slice_gen) {
+                if (!reject && rim_gen[i] != hole_gen) {
+                  rim_gen[i] = hole_gen;
+                  rim.push_back({x, y});
+                }
+                continue;
+              }
+              if (visited_gen[i] != slice_gen) {
+                visited_gen[i] = slice_gen;
+                hole.push_back({x, y});
+              }
+            }
+          }
+          if (reject || outside || hole.size() > max_cells ||
+              (high_x - low_x + 1) * resolution > 2 * radius + 1e-7 ||
+              (high_y - low_y + 1) * resolution > 2 * radius + 1e-7) {
+            continue;
+          }
+          std::sort(rim.begin(), rim.end());
+          const double center_x = .5 * (low_x + high_x), center_y = .5 * (low_y + high_y);
+          boundary.clear();
+          boundary.reserve(rim.size());
+          for (const auto& p : rim) {
+            boundary.push_back({
+                (p[0] - center_x) * resolution, (p[1] - center_y) * resolution,
+                (grid_val[index(p[0], p[1])] + .5) * resolution, p[0], p[1], {}});
+          }
+          const auto plane = ground_detail::Fit(boundary);
+          if (!plane.valid || std::hypot(plane.x, plane.y) > max_slope + 1e-7 ||
+              plane.rms > .35 * resolution) {
+            continue;
+          }
+          if (std::any_of(boundary.begin(), boundary.end(), [&](const auto& p) {
+                return std::abs(p.z - plane.At(p.x, p.y)) > .6 * resolution;
+              })) {
+            continue;
+          }
+          const int ox = low_x - 1, oy = low_y - 1;
+          const int rw = high_x - low_x + 3, rh = high_y - low_y + 3;
+          const bool use_edt =
+              hole.size() * rim.size() >
+              static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 2U;
+          bool edt_ready = false;
+          bool matched = false, filled = false;
+          for (const auto& p : hole) {
+            const double fitted =
+                plane.At((p[0] - center_x) * resolution, (p[1] - center_y) * resolution);
+            const int level = static_cast<int>(std::floor(fitted / resolution + 1e-7));
+            if (level != z) continue;
+            matched = true;
+            if (use_edt && !edt_ready) {
+              ComputeExactRimDistSq(rim, ox, oy, rw, rh, edt_scratch);
+              edt_ready = true;
+            }
+            const std::int64_t min_d2 = use_edt
+                ? edt_scratch.dist_sq[static_cast<std::size_t>(p[1] - oy) *
+                                          static_cast<std::size_t>(rw) +
+                                      static_cast<std::size_t>(p[0] - ox)]
+                : DirectMinRimDistSq(p, rim);
+            const bool nearby = std::sqrt(static_cast<double>(min_d2)) * resolution <= radius + 1e-7;
+            if (!nearby) continue;
+            const int x = p[0] + min_x, y = p[1] + min_y;
+            const auto* evidence =
+                tree.search((x + .5) * resolution, (y + .5) * resolution, (level + .5) * resolution);
+            if (evidence && !tree.isNodeOccupied(evidence)) {
+              ++stats_.free_rejected;
+              continue;
+            }
+            if (occupied(x, y, level, level) || !headroomFree(x, y, level, clearance)) continue;
+            inferred_[{x, y, 0}].push_back(level);
+            filled = true;
+          }
+          if (matched) ++stats_.bounded_holes;
+          if (filled) ++stats_.filled_holes;
+        }
+    }
+  }
+  for (auto& [xy, levels] : inferred_) {
+    std::sort(levels.begin(), levels.end());
+    levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
+    inferred_surfaces_ += levels.size();
   }
 }
 

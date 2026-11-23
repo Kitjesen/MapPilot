@@ -293,6 +293,54 @@ void test_closed_trajectory_assembly(const std::filesystem::path &root,
   require(assembly.constraints.size() == assembly.sequential_count + assembly.loop_count,
           "assembled factor counts do not match the graph");
 
+  // Verify parallel + shared PreparedCloud assembly is bit-identical across runs and
+  // matches serial extend_sequential_graph + generate_loop_constraints exactly.
+  const auto assembly_repeat =
+      map_optimization::assemble_pose_graph_constraints(map_optimization::files(map_dir));
+  const auto keyframes = map_optimization::read_poses(map_dir / "poses.txt");
+  const map_optimization::LoopConstraintOptions default_options;
+  const map_optimization::PatchCloudSource serial_cloud_at = [&](std::size_t idx) {
+    return map_optimization::sample_mapping_cloud(
+        map_optimization::read_point_cloud(map_dir / "patches" / keyframes[idx].patch_name),
+        default_options.voxel_size_m, default_options.max_points_per_submap);
+  };
+  std::vector<map_optimization::GeometricConstraint> serial_seq;
+  for (std::size_t to_idx = 1; to_idx < keyframes.size(); ++to_idx) {
+    const auto step = map_optimization::extend_sequential_graph(
+        serial_cloud_at, keyframes, to_idx, serial_seq, default_options);
+    require(step.ok, "serial sequential extension failed on closed fixture");
+  }
+  const auto serial_loops =
+      map_optimization::generate_loop_constraints(serial_cloud_at, keyframes, default_options);
+  require(serial_loops.ok, "serial loop verification failed on closed fixture");
+  const auto serial_merged =
+      map_optimization::detail::merge_pose_graph_constraints(serial_seq, serial_loops.constraints);
+  auto constraints_identical = [](const std::vector<map_optimization::GeometricConstraint> &a,
+                                  const std::vector<map_optimization::GeometricConstraint> &b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (a[i].from_index != b[i].from_index || a[i].to_index != b[i].to_index ||
+          a[i].pose_from_to.x != b[i].pose_from_to.x ||
+          a[i].pose_from_to.y != b[i].pose_from_to.y ||
+          a[i].pose_from_to.z != b[i].pose_from_to.z ||
+          a[i].pose_from_to.qw != b[i].pose_from_to.qw ||
+          a[i].pose_from_to.qx != b[i].pose_from_to.qx ||
+          a[i].pose_from_to.qy != b[i].pose_from_to.qy ||
+          a[i].pose_from_to.qz != b[i].pose_from_to.qz ||
+          a[i].information_upper != b[i].information_upper) {
+        return false;
+      }
+    }
+    return true;
+  };
+  require(assembly_repeat.ready &&
+              assembly_repeat.sequential_count == assembly.sequential_count &&
+              assembly_repeat.loop_count == assembly.loop_count &&
+              constraints_identical(assembly.constraints, assembly_repeat.constraints),
+          "parallel constraint assembly was not bit-identical across repeated runs");
+  require(constraints_identical(assembly.constraints, serial_merged),
+          "parallel + shared PreparedCloud assembly differed from serial reference");
+
   const auto path = map_dir / "closed.constraints";
   std::string write_error;
   require(map_optimization::write_pose_graph_constraints_atomic(path, assembly.constraints, &write_error),

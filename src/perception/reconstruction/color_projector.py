@@ -22,6 +22,97 @@ MIN_DEPTH = 0.3            # 最小有效深度 (m)
 MAX_DEPTH = 6.0            # 最大有效深度 (m)
 DEFAULT_TTL = 0.0          # 体素 TTL (s)，0 = 永不过期
 
+_VOXEL_KEY_BIAS = 1 << 20
+_VOXEL_AXIS_MASK = (1 << 21) - 1
+_VOXEL_MIN_COORD = -_VOXEL_KEY_BIAS
+_VOXEL_MAX_COORD = _VOXEL_KEY_BIAS - 1
+
+
+def _pack_voxel_tuple(key: tuple[int, int, int]) -> int | None:
+    ix, iy, iz = int(key[0]), int(key[1]), int(key[2])
+    if (
+        ix < _VOXEL_MIN_COORD or ix > _VOXEL_MAX_COORD
+        or iy < _VOXEL_MIN_COORD or iy > _VOXEL_MAX_COORD
+        or iz < _VOXEL_MIN_COORD or iz > _VOXEL_MAX_COORD
+    ):
+        return None
+    return ((ix + _VOXEL_KEY_BIAS) << 42) | ((iy + _VOXEL_KEY_BIAS) << 21) | (iz + _VOXEL_KEY_BIAS)
+
+
+def _pack_world_points(
+    points_world: np.ndarray,
+    voxel_size: float,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Floor world coordinates to voxel indices and pack in-range keys to int64."""
+    if len(points_world) == 0:
+        return np.empty((0,), dtype=np.int64), None
+    floored = np.floor(points_world / voxel_size)
+    lo = float(_VOXEL_MIN_COORD)
+    hi = float(_VOXEL_MAX_COORD)
+    if lo <= float(floored.min()) and float(floored.max()) <= hi:
+        idx = floored.astype(np.int32)
+        in_range = None
+    else:
+        in_range = (
+            np.isfinite(floored).all(axis=1)
+            & (floored >= lo).all(axis=1)
+            & (floored <= hi).all(axis=1)
+        )
+        if not in_range.any():
+            return np.empty((0,), dtype=np.int64), in_range
+        idx = floored[in_range].astype(np.int32)
+    x = idx[:, 0].astype(np.int64) + _VOXEL_KEY_BIAS
+    y = idx[:, 1].astype(np.int64) + _VOXEL_KEY_BIAS
+    z = idx[:, 2].astype(np.int64) + _VOXEL_KEY_BIAS
+    return (x << 42) | (y << 21) | z, in_range
+
+
+class _VoxelDictView:
+    """Read-only mapping view over ColorProjector's packed voxel arrays."""
+
+    def __init__(self, projector: "ColorProjector") -> None:
+        self._projector = projector
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, tuple) or len(key) != 3:
+            return False
+        packed = _pack_voxel_tuple(key)
+        if packed is None:
+            return False
+        with self._projector._lock:
+            keys = self._projector._keys
+            if len(keys) == 0:
+                return False
+            pos = int(np.searchsorted(keys, packed))
+            return pos < len(keys) and int(keys[pos]) == packed
+
+    def __len__(self) -> int:
+        return self._projector.voxel_count
+
+    def __getitem__(self, key: tuple[int, int, int]) -> list:
+        packed = _pack_voxel_tuple(key)
+        if packed is None:
+            raise KeyError(key)
+        with self._projector._lock:
+            keys = self._projector._keys
+            pos = int(np.searchsorted(keys, packed))
+            if pos >= len(keys) or int(keys[pos]) != packed:
+                raise KeyError(key)
+            rgb = self._projector._colors[pos]
+            ts = self._projector._timestamps[pos]
+            return [int(rgb[0]), int(rgb[1]), int(rgb[2]), float(ts)]
+
+    def __iter__(self):
+        with self._projector._lock:
+            keys = self._projector._keys.copy()
+        ix = ((keys >> 42) - _VOXEL_KEY_BIAS).tolist()
+        iy = (((keys >> 21) & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS).tolist()
+        iz = ((keys & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS).tolist()
+        return zip(ix, iy, iz)
+
+    def clear(self) -> None:
+        self._projector.clear()
+
 
 class ColorProjector:
     """维护一个全局体素颜色+时间戳表，将 RGB-D 帧投影到世界坐标系。
@@ -38,9 +129,11 @@ class ColorProjector:
     def __init__(self, voxel_size: float = VOXEL_SIZE, voxel_ttl: float = DEFAULT_TTL):
         self._voxel_size = voxel_size
         self._voxel_ttl = float(voxel_ttl)
-        # (ix, iy, iz) -> [r, g, b, timestamp]
-        self._voxels: dict[tuple, list] = {}
+        self._keys: np.ndarray = np.empty((0,), dtype=np.int64)
+        self._colors: np.ndarray = np.empty((0, 3), dtype=np.uint8)
+        self._timestamps: np.ndarray = np.empty((0,), dtype=np.float64)
         self._lock = threading.Lock()
+        self._voxels = _VoxelDictView(self)
 
     # ── 公开接口 ────────────────────────────────────────────────
 
@@ -104,27 +197,44 @@ class ColorProjector:
         pts_world = (camera_to_world @ pts_cam.T).T[:, :3]         # Nx3
 
         # BGR → RGB 颜色
-        colors_rgb = color_bgr[rr, cc][:, ::-1].copy()  # Nx3 uint8
+        colors_rgb = color_bgr[rr, cc][:, ::-1]  # Nx3 uint8
 
-        # 写入体素表（最新帧覆盖旧值，同时记录时间戳）
-        idx = (pts_world / self._voxel_size).astype(np.int32)
+        # Pack floored voxel indices with out-of-range guard; last pixel wins per voxel.
+        packed, in_range = _pack_world_points(pts_world, self._voxel_size)
+        if len(packed) == 0:
+            return 0
+        src_colors = colors_rgb if in_range is None else colors_rgb[in_range]
+        n_valid = len(packed)
+
+        u_keys, rev_first = np.unique(packed[::-1], return_index=True)
+        u_colors = np.ascontiguousarray(src_colors[(n_valid - 1) - rev_first], dtype=np.uint8)
 
         with self._lock:
-            for i in range(len(idx)):
-                key = (int(idx[i, 0]), int(idx[i, 1]), int(idx[i, 2]))
-                entry = self._voxels.get(key)
-                if entry is None:
-                    self._voxels[key] = [int(colors_rgb[i, 0]),
-                                         int(colors_rgb[i, 1]),
-                                         int(colors_rgb[i, 2]),
-                                         ts_now]
-                else:
-                    entry[0] = int(colors_rgb[i, 0])
-                    entry[1] = int(colors_rgb[i, 1])
-                    entry[2] = int(colors_rgb[i, 2])
-                    entry[3] = ts_now
+            if len(self._keys) == 0:
+                self._keys = u_keys
+                self._colors = u_colors
+                self._timestamps = np.full(len(u_keys), ts_now, dtype=np.float64)
+            else:
+                pos = np.searchsorted(self._keys, u_keys)
+                in_b = pos < len(self._keys)
+                matched = np.zeros(len(u_keys), dtype=bool)
+                matched[in_b] = self._keys[pos[in_b]] == u_keys[in_b]
+                if matched.any():
+                    hit_pos = pos[matched]
+                    self._colors[hit_pos] = u_colors[matched]
+                    self._timestamps[hit_pos] = ts_now
+                is_new = ~matched
+                if is_new.any():
+                    new_keys = u_keys[is_new]
+                    new_colors = u_colors[is_new]
+                    new_ts = np.full(len(new_keys), ts_now, dtype=np.float64)
+                    merged_keys = np.concatenate([self._keys, new_keys])
+                    order = np.argsort(merged_keys, kind="mergesort")
+                    self._keys = merged_keys[order]
+                    self._colors = np.concatenate([self._colors, new_colors], axis=0)[order]
+                    self._timestamps = np.concatenate([self._timestamps, new_ts])[order]
 
-        return len(idx)
+        return n_valid
 
     def get_colored_cloud(self) -> np.ndarray:
         """返回体素彩色点云，shape (N, 6)，列为 [x, y, z, r, g, b]。
@@ -135,20 +245,29 @@ class ColorProjector:
         now = time.time()
 
         with self._lock:
-            if ttl > 0:
-                stale = [k for k, v in self._voxels.items() if (now - v[3]) > ttl]
-                for k in stale:
-                    del self._voxels[k]
+            if ttl > 0 and len(self._keys) > 0:
+                keep = (now - self._timestamps) <= ttl
+                if not keep.all():
+                    self._keys = self._keys[keep]
+                    self._colors = self._colors[keep]
+                    self._timestamps = self._timestamps[keep]
 
-            if not self._voxels:
+            if len(self._keys) == 0:
                 return np.empty((0, 6), dtype=np.float32)
 
-            keys = np.array(list(self._voxels.keys()), dtype=np.float32)
-            colors = np.array([[v[0], v[1], v[2]] for v in self._voxels.values()],
-                              dtype=np.float32)
+            keys = self._keys
+            # Copy colors under lock because update_from_frame mutates _colors in place.
+            colors = self._colors.copy()
 
-        positions = keys * self._voxel_size
-        return np.hstack([positions, colors])
+        n = len(keys)
+        out = np.empty((n, 6), dtype=np.float32)
+        vs = self._voxel_size
+        out[:, 0] = ((keys >> 42) - _VOXEL_KEY_BIAS).astype(np.float32)
+        out[:, 1] = (((keys >> 21) & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS).astype(np.float32)
+        out[:, 2] = ((keys & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS).astype(np.float32)
+        out[:, :3] = (out[:, :3] + 0.5) * vs
+        out[:, 3:] = colors
+        return out
 
     def prune_stale(self) -> int:
         """主动删除超过 TTL 的体素，返回删除数量。TTL=0 时无操作。"""
@@ -156,11 +275,16 @@ class ColorProjector:
             return 0
         now = time.time()
         with self._lock:
-            stale = [k for k, v in self._voxels.items()
-                     if (now - v[3]) > self._voxel_ttl]
-            for k in stale:
-                del self._voxels[k]
-        return len(stale)
+            if len(self._keys) == 0:
+                return 0
+            stale = (now - self._timestamps) > self._voxel_ttl
+            removed = int(np.count_nonzero(stale))
+            if removed > 0:
+                keep = ~stale
+                self._keys = self._keys[keep]
+                self._colors = self._colors[keep]
+                self._timestamps = self._timestamps[keep]
+        return removed
 
     def remove_voxels_in_boxes_world(
         self,
@@ -175,23 +299,28 @@ class ColorProjector:
         """
         if len(boxes_world) == 0:
             return 0
-        removed = 0
-        vs = self._voxel_size
+        boxes = np.asarray(boxes_world, dtype=np.float64)
+        vs = float(self._voxel_size)
         with self._lock:
-            keys_to_remove = []
-            for key in self._voxels:
-                wx = key[0] * vs
-                wy = key[1] * vs
-                wz = key[2] * vs
-                for box in boxes_world:
-                    if (box[0] <= wx <= box[3] and
-                            box[1] <= wy <= box[4] and
-                            box[2] <= wz <= box[5]):
-                        keys_to_remove.append(key)
-                        break
-            for k in keys_to_remove:
-                del self._voxels[k]
-            removed = len(keys_to_remove)
+            n = len(self._keys)
+            if n == 0:
+                return 0
+            wx = ((self._keys >> 42) - _VOXEL_KEY_BIAS + 0.5) * vs
+            wy = (((self._keys >> 21) & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS + 0.5) * vs
+            wz = ((self._keys & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS + 0.5) * vs
+            remove_mask = np.zeros(n, dtype=bool)
+            for box in boxes:
+                remove_mask |= (
+                    (wx >= box[0]) & (wx <= box[3])
+                    & (wy >= box[1]) & (wy <= box[4])
+                    & (wz >= box[2]) & (wz <= box[5])
+                )
+            removed = int(np.count_nonzero(remove_mask))
+            if removed > 0:
+                keep = ~remove_mask
+                self._keys = self._keys[keep]
+                self._colors = self._colors[keep]
+                self._timestamps = self._timestamps[keep]
         return removed
 
     def colorize_slam_cloud(
@@ -207,28 +336,41 @@ class ColorProjector:
         if len(points_world) == 0:
             return np.empty((0, 6), dtype=np.float32), np.array([], dtype=bool)
 
-        idx = (points_world / self._voxel_size).astype(np.int32)
-        colors = np.zeros((len(points_world), 3), dtype=np.float32)
-        has_color = np.zeros(len(points_world), dtype=bool)
+        n = len(points_world)
+        xyzrgb = np.zeros((n, 6), dtype=np.float32)
+        xyzrgb[:, :3] = points_world
+        has_color = np.zeros(n, dtype=bool)
+
+        packed, in_range = _pack_world_points(points_world, self._voxel_size)
+        if len(packed) == 0:
+            return xyzrgb, has_color
 
         with self._lock:
-            for i in range(len(idx)):
-                key = (int(idx[i, 0]), int(idx[i, 1]), int(idx[i, 2]))
-                entry = self._voxels.get(key)
-                if entry is not None:
-                    colors[i, 0] = entry[0]
-                    colors[i, 1] = entry[1]
-                    colors[i, 2] = entry[2]
-                    has_color[i] = True
+            keys = self._keys
+            v_colors = self._colors
+            if len(keys) > 0:
+                pos = np.searchsorted(keys, packed)
+                in_b = pos < len(keys)
+                matched = np.zeros(len(packed), dtype=bool)
+                matched[in_b] = keys[pos[in_b]] == packed[in_b]
+                if matched.any():
+                    if in_range is None:
+                        xyzrgb[matched, 3:] = v_colors[pos[matched]]
+                        has_color[matched] = True
+                    else:
+                        valid_idx = np.flatnonzero(in_range)[matched]
+                        xyzrgb[valid_idx, 3:] = v_colors[pos[matched]]
+                        has_color[valid_idx] = True
 
-        xyzrgb = np.hstack([points_world.astype(np.float32), colors])
         return xyzrgb, has_color
 
     @property
     def voxel_count(self) -> int:
         with self._lock:
-            return len(self._voxels)
+            return len(self._keys)
 
     def clear(self) -> None:
         with self._lock:
-            self._voxels.clear()
+            self._keys = np.empty((0,), dtype=np.int64)
+            self._colors = np.empty((0, 3), dtype=np.uint8)
+            self._timestamps = np.empty((0,), dtype=np.float64)

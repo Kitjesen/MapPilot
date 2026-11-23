@@ -160,9 +160,13 @@ void applyLinearZReference(std::vector<Eigen::Vector3d> &points,
 bool applyReferenceSeed(std::vector<Eigen::Vector3d> &points, double &interval,
                         GlobalTrajData &reference,
                         const std::pair<double,double> &window,
-                        const Eigen::Vector3d &start, const Eigen::Vector3d &target,
+                        const Eigen::Vector3d &start,
+                        const Eigen::Vector3d &startVelocity,
+                        const Eigen::Vector3d &target,
                         const double spacing,
                         const std::vector<Eigen::Vector3d> *planarReference,
+                        const GridMap *gridMap,
+                        bool randomRetry,
                         double &referenceProgress) {
   if (window.second <= window.first || points.size() < 2) return false;
   const int samples=std::max(6,static_cast<int>(std::ceil(
@@ -224,19 +228,51 @@ bool applyReferenceSeed(std::vector<Eigen::Vector3d> &points, double &interval,
     guide_length.push_back(guide_length.back()+(guide[i]-guide[i-1]).norm());
   double length=guide_length.back();
   if(length<=1e-9) return false;
-  bool curved_reference=false;
+  bool curved_z = false;
+  bool curved_xy = false;
   for(std::size_t i=1;i+1<guide.size();++i) {
     const double ratio=guide_length[i]/length;
     const Eigen::Vector3d deviation=guide[i]-
         ((1-ratio)*guide.front()+ratio*guide.back());
-    curved_reference=curved_reference || std::abs(deviation(2))>1e-5 ||
-        (planarReference && deviation.head<2>().norm()>1e-5);
+    curved_z = curved_z || std::abs(deviation(2))>1e-5;
+    curved_xy = curved_xy || (planarReference && deviation.head<2>().norm()>1e-5);
   }
-  if(!curved_reference) return false;
+  if(!curved_z && !curved_xy) return false;
+  if(!curved_z && randomRetry) return false;
 
   // Test the reference's curvature before an offset start introduces a false bend.
+  const Eigen::Vector3d start_proj = guide.front();
   guide.front()=start;
   guide.back()=target;
+  // Do not pull an active lateral detour back into a blocked planar reference,
+  // or snap sideways into a passed bend when the direct chord is already clear.
+  if (!curved_z && (start - start_proj).head<2>().norm() > spacing) {
+    if (gridMap != nullptr) {
+      for (std::size_t i = 0; i + 1 < guide.size(); ++i) {
+        const Eigen::Vector2d seg = (guide[i + 1] - guide[i]).head<2>();
+        if (seg.squaredNorm() <= 1e-12) continue;
+        const double yaw = std::atan2(seg.y(), seg.x());
+        if (gridMap->getInflateOccupancySegment(guide[i], yaw, guide[i + 1], yaw) != 0) {
+          return false;
+        }
+      }
+    }
+    if (startVelocity.head<2>().norm() >= 0.1 && guide.size() >= 3) {
+      const Eigen::Vector2d vel_dir = startVelocity.head<2>().normalized();
+      const Eigen::Vector2d rejoin = (guide[1] - start).head<2>();
+      const Eigen::Vector2d chord = (target - start).head<2>();
+      if (rejoin.norm() > 1e-6 && chord.norm() > 1e-6) {
+        const double rejoin_cos = vel_dir.dot(rejoin.normalized());
+        const double chord_cos = vel_dir.dot(chord.normalized());
+        const double chord_yaw = std::atan2(chord.y(), chord.x());
+        if (rejoin_cos < 0.8660254 && rejoin_cos + 0.05 < chord_cos &&
+            (gridMap == nullptr ||
+             gridMap->getInflateOccupancySegment(start, chord_yaw, target, chord_yaw) == 0)) {
+          return false;
+        }
+      }
+    }
+  }
   for(std::size_t i=1;i<guide.size();++i)
     guide_length[i]=guide_length[i-1]+(guide[i]-guide[i-1]).norm();
   length=guide_length.back();

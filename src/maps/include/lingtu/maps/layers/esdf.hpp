@@ -13,56 +13,93 @@ struct EsdfResult {
   Grid2D gradY;
 };
 
-inline std::vector<float> distanceTransform1D(const std::vector<float>& f) {
-  const int n = static_cast<int>(f.size());
-  const float inf = 1e20f;
-  std::vector<float> d(static_cast<size_t>(n), inf);
-  if (n == 0) {
-    return d;
-  }
+namespace detail {
+
+struct Edt1DScratch {
   std::vector<int> features;
-  features.reserve(static_cast<size_t>(n));
+  std::vector<int> v;
+  std::vector<double> z;
+};
+
+inline void distanceTransform1DInto(
+    const float* f,
+    int n,
+    float* d,
+    Edt1DScratch& scratch) {
+  const float inf = 1e20f;
+  std::fill(d, d + n, inf);
+  if (n == 0) {
+    return;
+  }
+  scratch.features.clear();
   for (int i = 0; i < n; ++i) {
-    if (f[static_cast<size_t>(i)] < inf * 0.5f) {
-      features.push_back(i);
+    const float val = f[static_cast<size_t>(i)];
+    if (std::isfinite(val) && val < inf * 0.5f) {
+      scratch.features.push_back(i);
     }
   }
-  if (features.empty()) {
-    return d;
+  if (scratch.features.empty()) {
+    return;
   }
 
-  std::vector<int> v(static_cast<size_t>(n), 0);
-  std::vector<float> z(static_cast<size_t>(n + 1), 0.0f);
+  constexpr double kPosInf = std::numeric_limits<double>::infinity();
+  const size_t featureCount = scratch.features.size();
+  if (scratch.v.size() < featureCount) {
+    scratch.v.resize(featureCount);
+  }
+  if (scratch.z.size() < featureCount + 1U) {
+    scratch.z.resize(featureCount + 1U);
+  }
+  int* v = scratch.v.data();
+  double* z = scratch.z.data();
+  const int* features = scratch.features.data();
+
   int k = 0;
   v[0] = features[0];
-  z[0] = -inf;
-  z[1] = inf;
-  for (size_t qi = 1; qi < features.size(); ++qi) {
+  z[0] = -kPosInf;
+  z[1] = kPosInf;
+  for (size_t qi = 1; qi < featureCount; ++qi) {
     const int q = features[qi];
-    float s = 0.0f;
-    do {
+    const double dq = static_cast<double>(q);
+    const double fq = static_cast<double>(f[static_cast<size_t>(q)]);
+    double s = 0.0;
+    while (true) {
       const int vk = v[static_cast<size_t>(k)];
-      s = ((f[static_cast<size_t>(q)] + static_cast<float>(q * q)) -
-           (f[static_cast<size_t>(vk)] + static_cast<float>(vk * vk))) /
-          (2.0f * static_cast<float>(q - vk));
-      if (s <= z[static_cast<size_t>(k)]) {
+      const double dvk = static_cast<double>(vk);
+      const double fvk = static_cast<double>(f[static_cast<size_t>(vk)]);
+      s = (fq - fvk) / (2.0 * (dq - dvk)) + 0.5 * (dq + dvk);
+      if (s <= z[static_cast<size_t>(k)] && k > 0) {
         --k;
+      } else {
+        break;
       }
-    } while (k >= 0 && s <= z[static_cast<size_t>(k)]);
+    }
     ++k;
     v[static_cast<size_t>(k)] = q;
     z[static_cast<size_t>(k)] = s;
-    z[static_cast<size_t>(k + 1)] = inf;
+    z[static_cast<size_t>(k + 1)] = kPosInf;
   }
   k = 0;
   for (int q = 0; q < n; ++q) {
-    while (z[static_cast<size_t>(k + 1)] < static_cast<float>(q)) {
+    const double dq = static_cast<double>(q);
+    while (z[static_cast<size_t>(k + 1)] < dq) {
       ++k;
     }
     const int vk = v[static_cast<size_t>(k)];
-    const float diff = static_cast<float>(q - vk);
-    d[static_cast<size_t>(q)] = diff * diff + f[static_cast<size_t>(vk)];
+    const double diff = static_cast<double>(q - vk);
+    d[static_cast<size_t>(q)] =
+        static_cast<float>(diff * diff + static_cast<double>(f[static_cast<size_t>(vk)]));
   }
+}
+
+}  // namespace detail
+
+inline std::vector<float> distanceTransform1D(const std::vector<float>& f) {
+  const int n = static_cast<int>(f.size());
+  std::vector<float> d(static_cast<size_t>(n));
+  detail::Edt1DScratch scratch;
+  scratch.features.reserve(static_cast<size_t>(n));
+  detail::distanceTransform1DInto(f.data(), n, d.data(), scratch);
   return d;
 }
 
@@ -74,28 +111,33 @@ inline std::vector<float> distanceTransform2D(
     throw std::invalid_argument("distanceTransform2D: invalid geometry");
   }
   const float inf = 1e20f;
-  std::vector<float> temp(static_cast<size_t>(rows * cols), inf);
-  std::vector<float> f(static_cast<size_t>(std::max(rows, cols)), inf);
+  const size_t maxDim = static_cast<size_t>(std::max(rows, cols));
+  std::vector<float> temp(static_cast<size_t>(rows) * static_cast<size_t>(cols), inf);
+  std::vector<float> line(maxDim, inf);
+  std::vector<float> lineOut(maxDim, inf);
+  detail::Edt1DScratch scratch;
+  scratch.features.reserve(maxDim);
+  scratch.v.resize(maxDim, 0);
+  scratch.z.resize(maxDim + 1U, 0.0);
 
   for (int row = 0; row < rows; ++row) {
+    const size_t rowOffset = static_cast<size_t>(row) * static_cast<size_t>(cols);
     for (int col = 0; col < cols; ++col) {
-      const int idx = row * cols + col;
-      f[static_cast<size_t>(col)] = feature[static_cast<size_t>(idx)] ? 0.0f : inf;
+      line[static_cast<size_t>(col)] = feature[rowOffset + static_cast<size_t>(col)] ? 0.0f : inf;
     }
-    auto d = distanceTransform1D(std::vector<float>(f.begin(), f.begin() + cols));
-    for (int col = 0; col < cols; ++col) {
-      temp[static_cast<size_t>(row * cols + col)] = d[static_cast<size_t>(col)];
-    }
+    detail::distanceTransform1DInto(line.data(), cols, temp.data() + rowOffset, scratch);
   }
 
-  std::vector<float> out(static_cast<size_t>(rows * cols), inf);
+  std::vector<float> out(static_cast<size_t>(rows) * static_cast<size_t>(cols), inf);
   for (int col = 0; col < cols; ++col) {
     for (int row = 0; row < rows; ++row) {
-      f[static_cast<size_t>(row)] = temp[static_cast<size_t>(row * cols + col)];
+      line[static_cast<size_t>(row)] =
+          temp[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)];
     }
-    auto d = distanceTransform1D(std::vector<float>(f.begin(), f.begin() + rows));
+    detail::distanceTransform1DInto(line.data(), rows, lineOut.data(), scratch);
     for (int row = 0; row < rows; ++row) {
-      out[static_cast<size_t>(row * cols + col)] = d[static_cast<size_t>(row)];
+      out[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)] =
+          lineOut[static_cast<size_t>(row)];
     }
   }
   return out;

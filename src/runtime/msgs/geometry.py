@@ -322,26 +322,38 @@ class Quaternion:
             raise ZeroDivisionError("Cannot normalize zero quaternion")
         return Quaternion(self.x / n, self.y / n, self.z / n, self.w / n)
 
+    def _unit(self) -> Quaternion:
+        """Return unit quaternion, or identity for zero-norm input."""
+        n2 = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w
+        if abs(n2 - 1.0) <= 1e-12:
+            return self
+        n = math.sqrt(n2)
+        if n < 1e-15:
+            return Quaternion()
+        return Quaternion(self.x / n, self.y / n, self.z / n, self.w / n)
+
     def rotate_vector(self, v: Vector3) -> Vector3:
-        """q * v * q^* (rotate vector)."""
+        """q * v * q^* using the unit rotation represented by self."""
+        q = self._unit()
         vq = Quaternion(v.x, v.y, v.z, 0.0)
-        r = self * vq * self.conjugate()
+        r = q * vq * q.conjugate()
         return Vector3(r.x, r.y, r.z)
 
     # -- Euler (ZYX intrinsic) -----------------------------------------------
 
     def to_euler(self) -> Vector3:
         """Return Vector3(roll, pitch, yaw) in radians, ZYX intrinsic."""
-        sinr = 2.0 * (self.w * self.x + self.y * self.z)
-        cosr = 1.0 - 2.0 * (self.x * self.x + self.y * self.y)
+        q = self._unit()
+        sinr = 2.0 * (q.w * q.x + q.y * q.z)
+        cosr = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
         roll = math.atan2(sinr, cosr)
 
-        sinp = 2.0 * (self.w * self.y - self.z * self.x)
+        sinp = 2.0 * (q.w * q.y - q.z * q.x)
         sinp = max(-1.0, min(1.0, sinp))
         pitch = math.asin(sinp)
 
-        siny = 2.0 * (self.w * self.z + self.x * self.y)
-        cosy = 1.0 - 2.0 * (self.y * self.y + self.z * self.z)
+        siny = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
         yaw = math.atan2(siny, cosy)
         return Vector3(roll, pitch, yaw)
 
@@ -365,7 +377,8 @@ class Quaternion:
 
     def to_rotation_matrix(self) -> np.ndarray:
         """Return 3×3 rotation matrix."""
-        x, y, z, w = self.x, self.y, self.z, self.w
+        q = self._unit()
+        x, y, z, w = q.x, q.y, q.z, q.w
         return np.array([
             [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
             [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
@@ -979,7 +992,7 @@ class Transform:
 
     def inverse(self) -> Transform:
         """Invert ``T_A_from_B`` into ``T_B_from_A``."""
-        inv_r = self.rotation.inverse()
+        inv_r = self.rotation.normalize().conjugate()
         inv_t = -(inv_r.rotate_vector(self.translation))
         return Transform(
             inv_t, inv_r,
