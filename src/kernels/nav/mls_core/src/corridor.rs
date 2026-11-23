@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,6 +18,7 @@ impl PartialOrd for OrderedF32 {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn chain_to_source(
     current: usize,
     predecessor: &[usize],

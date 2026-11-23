@@ -1,0 +1,7 @@
+add_executable(octoplanner3d_headless headless.cpp)
+target_link_libraries(octoplanner3d_headless PRIVATE octoplanner3d_runtime)
+set_target_properties(octoplanner3d_headless PROPERTIES INSTALL_RPATH "$ORIGIN")
+
+add_executable(octoplanner3d_verify_path verify_path.cpp)
+target_link_libraries(octoplanner3d_verify_path PRIVATE octoplanner3d_global_planner)
+set_target_properties(octoplanner3d_verify_path PROPERTIES INSTALL_RPATH "$ORIGIN")

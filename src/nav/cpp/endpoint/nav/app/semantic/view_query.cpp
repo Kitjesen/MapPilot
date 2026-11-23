@@ -2,15 +2,34 @@
 
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <limits>
+#include <system_error>
 
 #include "semantic_views.hpp"
 
 namespace lingtu::nav::endpoint {
+namespace {
+
+std::filesystem::path cacheDirForMap(const std::string& map_path) {
+  if (map_path.empty()) return {};
+  std::error_code ec;
+  const auto canonical = std::filesystem::weakly_canonical(map_path, ec);
+  const auto parent =
+      ec ? std::filesystem::path(map_path).parent_path() : canonical.parent_path();
+  if (parent.empty()) return {};
+  return parent / ".nav";
+}
+
+}  // namespace
 
 SemanticViewQuery::SemanticViewQuery(std::shared_ptr<ActiveOctomapGate> gate,
     std::string map_path, plan::GlobalPlannerOptions options)
-    : gate_(std::move(gate)), map_path_(std::move(map_path)), options_(options) {}
+    : gate_(std::move(gate)),
+      map_path_(std::move(map_path)),
+      options_(options),
+      session_(std::make_unique<octoplanner3d::runtime::PlannerSession>(
+          cacheDirForMap(map_path_))) {}
 
 SemanticViewQuery::~SemanticViewQuery() {
   cancel();
@@ -41,6 +60,15 @@ std::optional<semantic::ViewResult> SemanticViewQuery::poll() {
 }
 
 void SemanticViewQuery::cancel() { cancelled_.store(true); }
+
+void SemanticViewQuery::setMapPath(std::string map_path) {
+  cancel();
+  if (future_.valid()) future_.wait();
+  if (map_path == map_path_) return;
+  map_path_ = std::move(map_path);
+  session_ = std::make_unique<octoplanner3d::runtime::PlannerSession>(
+      cacheDirForMap(map_path_));
+}
 
 semantic::ViewResult SemanticViewQuery::run(const SemanticViewContext& context) {
   semantic::ViewResult result;
@@ -76,8 +104,8 @@ semantic::ViewResult SemanticViewQuery::run(const SemanticViewContext& context) 
     if (!prepared.ok()) return reject(prepared.reason);
     if (!plan::sameMapIdentity(prepared.artifact->identity(), context.map))
       return reject("semantic_search_map_changed");
-    auto projection = session_.project(prepared.artifact->loadPath(), context.map,
-                                      options_, context.robot.z, cancel);
+    auto projection = session_->project(prepared.artifact->loadPath(), context.map,
+                                        options_, context.robot.z, cancel);
     if (!projection.available) return reject(projection.reason);
     // The queried cell center is the tested robot reference height, not the
     // unsnapped input height, nor a ground point or display-layer offset.

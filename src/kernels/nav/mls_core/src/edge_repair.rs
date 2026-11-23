@@ -95,17 +95,20 @@ pub(crate) fn repair_edges(
         };
         local_ids.insert(node.id, id);
     }
+    let local_pool = local_graph.corridor_pool;
     for edge in local_graph.edges {
         let (Some(&from), Some(&to)) = (local_ids.get(&edge.a), local_ids.get(&edge.b)) else {
             continue;
         };
         let id = edge_id(from, to);
+        let start = edge.corridor_offset as usize;
+        let end = start + edge.corridor_len as usize;
         let replacement = StableEdge {
             id,
             from,
             to,
             cost: edge.cost,
-            corridor: edge.corridor,
+            corridor: local_pool[start..end].to_vec(),
         };
         if graph.edges.contains_key(&id) {
             report.reused += 1;

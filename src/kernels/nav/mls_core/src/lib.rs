@@ -7,18 +7,28 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod adjacency;
+mod cache;
 mod corridor;
 mod edge_repair;
 mod edges;
+mod fast_grid;
+mod ground_query;
 mod node_relocation;
 mod nodes;
+mod pcd;
 mod query;
 mod route_check;
 mod stable_graph;
 mod surfaces;
 mod voronoi_repair;
 
+pub use cache::CacheMeta;
 pub(crate) use edges::build_graph;
+pub use ground_query::{GroundQueryFailure, LtMlsGroundConfig};
+pub use pcd::{
+    load_pcd_voxels_from_bytes, load_pcd_voxels_from_path, MetricBounds, PcdError, PcdVoxelMap,
+};
+pub use query::{QueryError, QueryStage};
 pub use route_check::{
     LtMlsCancelCheck, LtMlsMetricConfig, LtMlsMetricRegion, LtMlsPoint, LtMlsPose,
 };
@@ -117,13 +127,14 @@ pub struct Node {
     pub cell: SurfaceCell,
 }
 
-/// A graph edge with a minimal corridor representation.
-#[derive(Clone, Debug, PartialEq)]
+/// A graph edge referencing a contiguous slice in [`SurfaceGraph::corridor_pool`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Edge {
     pub a: u32,
     pub b: u32,
     pub cost: f32,
-    pub corridor: Vec<SurfaceCell>,
+    pub corridor_offset: u32,
+    pub corridor_len: u32,
 }
 
 /// Prepared graph data. Collision and support admission remain external.
@@ -131,6 +142,16 @@ pub struct Edge {
 pub struct SurfaceGraph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    pub corridor_pool: Vec<SurfaceCell>,
+}
+
+impl SurfaceGraph {
+    #[inline]
+    pub fn edge_corridor(&self, edge: &Edge) -> &[SurfaceCell] {
+        let start = edge.corridor_offset as usize;
+        let end = start + edge.corridor_len as usize;
+        &self.corridor_pool[start..end]
+    }
 }
 
 /// Surface and graph data that can be persisted or handed to an adapter.
@@ -228,34 +249,120 @@ pub struct PlannerState {
     artifact: PlannerArtifact,
     incremental_graph: Option<IncrementalGraph>,
     surface_source: bool,
+    bounds: Option<MetricBounds>,
+    resolution: Option<f64>,
     query_surface: std::sync::OnceLock<query::Surface>,
     geometry_index: std::sync::OnceLock<route_check::Index>,
 }
 
 impl PlannerState {
-    pub fn new(
+    fn from_sorted_evidence(
         occupied: Vec<SurfaceCell>,
         known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
+        resolution: Option<f64>,
+        bounds: Option<MetricBounds>,
     ) -> Self {
-        let mut state = Self {
+        let (surface, occupied_grid) =
+            surfaces::extract_surfaces_from_sorted(&occupied, &[], surface_config);
+        let all_cells = graph_cells(&surface);
+        let (graph, cache) = edges::build_graph_with_cache_occupied(
+            &all_cells,
+            graph_config,
+            &[],
+            Some((&occupied_grid, surface_config.clearance_cells)),
+        );
+        let surface_grid = std::sync::Arc::clone(&cache.columns);
+        let built_query = query::Surface::from_built(cache, &graph, graph_config, true);
+        let built_index = route_check::Index::from_grids(occupied_grid, surface_grid);
+        let query_surface = std::sync::OnceLock::new();
+        let _ = query_surface.set(built_query);
+        let geometry_index = std::sync::OnceLock::new();
+        let _ = geometry_index.set(built_index);
+        Self {
             occupied,
             known_free,
             surface_config,
             graph_config,
-            artifact: PlannerArtifact::default(),
+            artifact: PlannerArtifact { surface, graph },
             incremental_graph: None,
             surface_source: false,
-            query_surface: std::sync::OnceLock::new(),
-            geometry_index: std::sync::OnceLock::new(),
-        };
-        state.occupied.sort_unstable();
-        state.occupied.dedup();
-        state.known_free.sort_unstable();
-        state.known_free.dedup();
-        state.artifact = state.rebuild_artifact();
-        state
+            bounds,
+            resolution,
+            query_surface,
+            geometry_index,
+        }
+    }
+
+    pub fn new(
+        mut occupied: Vec<SurfaceCell>,
+        mut known_free: Vec<SurfaceCell>,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+    ) -> Self {
+        occupied.sort_unstable();
+        occupied.dedup();
+        known_free.sort_unstable();
+        known_free.dedup();
+        Self::from_sorted_evidence(occupied, known_free, surface_config, graph_config, None, None)
+    }
+
+    /// Build a complete planner state directly from PCD bytes without OctoMap.
+    pub fn from_pcd_bytes(
+        bytes: &[u8],
+        resolution: f64,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+    ) -> Result<Self, PcdError> {
+        let voxel_map = pcd::load_pcd_voxels_from_bytes(bytes, resolution)?;
+        let bounds = (voxel_map.point_count > 0).then_some(voxel_map.bounds);
+        // `load_pcd_voxels_from_bytes` returns strictly sorted unique cells.
+        Ok(Self::from_sorted_evidence(
+            voxel_map.occupied,
+            Vec::new(),
+            surface_config,
+            graph_config,
+            Some(resolution),
+            bounds,
+        ))
+    }
+
+    /// Build a complete planner state directly from a `map.pcd` file on disk.
+    pub fn from_pcd_path(
+        path: impl AsRef<std::path::Path>,
+        resolution: f64,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+    ) -> Result<Self, PcdError> {
+        let bytes = std::fs::read(path.as_ref())
+            .map_err(|e| PcdError(format!("failed to read PCD {:?}: {e}", path.as_ref())))?;
+        Self::from_pcd_bytes(&bytes, resolution, surface_config, graph_config)
+    }
+
+    /// Metric bounds of the finite points when constructed from a PCD source.
+    pub fn bounds(&self) -> Option<MetricBounds> {
+        self.bounds
+    }
+
+    /// Voxel resolution in meters when constructed from a PCD source.
+    pub fn resolution(&self) -> Option<f64> {
+        self.resolution
+    }
+
+    /// Plan a ground-hugging route outputting exact floor-top `ground_z` poses.
+    ///
+    /// Both `no_go` regions and `NavFsm` temporary blockage boxes are supplied
+    /// together via `blocked_regions` without rebuilding the map or graph.
+    pub fn query_ground(
+        &self,
+        start: LtMlsPose,
+        goal: LtMlsPose,
+        config: LtMlsGroundConfig,
+        blocked_regions: &[LtMlsMetricRegion],
+        cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
+        ground_query::query_ground(self, start, goal, config, blocked_regions, cancel)
     }
 
     /// Prepare a graph from an already extracted surface map.
@@ -274,7 +381,10 @@ impl PlannerState {
         surface.inferred.sort_unstable();
         surface.inferred.dedup();
         let cells = graph_cells(&surface);
-        let graph = edges::build_graph(&cells, graph_config);
+        let (graph, cache) = edges::build_graph_with_cache(&cells, graph_config, &[]);
+        let built_query = query::Surface::from_built(cache, &graph, graph_config, true);
+        let query_surface = std::sync::OnceLock::new();
+        let _ = query_surface.set(built_query);
         Self {
             occupied: Vec::new(),
             known_free: Vec::new(),
@@ -283,7 +393,9 @@ impl PlannerState {
             artifact: PlannerArtifact { surface, graph },
             incremental_graph: None,
             surface_source: true,
-            query_surface: std::sync::OnceLock::new(),
+            bounds: None,
+            resolution: None,
+            query_surface,
             geometry_index: std::sync::OnceLock::new(),
         }
     }
@@ -307,6 +419,8 @@ impl PlannerState {
             artifact: PlannerArtifact { surface, graph },
             incremental_graph: None,
             surface_source: true,
+            bounds: None,
+            resolution: None,
             query_surface: std::sync::OnceLock::new(),
             geometry_index: std::sync::OnceLock::new(),
         }
@@ -369,33 +483,18 @@ impl PlannerState {
             incremental_graph,
         ))
     }
-
-    fn rebuild_artifact(&self) -> PlannerArtifact {
-        build_artifact_with_free(
-            &self.occupied,
-            &self.known_free,
-            self.surface_config,
-            self.graph_config,
-        )
-    }
 }
 
 /// Build the complete static artifact from occupied voxels.
+///
+/// Grazing rays mark sampled floor free; as in DimOS, free evidence does not
+/// veto surface closing. It stays in the planner state for map updates.
 pub fn build_artifact(
     occupied: &[SurfaceCell],
     surface_config: SurfaceConfig,
     graph_config: GraphConfig,
 ) -> PlannerArtifact {
-    build_artifact_with_free(occupied, &[], surface_config, graph_config)
-}
-
-fn build_artifact_with_free(
-    occupied: &[SurfaceCell],
-    known_free: &[SurfaceCell],
-    surface_config: SurfaceConfig,
-    graph_config: GraphConfig,
-) -> PlannerArtifact {
-    let surface = surfaces::extract_surfaces_with_free(occupied, known_free, surface_config);
+    let surface = surfaces::extract_surfaces(occupied, surface_config);
     let mut graph_cells = surface.observed.clone();
     graph_cells.extend_from_slice(&surface.inferred);
     let graph = edges::build_graph(&graph_cells, graph_config);
@@ -469,13 +568,7 @@ pub fn update_region(
         .copied()
         .filter(|cell| context.contains(*cell))
         .collect();
-    let local_free: Vec<_> = known_free
-        .iter()
-        .copied()
-        .filter(|cell| context.contains(*cell))
-        .collect();
-    let local_surface =
-        surfaces::extract_surfaces_with_free(&local_occupied, &local_free, surface_config);
+    let local_surface = surfaces::extract_surfaces(&local_occupied, surface_config);
     let local_surface_cells = local_surface.observed.len() + local_surface.inferred.len();
     let old_node_cells: HashMap<u32, SurfaceCell> = artifact
         .graph
@@ -498,7 +591,11 @@ pub fn update_region(
                 || old_node_cells
                     .get(&edge.b)
                     .is_some_and(|cell| expanded.contains(*cell))
-                || edge.corridor.iter().any(|cell| expanded.contains(*cell))
+                || artifact
+                    .graph
+                    .edge_corridor(edge)
+                    .iter()
+                    .any(|cell| expanded.contains(*cell))
         })
         .count();
     let preserved_nodes = artifact.graph.nodes.len().saturating_sub(affected_nodes);
@@ -610,7 +707,7 @@ pub struct LtMlsGraphEdge {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct LtMlsGraphOutput {
     pub nodes_ptr: *mut LtMlsGraphNode,
     pub nodes_len: u64,
@@ -621,6 +718,22 @@ pub struct LtMlsGraphOutput {
     pub corridor_ptr: *mut LtMlsCell,
     pub corridor_len: u64,
     pub corridor_cap: u64,
+}
+
+impl Default for LtMlsGraphOutput {
+    fn default() -> Self {
+        Self {
+            nodes_ptr: std::ptr::null_mut(),
+            nodes_len: 0,
+            nodes_cap: 0,
+            edges_ptr: std::ptr::null_mut(),
+            edges_len: 0,
+            edges_cap: 0,
+            corridor_ptr: std::ptr::null_mut(),
+            corridor_len: 0,
+            corridor_cap: 0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -674,25 +787,6 @@ pub struct LtMlsUpdateReport {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LtMlsRouteCheckConfig {
-    pub body_radius_cells: i32,
-    pub body_height_cells: i32,
-    pub max_step_cells: i32,
-    pub max_slope: f32,
-    pub has_no_go: u8,
-    pub no_go: LtMlsRegion,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LtMlsRouteCheckResult {
-    pub valid: u8,
-    pub failure_kind: u32,
-    pub failed_segment: i32,
-    pub failed_cell: LtMlsCell,
-}
-
 #[allow(dead_code)]
 pub struct LtMlsArtifactHandle {
     state: PlannerState,
@@ -700,15 +794,25 @@ pub struct LtMlsArtifactHandle {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct LtMlsBuffer {
     pub ptr: *mut LtMlsCell,
     pub len: u64,
     pub cap: u64,
 }
 
+impl Default for LtMlsBuffer {
+    fn default() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct LtMlsPoseBuffer {
     pub ptr: *mut LtMlsPose,
     pub len: u64,
@@ -716,6 +820,19 @@ pub struct LtMlsPoseBuffer {
     pub failure_stage: u32,
     pub failure_segment: i32,
     pub failure_cell: LtMlsCell,
+}
+
+impl Default for LtMlsPoseBuffer {
+    fn default() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+            failure_stage: 0,
+            failure_segment: 0,
+            failure_cell: LtMlsCell::default(),
+        }
+    }
 }
 
 pub const LT_MLS_QUERY_NONE: u32 = 0;
@@ -727,7 +844,19 @@ pub const LT_MLS_QUERY_ROUTE_GEOMETRY: u32 = 5;
 pub const LT_MLS_QUERY_BUDGET: u32 = 6;
 pub const LT_MLS_QUERY_CANCELLED: u32 = 7;
 
-pub const LT_MLS_ABI_VERSION: u32 = 11;
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LtMlsCacheMeta {
+    pub map_id: *const std::ffi::c_char,
+    pub content_epoch: i64,
+    pub frame_id: *const std::ffi::c_char,
+    pub source_file_size: u64,
+    pub source_mtime_ns: i64,
+    pub profile: *const f64,
+    pub profile_len: u64,
+}
+
+pub const LT_MLS_ABI_VERSION: u32 = 13;
 
 #[no_mangle]
 pub extern "C" fn lt_mls_abi_version() -> u32 {
@@ -761,8 +890,12 @@ fn put_raw<T>(values: Vec<T>, ptr: &mut *mut T, len: &mut u64, cap: &mut u64) ->
 }
 
 fn graph_output(graph: SurfaceGraph, output: &mut LtMlsGraphOutput) -> Result<(), ()> {
-    let nodes: Vec<LtMlsGraphNode> = graph
-        .nodes
+    let SurfaceGraph {
+        nodes: graph_nodes,
+        edges: graph_edges,
+        corridor_pool,
+    } = graph;
+    let nodes: Vec<LtMlsGraphNode> = graph_nodes
         .into_iter()
         .map(|node| LtMlsGraphNode {
             id: node.id,
@@ -771,11 +904,13 @@ fn graph_output(graph: SurfaceGraph, output: &mut LtMlsGraphOutput) -> Result<()
             z: node.cell.z,
         })
         .collect();
-    let mut corridor = Vec::new();
-    let mut edges = Vec::with_capacity(graph.edges.len());
-    for edge in graph.edges {
+    let mut corridor = Vec::with_capacity(corridor_pool.len());
+    let mut edges = Vec::with_capacity(graph_edges.len());
+    for edge in graph_edges {
         let offset = u64::try_from(corridor.len()).map_err(|_| ())?;
-        corridor.extend(edge.corridor.into_iter().map(|cell| LtMlsCell {
+        let start = edge.corridor_offset as usize;
+        let end = start + edge.corridor_len as usize;
+        corridor.extend(corridor_pool[start..end].iter().map(|cell| LtMlsCell {
             x: cell.x,
             y: cell.y,
             z: cell.z,
@@ -916,7 +1051,7 @@ fn graph_route_limited_avoiding_with_config(
         graph
             .edges
             .iter()
-            .flat_map(|edge| edge.corridor.iter())
+            .flat_map(|edge| graph.edge_corridor(edge).iter())
             .copied(),
     );
     let state = PlannerState::from_graph(cells, Vec::new(), graph.clone(), config);
@@ -959,142 +1094,6 @@ fn graph_route_limited_avoiding_with_config(
         path.push(goal);
     }
     Some(path)
-}
-
-const ROUTE_OK: u32 = 0;
-const ROUTE_EMPTY: u32 = 1;
-const ROUTE_UNSUPPORTED: u32 = 2;
-const ROUTE_OCCUPIED: u32 = 3;
-const ROUTE_STEP: u32 = 4;
-const ROUTE_SLOPE: u32 = 5;
-const ROUTE_NO_GO: u32 = 6;
-const ROUTE_SOURCE_UNAVAILABLE: u32 = 7;
-const ROUTE_INVALID_CONFIG: u32 = 8;
-const ROUTE_SWEEP: u32 = 9;
-
-fn route_failure(kind: u32, segment: i32, cell: SurfaceCell) -> LtMlsRouteCheckResult {
-    LtMlsRouteCheckResult {
-        valid: 0,
-        failure_kind: kind,
-        failed_segment: segment,
-        failed_cell: LtMlsCell {
-            x: cell.x,
-            y: cell.y,
-            z: cell.z,
-        },
-    }
-}
-
-fn route_cell_in_region(cell: SurfaceCell, region: LtMlsRegion, radius: i32) -> bool {
-    cell.x >= region.min_x.saturating_sub(radius)
-        && cell.x <= region.max_x.saturating_add(radius)
-        && cell.y >= region.min_y.saturating_sub(radius)
-        && cell.y <= region.max_y.saturating_add(radius)
-        && cell.z >= region.min_z
-        && cell.z <= region.max_z
-}
-
-fn check_route(
-    state: &PlannerState,
-    route: &[SurfaceCell],
-    config: LtMlsRouteCheckConfig,
-) -> LtMlsRouteCheckResult {
-    if route.is_empty() {
-        return route_failure(ROUTE_EMPTY, -1, SurfaceCell::new(0, 0, 0));
-    }
-
-    let observed: HashSet<SurfaceCell> = state.artifact.surface.observed.iter().copied().collect();
-    let inferred: HashSet<SurfaceCell> = state.artifact.surface.inferred.iter().copied().collect();
-    let surface: HashSet<SurfaceCell> = observed.union(&inferred).copied().collect();
-    for (index, &cell) in route.iter().enumerate() {
-        if !observed.contains(&cell) && !inferred.contains(&cell) {
-            return route_failure(ROUTE_UNSUPPORTED, index as i32, cell);
-        }
-        if config.has_no_go != 0
-            && route_cell_in_region(cell, config.no_go, config.body_radius_cells.max(0))
-        {
-            return route_failure(ROUTE_NO_GO, index.saturating_sub(1) as i32, cell);
-        }
-    }
-
-    if (config.body_radius_cells > 0 || config.body_height_cells > 0) && state.surface_source {
-        return route_failure(ROUTE_SOURCE_UNAVAILABLE, 0, route[0]);
-    }
-    if config.body_radius_cells < 0
-        || config.body_height_cells < 0
-        || config.max_step_cells < 0
-        || !config.max_slope.is_finite()
-        || config.max_slope < 0.0
-    {
-        return route_failure(ROUTE_INVALID_CONFIG, -1, route[0]);
-    }
-
-    let body_blocked = |cell: SurfaceCell| {
-        if config.body_radius_cells <= 0 && config.body_height_cells <= 0 {
-            return false;
-        }
-        let radius = config.body_radius_cells;
-        let min_z = cell.z.saturating_add(1);
-        let max_z = min_z.saturating_add(config.body_height_cells);
-        state.occupied.iter().any(|occupied| {
-            let dx = i64::from(occupied.x) - i64::from(cell.x);
-            let dy = i64::from(occupied.y) - i64::from(cell.y);
-            dx * dx + dy * dy <= i64::from(radius) * i64::from(radius)
-                && occupied.z >= min_z
-                && occupied.z <= max_z
-        })
-    };
-
-    for (index, &cell) in route.iter().enumerate() {
-        if body_blocked(cell) {
-            return route_failure(ROUTE_OCCUPIED, index as i32, cell);
-        }
-        if let Some(&next) = route.get(index + 1) {
-            let dz = i64::from(next.z) - i64::from(cell.z);
-            let dx = i64::from(next.x) - i64::from(cell.x);
-            let dy = i64::from(next.y) - i64::from(cell.y);
-            if dz.unsigned_abs() > config.max_step_cells as u64 {
-                return route_failure(ROUTE_STEP, index as i32, next);
-            }
-            let horizontal = ((dx * dx + dy * dy) as f64).sqrt();
-            if horizontal > 0.0
-                && (dz.unsigned_abs() as f64) > f64::from(config.max_slope) * horizontal
-            {
-                return route_failure(ROUTE_SLOPE, index as i32, next);
-            }
-
-            let samples = dx
-                .unsigned_abs()
-                .max(dy.unsigned_abs())
-                .max(dz.unsigned_abs());
-            for step in 1..samples {
-                let t = step as f64 / samples as f64;
-                let sample = SurfaceCell::new(
-                    (cell.x as f64 + dx as f64 * t).round() as i32,
-                    (cell.y as f64 + dy as f64 * t).round() as i32,
-                    (cell.z as f64 + dz as f64 * t).round() as i32,
-                );
-                if !surface.contains(&sample) {
-                    return route_failure(ROUTE_SWEEP, index as i32, sample);
-                }
-                if config.has_no_go != 0
-                    && route_cell_in_region(sample, config.no_go, config.body_radius_cells.max(0))
-                {
-                    return route_failure(ROUTE_NO_GO, index as i32, sample);
-                }
-                if body_blocked(sample) {
-                    return route_failure(ROUTE_OCCUPIED, index as i32, sample);
-                }
-            }
-        }
-    }
-
-    LtMlsRouteCheckResult {
-        valid: 1,
-        failure_kind: ROUTE_OK,
-        failed_segment: -1,
-        failed_cell: LtMlsCell::default(),
-    }
 }
 
 unsafe fn read_cells(ptr: *const LtMlsCell, len: u64) -> Result<Vec<SurfaceCell>, i32> {
@@ -1151,6 +1150,7 @@ unsafe fn read_graph(
         std::slice::from_raw_parts(corridor, corridor_len)
     };
     let mut graph_edges = Vec::with_capacity(edges_len);
+    let mut corridor_pool = Vec::with_capacity(corridor_values.len());
     let edge_values = if edges_len == 0 {
         &[][..]
     } else {
@@ -1177,19 +1177,25 @@ unsafe fn read_graph(
         if edge.id != 0 && edge.id != expected_id {
             return Err(-2);
         }
+        let pool_offset = u32::try_from(corridor_pool.len()).map_err(|_| -3)?;
+        let pool_len = u32::try_from(end - start).map_err(|_| -3)?;
+        corridor_pool.extend(
+            corridor_values[start..end]
+                .iter()
+                .map(|cell| SurfaceCell::new(cell.x, cell.y, cell.z)),
+        );
         graph_edges.push(Edge {
             a: edge.from,
             b: edge.to,
             cost: edge.cost,
-            corridor: corridor_values[start..end]
-                .iter()
-                .map(|cell| SurfaceCell::new(cell.x, cell.y, cell.z))
-                .collect(),
+            corridor_offset: pool_offset,
+            corridor_len: pool_len,
         });
     }
     Ok(SurfaceGraph {
         nodes: graph_nodes,
         edges: graph_edges,
+        corridor_pool,
     })
 }
 
@@ -1450,18 +1456,17 @@ pub unsafe extern "C" fn lt_mls_artifact_below(
         return -1;
     }
     let artifact = &*handle;
-    let surface = &artifact.state.artifact.surface;
-    let floor = [&surface.observed, &surface.inferred]
-        .into_iter()
-        .filter_map(|cells| {
-            let column = surface_column(cells, x, y);
-            let end = column.partition_point(|cell| cell.z <= z);
-            end.checked_sub(1).map(|index| column[index].z)
-        })
-        .max();
-    match floor {
-        Some(value) => {
-            *result = value;
+    let index = artifact
+        .state
+        .geometry_index
+        .get_or_init(|| route_check::Index::new(&artifact.state));
+    let Some(entries) = index.surface_entries(x, y) else {
+        return 0;
+    };
+    let end = entries.partition_point(|&(sz, _)| sz <= z);
+    match end.checked_sub(1) {
+        Some(pos) => {
+            *result = entries[pos].0;
             1
         }
         None => 0,
@@ -1511,16 +1516,23 @@ pub unsafe extern "C" fn lt_mls_artifact_occupied(
     if artifact.state.surface_source {
         return -2;
     }
-    if artifact
-        .state
-        .occupied()
-        .iter()
-        .any(|cell| cell.x == x && cell.y == y && cell.z >= min_z && cell.z <= max_z)
-    {
-        1
-    } else {
-        0
+    if min_z > max_z {
+        return 0;
     }
+    let index = artifact
+        .state
+        .geometry_index
+        .get_or_init(|| route_check::Index::new(&artifact.state));
+    let Some(levels) = index.occupied_levels(x, y) else {
+        return 0;
+    };
+    let hit = if min_z == max_z {
+        index.is_occupied(SurfaceCell::new(x, y, min_z))
+    } else {
+        let start = levels.partition_point(|&z| z < min_z);
+        start < levels.len() && levels[start] <= max_z
+    };
+    i32::from(hit)
 }
 
 #[no_mangle]
@@ -1541,16 +1553,17 @@ pub unsafe extern "C" fn lt_mls_artifact_occupied_below(
     if artifact.state.surface_source {
         return -2;
     }
-    let floor = artifact
+    let index = artifact
         .state
-        .occupied()
-        .iter()
-        .filter(|cell| cell.x == x && cell.y == y && cell.z < z)
-        .map(|cell| cell.z)
-        .max();
-    match floor {
-        Some(value) => {
-            *result = value;
+        .geometry_index
+        .get_or_init(|| route_check::Index::new(&artifact.state));
+    let Some(levels) = index.occupied_levels(x, y) else {
+        return 0;
+    };
+    let end = levels.partition_point(|&oz| oz < z);
+    match end.checked_sub(1) {
+        Some(pos) => {
+            *result = levels[pos];
             1
         }
         None => 0,
@@ -1571,6 +1584,37 @@ pub unsafe extern "C" fn lt_mls_artifact_region_occupied(
     let artifact = &*handle;
     if artifact.state.surface_source {
         return -2;
+    }
+    if region.min_x > region.max_x || region.min_y > region.max_y || region.min_z > region.max_z {
+        return 0;
+    }
+    let index = artifact
+        .state
+        .geometry_index
+        .get_or_init(|| route_check::Index::new(&artifact.state));
+    let occupied = index.occupied_grid();
+    if let Some((gx0, gx1, gy0, gy1)) = occupied.dense_bounds() {
+        let x0 = region.min_x.max(gx0);
+        let x1 = region.max_x.min(gx1);
+        let y0 = region.min_y.max(gy0);
+        let y1 = region.max_y.min(gy1);
+        if x0 > x1 || y0 > y1 {
+            return 0;
+        }
+        let area = (i64::from(x1) - i64::from(x0) + 1) * (i64::from(y1) - i64::from(y0) + 1);
+        if area <= artifact.state.occupied().len() as i64 * 2 {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if let Some(levels) = occupied.get(x, y) {
+                        let pos = levels.partition_point(|&oz| oz < region.min_z);
+                        if pos < levels.len() && levels[pos] <= region.max_z {
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
     }
     if artifact.state.occupied().iter().any(|cell| {
         cell.x >= region.min_x
@@ -1611,16 +1655,19 @@ pub unsafe extern "C" fn lt_mls_artifact_height(
         return -2;
     }
     let artifact = &*handle;
+    let index = artifact
+        .state
+        .geometry_index
+        .get_or_init(|| route_check::Index::new(&artifact.state));
+    let Some(entries) = index.surface_entries(x, y) else {
+        return 0;
+    };
     let mut best = None;
-    let surface = &artifact.state.artifact.surface;
-    for cell in surface_column(&surface.observed, x, y)
-        .iter()
-        .chain(surface_column(&surface.inferred, x, y))
-    {
+    for &(cz, _) in entries {
         // Select the observed voxel interval with the existing standing-height tolerance.
         // Its exposed top remains the physical height returned to the caller.
-        let bottom = f64::from(cell.z) * resolution;
-        let value = f64::from(cell.z + 1) * resolution;
+        let bottom = f64::from(cz) * resolution;
+        let value = f64::from(cz + 1) * resolution;
         let distance = (bottom - expected_z).max(0.0).max(expected_z - value);
         if distance > tolerance + 1e-7 {
             continue;
@@ -1639,6 +1686,204 @@ pub unsafe extern "C" fn lt_mls_artifact_height(
             1
         }
         None => 0,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LtMlsSliceConfig {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub ref_z_cell: i32,
+    pub low_z: i32,
+    pub high_z: i32,
+    pub rows: i32,
+    pub cols: i32,
+    pub resolution: f64,
+    pub robot_radius: f64,
+    pub expected_ground: f64,
+    pub support_tolerance: f64,
+    pub ground_support: u8,
+    pub body_collision: u8,
+}
+
+#[inline]
+fn occupied_in_z_range(levels: &[i32], low_z: i32, high_z: i32) -> bool {
+    if levels.len() <= 8 {
+        levels.iter().any(|&z| z >= low_z && z <= high_z)
+    } else {
+        let pos = levels.partition_point(|&z| z < low_z);
+        pos < levels.len() && levels[pos] <= high_z
+    }
+}
+
+#[inline]
+fn column_has_surface_height(
+    index: &route_check::Index,
+    x: i32,
+    y: i32,
+    expected_z: f64,
+    tolerance: f64,
+    resolution: f64,
+) -> bool {
+    let Some(entries) = index.surface_entries(x, y) else {
+        return false;
+    };
+    for &(cz, _) in entries {
+        let bottom = f64::from(cz) * resolution;
+        let value = f64::from(cz + 1) * resolution;
+        let distance = (bottom - expected_z).max(0.0).max(expected_z - value);
+        if distance <= tolerance + 1e-7 {
+            return true;
+        }
+    }
+    false
+}
+
+#[no_mangle]
+/// # Safety
+///
+/// `handle`, `config`, and `out_cells` (`out_cells_len >= rows * cols`) must be
+/// valid for the duration of the call. Returns 0 on success, 3 on cancelled, or
+/// negative on ABI/state error.
+pub unsafe extern "C" fn lt_mls_artifact_project_slice(
+    handle: *const LtMlsArtifactHandle,
+    config: *const LtMlsSliceConfig,
+    cancel: Option<LtMlsCancelCheck>,
+    context: *mut std::ffi::c_void,
+    out_cells: *mut u8,
+    out_cells_len: u64,
+) -> i32 {
+    if handle.is_null() || config.is_null() || out_cells.is_null() {
+        return -1;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cfg = *config;
+        let artifact = &*handle;
+        if artifact.state.surface_source
+            || cfg.rows <= 0
+            || cfg.cols <= 0
+            || !cfg.resolution.is_finite()
+            || cfg.resolution <= 0.0
+            || !cfg.robot_radius.is_finite()
+            || cfg.robot_radius < 0.0
+            || !cfg.expected_ground.is_finite()
+            || !cfg.support_tolerance.is_finite()
+            || cfg.support_tolerance < 0.0
+        {
+            return Err(-2);
+        }
+        let rows = cfg.rows as usize;
+        let cols = cfg.cols as usize;
+        let total = rows.checked_mul(cols).ok_or(-3)?;
+        if out_cells_len < total as u64 {
+            return Err(-2);
+        }
+        let out = std::slice::from_raw_parts_mut(out_cells, total);
+        out.fill(0);
+        if cancel.is_some_and(|f| f(context) != 0) {
+            return Ok(3);
+        }
+
+        let index = artifact
+            .state
+            .geometry_index
+            .get_or_init(|| route_check::Index::new(&artifact.state));
+        let occupied = index.occupied_grid();
+        let r = cfg.resolution;
+
+        // Pass 1: scatter-dilate occupied slab `[low_z, high_z]` by exact disk offsets.
+        if cfg.body_collision != 0 && cfg.low_z <= cfg.high_z {
+            let radius_cells = ((cfg.robot_radius / r - 1e-9).ceil() as i32).max(0);
+            let radius_sq = cfg.robot_radius * cfg.robot_radius;
+            let mut disk_offsets = Vec::new();
+            for dx in -radius_cells..=radius_cells {
+                let fx = dx as f64 * r;
+                for dy in -radius_cells..=radius_cells {
+                    let fy = dy as f64 * r;
+                    if fx * fx + fy * fy <= radius_sq + 1e-9 {
+                        disk_offsets.push((dx, dy));
+                    }
+                }
+            }
+            let mut gx_lo = cfg.min_x.saturating_sub(radius_cells);
+            let mut gx_hi = cfg
+                .min_x
+                .saturating_add(cfg.cols - 1)
+                .saturating_add(radius_cells);
+            let mut gy_lo = cfg.min_y.saturating_sub(radius_cells);
+            let mut gy_hi = cfg
+                .min_y
+                .saturating_add(cfg.rows - 1)
+                .saturating_add(radius_cells);
+            if let Some((bx0, bx1, by0, by1)) = occupied.dense_bounds() {
+                gx_lo = gx_lo.max(bx0);
+                gx_hi = gx_hi.min(bx1);
+                gy_lo = gy_lo.max(by0);
+                gy_hi = gy_hi.min(by1);
+            }
+            for gy in gy_lo..=gy_hi {
+                if cancel.is_some_and(|f| f(context) != 0) {
+                    return Ok(3);
+                }
+                for gx in gx_lo..=gx_hi {
+                    let Some(levels) = occupied.get(gx, gy) else {
+                        continue;
+                    };
+                    if !occupied_in_z_range(levels, cfg.low_z, cfg.high_z) {
+                        continue;
+                    }
+                    for &(dx, dy) in &disk_offsets {
+                        let col = gx - dx - cfg.min_x;
+                        let row = gy - dy - cfg.min_y;
+                        if col >= 0 && col < cfg.cols && row >= 0 && row < cfg.rows {
+                            out[row as usize * cols + col as usize] = 2;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: check `ref_z_cell` occupancy (when not already covered by slab)
+        // and O(1) ground support from `geometry_index.surface`.
+        let check_ref_z =
+            cfg.body_collision == 0 || cfg.ref_z_cell < cfg.low_z || cfg.ref_z_cell > cfg.high_z;
+        for row in 0..rows {
+            if cancel.is_some_and(|f| f(context) != 0) {
+                return Ok(3);
+            }
+            let y = cfg.min_y + row as i32;
+            let row_off = row * cols;
+            for col in 0..cols {
+                let idx = row_off + col;
+                if out[idx] == 2 {
+                    continue;
+                }
+                let x = cfg.min_x + col as i32;
+                if check_ref_z && index.is_occupied(SurfaceCell::new(x, y, cfg.ref_z_cell)) {
+                    out[idx] = 2;
+                    continue;
+                }
+                if cfg.ground_support == 0
+                    || column_has_surface_height(
+                        index,
+                        x,
+                        y,
+                        cfg.expected_ground,
+                        cfg.support_tolerance,
+                        r,
+                    )
+                {
+                    out[idx] = 1;
+                }
+            }
+        }
+        Ok(0)
+    }));
+    match result {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => -4,
     }
 }
 
@@ -1921,83 +2166,6 @@ pub unsafe extern "C" fn lt_mls_artifact_query_checked(
     }
 }
 
-#[no_mangle]
-/// # Safety
-///
-/// `handle`, `route`, `config`, and `result` must be valid for the duration
-/// of the call. The route is read-only and the result is written by Rust.
-pub unsafe extern "C" fn lt_mls_artifact_check_route(
-    handle: *const LtMlsArtifactHandle,
-    route: *const LtMlsCell,
-    route_len: u64,
-    config: *const LtMlsRouteCheckConfig,
-    result: *mut LtMlsRouteCheckResult,
-) -> i32 {
-    if handle.is_null()
-        || (route_len > 0 && route.is_null())
-        || config.is_null()
-        || result.is_null()
-    {
-        return -1;
-    }
-    let route_len = match usize::try_from(route_len) {
-        Ok(value) => value,
-        Err(_) => return -2,
-    };
-    let cells = if route_len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(route, route_len)
-    };
-    let cells: Vec<SurfaceCell> = cells
-        .iter()
-        .map(|cell| SurfaceCell::new(cell.x, cell.y, cell.z))
-        .collect();
-    let check = check_route(&(*handle).state, &cells, *config);
-    *result = check;
-    0
-}
-
-#[no_mangle]
-/// # Safety
-///
-/// The handle, config, result and nonempty input buffers must be valid for the call.
-pub unsafe extern "C" fn lt_mls_artifact_check_metric_route(
-    handle: *const LtMlsArtifactHandle,
-    route: *const LtMlsPoint,
-    route_len: u64,
-    config: *const LtMlsMetricConfig,
-    regions: *const LtMlsMetricRegion,
-    regions_len: u64,
-    result: *mut LtMlsRouteCheckResult,
-) -> i32 {
-    if handle.is_null()
-        || config.is_null()
-        || result.is_null()
-        || (route_len > 0 && route.is_null())
-        || (regions_len > 0 && regions.is_null())
-    {
-        return -1;
-    }
-    let (Ok(route_len), Ok(regions_len)) =
-        (usize::try_from(route_len), usize::try_from(regions_len))
-    else {
-        return -2;
-    };
-    let route = if route_len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(route, route_len)
-    };
-    let regions = if regions_len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(regions, regions_len)
-    };
-    *result = route_check::check(&(*handle).state, route, *config, regions);
-    0
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LtMlsGeometry {
@@ -2013,28 +2181,17 @@ pub struct LtMlsGeometry {
 unsafe fn metric_checker<'a>(
     state: &'a PlannerState,
     geometry: &'a LtMlsGeometry,
-) -> Result<route_check::Checker<'a>, LtMlsRouteCheckResult> {
+) -> Result<route_check::Checker<'a>, ()> {
     if geometry.regions_len > 0 && geometry.regions.is_null() {
-        return Err(route_failure(
-            ROUTE_INVALID_CONFIG,
-            -1,
-            SurfaceCell::new(0, 0, 0),
-        ));
+        return Err(());
     }
-    let Ok(regions_len) = usize::try_from(geometry.regions_len) else {
-        return Err(route_failure(
-            ROUTE_INVALID_CONFIG,
-            -1,
-            SurfaceCell::new(0, 0, 0),
-        ));
-    };
+    let regions_len = usize::try_from(geometry.regions_len).map_err(|_| ())?;
     let regions = if regions_len == 0 {
         &[]
     } else {
         std::slice::from_raw_parts(geometry.regions, regions_len)
     };
-    let preblocked = read_cells(geometry.preblocked, geometry.preblocked_len)
-        .map_err(|_| route_failure(ROUTE_INVALID_CONFIG, -1, SurfaceCell::new(0, 0, 0)))?;
+    let preblocked = read_cells(geometry.preblocked, geometry.preblocked_len).map_err(|_| ())?;
     route_check::prepare(
         state,
         geometry.config,
@@ -2043,38 +2200,6 @@ unsafe fn metric_checker<'a>(
         geometry.cancel,
         geometry.context,
     )
-}
-
-#[no_mangle]
-/// # Safety
-/// All nonempty buffers and the geometry callback context must be valid for this call.
-pub unsafe extern "C" fn lt_mls_artifact_check_metric_poses(
-    handle: *const LtMlsArtifactHandle,
-    route: *const LtMlsPose,
-    route_len: u64,
-    geometry: *const LtMlsGeometry,
-    result: *mut LtMlsRouteCheckResult,
-) -> i32 {
-    if handle.is_null()
-        || geometry.is_null()
-        || result.is_null()
-        || (route_len > 0 && route.is_null())
-    {
-        return -1;
-    }
-    let Ok(len) = usize::try_from(route_len) else {
-        return -2;
-    };
-    let route = if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(route, len)
-    };
-    *result = match metric_checker(&(*handle).state, &*geometry) {
-        Ok(checker) => checker.check_poses(route),
-        Err(failure) => failure,
-    };
-    0
 }
 
 #[no_mangle]
@@ -2123,43 +2248,31 @@ pub unsafe extern "C" fn lt_mls_artifact_query_metric(
     let mut budget = query::Budget {
         remaining: max_iterations as usize,
     };
-    let goal = match checker.resolve_goal(start, goal, max_snap_cells, &mut budget) {
-        Ok(goal) => goal,
-        Err(query::QueryError::Exhausted) => {
-            set_failure(LT_MLS_QUERY_GOAL_ATTACH, -1, SurfaceCell::new(0, 0, 0));
-            return 1;
-        }
-        Err(query::QueryError::Budget) => {
-            set_failure(LT_MLS_QUERY_BUDGET, -1, SurfaceCell::new(0, 0, 0));
-            return 2;
-        }
-        Err(query::QueryError::Cancelled) => {
-            set_failure(LT_MLS_QUERY_CANCELLED, -1, SurfaceCell::new(0, 0, 0));
-            return 3;
-        }
-        Err(_) => return 5,
+    let nominal_height = if config.support_height > 0.0 {
+        config.support_height
+    } else {
+        0.5 * config.resolution
     };
     let cell = |pose: LtMlsPose| {
         SurfaceCell::new(
             (pose.point.x / config.resolution).floor() as i32,
             (pose.point.y / config.resolution).floor() as i32,
-            ((pose.point.z - config.support_height) / config.resolution).round() as i32 - 1,
+            ((pose.point.z - nominal_height) / config.resolution).round() as i32 - 1,
         )
     };
-    let start_attachment = checker.attachment(start.point.native());
-    let goal_attachment = checker.attachment(goal.point.native());
+    let start_attachment = checker.column_surface(start.point);
+    let goal_attachment = checker.column_surface(goal.point);
     let start_cell = start_attachment.unwrap_or_else(|| cell(start));
     let goal_cell = goal_attachment.unwrap_or_else(|| cell(goal));
-    // A supported measured stance must not be lowered to the nominal height during search.
-    let measured_height = checker
-        .observed_floor(start.point.native())
-        .map(|z| start.point.z - (z as f64 + 1.0) * config.resolution)
-        .unwrap_or(config.support_height);
-    let height = if (measured_height - config.support_height).abs() < 1e-6 {
-        config.support_height
-    } else {
-        measured_height
-    };
+    if !checker.stance_allowed(start.point) {
+        set_failure(LT_MLS_QUERY_START_ATTACH, -1, start_cell);
+        return 4;
+    }
+    // Keep a measured standing height instead of lowering the route to nominal.
+    let height = start_attachment
+        .map(|z| start.point.z - (z.z as f64 + 1.0) * config.resolution)
+        .filter(|h| *h >= 0.0 && *h < 2.0 * nominal_height.max(config.resolution))
+        .unwrap_or(nominal_height);
     let pose = |cell: SurfaceCell| LtMlsPose {
         point: LtMlsPoint {
             x: (cell.x as f64 + 0.5) * config.resolution,
@@ -2169,145 +2282,410 @@ pub unsafe extern "C" fn lt_mls_artifact_query_metric(
         ..LtMlsPose::default()
     };
     let same_xy = |a: LtMlsPoint, b: LtMlsPoint| {
-        let a = a.native();
-        let b = b.native();
-        a.x == b.x && a.y == b.y
+        (a.x - b.x).abs() <= 1e-6 && (a.y - b.y).abs() <= 1e-6
     };
     let virtual_start = |cell: SurfaceCell| {
         start_attachment == Some(cell) && same_xy(start.point, pose(cell).point)
     };
     let virtual_goal =
         |cell: SurfaceCell| goal_attachment == Some(cell) && same_xy(goal.point, pose(cell).point);
-    let mut rejected = HashSet::<(SurfaceCell, SurfaceCell, u32)>::new();
-    loop {
-        let mut query_stage = query::QueryStage::None;
-        let path = match query::plan_budgeted_with_stage(
-            &(*handle).state,
-            start_cell,
-            goal_cell,
-            max_snap_cells,
-            &mut budget,
-            true,
-            &mut query_stage,
-            |a, b, kind| {
-                if geometry
-                    .cancel
-                    .is_some_and(|cancel| cancel(geometry.context) != 0)
-                {
-                    return -1;
+    // When start or goal already sits on an admissible surface, stay on its
+    // component rather than letting a wide snap radius jump across walls or gaps.
+    let start_on_surface = start_attachment.filter(|&s| checker.stance_allowed(pose(s).point));
+    let goal_on_surface = goal_attachment.filter(|&g| checker.stance_allowed(pose(g).point));
+    // One arrival-consistent bound: the snapped terminal stays within the
+    // task's XY acceptance and on the same vertical level as the request so an
+    // off-surface snap cannot climb onto an obstacle top or another floor.
+    let z_window = config.support_tolerance.max(0.5 * nominal_height) + config.resolution;
+    let same_level = |stance: LtMlsPoint, target: LtMlsPoint| {
+        (stance.z - target.z).abs() <= z_window + 1e-6
+    };
+    let goal_reachable = |point: LtMlsPoint| {
+        same_level(point, goal.point)
+            && (config.goal_xy_tolerance <= 0.0
+                || (point.x - goal.point.x).hypot(point.y - goal.point.y)
+                    <= config.goal_xy_tolerance + 1e-6)
+    };
+    let mut query_stage = query::QueryStage::None;
+    // The prepared graph already encodes support, step and slope. Searching it
+    // applies only policy (bounds, no-go, temporary blocks), as DimOS does.
+    let path = match query::plan_budgeted_with_stage(
+        &(*handle).state,
+        start_cell,
+        goal_cell,
+        max_snap_cells,
+        &mut budget,
+        false,
+        &mut query_stage,
+        |a, b, kind| {
+            if geometry
+                .cancel
+                .is_some_and(|cancel| cancel(geometry.context) != 0)
+            {
+                return -1;
+            }
+            i32::from(match kind {
+                3 => true,
+                1 => match start_on_surface {
+                    Some(s) => b == s,
+                    None => {
+                        let stance = pose(b).point;
+                        same_level(stance, start.point)
+                            && checker.step_and_slope_allowed(start.point, stance)
+                            && checker.segment_allowed(start.point, stance)
+                            && checker.endpoint_line_clear(start.point, stance)
+                    }
+                },
+                2 => match goal_on_surface {
+                    Some(g) => a == g,
+                    None => {
+                        let stance = pose(a).point;
+                        goal_reachable(stance)
+                            && checker.segment_allowed(stance, goal.point)
+                            && checker.endpoint_line_clear(stance, goal.point)
+                    }
+                },
+                _ => {
+                    checker.stance_allowed(pose(a).point)
+                        && checker.segment_allowed(pose(a).point, pose(b).point)
+                        && checker.step_and_slope_allowed(pose(a).point, pose(b).point)
                 }
-                if kind == 3 {
-                    return 1;
-                }
-                if rejected.contains(&(a, b, kind)) {
-                    return 0;
-                }
-                let (from, to) = if kind == 1 && virtual_start(b) {
-                    (start, start)
-                } else if kind == 2 && virtual_goal(a) {
-                    (goal, goal)
-                } else {
-                    (
-                        if kind == 1 { start } else { pose(a) },
-                        if kind == 2 { goal } else { pose(b) },
-                    )
-                };
-                let actual =
-                    config.actual_start != 0 && from.point.native() == start.point.native();
-                let result = checker.check_connection(from, to, actual);
-                if result.failure_kind == route_check::CANCELLED {
-                    -1
-                } else {
-                    i32::from(result.valid != 0)
-                }
+            })
+        },
+    ) {
+        Ok(path) => path,
+        Err(query::QueryError::Exhausted) => {
+            let stage = match query_stage {
+                query::QueryStage::StartAttach => LT_MLS_QUERY_START_ATTACH,
+                query::QueryStage::GoalAttach => LT_MLS_QUERY_GOAL_ATTACH,
+                query::QueryStage::EndpointAttach => LT_MLS_QUERY_ENDPOINT_ATTACH,
+                _ => LT_MLS_QUERY_EDGE_SEARCH,
+            };
+            set_failure(stage, -1, start_cell);
+            return 1;
+        }
+        Err(query::QueryError::StartUnreachable) => {
+            set_failure(LT_MLS_QUERY_START_ATTACH, -1, start_cell);
+            return 4;
+        }
+        Err(query::QueryError::GoalUnreachable) => {
+            set_failure(LT_MLS_QUERY_GOAL_ATTACH, -1, goal_cell);
+            return 5;
+        }
+        Err(query::QueryError::Budget) => {
+            set_failure(LT_MLS_QUERY_BUDGET, -1, start_cell);
+            return 2;
+        }
+        Err(query::QueryError::Cancelled) => {
+            set_failure(LT_MLS_QUERY_CANCELLED, -1, start_cell);
+            return 3;
+        }
+    };
+    let mut poses = Vec::with_capacity(path.len() + 2);
+    poses.push(start);
+    poses.extend(path.iter().copied().map(pose));
+    let last = *path.last().unwrap();
+    // A goal on the reached column keeps its requested XY/yaw while aligning Z
+    // to the reached surface's standing height so downstream 3D local planners
+    // do not descend into the ground-inflation layer.
+    if goal_attachment == Some(last) {
+        if virtual_goal(last) {
+            poses.pop();
+        }
+        let surface_z = (last.z as f64 + 1.0) * config.resolution + height;
+        let mut terminal = goal;
+        if (terminal.point.z - surface_z).abs() > config.support_tolerance + 1e-6 {
+            terminal.point.z = surface_z;
+        }
+        poses.push(terminal);
+    }
+    if virtual_start(path[0]) && poses.len() > 2 {
+        poses.remove(1);
+    }
+    put_raw(poses, &mut output.ptr, &mut output.len, &mut output.cap).map_or(-3, |_| 0)
+}
+
+#[no_mangle]
+/// # Safety
+///
+/// `pcd_path` must be a valid NUL-terminated UTF-8 file path. `surface_config`,
+/// `graph_config`, and `out` must be valid pointers for the duration of the call.
+pub unsafe extern "C" fn lt_mls_artifact_create_from_pcd(
+    pcd_path: *const std::ffi::c_char,
+    resolution: f64,
+    surface_config: *const LtMlsConfig,
+    graph_config: *const LtMlsGraphConfig,
+    revision: u64,
+    out: *mut *mut LtMlsArtifactHandle,
+) -> i32 {
+    if pcd_path.is_null() || surface_config.is_null() || graph_config.is_null() || out.is_null() {
+        return -1;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let path_str = std::ffi::CStr::from_ptr(pcd_path)
+            .to_str()
+            .map_err(|_| -2)?;
+        let surface_config = *surface_config;
+        let graph_config = *graph_config;
+        if !resolution.is_finite()
+            || resolution <= 0.0
+            || surface_config.clearance_cells < 0
+            || !surface_config.closing_radius_cells.is_finite()
+            || surface_config.closing_radius_cells < 0.0
+            || graph_config.node_spacing_cells < 1
+            || graph_config.max_link_cells < 1
+        {
+            return Err(-2);
+        }
+        let state = PlannerState::from_pcd_path(
+            path_str,
+            resolution,
+            SurfaceConfig {
+                clearance_cells: surface_config.clearance_cells,
+                closing_passes: surface_config.closing_passes,
+                closing_radius_cells: surface_config.closing_radius_cells,
             },
-        ) {
-            Ok(path) => path,
-            Err(query::QueryError::Exhausted) => {
-                let stage = match query_stage {
+            GraphConfig {
+                node_spacing_cells: graph_config.node_spacing_cells,
+                max_link_cells: graph_config.max_link_cells,
+                wall_clearance_cells: graph_config.wall_clearance_cells,
+                wall_buffer_cells: graph_config.wall_buffer_cells,
+                wall_buffer_weight: graph_config.wall_buffer_weight,
+                step_penalty_weight: graph_config.step_penalty_weight,
+                max_slope: graph_config.max_slope,
+                max_step_cells: graph_config.max_step_cells,
+                horizontal_hop_cells: graph_config.horizontal_hop_cells,
+            },
+        )
+        .map_err(|_| -5)?;
+        *out = Box::into_raw(Box::new(LtMlsArtifactHandle { state, revision }));
+        Ok(0)
+    }));
+    match result {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => -4,
+    }
+}
+
+unsafe fn read_cache_meta<'a>(meta: *const LtMlsCacheMeta) -> Result<CacheMeta<'a>, i32> {
+    if meta.is_null() {
+        return Err(-1);
+    }
+    let meta = &*meta;
+    if meta.map_id.is_null()
+        || meta.frame_id.is_null()
+        || (meta.profile_len > 0 && meta.profile.is_null())
+    {
+        return Err(-1);
+    }
+    let map_id = std::ffi::CStr::from_ptr(meta.map_id)
+        .to_str()
+        .map_err(|_| -2)?;
+    let frame_id = std::ffi::CStr::from_ptr(meta.frame_id)
+        .to_str()
+        .map_err(|_| -2)?;
+    let profile_len = usize::try_from(meta.profile_len).map_err(|_| -3)?;
+    let profile = if profile_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(meta.profile, profile_len)
+    };
+    if profile.iter().any(|v| v.is_nan()) {
+        return Err(-2);
+    }
+    Ok(CacheMeta {
+        map_id,
+        content_epoch: meta.content_epoch,
+        frame_id,
+        source_file_size: meta.source_file_size,
+        source_mtime_ns: meta.source_mtime_ns,
+        profile,
+    })
+}
+
+#[no_mangle]
+/// # Safety
+///
+/// `handle`, `path`, and `meta` (including its string and profile pointers) must
+/// remain valid for the duration of the call.
+pub unsafe extern "C" fn lt_mls_artifact_save_file(
+    handle: *const LtMlsArtifactHandle,
+    path: *const std::ffi::c_char,
+    meta: *const LtMlsCacheMeta,
+) -> i32 {
+    if handle.is_null() || path.is_null() || meta.is_null() {
+        return -1;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let path_str = std::ffi::CStr::from_ptr(path).to_str().map_err(|_| -2)?;
+        let cache_meta = read_cache_meta(meta)?;
+        let handle = &*handle;
+        cache::save_to_file(
+            &handle.state,
+            handle.revision,
+            std::path::Path::new(path_str),
+            &cache_meta,
+        )
+        .map_err(|err| match err {
+            cache::CacheError::Corrupt => -2,
+            _ => -5,
+        })?;
+        Ok(0)
+    }));
+    match result {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => -4,
+    }
+}
+
+#[no_mangle]
+/// # Safety
+///
+/// `path`, `expected_meta`, and `out` must remain valid for the duration of the call.
+/// Returns 0 on cache hit (`*out` populated), 1 on cache miss/mismatch/corrupt, < 0 on ABI error.
+pub unsafe extern "C" fn lt_mls_artifact_load_file(
+    path: *const std::ffi::c_char,
+    expected_meta: *const LtMlsCacheMeta,
+    out: *mut *mut LtMlsArtifactHandle,
+) -> i32 {
+    if path.is_null() || expected_meta.is_null() || out.is_null() {
+        return -1;
+    }
+    *out = std::ptr::null_mut();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let path_str = std::ffi::CStr::from_ptr(path).to_str().map_err(|_| -2)?;
+        let meta = read_cache_meta(expected_meta)?;
+        match cache::load_from_file(std::path::Path::new(path_str), &meta) {
+            Ok((state, revision)) => {
+                *out = Box::into_raw(Box::new(LtMlsArtifactHandle { state, revision }));
+                Ok(0)
+            }
+            Err(_) => Ok(1),
+        }
+    }));
+    match result {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => -4,
+    }
+}
+
+#[no_mangle]
+/// # Safety
+///
+/// `handle` and `out_bounds` must be valid pointers for the duration of the call.
+/// Returns `1` when metric bounds are populated, `0` when unavailable, or `-1` on null pointers.
+pub unsafe extern "C" fn lt_mls_artifact_bounds(
+    handle: *const LtMlsArtifactHandle,
+    out_bounds: *mut LtMlsMetricRegion,
+) -> i32 {
+    if handle.is_null() || out_bounds.is_null() {
+        return -1;
+    }
+    match (*handle).state.bounds() {
+        Some(bounds) => {
+            *out_bounds = LtMlsMetricRegion {
+                min: bounds.min,
+                max: bounds.max,
+            };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+/// # Safety
+///
+/// `handle`, `config`, `route`, `blocked_regions` (when len > 0), and `context`
+/// must remain valid for the duration of the call.
+pub unsafe extern "C" fn lt_mls_artifact_query_ground(
+    handle: *const LtMlsArtifactHandle,
+    start: LtMlsPose,
+    goal: LtMlsPose,
+    config: *const LtMlsGroundConfig,
+    blocked_regions: *const LtMlsMetricRegion,
+    blocked_regions_len: u64,
+    cancel: Option<LtMlsCancelCheck>,
+    context: *mut std::ffi::c_void,
+    route: *mut LtMlsPoseBuffer,
+) -> i32 {
+    if handle.is_null()
+        || config.is_null()
+        || route.is_null()
+        || (blocked_regions_len > 0 && blocked_regions.is_null())
+    {
+        return -1;
+    }
+    if [start, goal]
+        .iter()
+        .any(|pose| !pose.point.finite() || (pose.has_yaw != 0 && !pose.yaw.is_finite()))
+    {
+        return -1;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let regions_len = usize::try_from(blocked_regions_len).map_err(|_| -3)?;
+        let regions = if regions_len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(blocked_regions, regions_len)
+        };
+        let cfg = *config;
+        if !ground_query::validate_config(&cfg, regions) {
+            return Err(-2);
+        }
+        let output = &mut *route;
+        lt_mls_free_pose_buffer(output);
+        let query_result = (*handle)
+            .state
+            .query_ground(start, goal, cfg, regions, || {
+                cancel.is_some_and(|f| f(context) != 0)
+            });
+        match query_result {
+            Ok(poses) => put_raw(poses, &mut output.ptr, &mut output.len, &mut output.cap)
+                .map_or(Err(-3), |_| Ok(0)),
+            Err(fail) => {
+                output.failure_stage = match fail.stage {
                     query::QueryStage::StartAttach => LT_MLS_QUERY_START_ATTACH,
                     query::QueryStage::GoalAttach => LT_MLS_QUERY_GOAL_ATTACH,
                     query::QueryStage::EndpointAttach => LT_MLS_QUERY_ENDPOINT_ATTACH,
-                    _ => LT_MLS_QUERY_EDGE_SEARCH,
+                    query::QueryStage::EdgeSearch => LT_MLS_QUERY_EDGE_SEARCH,
+                    query::QueryStage::None => LT_MLS_QUERY_NONE,
                 };
-                set_failure(stage, -1, start_cell);
-                return 1;
+                output.failure_segment = -1;
+                output.failure_cell = LtMlsCell {
+                    x: fail.cell.x,
+                    y: fail.cell.y,
+                    z: fail.cell.z,
+                };
+                Ok(match fail.error {
+                    query::QueryError::Exhausted => 1,
+                    query::QueryError::Budget => {
+                        output.failure_stage = LT_MLS_QUERY_BUDGET;
+                        2
+                    }
+                    query::QueryError::Cancelled => {
+                        output.failure_stage = LT_MLS_QUERY_CANCELLED;
+                        3
+                    }
+                    query::QueryError::StartUnreachable => {
+                        output.failure_stage = LT_MLS_QUERY_START_ATTACH;
+                        4
+                    }
+                    query::QueryError::GoalUnreachable => {
+                        output.failure_stage = LT_MLS_QUERY_GOAL_ATTACH;
+                        5
+                    }
+                })
             }
-            Err(query::QueryError::StartUnreachable) => {
-                set_failure(LT_MLS_QUERY_START_ATTACH, -1, start_cell);
-                return 4;
-            }
-            Err(query::QueryError::GoalUnreachable) => {
-                set_failure(LT_MLS_QUERY_GOAL_ATTACH, -1, goal_cell);
-                return 5;
-            }
-            Err(query::QueryError::Budget) => {
-                set_failure(LT_MLS_QUERY_BUDGET, -1, start_cell);
-                return 2;
-            }
-            Err(query::QueryError::Cancelled) => {
-                set_failure(LT_MLS_QUERY_CANCELLED, -1, start_cell);
-                return 3;
-            }
-            Err(query::QueryError::StartUnreachable) => {
-                set_failure(LT_MLS_QUERY_START_ATTACH, -1, start_cell);
-                return 4;
-            }
-            Err(query::QueryError::GoalUnreachable) => {
-                set_failure(LT_MLS_QUERY_GOAL_ATTACH, -1, start_cell);
-                return 5;
-            }
-        };
-        let mut poses = Vec::with_capacity(path.len() + 2);
-        poses.push(start);
-        poses.extend(path.iter().copied().map(pose));
-        poses.push(goal);
-        let mut keys = Vec::with_capacity(path.len() + 1);
-        keys.push((start_cell, path[0], 1));
-        keys.extend(path.windows(2).map(|edge| (edge[0], edge[1], 0)));
-        keys.push((*path.last().unwrap(), goal_cell, 2));
-        // Surface attachment keeps the physical endpoint height. It does not
-        // command a vertical move to the nominal standing height at the same XY.
-        let remove_goal = virtual_goal(*path.last().unwrap());
-        if remove_goal {
-            poses.remove(poses.len() - 2);
-            keys.pop();
         }
-        if virtual_start(path[0]) && !(remove_goal && path.len() == 1) {
-            poses.remove(1);
-            keys.remove(0);
-        }
-        let checked = checker.check_poses(&poses);
-        if checked.valid != 0 {
-            return put_raw(poses, &mut output.ptr, &mut output.len, &mut output.cap)
-                .map_or(-3, |_| 0);
-        }
-        if checked.failure_kind == route_check::CANCELLED {
-            set_failure(
-                LT_MLS_QUERY_CANCELLED,
-                checked.failed_segment,
-                SurfaceCell::new(
-                    checked.failed_cell.x,
-                    checked.failed_cell.y,
-                    checked.failed_cell.z,
-                ),
-            );
-            return 3;
-        }
-        set_failure(
-            LT_MLS_QUERY_ROUTE_GEOMETRY,
-            checked.failed_segment,
-            SurfaceCell::new(
-                checked.failed_cell.x,
-                checked.failed_cell.y,
-                checked.failed_cell.z,
-            ),
-        );
-        let index = checked.failed_segment.max(0) as usize;
-        let edge = keys[index];
-        if !rejected.insert(edge) {
-            return 1;
-        }
+    }));
+    match result {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => -4,
     }
 }
 
@@ -2479,7 +2857,7 @@ pub unsafe extern "C" fn lt_mls_build_graph_summary(
         for edge in &graph.edges {
             adjacency[edge.a as usize].push(edge.b);
             adjacency[edge.b as usize].push(edge.a);
-            let length = u64::try_from(edge.corridor.len()).map_err(|_| -3)?;
+            let length = u64::from(edge.corridor_len);
             corridor_cells = corridor_cells.checked_add(length).ok_or(-3)?;
             max_corridor_cells = max_corridor_cells.max(length);
         }
@@ -2715,22 +3093,12 @@ mod tests {
             context: std::ptr::null_mut(),
         };
         let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-        assert_eq!(
-            checker
-                .check_connection(
-                    start,
-                    LtMlsPose {
-                        point: LtMlsPoint {
-                            x: 0.025,
-                            ..start.point
-                        },
-                        ..start
-                    },
-                    true
-                )
-                .valid,
-            1
-        );
+        let next_point = LtMlsPoint {
+            x: 0.025,
+            ..start.point
+        };
+        assert!(checker.segment_allowed(start.point, next_point));
+        assert!(checker.step_and_slope_allowed(start.point, next_point));
         let mut route = LtMlsPoseBuffer::default();
         assert_eq!(
             unsafe {
@@ -2827,9 +3195,96 @@ mod tests {
                 || p[0].point.y != p[1].point.y
                 || p[0].point.z == p[1].point.z));
             let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-            assert_eq!(checker.check_poses(poses).valid, 1);
+            assert!(poses.iter().all(|p| checker.stance_allowed(p.point)));
+            assert!(poses.windows(2).all(|w| {
+                checker.segment_allowed(w[0].point, w[1].point)
+                    && checker.step_and_slope_allowed(w[0].point, w[1].point)
+            }));
             unsafe { lt_mls_free_pose_buffer(&mut route) };
         }
+    }
+
+    #[test]
+    fn goal_z_aligns_to_reached_surface_standing_height() {
+        let occupied = (0..=20)
+            .flat_map(|x| (-4..=4).map(move |y| SurfaceCell::new(x, y, -1)))
+            .collect();
+        let state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 4,
+                ..SurfaceConfig::default()
+            },
+            GraphConfig::default(),
+        );
+        let handle = LtMlsArtifactHandle { state, revision: 1 };
+        let start = LtMlsPose {
+            point: LtMlsPoint {
+                x: 0.25,
+                y: 0.0,
+                z: 0.44,
+            },
+            ..LtMlsPose::default()
+        };
+        let goal = LtMlsPose {
+            point: LtMlsPoint {
+                x: 3.6,
+                y: 0.0,
+                z: 0.30,
+            },
+            ..LtMlsPose::default()
+        };
+        let geometry = LtMlsGeometry {
+            config: LtMlsMetricConfig {
+                resolution: 0.2,
+                robot_radius: 0.4,
+                body_offset: 0.25,
+                below: 0.25,
+                above: 0.35,
+                support_height: 0.45,
+                support_tolerance: 0.11,
+                max_step: 0.45,
+                ground_support: 1,
+                actual_start: 1,
+                start,
+                min: LtMlsPoint {
+                    x: -1.0,
+                    y: -2.0,
+                    z: -1.0,
+                },
+                max: LtMlsPoint {
+                    x: 5.0,
+                    y: 2.0,
+                    z: 2.0,
+                },
+                ..LtMlsMetricConfig::default()
+            },
+            regions: std::ptr::null(),
+            regions_len: 0,
+            preblocked: std::ptr::null(),
+            preblocked_len: 0,
+            cancel: None,
+            context: std::ptr::null_mut(),
+        };
+        let mut route = LtMlsPoseBuffer::default();
+        assert_eq!(
+            unsafe {
+                lt_mls_artifact_query_metric(&handle, start, goal, 4, 5000, &geometry, &mut route)
+            },
+            0
+        );
+        let poses = unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
+        let last = poses.last().unwrap().point;
+        assert!((last.x - goal.point.x).abs() < 1e-6);
+        assert!((last.y - goal.point.y).abs() < 1e-6);
+        assert!(
+            (last.z - start.point.z).abs() < 1e-6,
+            "expected terminal z to align to standing height {}, got {}",
+            start.point.z,
+            last.z
+        );
+        unsafe { lt_mls_free_pose_buffer(&mut route) };
     }
 
     #[test]
@@ -2910,7 +3365,8 @@ mod tests {
                 context: std::ptr::null_mut(),
             };
             let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-            assert_eq!(checker.check_poses(&[start, goal]).valid, 1);
+            assert!(checker.stance_allowed(start.point));
+            assert!(checker.stance_allowed(goal.point));
             let mut route = LtMlsPoseBuffer::default();
             assert_eq!(
                 unsafe {
@@ -2921,7 +3377,11 @@ mod tests {
                 0
             );
             let poses = unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
-            assert_eq!(checker.check_poses(poses).valid, 1);
+            assert!(poses.iter().all(|p| checker.stance_allowed(p.point)));
+            assert!(poses.windows(2).all(|w| {
+                checker.segment_allowed(w[0].point, w[1].point)
+                    && checker.step_and_slope_allowed(w[0].point, w[1].point)
+            }));
             assert!(poses
                 .iter()
                 .all(|pose| (pose.point.z - height).abs() < 1e-6));
@@ -3071,6 +3531,7 @@ mod tests {
         ];
         let mut cells = Vec::new();
         let mut edges = Vec::new();
+        let mut corridor_pool = Vec::new();
         for (a, b) in [(0, 1), (1, 2), (0, 3), (3, 2)] {
             let from = corners[a];
             let to = corners[b];
@@ -3084,11 +3545,15 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             cells.extend_from_slice(&corridor);
+            let corridor_offset = corridor_pool.len() as u32;
+            let corridor_len = corridor.len() as u32;
+            corridor_pool.extend_from_slice(&corridor);
             edges.push(Edge {
                 a: a as u32,
                 b: b as u32,
                 cost: 10.0,
-                corridor,
+                corridor_offset,
+                corridor_len,
             });
         }
         let graph = SurfaceGraph {
@@ -3098,6 +3563,7 @@ mod tests {
                 .map(|(i, &cell)| Node { id: i as u32, cell })
                 .collect(),
             edges,
+            corridor_pool,
         };
         let mut state = PlannerState::from_graph(cells, Vec::new(), graph, GraphConfig::default());
         let original_graph = state.artifact.graph.clone();
@@ -3170,7 +3636,10 @@ mod tests {
                 if kind == 3 {
                     1
                 } else {
-                    i32::from(checker.check_connection(world(a), world(b), false).valid != 0)
+                    i32::from(
+                        checker.segment_allowed(world(a).point, world(b).point)
+                            && checker.step_and_slope_allowed(world(a).point, world(b).point),
+                    )
                 }
             },
         )
@@ -3178,7 +3647,7 @@ mod tests {
         let first_poses = first.iter().copied().map(world).collect::<Vec<_>>();
         // A pivot at corner 1 would hit the wall cell; the shorter corner
         // route is kept because vertices are not in-place turns.
-        assert_eq!(checker.check_poses(&first_poses).valid, 1);
+        assert!(first_poses.iter().all(|p| checker.stance_allowed(p.point)));
         let mut route = LtMlsPoseBuffer::default();
         let status = unsafe {
             lt_mls_artifact_query_metric(&handle, start, goal, 0, 2000, &geometry, &mut route)
@@ -3189,7 +3658,11 @@ mod tests {
             .iter()
             .any(|p| (p.point.x - 0.05).abs() < 1e-12 && (p.point.y - 0.05).abs() < 1e-12));
         let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-        assert_eq!(checker.check_poses(poses).valid, 1);
+        assert!(poses.iter().all(|p| checker.stance_allowed(p.point)));
+        assert!(poses.windows(2).all(|w| {
+            checker.segment_allowed(w[0].point, w[1].point)
+                && checker.step_and_slope_allowed(w[0].point, w[1].point)
+        }));
         unsafe { lt_mls_free_pose_buffer(&mut route) };
         assert_eq!(
             unsafe {
@@ -3327,8 +3800,10 @@ mod tests {
                 a: 0,
                 b: 1,
                 cost: 1.0,
-                corridor: vec![SurfaceCell::new(1, 0, 0)],
+                corridor_offset: 0,
+                corridor_len: 1,
             }],
+            corridor_pool: vec![SurfaceCell::new(1, 0, 0)],
         };
         let route = graph_route_limited(
             &graph,
@@ -3361,8 +3836,10 @@ mod tests {
                 a: 0,
                 b: 1,
                 cost: 1.0,
-                corridor: vec![SurfaceCell::new(1, 0, 2)],
+                corridor_offset: 0,
+                corridor_len: 1,
             }],
+            corridor_pool: vec![SurfaceCell::new(1, 0, 2)],
         };
         assert!(graph_route_limited_avoiding_with_config(
             &graph,
@@ -3396,8 +3873,10 @@ mod tests {
                 a: 0,
                 b: 1,
                 cost: 1.0,
-                corridor: vec![SurfaceCell::new(1, 0, 2)],
+                corridor_offset: 0,
+                corridor_len: 1,
             }],
+            corridor_pool: vec![SurfaceCell::new(1, 0, 2)],
         };
         let config = GraphConfig {
             max_step_cells: 2,
@@ -3452,20 +3931,29 @@ mod tests {
                     a: 0,
                     b: 1,
                     cost: 1.0,
-                    corridor: vec![SurfaceCell::new(1, 0, 0)],
+                    corridor_offset: 0,
+                    corridor_len: 1,
                 },
                 Edge {
                     a: 0,
                     b: 2,
                     cost: 2.0,
-                    corridor: vec![SurfaceCell::new(0, 1, 0), SurfaceCell::new(1, 1, 0)],
+                    corridor_offset: 1,
+                    corridor_len: 2,
                 },
                 Edge {
                     a: 2,
                     b: 1,
                     cost: 2.0,
-                    corridor: vec![SurfaceCell::new(2, 1, 0)],
+                    corridor_offset: 3,
+                    corridor_len: 1,
                 },
+            ],
+            corridor_pool: vec![
+                SurfaceCell::new(1, 0, 0),
+                SurfaceCell::new(0, 1, 0),
+                SurfaceCell::new(1, 1, 0),
+                SurfaceCell::new(2, 1, 0),
             ],
         };
         let route = graph_route_limited_avoiding_with_config(
@@ -3484,108 +3972,89 @@ mod tests {
     }
 
     #[test]
-    fn route_check_reports_first_failure() {
-        let mut occupied = (0..4)
-            .map(|x| SurfaceCell::new(x, 0, 0))
-            .collect::<Vec<_>>();
-        occupied.push(SurfaceCell::new(2, 0, 1));
-        let state = PlannerState::new(
-            occupied,
+    fn zero_support_height_and_start_nogo_rejection() {
+        let cells: Vec<_> = (0..6).map(|x| SurfaceCell::new(x, 0, 0)).collect();
+        let state = PlannerState::from_graph(
+            cells.clone(),
             Vec::new(),
-            SurfaceConfig {
-                clearance_cells: 0,
-                ..SurfaceConfig::default()
-            },
+            build_graph(&cells, GraphConfig::default()),
             GraphConfig::default(),
         );
-        let route = (0..4)
-            .map(|x| SurfaceCell::new(x, 0, 0))
-            .collect::<Vec<_>>();
-        let config = LtMlsRouteCheckConfig {
-            body_radius_cells: 1,
-            body_height_cells: 1,
-            max_step_cells: 1,
-            max_slope: 1.0,
-            ..LtMlsRouteCheckConfig::default()
+        let handle = LtMlsArtifactHandle { state, revision: 1 };
+        let start = LtMlsPose {
+            point: LtMlsPoint {
+                x: 0.1,
+                y: 0.1,
+                z: 0.2,
+            },
+            ..LtMlsPose::default()
         };
-        let result = check_route(&state, &route, config);
-        assert_eq!(result.valid, 0);
-        assert_eq!(result.failure_kind, ROUTE_OCCUPIED);
-        assert_eq!(result.failed_segment, 1);
-
-        let result = check_route(
-            &state,
-            &route,
-            LtMlsRouteCheckConfig {
-                has_no_go: 1,
-                no_go: LtMlsRegion {
-                    min_x: 1,
-                    max_x: 1,
-                    min_y: 0,
-                    max_y: 0,
-                    min_z: 0,
-                    max_z: 0,
+        let goal = LtMlsPose {
+            point: LtMlsPoint {
+                x: 0.9,
+                y: 0.1,
+                z: 0.2,
+            },
+            ..LtMlsPose::default()
+        };
+        let mut geometry = LtMlsGeometry {
+            config: LtMlsMetricConfig {
+                resolution: 0.2,
+                robot_radius: 0.15,
+                below: 0.1,
+                above: 0.2,
+                support_height: 0.0,
+                ground_support: 1,
+                min: LtMlsPoint {
+                    x: -1.0,
+                    y: -1.0,
+                    z: -1.0,
                 },
-                ..LtMlsRouteCheckConfig::default()
+                max: LtMlsPoint {
+                    x: 2.0,
+                    y: 2.0,
+                    z: 2.0,
+                },
+                ..LtMlsMetricConfig::default()
             },
+            regions: std::ptr::null(),
+            regions_len: 0,
+            preblocked: std::ptr::null(),
+            preblocked_len: 0,
+            cancel: None,
+            context: std::ptr::null_mut(),
+        };
+        let mut route = LtMlsPoseBuffer::default();
+        assert_eq!(
+            unsafe {
+                lt_mls_artifact_query_metric(&handle, start, goal, 2, 200, &geometry, &mut route)
+            },
+            0
         );
-        assert_eq!(result.failure_kind, ROUTE_NO_GO);
-        assert_eq!(result.failed_segment, 0);
-    }
+        unsafe { lt_mls_free_pose_buffer(&mut route) };
 
-    #[test]
-    fn route_check_rejects_missing_surface_during_sweep() {
-        let state = PlannerState::from_surface(
-            vec![SurfaceCell::new(0, 0, 0), SurfaceCell::new(2, 0, 0)],
-            Vec::new(),
-            GraphConfig::default(),
-        );
-        let result = check_route(
-            &state,
-            &[SurfaceCell::new(0, 0, 0), SurfaceCell::new(2, 0, 0)],
-            LtMlsRouteCheckConfig {
-                max_step_cells: 1,
-                max_slope: 1.0,
-                ..LtMlsRouteCheckConfig::default()
+        let nogo = [LtMlsMetricRegion {
+            min: LtMlsPoint {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
             },
-        );
-        assert_eq!(result.valid, 0);
-        assert_eq!(result.failure_kind, ROUTE_SWEEP);
-        assert_eq!(result.failed_segment, 0);
-        assert_eq!(result.failed_cell.x, 1);
-    }
-
-    #[test]
-    fn route_check_applies_body_test_to_swept_cells() {
-        let state = PlannerState::new(
-            vec![
-                SurfaceCell::new(0, 0, 0),
-                SurfaceCell::new(1, 0, 0),
-                SurfaceCell::new(2, 0, 0),
-                SurfaceCell::new(1, 1, 1),
-            ],
-            Vec::new(),
-            SurfaceConfig {
-                clearance_cells: 0,
-                ..SurfaceConfig::default()
+            max: LtMlsPoint {
+                x: 0.2,
+                y: 0.2,
+                z: 0.5,
             },
-            GraphConfig::default(),
-        );
-        let result = check_route(
-            &state,
-            &[SurfaceCell::new(0, 0, 0), SurfaceCell::new(2, 0, 0)],
-            LtMlsRouteCheckConfig {
-                body_radius_cells: 1,
-                body_height_cells: 1,
-                max_step_cells: 1,
-                max_slope: 1.0,
-                ..LtMlsRouteCheckConfig::default()
+        }];
+        geometry.regions = nogo.as_ptr();
+        geometry.regions_len = nogo.len() as u64;
+        assert_eq!(
+            unsafe {
+                lt_mls_artifact_query_metric(&handle, start, goal, 4, 200, &geometry, &mut route)
             },
+            4
         );
-        assert_eq!(result.valid, 0);
-        assert_eq!(result.failure_kind, ROUTE_OCCUPIED);
-        assert_eq!(result.failed_segment, 0);
-        assert_eq!(result.failed_cell.x, 1);
+        assert_eq!(route.failure_stage, LT_MLS_QUERY_START_ATTACH);
+        unsafe { lt_mls_free_pose_buffer(&mut route) };
     }
 
     #[test]
@@ -3603,8 +4072,22 @@ mod tests {
             ..GraphConfig::default()
         };
         let links = adjacency::build_adjacency(&cells, graph_config);
-        assert!(links[0].iter().all(|(index, _)| *index != 1));
-        assert!(links[0].iter().any(|(index, _)| *index == 2));
+        assert!(links.neighbors(0).iter().all(|(index, _)| *index != 1));
+        assert!(links.neighbors(0).iter().any(|(index, _)| *index == 2));
+    }
+
+    #[test]
+    fn graph_longer_hop_does_not_jump_a_wall_or_gap() {
+        let cells = [SurfaceCell::new(0, 0, 0), SurfaceCell::new(2, 0, 0)];
+        let graph_config = GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 1,
+            horizontal_hop_cells: 2,
+            ..GraphConfig::default()
+        };
+        let links = adjacency::build_adjacency(&cells, graph_config);
+        assert!(links.neighbors(0).is_empty());
+        assert!(links.neighbors(1).is_empty());
     }
 
     #[test]
@@ -3716,7 +4199,7 @@ mod tests {
         );
         assert_eq!(graph.nodes.len(), 2);
         assert_eq!(graph.edges.len(), 1);
-        assert!(graph.edges[0].corridor.len() >= 2);
+        assert!(graph.edges[0].corridor_len >= 2);
     }
 
     #[test]
@@ -3732,7 +4215,7 @@ mod tests {
         );
         assert!(graph.nodes.len() >= 3);
         assert!(!graph.edges.is_empty());
-        assert!(graph.edges.iter().any(|edge| edge.corridor.len() > 2));
+        assert!(graph.edges.iter().any(|edge| edge.corridor_len > 2));
     }
 
     #[test]
@@ -4059,7 +4542,7 @@ mod tests {
             );
             state.update_region(RegionBounds::new(12, 12, 2, 2, z, z), &[], &[]).unwrap();
             let full =
-                extract_surfaces_with_free(state.occupied(), state.known_free(), surface_config);
+                extract_surfaces(state.occupied(), surface_config);
             assert_eq!(
                 state.artifact().surface,
                 full,
@@ -4094,7 +4577,7 @@ mod tests {
                 &[],
             ).unwrap();
             let full =
-                extract_surfaces_with_free(state.occupied(), state.known_free(), surface_config);
+                extract_surfaces(state.occupied(), surface_config);
             assert_eq!(state.artifact().surface, full);
         }
     }
@@ -4123,7 +4606,7 @@ mod tests {
             assert_eq!(state.known_free(), free.as_slice());
             assert_eq!(state.occupied().contains(&hole), occupied.contains(&hole));
             let full =
-                extract_surfaces_with_free(state.occupied(), state.known_free(), surface_config);
+                extract_surfaces(state.occupied(), surface_config);
             assert_eq!(state.artifact().surface, full);
         }
     }
@@ -4161,5 +4644,503 @@ mod tests {
                 assert_eq!(node.id, id);
             }
         }
+    }
+
+    #[test]
+    fn ffi_create_from_pcd_bounds_and_ground_query() {
+        let mut pcd = String::from(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
+        );
+        for ix in 0..10 {
+            for iy in 0..6 {
+                pcd.push_str(&format!(
+                    "{:.2} {:.2} 0.05\n",
+                    ix as f64 * 0.2 + 0.1,
+                    iy as f64 * 0.2 + 0.1
+                ));
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "lingtu_mls_ffi_test_{}.pcd",
+            std::process::id()
+        ));
+        std::fs::write(&path, pcd.as_bytes()).unwrap();
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let surface_cfg = LtMlsConfig {
+            clearance_cells: 3,
+            closing_passes: 0,
+            closing_radius_cells: 0.0,
+        };
+        let graph_cfg = LtMlsGraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 2,
+            wall_clearance_cells: 0,
+            wall_buffer_cells: 0,
+            wall_buffer_weight: 0.0,
+            step_penalty_weight: 0.0,
+            max_slope: 0.57735,
+            max_step_cells: 2,
+            horizontal_hop_cells: 2,
+        };
+        let mut handle: *mut LtMlsArtifactHandle = std::ptr::null_mut();
+        let status = unsafe {
+            lt_mls_artifact_create_from_pcd(
+                c_path.as_ptr(),
+                0.20,
+                &surface_cfg,
+                &graph_cfg,
+                7,
+                &mut handle,
+            )
+        };
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(status, 0);
+        assert!(!handle.is_null());
+
+        let mut bounds = LtMlsMetricRegion::default();
+        assert_eq!(unsafe { lt_mls_artifact_bounds(handle, &mut bounds) }, 1);
+        assert!((bounds.min.x - 0.1).abs() < 1e-6);
+        assert!((bounds.max.x - 1.9).abs() < 1e-6);
+
+        let gcfg = LtMlsGroundConfig {
+            robot_radius: 0.15,
+            ..LtMlsGroundConfig::default()
+        };
+        let start = LtMlsPose {
+            point: LtMlsPoint {
+                x: 0.1,
+                y: 0.5,
+                z: 0.00,
+            },
+            yaw: 0.0,
+            has_yaw: 0,
+        };
+        let goal = LtMlsPose {
+            point: LtMlsPoint {
+                x: 1.9,
+                y: 0.5,
+                z: 0.00,
+            },
+            yaw: 1.5,
+            has_yaw: 1,
+        };
+        let mut out = LtMlsPoseBuffer::default();
+        let qstatus = unsafe {
+            lt_mls_artifact_query_ground(
+                handle,
+                start,
+                goal,
+                &gcfg,
+                std::ptr::null(),
+                0,
+                None,
+                std::ptr::null_mut(),
+                &mut out,
+            )
+        };
+        assert_eq!(qstatus, 0);
+        assert_eq!(out.len, 2);
+        let poses = unsafe { std::slice::from_raw_parts(out.ptr, out.len as usize) };
+        assert!((poses[0].point.z - 0.00).abs() < 1e-6);
+        assert!((poses[1].point.z - 0.00).abs() < 1e-6);
+        assert_eq!(poses[1].has_yaw, 1);
+
+        // Dynamic blocked region forces a detour via the exact same FFI call.
+        let blocked = [LtMlsMetricRegion {
+            min: LtMlsPoint {
+                x: 0.8,
+                y: 0.3,
+                z: 0.0,
+            },
+            max: LtMlsPoint {
+                x: 1.2,
+                y: 0.7,
+                z: 1.0,
+            },
+        }];
+        let qstatus2 = unsafe {
+            lt_mls_artifact_query_ground(
+                handle,
+                start,
+                goal,
+                &gcfg,
+                blocked.as_ptr(),
+                blocked.len() as u64,
+                None,
+                std::ptr::null_mut(),
+                &mut out,
+            )
+        };
+        assert_eq!(qstatus2, 0);
+        assert!(out.len > 2);
+
+        unsafe {
+            lt_mls_free_pose_buffer(&mut out);
+            lt_mls_artifact_free(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_cache_save_load_and_column_grid_occupied_lookup() {
+        assert_eq!(lt_mls_abi_version(), 13);
+        let occupied = (0..8)
+            .flat_map(|x| (0..6).map(move |y| SurfaceCell::new(x, y, 0)))
+            .chain([SurfaceCell::new(3, 3, 5), SurfaceCell::new(3, 3, 10)])
+            .collect();
+        let state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 3,
+                ..SurfaceConfig::default()
+            },
+            GraphConfig {
+                node_spacing_cells: 2,
+                max_link_cells: 2,
+                wall_clearance_cells: 1,
+                ..GraphConfig::default()
+            },
+        );
+        let handle = LtMlsArtifactHandle { state, revision: 9 };
+
+        // ColumnGrid lookup in lt_mls_artifact_occupied.
+        unsafe {
+            assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 5, 5), 1);
+            assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 4, 6), 1);
+            assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 6, 9), 0);
+            assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 9, 10), 1);
+            assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 6, 4), 0);
+            assert_eq!(lt_mls_artifact_occupied(&handle, 99, 99, -10, 10), 0);
+        }
+
+        let cache_path = std::env::temp_dir().join(format!(
+            "lingtu_mls_ffi_cache_{}.bin",
+            std::process::id()
+        ));
+        let c_path = std::ffi::CString::new(cache_path.to_str().unwrap()).unwrap();
+        let map_id = std::ffi::CString::new("campus_f1").unwrap();
+        let frame_id = std::ffi::CString::new("map").unwrap();
+        let profile = [0.20_f64, 0.25, 0.45];
+        let meta = LtMlsCacheMeta {
+            map_id: map_id.as_ptr(),
+            content_epoch: 11,
+            frame_id: frame_id.as_ptr(),
+            source_file_size: 4096,
+            source_mtime_ns: 123456789,
+            profile: profile.as_ptr(),
+            profile_len: profile.len() as u64,
+        };
+        assert_eq!(
+            unsafe { lt_mls_artifact_save_file(&handle, c_path.as_ptr(), &meta) },
+            0
+        );
+
+        let mut loaded: *mut LtMlsArtifactHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { lt_mls_artifact_load_file(c_path.as_ptr(), &meta, &mut loaded) },
+            0
+        );
+        assert!(!loaded.is_null());
+        unsafe {
+            assert_eq!(lt_mls_artifact_occupied(loaded, 3, 3, 5, 5), 1);
+            assert_eq!(lt_mls_artifact_occupied(loaded, 3, 3, 6, 9), 0);
+            lt_mls_artifact_free(loaded);
+        }
+
+        // Mismatch returns 1 and leaves out null.
+        let mut wrong_meta = meta;
+        wrong_meta.content_epoch = 12;
+        loaded = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { lt_mls_artifact_load_file(c_path.as_ptr(), &wrong_meta, &mut loaded) },
+            1
+        );
+        assert!(loaded.is_null());
+
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[test]
+    fn metric_query_accepts_exact_f64_min_bound_at_point_nine() {
+        let occupied: Vec<_> = (9..=20)
+            .flat_map(|x| (-2..=2).map(move |y| SurfaceCell::new(x, y, 0)))
+            .collect();
+        let state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 5,
+                ..SurfaceConfig::default()
+            },
+            GraphConfig::default(),
+        );
+        let handle = LtMlsArtifactHandle { state, revision: 1 };
+        let start = LtMlsPose {
+            point: LtMlsPoint {
+                x: 0.90,
+                y: 0.05,
+                z: 0.45,
+            },
+            ..LtMlsPose::default()
+        };
+        let goal = LtMlsPose {
+            point: LtMlsPoint {
+                x: 1.90,
+                y: 0.05,
+                z: 0.45,
+            },
+            ..LtMlsPose::default()
+        };
+        let geometry = LtMlsGeometry {
+            config: LtMlsMetricConfig {
+                resolution: 0.10,
+                robot_radius: 0.05,
+                below: 0.05,
+                above: 0.30,
+                support_height: 0.35,
+                support_tolerance: 0.05,
+                max_step: 0.30,
+                ground_support: 1,
+                actual_start: 1,
+                start,
+                min: LtMlsPoint {
+                    x: 0.90,
+                    y: -0.20,
+                    z: 0.0,
+                },
+                max: LtMlsPoint {
+                    x: 2.10,
+                    y: 0.30,
+                    z: 2.0,
+                },
+                ..LtMlsMetricConfig::default()
+            },
+            regions: std::ptr::null(),
+            regions_len: 0,
+            preblocked: std::ptr::null(),
+            preblocked_len: 0,
+            cancel: None,
+            context: std::ptr::null_mut(),
+        };
+        let mut route = LtMlsPoseBuffer::default();
+        let status = unsafe {
+            lt_mls_artifact_query_metric(&handle, start, goal, 0, 5000, &geometry, &mut route)
+        };
+        assert_eq!(status, 0);
+        let poses = unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
+        assert_eq!(poses.first().unwrap().point.x, 0.90);
+        assert_eq!(poses.last().unwrap().point.x, 1.90);
+        unsafe { lt_mls_free_pose_buffer(&mut route) };
+    }
+
+    #[test]
+    fn ffi_project_slice_matches_cell_by_cell_and_o1_geometry_queries() {
+        let mut occupied = Vec::new();
+        for x in -8..=8 {
+            for y in -6..=6 {
+                // Leave a 1-cell hole at (0, 0) on lower floor (repaired by closing)
+                // and a large unsupported hole in (-6..=-4, -4..=-2).
+                let big_hole = (-6..=-4).contains(&x) && (-4..=-2).contains(&y);
+                let small_hole = x == 0 && y == 0;
+                if !big_hole && !small_hole {
+                    occupied.push(SurfaceCell::new(x, y, -1));
+                }
+                occupied.push(SurfaceCell::new(x, y, 10));
+            }
+        }
+        // Wall at x = 4, y = -2..=2, z = 0..=2 and overhead block at (-2, 2, 1).
+        for y in -2..=2 {
+            for z in 0..=2 {
+                occupied.push(SurfaceCell::new(4, y, z));
+            }
+        }
+        occupied.push(SurfaceCell::new(-2, 2, 1));
+
+        let state = PlannerState::new(
+            occupied.clone(),
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 3,
+                closing_passes: 1,
+                closing_radius_cells: 1.0,
+            },
+            GraphConfig::default(),
+        );
+        let handle = LtMlsArtifactHandle { state, revision: 1 };
+
+        // Verify O(1) below, occupied_below, region_occupied, and height against brute force.
+        for x in -8..=8 {
+            for y in -6..=6 {
+                let mut got_occ_below = 0i32;
+                let st = unsafe { lt_mls_artifact_occupied_below(&handle, x, y, 5, &mut got_occ_below) };
+                let exp_occ_below = occupied
+                    .iter()
+                    .filter(|c| c.x == x && c.y == y && c.z < 5)
+                    .map(|c| c.z)
+                    .max();
+                assert_eq!(st, i32::from(exp_occ_below.is_some()));
+                if let Some(v) = exp_occ_below {
+                    assert_eq!(got_occ_below, v);
+                }
+            }
+        }
+        unsafe {
+            assert_eq!(
+                lt_mls_artifact_region_occupied(
+                    &handle,
+                    LtMlsRegion {
+                        min_x: 4,
+                        max_x: 4,
+                        min_y: 0,
+                        max_y: 0,
+                        min_z: 1,
+                        max_z: 2
+                    }
+                ),
+                1
+            );
+            assert_eq!(
+                lt_mls_artifact_region_occupied(
+                    &handle,
+                    LtMlsRegion {
+                        min_x: -6,
+                        max_x: -5,
+                        min_y: -4,
+                        max_y: -3,
+                        min_z: -1,
+                        max_z: 5
+                    }
+                ),
+                0
+            );
+        }
+
+        let res = 0.20_f64;
+        let rows = 13i32;
+        let cols = 17i32;
+        for &(ground_support, body_collision, ref_z_cell, low_z, high_z) in &[
+            (1u8, 1u8, 0i32, 0i32, 2i32),
+            (1u8, 0u8, 0i32, 0i32, 2i32),
+            (0u8, 1u8, 0i32, 1i32, 2i32), // ref_z_cell outside [low_z, high_z]
+            (0u8, 0u8, 1i32, 0i32, 2i32),
+        ] {
+            let cfg = LtMlsSliceConfig {
+                min_x: -8,
+                min_y: -6,
+                ref_z_cell,
+                low_z,
+                high_z,
+                rows,
+                cols,
+                resolution: res,
+                robot_radius: 0.25,
+                expected_ground: 0.0,
+                support_tolerance: 0.20,
+                ground_support,
+                body_collision,
+            };
+            let mut batched = vec![99u8; (rows * cols) as usize];
+            let status = unsafe {
+                lt_mls_artifact_project_slice(
+                    &handle,
+                    &cfg,
+                    None,
+                    std::ptr::null_mut(),
+                    batched.as_mut_ptr(),
+                    batched.len() as u64,
+                )
+            };
+            assert_eq!(status, 0);
+
+            // Reference cell-by-cell projection via lt_mls_artifact_occupied + lt_mls_artifact_height.
+            let radius_cells = ((cfg.robot_radius / res - 1e-9).ceil() as i32).max(0);
+            let radius_sq = cfg.robot_radius * cfg.robot_radius;
+            let mut expected = vec![0u8; (rows * cols) as usize];
+            for row in 0..rows {
+                for col in 0..cols {
+                    let x = cfg.min_x + col;
+                    let y = cfg.min_y + row;
+                    let mut h = 0.0;
+                    let supported = ground_support == 0
+                        || unsafe {
+                            lt_mls_artifact_height(
+                                &handle,
+                                x,
+                                y,
+                                cfg.expected_ground,
+                                cfg.support_tolerance,
+                                res,
+                                &mut h,
+                            )
+                        } == 1;
+                    let mut blocked =
+                        unsafe { lt_mls_artifact_occupied(&handle, x, y, ref_z_cell, ref_z_cell) }
+                            != 0;
+                    if !blocked && body_collision != 0 {
+                        'outer: for dx in -radius_cells..=radius_cells {
+                            for dy in -radius_cells..=radius_cells {
+                                if (dx as f64 * res).powi(2) + (dy as f64 * res).powi(2)
+                                    > radius_sq + 1e-9
+                                {
+                                    continue;
+                                }
+                                for gz in low_z..=high_z {
+                                    if unsafe {
+                                        lt_mls_artifact_occupied(&handle, x + dx, y + dy, gz, gz)
+                                    } != 0
+                                    {
+                                        blocked = true;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    expected[(row * cols + col) as usize] = if !blocked && supported {
+                        1
+                    } else if blocked {
+                        2
+                    } else {
+                        0
+                    };
+                }
+            }
+            assert_eq!(
+                batched, expected,
+                "slice parity mismatch gs={ground_support} bc={body_collision} ref={ref_z_cell}"
+            );
+        }
+
+        // Cancellation returns 3 cleanly.
+        unsafe extern "C" fn always_cancel(_: *mut std::ffi::c_void) -> i32 {
+            1
+        }
+        let cfg = LtMlsSliceConfig {
+            min_x: -8,
+            min_y: -6,
+            ref_z_cell: 0,
+            low_z: 0,
+            high_z: 2,
+            rows,
+            cols,
+            resolution: res,
+            robot_radius: 0.25,
+            expected_ground: 0.0,
+            support_tolerance: 0.20,
+            ground_support: 1,
+            body_collision: 1,
+        };
+        let mut buf = vec![0u8; (rows * cols) as usize];
+        let cancelled = unsafe {
+            lt_mls_artifact_project_slice(
+                &handle,
+                &cfg,
+                Some(always_cancel),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u64,
+            )
+        };
+        assert_eq!(cancelled, 3);
     }
 }

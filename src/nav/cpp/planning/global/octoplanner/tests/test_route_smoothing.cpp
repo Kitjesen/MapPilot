@@ -207,6 +207,26 @@ int main() try {
   const auto edge_result=smoothRoute(edge_route,flat_clear,edge_ground);
   require(edge_result.size()>2 && length(edge_result)>std::hypot(2.,1.)+.05,
           "start shortcut crossed the missing ground");
+  const std::vector<PointPose> stair_turn{
+      {0,0,.35},{1,0,.55},{2,0,.75},{2,1,.95},{2,2,1.15}};
+  const BodyHeight stair_turn_ground=[](const auto &p) -> std::optional<double> {
+    if (p.x<.7 && p.y>.7) return std::nullopt;
+    return .35 + .2*(p.x + p.y);
+  };
+  const auto stair_turn_result=smoothRoute(stair_turn,flat_clear,stair_turn_ground);
+  check(stair_turn,stair_turn_result,flat_clear);
+  require(length(stair_turn_result)<length(stair_turn)-.2,
+          "3D sloped stair turn did not shorten laterally");
+
+  const std::vector<PointPose> low_planter{{0,0,.35},{0,1,.35},{2,1,.35},{2,0,.35}};
+  const BodyHeight planter_ground=[](const auto &p) -> std::optional<double> {
+    return (p.x>.6 && p.x<1.4 && p.y<.4) ? std::optional<double>(.65) : std::optional<double>(.35);
+  };
+  const auto planter_result=smoothRoute(low_planter,flat_clear,planter_ground);
+  check(low_planter,planter_result,flat_clear);
+  require(length(planter_result)>2.15,
+          "flat route shortcut climbed over a raised obstacle");
+
   const EdgeCheck denied=[](const auto &,const auto &){return false;};
   require(smoothRoute(stairs,denied,tread).empty(),"invalid original edge survived");
   int calls=0;

@@ -105,24 +105,6 @@ typedef struct LtMlsUpdateReport {
   uint8_t graph_rebuilt_globally;
 } LtMlsUpdateReport;
 
-typedef struct LtMlsRouteCheckConfig {
-  int32_t body_radius_cells;
-  int32_t body_height_cells;
-  int32_t max_step_cells;
-  float max_slope;
-  uint8_t has_no_go;
-  LtMlsRegion no_go;
-} LtMlsRouteCheckConfig;
-
-typedef struct LtMlsRouteCheckResult {
-  uint8_t valid;
-  uint32_t failure_kind;
-  int32_t failed_segment;
-  LtMlsCell failed_cell;
-} LtMlsRouteCheckResult;
-
-enum { LT_MLS_ROUTE_OCCUPIED = 3, LT_MLS_ROUTE_NO_GO = 6, LT_MLS_ROUTE_CANCELLED = 11 };
-
 typedef struct LtMlsPoint {
   double x;
   double y;
@@ -197,11 +179,53 @@ typedef struct LtMlsGeometry {
   void* context;
 } LtMlsGeometry;
 
+typedef struct LtMlsGroundConfig {
+  double resolution;
+  double robot_radius;
+  double body_height;
+  double max_step;
+  double max_slope;
+  // Vertical tolerance for snapping start/goal to a floor surface. Zero uses max(max_step, resolution).
+  double z_tolerance;
+  int32_t max_snap_cells;
+  int32_t max_iterations;
+  // Nonzero runs built-in ground-hugging string-pulling smoothing.
+  uint8_t smooth;
+} LtMlsGroundConfig;
+
+typedef struct LtMlsSliceConfig {
+  int32_t min_x;
+  int32_t min_y;
+  int32_t ref_z_cell;
+  int32_t low_z;
+  int32_t high_z;
+  int32_t rows;
+  int32_t cols;
+  double resolution;
+  double robot_radius;
+  double expected_ground;
+  double support_tolerance;
+  uint8_t ground_support;
+  uint8_t body_collision;
+} LtMlsSliceConfig;
+
 typedef struct LtMlsBuffer {
   LtMlsCell* ptr;
   uint64_t len;
   uint64_t cap;
 } LtMlsBuffer;
+
+typedef struct LtMlsCacheMeta {
+  const char* map_id;
+  int64_t content_epoch;
+  const char* frame_id;
+  uint64_t source_file_size;
+  int64_t source_mtime_ns;
+  const double* profile;
+  uint64_t profile_len;
+} LtMlsCacheMeta;
+
+#define LT_MLS_ABI_VERSION 13U
 
 uint32_t lt_mls_abi_version(void);
 
@@ -235,6 +259,36 @@ int32_t lt_mls_artifact_create(
     const LtMlsGraphConfig* graph_config,
     uint64_t revision,
     LtMlsArtifact** out);
+
+// Build an artifact directly from a map.pcd file (ascii, binary, or binary_compressed).
+// Returns 0 on success, -5 on PCD read/parse failure.
+int32_t lt_mls_artifact_create_from_pcd(
+    const char* pcd_path,
+    double resolution,
+    const LtMlsConfig* surface_config,
+    const LtMlsGraphConfig* graph_config,
+    uint64_t revision,
+    LtMlsArtifact** out);
+
+// Save a prepared artifact and its cache metadata key atomically to `path`.
+// Returns 0 on success, negative on ABI/I/O error.
+int32_t lt_mls_artifact_save_file(
+    const LtMlsArtifact* handle,
+    const char* path,
+    const LtMlsCacheMeta* meta);
+
+// Load a prepared artifact from `path` if magic, format, endianness, ABI version,
+// and `expected_meta` match. Returns 0 on hit (`*out` populated), 1 on miss/mismatch/corrupt,
+// or negative on ABI error.
+int32_t lt_mls_artifact_load_file(
+    const char* path,
+    const LtMlsCacheMeta* expected_meta,
+    LtMlsArtifact** out);
+
+// Returns 1 when PCD metric bounds are present, 0 when unavailable, < 0 on ABI error.
+int32_t lt_mls_artifact_bounds(
+    const LtMlsArtifact* handle,
+    LtMlsMetricRegion* out_bounds);
 
 int32_t lt_mls_artifact_create_from_surface(
     const LtMlsCell* observed,
@@ -319,6 +373,16 @@ int32_t lt_mls_artifact_height(
     double resolution,
     double* result);
 
+// Batched 2D planning slice projection (0 = unsupported, 1 = allowed, 2 = blocked).
+// Returns 0 on success, 3 on cancelled, negative on ABI/state error.
+int32_t lt_mls_artifact_project_slice(
+    const LtMlsArtifact* handle,
+    const LtMlsSliceConfig* config,
+    LtMlsCancelCheck cancel,
+    void* context,
+    uint8_t* out_cells,
+    uint64_t out_cells_len);
+
 int32_t lt_mls_artifact_graph(
     const LtMlsArtifact* handle,
     LtMlsGraphOutput* output);
@@ -373,34 +437,26 @@ int32_t lt_mls_artifact_query_checked(
     void* context,
     LtMlsBuffer* route);
 
-int32_t lt_mls_artifact_check_route(
-    const LtMlsArtifact* handle,
-    const LtMlsCell* route,
-    uint64_t route_len,
-    const LtMlsRouteCheckConfig* config,
-    LtMlsRouteCheckResult* result);
-
-// Metric PointPose route validation. Failure kinds reuse the cell checker;
-// 10 denotes outside map bounds. The handle must own raw occupied evidence.
-int32_t lt_mls_artifact_check_metric_route(
-    const LtMlsArtifact* handle,
-    const LtMlsPoint* route,
-    uint64_t route_len,
-    const LtMlsMetricConfig* config,
-    const LtMlsMetricRegion* regions,
-    uint64_t regions_len,
-    LtMlsRouteCheckResult* result);
-
-int32_t lt_mls_artifact_check_metric_poses(
-    const LtMlsArtifact* handle, const LtMlsPose* route, uint64_t route_len,
-    const LtMlsGeometry* geometry, LtMlsRouteCheckResult* result);
-
 // Same query statuses as query_checked, plus 4 when the start and 5 when the
 // goal has no admissible surface within the snap radius. Geometry runs in Rust.
 int32_t lt_mls_artifact_query_metric(
     const LtMlsArtifact* handle, LtMlsPose start, LtMlsPose goal,
     int32_t max_snap_cells, int32_t max_iterations,
     const LtMlsGeometry* geometry, LtMlsPoseBuffer* route);
+
+// Ground-hugging query outputting exact floor-top ground_z (zero support_height lift).
+// blocked_regions unifies static/dynamic no_go boxes and temporary NavFsm blockages.
+// Same return status codes as lt_mls_artifact_query_metric.
+int32_t lt_mls_artifact_query_ground(
+    const LtMlsArtifact* handle,
+    LtMlsPose start,
+    LtMlsPose goal,
+    const LtMlsGroundConfig* config,
+    const LtMlsMetricRegion* blocked_regions,
+    uint64_t blocked_regions_len,
+    LtMlsCancelCheck cancel,
+    void* context,
+    LtMlsPoseBuffer* route);
 void lt_mls_free_pose_buffer(LtMlsPoseBuffer* route);
 
 // Replaces occupied/free source evidence. Returns -2 for handles created from

@@ -30,6 +30,7 @@ class SemanticViewQuery {
   bool start(SemanticViewContext context);
   std::optional<semantic::ViewResult> poll();
   void cancel();
+  void setMapPath(std::string map_path);
   bool busy() const { return future_.valid(); }
 
  private:
@@ -37,7 +38,7 @@ class SemanticViewQuery {
   std::shared_ptr<ActiveOctomapGate> gate_;
   std::string map_path_;
   plan::GlobalPlannerOptions options_;
-  octoplanner3d::runtime::PlannerSession session_;
+  std::unique_ptr<octoplanner3d::runtime::PlannerSession> session_;
   std::atomic_bool cancelled_{false};
   std::future<semantic::ViewResult> future_;
 };

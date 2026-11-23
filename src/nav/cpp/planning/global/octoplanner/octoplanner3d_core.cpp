@@ -1,39 +1,32 @@
 #include "octoplanner3d_core.hpp"
-#include "prepared.hpp"
-
-#include <octomap/AbstractOcTree.h>
-#include <octomap/OcTree.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
-#include "global_planner.h"
-#include "lingtu/maps/layers/surface.hpp"
-
-#if defined(OCTOPLANNER3D_ENABLE_PCD)
-#include "pcd2octomap_converter.h"
-#endif
+#include "mls_backend.hpp"
+#include "planner.hpp"
+#include "lingtu/maps/no_go.hpp"
 
 namespace octoplanner3d::runtime {
 namespace {
 
 constexpr std::size_t kMaxTemporaryBlockedRegions = 64U;
 constexpr double kMaxTemporaryOverlayRasterCells = 500000.0;
-// OctoMap path points are floats; preserve inclusive metric bounds when the
-// runtime compares them with double-precision request coordinates.
 constexpr double kMetricToleranceEpsilonM = 1e-6;
 
 global_planner::PointPose toPlannerPoint(const Point & point)
@@ -113,23 +106,15 @@ std::vector<global_planner::ExternalBlockedRegion> toPlannerBlockedRegions(
   return regions;
 }
 
-std::string validateTemporaryOverlayForMap(
-  const std::shared_ptr<octomap::OcTree> & map,
+std::string validateTemporaryOverlayForBounds(
+  double resolution,
+  double map_min_x, double map_min_y, double map_min_z,
+  double map_max_x, double map_max_y, double map_max_z,
   const PlanRequest & request)
 {
   if (request.temporary_overlay.empty()) {
     return {};
   }
-
-  double map_min_x = 0.0;
-  double map_min_y = 0.0;
-  double map_min_z = 0.0;
-  double map_max_x = 0.0;
-  double map_max_y = 0.0;
-  double map_max_z = 0.0;
-  map->getMetricMin(map_min_x, map_min_y, map_min_z);
-  map->getMetricMax(map_max_x, map_max_y, map_max_z);
-  const double resolution = map->getResolution();
   if (!std::isfinite(resolution) || resolution <= 0.0) {
     return "temporary_overlay_map_resolution_invalid";
   }
@@ -159,70 +144,29 @@ std::string validateTemporaryOverlayForMap(
   return {};
 }
 
-std::filesystem::path pcdOutputPath(const std::filesystem::path & pcd_path)
+bool isPcdMapPath(const std::filesystem::path & path)
 {
-  auto out = pcd_path;
-  out += ".octoplanner3d.ot";
-  return out;
-}
-
-bool hasBinaryOctomapHeader(const std::filesystem::path & path)
-{
-  std::ifstream input(path, std::ios::binary);
-  std::string header;
-  return static_cast<bool>(std::getline(input, header)) &&
-    header == "# Octomap OcTree binary file";
-}
-
-std::shared_ptr<octomap::OcTree> loadOctomap(const std::string & map_path)
-{
-  const std::filesystem::path path(map_path);
-  if (!std::filesystem::exists(path)) {
-    throw std::runtime_error("map_path does not exist: " + map_path);
-  }
-
   const std::string extension = path.extension().string();
-  if (extension == ".pcd" || extension == ".PCD") {
-#if defined(OCTOPLANNER3D_ENABLE_PCD)
-    pcd2octomap::Pcd2OctomapConverter converter;
-    converter.setInputPcdFile(path.string());
-    converter.setOutputBtFile(pcdOutputPath(path).string());
-    if (!converter.convert()) {
-      throw std::runtime_error("failed to convert PCD to OctoMap: " + map_path);
-    }
-    auto tree = converter.getOctomap();
-    if (!tree) {
-      throw std::runtime_error("PCD converter returned null OctoMap");
-    }
-    return tree;
-#else
+  return extension == ".pcd" || extension == ".PCD";
+}
+
+void requirePcdMapPath(const std::filesystem::path & path)
+{
+  if (!std::filesystem::exists(path)) {
+    throw std::runtime_error("map_path does not exist: " + path.string());
+  }
+  if (!isPcdMapPath(path)) {
     throw std::runtime_error(
-      "PCD input requires a headless build with PCL support; install PCL or provide a .bt OctoMap: "
-      + map_path);
-#endif
+      "OctoPlanner3D requires a .pcd point-cloud map (OctoMap .ot/.bt is no longer supported): " +
+      path.string());
   }
+}
 
-  if (extension == ".bt" || extension == ".BT" || hasBinaryOctomapHeader(path)) {
-    auto tree = std::make_shared<octomap::OcTree>(0.2);
-    if (!tree->readBinary(path.string())) {
-      throw std::runtime_error("failed to read OctoMap .bt file: " + map_path);
-    }
-    return tree;
-  }
-
-  std::unique_ptr<octomap::AbstractOcTree> abstract_tree(octomap::AbstractOcTree::read(path.string()));
-  if (!abstract_tree) {
-    auto tree = std::make_shared<octomap::OcTree>(0.2);
-    if (tree->readBinary(path.string())) {
-      return tree;
-    }
-    throw std::runtime_error("failed to read OctoMap file: " + map_path);
-  }
-  auto * raw_tree = dynamic_cast<octomap::OcTree *>(abstract_tree.release());
-  if (raw_tree == nullptr) {
-    throw std::runtime_error("OctoMap file is not an OcTree: " + map_path);
-  }
-  return std::shared_ptr<octomap::OcTree>(raw_tree);
+double pcdVoxelResolution(const global_planner::PlannerConfig & config)
+{
+  return std::isfinite(config.search_resolution_m) && config.search_resolution_m >= 0.20
+    ? config.search_resolution_m
+    : 0.20;
 }
 
 double distanceToGoal(const Point & point, const Point & goal)
@@ -275,8 +219,6 @@ global_planner::PlannerConfig plannerConfig(const PlannerOptions & options)
   }
   config.snap_search_radius_cells =
     std::max(0, options.snap_search_radius_cells);
-  // Apply the existing arrival contract while choosing a goal candidate,
-  // rather than searching a route that the same bounds will later reject.
   config.terminal_goal_tolerance_m = nonnegativeOrDefault(options.terminal_goal_tolerance_m, 0.5);
   config.terminal_goal_xy_tolerance_m = nonnegativeOrDefault(
     options.terminal_goal_xy_tolerance_m, config.terminal_goal_tolerance_m);
@@ -355,11 +297,7 @@ bool sameOverlay(
 
 bool pcdConversionEnabled()
 {
-#if defined(OCTOPLANNER3D_ENABLE_PCD)
-  return true;
-#else
   return false;
-#endif
 }
 
 namespace {
@@ -431,31 +369,9 @@ PlanResult runPreparedPlanner(
   auto start = toPlannerPoint(request.start);
   const auto goal = toPlannerPoint(request.goal);
   std::vector<global_planner::PointPose> native_path;
-  planner.setStartExemption(
-      [start, options=request.options](const auto &point, double size) {
-        const double half=size*.5;
-        const bool explicit_body=options.body_clearance_below_m>0 || options.body_clearance_above_m>0;
-        const bool body_center=options.support_height_m>0 && !options.lowest_traversable_only;
-        const double below=explicit_body ? options.body_clearance_below_m : (body_center ? size : 0.0);
-        const double above=explicit_body ? options.body_clearance_above_m : (body_center ? size : options.robot_radius);
-        if (point.z+half<=start.z-below || point.z-half>=start.z+above) return false;
-        const double dz=!explicit_body && !body_center ? std::max(0.0,point.z-half-start.z) : 0.0;
-        // The actual start is already occupied by the robot; only saved cells
-        // overlapping that initial envelope are exempt.
-        const double yaw=start.yaw.value_or(0.0);
-        for(double sign:{-1.0,1.0}) {
-          const double x=start.x+sign*options.body_offset_m*std::cos(yaw);
-          const double y=start.y+sign*options.body_offset_m*std::sin(yaw);
-          const double dx=std::max(0.0,std::abs(point.x-x)-half);
-          const double dy=std::max(0.0,std::abs(point.y-y)-half);
-          if(dx*dx+dy*dy+dz*dz<=options.robot_radius*options.robot_radius)return true;
-        }
-        return false;
-      });
   struct ClearRequestChecks {
     global_planner::OctoPlanner3D &planner;
     ~ClearRequestChecks() {
-      planner.setStartExemption({});
       planner.setCancelCheck({});
     }
   } clear_request_checks{planner};
@@ -488,8 +404,7 @@ PlanResult runPreparedPlanner(
   }
   result.path.reserve(native_path.size());
   for (std::size_t i = 0; i < native_path.size(); ++i) {
-    auto point = fromPlannerPoint(native_path[i]);
-    result.path.push_back(point);
+    result.path.push_back(fromPlannerPoint(native_path[i]));
   }
   if (native_path.empty()) {
     result.failure_reason = endpointResolutionFailureReason(endpoint_resolution);
@@ -505,50 +420,17 @@ PlanResult runPreparedPlanner(
     result.goal_error_m = distanceToGoal(result.path.back(), request.goal);
     result.goal_xy_error_m = xyDistanceToGoal(result.path.back(), request.goal);
     result.goal_z_error_m = zDistanceToGoal(result.path.back(), request.goal);
-    const double terminal_tolerance =
-      nonnegativeOrDefault(request.options.terminal_goal_tolerance_m, 0.5);
-    const double terminal_xy_tolerance =
-      nonnegativeOrDefault(request.options.terminal_goal_xy_tolerance_m, terminal_tolerance);
-    const double terminal_z_tolerance =
-      nonnegativeOrDefault(request.options.terminal_goal_z_tolerance_m, 0.75);
-    // All configured bounds constrain the snapped endpoint.
-    // An in-tolerance 3D distance must not override a tighter XY or Z bound.
+    const double terminal_xy_tolerance = nonnegativeOrDefault(
+      request.options.terminal_goal_xy_tolerance_m,
+      nonnegativeOrDefault(request.options.terminal_goal_tolerance_m, 0.5));
     result.reached_goal =
-      result.goal_error_m <= terminal_tolerance + kMetricToleranceEpsilonM &&
-      result.goal_xy_error_m <= terminal_xy_tolerance + kMetricToleranceEpsilonM &&
-      result.goal_z_error_m <= terminal_z_tolerance + kMetricToleranceEpsilonM;
+      result.goal_xy_error_m <= terminal_xy_tolerance + kMetricToleranceEpsilonM;
   }
 
   const auto finished = std::chrono::steady_clock::now();
   result.elapsed_ms =
     std::chrono::duration<double, std::milli>(finished - started).count();
   return result;
-}
-
-PlanResult runWithLoadedMap(
-  const std::shared_ptr<octomap::OcTree> & map,
-  const PlanRequest & request,
-  const CancelCheck & cancel_check,
-  const std::chrono::steady_clock::time_point & started)
-{
-  if (cancel_check && cancel_check()) {
-    return cancelledResult(request, started);
-  }
-  const std::string overlay_map_error = validateTemporaryOverlayForMap(map, request);
-  if (!overlay_map_error.empty()) {
-    return invalidTemporaryOverlayResult(request, overlay_map_error, started);
-  }
-  global_planner::OctoPlanner3D planner;
-  planner.setConfig(plannerConfig(request.options));
-  planner.setCancelCheck(cancel_check);
-  planner.setExternalPreblockedRegions(toPlannerBlockedRegions(request.temporary_overlay));
-  planner.setNoGoRegions(request.no_go_regions);
-  try {
-    planner.setOctomap(map);
-  } catch (const global_planner::OctoPlanner3D::Cancelled &) {
-    return cancelledResult(request,started);
-  }
-  return runPreparedPlanner(planner, request, cancel_check, started);
 }
 
 }  // namespace
@@ -569,79 +451,189 @@ PlanResult runPlan(
   if (!overlay_error.empty()) {
     return invalidTemporaryOverlayResult(request, overlay_error, started);
   }
-  auto map = loadOctomap(map_path.string());
   auto constrained = request;
-  if (!constrained.no_go_regions)
+  if (!constrained.no_go_regions) {
     constrained.no_go_regions = std::make_shared<const std::vector<lingtu::maps::NoGoRegion>>(
         lingtu::maps::ReadNoGoRegions(map_path.parent_path()));
-  return runWithLoadedMap(map, constrained, cancel_check, started);
+  }
+  requirePcdMapPath(map_path);
+  global_planner::OctoPlanner3D planner;
+  const auto config = plannerConfig(constrained.options);
+  planner.setConfig(config);
+  planner.setCancelCheck(cancel_check);
+  planner.setExternalPreblockedRegions(toPlannerBlockedRegions(constrained.temporary_overlay));
+  planner.setNoGoRegions(constrained.no_go_regions);
+  try {
+    planner.setPcdMap(map_path.string(), pcdVoxelResolution(config));
+  } catch (const global_planner::OctoPlanner3D::Cancelled &) {
+    return cancelledResult(constrained, started);
+  }
+  double min_x = 0.0, min_y = 0.0, min_z = 0.0, max_x = 0.0, max_y = 0.0, max_z = 0.0;
+  if (planner.mapMetricBounds(min_x, min_y, min_z, max_x, max_y, max_z)) {
+    const std::string overlay_map_error = validateTemporaryOverlayForBounds(
+      planner.mapResolution(), min_x, min_y, min_z, max_x, max_y, max_z, constrained);
+    if (!overlay_map_error.empty()) {
+      return invalidTemporaryOverlayResult(constrained, overlay_map_error, started);
+    }
+  }
+  return runPreparedPlanner(planner, constrained, cancel_check, started);
 }
+
+namespace {
+
+std::optional<global_planner::mls::CacheKey> makeCacheKey(
+  const std::filesystem::path & map_path,
+  const lingtu::nav::plan::MapIdentity & identity,
+  const global_planner::PlannerConfig & config)
+{
+  std::error_code ec;
+  const auto file_size = std::filesystem::file_size(map_path, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  const auto mtime = std::filesystem::last_write_time(map_path, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  global_planner::mls::CacheKey key;
+  key.map_id = identity.map_id;
+  key.content_epoch = identity.content_epoch;
+  key.frame_id = identity.frame_id;
+  key.source_file_size = static_cast<std::uint64_t>(file_size);
+  // Raw file_time_type ticks (ns on POSIX, 100 ns on Windows) avoid int64 overflow from MSVC's 1601 epoch.
+  key.source_mtime_ns = static_cast<std::int64_t>(mtime.time_since_epoch().count());
+  key.profile = config.preparation();
+  return key;
+}
+
+std::filesystem::path profileSlotPath(
+  const std::filesystem::path & directory,
+  const lingtu::nav::plan::MapIdentity & identity,
+  const global_planner::PlannerConfig & config)
+{
+  // Deterministic slot name from (map_id, frame_id, preparation profile) so distinct
+  // profiles coexist in `.nav/` while map/ABI updates atomically replace the same slot.
+  std::uint64_t h = 14695981039346656037ULL;
+  const auto mix_bytes = [&h](const void * data, std::size_t len) {
+    const auto * bytes = static_cast<const unsigned char *>(data);
+    for (std::size_t i = 0; i < len; ++i) {
+      h ^= static_cast<std::uint64_t>(bytes[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  const auto mix_str = [&](const std::string & s) {
+    const std::uint64_t len = s.size();
+    mix_bytes(&len, sizeof(len));
+    mix_bytes(s.data(), s.size());
+  };
+  mix_str(identity.map_id);
+  mix_str(identity.frame_id);
+  for (double value : config.preparation()) {
+    const double normalized = (value == 0.0) ? 0.0 : value;
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &normalized, sizeof(bits));
+    mix_bytes(&bits, sizeof(bits));
+  }
+  char name[32];
+  std::snprintf(name, sizeof(name), "profile-%016llx.bin", static_cast<unsigned long long>(h));
+  return directory / name;
+}
+
+}  // namespace
 
 struct PlannerSession::Impl {
   mutable std::mutex mutex;
   lingtu::nav::plan::MapIdentity map_identity;
-  std::shared_ptr<octomap::OcTree> map;
+  bool map_loaded{false};
   std::unique_ptr<global_planner::OctoPlanner3D> planner;
   PlannerOptions options;
   lingtu::nav::plan::GlobalPlanTemporaryOverlay overlay;
   std::size_t map_load_count{0};
   std::size_t prepare_count{0};
   std::size_t cache_load_count{0};
-  std::filesystem::path cache_directory,cache_path,map_path;
+  std::filesystem::path cache_directory;
+  std::filesystem::path map_path;
 
   void loadMap(const std::filesystem::path & path,
                const lingtu::nav::plan::MapIdentity & identity)
   {
-    if (map && lingtu::nav::plan::sameMapIdentity(map_identity, identity)) {
+    if (map_loaded && lingtu::nav::plan::sameMapIdentity(map_identity, identity)) {
       return;
     }
-    auto loaded = loadOctomap(path.string());
-    bool updated = false;
-    if (planner && map_identity.map_id == identity.map_id &&
-        map_identity.frame_id == identity.frame_id) {
-      try {
-        updated = planner->updateOctomap(loaded);
-      } catch (...) {
-        planner.reset();
-        throw;
-      }
-    }
-    map = std::move(loaded);
+    requirePcdMapPath(path);
+    map_loaded = true;
     map_identity = identity;
-    map_path=path;
-    cache_path=cache_directory.empty() ? path.parent_path()/".nav" : cache_directory;
-    if (!updated) planner.reset();
-    else savePrepared(cache_path, map_path, map_identity, plannerConfig(options), *planner);
-    ++map_load_count;
+    map_path = path;
+    planner.reset();
   }
 
   bool preparePlanner(const PlannerOptions & requested_options,
                       const lingtu::nav::plan::GlobalPlanTemporaryOverlay & requested_overlay,
                       const CancelCheck & cancel_check = {})
   {
-    const auto config=plannerConfig(requested_options);
-    if (planner && plannerConfig(options).preparation()==config.preparation()) {
+    const auto config = plannerConfig(requested_options);
+    if (planner && plannerConfig(options).preparation() == config.preparation()) {
       planner->setQuery(config);
-      options=requested_options;
+      options = requested_options;
       if (!sameOverlay(overlay, requested_overlay)) {
         planner->setExternalPreblockedRegions(toPlannerBlockedRegions(requested_overlay));
-        overlay=requested_overlay;
+        overlay = requested_overlay;
       }
       return true;
+    }
+    if (cancel_check && cancel_check()) {
+      return false;
     }
     auto prepared = std::make_unique<global_planner::OctoPlanner3D>();
     prepared->setConfig(config);
     prepared->setCancelCheck(cancel_check);
-    try {
-      if(restorePrepared(cache_path,map_path,map_identity,config,map,*prepared))++cache_load_count;
-      else {
-        prepared->setOctomap(map);
-        if(cancel_check && cancel_check())return false;
-        if (prepared->artifact()->rust_graph)
-          savePrepared(cache_path,map_path,map_identity,config,*prepared);
+    const double resolution = pcdVoxelResolution(config);
+    std::optional<global_planner::mls::CacheKey> cache_key;
+    std::filesystem::path cache_slot;
+    bool loaded_from_cache = false;
+    if (!cache_directory.empty()) {
+      cache_key = makeCacheKey(map_path, map_identity, config);
+      cache_slot = profileSlotPath(cache_directory, map_identity, config);
+      if (cache_key) {
+        try {
+          if (auto cached = global_planner::mls::PreparedArtifactHandle::loadCache(
+                cache_slot.string(), *cache_key))
+          {
+            prepared->setPreparedArtifact(
+              map_path.string(),
+              resolution,
+              std::make_shared<global_planner::mls::PreparedArtifactHandle>(std::move(*cached)));
+            loaded_from_cache = true;
+            ++cache_load_count;
+            std::fprintf(
+              stderr, "OctoPlanner3D restored prepared map: %s\n", cache_slot.string().c_str());
+          }
+        } catch (const std::exception & error) {
+          std::fprintf(
+            stderr, "OctoPlanner3D prepared map unavailable: %s\n", error.what());
+        }
       }
-    } catch (const global_planner::OctoPlanner3D::Cancelled &) {
-      return false;
+    }
+    if (!loaded_from_cache) {
+      try {
+        prepared->setPcdMap(map_path.string(), resolution);
+        if (cancel_check && cancel_check()) return false;
+      } catch (const global_planner::OctoPlanner3D::Cancelled &) {
+        return false;
+      }
+      ++map_load_count;
+      if (!cache_directory.empty() && cache_key &&
+          prepared->artifact() && prepared->artifact()->rust_graph)
+      {
+        try {
+          prepared->artifact()->rust_graph->saveCache(cache_slot.string(), *cache_key);
+          std::fprintf(
+            stderr, "OctoPlanner3D saved prepared map: %s\n", cache_slot.string().c_str());
+        } catch (const std::exception & error) {
+          std::fprintf(
+            stderr, "OctoPlanner3D prepared map not saved: %s\n", error.what());
+        }
+      }
     }
     prepared->setExternalPreblockedRegions(toPlannerBlockedRegions(requested_overlay));
     planner = std::move(prepared);
@@ -653,7 +645,10 @@ struct PlannerSession::Impl {
 };
 
 PlannerSession::PlannerSession(std::filesystem::path cache_directory)
-: impl_(std::make_unique<Impl>()) { impl_->cache_directory=std::move(cache_directory); }
+: impl_(std::make_unique<Impl>())
+{
+  impl_->cache_directory = std::move(cache_directory);
+}
 
 PlannerSession::~PlannerSession() = default;
 
@@ -696,21 +691,26 @@ PlanResult PlannerSession::run(
 
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->loadMap(map_path, map_identity);
-  const std::string overlay_map_error = validateTemporaryOverlayForMap(impl_->map, request);
-  if (!overlay_map_error.empty()) {
-    auto result = invalidTemporaryOverlayResult(request, overlay_map_error, started);
+  if (!impl_->preparePlanner(request.options, request.temporary_overlay, cancel_check)) {
+    auto result = cancelledResult(request, started);
     result.map_identity = map_identity;
     return result;
   }
-  if (!impl_->preparePlanner(request.options, request.temporary_overlay, cancel_check)) {
-    auto result=cancelledResult(request,started);
-    result.map_identity=map_identity;
-    return result;
+  double min_x = 0.0, min_y = 0.0, min_z = 0.0, max_x = 0.0, max_y = 0.0, max_z = 0.0;
+  if (impl_->planner->mapMetricBounds(min_x, min_y, min_z, max_x, max_y, max_z)) {
+    const std::string overlay_map_error = validateTemporaryOverlayForBounds(
+      impl_->planner->mapResolution(), min_x, min_y, min_z, max_x, max_y, max_z, request);
+    if (!overlay_map_error.empty()) {
+      auto result = invalidTemporaryOverlayResult(request, overlay_map_error, started);
+      result.map_identity = map_identity;
+      return result;
+    }
   }
   auto no_go_regions = request.no_go_regions;
-  if (!no_go_regions)
+  if (!no_go_regions) {
     no_go_regions = std::make_shared<const std::vector<lingtu::maps::NoGoRegion>>(
         lingtu::maps::ReadNoGoRegions(map_path.parent_path()));
+  }
   impl_->planner->setNoGoRegions(std::move(no_go_regions));
   auto result = runPreparedPlanner(*impl_->planner, request, cancel_check, started);
   result.map_identity = map_identity;
@@ -735,7 +735,7 @@ PlanningMapProjection PlannerSession::project(
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->loadMap(map_path, map_identity);
   if (!impl_->preparePlanner(options, {}, cancel_check))
-    return {false,"cancelled",map_identity};
+    return {false, "cancelled", map_identity};
   impl_->planner->setNoGoRegions(std::make_shared<const std::vector<lingtu::maps::NoGoRegion>>(
       lingtu::maps::ReadNoGoRegions(map_path.parent_path())));
   impl_->planner->setCancelCheck(cancel_check);

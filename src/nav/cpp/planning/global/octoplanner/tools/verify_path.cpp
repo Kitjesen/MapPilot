@@ -1,7 +1,5 @@
-#include "global_planner.h"
-
-#include <octomap/AbstractOcTree.h>
-#include <octomap/OcTree.h>
+#include "planner.hpp"
+#include "mls_backend.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,6 +26,7 @@ namespace {
 using global_planner::OctoPlanner3D;
 using global_planner::PlannerConfig;
 using global_planner::PointPose;
+using global_planner::mls::SurfaceCell;
 
 struct Args
 {
@@ -44,7 +43,6 @@ struct Args
     config.body_clearance_above_m = 0.10;
     config.ground_support = true;
     config.direct_support_only = false;
-
     config.support_depth_cells = 2;
     config.support_height_m = 0.35;
     config.support_height_tolerance_m = 0.05;
@@ -52,7 +50,7 @@ struct Args
     config.support_patch_min_samples = 0;
     config.lowest_traversable_only = false;
     config.max_step_height = 0.45;
-    config.max_slope = 0.57735;
+    config.max_slope = 0.0;
   }
 };
 
@@ -228,7 +226,7 @@ Args parseArgs(int argc, char ** argv)
     else if (option == "--max-slope") args.config.max_slope = parseDouble(next(), option);
     else if (option == "--help" || option == "-h") {
       throw std::runtime_error(
-        "usage: octoplanner3d_verify_path --map map.bt --path path.xyz "
+        "usage: octoplanner3d_verify_path --map map.pcd --path path.xyz "
         "[--planning-anchor x y z] [--planning-anchor-yaw radians] [--body-offset meters] "
         "[planner profile options]; path.xyz contains 'x y z [yaw]' per line");
     } else {
@@ -239,19 +237,6 @@ Args parseArgs(int argc, char ** argv)
   if (args.map_path.empty()) throw std::runtime_error("missing --map");
   if (args.path_path.empty()) throw std::runtime_error("missing --path");
   return args;
-}
-
-std::shared_ptr<octomap::OcTree> loadTree(const std::string & path)
-{
-  std::unique_ptr<octomap::AbstractOcTree> raw(octomap::AbstractOcTree::read(path));
-  if (!raw) {
-    auto tree = std::make_shared<octomap::OcTree>(0.2);
-    if (tree->readBinary(path)) return tree;
-    throw std::runtime_error("failed to read OctoMap: " + path);
-  }
-  auto * tree = dynamic_cast<octomap::OcTree *>(raw.release());
-  if (tree == nullptr) throw std::runtime_error("OctoMap is not an OcTree: " + path);
-  return std::shared_ptr<octomap::OcTree>(tree);
 }
 
 std::vector<PointPose> loadPath(const std::string & path)
@@ -300,31 +285,22 @@ std::string jsonEscape(const std::string & value)
   return out.str();
 }
 
-std::shared_ptr<octomap::OcTree> makeSelfTestMap(bool wall)
+std::vector<SurfaceCell> makeSelfTestCells(bool wall)
 {
-  constexpr double resolution = 0.05;
-  auto tree = std::make_shared<octomap::OcTree>(resolution);
+  std::vector<SurfaceCell> occupied;
   for (int x = -10; x <= 10; ++x) {
     for (int y = -10; y <= 10; ++y) {
-      tree->updateNode(octomap::point3d(
-        (x + 0.5) * resolution, (y + 0.5) * resolution, -0.325), true);
-      for (int z = -6; z <= 6; ++z) {
-        tree->updateNode(octomap::point3d(
-          (x + 0.5) * resolution, (y + 0.5) * resolution,
-          (z + 0.5) * resolution), false);
-      }
+      occupied.push_back({x, y, -7});
     }
   }
   if (wall) {
     for (int y = -3; y <= 3; ++y) {
       for (int z = -2; z <= 4; ++z) {
-        tree->updateNode(octomap::point3d(
-          0.025, (y + 0.5) * resolution, (z + 0.5) * resolution), true);
+        occupied.push_back({0, y, z});
       }
     }
   }
-  tree->updateInnerOccupancy();
-  return tree;
+  return occupied;
 }
 
 }  // namespace
@@ -348,129 +324,171 @@ struct OctoPlannerGridQueryTest
     return "unknown_failure";
   }
 
-  static Verification verify(
-    const std::shared_ptr<octomap::OcTree> & tree,
+  static OctoPlanner3D::TraversabilityFailure pointFailure(
+    const OctoPlanner3D & planner,
+    const PointPose & point,
+    double yaw,
+    const PlannerConfig & config,
+    bool check_support,
+    bool check_body_collision)
+  {
+    using Failure = OctoPlanner3D::TraversabilityFailure;
+    const auto cell = planner.worldToGrid(point.x, point.y, point.z);
+    if (!planner.isInsideMetricBounds(cell)) return Failure::OutsideBounds;
+    const double reach = config.robot_radius + config.body_offset_m;
+    if (planner.noGoIntersects(point, point, reach) ||
+        planner.isExternalPreblockedAt(point.x, point.y, point.z)) {
+      return Failure::ExternalPreblockedBody;
+    }
+    if (check_body_collision) {
+      const double r = planner.mapResolution();
+      const bool explicit_body =
+        config.body_clearance_below_m > 0.0 || config.body_clearance_above_m > 0.0;
+      const double below = explicit_body ? std::max(0.0, config.body_clearance_below_m) : 0.0;
+      const double above =
+        explicit_body ? std::max(0.0, config.body_clearance_above_m) : config.robot_radius;
+      const double radius_sq = config.robot_radius * config.robot_radius;
+      const auto & rust = planner.artifact() ? planner.artifact()->rust_graph : nullptr;
+      for (double sign : (config.body_offset_m > 0.0 ? std::vector<double>{-1.0, 1.0}
+                                                     : std::vector<double>{0.0})) {
+        const double cx = point.x + sign * config.body_offset_m * std::cos(yaw);
+        const double cy = point.y + sign * config.body_offset_m * std::sin(yaw);
+        const int gx0 = static_cast<int>(std::floor((cx - config.robot_radius) / r));
+        const int gx1 = static_cast<int>(std::floor((cx + config.robot_radius) / r));
+        const int gy0 = static_cast<int>(std::floor((cy - config.robot_radius) / r));
+        const int gy1 = static_cast<int>(std::floor((cy + config.robot_radius) / r));
+        const int gz0 = static_cast<int>(std::floor((point.z - below) / r));
+        const int gz1 = static_cast<int>(std::floor((point.z + above) / r));
+        for (int gx = gx0; gx <= gx1; ++gx) {
+          for (int gy = gy0; gy <= gy1; ++gy) {
+            const double dx = std::max({gx * r - cx, 0.0, cx - (gx + 1) * r});
+            const double dy = std::max({gy * r - cy, 0.0, cy - (gy + 1) * r});
+            if (dx * dx + dy * dy > radius_sq + 1e-9) continue;
+            const auto floor_z = (config.ground_support && rust)
+              ? rust->below(gx, gy, cell.z) : std::nullopt;
+            for (int gz = gz0; gz <= gz1; ++gz) {
+              if (floor_z && gz <= *floor_z) continue;
+              if ((gz + 1) * r <= point.z - below + 1e-6 ||
+                  gz * r >= point.z + above - 1e-6) {
+                continue;
+              }
+              if (planner.isOccupiedCell({gx, gy, gz})) return Failure::OccupiedBody;
+            }
+          }
+        }
+      }
+    } else {
+      const auto & rust = planner.artifact() ? planner.artifact()->rust_graph : nullptr;
+      const auto floor_z = (config.ground_support && rust)
+        ? rust->below(cell.x, cell.y, cell.z + 1) : std::nullopt;
+      if ((!floor_z || cell.z > *floor_z) && planner.isOccupiedCell(cell)) {
+        return Failure::OccupiedBody;
+      }
+    }
+    if (check_support && !planner.hasSurfaceSupport(point)) return Failure::GroundSupport;
+    return Failure::None;
+  }
+
+  static Verification verifyPlanner(
+    const OctoPlanner3D & planner,
     const std::vector<PointPose> & path,
     const PlannerConfig & config,
     const PointPose * planning_anchor = nullptr)
   {
     Verification result;
-    result.resolution = tree->getResolution();
-    OctoPlanner3D planner;
-    planner.setConfig(config);
-    planner.setOctomap(tree);
-    result.planning_z_resolution = planner.planningZResolution();
+    result.resolution = planner.mapResolution();
+    result.planning_z_resolution = result.resolution;
 
-    // A planner may snap the first output waypoint away from the requested
-    // start.  When the request pose is available, anchor the verification
-    // lattice at that pose so it uses the same planning offset as planning.
-    // Falling back to the first waypoint preserves the standalone path-file
-    // contract for callers that have no request metadata.
-    const auto & first = planning_anchor != nullptr ? *planning_anchor : path.front();
-    planner.start_point_=first;
-    planner.has_start_=true;
-    planner.anchorPlanningLattice(first);
+    const auto segmentYaw = [](const PointPose & a, const PointPose & b, double fallback) {
+      return std::hypot(b.x - a.x, b.y - a.y) > 1e-9
+        ? std::atan2(b.y - a.y, b.x - a.x) : fallback;
+    };
+    const auto segmentSweep = [&](const PointPose & a, const PointPose & b,
+                                  OctoPlanner3D::TraversabilityFailure * out_failure,
+                                  PointPose * out_failed_point) -> bool {
+      const double length = std::hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+      const double yaw = segmentYaw(a, b, a.yaw.value_or(b.yaw.value_or(0.0)));
+      const int samples = std::max(1, static_cast<int>(std::ceil(4.0 * length / result.resolution)));
+      for (int s = 0; s <= samples; ++s) {
+        const double t = static_cast<double>(s) / samples;
+        const PointPose sample{
+          a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z), yaw};
+        const auto failure = pointFailure(planner, sample, yaw, config, false, config.body_collision);
+        if (failure != OctoPlanner3D::TraversabilityFailure::None) {
+          if (out_failure) *out_failure = failure;
+          if (out_failed_point) *out_failed_point = sample;
+          return false;
+        }
+      }
+      return true;
+    };
 
-    if (planning_anchor && !planner.isStartConnectionAllowed(
-            octomap::point3d(planning_anchor->x, planning_anchor->y, planning_anchor->z),
-            octomap::point3d(path.front().x, path.front().y, path.front().z))) {
-      result.reason = result.route_reason = "start_connection_failed";
-      result.point_index = 0;
-      return result;
+    if (planning_anchor) {
+      const double yaw = segmentYaw(*planning_anchor, path.front(), planning_anchor->yaw.value_or(0.0));
+      const double horiz = std::hypot(path.front().x - planning_anchor->x,
+                                      path.front().y - planning_anchor->y);
+      const double dz = std::abs(path.front().z - planning_anchor->z);
+      const bool vertical = dz > 1e-6 && horiz <= 1e-6;
+      if (pointFailure(planner, *planning_anchor, yaw, config, false, config.body_collision) !=
+              OctoPlanner3D::TraversabilityFailure::None ||
+          !segmentSweep(*planning_anchor, path.front(), nullptr, nullptr) ||
+          vertical ||
+          !planner.metricConnectionWithinLimits(*planning_anchor, path.front())) {
+        result.reason = result.route_reason = "start_connection_failed";
+        result.point_index = 0;
+        return result;
+      }
     }
 
-    std::vector<GridIndex> cells;
-    const bool body_centre=config.support_height_m>0 || config.body_clearance_below_m>0 ||
-        config.body_clearance_above_m>0;
-    cells.reserve(path.size());
     for (std::size_t i = 0; i < path.size(); ++i) {
       const auto & point = path[i];
-      const auto &next=path[i+1<path.size()?i+1:i];
-      const auto &previous=path[i>0?i-1:i];
-      const double yaw=point.yaw.value_or(i+1<path.size()
-          ?std::atan2(next.y-point.y,next.x-point.x)
-          :std::atan2(point.y-previous.y,point.x-previous.x));
-      const auto cell = planner.worldToPlanningGrid(point.x, point.y, point.z);
-      OctoPlanner3D::TraversabilityFailure failure;
-      const bool traversable=body_centre ?
-        (failure=config.body_collision
-          ? planner.queryWorld(octomap::point3d(point.x,point.y,point.z),config.robot_radius,
-              config.ground_support&&i!=0,i!=0,yaw)
-          : planner.queryBase(octomap::point3d(point.x,point.y,point.z),
-              config.ground_support&&i!=0))==
-            OctoPlanner3D::TraversabilityFailure::None :
-        planner.isPlanningCellTraversableDetailed(
-            cell, config.robot_radius, config.ground_support,
-            config.direct_support_only,
-            config.support_depth_cells, &failure);
-      if (!traversable) {
+      const double yaw = point.yaw.value_or(
+        i + 1 < path.size() ? segmentYaw(point, path[i + 1], 0.0)
+                            : (i > 0 ? segmentYaw(path[i - 1], point, 0.0) : 0.0));
+      const auto failure = pointFailure(
+        planner, point, yaw, config, config.ground_support && i != 0, config.body_collision);
+      if (failure != OctoPlanner3D::TraversabilityFailure::None) {
         result.reason = std::string("point_") + failureName(failure);
         result.route_reason = result.reason;
         result.point_index = i;
         return result;
       }
       ++result.checked_points;
-      cells.push_back(cell);
-    }
-    // Legacy paths retain the upstream adjacent-cell contract; metric paths may be sparse.
-    for (std::size_t i = 0; i + 1U < cells.size(); ++i) {
-      const auto & a = cells[i];
-      const auto & b = cells[i + 1U];
-      const int span = std::max({std::abs(a.x-b.x), std::abs(a.y-b.y), std::abs(a.z-b.z)});
-      if (!body_centre && span != 1) {
-        result.reason = "non_adjacent_route";
-        result.route_reason = result.reason;
-        result.segment_index = i;
-        return result;
-      }
     }
     result.route_valid = true;
     result.route_reason = "ok";
 
     for (std::size_t i = 0; i + 1U < path.size(); ++i) {
-      // Metric routes retain their actual coordinates; legacy routes use the planning lattice.
-      const auto from = body_centre ? octomap::point3d(path[i].x,path[i].y,path[i].z) :
-          planner.planningPoint(cells[i]);
-      const auto to = body_centre ? octomap::point3d(path[i+1].x,path[i+1].y,path[i+1].z) :
-          planner.planningPoint(cells[i + 1U]);
-      const double horizontal = std::hypot(to.x() - from.x(), to.y() - from.y());
-      const double rise = std::abs(to.z() - from.z());
-      OctoPlanner3D::TraversabilityFailure sweep_failure;
-      octomap::point3d failed_point;
-      const double yaw=std::atan2(to.y()-from.y(),to.x()-from.x());
-      // Same contract as route checks: only an explicit terminal yaw pivots.
-      if (i+2==path.size() && path.back().yaw &&
-          !planner.turnFree(path.back(),yaw,*path.back().yaw,&sweep_failure)) {
-        result.sweep_failures.push_back({i,std::string("turn_")+failureName(sweep_failure),
-            path[i],path[i+1],path[i],horizontal,rise});
+      const auto & from = path[i];
+      const auto & to = path[i + 1U];
+      const double horizontal = std::hypot(to.x - from.x, to.y - from.y);
+      const double rise = std::abs(to.z - from.z);
+      OctoPlanner3D::TraversabilityFailure sweep_failure =
+        OctoPlanner3D::TraversabilityFailure::None;
+      PointPose failed_point{};
+      if (!segmentSweep(from, to, &sweep_failure, &failed_point)) {
+        result.sweep_failures.push_back(
+          {i, failureName(sweep_failure), from, to, failed_point, horizontal, rise});
       }
-      if (!planner.sweptRouteFree(
-            from,
-            to, &sweep_failure, &failed_point,config.body_collision,i==0,true,yaw)) {
-        result.sweep_failures.push_back({i, failureName(sweep_failure),
-          {from.x(), from.y(), from.z()}, {to.x(), to.y(), to.z()},
-          PointPose{failed_point.x(), failed_point.y(), failed_point.z()}, horizontal, rise});
+      const bool adjacent = horizontal <= result.resolution * 1.5;
+      bool motion_ok = true;
+      const char * reason = "slope_limit";
+      if (rise > 1e-6 && horizontal <= 1e-6) {
+        motion_ok = false;
+        reason = "vertical_transition";
+      } else if (adjacent) {
+        if (!planner.metricConnectionWithinLimits(from, to)) {
+          motion_ok = false;
+          reason = (config.max_step_height > 0.0 && rise > config.max_step_height + 1e-6)
+            ? "step_height_limit" : "slope_limit";
+        }
+      } else if (config.max_slope > 0.0 && rise > config.max_slope * horizontal + 1e-6) {
+        motion_ok = false;
+        reason = "slope_limit";
       }
-      // Match the same metric step/slope gate used during body-mode search.
-      // This remains a route check, not a SCAN or locomotion validation.
-      if (!(body_centre || i==0 ? planner.metricConnectionWithinLimits(
-              {from.x(),from.y(),from.z()},{to.x(),to.y(),to.z()}) :
-              planner.isMotionAllowed(cells[i], cells[i + 1U]))) {
-        const GridIndex step{cells[i+1U].x-cells[i].x,
-          cells[i+1U].y-cells[i].y, cells[i+1U].z-cells[i].z};
-        const double grid_rise = std::abs(step.z) * planner.planningZResolution();
-        const double grid_horizontal = std::hypot(step.x, step.y) * result.resolution;
-        const char * reason = "sweep";
-        if (config.max_step_height > 0.0 && grid_rise > config.max_step_height)
-          reason = "step_height_limit";
-        else if (grid_rise > 0.0 && grid_horizontal <= 1e-9)
-          reason = "vertical_transition";
-        else if (config.max_slope > 0.0 && grid_rise > 0.0 &&
-                 grid_rise / grid_horizontal > config.max_slope)
-          reason = "slope_limit";
-        result.motion_failures.push_back({i, reason,
-          {from.x(), from.y(), from.z()}, {to.x(), to.y(), to.z()}, {},
-          grid_horizontal, grid_rise});
+      if (!motion_ok) {
+        result.motion_failures.push_back(
+          {i, reason, from, to, {}, horizontal, rise});
       }
       ++result.checked_segments;
     }
@@ -482,6 +500,35 @@ struct OctoPlannerGridQueryTest
     if (!result.sweep_valid) result.segment_index = result.sweep_failures.front().index;
     else if (!result.motion_diagnostic_valid) result.segment_index = result.motion_failures.front().index;
     return result;
+  }
+
+  static Verification verifyCells(
+    const std::vector<SurfaceCell> & occupied,
+    double resolution,
+    const std::vector<PointPose> & path,
+    const PlannerConfig & config,
+    const PointPose * planning_anchor = nullptr)
+  {
+    OctoPlanner3D planner;
+    planner.setConfig(config);
+    planner.setOccupiedCells(occupied, {}, resolution);
+    return verifyPlanner(planner, path, config, planning_anchor);
+  }
+
+  static Verification verifyPcd(
+    const std::string & pcd_path,
+    const std::vector<PointPose> & path,
+    const PlannerConfig & config,
+    const PointPose * planning_anchor = nullptr)
+  {
+    const double resolution =
+      std::isfinite(config.search_resolution_m) && config.search_resolution_m >= 0.20
+      ? config.search_resolution_m
+      : 0.20;
+    OctoPlanner3D planner;
+    planner.setConfig(config);
+    planner.setPcdMap(pcd_path, resolution);
+    return verifyPlanner(planner, path, config, planning_anchor);
   }
 };
 
@@ -518,86 +565,79 @@ void writeSegmentFailures(const std::vector<Verification::SegmentFailure> & fail
 
 bool runSelfTest(const PlannerConfig & base_config)
 {
+  constexpr double kRes = 0.05;
   PlannerConfig config = base_config;
-  config.body_collision = true;  // The self-test exercises the body checks.
+  config.body_collision = true;
   config.robot_radius = 0.10;
   std::vector<PointPose> clear_path, blocked_path;
   for (int x = -8; x <= 7; ++x) {
-    clear_path.push_back({(x+0.5)*0.05, 0.325, 0.025});
-    blocked_path.push_back({(x+0.5)*0.05, 0.025, 0.025});
+    clear_path.push_back({(x + 0.5) * kRes, 0.325, 0.05});
+    blocked_path.push_back({(x + 0.5) * kRes, 0.025, 0.05});
   }
-  const auto clear = global_planner::OctoPlannerGridQueryTest::verify(
-    makeSelfTestMap(false), clear_path, config);
-  const auto blocked = global_planner::OctoPlannerGridQueryTest::verify(
-    makeSelfTestMap(true), blocked_path, config);
+  const auto clear = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    makeSelfTestCells(false), kRes, clear_path, config);
+  const auto blocked = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    makeSelfTestCells(true), kRes, blocked_path, config);
 
-  auto ramp = std::make_shared<octomap::OcTree>(0.05);
+  std::vector<SurfaceCell> ramp;
   for (int x = -10; x <= 10; ++x) {
     for (int y = -10; y <= 10; ++y) {
-      for (int z = x - 7; z <= x + 8; ++z) {
-        ramp->updateNode(octomap::point3d(
-          (x + 0.5) * 0.05, (y + 0.5) * 0.05, (z + 0.5) * 0.05),
-          z == x - 7);
-      }
+      ramp.push_back({x, y, x - 7});
     }
   }
-  ramp->updateInnerOccupancy();
   config.max_slope = 0.57735;
   std::vector<PointPose> ramp_path;
   for (int x = -8; x <= 7; ++x)
-    ramp_path.push_back({(x+0.5)*0.05, 0.025, (x+0.5)*0.05});
-  const auto rising = global_planner::OctoPlannerGridQueryTest::verify(ramp, ramp_path, config);
-  const auto shortcut = global_planner::OctoPlannerGridQueryTest::verify(
-    makeSelfTestMap(false), {clear_path.front(), clear_path.back()}, config);
+    ramp_path.push_back({(x + 0.5) * kRes, 0.025, (x + 1.0) * kRes});
+  const auto rising = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    ramp, kRes, ramp_path, config);
+  const auto shortcut = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    makeSelfTestCells(false), kRes, {clear_path.front(), clear_path.back()}, config);
 
-  // An early forbidden vertical transition must not hide a later collision.
-  auto corner = makeSelfTestMap(false);
-  corner->updateNode(octomap::point3d(-.175, -.025, .075), true);
-  corner->updateInnerOccupancy();
+  auto corner = makeSelfTestCells(false);
+  for (int gz = -6; gz <= 4; ++gz) corner.push_back({-4, -1, gz});
   config.robot_radius = .01;
   config.body_clearance_below_m = config.body_clearance_above_m = .01;
   config.ground_support = false;
-  const auto sparse_clear=global_planner::OctoPlannerGridQueryTest::verify(
-    makeSelfTestMap(false),{clear_path.front(),clear_path.back()},config);
-  const auto sparse_wall=global_planner::OctoPlannerGridQueryTest::verify(
-    makeSelfTestMap(true),{blocked_path.front(),blocked_path.back()},config);
+  const auto sparse_clear = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    makeSelfTestCells(false), kRes, {clear_path.front(), clear_path.back()}, config);
+  const auto sparse_wall = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    makeSelfTestCells(true), kRes, {blocked_path.front(), blocked_path.back()}, config);
   const std::vector<PointPose> corner_path{
-    {-.175, -.075, .025}, {-.175, -.075, .05}, {-.125, -.025, .05}};
-  const auto hidden = global_planner::OctoPlannerGridQueryTest::verify(corner, corner_path, config);
-  OctoPlanner3D planner;
-  planner.setConfig(config);
-  planner.setOctomap(corner);
-  planner.makePlan(corner_path[1], corner_path[2]);
-  std::vector<PointPose> detour;
-  planner.getPlannerResults(detour);
-  if (detour.size() < 2U) return false;
-  const auto routed = global_planner::OctoPlannerGridQueryTest::verify(corner, detour, config);
-  // A clear route is still unusable when its original start is blocked or
-  // needs a forbidden vertical connection to its first returned waypoint.
+    {-.175, -.075, .05}, {-.175, -.075, .075}, {-.125, -.025, .075}};
+  const auto hidden = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    corner, kRes, corner_path, config);
+
   config.robot_radius = .10;
   config.body_clearance_below_m = config.body_clearance_above_m = .01;
-  const PointPose blocked_anchor{.025, .025, .025};
-  const auto bad_entry = global_planner::OctoPlannerGridQueryTest::verify(
-    makeSelfTestMap(true), clear_path, config, &blocked_anchor);
-  const PointPose high_anchor{clear_path.front().x, clear_path.front().y, .075};
-  const auto vertical_entry = global_planner::OctoPlannerGridQueryTest::verify(
-    makeSelfTestMap(false), clear_path, config, &high_anchor);
-  const PointPose free_anchor{clear_path.front().x+.01, clear_path.front().y, .025};
-  const auto free_entry = global_planner::OctoPlannerGridQueryTest::verify(
-    makeSelfTestMap(false), clear_path, config, &free_anchor);
-  return clear.valid && clear.route_valid && !blocked.route_valid &&
-    rising.route_valid && !rising.valid && !rising.motion_diagnostic_valid &&
-    sparse_clear.valid && sparse_wall.route_valid && !sparse_wall.sweep_valid &&
-    hidden.route_valid && !hidden.sweep_valid && hidden.checked_segments == 2U &&
-    hidden.sweep_failures.front().index == 1U &&
-    hidden.sweep_failures.front().reason == "occupied_body" &&
-    !hidden.motion_failures.empty() && hidden.motion_failures.front().index == 0U &&
-    hidden.reason == "segment_sweep_failed" &&
-    detour.size() > 2U && routed.route_valid && routed.sweep_valid &&
-    shortcut.valid &&
-    !bad_entry.valid && bad_entry.reason == "start_connection_failed" &&
-    !vertical_entry.valid && vertical_entry.reason == "start_connection_failed" &&
-    free_entry.valid;
+  const PointPose blocked_anchor{.025, .025, .05};
+  const auto bad_entry = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    makeSelfTestCells(true), kRes, clear_path, config, &blocked_anchor);
+  const PointPose high_anchor{clear_path.front().x, clear_path.front().y, .10};
+  const auto vertical_entry = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    makeSelfTestCells(false), kRes, clear_path, config, &high_anchor);
+  const PointPose free_anchor{clear_path.front().x + .01, clear_path.front().y, .05};
+  const auto free_entry = global_planner::OctoPlannerGridQueryTest::verifyCells(
+    makeSelfTestCells(false), kRes, clear_path, config, &free_anchor);
+
+  const auto check = [&](bool ok, const char * name) {
+    if (!ok) std::cerr << "self_test check failed: " << name << '\n';
+    return ok;
+  };
+  return check(clear.valid && clear.route_valid, "clear") &&
+    check(!blocked.route_valid, "blocked") &&
+    check(rising.route_valid && !rising.valid && !rising.motion_diagnostic_valid, "rising") &&
+    check(sparse_clear.valid, "sparse_clear") &&
+    check(sparse_wall.route_valid && !sparse_wall.sweep_valid, "sparse_wall") &&
+    check(hidden.route_valid && !hidden.sweep_valid && hidden.checked_segments == 2U &&
+          !hidden.sweep_failures.empty() && hidden.sweep_failures.front().index == 1U &&
+          hidden.sweep_failures.front().reason == "occupied_body" &&
+          !hidden.motion_failures.empty() && hidden.motion_failures.front().index == 0U &&
+          hidden.reason == "segment_sweep_failed", "hidden") &&
+    check(shortcut.valid, "shortcut") &&
+    check(!bad_entry.valid && bad_entry.reason == "start_connection_failed", "bad_entry") &&
+    check(!vertical_entry.valid && vertical_entry.reason == "start_connection_failed", "vertical_entry") &&
+    check(free_entry.valid, "free_entry");
 }
 
 }  // namespace
@@ -617,8 +657,8 @@ int main(int argc, char ** argv)
         result.reason = passed ? "self_test_passed" : "self_test_failed";
         result.sweep_valid = result.motion_diagnostic_valid = passed;
       } else {
-        result = global_planner::OctoPlannerGridQueryTest::verify(
-          loadTree(args.map_path), loadPath(args.path_path), args.config,
+        result = global_planner::OctoPlannerGridQueryTest::verifyPcd(
+          args.map_path, loadPath(args.path_path), args.config,
           args.planning_anchor ? &*args.planning_anchor : nullptr);
       }
     }

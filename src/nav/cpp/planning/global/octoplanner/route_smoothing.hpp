@@ -1,6 +1,6 @@
 #pragma once
 
-#include "global_planner.h"
+#include "planner.hpp"
 #include <functional>
 #include <optional>
 #include <vector>
