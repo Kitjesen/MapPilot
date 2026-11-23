@@ -206,6 +206,9 @@ class BPUDetector(DetectorBase):
         self._model_name_short = ""
         self._prompt_cache_key = ""
         self._allowed_cids: set = set()
+        self._canvas: np.ndarray | None = None
+        self._canvas_roi: tuple[int, int, int, int] | None = None
+        self._uv_buf: np.ndarray | None = None
 
     def load_model(self) -> None:
         """Load the BPU .hbm model."""
@@ -468,7 +471,7 @@ class BPUDetector(DetectorBase):
         cv2 = _require_cv2()
         det_out = outputs[self._yoloe_det_name][0]  # (300, 38)
         # 38 = 4(bbox xyxy) + 1(score) + 1(class_id) + 32(mask_coeffs)
-        results: list[Detection2D] = []
+        candidates: list[tuple[float, int, int, float, float, float, float]] = []
 
         for i in range(det_out.shape[0]):
             row = det_out[i]
@@ -493,6 +496,49 @@ class BPUDetector(DetectorBase):
 
             if allowed and cid not in allowed:
                 continue
+
+            candidates.append((score, i, cid, x1, y1, x2, y2))
+
+        if not candidates:
+            return []
+
+        # Match _limit_detection_results order before decoding masks so dropped detections pay zero mask work.
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if self._max_detections > 0:
+            candidates = candidates[: self._max_detections]
+
+        proto_sub: np.ndarray | None = None
+        proto_bounds: list[tuple[int, int, int, int] | None] = [None] * len(candidates)
+        u_bx1 = u_by1 = 0
+        if self._yoloe_proto_name and self._yoloe_proto_name in outputs:
+            proto = outputs[self._yoloe_proto_name][0]  # (32, 160, 160)
+            if proto.ndim == 3:
+                ph, pw = proto.shape[1], proto.shape[2]
+                min_x, min_y, max_x, max_y = pw, ph, 0, 0
+                for idx, (_, _, _, x1, y1, x2, y2) in enumerate(candidates):
+                    bx1 = max(0, int((x1 * scale + pad_x) / 4))
+                    by1 = max(0, int((y1 * scale + pad_y) / 4))
+                    bx2 = min(pw, int((x2 * scale + pad_x) / 4) + 1)
+                    by2 = min(ph, int((y2 * scale + pad_y) / 4) + 1)
+                    if bx2 > bx1 and by2 > by1:
+                        proto_bounds[idx] = (bx1, by1, bx2, by2)
+                        if bx1 < min_x:
+                            min_x = bx1
+                        if by1 < min_y:
+                            min_y = by1
+                        if bx2 > max_x:
+                            max_x = bx2
+                        if by2 > max_y:
+                            max_y = by2
+                if max_x > min_x and max_y > min_y:
+                    u_bx1, u_by1 = min_x, min_y
+                    # Transpose only the covered proto union into contiguous HWC for fast small-crop matmul.
+                    proto_sub = np.ascontiguousarray(
+                        np.transpose(proto[:, min_y:max_y, min_x:max_x], (1, 2, 0))
+                    )
+
+        results: list[Detection2D] = []
+        for idx, (score, row_idx, cid, x1, y1, x2, y2) in enumerate(candidates):
             # Prefer custom vocab labels, then COCO labels.
             if self._custom_vocab and cid in self._custom_vocab:
                 label = self._custom_vocab[cid]
@@ -502,33 +548,27 @@ class BPUDetector(DetectorBase):
                 label = f"class_{cid}"
 
             mask = None
-            if self._yoloe_proto_name and self._yoloe_proto_name in outputs:
-                mask_coeffs = row[6:38]  # 32 coefficients
-                proto = outputs[self._yoloe_proto_name][0]  # (32, 160, 160)
-                if proto.ndim == 3:
-                    ph, pw = proto.shape[1], proto.shape[2]
-                    proto_flat = proto.reshape(32, -1)  # (32, 25600)
-                    mask_raw = mask_coeffs @ proto_flat  # (25600,)
-                    mask_raw = mask_raw.reshape(ph, pw)
-                    np.clip(mask_raw, -50, 50, out=mask_raw)
-                    mask_prob = 1.0 / (1.0 + np.exp(-mask_raw))
-                    bx1 = max(0, int((x1 * scale + pad_x) / 4))
-                    by1 = max(0, int((y1 * scale + pad_y) / 4))
-                    bx2 = min(pw, int((x2 * scale + pad_x) / 4) + 1)
-                    by2 = min(ph, int((y2 * scale + pad_y) / 4) + 1)
-                    if bx2 > bx1 and by2 > by1:
-                        crop = mask_prob[by1:by2, bx1:bx2]
-                        cw, ch = max(1, int(x2 - x1)), max(1, int(y2 - y1))
-                        mask_resized = cv2.resize(crop, (cw, ch), interpolation=cv2.INTER_LINEAR)
-                        full_mask = np.zeros((h0, w0), dtype=bool)
-                        ix1, iy1 = max(0, int(x1)), max(0, int(y1))
-                        ix2 = min(w0, ix1 + cw)
-                        iy2 = min(h0, iy1 + ch)
-                        mw = ix2 - ix1
-                        mh = iy2 - iy1
-                        if mw > 0 and mh > 0:
-                            full_mask[iy1:iy2, ix1:ix2] = mask_resized[:mh, :mw] > 0.5
-                            mask = full_mask
+            bounds = proto_bounds[idx]
+            if proto_sub is not None and bounds is not None:
+                bx1, by1, bx2, by2 = bounds
+                mask_coeffs = det_out[row_idx, 6:38]  # 32 coefficients
+                crop_raw = (
+                    proto_sub[by1 - u_by1 : by2 - u_by1, bx1 - u_bx1 : bx2 - u_bx1]
+                    @ mask_coeffs
+                )
+                np.clip(crop_raw, -50, 50, out=crop_raw)
+                crop = 1.0 / (1.0 + np.exp(-crop_raw))
+                cw, ch = max(1, int(x2 - x1)), max(1, int(y2 - y1))
+                mask_resized = cv2.resize(crop, (cw, ch), interpolation=cv2.INTER_LINEAR)
+                full_mask = np.zeros((h0, w0), dtype=bool)
+                ix1, iy1 = max(0, int(x1)), max(0, int(y1))
+                ix2 = min(w0, ix1 + cw)
+                iy2 = min(h0, iy1 + ch)
+                mw = ix2 - ix1
+                mh = iy2 - iy1
+                if mw > 0 and mh > 0:
+                    full_mask[iy1:iy2, ix1:ix2] = mask_resized[:mh, :mw] > 0.5
+                    mask = full_mask
 
             results.append(
                 Detection2D(
@@ -540,7 +580,7 @@ class BPUDetector(DetectorBase):
                 )
             )
 
-        return self._limit_detection_results(results)
+        return results
 
     def _parse_prompt(self, text_prompt: str) -> set:
         """Parse a dot-separated prompt into allowed class ids.
@@ -597,19 +637,38 @@ class BPUDetector(DetectorBase):
         nh, nw = int(h0 * scale), int(w0 * scale)
         pad_x, pad_y = (sz - nw) // 2, (sz - nh) // 2
 
-        canvas = np.full((sz, sz, 3), 114, dtype=np.uint8)
-        resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
+        roi = (pad_x, pad_y, nw, nh)
+        canvas = getattr(self, "_canvas", None)
+        if canvas is None or canvas.shape != (sz, sz, 3):
+            canvas = np.full((sz, sz, 3), 114, dtype=np.uint8)
+            self._canvas = canvas
+            self._canvas_roi = roi
+        elif getattr(self, "_canvas_roi", None) != roi:
+            canvas.fill(114)
+            self._canvas_roi = roi
+
+        cv2.resize(
+            bgr,
+            (nw, nh),
+            dst=canvas[pad_y : pad_y + nh, pad_x : pad_x + nw],
+            interpolation=cv2.INTER_LINEAR,
+        )
 
         yuv = cv2.cvtColor(canvas, cv2.COLOR_BGR2YUV_I420)
         y_plane = yuv[:sz, :].reshape(1, sz, sz, 1)
-        u = yuv[sz : sz + sz // 4, :].reshape(sz // 2, sz // 2)
-        v = yuv[sz + sz // 4 :, :].reshape(sz // 2, sz // 2)
-        uv_plane = np.stack([u, v], axis=-1).reshape(1, sz // 2, sz // 2, 2)
+        half = sz // 2
+        u = yuv[sz : sz + sz // 4, :].reshape(half, half)
+        v = yuv[sz + sz // 4 :, :].reshape(half, half)
+        uv_buf = getattr(self, "_uv_buf", None)
+        if uv_buf is None or uv_buf.shape != (1, half, half, 2):
+            uv_buf = np.empty((1, half, half, 2), dtype=np.uint8)
+            self._uv_buf = uv_buf
+        uv_buf[0, :, :, 0] = u
+        uv_buf[0, :, :, 1] = v
 
         return (
             np.ascontiguousarray(y_plane),
-            np.ascontiguousarray(uv_plane),
+            uv_buf,
             scale,
             pad_x,
             pad_y,
@@ -619,6 +678,17 @@ class BPUDetector(DetectorBase):
     # ================================================================
 
     def _postprocess(self, outputs, scale, pad_x, pad_y, orig_h, orig_w, threshold):
+        thr = float(threshold)
+        if not (thr < 1.0):
+            return [], None
+        if thr <= 1e-37:
+            logit_thr = -np.inf
+        else:
+            # Cap upper clamp below float32 sigmoid saturation and apply a small margin
+            # so float32 rounding at the boundary is resolved by exact sigmoid below.
+            thr_safe = min(thr, 1.0 - 1e-6)
+            logit_thr = float(np.log(thr_safe / (1.0 - thr_safe)) - 1e-4)
+
         all_boxes = []
         all_scores = []
         all_classes = []
@@ -630,16 +700,25 @@ class BPUDetector(DetectorBase):
             bbox_raw = outputs[bbox_name][0]
             _H, _W = cls_logits.shape[:2]
 
-            cls_scores = 1.0 / (1.0 + np.exp(-cls_logits.astype(np.float32)))
-            max_scores = cls_scores.max(axis=-1)
-            mask = max_scores > threshold
+            max_logits = cls_logits.max(axis=-1)
+            mask = max_logits > logit_thr
             if not mask.any():
                 continue
 
             ys, xs = np.where(mask)
-            valid_cls = cls_scores[ys, xs]
+            valid_logits = cls_logits[ys, xs].astype(np.float32)
+            valid_cls = 1.0 / (1.0 + np.exp(-valid_logits))
+            valid_max = valid_cls.max(axis=-1)
+            exact = valid_max > threshold
+            if not exact.any():
+                continue
+            if not exact.all():
+                ys = ys[exact]
+                xs = xs[exact]
+                valid_cls = valid_cls[exact]
+                valid_max = valid_max[exact]
+
             valid_bbox = bbox_raw[ys, xs]
-            valid_max = max_scores[ys, xs]
             valid_cids = valid_cls.argmax(axis=-1)
 
             valid_mc = None
@@ -754,53 +833,82 @@ class BPUDetector(DetectorBase):
                 )
                 self._proto_missing_logged = True
             return masks_list
-        # Accept both (ph, pw, 32) and (32, ph, pw) layouts; transpose as needed.
+        # Accept both (ph, pw, 32) and (32, ph, pw) layouts without full-canvas matmul.
         proto = outputs[proto_key][0]
-        # Accept both (ph, pw, 32) and (32, ph, pw) layouts; transpose as needed.
-        if proto.ndim == 3 and proto.shape[0] == 32 and proto.shape[-1] != 32:
-            proto = np.transpose(proto, (1, 2, 0))
-        ph, pw = proto.shape[:2]
-        if proto.shape[-1] != kept_mc.shape[-1]:
+        is_chw = proto.ndim == 3 and proto.shape[0] == 32 and proto.shape[-1] != 32
+        if is_chw:
+            proto_ch, ph, pw = proto.shape[0], proto.shape[1], proto.shape[2]
+        else:
+            ph, pw = proto.shape[:2]
+            proto_ch = proto.shape[-1]
+        if proto_ch != kept_mc.shape[-1]:
             logger.error(
                 "BPUDetector._generate_masks: proto channels=%d != kept_mc channels=%d",
-                proto.shape[-1],
+                proto_ch,
                 kept_mc.shape[-1],
             )
             return masks_list
 
-        proto_flat = proto.reshape(-1, proto.shape[-1])
-        all_masks = proto_flat @ kept_mc.T
-        np.clip(all_masks, -50, 50, out=all_masks)
-        all_masks = 1.0 / (1.0 + np.exp(-all_masks))
-        all_masks = all_masks.reshape(ph, pw, -1)
-
+        proto_bounds: list[tuple[int, int, int, int] | None] = [None] * len(raw)
+        min_x, min_y, max_x, max_y = pw, ph, 0, 0
         for idx in range(len(raw)):
             box = raw[idx][0]
             bx1 = max(0, int((box[0] * scale + pad_x) / 4))
             by1 = max(0, int((box[1] * scale + pad_y) / 4))
             bx2 = min(pw, int((box[2] * scale + pad_x) / 4) + 1)
             by2 = min(ph, int((box[3] * scale + pad_y) / 4) + 1)
-            if bx2 <= bx1 or by2 <= by1:
+            if bx2 > bx1 and by2 > by1:
+                proto_bounds[idx] = (bx1, by1, bx2, by2)
+                if bx1 < min_x:
+                    min_x = bx1
+                if by1 < min_y:
+                    min_y = by1
+                if bx2 > max_x:
+                    max_x = bx2
+                if by2 > max_y:
+                    max_y = by2
+
+        if max_x <= min_x or max_y <= min_y:
+            return masks_list
+
+        if is_chw:
+            proto_sub = np.ascontiguousarray(
+                np.transpose(proto[:, min_y:max_y, min_x:max_x], (1, 2, 0))
+            )
+        else:
+            proto_sub = proto[min_y:max_y, min_x:max_x]
+
+        try:
+            import cv2 as _cv2
+        except ImportError:
+            _cv2 = None
+
+        for idx in range(len(raw)):
+            bounds = proto_bounds[idx]
+            if bounds is None:
                 continue
-            crop = all_masks[by1:by2, bx1:bx2, idx]
-            ox1, oy1, ox2, oy2 = box.astype(int)
+            bx1, by1, bx2, by2 = bounds
+            crop_raw = (
+                proto_sub[by1 - min_y : by2 - min_y, bx1 - min_x : bx2 - min_x]
+                @ kept_mc[idx]
+            )
+            np.clip(crop_raw, -50, 50, out=crop_raw)
+            crop = 1.0 / (1.0 + np.exp(-crop_raw))
+            ox1, oy1, ox2, oy2 = raw[idx][0].astype(int)
             cw, ch = max(1, ox2 - ox1), max(1, oy2 - oy1)
             if crop.size == 0:
                 mask_resized = np.zeros((ch, cw), dtype=np.float32)
+            elif _cv2 is not None:
+                mask_resized = _cv2.resize(
+                    crop.astype(np.float32),
+                    (cw, ch),
+                    interpolation=_cv2.INTER_LINEAR,
+                )
             else:
-                try:
-                    import cv2 as _cv2
-
-                    mask_resized = _cv2.resize(
-                        crop.astype(np.float32),
-                        (cw, ch),
-                        interpolation=_cv2.INTER_LINEAR,
-                    )
-                except ImportError:
-                    # numpy nearest-neighbour fallback for dev without cv2.
-                    ys = (np.arange(ch) * crop.shape[0] / ch).astype(int)
-                    xs = (np.arange(cw) * crop.shape[1] / cw).astype(int)
-                    mask_resized = crop[np.ix_(ys, xs)]
+                # numpy nearest-neighbour fallback for dev without cv2.
+                ys = (np.arange(ch) * crop.shape[0] / ch).astype(int)
+                xs = (np.arange(cw) * crop.shape[1] / cw).astype(int)
+                mask_resized = crop[np.ix_(ys, xs)]
             masks_list[idx] = (mask_resized > 0.5, ox1, oy1)
 
         return masks_list

@@ -89,6 +89,30 @@ class _NativeCodec:
         self._free.argtypes = [ctypes.c_void_p]
         self._free.restype = None
 
+        encode_v2 = getattr(lib, "lingtu_encode_pointcloud_v2", None)
+        if encode_v2 is not None:
+            encode_v2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_double,
+                ctypes.c_void_p,
+                ctypes.c_uint8,
+                ctypes.c_char_p,
+                ctypes.c_uint8,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_double,
+                ctypes.c_uint8,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            encode_v2.restype = ctypes.c_int
+        self._encode_v2 = encode_v2
+
+    @property
+    def has_v2(self) -> bool:
+        return self._encode_v2 is not None
+
     def encode(
         self,
         pts: np.ndarray,
@@ -115,6 +139,65 @@ class _NativeCodec:
         )
         if rc != 0:
             raise RuntimeError(f"native pointcloud codec failed: {rc}")
+        try:
+            return ctypes.string_at(out, out_len.value)
+        finally:
+            if out:
+                self._free(out)
+
+    def encode_v2(
+        self,
+        pts: np.ndarray,
+        *,
+        scale: float,
+        colors: np.ndarray | None,
+        frame_id: str,
+        epoch: int,
+        stamp_s: float,
+        sequence: int,
+        stream_kind: str,
+    ) -> bytes:
+        assert self._encode_v2 is not None
+        frame_bytes, stream_code, epoch_u32, seq_u32, stamp_f64 = _validate_v2_metadata(
+            frame_id=frame_id,
+            epoch=epoch,
+            stamp_s=stamp_s,
+            sequence=sequence,
+            stream_kind=stream_kind,
+        )
+        count = 0
+        pts_ptr = 0
+        rgb: np.ndarray | None = None
+        if pts.size > 0:
+            pts = np.ascontiguousarray(pts[:, :3], dtype=np.float32)
+            count = int(pts.shape[0])
+            pts_ptr = pts.ctypes.data
+            if colors is not None and len(colors) == count:
+                rgb = np.ascontiguousarray(colors[:, :3], dtype=np.uint8)
+
+        out = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        rc = self._encode_v2(
+            ctypes.c_void_p(pts_ptr),
+            ctypes.c_uint32(count),
+            ctypes.c_double(float(scale)),
+            ctypes.c_void_p(0 if rgb is None else rgb.ctypes.data),
+            ctypes.c_uint8(1 if rgb is not None else 0),
+            frame_bytes if frame_bytes else None,
+            ctypes.c_uint8(len(frame_bytes)),
+            ctypes.c_uint32(epoch_u32),
+            ctypes.c_uint32(seq_u32),
+            ctypes.c_double(stamp_f64),
+            ctypes.c_uint8(stream_code),
+            ctypes.byref(out),
+            ctypes.byref(out_len),
+        )
+        if rc == -5:
+            raise ValueError("point cloud contains non-finite coordinates")
+        if rc == -6:
+            raise ValueError("point cloud extent exceeds int16 quantization range")
+        if rc != 0:
+            raise RuntimeError(f"native pointcloud v2 codec failed: {rc}")
         try:
             return ctypes.string_at(out, out_len.value)
         finally:
@@ -196,17 +279,35 @@ def encode_pointcloud(
         raise ValueError("scale must be finite and greater than zero")
 
     use_v2 = frame_id is not None
-    native = None if use_v2 else _load_native_codec()
-    if native is not None and pts.size:
-        native_pts = np.asarray(pts[:, :3], dtype=np.float32)
-        native_span = np.ptp(native_pts, axis=0)
-        if not np.isfinite(native_pts).all() or float(np.max(native_span)) > 32766.0 * float(scale):
-            native = None
-    if native is not None:
-        try:
-            return native.encode(pts, scale=scale, colors=colors)
-        except Exception as exc:
-            logger.debug("native pointcloud codec failed, falling back to numpy: %s", exc)
+    native = _load_native_codec()
+    if use_v2:
+        if native is not None and native.has_v2:
+            try:
+                return native.encode_v2(
+                    pts,
+                    scale=scale,
+                    colors=colors,
+                    frame_id=frame_id or "",
+                    epoch=epoch,
+                    stamp_s=stamp_s,
+                    sequence=sequence,
+                    stream_kind=stream_kind,
+                )
+            except ValueError:
+                raise
+            except Exception as exc:
+                logger.debug("native pointcloud v2 codec failed, falling back to numpy: %s", exc)
+    else:
+        if native is not None and pts.size:
+            native_pts = np.asarray(pts[:, :3], dtype=np.float32)
+            native_span = np.ptp(native_pts, axis=0)
+            if not np.isfinite(native_pts).all() or float(np.max(native_span)) > 32766.0 * float(scale):
+                native = None
+        if native is not None:
+            try:
+                return native.encode(pts, scale=scale, colors=colors)
+            except Exception as exc:
+                logger.debug("native pointcloud codec failed, falling back to numpy: %s", exc)
 
     if pts.size == 0:
         if use_v2:
@@ -233,11 +334,11 @@ def encode_pointcloud(
     quant = quantized.astype(np.int16)
 
     flags = 0
-    payload = quant.tobytes()
+    rgb_bytes: bytes | None = None
     if colors is not None and len(colors) == len(pts):
         flags |= FLAG_HAS_COLOR
         rgb = np.ascontiguousarray(colors[:, :3], dtype=np.uint8)
-        payload += rgb.tobytes()
+        rgb_bytes = rgb.tobytes()
 
     if use_v2:
         header = _pack_v2_header(
@@ -264,7 +365,9 @@ def encode_pointcloud(
             float(origin[1]),
             float(origin[2]),
         )
-    return header + payload
+    if rgb_bytes is not None:
+        return b"".join((header, quant.tobytes(), rgb_bytes))
+    return header + quant.tobytes()
 
 
 def decode_pointcloud(buf: bytes) -> tuple[np.ndarray, np.ndarray | None]:
@@ -380,6 +483,31 @@ def _empty_header() -> bytes:
     return struct.pack(HEADER_FMT, MAGIC, VERSION, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
 
 
+def _validate_v2_metadata(
+    *,
+    frame_id: str,
+    epoch: int,
+    stamp_s: float,
+    sequence: int,
+    stream_kind: str,
+) -> tuple[bytes, int, int, int, float]:
+    frame_bytes = frame_id.encode("utf-8")
+    if len(frame_bytes) > 255:
+        raise ValueError("frame_id must be at most 255 UTF-8 bytes")
+    if stream_kind not in _STREAM_KIND_TO_CODE:
+        raise ValueError(f"unsupported stream kind: {stream_kind!r}")
+    epoch_i = int(epoch)
+    if not 0 <= epoch_i <= 0xFFFFFFFF:
+        raise ValueError("epoch must fit in uint32")
+    seq_i = int(sequence)
+    if not 0 <= seq_i <= 0xFFFFFFFF:
+        raise ValueError("sequence must fit in uint32")
+    stamp_f = float(stamp_s)
+    if not math.isfinite(stamp_f):
+        raise ValueError("stamp_s must be finite")
+    return frame_bytes, _STREAM_KIND_TO_CODE[stream_kind], epoch_i, seq_i, stamp_f
+
+
 def _pack_v2_header(
     *,
     flags: int,
@@ -392,17 +520,13 @@ def _pack_v2_header(
     sequence: int,
     stream_kind: str,
 ) -> bytes:
-    frame_bytes = frame_id.encode("utf-8")
-    if len(frame_bytes) > 255:
-        raise ValueError("frame_id must be at most 255 UTF-8 bytes")
-    if stream_kind not in _STREAM_KIND_TO_CODE:
-        raise ValueError(f"unsupported stream kind: {stream_kind!r}")
-    if not 0 <= int(epoch) <= 0xFFFFFFFF:
-        raise ValueError("epoch must fit in uint32")
-    if not 0 <= int(sequence) <= 0xFFFFFFFF:
-        raise ValueError("sequence must fit in uint32")
-    if not math.isfinite(float(stamp_s)):
-        raise ValueError("stamp_s must be finite")
+    frame_bytes, stream_code, epoch_i, seq_i, stamp_f = _validate_v2_metadata(
+        frame_id=frame_id,
+        epoch=epoch,
+        stamp_s=stamp_s,
+        sequence=sequence,
+        stream_kind=stream_kind,
+    )
 
     padding = b"\x00" if len(frame_bytes) % 2 else b""
     header_size = V2_HEADER_BASE_SIZE + len(frame_bytes) + len(padding)
@@ -417,10 +541,10 @@ def _pack_v2_header(
         float(origin[0]),
         float(origin[1]),
         float(origin[2]),
-        int(epoch),
-        int(sequence),
-        float(stamp_s),
-        _STREAM_KIND_TO_CODE[stream_kind],
+        epoch_i,
+        seq_i,
+        stamp_f,
+        stream_code,
         len(frame_bytes),
         0,
     )

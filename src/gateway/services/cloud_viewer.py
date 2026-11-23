@@ -134,6 +134,91 @@ def _fallback_label_color(label: int) -> tuple[int, int, int]:
     return int(r * 255), int(g * 255), int(b * 255)
 
 
+_FALLBACK_COLOR_LUT = np.array(
+    [_fallback_label_color(i) for i in range(360)],
+    dtype=np.uint8,
+)
+
+
+def _parse_label_array(raw_labels: Any, point_count: int) -> np.ndarray | None:
+    if isinstance(raw_labels, np.ndarray):
+        if raw_labels.ndim != 1 or len(raw_labels) != point_count:
+            return None
+        if np.issubdtype(raw_labels.dtype, np.integer) or raw_labels.dtype == np.bool_:
+            if point_count == 0:
+                return np.empty((0,), dtype=np.int32)
+            if int(raw_labels.min()) < 0 or int(raw_labels.max()) > 0xFFFF:
+                return None
+            return raw_labels.astype(np.int32, copy=False)
+        if np.issubdtype(raw_labels.dtype, np.floating):
+            if point_count == 0:
+                return np.empty((0,), dtype=np.int32)
+            if not np.isfinite(raw_labels).all():
+                return None
+            trunc = np.trunc(raw_labels)
+            if float(trunc.min()) < 0.0 or float(trunc.max()) > 65535.0:
+                return None
+            return trunc.astype(np.int32)
+        raw_seq: Any = raw_labels.tolist()
+    elif isinstance(raw_labels, (list, tuple)):
+        if len(raw_labels) != point_count:
+            return None
+        if point_count == 0:
+            return np.empty((0,), dtype=np.int32)
+        arr = np.asarray(raw_labels)
+        if arr.ndim == 1 and (np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_):
+            if int(arr.min()) < 0 or int(arr.max()) > 0xFFFF:
+                return None
+            return arr.astype(np.int32, copy=False)
+        if arr.ndim == 1 and np.issubdtype(arr.dtype, np.floating):
+            if not np.isfinite(arr).all():
+                return None
+            trunc = np.trunc(arr)
+            if float(trunc.min()) < 0.0 or float(trunc.max()) > 65535.0:
+                return None
+            return trunc.astype(np.int32)
+        raw_seq = raw_labels
+    else:
+        return None
+
+    labels: list[int] = []
+    for item in raw_seq:
+        label = _finite_label(item)
+        if label is None:
+            return None
+        labels.append(label)
+    return np.asarray(labels, dtype=np.int32)
+
+
+def _parse_confidence_array(raw_confidence: Any, point_count: int) -> np.ndarray | None:
+    if isinstance(raw_confidence, np.ndarray):
+        if raw_confidence.ndim != 1 or len(raw_confidence) != point_count:
+            return None
+    elif isinstance(raw_confidence, (list, tuple)):
+        if len(raw_confidence) != point_count:
+            return None
+    else:
+        return None
+
+    if point_count == 0:
+        return np.empty((0,), dtype=np.float64)
+    try:
+        conf = np.asarray(raw_confidence, dtype=np.float64)
+    except (TypeError, ValueError):
+        parsed: list[float] = []
+        seq = raw_confidence.tolist() if isinstance(raw_confidence, np.ndarray) else raw_confidence
+        for item in seq:
+            try:
+                value = float(item)
+            except (TypeError, ValueError):
+                value = 0.0
+            parsed.append(max(0.0, min(1.0, value)) if np.isfinite(value) else 0.0)
+        return np.asarray(parsed, dtype=np.float64)
+    if conf.ndim != 1 or len(conf) != point_count:
+        return None
+    return np.where(np.isfinite(conf), np.clip(conf, 0.0, 1.0), 0.0)
+
+
 def _semantic_layer_info(layer: dict[str, Any], point_count: int) -> dict[str, Any] | None:
     raw_labels = layer.get("labels")
     if raw_labels is None:
@@ -142,34 +227,14 @@ def _semantic_layer_info(layer: dict[str, Any], point_count: int) -> dict[str, A
         raw_labels = layer.get("label_ids")
     if raw_labels is None:
         return None
-    if hasattr(raw_labels, "tolist"):
-        raw_labels = raw_labels.tolist()
-    if not isinstance(raw_labels, (list, tuple)):
-        return None
-    labels: list[int] = []
-    for item in raw_labels:
-        label = _finite_label(item)
-        if label is None:
-            return None
-        labels.append(label)
-    if len(labels) != point_count:
+    labels = _parse_label_array(raw_labels, point_count)
+    if labels is None:
         return None
 
     raw_confidence = layer.get("confidence")
     if raw_confidence is None:
         raw_confidence = layer.get("confidences")
-    confidence: list[float] | None = None
-    if raw_confidence is not None:
-        if hasattr(raw_confidence, "tolist"):
-            raw_confidence = raw_confidence.tolist()
-        if isinstance(raw_confidence, (list, tuple)) and len(raw_confidence) == point_count:
-            confidence = []
-            for item in raw_confidence:
-                try:
-                    value = float(item)
-                except (TypeError, ValueError):
-                    value = 0.0
-                confidence.append(max(0.0, min(1.0, value)) if np.isfinite(value) else 0.0)
+    confidence = _parse_confidence_array(raw_confidence, point_count) if raw_confidence is not None else None
 
     palette = _palette_entries(layer.get("palette") or layer.get("label_palette"))
     return {
@@ -184,16 +249,41 @@ def _semantic_layer_info(layer: dict[str, Any], point_count: int) -> dict[str, A
 def _semantic_colors(info: dict[str, Any] | None) -> np.ndarray | None:
     if not info:
         return None
-    labels = info.get("labels")
-    if not isinstance(labels, list):
+    raw_labels = info.get("labels")
+    if isinstance(raw_labels, np.ndarray):
+        labels_arr = raw_labels.astype(np.int32, copy=False)
+    elif isinstance(raw_labels, list):
+        labels_arr = np.asarray(raw_labels, dtype=np.int32)
+    else:
         return None
+    if len(labels_arr) == 0:
+        return np.empty((0, 3), dtype=np.uint8)
+
     palette = info.get("palette") if isinstance(info.get("palette"), dict) else {}
-    colors = np.zeros((len(labels), 3), dtype=np.uint8)
-    for index, label in enumerate(labels):
-        entry = (palette.get(label) or palette.get(str(label))) if palette else None
-        color = _parse_color(entry.get("color")) if isinstance(entry, dict) else None
-        colors[index] = color or _fallback_label_color(label)
-    return colors
+    min_label = int(labels_arr.min())
+    max_label = int(labels_arr.max())
+    if min_label < 0 or max_label > 0xFFFF:
+        colors = np.zeros((len(labels_arr), 3), dtype=np.uint8)
+        for index, label in enumerate(labels_arr.tolist()):
+            entry = (palette.get(label) or palette.get(str(label))) if palette else None
+            color = _parse_color(entry.get("color")) if isinstance(entry, dict) else None
+            colors[index] = color or _fallback_label_color(label)
+        return colors
+
+    lut_size = max_label + 1
+    lut = _FALLBACK_COLOR_LUT[np.arange(lut_size, dtype=np.int32) % 360].copy()
+    if palette:
+        seen_labels: set[int] = set()
+        for raw_key in palette:
+            label = _finite_label(raw_key)
+            if label is None or label >= lut_size or label in seen_labels:
+                continue
+            seen_labels.add(label)
+            entry = palette.get(label) or palette.get(str(label))
+            color = _parse_color(entry.get("color")) if isinstance(entry, dict) else None
+            if color is not None:
+                lut[label] = color
+    return lut[labels_arr]
 
 
 def _semantic_event_layer(layer: dict[str, Any], info: dict[str, Any] | None) -> dict[str, Any]:
@@ -214,11 +304,20 @@ def _semantic_event_layer(layer: dict[str, Any], info: dict[str, Any] | None) ->
     }
     item["has_labels"] = bool(info)
     if info:
-        labels = info.get("labels") if isinstance(info.get("labels"), list) else []
+        raw_labels = info.get("labels")
+        if isinstance(raw_labels, np.ndarray):
+            labels = raw_labels.tolist()
+        elif isinstance(raw_labels, list):
+            labels = raw_labels
+        else:
+            labels = []
         item["label_count"] = len(labels)
         item["labels"] = labels
-        if info.get("confidence") is not None:
-            item["confidence"] = info["confidence"]
+        raw_confidence = info.get("confidence")
+        if raw_confidence is not None:
+            item["confidence"] = (
+                raw_confidence.tolist() if isinstance(raw_confidence, np.ndarray) else raw_confidence
+            )
         item["palette"] = info.get("palette") or {}
         item["taxonomy"] = info.get("taxonomy")
         item["taxonomy_version"] = info.get("taxonomy_version")
@@ -1274,9 +1373,24 @@ class CloudViewerService:
         if not authoritative and map_frame_count % 2 != 0:
             return
 
+        with self._map_cloud_lock:
+            if self._map_cache._map_points is None:
+                return
+            cache_point_count = int(len(self._map_cache._map_points))
+
+        publish_ts = time.time()
+        if not (replace_snapshot and cache_point_count == 0) and not self.should_publish_view_cloud(
+            mode=mode,
+            replace_snapshot=replace_snapshot,
+            cache_points=cache_point_count,
+            now=publish_ts,
+        ):
+            return
+
         pts_all = self._map_cache.snapshot_points()
         if pts_all is None:
             return
+        cache_point_count = int(len(pts_all))
 
         max_send = 60_000
         send_indices = None
@@ -1292,16 +1406,6 @@ class CloudViewerService:
                 pts_send = pts_send[indices]
         else:
             pts_send = pts_all
-
-        cache_point_count = int(len(pts_all))
-        publish_ts = time.time()
-        if not (replace_snapshot and cache_point_count == 0) and not self.should_publish_view_cloud(
-            mode=mode,
-            replace_snapshot=replace_snapshot,
-            cache_points=cache_point_count,
-            now=publish_ts,
-        ):
-            return
 
         z_min = z_max = None
         if len(pts_send) > 0:
@@ -1389,12 +1493,7 @@ class CloudViewerService:
         pts: np.ndarray,
         voxel: float,
     ) -> tuple[np.ndarray, np.ndarray]:
-        if len(pts) == 0:
-            return pts, np.empty((0,), dtype=np.int64)
-        keys = (pts[:, :3] / voxel).astype(np.int32)
-        _, indices = np.unique(keys, axis=0, return_index=True)
-        indices = np.sort(indices).astype(np.int64, copy=False)
-        return pts[indices], indices
+        return CloudSceneCache.voxel_downsample_with_indices(pts, voxel)
 
     def pack_voxel_keys(self, pts_xyz: np.ndarray) -> np.ndarray:
         return self._map_cache.pack_voxel_keys(pts_xyz)

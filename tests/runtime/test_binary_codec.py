@@ -111,3 +111,107 @@ def test_binary_is_dramatically_smaller_than_json():
 def test_bad_magic_raises():
     with pytest.raises(ValueError):
         decode_pointcloud(b"XXXX" + b"\x00" * (HEADER_SIZE - 4))
+
+
+# V2 encoding falls back to pure-Python NumPy when a loaded native library lacks the v2 symbol.
+def test_v2_native_fallback(monkeypatch: pytest.MonkeyPatch):
+    from runtime.utils import binary_codec
+
+    class _V1OnlyCodec:
+        has_v2 = False
+
+    monkeypatch.setattr(binary_codec, "_load_native_codec", lambda: _V1OnlyCodec())
+    pts = _rand_cloud(32, seed=5)
+    buf = encode_pointcloud(pts, frame_id="map", epoch=2, sequence=9, stamp_s=4.25, stream_kind="scan")
+    decoded = decode_pointcloud_frame(buf)
+    assert decoded.frame_id == "map"
+    assert decoded.epoch == 2
+    assert decoded.sequence == 9
+    assert decoded.stream_kind == "scan"
+    assert np.max(np.abs(decoded.points - pts)) < 0.005
+
+
+# Native lingtu_encode_pointcloud_v2 output must match Python reference byte-for-byte across variants.
+def test_native_v2_byte_parity(monkeypatch: pytest.MonkeyPatch):
+    from runtime.utils import binary_codec
+
+    binary_codec._load_native_codec.cache_clear()
+    native = binary_codec._load_native_codec()
+    if native is None or not native.has_v2:
+        pytest.skip("native pointcloud_codec library with v2 symbol not built in this environment")
+
+    rng = np.random.default_rng(99)
+    cases = [
+        ("empty", np.empty((0, 3), dtype=np.float32), None, "map", 1, 0.0, 0, "reset", 0.005),
+        ("xyz_only", _rand_cloud(512, seed=1), None, "map", 3, 12.5, 42, "scan", 0.005),
+        (
+            "xyz_rgb",
+            _rand_cloud(512, seed=2),
+            rng.integers(0, 256, size=(512, 3), dtype=np.uint8),
+            "odom",
+            7,
+            99.75,
+            100,
+            "map",
+            0.005,
+        ),
+        (
+            "xyzi_4col",
+            rng.uniform(-40.0, 40.0, size=(256, 4)).astype(np.float32),
+            None,
+            "base_link",
+            4,
+            1.25,
+            5,
+            "cloud",
+            0.003,
+        ),
+        (
+            "adaptive_scale_large",
+            np.asarray([[-500.0, -10.0, 1.0], [500.0, 20.0, 3.0], [12.345, -67.89, 2.5]], dtype=np.float32),
+            None,
+            "地图/map",
+            9,
+            123456.789,
+            88,
+            "map",
+            0.005,
+        ),
+        ("empty_frame_id", _rand_cloud(64, seed=3), None, "", 0, 0.0, 1, "cloud", 0.005),
+        ("max_frame_id", _rand_cloud(16, seed=4), None, "f" * 255, 0xFFFFFFFF, -5.5, 0xFFFFFFFF, "scan", 0.01),
+    ]
+
+    for name, pts, colors, fid, epoch, stamp_s, seq, kind, scale in cases:
+        monkeypatch.setattr(binary_codec, "_load_native_codec", lambda n=native: n)
+        native_buf = encode_pointcloud(
+            pts,
+            scale=scale,
+            colors=colors,
+            frame_id=fid,
+            epoch=epoch,
+            stamp_s=stamp_s,
+            sequence=seq,
+            stream_kind=kind,
+        )
+        monkeypatch.setattr(binary_codec, "_load_native_codec", lambda: None)
+        py_buf = encode_pointcloud(
+            pts,
+            scale=scale,
+            colors=colors,
+            frame_id=fid,
+            epoch=epoch,
+            stamp_s=stamp_s,
+            sequence=seq,
+            stream_kind=kind,
+        )
+        assert native_buf == py_buf, f"byte mismatch on v2 case {name!r}"
+
+    # Non-finite coordinates and invalid metadata raise ValueError identically on native v2.
+    monkeypatch.setattr(binary_codec, "_load_native_codec", lambda: native)
+    bad_pts = np.asarray([[1.0, float("nan"), 0.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="non-finite"):
+        encode_pointcloud(bad_pts, frame_id="map")
+    with pytest.raises(ValueError, match="stream kind"):
+        encode_pointcloud(_rand_cloud(4), frame_id="map", stream_kind="unknown")
+    with pytest.raises(ValueError, match="255"):
+        encode_pointcloud(_rand_cloud(4), frame_id="x" * 256)
