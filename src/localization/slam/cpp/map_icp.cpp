@@ -215,9 +215,6 @@ MapIcpResult MapIcp::verifySeed(
   std::array<OffsetOutcome, 7> outcomes;
 
   auto eval_offset = [&](std::size_t idx) {
-    if (cancelled()) {
-      return;
-    }
     const auto &offset = offsets[idx];
     M4F seed = map_body_guess;
     seed(0, 3) += offset.x();
@@ -231,9 +228,6 @@ MapIcpResult MapIcp::verifySeed(
     // Coarse stage only seeds fine refinement; defer the 6x6 covariance solve to fine.
     const auto coarse = icp_->alignPlanarConst(
         seed, coarse_distance, 40, kMaxXYM, kMaxZM, kMaxYawRad, false);
-    if (cancelled()) {
-      return;
-    }
     ICPLocalizer::PlanarAlignResult final_res = coarse;
     if (coarse.ok) {
       final_res = icp_->alignPlanarConst(
@@ -265,17 +259,12 @@ MapIcpResult MapIcp::verifySeed(
       offsets.size(), static_cast<std::size_t>(std::max(1, config_.num_threads)));
   if (workers <= 1) {
     for (std::size_t i = 0; i < offsets.size(); ++i) {
-      if (cancelled()) {
-        result.success = false;
-        result.message = "map_icp_cancelled";
-        return result;
-      }
       eval_offset(i);
     }
   } else {
     std::atomic<std::size_t> next{0};
     auto worker = [&]() {
-      while (!cancelled()) {
+      while (true) {
         const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
         if (i >= offsets.size()) {
           break;
@@ -304,11 +293,6 @@ MapIcpResult MapIcp::verifySeed(
         thread.join();
       }
     }
-  }
-  if (cancelled()) {
-    result.success = false;
-    result.message = "map_icp_cancelled";
-    return result;
   }
 
   double best_error = std::numeric_limits<double>::infinity();

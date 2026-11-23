@@ -273,7 +273,9 @@ int run(int argc, char** argv) {
     multi_cfg.num_threads = 4;
     MapIcp single_icp(single_cfg);
     MapIcp multi_icp(multi_cfg);
-    require(single_icp.setMap(map_ptr) && multi_icp.setMap(map_ptr),
+    auto map_at = [&](std::size_t i) { return (*map_ptr)[i]; };
+    require(single_icp.setMap(map_ptr->size(), map_at) &&
+                multi_icp.setMap(map_ptr->size(), map_at),
             "parallel seed parity maps should load");
     M4F tilted_guess = odom_matrix;
     const auto r1 = single_icp.verifySeed(scan_ptr, tilted_guess, single_icp.mapGeneration());
