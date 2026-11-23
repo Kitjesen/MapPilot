@@ -41,8 +41,8 @@ class CloudSceneCache:
 
     def __init__(self) -> None:
         self._map_points: np.ndarray | None = None
-        self._map_keys: np.ndarray = np.empty((0,), dtype=np.int64)
-        self._map_stale: np.ndarray = np.empty((0,), dtype=np.int32)
+        self._map_keys: np.ndarray | None = None
+        self._map_stale: np.ndarray | None = None
         self._sorted_keys: np.ndarray | None = None
         self._map_cloud_lock = threading.Lock()
         self._map_cloud_count = 0
@@ -52,8 +52,8 @@ class CloudSceneCache:
             1,
             int(os.environ.get("LINGTU_MAP_VIEWER_MAX_CACHE_POINTS", "120000")),
         )
-        self._hit_keys: np.ndarray = np.empty((0,), dtype=np.int64)
-        self._hit_counts: np.ndarray = np.empty((0,), dtype=np.int32)
+        self._hit_keys: np.ndarray | None = None
+        self._hit_counts: np.ndarray | None = None
         self._voxel_min_hits = int(os.environ.get("LINGTU_MAP_MIN_HITS", "3"))
         self._voxel_key_offset = _VOXEL_KEY_BIAS
         self._map_viewer_stale_grace = max(
@@ -68,7 +68,7 @@ class CloudSceneCache:
 
     @property
     def _map_point_keys(self) -> set[int]:
-        if len(self._map_keys) == 0:
+        if self._map_keys is None or len(self._map_keys) == 0:
             return set()
         if self._sorted_keys is None:
             self._sorted_keys = np.unique(self._map_keys)
@@ -76,7 +76,7 @@ class CloudSceneCache:
 
     @property
     def _map_point_stale_counts(self) -> dict[int, int]:
-        if len(self._map_stale) == 0:
+        if self._map_stale is None or len(self._map_stale) == 0 or self._map_keys is None:
             return {}
         active = np.flatnonzero(self._map_stale > 0)
         if len(active) == 0:
@@ -85,7 +85,7 @@ class CloudSceneCache:
 
     @property
     def _voxel_hits(self) -> dict[int, int]:
-        if len(self._hit_keys) == 0:
+        if self._hit_keys is None or len(self._hit_keys) == 0 or self._hit_counts is None:
             return {}
         return dict(zip(self._hit_keys.tolist(), self._hit_counts.tolist()))
 
@@ -114,12 +114,12 @@ class CloudSceneCache:
     def clear(self) -> None:
         with self._map_cloud_lock:
             self._map_points = None
-            self._map_keys = np.empty((0,), dtype=np.int64)
-            self._map_stale = np.empty((0,), dtype=np.int32)
+            self._map_keys = None
+            self._map_stale = None
             self._sorted_keys = None
             self._map_cloud_count = 0
-            self._hit_keys = np.empty((0,), dtype=np.int64)
-            self._hit_counts = np.empty((0,), dtype=np.int32)
+            self._hit_keys = None
+            self._hit_counts = None
 
     @staticmethod
     def voxel_downsample_with_indices(
@@ -167,9 +167,9 @@ class CloudSceneCache:
         pts_xyz = self._limit_points(pts_xyz)
         self._map_points = pts_xyz
         if pts_xyz is None or len(pts_xyz) == 0:
-            self._map_keys = np.empty((0,), dtype=np.int64)
-            self._map_stale = np.empty((0,), dtype=np.int32)
-            self._sorted_keys = np.empty((0,), dtype=np.int64)
+            self._map_keys = None
+            self._map_stale = None
+            self._sorted_keys = None
             return
         self._map_keys = self.pack_voxel_keys(pts_xyz)
         self._map_stale = np.zeros(len(pts_xyz), dtype=np.int32)
@@ -177,10 +177,14 @@ class CloudSceneCache:
 
     def _ensure_sorted_keys(self) -> np.ndarray:
         if self._sorted_keys is None:
-            if len(self._map_keys) == 0 and self._map_points is not None and len(self._map_points) > 0:
+            if (self._map_keys is None or len(self._map_keys) == 0) and self._map_points is not None and len(self._map_points) > 0:
                 self._map_keys = self.pack_voxel_keys(self._map_points)
                 self._map_stale = np.zeros(len(self._map_points), dtype=np.int32)
-            self._sorted_keys = np.unique(self._map_keys) if len(self._map_keys) > 0 else np.empty((0,), dtype=np.int64)
+            self._sorted_keys = (
+                np.unique(self._map_keys)
+                if self._map_keys is not None and len(self._map_keys) > 0
+                else np.empty((0,), dtype=np.int64)
+            )
         return self._sorted_keys
 
     def _update_clean_prepared(
@@ -191,7 +195,7 @@ class CloudSceneCache:
     ) -> None:
         if self._map_points is None or len(self._map_points) == 0 or len(u_new_keys) == 0:
             return
-        if len(self._map_keys) != len(self._map_points):
+        if self._map_keys is None or self._map_stale is None or len(self._map_keys) != len(self._map_points):
             self._map_keys = self.pack_voxel_keys(self._map_points)
             self._map_stale = np.zeros(len(self._map_points), dtype=np.int32)
 
@@ -332,7 +336,7 @@ class CloudSceneCache:
         frame_keys = np.unique(self.pack_voxel_keys(pts_xyz))
         if len(frame_keys) == 0:
             return
-        if len(self._hit_keys) == 0:
+        if self._hit_keys is None or self._hit_counts is None or len(self._hit_keys) == 0:
             self._hit_keys = frame_keys
             self._hit_counts = np.ones(len(frame_keys), dtype=np.int32)
         else:

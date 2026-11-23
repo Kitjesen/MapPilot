@@ -324,7 +324,10 @@ class Quaternion:
 
     def _unit(self) -> Quaternion:
         """Return unit quaternion, or identity for zero-norm input."""
-        n = math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w)
+        n2 = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w
+        if abs(n2 - 1.0) <= 1e-12:
+            return self
+        n = math.sqrt(n2)
         if n < 1e-15:
             return Quaternion()
         return Quaternion(self.x / n, self.y / n, self.z / n, self.w / n)

@@ -134,10 +134,17 @@ def _fallback_label_color(label: int) -> tuple[int, int, int]:
     return int(r * 255), int(g * 255), int(b * 255)
 
 
-_FALLBACK_COLOR_LUT = np.array(
-    [_fallback_label_color(i) for i in range(360)],
-    dtype=np.uint8,
-)
+_FALLBACK_COLOR_LUT: np.ndarray | None = None
+
+
+def _fallback_color_lut() -> np.ndarray:
+    global _FALLBACK_COLOR_LUT
+    if _FALLBACK_COLOR_LUT is None:
+        _FALLBACK_COLOR_LUT = np.array(
+            [_fallback_label_color(i) for i in range(360)],
+            dtype=np.uint8,
+        )
+    return _FALLBACK_COLOR_LUT
 
 
 def _parse_label_array(raw_labels: Any, point_count: int) -> np.ndarray | None:
@@ -271,7 +278,7 @@ def _semantic_colors(info: dict[str, Any] | None) -> np.ndarray | None:
         return colors
 
     lut_size = max_label + 1
-    lut = _FALLBACK_COLOR_LUT[np.arange(lut_size, dtype=np.int32) % 360].copy()
+    lut = _fallback_color_lut()[np.arange(lut_size, dtype=np.int32) % 360].copy()
     if palette:
         seen_labels: set[int] = set()
         for raw_key in palette:
