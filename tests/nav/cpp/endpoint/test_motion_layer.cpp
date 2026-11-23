@@ -1,7 +1,11 @@
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <random>
+#include <set>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include "input/obstacle.hpp"
@@ -758,6 +762,254 @@ void testInflatedCoarseReductionCannotReplaceNearHazardWithTallerFarPoint() {
           "coarse reduction must rank distance before obstacle height");
 }
 
+// One-sided corner unocclusion with grazing free evidence must not confirm a dynamic track.
+void testCornerWallNotDynamic() {
+  lingtu::nav::endpoint::MotionLayerConfig cfg;
+  cfg.voxel_size_m = 0.08;
+  cfg.decay_s = 0.45;
+  cfg.inflation_radius_m = 0.0;
+  cfg.ray_clear_max_range_m = 3.5;
+  cfg.ray_clearing_interval_s = 0.0;
+  cfg.max_clearing_rays = 512;
+  cfg.min_hits = 1;
+  cfg.static_min_frames = 3;
+  cfg.free_min_frames = 2;
+  cfg.static_free_min_frames = 4;
+  cfg.dynamic_min_cells = 8;
+  cfg.dynamic_confirm_frames = 4;
+  cfg.dynamic_free_min_frames = 3;
+  cfg.dynamic_min_speed_mps = 0.25;
+  cfg.ray_clearing_enabled = true;
+  lingtu::nav::endpoint::MotionLayer layer(cfg);
+  const lingtu::nav::endpoint::SensorOrigin origin{0.0, 0.56, 0.50, true};
+
+  // Grazing rays establish free space along y = 0.48 before the corner wall unoccludes.
+  std::vector<float> priming_rays;
+  for (int i = 0; i < 40; ++i) {
+    const float y = 0.30f + 0.01f * static_cast<float>(i);
+    for (int zi = 0; zi < 4; ++zi) {
+      const float z = 0.20f + 0.15f * static_cast<float>(zi);
+      priming_rays.insert(priming_rays.end(), {2.80f, y, z, z});
+    }
+  }
+  for (int frame = 0; frame < 3; ++frame) {
+    layer.updateFromScan(origin, priming_rays, 0.7 + 0.1 * frame);
+  }
+
+  // Static L-corner anchored at x = 0.52: north wall face along y = 0.48 unoccludes eastward
+  // and later shrinks while staying anchored on the west edge.
+  const float x_max_seq[6] = {0.68f, 0.90f, 1.16f, 1.52f, 1.76f, 1.30f};
+  for (int frame = 0; frame < 6; ++frame) {
+    std::vector<float> wall;
+    const float x_max = x_max_seq[frame];
+    for (float x = 0.52f; x <= x_max + 1e-4f; x += 0.06f) {
+      for (int zi = 0; zi < 5; ++zi) {
+        const float z = 0.20f + 0.12f * static_cast<float>(zi);
+        wall.insert(wall.end(), {x, 0.48f, z, z});
+      }
+    }
+    const double stamp = 1.0 + 0.1 * frame;
+    layer.updateFromScan(origin, wall, stamp);
+    require(layer.dynamicClusters(8, stamp).empty(),
+            "one-sided corner unocclusion with grazing free evidence must not confirm dynamic object");
+    require(layer.predictedVolumes(stamp).empty(),
+            "one-sided corner unocclusion must not emit predicted obstacle volumes");
+    require(!layer.snapshot(1000, stamp).empty(),
+            "static corner wall geometry must be preserved in obstacle snapshot");
+  }
+}
+
+// Verifies flat table + compact free-cell storage + out-of-21-bit coordinate overflow
+// preserve exact state transitions, query() fields, prune(), and stats().
+void testFlatTableAndOverflowParity() {
+  auto cfg = baseConfig();
+  cfg.voxel_size_m = 0.10;
+  cfg.decay_s = 1.0;
+  cfg.static_min_frames = 2;
+  cfg.free_min_frames = 1;
+  cfg.static_free_min_frames = 2;
+  lingtu::nav::endpoint::MotionLayer layer(cfg);
+
+  // Out-of-21-bit coordinate (200000m / 0.1m = 2,000,000 > 1,048,575) exercises overflow fallback.
+  const double big_x = 200000.0;
+  const lingtu::nav::endpoint::SensorOrigin far_origin{big_x, 0.0, 0.0, true};
+  layer.updateFromScan(far_origin, point(static_cast<float>(big_x + 2.0), 0.0f, 0.0f, 0.4f), 1.0);
+  const auto free_q = layer.query(static_cast<float>(big_x + 1.0), 0.0f, 0.0f, 1.0);
+  require(free_q.state == lingtu::nav::endpoint::MotionCellState::Free && free_q.free_frames == 1U,
+          "overflow free voxel must be tracked and queryable");
+  require(layer.stats().free_cells > 0U && layer.stats().occupied_cells == 1U,
+          "stats must account for overflow free and occupied cells");
+
+  // Re-hitting a previously free voxel promotes it out of free storage and preserves history.
+  layer.updateFromScan(far_origin, point(static_cast<float>(big_x + 1.0), 0.0f, 0.0f, 0.5f), 1.1);
+  const auto hit_q = layer.query(static_cast<float>(big_x + 1.0), 0.0f, 0.0f, 1.1);
+  require(hit_q.state == lingtu::nav::endpoint::MotionCellState::Occupied && hit_q.hits == 1 &&
+              hit_q.free_frames == 0U && hit_q.last_free_s == 1.0,
+          "promoting a free voxel must preserve last_free_s and reset free_frames");
+
+  // Second hit promotes to Static; two free rays clear it; decay prunes both tables cleanly.
+  layer.updateFromScan(far_origin, point(static_cast<float>(big_x + 1.0), 0.0f, 0.0f, 0.6f), 1.2);
+  require(layer.query(static_cast<float>(big_x + 1.0), 0.0f, 0.0f, 1.2).state ==
+              lingtu::nav::endpoint::MotionCellState::Static,
+          "repeated overflow hit must reach Static");
+  layer.updateFromScan(far_origin, point(static_cast<float>(big_x + 2.5), 0.0f, 0.0f, 0.4f), 1.3);
+  require(layer.query(static_cast<float>(big_x + 1.0), 0.0f, 0.0f, 1.3).state ==
+              lingtu::nav::endpoint::MotionCellState::Static,
+          "static overflow cell must survive first free ray");
+  layer.updateFromScan(far_origin, point(static_cast<float>(big_x + 2.5), 0.0f, 0.0f, 0.4f), 1.4);
+  require(layer.query(static_cast<float>(big_x + 1.0), 0.0f, 0.0f, 1.4).state ==
+              lingtu::nav::endpoint::MotionCellState::Cleared,
+          "static overflow cell must clear on second free ray");
+  layer.prune(5.0);
+  require(layer.stats().cells == 0U && layer.stats().free_cells == 0U,
+          "prune must expire all stale hit and free voxels");
+}
+
+// Verifies pre-dilated 3D hit bitset and out-of-window fallback protect all +-1
+// neighbors around current hits while clearing voxels >= 2 cells away.
+void testHitDilationProtection() {
+  for (const bool out_of_window : {false, true}) {
+    auto cfg = baseConfig();
+    cfg.voxel_size_m = 0.08;
+    cfg.ray_clear_max_range_m = out_of_window ? 12.0 : 4.0;  // 150 > 80 forces overflow fallback
+    cfg.free_min_frames = 1;
+    cfg.static_min_frames = 10;
+    lingtu::nav::endpoint::MotionLayer layer(cfg);
+    const lingtu::nav::endpoint::SensorOrigin origin{0.0, 0.0, 0.0, true};
+    const float target_x = out_of_window ? 8.04f : 1.64f;
+    const float far_x = out_of_window ? 10.04f : 3.24f;
+
+    // Seed two obstacles near target_x: one adjacent (+1 voxel in Y) and one 2 voxels away (+2 in Y).
+    const std::vector<float> seed{
+        target_x, 0.04f,  0.04f, 0.4f,  // current hit stays here on frame 2
+        target_x, 0.12f,  0.04f, 0.4f,  // +1 voxel in Y (protected by hit dilation)
+        target_x, 0.12f,  0.12f, 0.4f,  // +1 in Y and +1 in Z (diagonal 26-neighbor, protected)
+        target_x, 0.20f,  0.04f, 0.4f,  // +2 voxels in Y (outside +-1 band, must clear)
+    };
+    layer.updateFromScan(origin, seed, 1.0);
+
+    // Frame 2: keep the base hit at y=0.04 and fire rays through y=0.12 and y=0.20 to far_x.
+    const float scale = far_x / target_x;
+    const std::vector<float> scan2{
+        target_x, 0.04f, 0.04f, 0.4f,
+        far_x, 0.12f * scale, 0.04f * scale, 0.4f,
+        far_x, 0.12f * scale, 0.12f * scale, 0.4f,
+        far_x, 0.20f * scale, 0.04f * scale, 0.4f,
+    };
+    layer.updateFromScan(origin, scan2, 1.1);
+    require(layer.query(target_x, 0.12f, 0.04f, 1.1).state ==
+                lingtu::nav::endpoint::MotionCellState::Occupied,
+            "ray passing +-1 voxel from current hit must be blocked by hit dilation");
+    require(layer.query(target_x, 0.12f, 0.12f, 1.1).state ==
+                lingtu::nav::endpoint::MotionCellState::Occupied,
+            "ray passing diagonal (+1,+1) from current hit must be blocked by hit dilation");
+    require(layer.query(target_x, 0.20f, 0.04f, 1.1).state ==
+                lingtu::nav::endpoint::MotionCellState::Cleared,
+            "ray passing 2 voxels away from current hit must clear old obstacle");
+  }
+}
+
+// Verifies 5x5x5 BFS dynamic clustering across >160-voxel scenes (fallback path)
+// and exact precomputed 2D inflation disk + max-height tie-breaking in snapshot().
+void testWideDynamicClustersAndInflation() {
+  auto cfg = baseConfig();
+  cfg.voxel_size_m = 0.08;
+  cfg.inflation_radius_m = 0.18;
+  cfg.ray_clearing_enabled = false;
+  lingtu::nav::endpoint::MotionLayer layer(cfg);
+  const std::vector<float> pts{
+      1.00f, 1.00f, 0.20f, 0.30f,
+      1.08f, 1.00f, 0.20f, 0.90f,  // overlaps neighbor inflation with taller height
+  };
+  layer.update(pts, 1.0);
+  const auto snap = layer.snapshot(0, 1.0);
+
+  // Reference exact 2D disk inflation.
+  std::set<std::tuple<int, int, int>> ref_keys;
+  const int steps = static_cast<int>(std::ceil(cfg.inflation_radius_m / cfg.voxel_size_m));
+  for (std::size_t i = 0; i < pts.size(); i += 4U) {
+    const int bx = static_cast<int>(std::floor(pts[i] / cfg.voxel_size_m));
+    const int by = static_cast<int>(std::floor(pts[i + 1U] / cfg.voxel_size_m));
+    const int bz = static_cast<int>(std::floor(pts[i + 2U] / cfg.voxel_size_m));
+    for (int ix = -steps; ix <= steps; ++ix) {
+      for (int iy = -steps; iy <= steps; ++iy) {
+        if (std::hypot(ix * cfg.voxel_size_m, iy * cfg.voxel_size_m) <=
+            cfg.inflation_radius_m + 1e-9) {
+          ref_keys.emplace(bx + ix, by + iy, bz);
+        }
+      }
+    }
+  }
+  require(snap.size() / 4U == ref_keys.size(),
+          "precomputed 2D inflation disk must emit the exact reference cell count");
+  bool overlap_has_max_height = false;
+  for (std::size_t i = 0; i < snap.size(); i += 4U) {
+    const int kx = static_cast<int>(std::floor(snap[i] / cfg.voxel_size_m));
+    const int ky = static_cast<int>(std::floor(snap[i + 1U] / cfg.voxel_size_m));
+    const int kz = static_cast<int>(std::floor(snap[i + 2U] / cfg.voxel_size_m));
+    require(ref_keys.count({kx, ky, kz}) == 1U, "inflated voxel must match reference disk");
+    if (std::abs(snap[i] - 1.00f) < 0.01f && std::abs(snap[i + 1U] - 1.00f) < 0.01f) {
+      overlap_has_max_height = std::abs(snap[i + 3U] - 0.90f) < 1e-5f;
+    }
+  }
+  require(overlap_has_max_height, "inflated overlap must retain maximum obstacle height");
+
+  // Wide-scene dynamic cluster spanning >160 voxels (>12.8m) to exercise BFS fallback.
+  auto dcfg = baseConfig();
+  dcfg.voxel_size_m = 0.08;
+  dcfg.static_min_frames = 10;
+  dcfg.dynamic_min_cells = 3;
+  dcfg.dynamic_free_min_frames = 2;
+  dcfg.dynamic_confirm_frames = 3;
+  dcfg.dynamic_min_speed_mps = 0.2;
+  dcfg.dynamic_max_speed_mps = 2.0;
+  lingtu::nav::endpoint::MotionLayer wide(dcfg);
+  const lingtu::nav::endpoint::SensorOrigin origin{0.0, 0.0, 0.0, true};
+  primeFree(wide, origin, {1.0f, 1.1f, 1.2f});
+  for (int f = 0; f < 3; ++f) {
+    auto pts_frame = cluster(1.0f + 0.1f * static_cast<float>(f));
+    // Add far static anchor 20m away (> 160 voxels from moving cluster) to force !all_in_grid.
+    pts_frame.insert(pts_frame.end(), {20.0f, 20.0f, 0.0f, 0.4f});
+    wide.updateFromScan(origin, pts_frame, 1.0 + 0.1 * f);
+    const auto tracks = wide.dynamicClusters(8, 1.0 + 0.1 * f);
+    if (f == 2) {
+      require(tracks.size() == 1U && tracks.front().vx > 0.5,
+              "wide-scene BFS fallback must still confirm moving cluster accurately");
+    }
+  }
+}
+
+// Micro-timing smoke check on realistic 5,000-point scans (logs ms/frame, no wall-time flake).
+void testScanMicroTiming() {
+  lingtu::nav::endpoint::MotionLayerConfig cfg;
+  cfg.inflation_radius_m = 0.12;
+  lingtu::nav::endpoint::MotionLayer layer(cfg);
+  const lingtu::nav::endpoint::SensorOrigin origin{0.0, 0.0, 0.5, true};
+  std::vector<float> cloud;
+  cloud.reserve(5000U * 4U);
+  for (int i = 0; i < 5000; ++i) {
+    const float angle = 0.001256637f * static_cast<float>(i);
+    const float r = 1.2f + 0.02f * static_cast<float>(i % 150);
+    const float z = 0.15f + 0.08f * static_cast<float>((i / 150) % 12);
+    cloud.insert(cloud.end(), {r * std::cos(angle), r * std::sin(angle), z, z});
+  }
+  std::vector<float> snap;
+  const auto start = std::chrono::steady_clock::now();
+  constexpr int kFrames = 10;
+  for (int f = 0; f < kFrames; ++f) {
+    const double stamp = 1.0 + 0.1 * static_cast<double>(f);
+    layer.updateFromScan(origin, cloud, stamp);
+    (void)layer.dynamicClusters(32, stamp);
+    layer.snapshot(snap, 2000, stamp);
+  }
+  const double total_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  require(!snap.empty() && layer.stats().obstacle_cells > 0U && layer.stats().raycast_rays > 0U,
+          "micro-timing smoke workload must produce valid obstacle and ray stats");
+  std::cout << "test_motion_layer micro-timing (5k pts x " << kFrames
+            << " frames): " << (total_ms / kFrames) << " ms/frame\n";
+}
+
 }  // namespace
 
 int main() {
@@ -788,6 +1040,11 @@ int main() {
   testBoundedSnapshotReranksAfterSensorMoves();
   testInflatedBoundedSnapshotPreservesNearestHazard();
   testInflatedCoarseReductionCannotReplaceNearHazardWithTallerFarPoint();
+  testCornerWallNotDynamic();
+  testFlatTableAndOverflowParity();
+  testHitDilationProtection();
+  testWideDynamicClustersAndInflation();
+  testScanMicroTiming();
   std::cout << "test_motion_layer passed\n";
   return 0;
 }

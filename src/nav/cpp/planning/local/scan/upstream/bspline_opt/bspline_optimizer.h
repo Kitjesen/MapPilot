@@ -11,6 +11,10 @@
 #include "planning/local/scan/upstream/path_searching/dyn_a_star.h"
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
 
+namespace lbfgs {
+struct lbfgs_workspace_t;
+}
+
 // Gradient and elastic band optimization
 
 // Input: occupancy queries and a sequence of control points
@@ -71,8 +75,8 @@ class ControlPoints {
 
 class BsplineOptimizer {
  public:
-  BsplineOptimizer() {}
-  ~BsplineOptimizer() {}
+  BsplineOptimizer();
+  ~BsplineOptimizer();
 
   /* main API */
   void setEnvironment(const GridMap::Ptr &env);
@@ -142,6 +146,14 @@ class BsplineOptimizer {
   double min_cost_;                //
 
   ControlPoints cps_;
+  // Reusable solver scratch (single-threaded per optimizer instance).
+  Eigen::MatrixXd g_smoothness_;
+  Eigen::MatrixXd g_distance_;
+  Eigen::MatrixXd g_feasibility_;
+  Eigen::MatrixXd g_fitness_;
+  Eigen::MatrixXd grad_3d_;
+  std::vector<double> opt_vars_;
+  std::unique_ptr<lbfgs::lbfgs_workspace_t> lbfgs_workspace_;
 
   /* cost function */
   /* calculate each part of cost function with control points q as input */

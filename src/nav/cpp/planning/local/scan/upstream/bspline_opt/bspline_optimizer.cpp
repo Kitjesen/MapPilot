@@ -10,6 +10,21 @@
 using std::vector;
 
 namespace nav_kernel::local::scan::upstream {
+namespace {
+
+void resetGradScratch(Eigen::MatrixXd &mat, Eigen::Index cols) {
+  if (mat.rows() != 3 || mat.cols() != cols) {
+    mat.resize(3, cols);
+  }
+  mat.setZero();
+}
+
+}  // namespace
+
+BsplineOptimizer::BsplineOptimizer()
+    : lbfgs_workspace_(std::make_unique<lbfgs::lbfgs_workspace_t>()) {}
+
+BsplineOptimizer::~BsplineOptimizer() = default;
 
 void BsplineOptimizer::setParam(const BsplineOptimizerParams &params) {
   lambda1_ = params.lambda_smooth;
@@ -63,9 +78,7 @@ BsplineOptimizer::initControlPoints(Eigen::MatrixXd &init_points,
 
   /*** Segment the initial trajectory according to obstacles ***/
   constexpr int ENOUGH_INTERVAL = 2;
-  double step_size =
-      grid_map_->getResolution() /
-      ((init_points.col(0) - init_points.rightCols(1)).norm() / (init_points.cols() - 1)) / 2;
+  const double resolution = grid_map_->getResolution();
   int in_id = -1, out_id = -1;
   vector<std::pair<int, int>> segment_ids;
   int same_occ_state_times = ENOUGH_INTERVAL + 1;
@@ -74,9 +87,14 @@ BsplineOptimizer::initControlPoints(Eigen::MatrixXd &init_points,
   int i_end = (int)init_points.cols() - order_ -
               ((int)init_points.cols() - 2 * order_) / 3;  // only check closed 2/3 points.
   for (int i = order_; i <= i_end; ++i) {
-    for (double a = 1.0; a >= 0.0; a -= step_size) {
+    // Sample each control-point chord at <= resolution/2; global endpoint chord
+    // collapses on U-turns or closed loops and can skip interior obstacles.
+    const double seg_len = (init_points.col(i) - init_points.col(i - 1)).norm();
+    const int steps = std::max(1, static_cast<int>(std::ceil(2.0 * seg_len / resolution)));
+    const double sample_yaw = estimateSegmentYaw(init_points.col(i - 1), init_points.col(i));
+    for (int k = 0; k <= steps; ++k) {
+      const double a = 1.0 - static_cast<double>(k) / static_cast<double>(steps);
       Eigen::Vector3d sample_pt = a * init_points.col(i - 1) + (1 - a) * init_points.col(i);
-      const double sample_yaw = estimateSegmentYaw(init_points.col(i - 1), init_points.col(i));
       occ = grid_map_->getInflateOccupancy(sample_pt, sample_yaw) != 0;
       // cout << setprecision(5);
       // cout << (a * init_points.col(i-1) + (1-a) * init_points.col(i)).transpose() << " occ1=" <<
@@ -388,7 +406,9 @@ void BsplineOptimizer::calcDistanceCostRebound(const Eigen::MatrixXd &q, double 
   cost = 0.0;
   int end_idx = q.cols() - order_;
   double demarcation = cps_.clearance;
-  double a = 3 * demarcation, b = -3 * pow(demarcation, 2), c = pow(demarcation, 3);
+  double a = 3 * demarcation;
+  double b = -3 * demarcation * demarcation;
+  double c = demarcation * demarcation * demarcation;
 
   force_stop_type_ = DONT_STOP;
   if (iter_num > 3 &&
@@ -979,7 +999,8 @@ bool BsplineOptimizer::refineConstrained(
     parameters.g_epsilon = std::clamp(previousViolation * 0.01, 1e-8, 1e-4);
     double cost;
     const int result = lbfgs::lbfgs_optimize(
-        variable_num_, variables.data(), &cost, evaluate, nullptr, nullptr, &context, &parameters);
+        variable_num_, variables.data(), &cost, evaluate, nullptr, nullptr, &context, &parameters,
+        lbfgs_workspace_.get());
     // A failed line search leaves its last trial in cps_.points. Re-evaluate
     // the solver's accepted variables before exposing controls or constraints.
     evaluate(&context, variables.data(), gradient.data(), variable_num_);
@@ -1046,9 +1067,9 @@ bool BsplineOptimizer::rebound_optimize() {
     flag_occ = false;
     success = false;
 
-    std::vector<double> q(static_cast<std::size_t>(variable_num_));
-    memcpy(q.data(), cps_.points.data() + 3 * start_id,
-           static_cast<std::size_t>(variable_num_) * sizeof(q[0]));
+    opt_vars_.resize(static_cast<std::size_t>(variable_num_));
+    memcpy(opt_vars_.data(), cps_.points.data() + 3 * start_id,
+           static_cast<std::size_t>(variable_num_) * sizeof(opt_vars_[0]));
 
     lbfgs::lbfgs_parameter_t lbfgs_params;
     lbfgs::lbfgs_load_default_parameters(&lbfgs_params);
@@ -1059,9 +1080,10 @@ bool BsplineOptimizer::rebound_optimize() {
     /* ---------- optimize ---------- */
     debug_ = {};
     int result =
-        lbfgs::lbfgs_optimize(variable_num_, q.data(), &final_cost,
+        lbfgs::lbfgs_optimize(variable_num_, opt_vars_.data(), &final_cost,
                               BsplineOptimizer::costFunctionRebound,
-                              NULL, BsplineOptimizer::earlyExit, this, &lbfgs_params);
+                              NULL, BsplineOptimizer::earlyExit, this, &lbfgs_params,
+                              lbfgs_workspace_.get());
     debug_.optimizerReturnCodeValid = true;
     debug_.optimizerReturnCode = result;
     /* ---------- success temporary, check collision again ---------- */
@@ -1136,11 +1158,11 @@ bool BsplineOptimizer::refine_optimize() {
   const int end_id = this->cps_.points.cols() - order_;
   variable_num_ = 3 * (end_id - start_id);
 
-  std::vector<double> q(static_cast<std::size_t>(variable_num_));
+  opt_vars_.resize(static_cast<std::size_t>(variable_num_));
   double final_cost;
 
-  memcpy(q.data(), cps_.points.data() + 3 * start_id,
-         static_cast<std::size_t>(variable_num_) * sizeof(q[0]));
+  memcpy(opt_vars_.data(), cps_.points.data() + 3 * start_id,
+         static_cast<std::size_t>(variable_num_) * sizeof(opt_vars_[0]));
 
   lbfgs::lbfgs_parameter_t lbfgs_params;
   lbfgs::lbfgs_load_default_parameters(&lbfgs_params);
@@ -1149,15 +1171,15 @@ bool BsplineOptimizer::refine_optimize() {
   lbfgs_params.g_epsilon = 0.001;
 
   const int result =
-      lbfgs::lbfgs_optimize(variable_num_, q.data(), &final_cost,
+      lbfgs::lbfgs_optimize(variable_num_, opt_vars_.data(), &final_cost,
                             BsplineOptimizer::costFunctionRefine,
-                            NULL, NULL, this, &lbfgs_params);
+                            NULL, NULL, this, &lbfgs_params, lbfgs_workspace_.get());
   debug_.optimizerReturnCodeValid = true;
   debug_.optimizerReturnCode = result;
   // Line-search failures roll q back, while the last callback still holds
   // its rejected trial in cps_.points. Always expose the solver's result.
-  memcpy(cps_.points.data() + 3 * start_id, q.data(),
-         static_cast<std::size_t>(variable_num_) * sizeof(q[0]));
+  memcpy(cps_.points.data() + 3 * start_id, opt_vars_.data(),
+         static_cast<std::size_t>(variable_num_) * sizeof(opt_vars_[0]));
   if (result != lbfgs::LBFGS_CONVERGENCE && result != lbfgs::LBFGSERR_MAXIMUMITERATION &&
       result != lbfgs::LBFGS_ALREADY_MINIMIZED && result != lbfgs::LBFGS_STOP) {
     debug_.reason = "optimizer_error";
@@ -1174,21 +1196,24 @@ void BsplineOptimizer::combineCostRebound(const double *x, double *grad, double 
   /* ---------- evaluate cost and gradient ---------- */
   double f_smoothness, f_distance, f_feasibility;
 
-  Eigen::MatrixXd g_smoothness = Eigen::MatrixXd::Zero(3, cps_.size);
-  Eigen::MatrixXd g_distance = Eigen::MatrixXd::Zero(3, cps_.size);
-  Eigen::MatrixXd g_feasibility = Eigen::MatrixXd::Zero(3, cps_.size);
+  resetGradScratch(g_smoothness_, cps_.size);
+  resetGradScratch(g_distance_, cps_.size);
+  resetGradScratch(g_feasibility_, cps_.size);
 
-  calcSmoothnessCost(cps_.points, f_smoothness, g_smoothness);
-  calcDistanceCostRebound(cps_.points, f_distance, g_distance, iter_num_, f_smoothness);
-  calcFeasibilityCost(cps_.points, f_feasibility, g_feasibility);
+  calcSmoothnessCost(cps_.points, f_smoothness, g_smoothness_);
+  calcDistanceCostRebound(cps_.points, f_distance, g_distance_, iter_num_, f_smoothness);
+  calcFeasibilityCost(cps_.points, f_feasibility, g_feasibility_);
 
   f_combine = lambda1_ * f_smoothness + new_lambda2_ * f_distance + lambda3_ * f_feasibility;
   // printf("origin %f %f %f %f\n", f_smoothness, f_distance, f_feasibility, f_combine);
 
-  Eigen::MatrixXd grad_3D =
-      lambda1_ * g_smoothness + new_lambda2_ * g_distance + lambda3_ * g_feasibility;
-  grad_3D.row(2).setZero();
-  memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
+  if (grad_3d_.rows() != 3 || grad_3d_.cols() != cps_.size) {
+    grad_3d_.resize(3, cps_.size);
+  }
+  grad_3d_.noalias() =
+      lambda1_ * g_smoothness_ + new_lambda2_ * g_distance_ + lambda3_ * g_feasibility_;
+  grad_3d_.row(2).setZero();
+  memcpy(grad, grad_3d_.data() + 3 * order_, n * sizeof(grad[0]));
 }
 
 void BsplineOptimizer::combineCostRefine(const double *x, double *grad, double &f_combine,
@@ -1198,22 +1223,26 @@ void BsplineOptimizer::combineCostRefine(const double *x, double *grad, double &
   /* ---------- evaluate cost and gradient ---------- */
   double f_smoothness, f_fitness, f_feasibility;
 
-  Eigen::MatrixXd g_smoothness = Eigen::MatrixXd::Zero(3, cps_.points.cols());
-  Eigen::MatrixXd g_fitness = Eigen::MatrixXd::Zero(3, cps_.points.cols());
-  Eigen::MatrixXd g_feasibility = Eigen::MatrixXd::Zero(3, cps_.points.cols());
+  const Eigen::Index cols = cps_.points.cols();
+  resetGradScratch(g_smoothness_, cols);
+  resetGradScratch(g_fitness_, cols);
+  resetGradScratch(g_feasibility_, cols);
 
-  calcSmoothnessCost(cps_.points, f_smoothness, g_smoothness);
-  calcFitnessCost(cps_.points, f_fitness, g_fitness);
-  calcFeasibilityCost(cps_.points, f_feasibility, g_feasibility);
+  calcSmoothnessCost(cps_.points, f_smoothness, g_smoothness_);
+  calcFitnessCost(cps_.points, f_fitness, g_fitness_);
+  calcFeasibilityCost(cps_.points, f_feasibility, g_feasibility_);
 
   /* ---------- convert to solver format...---------- */
   f_combine = lambda1_ * f_smoothness + lambda4_ * f_fitness + lambda3_ * f_feasibility;
   // printf("origin %f %f %f %f\n", f_smoothness, f_fitness, f_feasibility, f_combine);
 
-  Eigen::MatrixXd grad_3D =
-      lambda1_ * g_smoothness + lambda4_ * g_fitness + lambda3_ * g_feasibility;
-  grad_3D.row(2).setZero();
-  memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
+  if (grad_3d_.rows() != 3 || grad_3d_.cols() != cols) {
+    grad_3d_.resize(3, cols);
+  }
+  grad_3d_.noalias() =
+      lambda1_ * g_smoothness_ + lambda4_ * g_fitness_ + lambda3_ * g_feasibility_;
+  grad_3d_.row(2).setZero();
+  memcpy(grad, grad_3d_.data() + 3 * order_, n * sizeof(grad[0]));
 }
 
 }  // namespace nav_kernel::local::scan::upstream

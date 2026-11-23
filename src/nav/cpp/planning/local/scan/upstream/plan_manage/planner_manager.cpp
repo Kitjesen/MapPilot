@@ -296,10 +296,11 @@ bool SCANPlannerManager::reboundReplan(
     start_end_derivatives[3].setZero();
   }
   double referenceProgress=reference_progress_;
-  if (!referenceInterval || !seed::applyReferenceSeed(point_set,ts,global_data_,
-      *referenceInterval,start_pt,local_target_pt,pp_.ctrl_pt_dist,
-      !pp_.motion_intent_ ? &reference_waypoints_ : nullptr,
-      referenceProgress))
+  if (!referenceInterval || !seed::applyReferenceSeed(
+          point_set, ts, global_data_, *referenceInterval, start_pt,
+          start_end_derivatives[0], local_target_pt, pp_.ctrl_pt_dist,
+          !pp_.motion_intent_ ? &reference_waypoints_ : nullptr,
+          grid_map_.get(), flag_randomPolyTraj, referenceProgress))
     seed::applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
 
   Eigen::MatrixXd ctrl_pts;

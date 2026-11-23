@@ -7,7 +7,6 @@
 #include <Eigen/Eigen>
 #include <functional>
 #include <memory>
-#include <queue>
 #include <vector>
 
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
@@ -55,7 +54,7 @@ class NodeComparator {
 class AStar {
  public:
   AStar() = default;
-  ~AStar();
+  ~AStar() = default;
 
   AStar(const AStar &) = delete;
   AStar &operator=(const AStar &) = delete;
@@ -70,7 +69,7 @@ class AStar {
   [[nodiscard]] int expandedNodes() const noexcept;
 
  private:
-  void releaseGridNodes() noexcept;
+  [[nodiscard]] GridNodePtr nodeAt(int x, int y) noexcept;
   double getDiagHeuristic(GridNodePtr node1, GridNodePtr node2) const;
   double getHeuristic(GridNodePtr node1, GridNodePtr node2) const;
   bool convertAndAdjust(Eigen::Vector3d start, Eigen::Vector3d end,
@@ -90,9 +89,8 @@ class AStar {
   Eigen::Vector3i poolSize_{};
   static constexpr double kTieBreaker = 1.0 + 1.0 / 10000.0;
   std::vector<GridNodePtr> gridPath_{};
-  GridNodePtr ***gridNodeMap_{nullptr};
-  std::priority_queue<OpenSetEntry, std::vector<OpenSetEntry>, NodeComparator>
-      openSet_{};
+  std::vector<GridNode> gridNodes_{};
+  std::vector<OpenSetEntry> openSet_{};
   int rounds_{0};
   int expandedNodes_{0};
   std::function<double()> timeSource_{};

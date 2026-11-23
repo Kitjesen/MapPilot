@@ -18,10 +18,14 @@ class UniformBspline {
   void setKnot(const Eigen::VectorXd &knot);
   [[nodiscard]] Eigen::VectorXd getKnot() const;
   [[nodiscard]] Eigen::MatrixXd getControlPoint() const;
+  [[nodiscard]] const Eigen::VectorXd &knots() const noexcept { return knots_; }
+  [[nodiscard]] const Eigen::MatrixXd &controlPoints() const noexcept { return controlPoints_; }
   [[nodiscard]] double getInterval() const;
   [[nodiscard]] bool getTimeSpan(double &start, double &end) const;
   [[nodiscard]] Eigen::VectorXd evaluateDeBoor(double u) const;
   [[nodiscard]] Eigen::VectorXd evaluateDeBoorT(double time) const;
+  [[nodiscard]] Eigen::Vector3d evaluateDeBoor3d(double u) const;
+  [[nodiscard]] Eigen::Vector3d evaluateDeBoorT3d(double time) const;
   [[nodiscard]] UniformBspline getDerivative() const;
   [[nodiscard]] Eigen::Vector3d headingDirection(double time, const UniformBspline &velocity,
                                                  double lookaheadS) const;
@@ -45,6 +49,7 @@ class UniformBspline {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
  private:
+  [[nodiscard]] int findKnotSpan(double bounded) const noexcept;
   [[nodiscard]] Eigen::MatrixXd getDerivativeControlPoints() const;
 
   Eigen::MatrixXd controlPoints_{};
@@ -53,6 +58,8 @@ class UniformBspline {
   int lastKnot_{0};
   Eigen::VectorXd knots_{};
   double interval_{0.0};
+  double uniformStep_{0.0};
+  bool uniformKnots_{false};
   double velocityLimit_{0.0};
   double accelerationLimit_{0.0};
   double feasibilityTolerance_{0.0};

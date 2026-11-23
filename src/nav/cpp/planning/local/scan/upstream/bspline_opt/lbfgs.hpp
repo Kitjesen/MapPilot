@@ -2,11 +2,12 @@
 #ifndef LBFGS_HPP
 #define LBFGS_HPP
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cmath>
+#include <vector>
 
 namespace lbfgs
 {
@@ -286,6 +287,15 @@ namespace lbfgs
         double *s; /* [n] */
         double *y; /* [n] */
         double ys; /* vecdot(y, s) */
+    };
+
+    /**
+     * Reusable contiguous workspace to avoid per-solve heap churn.
+     */
+    struct lbfgs_workspace_t
+    {
+        std::vector<double> buffer;
+        std::vector<iteration_data_t> lm;
     };
 
     // ----------------------- Arithmetic Part -----------------------
@@ -1029,7 +1039,8 @@ namespace lbfgs
                               lbfgs_stepbound_t proc_stepbound,
                               lbfgs_progress_t proc_progress,
                               void *instance,
-                              lbfgs_parameter_t *_param)
+                              lbfgs_parameter_t *_param,
+                              lbfgs_workspace_t *workspace = nullptr)
     {
         int ret;
         int i, j, k, ls, end, bound;
@@ -1104,29 +1115,48 @@ namespace lbfgs
             return LBFGSERR_INVALID_MAXLINESEARCH;
         }
 
-        /* Allocate working space. */
-        xp = (double *)vecalloc(n * sizeof(double));
-        g = (double *)vecalloc(n * sizeof(double));
-        gp = (double *)vecalloc(n * sizeof(double));
-        d = (double *)vecalloc(n * sizeof(double));
+        /* Allocate contiguous working space and limited memory storage. */
+        lbfgs_workspace_t local_workspace;
+        lbfgs_workspace_t &ws = workspace != nullptr ? *workspace : local_workspace;
+        const size_t n_sz = static_cast<size_t>(n);
+        const size_t m_sz = static_cast<size_t>(m);
+        const size_t past_sz = static_cast<size_t>(param.past);
+        const size_t total_doubles = (4U + 2U * m_sz) * n_sz + past_sz;
+        if (ws.buffer.size() < total_doubles)
+        {
+            ws.buffer.resize(total_doubles);
+        }
+        memset(ws.buffer.data(), 0, total_doubles * sizeof(double));
+        if (ws.lm.size() < m_sz)
+        {
+            ws.lm.resize(m_sz);
+        }
 
-        /* Allocate limited memory storage. */
-        lm = (iteration_data_t *)vecalloc(m * sizeof(iteration_data_t));
+        double *cursor = ws.buffer.data();
+        xp = cursor;
+        cursor += n_sz;
+        g = cursor;
+        cursor += n_sz;
+        gp = cursor;
+        cursor += n_sz;
+        d = cursor;
+        cursor += n_sz;
 
-        /* Initialize the limited memory. */
+        lm = ws.lm.data();
         for (i = 0; i < m; ++i)
         {
             it = &lm[i];
             it->alpha = 0;
             it->ys = 0;
-            it->s = (double *)vecalloc(n * sizeof(double));
-            it->y = (double *)vecalloc(n * sizeof(double));
+            it->s = cursor;
+            cursor += n_sz;
+            it->y = cursor;
+            cursor += n_sz;
         }
 
-        /* Allocate an array for storing previous values of the objective function. */
         if (0 < param.past)
         {
-            pf = (double *)vecalloc(param.past * sizeof(double));
+            pf = cursor;
         }
 
         /* Evaluate the function value and its gradient. */
@@ -1328,23 +1358,6 @@ namespace lbfgs
         {
             *ptr_fx = fx;
         }
-
-        vecfree(pf);
-
-        /* Free memory blocks used by this function. */
-        if (lm != NULL)
-        {
-            for (i = 0; i < m; ++i)
-            {
-                vecfree(lm[i].s);
-                vecfree(lm[i].y);
-            }
-            vecfree(lm);
-        }
-        vecfree(d);
-        vecfree(gp);
-        vecfree(g);
-        vecfree(xp);
 
         return ret;
     }
