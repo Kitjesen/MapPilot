@@ -74,9 +74,24 @@ std::uint64_t MixSample(std::uint64_t value) {
 }
 
 bool RecentlyVisited(double x, double y, const std::vector<Pose2D> &visited, double radius_m) {
-  return std::any_of(visited.begin(), visited.end(), [x, y, radius_m](const Pose2D &pose) {
-    return std::hypot(x - pose.x, y - pose.y) < radius_m;
-  });
+  if (visited.empty() || radius_m <= 0.0) {
+    return false;
+  }
+  const double radius_sq = radius_m * radius_m;
+  const double radius_sq_lo = radius_sq * (1.0 - 1e-12);
+  const double radius_sq_hi = radius_sq * (1.0 + 1e-12);
+  for (const Pose2D &pose : visited) {
+    const double dx = x - pose.x;
+    const double dy = y - pose.y;
+    const double d2 = dx * dx + dy * dy;
+    if (d2 < radius_sq_lo) {
+      return true;
+    }
+    if (d2 <= radius_sq_hi && std::hypot(dx, dy) < radius_m) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool GridContractValid(const Grid2D &grid) {
@@ -89,26 +104,83 @@ bool GridContractValid(const Grid2D &grid) {
   });
 }
 
-bool KnownCellVisible(const Grid2D &grid, const Pose2D &observer, int row, int col,
-                      const TarePolicyConfig &config) {
-  const auto [x, y] = detail::CellToWorld(grid, row, col);
-  const double dx = x - observer.x;
-  const double dy = y - observer.y;
-  const double distance_squared = dx * dx + dy * dy;
-  if (distance_squared > config.sensor_range_m * config.sensor_range_m) {
-    return false;
+struct ObserverFovContext {
+  Pose2D observer;
+  double range_sq{0.0};
+  double sensor_yaw{0.0};
+  double half_fov{0.0};
+  double cos_yaw{1.0};
+  double sin_yaw{0.0};
+  double cos_half_fov{1.0};
+  double cos_half_fov_sq{1.0};
+  bool full_fov{true};
+  bool require_los{false};
+
+  ObserverFovContext(const Pose2D &in_observer, const TarePolicyConfig &config)
+      : observer(in_observer),
+        range_sq(config.sensor_range_m * config.sensor_range_m),
+        sensor_yaw(in_observer.yaw + config.sensor_yaw_offset_rad),
+        half_fov(config.sensor_horizontal_fov_rad * 0.5 + kGeometryTolerance),
+        cos_yaw(std::cos(sensor_yaw)),
+        sin_yaw(std::sin(sensor_yaw)),
+        cos_half_fov(std::cos(half_fov)),
+        cos_half_fov_sq(cos_half_fov * cos_half_fov),
+        full_fov(config.sensor_horizontal_fov_rad >= 2.0 * kPi - kGeometryTolerance ||
+                 half_fov >= kPi),
+        require_los(config.known_map_require_line_of_sight) {}
+
+  [[nodiscard]] bool WithinFov(double dx, double dy, double d2) const {
+    if (full_fov || d2 <= kGeometryTolerance) {
+      return true;
+    }
+    const double dot = dx * cos_yaw + dy * sin_yaw;
+    const double band = 1e-12 * d2;
+    if (cos_half_fov >= 0.0) {
+      if (dot < 0.0) {
+        if (dot * dot > band || cos_half_fov > 2e-6) {
+          return false;
+        }
+      } else {
+        const double diff = dot * dot - cos_half_fov_sq * d2;
+        if (diff > band) {
+          return true;
+        }
+        if (diff < -band) {
+          return false;
+        }
+      }
+    } else {
+      if (dot >= 0.0) {
+        if (dot * dot > band || cos_half_fov < -2e-6) {
+          return true;
+        }
+      } else {
+        const double diff = dot * dot - cos_half_fov_sq * d2;
+        if (diff < -band) {
+          return true;
+        }
+        if (diff > band) {
+          return false;
+        }
+      }
+    }
+    return std::abs(AngleDelta(std::atan2(dy, dx), sensor_yaw)) <= half_fov;
   }
-  if (distance_squared > kGeometryTolerance &&
-      config.sensor_horizontal_fov_rad < 2.0 * kPi - kGeometryTolerance &&
-      std::abs(AngleDelta(std::atan2(dy, dx), observer.yaw + config.sensor_yaw_offset_rad)) >
-          config.sensor_horizontal_fov_rad * 0.5 + kGeometryTolerance) {
-    return false;
+
+  [[nodiscard]] bool CellVisible(const Grid2D &grid, int row, int col) const {
+    const auto [x, y] = detail::CellToWorld(grid, row, col);
+    const double dx = x - observer.x;
+    const double dy = y - observer.y;
+    const double distance_squared = dx * dx + dy * dy;
+    if (distance_squared > range_sq || !WithinFov(dx, dy, distance_squared)) {
+      return false;
+    }
+    if (!require_los) {
+      return true;
+    }
+    return detail::HasFreeLineOfSight(grid, observer, Pose2D{x, y, 0.0});
   }
-  if (!config.known_map_require_line_of_sight) {
-    return true;
-  }
-  return detail::HasFreeLineOfSight(grid, observer, Pose2D{x, y, 0.0});
-}
+};
 
 class CoverageChanges {
  public:
@@ -437,13 +509,13 @@ ExploreDecision TarePolicy::plan(const ExploreInput &input,
           std::max<std::size_t>(1U, (sensor_area + config_.max_known_map_visibility_checks - 1U) /
                                         config_.max_known_map_visibility_checks);
       const std::size_t visibility_offset = MixSample(input.map.generation) % visibility_stride;
+      const ObserverFovContext robot_fov(input.robot_pose, config_);
       std::size_t visibility_iterations = 0U;
       for (std::size_t flat = visibility_offset; flat < sensor_area; flat += visibility_stride) {
         const int row = min_row + static_cast<int>(flat / sensor_cols);
         const int col = min_col + static_cast<int>(flat % sensor_cols);
         const std::size_t position = static_cast<std::size_t>(grid.index(row, col));
-        if (analysis.reachable[position] != 0U &&
-            KnownCellVisible(grid, input.robot_pose, row, col, config_) &&
+        if (analysis.reachable[position] != 0U && robot_fov.CellVisible(grid, row, col) &&
             !coverage.record(KnownCoverageKey(row, col), config_.max_coverage_cells)) {
           return finish_without_commit("resource_limit_coverage_cells");
         }
@@ -479,18 +551,38 @@ ExploreDecision TarePolicy::plan(const ExploreInput &input,
   std::vector<ExploreCandidate> candidates;
   candidates.reserve(input.map.live ? analysis.clusters.size()
                                     : config_.max_known_map_candidate_samples);
+  struct CachedFrontierCell {
+    double x{0.0};
+    double y{0.0};
+    bool covered{false};
+  };
+  std::vector<CachedFrontierCell> cluster_cells;
+  const int radius_cells =
+      std::max(1, static_cast<int>(std::ceil(config_.candidate_radius_m / grid.resolution)));
+  const double sensor_range_squared = config_.sensor_range_m * config_.sensor_range_m;
   for (const detail::FrontierCluster &cluster : analysis.clusters) {
     if (!input.map.live) {
       break;
     }
-    const int radius_cells =
-        std::max(1, static_cast<int>(std::ceil(config_.candidate_radius_m / grid.resolution)));
+    cluster_cells.clear();
+    cluster_cells.reserve(cluster.cells.size());
+    for (const detail::Cell &frontier_cell : cluster.cells) {
+      const auto [frontier_x, frontier_y] =
+          detail::CellToWorld(grid, frontier_cell.row, frontier_cell.col);
+      const bool covered =
+          coverage.contains(CoverageKey(frontier_x, frontier_y, config_.coverage_resolution_m));
+      cluster_cells.push_back({frontier_x, frontier_y, covered});
+    }
+    const auto [centroid_x, centroid_y] =
+        detail::CellToWorld(grid, cluster.centroid.row, cluster.centroid.col);
     bool found = false;
     ExploreCandidate best;
-    for (int row = std::max(0, cluster.centroid.row - radius_cells);
-         row <= std::min(grid.height - 1, cluster.centroid.row + radius_cells); ++row) {
-      for (int col = std::max(0, cluster.centroid.col - radius_cells);
-           col <= std::min(grid.width - 1, cluster.centroid.col + radius_cells); ++col) {
+    const int min_row = std::max(0, cluster.centroid.row - radius_cells);
+    const int max_row = std::min(grid.height - 1, cluster.centroid.row + radius_cells);
+    const int min_col = std::max(0, cluster.centroid.col - radius_cells);
+    const int max_col = std::min(grid.width - 1, cluster.centroid.col + radius_cells);
+    for (int row = min_row; row <= max_row; ++row) {
+      for (int col = min_col; col <= max_col; ++col) {
         const std::size_t position = static_cast<std::size_t>(grid.index(row, col));
         if (analysis.reachable[position] == 0U ||
             !std::isfinite(analysis.travel_distance_m[position]) ||
@@ -505,18 +597,14 @@ ExploreDecision TarePolicy::plan(const ExploreInput &input,
 
         int visible_frontier = 0;
         int already_covered = 0;
-        const double sensor_range_squared = config_.sensor_range_m * config_.sensor_range_m;
-        for (const detail::Cell &frontier_cell : cluster.cells) {
-          const auto [frontier_x, frontier_y] =
-              detail::CellToWorld(grid, frontier_cell.row, frontier_cell.col);
-          const double dx = frontier_x - x;
-          const double dy = frontier_y - y;
+        for (const CachedFrontierCell &frontier_cell : cluster_cells) {
+          const double dx = frontier_cell.x - x;
+          const double dy = frontier_cell.y - y;
           if (dx * dx + dy * dy > sensor_range_squared) {
             continue;
           }
           ++visible_frontier;
-          if (coverage.contains(
-                  CoverageKey(frontier_x, frontier_y, config_.coverage_resolution_m))) {
+          if (frontier_cell.covered) {
             ++already_covered;
           }
         }
@@ -526,9 +614,6 @@ ExploreDecision TarePolicy::plan(const ExploreInput &input,
 
         const double route_cost = analysis.travel_distance_m[position];
         const double travel_heading = std::atan2(y - input.robot_pose.y, x - input.robot_pose.x);
-        const auto [frontier_x, frontier_y] =
-            detail::CellToWorld(grid, cluster.centroid.row, cluster.centroid.col);
-        const double sensor_heading = std::atan2(frontier_y - y, frontier_x - x);
         const double momentum =
             (1.0 + std::cos(AngleDelta(travel_heading, input.robot_pose.yaw))) * 0.5;
         const double revisit_penalty =
@@ -543,19 +628,17 @@ ExploreDecision TarePolicy::plan(const ExploreInput &input,
                                             grid.resolution);
         }
 
-        ExploreCandidate candidate;
-        candidate.x = x;
-        candidate.y = y;
-        candidate.yaw = sensor_heading;
-        candidate.score = score;
-        candidate.distance_m = std::hypot(x - input.robot_pose.x, y - input.robot_pose.y);
-        candidate.route_cost_m = route_cost;
-        candidate.frontier_size = static_cast<int>(cluster.cells.size());
-        candidate.covered_frontier_cells = visible_frontier;
-        candidate.revisit_penalty = revisit_penalty;
-        candidate.cluster_id = cluster.id;
-        if (!found || candidate.score > best.score) {
-          best = candidate;
+        if (!found || score > best.score) {
+          best.x = x;
+          best.y = y;
+          best.yaw = std::atan2(centroid_y - y, centroid_x - x);
+          best.score = score;
+          best.distance_m = std::hypot(x - input.robot_pose.x, y - input.robot_pose.y);
+          best.route_cost_m = route_cost;
+          best.frontier_size = static_cast<int>(cluster.cells.size());
+          best.covered_frontier_cells = visible_frontier;
+          best.revisit_penalty = revisit_penalty;
+          best.cluster_id = cluster.id;
           found = true;
         }
       }
@@ -609,6 +692,7 @@ ExploreDecision TarePolicy::plan(const ExploreInput &input,
       }
       const double heading = std::atan2(y - input.robot_pose.y, x - input.robot_pose.x);
       const Pose2D viewpoint{x, y, heading};
+      const ObserverFovContext viewpoint_fov(viewpoint, config_);
       const int min_gain_row = std::max(0, sample.row - gain_radius_cells);
       const int max_gain_row = std::min(grid.height - 1, sample.row + gain_radius_cells);
       const int min_gain_col = std::max(0, sample.col - gain_radius_cells);
@@ -632,7 +716,7 @@ ExploreDecision TarePolicy::plan(const ExploreInput &input,
         }
         const std::size_t position = static_cast<std::size_t>(grid.index(row, col));
         if (analysis.reachable[position] == 0U || coverage.contains(KnownCoverageKey(row, col)) ||
-            !KnownCellVisible(grid, viewpoint, row, col, config_)) {
+            !viewpoint_fov.CellVisible(grid, row, col)) {
           if ((++gain_iterations & 255U) == 0U && cancelled()) {
             return finish_without_commit("cancelled");
           }
@@ -742,14 +826,28 @@ ExploreDecision TarePolicy::plan(const ExploreInput &input,
   }
 
   if (input.map.live) {
-    for (int row = 0; row < grid.height; ++row) {
-      for (int col = 0; col < grid.width; ++col) {
+    const double max_grid_span = static_cast<double>(std::max(grid.width, grid.height));
+    const int cover_radius_cells =
+        std::max(1, static_cast<int>(std::min(max_grid_span,
+                                              std::ceil(config_.sensor_range_m / grid.resolution)))) +
+        1;
+    const int min_row = std::max(0, analysis.robot_cell.row - cover_radius_cells);
+    const int max_row = std::min(grid.height - 1, analysis.robot_cell.row + cover_radius_cells);
+    const int min_col = std::max(0, analysis.robot_cell.col - cover_radius_cells);
+    const int max_col = std::min(grid.width - 1, analysis.robot_cell.col + cover_radius_cells);
+    const double range_sq_lo = sensor_range_squared * (1.0 - 1e-12);
+    const double range_sq_hi = sensor_range_squared * (1.0 + 1e-12);
+    for (int row = min_row; row <= max_row; ++row) {
+      for (int col = min_col; col <= max_col; ++col) {
         const std::size_t position = static_cast<std::size_t>(grid.index(row, col));
         if (analysis.reachable[position] == 0U) {
           continue;
         }
         const auto [x, y] = detail::CellToWorld(grid, row, col);
-        if (std::hypot(x - input.robot_pose.x, y - input.robot_pose.y) > config_.sensor_range_m) {
+        const double dx = x - input.robot_pose.x;
+        const double dy = y - input.robot_pose.y;
+        const double d2 = dx * dx + dy * dy;
+        if (d2 > range_sq_hi || (d2 > range_sq_lo && std::hypot(dx, dy) > config_.sensor_range_m)) {
           continue;
         }
         const std::uint64_t key = CoverageKey(x, y, config_.coverage_resolution_m);

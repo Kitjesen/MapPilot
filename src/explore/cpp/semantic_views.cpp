@@ -19,6 +19,71 @@ SemanticViewProposals Rejected(const std::string& reason) {
   return result;
 }
 
+struct CameraFovMatcher {
+  double yaw{0.0};
+  double half_fov{0.0};
+  double cos_yaw{1.0};
+  double sin_yaw{0.0};
+  double cos_half_fov{1.0};
+  double cos_half_fov_sq{1.0};
+  bool full_circle{false};
+  bool origin_in_fov{true};
+
+  CameraFovMatcher(double pose_yaw, double horizontal_fov_rad)
+      : yaw(pose_yaw),
+        half_fov(horizontal_fov_rad * 0.5),
+        cos_yaw(std::cos(pose_yaw)),
+        sin_yaw(std::sin(pose_yaw)),
+        cos_half_fov(std::cos(half_fov)),
+        cos_half_fov_sq(cos_half_fov * cos_half_fov),
+        full_circle(half_fov >= kPi),
+        origin_in_fov(std::abs(std::remainder(-pose_yaw, 2.0 * kPi)) <= half_fov) {}
+
+  [[nodiscard]] bool Contains(double dx, double dy, double d2) const {
+    if (full_circle) {
+      return true;
+    }
+    if (dx == 0.0 && dy == 0.0) {
+      return origin_in_fov;
+    }
+    if (d2 == 0.0 || !std::isfinite(d2)) {
+      return std::abs(std::remainder(std::atan2(dy, dx) - yaw, 2.0 * kPi)) <= half_fov;
+    }
+    const double dot = dx * cos_yaw + dy * sin_yaw;
+    const double band = 1e-12 * d2;
+    if (cos_half_fov >= 0.0) {
+      if (dot < 0.0) {
+        if (dot * dot > band || cos_half_fov > 2e-6) {
+          return false;
+        }
+      } else {
+        const double diff = dot * dot - cos_half_fov_sq * d2;
+        if (diff > band) {
+          return true;
+        }
+        if (diff < -band) {
+          return false;
+        }
+      }
+    } else {
+      if (dot >= 0.0) {
+        if (dot * dot > band || cos_half_fov < -2e-6) {
+          return true;
+        }
+      } else {
+        const double diff = dot * dot - cos_half_fov_sq * d2;
+        if (diff < -band) {
+          return true;
+        }
+        if (diff > band) {
+          return false;
+        }
+      }
+    }
+    return std::abs(std::remainder(std::atan2(dy, dx) - yaw, 2.0 * kPi)) <= half_fov;
+  }
+};
+
 std::optional<ExploreCandidate> TurningView(const ExploreInput& input,
     const TarePolicyConfig& config, const ExploreCancelCheck& cancel) {
   const auto& grid = input.exploration_grid;
@@ -39,6 +104,9 @@ std::optional<ExploreCandidate> TurningView(const ExploreInput& input,
   const auto stride = std::max<std::size_t>(1U,
       (area + config.max_known_map_gain_checks_per_candidate - 1U) /
           config.max_known_map_gain_checks_per_candidate);
+  const double range_sq = config.sensor_range_m * config.sensor_range_m;
+  const double range_sq_lo = range_sq * (1.0 - 1e-12);
+  const double range_sq_hi = range_sq * (1.0 + 1e-12);
   std::vector<double> bearings;
   for (std::size_t flat = 0; flat < area; flat += stride) {
     if (cancel()) return std::nullopt;
@@ -48,8 +116,13 @@ std::optional<ExploreCandidate> TurningView(const ExploreInput& input,
     if (grid.cells[i] != kFree || observed.cells[i] == kFree) continue;
     const auto [x, y] = detail::CellToWorld(grid, row, col);
     const double dx = x - input.robot_pose.x, dy = y - input.robot_pose.y;
-    if (std::hypot(dx, dy) > config.sensor_range_m || std::hypot(dx, dy) < 1e-9 ||
-        !detail::HasFreeLineOfSight(grid, input.robot_pose, {x, y, 0.0})) continue;
+    const double d2 = dx * dx + dy * dy;
+    if (d2 > range_sq_hi || d2 < 1e-18 * (1.0 - 1e-12)) continue;
+    if (d2 > range_sq_lo || d2 < 1e-18 * (1.0 + 1e-12)) {
+      const double dist = std::hypot(dx, dy);
+      if (dist > config.sensor_range_m || dist < 1e-9) continue;
+    }
+    if (!detail::HasFreeLineOfSight(grid, input.robot_pose, {x, y, 0.0})) continue;
     bearings.push_back(std::atan2(dy, dx));
   }
   if (bearings.empty()) return std::nullopt;
@@ -140,25 +213,62 @@ SemanticViewProposals ProposeSemanticViews(const ExploreInput& input,
       continue;
     }
     // Coverage is directional. A camera pose must not blacklist its location.
-    for (int row = 0; row < source.height; ++row) {
+    const auto clamp_min = [](double value, int limit) -> int {
+      if (value <= 0.0) {
+        return 0;
+      }
+      if (value >= static_cast<double>(limit)) {
+        return limit;
+      }
+      return static_cast<int>(value);
+    };
+    const auto clamp_max = [](double value, int max_inclusive) -> int {
+      if (value < 0.0) {
+        return -1;
+      }
+      if (value >= static_cast<double>(max_inclusive)) {
+        return max_inclusive;
+      }
+      return static_cast<int>(value);
+    };
+    const int min_row = clamp_min(
+        std::floor((view.pose.y - view.range_m - source.origin_y) / source.resolution) - 1.0,
+        source.height);
+    const int max_row = clamp_max(
+        std::ceil((view.pose.y + view.range_m - source.origin_y) / source.resolution) + 1.0,
+        source.height - 1);
+    const int min_col = clamp_min(
+        std::floor((view.pose.x - view.range_m - source.origin_x) / source.resolution) - 1.0,
+        source.width);
+    const int max_col = clamp_max(
+        std::ceil((view.pose.x + view.range_m - source.origin_x) / source.resolution) + 1.0,
+        source.width - 1);
+    const double range_sq = view.range_m * view.range_m;
+    const double range_sq_lo = range_sq * (1.0 - 1e-12);
+    const double range_sq_hi = range_sq * (1.0 + 1e-12);
+    const CameraFovMatcher fov(view.pose.yaw, view.horizontal_fov_rad);
+    for (int row = min_row; row <= max_row; ++row) {
       if (cancelled()) {
         return Rejected("cancelled");
       }
-      const double y = source.origin_y + (row + 0.5) * source.resolution;
-      if (std::abs(y - view.pose.y) > view.range_m) {
+      const double cell_y = source.origin_y + (static_cast<double>(row) + 0.5) * source.resolution;
+      const double dy = cell_y - view.pose.y;
+      const double dy_sq = dy * dy;
+      if (dy_sq > range_sq_hi) {
         continue;
       }
-      for (int col = 0; col < source.width; ++col) {
-        const auto index = static_cast<std::size_t>(source.index(row, col));
+      const std::size_t row_offset =
+          static_cast<std::size_t>(row) * static_cast<std::size_t>(source.width);
+      for (int col = min_col; col <= max_col; ++col) {
+        const std::size_t index = row_offset + static_cast<std::size_t>(col);
         if (query.exploration_grid.cells[index] != kFree || observation.cells[index] == kFree) {
           continue;
         }
-        const auto [x, cell_y] = detail::CellToWorld(source, row, col);
+        const double x = source.origin_x + (static_cast<double>(col) + 0.5) * source.resolution;
         const double dx = x - view.pose.x;
-        const double dy = cell_y - view.pose.y;
-        if (std::hypot(dx, dy) > view.range_m ||
-            std::abs(std::remainder(std::atan2(dy, dx) - view.pose.yaw, 2.0 * kPi)) >
-                view.horizontal_fov_rad * 0.5 ||
+        const double d2 = dx * dx + dy_sq;
+        if (d2 > range_sq_hi || (d2 > range_sq_lo && std::hypot(dx, dy) > view.range_m) ||
+            !fov.Contains(dx, dy, d2) ||
             !detail::HasFreeLineOfSight(query.exploration_grid, view.pose, {x, cell_y, 0.0})) {
           continue;
         }

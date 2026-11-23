@@ -2,6 +2,7 @@ use nalgebra::{
     Matrix3, Matrix3x4, Matrix6, Quaternion, SMatrix, SVector, UnitQuaternion, Vector3,
 };
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::slice;
 
 pub type Vector6 = SVector<f64, 6>;
@@ -598,8 +599,32 @@ pub fn build_ct_gicp_nearest_neighbor_correspondences(
     }
 
     let target_index = build_ct_gicp_target_voxel_index(targets, max_correspondence_distance)?;
-    let max_distance_sq = max_correspondence_distance * max_correspondence_distance;
     let mut correspondences = Vec::with_capacity(sources.len());
+    build_ct_gicp_correspondences_with_index(
+        pose0,
+        pose1,
+        sources,
+        targets,
+        &target_index,
+        max_correspondence_distance,
+        &mut correspondences,
+    )?;
+    Ok(correspondences)
+}
+
+fn build_ct_gicp_correspondences_with_index(
+    pose0: Pose3,
+    pose1: Pose3,
+    sources: &[CtGicpSourcePoint],
+    targets: &[CtGicpTargetPoint],
+    target_index: &FxHashMap<CtGicpVoxelCoord, Vec<usize>>,
+    max_correspondence_distance: f64,
+    correspondences: &mut Vec<CtGicpCorrespondence>,
+) -> Result<(), CalibrationKernelError> {
+    correspondences.clear();
+    let max_distance_sq = max_correspondence_distance * max_correspondence_distance;
+    let delta01 = pose0.between(pose1).log();
+    let mut pose_cache: FxHashMap<u64, Pose3> = FxHashMap::default();
 
     for (source_index, source) in sources.iter().copied().enumerate() {
         if !source.is_valid() {
@@ -607,7 +632,10 @@ pub fn build_ct_gicp_nearest_neighbor_correspondences(
         }
 
         let source_point = Vector3::from_row_slice(&source.xyz);
-        let pose = pose0.interpolate_rt(pose1, source.time);
+        let time = source.time.clamp(0.0, 1.0);
+        let pose = *pose_cache
+            .entry(time.to_bits())
+            .or_insert_with(|| pose0.compose(Pose3::exp(&(delta01 * time))));
         let transformed_source = pose.transform_point(&source_point);
         let Some(center_coord) =
             ct_gicp_voxel_coord(&transformed_source, max_correspondence_distance)
@@ -628,20 +656,20 @@ pub fn build_ct_gicp_nearest_neighbor_correspondences(
                     let Some(candidate_indices) = target_index.get(&coord) else {
                         continue;
                     };
-                    for &target_index in candidate_indices {
-                        let target = Vector3::from_row_slice(&targets[target_index].xyz);
+                    for &target_idx in candidate_indices {
+                        let target = Vector3::from_row_slice(&targets[target_idx].xyz);
                         let distance_sq = (transformed_source - target).norm_squared();
                         if distance_sq <= max_distance_sq && distance_sq < best_distance_sq {
                             best_distance_sq = distance_sq;
-                            best_target_index = Some(target_index);
+                            best_target_index = Some(target_idx);
                         }
                     }
                 }
             }
         }
 
-        if let Some(target_index) = best_target_index {
-            let target = targets[target_index];
+        if let Some(target_idx) = best_target_index {
+            let target = targets[target_idx];
             let Some(correspondence) = CtGicpCorrespondence::try_new(
                 source.time,
                 source.xyz,
@@ -655,7 +683,7 @@ pub fn build_ct_gicp_nearest_neighbor_correspondences(
         }
     }
 
-    Ok(correspondences)
+    Ok(())
 }
 
 pub fn linearize_ct_icp_fixed_correspondences(
@@ -692,7 +720,9 @@ pub fn linearize_ct_icp_fixed_correspondences_with_step(
     }
 
     let mut output = empty_two_pose_linearization();
-    let mut derivative_cache: HashMap<u64, EndpointTransformDerivatives> = HashMap::new();
+    let delta01 = pose0.between(pose1).log();
+    let perturbations = EndpointPerturbations::new(pose0, pose1, derivative_eps);
+    let mut sample_cache: FxHashMap<u64, CachedTimeEvaluation> = FxHashMap::default();
 
     for (index, correspondence) in correspondences.iter().copied().enumerate() {
         if !correspondence.is_valid() {
@@ -702,18 +732,22 @@ pub fn linearize_ct_icp_fixed_correspondences_with_step(
         let target = Vector3::from_row_slice(&correspondence.target_xyz);
         let normal = normalized_normal(correspondence);
         let time = correspondence.time.clamp(0.0, 1.0);
-        let pose = pose0.interpolate_rt(pose1, time);
-        let transformed = pose.transform_point(&source);
+        let sample = *sample_cache.entry(time.to_bits()).or_insert_with(|| {
+            let pose = pose0.compose(Pose3::exp(&(delta01 * time)));
+            CachedTimeEvaluation {
+                pose,
+                rotation: pose.rotation_matrix(),
+                derivatives: perturbations.derivatives_at(time),
+            }
+        });
+        let transformed = sample.pose.transform_point(&source);
         let residual = normal.dot(&(transformed - target));
-        let derivatives = *derivative_cache
-            .entry(time.to_bits())
-            .or_insert_with(|| endpoint_transform_derivatives(pose0, pose1, time, derivative_eps));
 
         let mut j0 = Vector6::zeros();
         let mut j1 = Vector6::zeros();
         for dim in 0..6 {
-            let d0 = derivatives.pose0[dim].transform_direction(&source);
-            let d1 = derivatives.pose1[dim].transform_direction(&source);
+            let d0 = sample.derivatives.pose0[dim].transform_direction(&source);
+            let d1 = sample.derivatives.pose1[dim].transform_direction(&source);
             j0[dim] = normal.dot(&d0);
             j1[dim] = normal.dot(&d1);
         }
@@ -766,7 +800,9 @@ pub fn linearize_ct_gicp_fixed_correspondences_with_step(
     }
 
     let mut output = empty_two_pose_linearization();
-    let mut derivative_cache: HashMap<u64, EndpointTransformDerivatives> = HashMap::new();
+    let delta01 = pose0.between(pose1).log();
+    let perturbations = EndpointPerturbations::new(pose0, pose1, derivative_eps);
+    let mut sample_cache: FxHashMap<u64, CachedTimeEvaluation> = FxHashMap::default();
 
     for (index, correspondence) in correspondences.iter().copied().enumerate() {
         if !correspondence.is_valid() {
@@ -775,29 +811,35 @@ pub fn linearize_ct_gicp_fixed_correspondences_with_step(
         let source = Vector3::from_row_slice(&correspondence.source_xyz);
         let target = Vector3::from_row_slice(&correspondence.target_xyz);
         let time = correspondence.time.clamp(0.0, 1.0);
-        let pose = pose0.interpolate_rt(pose1, time);
-        let transformed = pose.transform_point(&source);
+        let sample = *sample_cache.entry(time.to_bits()).or_insert_with(|| {
+            let pose = pose0.compose(Pose3::exp(&(delta01 * time)));
+            CachedTimeEvaluation {
+                pose,
+                rotation: pose.rotation_matrix(),
+                derivatives: perturbations.derivatives_at(time),
+            }
+        });
+        let transformed = sample.pose.transform_point(&source);
         let residual = transformed - target;
-        let mahalanobis = ct_gicp_mahalanobis(pose.rotation_matrix(), correspondence)
+        let mahalanobis = ct_gicp_mahalanobis(sample.rotation, correspondence)
             .ok_or(CalibrationKernelError::InvalidCovariance(index))?;
         let mahalanobis_residual = mahalanobis * residual;
-        let derivatives = *derivative_cache
-            .entry(time.to_bits())
-            .or_insert_with(|| endpoint_transform_derivatives(pose0, pose1, time, derivative_eps));
 
         let mut j0 = Matrix3x6::zeros();
         let mut j1 = Matrix3x6::zeros();
         for dim in 0..6 {
-            let d0 = derivatives.pose0[dim].transform_direction(&source);
-            let d1 = derivatives.pose1[dim].transform_direction(&source);
+            let d0 = sample.derivatives.pose0[dim].transform_direction(&source);
+            let d1 = sample.derivatives.pose1[dim].transform_direction(&source);
             j0.column_mut(dim).copy_from(&d0);
             j1.column_mut(dim).copy_from(&d1);
         }
 
+        let mh_j0 = mahalanobis * j0;
+        let mh_j1 = mahalanobis * j1;
         output.cost += 0.5 * residual.dot(&mahalanobis_residual);
-        output.h00 += j0.transpose() * mahalanobis * j0;
-        output.h01 += j0.transpose() * mahalanobis * j1;
-        output.h11 += j1.transpose() * mahalanobis * j1;
+        output.h00 += j0.transpose() * mh_j0;
+        output.h01 += j0.transpose() * mh_j1;
+        output.h11 += j1.transpose() * mh_j1;
         output.gradient0 += j0.transpose() * mahalanobis_residual;
         output.gradient1 += j1.transpose() * mahalanobis_residual;
         output.used_correspondences += 1;
@@ -806,6 +848,48 @@ pub fn linearize_ct_gicp_fixed_correspondences_with_step(
     output.rhs0 = -output.gradient0;
     output.rhs1 = -output.gradient1;
     Ok(output)
+}
+
+fn ct_gicp_data_cost(
+    pose0: Pose3,
+    pose1: Pose3,
+    correspondences: &[CtGicpCorrespondence],
+) -> Result<f64, CalibrationKernelError> {
+    if !pose0.t_xyz.iter().all(|value| value.is_finite())
+        || !pose0.q_wxyz.iter().all(|value| value.is_finite())
+        || !pose1.t_xyz.iter().all(|value| value.is_finite())
+        || !pose1.q_wxyz.iter().all(|value| value.is_finite())
+    {
+        return Err(CalibrationKernelError::InvalidPose);
+    }
+    if correspondences.is_empty() {
+        return Err(CalibrationKernelError::EmptyCorrespondences);
+    }
+
+    let delta01 = pose0.between(pose1).log();
+    let mut pose_cache: FxHashMap<u64, (Pose3, Matrix3<f64>)> = FxHashMap::default();
+    let mut cost = 0.0;
+
+    for (index, correspondence) in correspondences.iter().copied().enumerate() {
+        if !correspondence.is_valid() {
+            return Err(CalibrationKernelError::InvalidCorrespondence(index));
+        }
+        let source = Vector3::from_row_slice(&correspondence.source_xyz);
+        let target = Vector3::from_row_slice(&correspondence.target_xyz);
+        let time = correspondence.time.clamp(0.0, 1.0);
+        let (pose, rotation) = *pose_cache.entry(time.to_bits()).or_insert_with(|| {
+            let interpolated = pose0.compose(Pose3::exp(&(delta01 * time)));
+            (interpolated, interpolated.rotation_matrix())
+        });
+        let transformed = pose.transform_point(&source);
+        let residual = transformed - target;
+        let mahalanobis = ct_gicp_mahalanobis(rotation, correspondence)
+            .ok_or(CalibrationKernelError::InvalidCovariance(index))?;
+        let mahalanobis_residual = mahalanobis * residual;
+        cost += 0.5 * residual.dot(&mahalanobis_residual);
+    }
+
+    Ok(cost)
 }
 
 pub fn optimize_ct_gicp_two_pose(
@@ -828,7 +912,8 @@ pub fn optimize_ct_gicp_two_pose(
     let mut lambda = config.initial_lambda;
     let mut iterations = 0;
     let mut accepted_steps = 0;
-    let mut current_cost = two_pose_problem_cost(
+
+    let initial_linearization = linearize_ct_gicp_two_pose_problem(
         pose0,
         pose1,
         prior_pose0,
@@ -836,20 +921,33 @@ pub fn optimize_ct_gicp_two_pose(
         correspondences,
         config,
     )?;
-    let initial_cost = current_cost;
+    let initial_cost = initial_linearization.cost;
+    let mut current_cost = initial_cost;
+    let mut cached_system: Option<(Matrix12, Vector12)> = Some((
+        initial_linearization.hessian_12x12(),
+        initial_linearization.rhs_12(),
+    ));
 
     for _ in 0..config.max_iterations {
         iterations += 1;
-        let linearization = linearize_ct_gicp_two_pose_problem(
-            pose0,
-            pose1,
-            prior_pose0,
-            between_measurement,
-            correspondences,
-            config,
-        )?;
-        let mut hessian = linearization.hessian_12x12();
-        let rhs = linearization.clone().rhs_12();
+        let (base_hessian, rhs) = match cached_system {
+            Some(system) => system,
+            None => {
+                let linearization = linearize_ct_gicp_two_pose_problem(
+                    pose0,
+                    pose1,
+                    prior_pose0,
+                    between_measurement,
+                    correspondences,
+                    config,
+                )?;
+                let system = (linearization.hessian_12x12(), linearization.rhs_12());
+                cached_system = Some(system);
+                system
+            }
+        };
+
+        let mut hessian = base_hessian;
         for idx in 0..12 {
             hessian[(idx, idx)] += lambda * hessian[(idx, idx)].abs().max(1.0);
         }
@@ -882,6 +980,7 @@ pub fn optimize_ct_gicp_two_pose(
             pose1 = candidate1;
             current_cost = candidate_cost;
             accepted_steps += 1;
+            cached_system = None;
             lambda = (lambda / config.lambda_factor).max(1e-12);
             let scale = initial_cost.abs().max(1.0);
             if decrease / scale <= config.relative_cost_tolerance {
@@ -918,6 +1017,16 @@ pub fn optimize_ct_gicp_dynamic_two_pose(
     if outer_iterations == 0 {
         return Err(CalibrationKernelError::InvalidDerivativeStep);
     }
+    if !max_correspondence_distance.is_finite() || max_correspondence_distance <= 0.0 {
+        return Err(CalibrationKernelError::InvalidCorrespondence(0));
+    }
+    if sources.is_empty() || targets.is_empty() {
+        return Err(CalibrationKernelError::EmptyCorrespondences);
+    }
+
+    // Targets are immutable across outer iterations; build the spatial index once.
+    let target_index = build_ct_gicp_target_voxel_index(targets, max_correspondence_distance)?;
+    let mut correspondences = Vec::with_capacity(sources.len());
 
     let mut pose0 = initial_pose0;
     let mut pose1 = initial_pose1;
@@ -927,12 +1036,14 @@ pub fn optimize_ct_gicp_dynamic_two_pose(
     let mut total_accepted_steps = 0usize;
 
     for _ in 0..outer_iterations {
-        let correspondences = build_ct_gicp_nearest_neighbor_correspondences(
+        build_ct_gicp_correspondences_with_index(
             pose0,
             pose1,
             sources,
             targets,
+            &target_index,
             max_correspondence_distance,
+            &mut correspondences,
         )?;
         if correspondences.is_empty() {
             return Err(CalibrationKernelError::EmptyCorrespondences);
@@ -1011,17 +1122,16 @@ fn two_pose_problem_cost(
     correspondences: &[CtGicpCorrespondence],
     config: TwoPoseOptimizerConfig,
 ) -> Result<f64, CalibrationKernelError> {
-    let data = linearize_ct_gicp_fixed_correspondences_with_step(
-        pose0,
-        pose1,
-        correspondences,
-        config.derivative_eps,
-    )?;
-    let prior_residual = prior_pose0.between(pose0).log();
-    let between_residual = between_measurement.between(pose0.between(pose1)).log();
-    Ok(data.cost
-        + 0.5 * config.prior_precision * prior_residual.norm_squared()
-        + 0.5 * config.between_precision * between_residual.norm_squared())
+    let mut cost = ct_gicp_data_cost(pose0, pose1, correspondences)?;
+    if config.prior_precision != 0.0 {
+        let prior_residual = prior_pose0.between(pose0).log();
+        cost += 0.5 * config.prior_precision * prior_residual.norm_squared();
+    }
+    if config.between_precision != 0.0 {
+        let between_residual = between_measurement.between(pose0.between(pose1)).log();
+        cost += 0.5 * config.between_precision * between_residual.norm_squared();
+    }
+    Ok(cost)
 }
 
 fn add_pose0_prior_factor(
@@ -1545,13 +1655,45 @@ fn optimizer_config_is_valid(config: TwoPoseOptimizerConfig) -> bool {
         && config.between_precision >= 0.0
 }
 
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.hash =
+                (self.hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 type CtGicpVoxelCoord = (i64, i64, i64);
 
 fn build_ct_gicp_target_voxel_index(
     targets: &[CtGicpTargetPoint],
     voxel_size: f64,
-) -> Result<HashMap<CtGicpVoxelCoord, Vec<usize>>, CalibrationKernelError> {
-    let mut index: HashMap<CtGicpVoxelCoord, Vec<usize>> = HashMap::new();
+) -> Result<FxHashMap<CtGicpVoxelCoord, Vec<usize>>, CalibrationKernelError> {
+    let mut index: FxHashMap<CtGicpVoxelCoord, Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(targets.len(), Default::default());
     for (target_index, target) in targets.iter().copied().enumerate() {
         if !target.is_valid() {
             return Err(CalibrationKernelError::InvalidCorrespondence(target_index));
@@ -1616,29 +1758,101 @@ struct EndpointTransformDerivatives {
     pose1: [AffineDerivative; 6],
 }
 
-fn endpoint_transform_derivatives(
-    pose0: Pose3,
-    pose1: Pose3,
-    time: f64,
-    eps: f64,
-) -> EndpointTransformDerivatives {
-    let zero = AffineDerivative {
-        d_rotation: Matrix3::zeros(),
-        d_translation: Vector3::zeros(),
-    };
-    let mut derivatives = EndpointTransformDerivatives {
-        pose0: [zero; 6],
-        pose1: [zero; 6],
-    };
-    for dim in 0..6 {
-        derivatives.pose0[dim] =
-            finite_difference_endpoint_derivative(pose0, pose1, time, eps, dim, true);
-        derivatives.pose1[dim] =
-            finite_difference_endpoint_derivative(pose0, pose1, time, eps, dim, false);
-    }
-    derivatives
+#[derive(Clone, Copy)]
+struct CachedTimeEvaluation {
+    pose: Pose3,
+    rotation: Matrix3<f64>,
+    derivatives: EndpointTransformDerivatives,
 }
 
+#[derive(Clone, Copy)]
+struct PerturbedPair {
+    plus_base: Pose3,
+    plus_delta: Vector6,
+    minus_base: Pose3,
+    minus_delta: Vector6,
+}
+
+impl PerturbedPair {
+    fn from_endpoints(plus0: Pose3, plus1: Pose3, minus0: Pose3, minus1: Pose3) -> Self {
+        Self {
+            plus_base: plus0,
+            plus_delta: plus0.between(plus1).log(),
+            minus_base: minus0,
+            minus_delta: minus0.between(minus1).log(),
+        }
+    }
+
+    fn derivative_at(self, time: f64, two_eps: f64) -> AffineDerivative {
+        let plus = self.plus_base.compose(Pose3::exp(&(self.plus_delta * time)));
+        let minus = self
+            .minus_base
+            .compose(Pose3::exp(&(self.minus_delta * time)));
+        AffineDerivative {
+            d_rotation: (plus.rotation_matrix() - minus.rotation_matrix()) / two_eps,
+            d_translation: (plus.translation() - minus.translation()) / two_eps,
+        }
+    }
+}
+
+struct EndpointPerturbations {
+    pose0: [PerturbedPair; 6],
+    pose1: [PerturbedPair; 6],
+    two_eps: f64,
+}
+
+impl EndpointPerturbations {
+    fn new(pose0: Pose3, pose1: Pose3, eps: f64) -> Self {
+        let mut p0 = [PerturbedPair {
+            plus_base: pose0,
+            plus_delta: Vector6::zeros(),
+            minus_base: pose0,
+            minus_delta: Vector6::zeros(),
+        }; 6];
+        let mut p1 = p0;
+        for dim in 0..6 {
+            let mut plus_delta = Vector6::zeros();
+            plus_delta[dim] = eps;
+            let mut minus_delta = Vector6::zeros();
+            minus_delta[dim] = -eps;
+            p0[dim] = PerturbedPair::from_endpoints(
+                pose0.retract(&plus_delta),
+                pose1,
+                pose0.retract(&minus_delta),
+                pose1,
+            );
+            p1[dim] = PerturbedPair::from_endpoints(
+                pose0,
+                pose1.retract(&plus_delta),
+                pose0,
+                pose1.retract(&minus_delta),
+            );
+        }
+        Self {
+            pose0: p0,
+            pose1: p1,
+            two_eps: 2.0 * eps,
+        }
+    }
+
+    fn derivatives_at(&self, time: f64) -> EndpointTransformDerivatives {
+        let zero = AffineDerivative {
+            d_rotation: Matrix3::zeros(),
+            d_translation: Vector3::zeros(),
+        };
+        let mut derivatives = EndpointTransformDerivatives {
+            pose0: [zero; 6],
+            pose1: [zero; 6],
+        };
+        for dim in 0..6 {
+            derivatives.pose0[dim] = self.pose0[dim].derivative_at(time, self.two_eps);
+            derivatives.pose1[dim] = self.pose1[dim].derivative_at(time, self.two_eps);
+        }
+        derivatives
+    }
+}
+
+#[cfg(test)]
 fn finite_difference_endpoint_derivative(
     pose0: Pose3,
     pose1: Pose3,
@@ -1708,32 +1922,46 @@ fn skew(vector: &Vector3<f64>) -> Matrix3<f64> {
     )
 }
 
+const SMALL_ANGLE_THRESHOLD: f64 = 1e-4;
+
 fn left_jacobian_so3(omega: &Vector3<f64>) -> Matrix3<f64> {
     let theta = omega.norm();
     let omega_hat = skew(omega);
     let omega_hat2 = omega_hat * omega_hat;
-    if theta < 1e-8 {
-        Matrix3::identity() + 0.5 * omega_hat + (1.0 / 6.0) * omega_hat2
+    let theta2 = theta * theta;
+    let (c1, c2) = if theta < SMALL_ANGLE_THRESHOLD {
+        // 4th-order Taylor series avoids 1 - cos(theta) and theta - sin(theta) cancellation.
+        let theta4 = theta2 * theta2;
+        (
+            0.5 - theta2 / 24.0 + theta4 / 720.0,
+            1.0 / 6.0 - theta2 / 120.0 + theta4 / 5040.0,
+        )
     } else {
-        let theta2 = theta * theta;
-        Matrix3::identity()
-            + ((1.0 - theta.cos()) / theta2) * omega_hat
-            + ((theta - theta.sin()) / (theta2 * theta)) * omega_hat2
-    }
+        // Half-angle form avoids 1 - cos(theta) cancellation.
+        let sin_half = (0.5 * theta).sin();
+        (
+            (2.0 * sin_half * sin_half) / theta2,
+            (theta - theta.sin()) / (theta2 * theta),
+        )
+    };
+    Matrix3::identity() + c1 * omega_hat + c2 * omega_hat2
 }
 
 fn left_jacobian_so3_inverse(omega: &Vector3<f64>) -> Matrix3<f64> {
     let theta = omega.norm();
     let omega_hat = skew(omega);
     let omega_hat2 = omega_hat * omega_hat;
-    if theta < 1e-8 {
-        Matrix3::identity() - 0.5 * omega_hat + (1.0 / 12.0) * omega_hat2
+    let theta2 = theta * theta;
+    let coeff = if theta < SMALL_ANGLE_THRESHOLD {
+        let theta4 = theta2 * theta2;
+        1.0 / 12.0 + theta2 / 720.0 + theta4 / 30240.0
     } else {
-        let theta2 = theta * theta;
-        let half_theta = 0.5 * theta;
-        let coefficient = (1.0 / theta2) * (1.0 - half_theta * theta.sin() / (1.0 - theta.cos()));
-        Matrix3::identity() - 0.5 * omega_hat + coefficient * omega_hat2
-    }
+        // cos(theta/2)/sin(theta/2) = cot(theta/2) avoids both 1 - cos(theta)
+        // cancellation near 0 and tan(theta/2) overflow near pi.
+        let half = 0.5 * theta;
+        (1.0 - half * (half.cos() / half.sin())) / theta2
+    };
+    Matrix3::identity() - 0.5 * omega_hat + coeff * omega_hat2
 }
 
 #[allow(dead_code)]
@@ -1902,6 +2130,139 @@ mod tests {
         let delta = Vector6::from_row_slice(&[0.12, -0.08, 0.04, 0.5, -0.2, 0.1]);
         let pose = Pose3::exp(&delta);
         assert_vec6_close(&pose.log(), &delta, 1e-9);
+    }
+
+    // Verify Jl * Jl_inv == I across zero, sub-threshold, threshold, and near-pi angles.
+    #[test]
+    fn so3_left_jacobian_inverse_identity() {
+        let axis = Vector3::new(0.3, -0.5, 0.8).normalize();
+        let angles = [
+            0.0,
+            1e-12,
+            1.05e-8,
+            1.2e-8,
+            1e-6,
+            1e-4,
+            1e-2,
+            1.0,
+            std::f64::consts::PI - 1e-3,
+        ];
+        for theta in angles {
+            let omega = axis * theta;
+            let jl = left_jacobian_so3(&omega);
+            let jl_inv = left_jacobian_so3_inverse(&omega);
+            assert!(matrix3_is_finite(&jl), "non-finite Jl at theta={theta}");
+            assert!(
+                matrix3_is_finite(&jl_inv),
+                "non-finite Jl_inv at theta={theta}"
+            );
+            assert_close((jl * jl_inv - Matrix3::identity()).norm(), 0.0, 1e-12);
+            assert_close((jl_inv * jl - Matrix3::identity()).norm(), 0.0, 1e-12);
+        }
+    }
+
+    // Verify Taylor and closed-form branches meet smoothly across SMALL_ANGLE_THRESHOLD (1e-4).
+    #[test]
+    fn so3_left_jacobian_threshold_smooth() {
+        let axis = Vector3::new(-0.4, 0.7, 0.2).normalize();
+        let below = axis * (SMALL_ANGLE_THRESHOLD - 1e-12);
+        let above = axis * (SMALL_ANGLE_THRESHOLD + 1e-12);
+        assert_close(
+            (left_jacobian_so3(&below) - left_jacobian_so3(&above)).norm(),
+            0.0,
+            1e-11,
+        );
+        assert_close(
+            (left_jacobian_so3_inverse(&below) - left_jacobian_so3_inverse(&above)).norm(),
+            0.0,
+            1e-11,
+        );
+    }
+
+    // Verify Pose3::exp(Pose3::log(p)) == p across small, threshold, and near-pi rotations.
+    #[test]
+    fn se3_exp_log_small_and_large_angles() {
+        let axis = Vector3::new(0.2, 0.6, -0.7).normalize();
+        let trans = Vector3::new(1.5, -0.8, 2.3);
+        let angles = [
+            0.0,
+            1e-12,
+            1.05e-8,
+            1.2e-8,
+            1e-6,
+            1e-4,
+            1e-2,
+            1.0,
+            std::f64::consts::PI - 1e-3,
+        ];
+        for theta in angles {
+            let omega = axis * theta;
+            let pose = Pose3::from_parts(trans, UnitQuaternion::from_scaled_axis(omega));
+            let logged = pose.log();
+            assert!(
+                logged.iter().all(|v| v.is_finite()),
+                "non-finite Pose3::log at theta={theta}"
+            );
+            let recovered = Pose3::exp(&logged);
+            assert_close((recovered.translation() - pose.translation()).norm(), 0.0, 1e-11);
+            assert_close(
+                (recovered.rotation_matrix() - pose.rotation_matrix()).norm(),
+                0.0,
+                1e-11,
+            );
+            assert_vec6_close(&recovered.log(), &logged, 1e-11);
+        }
+    }
+
+    // Regression for central FD blowup/NaN when |theta - eps| hits ~1e-8 (eps = 1e-6).
+    #[test]
+    fn endpoint_fd_small_angle_stability() {
+        let trans = Vector3::new(1.0, 2.0, -0.5);
+        let t = 0.5;
+        let coeff = 0.5 * t * (t - 1.0);
+        for theta in [5e-7, 9.88e-7, 9.895e-7] {
+            let pose0 = Pose3::identity();
+            let pose1 = Pose3::from_parts(
+                trans,
+                UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.0, theta)),
+            );
+            for dim in 0..6 {
+                let d0 = finite_difference_endpoint_derivative(
+                    pose0,
+                    pose1,
+                    t,
+                    DEFAULT_DERIVATIVE_EPS,
+                    dim,
+                    true,
+                );
+                let d1 = finite_difference_endpoint_derivative(
+                    pose0,
+                    pose1,
+                    t,
+                    DEFAULT_DERIVATIVE_EPS,
+                    dim,
+                    false,
+                );
+                assert!(
+                    matrix3_is_finite(&d0.d_rotation)
+                        && d0.d_translation.iter().all(|v| v.is_finite()),
+                    "non-finite pose0 FD at theta={theta} dim={dim}"
+                );
+                assert!(
+                    matrix3_is_finite(&d1.d_rotation)
+                        && d1.d_translation.iter().all(|v| v.is_finite()),
+                    "non-finite pose1 FD at theta={theta} dim={dim}"
+                );
+                if dim < 3 {
+                    let mut basis = Vector3::zeros();
+                    basis[dim] = 1.0;
+                    let expected_dt = basis.cross(&trans) * coeff;
+                    let expected_dr = skew(&basis) * t;
+                    assert_close((d1.d_translation - expected_dt).norm(), 0.0, 1e-5);
+                    assert_close((d1.d_rotation - expected_dr).norm(), 0.0, 1e-5);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2576,5 +2937,135 @@ mod tests {
         assert_close(output.pose0.t_xyz[0], 1.0, 1e-5);
         assert_close(output.pose0.t_xyz[1], 2.0, 1e-5);
         assert_close(output.pose0.t_xyz[2], 3.0, 1e-5);
+    }
+
+    // Verifies residual-only ct_gicp_data_cost matches full linearization cost to < 1e-12.
+    #[test]
+    fn ct_gicp_data_cost_matches_linearization_cost() {
+        let pose0 = Pose3::exp(&Vector6::from_row_slice(&[
+            0.09, -0.07, 0.11, 0.42, -0.31, 0.19,
+        ]));
+        let pose1 = Pose3::exp(&Vector6::from_row_slice(&[
+            -0.06, 0.12, -0.04, 1.25, 0.18, -0.22,
+        ]));
+        let correspondences: Vec<CtGicpCorrespondence> = (0..64usize)
+            .map(|idx| {
+                let t = (idx % 16) as f64 / 15.0;
+                let fi = idx as f64;
+                CtGicpCorrespondence::try_new(
+                    t,
+                    [0.3 * fi.sin(), 0.5 * fi.cos(), -0.2 + 0.1 * (fi * 0.3).sin()],
+                    [0.4 * fi.cos(), -0.2 * fi.sin(), 0.3 * (fi * 0.2).cos()],
+                    diagonal_covariance([0.05 + 0.01 * (idx % 5) as f64, 0.08, 0.11]),
+                    diagonal_covariance([0.25, 0.5, 1.5]),
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let direct_cost = ct_gicp_data_cost(pose0, pose1, &correspondences).unwrap();
+        let linearized =
+            linearize_ct_gicp_fixed_correspondences(pose0, pose1, &correspondences).unwrap();
+        assert_close(direct_cost, linearized.cost, 1e-12);
+    }
+
+    // Measures realistic dynamic two-pose CT-GICP solve and checks convergence accuracy.
+    #[test]
+    fn ct_gicp_dynamic_two_pose_converges_and_benchmarks() {
+        let true_pose0 = Pose3::exp(&Vector6::from_row_slice(&[
+            0.08, -0.05, 0.12, 0.35, -0.25, 0.18,
+        ]));
+        let true_pose1 = Pose3::exp(&Vector6::from_row_slice(&[
+            0.14, -0.02, 0.19, 1.15, 0.15, 0.08,
+        ]));
+        let between_measurement = true_pose0.between(true_pose1);
+
+        let mut sources = Vec::with_capacity(400);
+        let mut targets = Vec::with_capacity(1200);
+        for idx in 0..400usize {
+            let time = (idx % 80) as f64 / 79.0;
+            let fi = idx as f64;
+            let sx = ((idx % 10) as f64 - 4.5) * 0.7 + 0.13 * (fi * 0.17).sin();
+            let sy = (((idx / 10) % 10) as f64 - 4.5) * 0.7 + 0.11 * (fi * 0.23).cos();
+            let sz = ((idx / 100) as f64 - 1.5) * 0.8 + 0.09 * (fi * 0.31).sin();
+            let src_cov = diagonal_covariance([0.04, 0.09, 0.16]);
+            let tgt_cov = diagonal_covariance([0.12, 0.06, 0.20]);
+            sources.push(CtGicpSourcePoint::try_new(time, [sx, sy, sz], src_cov).unwrap());
+            let pose = true_pose0.interpolate_rt(true_pose1, time);
+            let world = pose.transform_point(&Vector3::new(sx, sy, sz));
+            targets.push(CtGicpTargetPoint::try_new([world.x, world.y, world.z], tgt_cov).unwrap());
+        }
+        // Background distractor points in nearby voxels.
+        for idx in 0..800usize {
+            let fi = idx as f64;
+            let bx = 12.0 + (idx % 20) as f64 * 0.5;
+            let by = -8.0 + ((idx / 20) % 20) as f64 * 0.5;
+            let bz = -2.0 + (idx / 400) as f64 * 1.5 + 0.05 * fi.sin();
+            let cov = diagonal_covariance([0.2, 0.2, 0.2]);
+            targets.push(CtGicpTargetPoint::try_new([bx, by, bz], cov).unwrap());
+        }
+
+        let init_pose0 = true_pose0.retract(&Vector6::from_row_slice(&[
+            -0.05, 0.04, -0.06, 0.18, -0.14, 0.11,
+        ]));
+        let init_pose1 = true_pose1.retract(&Vector6::from_row_slice(&[
+            0.04, -0.05, 0.03, -0.12, 0.16, -0.09,
+        ]));
+        let config = TwoPoseOptimizerConfig {
+            max_iterations: 15,
+            derivative_eps: DEFAULT_DERIVATIVE_EPS,
+            initial_lambda: 1e-4,
+            lambda_factor: 10.0,
+            step_tolerance: 1e-9,
+            relative_cost_tolerance: 1e-12,
+            prior_precision: 0.0,
+            between_precision: 10.0,
+        };
+
+        let _warmup = optimize_ct_gicp_dynamic_two_pose(
+            init_pose0,
+            init_pose1,
+            true_pose0,
+            between_measurement,
+            &sources,
+            &targets,
+            1.5,
+            4,
+            config,
+        )
+        .unwrap();
+
+        let runs = 3usize;
+        let started = std::time::Instant::now();
+        let mut last = _warmup;
+        for _ in 0..runs {
+            last = optimize_ct_gicp_dynamic_two_pose(
+                init_pose0,
+                init_pose1,
+                true_pose0,
+                between_measurement,
+                &sources,
+                &targets,
+                1.5,
+                4,
+                config,
+            )
+            .unwrap();
+        }
+        let avg_ms = started.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        println!(
+            "ct_gicp_dynamic_two_pose_bench avg_ms={avg_ms:.3} initial_cost={:.6e} final_cost={:.6e} iters={} accepted={} used={} pose0_err={:.3e} pose1_err={:.3e}",
+            last.initial_cost,
+            last.final_cost,
+            last.iterations,
+            last.accepted_steps,
+            last.used_correspondences,
+            true_pose0.between(last.pose0).log().norm(),
+            true_pose1.between(last.pose1).log().norm(),
+        );
+        assert_eq!(last.used_correspondences, 400);
+        assert!(last.final_cost < 1e-10);
+        assert_close(true_pose0.between(last.pose0).log().norm(), 0.0, 1e-7);
+        assert_close(true_pose1.between(last.pose1).log().norm(), 0.0, 1e-7);
     }
 }

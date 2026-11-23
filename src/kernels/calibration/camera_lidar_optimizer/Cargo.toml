@@ -13,3 +13,7 @@ default = []
 
 [dependencies]
 nalgebra = "0.34"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

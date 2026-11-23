@@ -393,7 +393,7 @@ Config parseArgs(int argc, char **argv) {
   }
 
   if (!config.route.has_value()) {
-    throw std::runtime_error("LINGTU_EXPLORE_ROUTE or --route is required");
+    config.route = Route::Live;
   }
   const std::string runtime_env = envString("LINGTU_ENV");
   if (runtime_env == "sim") {
@@ -406,6 +406,8 @@ Config parseArgs(int argc, char **argv) {
     if (config.product_session_id.empty()) {
       throw std::runtime_error("LINGTU_PRODUCT_SESSION_ID is required in simulation");
     }
+  } else if (config.product_session_id.empty()) {
+    config.product_session_id = "persistent";
   }
 
   auto positive = [](double value, const char *name) {
@@ -488,6 +490,15 @@ class DdsRuntime {
                &lingtu_dds_ExplorationSegmentStatus_desc, "exploration_segment_status");
     control_reader_ = reader(lingtu::message::kNavExplorationCommand,
                              &lingtu_dds_ExplorationCommandRequest_desc, "exploration_command");
+    control_waitset_ =
+        checked(dds_create_waitset(participant_), "dds_create_waitset(exploration_command)");
+    control_readcond_ = checked(
+        dds_create_readcondition(
+            control_reader_,
+            DDS_NOT_READ_SAMPLE_STATE | DDS_ANY_VIEW_STATE | DDS_ANY_INSTANCE_STATE),
+        "dds_create_readcondition(exploration_command)");
+    checked(dds_waitset_attach(control_waitset_, control_readcond_, 1),
+            "dds_waitset_attach(exploration_command)");
     control_ack_writer_ = writer(lingtu::message::kNavExplorationAck,
                                  &lingtu_dds_ExplorationCommandAck_desc, "exploration_ack");
     run_event_writer_ = writer(lingtu::message::kNavExplorationRunEvent,
@@ -501,8 +512,37 @@ class DdsRuntime {
   }
 
   ~DdsRuntime() {
+    if (control_waitset_ > 0) {
+      dds_delete(control_waitset_);
+    }
     if (participant_ > 0) {
       dds_delete(participant_);
+    }
+  }
+
+  void waitForControlOrTimeout(std::chrono::steady_clock::duration timeout,
+                               const std::atomic_bool &running) const {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (running.load(std::memory_order_relaxed)) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return;
+      }
+      const auto remaining =
+          std::min(deadline - now,
+                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                       std::chrono::milliseconds(50)));
+      const auto wait_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
+      if (wait_ns <= 0) {
+        return;
+      }
+      dds_attach_t triggered = 0;
+      const dds_return_t rc =
+          dds_waitset_wait(control_waitset_, &triggered, 1, static_cast<dds_duration_t>(wait_ns));
+      if (rc > 0) {
+        return;
+      }
     }
   }
 
@@ -697,6 +737,8 @@ class DdsRuntime {
   dds_entity_t segment_ack_reader_{0};
   dds_entity_t segment_status_reader_{0};
   dds_entity_t control_reader_{0};
+  dds_entity_t control_waitset_{0};
+  dds_entity_t control_readcond_{0};
   dds_entity_t control_ack_writer_{0};
   dds_entity_t run_event_writer_{0};
   dds_entity_t command_request_writer_{0};
@@ -969,6 +1011,35 @@ std::string statusSnapshot(
   return output.str();
 }
 
+lingtu::explore::Grid2D loadSavedCoverageGrid(const Config &config) {
+  lingtu::nav::plan::MapIdentity map_identity;
+  map_identity.map_id = config.expected_map_id;
+  map_identity.content_epoch = config.expected_map_content_epoch;
+  map_identity.frame_id = config.expected_map_frame;
+  const lingtu::nav::endpoint::ActiveOccupancyGate saved_coverage_gate(map_identity);
+  const auto prepared = saved_coverage_gate.prepare(config.occupancy_path);
+  if (!prepared.ok()) {
+    throw std::runtime_error("saved_map_occupancy_not_ready: " + prepared.reason);
+  }
+  const auto &occupancy = prepared.artifact->data();
+  if (occupancy.grid.size() > config.policy.max_grid_cells) {
+    throw std::runtime_error("saved_map_occupancy_exceeds_max_grid_cells");
+  }
+  ExploreMapIdentity expected_identity;
+  expected_identity.session_id = config.product_session_id;
+  expected_identity.map_id = config.expected_map_id;
+  expected_identity.map_content_epoch = config.expected_map_content_epoch;
+  expected_identity.reset_epoch = 1U;
+  expected_identity.generation = 1U;
+  expected_identity.live = false;
+  auto coverage = lingtu::nav::endpoint::buildSavedCoverageGrid(
+      occupancy, prepared.artifact->identity(), expected_identity);
+  if (!coverage.ok()) {
+    throw std::runtime_error(coverage.reason);
+  }
+  return std::move(*coverage.grid);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -976,36 +1047,10 @@ int main(int argc, char **argv) {
   std::signal(SIGTERM, stopSignal);
 
   try {
-    const Config config = parseArgs(argc, argv);
+    Config config = parseArgs(argc, argv);
     std::optional<lingtu::explore::Grid2D> saved_coverage_grid;
     if (*config.route == Route::Map) {
-      lingtu::nav::plan::MapIdentity map_identity;
-      map_identity.map_id = config.expected_map_id;
-      map_identity.content_epoch = config.expected_map_content_epoch;
-      map_identity.frame_id = config.expected_map_frame;
-      const lingtu::nav::endpoint::ActiveOccupancyGate saved_coverage_gate(map_identity);
-      const auto prepared = saved_coverage_gate.prepare(config.occupancy_path);
-      if (!prepared.ok()) {
-        throw std::runtime_error("saved_map_occupancy_not_ready: " + prepared.reason);
-      }
-      const auto &occupancy = prepared.artifact->data();
-      if (occupancy.grid.size() > config.policy.max_grid_cells) {
-        throw std::runtime_error("saved_map_occupancy_exceeds_max_grid_cells");
-      }
-      ExploreMapIdentity expected_identity;
-      expected_identity.session_id = config.product_session_id;
-      expected_identity.map_id = config.expected_map_id;
-      expected_identity.map_content_epoch = config.expected_map_content_epoch;
-      expected_identity.reset_epoch = 1U;
-      expected_identity.generation = 1U;
-      expected_identity.live = false;
-      auto coverage = lingtu::nav::endpoint::buildSavedCoverageGrid(occupancy,
-                                                                   prepared.artifact->identity(),
-                                                                   expected_identity);
-      if (!coverage.ok()) {
-        throw std::runtime_error(coverage.reason);
-      }
-      saved_coverage_grid = std::move(*coverage.grid);
+      saved_coverage_grid = loadSavedCoverageGrid(config);
     }
     DdsRuntime dds(config.domain_id);
     const std::string endpoint_boot_id = makeExploreBootId();
@@ -1348,6 +1393,86 @@ int main(int argc, char **argv) {
 
         dds.drainControl([&](const lingtu_dds_ExplorationCommandRequest &message) {
           ++counters.control_messages;
+          if (message.kind ==
+              static_cast<std::int32_t>(lingtu::message::ExplorationCommandKind::kConfigureRoute)) {
+            const std::string request_id = stringValue(message.request_id);
+            const std::string request_session = stringValue(message.product_session_id);
+            const std::string ack_session =
+                request_session.empty() ? config.product_session_id : request_session;
+            auto reply = [&](bool accepted, const std::string &reason) {
+              if (accepted) {
+                ++counters.control_accepted;
+              } else {
+                ++counters.control_rejected;
+              }
+              last_reason = reason;
+              dds.writeControlAck(request_id, "", message.kind, accepted, false, reason,
+                                  ack_session, 0U);
+            };
+            if (request_id.empty()) {
+              reply(false, "exploration_request_id_empty");
+              return;
+            }
+            if (stringValue(message.header.frame_id) != "map") {
+              reply(false, "exploration_command_frame_must_be_map");
+              return;
+            }
+            if (exploration_control.active() || pending.has_value() ||
+                pending_segment.has_value() || run_lifecycle.stopConfirmationPending()) {
+              reply(false, "exploration_active");
+              return;
+            }
+            const auto parsed_route =
+                lingtu::nav::endpoint::parseRoute(stringValue(message.route));
+            if (!parsed_route.has_value()) {
+              reply(false, "invalid_exploration_route");
+              return;
+            }
+            Config next_config = config;
+            next_config.route = *parsed_route;
+            if (!request_session.empty()) {
+              next_config.product_session_id = request_session;
+            }
+            std::optional<lingtu::explore::Grid2D> next_saved_grid;
+            if (*next_config.route == Route::Map) {
+              next_config.expected_map_id = stringValue(message.map_id);
+              next_config.expected_map_content_epoch = message.map_content_epoch;
+              next_config.expected_map_frame = stringValue(message.map_frame);
+              if (next_config.expected_map_frame.empty()) {
+                next_config.expected_map_frame = "map";
+              }
+              next_config.occupancy_path = stringValue(message.occupancy_path);
+              if (next_config.expected_map_id.empty() ||
+                  next_config.expected_map_content_epoch <= 0 ||
+                  next_config.occupancy_path.empty()) {
+                reply(false, "invalid_map_route_configuration");
+                return;
+              }
+              try {
+                next_saved_grid = loadSavedCoverageGrid(next_config);
+              } catch (const std::exception &exc) {
+                reply(false, std::string("saved_map_load_failed:") + exc.what());
+                return;
+              }
+            } else {
+              next_config.expected_map_id.clear();
+              next_config.expected_map_content_epoch = 0;
+              next_config.expected_map_frame.clear();
+              next_config.occupancy_path.clear();
+            }
+            config = std::move(next_config);
+            saved_coverage_grid = std::move(next_saved_grid);
+            snapshot.reset();
+            queued.reset();
+            visited.clear();
+            policy.reset();
+            directed_intent.Reset();
+            segment_replan_barrier.reset();
+            last_segment_command_attempt_s = -1.0;
+            last_decision = ExploreDecision{};
+            reply(true, "route_configured");
+            return;
+          }
           lingtu::nav::endpoint::ExplorationControlRequest request;
           request.request_id = stringValue(message.request_id);
           request.exploration_run_id = stringValue(message.exploration_run_id);
@@ -1980,7 +2105,9 @@ int main(int argc, char **argv) {
 
         const auto elapsed = std::chrono::steady_clock::now() - loop_started;
         if (elapsed < period) {
-          std::this_thread::sleep_for(period - elapsed);
+          dds.waitForControlOrTimeout(
+              std::chrono::duration_cast<std::chrono::steady_clock::duration>(period - elapsed),
+              g_running);
         }
       }
     } catch (...) {
