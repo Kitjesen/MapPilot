@@ -1,10 +1,12 @@
 #include "localization/map_optimization/constraints.hpp"
 #include "localization/map_optimization/graph.hpp"
+#include "localization/map_optimization/gravity_graph.hpp"
 #include "localization/map_optimization/map.hpp"
 #include "localization/map_optimization/pgo.hpp"
 #include "localization/map_optimization/pose_math.hpp"
 #include "localization/map_optimization/loop_constraints.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -325,6 +327,74 @@ void test_disconnected_graph_recovery() {
   require(result.ok, "connected graph with missing adjacent edge rejected: " + result.code);
 }
 
+void test_gravity_analytic_jacobian() {
+  struct Case {
+    map_optimization::Pose from_ref;
+    map_optimization::Pose to_ref;
+    map_optimization::Pose relative;
+    std::array<double, 4> from_state;
+    std::array<double, 4> to_state;
+  };
+  const std::vector<Case> cases = {
+      // Tilted references with large yaw, translation, and non-zero residual.
+      {map_optimization::pose_with_rpy({}, 0.23, -0.17, 0.41),
+       map_optimization::pose_with_rpy({}, -0.14, 0.29, -0.62),
+       map_optimization::pose_with_rpy({1.7, -0.8, 0.35}, 0.08, -0.06, 0.52),
+       {0.37, 2.4, -1.3, 0.6},
+       {-0.85, 4.1, 0.9, 1.15}},
+      // Near-identity residual to verify Logmap derivative at small angle.
+      {map_optimization::pose_with_rpy({}, -0.19, 0.12, 1.1),
+       map_optimization::pose_with_rpy({}, 0.11, -0.22, -0.4),
+       map_optimization::between_poses(
+           map_optimization::pose_with_rpy({1.0, 2.0, 0.5}, -0.19, 0.12, 1.1),
+           map_optimization::pose_with_rpy({3.2, 1.4, 0.9}, 0.11, -0.22, -0.4)),
+       {0.0, 1.0, 2.0, 0.5},
+       {0.0, 3.2, 1.4, 0.9}},
+      // Large yaw corrections (+/- 2.4 rad) with opposite-sign reference tilts.
+      {map_optimization::pose_with_rpy({}, 0.31, 0.24, -1.7),
+       map_optimization::pose_with_rpy({}, -0.28, -0.19, 2.1),
+       map_optimization::pose_with_rpy({-2.3, 1.9, -0.7}, -0.15, 0.12, -1.35),
+       {2.41, -3.5, 4.2, -0.8},
+       {-2.17, 0.6, -2.9, 1.7}},
+  };
+
+  constexpr double eps = 1e-6;
+  double max_diff = 0.0;
+  for (const auto& c : cases) {
+    const auto analytic = map_optimization::detail::evaluate_gravity_relative(
+        c.relative, c.from_ref, c.to_ref, c.from_state, c.to_state);
+    for (std::size_t col = 0; col < 4; ++col) {
+      auto from_plus = c.from_state;
+      auto from_minus = c.from_state;
+      from_plus[col] += eps;
+      from_minus[col] -= eps;
+      const auto ep_from = map_optimization::detail::evaluate_gravity_relative(
+          c.relative, c.from_ref, c.to_ref, from_plus, c.to_state);
+      const auto em_from = map_optimization::detail::evaluate_gravity_relative(
+          c.relative, c.from_ref, c.to_ref, from_minus, c.to_state);
+
+      auto to_plus = c.to_state;
+      auto to_minus = c.to_state;
+      to_plus[col] += eps;
+      to_minus[col] -= eps;
+      const auto ep_to = map_optimization::detail::evaluate_gravity_relative(
+          c.relative, c.from_ref, c.to_ref, c.from_state, to_plus);
+      const auto em_to = map_optimization::detail::evaluate_gravity_relative(
+          c.relative, c.from_ref, c.to_ref, c.from_state, to_minus);
+
+      for (std::size_t row = 0; row < 6; ++row) {
+        const double num_from = (ep_from.error[row] - em_from.error[row]) / (2.0 * eps);
+        const double num_to = (ep_to.error[row] - em_to.error[row]) / (2.0 * eps);
+        max_diff = std::max(max_diff, std::abs(analytic.h_from[row][col] - num_from));
+        max_diff = std::max(max_diff, std::abs(analytic.h_to[row][col] - num_to));
+      }
+    }
+  }
+  require(max_diff < 1e-8,
+          "gravity analytic Jacobian diverged from central finite differences: max_diff=" +
+              std::to_string(max_diff));
+}
+
 int main() {
   try {
     const auto root = std::filesystem::temp_directory_path() / "lingtu-pgo-core-test";
@@ -333,6 +403,7 @@ int main() {
     std::filesystem::create_directories(root);
     test_optimization(root);
     test_gravity_observations();
+    test_gravity_analytic_jacobian();
     test_disconnected_graph_recovery();
     test_bundle_integrity(root);
     test_information_validation(root);

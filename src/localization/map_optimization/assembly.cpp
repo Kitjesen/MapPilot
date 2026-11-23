@@ -7,8 +7,11 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -128,26 +131,154 @@ PoseGraphConstraintAssembly assemble_pose_graph_constraints(
     return result;
   }
 
-  std::vector<GeometricConstraint> sequential_constraints;
-  sequential_constraints.reserve(keyframes.size() - 1);
-  for (std::size_t from_index = 0; from_index + 1 < keyframes.size(); ++from_index) {
-    const auto sequential = extend_sequential_graph([&](std::size_t i) {
-      return read_point_cloud(map.patches_dir / keyframes.at(i).patch_name);
-    }, keyframes, from_index + 1, sequential_constraints, options);
-    if (!sequential.ok) {
-      // A rejected edge does not invalidate later measured edges or a loop bridge.
-      if (sequential.code == "sequential_registration_rejected") continue;
-      result.code = sequential.code;
-      result.message = "edge " + std::to_string(from_index) + "->" +
-                       std::to_string(from_index + 1) + ": " + sequential.code + ": " +
-                       sequential.message;
-      result.constraints.clear();
+  std::vector<std::filesystem::path> referenced_patches;
+  referenced_patches.reserve(keyframes.size());
+  std::unordered_set<std::string> seen_patches;
+  seen_patches.reserve(keyframes.size());
+  for (std::size_t index = 0; index < keyframes.size(); ++index) {
+    const auto &name = keyframes[index].patch_name;
+    const std::filesystem::path requested(name);
+    const auto path = map.patches_dir / requested;
+    if (name.empty() || requested.is_absolute() || requested != requested.filename() ||
+        requested.extension() != ".pcd" || !std::filesystem::is_regular_file(path)) {
+      result.code = "patch_missing";
+      result.message = "invalid or missing named patch for keyframe " + std::to_string(index);
       return result;
     }
+    if (!seen_patches.insert(name).second) {
+      result.code = "duplicate_patch_name";
+      result.message = "duplicate named patch in poses.txt: " + name;
+      return result;
+    }
+    referenced_patches.push_back(path);
   }
+
+  if (const auto input_error = detail::validate_loop_inputs(keyframes, options)) {
+    result.code = input_error->first;
+    result.message = "edge 0->1: " + input_error->first + ": " + input_error->second;
+    result.constraints.clear();
+    return result;
+  }
+
+  // Read and voxel-downsample each body-frame patch once across both sequential and loop phases.
+  // Sequential PreparedClouds are shared across adjacent/bridge edges and released between chunks
+  // to bound peak memory on long trajectories.
+  std::vector<std::vector<Point>> body_clouds(keyframes.size());
+  std::vector<std::string> load_errors(keyframes.size());
+  std::vector<std::unique_ptr<detail::PreparedGravityPatch>> prepared(keyframes.size());
+
+  std::vector<GeometricConstraint> sequential_constraints;
+  sequential_constraints.reserve(keyframes.size() - 1);
+  constexpr std::size_t kChunkEdges = 128;
+
+  auto verify_pair = [&](std::size_t from, std::size_t to) -> SequentialConstraintResult {
+    if (!load_errors[from].empty() || !load_errors[to].empty() ||
+        !prepared[from] || !prepared[to]) {
+      SequentialConstraintResult failed;
+      failed.code = "sequential_registration_failed";
+      failed.message = !load_errors[from].empty()
+                           ? load_errors[from]
+                           : (!load_errors[to].empty() ? load_errors[to] : "patch load failed");
+      return failed;
+    }
+    return detail::verify_sequential_prepared(
+        from, to, keyframes, prepared[from]->prepared, prepared[to]->gravity_points,
+        [&]() -> const detail::PreparedCloud & { return prepared[to]->prepared; }, options);
+  };
+
+  for (std::size_t chunk_begin = 0; chunk_begin + 1 < keyframes.size();
+       chunk_begin += kChunkEdges) {
+    const std::size_t chunk_end = std::min(keyframes.size() - 1, chunk_begin + kChunkEdges);
+    const std::size_t prep_begin = chunk_begin == 0 ? 0 : chunk_begin + 1;
+    const std::size_t prep_end = chunk_end + 1;
+    detail::run_parallel(prep_end - prep_begin, [&](std::size_t offset) {
+      const std::size_t idx = prep_begin + offset;
+      try {
+        body_clouds[idx] = sample_mapping_cloud(
+            read_point_cloud(referenced_patches[idx]),
+            options.voxel_size_m, options.max_points_per_submap);
+        prepared[idx] = detail::make_prepared_gravity_patch(
+            body_clouds[idx], keyframes[idx].pose, options);
+      } catch (const std::exception &exception) {
+        load_errors[idx] = exception.what();
+      }
+    });
+
+    const std::size_t chunk_edges = chunk_end - chunk_begin;
+    std::vector<SequentialConstraintResult> adjacent_results(chunk_edges);
+    detail::run_parallel(chunk_edges, [&](std::size_t offset) {
+      const std::size_t from_index = chunk_begin + offset;
+      adjacent_results[offset] = verify_pair(from_index, from_index + 1);
+    });
+
+    for (std::size_t from_index = chunk_begin; from_index < chunk_end; ++from_index) {
+      const std::size_t to_index = from_index + 1;
+      const auto &adjacent = adjacent_results[from_index - chunk_begin];
+      if (adjacent.ok) {
+        sequential_constraints.push_back(adjacent.constraint);
+      } else if (adjacent.code != "sequential_registration_rejected") {
+        result.code = adjacent.code;
+        result.message = "edge " + std::to_string(from_index) + "->" +
+                         std::to_string(to_index) + ": " + adjacent.code + ": " +
+                         adjacent.message;
+        result.constraints.clear();
+        return result;
+      }
+      if (to_index < 2) {
+        continue;
+      }
+
+      // Fast path: when adjacent edges form an unbroken tail back to to_index - max_gap,
+      // every bridge candidate in [2..max_gap] is already in to_index's component.
+      const std::size_t max_gap = std::min<std::size_t>(4, to_index);
+      if (adjacent.ok && sequential_constraints.size() >= max_gap) {
+        bool unbroken_tail = true;
+        for (std::size_t k = 0; k < max_gap; ++k) {
+          const auto &edge = sequential_constraints[sequential_constraints.size() - 1 - k];
+          if (edge.from_index != to_index - 1 - k || edge.to_index != to_index - k) {
+            unbroken_tail = false;
+            break;
+          }
+        }
+        if (unbroken_tail) {
+          continue;
+        }
+      }
+
+      auto component =
+          connected_pose_indices(keyframes.size(), sequential_constraints, to_index);
+      for (std::size_t gap = 2; gap <= max_gap; ++gap) {
+        const std::size_t from = to_index - gap;
+        if (std::binary_search(component.begin(), component.end(), from)) {
+          continue;
+        }
+        auto bridge = verify_pair(from, to_index);
+        if (bridge.ok) {
+          sequential_constraints.push_back(bridge.constraint);
+          component =
+              connected_pose_indices(keyframes.size(), sequential_constraints, to_index);
+        } else if (bridge.code != "sequential_registration_rejected") {
+          result.code = bridge.code;
+          result.message = "edge " + std::to_string(from_index) + "->" +
+                           std::to_string(to_index) + ": " + bridge.code + ": " +
+                           bridge.message;
+          result.constraints.clear();
+          return result;
+        }
+      }
+    }
+
+    // Retain the trailing 4 keyframes for bridge lookups at the start of the next chunk.
+    const std::size_t keep_from = chunk_end > 3 ? chunk_end - 3 : 0;
+    const std::size_t release_from = chunk_begin > 3 ? chunk_begin - 3 : 0;
+    for (std::size_t i = release_from; i < keep_from; ++i) {
+      prepared[i].reset();
+    }
+  }
+  prepared.clear();
   result.sequential_count = sequential_constraints.size();
 
-  const auto loops = generate_loop_constraints(map, keyframes, options);
+  const auto loops = detail::generate_loop_constraints_cached(body_clouds, keyframes, options);
   if (!loops.ok) {
     result.code = "loop_verification_failed";
     result.message = loops.code + ": " + loops.message;

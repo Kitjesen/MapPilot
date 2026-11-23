@@ -1,9 +1,13 @@
 #include "map_icp.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <thread>
+#include <vector>
 
 #include "semantic_map_client.hpp"
 
@@ -184,11 +188,11 @@ MapIcpResult MapIcp::verifySeed(
   const double max_seed_mse = std::min(
       kMaxSeedRmseM * kMaxSeedRmseM,
       config_.refine_score_thresh);
-  const auto passes_quality = [&]() {
-    return result.diagnostics.refine_converged &&
-        result.diagnostics.quality >= 0.0 &&
-        result.diagnostics.quality <= max_seed_mse &&
-        result.diagnostics.overlap_inlier_ratio >= 0.80;
+  const auto passes_quality = [&](const MapIcpDiagnostics &diag) {
+    return diag.refine_converged &&
+        diag.quality >= 0.0 &&
+        diag.quality <= max_seed_mse &&
+        diag.overlap_inlier_ratio >= 0.80;
   };
   // A passing initial score is not a verified pose. Compare nearby solutions
   // even for such hints, while keeping the supplied gravity/tilt fixed.
@@ -200,32 +204,126 @@ MapIcpResult MapIcp::verifySeed(
       {0.F, .3F, 0.F}, {0.F, -.3F, 0.F},
       {0.F, 0.F, static_cast<float>(kMaxYawRad / 3.)},
       {0.F, 0.F, static_cast<float>(-kMaxYawRad / 3.)}}};
-  double best_error = std::numeric_limits<double>::infinity();
-  MapIcpResult best_result = result;
-  for (const auto& offset : offsets) {
-    M4F refined = map_body_guess;
-    refined(0, 3) += offset.x();
-    refined(1, 3) += offset.y();
+  const int input_points = icp_->getLastInputPoints();
+  const double coarse_distance = std::max(0.6, correspondence_distance);
+
+  struct OffsetOutcome {
+    bool fine_ok = false;
+    M4F refined = M4F::Identity();
+    MapIcpDiagnostics diagnostics;
+  };
+  std::array<OffsetOutcome, 7> outcomes;
+
+  auto eval_offset = [&](std::size_t idx) {
+    if (cancelled()) {
+      return;
+    }
+    const auto &offset = offsets[idx];
+    M4F seed = map_body_guess;
+    seed(0, 3) += offset.x();
+    seed(1, 3) += offset.y();
     const float c = std::cos(offset.z());
     const float s = std::sin(offset.z());
     Eigen::Matrix3f yaw_offset;
     yaw_offset << c, -s, 0.F, s, c, 0.F, 0.F, 0.F, 1.F;
-    refined.block<3, 3>(0, 0) = yaw_offset * map_body_guess.block<3, 3>(0, 0);
-    const bool coarse_ok = icp_->alignPlanar(
-        refined, std::max(0.6, correspondence_distance), 40,
-        kMaxXYM, kMaxZM, kMaxYawRad);
-    const bool fine_ok = coarse_ok && icp_->alignPlanar(
-        refined, correspondence_distance, 20, kMaxXYM, kMaxZM, kMaxYawRad);
-    fillDiagnostics(result, *icp_);
-    result.diagnostics.refine_backend = "bounded_seed_planar_icp";
-    if (!fine_ok || !passes_quality()) continue;
-    const double overlap = result.diagnostics.overlap_inlier_ratio;
-    const double error = overlap * result.diagnostics.quality +
+    seed.block<3, 3>(0, 0) = yaw_offset * map_body_guess.block<3, 3>(0, 0);
+
+    // Coarse stage only seeds fine refinement; defer the 6x6 covariance solve to fine.
+    const auto coarse = icp_->alignPlanarConst(
+        seed, coarse_distance, 40, kMaxXYM, kMaxZM, kMaxYawRad, false);
+    if (cancelled()) {
+      return;
+    }
+    ICPLocalizer::PlanarAlignResult final_res = coarse;
+    if (coarse.ok) {
+      final_res = icp_->alignPlanarConst(
+          coarse.transform, correspondence_distance, 20,
+          kMaxXYM, kMaxZM, kMaxYawRad, true);
+      outcomes[idx].fine_ok = final_res.ok;
+    }
+    outcomes[idx].refined = final_res.transform;
+    auto &diag = outcomes[idx].diagnostics;
+    diag.quality = final_res.fitness_score;
+    diag.refine_backend = "bounded_seed_planar_icp";
+    diag.refine_iterations = final_res.iterations;
+    diag.refine_inliers = final_res.inliers;
+    diag.input_points = input_points;
+    diag.evaluated_points = final_res.evaluated_points;
+    diag.support_ratio = input_points > 0
+        ? static_cast<double>(diag.evaluated_points) / static_cast<double>(input_points)
+        : -1.0;
+    diag.overlap_inlier_ratio =
+        diag.evaluated_points > 0 && diag.refine_inliers >= 0
+        ? static_cast<double>(diag.refine_inliers) / static_cast<double>(diag.evaluated_points)
+        : -1.0;
+    diag.refine_converged = final_res.converged;
+    diag.refine_pos_cov_trace = final_res.pos_cov_trace;
+  };
+
+  // All 7 offsets share immutable target/input snapshots and lock-free KD-tree queries.
+  const std::size_t workers = std::min<std::size_t>(
+      offsets.size(), static_cast<std::size_t>(std::max(1, config_.num_threads)));
+  if (workers <= 1) {
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+      if (cancelled()) {
+        result.success = false;
+        result.message = "map_icp_cancelled";
+        return result;
+      }
+      eval_offset(i);
+    }
+  } else {
+    std::atomic<std::size_t> next{0};
+    auto worker = [&]() {
+      while (!cancelled()) {
+        const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+        if (i >= offsets.size()) {
+          break;
+        }
+        eval_offset(i);
+      }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(workers - 1);
+    struct JoinGuard {
+      std::vector<std::thread> &threads;
+      ~JoinGuard() {
+        for (std::thread &thread : threads) {
+          if (thread.joinable()) {
+            thread.join();
+          }
+        }
+      }
+    } guard{threads};
+    for (std::size_t t = 1; t < workers; ++t) {
+      threads.emplace_back(worker);
+    }
+    worker();
+    for (std::thread &thread : threads) {
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  }
+  if (cancelled()) {
+    result.success = false;
+    result.message = "map_icp_cancelled";
+    return result;
+  }
+
+  double best_error = std::numeric_limits<double>::infinity();
+  MapIcpResult best_result = result;
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    const auto &outcome = outcomes[i];
+    result.diagnostics = outcome.diagnostics;
+    if (!outcome.fine_ok || !passes_quality(outcome.diagnostics)) continue;
+    const double overlap = outcome.diagnostics.overlap_inlier_ratio;
+    const double error = overlap * outcome.diagnostics.quality +
         (1.0 - overlap) * correspondence_distance * correspondence_distance;
     if (error < best_error) {
       best_error = error;
       best_result = result;
-      best_result.map_body = refined;
+      best_result.map_body = outcome.refined;
       best_result.success = true;
       best_result.message = "map_icp_seed_planar_refined";
     }

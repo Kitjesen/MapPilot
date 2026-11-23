@@ -255,6 +255,38 @@ int run(int argc, char** argv) {
   require(std::abs(exact.map_body.qx - pose(actual).qx) < .002 &&
               std::abs(exact.map_body.qy - pose(actual).qy) < .002,
           "explicit full attitude must not be replaced by odometry tilt");
+
+  // Verify parallel offset evaluation in MapIcp::verifySeed matches single-threaded
+  // execution bit-for-bit in pose, acceptance, and covariance diagnostics.
+  {
+    CloudType::Ptr map_ptr(new CloudType(map));
+    CloudType::Ptr scan_ptr(new CloudType);
+    scan_ptr->reserve(scan.points.size());
+    for (const auto& pt : scan.points) {
+      PointType p;
+      p.x = pt.x; p.y = pt.y; p.z = pt.z; p.intensity = pt.intensity;
+      scan_ptr->push_back(p);
+    }
+    ICPConfig single_cfg;
+    single_cfg.num_threads = 1;
+    ICPConfig multi_cfg;
+    multi_cfg.num_threads = 4;
+    MapIcp single_icp(single_cfg);
+    MapIcp multi_icp(multi_cfg);
+    require(single_icp.setMap(map_ptr) && multi_icp.setMap(map_ptr),
+            "parallel seed parity maps should load");
+    M4F tilted_guess = odom_matrix;
+    const auto r1 = single_icp.verifySeed(scan_ptr, tilted_guess, single_icp.mapGeneration());
+    const auto r4 = multi_icp.verifySeed(scan_ptr, tilted_guess, multi_icp.mapGeneration());
+    require(r1.success && r4.success && r1.message == r4.message &&
+                (r1.map_body - r4.map_body).norm() == 0.0F &&
+                r1.diagnostics.quality == r4.diagnostics.quality &&
+                r1.diagnostics.refine_inliers == r4.diagnostics.refine_inliers &&
+                r1.diagnostics.evaluated_points == r4.diagnostics.evaluated_points &&
+                r1.diagnostics.refine_iterations == r4.diagnostics.refine_iterations &&
+                r1.diagnostics.refine_pos_cov_trace == r4.diagnostics.refine_pos_cov_trace,
+            "parallel MapIcp::verifySeed diverged from single-threaded reference");
+  }
 #ifdef LINGTU_ENABLE_BBS3D
   // No poses.txt exists yet: this must exercise the gravity-aligned BBS path,
   // then refine the original body-frame scan through the production ICP gate.

@@ -2,19 +2,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <limits>
-#include <map>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -322,15 +326,16 @@ std::filesystem::path patch_path(const Map &map,
   return {};
 }
 
-std::vector<Point> build_submap(const PatchCloudSource &cloud_at, const std::vector<Keyframe> &keyframes,
-                                std::size_t anchor, const LoopConstraintOptions &options) {
+std::vector<Point> build_submap_cached(const std::vector<std::vector<Point>> &body_clouds,
+                                       const std::vector<Keyframe> &keyframes,
+                                       std::size_t anchor, const LoopConstraintOptions &options) {
   const std::size_t begin =
       anchor > options.submap_half_window ? anchor - options.submap_half_window : 0;
   const std::size_t end = std::min(keyframes.size() - 1, anchor + options.submap_half_window);
   std::vector<Point> accumulated;
   for (std::size_t index = begin; index <= end; ++index) {
     const Pose neighbor_to_anchor = between_poses(keyframes[anchor].pose, keyframes[index].pose);
-    const auto cloud = cloud_at(index);
+    const auto &cloud = body_clouds[index];
     accumulated.reserve(accumulated.size() + cloud.size());
     for (const Point &point : cloud) {
       if (finite_point(point)) {
@@ -506,13 +511,17 @@ std::vector<double> cumulative_path(const std::vector<Keyframe> &keyframes) {
   return result;
 }
 
-std::vector<Candidate>
-generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraintOptions &options,
-                    const std::function<const Descriptor &(std::size_t)> &descriptor_at,
-                    std::size_t first_to_index = 0) {
-  std::vector<Candidate> candidates;
+struct SpatialQuery {
+  std::size_t to_index = 0;
+  std::vector<std::size_t> from_indices;
+};
+
+std::vector<SpatialQuery> collect_spatial_queries(const std::vector<Keyframe> &keyframes,
+                                                  const LoopConstraintOptions &options,
+                                                  std::size_t first_to_index = 0) {
+  std::vector<SpatialQuery> queries;
   if (keyframes.size() <= options.min_index_separation) {
-    return candidates;
+    return queries;
   }
   const auto path = cumulative_path(keyframes);
   const double cell_size = std::max(0.1, options.candidate_xy_radius_m);
@@ -531,7 +540,6 @@ generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraint
 
     const Pose &current_pose = keyframes[to_index].pose;
     const VoxelKey center = voxel_key(current_pose.x, current_pose.y, 0.0, cell_size);
-    std::vector<Candidate> current;
     std::vector<const std::vector<std::size_t> *> history_buckets;
     for (int dx = -1; dx <= 1; ++dx) {
       for (int dy = -1; dy <= 1; ++dy) {
@@ -541,6 +549,8 @@ generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraint
         }
       }
     }
+    SpatialQuery query;
+    query.to_index = to_index;
     std::size_t remaining_budget = options.max_spatial_candidates_per_anchor;
     for (std::size_t bucket_index = 0;
          bucket_index < history_buckets.size() && remaining_budget > 0; ++bucket_index) {
@@ -564,24 +574,47 @@ generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraint
                 options.candidate_max_abs_z_m) {
           continue;
         }
-        double yaw_margin = 0.0;
-        auto hypotheses =
-            descriptor_yaw_hypotheses(descriptor_at(from_index), descriptor_at(to_index),
-                                      options.yaw_hypotheses, &yaw_margin);
-        if (hypotheses.empty() || hypotheses.front().score < options.descriptor_min_similarity ||
-            yaw_margin < options.descriptor_min_yaw_margin) {
-          continue;
-        }
-        current.push_back(Candidate{
-            from_index,
-            to_index,
-            hypotheses.front().score,
-            0.0,
-            yaw_margin,
-            std::move(hypotheses),
-        });
+        query.from_indices.push_back(from_index);
       }
       remaining_budget -= bucket_budget;
+    }
+    if (!query.from_indices.empty()) {
+      queries.push_back(std::move(query));
+    }
+  }
+  return queries;
+}
+
+std::vector<Candidate> score_spatial_queries(const std::vector<SpatialQuery> &queries,
+                                             const LoopConstraintOptions &options,
+                                             const std::vector<Descriptor> &descriptors) {
+  std::vector<std::vector<Candidate>> per_query(queries.size());
+  const std::size_t place_exclusion =
+      std::max(2 * options.submap_half_window, options.consensus_anchor_tolerance);
+  detail::run_parallel(queries.size(), [&](std::size_t query_index) {
+    const SpatialQuery &query = queries[query_index];
+    std::vector<Candidate> current;
+    current.reserve(query.from_indices.size());
+    for (std::size_t from_index : query.from_indices) {
+      double yaw_margin = 0.0;
+      auto hypotheses =
+          descriptor_yaw_hypotheses(descriptors[from_index], descriptors[query.to_index],
+                                    options.yaw_hypotheses, &yaw_margin);
+      if (hypotheses.empty() || hypotheses.front().score < options.descriptor_min_similarity ||
+          yaw_margin < options.descriptor_min_yaw_margin) {
+        continue;
+      }
+      current.push_back(Candidate{
+          from_index,
+          query.to_index,
+          hypotheses.front().score,
+          0.0,
+          yaw_margin,
+          std::move(hypotheses),
+      });
+    }
+    if (current.empty()) {
+      return;
     }
     std::sort(current.begin(), current.end(), [](const Candidate &lhs, const Candidate &rhs) {
       if (lhs.descriptor_score != rhs.descriptor_score) {
@@ -589,12 +622,7 @@ generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraint
       }
       return lhs.from_index < rhs.from_index;
     });
-    if (current.empty()) {
-      continue;
-    }
     const std::size_t best_from_index = current.front().from_index;
-    const std::size_t place_exclusion =
-        std::max(2 * options.submap_half_window, options.consensus_anchor_tolerance);
     double second_place_score = 0.0;
     bool has_second_place = false;
     for (std::size_t index = 1; index < current.size(); ++index) {
@@ -610,10 +638,10 @@ generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraint
     const double place_margin =
         current.front().descriptor_score - (has_second_place ? second_place_score : 0.0);
     if (place_margin < options.descriptor_min_margin) {
-      continue;
+      return;
     }
 
-    std::size_t kept = 0;
+    auto &selected = per_query[query_index];
     for (Candidate &candidate : current) {
       const std::size_t gap = candidate.from_index > best_from_index
                                   ? candidate.from_index - best_from_index
@@ -622,11 +650,17 @@ generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraint
         continue;
       }
       candidate.descriptor_margin = place_margin;
-      candidates.push_back(std::move(candidate));
-      ++kept;
-      if (kept >= options.max_candidates_per_anchor) {
+      selected.push_back(std::move(candidate));
+      if (selected.size() >= options.max_candidates_per_anchor) {
         break;
       }
+    }
+  });
+
+  std::vector<Candidate> candidates;
+  for (auto &batch : per_query) {
+    for (auto &candidate : batch) {
+      candidates.push_back(std::move(candidate));
     }
   }
   std::sort(candidates.begin(), candidates.end(), [](const Candidate &lhs, const Candidate &rhs) {
@@ -653,21 +687,9 @@ generate_candidates(const std::vector<Keyframe> &keyframes, const LoopConstraint
   return candidates;
 }
 
-using VoxelIndex = std::unordered_map<VoxelKey, std::vector<std::size_t>, VoxelKeyHash>;
-
-VoxelIndex build_voxel_index(const std::vector<Point> &cloud, double cell_size) {
-  VoxelIndex index;
-  index.reserve(cloud.size());
-  for (std::size_t point_index = 0; point_index < cloud.size(); ++point_index) {
-    const Point &point = cloud[point_index];
-    index[voxel_key(point.x, point.y, point.z, cell_size)].push_back(point_index);
-  }
-  return index;
-}
-
 std::vector<Correspondence> find_correspondences(const std::vector<Point> &source,
                                                  const std::vector<Point> &target,
-                                                 const VoxelIndex &target_index,
+                                                 const detail::PointKdTree &target_index,
                                                  const Pose &source_to_target,
                                                  double maximum_distance) {
   std::vector<Correspondence> correspondences;
@@ -675,38 +697,15 @@ std::vector<Correspondence> find_correspondences(const std::vector<Point> &sourc
   const double maximum_distance_sq = maximum_distance * maximum_distance;
   for (const Point &point : source) {
     const Point transformed = transform_point(point, source_to_target);
-    const VoxelKey center =
-        voxel_key(transformed.x, transformed.y, transformed.z, maximum_distance);
-    double best_distance_sq = maximum_distance_sq;
-    const Point *best = nullptr;
     std::size_t best_index = 0;
-    for (int dx = -1; dx <= 1; ++dx) {
-      for (int dy = -1; dy <= 1; ++dy) {
-        for (int dz = -1; dz <= 1; ++dz) {
-          const auto found =
-              target_index.find(VoxelKey{center.x + dx, center.y + dy, center.z + dz});
-          if (found == target_index.end()) {
-            continue;
-          }
-          for (std::size_t target_point_index : found->second) {
-            const Point &candidate = target[target_point_index];
-            const double distance_sq = square(static_cast<double>(candidate.x) - transformed.x) +
-                                       square(static_cast<double>(candidate.y) - transformed.y) +
-                                       square(static_cast<double>(candidate.z) - transformed.z);
-            if (distance_sq < best_distance_sq) {
-              best_distance_sq = distance_sq;
-              best = &candidate;
-              best_index = target_point_index;
-            }
-          }
-        }
-      }
-    }
-    if (best != nullptr) {
+    double best_distance_sq = 0.0;
+    if (target_index.nearest_within_strict(transformed, maximum_distance_sq,
+                                           &best_index, &best_distance_sq)) {
+      const Point &best = target[best_index];
       correspondences.push_back(Correspondence{
           {point.x, point.y, point.z},
           {transformed.x, transformed.y, transformed.z},
-          {best->x, best->y, best->z},
+          {best.x, best.y, best.z},
           best_index,
           std::sqrt(best_distance_sq),
       });
@@ -797,51 +796,18 @@ symmetric_eigen_decomposition(std::array<std::array<double, Size>, Size> matrix)
   return result;
 }
 
-struct NormalEstimate {
-  std::array<double, 3> unit{};
-  bool valid = false;
-};
-
-struct PreparedCloud {
-  const std::vector<Point> *points = nullptr;
-  VoxelIndex match_index;
-  std::vector<NormalEstimate> normals;
-};
-
-PreparedCloud prepare_cloud(const std::vector<Point> &cloud, const LoopConstraintOptions &options) {
-  PreparedCloud prepared;
+detail::PreparedCloud prepare_cloud(const std::vector<Point> &cloud,
+                                    const LoopConstraintOptions &options) {
+  detail::PreparedCloud prepared;
   prepared.points = &cloud;
-  prepared.match_index = build_voxel_index(cloud, options.max_correspondence_distance_m);
+  prepared.match_index.build(cloud);
   prepared.normals.resize(cloud.size());
-  const VoxelIndex normal_index = build_voxel_index(cloud, options.normal_radius_m);
   const double radius_squared = square(options.normal_radius_m);
 
+  std::vector<std::size_t> neighbors;
   for (std::size_t point_index = 0; point_index < cloud.size(); ++point_index) {
     const Point &center_point = cloud[point_index];
-    const VoxelKey center =
-        voxel_key(center_point.x, center_point.y, center_point.z, options.normal_radius_m);
-    std::vector<std::size_t> neighbors;
-    for (int dx = -1; dx <= 1; ++dx) {
-      for (int dy = -1; dy <= 1; ++dy) {
-        for (int dz = -1; dz <= 1; ++dz) {
-          const auto found =
-              normal_index.find(VoxelKey{center.x + dx, center.y + dy, center.z + dz});
-          if (found == normal_index.end()) {
-            continue;
-          }
-          for (std::size_t neighbor_index : found->second) {
-            const Point &neighbor = cloud[neighbor_index];
-            const double distance_squared =
-                square(static_cast<double>(neighbor.x) - center_point.x) +
-                square(static_cast<double>(neighbor.y) - center_point.y) +
-                square(static_cast<double>(neighbor.z) - center_point.z);
-            if (distance_squared <= radius_squared) {
-              neighbors.push_back(neighbor_index);
-            }
-          }
-        }
-      }
-    }
+    prepared.match_index.radius_search(center_point, radius_squared, neighbors);
     if (neighbors.size() < options.normal_min_neighbors) {
       continue;
     }
@@ -880,7 +846,7 @@ PreparedCloud prepare_cloud(const std::vector<Point> &cloud, const LoopConstrain
         middle / largest < options.normal_min_middle_to_large_ratio) {
       continue;
     }
-    NormalEstimate &normal = prepared.normals[point_index];
+    detail::NormalEstimate &normal = prepared.normals[point_index];
     normal.unit = {
         eigen.vectors[0][0],
         eigen.vectors[1][0],
@@ -891,10 +857,9 @@ PreparedCloud prepare_cloud(const std::vector<Point> &cloud, const LoopConstrain
   return prepared;
 }
 
-RegistrationResult register_4dof(const PreparedCloud &prepared_source,
-                                 const PreparedCloud &prepared_target, const Pose &initial,
+RegistrationResult register_4dof(const std::vector<Point> &source,
+                                 const detail::PreparedCloud &prepared_target, const Pose &initial,
                                  const LoopConstraintOptions &options) {
-  const std::vector<Point> &source = *prepared_source.points;
   const std::vector<Point> &target = *prepared_target.points;
   RegistrationResult result;
   result.transform = initial;
@@ -905,7 +870,7 @@ RegistrationResult register_4dof(const PreparedCloud &prepared_source,
     return result;
   }
 
-  const VoxelIndex &target_index = prepared_target.match_index;
+  const detail::PointKdTree &target_index = prepared_target.match_index;
   const auto seed_rpy = pose_rpy(initial);
   Pose current = initial;
   for (std::size_t iteration = 0; iteration < options.max_icp_iterations; ++iteration) {
@@ -1258,7 +1223,8 @@ void copy_registration_diagnostics(const RegistrationResult &registration,
 
 std::optional<VerifiedCandidate>
 verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyframes,
-                 const std::vector<Point> &target, const std::vector<Point> &source,
+                 const detail::PreparedCloud &prepared_target, const std::vector<Point> &source,
+                 const std::function<const detail::PreparedCloud &()> &prepare_source,
                  const LoopConstraintOptions &options, LoopCandidateDiagnostic &diagnostic) {
   diagnostic.from_index = candidate.from_index;
   diagnostic.to_index = candidate.to_index;
@@ -1270,8 +1236,6 @@ verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyfra
   const Pose gravity_seed =
       between_poses(map_gravity_pose(map_body_from), map_gravity_pose(map_body_to));
   const double seed_gravity_yaw = pose_rpy(gravity_seed)[2];
-  const PreparedCloud prepared_target = prepare_cloud(target, options);
-  const PreparedCloud prepared_source = prepare_cloud(source, options);
 
   std::vector<YawHypothesis> hypotheses = candidate.yaw_hypotheses;
   hypotheses.push_back(YawHypothesis{candidate.descriptor_score, seed_gravity_yaw, 0});
@@ -1297,7 +1261,7 @@ verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyfra
     }
     Pose initial = pose_with_rpy(gravity_seed, 0.0, 0.0, hypothesis.yaw_rad);
     const RegistrationResult registration =
-        register_4dof(prepared_source, prepared_target, initial, options);
+        register_4dof(source, prepared_target, initial, options);
     if (!registration.ok) {
       continue;
     }
@@ -1349,6 +1313,10 @@ verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyfra
     return std::nullopt;
   }
 
+  // Defer normal estimation and spatial indexing of the source cloud until forward
+  // registration and correction gates pass.
+  const detail::PreparedCloud &prepared_source = prepare_source();
+  const std::vector<Point> &target_points = *prepared_target.points;
   RegistrationResult reverse;
   RegistrationResult reverse_rejected;
   bool has_reverse = false;
@@ -1364,7 +1332,7 @@ verify_candidate(const Candidate &candidate, const std::vector<Keyframe> &keyfra
       continue;
     }
     const RegistrationResult registration =
-        register_4dof(prepared_target, prepared_source, reverse_initial, options);
+        register_4dof(target_points, prepared_source, reverse_initial, options);
     if (!registration.ok) {
       continue;
     }
@@ -1909,6 +1877,298 @@ std::array<double, 21> body_right_information_upper(const Matrix4 &gravity_hessi
   return packed;
 }
 
+void PointKdTree::build(const std::vector<Point> &cloud) {
+  points_.clear();
+  nodes_.clear();
+  points_.reserve(cloud.size());
+  for (std::size_t i = 0; i < cloud.size(); ++i) {
+    const Point &p = cloud[i];
+    if (finite_point(p)) {
+      points_.push_back(KdPoint{p.x, p.y, p.z, static_cast<std::uint32_t>(i)});
+    }
+  }
+  if (points_.empty()) {
+    return;
+  }
+  nodes_.reserve(std::max<std::size_t>(1, (points_.size() / 8) + 1));
+  build_node(0, static_cast<std::uint32_t>(points_.size()));
+}
+
+std::uint32_t PointKdTree::build_node(std::uint32_t begin, std::uint32_t end) {
+  const std::uint32_t node_index = static_cast<std::uint32_t>(nodes_.size());
+  nodes_.emplace_back();
+  constexpr std::uint32_t kLeafSize = 16;
+  if (end - begin <= kLeafSize) {
+    nodes_[node_index] = Node{0.0F, begin, end, 3};
+    return node_index;
+  }
+  float min_x = points_[begin].x, max_x = min_x;
+  float min_y = points_[begin].y, max_y = min_y;
+  float min_z = points_[begin].z, max_z = min_z;
+  for (std::uint32_t i = begin + 1; i < end; ++i) {
+    const KdPoint &p = points_[i];
+    if (p.x < min_x) min_x = p.x;
+    else if (p.x > max_x) max_x = p.x;
+    if (p.y < min_y) min_y = p.y;
+    else if (p.y > max_y) max_y = p.y;
+    if (p.z < min_z) min_z = p.z;
+    else if (p.z > max_z) max_z = p.z;
+  }
+  const double span_x = static_cast<double>(max_x) - static_cast<double>(min_x);
+  const double span_y = static_cast<double>(max_y) - static_cast<double>(min_y);
+  const double span_z = static_cast<double>(max_z) - static_cast<double>(min_z);
+  const std::uint8_t axis =
+      (span_x >= span_y && span_x >= span_z) ? 0 : (span_y >= span_z ? 1 : 2);
+  const std::uint32_t mid = begin + (end - begin) / 2;
+  auto axis_val = [axis](const KdPoint &p) {
+    return axis == 0 ? p.x : (axis == 1 ? p.y : p.z);
+  };
+  std::nth_element(points_.begin() + static_cast<std::ptrdiff_t>(begin),
+                   points_.begin() + static_cast<std::ptrdiff_t>(mid),
+                   points_.begin() + static_cast<std::ptrdiff_t>(end),
+                   [&](const KdPoint &lhs, const KdPoint &rhs) {
+                     const float a = axis_val(lhs);
+                     const float b = axis_val(rhs);
+                     if (a != b) return a < b;
+                     return lhs.original_index < rhs.original_index;
+                   });
+  const float split_value = axis_val(points_[mid]);
+  const std::uint32_t left = build_node(begin, mid);
+  const std::uint32_t right = build_node(mid, end);
+  nodes_[node_index] = Node{split_value, left, right, axis};
+  return node_index;
+}
+
+bool PointKdTree::nearest_within_strict(const Point &query, double max_distance_sq,
+                                        std::size_t *best_index,
+                                        double *best_distance_sq) const {
+  if (nodes_.empty() || !finite_point(query) || !(max_distance_sq > 0.0)) {
+    return false;
+  }
+  const double qx = static_cast<double>(query.x);
+  const double qy = static_cast<double>(query.y);
+  const double qz = static_cast<double>(query.z);
+  const double q[3] = {qx, qy, qz};
+
+  double best_d2 = max_distance_sq;
+  std::size_t best_idx = 0;
+  bool found = false;
+
+  struct Frame {
+    std::uint32_t node;
+    double min_d2;
+  };
+  Frame stack[64];
+  int sp = 0;
+  std::uint32_t curr = 0;
+
+  for (;;) {
+    const Node &node = nodes_[curr];
+    if (node.axis == 3) {
+      for (std::uint32_t i = node.left_or_start; i < node.right_or_end; ++i) {
+        const KdPoint &p = points_[i];
+        const double dx = static_cast<double>(p.x) - qx;
+        const double dy = static_cast<double>(p.y) - qy;
+        const double dz = static_cast<double>(p.z) - qz;
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < best_d2 ||
+            (found && d2 == best_d2 && static_cast<std::size_t>(p.original_index) < best_idx)) {
+          best_d2 = d2;
+          best_idx = static_cast<std::size_t>(p.original_index);
+          found = true;
+        }
+      }
+      bool has_next = false;
+      while (sp > 0) {
+        const Frame frame = stack[--sp];
+        if (frame.min_d2 < best_d2 || (found && frame.min_d2 == best_d2)) {
+          curr = frame.node;
+          has_next = true;
+          break;
+        }
+      }
+      if (!has_next) {
+        break;
+      }
+    } else {
+      const double diff = q[node.axis] - static_cast<double>(node.split_value);
+      const double plane_d2 = diff * diff;
+      const std::uint32_t near_child = diff < 0.0 ? node.left_or_start : node.right_or_end;
+      const std::uint32_t far_child = diff < 0.0 ? node.right_or_end : node.left_or_start;
+      // Preserve exact-distance tie visits across the splitting plane.
+      if (plane_d2 < best_d2 || (found && plane_d2 == best_d2)) {
+        stack[sp++] = Frame{far_child, plane_d2};
+      }
+      curr = near_child;
+    }
+  }
+  if (!found) {
+    return false;
+  }
+  *best_index = best_idx;
+  *best_distance_sq = best_d2;
+  return true;
+}
+
+void PointKdTree::radius_search(const Point &query, double radius_squared,
+                                std::vector<std::size_t> &out_indices) const {
+  out_indices.clear();
+  if (nodes_.empty() || !finite_point(query) || !(radius_squared >= 0.0)) {
+    return;
+  }
+  const double qx = static_cast<double>(query.x);
+  const double qy = static_cast<double>(query.y);
+  const double qz = static_cast<double>(query.z);
+  const double q[3] = {qx, qy, qz};
+
+  std::uint32_t stack[64];
+  int sp = 0;
+  std::uint32_t curr = 0;
+  for (;;) {
+    const Node &node = nodes_[curr];
+    if (node.axis == 3) {
+      for (std::uint32_t i = node.left_or_start; i < node.right_or_end; ++i) {
+        const KdPoint &p = points_[i];
+        const double dx = static_cast<double>(p.x) - qx;
+        const double dy = static_cast<double>(p.y) - qy;
+        const double dz = static_cast<double>(p.z) - qz;
+        if (dx * dx + dy * dy + dz * dz <= radius_squared) {
+          out_indices.push_back(static_cast<std::size_t>(p.original_index));
+        }
+      }
+      if (sp == 0) {
+        break;
+      }
+      curr = stack[--sp];
+    } else {
+      const double diff = q[node.axis] - static_cast<double>(node.split_value);
+      const std::uint32_t near_child = diff < 0.0 ? node.left_or_start : node.right_or_end;
+      const std::uint32_t far_child = diff < 0.0 ? node.right_or_end : node.left_or_start;
+      if (diff * diff <= radius_squared) {
+        stack[sp++] = far_child;
+      }
+      curr = near_child;
+    }
+  }
+}
+
+void run_parallel(std::size_t count, const std::function<void(std::size_t)> &fn,
+                  std::size_t max_threads) {
+  if (count == 0) {
+    return;
+  }
+  const unsigned int hw = std::thread::hardware_concurrency();
+  const std::size_t default_cap = std::clamp<std::size_t>(hw == 0 ? 1U : hw, 1U, 8U);
+  const std::size_t limit = max_threads == 0 ? default_cap : max_threads;
+  const std::size_t workers = std::min(count, std::max<std::size_t>(1, limit));
+  if (workers <= 1) {
+    for (std::size_t i = 0; i < count; ++i) {
+      fn(i);
+    }
+    return;
+  }
+
+  std::atomic<std::size_t> next_index{0};
+  std::mutex error_mutex;
+  std::exception_ptr first_error;
+  auto worker = [&]() {
+    while (true) {
+      const std::size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= count) {
+        break;
+      }
+      try {
+        fn(idx);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        if (!first_error) {
+          first_error = std::current_exception();
+        }
+        next_index.store(count, std::memory_order_relaxed);
+        break;
+      }
+    }
+  };
+
+  std::vector<std::thread> threads;
+  threads.reserve(workers - 1);
+  struct JoinGuard {
+    std::vector<std::thread> &threads;
+    ~JoinGuard() {
+      for (std::thread &thread : threads) {
+        if (thread.joinable()) {
+          thread.join();
+        }
+      }
+    }
+  } guard{threads};
+
+  for (std::size_t t = 1; t < workers; ++t) {
+    threads.emplace_back(worker);
+  }
+  worker();
+  for (std::thread &thread : threads) {
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+  if (first_error) {
+    std::rethrow_exception(first_error);
+  }
+}
+
+std::optional<std::pair<std::string, std::string>> validate_loop_inputs(
+    const std::vector<Keyframe> &keyframes, const LoopConstraintOptions &options) {
+  if (const auto option_error = validate_loop_options(options)) {
+    return std::make_pair(std::string("invalid_loop_options"), *option_error);
+  }
+  if (const auto keyframe_error = validate_keyframes(keyframes)) {
+    return std::make_pair(std::string("invalid_loop_keyframes"), *keyframe_error);
+  }
+  return std::nullopt;
+}
+
+std::unique_ptr<PreparedGravityPatch> make_prepared_gravity_patch(
+    const std::vector<Point> &body_cloud, const Pose &map_body_pose,
+    const LoopConstraintOptions &options) {
+  auto patch = std::make_unique<PreparedGravityPatch>();
+  patch->gravity_points = gravity_aligned_cloud(body_cloud, map_body_pose);
+  patch->prepared = prepare_cloud(patch->gravity_points, options);
+  return patch;
+}
+
+SequentialConstraintResult verify_sequential_prepared(
+    std::size_t from_index, std::size_t to_index,
+    const std::vector<Keyframe> &keyframes,
+    const PreparedCloud &prepared_target,
+    const std::vector<Point> &source_gravity,
+    const std::function<const PreparedCloud &()> &prepare_source,
+    const LoopConstraintOptions &options) {
+  SequentialConstraintResult result;
+  try {
+    Candidate candidate;
+    candidate.from_index = from_index;
+    candidate.to_index = to_index;
+    const auto verified = verify_candidate(candidate, keyframes, prepared_target, source_gravity,
+                                           prepare_source, options, result.diagnostic);
+    if (!verified.has_value()) {
+      result.code = "sequential_registration_rejected";
+      result.message = result.diagnostic.reason.empty() ? "adjacent registration was rejected"
+                                                        : result.diagnostic.reason;
+      return result;
+    }
+    result.ok = true;
+    result.code = "sequential_constraint_ready";
+    result.message = "adjacent patches produced a measured graph constraint";
+    result.constraint = verified->constraint;
+    return result;
+  } catch (const std::exception &exception) {
+    result.code = "sequential_registration_failed";
+    result.message = exception.what();
+    return result;
+  }
+}
+
 }  // namespace detail
 
 std::vector<Point> sample_mapping_cloud(const std::vector<Point> &cloud,
@@ -1947,22 +2207,16 @@ SequentialConstraintResult generate_sequential_constraint(
         voxel_downsample(cloud_at(from_index + 1), options.voxel_size_m,
                          options.max_points_per_submap),
         keyframes[from_index + 1].pose);
-    Candidate candidate;
-    candidate.from_index = from_index;
-    candidate.to_index = from_index + 1;
-    const auto verified = verify_candidate(candidate, keyframes, target, source, options,
-                                           result.diagnostic);
-    if (!verified.has_value()) {
-      result.code = "sequential_registration_rejected";
-      result.message = result.diagnostic.reason.empty() ? "adjacent registration was rejected"
-                                                        : result.diagnostic.reason;
-      return result;
-    }
-    result.ok = true;
-    result.code = "sequential_constraint_ready";
-    result.message = "adjacent patches produced a measured graph constraint";
-    result.constraint = verified->constraint;
-    return result;
+    const detail::PreparedCloud prepared_target = prepare_cloud(target, options);
+    std::optional<detail::PreparedCloud> prepared_source;
+    auto prepare_source = [&]() -> const detail::PreparedCloud & {
+      if (!prepared_source.has_value()) {
+        prepared_source = prepare_cloud(source, options);
+      }
+      return *prepared_source;
+    };
+    return detail::verify_sequential_prepared(from_index, from_index + 1, keyframes,
+                                              prepared_target, source, prepare_source, options);
   } catch (const std::exception &exception) {
     result.code = "sequential_registration_failed";
     result.message = exception.what();
@@ -1994,6 +2248,215 @@ SequentialConstraintResult generate_sequential_constraint(
   }
 }
 
+namespace {
+
+void collect_needed_indices(const std::vector<SpatialQuery> &queries,
+                            std::size_t keyframe_count,
+                            std::size_t submap_half_window,
+                            std::vector<std::size_t> &needed_anchors,
+                            std::vector<std::size_t> &needed_patches) {
+  std::vector<unsigned char> anchor_mask(keyframe_count, 0);
+  for (const SpatialQuery &query : queries) {
+    anchor_mask[query.to_index] = 1;
+    for (std::size_t from_index : query.from_indices) {
+      anchor_mask[from_index] = 1;
+    }
+  }
+  needed_anchors.clear();
+  for (std::size_t i = 0; i < keyframe_count; ++i) {
+    if (anchor_mask[i] != 0) {
+      needed_anchors.push_back(i);
+    }
+  }
+  std::vector<unsigned char> patch_mask(keyframe_count, 0);
+  for (std::size_t anchor : needed_anchors) {
+    const std::size_t begin = anchor > submap_half_window ? anchor - submap_half_window : 0;
+    const std::size_t end = std::min(keyframe_count - 1, anchor + submap_half_window);
+    for (std::size_t p = begin; p <= end; ++p) {
+      patch_mask[p] = 1;
+    }
+  }
+  needed_patches.clear();
+  for (std::size_t p = 0; p < keyframe_count; ++p) {
+    if (patch_mask[p] != 0) {
+      needed_patches.push_back(p);
+    }
+  }
+}
+
+void verify_loop_queries(const std::vector<SpatialQuery> &queries,
+                         const std::vector<std::size_t> &needed_anchors,
+                         const std::vector<std::vector<Point>> &body_clouds,
+                         const std::vector<Keyframe> &keyframes,
+                         const LoopConstraintOptions &options,
+                         LoopConstraintResult &result,
+                         std::size_t first_to_index = 0,
+                         LoopVerificationCache *cache = nullptr) {
+  if (cache) {
+    for (auto it = cache->begin(); it != cache->end();) {
+      if (it->first.second < first_to_index) {
+        it = cache->erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (queries.empty()) {
+    result.ok = true;
+    result.code = "no_verified_loops";
+    result.message = "loop verification completed without an accepted loop";
+    return;
+  }
+  std::vector<std::vector<Point>> gravity_submaps(keyframes.size());
+  std::vector<Descriptor> descriptors(keyframes.size());
+  detail::run_parallel(needed_anchors.size(), [&](std::size_t k) {
+    const std::size_t index = needed_anchors[k];
+    gravity_submaps[index] = gravity_aligned_cloud(
+        build_submap_cached(body_clouds, keyframes, index, options),
+        keyframes[index].pose);
+    descriptors[index] = make_descriptor(gravity_submaps[index], options);
+  });
+
+  auto candidates = score_spatial_queries(queries, options, descriptors);
+  if (cache) {
+    // Wait for the forward half-window once, rather than rerunning expensive
+    // ICP every time a still-growing submap gets another scan.
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const Candidate &c) {
+      return c.to_index + options.submap_half_window >= keyframes.size();
+    }), candidates.end());
+  }
+  result.report.candidate_count = candidates.size();
+
+  // Prepare submaps lazily once per anchor across worker threads.
+  std::vector<std::optional<detail::PreparedCloud>> prepared_submaps(keyframes.size());
+  auto prepared_flags = std::make_unique<std::once_flag[]>(keyframes.size());
+  auto prepared_submap_at = [&](std::size_t index) -> const detail::PreparedCloud & {
+    std::call_once(prepared_flags[index], [&]() {
+      prepared_submaps[index] = prepare_cloud(gravity_submaps[index], options);
+    });
+    return *prepared_submaps[index];
+  };
+
+  std::vector<LoopCandidateDiagnostic> diagnostics(candidates.size());
+  std::vector<std::optional<VerifiedCandidate>> verified_slots(candidates.size());
+  std::vector<std::size_t> uncached_indices;
+  uncached_indices.reserve(candidates.size());
+  for (std::size_t k = 0; k < candidates.size(); ++k) {
+    if (cache) {
+      const auto found = cache->find(std::make_pair(candidates[k].from_index, candidates[k].to_index));
+      if (found != cache->end()) {
+        diagnostics[k] = found->second.diagnostic;
+        if (found->second.measurement) {
+          verified_slots[k] = VerifiedCandidate{
+              *found->second.measurement, 0, found->second.correction};
+        }
+        continue;
+      }
+    }
+    uncached_indices.push_back(k);
+  }
+  detail::run_parallel(uncached_indices.size(), [&](std::size_t idx) {
+    const std::size_t k = uncached_indices[idx];
+    const Candidate &candidate = candidates[k];
+    const auto &prepared_target = prepared_submap_at(candidate.from_index);
+    const auto &source_points = gravity_submaps[candidate.to_index];
+    auto prepare_source = [&]() -> const detail::PreparedCloud & {
+      return prepared_submap_at(candidate.to_index);
+    };
+    verified_slots[k] = verify_candidate(
+        candidate, keyframes, prepared_target, source_points, prepare_source, options,
+        diagnostics[k]);
+  });
+  if (cache) {
+    for (std::size_t k : uncached_indices) {
+      CachedLoopVerification value;
+      value.diagnostic = diagnostics[k];
+      if (verified_slots[k].has_value()) {
+        value.measurement = verified_slots[k]->constraint;
+        value.correction = verified_slots[k]->correction;
+      }
+      cache->emplace(std::make_pair(candidates[k].from_index, candidates[k].to_index),
+                     std::move(value));
+    }
+  }
+
+  result.report.candidates = std::move(diagnostics);
+  std::vector<VerifiedCandidate> verified;
+  verified.reserve(candidates.size());
+  for (std::size_t k = 0; k < verified_slots.size(); ++k) {
+    if (verified_slots[k].has_value()) {
+      verified_slots[k]->diagnostic_index = k;
+      verified.push_back(std::move(*verified_slots[k]));
+    }
+  }
+  result.report.geometrically_verified_count = verified.size();
+  apply_consensus(verified, result, options);
+  result.report.accepted_constraint_count = result.constraints.size();
+  result.report.consensus_support_count = static_cast<std::size_t>(
+      std::count_if(result.report.candidates.begin(), result.report.candidates.end(),
+                    [](const LoopCandidateDiagnostic &diagnostic) {
+                      return diagnostic.reason == "consensus_support";
+                    }));
+  const std::size_t non_rejected =
+      result.report.accepted_constraint_count + result.report.consensus_support_count;
+  result.report.rejected_count = result.report.candidate_count > non_rejected
+                                     ? result.report.candidate_count - non_rejected
+                                     : 0;
+  result.ok = true;
+  result.code = result.constraints.empty() ? "no_verified_loops" : "verified_loops";
+  result.message = result.constraints.empty()
+                       ? "loop verification completed without an accepted loop"
+                       : "loop verification produced graph-ready independent constraints";
+}
+
+}  // namespace
+
+namespace detail {
+
+LoopConstraintResult generate_loop_constraints_cached(
+    const std::vector<std::vector<Point>> &body_clouds,
+    const std::vector<Keyframe> &keyframes,
+    const LoopConstraintOptions &options) {
+  const auto started = std::chrono::steady_clock::now();
+  LoopConstraintResult result;
+  result.report.options = options;
+  result.report.pose_count = keyframes.size();
+  auto record_elapsed = [&]() {
+    result.report.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
+            .count();
+  };
+  if (const auto option_error = validate_loop_options(options)) {
+    result.code = "invalid_loop_options";
+    result.message = *option_error;
+    record_elapsed();
+    return result;
+  }
+  if (const auto keyframe_error = validate_keyframes(keyframes)) {
+    result.code = "invalid_loop_keyframes";
+    result.message = *keyframe_error;
+    record_elapsed();
+    return result;
+  }
+  result.report.patch_count = keyframes.size();
+  try {
+    const auto queries = collect_spatial_queries(keyframes, options);
+    std::vector<std::size_t> needed_anchors;
+    std::vector<std::size_t> needed_patches;
+    collect_needed_indices(queries, keyframes.size(), options.submap_half_window,
+                           needed_anchors, needed_patches);
+    verify_loop_queries(queries, needed_anchors, body_clouds, keyframes, options, result);
+  } catch (const std::exception &exception) {
+    result.ok = false;
+    result.code = "loop_verification_failed";
+    result.message = exception.what();
+  }
+  record_elapsed();
+  return result;
+}
+
+}  // namespace detail
+
 LoopConstraintResult generate_loop_constraints(const PatchCloudSource &cloud_at,
                                                const std::vector<Keyframe> &keyframes,
                                                const LoopConstraintOptions &options, std::size_t first_to_index,
@@ -2021,89 +2484,18 @@ LoopConstraintResult generate_loop_constraints(const PatchCloudSource &cloud_at,
   }
   result.report.patch_count = keyframes.size();
   try {
-    std::map<std::size_t, std::vector<Point>> gravity_submaps;
-    std::map<std::size_t, Descriptor> descriptors;
-    auto gravity_submap_at = [&](std::size_t index) -> const std::vector<Point> & {
-      auto found = gravity_submaps.find(index);
-      if (found == gravity_submaps.end()) {
-        found =
-            gravity_submaps
-                .emplace(index, gravity_aligned_cloud(
-                                    build_submap(cloud_at, keyframes, index, options),
-                                    keyframes[index].pose))
-                .first;
-      }
-      return found->second;
-    };
-    auto descriptor_at = [&](std::size_t index) -> const Descriptor & {
-      auto found = descriptors.find(index);
-      if (found == descriptors.end()) {
-        found =
-            descriptors.emplace(index, make_descriptor(gravity_submap_at(index), options)).first;
-      }
-      return found->second;
-    };
-
-    auto candidates = generate_candidates(keyframes, options, descriptor_at, first_to_index);
-    if (cache) {
-      for (auto it = cache->begin(); it != cache->end();)
-        if (it->first.second < first_to_index) it = cache->erase(it); else ++it;
-      // Wait for the forward half-window once, rather than rerunning expensive
-      // ICP every time a still-growing submap gets another scan.
-      candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const Candidate& c) {
-        return c.to_index + options.submap_half_window >= keyframes.size();
-      }), candidates.end());
+    const auto queries = collect_spatial_queries(keyframes, options, first_to_index);
+    std::vector<std::size_t> needed_anchors;
+    std::vector<std::size_t> needed_patches;
+    collect_needed_indices(queries, keyframes.size(), options.submap_half_window,
+                           needed_anchors, needed_patches);
+    // Invoke caller-provided cloud_at sequentially so non-thread-safe lambdas stay safe.
+    std::vector<std::vector<Point>> body_clouds(keyframes.size());
+    for (std::size_t patch_index : needed_patches) {
+      body_clouds[patch_index] = cloud_at(patch_index);
     }
-    result.report.candidate_count = candidates.size();
-    std::vector<VerifiedCandidate> verified;
-    verified.reserve(candidates.size());
-    for (const Candidate &candidate : candidates) {
-      LoopCandidateDiagnostic diagnostic;
-      const std::size_t diagnostic_index = result.report.candidates.size();
-      std::optional<VerifiedCandidate> candidate_result;
-      const auto key = std::make_pair(candidate.from_index, candidate.to_index);
-      const auto found = cache ? cache->find(key) : LoopVerificationCache::iterator{};
-      if (cache && found != cache->end()) {
-        diagnostic = found->second.diagnostic;
-        if (found->second.measurement)
-          candidate_result = VerifiedCandidate{*found->second.measurement, 0, found->second.correction};
-      } else {
-        candidate_result = verify_candidate(candidate, keyframes,
-            gravity_submap_at(candidate.from_index), gravity_submap_at(candidate.to_index), options, diagnostic);
-        if (cache) {
-          CachedLoopVerification value;
-          value.diagnostic = diagnostic;
-          if (candidate_result) {
-            value.measurement = candidate_result->constraint;
-            value.correction = candidate_result->correction;
-          }
-          cache->emplace(key, std::move(value));
-        }
-      }
-      result.report.candidates.push_back(diagnostic);
-      if (candidate_result.has_value()) {
-        candidate_result->diagnostic_index = diagnostic_index;
-        verified.push_back(*candidate_result);
-      }
-    }
-    result.report.geometrically_verified_count = verified.size();
-    apply_consensus(verified, result, options);
-    result.report.accepted_constraint_count = result.constraints.size();
-    result.report.consensus_support_count = static_cast<std::size_t>(
-        std::count_if(result.report.candidates.begin(), result.report.candidates.end(),
-                      [](const LoopCandidateDiagnostic &diagnostic) {
-                        return diagnostic.reason == "consensus_support";
-                      }));
-    const std::size_t non_rejected =
-        result.report.accepted_constraint_count + result.report.consensus_support_count;
-    result.report.rejected_count = result.report.candidate_count > non_rejected
-                                       ? result.report.candidate_count - non_rejected
-                                       : 0;
-    result.ok = true;
-    result.code = result.constraints.empty() ? "no_verified_loops" : "verified_loops";
-    result.message = result.constraints.empty()
-                         ? "loop verification completed without an accepted loop"
-                         : "loop verification produced graph-ready independent constraints";
+    verify_loop_queries(queries, needed_anchors, body_clouds, keyframes, options, result,
+                        first_to_index, cache);
   } catch (const std::exception &exception) {
     result.ok = false;
     result.code = "loop_verification_failed";
@@ -2186,13 +2578,29 @@ LoopConstraintResult generate_loop_constraints(const Map &map,
     }
     result.report.patches_fingerprint = hash_hex(patch_hash);
 
-    auto verified_result = generate_loop_constraints([&](std::size_t index) {
-      return read_point_cloud(referenced_patches.at(index));
-    }, keyframes, options);
-    verified_result.report.options_fingerprint = result.report.options_fingerprint;
-    verified_result.report.poses_fingerprint = result.report.poses_fingerprint;
-    verified_result.report.patches_fingerprint = result.report.patches_fingerprint;
-    result = std::move(verified_result);
+    const auto queries = collect_spatial_queries(keyframes, options);
+    std::vector<std::size_t> needed_anchors;
+    std::vector<std::size_t> needed_patches;
+    collect_needed_indices(queries, keyframes.size(), options.submap_half_window,
+                           needed_anchors, needed_patches);
+    std::vector<std::vector<Point>> body_clouds(keyframes.size());
+    std::vector<std::string> patch_errors(needed_patches.size());
+    detail::run_parallel(needed_patches.size(), [&](std::size_t k) {
+      const std::size_t index = needed_patches[k];
+      try {
+        body_clouds[index] = sample_mapping_cloud(
+            read_point_cloud(referenced_patches[index]),
+            options.voxel_size_m, options.max_points_per_submap);
+      } catch (const std::exception &exception) {
+        patch_errors[k] = exception.what();
+      }
+    });
+    for (const std::string &err : patch_errors) {
+      if (!err.empty()) {
+        throw std::runtime_error(err);
+      }
+    }
+    verify_loop_queries(queries, needed_anchors, body_clouds, keyframes, options, result);
     const std::string poses_after = hash_hex(hash_file(kFnvOffset, map.poses_txt));
     std::uint64_t patch_hash_after = kFnvOffset;
     for (const auto &patch : referenced_patches) {
