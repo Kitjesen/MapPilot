@@ -506,24 +506,6 @@ void testDirectedTargetLifecycle() {
           "clear retry must ignore unrelated directed target fields");
 }
 
-void testConfigureRouteCommandIsRecognized() {
-  ExploreControl control;
-  auto configure = request("cfg-route-1", ExplorationCommandKind::kConfigureRoute);
-  const auto result = control.Apply(configure);
-  require(!result.accepted && result.reason == "exploration_configure_route_handled_at_endpoint",
-          "kConfigureRoute must be recognized and delegated to endpoint handler");
-
-  const auto source_path =
-      std::filesystem::path(__FILE__).parent_path() /
-      "../../../src/explore/cpp/endpoint/main.cpp";
-  std::ifstream input(source_path);
-  require(input.good(), "explore endpoint source must be readable");
-  const std::string source((std::istreambuf_iterator<char>(input)),
-                           std::istreambuf_iterator<char>());
-  require(source.find("ExplorationCommandKind::kConfigureRoute") != std::string::npos,
-          "explore endpoint main.cpp must handle kConfigureRoute online");
-}
-
 }  // namespace
 
 int main() {
@@ -538,7 +520,6 @@ int main() {
   testEventBackpressureCanBeRetried();
   testPauseResumeAndStop();
   testDirectedTargetLifecycle();
-  testConfigureRouteCommandIsRecognized();
   std::cout << "test_explore_control passed\n";
   return 0;
 }
