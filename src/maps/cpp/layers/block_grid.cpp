@@ -4,10 +4,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
-#include <queue>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_set>
@@ -252,31 +252,238 @@ void PersistentBlockGrid::InsertHit(float x_m, float y_m, float z_m) {
 void PersistentBlockGrid::InsertRay(float origin_x_m, float origin_y_m, float origin_z_m,
                                     float hit_x_m, float hit_y_m, float hit_z_m,
                                     float max_range_m) {
-  const float origins[3] = {origin_x_m, origin_y_m, origin_z_m};
   const float hits[3] = {hit_x_m, hit_y_m, hit_z_m};
-  static_cast<void>(InsertRays(origins, hits, 1U, max_range_m));
+  static_cast<void>(InsertRays(origin_x_m, origin_y_m, origin_z_m, hits, 1U, max_range_m));
 }
 
 BlockGridUpdateStats PersistentBlockGrid::InsertRays(const float *origins_xyz,
                                                      const float *hits_xyz, std::size_t ray_count,
                                                      float max_range_m) {
-  BlockGridUpdateStats stats;
   if (ray_count == 0U) {
+    BlockGridUpdateStats stats;
     last_stats_ = stats;
     return stats;
   }
   if (origins_xyz == nullptr || hits_xyz == nullptr) {
     throw std::invalid_argument("InsertRays requires origin and hit arrays");
   }
+  return InsertRaysImpl(origins_xyz, nullptr, hits_xyz, ray_count, max_range_m);
+}
+
+BlockGridUpdateStats PersistentBlockGrid::InsertRays(float origin_x_m, float origin_y_m,
+                                                     float origin_z_m, const float *hits_xyz,
+                                                     std::size_t ray_count, float max_range_m) {
+  if (ray_count == 0U) {
+    BlockGridUpdateStats stats;
+    last_stats_ = stats;
+    return stats;
+  }
+  if (hits_xyz == nullptr) {
+    throw std::invalid_argument("InsertRays requires hit array");
+  }
+  const float single_origin[3] = {origin_x_m, origin_y_m, origin_z_m};
+  return InsertRaysImpl(nullptr, single_origin, hits_xyz, ray_count, max_range_m);
+}
+
+BlockGridUpdateStats PersistentBlockGrid::InsertRaysImpl(const float *origins_xyz,
+                                                         const float *single_origin_xyz,
+                                                         const float *hits_xyz,
+                                                         std::size_t ray_count,
+                                                         float max_range_m) {
+  BlockGridUpdateStats stats;
   if (max_range_m < 0.0F || !IsFinite(max_range_m)) {
     throw std::invalid_argument("InsertRays max_range_m must be finite and >= 0");
   }
+  if (single_origin_xyz != nullptr &&
+      (!IsFinite(single_origin_xyz[0]) || !IsFinite(single_origin_xyz[1]) ||
+       !IsFinite(single_origin_xyz[2]))) {
+    stats.total_cells = CellCount();
+    last_stats_ = stats;
+    return stats;
+  }
 
-  const float step_m = std::max(config_.cell_size_m * 0.5F, 1.0e-4F);
-  for (std::size_t ray = 0; ray < ray_count; ++ray) {
-    const float ox = origins_xyz[ray * 3U];
-    const float oy = origins_xyz[ray * 3U + 1U];
-    const float oz = origins_xyz[ray * 3U + 2U];
+  const std::int32_t block_size = config_.block_size;
+  const std::size_t block_size_u = static_cast<std::size_t>(block_size);
+  const std::size_t block_plane = block_size_u * block_size_u;
+  const std::size_t block_cell_count = block_plane * block_size_u;
+  const float cell_size = config_.cell_size_m;
+  const double cell_size_d = static_cast<double>(cell_size);
+  const CellKey single_start_key =
+      single_origin_xyz != nullptr
+          ? ToCellKey(single_origin_xyz[0], single_origin_xyz[1], single_origin_xyz[2], cell_size)
+          : CellKey{};
+
+  bool has_cached_block = false;
+  Block *cached_block = nullptr;
+  std::int64_t cached_min_x = 0;
+  std::int64_t cached_max_x = 0;
+  std::int64_t cached_min_y = 0;
+  std::int64_t cached_max_y = 0;
+  std::int64_t cached_min_z = 0;
+  std::int64_t cached_max_z = 0;
+
+  const auto ensure_cell_cached = [&](const CellKey &key) -> Cell * {
+    Block *block = nullptr;
+    std::size_t offset = 0U;
+    if (has_cached_block &&
+        key.x >= cached_min_x && key.x < cached_max_x &&
+        key.y >= cached_min_y && key.y < cached_max_y &&
+        key.z >= cached_min_z && key.z < cached_max_z) {
+      block = cached_block;
+      offset = static_cast<std::size_t>(
+          (static_cast<std::int64_t>(key.x) - cached_min_x) +
+          (static_cast<std::int64_t>(key.y) - cached_min_y) * block_size +
+          (static_cast<std::int64_t>(key.z) - cached_min_z) *
+              static_cast<std::int64_t>(block_plane));
+    } else {
+      const BlockKey block_key = ToBlockKey(key, block_size);
+      auto block_it = blocks_.find(block_key);
+      if (block_it == blocks_.end()) {
+        if (blocks_.size() >= config_.max_runtime_blocks ||
+            live_cell_count_ >= config_.max_runtime_cells) {
+          return nullptr;
+        }
+        block_it = blocks_.emplace(block_key, Block{}).first;
+        block_it->second.cells.resize(block_cell_count);
+        block_it->second.occupied.assign(block_cell_count, 0U);
+      }
+      cached_block = &block_it->second;
+      cached_min_x = static_cast<std::int64_t>(block_key.x) * block_size;
+      cached_max_x = cached_min_x + block_size;
+      cached_min_y = static_cast<std::int64_t>(block_key.y) * block_size;
+      cached_max_y = cached_min_y + block_size;
+      cached_min_z = static_cast<std::int64_t>(block_key.z) * block_size;
+      cached_max_z = cached_min_z + block_size;
+      has_cached_block = true;
+      block = cached_block;
+      offset = CellOffset(key, block_key, block_size);
+    }
+    if (block->occupied[offset] == 0U) {
+      if (live_cell_count_ >= config_.max_runtime_cells) {
+        return nullptr;
+      }
+      block->occupied[offset] = 1U;
+      ++block->live_count;
+      ++live_cell_count_;
+    }
+    return &block->cells[offset];
+  };
+
+  const auto apply_miss_cached = [&](const CellKey &key) -> bool {
+    Cell *cell = ensure_cell_cached(key);
+    if (cell == nullptr) {
+      return false;
+    }
+    cell->log_odds = std::max(config_.min_log_odds, cell->log_odds - config_.miss_log_odds);
+    cell->misses = SaturatingIncrement(cell->misses);
+    return true;
+  };
+
+  const auto apply_hit_cached = [&](const CellKey &key) -> bool {
+    Cell *cell = ensure_cell_cached(key);
+    if (cell == nullptr) {
+      return false;
+    }
+    cell->log_odds = std::min(config_.max_log_odds, cell->log_odds + config_.hit_log_odds);
+    cell->hits = SaturatingIncrement(cell->hits);
+    return true;
+  };
+
+  const auto trace_free_cells = [&](float ox, float oy, float oz,
+                                    float hx, float hy, float hz,
+                                    const CellKey &start_key,
+                                    const CellKey &hit_key,
+                                    std::size_t max_steps,
+                                    auto &&visitor) -> bool {
+    if (start_key == hit_key) {
+      return true;
+    }
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    const double sx = static_cast<double>(ox) / cell_size_d;
+    const double sy = static_cast<double>(oy) / cell_size_d;
+    const double sz = static_cast<double>(oz) / cell_size_d;
+    const double rdx = static_cast<double>(hx) / cell_size_d - sx;
+    const double rdy = static_cast<double>(hy) / cell_size_d - sy;
+    const double rdz = static_cast<double>(hz) / cell_size_d - sz;
+    const auto init_axis = [](std::int32_t start_c, std::int32_t hit_c,
+                              double s_coord, double delta,
+                              std::int32_t *step_out, double *t_max_out,
+                              double *t_delta_out) {
+      if (hit_c == start_c) {
+        *step_out = 0;
+        *t_max_out = kInf;
+        *t_delta_out = kInf;
+        return;
+      }
+      if (hit_c > start_c) {
+        *step_out = 1;
+        if (delta > 0.0) {
+          *t_max_out = std::max(0.0, (static_cast<double>(start_c + 1) - s_coord) / delta);
+          *t_delta_out = 1.0 / delta;
+        } else {
+          *t_max_out = 0.0;
+          *t_delta_out = 0.0;
+        }
+      } else {
+        *step_out = -1;
+        if (delta < 0.0) {
+          *t_max_out = std::max(0.0, (static_cast<double>(start_c) - s_coord) / delta);
+          *t_delta_out = -1.0 / delta;
+        } else {
+          *t_max_out = 0.0;
+          *t_delta_out = 0.0;
+        }
+      }
+    };
+    std::int32_t step_x = 0;
+    std::int32_t step_y = 0;
+    std::int32_t step_z = 0;
+    double t_max_x = kInf;
+    double t_max_y = kInf;
+    double t_max_z = kInf;
+    double t_delta_x = kInf;
+    double t_delta_y = kInf;
+    double t_delta_z = kInf;
+    init_axis(start_key.x, hit_key.x, sx, rdx, &step_x, &t_max_x, &t_delta_x);
+    init_axis(start_key.y, hit_key.y, sy, rdy, &step_y, &t_max_y, &t_delta_y);
+    init_axis(start_key.z, hit_key.z, sz, rdz, &step_z, &t_max_z, &t_delta_z);
+
+    CellKey current = start_key;
+    for (std::size_t step = 0U; !(current == hit_key) && step < max_steps; ++step) {
+      if (!visitor(current)) {
+        return false;
+      }
+      if (current.x == hit_key.x) t_max_x = kInf;
+      if (current.y == hit_key.y) t_max_y = kInf;
+      if (current.z == hit_key.z) t_max_z = kInf;
+      const double crossing = std::min({t_max_x, t_max_y, t_max_z});
+      if (!std::isfinite(crossing)) {
+        break;
+      }
+      const double tolerance =
+          4.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(crossing));
+      if (t_max_x - crossing <= tolerance) {
+        current.x += step_x;
+        t_max_x += t_delta_x;
+      }
+      if (t_max_y - crossing <= tolerance) {
+        current.y += step_y;
+        t_max_y += t_delta_y;
+      }
+      if (t_max_z - crossing <= tolerance) {
+        current.z += step_z;
+        t_max_z += t_delta_z;
+      }
+    }
+    return true;
+  };
+
+  for (std::size_t ray = 0U; ray < ray_count; ++ray) {
+    const float ox = single_origin_xyz != nullptr ? single_origin_xyz[0] : origins_xyz[ray * 3U];
+    const float oy =
+        single_origin_xyz != nullptr ? single_origin_xyz[1] : origins_xyz[ray * 3U + 1U];
+    const float oz =
+        single_origin_xyz != nullptr ? single_origin_xyz[2] : origins_xyz[ray * 3U + 2U];
     float hx = hits_xyz[ray * 3U];
     float hy = hits_xyz[ray * 3U + 1U];
     float hz = hits_xyz[ray * 3U + 2U];
@@ -297,50 +504,64 @@ BlockGridUpdateStats PersistentBlockGrid::InsertRays(const float *origins_xyz,
       hx = ox + dx * scale;
       hy = oy + dy * scale;
       hz = oz + dz * scale;
-      dx = hx - ox;
-      dy = hy - oy;
-      dz = hz - oz;
-      length = max_range_m;
     }
 
-    const auto hit_key = ToCellKey(hx, hy, hz, config_.cell_size_m);
-    const int steps = std::max(1, static_cast<int>(std::ceil(length / step_m)));
-    std::vector<CellKey> free_keys;
-    free_keys.reserve(std::min<std::size_t>(
-        static_cast<std::size_t>(steps), config_.max_runtime_cells));
-    std::unordered_set<BlockKey, BlockKeyHash> new_blocks;
+    const CellKey start_key =
+        single_origin_xyz != nullptr ? single_start_key : ToCellKey(ox, oy, oz, cell_size);
+    const CellKey hit_key = ToCellKey(hx, hy, hz, cell_size);
+    const std::uint64_t max_steps_u64 =
+        static_cast<std::uint64_t>(
+            std::abs(static_cast<std::int64_t>(hit_key.x) - static_cast<std::int64_t>(start_key.x))) +
+        static_cast<std::uint64_t>(
+            std::abs(static_cast<std::int64_t>(hit_key.y) - static_cast<std::int64_t>(start_key.y))) +
+        static_cast<std::uint64_t>(
+            std::abs(static_cast<std::int64_t>(hit_key.z) - static_cast<std::int64_t>(start_key.z)));
+    const std::size_t max_steps = static_cast<std::size_t>(
+        std::min<std::uint64_t>(max_steps_u64, std::numeric_limits<std::size_t>::max() - 1U));
+    const std::uint64_t max_ray_cells = max_steps_u64 + 1U;
+    const std::uint64_t available_cells = config_.max_runtime_cells - live_cell_count_;
+    const std::uint64_t available_blocks = config_.max_runtime_blocks - blocks_.size();
+
+    if (available_cells >= max_ray_cells && available_blocks >= max_ray_cells) {
+      // Capacity headroom guarantees this ray cannot overflow cells or blocks.
+      static_cast<void>(trace_free_cells(
+          ox, oy, oz, hx, hy, hz, start_key, hit_key, max_steps,
+          [&](const CellKey &free_key) -> bool {
+            if (!apply_miss_cached(free_key)) {
+              throw std::logic_error("block grid ray fast-path capacity invariant failed");
+            }
+            ++stats.free_updates;
+            return true;
+          }));
+      if (!apply_hit_cached(hit_key)) {
+        throw std::logic_error("block grid ray hit fast-path capacity invariant failed");
+      }
+      ++stats.hit_updates;
+      ++stats.rays;
+      continue;
+    }
+
+    scratch_free_keys_.clear();
+    scratch_new_blocks_.clear();
     std::size_t new_cells = 0U;
-    bool capacity_rejected = false;
-    const std::size_t available_cells =
-        static_cast<std::size_t>(config_.max_runtime_cells) - live_cell_count_;
-    const std::size_t available_blocks =
-        static_cast<std::size_t>(config_.max_runtime_blocks) - blocks_.size();
-    const auto register_new_cell = [&](const CellKey &key) {
+    const auto register_new_cell = [&](const CellKey &key) -> bool {
       if (FindCell(key) != nullptr) {
         return true;
       }
       ++new_cells;
-      const BlockKey block_key = ToBlockKey(key, config_.block_size);
+      const BlockKey block_key = ToBlockKey(key, block_size);
       if (blocks_.find(block_key) == blocks_.end()) {
-        new_blocks.insert(block_key);
+        scratch_new_blocks_.insert(block_key);
       }
-      return new_cells <= available_cells && new_blocks.size() <= available_blocks;
+      return new_cells <= available_cells && scratch_new_blocks_.size() <= available_blocks;
     };
 
-    CellKey previous_free{std::numeric_limits<std::int32_t>::min(), 0, 0};
-    for (int i = 0; i < steps; ++i) {
-      const float t = static_cast<float>(i) / static_cast<float>(steps);
-      const auto free_key = ToCellKey(ox + dx * t, oy + dy * t, oz + dz * t, config_.cell_size_m);
-      if (free_key == hit_key || free_key == previous_free) {
-        continue;
-      }
-      free_keys.push_back(free_key);
-      if (!register_new_cell(free_key)) {
-        capacity_rejected = true;
-        break;
-      }
-      previous_free = free_key;
-    }
+    bool capacity_rejected = !trace_free_cells(
+        ox, oy, oz, hx, hy, hz, start_key, hit_key, max_steps,
+        [&](const CellKey &free_key) -> bool {
+          scratch_free_keys_.push_back(free_key);
+          return register_new_cell(free_key);
+        });
     if (!capacity_rejected && !register_new_cell(hit_key)) {
       capacity_rejected = true;
     }
@@ -350,13 +571,13 @@ BlockGridUpdateStats PersistentBlockGrid::InsertRays(const float *origins_xyz,
       continue;
     }
 
-    for (const CellKey &free_key : free_keys) {
-      if (!ApplyMiss(free_key)) {
+    for (const CellKey &free_key : scratch_free_keys_) {
+      if (!apply_miss_cached(free_key)) {
         throw std::logic_error("block grid ray capacity preflight invariant failed");
       }
       ++stats.free_updates;
     }
-    if (!ApplyHit(hit_key)) {
+    if (!apply_hit_cached(hit_key)) {
       throw std::logic_error("block grid ray hit capacity preflight invariant failed");
     }
     ++stats.hit_updates;
@@ -529,106 +750,123 @@ BlockGridSnapshot PersistentBlockGrid::Snapshot(const BlockGridRoi &roi) const {
   snapshot.stamp_ns = stamp_ns_;
   snapshot.cell_size_m = config_.cell_size_m;
   snapshot.generation = generation_;
-  std::vector<CellKey> keys;
-  const std::size_t reserve = roi.max_cells > 0U
-      ? std::min(CellCount(), roi.max_cells)
-      : CellCount();
-  keys.reserve(reserve);
-  using Candidate =
-      std::tuple<double, std::int32_t, std::int32_t, std::int32_t>;
-  std::priority_queue<Candidate> nearest;
-  const double center_x =
-      roi.enabled ? 0.5 * (roi.min_x_m + roi.max_x_m) : 0.0;
-  const double center_y =
-      roi.enabled ? 0.5 * (roi.min_y_m + roi.max_y_m) : 0.0;
-  const double center_z =
-      roi.enabled ? 0.5 * (roi.min_z_m + roi.max_z_m) : 0.0;
+
+  struct SnapshotEntry {
+    double dist2{0.0};
+    std::int32_t x{0};
+    std::int32_t y{0};
+    std::int32_t z{0};
+    float log_odds{0.0F};
+    std::uint16_t hits{0U};
+    std::uint16_t misses{0U};
+  };
+
+  std::vector<SnapshotEntry> entries;
+  entries.reserve(roi.max_cells > 0U ? std::min(CellCount(), roi.max_cells) : CellCount());
+  const double center_x = roi.enabled ? 0.5 * (roi.min_x_m + roi.max_x_m) : 0.0;
+  const double center_y = roi.enabled ? 0.5 * (roi.min_y_m + roi.max_y_m) : 0.0;
+  const double center_z = roi.enabled ? 0.5 * (roi.min_z_m + roi.max_z_m) : 0.0;
+  const std::int32_t block_size = config_.block_size;
+  const std::size_t block_size_u = static_cast<std::size_t>(block_size);
+  const std::size_t block_plane = block_size_u * block_size_u;
+  const float cell_size = config_.cell_size_m;
 
   for (const auto &item : blocks_) {
     const BlockKey &block_key = item.first;
     const Block &block = item.second;
-    for (std::size_t offset = 0U; offset < block.occupied.size(); ++offset) {
-      if (block.occupied[offset] == 0U) {
+    if (block.live_count == 0U) {
+      continue;
+    }
+    const std::int32_t base_x = block_key.x * block_size;
+    const std::int32_t base_y = block_key.y * block_size;
+    const std::int32_t base_z = block_key.z * block_size;
+    if (roi.enabled) {
+      const float min_cx = (static_cast<float>(base_x) + 0.5F) * cell_size;
+      const float max_cx = (static_cast<float>(base_x + block_size - 1) + 0.5F) * cell_size;
+      const float min_cy = (static_cast<float>(base_y) + 0.5F) * cell_size;
+      const float max_cy = (static_cast<float>(base_y + block_size - 1) + 0.5F) * cell_size;
+      const float min_cz = (static_cast<float>(base_z) + 0.5F) * cell_size;
+      const float max_cz = (static_cast<float>(base_z + block_size - 1) + 0.5F) * cell_size;
+      if (max_cx < roi.min_x_m || min_cx > roi.max_x_m ||
+          max_cy < roi.min_y_m || min_cy > roi.max_y_m ||
+          max_cz < roi.min_z_m || min_cz > roi.max_z_m) {
         continue;
       }
-      const std::int32_t local_x =
-          static_cast<std::int32_t>(offset % config_.block_size);
-      const std::int32_t local_y = static_cast<std::int32_t>(
-          (offset / config_.block_size) % config_.block_size);
-      const std::int32_t local_z = static_cast<std::int32_t>(
-          offset / (config_.block_size * config_.block_size));
-      const CellKey key{
-          block_key.x * config_.block_size + local_x,
-          block_key.y * config_.block_size + local_y,
-          block_key.z * config_.block_size + local_z,
-      };
-      const float cx =
-          (static_cast<float>(key.x) + 0.5F) * config_.cell_size_m;
-      const float cy =
-          (static_cast<float>(key.y) + 0.5F) * config_.cell_size_m;
-      const float cz =
-          (static_cast<float>(key.z) + 0.5F) * config_.cell_size_m;
-      if (roi.enabled &&
-          (cx < roi.min_x_m || cx > roi.max_x_m ||
-           cy < roi.min_y_m || cy > roi.max_y_m ||
-           cz < roi.min_z_m || cz > roi.max_z_m)) {
+    }
+    for (std::int32_t lz = 0; lz < block_size; ++lz) {
+      const std::int32_t gz = base_z + lz;
+      const float cz = (static_cast<float>(gz) + 0.5F) * cell_size;
+      if (roi.enabled && (cz < roi.min_z_m || cz > roi.max_z_m)) {
         continue;
       }
-      if (roi.max_cells == 0U) {
-        keys.push_back(key);
-        continue;
-      }
-      const double dx = static_cast<double>(cx) - center_x;
-      const double dy = static_cast<double>(cy) - center_y;
-      const double dz = static_cast<double>(cz) - center_z;
-      const Candidate candidate{
-          dx * dx + dy * dy + dz * dz, key.x, key.y, key.z};
-      if (nearest.size() < roi.max_cells) {
-        nearest.push(candidate);
-      } else if (candidate < nearest.top()) {
-        nearest.pop();
-        nearest.push(candidate);
+      const std::size_t z_off = static_cast<std::size_t>(lz) * block_plane;
+      for (std::int32_t ly = 0; ly < block_size; ++ly) {
+        const std::int32_t gy = base_y + ly;
+        const float cy = (static_cast<float>(gy) + 0.5F) * cell_size;
+        if (roi.enabled && (cy < roi.min_y_m || cy > roi.max_y_m)) {
+          continue;
+        }
+        const std::size_t row_off = z_off + static_cast<std::size_t>(ly) * block_size_u;
+        for (std::int32_t lx = 0; lx < block_size; ++lx) {
+          const std::size_t offset = row_off + static_cast<std::size_t>(lx);
+          if (block.occupied[offset] == 0U) {
+            continue;
+          }
+          const std::int32_t gx = base_x + lx;
+          const float cx = (static_cast<float>(gx) + 0.5F) * cell_size;
+          if (roi.enabled && (cx < roi.min_x_m || cx > roi.max_x_m)) {
+            continue;
+          }
+          const Cell &cell = block.cells[offset];
+          double dist2 = 0.0;
+          if (roi.max_cells > 0U) {
+            const double dx = static_cast<double>(cx) - center_x;
+            const double dy = static_cast<double>(cy) - center_y;
+            const double dz = static_cast<double>(cz) - center_z;
+            dist2 = dx * dx + dy * dy + dz * dz;
+          }
+          entries.push_back({dist2, gx, gy, gz, cell.log_odds, cell.hits, cell.misses});
+        }
       }
     }
   }
-  while (!nearest.empty()) {
-    const auto &[distance, x, y, z] = nearest.top();
-    static_cast<void>(distance);
-    keys.push_back({x, y, z});
-    nearest.pop();
+
+  if (roi.max_cells > 0U && entries.size() > roi.max_cells) {
+    std::nth_element(
+        entries.begin(),
+        entries.begin() + static_cast<std::ptrdiff_t>(roi.max_cells),
+        entries.end(),
+        [](const SnapshotEntry &lhs, const SnapshotEntry &rhs) {
+          return std::tie(lhs.dist2, lhs.x, lhs.y, lhs.z) <
+                 std::tie(rhs.dist2, rhs.x, rhs.y, rhs.z);
+        });
+    entries.resize(roi.max_cells);
   }
-  std::sort(keys.begin(), keys.end(), [](const CellKey &lhs, const CellKey &rhs) {
+  std::sort(entries.begin(), entries.end(), [](const SnapshotEntry &lhs, const SnapshotEntry &rhs) {
     return std::tie(lhs.x, lhs.y, lhs.z) < std::tie(rhs.x, rhs.y, rhs.z);
   });
 
-  snapshot.ix.reserve(reserve);
-  snapshot.iy.reserve(reserve);
-  snapshot.iz.reserve(reserve);
-  snapshot.center_x_m.reserve(reserve);
-  snapshot.center_y_m.reserve(reserve);
-  snapshot.center_z_m.reserve(reserve);
-  snapshot.occupancy_probability.reserve(reserve);
-  snapshot.hit_count.reserve(reserve);
-  snapshot.miss_count.reserve(reserve);
+  const std::size_t count = entries.size();
+  snapshot.ix.reserve(count);
+  snapshot.iy.reserve(count);
+  snapshot.iz.reserve(count);
+  snapshot.center_x_m.reserve(count);
+  snapshot.center_y_m.reserve(count);
+  snapshot.center_z_m.reserve(count);
+  snapshot.occupancy_probability.reserve(count);
+  snapshot.hit_count.reserve(count);
+  snapshot.miss_count.reserve(count);
 
-  for (const CellKey &key : keys) {
-    const Cell *cell = FindCell(key);
-    if (cell == nullptr) {
-      continue;
-    }
-    snapshot.ix.push_back(key.x);
-    snapshot.iy.push_back(key.y);
-    snapshot.iz.push_back(key.z);
-    snapshot.center_x_m.push_back(
-        (static_cast<float>(key.x) + 0.5F) * config_.cell_size_m);
-    snapshot.center_y_m.push_back(
-        (static_cast<float>(key.y) + 0.5F) * config_.cell_size_m);
-    snapshot.center_z_m.push_back(
-        (static_cast<float>(key.z) + 0.5F) * config_.cell_size_m);
-    snapshot.occupancy_probability.push_back(
-        ProbabilityFromLogOdds(cell->log_odds));
-    snapshot.hit_count.push_back(cell->hits);
-    snapshot.miss_count.push_back(cell->misses);
+  for (const SnapshotEntry &entry : entries) {
+    snapshot.ix.push_back(entry.x);
+    snapshot.iy.push_back(entry.y);
+    snapshot.iz.push_back(entry.z);
+    snapshot.center_x_m.push_back((static_cast<float>(entry.x) + 0.5F) * cell_size);
+    snapshot.center_y_m.push_back((static_cast<float>(entry.y) + 0.5F) * cell_size);
+    snapshot.center_z_m.push_back((static_cast<float>(entry.z) + 0.5F) * cell_size);
+    snapshot.occupancy_probability.push_back(ProbabilityFromLogOdds(entry.log_odds));
+    snapshot.hit_count.push_back(entry.hits);
+    snapshot.miss_count.push_back(entry.misses);
   }
   return snapshot;
 }

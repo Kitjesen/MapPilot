@@ -1,6 +1,8 @@
 #include "lingtu/maps/layers/voxel.hpp"
 #include "lingtu/maps/layers/grid.hpp"
+#include "lingtu/maps/layers/rolling_occupancy.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <vector>
@@ -243,6 +245,116 @@ void TestDecayPrunesWeakVoxels() {
   assert(layer.VoxelCount() == 0U);
 }
 
+// Verifies direct AABB-filtered ClearObservedFree matches full-cloud ObservedFreeVoxels parity.
+void TestClearObservedFreeParity() {
+  lingtu::maps::layers::RollingOccupancyConfig occ_cfg;
+  occ_cfg.size_x = 12;
+  occ_cfg.size_y = 12;
+  occ_cfg.size_z = 8;
+  occ_cfg.resolution_m = 0.25;
+  occ_cfg.hit_log_odds = 4.0;
+  occ_cfg.miss_log_odds = 2.0;
+  occ_cfg.inflation_radius_m = 0.01;
+  occ_cfg.inflation_z_up_m = 0.0;
+  occ_cfg.inflation_z_down_m = 0.0;
+  occ_cfg.roll_margin_x = 5;
+  occ_cfg.roll_margin_y = 5;
+  occ_cfg.roll_margin_z = 3;
+  occ_cfg.auto_roll = false;
+  lingtu::maps::layers::RollingOccupancyGrid occupancy(occ_cfg);
+  occupancy.Reset("map", 0.0, 0.0, 0.0, 1);
+  const auto before_roll = occupancy.Snapshot();
+  // Shift ring indices off zero on all three axes to cover wrap-around lookup paths.
+  occupancy.RollToCenter(0.5, 0.5, 0.25, 2);
+  const auto after_roll = occupancy.Snapshot();
+  assert(after_roll.origin_x_m > before_roll.origin_x_m);
+  assert(after_roll.origin_y_m > before_roll.origin_y_m);
+  assert(after_roll.origin_z_m > before_roll.origin_z_m);
+
+  auto ray_frame = InterleavedFrame(
+      {1.85F, 0.625F, 0.375F, 0.625F, 1.85F, 0.375F}, 0.625F, 0.625F, 0.375F);
+  ray_frame.owned.stamp_ns = 10;
+  ray_frame.frame.cloud = ray_frame.owned.View();
+  occupancy.Update(ray_frame.frame);
+
+  VoxelLayerConfig voxel_cfg;
+  voxel_cfg.voxel_size_m = 0.25F;
+  voxel_cfg.max_range_m = 0.0F;
+  voxel_cfg.min_z_m = -100.0F;
+  voxel_cfg.max_z_m = 100.0F;
+  voxel_cfg.column_carving = false;
+  VoxelLayerCore layer(voxel_cfg);
+
+  const std::vector<float> seed_points{
+      1.125F, 0.625F, 0.375F,  // observed free along +X ray
+      1.375F, 0.625F, 0.375F,  // observed free along +X ray
+      0.625F, 1.125F, 0.375F,  // observed free along +Y ray
+      1.850F, 0.625F, 0.375F,  // occupied endpoint
+      0.125F, 0.125F, 0.375F,  // unknown inside rolling grid
+      25.00F, 0.625F, 0.375F,  // far outside rolling grid (+X)
+      -25.0F, -25.0F, 12.00F,  // far outside rolling grid (-X,-Y,+Z)
+  };
+  auto seed = InterleavedFrame(seed_points);
+  layer.Update(seed.frame);
+  assert(layer.VoxelCount() == 7U);
+
+  const auto before_cloud = layer.SnapshotCloud();
+  const auto ref_free = occupancy.ObservedFreeVoxels(before_cloud.View(), voxel_cfg.voxel_size_m);
+  std::size_t expected_removed = 0U;
+  for (std::uint8_t flag : ref_free) {
+    expected_removed += flag != 0U ? 1U : 0U;
+  }
+  assert(expected_removed == 3U);
+
+  const std::size_t removed = layer.ClearObservedFree(occupancy);
+  assert(removed == expected_removed);
+  assert(layer.VoxelCount() == 7U - expected_removed);
+  for (std::size_t i = 0U; i < before_cloud.point_count; ++i) {
+    const bool present = layer.Contains(before_cloud.x[i], before_cloud.y[i], before_cloud.z[i]);
+    assert(present == (ref_free[i] == 0U));
+  }
+}
+
+void TestRoiSnapshotSelectsNearest() {
+  VoxelLayerConfig config;
+  config.voxel_size_m = 1.0F;
+  config.max_range_m = 0.0F;
+  config.min_z_m = -10.0F;
+  config.max_z_m = 10.0F;
+  config.column_carving = false;
+  VoxelLayerCore layer(config);
+  auto frame = InterleavedFrame({
+      0.5F, 0.5F, 0.5F,
+      1.5F, 0.5F, 0.5F,
+      2.5F, 0.5F, 0.5F,
+      3.5F, 0.5F, 0.5F,
+      4.5F, 0.5F, 0.5F,
+      0.5F, 0.5F, 8.5F,  // z-filtered
+      9.5F, 0.5F, 0.5F,  // radius-filtered
+  });
+  layer.Update(frame.frame);
+
+  lingtu::maps::layers::VoxelSnapshotRequest req;
+  req.center_x_m = 0.5F;
+  req.center_y_m = 0.5F;
+  req.radius_m = 5.0F;
+  req.min_z_m = -1.0F;
+  req.max_z_m = 2.0F;
+  req.max_points = 3U;
+  lingtu::maps::layers::VoxelSnapshotStats stats;
+  const auto cloud = layer.SnapshotCloud(req, &stats);
+  assert(stats.total_voxels == 7U);
+  assert(stats.eligible_voxels == 5U);
+  assert(stats.published_points == 3U);
+  assert(stats.omitted_voxels == 4U);
+  std::vector<float> xs = cloud.x;
+  std::sort(xs.begin(), xs.end());
+  assert(xs.size() == 3U);
+  assert(std::fabs(xs[0] - 0.5F) < 1e-5F);
+  assert(std::fabs(xs[1] - 1.5F) < 1e-5F);
+  assert(std::fabs(xs[2] - 2.5F) < 1e-5F);
+}
+
 }  // namespace
 
 int main() {
@@ -253,5 +365,7 @@ int main() {
   TestDecayPrunesWeakVoxels();
   TestRollingWindowEvictsBeforeAdmission();
   TestModelSnapshotKeepsAllHeightsInsideGrid();
+  TestClearObservedFreeParity();
+  TestRoiSnapshotSelectsNearest();
   return 0;
 }

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lingtu::maps {
@@ -79,6 +80,9 @@ class PersistentBlockGrid final {
                  float hit_z_m, float max_range_m = 0.0F);
   BlockGridUpdateStats InsertRays(const float *origins_xyz, const float *hits_xyz,
                                   std::size_t ray_count, float max_range_m = 0.0F);
+  BlockGridUpdateStats InsertRays(float origin_x_m, float origin_y_m, float origin_z_m,
+                                  const float *hits_xyz, std::size_t ray_count,
+                                  float max_range_m = 0.0F);
 
   std::size_t ClearColumn(float x_m, float y_m);
   std::size_t ClearColumns(
@@ -149,10 +153,15 @@ class PersistentBlockGrid final {
   Cell *EnsureCell(const CellKey &key);
   bool ApplyMiss(const CellKey &key);
   bool ApplyHit(const CellKey &key);
+  BlockGridUpdateStats InsertRaysImpl(const float *origins_xyz, const float *single_origin_xyz,
+                                      const float *hits_xyz, std::size_t ray_count,
+                                      float max_range_m);
   void PruneEmptyBlocks();
 
   BlockGridConfig config_;
   std::unordered_map<BlockKey, Block, BlockKeyHash> blocks_;
+  std::vector<CellKey> scratch_free_keys_;
+  std::unordered_set<BlockKey, BlockKeyHash> scratch_new_blocks_;
   std::string frame_id_{"map"};
   std::int64_t stamp_ns_{0};
   std::uint64_t generation_{0};
