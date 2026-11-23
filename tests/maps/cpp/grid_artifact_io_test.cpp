@@ -54,6 +54,113 @@ void RequireRejected(const std::filesystem::path& path) {
   assert(rejected);
 }
 
+std::uint32_t BitwiseCrc32(const std::uint8_t* data, std::size_t size) {
+  std::uint32_t crc = 0xffffffffU;
+  for (std::size_t i = 0U; i < size; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit) {
+      const std::uint32_t mask = 0U - (crc & 1U);
+      crc = (crc >> 1U) ^ (0xedb88320U & mask);
+    }
+  }
+  return ~crc;
+}
+
+// Verify slicing-by-8 CRC32 against IEEE 802.3 standard vectors, unaligned
+// slices, and a bitwise reference across small and large buffers.
+void TestCrc32Parity() {
+  assert(lingtu::maps::Crc32(nullptr, 0U) == 0U);
+  const std::string check = "123456789";
+  assert(lingtu::maps::Crc32(check.data(), 0U) == 0U);
+  assert(lingtu::maps::Crc32(check.data(), check.size()) == 0xcbf43926U);
+
+  std::vector<std::uint8_t> buf(65537U);
+  for (std::size_t i = 0U; i < buf.size(); ++i) {
+    buf[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xffU);
+  }
+  for (std::size_t len = 0U; len <= 64U; ++len) {
+    for (std::size_t offset = 0U; offset < 8U; ++offset) {
+      const auto actual = lingtu::maps::Crc32(buf.data() + offset, len);
+      const auto expected = BitwiseCrc32(buf.data() + offset, len);
+      assert(actual == expected);
+    }
+  }
+  assert(lingtu::maps::Crc32(buf.data(), buf.size()) == BitwiseCrc32(buf.data(), buf.size()));
+  assert(lingtu::maps::Crc32(buf.data() + 3U, buf.size() - 3U) ==
+         BitwiseCrc32(buf.data() + 3U, buf.size() - 3U));
+}
+
+// Verify row-buffered WritePgm matches pixel-by-pixel PGM output byte-for-byte.
+void TestPgmByteParity(const std::filesystem::path& root) {
+  const auto loaded = lingtu::maps::LoadOccupancyArtifact(root / "occupancy.npz");
+  const auto pgm = ReadBytes(root / "map.pgm");
+  const std::string header =
+      "P5\n" + std::to_string(loaded.cols) + " " + std::to_string(loaded.rows) + "\n255\n";
+  std::vector<std::uint8_t> expected(header.begin(), header.end());
+  expected.reserve(header.size() + static_cast<std::size_t>(loaded.rows) * loaded.cols);
+  for (int row = loaded.rows - 1; row >= 0; --row) {
+    for (int col = 0; col < loaded.cols; ++col) {
+      const auto value = loaded.grid[static_cast<std::size_t>(row) * loaded.cols + col];
+      std::uint8_t out = 205U;
+      if (value == 0) out = 254U;
+      else if (value == 100) out = 0U;
+      expected.push_back(out);
+    }
+  }
+  assert(pgm == expected);
+}
+
+// Verify in-memory ESDF/occupancy handoff produces bit-identical esdf.npz and
+// traversability.npz archives compared to full disk round-trip.
+void TestTraversabilityHandoff(const std::filesystem::path& root) {
+  std::vector<lingtu::maps::PointXyz> points;
+  for (int y = 0; y < 20; ++y) {
+    for (int x = 0; x < 24; ++x) {
+      points.push_back({.05F + x * .2F, .05F + y * .2F, 0.F});
+    }
+  }
+  points.push_back({.65F, .65F, .5F});
+  points.push_back({2.45F, 1.85F, .7F});
+  points.push_back({3.65F, 2.85F, .4F});
+
+  const auto dir_disk = root / "handoff_disk";
+  const auto dir_auto = root / "handoff_auto";
+  const auto dir_mem = root / "handoff_mem";
+  std::string write_error;
+  for (const auto& dir : {dir_disk, dir_auto, dir_mem}) {
+    std::filesystem::create_directories(dir);
+    assert(lingtu::maps::WriteBinaryXyzPcd(dir / "map.pcd", points, &write_error));
+    assert(lingtu::maps::BuildOccupancyProjectionSnapshot(dir, true).ok);
+  }
+
+  // Reference path: separate disk-backed ESDF build followed by disk-backed traversability.
+  TestPgmByteParity(dir_disk);
+  assert(lingtu::maps::BuildEsdfArtifact(dir_disk, true).ok);
+  assert(lingtu::maps::BuildTraversabilityArtifact(dir_disk, true).ok);
+
+  // Auto-handoff path: traversability builds prerequisite ESDF and reuses it in memory.
+  assert(lingtu::maps::BuildTraversabilityArtifact(dir_auto, true).ok);
+
+  // Explicit in-memory handoff path: caller passes ESDF + occupancy directly.
+  lingtu::maps::EsdfArtifactData esdf_data;
+  lingtu::maps::OccupancyArtifactData occ_data;
+  assert(lingtu::maps::BuildEsdfArtifact(dir_mem, true, &esdf_data, &occ_data).ok);
+  assert(lingtu::maps::BuildTraversabilityArtifact(dir_mem, true, &esdf_data, &occ_data).ok);
+
+  const auto disk_esdf = ReadBytes(dir_disk / "esdf.npz");
+  const auto disk_trav = ReadBytes(dir_disk / "traversability.npz");
+  assert(!disk_esdf.empty() && !disk_trav.empty());
+  assert(ReadBytes(dir_auto / "esdf.npz") == disk_esdf);
+  assert(ReadBytes(dir_mem / "esdf.npz") == disk_esdf);
+  assert(ReadBytes(dir_auto / "traversability.npz") == disk_trav);
+  assert(ReadBytes(dir_mem / "traversability.npz") == disk_trav);
+
+  // Geometry mismatch in precomputed inputs must still be rejected.
+  auto bad_esdf = esdf_data;
+  bad_esdf.origin_x += 1.0;
+  assert(!lingtu::maps::BuildTraversabilityArtifact(dir_mem, true, &bad_esdf, &occ_data).ok);
+}
+
 }  // namespace
 
 int main() {
@@ -143,6 +250,10 @@ int main() {
   assert(unsupported.occupied_count == 0);
   assert(unsupported.free_count == 0);
   assert(unsupported.unknown_count == unsupported.rows * unsupported.cols);
+
+  TestCrc32Parity();
+  TestPgmByteParity(root);
+  TestTraversabilityHandoff(root);
 
   std::filesystem::remove_all(root);
   return 0;

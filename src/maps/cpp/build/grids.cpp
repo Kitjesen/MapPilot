@@ -94,28 +94,45 @@ void PushString(std::vector<std::uint8_t>* out, const std::string& value) {
   out->insert(out->end(), value.begin(), value.end());
 }
 
-std::uint32_t Crc32(const std::vector<std::uint8_t>& data) {
-  std::uint32_t crc = 0xffffffffU;
-  for (const auto byte : data) {
-    crc ^= byte;
+std::array<std::array<std::uint32_t, 256>, 8> MakeCrc32Tables() noexcept {
+  std::array<std::array<std::uint32_t, 256>, 8> tables{};
+  for (std::uint32_t i = 0U; i < 256U; ++i) {
+    std::uint32_t c = i;
     for (int bit = 0; bit < 8; ++bit) {
-      const std::uint32_t mask = 0U - (crc & 1U);
-      crc = (crc >> 1U) ^ (0xedb88320U & mask);
+      c = (c & 1U) ? ((c >> 1U) ^ 0xedb88320U) : (c >> 1U);
+    }
+    tables[0][i] = c;
+  }
+  for (std::size_t slice = 1U; slice < 8U; ++slice) {
+    for (std::uint32_t i = 0U; i < 256U; ++i) {
+      const std::uint32_t prev = tables[slice - 1U][i];
+      tables[slice][i] = (prev >> 8U) ^ tables[0][prev & 0xffU];
     }
   }
-  return ~crc;
+  return tables;
+}
+
+std::uint32_t Crc32Vec(const std::vector<std::uint8_t>& data) noexcept {
+  return Crc32(data.data(), data.size());
 }
 
 std::vector<std::uint8_t> ReadFile(const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::binary);
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) {
     throw std::runtime_error("failed to open " + path.string());
   }
-  const auto begin = std::istreambuf_iterator<char>(file);
-  const auto end = std::istreambuf_iterator<char>();
-  std::vector<std::uint8_t> bytes(begin, end);
-  if (file.bad()) {
-    throw std::runtime_error("failed to read " + path.string());
+  const auto end_pos = file.tellg();
+  if (end_pos < 0) {
+    throw std::runtime_error("failed to size " + path.string());
+  }
+  const auto size = static_cast<std::size_t>(end_pos);
+  file.seekg(0, std::ios::beg);
+  std::vector<std::uint8_t> bytes(size);
+  if (size > 0U) {
+    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+    if (!file || static_cast<std::size_t>(file.gcount()) != size) {
+      throw std::runtime_error("failed to read " + path.string());
+    }
   }
   return bytes;
 }
@@ -172,7 +189,7 @@ std::map<std::string, std::vector<std::uint8_t>> ReadStoredNpz(
         bytes.begin() + static_cast<std::ptrdiff_t>(data_offset),
         bytes.begin() + static_cast<std::ptrdiff_t>(data_offset + compressed));
     const std::uint32_t expected_crc = ReadU32(bytes, offset + 14U);
-    if (Crc32(entry) != expected_crc) {
+    if (Crc32Vec(entry) != expected_crc) {
       throw std::runtime_error("npz entry CRC mismatch: " + name);
     }
     if (!out.emplace(name, std::move(entry)).second) {
@@ -232,9 +249,14 @@ std::vector<std::uint8_t> MakeGridF32Npy(const std::vector<float>& grid, int row
 }
 
 bool WriteStoredZip(const std::filesystem::path& path, std::vector<ZipEntry> entries) {
+  std::size_t total_size = 22U;
+  for (const auto& entry : entries) {
+    total_size += 30U + entry.name.size() + entry.data.size() + 46U + entry.name.size();
+  }
   std::vector<std::uint8_t> out;
+  out.reserve(total_size);
   for (auto& entry : entries) {
-    entry.crc = Crc32(entry.data);
+    entry.crc = Crc32Vec(entry.data);
     entry.local_offset = static_cast<std::uint32_t>(out.size());
     PushU32(&out, 0x04034b50U);
     PushU16(&out, 20U);
@@ -525,7 +547,7 @@ layers::Grid2D OccupancyToCostGrid(const OccupancyArtifactData& occupancy) {
   return grid;
 }
 
-layers::Grid2D EsdfDistanceGrid(const EsdfArray& esdf) {
+layers::Grid2D EsdfDistanceGrid(const EsdfArtifactData& esdf) {
   layers::Grid2D grid;
   grid.rows = esdf.rows;
   grid.cols = esdf.cols;
@@ -534,6 +556,33 @@ layers::Grid2D EsdfDistanceGrid(const EsdfArray& esdf) {
   grid.originY = esdf.origin_y;
   grid.data = esdf.distance;
   return grid;
+}
+
+void ValidateOccupancyData(const OccupancyArtifactData& occupancy) {
+  const auto cells = CheckedGridCells(occupancy.rows, occupancy.cols, "occupancy");
+  if (occupancy.grid.size() != cells) {
+    throw std::runtime_error("occupancy grid size does not match shape");
+  }
+  if (!std::isfinite(occupancy.resolution) || occupancy.resolution <= 0.0 ||
+      !std::isfinite(occupancy.origin_x) || !std::isfinite(occupancy.origin_y)) {
+    throw std::runtime_error("occupancy grid geometry is invalid");
+  }
+  for (const auto value : occupancy.grid) {
+    if (value < -1 || value > 100) {
+      throw std::runtime_error("occupancy grid contains a value outside [-1, 100]");
+    }
+  }
+}
+
+void ValidateEsdfData(const EsdfArtifactData& esdf) {
+  const auto cells = CheckedGridCells(esdf.rows, esdf.cols, "esdf");
+  if (esdf.distance.size() != cells) {
+    throw std::runtime_error("esdf distance size does not match shape");
+  }
+  if (!std::isfinite(esdf.resolution) || esdf.resolution <= 0.0 ||
+      !std::isfinite(esdf.origin_x) || !std::isfinite(esdf.origin_y)) {
+    throw std::runtime_error("esdf grid geometry is invalid");
+  }
 }
 
 std::filesystem::path MakeStagingDir(
@@ -564,24 +613,28 @@ bool CommitFile(
   return true;
 }
 
-}  // namespace
-
-OccupancyArtifactData LoadOccupancyArtifact(
-    const std::filesystem::path& path) {
-  return LoadOccupancyImpl(path);
-}
-
-GridArtifactResult BuildEsdfArtifact(
+GridArtifactResult BuildEsdfArtifactWithOccupancy(
     const std::filesystem::path& map_dir,
-    bool output_is_staged) {
+    bool output_is_staged,
+    const OccupancyArtifactData* precomputed_occupancy,
+    EsdfArtifactData* out_esdf,
+    OccupancyArtifactData* out_occupancy) {
   try {
-    const auto occupancy_path = map_dir / "occupancy.npz";
-    if (!std::filesystem::is_regular_file(occupancy_path)) {
-      return Error("occupancy.npz is required before building esdf.npz");
+    OccupancyArtifactData loaded_occupancy;
+    const OccupancyArtifactData* occupancy_ptr = precomputed_occupancy;
+    if (occupancy_ptr == nullptr) {
+      const auto occupancy_path = map_dir / "occupancy.npz";
+      if (!std::filesystem::is_regular_file(occupancy_path)) {
+        return Error("occupancy.npz is required before building esdf.npz");
+      }
+      loaded_occupancy = LoadOccupancyImpl(occupancy_path);
+      occupancy_ptr = &loaded_occupancy;
+    } else {
+      ValidateOccupancyData(*occupancy_ptr);
     }
-    const auto occupancy = LoadOccupancyImpl(occupancy_path);
-    const auto occupancy_grid = OccupancyToCostGrid(occupancy);
-    const auto esdf = layers::computeEsdf(occupancy_grid, 50.0F);
+
+    const auto occupancy_grid = OccupancyToCostGrid(*occupancy_ptr);
+    auto esdf = layers::computeEsdf(occupancy_grid, 50.0F);
 
     const auto final_path = map_dir / "esdf.npz";
     const auto staging = output_is_staged ? map_dir : MakeStagingDir(map_dir, "esdf");
@@ -599,56 +652,156 @@ GridArtifactResult BuildEsdfArtifact(
       if (!output_is_staged) std::filesystem::remove_all(staging);
       return Error("failed to write staged esdf.npz");
     }
-    if (output_is_staged) {
-      GridArtifactResult result;
-      result.ok = true;
-      result.message = "built staged esdf.npz";
-      result.path = final_path;
-      result.rows = esdf.distance.rows;
-      result.cols = esdf.distance.cols;
-      result.resolution = esdf.distance.resolution;
-      result.origin_x = esdf.distance.originX;
-      result.origin_y = esdf.distance.originY;
-      return result;
-    }
-    std::string commit_error;
-    if (!CommitFile(staged_path, final_path, &commit_error)) {
+    if (!output_is_staged) {
+      std::string commit_error;
+      if (!CommitFile(staged_path, final_path, &commit_error)) {
+        std::filesystem::remove_all(staging);
+        return Error(commit_error);
+      }
       std::filesystem::remove_all(staging);
-      return Error(commit_error);
     }
-    std::filesystem::remove_all(staging);
+
     GridArtifactResult result;
     result.ok = true;
-    result.message = "built esdf.npz";
+    result.message = output_is_staged ? "built staged esdf.npz" : "built esdf.npz";
     result.path = final_path;
     result.rows = esdf.distance.rows;
     result.cols = esdf.distance.cols;
     result.resolution = esdf.distance.resolution;
     result.origin_x = esdf.distance.originX;
     result.origin_y = esdf.distance.originY;
+
+    if (out_esdf != nullptr) {
+      out_esdf->rows = esdf.distance.rows;
+      out_esdf->cols = esdf.distance.cols;
+      out_esdf->resolution = esdf.distance.resolution;
+      out_esdf->origin_x = esdf.distance.originX;
+      out_esdf->origin_y = esdf.distance.originY;
+      out_esdf->distance = std::move(esdf.distance.data);
+    }
+    if (out_occupancy != nullptr) {
+      if (precomputed_occupancy == nullptr) {
+        *out_occupancy = std::move(loaded_occupancy);
+      } else {
+        *out_occupancy = *precomputed_occupancy;
+      }
+    }
     return result;
   } catch (const std::exception& exc) {
     return Error(exc.what());
   }
 }
 
+}  // namespace
+
+std::uint32_t Crc32(const void* data, std::size_t size) noexcept {
+  if (data == nullptr || size == 0U) {
+    return 0U;
+  }
+  static const auto kTables = MakeCrc32Tables();
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  std::uint32_t crc = 0xffffffffU;
+  while (size >= 8U) {
+    const std::uint32_t lo =
+        static_cast<std::uint32_t>(p[0]) |
+        (static_cast<std::uint32_t>(p[1]) << 8U) |
+        (static_cast<std::uint32_t>(p[2]) << 16U) |
+        (static_cast<std::uint32_t>(p[3]) << 24U);
+    const std::uint32_t hi =
+        static_cast<std::uint32_t>(p[4]) |
+        (static_cast<std::uint32_t>(p[5]) << 8U) |
+        (static_cast<std::uint32_t>(p[6]) << 16U) |
+        (static_cast<std::uint32_t>(p[7]) << 24U);
+    const std::uint32_t one = crc ^ lo;
+    crc = kTables[7][one & 0xffU] ^
+          kTables[6][(one >> 8U) & 0xffU] ^
+          kTables[5][(one >> 16U) & 0xffU] ^
+          kTables[4][(one >> 24U) & 0xffU] ^
+          kTables[3][hi & 0xffU] ^
+          kTables[2][(hi >> 8U) & 0xffU] ^
+          kTables[1][(hi >> 16U) & 0xffU] ^
+          kTables[0][(hi >> 24U) & 0xffU];
+    p += 8U;
+    size -= 8U;
+  }
+  while (size > 0U) {
+    crc = (crc >> 8U) ^ kTables[0][(crc ^ *p++) & 0xffU];
+    --size;
+  }
+  return ~crc;
+}
+
+OccupancyArtifactData LoadOccupancyArtifact(
+    const std::filesystem::path& path) {
+  return LoadOccupancyImpl(path);
+}
+
+GridArtifactResult BuildEsdfArtifact(
+    const std::filesystem::path& map_dir,
+    bool output_is_staged,
+    EsdfArtifactData* out_esdf,
+    OccupancyArtifactData* out_occupancy) {
+  return BuildEsdfArtifactWithOccupancy(
+      map_dir, output_is_staged, nullptr, out_esdf, out_occupancy);
+}
+
 GridArtifactResult BuildTraversabilityArtifact(
     const std::filesystem::path& map_dir,
-    bool output_is_staged) {
+    bool output_is_staged,
+    const EsdfArtifactData* precomputed_esdf,
+    const OccupancyArtifactData* precomputed_occupancy) {
   try {
     const auto occupancy_path = map_dir / "occupancy.npz";
-    if (!std::filesystem::is_regular_file(occupancy_path)) {
+    if (precomputed_occupancy == nullptr && !std::filesystem::is_regular_file(occupancy_path)) {
       return Error("occupancy.npz is required before building traversability.npz");
     }
-    const auto esdf_path = map_dir / "esdf.npz";
-    if (!std::filesystem::is_regular_file(esdf_path)) {
-      const auto esdf_result = BuildEsdfArtifact(map_dir, output_is_staged);
-      if (!esdf_result.ok) {
-        return Error("failed to build prerequisite esdf.npz: " + esdf_result.message);
-      }
+
+    OccupancyArtifactData owned_occupancy;
+    EsdfArtifactData owned_esdf;
+    const OccupancyArtifactData* occupancy_ptr = precomputed_occupancy;
+    const EsdfArtifactData* esdf_ptr = precomputed_esdf;
+
+    if (occupancy_ptr != nullptr) {
+      ValidateOccupancyData(*occupancy_ptr);
     }
-    const auto occupancy = LoadOccupancyImpl(occupancy_path);
-    const auto esdf = LoadEsdf(esdf_path);
+
+    const auto esdf_path = map_dir / "esdf.npz";
+    if (esdf_ptr == nullptr) {
+      if (!std::filesystem::is_regular_file(esdf_path)) {
+        const auto esdf_result = BuildEsdfArtifactWithOccupancy(
+            map_dir,
+            output_is_staged,
+            occupancy_ptr,
+            &owned_esdf,
+            occupancy_ptr == nullptr ? &owned_occupancy : nullptr);
+        if (!esdf_result.ok) {
+          return Error("failed to build prerequisite esdf.npz: " + esdf_result.message);
+        }
+        esdf_ptr = &owned_esdf;
+        if (occupancy_ptr == nullptr) {
+          occupancy_ptr = &owned_occupancy;
+        }
+      } else {
+        auto loaded_esdf = LoadEsdf(esdf_path);
+        owned_esdf.rows = loaded_esdf.rows;
+        owned_esdf.cols = loaded_esdf.cols;
+        owned_esdf.resolution = loaded_esdf.resolution;
+        owned_esdf.origin_x = loaded_esdf.origin_x;
+        owned_esdf.origin_y = loaded_esdf.origin_y;
+        owned_esdf.distance = std::move(loaded_esdf.distance);
+        esdf_ptr = &owned_esdf;
+      }
+    } else {
+      ValidateEsdfData(*esdf_ptr);
+    }
+
+    if (occupancy_ptr == nullptr) {
+      owned_occupancy = LoadOccupancyImpl(occupancy_path);
+      occupancy_ptr = &owned_occupancy;
+    }
+
+    const auto& occupancy = *occupancy_ptr;
+    const auto& esdf = *esdf_ptr;
     if (occupancy.rows != esdf.rows || occupancy.cols != esdf.cols ||
         std::fabs(occupancy.resolution - esdf.resolution) > 1e-9 ||
         std::fabs(occupancy.origin_x - esdf.origin_x) > 1e-9 ||
@@ -656,7 +809,17 @@ GridArtifactResult BuildTraversabilityArtifact(
       return Error("occupancy.npz and esdf.npz geometry mismatch");
     }
     const auto costmap = OccupancyToCostGrid(occupancy);
-    const auto esdf_grid = EsdfDistanceGrid(esdf);
+    layers::Grid2D esdf_grid;
+    if (esdf_ptr == &owned_esdf) {
+      esdf_grid.rows = owned_esdf.rows;
+      esdf_grid.cols = owned_esdf.cols;
+      esdf_grid.resolution = owned_esdf.resolution;
+      esdf_grid.originX = owned_esdf.origin_x;
+      esdf_grid.originY = owned_esdf.origin_y;
+      esdf_grid.data = std::move(owned_esdf.distance);
+    } else {
+      esdf_grid = EsdfDistanceGrid(esdf);
+    }
     const auto fused = layers::fuseTraversabilityCost(
         costmap,
         layers::Grid2D{},

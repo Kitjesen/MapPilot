@@ -3,6 +3,7 @@
 #include "core/evidence.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -225,6 +226,28 @@ void Transform() {
   const auto rotated=cleanStaticMap(f.options);
   Require(base.success && rotated.success && base.removed_points==rotated.removed_points,
       "pose transform changed classified geometry");
+
+  // Verify precomputed PoseTransform matches transformPoint across normalized,
+  // unnormalized, and near-zero quaternions and repeated runs stay deterministic.
+  const std::vector<Pose> test_poses{
+      pose,
+      Pose{-3.5, 2.25, 0.75, 2.0, 0.4, -0.6, 1.2},
+      Pose{1.0, -2.0, 3.0, 0.0, 0.0, 0.0, 0.0},
+  };
+  for (const auto& tp : test_poses) {
+    const auto xform = PoseTransform::fromPose(tp);
+    for (const auto& pt : points) {
+      const auto a = transformPoint(pt, tp);
+      const auto b = xform.apply(pt);
+      Require(std::abs(a.x - b.x) < 1e-6F && std::abs(a.y - b.y) < 1e-6F &&
+                  std::abs(a.z - b.z) < 1e-6F && a.intensity == b.intensity,
+              "PoseTransform diverged from transformPoint");
+    }
+  }
+  const auto repeat = cleanStaticMap(f.options);
+  Require(repeat.success && repeat.removed_points == rotated.removed_points &&
+              repeat.kept_points == rotated.kept_points,
+          "multi-threaded DUFOMap cleanup was non-deterministic");
 }
 }  // namespace
 
