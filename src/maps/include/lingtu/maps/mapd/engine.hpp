@@ -78,6 +78,7 @@ struct GeometryApplied {
 
 struct Config {
   bool build_extended_layers{true};
+  bool publish_local_collision{true};
   std::size_t max_points_per_observation{map_defaults::input::max_points};
   float min_range_m{static_cast<float>(map_defaults::input::min_range_m)};
   float max_range_m{static_cast<float>(map_defaults::input::max_range_m)};
@@ -159,6 +160,7 @@ struct State {
   bool running{false};
   bool live{false};
   bool extended_layers_enabled{true};
+  bool local_collision_enabled{true};
   std::uint64_t reset_epoch{0U};
   std::uint64_t sequence{0U};
   std::uint64_t generation{0U};
@@ -329,7 +331,8 @@ class LiveMapEngine final {
   Config config_;
   MapIdentity reference_map_;
   layers::VoxelLayerCore voxel_;
-  layers::RollingOccupancyGrid occupancy_;
+  // Allocated only when extended layers or /maps/local_collision need 3D occupancy.
+  std::optional<layers::RollingOccupancyGrid> occupancy_;
   PersistentBlockGrid accumulated_;
 
   mutable std::mutex queue_mutex_;

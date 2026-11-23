@@ -495,7 +495,7 @@ std::vector<std::string> SemanticArtifactNames() {
 
 std::vector<std::string> SourceMapMutationArtifactNames() {
   return {
-      "map.pcd",       "occupancy.npz",      "map.pgm",
+      "map.pcd",       "preview.pcd",        "occupancy.npz", "map.pgm",
       "map.yaml",      "octomap.ot",         "octomap.bt",
       "metadata.json", "voxel_edits.json",
       "voxel_edits.jsonl", "point_edits.json",
@@ -1867,6 +1867,32 @@ std::string SourceBuildOptionsJson(const OctomapBuildOptions &options) {
   return out.str();
 }
 
+constexpr std::size_t kPreviewMaxPoints = 150'000U;
+
+bool WriteStagedMapWithPreview(
+    const std::filesystem::path &staging_map_dir,
+    const std::vector<PointXyz> &points,
+    std::string *error) {
+  if (!WriteBinaryXyzPcd(staging_map_dir / "map.pcd", points, error)) {
+    return false;
+  }
+  const auto preview_path = staging_map_dir / "preview.pcd";
+  if (points.size() <= kPreviewMaxPoints) {
+    std::error_code ignored;
+    std::filesystem::remove(preview_path, ignored);
+    return true;
+  }
+  std::vector<PointXyz> preview;
+  preview.reserve(kPreviewMaxPoints);
+  const std::uint64_t total = static_cast<std::uint64_t>(points.size());
+  for (std::size_t i = 0U; i < kPreviewMaxPoints; ++i) {
+    const auto index = static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(i) * total) / kPreviewMaxPoints);
+    preview.push_back(points[index]);
+  }
+  return WriteBinaryXyzPcd(preview_path, preview, error);
+}
+
 void CopySavedSourceAuxiliaryArtifacts(const std::filesystem::path &source_dir,
                                        const std::filesystem::path &staging_map_dir) {
   for (const auto *filename : {
@@ -2069,9 +2095,8 @@ std::string MapPipelineCore::ImportPcdJson(const std::string &map_id,
     transaction_dir = BuildDir(id) / (build_id + "_source_transaction");
     const auto staging_map_dir = transaction_dir / "staging_map";
     std::filesystem::create_directories(staging_map_dir);
-    const auto staged_pcd_path = staging_map_dir / "map.pcd";
     std::string error;
-    if (!WriteBinaryXyzPcd(staged_pcd_path, filtered, &error)) {
+    if (!WriteStagedMapWithPreview(staging_map_dir, filtered, &error)) {
       WriteStatus(id, build_id, "SOURCE_MAP_IMPORT", "FAILED", 0.0, error);
       std::filesystem::remove_all(LockPath(id));
       std::filesystem::remove_all(transaction_dir);
@@ -2272,9 +2297,8 @@ std::string MapPipelineCore::CommitSavedSourceJson(const std::string &map_id,
     transaction_dir = BuildDir(id) / (build_id + "_source_transaction");
     const auto staging_map_dir = transaction_dir / "staging_map";
     std::filesystem::create_directories(staging_map_dir);
-    const auto staged_pcd_path = staging_map_dir / "map.pcd";
     std::string error;
-    if (!WriteBinaryXyzPcd(staged_pcd_path, filtered, &error)) {
+    if (!WriteStagedMapWithPreview(staging_map_dir, filtered, &error)) {
       WriteStatus(id, build_id, "SOURCE_MAP_SAVE", "FAILED", 0.0, error);
       std::filesystem::remove_all(LockPath(id));
       std::filesystem::remove_all(transaction_dir);
@@ -2461,10 +2485,9 @@ std::string MapPipelineCore::CropPcdJson(const std::string &map_id, const PcdBou
     transaction_dir = BuildDir(id) / (build_id + "_source_transaction");
     const auto staging_map_dir = transaction_dir / "staging_map";
     std::filesystem::create_directories(staging_map_dir);
-    const auto staged_pcd_path = staging_map_dir / "map.pcd";
     if (!manual_json.empty()) WriteText(staging_map_dir / "point_edits.json", manual_json);
     std::string error;
-    if (!WriteBinaryXyzPcd(staged_pcd_path, kept, &error)) {
+    if (!WriteStagedMapWithPreview(staging_map_dir, kept, &error)) {
       WriteStatus(id, build_id, "SOURCE_MAP_CROP", "FAILED", 0.0, error);
       std::filesystem::remove_all(LockPath(id));
       std::filesystem::remove_all(transaction_dir);
@@ -2701,12 +2724,12 @@ std::string MapPipelineCore::SaveEditedSourceJson(
     const auto staged = transaction_dir / "staging_map";
     std::filesystem::create_directories(staged);
     std::string error;
-    if (!WriteBinaryXyzPcd(staged / "map.pcd", kept, &error))
+    if (!WriteStagedMapWithPreview(staged, kept, &error))
       throw std::runtime_error(error);
     // Subset edits keep point coordinates unchanged. Preserve original measured
     // rays only as a complete bundle, never fabricate evidence from edited points.
     const bool saved_rays = HasSavedRays(source_dir);
-    std::vector<std::string> names{"map.pcd", "metadata.json", "point_edits.json"};
+    std::vector<std::string> names{"map.pcd", "preview.pcd", "metadata.json", "point_edits.json"};
     WriteText(staged / "point_edits.json", ManualPointsJson(selected, source_manual));
     if (std::filesystem::exists(source_dir / kNoGoFilename)) {
       static_cast<void>(ReadNoGoRegions(source_dir));

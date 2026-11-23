@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "lingtu/maps/build/process.hpp"
+#include "lingtu/maps/build/spatial_chunks.hpp"
 #include "lingtu/maps/no_go.hpp"
 #include "lingtu/maps/io/json.hpp"
 #include "lingtu/maps/storage/lock.hpp"
@@ -622,17 +623,19 @@ void WritePgoNotPerformedReport(const std::filesystem::path &source, const PgoCl
 }
 
 bool IsAllowedAutoPgoSkip(const PgoCliResult &result) {
-  if (!result.ok || result.performed || result.loop_count != 0U)
+  if (!result.ok || result.performed)
     return false;
   if (result.code == "insufficient_keyframes") {
-    return result.pose_count < 2U && result.sequential_count == 0U && result.factor_count == 0U;
+    return result.pose_count < 2U && result.sequential_count == 0U &&
+           result.loop_count == 0U && result.factor_count == 0U;
   }
   if (result.code == "sequential_chain_incomplete") {
-    return result.pose_count >= 2U && result.sequential_count + 1U < result.pose_count &&
-           result.factor_count == result.sequential_count;
+    // Disconnected graphs can still carry verified loops or local bridge edges.
+    return result.pose_count >= 2U;
   }
   if (result.code == "no_verified_loops") {
-    return result.pose_count >= 2U && result.sequential_count + 1U == result.pose_count &&
+    return result.pose_count >= 2U && result.loop_count == 0U &&
+           result.sequential_count + 1U >= result.pose_count &&
            result.factor_count == result.sequential_count;
   }
   return false;
@@ -645,7 +648,9 @@ bool IsValidPerformedPgoResult(const PgoCliResult &result, bool automatic) {
   }
   if (!automatic)
     return true;
-  return result.pose_count >= 2U && result.sequential_count + 1U == result.pose_count &&
+  // Verified loops may bridge missing adjacent edges (assembly.cpp), so a connected
+  // graph requires at least pose_count - 1 total factors and at least one loop.
+  return result.pose_count >= 2U && result.factor_count + 1U >= result.pose_count &&
          result.loop_count >= 1U;
 }
 
@@ -727,16 +732,16 @@ void VerifyRequiredArtifacts(const std::filesystem::path &dir, const SaveMapRequ
     }
   };
   require_file("map.pcd");
+  require_file("metadata.json");
+  const auto metadata = ReadText(dir / "metadata.json");
+  const auto frame_id = JsonObjectStringAtPath(metadata, {"frame_id"});
+  if (!IsValidJsonObject(metadata) || !frame_id.has_value() || *frame_id != "map") {
+    throw std::runtime_error("metadata.json is invalid or does not declare frame_id map");
+  }
   if (request.require.occupancy || request.require.esdf || request.require.traversability)
     require_file("occupancy.npz");
   if (request.require.octomap) {
     require_file("octomap.ot");
-    require_file("metadata.json");
-    const auto metadata = ReadText(dir / "metadata.json");
-    const auto frame_id = JsonObjectStringAtPath(metadata, {"frame_id"});
-    if (!IsValidJsonObject(metadata) || !frame_id.has_value() || *frame_id != "map") {
-      throw std::runtime_error("metadata.json is invalid or does not declare frame_id map");
-    }
   }
   if (request.require.esdf || request.require.traversability)
     require_file("esdf.npz");
@@ -1606,7 +1611,8 @@ class SaveMapEngine::Impl {
       throw std::runtime_error("SaveMap job identity is inconsistent");
     }
     job->request.require.occupancy = ParseBool(GetValue(values, "require_occupancy", "0"));
-    job->request.require.octomap = ParseBool(GetValue(values, "require_octomap", "1"));
+    job->request.require.octomap =
+        ParseBool(GetValue(values, "require_octomap", map_defaults::save::build_octomap ? "1" : "0"));
     job->request.require.esdf = ParseBool(GetValue(values, "require_esdf"));
     job->request.require.traversability =
         ParseBool(GetValue(values, "require_traversability"));
@@ -2277,6 +2283,59 @@ class SaveMapEngine::Impl {
             return;
           }
         }
+        // Direct-PCD saves skip octomap.ot but still persist metadata.json so
+        // MapStore activation and frame/provenance validation succeed on map.pcd alone.
+        const auto env_str = [](const char *name) -> std::string {
+          const char *value = std::getenv(name);
+          return value != nullptr ? std::string(value) : std::string{};
+        };
+        const std::string frame_id =
+            octomap_options.frame_id.empty() ? "map" : octomap_options.frame_id;
+        const std::string source_profile = !octomap_options.source_profile.empty()
+            ? octomap_options.source_profile
+            : (!env_str("LINGTU_PROFILE").empty() ? env_str("LINGTU_PROFILE") : "maps_pipeline");
+        const std::string data_source = !octomap_options.data_source.empty()
+            ? octomap_options.data_source
+            : (!env_str("LINGTU_RUNTIME_DATA_SOURCE").empty()
+                   ? env_str("LINGTU_RUNTIME_DATA_SOURCE")
+                   : source_profile);
+        const std::string slam_source =
+            octomap_options.slam_source.empty() ? "unknown" : octomap_options.slam_source;
+        const std::string localization_source = octomap_options.localization_source.empty()
+            ? slam_source
+            : octomap_options.localization_source;
+        const std::string mapping_source = octomap_options.mapping_source.empty()
+            ? "lingtu_maps_pipeline"
+            : octomap_options.mapping_source;
+        std::ostringstream artifacts_json;
+        artifacts_json << "\"map_pcd\":{"
+                       << "\"path\":\"map.pcd\","
+                       << "\"source_profile\":" << JsonString(source_profile) << ","
+                       << "\"data_source\":" << JsonString(data_source) << ","
+                       << "\"slam_source\":" << JsonString(slam_source) << ","
+                       << "\"frame_id\":" << JsonString(frame_id) << "}";
+        if (std::filesystem::is_regular_file(staging_map / "occupancy.npz")) {
+          artifacts_json << ",\"occupancy_grid\":{"
+                         << "\"path\":\"occupancy.npz\","
+                         << "\"source_profile\":" << JsonString(source_profile) << ","
+                         << "\"data_source\":" << JsonString(data_source) << ","
+                         << "\"frame_id\":" << JsonString(frame_id) << "}";
+        }
+        std::ostringstream metadata_json;
+        metadata_json << "{"
+                      << "\"schema_version\":\"lingtu.saved_map_artifacts.v1\","
+                      << "\"source_profile\":" << JsonString(source_profile) << ","
+                      << "\"data_source\":" << JsonString(data_source) << ","
+                      << "\"slam_source\":" << JsonString(slam_source) << ","
+                      << "\"localization_source\":" << JsonString(localization_source) << ","
+                      << "\"mapping_source\":" << JsonString(mapping_source) << ","
+                      << "\"frame_id\":" << JsonString(frame_id) << ","
+                      << "\"frame\":" << JsonString(frame_id) << ","
+                      << "\"map_name\":" << JsonString(job->request.map_id) << ","
+                      << "\"source\":\"lingtu_maps_pipeline\","
+                      << "\"artifacts\":{" << artifacts_json.str() << "}"
+                      << "}\n";
+        WriteTextAtomic(staging_map / "metadata.json", metadata_json.str());
       }
 
       SetStatus(job, SaveJobState::kRunning, SavePhase::kVerify, 0.75,
@@ -2296,6 +2355,10 @@ class SaveMapEngine::Impl {
                                    std::filesystem::copy_options::overwrite_existing);
       }
       VerifyRequiredArtifacts(commit_stage, job->request);
+      // Pre-warm .chunks/ against the finalized commit_stage/map.pcd before
+      // SyncTree and atomic directory rename to map_dir (which preserves size
+      // and mtime). Non-fatal: slamd falls back to cold build if unavailable.
+      static_cast<void>(BuildSpatialChunksForPcd(commit_stage / "map.pcd"));
       WriteTextAtomic(commit_stage / MapStore::ContentEpochFilename(),
                       std::to_string(store_.AllocateContentEpoch()) + "\n");
       SetPreparedMap(job, map_dir);

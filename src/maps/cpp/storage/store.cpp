@@ -59,7 +59,7 @@ constexpr const char* kContentEpochCounterFilename = ".content_epoch_counter";
 constexpr std::int64_t kMaxExactJsonInteger = 9'007'199'254'740'991LL;
 
 bool IsValidPcd(const std::filesystem::path& path) {
-  return LoadPcdXyz(path).ok;
+  return ValidatePcdHeaderAndSize(path);
 }
 
 bool IsValidOccupancy(const std::filesystem::path& path) {
@@ -815,10 +815,9 @@ ArtifactValidationResult MapStore::CheckMapActivationWhileLocked(
 
 ArtifactValidationResult MapStore::CheckMapActivationUnlocked(const std::string& map_id, bool read_contents) const {
   ArtifactValidationOptions options;
-  options.require_octomap = true;
-  // Activation selects a geometrically valid OctoMap for localization and
-  // planning. Provenance (saved rays versus sampled points) remains metadata
-  // for diagnostics; it is not a runtime motion gate.
+  options.require_octomap = false;
+  // Activation requires a valid saved map.pcd and metadata in the map frame;
+  // OctoPlanner3D builds its surface graph directly from map.pcd.
   options.read_contents = read_contents;
   options.require_occupancy = false;
   options.expected_frame_id = "map";

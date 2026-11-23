@@ -5,9 +5,11 @@
 #include <exception>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
+#include "lingtu/maps/io/json.hpp"
 #include "lingtu/maps/storage/lock.hpp"
 
 namespace lingtu::maps::mapd {
@@ -330,6 +332,20 @@ ActivationRequest ActivationCoordinator::PrepareStage(const std::string &map_id)
   return request;
 }
 
+ActivationRequest ActivationCoordinator::PrepareClear() const {
+  ActivationRequest request;
+  request.operation = ActivationOperation::kClear;
+  std::string active_state_error;
+  if (!store_.ValidateActiveState(&active_state_error)) {
+    throw std::invalid_argument("previous_identity_invalid:" + active_state_error);
+  }
+  request.previous = ActiveIdentity();
+  if (!IsCanonicalIdentity(request.previous)) {
+    throw std::invalid_argument("previous_identity_invalid");
+  }
+  return request;
+}
+
 ActivationResult ActivationCoordinator::Reject(const ActivationRequest &request,
                                                std::string message) const {
   return {request.request_id, request.operation, false, std::move(message), false, request.target,
@@ -360,6 +376,8 @@ ActivationResult ActivationCoordinator::Execute(const ActivationRequest &request
         return Restore(request);
       case ActivationOperation::kVerify:
         return Verify(request);
+      case ActivationOperation::kClear:
+        return Clear(request);
     }
   } catch (const std::exception &exception) {
     return Reject(request, std::string("activation_error:") + exception.what());
@@ -481,6 +499,83 @@ ActivationResult ActivationCoordinator::Verify(const ActivationRequest &request)
   }
   return {request.request_id, request.operation, true,     "verified", false,
           verified,           request.previous,  verified, {}};
+}
+
+ActivationResult ActivationCoordinator::Clear(const ActivationRequest &request) {
+  if (request.target.present) {
+    return Reject(request, "clear_target_must_be_absent");
+  }
+  const MapIdentity actual_previous = ActiveIdentity();
+  if (actual_previous != request.previous) {
+    return Reject(request, std::string("previous_identity_mismatch:") +
+                               IdentityMismatchField(actual_previous, request.previous));
+  }
+  if (!actual_previous.present) {
+    return {request.request_id, request.operation, true, "already_cleared", false,
+            {},                 actual_previous,   {},   {}};
+  }
+  const auto cleared = store_.ClearActiveMap(request.previous.map_id);
+  if (!cleared.ok) {
+    return Reject(request, "clear_failed:" + cleared.message);
+  }
+  staged_identity_ = {};
+  const MapIdentity active = ActiveIdentity();
+  if (active.present) {
+    return Reject(request, "clear_postcondition_failed");
+  }
+  return {request.request_id, request.operation, true,   "cleared", true,
+          {},                 actual_previous,   active, {}};
+}
+
+std::string FormatActivationResultJson(const ActivationResult &result,
+                                       const std::string &operation_name,
+                                       bool include_token) {
+  auto op_name = [&]() -> const char * {
+    switch (result.operation) {
+      case ActivationOperation::kStage:
+        return "stage";
+      case ActivationOperation::kRestore:
+        return "restore";
+      case ActivationOperation::kVerify:
+        return "verify";
+      case ActivationOperation::kClear:
+        return "clear";
+    }
+    return "verify";
+  };
+  auto append_identity = [](std::ostringstream &out, const MapIdentity &identity) {
+    out << "{\"present\":" << (identity.present ? "true" : "false") << ",\"map_id\":\""
+        << JsonEscape(identity.map_id) << "\",\"content_epoch\":" << identity.content_epoch
+        << ",\"frame_id\":\"" << JsonEscape(identity.frame_id) << "\",\"artifacts\":[";
+    for (std::size_t index = 0U; index < identity.artifacts.size(); ++index) {
+      if (index > 0U) {
+        out << ',';
+      }
+      const auto &artifact = identity.artifacts[index];
+      out << "{\"type\":\"" << JsonEscape(artifact.type) << "\",\"uri\":\""
+          << JsonEscape(artifact.uri) << "\"}";
+    }
+    out << "]}";
+  };
+  const std::string token =
+      include_token && result.operation == ActivationOperation::kStage && result.accepted
+          ? EncodeActivationToken(result.target, result.previous)
+          : std::string{};
+  std::ostringstream out;
+  out << "{\"schema_version\":\"lingtu.map_activation.v2\""
+      << ",\"request_id\":\"" << JsonEscape(result.request_id) << "\",\"operation\":\""
+      << JsonEscape(operation_name.empty() ? op_name() : operation_name)
+      << "\",\"accepted\":" << (result.accepted ? "true" : "false") << ",\"message\":\""
+      << JsonEscape(result.message) << "\",\"changed\":" << (result.changed ? "true" : "false")
+      << ",\"producer_boot_id\":\"" << JsonEscape(result.producer_boot_id)
+      << "\",\"activation_token\":\"" << JsonEscape(token) << "\",\"target\":";
+  append_identity(out, result.target);
+  out << ",\"previous\":";
+  append_identity(out, result.previous);
+  out << ",\"active\":";
+  append_identity(out, result.active);
+  out << '}';
+  return out.str();
 }
 
 }  // namespace lingtu::maps::mapd

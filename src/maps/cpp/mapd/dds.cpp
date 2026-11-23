@@ -31,6 +31,9 @@ namespace {
 
 constexpr std::uint8_t kPointFieldFloat32 = 7U;
 constexpr std::size_t kTakeBatch = 8U;
+// SCAN only queries terrain evidence in its local horizon. The complete
+// inflated bitmap remains authoritative for collision checks outside it.
+constexpr double kCollisionTerrainEvidenceRadiusM = 4.0;
 
 double NowSeconds() {
   return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -83,6 +86,8 @@ DecodeActivationOperation(lingtu_dds_MapActivationOperation operation) {
       return ActivationOperation::kRestore;
     case lingtu_dds_MAP_ACTIVATION_VERIFY:
       return ActivationOperation::kVerify;
+    case lingtu_dds_MAP_ACTIVATION_CLEAR:
+      return ActivationOperation::kClear;
   }
   return std::nullopt;
 }
@@ -95,6 +100,8 @@ lingtu_dds_MapActivationOperation EncodeActivationOperation(ActivationOperation 
       return lingtu_dds_MAP_ACTIVATION_RESTORE;
     case ActivationOperation::kVerify:
       return lingtu_dds_MAP_ACTIVATION_VERIFY;
+    case ActivationOperation::kClear:
+      return lingtu_dds_MAP_ACTIVATION_CLEAR;
   }
   return lingtu_dds_MAP_ACTIVATION_VERIFY;
 }
@@ -345,64 +352,6 @@ std::optional<Observation> DecodeObservation(const lingtu_dds_MapObservation &me
   return observation;
 }
 
-bool NewerIdentity(const Observation &lhs, const Observation &rhs) {
-  return lhs.reset_epoch > rhs.reset_epoch ||
-         (lhs.reset_epoch == rhs.reset_epoch && lhs.sequence > rhs.sequence);
-}
-
-bool ReadOwnedPoint(const OwnedPointCloud &cloud, std::size_t index, float *x, float *y, float *z,
-                    float *intensity) {
-  const auto view = cloud.View();
-  switch (view.layout) {
-    case CloudLayout::kXyzF32Interleaved:
-    case CloudLayout::kXyziF32Interleaved: {
-      const std::size_t stride = view.layout == CloudLayout::kXyziF32Interleaved ? 4U : 3U;
-      const std::size_t offset = index * stride;
-      if (view.interleaved.data == nullptr || offset + stride - 1U >= view.interleaved.size) {
-        return false;
-      }
-      *x = view.interleaved.data[offset];
-      *y = view.interleaved.data[offset + 1U];
-      *z = view.interleaved.data[offset + 2U];
-      *intensity = stride == 4U ? view.interleaved.data[offset + 3U] : 0.0F;
-      return true;
-    }
-    case CloudLayout::kXyzF32SoA:
-    case CloudLayout::kXyziF32SoA:
-      if (view.x.data == nullptr || view.y.data == nullptr || view.z.data == nullptr ||
-          index >= view.x.size || index >= view.y.size || index >= view.z.size) {
-        return false;
-      }
-      *x = view.x.data[index];
-      *y = view.y.data[index];
-      *z = view.z.data[index];
-      *intensity = view.intensity.data != nullptr && index < view.intensity.size
-                       ? view.intensity.data[index]
-                       : 0.0F;
-      return true;
-  }
-  return false;
-}
-
-OwnedPointCloud AccumulatedAsCloud(const BlockGridSnapshot &grid) {
-  OwnedPointCloud cloud;
-  cloud.frame_id = grid.frame_id;
-  cloud.stamp_ns = grid.stamp_ns;
-  cloud.layout = CloudLayout::kXyziF32Interleaved;
-  cloud.interleaved.reserve(grid.Size() * 4U);
-  for (std::size_t index = 0U; index < grid.Size(); ++index) {
-    if (grid.occupancy_probability[index] < 0.55F) {
-      continue;
-    }
-    cloud.interleaved.push_back(grid.center_x_m[index]);
-    cloud.interleaved.push_back(grid.center_y_m[index]);
-    cloud.interleaved.push_back(grid.center_z_m[index]);
-    cloud.interleaved.push_back(grid.occupancy_probability[index]);
-  }
-  cloud.point_count = cloud.interleaved.size() / 4U;
-  return cloud;
-}
-
 struct CloudMessage {
   lingtu_dds_MapCloudLayer message{};
   std::string layer;
@@ -410,42 +359,27 @@ struct CloudMessage {
   std::array<lingtu_dds_PointField, 4U> fields{};
   std::vector<std::uint8_t> bytes;
 
-  CloudMessage(const char *layer_name, const OwnedPointCloud &source, std::uint64_t reset_epoch,
-               std::uint64_t observation_sequence, std::uint64_t generation, bool live,
-               bool include_intensity)
-      : layer(layer_name), frame(source.frame_id.empty() ? "map" : source.frame_id) {
-    const std::size_t stride = include_intensity ? 4U : 3U;
-    bytes.reserve(source.point_count * stride * sizeof(float));
-    for (std::size_t index = 0U; index < source.point_count; ++index) {
-      float x = 0.0F;
-      float y = 0.0F;
-      float z = 0.0F;
-      float intensity = 0.0F;
-      if (!ReadOwnedPoint(source, index, &x, &y, &z, &intensity) || !std::isfinite(x) ||
-          !std::isfinite(y) || !std::isfinite(z)) {
-        continue;
-      }
-      const std::size_t old_size = bytes.size();
-      bytes.resize(old_size + stride * sizeof(float));
-      std::memcpy(bytes.data() + old_size, &x, sizeof(float));
-      std::memcpy(bytes.data() + old_size + sizeof(float), &y, sizeof(float));
-      std::memcpy(bytes.data() + old_size + 2U * sizeof(float), &z, sizeof(float));
-      if (include_intensity) {
-        std::memcpy(bytes.data() + old_size + 3U * sizeof(float), &intensity, sizeof(float));
-      }
-    }
+  void FinalizeMessage(const char *layer_name, const std::string &frame_id, std::int64_t stamp_ns,
+                       std::uint64_t reset_epoch, std::uint64_t observation_sequence,
+                       std::uint64_t generation, bool live, std::size_t stride,
+                       std::size_t written_points) {
+    layer.assign(layer_name);
+    frame.assign(frame_id.empty() ? "map" : frame_id);
+    const std::size_t point_step = stride * sizeof(float);
+    const std::size_t written_bytes = written_points * point_step;
+    bytes.resize(written_bytes);
 
-    FillHeader(message.header, source.stamp_ns, frame.c_str());
+    FillHeader(message.header, stamp_ns, frame.c_str());
     message.layer = const_cast<char *>(layer.c_str());
     message.reset_epoch = reset_epoch;
     message.observation_sequence = observation_sequence;
     message.generation = generation;
     message.live = live;
-    FillHeader(message.cloud.header, source.stamp_ns, frame.c_str());
+    FillHeader(message.cloud.header, stamp_ns, frame.c_str());
     message.cloud.height = 1U;
-    message.cloud.width = static_cast<std::uint32_t>(bytes.size() / (stride * sizeof(float)));
+    message.cloud.width = static_cast<std::uint32_t>(written_points);
     message.cloud.is_bigendian = false;
-    message.cloud.point_step = static_cast<std::uint32_t>(stride * sizeof(float));
+    message.cloud.point_step = static_cast<std::uint32_t>(point_step);
     message.cloud.row_step = message.cloud.width * message.cloud.point_step;
     message.cloud.is_dense = false;
 
@@ -460,20 +394,123 @@ struct CloudMessage {
     message.cloud.fields._length = static_cast<std::uint32_t>(stride);
     message.cloud.fields._buffer = fields.data();
     message.cloud.fields._release = false;
-    message.cloud.data._maximum = static_cast<std::uint32_t>(bytes.size());
-    message.cloud.data._length = static_cast<std::uint32_t>(bytes.size());
+    message.cloud.data._maximum = static_cast<std::uint32_t>(written_bytes);
+    message.cloud.data._length = static_cast<std::uint32_t>(written_bytes);
     message.cloud.data._buffer = bytes.data();
     message.cloud.data._release = false;
+  }
+
+  void PopulateFromCloud(const char *layer_name, const OwnedPointCloud &source,
+                         std::uint64_t reset_epoch, std::uint64_t observation_sequence,
+                         std::uint64_t generation, bool live, bool include_intensity) {
+    const std::size_t stride = include_intensity ? 4U : 3U;
+    const std::size_t point_step = stride * sizeof(float);
+    bytes.resize(source.point_count * point_step);
+    std::uint8_t *dst = bytes.data();
+    std::size_t written_points = 0U;
+
+    const auto append_point = [&](float x, float y, float z, float intensity) {
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return;
+      }
+      std::uint8_t *out = dst + written_points * point_step;
+      std::memcpy(out, &x, sizeof(float));
+      std::memcpy(out + sizeof(float), &y, sizeof(float));
+      std::memcpy(out + 2U * sizeof(float), &z, sizeof(float));
+      if (include_intensity) {
+        std::memcpy(out + 3U * sizeof(float), &intensity, sizeof(float));
+      }
+      ++written_points;
+    };
+
+    switch (source.layout) {
+      case CloudLayout::kXyzF32Interleaved: {
+        const std::size_t limit = std::min(source.point_count, source.interleaved.size() / 3U);
+        const float *data = source.interleaved.data();
+        for (std::size_t index = 0U; index < limit; ++index) {
+          const std::size_t offset = index * 3U;
+          append_point(data[offset], data[offset + 1U], data[offset + 2U], 0.0F);
+        }
+        break;
+      }
+      case CloudLayout::kXyziF32Interleaved: {
+        const std::size_t limit = std::min(source.point_count, source.interleaved.size() / 4U);
+        const float *data = source.interleaved.data();
+        for (std::size_t index = 0U; index < limit; ++index) {
+          const std::size_t offset = index * 4U;
+          append_point(data[offset], data[offset + 1U], data[offset + 2U], data[offset + 3U]);
+        }
+        break;
+      }
+      case CloudLayout::kXyzF32SoA:
+      case CloudLayout::kXyziF32SoA: {
+        const std::size_t limit =
+            std::min({source.point_count, source.x.size(), source.y.size(), source.z.size()});
+        const float *xs = source.x.data();
+        const float *ys = source.y.data();
+        const float *zs = source.z.data();
+        const bool has_intensity = include_intensity && !source.intensity.empty();
+        const std::size_t intensity_size = source.intensity.size();
+        const float *intensities = source.intensity.data();
+        for (std::size_t index = 0U; index < limit; ++index) {
+          const float intensity =
+              (has_intensity && index < intensity_size) ? intensities[index] : 0.0F;
+          append_point(xs[index], ys[index], zs[index], intensity);
+        }
+        break;
+      }
+    }
+
+    FinalizeMessage(layer_name, source.frame_id, source.stamp_ns, reset_epoch, observation_sequence,
+                    generation, live, stride, written_points);
+  }
+
+  void PopulateFromAccumulated(const char *layer_name, const BlockGridSnapshot &grid,
+                               std::uint64_t reset_epoch, std::uint64_t observation_sequence,
+                               std::uint64_t generation, bool live) {
+    constexpr std::size_t kStride = 4U;
+    constexpr std::size_t kPointStep = kStride * sizeof(float);
+    const std::size_t cell_count = grid.Size();
+    bytes.resize(cell_count * kPointStep);
+    std::uint8_t *dst = bytes.data();
+    std::size_t written_points = 0U;
+
+    const float *xs = grid.center_x_m.data();
+    const float *ys = grid.center_y_m.data();
+    const float *zs = grid.center_z_m.data();
+    const float *probs = grid.occupancy_probability.data();
+    for (std::size_t index = 0U; index < cell_count; ++index) {
+      const float prob = probs[index];
+      if (prob < 0.55F) {
+        continue;
+      }
+      const float x = xs[index];
+      const float y = ys[index];
+      const float z = zs[index];
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        continue;
+      }
+      std::uint8_t *out = dst + written_points * kPointStep;
+      std::memcpy(out, &x, sizeof(float));
+      std::memcpy(out + sizeof(float), &y, sizeof(float));
+      std::memcpy(out + 2U * sizeof(float), &z, sizeof(float));
+      std::memcpy(out + 3U * sizeof(float), &prob, sizeof(float));
+      ++written_points;
+    }
+
+    FinalizeMessage(layer_name, grid.frame_id, grid.stamp_ns, reset_epoch, observation_sequence,
+                    generation, live, kStride, written_points);
   }
 };
 
 struct CollisionMessage {
   lingtu_dds_MapCollisionLayer message{};
   std::string frame;
-  std::vector<lingtu_dds_MapCollisionHitBounds> hit_bounds;
+  std::vector<lingtu_dds_MapCollisionHitBounds> *hit_bounds{nullptr};
 
-  CollisionMessage(const Snapshot &snapshot, bool live)
-      : frame(snapshot.frame_id.empty() ? "map" : snapshot.frame_id) {
+  CollisionMessage(const Snapshot &snapshot, bool live,
+                   std::vector<lingtu_dds_MapCollisionHitBounds> *bounds_pool)
+      : frame(snapshot.frame_id.empty() ? "map" : snapshot.frame_id), hit_bounds(bounds_pool) {
     FillHeader(message.header, snapshot.stamp_ns, frame.c_str());
     message.reset_epoch = snapshot.reset_epoch;
     message.observation_sequence = snapshot.sequence;
@@ -507,31 +544,39 @@ struct CollisionMessage {
     message.known_free_bits._buffer =
         const_cast<std::uint8_t *>(snapshot.collision.known_free_bits.data());
     message.known_free_bits._release = false;
-    hit_bounds.reserve(snapshot.collision.hit_bounds.size());
+    hit_bounds->clear();
+    if (hit_bounds->capacity() < snapshot.collision.hit_bounds.size()) {
+      hit_bounds->reserve(snapshot.collision.hit_bounds.size());
+    }
+    constexpr double kRadiusSq =
+        kCollisionTerrainEvidenceRadiusM * kCollisionTerrainEvidenceRadiusM;
     for (const auto &bounds : snapshot.collision.hit_bounds) {
+      const double dx = (bounds.min_x + bounds.max_x) * 0.5 - snapshot.map_sensor.x;
+      const double dy = (bounds.min_y + bounds.max_y) * 0.5 - snapshot.map_sensor.y;
+      if (dx * dx + dy * dy > kRadiusSq) {
+        continue;
+      }
       lingtu_dds_MapCollisionHitBounds hit{};
       hit.cell_index = bounds.cell_index;
       hit.minimum = {bounds.min_x, bounds.min_y, bounds.min_z};
       hit.maximum = {bounds.max_x, bounds.max_y, bounds.max_z};
-      hit_bounds.push_back(hit);
+      hit_bounds->push_back(hit);
     }
     message.hit_bounds._maximum = message.hit_bounds._length =
-        static_cast<std::uint32_t>(hit_bounds.size());
-    message.hit_bounds._buffer = hit_bounds.data();
+        static_cast<std::uint32_t>(hit_bounds->size());
+    message.hit_bounds._buffer = hit_bounds->data();
     message.hit_bounds._release = false;
   }
 };
 
 struct GridMessage {
   lingtu_dds_MapGrid message{};
-  std::string layer;
-  std::string frame;
 
   GridMessage(const char *layer_name, const layers::Grid2D &grid, const Snapshot &snapshot,
-              bool live)
-      : layer(layer_name), frame(snapshot.frame_id.empty() ? "map" : snapshot.frame_id) {
-    FillHeader(message.header, snapshot.stamp_ns, frame.c_str());
-    message.layer = const_cast<char *>(layer.c_str());
+              bool live) {
+    const char *frame = snapshot.frame_id.empty() ? "map" : snapshot.frame_id.c_str();
+    FillHeader(message.header, snapshot.stamp_ns, frame);
+    message.layer = const_cast<char *>(layer_name);
     message.info.map_load_time = message.header.stamp;
     message.info.resolution = static_cast<float>(grid.resolution);
     message.info.width = static_cast<std::uint32_t>(std::max(0, grid.cols));
@@ -548,6 +593,75 @@ struct GridMessage {
     message.generation = snapshot.generation;
     message.live = live;
   }
+};
+
+template <typename SampleType>
+class SamplePool final {
+ public:
+  explicit SamplePool(const dds_topic_descriptor_t &descriptor) : descriptor_(descriptor) {
+    for (void *&sample : samples_) {
+      sample = dds_alloc(sizeof(SampleType));
+      std::memset(sample, 0, sizeof(SampleType));
+    }
+  }
+
+  ~SamplePool() {
+    for (void *&sample : samples_) {
+      if (sample != nullptr) {
+        dds_sample_free(sample, &descriptor_, DDS_FREE_ALL);
+        sample = nullptr;
+      }
+    }
+  }
+
+  SamplePool(const SamplePool &) = delete;
+  SamplePool &operator=(const SamplePool &) = delete;
+
+  void **Samples() noexcept { return samples_.data(); }
+  dds_sample_info_t *Infos() noexcept { return infos_.data(); }
+
+  void ClearContents(dds_return_t count) noexcept {
+    const dds_return_t limit =
+        std::min(count, static_cast<dds_return_t>(samples_.size()));
+    for (dds_return_t index = 0; index < limit; ++index) {
+      void *sample = samples_[static_cast<std::size_t>(index)];
+      dds_sample_free(sample, &descriptor_, DDS_FREE_CONTENTS);
+      std::memset(sample, 0, sizeof(SampleType));
+    }
+  }
+
+ private:
+  const dds_topic_descriptor_t &descriptor_;
+  std::array<void *, kTakeBatch> samples_{};
+  std::array<dds_sample_info_t, kTakeBatch> infos_{};
+};
+
+struct CachedCloud {
+  bool valid{false};
+  std::uint64_t reset_epoch{0U};
+  std::uint64_t sequence{0U};
+  std::uint64_t generation{0U};
+  std::int64_t stamp_ns{0};
+  bool live{false};
+  bool extended_layers_enabled{false};
+  std::size_t source_count{0U};
+  CloudLayout source_layout{CloudLayout::kXyzF32Interleaved};
+  std::string frame_id;
+  CloudMessage cloud;
+};
+
+struct CachedAccumulated {
+  bool valid{false};
+  std::uint64_t reset_epoch{0U};
+  std::uint64_t sequence{0U};
+  std::uint64_t generation{0U};
+  std::uint64_t grid_generation{0U};
+  std::int64_t stamp_ns{0};
+  std::int64_t grid_stamp_ns{0};
+  bool live{false};
+  std::size_t cell_count{0U};
+  std::string frame_id;
+  CloudMessage cloud;
 };
 
 bool AddBytes(std::size_t value, std::size_t *total) {
@@ -704,11 +818,82 @@ struct Dds::Impl {
     }
   }
 
+  const CloudMessage &GetOrBuildCloud(CachedCloud &cache, const char *layer_name,
+                                      const OwnedPointCloud &source, const State &state,
+                                      const Snapshot &snapshot, bool include_intensity) {
+    const std::string effective_frame = source.frame_id.empty() ? "map" : source.frame_id;
+    const bool cacheable =
+        snapshot.generation > 0U && snapshot.reset_epoch > 0U && source.stamp_ns > 0;
+    if (cacheable && cache.valid &&
+        cache.reset_epoch == snapshot.reset_epoch &&
+        cache.sequence == snapshot.sequence &&
+        cache.generation == snapshot.generation &&
+        cache.stamp_ns == source.stamp_ns &&
+        cache.live == state.live &&
+        cache.extended_layers_enabled == state.extended_layers_enabled &&
+        cache.source_count == source.point_count &&
+        cache.source_layout == source.layout &&
+        cache.frame_id == effective_frame) {
+      return cache.cloud;
+    }
+    cache.cloud.PopulateFromCloud(layer_name, source, snapshot.reset_epoch, snapshot.sequence,
+                                  snapshot.generation, state.live, include_intensity);
+    cache.valid = cacheable;
+    cache.reset_epoch = snapshot.reset_epoch;
+    cache.sequence = snapshot.sequence;
+    cache.generation = snapshot.generation;
+    cache.stamp_ns = source.stamp_ns;
+    cache.live = state.live;
+    cache.extended_layers_enabled = state.extended_layers_enabled;
+    cache.source_count = source.point_count;
+    cache.source_layout = source.layout;
+    cache.frame_id = effective_frame;
+    return cache.cloud;
+  }
+
+  const CloudMessage &GetOrBuildAccumulated(const State &state, const Snapshot &snapshot) {
+    const BlockGridSnapshot &grid = snapshot.accumulated_cloud;
+    const std::string effective_frame = grid.frame_id.empty() ? "map" : grid.frame_id;
+    const bool cacheable =
+        snapshot.generation > 0U && snapshot.reset_epoch > 0U && grid.stamp_ns > 0;
+    if (cacheable && accumulated_cache.valid &&
+        accumulated_cache.reset_epoch == snapshot.reset_epoch &&
+        accumulated_cache.sequence == snapshot.sequence &&
+        accumulated_cache.generation == snapshot.generation &&
+        accumulated_cache.grid_generation == grid.generation &&
+        accumulated_cache.stamp_ns == snapshot.stamp_ns &&
+        accumulated_cache.grid_stamp_ns == grid.stamp_ns &&
+        accumulated_cache.live == state.live &&
+        accumulated_cache.cell_count == grid.Size() &&
+        accumulated_cache.frame_id == effective_frame) {
+      return accumulated_cache.cloud;
+    }
+    accumulated_cache.cloud.PopulateFromAccumulated(
+        "accumulated", grid, snapshot.reset_epoch, snapshot.sequence, snapshot.generation,
+        state.live);
+    accumulated_cache.valid = cacheable;
+    accumulated_cache.reset_epoch = snapshot.reset_epoch;
+    accumulated_cache.sequence = snapshot.sequence;
+    accumulated_cache.generation = snapshot.generation;
+    accumulated_cache.grid_generation = grid.generation;
+    accumulated_cache.stamp_ns = snapshot.stamp_ns;
+    accumulated_cache.grid_stamp_ns = grid.stamp_ns;
+    accumulated_cache.live = state.live;
+    accumulated_cache.cell_count = grid.Size();
+    accumulated_cache.frame_id = effective_frame;
+    return accumulated_cache.cloud;
+  }
+
   DdsLimits limits;
   std::string producer_boot_id;
   DdsInputState input_state;
   DdsOutputState output_state;
   std::map<std::string, std::string> writer_errors;
+  SamplePool<lingtu_dds_MapObservation> observation_pool{lingtu_dds_MapObservation_desc};
+  CachedCloud live_cache;
+  CachedCloud voxel_cache;
+  CachedAccumulated accumulated_cache;
+  std::vector<lingtu_dds_MapCollisionHitBounds> collision_hit_bounds;
   dds_entity_t participant{0};
   dds_entity_t subscriber{0};
   dds_entity_t publisher{0};
@@ -780,41 +965,68 @@ bool Dds::PublishGeometryApplied(const GeometryApplied& ack) {
 }
 
 std::optional<Observation> Dds::TakeLatestObservation() {
-  void *samples[kTakeBatch]{};
-  dds_sample_info_t infos[kTakeBatch]{};
-  for (void *&sample : samples) {
-    sample = dds_alloc(sizeof(lingtu_dds_MapObservation));
-    std::memset(sample, 0, sizeof(lingtu_dds_MapObservation));
-  }
+  void **samples = impl_->observation_pool.Samples();
+  dds_sample_info_t *infos = impl_->observation_pool.Infos();
   const dds_return_t count =
       dds_take(impl_->observation_reader, samples, infos, kTakeBatch, kTakeBatch);
-  std::optional<Observation> newest;
   if (count < 0) {
     impl_->input_state.last_error = dds_strretcode(-count);
-  } else {
-    for (dds_return_t index = 0; index < count; ++index) {
-      if (!infos[index].valid_data) {
-        continue;
-      }
-      ++impl_->input_state.received_samples;
-      std::string error;
-      auto decoded = DecodeObservation(*static_cast<lingtu_dds_MapObservation *>(samples[index]),
-                                       impl_->limits, &error);
-      if (!decoded.has_value()) {
-        ++impl_->input_state.rejected_samples;
-        impl_->input_state.last_error = std::move(error);
-        continue;
-      }
-      ++impl_->input_state.decoded_samples;
-      if (!newest.has_value() || NewerIdentity(*decoded, *newest)) {
-        newest = std::move(decoded);
-      }
+    return std::nullopt;
+  }
+  if (count == 0) {
+    return std::nullopt;
+  }
+
+  struct PoolGuard {
+    SamplePool<lingtu_dds_MapObservation> *pool;
+    dds_return_t count;
+    ~PoolGuard() { pool->ClearContents(count); }
+  } guard{&impl_->observation_pool, count};
+
+  std::array<dds_return_t, kTakeBatch> valid_indices{};
+  std::size_t valid_count = 0U;
+  for (dds_return_t index = 0; index < count; ++index) {
+    if (!infos[index].valid_data) {
+      continue;
     }
+    ++impl_->input_state.received_samples;
+    valid_indices[valid_count++] = index;
   }
-  for (void *sample : samples) {
-    dds_sample_free(sample, &lingtu_dds_MapObservation_desc, DDS_FREE_ALL);
+  if (valid_count == 0U) {
+    return std::nullopt;
   }
-  return newest;
+
+  // Decode newest (reset_epoch, observation_sequence) first so superseded samples
+  // in the same batch do not pay point-cloud decoding cost.
+  std::sort(
+      valid_indices.begin(),
+      valid_indices.begin() + static_cast<std::ptrdiff_t>(valid_count),
+      [&](dds_return_t lhs, dds_return_t rhs) {
+        const auto *a = static_cast<const lingtu_dds_MapObservation *>(samples[lhs]);
+        const auto *b = static_cast<const lingtu_dds_MapObservation *>(samples[rhs]);
+        if (a->reset_epoch != b->reset_epoch) {
+          return a->reset_epoch > b->reset_epoch;
+        }
+        if (a->observation_sequence != b->observation_sequence) {
+          return a->observation_sequence > b->observation_sequence;
+        }
+        return lhs < rhs;
+      });
+
+  for (std::size_t order = 0U; order < valid_count; ++order) {
+    const auto *sample =
+        static_cast<const lingtu_dds_MapObservation *>(samples[valid_indices[order]]);
+    std::string error;
+    auto decoded = DecodeObservation(*sample, impl_->limits, &error);
+    if (!decoded.has_value()) {
+      ++impl_->input_state.rejected_samples;
+      impl_->input_state.last_error = std::move(error);
+      continue;
+    }
+    ++impl_->input_state.decoded_samples;
+    return decoded;
+  }
+  return std::nullopt;
 }
 
 std::vector<ActivationRequest> Dds::TakeActivationRequests() {
@@ -937,21 +1149,28 @@ bool Dds::PublishRealtimeClouds(const State &state, const Snapshot &snapshot) {
       state.extended_layers_enabled ? snapshot.live_cloud : empty_cloud;
   const OwnedPointCloud &voxel_cloud =
       state.extended_layers_enabled ? snapshot.voxel_cloud : empty_cloud;
-  CloudMessage live("live", live_cloud, snapshot.reset_epoch, snapshot.sequence,
-                    snapshot.generation, state.live, false);
-  CloudMessage voxel("voxel", voxel_cloud, snapshot.reset_epoch, snapshot.sequence,
-                     snapshot.generation, state.live, false);
-  CollisionMessage collision(snapshot, state.live);
+  const CloudMessage &live =
+      impl_->GetOrBuildCloud(impl_->live_cache, "live", live_cloud, state, snapshot, false);
+  const CloudMessage &voxel =
+      impl_->GetOrBuildCloud(impl_->voxel_cache, "voxel", voxel_cloud, state, snapshot, false);
+  std::optional<CollisionMessage> collision;
   impl_->output_state.realtime_cloud_bytes = live.bytes.size() + voxel.bytes.size();
-  impl_->output_state.collision_bitmap_bytes = snapshot.collision.occupied_bits.size() +
-      snapshot.collision.measured_occupied_bits.size() + snapshot.collision.known_free_bits.size();
-  impl_->output_state.collision_hit_bounds = collision.hit_bounds.size();
-  impl_->output_state.collision_payload_native_bytes =
-      impl_->output_state.collision_bitmap_bytes +
-      collision.hit_bounds.size() * sizeof(lingtu_dds_MapCollisionHitBounds);
-  impl_->output_state.collision_max_payload_native_bytes = std::max(
-      impl_->output_state.collision_max_payload_native_bytes,
-      impl_->output_state.collision_payload_native_bytes);
+  if (state.local_collision_enabled) {
+    collision.emplace(snapshot, state.live, &impl_->collision_hit_bounds);
+    impl_->output_state.collision_bitmap_bytes = snapshot.collision.occupied_bits.size() +
+        snapshot.collision.measured_occupied_bits.size() + snapshot.collision.known_free_bits.size();
+    impl_->output_state.collision_hit_bounds = collision->hit_bounds->size();
+    impl_->output_state.collision_payload_native_bytes =
+        impl_->output_state.collision_bitmap_bytes +
+        collision->hit_bounds->size() * sizeof(lingtu_dds_MapCollisionHitBounds);
+    impl_->output_state.collision_max_payload_native_bytes = std::max(
+        impl_->output_state.collision_max_payload_native_bytes,
+        impl_->output_state.collision_payload_native_bytes);
+  } else {
+    impl_->output_state.collision_bitmap_bytes = 0U;
+    impl_->output_state.collision_hit_bounds = 0U;
+    impl_->output_state.collision_payload_native_bytes = 0U;
+  }
   impl_->output_state.realtime_prepare_timing.Observe(
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
       snapshot.sequence, snapshot.generation);
@@ -969,8 +1188,10 @@ bool Dds::PublishRealtimeClouds(const State &state, const Snapshot &snapshot) {
                   impl_->output_state.live_cloud_write_timing) && success;
   success = write(impl_->voxel_cloud_writer, &voxel.message, "voxel_cloud",
                   impl_->output_state.voxel_cloud_write_timing) && success;
-  success = write(impl_->local_collision_writer, &collision.message, "local_collision",
-                  impl_->output_state.collision_write_timing) && success;
+  if (collision.has_value()) {
+    success = write(impl_->local_collision_writer, &collision->message, "local_collision",
+                    impl_->output_state.collision_write_timing) && success;
+  }
   impl_->output_state.realtime_publish_timing.Observe(
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
       snapshot.sequence, snapshot.generation);
@@ -1040,9 +1261,7 @@ std::vector<SlamSnapshotAck> Dds::TakeAcks() {
 }
 
 bool Dds::PublishMapLayers(const State &state, const Snapshot &snapshot) {
-  const OwnedPointCloud accumulated = AccumulatedAsCloud(snapshot.accumulated_cloud);
-  CloudMessage accumulated_message("accumulated", accumulated, snapshot.reset_epoch,
-                                   snapshot.sequence, snapshot.generation, state.live, true);
+  const CloudMessage &accumulated_message = impl_->GetOrBuildAccumulated(state, snapshot);
   GridMessage occupancy("occupancy", snapshot.occupancy, snapshot, state.live);
   GridMessage elevation("elevation", snapshot.elevation.minZ, snapshot, state.live);
   GridMessage esdf("esdf", snapshot.esdf.distance, snapshot, state.live);
@@ -1064,7 +1283,6 @@ bool Dds::PublishScene(const State &state, const Snapshot &snapshot) {
   if (*estimated_bytes > impl_->limits.max_scene_bytes) {
     return impl_->RejectSerialization("scene", "scene serialized payload exceeds mapd limit", true);
   }
-  const OwnedPointCloud accumulated = AccumulatedAsCloud(snapshot.accumulated_cloud);
   OwnedPointCloud empty_cloud;
   empty_cloud.frame_id = snapshot.frame_id;
   empty_cloud.stamp_ns = snapshot.stamp_ns;
@@ -1072,22 +1290,23 @@ bool Dds::PublishScene(const State &state, const Snapshot &snapshot) {
       state.extended_layers_enabled ? snapshot.live_cloud : empty_cloud;
   const OwnedPointCloud &voxel_cloud =
       state.extended_layers_enabled ? snapshot.voxel_cloud : empty_cloud;
-  CloudMessage live("live", live_cloud, snapshot.reset_epoch, snapshot.sequence,
-                    snapshot.generation, state.live, false);
-  CloudMessage voxel("voxel", voxel_cloud, snapshot.reset_epoch, snapshot.sequence,
-                     snapshot.generation, state.live, false);
-  CloudMessage accumulated_message("accumulated", accumulated, snapshot.reset_epoch,
-                                   snapshot.sequence, snapshot.generation, state.live, true);
+  const CloudMessage &live =
+      impl_->GetOrBuildCloud(impl_->live_cache, "live", live_cloud, state, snapshot, false);
+  const CloudMessage &voxel =
+      impl_->GetOrBuildCloud(impl_->voxel_cache, "voxel", voxel_cloud, state, snapshot, false);
+  const CloudMessage &accumulated_message = impl_->GetOrBuildAccumulated(state, snapshot);
   GridMessage occupancy("occupancy", snapshot.occupancy, snapshot, state.live);
   GridMessage elevation("elevation", snapshot.elevation.minZ, snapshot, state.live);
   GridMessage esdf("esdf", snapshot.esdf.distance, snapshot, state.live);
   GridMessage ground_height("ground_height", snapshot.ground_surface.height, snapshot, state.live);
   GridMessage ground_roughness("ground_roughness", snapshot.ground_surface.roughness_m, snapshot, state.live);
   GridMessage ground_support("ground_support", snapshot.ground_surface.support_count, snapshot, state.live);
+  GridMessage surface_projection(
+      "surface_projection", snapshot.surface_projection, snapshot, state.live);
 
   lingtu_dds_MapScene message{};
-  const std::string frame = snapshot.frame_id.empty() ? "map" : snapshot.frame_id;
-  FillHeader(message.header, snapshot.stamp_ns, frame.c_str());
+  const char *frame = snapshot.frame_id.empty() ? "map" : snapshot.frame_id.c_str();
+  FillHeader(message.header, snapshot.stamp_ns, frame);
   message.producer_boot_id = const_cast<char *>(impl_->producer_boot_id.c_str());
   message.reset_epoch = snapshot.reset_epoch;
   message.observation_sequence = snapshot.sequence;
@@ -1109,8 +1328,6 @@ bool Dds::PublishScene(const State &state, const Snapshot &snapshot) {
   message.ground_height = ground_height.message;
   message.ground_roughness = ground_roughness.message;
   message.ground_support = ground_support.message;
-  GridMessage surface_projection(
-      "surface_projection", snapshot.surface_projection, snapshot, state.live);
   message.surface_projection = surface_projection.message;
   return impl_->Write(impl_->scene_writer, &message, "scene");
 }

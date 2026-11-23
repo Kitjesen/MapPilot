@@ -29,6 +29,13 @@ std::string PublicActionResponse(std::string json, const std::string &action) {
   return json;
 }
 
+bool SaveSessionAllowed(const SaveCoordinatorConfig &config) {
+  return !config.product_session_id.empty() &&
+         (config.product == "map" || config.product == "teleop_avoid" ||
+          config.product == "explore" || config.product.empty() ||
+          config.product == "persistent");
+}
+
 }  // namespace
 
 SaveCoordinator::SaveCoordinator(MapsServiceCore &service, SlamSnapshotExchange &exchange,
@@ -37,9 +44,9 @@ SaveCoordinator::SaveCoordinator(MapsServiceCore &service, SlamSnapshotExchange 
 
 std::string SaveCoordinator::SaveMapJson(const std::string &request_id, const std::string &map_id,
                                          bool auto_process) {
-  if (config_.product != "map" || config_.product_session_id.empty()) {
+  if (!SaveSessionAllowed(config_)) {
     return Failure("save_map", "map_product_required",
-                   "SaveMap requires the committed map Product and its Product session");
+                   "SaveMap requires a mapping-capable session");
   }
   SaveMapRequest request = config_.request_defaults;
   request.request_id = request_id;
@@ -84,10 +91,10 @@ std::string SaveCoordinator::RequestSnapshot(std::string response,
   if (state.has_value() && *state != "WAITING_SNAPSHOT") {
     return PublicActionResponse(std::move(response), public_action);
   }
-  if (config_.product != "map" || config_.product_session_id.empty()) {
+  if (!SaveSessionAllowed(config_)) {
     return PublicActionResponse(service_.RejectSaveMapSnapshotJson(
         *job_id, "map_product_required",
-        "Capturing a new snapshot requires the committed map Product and its Product session"),
+        "Capturing a new snapshot requires a mapping-capable session"),
         public_action);
   }
   if (JsonObjectStringAtPath(response, {"status", "product_session_id"}) !=

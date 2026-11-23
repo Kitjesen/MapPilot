@@ -13,6 +13,7 @@ enum class ActivationOperation {
   kStage = 0,
   kRestore = 1,
   kVerify = 2,
+  kClear = 3,
 };
 
 struct ArtifactIdentity {
@@ -65,12 +66,14 @@ class ActivationCoordinator final {
   MapIdentity IdentityFor(const std::string &map_id) const;
   MapIdentity ActiveIdentity() const;
   ActivationRequest PrepareStage(const std::string &map_id) const;
+  ActivationRequest PrepareClear() const;
   ActivationResult Execute(const ActivationRequest &request);
 
  private:
   ActivationResult Stage(const ActivationRequest &request);
   ActivationResult Restore(const ActivationRequest &request);
   ActivationResult Verify(const ActivationRequest &request);
+  ActivationResult Clear(const ActivationRequest &request);
   ActivationResult Reject(const ActivationRequest &request, std::string message) const;
 
   MapStore &store_;
@@ -80,5 +83,8 @@ class ActivationCoordinator final {
 bool IsCanonicalIdentity(const MapIdentity &identity) noexcept;
 std::string EncodeActivationToken(const MapIdentity &target, const MapIdentity &previous);
 std::pair<MapIdentity, MapIdentity> DecodeActivationToken(const std::string &token);
+std::string FormatActivationResultJson(const ActivationResult &result,
+                                       const std::string &operation_name = {},
+                                       bool include_token = true);
 
 }  // namespace lingtu::maps::mapd

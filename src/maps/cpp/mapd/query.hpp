@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 
+#include "dispatch.hpp"
 #include "lingtu/maps/model.hpp"
 #include "lingtu/maps/service.hpp"
 
@@ -27,8 +28,12 @@ struct ServiceResult {
 
 class MapQueryCore {
  public:
-  explicit MapQueryCore(MapsServiceCore &service, mapd::SaveCoordinator *save_coordinator = nullptr)
-      : service_(service), save_coordinator_(save_coordinator) {}
+  explicit MapQueryCore(MapsServiceCore &service,
+                        mapd::SaveCoordinator *save_coordinator = nullptr,
+                        ActivationHandler activation_handler = {})
+      : service_(service),
+        save_coordinator_(save_coordinator),
+        activation_handler_(std::move(activation_handler)) {}
 
   std::string PingJson() const;
   ServiceResult ServiceJson(const std::string &request_json);
@@ -46,6 +51,7 @@ class MapQueryCore {
 
   MapsServiceCore &service_;
   mapd::SaveCoordinator *save_coordinator_{nullptr};
+  ActivationHandler activation_handler_;
 };
 
 }  // namespace lingtu::maps::mapd::query

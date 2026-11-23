@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -34,7 +35,25 @@ struct PcdIoResult {
   std::vector<PointXyz> points;
 };
 
+struct PcdSampledResult {
+  bool ok{false};
+  std::string message;
+  std::uint64_t total_points{0U};
+  std::uint64_t stride{1U};
+  std::vector<PointXyz> points;
+};
+
 PcdIoResult LoadPcdXyz(const std::filesystem::path& path);
+PcdSampledResult LoadPcdXyzSampled(
+    const std::filesystem::path& path,
+    std::uint64_t max_points);
+bool ValidatePcdHeaderAndSize(
+    const std::filesystem::path& path,
+    std::string* error = nullptr);
+bool ReadPcdDeclaredPointCount(
+    const std::filesystem::path& path,
+    std::uint64_t* point_count,
+    std::string* error = nullptr);
 bool WriteBinaryXyzPcd(
     const std::filesystem::path& path,
     const std::vector<PointXyz>& points,

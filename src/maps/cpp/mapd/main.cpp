@@ -4,6 +4,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +16,9 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -259,6 +262,9 @@ Options ParseOptions(int argc, char **argv) {
   options.product = EnvOr("LINGTU_PRODUCT", "");
   options.save.product = options.product;
   options.product_session_id = EnvOr("LINGTU_PRODUCT_SESSION_ID", "");
+  if (options.product_session_id.empty() && options.product.empty()) {
+    options.product_session_id = "persistent";
+  }
   options.save.product_session_id = options.product_session_id;
   options.state_hz = EnvNumber("LINGTU_MAPD_STATE_HZ", options.state_hz, ParseDouble);
   options.cloud_hz = EnvNumber("LINGTU_MAPD_CLOUD_HZ", options.cloud_hz, ParseDouble);
@@ -270,6 +276,9 @@ Options ParseOptions(int argc, char **argv) {
   options.engine.decay_period = std::chrono::milliseconds(EnvNumber("LINGTU_MAPD_DECAY_MS", options.engine.decay_period.count(), ParseUnsigned));
   options.engine.stale_after = std::chrono::milliseconds(EnvNumber("LINGTU_MAPD_STALE_MS", options.engine.stale_after.count(), ParseUnsigned));
   options.engine.build_extended_layers = EnvEnabled("LINGTU_MAPD_EXTENDED_LAYERS", true);
+  // navd maintains its rolling 3D local obstacle map in-process (Rust); opt in
+  // via LINGTU_MAPD_LOCAL_COLLISION=1 only for legacy or diagnostic consumers.
+  options.engine.publish_local_collision = EnvEnabled("LINGTU_MAPD_LOCAL_COLLISION", false);
   options.save.save_patches = EnvEnabled("LINGTU_MAP_SAVE_PATCHES", map_defaults::save::patches);
   auto &save_request = options.save.request_defaults;
   const bool build_octomap = EnvEnabled("LINGTU_MAP_SAVE_BUILD_OCTOMAP", map_defaults::save::build_octomap);
@@ -292,9 +301,6 @@ Options ParseOptions(int argc, char **argv) {
   save_request.octomap.slam_source = "native_dds";
   save_request.octomap.localization_source = "native_dds";
   save_request.octomap.mapping_source = "save_map_product_chain";
-  if (EnvOr("LINGTU_ENV", "") == "sim" && options.product_session_id.empty()) {
-    throw std::invalid_argument("LINGTU_PRODUCT_SESSION_ID is required in simulation");
-  }
 #if defined(_WIN32)
   const std::string platform_default_status = "mapd_status.json";
 #else
@@ -445,6 +451,8 @@ std::string StatusJson(const State &state, const DdsInputState &input, const Dds
          std::to_string(options.engine.occupancy.inflation_z_down_m) + "}," +
          "\"extended_layers_enabled\":" +
          (state.extended_layers_enabled ? "true" : "false") + "," +
+         "\"local_collision_enabled\":" +
+         (state.local_collision_enabled ? "true" : "false") + "," +
          "\"reset_epoch\":" + std::to_string(state.reset_epoch) + "," +
          "\"observation_sequence\":" + std::to_string(state.sequence) + "," +
          "\"generation\":" + std::to_string(state.generation) + "," +
@@ -557,6 +565,17 @@ std::chrono::steady_clock::duration Period(double hz) {
       std::chrono::duration<double>(1.0 / hz));
 }
 
+struct UdsActivationRequest {
+  std::string operation;
+  std::string map_id;
+  std::string caller;
+  std::string reason;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done{false};
+  std::string response_json;
+};
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -569,7 +588,43 @@ int main(int argc, char **argv) {
     MapsServiceCore maps_service(MapsServiceConfig{MapStoreConfig{options.map_root}});
     ActivationCoordinator activation(maps_service.Store());
     SaveCoordinator save_coordinator(maps_service, dds, options.save);
-    MapQueryCore query_core(maps_service, &save_coordinator);
+
+    std::mutex uds_activation_mutex;
+    std::deque<std::shared_ptr<UdsActivationRequest>> uds_activation_queue;
+    bool uds_activation_stopped = false;
+    std::atomic<std::uint64_t> uds_activation_seq{0U};
+
+    auto uds_activation_handler =
+        [&](const std::string &operation, const std::string &map_id, const std::string &caller,
+            const std::string &reason) -> std::string {
+      if (operation != "stage" && operation != "clear") {
+        throw std::invalid_argument("unsupported activation operation: " + operation);
+      }
+      if (operation == "stage" && map_id.empty()) {
+        throw std::invalid_argument("map_id is required for stage");
+      }
+      auto pending = std::make_shared<UdsActivationRequest>();
+      pending->operation = operation;
+      pending->map_id = map_id;
+      pending->caller = caller.empty() ? "mode-controller" : caller;
+      pending->reason = reason.empty() ? "product switch map activation" : reason;
+      {
+        std::lock_guard<std::mutex> lock(uds_activation_mutex);
+        if (uds_activation_stopped) {
+          throw std::runtime_error("mapd is shutting down");
+        }
+        uds_activation_queue.push_back(pending);
+      }
+      std::unique_lock<std::mutex> done_lock(pending->mutex);
+      const bool completed = pending->cv.wait_for(
+          done_lock, std::chrono::seconds(15), [&]() { return pending->done; });
+      if (!completed) {
+        throw std::runtime_error("map_activation_timeout");
+      }
+      return pending->response_json;
+    };
+
+    MapQueryCore query_core(maps_service, &save_coordinator, uds_activation_handler);
     std::unique_ptr<QueryServer> query_server;
     if (options.query_enabled) {
       query_server = std::make_unique<QueryServer>(
@@ -605,6 +660,53 @@ int main(int argc, char **argv) {
         static_cast<void>(engine.Submit(std::move(*observation)));
       }
       save_coordinator.Poll();
+      {
+        std::deque<std::shared_ptr<UdsActivationRequest>> pending_uds;
+        {
+          std::lock_guard<std::mutex> lock(uds_activation_mutex);
+          pending_uds.swap(uds_activation_queue);
+        }
+        for (const auto &item : pending_uds) {
+          ActivationResult result;
+          const std::string request_id =
+              "uds-activate-" + std::to_string(uds_activation_seq.fetch_add(1U) + 1U);
+          try {
+            ActivationRequest request = item->operation == "stage"
+                                            ? activation.PrepareStage(item->map_id)
+                                            : activation.PrepareClear();
+            request.request_id = request_id;
+            request.caller = item->caller;
+            request.reason = item->reason;
+            result = activation.Execute(request);
+            const auto active_identity = activation.ActiveIdentity();
+            if (active_identity != reference_identity) {
+              reference_identity = active_identity;
+              engine.SetReferenceMap(reference_identity);
+              const State state_now = engine.GetState();
+              publications.state.Complete(
+                  dds.PublishState(state_now, publications, reference_identity),
+                  state_now.generation, state_now.live);
+            }
+            result.producer_boot_id = dds.ProducerBootId();
+          } catch (const std::exception &exc) {
+            result.request_id = request_id;
+            result.operation = item->operation == "stage"
+                                   ? lingtu::maps::mapd::ActivationOperation::kStage
+                                   : lingtu::maps::mapd::ActivationOperation::kClear;
+            result.accepted = false;
+            result.message = exc.what();
+            result.active = activation.ActiveIdentity();
+            result.producer_boot_id = dds.ProducerBootId();
+          }
+          {
+            std::lock_guard<std::mutex> done_lock(item->mutex);
+            item->response_json =
+                lingtu::maps::mapd::FormatActivationResultJson(result, item->operation, false);
+            item->done = true;
+          }
+          item->cv.notify_one();
+        }
+      }
       for (const auto &request : dds.TakeActivationRequests()) {
         const auto cached = activation_results.find(request.request_id);
         if (cached != activation_results.end()) {
@@ -714,6 +816,27 @@ int main(int argc, char **argv) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
+    {
+      std::deque<std::shared_ptr<UdsActivationRequest>> remaining;
+      {
+        std::lock_guard<std::mutex> lock(uds_activation_mutex);
+        uds_activation_stopped = true;
+        remaining.swap(uds_activation_queue);
+      }
+      for (const auto &item : remaining) {
+        ActivationResult cancelled;
+        cancelled.operation = item->operation == "stage"
+                                  ? lingtu::maps::mapd::ActivationOperation::kStage
+                                  : lingtu::maps::mapd::ActivationOperation::kClear;
+        cancelled.accepted = false;
+        cancelled.message = "mapd_shutting_down";
+        std::lock_guard<std::mutex> done_lock(item->mutex);
+        item->response_json =
+            lingtu::maps::mapd::FormatActivationResultJson(cancelled, item->operation, false);
+        item->done = true;
+        item->cv.notify_one();
+      }
+    }
     engine.Stop();
     if (query_server) {
       query_server->Stop();

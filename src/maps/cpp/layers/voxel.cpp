@@ -5,10 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <queue>
 #include <stdexcept>
 #include <tuple>
-#include <unordered_set>
 
 namespace lingtu::maps::layers {
 
@@ -238,51 +236,47 @@ OwnedPointCloud VoxelLayerCore::SnapshotCloud(
   };
 
   std::lock_guard<std::mutex> lock(mutex_);
-  std::priority_queue<Candidate> nearest;
-  std::size_t eligible = 0U;
+  std::vector<Candidate> candidates;
+  candidates.reserve(std::min(voxels_.size(), request.max_points));
   const float radius_squared = request.radius_m * request.radius_m;
   for (const auto& item : voxels_) {
     const VoxelKey& key = item.first;
+    const float z =
+        (static_cast<float>(key.z) + 0.5F) * config_.voxel_size_m;
+    if (z < request.min_z_m || z > request.max_z_m) {
+      continue;
+    }
     const float x =
         (static_cast<float>(key.x) + 0.5F) * config_.voxel_size_m;
     const float y =
         (static_cast<float>(key.y) + 0.5F) * config_.voxel_size_m;
-    const float z =
-        (static_cast<float>(key.z) + 0.5F) * config_.voxel_size_m;
     const float dx = x - request.center_x_m;
     const float dy = y - request.center_y_m;
     const float distance_squared = dx * dx + dy * dy;
-    if (distance_squared > radius_squared || z < request.min_z_m ||
-        z > request.max_z_m) {
+    if (distance_squared > radius_squared) {
       continue;
     }
-    ++eligible;
-    Candidate candidate{distance_squared, key};
-    if (nearest.size() < request.max_points) {
-      nearest.push(candidate);
-    } else if (candidate < nearest.top()) {
-      nearest.pop();
-      nearest.push(candidate);
-    }
+    candidates.push_back({distance_squared, key});
   }
 
-  std::vector<Candidate> ordered;
-  ordered.reserve(nearest.size());
-  while (!nearest.empty()) {
-    ordered.push_back(nearest.top());
-    nearest.pop();
+  const std::size_t eligible = candidates.size();
+  if (candidates.size() > request.max_points) {
+    std::nth_element(
+        candidates.begin(),
+        candidates.begin() + static_cast<std::ptrdiff_t>(request.max_points),
+        candidates.end());
+    candidates.resize(request.max_points);
   }
-  std::sort(ordered.begin(), ordered.end());
 
   OwnedPointCloud cloud;
   cloud.frame_id = last_frame_id_;
   cloud.stamp_ns = last_stamp_ns_;
   cloud.layout = CloudLayout::kXyzF32SoA;
-  cloud.point_count = ordered.size();
-  cloud.x.reserve(ordered.size());
-  cloud.y.reserve(ordered.size());
-  cloud.z.reserve(ordered.size());
-  for (const Candidate& candidate : ordered) {
+  cloud.point_count = candidates.size();
+  cloud.x.reserve(candidates.size());
+  cloud.y.reserve(candidates.size());
+  cloud.z.reserve(candidates.size());
+  for (const Candidate& candidate : candidates) {
     cloud.x.push_back(
         (static_cast<float>(candidate.key.x) + 0.5F) *
         config_.voxel_size_m);
@@ -323,20 +317,23 @@ std::vector<float> VoxelLayerCore::SnapshotXyz(const Grid2D& window) const {
 
 std::size_t VoxelLayerCore::ClearObservedFree(const RollingOccupancyGrid& occupancy) {
   std::lock_guard<std::mutex> lock(mutex_);
-  OwnedPointCloud centers;
-  centers.layout = CloudLayout::kXyzF32Interleaved;
-  centers.point_count = voxels_.size();
-  centers.interleaved.reserve(centers.point_count * 3U);
-  for (const auto& entry : voxels_) {
-    centers.interleaved.push_back((entry.first.x + 0.5F) * config_.voxel_size_m);
-    centers.interleaved.push_back((entry.first.y + 0.5F) * config_.voxel_size_m);
-    centers.interleaved.push_back((entry.first.z + 0.5F) * config_.voxel_size_m);
+  if (voxels_.empty()) {
+    return 0U;
   }
-  const auto free = occupancy.ObservedFreeVoxels(centers.View(), config_.voxel_size_m);
-  std::size_t removed = 0U, index = 0U;
-  for (auto it = voxels_.begin(); it != voxels_.end(); ++index) {
-    if (free[index]) { it = voxels_.erase(it); ++removed; }
-    else ++it;
+  const auto query = occupancy.QueryObservedFree(config_.voxel_size_m);
+  std::size_t removed = 0U;
+  for (auto it = voxels_.begin(); it != voxels_.end();) {
+    const VoxelKey& key = it->first;
+    if (query.ContainsKey(key.x, key.y, key.z) &&
+        query.IsCenterFree(
+            static_cast<double>((key.x + 0.5F) * config_.voxel_size_m),
+            static_cast<double>((key.y + 0.5F) * config_.voxel_size_m),
+            static_cast<double>((key.z + 0.5F) * config_.voxel_size_m))) {
+      it = voxels_.erase(it);
+      ++removed;
+    } else {
+      ++it;
+    }
   }
   return removed;
 }

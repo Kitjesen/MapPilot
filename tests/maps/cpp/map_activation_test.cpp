@@ -315,7 +315,7 @@ void TestMapctlPublicContract(const std::filesystem::path &mapctl) {
   const std::string uppercase_json = TrimLineEnd(uppercase_result.stdout_text);
   assert(lingtu::maps::IsValidJsonObject(uppercase_json));
   assert(lingtu::maps::JsonObjectStringAtPath(uppercase_json, {"message"}) ==
-         "operation must be prepare, stage, restore, or verify");
+         "operation must be prepare, stage, restore, verify, or clear");
 
   std::string removed_offline_command =
       ShellQuote(std::filesystem::absolute(mapctl).string()) +
@@ -555,6 +555,32 @@ int main(int argc, char **argv) {
   assert(!bad_stage.accepted);
   assert(bad_stage.message.find("artifact_gate_failed") == 0U);
   assert(store.ActiveMapId() == "map_b");
+
+  const ActivationRequest prepared_clear = activation.PrepareClear();
+  assert(prepared_clear.operation == ActivationOperation::kClear);
+  assert(!prepared_clear.target.present);
+  assert(prepared_clear.previous == after_mutation);
+  const auto bad_clear_target = activation.Execute(
+      Request("bad-clear-target", ActivationOperation::kClear, after_mutation, after_mutation));
+  assert(!bad_clear_target.accepted);
+  assert(bad_clear_target.message == "clear_target_must_be_absent");
+  const auto stale_clear = activation.Execute(
+      Request("stale-clear", ActivationOperation::kClear, absent, map_a));
+  assert(!stale_clear.accepted);
+  assert(stale_clear.message.find("previous_identity_mismatch:") == 0U);
+  const auto cleared = activation.Execute(
+      Request("clear-b", ActivationOperation::kClear, absent, after_mutation));
+  assert(cleared.accepted);
+  assert(cleared.changed);
+  assert(cleared.message == "cleared");
+  assert(!cleared.active.present);
+  assert(store.ActiveMapId().empty());
+  const auto already_cleared = activation.Execute(
+      Request("clear-empty", ActivationOperation::kClear, absent, absent));
+  assert(already_cleared.accepted);
+  assert(!already_cleared.changed);
+  assert(already_cleared.message == "already_cleared");
+  assert(!already_cleared.active.present);
 
   std::filesystem::remove_all(root);
   return 0;

@@ -7,6 +7,7 @@
 #include <iostream>
 #include <string>
 
+#include "lingtu/maps/build/pipeline.hpp"
 #include "lingtu/maps/io/json.hpp"
 #include "lingtu/maps/io/pcd.hpp"
 #include "lingtu/maps/io/patch_bundle.hpp"
@@ -415,6 +416,88 @@ void TestEditedSource(const std::filesystem::path &root) {
   assert(!std::filesystem::exists(root / "limited/poses.txt"));
 }
 
+void TestPreviewPcdGenerationAndFallback(const std::filesystem::path &root) {
+  using namespace lingtu::maps;
+  using lingtu::maps::mapd::query::DispatchServiceJson;
+  std::filesystem::create_directories(root);
+  MapsServiceCore service(MapsServiceConfig{MapStoreConfig{root}});
+  MapPipelineCore pipeline(service.Store());
+
+  constexpr std::size_t kLargeCount = 160'000U;
+  std::vector<PointXyz> large_points;
+  large_points.reserve(kLargeCount);
+  for (std::size_t i = 0U; i < kLargeCount; ++i) {
+    large_points.push_back({static_cast<float>(i) * 0.001F, 1.0F, 0.5F});
+  }
+  const auto source_dir = root / "source_capture";
+  std::string error;
+  assert(WriteBinaryXyzPcd(source_dir / "map.pcd", large_points, &error));
+
+  // CommitSavedSourceJson on > 150k points must generate compact preview.pcd.
+  SourceCommitOptions commit_options;
+  commit_options.dynamic_filter_enabled = false;
+  const auto committed = pipeline.CommitSavedSourceJson("saved_large", source_dir, commit_options);
+  assert(JsonObjectBoolAtPath(committed, {"success"}) == true);
+  const auto saved_preview_path = service.Store().ContentPath("saved_large") / "preview.pcd";
+  assert(std::filesystem::is_regular_file(saved_preview_path));
+  std::uint64_t preview_count = 0U;
+  assert(ReadPcdDeclaredPointCount(saved_preview_path, &preview_count));
+  assert(preview_count == 150'000U);
+
+  // ImportPcdJson on > 150k points generates preview.pcd, used by get_map_points.
+  const auto imported = service.ImportPcdJson("large_map", source_dir / "map.pcd", 0.0, {});
+  assert(JsonObjectBoolAtPath(imported, {"success"}) == true);
+  const auto large_dir = service.Store().ContentPath("large_map");
+  const auto large_preview_path = large_dir / "preview.pcd";
+  assert(std::filesystem::is_regular_file(large_preview_path));
+  const auto from_preview = DispatchServiceJson(
+      service, R"({"action":"get_map_points","map_id":"large_map","max_points":1000})");
+  assert(from_preview.ok);
+  assert(JsonObjectNumberAtPath(from_preview.json, {"point_count"}) == static_cast<double>(kLargeCount));
+  assert(JsonObjectNumberAtPath(from_preview.json, {"returned"}) == 1000.0);
+
+  // Removing preview.pcd falls back to strided direct read on map.pcd.
+  std::filesystem::remove(large_preview_path);
+  assert(!std::filesystem::exists(large_preview_path));
+  const auto fallback = DispatchServiceJson(
+      service, R"({"action":"get_map_points","map_id":"large_map","max_points":100})");
+  assert(fallback.ok);
+  assert(JsonObjectNumberAtPath(fallback.json, {"point_count"}) == static_cast<double>(kLargeCount));
+  assert(JsonObjectNumberAtPath(fallback.json, {"returned"}) == 100.0);
+  const auto fallback_points =
+      ParseJson(fallback.json).AsObject("fallback").at("points").AsArray("points");
+  assert(fallback_points.size() == 100U);
+  const double second_x = std::get<double>(fallback_points[1].AsArray("pt")[0].value);
+  assert(std::abs(second_x - 1.6) < 1e-4);
+
+  // SaveEditedSourceJson preserves preview.pcd above 150k and omits it below 150k.
+  const auto large_epoch = static_cast<std::uint64_t>(service.Store().ContentEpoch("large_map"));
+  const auto edit_large = pipeline.SaveEditedSourceJson("large_map", "edited_large", large_epoch, {});
+  assert(JsonObjectBoolAtPath(edit_large, {"success"}) == true);
+  assert(std::filesystem::is_regular_file(service.Store().ContentPath("edited_large") / "preview.pcd"));
+
+  SourceEditOperation keep_small;
+  keep_small.operation = "keep_inside";
+  keep_small.bounds = {true, -1.0, -1.0, -1.0, 9.9995, 2.0, 2.0};
+  const auto edit_small =
+      pipeline.SaveEditedSourceJson("large_map", "edited_small", large_epoch, {keep_small});
+  assert(JsonObjectBoolAtPath(edit_small, {"success"}) == true);
+  assert(!std::filesystem::exists(service.Store().ContentPath("edited_small") / "preview.pcd"));
+
+  // Re-import > 150k so preview.pcd exists, then crop below 150k -> stale preview.pcd removed.
+  assert(JsonObjectBoolAtPath(
+             service.ImportPcdJson("large_map", source_dir / "map.pcd", 0.0, {}), {"success"}) == true);
+  assert(std::filesystem::is_regular_file(large_preview_path));
+  const PcdBounds small_bounds{true, -1.0, -1.0, -1.0, 9.9995, 2.0, 2.0};
+  const auto cropped = pipeline.CropPcdJson("large_map", small_bounds, false, 0.0);
+  assert(JsonObjectBoolAtPath(cropped, {"success"}) == true);
+  assert(!std::filesystem::exists(large_preview_path));
+  const auto after_crop = DispatchServiceJson(
+      service, R"({"action":"get_map_points","map_id":"large_map","max_points":100})");
+  assert(after_crop.ok);
+  assert(JsonObjectNumberAtPath(after_crop.json, {"point_count"}) == 10'000.0);
+}
+
 int main() {
 #if defined(_MSC_VER)
   _set_error_mode(_OUT_TO_STDERR);
@@ -559,6 +642,7 @@ int main() {
   assert(lingtu::maps::JsonObjectStringAtPath(unknown.json, {"reason_code"}) == "unknown_action");
 
   TestEditedSource(root / "edited-source");
+  TestPreviewPcdGenerationAndFallback(root / "preview-pcd");
   TestStairAnnotations(root / "stair-annotations");
   TestStairRecognitionPersistence(root / "stair-recognition");
 

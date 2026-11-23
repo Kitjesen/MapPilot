@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace lingtu::maps::layers {
@@ -34,6 +33,21 @@ float ProbabilityFromLogOdds(float log_odds) {
   return 1.0F / (1.0F + std::exp(-log_odds));
 }
 
+// Conservative lower bound on log_odds guaranteeing ProbabilityFromLogOdds(L) < min_probability
+// for all L < bound, avoiding std::exp calls on voxels clearly below query thresholds.
+float SafeMinLogOddsLowerBound(float min_probability) {
+  if (min_probability <= 0.0F) {
+    return -std::numeric_limits<float>::infinity();
+  }
+  if (min_probability >= 1.0F) {
+    return 15.0F;
+  }
+  const double p = static_cast<double>(min_probability);
+  const float threshold = static_cast<float>(std::log(p / (1.0 - p)));
+  const float margin = 1e-4F * std::max(1.0F, std::fabs(threshold));
+  return threshold - margin;
+}
+
 std::uint64_t Mix(std::uint64_t value) {
   value ^= value >> 33U;
   value *= 0xff51afd7ed558ccdULL;
@@ -55,10 +69,12 @@ struct VoxelKey {
 
 struct VoxelKeyHash {
   std::size_t operator()(const VoxelKey &key) const {
-    const auto x = static_cast<std::uint64_t>(static_cast<std::int64_t>(key.x));
-    const auto y = static_cast<std::uint64_t>(static_cast<std::int64_t>(key.y));
-    const auto z = static_cast<std::uint64_t>(static_cast<std::int64_t>(key.z));
-    return static_cast<std::size_t>(Mix(x) ^ (Mix(y) << 1U) ^ (Mix(z) << 2U));
+    const auto x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(key.x));
+    const auto y = static_cast<std::uint64_t>(static_cast<std::uint32_t>(key.y));
+    const auto z = static_cast<std::uint64_t>(static_cast<std::uint32_t>(key.z));
+    return static_cast<std::size_t>(
+        Mix((x * 0x9e3779b185ebca87ULL) ^ (y * 0xc2b2ae3d27d4eb4fULL) ^
+            (z * 0x165667b19e3779f9ULL)));
   }
 };
 
@@ -255,38 +271,42 @@ void UpdateSemantic(VoxelCell *cell, std::uint16_t label, std::uint16_t unknown_
 
 template <typename Fn>
 void TraceFreeVoxels(float origin_x_m, float origin_y_m, float origin_z_m,
-                     const ObservedPoint &endpoint, float voxel_size_m, std::size_t max_voxels,
-                     Fn &&visit) {
-  VoxelKey current = ToKey(origin_x_m, origin_y_m, origin_z_m, voxel_size_m);
+                     const VoxelKey &origin_key, const ObservedPoint &endpoint, float voxel_size_m,
+                     std::size_t max_voxels, Fn &&visit) {
+  VoxelKey current = origin_key;
   const VoxelKey target = endpoint.key;
   if (current == target) {
     return;
   }
 
-  const float dx = endpoint.x_m - origin_x_m;
-  const float dy = endpoint.y_m - origin_y_m;
-  const float dz = endpoint.z_m - origin_z_m;
-  const auto axis = [voxel_size_m](float origin, float delta, std::int32_t index) {
+  const double voxel_size = static_cast<double>(voxel_size_m);
+  const double ox = static_cast<double>(origin_x_m);
+  const double oy = static_cast<double>(origin_y_m);
+  const double oz = static_cast<double>(origin_z_m);
+  const double dx = static_cast<double>(endpoint.x_m) - ox;
+  const double dy = static_cast<double>(endpoint.y_m) - oy;
+  const double dz = static_cast<double>(endpoint.z_m) - oz;
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const auto axis = [voxel_size, kInf](double origin, double delta, std::int32_t index) {
     struct AxisState {
       std::int32_t step;
-      float t_max;
-      float t_delta;
+      double t_max;
+      double t_delta;
     };
-    if (delta > 0.0F) {
-      const float boundary = (static_cast<float>(index) + 1.0F) * voxel_size_m;
-      return AxisState{1, (boundary - origin) / delta, voxel_size_m / delta};
+    if (delta > 0.0) {
+      const double boundary = (static_cast<double>(index) + 1.0) * voxel_size;
+      return AxisState{1, (boundary - origin) / delta, voxel_size / delta};
     }
-    if (delta < 0.0F) {
-      const float boundary = static_cast<float>(index) * voxel_size_m;
-      return AxisState{-1, (boundary - origin) / delta, -voxel_size_m / delta};
+    if (delta < 0.0) {
+      const double boundary = static_cast<double>(index) * voxel_size;
+      return AxisState{-1, (boundary - origin) / delta, -voxel_size / delta};
     }
-    return AxisState{0, std::numeric_limits<float>::infinity(),
-                     std::numeric_limits<float>::infinity()};
+    return AxisState{0, kInf, kInf};
   };
 
-  auto x = axis(origin_x_m, dx, current.x);
-  auto y = axis(origin_y_m, dy, current.y);
-  auto z = axis(origin_z_m, dz, current.z);
+  auto x = axis(ox, dx, current.x);
+  auto y = axis(oy, dy, current.y);
+  auto z = axis(oz, dz, current.z);
   const std::size_t required_steps = IndexDistance(target.x, current.x) +
                                      IndexDistance(target.y, current.y) +
                                      IndexDistance(target.z, current.z) + 3U;
@@ -294,17 +314,32 @@ void TraceFreeVoxels(float origin_x_m, float origin_y_m, float origin_z_m,
 
   for (std::size_t step = 0U; step < max_steps && !(current == target); ++step) {
     visit(current);
-    const float next_t = std::min(x.t_max, std::min(y.t_max, z.t_max));
-    constexpr float kTieTolerance = 1e-6F;
-    if (x.t_max <= next_t + kTieTolerance) {
+    // An axis already at the target voxel must not step past a boundary endpoint.
+    if (current.x == target.x) {
+      x.t_max = kInf;
+    }
+    if (current.y == target.y) {
+      y.t_max = kInf;
+    }
+    if (current.z == target.z) {
+      z.t_max = kInf;
+    }
+    const double next_t = std::min({x.t_max, y.t_max, z.t_max});
+    if (!std::isfinite(next_t) || next_t >= 1.0) {
+      break;
+    }
+    // Edge/corner contact alone is not evidence that a neighboring voxel is free.
+    const double tolerance =
+        4.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(next_t));
+    if (x.t_max - next_t <= tolerance) {
       current.x += x.step;
       x.t_max += x.t_delta;
     }
-    if (y.t_max <= next_t + kTieTolerance) {
+    if (y.t_max - next_t <= tolerance) {
       current.y += y.step;
       y.t_max += y.t_delta;
     }
-    if (z.t_max <= next_t + kTieTolerance) {
+    if (z.t_max - next_t <= tolerance) {
       current.z += z.step;
       z.t_max += z.t_delta;
     }
@@ -314,9 +349,20 @@ void TraceFreeVoxels(float origin_x_m, float origin_y_m, float origin_z_m,
 }  // namespace
 
 struct SemanticOccupancyLayerCore::Impl {
-  explicit Impl(SemanticOccupancyConfig in_config) : config(std::move(in_config)) {}
+  explicit Impl(SemanticOccupancyConfig in_config) : config(std::move(in_config)) {
+    if (IsFinite(config.occupied_probability) && config.occupied_probability > 0.0F &&
+        config.occupied_probability < 1.0F) {
+      const double p = static_cast<double>(config.occupied_probability);
+      const float threshold = static_cast<float>(std::log(p / (1.0 - p)));
+      const float margin = 1e-4F * std::max(1.0F, std::fabs(threshold));
+      occupied_log_odds_low = threshold - margin;
+      occupied_log_odds_high = threshold + margin;
+    }
+  }
 
   SemanticOccupancyConfig config;
+  float occupied_log_odds_low{0.0F};
+  float occupied_log_odds_high{0.0F};
   mutable std::shared_mutex mutex;
   std::unordered_map<VoxelKey, VoxelCell, VoxelKeyHash> voxels;
   SemanticOccupancyUpdateStats last_stats;
@@ -326,6 +372,16 @@ struct SemanticOccupancyLayerCore::Impl {
   std::uint64_t update_sequence{0U};
   std::uint64_t last_observation_sequence{0U};
   std::uint64_t generation{0U};
+
+  bool IsOccupied(float log_odds) const {
+    if (log_odds > occupied_log_odds_high) {
+      return true;
+    }
+    if (log_odds < occupied_log_odds_low) {
+      return false;
+    }
+    return ProbabilityFromLogOdds(log_odds) > config.occupied_probability;
+  }
 
   SemanticVoxel Export(const VoxelKey &key, const VoxelCell &cell) const {
     SemanticVoxel out;
@@ -370,36 +426,47 @@ struct SemanticOccupancyLayerCore::Impl {
     if (voxels.size() <= config.max_voxels) {
       return 0U;
     }
-    std::vector<VoxelKey> order;
-    order.reserve(voxels.size());
+    struct EvictionEntry {
+      VoxelKey key;
+      std::uint64_t last_update_sequence;
+      float strength;
+      bool occupied;
+    };
+    std::vector<EvictionEntry> entries;
+    entries.reserve(voxels.size());
     for (const auto &item : voxels) {
-      order.push_back(item.first);
+      entries.push_back({
+          item.first,
+          item.second.last_update_sequence,
+          std::fabs(item.second.log_odds),
+          IsOccupied(item.second.log_odds),
+      });
     }
-    std::sort(order.begin(), order.end(), [this](const VoxelKey &lhs, const VoxelKey &rhs) {
-      const auto &a = voxels.at(lhs);
-      const auto &b = voxels.at(rhs);
-      const bool a_occupied = ProbabilityFromLogOdds(a.log_odds) > config.occupied_probability;
-      const bool b_occupied = ProbabilityFromLogOdds(b.log_odds) > config.occupied_probability;
-      if (a_occupied != b_occupied) {
-        return a_occupied;
+    // Strict total order over unique voxel keys makes nth_element partition identical to sort.
+    const auto better = [](const EvictionEntry &lhs, const EvictionEntry &rhs) {
+      if (lhs.occupied != rhs.occupied) {
+        return lhs.occupied;
       }
-      if (a.last_update_sequence != b.last_update_sequence) {
-        return a.last_update_sequence > b.last_update_sequence;
+      if (lhs.last_update_sequence != rhs.last_update_sequence) {
+        return lhs.last_update_sequence > rhs.last_update_sequence;
       }
-      const float a_strength = std::fabs(a.log_odds);
-      const float b_strength = std::fabs(b.log_odds);
-      if (a_strength != b_strength) {
-        return a_strength > b_strength;
+      if (lhs.strength != rhs.strength) {
+        return lhs.strength > rhs.strength;
       }
-      if (lhs.x != rhs.x)
-        return lhs.x < rhs.x;
-      if (lhs.y != rhs.y)
-        return lhs.y < rhs.y;
-      return lhs.z < rhs.z;
-    });
-    const std::size_t remove_count = order.size() - config.max_voxels;
-    for (std::size_t i = config.max_voxels; i < order.size(); ++i) {
-      voxels.erase(order[i]);
+      if (lhs.key.x != rhs.key.x) {
+        return lhs.key.x < rhs.key.x;
+      }
+      if (lhs.key.y != rhs.key.y) {
+        return lhs.key.y < rhs.key.y;
+      }
+      return lhs.key.z < rhs.key.z;
+    };
+    std::nth_element(entries.begin(),
+                     entries.begin() + static_cast<std::ptrdiff_t>(config.max_voxels),
+                     entries.end(), better);
+    const std::size_t remove_count = entries.size() - config.max_voxels;
+    for (std::size_t i = config.max_voxels; i < entries.size(); ++i) {
+      voxels.erase(entries[i].key);
     }
     return remove_count;
   }
@@ -551,69 +618,75 @@ SemanticOccupancyLayerCore::Update(const SemanticObservationFrame &observation) 
     impl_->taxonomy = observation.labels.taxonomy;
     impl_->taxonomy_version = observation.labels.taxonomy_version;
   }
+  const bool do_raycast =
+      impl_->config.raycast_free_space && !observation.frame.full_map && !points.empty();
+  VoxelKey origin_key{};
+  if (do_raycast) {
+    // Validate sensor origin quantization before mutating voxel state.
+    origin_key = ToKey(observation.frame.sensor_origin_x_m, observation.frame.sensor_origin_y_m,
+                       observation.frame.sensor_origin_z_m, impl_->config.voxel_size_m);
+  }
   const std::uint64_t sequence = ++impl_->update_sequence;
 
-  std::unordered_set<VoxelKey, VoxelKeyHash> hit_keys;
-  hit_keys.reserve(points.size());
-  for (const auto &point : points) {
-    hit_keys.insert(point.key);
+  if (impl_->voxels.empty() && !points.empty()) {
+    impl_->voxels.reserve(std::min(points.size(), impl_->config.max_voxels));
   }
-  stats.hit_voxels = hit_keys.size();
 
-  if (impl_->config.raycast_free_space && !observation.frame.full_map && !points.empty()) {
+  // Apply hits first so current-frame hit cells carry `sequence` and are skipped
+  // by free-space raycasting without per-frame hash sets.
+  for (const auto &point : points) {
+    auto &cell = impl_->voxels[point.key];
+    if (cell.last_update_sequence != sequence) {
+      cell.last_update_sequence = sequence;
+      cell.log_odds =
+          std::min(impl_->config.max_log_odds, cell.log_odds + impl_->config.hit_log_odds);
+      ++cell.hit_count;
+      ++stats.hit_voxels;
+    }
+    UpdateGeometry(&cell, point);
+    UpdateSemantic(&cell, point.label, impl_->config.unknown_label);
+  }
+
+  if (do_raycast) {
     const std::size_t stride =
         std::max<std::size_t>(1U, (points.size() + impl_->config.max_rays_per_update - 1U) /
                                       impl_->config.max_rays_per_update);
-    std::unordered_set<VoxelKey, VoxelKeyHash> free_keys;
-    free_keys.reserve(std::min(points.size(), impl_->config.max_voxels));
+    std::size_t free_updates = 0U;
     for (std::size_t i = 0U; i < points.size(); i += stride) {
       ++stats.rays_traced;
-      const VoxelKey origin_key =
-          ToKey(observation.frame.sensor_origin_x_m, observation.frame.sensor_origin_y_m,
-                observation.frame.sensor_origin_z_m, impl_->config.voxel_size_m);
       const std::size_t required_steps = IndexDistance(points[i].key.x, origin_key.x) +
                                          IndexDistance(points[i].key.y, origin_key.y) +
                                          IndexDistance(points[i].key.z, origin_key.z) + 3U;
       if (required_steps > impl_->config.max_ray_voxels_per_ray) {
         ++stats.truncated_rays;
       }
+      if (free_updates >= impl_->config.max_voxels) {
+        continue;
+      }
       TraceFreeVoxels(observation.frame.sensor_origin_x_m, observation.frame.sensor_origin_y_m,
-                      observation.frame.sensor_origin_z_m, points[i], impl_->config.voxel_size_m,
-                      impl_->config.max_ray_voxels_per_ray, [&](const VoxelKey &key) {
-                        if (hit_keys.find(key) != hit_keys.end()) {
+                      observation.frame.sensor_origin_z_m, origin_key, points[i],
+                      impl_->config.voxel_size_m, impl_->config.max_ray_voxels_per_ray,
+                      [&](const VoxelKey &key) {
+                        if (free_updates >= impl_->config.max_voxels) {
                           return;
                         }
-                        if (free_keys.size() < impl_->config.max_voxels) {
-                          free_keys.insert(key);
+                        auto [it, inserted] = impl_->voxels.try_emplace(key);
+                        VoxelCell &cell = it->second;
+                        if (!inserted && cell.last_update_sequence == sequence) {
+                          return;
                         }
+                        const float previous_log_odds = cell.log_odds;
+                        cell.log_odds = std::max(impl_->config.min_log_odds,
+                                                 cell.log_odds + impl_->config.miss_log_odds);
+                        ++cell.miss_count;
+                        cell.last_update_sequence = sequence;
+                        if (previous_log_odds > 0.0F && cell.log_odds <= 0.0F) {
+                          ResetGeometry(&cell);
+                        }
+                        ++free_updates;
                       });
     }
-    for (const VoxelKey &key : free_keys) {
-      auto &cell = impl_->voxels[key];
-      const float previous_log_odds = cell.log_odds;
-      cell.log_odds =
-          std::max(impl_->config.min_log_odds, cell.log_odds + impl_->config.miss_log_odds);
-      ++cell.miss_count;
-      cell.last_update_sequence = sequence;
-      if (previous_log_odds > 0.0F && cell.log_odds <= 0.0F) {
-        ResetGeometry(&cell);
-      }
-    }
-    stats.free_voxel_updates = free_keys.size();
-  }
-
-  std::unordered_set<VoxelKey, VoxelKeyHash> evidence_applied;
-  evidence_applied.reserve(hit_keys.size());
-  for (const auto &point : points) {
-    auto &cell = impl_->voxels[point.key];
-    if (evidence_applied.insert(point.key).second) {
-      cell.log_odds =
-          std::min(impl_->config.max_log_odds, cell.log_odds + impl_->config.hit_log_odds);
-      ++cell.hit_count;
-    }
-    cell.last_update_sequence = sequence;
-    UpdateGeometry(&cell, point);
-    UpdateSemantic(&cell, point.label, impl_->config.unknown_label);
+    stats.free_voxel_updates = free_updates;
   }
 
   stats.pruned_voxels = impl_->EnforceLimit();
@@ -823,40 +896,57 @@ SemanticMapChunk SemanticOccupancyLayerCore::QueryRadiusChunk(
     throw std::length_error("semantic occupancy query exceeds configured voxel-check limit");
   }
   const float radius_sq = radius_m * radius_m;
+  const float safe_min_log_odds = SafeMinLogOddsLowerBound(min_occupancy_probability);
+  const float voxel_size_m = impl_->config.voxel_size_m;
   std::vector<std::pair<float, SemanticVoxel>> matches;
   SemanticMapChunk chunk;
 
   {
     std::shared_lock<std::shared_mutex> lock(impl_->mutex);
     chunk.generation = impl_->generation;
-    chunk.voxel_size_m = impl_->config.voxel_size_m;
+    chunk.voxel_size_m = voxel_size_m;
     chunk.frame_id = impl_->frame_id;
     chunk.taxonomy = impl_->taxonomy;
     chunk.taxonomy_version = impl_->taxonomy_version;
     matches.reserve(std::min(impl_->config.max_query_results, impl_->voxels.size()));
     for (std::int64_t x = min_key.x; x <= max_key.x; ++x) {
+      const float dx = (static_cast<float>(static_cast<std::int32_t>(x)) + 0.5F) * voxel_size_m -
+                       center_x_m;
+      const float dx_sq = dx * dx;
+      if (dx_sq > radius_sq) {
+        continue;
+      }
       for (std::int64_t y = min_key.y; y <= max_key.y; ++y) {
+        const float dy =
+            (static_cast<float>(static_cast<std::int32_t>(y)) + 0.5F) * voxel_size_m - center_y_m;
+        const float dxy_sq = dx_sq + dy * dy;
+        if (dxy_sq > radius_sq) {
+          continue;
+        }
         for (std::int64_t z = min_key.z; z <= max_key.z; ++z) {
+          const float dz =
+              (static_cast<float>(static_cast<std::int32_t>(z)) + 0.5F) * voxel_size_m - center_z_m;
+          const float distance_sq = dxy_sq + dz * dz;
+          if (distance_sq > radius_sq) {
+            continue;
+          }
           const VoxelKey key{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y),
                              static_cast<std::int32_t>(z)};
           const auto it = impl_->voxels.find(key);
           if (it == impl_->voxels.end()) {
             continue;
           }
+          if (it->second.log_odds < safe_min_log_odds) {
+            continue;
+          }
           SemanticVoxel voxel = impl_->Export(key, it->second);
           if (voxel.occupancy_probability < min_occupancy_probability) {
             continue;
           }
-          const float dx = voxel.center_x_m - center_x_m;
-          const float dy = voxel.center_y_m - center_y_m;
-          const float dz = voxel.center_z_m - center_z_m;
-          const float distance_sq = dx * dx + dy * dy + dz * dz;
-          if (distance_sq <= radius_sq) {
-            if (matches.size() >= impl_->config.max_query_results) {
-              throw std::length_error("semantic occupancy query exceeds configured result limit");
-            }
-            matches.emplace_back(distance_sq, std::move(voxel));
+          if (matches.size() >= impl_->config.max_query_results) {
+            throw std::length_error("semantic occupancy query exceeds configured result limit");
           }
+          matches.emplace_back(distance_sq, std::move(voxel));
         }
       }
     }
@@ -890,6 +980,7 @@ SemanticMapChunk SemanticOccupancyLayerCore::SnapshotChunk(
       min_occupancy_probability < 0.0F || min_occupancy_probability > 1.0F) {
     throw std::invalid_argument("semantic occupancy snapshot parameters are invalid");
   }
+  const float safe_min_log_odds = SafeMinLogOddsLowerBound(min_occupancy_probability);
   std::vector<SemanticVoxel> voxels;
   SemanticMapChunk chunk;
   {
@@ -901,6 +992,9 @@ SemanticMapChunk SemanticOccupancyLayerCore::SnapshotChunk(
     chunk.taxonomy_version = impl_->taxonomy_version;
     voxels.reserve(impl_->voxels.size());
     for (const auto &item : impl_->voxels) {
+      if (item.second.log_odds < safe_min_log_odds) {
+        continue;
+      }
       SemanticVoxel voxel = impl_->Export(item.first, item.second);
       if (voxel.occupancy_probability >= min_occupancy_probability) {
         voxels.push_back(std::move(voxel));

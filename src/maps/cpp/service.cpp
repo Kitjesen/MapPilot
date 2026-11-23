@@ -104,7 +104,8 @@ double FileUnixSeconds(const std::filesystem::path& path) {
 
 bool HasPlanningArtifact(const MapRecord& record) {
   return std::any_of(record.artifacts.begin(), record.artifacts.end(), [](const auto& artifact) {
-    return artifact.type == ArtifactType::kOccupancy2D ||
+    return artifact.type == ArtifactType::kPointCloud ||
+        artifact.type == ArtifactType::kOccupancy2D ||
         artifact.type == ArtifactType::kOctomap3D ||
         artifact.type == ArtifactType::kEsdf ||
         artifact.type == ArtifactType::kTraversability;
@@ -678,9 +679,35 @@ std::string MapsServiceCore::GetMapPointsJson(
           "map.pcd not found: " + pcd_path.string(),
           "map_pcd_not_found");
     }
-    auto loaded = LoadPcdXyz(pcd_path);
-    if (!loaded.ok) {
-      return FailureJson("get_map_points", loaded.message, "map_pcd_unreadable");
+    const auto preview_path = content_dir / "preview.pcd";
+    PcdSampledResult loaded;
+    std::uint64_t total = 0U;
+    std::uint64_t stride = 1U;
+    bool used_preview = false;
+    if (std::filesystem::is_regular_file(preview_path)) {
+      auto preview = LoadPcdXyzSampled(preview_path, max_points);
+      if (preview.ok) {
+        loaded = std::move(preview);
+        used_preview = true;
+        std::uint64_t source_count = 0U;
+        if (ReadPcdDeclaredPointCount(pcd_path, &source_count) && source_count > 0U) {
+          total = std::max(source_count, loaded.total_points);
+        } else {
+          total = loaded.total_points;
+        }
+        const std::uint64_t emitted = static_cast<std::uint64_t>(loaded.points.size());
+        stride = total <= emitted || emitted == 0U
+            ? 1U
+            : (total + emitted - 1U) / emitted;
+      }
+    }
+    if (!used_preview) {
+      loaded = LoadPcdXyzSampled(pcd_path, max_points);
+      if (!loaded.ok) {
+        return FailureJson("get_map_points", loaded.message, "map_pcd_unreadable");
+      }
+      total = loaded.total_points;
+      stride = loaded.stride;
     }
     if (BuildRunningForMap(map_dir)) {
       return FailureJson(
@@ -698,20 +725,10 @@ std::string MapsServiceCore::GetMapPointsJson(
         built_at_ms = std::to_string(value);
       }
     }
-    const auto total = loaded.points.size();
-    const std::uint64_t limit =
-        max_points == 0U ? static_cast<std::uint64_t>(total) : max_points;
-    const std::uint64_t stride = total <= limit || limit == 0U
-        ? 1U
-        : static_cast<std::uint64_t>((total + static_cast<size_t>(limit) - 1U) / limit);
     std::ostringstream points;
     points << std::setprecision(7) << "[";
     size_t emitted = 0U;
-    for (size_t i = 0U; i < total; i += static_cast<size_t>(std::max<std::uint64_t>(stride, 1U))) {
-      if (limit != 0U && emitted >= limit) {
-        break;
-      }
-      const auto& point = loaded.points[i];
+    for (const auto& point : loaded.points) {
       if (emitted > 0U) {
         points << ",";
       }

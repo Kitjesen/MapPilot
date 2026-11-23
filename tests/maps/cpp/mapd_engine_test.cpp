@@ -805,6 +805,66 @@ void TestCollisionOnlyRuntimeSkipsExtendedLayers() {
   engine.Stop();
 }
 
+void TestDisabledLocalCollisionSkipsOccupancyAndCollisionLayer() {
+  // Control-mode mapd (no extended layers, no local_collision) skips occupancy
+  // updates and inflated collision snapshots while remaining live and ready.
+  {
+    Config config = TestConfig();
+    config.build_extended_layers = false;
+    config.publish_local_collision = false;
+    LiveMapEngine engine(config);
+    engine.Start();
+    assert(engine.Submit(MakeObservation(
+        1U, 1U, 0.0, 0.0, 0.0, {1.0F, 0.0F, 0.0F})).accepted());
+    assert(engine.WaitUntilProcessed(1U, 1U, std::chrono::seconds(2)));
+
+    const auto realtime = engine.GetView(SnapshotDetail::kRealtime);
+    assert(realtime.state.live);
+    assert(!realtime.state.extended_layers_enabled);
+    assert(!realtime.state.local_collision_enabled);
+    assert(!realtime.state.capacity_limited);
+    assert(realtime.state.occupancy_update_timing.samples == 0U);
+    assert(realtime.state.collision_build_timing.samples == 0U);
+    assert(realtime.state.collision_snapshot_builds == 0U);
+    assert(!realtime.snapshot.collision.complete);
+    assert(realtime.snapshot.collision.occupied_bits.empty());
+    assert(realtime.snapshot.live_cloud.point_count == 1U);
+
+    const auto complete = engine.GetView(SnapshotDetail::kComplete);
+    assert(!complete.state.capacity_limited);
+    assert(complete.snapshot.occupancy.empty());
+    assert(complete.snapshot.collision.occupied_bits.empty());
+    engine.Stop();
+  }
+
+  // Mapping-mode mapd (extended layers on, local_collision off) still updates
+  // occupancy for 2D projections and voxel clearing without building the
+  // inflated 3D collision bitmap.
+  {
+    Config config = TestConfig();
+    config.build_extended_layers = true;
+    config.publish_local_collision = false;
+    LiveMapEngine engine(config);
+    engine.Start();
+    assert(engine.Submit(MakeObservation(
+        1U, 1U, 0.0, 0.0, 0.0, {1.0F, 0.0F, 0.0F})).accepted());
+    assert(engine.WaitUntilProcessed(1U, 1U, std::chrono::seconds(2)));
+
+    const auto complete = engine.GetView(SnapshotDetail::kComplete);
+    assert(complete.state.live);
+    assert(complete.state.extended_layers_enabled);
+    assert(!complete.state.local_collision_enabled);
+    assert(!complete.state.capacity_limited);
+    assert(complete.state.occupancy_update_timing.samples == 1U);
+    assert(complete.state.collision_build_timing.samples == 0U);
+    assert(complete.state.collision_snapshot_builds == 0U);
+    assert(complete.snapshot.collision.occupied_bits.empty());
+    assert(!complete.snapshot.occupancy.empty());
+    assert(complete.snapshot.voxel_cloud.point_count == 1U);
+    engine.Stop();
+  }
+}
+
 void TestDefaultOccupancyDoesNotDecayOutsideOfficialRayUpdates() {
   Config config;
   assert(config.occupancy.decay_after_ns == 0);
@@ -1017,7 +1077,8 @@ void TestGeometryBuildDoesNotBlockLiveScansAndRejectsLateEpoch() {
   std::ofstream(directory / "scan_origin.txt") << "lidar_origin_in_patch .25 .25 .25\n";
   std::ofstream(directory / "poses.txt") << "a.pcd 0 0 0 1 0 0 0\n";
   std::string error;
-  std::vector<lingtu::maps::PointXyz> points(100000, {20.25F, .25F, .25F});
+  // Use enough rays so background DDA reconstruction outlasts the 20 ms concurrency probe.
+  std::vector<lingtu::maps::PointXyz> points(400000, {20.25F, .25F, .25F});
   assert(lingtu::maps::WriteBinaryXyzPcd(directory / "patches/a.pcd", points, &error));
   auto config = TestConfig();
   config.occupancy_update_period = std::chrono::milliseconds(5);
@@ -1241,6 +1302,7 @@ int main() {
   TestCollisionSnapshotKeepsNearbyGroundInNearbyCells();
   TestRealtimeAndCompleteSnapshotsAreBuiltOnDemand();
   TestCollisionOnlyRuntimeSkipsExtendedLayers();
+  TestDisabledLocalCollisionSkipsOccupancyAndCollisionLayer();
   TestDefaultOccupancyDoesNotDecayOutsideOfficialRayUpdates();
   TestOccupancyProjectionUsesPhysicalSensorHeight();
   TestOccupancyKeepsDoublePrecisionThroughPoseTransform();

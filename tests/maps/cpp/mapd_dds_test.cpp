@@ -423,7 +423,7 @@ void TestMapdDdsRoundTrip() {
   snapshot.reset_epoch = 4U;
   snapshot.sequence = 9U;
   snapshot.generation = 12U;
-  snapshot.map_sensor.x = 10.0;
+  snapshot.map_sensor.x = 1.0;
   snapshot.live_cloud = OnePointCloud();
   snapshot.voxel_cloud = OnePointCloud();
   snapshot.collision.generation = 7U;
@@ -444,11 +444,24 @@ void TestMapdDdsRoundTrip() {
   snapshot.collision.measured_occupied_bits.assign(500U, 0U);
   snapshot.collision.measured_occupied_bits[3] = 4U;
   snapshot.collision.hit_bounds.push_back({26U, .21, -1.79, -.49, .24, -1.76, -.45});
+  snapshot.collision.hit_bounds.push_back({27U, 6.0, 0.0, -.49, 6.2, .2, -.45});
   snapshot.collision.known_free_bits.assign(500U, 0U);
   snapshot.collision.known_free_bits[4] = 8U;
   snapshot.occupancy = lingtu::maps::layers::makeGrid2D(2, 2, 0.2, 0.0, 0.0, 0.0F);
   snapshot.elevation.minZ = lingtu::maps::layers::makeGrid2D(2, 2, 0.2, 0.0, 0.0, 0.1F);
   snapshot.esdf.distance = lingtu::maps::layers::makeGrid2D(2, 2, 0.2, 0.0, 0.0, 1.0F);
+  snapshot.accumulated_cloud.frame_id = "map";
+  snapshot.accumulated_cloud.stamp_ns = 100000000025LL;
+  snapshot.accumulated_cloud.generation = 5U;
+  snapshot.accumulated_cloud.ix = {1, 2};
+  snapshot.accumulated_cloud.iy = {0, 0};
+  snapshot.accumulated_cloud.iz = {0, 0};
+  snapshot.accumulated_cloud.center_x_m = {1.5F, 2.5F};
+  snapshot.accumulated_cloud.center_y_m = {0.5F, 0.5F};
+  snapshot.accumulated_cloud.center_z_m = {0.5F, 0.5F};
+  snapshot.accumulated_cloud.occupancy_probability = {0.85F, 0.30F};
+  snapshot.accumulated_cloud.hit_count = {2U, 0U};
+  snapshot.accumulated_cloud.miss_count = {0U, 2U};
 
   lingtu_dds_MapRuntimeState state_message{};
   lingtu_dds_MapScene scene_message{};
@@ -519,6 +532,7 @@ void TestMapdDdsRoundTrip() {
   assert(received_scene);
   assert(scene_message.generation == 12U);
   assert(scene_message.live_cloud.cloud.width == 1U);
+  assert(scene_message.accumulated_cloud.cloud.width == 1U);
   assert(scene_message.occupancy.data._length == 4U);
   assert(received_collision);
   assert(collision_message.reset_epoch == 4U);
@@ -678,12 +692,129 @@ void TestScenePayloadLimitFailsClosedAndRecovers() {
   assert(output.scene_oversize_rejections == 1U);
 }
 
+void TestPublishRealtimeCloudsSkipsLocalCollisionWhenDisabled() {
+  const int kDomainId = TestDomain(6);
+  Dds mapd(kDomainId, 100U);
+  const auto participant = Checked(dds_create_participant(kDomainId, nullptr, nullptr));
+  const auto subscriber = Checked(dds_create_subscriber(participant, nullptr, nullptr));
+  const auto collision_reader =
+      CreateReader(participant, subscriber, lingtu::message::kMapsLocalCollision.dds_topic.data(),
+                   &lingtu_dds_MapCollisionLayer_desc);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  State state;
+  state.running = true;
+  state.live = true;
+  state.extended_layers_enabled = false;
+  state.local_collision_enabled = false;
+  state.reset_epoch = 1U;
+  state.sequence = 2U;
+  state.generation = 3U;
+
+  Snapshot snapshot;
+  snapshot.frame_id = "map";
+  snapshot.stamp_ns = 100000000025LL;
+  snapshot.reset_epoch = 1U;
+  snapshot.sequence = 2U;
+  snapshot.generation = 3U;
+  snapshot.collision.complete = true;
+  snapshot.collision.occupied_bits.assign(500U, 1U);
+
+  assert(mapd.PublishRealtimeClouds(state, snapshot));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  const auto output = mapd.GetOutputState();
+  assert(output.live_cloud_write_timing.samples == 1U);
+  assert(output.voxel_cloud_write_timing.samples == 1U);
+  assert(output.collision_write_timing.samples == 0U);
+  assert(output.collision_bitmap_bytes == 0U);
+  assert(output.collision_hit_bounds == 0U);
+  assert(output.collision_payload_native_bytes == 0U);
+  assert(output.unhealthy_writers == 0U);
+
+  lingtu_dds_MapCollisionLayer collision_message{};
+  assert(!TakeOne(collision_reader, &lingtu_dds_MapCollisionLayer_desc, &collision_message));
+  dds_delete(participant);
+}
+
+// Verifies pooled batch take selects newest valid sequence and skips older cloud decodes.
+void TestTakeLatestBatchSkipsSuperseded() {
+  const int kDomainId = TestDomain(7);
+  DdsLimits limits;
+  limits.max_points_per_observation = 100U;
+  limits.max_cloud_bytes = 64U;
+  Dds mapd(kDomainId, limits);
+  const auto participant = Checked(dds_create_participant(kDomainId, nullptr, nullptr));
+  const auto publisher = Checked(dds_create_publisher(participant, nullptr, nullptr));
+  const auto writer =
+      CreateWriter(participant, publisher, lingtu::message::kSlamMapObservation.dds_topic.data(),
+                   &lingtu_dds_MapObservation_desc);
+
+  // Wait for CycloneDDS publication match before writing best-effort samples.
+  const auto match_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  dds_publication_matched_status_t matched{};
+  while (matched.current_count == 0U && std::chrono::steady_clock::now() < match_deadline) {
+    assert(dds_get_publication_matched_status(writer, &matched) >= 0);
+    if (matched.current_count == 0U) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  assert(matched.current_count > 0U);
+
+  // kSlamMapObservation uses KEEP_LAST(2): write 2 valid samples and verify only newest decodes.
+  ObservationMessage obs_old;
+  obs_old.message.reset_epoch = 2U;
+  obs_old.message.observation_sequence = 11U;
+  ObservationMessage obs_new;
+  obs_new.message.reset_epoch = 2U;
+  obs_new.message.observation_sequence = 12U;
+  assert(dds_write(writer, &obs_old.message) >= 0);
+  assert(dds_write(writer, &obs_new.message) >= 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+  auto latest = mapd.TakeLatestObservation();
+  assert(latest.has_value());
+  assert(latest->reset_epoch == 2U);
+  assert(latest->sequence == 12U);
+  auto input_state = mapd.GetInputState();
+  assert(input_state.received_samples == 2U);
+  assert(input_state.decoded_samples == 1U);
+  assert(input_state.rejected_samples == 0U);
+
+  // Malformed newer sample in the same batch must fall back to the valid older sample.
+  ObservationMessage valid_fallback;
+  valid_fallback.message.reset_epoch = 2U;
+  valid_fallback.message.observation_sequence = 14U;
+  ObservationMessage bad_newest;
+  bad_newest.message.reset_epoch = 2U;
+  bad_newest.message.observation_sequence = 15U;
+  bad_newest.data.assign(128U, 0U);
+  bad_newest.message.scan.data._maximum = 128U;
+  bad_newest.message.scan.data._length = 128U;
+  bad_newest.message.scan.data._buffer = bad_newest.data.data();
+  assert(dds_write(writer, &valid_fallback.message) >= 0);
+  assert(dds_write(writer, &bad_newest.message) >= 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+  latest = mapd.TakeLatestObservation();
+  assert(latest.has_value());
+  assert(latest->reset_epoch == 2U);
+  assert(latest->sequence == 14U);
+  input_state = mapd.GetInputState();
+  assert(input_state.received_samples == 4U);
+  assert(input_state.decoded_samples == 2U);
+  assert(input_state.rejected_samples == 1U);
+  dds_delete(participant);
+}
+
 }  // namespace
 
 int main() {
   TestPublicationCursorRetriesFailedGeneration();
   TestObservationResourceLimitsFailClosed();
   TestScenePayloadLimitFailsClosedAndRecovers();
+  TestPublishRealtimeCloudsSkipsLocalCollisionWhenDisabled();
+  TestTakeLatestBatchSkipsSuperseded();
   TestMapdDdsRoundTrip();
   return 0;
 }

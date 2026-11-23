@@ -461,11 +461,27 @@ void TestRejectedReceiptKeepsNativeReason() {
   std::filesystem::remove_all(root);
 }
 
+void TestPersistentModeAllowsSaveMap() {
+  const auto root = TempRoot();
+  MapsServiceCore service(MapsServiceConfig{MapStoreConfig{root}});
+  FakeExchange exchange;
+  SaveCoordinatorConfig config;
+  config.product = "";
+  config.product_session_id = "persistent";
+  SaveCoordinator coordinator(service, exchange, config);
+  const std::string submitted = coordinator.SaveMapJson("save-persistent", "office");
+  assert(JsonObjectBoolAtPath(submitted, {"accepted"}) == true);
+  assert(exchange.published.size() == 1U);
+  assert(exchange.published.front().product_session_id == "persistent");
+  std::filesystem::remove_all(root);
+}
+
 }  // namespace
 
 int main() {
   TestSaveMapRequestsSlamAndConsumesReceipt();
   TestSaveMapRequiresMapProductSession();
+  TestPersistentModeAllowsSaveMap();
   TestPendingSavesKeepTheirOwnFailureReasons();
   TestLegacyTwoStepActionsAreNotPublic();
   TestRetryAcrossMappingSessions();

@@ -46,7 +46,7 @@ std::string MapQueryCore::PingJson() const {
 }
 
 ServiceResult MapQueryCore::ServiceJson(const std::string &request_json) {
-  auto result = DispatchServiceJson(service_, save_coordinator_, request_json);
+  auto result = DispatchServiceJson(service_, save_coordinator_, request_json, activation_handler_);
   return {result.ok, std::move(result.json)};
 }
 

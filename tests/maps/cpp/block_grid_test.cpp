@@ -1,8 +1,12 @@
+#include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "lingtu/maps/layers/block_grid.hpp"
@@ -195,6 +199,119 @@ void TestSaveRejectsArtifactAbovePersistedLimit() {
   std::filesystem::remove_all(root);
 }
 
+// Verifies single-origin DDA matches multi-origin, corner-safe clearing, and ROI snapshot parity.
+void TestSingleOriginDdaAndRoiParity() {
+  BlockGridConfig config = TestConfig();
+  config.cell_size_m = 0.25F;
+  config.block_size = 4;
+  PersistentBlockGrid multi(config);
+  PersistentBlockGrid single(config);
+
+  const float ox = -0.30F;
+  const float oy = 0.40F;
+  const float oz = 0.15F;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const std::vector<float> hits{
+      2.10F, 0.40F, 0.15F,
+      -2.40F, -1.35F, 0.90F,
+      0.85F, 1.95F, -0.60F,
+      5.50F, 2.20F, 0.40F,  // clipped by max_range_m
+      ox, oy, oz,           // zero-length skipped
+      nan, 0.0F, 0.0F,      // non-finite skipped
+  };
+  const std::size_t ray_count = hits.size() / 3U;
+  std::vector<float> origins(hits.size());
+  for (std::size_t i = 0U; i < ray_count; ++i) {
+    origins[i * 3U] = ox;
+    origins[i * 3U + 1U] = oy;
+    origins[i * 3U + 2U] = oz;
+  }
+
+  const auto stats_multi = multi.InsertRays(origins.data(), hits.data(), ray_count, 3.0F);
+  const auto stats_single = single.InsertRays(ox, oy, oz, hits.data(), ray_count, 3.0F);
+  assert(stats_multi.rays == stats_single.rays);
+  assert(stats_multi.free_updates == stats_single.free_updates);
+  assert(stats_multi.hit_updates == stats_single.hit_updates);
+  assert(stats_multi.total_cells == stats_single.total_cells);
+
+  const auto snap_multi = multi.Snapshot();
+  const auto snap_single = single.Snapshot();
+  assert(snap_multi.ix == snap_single.ix);
+  assert(snap_multi.iy == snap_single.iy);
+  assert(snap_multi.iz == snap_single.iz);
+  assert(snap_multi.occupancy_probability == snap_single.occupancy_probability);
+  assert(snap_multi.hit_count == snap_single.hit_count);
+  assert(snap_multi.miss_count == snap_single.miss_count);
+
+  // Corner-safe 45-degree diagonal ray clears (1,1,0) without clearing (1,0,0) or (0,1,0).
+  PersistentBlockGrid corner(TestConfig());
+  corner.InsertHit(1.5F, 0.5F, 0.5F);
+  corner.InsertHit(0.5F, 1.5F, 0.5F);
+  corner.InsertHit(1.5F, 1.5F, 0.5F);
+  const float diag_hit[3] = {2.1F, 2.1F, 0.1F};
+  for (int i = 0; i < 3; ++i) {
+    corner.InsertRays(0.1F, 0.1F, 0.1F, diag_hit, 1U);
+  }
+  assert(!corner.Contains(1.5F, 1.5F, 0.5F));
+  assert(corner.Contains(1.5F, 0.5F, 0.5F));
+  assert(corner.Contains(0.5F, 1.5F, 0.5F));
+
+  // Verify ROI block-cull + nth_element snapshot matches brute-force full snapshot filtering.
+  BlockGridRoi roi;
+  roi.enabled = true;
+  roi.min_x_m = -1.25F;
+  roi.max_x_m = 1.50F;
+  roi.min_y_m = -0.50F;
+  roi.max_y_m = 1.50F;
+  roi.min_z_m = -0.50F;
+  roi.max_z_m = 0.75F;
+  roi.max_cells = 7U;
+  const auto got_roi = single.Snapshot(roi);
+
+  const double cx0 = 0.5 * (roi.min_x_m + roi.max_x_m);
+  const double cy0 = 0.5 * (roi.min_y_m + roi.max_y_m);
+  const double cz0 = 0.5 * (roi.min_z_m + roi.max_z_m);
+  struct RefEntry {
+    double dist2;
+    std::size_t idx;
+  };
+  std::vector<RefEntry> ref;
+  for (std::size_t i = 0U; i < snap_single.Size(); ++i) {
+    const float x = snap_single.center_x_m[i];
+    const float y = snap_single.center_y_m[i];
+    const float z = snap_single.center_z_m[i];
+    if (x < roi.min_x_m || x > roi.max_x_m || y < roi.min_y_m || y > roi.max_y_m ||
+        z < roi.min_z_m || z > roi.max_z_m) {
+      continue;
+    }
+    const double dx = static_cast<double>(x) - cx0;
+    const double dy = static_cast<double>(y) - cy0;
+    const double dz = static_cast<double>(z) - cz0;
+    ref.push_back({dx * dx + dy * dy + dz * dz, i});
+  }
+  std::sort(ref.begin(), ref.end(), [&](const RefEntry &a, const RefEntry &b) {
+    return std::tie(a.dist2, snap_single.ix[a.idx], snap_single.iy[a.idx], snap_single.iz[a.idx]) <
+           std::tie(b.dist2, snap_single.ix[b.idx], snap_single.iy[b.idx], snap_single.iz[b.idx]);
+  });
+  if (ref.size() > roi.max_cells) {
+    ref.resize(roi.max_cells);
+  }
+  std::sort(ref.begin(), ref.end(), [&](const RefEntry &a, const RefEntry &b) {
+    return std::tie(snap_single.ix[a.idx], snap_single.iy[a.idx], snap_single.iz[a.idx]) <
+           std::tie(snap_single.ix[b.idx], snap_single.iy[b.idx], snap_single.iz[b.idx]);
+  });
+  assert(got_roi.Size() == ref.size());
+  for (std::size_t i = 0U; i < ref.size(); ++i) {
+    const std::size_t r = ref[i].idx;
+    assert(got_roi.ix[i] == snap_single.ix[r]);
+    assert(got_roi.iy[i] == snap_single.iy[r]);
+    assert(got_roi.iz[i] == snap_single.iz[r]);
+    assert(got_roi.occupancy_probability[i] == snap_single.occupancy_probability[r]);
+    assert(got_roi.hit_count[i] == snap_single.hit_count[r]);
+    assert(got_roi.miss_count[i] == snap_single.miss_count[r]);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -205,5 +322,6 @@ int main() {
   TestRayCapacityRejectionIsAtomic();
   TestRayMissesClearPreviouslyOccupiedCell();
   TestSaveRejectsArtifactAbovePersistedLimit();
+  TestSingleOriginDdaAndRoiParity();
   return 0;
 }

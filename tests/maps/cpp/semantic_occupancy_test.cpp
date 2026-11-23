@@ -418,6 +418,164 @@ void TestTruncatedRayIsReturnedToCaller() {
   assert(stats.free_voxel_updates == 2U);
 }
 
+// Reproduces near-diagonal rays ending near a voxel corner (including the
+// (0.1, 0.1, 0.1) -> (6.000002, 5.999998, 0.1) case at voxel_size = 0.2) to
+// verify DDA never steps past the target voxel and clears behind an obstacle.
+void TestNearDiagonalRayStopsAtTarget() {
+  SemanticOccupancyConfig config;
+  config.voxel_size_m = 0.2F;
+  config.max_range_m = 0.0F;
+  config.raycast_free_space = true;
+  config.max_ray_voxels_per_ray = 1024U;
+
+  // Positive near-diagonal ray with obstacles seeded directly behind target (30, 29, 0).
+  {
+    SemanticOccupancyLayerCore layer(config);
+    auto behind_wall = MakeObservation(
+        {6.1F, 6.1F, 0.1F, 6.3F, 6.3F, 0.1F}, {}, 0.1F, 0.1F, 0.1F, 1U);
+    behind_wall.observation.frame.full_map = true;
+    behind_wall.observation.frame.incremental = false;
+    layer.Update(behind_wall.observation);
+
+    auto ray = MakeObservation({6.000002F, 5.999998F, 0.1F}, {}, 0.1F, 0.1F, 0.1F, 2U);
+    layer.Update(ray.observation);
+
+    const auto target = layer.Lookup(6.1F, 5.9F, 0.1F);
+    assert(target.has_value());
+    assert(target->index_x == 30 && target->index_y == 29 && target->index_z == 0);
+    assert(target->occupied);
+    assert(target->hit_count == 1U);
+    assert(target->miss_count == 0U);
+
+    const auto before_target = layer.Lookup(5.9F, 5.9F, 0.1F);
+    assert(before_target.has_value());
+    assert(before_target->miss_count == 1U);
+    assert(!before_target->occupied);
+
+    const auto behind_corner = layer.Lookup(6.1F, 6.1F, 0.1F);
+    const auto behind_far = layer.Lookup(6.3F, 6.3F, 0.1F);
+    assert(behind_corner.has_value() && behind_corner->occupied && behind_corner->miss_count == 0U);
+    assert(behind_far.has_value() && behind_far->occupied && behind_far->miss_count == 0U);
+
+    const auto snapshot = layer.SnapshotChunk(0U, 2048U, 0.0F);
+    assert(snapshot.data != nullptr);
+    for (std::size_t i = 0U; i < snapshot.Size(); ++i) {
+      const std::int32_t ix = snapshot.data->index_x[i];
+      const std::int32_t iy = snapshot.data->index_y[i];
+      const std::int32_t iz = snapshot.data->index_z[i];
+      if (snapshot.data->miss_count[i] > 0U) {
+        assert(ix >= 0 && ix <= 30);
+        assert(iy >= 0 && iy <= 29);
+        assert(iz == 0);
+        assert(!(ix == 30 && iy == 29));
+      }
+    }
+  }
+
+  // Negative near-diagonal ray from (-1, -1, 0) to target (-31, -30, 0).
+  {
+    SemanticOccupancyLayerCore layer(config);
+    auto ray = MakeObservation({-6.000002F, -5.999998F, 0.1F}, {}, -0.1F, -0.1F, 0.1F, 1U);
+    layer.Update(ray.observation);
+
+    const auto target = layer.Lookup(-6.1F, -5.9F, 0.1F);
+    assert(target.has_value());
+    assert(target->index_x == -31 && target->index_y == -30 && target->index_z == 0);
+    assert(target->occupied && target->miss_count == 0U);
+
+    const auto before_target = layer.Lookup(-5.9F, -5.9F, 0.1F);
+    assert(before_target.has_value() && before_target->miss_count == 1U);
+
+    const auto snapshot = layer.SnapshotChunk(0U, 2048U, 0.0F);
+    assert(snapshot.data != nullptr);
+    for (std::size_t i = 0U; i < snapshot.Size(); ++i) {
+      const std::int32_t ix = snapshot.data->index_x[i];
+      const std::int32_t iy = snapshot.data->index_y[i];
+      assert(ix >= -31 && ix <= -1);
+      assert(iy >= -30 && iy <= -1);
+      assert(snapshot.data->index_z[i] == 0);
+    }
+  }
+
+  // Exact 45-degree diagonal steps corner-to-corner without clearing off-diagonal voxels.
+  {
+    SemanticOccupancyConfig diag_config = config;
+    diag_config.voxel_size_m = 0.25F;
+    SemanticOccupancyLayerCore layer(diag_config);
+    auto ray = MakeObservation({2.625F, 2.625F, 0.125F}, {}, 0.125F, 0.125F, 0.125F, 1U);
+    const auto stats = layer.Update(ray.observation);
+    assert(stats.free_voxel_updates == 10U);
+    assert(stats.total_voxels == 11U);
+    assert(!layer.Lookup(0.375F, 0.125F, 0.125F).has_value());
+    assert(!layer.Lookup(0.125F, 0.375F, 0.125F).has_value());
+    assert(!layer.Lookup(2.875F, 2.875F, 0.125F).has_value());
+  }
+}
+
+// Verifies hits win over free rays in the same frame, EnforceLimit keeps the exact
+// priority order (occupied -> recency -> strength -> key), and QueryRadiusChunk
+// filters by exact radius and probability thresholds.
+void TestHitPriorityEvictionAndRadiusFilter() {
+  // Same-frame hit along a longer ray must not receive a miss update.
+  {
+    SemanticOccupancyConfig config;
+    config.voxel_size_m = 1.0F;
+    config.max_range_m = 0.0F;
+    config.raycast_free_space = true;
+    SemanticOccupancyLayerCore layer(config);
+    auto obs = MakeObservation(
+        {2.2F, 0.1F, 0.1F, 4.2F, 0.1F, 0.1F, 2.3F, 0.2F, 0.1F}, {3U, 5U, 3U}, 0.1F, 0.1F, 0.1F, 1U);
+    const auto stats = layer.Update(obs.observation);
+    assert(stats.hit_voxels == 2U);
+    assert(stats.free_voxel_updates == 3U);  // (0,0,0), (1,0,0), (3,0,0); (2,0,0) was hit.
+    const auto mid_hit = layer.Lookup(2.2F, 0.1F, 0.1F);
+    assert(mid_hit.has_value() && mid_hit->hit_count == 1U && mid_hit->miss_count == 0U &&
+           mid_hit->point_count == 2U);
+    const auto gap_free = layer.Lookup(3.2F, 0.1F, 0.1F);
+    assert(gap_free.has_value() && gap_free->miss_count == 1U && !gap_free->occupied);
+
+    // QueryRadiusChunk must filter free voxels when min_occupancy_probability = 0.5 and
+    // include exact boundary voxels at distance == radius.
+    const auto occ_only = layer.QueryRadiusChunk(2.5F, 0.5F, 0.5F, 2.0F, 0.50F);
+    assert(occ_only.Size() == 2U);  // (2,0,0) at dist 0 and (4,0,0) at dist 2.0 exactly.
+    const auto all_in_radius = layer.QueryRadiusChunk(2.5F, 0.5F, 0.5F, 1.0F, 0.0F);
+    assert(all_in_radius.Size() == 3U);  // (1,0,0), (2,0,0), (3,0,0).
+  }
+
+  // EnforceLimit retains occupied over free, then most recent, then highest |log_odds|, then min key.
+  {
+    SemanticOccupancyConfig config;
+    config.voxel_size_m = 1.0F;
+    config.max_range_m = 0.0F;
+    config.raycast_free_space = true;
+    config.max_voxels = 3U;
+    SemanticOccupancyLayerCore layer(config);
+
+    // Frame 1: hit (1,0,0) -> occupied seq=1, free (0,0,0) seq=1.
+    auto f1 = MakeObservation({1.1F, 0.1F, 0.1F}, {}, 0.1F, 0.1F, 0.1F, 1U);
+    layer.Update(f1.observation);
+    // Frame 2: hit (2,0,0) and (3,0,0) with no raycast clearing (1,0,0) by starting from (2,1,0).
+    auto f2 = MakeObservation({2.1F, 0.1F, 0.1F, 3.1F, 0.1F, 0.1F}, {}, 2.1F, 2.1F, 0.1F, 2U);
+    const auto stats = layer.Update(f2.observation);
+    assert(layer.VoxelCount() == 3U);
+    assert(stats.pruned_voxels >= 1U);
+    // All 3 occupied voxels must survive over any free voxel.
+    assert(layer.Lookup(1.1F, 0.1F, 0.1F).has_value());
+    assert(layer.Lookup(2.1F, 0.1F, 0.1F).has_value());
+    assert(layer.Lookup(3.1F, 0.1F, 0.1F).has_value());
+
+    // Frame 3: tie-break among equal-recency occupied voxels by lexicographic key (x < y < z).
+    auto f3 = MakeObservation({5.1F, 0.1F, 0.1F, 4.1F, 0.1F, 0.1F, 6.1F, 0.1F, 0.1F, 7.1F, 0.1F, 0.1F},
+                              {}, 5.1F, 5.1F, 0.1F, 3U);
+    layer.Update(f3.observation);
+    assert(layer.VoxelCount() == 3U);
+    assert(layer.Lookup(4.1F, 0.1F, 0.1F).has_value());
+    assert(layer.Lookup(5.1F, 0.1F, 0.1F).has_value());
+    assert(layer.Lookup(6.1F, 0.1F, 0.1F).has_value());
+    assert(!layer.Lookup(7.1F, 0.1F, 0.1F).has_value());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -434,5 +592,7 @@ int main() {
   TestSemanticMetadataMustMatch();
   TestLargeCoordinatesFailClosed();
   TestTruncatedRayIsReturnedToCaller();
+  TestNearDiagonalRayStopsAtTarget();
+  TestHitPriorityEvictionAndRadiusFilter();
   return 0;
 }

@@ -296,7 +296,18 @@ OctomapBuildOptions OctomapOptions(const Fields &fields) {
 }
 
 std::string Invoke(MapsServiceCore &service, mapd::SaveCoordinator *save_coordinator,
+                   const ActivationHandler &activation_handler,
                    const std::string &action, const Fields &f) {
+  if (action == "activate_map") {
+    if (!activation_handler) {
+      throw std::runtime_error("map activation handler is unavailable");
+    }
+    return activation_handler(
+        f.String("operation"),
+        f.StringOr("map_id", ""),
+        f.StringOr("caller", "mode-controller"),
+        f.StringOr("reason", "product switch map activation"));
+  }
   if (action == "list_maps")
     return service.ListMapsJson();
   if (action == "get_map_types")
@@ -485,7 +496,8 @@ std::string Invoke(MapsServiceCore &service, mapd::SaveCoordinator *save_coordin
 
 DispatchResult DispatchServiceJson(MapsServiceCore &service,
                                    mapd::SaveCoordinator *save_coordinator,
-                                   const std::string &request_json) {
+                                   const std::string &request_json,
+                                   const ActivationHandler &activation_handler) {
   if (!IsValidJsonObject(request_json)) {
     return {false, Failure("service", "invalid_request", "request JSON must be an object")};
   }
@@ -497,7 +509,7 @@ DispatchResult DispatchServiceJson(MapsServiceCore &service,
   }
   const std::string &action = *action_value;
   try {
-    std::string result = Invoke(service, save_coordinator, action, fields);
+    std::string result = Invoke(service, save_coordinator, activation_handler, action, fields);
     bool ok = true;
     if (JsonObjectHasPath(result, {"success"})) {
       ok = JsonObjectBoolAtPath(result, {"success"}) == true;

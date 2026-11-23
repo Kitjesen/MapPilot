@@ -117,6 +117,7 @@ void PrintUsage() {
   std::cout << "lingtu-mapctl build MAP_ID [options]\n"
             << "lingtu-mapctl prepare MAP_ID [options]\n"
             << "lingtu-mapctl stage MAP_ID [options]\n"
+            << "lingtu-mapctl clear [options]\n"
             << "lingtu-mapctl verify ACTIVATION_TOKEN [options]\n"
             << "lingtu-mapctl restore ACTIVATION_TOKEN [options]\n"
             << "  --domain-id N       CycloneDDS domain id\n"
@@ -188,28 +189,37 @@ Options ParseOptions(int argc, char **argv) {
     PrintUsage();
     std::exit(0);
   }
-  if (argc < 3) {
+  if (argc < 2) {
     throw std::invalid_argument("operation and operand are required");
   }
   Options options;
   const std::string operation = argv[1];
-  if (operation == "prepare") {
-    options.operation = ActivationOperation::kStage;
-    options.prepare_only = true;
-  } else if (operation == "stage") {
-    options.operation = ActivationOperation::kStage;
-  } else if (operation == "restore") {
-    options.operation = ActivationOperation::kRestore;
-  } else if (operation == "verify") {
-    options.operation = ActivationOperation::kVerify;
+  int flag_index = 3;
+  if (operation == "clear") {
+    options.operation = ActivationOperation::kClear;
+    flag_index = 2;
   } else {
-    throw std::invalid_argument("operation must be prepare, stage, restore, or verify");
+    if (argc < 3) {
+      throw std::invalid_argument("operation and operand are required");
+    }
+    if (operation == "prepare") {
+      options.operation = ActivationOperation::kStage;
+      options.prepare_only = true;
+    } else if (operation == "stage") {
+      options.operation = ActivationOperation::kStage;
+    } else if (operation == "restore") {
+      options.operation = ActivationOperation::kRestore;
+    } else if (operation == "verify") {
+      options.operation = ActivationOperation::kVerify;
+    } else {
+      throw std::invalid_argument("operation must be prepare, stage, restore, verify, or clear");
+    }
+    options.operand = argv[2];
   }
-  options.operand = argv[2];
   options.domain_id = ParseInt(EnvOr("LINGTU_DDS_DOMAIN_ID", "0"), "LINGTU_DDS_DOMAIN_ID");
   options.map_root = ResolveMapRoot();
   options.request_id = MakeRequestId();
-  for (int index = 3; index < argc; ++index) {
+  for (int index = flag_index; index < argc; ++index) {
     const std::string argument = argv[index];
     const auto next = [&]() -> std::string {
       if (++index >= argc) {
@@ -252,6 +262,8 @@ const char *CliOperationName(ActivationOperation operation) noexcept {
       return "restore";
     case ActivationOperation::kVerify:
       return "verify";
+    case ActivationOperation::kClear:
+      return "clear";
   }
   return "unknown";
 }
@@ -264,6 +276,8 @@ lingtu_dds_MapActivationOperation EncodeOperation(ActivationOperation operation)
       return lingtu_dds_MAP_ACTIVATION_RESTORE;
     case ActivationOperation::kVerify:
       return lingtu_dds_MAP_ACTIVATION_VERIFY;
+    case ActivationOperation::kClear:
+      return lingtu_dds_MAP_ACTIVATION_CLEAR;
   }
   return lingtu_dds_MAP_ACTIVATION_VERIFY;
 }
@@ -276,6 +290,8 @@ ActivationOperation DecodeOperation(lingtu_dds_MapActivationOperation value) {
       return ActivationOperation::kRestore;
     case lingtu_dds_MAP_ACTIVATION_VERIFY:
       return ActivationOperation::kVerify;
+    case lingtu_dds_MAP_ACTIVATION_CLEAR:
+      return ActivationOperation::kClear;
   }
   throw std::runtime_error("mapd returned an invalid activation operation");
 }
@@ -369,12 +385,21 @@ ActivationResult CallMapd(int domain_id, const ActivationRequest &request,
   message.reason = const_cast<char *>(request.reason.c_str());
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto discovery_deadline =
+      std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(300));
+  while (std::chrono::steady_clock::now() < discovery_deadline) {
+    if (dds_get_matched_subscriptions(writer, nullptr, 0) > 0 &&
+        dds_get_matched_publications(reader, nullptr, 0) > 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
   auto next_write = std::chrono::steady_clock::now();
   while (std::chrono::steady_clock::now() < deadline) {
     const auto now = std::chrono::steady_clock::now();
     if (now >= next_write) {
       Checked(dds_write(writer, &message), "dds_write(request)");
-      next_write = now + std::chrono::milliseconds(500);
+      next_write = now + std::chrono::milliseconds(100);
     }
     void *sample = dds_alloc(sizeof(lingtu_dds_MapActivationAck));
     std::memset(sample, 0, sizeof(lingtu_dds_MapActivationAck));
@@ -408,7 +433,7 @@ ActivationResult CallMapd(int domain_id, const ActivationRequest &request,
       }
     }
     dds_sample_free(sample, &lingtu_dds_MapActivationAck_desc, DDS_FREE_ALL);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   throw std::runtime_error("map_activation_timeout");
 }
@@ -430,41 +455,9 @@ int RunBuild(int argc, char **argv) {
   }
 }
 
-void PrintIdentityJson(const MapIdentity &identity) {
-  std::cout << "{\"present\":" << (identity.present ? "true" : "false") << ",\"map_id\":\""
-            << JsonEscape(identity.map_id) << "\",\"content_epoch\":"
-            << identity.content_epoch << ",\"frame_id\":\""
-            << JsonEscape(identity.frame_id) << "\",\"artifacts\":[";
-  for (std::size_t index = 0U; index < identity.artifacts.size(); ++index) {
-    if (index > 0U)
-      std::cout << ',';
-    const auto &artifact = identity.artifacts[index];
-    std::cout << "{\"type\":\"" << JsonEscape(artifact.type) << "\",\"uri\":\""
-              << JsonEscape(artifact.uri) << "\"}";
-  }
-  std::cout << "]}";
-}
-
 void PrintResult(const ActivationResult &result, const std::string &operation_name = {}) {
-  const std::string activation_token =
-      result.operation == ActivationOperation::kStage && result.accepted
-          ? EncodeActivationToken(result.target, result.previous)
-          : std::string{};
-  std::cout << "{\"schema_version\":\"lingtu.map_activation.v2\""
-            << ",\"request_id\":\"" << JsonEscape(result.request_id) << "\",\"operation\":\""
-            << (operation_name.empty() ? CliOperationName(result.operation)
-                                       : operation_name)
-            << "\",\"accepted\":" << (result.accepted ? "true" : "false") << ",\"message\":\""
-            << JsonEscape(result.message)
-            << "\",\"changed\":" << (result.changed ? "true" : "false")
-            << ",\"producer_boot_id\":\"" << JsonEscape(result.producer_boot_id)
-            << "\",\"activation_token\":\"" << JsonEscape(activation_token) << "\",\"target\":";
-  PrintIdentityJson(result.target);
-  std::cout << ",\"previous\":";
-  PrintIdentityJson(result.previous);
-  std::cout << ",\"active\":";
-  PrintIdentityJson(result.active);
-  std::cout << "}\n";
+  std::cout << lingtu::maps::mapd::FormatActivationResultJson(result, operation_name, true)
+            << '\n';
 }
 
 void PrintError(const std::string &request_id, ActivationOperation operation,
@@ -496,6 +489,8 @@ int main(int argc, char **argv) {
     ActivationRequest request;
     if (options.operation == ActivationOperation::kStage) {
       request = identities.PrepareStage(options.operand);
+    } else if (options.operation == ActivationOperation::kClear) {
+      request = identities.PrepareClear();
     } else {
       auto decoded = DecodeActivationToken(options.operand);
       request.target = std::move(decoded.first);

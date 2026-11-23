@@ -605,9 +605,14 @@ int main() {
     std::ifstream file(metadata_file);
     return std::string((std::istreambuf_iterator<char>(file)), {});
   }();
+  lingtu::maps::ArtifactValidationOptions octomap_required;
+  octomap_required.require_octomap = true;
+  octomap_required.read_contents = true;
+  octomap_required.require_occupancy = false;
+  octomap_required.expected_frame_id = "map";
   const auto blocked_with = [&](const std::string& metadata, const std::string& reason) {
     WriteText(metadata_file, metadata);
-    const auto check = store.CheckMapActivation("building_1f");
+    const auto check = store.ValidateArtifacts("building_1f", octomap_required);
     assert(!check.ok);
     bool found = false;
     for (const auto& blocker : check.blockers) found |= blocker.find(reason) != std::string::npos;
@@ -658,16 +663,22 @@ int main() {
   octomap::OcTree binary_tree(0.1);
   binary_tree.updateNode(octomap::point3d(0.0F, 0.0F, 0.5F), true);
   assert(binary_tree.writeBinary((root / "building_1f" / "octomap.ot").string()));
-  assert(!store.CheckMapActivation("building_1f").ok);
+  // Direct-PCD activation succeeds with map.pcd alone; strict OctoMap validation still rejects binary/empty trees.
+  assert(store.CheckMapActivation("building_1f").ok);
+  assert(!store.ValidateArtifacts("building_1f", octomap_required).ok);
   // Binary trees remain valid for offline readers, including a .bt-only map.
   assert(store.ValidateArtifacts("building_1f", validation_options).ok);
   std::filesystem::rename(root / "building_1f" / "octomap.ot",
                           root / "building_1f" / "octomap.bt");
-  assert(!store.CheckMapActivation("building_1f").ok);
+  assert(store.CheckMapActivation("building_1f").ok);
+  assert(!store.ValidateArtifacts("building_1f", octomap_required).ok);
   std::filesystem::remove(root / "building_1f" / "octomap.bt");
+  // Removing octomap artifacts altogether still allows PCD-only map activation.
+  assert(store.CheckMapActivation("building_1f").ok);
   octomap::OcTree empty_tree(0.1);
   assert(empty_tree.write((root / "building_1f" / "octomap.ot").string()));
-  assert(!store.CheckMapActivation("building_1f").ok);
+  assert(store.CheckMapActivation("building_1f").ok);
+  assert(!store.ValidateArtifacts("building_1f", octomap_required).ok);
   WriteValidPlanningArtifacts(root / "building_1f");
 #endif
 
@@ -684,14 +695,25 @@ int main() {
   assert(!bad_pcd_activation.ok);
   assert(!bad_pcd_activation.map_pcd.format_ok);
   assert(!store.SetActiveMap("building_1f", true).ok);
+  {
+    std::ofstream truncated(root / "building_1f" / "map.pcd", std::ios::binary | std::ios::trunc);
+    truncated << "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
+                 "WIDTH 10\nHEIGHT 1\nPOINTS 10\nDATA binary\n";
+    const float one_point[3] = {1.0F, 2.0F, 3.0F};
+    truncated.write(reinterpret_cast<const char*>(one_point), sizeof(one_point));
+  }
+  const auto truncated_pcd_activation = store.CheckMapActivation("building_1f");
+  assert(!truncated_pcd_activation.ok);
+  assert(!truncated_pcd_activation.map_pcd.format_ok);
+  assert(!store.SetActiveMap("building_1f", true).ok);
   WriteValidPlanningArtifacts(root / "building_1f");
   WriteValidOccupancyMetadata(root / "building_1f" / "metadata.json");
 
   WriteText(root / "building_1f" / "octomap.ot", "not an octomap\n");
   const auto bad_octomap_activation = store.CheckMapActivation("building_1f");
-  assert(!bad_octomap_activation.ok);
+  assert(bad_octomap_activation.ok);
   assert(!bad_octomap_activation.octomap.format_ok);
-  assert(!store.SetActiveMap("building_1f", true).ok);
+  assert(!store.ValidateArtifacts("building_1f", octomap_required).ok);
   WriteValidPlanningArtifacts(root / "building_1f");
   WriteValidOccupancyMetadata(root / "building_1f" / "metadata.json");
   auto ready = store.GetMapRecord("building_1f");

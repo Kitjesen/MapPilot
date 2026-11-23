@@ -119,8 +119,11 @@ Snapshot::CollisionLayer BuildCollisionLayer(
 LiveMapEngine::LiveMapEngine(Config config)
     : config_(std::move(config)),
       voxel_(config_.voxel),
-      occupancy_(config_.occupancy),
       accumulated_(config_.accumulated) {
+  layers::RollingOccupancyGrid::ValidateConfig(config_.occupancy);
+  if (config_.build_extended_layers || config_.publish_local_collision) {
+    occupancy_.emplace(config_.occupancy);
+  }
   if (config_.max_points_per_observation == 0U ||
       !IsFinite(config_.min_range_m) || !IsFinite(config_.max_range_m) ||
       config_.min_range_m < 0.0F ||
@@ -379,8 +382,10 @@ void LiveMapEngine::InstallGeometry(GeometryBuild result) {
   accumulated_total_cells_ = accumulated_.CellCount();
   voxel_.Reset();
   voxel_total_cells_ = 0U;
-  occupancy_.Reset(source.frame_id, snapshot_.map_sensor.x, snapshot_.map_sensor.y,
-                   snapshot_.map_sensor.z, snapshot_.stamp_ns);
+  if (occupancy_.has_value()) {
+    occupancy_->Reset(source.frame_id, snapshot_.map_sensor.x, snapshot_.map_sensor.y,
+                      snapshot_.map_sensor.z, snapshot_.stamp_ns);
+  }
   fresh_scan_cutoff_ = std::max({source.captured_sequence, highest_sequence_, processed_sequence_});
   processed_sequence_ = fresh_scan_cutoff_;
   applied_graph_revision_ = source.graph_revision;
@@ -409,11 +414,15 @@ LiveMapEngine::GeometryBuild
 LiveMapEngine::ReplayGeometrySuffix(GeometryBuild result, std::vector<GeometrySuffix> suffix) {
   try {
     for (const auto &scan : suffix) {
-      for (std::size_t i = 0; i + 2 < scan.cloud->interleaved.size(); i += 3) {
-        result.grid.InsertRay(scan.origin_x, scan.origin_y, scan.origin_z,
-                              scan.cloud->interleaved[i], scan.cloud->interleaved[i + 1],
-                              scan.cloud->interleaved[i + 2]);
-        if (result.grid.LastStats().capacity_rejections != 0U)
+      const std::size_t point_count = scan.cloud->interleaved.size() / 3U;
+      if (point_count > 0U) {
+        const auto stats = result.grid.InsertRays(
+            static_cast<float>(scan.origin_x),
+            static_cast<float>(scan.origin_y),
+            static_cast<float>(scan.origin_z),
+            scan.cloud->interleaved.data(),
+            point_count);
+        if (stats.capacity_rejections != 0U)
           throw std::runtime_error("live geometry suffix exceeds map capacity");
       }
       result.grid.SetStampNs(scan.stamp_ns);
@@ -485,6 +494,7 @@ State LiveMapEngine::BuildStateLocked(std::int64_t now_ns, const QueueState& que
               config_.stale_after)
               .count();
   state.extended_layers_enabled = config_.build_extended_layers;
+  state.local_collision_enabled = config_.publish_local_collision;
   state.reset_epoch = processed_epoch_;
   state.sequence = processed_sequence_;
   state.generation = generation_;
@@ -517,7 +527,8 @@ State LiveMapEngine::BuildStateLocked(std::int64_t now_ns, const QueueState& que
   state.accumulated_capacity_rejections =
       accumulated_capacity_rejections_;
   state.capacity_limited = capacity_limited_ ||
-      (realtime_current && !snapshot_.collision.complete);
+      (config_.publish_local_collision && realtime_current &&
+       !snapshot_.collision.complete);
   state.pose_quality = pose_quality_;
   state.pose_state = pose_state_;
   state.pose_reason = pose_reason_;
@@ -927,10 +938,12 @@ void LiveMapEngine::Process(Observation observation) {
       observation.sensor_origin_z_m +
       config_.column_carving_max_height_from_sensor_m;
   frame.incremental = true;
-  const std::int64_t update_started_ns = SteadyTimeNs();
-  occupancy_.Update(frame);
-  occupancy_update_timing_.Observe((SteadyTimeNs() - update_started_ns) * 1e-6,
-                                   observation.sequence, generation_ + 1U);
+  if (occupancy_.has_value()) {
+    const std::int64_t update_started_ns = SteadyTimeNs();
+    occupancy_->Update(frame);
+    occupancy_update_timing_.Observe((SteadyTimeNs() - update_started_ns) * 1e-6,
+                                     observation.sequence, generation_ + 1U);
+  }
 
   bool observation_capacity_limited = false;
   if (config_.build_extended_layers) {
@@ -946,7 +959,7 @@ void LiveMapEngine::Process(Observation observation) {
     window.max_z_m = static_cast<float>(observation.map_sensor.z) +
                     config_.voxel_snapshot_max_z_from_sensor_m;
     // Use actual ray-cleared space, never an entire observed XY column.
-    voxel_.ClearObservedFree(occupancy_);
+    voxel_.ClearObservedFree(*occupancy_);
     voxel_.Update(frame, window);
     const auto voxel_stats = voxel_.LastStats();
     voxel_total_cells_ = voxel_.VoxelCount();
@@ -958,14 +971,10 @@ void LiveMapEngine::Process(Observation observation) {
     accumulated_.SetStampNs(observation.stamp_ns);
   }
   if (config_.build_extended_layers && transformed.cloud.point_count > 0U) {
-    std::vector<float> origins(transformed.cloud.point_count * 3U);
-    for (std::size_t point = 0U; point < transformed.cloud.point_count; ++point) {
-      origins[point * 3U] = observation.sensor_origin_x_m;
-      origins[point * 3U + 1U] = observation.sensor_origin_y_m;
-      origins[point * 3U + 2U] = observation.sensor_origin_z_m;
-    }
     const auto accumulated_stats = accumulated_.InsertRays(
-        origins.data(),
+        static_cast<float>(observation.sensor_origin_x_m),
+        static_cast<float>(observation.sensor_origin_y_m),
+        static_cast<float>(observation.sensor_origin_z_m),
         transformed.cloud.interleaved.data(),
         transformed.cloud.point_count,
         config_.max_range_m);
@@ -1027,7 +1036,8 @@ void LiveMapEngine::Decay(std::int64_t now_ns) {
     voxel_.Decay();
     voxel_total_cells_ = voxel_.VoxelCount();
   }
-  const std::size_t occupancy_changed = occupancy_.Decay(now_ns);
+  const std::size_t occupancy_changed =
+      occupancy_.has_value() ? occupancy_->Decay(now_ns) : 0U;
   const std::uint64_t accumulated_generation = accumulated_.Generation();
   if (config_.build_extended_layers && config_.accumulated_decay_factor < 1.0F) {
     static_cast<void>(
@@ -1055,12 +1065,14 @@ void LiveMapEngine::ResetForEpoch(const Observation& observation) {
     failed_geometry_revision_=0U;
   }
   voxel_.Reset();
-  occupancy_.Reset(
-      observation.map_frame,
-      observation.sensor_origin_x_m,
-      observation.sensor_origin_y_m,
-      observation.sensor_origin_z_m,
-      observation.stamp_ns);
+  if (occupancy_.has_value()) {
+    occupancy_->Reset(
+        observation.map_frame,
+        observation.sensor_origin_x_m,
+        observation.sensor_origin_y_m,
+        observation.sensor_origin_z_m,
+        observation.stamp_ns);
+  }
   accumulated_.Reset();
   accumulated_.SetFrame(observation.map_frame);
   accumulated_.SetStampNs(observation.stamp_ns);
@@ -1111,13 +1123,17 @@ void LiveMapEngine::BuildRealtimeSnapshotLocked() const {
     snapshot_.voxel_cloud = {};
     voxel_snapshot_omitted_cells_ = 0U;
   }
-  if (!snapshot_.collision.complete ||
-      snapshot_.collision.generation != occupancy_.Generation()) {
-    const std::int64_t started_ns = SteadyTimeNs();
-    snapshot_.collision = BuildCollisionLayer(occupancy_.InflatedSnapshot());
-    collision_build_timing_.Observe((SteadyTimeNs() - started_ns) * 1e-6,
-                                    processed_sequence_, generation_);
-    ++collision_snapshot_builds_;
+  if (config_.publish_local_collision) {
+    if (!snapshot_.collision.complete ||
+        snapshot_.collision.generation != occupancy_->Generation()) {
+      const std::int64_t started_ns = SteadyTimeNs();
+      snapshot_.collision = BuildCollisionLayer(occupancy_->InflatedSnapshot());
+      collision_build_timing_.Observe((SteadyTimeNs() - started_ns) * 1e-6,
+                                      processed_sequence_, generation_);
+      ++collision_snapshot_builds_;
+    }
+  } else {
+    snapshot_.collision = {};
   }
   realtime_snapshot_generation_ = generation_;
   ++realtime_snapshot_builds_;
@@ -1141,7 +1157,6 @@ void LiveMapEngine::EnsureCompleteSnapshotLocked() const {
     ++complete_snapshot_builds_;
     return;
   }
-  const auto occupancy_snapshot = occupancy_.Snapshot();
   if (realtime_snapshot_generation_ != generation_) {
     BuildRealtimeSnapshotLocked();
   }
@@ -1168,10 +1183,9 @@ void LiveMapEngine::EnsureCompleteSnapshotLocked() const {
   accumulated_roi.max_cells =
       config_.max_accumulated_snapshot_cells;
   snapshot_.accumulated_cloud = accumulated_.Snapshot(accumulated_roi);
-  snapshot_.occupancy = ProjectOccupancy(
-      occupancy_snapshot,
-      snapshot_.sensor_origin_z_m,
-      config_);
+  snapshot_.occupancy = occupancy_->Project2D(
+      snapshot_.sensor_origin_z_m + config_.occupancy_min_height_from_sensor_m,
+      snapshot_.sensor_origin_z_m + config_.occupancy_max_height_from_sensor_m);
   snapshot_.elevation =
       ProjectElevation(snapshot_.voxel_cloud.View(), snapshot_.occupancy);
   layers::Grid2D collision_cost = snapshot_.occupancy;

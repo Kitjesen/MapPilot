@@ -139,6 +139,11 @@ std::filesystem::path WriteFakePgo(const std::filesystem::path& root, bool fail 
          << "  echo {\"ok\":true,\"performed\":false,\"code\":\"no_verified_loops\",\"message\":\"no verified loop constraints\",\"pose_count\":2,\"factor_count\":1,\"sequential_count\":1,\"loop_count\":0}\r\n"
          << "  exit /b 0\r\n"
          << ")\r\n"
+         << "if exist \"%~2\\auto_skip_incomplete_with_loop\" (\r\n"
+         << "  if not \"%~5\"==\"--auto-constraints\" exit /b 19\r\n"
+         << "  echo {\"ok\":true,\"performed\":false,\"code\":\"sequential_chain_incomplete\",\"message\":\"graph remains disconnected\",\"pose_count\":3,\"factor_count\":1,\"sequential_count\":0,\"loop_count\":1}\r\n"
+         << "  exit /b 0\r\n"
+         << ")\r\n"
          << "if \"%~5\"==\"--constraints\" findstr /c:\"RIGHT_TANGENT omega_x omega_y omega_z upsilon_x upsilon_y upsilon_z\" \"%~6\" > nul || (echo {\"ok\":false,\"performed\":false,\"code\":\"pgo_constraints_invalid\",\"message\":\"invalid constraints\",\"pose_count\":0,\"factor_count\":0,\"sequential_count\":0,\"loop_count\":0} & exit /b 7)\r\n"
          << "mkdir \"%~4\"\r\n"
          << "mkdir \"%~4\\patches\"\r\n"
@@ -146,6 +151,36 @@ std::filesystem::path WriteFakePgo(const std::filesystem::path& root, bool fail 
          << "copy /y \"%~2\\map.pcd\" \"%~4\\patches\\000001.pcd\" > nul\r\n"
          << "copy /y \"%~2\\map.pcd\" \"%~4\\patches\\000002.pcd\" > nul\r\n"
          << "copy /y \"%~2\\scan_origin.txt\" \"%~4\\scan_origin.txt\" > nul\r\n"
+         << "if exist \"%~2\\loop_bridged_3\" (\r\n"
+         << "  copy /y \"%~2\\map.pcd\" \"%~4\\patches\\000003.pcd\" > nul\r\n"
+         << "  >\"%~4\\patch_bundle.manifest\" echo LINGTU_PATCH_BUNDLE_V1\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo complete 1\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo dropped_count 0\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo first_sequence 0\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo last_sequence 2\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo patch_count 3\r\n"
+         << "  >\"%~4\\poses.txt\" echo 000001.pcd 0 0 0 1 0 0 0\r\n"
+         << "  >>\"%~4\\poses.txt\" echo 000002.pcd 1 0 0 1 0 0 0\r\n"
+         << "  >>\"%~4\\poses.txt\" echo 000003.pcd 2 0 0 1 0 0 0\r\n"
+         << "  >\"%~4\\map_optimization.json\" echo {\"schema\":\"lingtu.map_optimization.v1\",\"success\":true,\"performed\":true,\"code\":\"optimized\",\"converged\":true,\"pose_count\":3,\"patch_count\":3,\"factor_count\":2}\r\n"
+         << "  echo {\"ok\":true,\"performed\":true,\"code\":\"optimized\",\"message\":\"optimized\",\"pose_count\":3,\"factor_count\":2,\"sequential_count\":1,\"loop_count\":1}\r\n"
+         << "  exit /b 0\r\n"
+         << ")\r\n"
+         << "if exist \"%~2\\under_connected_3\" (\r\n"
+         << "  copy /y \"%~2\\map.pcd\" \"%~4\\patches\\000003.pcd\" > nul\r\n"
+         << "  >\"%~4\\patch_bundle.manifest\" echo LINGTU_PATCH_BUNDLE_V1\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo complete 1\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo dropped_count 0\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo first_sequence 0\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo last_sequence 2\r\n"
+         << "  >>\"%~4\\patch_bundle.manifest\" echo patch_count 3\r\n"
+         << "  >\"%~4\\poses.txt\" echo 000001.pcd 0 0 0 1 0 0 0\r\n"
+         << "  >>\"%~4\\poses.txt\" echo 000002.pcd 1 0 0 1 0 0 0\r\n"
+         << "  >>\"%~4\\poses.txt\" echo 000003.pcd 2 0 0 1 0 0 0\r\n"
+         << "  >\"%~4\\map_optimization.json\" echo {\"schema\":\"lingtu.map_optimization.v1\",\"success\":true,\"performed\":true,\"code\":\"optimized\",\"converged\":true,\"pose_count\":3,\"patch_count\":3,\"factor_count\":1}\r\n"
+         << "  echo {\"ok\":true,\"performed\":true,\"code\":\"optimized\",\"message\":\"optimized\",\"pose_count\":3,\"factor_count\":1,\"sequential_count\":0,\"loop_count\":1}\r\n"
+         << "  exit /b 0\r\n"
+         << ")\r\n"
          << "(echo LINGTU_PATCH_BUNDLE_V1&echo complete 1&echo dropped_count 0&echo first_sequence 0&echo last_sequence 1&echo patch_count 2)>\"%~4\\patch_bundle.manifest\"\r\n"
          << "(echo 000001.pcd 0 0 0 1 0 0 0&echo 000002.pcd 1 0 0 1 0 0 0)>\"%~4\\poses.txt\"\r\n"
          << "echo {\"schema\":\"lingtu.map_optimization.v1\",\"success\":true,\"performed\":true,\"code\":\"optimized\",\"converged\":true,\"pose_count\":2,\"patch_count\":2,\"factor_count\":2}>\"%~4\\map_optimization.json\"\r\n"
@@ -174,6 +209,11 @@ std::filesystem::path WriteFakePgo(const std::filesystem::path& root, bool fail 
          << "  printf '{\"ok\":true,\"performed\":false,\"code\":\"no_verified_loops\",\"message\":\"no verified loop constraints\",\"pose_count\":2,\"factor_count\":1,\"sequential_count\":1,\"loop_count\":0}\\n'\n"
          << "  exit 0\n"
          << "fi\n"
+         << "if [ -f \"$2/auto_skip_incomplete_with_loop\" ]; then\n"
+         << "  [ \"$5\" = \"--auto-constraints\" ] || exit 19\n"
+         << "  printf '{\"ok\":true,\"performed\":false,\"code\":\"sequential_chain_incomplete\",\"message\":\"graph remains disconnected\",\"pose_count\":3,\"factor_count\":1,\"sequential_count\":0,\"loop_count\":1}\\n'\n"
+         << "  exit 0\n"
+         << "fi\n"
          << "if [ \"$5\" = \"--constraints\" ] && ! grep -q 'RIGHT_TANGENT omega_x omega_y omega_z upsilon_x upsilon_y upsilon_z' \"$6\"; then\n"
          << "  printf '{\"ok\":false,\"performed\":false,\"code\":\"pgo_constraints_invalid\",\"message\":\"invalid constraints\",\"pose_count\":0,\"factor_count\":0,\"sequential_count\":0,\"loop_count\":0}\\n'\n"
          << "  exit 7\n"
@@ -183,6 +223,22 @@ std::filesystem::path WriteFakePgo(const std::filesystem::path& root, bool fail 
          << "cp \"$2/map.pcd\" \"$4/patches/000001.pcd\"\n"
          << "cp \"$2/map.pcd\" \"$4/patches/000002.pcd\"\n"
          << "cp \"$2/scan_origin.txt\" \"$4/scan_origin.txt\"\n"
+         << "if [ -f \"$2/loop_bridged_3\" ]; then\n"
+         << "  cp \"$2/map.pcd\" \"$4/patches/000003.pcd\"\n"
+         << "  printf 'LINGTU_PATCH_BUNDLE_V1\\ncomplete 1\\ndropped_count 0\\nfirst_sequence 0\\nlast_sequence 2\\npatch_count 3\\n' > \"$4/patch_bundle.manifest\"\n"
+         << "  printf '000001.pcd 0 0 0 1 0 0 0\\n000002.pcd 1 0 0 1 0 0 0\\n000003.pcd 2 0 0 1 0 0 0\\n' > \"$4/poses.txt\"\n"
+         << "  printf '{\"schema\":\"lingtu.map_optimization.v1\",\"success\":true,\"performed\":true,\"code\":\"optimized\",\"converged\":true,\"pose_count\":3,\"patch_count\":3,\"factor_count\":2}\\n' > \"$4/map_optimization.json\"\n"
+         << "  printf '{\"ok\":true,\"performed\":true,\"code\":\"optimized\",\"message\":\"optimized\",\"pose_count\":3,\"factor_count\":2,\"sequential_count\":1,\"loop_count\":1}\\n'\n"
+         << "  exit 0\n"
+         << "fi\n"
+         << "if [ -f \"$2/under_connected_3\" ]; then\n"
+         << "  cp \"$2/map.pcd\" \"$4/patches/000003.pcd\"\n"
+         << "  printf 'LINGTU_PATCH_BUNDLE_V1\\ncomplete 1\\ndropped_count 0\\nfirst_sequence 0\\nlast_sequence 2\\npatch_count 3\\n' > \"$4/patch_bundle.manifest\"\n"
+         << "  printf '000001.pcd 0 0 0 1 0 0 0\\n000002.pcd 1 0 0 1 0 0 0\\n000003.pcd 2 0 0 1 0 0 0\\n' > \"$4/poses.txt\"\n"
+         << "  printf '{\"schema\":\"lingtu.map_optimization.v1\",\"success\":true,\"performed\":true,\"code\":\"optimized\",\"converged\":true,\"pose_count\":3,\"patch_count\":3,\"factor_count\":1}\\n' > \"$4/map_optimization.json\"\n"
+         << "  printf '{\"ok\":true,\"performed\":true,\"code\":\"optimized\",\"message\":\"optimized\",\"pose_count\":3,\"factor_count\":1,\"sequential_count\":0,\"loop_count\":1}\\n'\n"
+         << "  exit 0\n"
+         << "fi\n"
          << "printf 'LINGTU_PATCH_BUNDLE_V1\\ncomplete 1\\ndropped_count 0\\nfirst_sequence 0\\nlast_sequence 1\\npatch_count 2\\n' > \"$4/patch_bundle.manifest\"\n"
          << "printf '000001.pcd 0 0 0 1 0 0 0\\n000002.pcd 1 0 0 1 0 0 0\\n' > \"$4/poses.txt\"\n"
          << "printf '{\"schema\":\"lingtu.map_optimization.v1\",\"success\":true,\"performed\":true,\"code\":\"optimized\",\"converged\":true,\"pose_count\":2,\"patch_count\":2,\"factor_count\":2}\\n' > \"$4/map_optimization.json\"\n"
@@ -462,7 +518,6 @@ void TestNoGoSave(const std::filesystem::path& root) {
           "reoptimization from an older scan archive lost the current no-go policy");
 
   const auto good_map = ReadFile(map_dir / "map.pcd");
-  const auto good_tree = ReadFile(map_dir / "octomap.ot");
   const auto good_metadata = ReadFile(map_dir / "metadata.json");
   epoch = store.ContentEpoch("restricted");
   const std::string invalid_policy = "{invalid no-go policy\n";
@@ -475,7 +530,6 @@ void TestNoGoSave(const std::filesystem::path& root) {
   Require(failed.state == SaveJobState::kFailed && failed.source_saved,
           "invalid no-go policy was silently replaced by a successful save");
   Require(store.ContentEpoch("restricted") == epoch && ReadFile(map_dir / "map.pcd") == good_map &&
-              ReadFile(map_dir / "octomap.ot") == good_tree &&
               ReadFile(map_dir / "metadata.json") == good_metadata && ReadFile(policy_path) == invalid_policy,
           "invalid no-go policy failure changed the previous map, identity or policy evidence");
 }
@@ -561,7 +615,8 @@ void TestRetryAfterFailure(const std::filesystem::path& root) {
     return std::nullopt;
   };
   SaveMapEngine engine(store, hooks);
-  const auto request = Request("retry_after_failure", "retry_map");
+  auto request = Request("retry_after_failure", "retry_map");
+  request.require.octomap = true;
   const auto begun = engine.Begin(request);
   Require(begun.accepted, "retry fixture request rejected");
   const auto job_dir = store.RootDir() / ".save_jobs" / request.request_id;
@@ -993,10 +1048,10 @@ int main(int argc, char** argv) {
             lingtu::maps::JsonObjectNumberAtPath(skip_report, {"sequential_count"}) == 0.0 &&
             lingtu::maps::JsonObjectNumberAtPath(skip_report, {"loop_count"}) == 0.0,
         "SaveMap without a complete patch bundle did not publish the exact PGO skip contract");
-    Require(std::filesystem::is_regular_file(status.map_dir / "octomap.ot"), "octomap missing");
-    const auto saved_octomap = lingtu::maps::LoadOctomapTree(status.map_dir / "octomap.ot");
-    Require(saved_octomap && saved_octomap->getResolution() == 0.10,
-            "default SaveMap did not persist a 10 cm OctoMap");
+    Require(!std::filesystem::exists(status.map_dir / "octomap.ot"),
+            "default Direct-PCD SaveMap unexpectedly built octomap.ot");
+    Require(store.CheckMapActivation("warehouse").ok,
+            "default PCD-only SaveMap was not activation-ready");
     Require(!std::filesystem::exists(status.map_dir / "occupancy.npz"),
             "default 3D SaveMap unexpectedly built a 2D projection");
     Require(!std::filesystem::exists(status.map_dir / "esdf.npz"),
@@ -1311,6 +1366,81 @@ int main(int argc, char** argv) {
     Require(
         !std::filesystem::exists(store.MapPath("auto_performed_without_loop")),
         "invalid automatic PGO published a map");
+  }
+  const auto auto_loop_bridged_source = root / "snapshots" / "pgo_auto_loop_bridged";
+  WriteCompletePatchBundle(auto_loop_bridged_source, 19.6, 3U);
+  std::ofstream(auto_loop_bridged_source / "loop_bridged_3", std::ios::binary) << "1\n";
+  {
+    SaveMapEngine engine(store);
+    auto request = Request("save_auto_loop_bridged", "auto_loop_bridged_map");
+    request.pgo.executable = fake_pgo.string();
+    Require(engine.Begin(request).accepted, "loop-bridged automatic PGO request was rejected");
+    Require(
+        engine.ProvideSnapshot(
+            request.request_id,
+            Snapshot("auto_loop_bridged_snapshot", auto_loop_bridged_source)).accepted,
+        "loop-bridged automatic PGO snapshot was rejected");
+    const auto status = WaitTerminal(engine, request.request_id);
+    Require(
+        status.state == SaveJobState::kSucceeded,
+        "loop-bridged connected automatic PGO was rejected: " + status.reason_code + ": " +
+            status.message);
+    Require(
+        lingtu::maps::JsonObjectStringAtPath(
+            ReadFile(store.MapPath("auto_loop_bridged_map") / "map_optimization.json"),
+            {"code"}) == "optimized",
+        "loop-bridged automatic PGO did not publish the optimized bundle");
+  }
+  const auto auto_skip_incomplete_source =
+      root / "snapshots" / "pgo_auto_skip_incomplete_with_loop";
+  WriteCompletePatchBundle(auto_skip_incomplete_source, 19.65, 3U);
+  std::ofstream(auto_skip_incomplete_source / "auto_skip_incomplete_with_loop", std::ios::binary)
+      << "1\n";
+  {
+    SaveMapEngine engine(store);
+    auto request =
+        Request("save_auto_skip_incomplete_with_loop", "auto_skip_incomplete_with_loop_map");
+    request.pgo.executable = fake_pgo.string();
+    Require(engine.Begin(request).accepted, "incomplete-with-loop skip request was rejected");
+    Require(
+        engine.ProvideSnapshot(
+            request.request_id,
+            Snapshot("auto_skip_incomplete_snapshot", auto_skip_incomplete_source)).accepted,
+        "incomplete-with-loop skip snapshot was rejected");
+    const auto status = WaitTerminal(engine, request.request_id);
+    Require(
+        status.state == SaveJobState::kSucceeded,
+        "disconnected skip carrying a verified loop failed SaveMap: " + status.reason_code +
+            ": " + status.message);
+    const auto report =
+        ReadFile(store.MapPath("auto_skip_incomplete_with_loop_map") / "map_optimization.json");
+    Require(
+        lingtu::maps::JsonObjectBoolAtPath(report, {"performed"}) == false &&
+            lingtu::maps::JsonObjectStringAtPath(report, {"code"}) ==
+                "sequential_chain_incomplete" &&
+            lingtu::maps::JsonObjectNumberAtPath(report, {"loop_count"}) == 1.0,
+        "disconnected skip report did not preserve loop_count");
+  }
+  const auto auto_under_connected_source = root / "snapshots" / "pgo_auto_under_connected";
+  WriteCompletePatchBundle(auto_under_connected_source, 19.7, 3U);
+  std::ofstream(auto_under_connected_source / "under_connected_3", std::ios::binary) << "1\n";
+  {
+    SaveMapEngine engine(store);
+    auto request = Request("save_auto_under_connected", "auto_under_connected_map");
+    request.pgo.executable = fake_pgo.string();
+    Require(engine.Begin(request).accepted, "under-connected automatic PGO request was rejected");
+    Require(
+        engine.ProvideSnapshot(
+            request.request_id,
+            Snapshot("auto_under_connected_snapshot", auto_under_connected_source)).accepted,
+        "under-connected automatic PGO snapshot was rejected");
+    const auto status = WaitTerminal(engine, request.request_id);
+    Require(
+        status.state == SaveJobState::kFailed && status.reason_code == "pgo_output_invalid",
+        "under-connected automatic PGO result was accepted");
+    Require(
+        !std::filesystem::exists(store.MapPath("auto_under_connected_map")),
+        "under-connected automatic PGO published a map");
   }
 
   const auto slow_pgo = WriteSlowPgo(root);

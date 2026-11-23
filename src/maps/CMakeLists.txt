@@ -9,6 +9,22 @@ include(GNUInstallDirs)
 
 find_package(Threads REQUIRED)
 
+include(CheckIPOSupported)
+check_ipo_supported(
+  RESULT LINGTU_MAPS_IPO_SUPPORTED
+  OUTPUT LINGTU_MAPS_IPO_ERROR
+  LANGUAGES CXX)
+
+function(lingtu_maps_enable_performance target)
+  target_compile_options(${target} PRIVATE
+    $<$<AND:$<CONFIG:Release>,$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>>:-funroll-loops>)
+  if(LINGTU_MAPS_IPO_SUPPORTED)
+    set_target_properties(${target} PROPERTIES
+      INTERPROCEDURAL_OPTIMIZATION_RELEASE ON
+      INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+  endif()
+endfunction()
+
 option(LINGTU_MAPS_ENABLE_NATIVE_OCTOMAP "Enable embedded OctoMap artifact builder when OctoMap is available" ON)
 
 if(LINGTU_MAPS_ENABLE_NATIVE_OCTOMAP)
@@ -45,6 +61,7 @@ target_link_libraries(lingtu_maps_artifacts PUBLIC lingtu_maps_contract)
 set_target_properties(lingtu_maps_artifacts PROPERTIES
   POSITION_INDEPENDENT_CODE ON
 )
+lingtu_maps_enable_performance(lingtu_maps_artifacts)
 
 add_library(lingtu_maps STATIC
   cpp/edit.cpp
@@ -60,6 +77,7 @@ add_library(lingtu_maps STATIC
   cpp/io/scans.cpp
   cpp/build/pipeline.cpp
   cpp/build/process.cpp
+  cpp/build/spatial_chunks.cpp
   cpp/semantic/store.cpp
   cpp/io/patch_bundle.cpp
   cpp/save.cpp
@@ -99,6 +117,7 @@ if(octomap_FOUND)
       target_link_libraries(lingtu_maps_surface PUBLIC octomap)
     endif()
     set_target_properties(lingtu_maps_surface PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    lingtu_maps_enable_performance(lingtu_maps_surface)
   endif()
   target_link_libraries(lingtu_maps PRIVATE lingtu_maps_surface)
   target_compile_definitions(lingtu_maps PRIVATE LINGTU_MAPS_HAS_OCTOMAP=1)
@@ -115,6 +134,7 @@ set_target_properties(lingtu_maps PROPERTIES
   OUTPUT_NAME "lingtu_maps_core"
   POSITION_INDEPENDENT_CODE ON
 )
+lingtu_maps_enable_performance(lingtu_maps)
 if(MSVC)
   target_compile_options(lingtu_maps PRIVATE /FS)
 endif()
@@ -170,6 +190,7 @@ if(LINGTU_MAPS_BUILD_MAPD)
     lingtu_maps_mapd_dds
     PROPERTIES POSITION_INDEPENDENT_CODE ON
   )
+  lingtu_maps_enable_performance(lingtu_maps_mapd_dds)
 
   add_executable(mapd cpp/mapd/main.cpp)
   target_include_directories(
@@ -177,6 +198,7 @@ if(LINGTU_MAPS_BUILD_MAPD)
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.."
   )
   target_link_libraries(mapd PRIVATE lingtu_maps_mapd_dds)
+  lingtu_maps_enable_performance(mapd)
   lingtu_maps_bundle_cyclonedds(mapd)
   add_executable(lingtu_mapctl cpp/tools/mapctl.cpp)
   target_include_directories(
@@ -192,6 +214,7 @@ if(LINGTU_MAPS_BUILD_MAPD)
       Threads::Threads
   )
   set_target_properties(lingtu_mapctl PROPERTIES OUTPUT_NAME "lingtu-mapctl")
+  lingtu_maps_enable_performance(lingtu_mapctl)
   lingtu_maps_bundle_cyclonedds(lingtu_mapctl)
   if(MSVC)
     target_compile_options(lingtu_maps_mapd_dds PRIVATE /W4)
@@ -486,6 +509,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME lingtu_maps_save_map_test COMMAND lingtu_maps_save_map_test)
 
+  add_executable(lingtu_maps_spatial_chunks_test ${_LINGTU_MAPS_TEST_DIR}/spatial_chunks_test.cpp)
+  target_link_libraries(lingtu_maps_spatial_chunks_test PRIVATE lingtu_maps)
+  add_test(NAME lingtu_maps_spatial_chunks_test COMMAND lingtu_maps_spatial_chunks_test)
+
   # Explicit binary argument keeps this native integration test from using a stale PATH tool.
   add_executable(lingtu_maps_real_pgo_save_reload_test ${_LINGTU_MAPS_TEST_DIR}/real_pgo_save_reload_test.cpp)
   target_link_libraries(lingtu_maps_real_pgo_save_reload_test PRIVATE lingtu_maps)
@@ -548,6 +575,7 @@ if(BUILD_TESTING)
     lingtu_maps_maintenance_test
     lingtu_maps_map_graph_test
     lingtu_maps_save_map_test
+    lingtu_maps_spatial_chunks_test
     lingtu_maps_grid_artifact_io_test
     lingtu_maps_point_cloud_import_test
     lingtu_maps_semantic_localization_client_test
