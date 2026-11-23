@@ -158,6 +158,50 @@ void ACameraCanTurnAtAnAlreadyVisitedPosition() {
   }
   assert(false && "turning search repeatedly selected a view with no coverage progress");
 }
+
+// Verifies dot-product FOV + clamped grid loop matches reference atan2/remainder cell counts
+// across narrow, exact 90-degree (45-deg diagonals), wide (> pi), and full 2*pi FOVs.
+void FovCoverageMatchesReferenceAtan2AcrossAllAngles() {
+  constexpr double kPi = 3.14159265358979323846;
+  auto input = Input();
+  auto& grid = input.exploration_grid;
+  grid.width = grid.height = 25;
+  grid.resolution = 0.5;
+  grid.origin_x = -6.25;
+  grid.origin_y = -6.25;
+  grid.cells.assign(625, kFree);
+  input.robot_pose = {0.0, 0.0, 0.0};
+  const std::vector<double> heights(625, 0.5);
+
+  const double fovs[] = {0.25, kPi * 0.5, kPi, 1.5 * kPi, 1.95 * kPi, 2.0 * kPi};
+  const double yaws[] = {0.0, 0.37, kPi * 0.5, -2.1, kPi};
+  const double ranges[] = {1.5, 3.0, 5.0};
+
+  for (double fov : fovs) {
+    for (double yaw : yaws) {
+      for (double range : ranges) {
+        const Pose2D view_pose{0.0, 0.0, yaw};
+        std::size_t expected_covered = 0;
+        for (int row = 0; row < grid.height; ++row) {
+          for (int col = 0; col < grid.width; ++col) {
+            const double x = grid.origin_x + (static_cast<double>(col) + 0.5) * grid.resolution;
+            const double y = grid.origin_y + (static_cast<double>(row) + 0.5) * grid.resolution;
+            const double dx = x - view_pose.x;
+            const double dy = y - view_pose.y;
+            if (std::hypot(dx, dy) <= range &&
+                std::abs(std::remainder(std::atan2(dy, dx) - view_pose.yaw, 2.0 * kPi)) <=
+                    fov * 0.5) {
+              ++expected_covered;
+            }
+          }
+        }
+        const auto proposal = ProposeSemanticViews(
+            input, heights, {input.map, {{view_pose, range, fov}}}, Config());
+        assert(proposal.diagnostics.covered_reachable_cells == expected_covered);
+      }
+    }
+  }
+}
 }  // namespace
 
 int main() {
@@ -169,4 +213,5 @@ int main() {
   ExhaustionIsNotSemanticSuccess();
   CancellationReturnsNoProposals();
   ACameraCanTurnAtAnAlreadyVisitedPosition();
+  FovCoverageMatchesReferenceAtan2AcrossAllAngles();
 }

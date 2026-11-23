@@ -357,6 +357,8 @@ ExplorationControlResult ExploreControl::Apply(const ExplorationControlRequest &
       actions.cancel_reason = "directed_exploration_target_cleared";
       return Finish(request, true, "directed_exploration_target_cleared", std::move(actions));
     }
+    case lingtu::message::ExplorationCommandKind::kConfigureRoute:
+      return Finish(request, false, "exploration_configure_route_handled_at_endpoint");
   }
   return Finish(request, false, "unknown_exploration_command");
 }

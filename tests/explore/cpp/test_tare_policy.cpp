@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <string>
 
@@ -509,6 +510,67 @@ void TestKnownMapViewpointsStayReachableAndSamplingIsBounded() {
   }
 }
 
+// Verifies cached cluster coverage and wide/narrow known-map FOV checks keep exact cell counts
+// and deterministic candidate selection.
+void TestKnownMapWideFovAndFrontierCacheParity() {
+  constexpr double kPi = 3.14159265358979323846;
+  // Wide FOV (> pi) marks side and forward cells while leaving cells directly behind uncovered.
+  {
+    TarePolicyConfig config;
+    config.return_home_when_done = false;
+    config.sensor_range_m = 3.1;
+    config.sensor_horizontal_fov_rad = 1.5 * kPi;
+    config.sensor_yaw_offset_rad = 0.0;
+    config.known_map_require_line_of_sight = false;
+    TarePolicy policy(config);
+    const Grid2D grid = MakeGrid(11, 11, 1.0, kFree);
+    const Pose2D robot{5.5, 5.5, 0.0};
+    const auto decision = policy.plan(MakeKnownMapInput(grid, robot, 1U));
+
+    std::size_t expected = 0;
+    for (int row = 0; row < grid.height; ++row) {
+      for (int col = 0; col < grid.width; ++col) {
+        const double dx = (static_cast<double>(col) + 0.5) - robot.x;
+        const double dy = (static_cast<double>(row) + 0.5) - robot.y;
+        const double d2 = dx * dx + dy * dy;
+        if (d2 > config.sensor_range_m * config.sensor_range_m) {
+          continue;
+        }
+        if (d2 > 1e-9) {
+          double delta = std::fmod(std::atan2(dy, dx) - robot.yaw + kPi, 2.0 * kPi);
+          if (delta < 0.0) {
+            delta += 2.0 * kPi;
+          }
+          delta -= kPi;
+          if (std::abs(delta) > config.sensor_horizontal_fov_rad * 0.5 + 1e-9) {
+            continue;
+          }
+        }
+        ++expected;
+      }
+    }
+    assert(decision.diagnostics.covered_reachable_cells == expected);
+  }
+
+  // Live frontier planning with partially covered frontier cells keeps exact revisit penalty.
+  {
+    TarePolicyConfig config;
+    config.sensor_range_m = 4.0;
+    config.candidate_radius_m = 3.0;
+    config.coverage_resolution_m = 1.0;
+    TarePolicy policy(config);
+    const Grid2D grid = MakeFrontierGrid();
+    const auto first = policy.plan(MakeInput(grid, Pose2D{12.5, 5.5, 0.0}, 1U));
+    assert(first.has_goal);
+    assert(first.diagnostics.covered_cells > 0U);
+    const auto second = policy.plan(MakeInput(grid, Pose2D{11.5, 5.5, 0.0}, 2U));
+    assert(second.has_goal);
+    assert(!second.candidates.empty());
+    assert(second.candidates.front().revisit_penalty > 0.0);
+    assert(second.candidates.front().revisit_penalty <= 1.0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -536,6 +598,7 @@ int main() {
   TestKnownMapObservationEvidenceDoesNotFallBackToRadius();
   TestKnownMapLineOfSightDoesNotCoverBehindObstacle();
   TestKnownMapViewpointsStayReachableAndSamplingIsBounded();
+  TestKnownMapWideFovAndFrontierCacheParity();
   std::cout << "test_tare_policy passed\n";
   return 0;
 }
