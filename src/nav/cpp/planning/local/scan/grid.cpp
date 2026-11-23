@@ -53,6 +53,25 @@ inline std::uint64_t loadLe64(const std::uint8_t *ptr) noexcept {
 #endif
 }
 
+inline std::uint64_t readWordAtSignedBit(const std::uint64_t *words, std::size_t wordCount,
+                                         std::size_t bitCount, std::int64_t bitPos) noexcept {
+  if (bitPos >= static_cast<std::int64_t>(bitCount) || bitPos + 64 <= 0) {
+    return 0ULL;
+  }
+  if (bitPos >= 0) {
+    const std::size_t uPos = static_cast<std::size_t>(bitPos);
+    const std::size_t wordIdx = uPos >> 6U;
+    const unsigned shift = static_cast<unsigned>(uPos & 63U);
+    const std::uint64_t lo = wordIdx < wordCount ? words[wordIdx] : 0ULL;
+    if (shift == 0U) {
+      return lo;
+    }
+    const std::uint64_t hi = (wordIdx + 1U) < wordCount ? words[wordIdx + 1U] : 0ULL;
+    return (lo >> shift) | (hi << (64U - shift));
+  }
+  return words[0] << static_cast<unsigned>(-bitPos);
+}
+
 double pointSegmentSquared(const Vec3 &p, const Vec3 &a, const Vec3 &b) {
   const double dx = b.x-a.x, dy = b.y-a.y;
   const double length = dx*dx+dy*dy;
@@ -959,10 +978,10 @@ int Grid::occupiedGridState(const Vec3 &point) const noexcept {
   return collision_.occupiedLinear(linear) ? 1 : 0;
 }
 
-const std::vector<std::uint64_t> &Grid::measuredBand2D(int z0, int z1) const noexcept {
+const Grid::MeasuredBand2D &Grid::measuredBand2D(int z0, int z1) const noexcept {
   for (const auto &entry : measuredBandCache_) {
     if (entry.z0 == z0 && entry.z1 == z1) {
-      return entry.bits;
+      return entry;
     }
   }
   auto &slot = measuredBandCache_[measuredBandNext_];
@@ -970,12 +989,14 @@ const std::vector<std::uint64_t> &Grid::measuredBand2D(int z0, int z1) const noe
   slot.z0 = z0;
   slot.z1 = z1;
 
-  const std::size_t planeBits =
-      static_cast<std::size_t>(collision_.sizeX) * static_cast<std::size_t>(collision_.sizeY);
+  const std::size_t strideX = static_cast<std::size_t>(collision_.sizeX);
+  const std::size_t strideY = static_cast<std::size_t>(collision_.sizeY);
+  const std::size_t planeBits = strideX * strideY;
   const std::size_t planeWords = (planeBits + 63U) / 64U;
   slot.bits.assign(planeWords, 0ULL);
   if (planeWords == 0U || z0 > z1) {
-    return slot.bits;
+    slot.boundary.assign(planeWords, 0ULL);
+    return slot;
   }
 
   const auto &measured = *collision_.measuredOccupiedStorage;
@@ -1039,7 +1060,56 @@ const std::vector<std::uint64_t> &Grid::measuredBand2D(int z0, int z1) const noe
   if (tailBits != 0U) {
     dst[planeWords - 1U] &= (std::uint64_t{1} << tailBits) - 1U;
   }
-  return slot.bits;
+
+  // Compute 8-connected boundary via separable 3x3 AND:
+  // interior = bits & (all 8 neighbors), with out-of-grid neighbors treated as 0.
+  slot.boundary.resize(planeWords);
+  if (strideX < 3U || strideY < 3U) {
+    std::memcpy(slot.boundary.data(), dst, planeWords * sizeof(std::uint64_t));
+    return slot;
+  }
+  measuredBandScratch_.resize(planeWords);
+  std::uint64_t *h3 = measuredBandScratch_.data();
+  for (std::size_t w = 0; w < planeWords; ++w) {
+    const std::uint64_t cur = dst[w];
+    const std::uint64_t left = (cur << 1U) | (w > 0U ? (dst[w - 1U] >> 63U) : 0ULL);
+    const std::uint64_t right =
+        (cur >> 1U) | ((w + 1U) < planeWords ? (dst[w + 1U] << 63U) : 0ULL);
+    h3[w] = cur & left & right;
+  }
+  // Clear x == 0 and x == sizeX - 1 so horizontal shifts never wrap across rows.
+  for (std::size_t y = 0; y < strideY; ++y) {
+    const std::size_t b0 = y * strideX;
+    h3[b0 >> 6U] &= ~(std::uint64_t{1} << (b0 & 63U));
+    const std::size_t b1 = b0 + strideX - 1U;
+    h3[b1 >> 6U] &= ~(std::uint64_t{1} << (b1 & 63U));
+  }
+  std::uint64_t *bnd = slot.boundary.data();
+  const std::size_t minBit = strideX;
+  const std::size_t maxBit = planeBits - strideX;
+  const std::int64_t signedStrideX = static_cast<std::int64_t>(strideX);
+  for (std::size_t w = 0; w < planeWords; ++w) {
+    const std::size_t base = w << 6U;
+    const std::uint64_t cur = h3[w];
+    if (cur == 0ULL || base + 64U <= minBit || base >= maxBit) {
+      bnd[w] = dst[w];
+      continue;
+    }
+    std::uint64_t validMask = ~std::uint64_t{0};
+    if (base < minBit) {
+      validMask &= (~std::uint64_t{0}) << static_cast<unsigned>(minBit - base);
+    }
+    if (base + 64U > maxBit) {
+      validMask &= (std::uint64_t{1} << static_cast<unsigned>(maxBit - base)) - 1ULL;
+    }
+    const std::int64_t sBase = static_cast<std::int64_t>(base);
+    const std::uint64_t up = readWordAtSignedBit(h3, planeWords, planeBits, sBase - signedStrideX);
+    const std::uint64_t down =
+        readWordAtSignedBit(h3, planeWords, planeBits, sBase + signedStrideX);
+    const std::uint64_t interior = cur & up & down & validMask;
+    bnd[w] = dst[w] & ~interior;
+  }
+  return slot;
 }
 
 double Grid::measuredCylinderClearance(const Vec3 &center, double yaw) const noexcept {
@@ -1089,39 +1159,94 @@ double Grid::measuredCylinderClearance(const Vec3 &center, double yaw) const noe
 
     if (x0 <= x1 && y0 <= y1 && z0 <= z1) {
       const auto &band = measuredBand2D(z0, z1);
-      const std::uint64_t *mask = band.data();
-      for (int y = y0; y <= y1; ++y) {
+      const std::uint64_t *fullMask = band.bits.data();
+      const std::uint64_t *bndMask = band.boundary.data();
+      const int cylX = static_cast<int>(axisX.index(cyl.x));
+      const int cylY = static_cast<int>(axisY.index(cyl.y));
+
+      // Check the 3x3 neighborhood of cyl in the full band so cylinder centers
+      // inside a solid obstacle or on an exact cell face stay bit-exact.
+      const int cx0 = std::max(x0, cylX - 1);
+      const int cx1 = std::min(x1, cylX + 1);
+      const int cy0 = std::max(y0, cylY - 1);
+      const int cy1 = std::min(y1, cylY + 1);
+      for (int y = cy0; y <= cy1; ++y) {
         const double vy = collision_.aabbMin.y + (static_cast<double>(y) + 0.5) * res;
         const double dy = std::max(0.0, std::abs(cyl.y - vy) - halfRes);
         const double dySq = dy * dy;
         if (dySq >= minDistSq) continue;
+        const std::size_t rowBase = static_cast<std::size_t>(y) * strideX;
+        for (int x = cx0; x <= cx1; ++x) {
+          const std::size_t bitIdx = rowBase + static_cast<std::size_t>(x);
+          if ((fullMask[bitIdx >> 6U] & (std::uint64_t{1} << (bitIdx & 63U))) == 0ULL) continue;
+          const double vx = collision_.aabbMin.x + (static_cast<double>(x) + 0.5) * res;
+          const double dx = std::max(0.0, std::abs(cyl.x - vx) - halfRes);
+          const double distSq = dx * dx + dySq;
+          if (distSq < minDistSq) {
+            minDistSq = distSq;
+            if (minDistSq <= 0.0) return 0.0;
+          }
+        }
+      }
+
+      // Scan boundary rows outward from cylY and stop each side once dySq >= minDistSq.
+      const auto scanRow = [&](int y) noexcept -> bool {
+        const double vy = collision_.aabbMin.y + (static_cast<double>(y) + 0.5) * res;
+        const double dy = std::max(0.0, std::abs(cyl.y - vy) - halfRes);
+        const double dySq = dy * dy;
+        if (dySq >= minDistSq) return false;
         const std::size_t rowBase = static_cast<std::size_t>(y) * strideX;
         const std::size_t bitBegin = rowBase + static_cast<std::size_t>(x0);
         const std::size_t bitEnd = rowBase + static_cast<std::size_t>(x1) + 1U;
         std::size_t wordIdx = bitBegin >> 6U;
         const std::size_t lastWordIdx = (bitEnd - 1U) >> 6U;
         for (; wordIdx <= lastWordIdx; ++wordIdx) {
-          std::uint64_t word = mask[wordIdx];
-          if (word == 0U) continue;
+          std::uint64_t word = bndMask[wordIdx];
+          if (word == 0ULL) continue;
           const std::size_t wordBitBase = wordIdx << 6U;
           if (wordBitBase < bitBegin) {
             word &= (~std::uint64_t{0}) << (bitBegin - wordBitBase);
           }
           if (wordBitBase + 64U > bitEnd) {
             const unsigned keep = static_cast<unsigned>(bitEnd - wordBitBase);
-            word &= (std::uint64_t{1} << keep) - 1U;
+            word &= (std::uint64_t{1} << keep) - 1ULL;
           }
-          while (word != 0U) {
+          while (word != 0ULL) {
             const unsigned bit = countTrailingZeros64(word);
-            word &= word - 1U;
+            word &= word - 1ULL;
             const int x = static_cast<int>((wordBitBase + bit) - rowBase);
             const double vx = collision_.aabbMin.x + (static_cast<double>(x) + 0.5) * res;
             const double dx = std::max(0.0, std::abs(cyl.x - vx) - halfRes);
             const double distSq = dx * dx + dySq;
             if (distSq < minDistSq) {
               minDistSq = distSq;
-              if (minDistSq <= 0.0) return 0.0;
+              if (minDistSq <= 0.0) return true;
             }
+          }
+        }
+        return true;
+      };
+
+      const int yMid = std::clamp(cylY, y0, y1);
+      scanRow(yMid);
+      if (minDistSq <= 0.0) return 0.0;
+      bool upActive = true;
+      bool downActive = true;
+      for (int offset = 1; upActive || downActive; ++offset) {
+        if (upActive) {
+          const int yUp = yMid + offset;
+          if (yUp > y1 || !scanRow(yUp)) {
+            upActive = false;
+          } else if (minDistSq <= 0.0) {
+            return 0.0;
+          }
+        }
+        if (downActive) {
+          const int yDown = yMid - offset;
+          if (yDown < y0 || !scanRow(yDown)) {
+            downActive = false;
+          } else if (minDistSq <= 0.0) {
+            return 0.0;
           }
         }
       }
@@ -1194,7 +1319,48 @@ int Grid::measuredClearanceHits(
 
       if (x0 <= x1 && y0 <= y1 && z0 <= z1) {
         const auto &band = measuredBand2D(z0, z1);
-        const std::uint64_t *mask = band.data();
+        const std::uint64_t *fullMask = band.bits.data();
+        const std::uint64_t *bndMask = band.boundary.data();
+        const int cylX = static_cast<int>(axisX.index(cyl.x));
+        const int cylY = static_cast<int>(axisY.index(cyl.y));
+
+        // Check the 3x3 neighborhood of cyl in the full band first: catches
+        // cylinder centers inside solid blobs and exact face contacts in O(1).
+        const int cx0 = std::max(x0, cylX - 1);
+        const int cx1 = std::min(x1, cylX + 1);
+        const int cy0 = std::max(y0, cylY - 1);
+        const int cy1 = std::min(y1, cylY + 1);
+        for (int y = cy0; y <= cy1 && !insideOccupied; ++y) {
+          const double vy = collision_.aabbMin.y + (static_cast<double>(y) + 0.5) * res;
+          const double cy = std::clamp(cyl.y, vy - halfRes, vy + halfRes);
+          const double ry = cyl.y - cy;
+          const double rySq = ry * ry;
+          if (rySq >= searchRSq) continue;
+          const std::size_t rowBase = static_cast<std::size_t>(y) * strideX;
+          for (int x = cx0; x <= cx1; ++x) {
+            const std::size_t bitIdx = rowBase + static_cast<std::size_t>(x);
+            if ((fullMask[bitIdx >> 6U] & (std::uint64_t{1} << (bitIdx & 63U))) == 0ULL) continue;
+            const double vx = collision_.aabbMin.x + (static_cast<double>(x) + 0.5) * res;
+            const double cx = std::clamp(cyl.x, vx - halfRes, vx + halfRes);
+            const double rx = cyl.x - cx;
+            const double distSq = rx * rx + rySq;
+            if (distSq <= 1e-12) {
+              insideOccupied = true;
+              break;
+            }
+            if (distSq < searchRSq) {
+              const int oct = (ry < 0.0 ? 4 : 0) | (rx < 0.0 ? 2 : 0) |
+                              (std::abs(ry) > std::abs(rx) ? 1 : 0);
+              if (distSq < octants[static_cast<std::size_t>(oct)].distSq) {
+                octants[static_cast<std::size_t>(oct)] = {distSq, rx, ry};
+              }
+            }
+          }
+        }
+
+        // Interior occupied cells outside the 3x3 neighborhood cannot become best1
+        // or best2 (even with no-go overrides), so scanning the 8-connected
+        // boundary bitmask preserves bit-exact clearance hits.
         for (int y = y0; y <= y1 && !insideOccupied; ++y) {
           const double vy = collision_.aabbMin.y + (static_cast<double>(y) + 0.5) * res;
           const double cy = std::clamp(cyl.y, vy - halfRes, vy + halfRes);
@@ -1207,19 +1373,19 @@ int Grid::measuredClearanceHits(
           std::size_t wordIdx = bitBegin >> 6U;
           const std::size_t lastWordIdx = (bitEnd - 1U) >> 6U;
           for (; wordIdx <= lastWordIdx && !insideOccupied; ++wordIdx) {
-            std::uint64_t word = mask[wordIdx];
-            if (word == 0U) continue;
+            std::uint64_t word = bndMask[wordIdx];
+            if (word == 0ULL) continue;
             const std::size_t wordBitBase = wordIdx << 6U;
             if (wordBitBase < bitBegin) {
               word &= (~std::uint64_t{0}) << (bitBegin - wordBitBase);
             }
             if (wordBitBase + 64U > bitEnd) {
               const unsigned keep = static_cast<unsigned>(bitEnd - wordBitBase);
-              word &= (std::uint64_t{1} << keep) - 1U;
+              word &= (std::uint64_t{1} << keep) - 1ULL;
             }
-            while (word != 0U) {
+            while (word != 0ULL) {
               const unsigned bit = countTrailingZeros64(word);
-              word &= word - 1U;
+              word &= word - 1ULL;
               const int x = static_cast<int>((wordBitBase + bit) - rowBase);
               const double vx = collision_.aabbMin.x + (static_cast<double>(x) + 0.5) * res;
               const double cx = std::clamp(cyl.x, vx - halfRes, vx + halfRes);

@@ -112,10 +112,12 @@ class Grid {
     int z0{-1};
     int z1{-1};
     std::vector<std::uint64_t> bits;
+    // 8-connected boundary (occupied cells missing at least one 8-neighbor, OOB = 0).
+    std::vector<std::uint64_t> boundary;
   };
   using PartSurfaceCache = std::vector<std::optional<lingtu::nav::collision::TerrainSurface>>;
 
-  [[nodiscard]] const std::vector<std::uint64_t> &measuredBand2D(int z0, int z1) const noexcept;
+  [[nodiscard]] const MeasuredBand2D &measuredBand2D(int z0, int z1) const noexcept;
   [[nodiscard]] int occupiedGridState(const Vec3 &point) const noexcept;
   [[nodiscard]] double measuredCylinderClearance(const Vec3 &center, double yaw) const noexcept;
   [[nodiscard]] int bodyPoseOccupancy(const Vec3 &center, double yaw,
@@ -155,6 +157,7 @@ class Grid {
   std::vector<std::size_t> excludedCells_{};
   // Per-Grid single-threaded 2D OR-projected bitmask cache for [z0, z1] bands.
   mutable std::array<MeasuredBand2D, 4> measuredBandCache_{};
+  mutable std::vector<std::uint64_t> measuredBandScratch_{};
   mutable std::size_t measuredBandNext_{0};
   std::string reason_{"collision_map_invalid"};
 };

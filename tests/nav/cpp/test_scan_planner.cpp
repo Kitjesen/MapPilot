@@ -6955,4 +6955,367 @@ TEST(ScanReferenceSeed, RandomRetrySkipsRefSeed) {
   }
 }
 
+// Verifies 8-connected boundary bitmask + 3x3 center scan + outward row scan in
+// measuredClearanceHits and measuredCylinderClearance (via beginClearanceDeparture)
+// match direct full-band 3D reference bit-for-bit on solid racks, walls, corners,
+// perimeter blobs, cylinder-inside-obstacle, fractional/face centers, and no-go overlays.
+TEST(ScanMeasuredClearance, BoundaryMaskParity) {
+  struct GridShape {
+    int sx, sy, sz;
+    double res;
+  };
+  for (const GridShape shape : {GridShape{19, 17, 7, 0.05}, GridShape{37, 29, 9, 0.08}}) {
+    SCOPED_TRACE(std::to_string(shape.sx) + "x" + std::to_string(shape.sy));
+    const double res = shape.res;
+    const double halfRes = 0.5 * res;
+    const Vec3 aabbMin{-0.5 * shape.sx * res + 0.013, -0.5 * shape.sy * res - 0.017, 0.0};
+    const Vec3 aabbMax{aabbMin.x + shape.sx * res, aabbMin.y + shape.sy * res, shape.sz * res};
+    const std::size_t planeBits =
+        static_cast<std::size_t>(shape.sx) * static_cast<std::size_t>(shape.sy);
+    const std::size_t totalCells = planeBits * static_cast<std::size_t>(shape.sz);
+    const std::size_t totalBytes = (totalCells + 7U) / 8U;
+
+    auto inflated = std::make_shared<std::vector<std::uint8_t>>(totalBytes, 0U);
+    auto measured = std::make_shared<std::vector<std::uint8_t>>(totalBytes, 0U);
+    const auto fillBox = [&](int x0, int x1, int y0, int y1, int z0, int z1) {
+      for (int z = std::max(0, z0); z <= std::min(shape.sz - 1, z1); ++z) {
+        for (int y = std::max(0, y0); y <= std::min(shape.sy - 1, y1); ++y) {
+          for (int x = std::max(0, x0); x <= std::min(shape.sx - 1, x1); ++x) {
+            const std::size_t lin =
+                static_cast<std::size_t>(z) * planeBits +
+                static_cast<std::size_t>(y) * static_cast<std::size_t>(shape.sx) +
+                static_cast<std::size_t>(x);
+            (*measured)[lin >> 3U] |= static_cast<std::uint8_t>(1U << (lin & 7U));
+          }
+        }
+      }
+    };
+    // Solid rack touching perimeter, thick interior wall, L-corner, and 3x3 knight-move block.
+    fillBox(0, 4, 0, 5, 1, shape.sz - 2);
+    fillBox(shape.sx - 5, shape.sx - 1, 2, shape.sy - 3, 2, shape.sz - 1);
+    fillBox(6, 12, 11, 14, 0, shape.sz - 2);
+    fillBox(10, 12, 6, 11, 1, shape.sz - 2);
+    fillBox(7, 9, 4, 6, 2, 4);
+
+    LocalPlannerParams params;
+    params.backend = LocalPlannerBackend::Scan;
+    params.checkObstacle = true;
+    params.scan.voxelResolution = res;
+    params.scan.cylinderRadius = 0.22;
+    params.scan.cylinderOffset = 0.09;
+    params.scan.bodyClearanceBelow = 0.08;
+    params.scan.bodyClearanceAbove = 0.14;
+
+    LocalPlanRequest req;
+    req.robot.pose = {{0.0, 0.0, 0.20}, 0.0};
+    req.clock = {1.0, false, nav_kernel::PlanClockMode::Steady};
+    auto &col = req.environment.collision;
+    col.inflatedStorage = inflated;
+    col.inflatedBits = inflated->data();
+    col.inflatedBytes = inflated->size();
+    col.measuredOccupiedStorage = measured;
+    col.sizeX = shape.sx;
+    col.sizeY = shape.sy;
+    col.sizeZ = shape.sz;
+    col.resolution = res;
+    col.aabbMin = aabbMin;
+    col.aabbMax = aabbMax;
+    col.gridFromPlanningYaw = 0.23;
+    col.gridFromPlanningTranslation = {0.01, -0.02, 0.0};
+    col.generation = 1U;
+    col.resetEpoch = 1U;
+    col.observationSequence = 1U;
+
+    const auto noGoList = std::make_shared<const std::vector<lingtu::maps::NoGoRegion>>(
+        std::vector<lingtu::maps::NoGoRegion>{
+            {"box", {aabbMin.x + 5.2 * res, aabbMin.y + 6.1 * res, -1.0},
+             {aabbMin.x + 5.8 * res, aabbMin.y + 6.9 * res, 2.0}}});
+
+    const double clearanceM = 0.28;
+    const double searchR = params.scan.cylinderRadius + clearanceM;
+    const double searchRSq = searchR * searchR;
+    const double gc = std::cos(col.gridFromPlanningYaw);
+    const double gs = std::sin(col.gridFromPlanningYaw);
+    const auto toPlanning = [&](double gx, double gy, double gz) {
+      const double rx = gx - col.gridFromPlanningTranslation.x;
+      const double ry = gy - col.gridFromPlanningTranslation.y;
+      return Vec3{gc * rx + gs * ry, -gs * rx + gc * ry, gz - col.gridFromPlanningTranslation.z};
+    };
+
+    const auto directClearance = [&](const Vec3 &center, double yaw) {
+      const Vec3 gCenter{
+          col.gridFromPlanningTranslation.x + gc * center.x - gs * center.y,
+          col.gridFromPlanningTranslation.y + gs * center.x + gc * center.y,
+          col.gridFromPlanningTranslation.z + center.z,
+      };
+      const double gYaw = yaw + col.gridFromPlanningYaw;
+      const double ox = params.scan.cylinderOffset * std::cos(gYaw);
+      const double oy = params.scan.cylinderOffset * std::sin(gYaw);
+      const double clrSearchR = params.scan.cylinderRadius + res;
+      const nav_kernel::local::GridAxis axisX(aabbMin.x, res);
+      const nav_kernel::local::GridAxis axisY(aabbMin.y, res);
+      const nav_kernel::local::GridAxis axisZ(aabbMin.z, res);
+      double minDistSq = std::numeric_limits<double>::infinity();
+      for (const double sign : {1.0, -1.0}) {
+        const Vec3 cyl{gCenter.x + sign * ox, gCenter.y + sign * oy, gCenter.z};
+        const int x0 = std::max<int>(0, static_cast<int>(axisX.index(cyl.x - clrSearchR)));
+        const int x1 = std::min<int>(shape.sx - 1,
+                                     static_cast<int>(axisX.index(cyl.x + clrSearchR)));
+        const int y0 = std::max<int>(0, static_cast<int>(axisY.index(cyl.y - clrSearchR)));
+        const int y1 = std::min<int>(shape.sy - 1,
+                                     static_cast<int>(axisY.index(cyl.y + clrSearchR)));
+        const int z0 = std::max<int>(
+            0, static_cast<int>(axisZ.index(cyl.z - params.scan.bodyClearanceBelow - halfRes)));
+        const int z1 = std::min<int>(
+            shape.sz - 1,
+            static_cast<int>(axisZ.index(cyl.z + params.scan.bodyClearanceAbove + halfRes)));
+        for (int z = z0; z <= z1; ++z) {
+          for (int y = y0; y <= y1; ++y) {
+            const double vy = aabbMin.y + (y + 0.5) * res;
+            const double dy = std::max(0.0, std::abs(cyl.y - vy) - halfRes);
+            const double dySq = dy * dy;
+            if (dySq >= minDistSq) continue;
+            for (int x = x0; x <= x1; ++x) {
+              const std::size_t lin =
+                  static_cast<std::size_t>(z) * planeBits +
+                  static_cast<std::size_t>(y) * static_cast<std::size_t>(shape.sx) +
+                  static_cast<std::size_t>(x);
+              if (((*measured)[lin >> 3U] & static_cast<std::uint8_t>(1U << (lin & 7U))) == 0U)
+                continue;
+              const double vx = aabbMin.x + (x + 0.5) * res;
+              const double dx = std::max(0.0, std::abs(cyl.x - vx) - halfRes);
+              minDistSq = std::min(minDistSq, dx * dx + dySq);
+            }
+          }
+        }
+      }
+      return std::sqrt(minDistSq);
+    };
+
+    const auto directHits = [&](const Vec3 &center, double yaw, bool withNoGo,
+                                std::array<nav_kernel::local::scan::Grid::ClearanceSample, 4> &out) {
+      const Vec3 gCenter{
+          col.gridFromPlanningTranslation.x + gc * center.x - gs * center.y,
+          col.gridFromPlanningTranslation.y + gs * center.x + gc * center.y,
+          col.gridFromPlanningTranslation.z + center.z,
+      };
+      const double gYaw = yaw + col.gridFromPlanningYaw;
+      const double ox = params.scan.cylinderOffset * std::cos(gYaw);
+      const double oy = params.scan.cylinderOffset * std::sin(gYaw);
+      struct Oct {
+        double distSq{std::numeric_limits<double>::infinity()};
+        double rx{0.0}, ry{0.0};
+      };
+      int count = 0;
+      const nav_kernel::local::GridAxis axisX(aabbMin.x, res);
+      const nav_kernel::local::GridAxis axisY(aabbMin.y, res);
+      const nav_kernel::local::GridAxis axisZ(aabbMin.z, res);
+      for (const double sign : {1.0, -1.0}) {
+        const Vec3 cyl{gCenter.x + sign * ox, gCenter.y + sign * oy, gCenter.z};
+        std::array<Oct, 8> octs{};
+        bool inside = false;
+        const int x0 = std::max<int>(0, static_cast<int>(axisX.index(cyl.x - searchR)));
+        const int x1 = std::min<int>(shape.sx - 1, static_cast<int>(axisX.index(cyl.x + searchR)));
+        const int y0 = std::max<int>(0, static_cast<int>(axisY.index(cyl.y - searchR)));
+        const int y1 = std::min<int>(shape.sy - 1, static_cast<int>(axisY.index(cyl.y + searchR)));
+        const int z0 = std::max<int>(
+            0, static_cast<int>(axisZ.index(cyl.z - params.scan.bodyClearanceBelow - halfRes)));
+        const int z1 = std::min<int>(
+            shape.sz - 1,
+            static_cast<int>(axisZ.index(cyl.z + params.scan.bodyClearanceAbove + halfRes)));
+        for (int z = z0; z <= z1 && !inside; ++z) {
+          for (int y = y0; y <= y1 && !inside; ++y) {
+            const double vy = aabbMin.y + (y + 0.5) * res;
+            const double ry = cyl.y - std::clamp(cyl.y, vy - halfRes, vy + halfRes);
+            const double rySq = ry * ry;
+            if (rySq >= searchRSq) continue;
+            for (int x = x0; x <= x1; ++x) {
+              const std::size_t lin =
+                  static_cast<std::size_t>(z) * planeBits +
+                  static_cast<std::size_t>(y) * static_cast<std::size_t>(shape.sx) +
+                  static_cast<std::size_t>(x);
+              if (((*measured)[lin >> 3U] & static_cast<std::uint8_t>(1U << (lin & 7U))) == 0U)
+                continue;
+              const double vx = aabbMin.x + (x + 0.5) * res;
+              const double rx = cyl.x - std::clamp(cyl.x, vx - halfRes, vx + halfRes);
+              const double d2 = rx * rx + rySq;
+              if (d2 <= 1e-12) {
+                inside = true;
+                break;
+              }
+              if (d2 < searchRSq) {
+                const int oct = (ry < 0.0 ? 4 : 0) | (rx < 0.0 ? 2 : 0) |
+                                (std::abs(ry) > std::abs(rx) ? 1 : 0);
+                if (d2 < octs[static_cast<std::size_t>(oct)].distSq) {
+                  octs[static_cast<std::size_t>(oct)] = {d2, rx, ry};
+                }
+              }
+            }
+          }
+        }
+        if (withNoGo && !inside) {
+          for (const auto &region : *noGoList) {
+            if (cyl.z + params.scan.bodyClearanceAbove < region.min[2] ||
+                cyl.z - params.scan.bodyClearanceBelow > region.max[2]) continue;
+            const double rx = cyl.x - std::clamp(cyl.x, region.min[0], region.max[0]);
+            const double ry = cyl.y - std::clamp(cyl.y, region.min[1], region.max[1]);
+            const double d2 = rx * rx + ry * ry;
+            if (d2 <= 1e-12) {
+              inside = true;
+              break;
+            }
+            if (d2 < searchRSq) {
+              const int oct = (ry < 0.0 ? 4 : 0) | (rx < 0.0 ? 2 : 0) |
+                              (std::abs(ry) > std::abs(rx) ? 1 : 0);
+              if (d2 < octs[static_cast<std::size_t>(oct)].distSq) {
+                octs[static_cast<std::size_t>(oct)] = {d2, rx, ry};
+              }
+            }
+          }
+        }
+        if (inside) continue;
+        int best1 = -1;
+        double best1Sq = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < 8; ++k) {
+          if (octs[static_cast<std::size_t>(k)].distSq < best1Sq) {
+            best1Sq = octs[static_cast<std::size_t>(k)].distSq;
+            best1 = k;
+          }
+        }
+        if (best1 >= 0) {
+          const auto &h1 = octs[static_cast<std::size_t>(best1)];
+          const double d1 = std::sqrt(h1.distSq);
+          const double nx1 = h1.rx / d1, ny1 = h1.ry / d1;
+          out[static_cast<std::size_t>(count++)] = {
+              d1 - params.scan.cylinderRadius, gc * nx1 + gs * ny1, -gs * nx1 + gc * ny1};
+          int best2 = -1;
+          double best2Sq = std::numeric_limits<double>::infinity();
+          for (int k = 0; k < 8; ++k) {
+            if (k == best1) continue;
+            const auto &hk = octs[static_cast<std::size_t>(k)];
+            if (!std::isfinite(hk.distSq) || hk.distSq >= best2Sq) continue;
+            if (hk.rx * nx1 + hk.ry * ny1 <= 1e-6) {
+              best2Sq = hk.distSq;
+              best2 = k;
+            }
+          }
+          if (best2 >= 0) {
+            const auto &h2 = octs[static_cast<std::size_t>(best2)];
+            const double d2 = std::sqrt(h2.distSq);
+            const double nx2 = h2.rx / d2, ny2 = h2.ry / d2;
+            out[static_cast<std::size_t>(count++)] = {
+                d2 - params.scan.cylinderRadius, gc * nx2 + gs * ny2, -gs * nx2 + gc * ny2};
+          }
+        }
+      }
+      return count;
+    };
+
+    // Grid-frame probes: inside solid rack, knight-move offset from 3x3 block,
+    // exact voxel faces/corners, corridor near thick wall, and L-corner pocket.
+    const std::vector<std::pair<double, double>> gridProbes{
+        {2.5, 2.5},    // deep inside perimeter solid rack
+        {6.8, 4.2},    // knight-move octant-flip near 3x3 solid block
+        {6.0, 5.0},    // exact voxel corner
+        {10.0, 8.37},  // exact X cell face touching L-corner
+        {5.5, 8.5},    // open corridor between rack and L-corner
+        {8.23, 8.79},  // inside L-corner pocket
+        {13.4, 9.6},   // between L-corner and thick east wall
+    };
+
+    for (const bool withNoGo : {false, true}) {
+      req.environment.no_go_regions = withNoGo ? noGoList : nullptr;
+      const nav_kernel::local::scan::Grid grid(params, req);
+      ASSERT_TRUE(grid.valid()) << grid.reason();
+      const double gz = aabbMin.z + 3.4 * res;
+      for (std::size_t pi = 0; pi < gridProbes.size(); ++pi) {
+        const Vec3 center = toPlanning(
+            aabbMin.x + gridProbes[pi].first * res,
+            aabbMin.y + gridProbes[pi].second * res, gz);
+        for (const double yaw : {0.0, 0.61, 1.57, -1.13}) {
+          std::array<nav_kernel::local::scan::Grid::ClearanceSample, 4> fastHits{};
+          std::array<nav_kernel::local::scan::Grid::ClearanceSample, 4> refHits{};
+          const int fastCount = grid.measuredClearanceHits(center, yaw, clearanceM, fastHits);
+          const int refCount = directHits(center, yaw, withNoGo, refHits);
+          ASSERT_EQ(fastCount, refCount)
+              << "withNoGo=" << withNoGo << " pi=" << pi << " yaw=" << yaw;
+          for (int h = 0; h < fastCount; ++h) {
+            EXPECT_EQ(fastHits[static_cast<std::size_t>(h)].distanceM,
+                      refHits[static_cast<std::size_t>(h)].distanceM);
+            EXPECT_EQ(fastHits[static_cast<std::size_t>(h)].normalX,
+                      refHits[static_cast<std::size_t>(h)].normalX);
+            EXPECT_EQ(fastHits[static_cast<std::size_t>(h)].normalY,
+                      refHits[static_cast<std::size_t>(h)].normalY);
+          }
+
+          if (!withNoGo) {
+            const auto dep = grid.beginClearanceDeparture(center, yaw);
+            const double d0 = directClearance(center, yaw);
+            const double floorM = std::max(0.5 * params.scan.cylinderRadius, res);
+            const bool expectValid = std::isfinite(d0) && d0 >= floorM &&
+                                     d0 <= params.scan.cylinderRadius + res;
+            ASSERT_EQ(dep.has_value(), expectValid)
+                << "pi=" << pi << " yaw=" << yaw << " d0=" << d0;
+            if (dep) {
+              EXPECT_EQ(dep->minClearanceM, std::max(floorM, d0 - res));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Verifies separable 2D disk + Z-OR CollisionBitmap::occupyInflated matches the
+// direct triple-loop bit-for-bit across unaligned widths and outside-clipped points.
+TEST(ScanGridAdapter, SeparableInflateParity) {
+  const Vec3 lo{-1.15, -0.85, -0.35};
+  const Vec3 hi{1.70, 1.40, 0.85};
+  const double res = 0.05;  // 57 x 45 x 24 (non-multiple-of-64)
+  CollisionBitmap fast(lo, hi, res);
+  CollisionBitmap ref(lo, hi, res);
+
+  const std::vector<float> pts{
+      -1.30F, 0.25F, 0.15F,   // clipped outside -X
+      1.85F,  1.50F, -0.45F,  // clipped outside +X/+Y/-Z
+      0.02F,  -0.11F, 0.22F,
+      0.02F,  -0.11F, 0.22F,  // duplicate voxel
+      0.64F,  0.47F,  0.53F,
+      -0.43F, 0.91F,  0.79F,
+  };
+  const double radius = 0.23;
+  const double below = 0.12;
+  const double above = 0.17;
+  fast.occupyInflated(pts, radius, below, above);
+
+  const int xyCells = static_cast<int>(std::ceil(radius / res));
+  const int downCells = static_cast<int>(std::ceil(below / res));
+  const int upCells = static_cast<int>(std::ceil(above / res));
+  const nav_kernel::local::GridAxis ax(lo.x, res);
+  const nav_kernel::local::GridAxis ay(lo.y, res);
+  const nav_kernel::local::GridAxis az(lo.z, res);
+  for (std::size_t i = 0; i + 2U < pts.size(); i += 3U) {
+    const auto cx = ax.index(pts[i]);
+    const auto cy = ay.index(pts[i + 1U]);
+    const auto cz = az.index(pts[i + 2U]);
+    for (int z = -downCells; z <= upCells; ++z) {
+      for (int y = -xyCells; y <= xyCells; ++y) {
+        for (int x = -xyCells; x <= xyCells; ++x) {
+          const double dx = x * res;
+          const double dy = y * res;
+          if (dx * dx + dy * dy <= radius * radius + 1e-9) {
+            ref.occupy({lo.x + (cx + x + 0.5) * res, lo.y + (cy + y + 0.5) * res,
+                        lo.z + (cz + z + 0.5) * res});
+          }
+        }
+      }
+    }
+  }
+
+  const auto fv = fast.view();
+  const auto rv = ref.view();
+  ASSERT_EQ(fv.inflatedBytes, rv.inflatedBytes);
+  EXPECT_TRUE(std::equal(fv.inflatedBits, fv.inflatedBits + fv.inflatedBytes, rv.inflatedBits));
+}
+
 }  // namespace

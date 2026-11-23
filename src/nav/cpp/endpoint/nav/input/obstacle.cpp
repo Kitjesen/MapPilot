@@ -4,6 +4,9 @@
 #include <cmath>
 #include <deque>
 #include <limits>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace lingtu::nav::endpoint {
 namespace {
@@ -11,6 +14,28 @@ namespace {
 constexpr double kPredictionStepS = 0.25;
 constexpr std::size_t kMaxPredictedClusters = 32;
 constexpr double kPi = 3.14159265358979323846;
+constexpr int kMaxRayWindowHalfXY = 80;
+constexpr int kMaxRayWindowHalfZ = 40;
+constexpr int kMaxCandGridXY = 160;
+constexpr int kMaxCandGridZ = 80;
+constexpr int kSafeWindowCoordLimit = 1000000;
+
+inline unsigned countTrailingZeros32(std::uint32_t value) noexcept {
+#if defined(_MSC_VER)
+  unsigned long index = 0;
+  _BitScanForward(&index, value);
+  return static_cast<unsigned>(index);
+#elif defined(__GNUC__) || defined(__clang__)
+  return static_cast<unsigned>(__builtin_ctz(value));
+#else
+  unsigned count = 0;
+  while ((value & 1U) == 0U) {
+    value >>= 1U;
+    ++count;
+  }
+  return count;
+#endif
+}
 
 const std::array<std::array<double, 2>, 16> &supportDirections() {
   static const auto kDirs = []() {
@@ -56,7 +81,7 @@ std::size_t appendPredictedObstacleCloud(std::vector<float> &out,
   return appended;
 }
 
-std::size_t MotionLayer::VoxelKeyHash::operator()(const VoxelKey &key) const {
+std::size_t MotionLayer::VoxelKeyHash::operator()(const VoxelKey &key) const noexcept {
   std::size_t h = 1469598103934665603ull;
   auto mix = [&](int value) {
     h ^= static_cast<std::size_t>(value) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -95,6 +120,22 @@ void MotionLayer::configure(MotionLayerConfig config) {
   config.dynamic_track_ttl_s = std::max(0.0, config.dynamic_track_ttl_s);
   config.dynamic_match_distance_m = positiveOr(config.dynamic_match_distance_m, 0.75);
   config_ = config;
+
+  // Precompute 2D inflation disk offsets once so snapshot() runs zero std::hypot calls.
+  inflation_offsets_.clear();
+  inflation_steps_ =
+      static_cast<int>(std::ceil(config_.inflation_radius_m / config_.voxel_size_m));
+  if (inflation_steps_ > 0) {
+    for (int ix = -inflation_steps_; ix <= inflation_steps_; ++ix) {
+      for (int iy = -inflation_steps_; iy <= inflation_steps_; ++iy) {
+        const double dx_m = static_cast<double>(ix) * config_.voxel_size_m;
+        const double dy_m = static_cast<double>(iy) * config_.voxel_size_m;
+        if (std::hypot(dx_m, dy_m) <= config_.inflation_radius_m + 1e-9) {
+          inflation_offsets_.push_back({ix, iy, dx_m, dy_m});
+        }
+      }
+    }
+  }
   refreshStats();
 }
 
@@ -109,25 +150,6 @@ MotionLayer::VoxelKey MotionLayer::makeKeyForSize(float x, float y, float z,
       static_cast<int>(std::floor(static_cast<double>(y) / voxel_size_m)),
       static_cast<int>(std::floor(static_cast<double>(z) / voxel_size_m)),
   };
-}
-
-MotionLayer::Cell MotionLayer::cellAtKey(const VoxelKey &key, double stamp_s) const {
-  const float voxel = static_cast<float>(config_.voxel_size_m);
-  Cell cell{
-      (static_cast<float>(key.x) + 0.5f) * voxel,
-      (static_cast<float>(key.y) + 0.5f) * voxel,
-      (static_cast<float>(key.z) + 0.5f) * voxel,
-      0.0f,
-      -1.0,
-      stamp_s,
-      stamp_s,
-      0,
-      0,
-      1,
-      CellState::Free,
-  };
-  cell.free_observations = 1;
-  return cell;
 }
 
 bool MotionLayer::isObstacle(CellState state) {
@@ -172,7 +194,19 @@ bool MotionLayer::isStale(const Cell &cell, double now_s) const {
 }
 
 void MotionLayer::markHit(const VoxelKey &key, const Cell &sample, double stamp_s) {
-  auto &cell = cells_[key];
+  Cell *existing = hit_cells_.find(key);
+  if (existing == nullptr) {
+    Cell fresh{};
+    FreeCell prior{};
+    if (free_cells_.takeIfPresent(key, prior)) {
+      fresh.last_free_s = prior.last_free_s;
+      fresh.free_frames = prior.free_frames;
+      fresh.free_observations = prior.free_frames;
+      fresh.state = CellState::Free;
+    }
+    existing = hit_cells_.emplace(key, fresh).first;
+  }
+  Cell &cell = *existing;
   const bool new_hit_frame = !sameFrame(cell.last_hit_s, stamp_s);
   if (new_hit_frame && cell.free_observations > 0U && !isObstacle(cell.state)) {
     cell.entered_free_space_s = stamp_s;
@@ -197,17 +231,19 @@ void MotionLayer::markHit(const VoxelKey &key, const Cell &sample, double stamp_
 }
 
 void MotionLayer::markFree(const VoxelKey &key, double stamp_s) {
-  auto [it, inserted] = cells_.try_emplace(key, cellAtKey(key, stamp_s));
-  Cell &cell = it->second;
-  const bool had_obstacle = isObstacle(cell.state);
-  if (!inserted) {
-    if (!sameFrame(cell.last_free_s, stamp_s)) {
-      cell.free_frames = std::min<std::uint32_t>(cell.free_frames + 1, 1000000);
-      cell.free_observations = std::min<std::uint32_t>(cell.free_observations + 1, 1000000);
-    }
-    cell.last_free_s = stamp_s;
-    cell.last_update_s = stamp_s;
+  Cell *existing = hit_cells_.find(key);
+  if (existing == nullptr) {
+    free_cells_.markFree(key, stamp_s);
+    return;
   }
+  Cell &cell = *existing;
+  const bool had_obstacle = isObstacle(cell.state);
+  if (!sameFrame(cell.last_free_s, stamp_s)) {
+    cell.free_frames = std::min<std::uint32_t>(cell.free_frames + 1, 1000000);
+    cell.free_observations = std::min<std::uint32_t>(cell.free_observations + 1, 1000000);
+  }
+  cell.last_free_s = stamp_s;
+  cell.last_update_s = stamp_s;
   if (cell.hits <= 0) {
     cell.state = CellState::Free;
     return;
@@ -225,33 +261,17 @@ void MotionLayer::markFree(const VoxelKey &key, double stamp_s) {
   }
 }
 
-void MotionLayer::collectRayFreeKeys(const SensorOrigin &origin, const Cell &endpoint,
-                                     std::vector<VoxelKey> &keys) const {
-  if (!config_.ray_clearing_enabled || !origin.valid || config_.ray_clear_max_range_m <= 0.0) {
-    return;
+bool MotionLayer::hasNeighborHit(const VoxelKey &key) const {
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        if (current_hit_keys_.contains({key.x + dx, key.y + dy, key.z + dz})) {
+          return true;
+        }
+      }
+    }
   }
-  const double dx = static_cast<double>(endpoint.x) - origin.x;
-  const double dy = static_cast<double>(endpoint.y) - origin.y;
-  const double dz = static_cast<double>(endpoint.z) - origin.z;
-  const double range = std::sqrt(dx * dx + dy * dy + dz * dz);
-  if (!std::isfinite(range) || range <= config_.voxel_size_m) {
-    return;
-  }
-  const double clear_range = std::min(config_.ray_clear_max_range_m, range - config_.voxel_size_m);
-  if (clear_range <= 0.0) {
-    return;
-  }
-  const double inv_range = 1.0 / range;
-  const double ux = dx * inv_range;
-  const double uy = dy * inv_range;
-  const double uz = dz * inv_range;
-  const double step = std::max(config_.voxel_size_m * 0.75, 0.04);
-  for (double r = config_.voxel_size_m; r < clear_range; r += step) {
-    const float x = static_cast<float>(origin.x + ux * r);
-    const float y = static_cast<float>(origin.y + uy * r);
-    const float z = static_cast<float>(origin.z + uz * r);
-    keys.push_back(makeKey(x, y, z));
-  }
+  return false;
 }
 
 void MotionLayer::update(const std::vector<float> &xyzh, double stamp_s) {
@@ -260,7 +280,7 @@ void MotionLayer::update(const std::vector<float> &xyzh, double stamp_s) {
   current_hit_keys_.reserve(count);
   current_dynamic_keys_.clear();
   current_stamp_s_ = stamp_s;
-  cells_.reserve(cells_.size() + count);
+  hit_cells_.reserve(hit_cells_.size() + count);
   for (std::size_t i = 0; i < count; ++i) {
     const std::size_t base = i * 4;
     Cell sample{
@@ -304,7 +324,7 @@ void MotionLayer::updateFromScan(const SensorOrigin &origin, const std::vector<f
     return;
   }
 
-  cells_.reserve(cells_.size() + count);
+  hit_cells_.reserve(hit_cells_.size() + count);
   for (std::size_t i = 0; i < count; ++i) {
     const std::size_t base = i * 4;
     const float x = xyzh[base + 0];
@@ -332,58 +352,179 @@ void MotionLayer::updateFromScan(const SensorOrigin &origin, const std::vector<f
                                  config_.ray_clearing_interval_s);
   if (run_clearing) {
     free_keys_scratch_.clear();
-    free_keys_scratch_.reserve(config_.max_clearing_rays * 64);
-    for (std::size_t i = 0; i < count; i += ray_stride) {
-      const std::size_t base = i * 4;
-      const Cell endpoint{
-          xyzh[base + 0],
-          xyzh[base + 1],
-          xyzh[base + 2],
-          xyzh[base + 3],
-          stamp_s,
-          -1.0,
-          stamp_s,
-          1,
-          1,
-          0,
-          CellState::Occupied,
-      };
-      if (!std::isfinite(endpoint.x) || !std::isfinite(endpoint.y) || !std::isfinite(endpoint.z) ||
-          !std::isfinite(endpoint.height)) {
-        continue;
+    const double voxel_size = config_.voxel_size_m;
+    const double max_range = config_.ray_clear_max_range_m;
+    const double step = std::max(voxel_size * 0.75, 0.04);
+
+    // Determine a tight bounded 3D window around origin for O(1) hit-dilation and
+    // free-voxel deduplication; any ray voxel outside falls back to flat lookup.
+    bool use_window = max_range > 0.0 && std::isfinite(origin.x) && std::isfinite(origin.y) &&
+                      std::isfinite(origin.z);
+    VoxelKey origin_key{};
+    int win_x0 = 0, win_x1 = -1;
+    int win_y0 = 0, win_y1 = -1;
+    int win_z0 = 0, win_z1 = -1;
+    if (use_window) {
+      origin_key = makeKey(static_cast<float>(origin.x), static_cast<float>(origin.y),
+                           static_cast<float>(origin.z));
+      if (std::abs(origin_key.x) > kSafeWindowCoordLimit ||
+          std::abs(origin_key.y) > kSafeWindowCoordLimit ||
+          std::abs(origin_key.z) > kSafeWindowCoordLimit) {
+        use_window = false;
       }
-      collectRayFreeKeys(origin, endpoint, free_keys_scratch_);
-      ++stats_.raycast_rays;
     }
-    // Reuse contiguous ray storage instead of allocating a hash node per step.
-    std::sort(free_keys_scratch_.begin(), free_keys_scratch_.end(),
-              [](const VoxelKey &a, const VoxelKey &b) {
-                if (a.x != b.x) return a.x < b.x;
-                if (a.y != b.y) return a.y < b.y;
-                return a.z < b.z;
-              });
-    free_keys_scratch_.erase(
-        std::unique(free_keys_scratch_.begin(), free_keys_scratch_.end()),
-        free_keys_scratch_.end());
-    stats_.raycast_voxels += free_keys_scratch_.size();
-    // Grazing rays must not clear the quantization/noise band of this scan's surface.
-    for (const auto &key : free_keys_scratch_) {
-      bool near_hit = false;
-      for (int dx = -1; dx <= 1 && !near_hit; ++dx) {
-        for (int dy = -1; dy <= 1 && !near_hit; ++dy) {
-          for (int dz = -1; dz <= 1; ++dz) {
-            if (current_hit_keys_.find({key.x + dx, key.y + dy, key.z + dz}) !=
-                current_hit_keys_.end()) {
-              near_hit = true;
-              break;
-            }
+    if (use_window) {
+      const int cap_xy = static_cast<int>(
+          std::min<double>(static_cast<double>(kMaxRayWindowHalfXY),
+                           std::ceil(max_range / voxel_size) + 2.0));
+      const int cap_z = std::min(cap_xy, kMaxRayWindowHalfZ);
+      const int min_allowed_x = origin_key.x - cap_xy;
+      const int max_allowed_x = origin_key.x + cap_xy;
+      const int min_allowed_y = origin_key.y - cap_xy;
+      const int max_allowed_y = origin_key.y + cap_xy;
+      const int min_allowed_z = origin_key.z - cap_z;
+      const int max_allowed_z = origin_key.z + cap_z;
+      int min_rx = origin_key.x, max_rx = origin_key.x;
+      int min_ry = origin_key.y, max_ry = origin_key.y;
+      int min_rz = origin_key.z, max_rz = origin_key.z;
+      for (std::size_t i = 0; i < count; i += ray_stride) {
+        const std::size_t base = i * 4;
+        const float ex = xyzh[base + 0];
+        const float ey = xyzh[base + 1];
+        const float ez = xyzh[base + 2];
+        const float eh = xyzh[base + 3];
+        if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez) || !std::isfinite(eh)) {
+          continue;
+        }
+        const double dx = static_cast<double>(ex) - origin.x;
+        const double dy = static_cast<double>(ey) - origin.y;
+        const double dz = static_cast<double>(ez) - origin.z;
+        const double range = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!std::isfinite(range) || range <= voxel_size) {
+          continue;
+        }
+        const double clear_range = std::min(max_range, range - voxel_size);
+        if (clear_range <= 0.0) {
+          continue;
+        }
+        const double scale = clear_range / range;
+        const VoxelKey far_key = makeKey(static_cast<float>(origin.x + dx * scale),
+                                         static_cast<float>(origin.y + dy * scale),
+                                         static_cast<float>(origin.z + dz * scale));
+        min_rx = std::min(min_rx, std::clamp(far_key.x, min_allowed_x, max_allowed_x));
+        max_rx = std::max(max_rx, std::clamp(far_key.x, min_allowed_x, max_allowed_x));
+        min_ry = std::min(min_ry, std::clamp(far_key.y, min_allowed_y, max_allowed_y));
+        max_ry = std::max(max_ry, std::clamp(far_key.y, min_allowed_y, max_allowed_y));
+        min_rz = std::min(min_rz, std::clamp(far_key.z, min_allowed_z, max_allowed_z));
+        max_rz = std::max(max_rz, std::clamp(far_key.z, min_allowed_z, max_allowed_z));
+      }
+      win_x0 = std::max(min_rx - 1, min_allowed_x);
+      win_x1 = std::min(max_rx + 1, max_allowed_x);
+      win_y0 = std::max(min_ry - 1, min_allowed_y);
+      win_y1 = std::min(max_ry + 1, max_allowed_y);
+      win_z0 = std::max(min_rz - 1, min_allowed_z);
+      win_z1 = std::min(max_rz + 1, max_allowed_z);
+
+      hit_dilated_grid_.reset(win_x0, win_x1, win_y0, win_y1, win_z0, win_z1);
+      free_seen_grid_.reset(win_x0, win_x1, win_y0, win_y1, win_z0, win_z1);
+
+      // Pre-dilate every current hit by +-1 voxel into the bounded bitgrid so each
+      // ray-free voxel checks a single bit instead of 27 hash lookups.
+      const auto stampHit = [&](const VoxelKey &hk) {
+        const std::int64_t dx0 = std::max<std::int64_t>(win_x0, static_cast<std::int64_t>(hk.x) - 1);
+        const std::int64_t dx1 = std::min<std::int64_t>(win_x1, static_cast<std::int64_t>(hk.x) + 1);
+        if (dx0 > dx1) return;
+        const std::int64_t dy0 = std::max<std::int64_t>(win_y0, static_cast<std::int64_t>(hk.y) - 1);
+        const std::int64_t dy1 = std::min<std::int64_t>(win_y1, static_cast<std::int64_t>(hk.y) + 1);
+        if (dy0 > dy1) return;
+        const std::int64_t dz0 = std::max<std::int64_t>(win_z0, static_cast<std::int64_t>(hk.z) - 1);
+        const std::int64_t dz1 = std::min<std::int64_t>(win_z1, static_cast<std::int64_t>(hk.z) + 1);
+        if (dz0 > dz1) return;
+        const std::size_t bx0 = static_cast<std::size_t>(dx0 - win_x0);
+        const std::size_t bx1_end = static_cast<std::size_t>(dx1 - win_x0) + 1U;
+        for (int z = static_cast<int>(dz0); z <= static_cast<int>(dz1); ++z) {
+          const std::size_t z_off =
+              static_cast<std::size_t>(z - win_z0) * hit_dilated_grid_.stride_z;
+          for (int y = static_cast<int>(dy0); y <= static_cast<int>(dy1); ++y) {
+            const std::size_t row =
+                z_off + static_cast<std::size_t>(y - win_y0) * hit_dilated_grid_.stride_y;
+            hit_dilated_grid_.setRange(row + bx0, row + bx1_end);
           }
         }
+      };
+      for (const std::uint64_t packed : current_hit_keys_.packedKeys()) {
+        stampHit(unpackKey(packed));
       }
-      if (near_hit) {
+      for (const VoxelKey &overflow_key : current_hit_keys_.overflow()) {
+        stampHit(overflow_key);
+      }
+    }
+
+    for (std::size_t i = 0; i < count; i += ray_stride) {
+      const std::size_t base = i * 4;
+      const float ex = xyzh[base + 0];
+      const float ey = xyzh[base + 1];
+      const float ez = xyzh[base + 2];
+      const float eh = xyzh[base + 3];
+      if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez) || !std::isfinite(eh)) {
         continue;
       }
-      markFree(key, stamp_s);
+      ++stats_.raycast_rays;
+      if (max_range <= 0.0) {
+        continue;
+      }
+      const double dx = static_cast<double>(ex) - origin.x;
+      const double dy = static_cast<double>(ey) - origin.y;
+      const double dz = static_cast<double>(ez) - origin.z;
+      const double range = std::sqrt(dx * dx + dy * dy + dz * dz);
+      if (!std::isfinite(range) || range <= voxel_size) {
+        continue;
+      }
+      const double clear_range = std::min(max_range, range - voxel_size);
+      if (clear_range <= 0.0) {
+        continue;
+      }
+      const double inv_range = 1.0 / range;
+      const double ux = dx * inv_range;
+      const double uy = dy * inv_range;
+      const double uz = dz * inv_range;
+      for (double r = voxel_size; r < clear_range; r += step) {
+        const float x = static_cast<float>(origin.x + ux * r);
+        const float y = static_cast<float>(origin.y + uy * r);
+        const float z = static_cast<float>(origin.z + uz * r);
+        const VoxelKey key = makeKey(x, y, z);
+        if (use_window && free_seen_grid_.contains(key.x, key.y, key.z)) {
+          const std::size_t bit = free_seen_grid_.bitIndex(key.x, key.y, key.z);
+          if (!free_seen_grid_.testAndSet(bit)) {
+            ++stats_.raycast_voxels;
+            // Grazing rays must not clear the quantization/noise band of this scan's surface.
+            if (!hit_dilated_grid_.test(bit)) {
+              markFree(key, stamp_s);
+            }
+          }
+        } else {
+          free_keys_scratch_.push_back(key);
+        }
+      }
+    }
+
+    if (!free_keys_scratch_.empty()) {
+      std::sort(free_keys_scratch_.begin(), free_keys_scratch_.end(),
+                [](const VoxelKey &a, const VoxelKey &b) {
+                  if (a.x != b.x) return a.x < b.x;
+                  if (a.y != b.y) return a.y < b.y;
+                  return a.z < b.z;
+                });
+      free_keys_scratch_.erase(
+          std::unique(free_keys_scratch_.begin(), free_keys_scratch_.end()),
+          free_keys_scratch_.end());
+      stats_.raycast_voxels += free_keys_scratch_.size();
+      for (const auto &key : free_keys_scratch_) {
+        if (hasNeighborHit(key)) {
+          continue;
+        }
+        markFree(key, stamp_s);
+      }
     }
     last_ray_clearing_s_ = stamp_s;
   }
@@ -402,13 +543,8 @@ void MotionLayer::prune(double now_s) {
     refreshStats();
     return;
   }
-  for (auto it = cells_.begin(); it != cells_.end();) {
-    if (isStale(it->second, now_s)) {
-      it = cells_.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  hit_cells_.eraseIf([&](const Cell &cell) { return isStale(cell, now_s); });
+  free_cells_.prune(now_s, config_.decay_s);
   refreshStats();
 }
 
@@ -421,27 +557,29 @@ std::vector<float> MotionLayer::snapshot(std::size_t max_points, double now_s) {
 void MotionLayer::snapshot(std::vector<float> &out, std::size_t max_points, double now_s) {
   prune(now_s);
   out.clear();
-  if (cells_.empty()) {
+  if (hit_cells_.empty()) {
     return;
   }
-  auto &output_cells = output_cells_scratch_;
-  output_cells.clear();
-  const int inflation_steps =
-      static_cast<int>(std::ceil(config_.inflation_radius_m / config_.voxel_size_m));
-  const auto distance_squared = [&](const Cell *cell) {
-    const double origin_x = last_sensor_origin_.valid ? last_sensor_origin_.x : 0.0;
-    const double origin_y = last_sensor_origin_.valid ? last_sensor_origin_.y : 0.0;
-    const double origin_z = last_sensor_origin_.valid ? last_sensor_origin_.z : 0.0;
-    const double dx = static_cast<double>(cell->x) - origin_x;
-    const double dy = static_cast<double>(cell->y) - origin_y;
-    const double dz = static_cast<double>(cell->z) - origin_z;
+  const double origin_x = last_sensor_origin_.valid ? last_sensor_origin_.x : 0.0;
+  const double origin_y = last_sensor_origin_.valid ? last_sensor_origin_.y : 0.0;
+  const double origin_z = last_sensor_origin_.valid ? last_sensor_origin_.z : 0.0;
+  const auto point_distance_sq = [origin_x, origin_y, origin_z](float px, float py, float pz) {
+    const double dx = static_cast<double>(px) - origin_x;
+    const double dy = static_cast<double>(py) - origin_y;
+    const double dz = static_cast<double>(pz) - origin_z;
     return dx * dx + dy * dy + dz * dz;
   };
-  if (inflation_steps == 0) {
+  if (inflation_steps_ == 0) {
     auto &obstacles = obstacle_scratch_;
     obstacles.clear();
     obstacles.reserve(stats_.obstacle_cells);
-    for (const auto &entry : cells_) {
+    for (const auto &entry : hit_cells_.entries()) {
+      const Cell &cell = entry.value;
+      if (isObstacle(cell.state) && cell.hits >= config_.min_hits) {
+        obstacles.push_back({&cell, 0.0});
+      }
+    }
+    for (const auto &entry : hit_cells_.overflow()) {
       const Cell &cell = entry.second;
       if (isObstacle(cell.state) && cell.hits >= config_.min_hits) {
         obstacles.push_back({&cell, 0.0});
@@ -464,7 +602,8 @@ void MotionLayer::snapshot(std::vector<float> &out, std::size_t max_points, doub
 
     // Each cell's distance is constant during this snapshot; avoid recomputing it per comparison.
     for (auto &obstacle : obstacles) {
-      obstacle.distance_squared = distance_squared(obstacle.cell);
+      const Cell *cell = obstacle.cell;
+      obstacle.distance_squared = point_distance_sq(cell->x, cell->y, cell->z);
     }
     std::partial_sort(obstacles.begin(),
                       obstacles.begin() + static_cast<std::ptrdiff_t>(max_points), obstacles.end(),
@@ -481,30 +620,32 @@ void MotionLayer::snapshot(std::vector<float> &out, std::size_t max_points, doub
     }
     return;
   }
-  output_cells.reserve(cells_.size());
-  for (const auto &entry : cells_) {
-    const auto &cell = entry.second;
+
+  auto &output_cells = output_cells_scratch_;
+  output_cells.clear();
+  output_cells.reserve(hit_cells_.size());
+  const auto inflateCell = [&](const Cell &cell) {
     if (!isObstacle(cell.state) || cell.hits < config_.min_hits) {
-      continue;
+      return;
     }
     const auto base_key = makeKey(cell.x, cell.y, cell.z);
-    for (int ix = -inflation_steps; ix <= inflation_steps; ++ix) {
-      for (int iy = -inflation_steps; iy <= inflation_steps; ++iy) {
-        const double offset = std::hypot(static_cast<double>(ix) * config_.voxel_size_m,
-                                         static_cast<double>(iy) * config_.voxel_size_m);
-        if (offset > config_.inflation_radius_m + 1e-9) {
-          continue;
-        }
-        const VoxelKey key{base_key.x + ix, base_key.y + iy, base_key.z};
-        Cell inflated = cell;
-        inflated.x = static_cast<float>(cell.x + ix * config_.voxel_size_m);
-        inflated.y = static_cast<float>(cell.y + iy * config_.voxel_size_m);
-        auto [it, inserted] = output_cells.emplace(key, inflated);
-        if (!inserted && inflated.height > it->second.height) {
-          it->second = inflated;
-        }
+    const double base_x = static_cast<double>(cell.x);
+    const double base_y = static_cast<double>(cell.y);
+    for (const auto &off : inflation_offsets_) {
+      const VoxelKey key{base_key.x + off.ix, base_key.y + off.iy, base_key.z};
+      const OutputPoint inflated{static_cast<float>(base_x + off.dx_m),
+                                 static_cast<float>(base_y + off.dy_m), cell.z, cell.height};
+      auto [slot_ptr, inserted] = output_cells.emplace(key, inflated);
+      if (!inserted && inflated.height > slot_ptr->height) {
+        *slot_ptr = inflated;
       }
     }
+  };
+  for (const auto &entry : hit_cells_.entries()) {
+    inflateCell(entry.value);
+  }
+  for (const auto &entry : hit_cells_.overflow()) {
+    inflateCell(entry.second);
   }
   if (output_cells.empty()) {
     return;
@@ -515,21 +656,27 @@ void MotionLayer::snapshot(std::vector<float> &out, std::size_t max_points, doub
     const double initial_ratio =
         std::cbrt(static_cast<double>(output_cells.size()) / static_cast<double>(max_points));
     double coarse_size = config_.voxel_size_m * std::max(1.0, initial_ratio);
+    const auto insertReduced = [&](const OutputPoint &pt) {
+      const VoxelKey key = makeKeyForSize(pt.x, pt.y, pt.z, coarse_size);
+      auto [slot_ptr, inserted] = reduced.emplace(key, pt);
+      if (!inserted) {
+        const double candidate_distance = point_distance_sq(pt.x, pt.y, pt.z);
+        const double retained_distance =
+            point_distance_sq(slot_ptr->x, slot_ptr->y, slot_ptr->z);
+        if (candidate_distance < retained_distance ||
+            (candidate_distance == retained_distance && pt.height > slot_ptr->height)) {
+          *slot_ptr = pt;
+        }
+      }
+    };
     for (int attempt = 0; attempt < 8; ++attempt) {
       reduced.clear();
       reduced.reserve(std::min(output_cells.size(), max_points * 2));
-      for (const auto &entry : output_cells) {
-        const auto &cell = entry.second;
-        const VoxelKey key = makeKeyForSize(cell.x, cell.y, cell.z, coarse_size);
-        auto [it, inserted] = reduced.emplace(key, cell);
-        if (!inserted) {
-          const double candidate_distance = distance_squared(&cell);
-          const double retained_distance = distance_squared(&it->second);
-          if (candidate_distance < retained_distance ||
-              (candidate_distance == retained_distance && cell.height > it->second.height)) {
-            it->second = cell;
-          }
-        }
+      for (const auto &entry : output_cells.entries()) {
+        insertReduced(entry.value);
+      }
+      for (const auto &entry : output_cells.overflow()) {
+        insertReduced(entry.second);
       }
       if (reduced.size() <= max_points) {
         output_cells.swap(reduced);
@@ -541,38 +688,54 @@ void MotionLayer::snapshot(std::vector<float> &out, std::size_t max_points, doub
   const std::size_t keep =
       max_points == 0 ? output_cells.size() : std::min(max_points, output_cells.size());
   if (max_points > 0 && output_cells.size() > max_points) {
-    auto &obstacles = obstacle_scratch_;
-    obstacles.clear();
-    obstacles.reserve(output_cells.size());
-    for (const auto &entry : output_cells) {
-      obstacles.push_back({&entry.second, distance_squared(&entry.second)});
+    auto &ranked = output_rank_scratch_;
+    ranked.clear();
+    ranked.reserve(output_cells.size());
+    for (const auto &entry : output_cells.entries()) {
+      const OutputPoint &pt = entry.value;
+      ranked.push_back({&pt, point_distance_sq(pt.x, pt.y, pt.z)});
     }
-    std::partial_sort(obstacles.begin(),
-                      obstacles.begin() + static_cast<std::ptrdiff_t>(keep), obstacles.end(),
-                      [](const RankedObstacle &lhs, const RankedObstacle &rhs) {
+    for (const auto &entry : output_cells.overflow()) {
+      const OutputPoint &pt = entry.second;
+      ranked.push_back({&pt, point_distance_sq(pt.x, pt.y, pt.z)});
+    }
+    std::partial_sort(ranked.begin(),
+                      ranked.begin() + static_cast<std::ptrdiff_t>(keep), ranked.end(),
+                      [](const RankedOutput &lhs, const RankedOutput &rhs) {
                         return lhs.distance_squared < rhs.distance_squared;
                       });
     out.reserve(keep * 4);
     for (std::size_t i = 0; i < keep; ++i) {
-      const Cell &cell = *obstacles[i].cell;
-      out.push_back(cell.x);
-      out.push_back(cell.y);
-      out.push_back(cell.z);
-      out.push_back(cell.height);
+      const OutputPoint &pt = *ranked[i].point;
+      out.push_back(pt.x);
+      out.push_back(pt.y);
+      out.push_back(pt.z);
+      out.push_back(pt.height);
     }
     return;
   }
   out.reserve(keep * 4);
   std::size_t added = 0;
-  for (const auto &entry : output_cells) {
+  for (const auto &entry : output_cells.entries()) {
     if (max_points > 0 && added >= keep) {
-      break;
+      return;
     }
-    const auto &cell = entry.second;
-    out.push_back(cell.x);
-    out.push_back(cell.y);
-    out.push_back(cell.z);
-    out.push_back(cell.height);
+    const OutputPoint &pt = entry.value;
+    out.push_back(pt.x);
+    out.push_back(pt.y);
+    out.push_back(pt.z);
+    out.push_back(pt.height);
+    ++added;
+  }
+  for (const auto &entry : output_cells.overflow()) {
+    if (max_points > 0 && added >= keep) {
+      return;
+    }
+    const OutputPoint &pt = entry.second;
+    out.push_back(pt.x);
+    out.push_back(pt.y);
+    out.push_back(pt.z);
+    out.push_back(pt.height);
     ++added;
   }
 }
@@ -678,42 +841,76 @@ std::vector<float> MotionLayer::snapshotDynamic(std::size_t max_points, double n
                                            : std::min(max_points, current_dynamic_keys_.size());
   out.reserve(keep * 4);
   std::size_t added = 0;
-  for (const auto &key : current_dynamic_keys_) {
+  for (const std::uint64_t packed : current_dynamic_keys_.packedKeys()) {
     if (max_points > 0 && added >= keep) {
-      break;
+      return out;
     }
-    const auto it = cells_.find(key);
-    if (it == cells_.end()) {
+    const Cell *cell = hit_cells_.findPacked(packed);
+    if (cell == nullptr) {
       continue;
     }
-    const auto &cell = it->second;
-    out.push_back(cell.x);
-    out.push_back(cell.y);
-    out.push_back(cell.z);
-    out.push_back(cell.height);
+    out.push_back(cell->x);
+    out.push_back(cell->y);
+    out.push_back(cell->z);
+    out.push_back(cell->height);
+    ++added;
+  }
+  for (const auto &key : current_dynamic_keys_.overflow()) {
+    if (max_points > 0 && added >= keep) {
+      return out;
+    }
+    const Cell *cell = hit_cells_.find(key);
+    if (cell == nullptr) {
+      continue;
+    }
+    out.push_back(cell->x);
+    out.push_back(cell->y);
+    out.push_back(cell->z);
+    out.push_back(cell->height);
     ++added;
   }
   return out;
 }
 
 MotionCellQuery MotionLayer::query(float x, float y, float z, double now_s) const {
-  const auto it = cells_.find(makeKey(x, y, z));
-  if (it == cells_.end() || isStale(it->second, now_s)) {
-    return MotionCellQuery{};
+  const VoxelKey key = makeKey(x, y, z);
+  if (const Cell *cell = hit_cells_.find(key)) {
+    if (isStale(*cell, now_s)) {
+      return MotionCellQuery{};
+    }
+    MotionCellQuery out;
+    out.state = cell->state;
+    out.x = cell->x;
+    out.y = cell->y;
+    out.z = cell->z;
+    out.height = cell->height;
+    out.hits = cell->hits;
+    out.hit_frames = cell->hit_frames;
+    out.free_frames = cell->free_frames;
+    out.last_hit_s = cell->last_hit_s;
+    out.last_free_s = cell->last_free_s;
+    return out;
   }
-  const Cell &cell = it->second;
-  MotionCellQuery out;
-  out.state = cell.state;
-  out.x = cell.x;
-  out.y = cell.y;
-  out.z = cell.z;
-  out.height = cell.height;
-  out.hits = cell.hits;
-  out.hit_frames = cell.hit_frames;
-  out.free_frames = cell.free_frames;
-  out.last_hit_s = cell.last_hit_s;
-  out.last_free_s = cell.last_free_s;
-  return out;
+  if (const FreeCell *free_cell = free_cells_.find(key)) {
+    if (config_.decay_s > 0.0 && free_cell->last_free_s >= 0.0 &&
+        now_s - free_cell->last_free_s > config_.decay_s) {
+      return MotionCellQuery{};
+    }
+    const float voxel = static_cast<float>(config_.voxel_size_m);
+    MotionCellQuery out;
+    out.state = CellState::Free;
+    out.x = (static_cast<float>(key.x) + 0.5f) * voxel;
+    out.y = (static_cast<float>(key.y) + 0.5f) * voxel;
+    out.z = (static_cast<float>(key.z) + 0.5f) * voxel;
+    out.height = 0.0f;
+    out.hits = 0;
+    out.hit_frames = 0;
+    out.free_frames = free_cell->free_frames;
+    out.last_hit_s = -1.0;
+    out.last_free_s = free_cell->last_free_s;
+    return out;
+  }
+  return MotionCellQuery{};
 }
 
 std::vector<DynamicCluster> MotionLayer::dynamicClusters(std::size_t max_clusters, double now_s) {
@@ -738,115 +935,213 @@ std::vector<DynamicCluster> MotionLayer::dynamicClusters(std::size_t max_cluster
   current_dynamic_keys_.clear();
   last_dynamic_clusters_.clear();
 
-  auto &candidate_cells = candidate_cells_scratch_;
-  candidate_cells.clear();
-  candidate_cells.reserve(current_hit_keys_.size());
-  for (const auto &key : current_hit_keys_) {
-    const auto it = cells_.find(key);
-    if (it == cells_.end()) {
-      continue;
+  auto &nodes = candidate_nodes_scratch_;
+  nodes.clear();
+  nodes.reserve(current_hit_keys_.size());
+  auto &cand_index = candidate_index_scratch_;
+  cand_index.clear();
+  cand_index.reserve(current_hit_keys_.size());
+
+  const auto maybeAddCandidate = [&](const VoxelKey &key, const Cell *cell) {
+    if (cell == nullptr) return;
+    if (isObstacle(cell->state) && sameFrame(cell->last_hit_s, current_stamp_s_) &&
+        cell->dynamic_height >= config_.dynamic_min_height_m &&
+        cell->dynamic_height <= config_.dynamic_max_height_m) {
+      const auto node_idx = static_cast<std::uint32_t>(nodes.size());
+      if (cand_index.emplace(key, node_idx).second) {
+        nodes.push_back({key, cell, 0U, 0U});
+      }
     }
-    const Cell &cell = it->second;
-    if (isObstacle(cell.state) && sameFrame(cell.last_hit_s, current_stamp_s_) &&
-        cell.dynamic_height >= config_.dynamic_min_height_m &&
-        cell.dynamic_height <= config_.dynamic_max_height_m) {
-      candidate_cells.emplace(key, &cell);
-    }
+  };
+  for (const std::uint64_t packed : current_hit_keys_.packedKeys()) {
+    maybeAddCandidate(unpackKey(packed), hit_cells_.findPacked(packed));
+  }
+  for (const auto &key : current_hit_keys_.overflow()) {
+    maybeAddCandidate(key, hit_cells_.find(key));
   }
 
   struct Candidate {
     DynamicCluster cluster;
-    std::vector<VoxelKey> keys;
+    std::vector<std::uint32_t> members;
     std::size_t prior_free_cells{0};
     SupportProfile support;
   };
   std::vector<Candidate> candidates;
 
-  auto &visited = visited_scratch_;
-  visited.clear();
-  visited.reserve(candidate_cells.size());
-  auto &queue = cluster_queue_scratch_;
-  queue.clear();
-  for (const auto &entry : candidate_cells) {
-    const VoxelKey &start = entry.first;
-    if (visited.find(start) != visited.end()) {
-      continue;
+  if (!nodes.empty()) {
+    // Build a bounded 3D occupancy bitgrid over candidates so 5x5x5 BFS checks
+    // 5 X-neighbors per bit-word read instead of 124 hash-table lookups per node.
+    int min_x = nodes.front().key.x, max_x = nodes.front().key.x;
+    int min_y = nodes.front().key.y, max_y = nodes.front().key.y;
+    int min_z = nodes.front().key.z, max_z = nodes.front().key.z;
+    for (const auto &node : nodes) {
+      min_x = std::min(min_x, node.key.x);
+      max_x = std::max(max_x, node.key.x);
+      min_y = std::min(min_y, node.key.y);
+      max_y = std::max(max_y, node.key.y);
+      min_z = std::min(min_z, node.key.z);
+      max_z = std::max(max_z, node.key.z);
     }
-    visited.insert(start);
-    queue.clear();
-    queue.push_back(start);
-    double sx = 0.0;
-    double sy = 0.0;
-    double sz = 0.0;
-    Candidate candidate;
-    while (!queue.empty()) {
-      const VoxelKey key = queue.front();
-      queue.pop_front();
-      const auto cell_it = candidate_cells.find(key);
-      if (cell_it == candidate_cells.end()) {
-        continue;
-      }
-      const Cell &cell = *cell_it->second;
-      sx += cell.x;
-      sy += cell.y;
-      sz += cell.z;
-      candidate.keys.push_back(key);
-      // Count a free-to-hit transition once, not on every later observation.
-      if (sameFrame(cell.entered_free_space_s, current_stamp_s_)) {
-        ++candidate.prior_free_cells;
-      }
-      // Sparse scans may leave one voxel between returns on the same object.
-      for (int dx = -2; dx <= 2; ++dx) {
-        for (int dy = -2; dy <= 2; ++dy) {
-          for (int dz = -2; dz <= 2; ++dz) {
-            if (dx == 0 && dy == 0 && dz == 0) {
-              continue;
-            }
-            const VoxelKey next{key.x + dx, key.y + dy, key.z + dz};
-            if (candidate_cells.find(next) == candidate_cells.end()) {
-              continue;
-            }
-            if (!visited.insert(next).second) {
-              continue;
-            }
-            queue.push_back(next);
-          }
+    const std::int64_t span_x = static_cast<std::int64_t>(max_x) - static_cast<std::int64_t>(min_x) + 1;
+    const std::int64_t span_y = static_cast<std::int64_t>(max_y) - static_cast<std::int64_t>(min_y) + 1;
+    const std::int64_t span_z = static_cast<std::int64_t>(max_z) - static_cast<std::int64_t>(min_z) + 1;
+    int gx0 = min_x, gx1 = max_x;
+    int gy0 = min_y, gy1 = max_y;
+    int gz0 = min_z, gz1 = max_z;
+    bool use_grid = true;
+    bool all_in_grid = true;
+    if (std::abs(min_x) > kSafeWindowCoordLimit || std::abs(max_x) > kSafeWindowCoordLimit ||
+        std::abs(min_y) > kSafeWindowCoordLimit || std::abs(max_y) > kSafeWindowCoordLimit ||
+        std::abs(min_z) > kSafeWindowCoordLimit || std::abs(max_z) > kSafeWindowCoordLimit) {
+      use_grid = false;
+      all_in_grid = false;
+    } else if (span_x > kMaxCandGridXY || span_y > kMaxCandGridXY || span_z > kMaxCandGridZ) {
+      all_in_grid = false;
+      const VoxelKey anchor =
+          last_sensor_origin_.valid
+              ? makeKey(static_cast<float>(last_sensor_origin_.x),
+                        static_cast<float>(last_sensor_origin_.y),
+                        static_cast<float>(last_sensor_origin_.z))
+              : nodes.front().key;
+      const int cx = std::clamp(anchor.x, min_x, max_x);
+      const int cy = std::clamp(anchor.y, min_y, max_y);
+      const int cz = std::clamp(anchor.z, min_z, max_z);
+      gx0 = std::max(min_x, cx - kMaxCandGridXY / 2);
+      gx1 = std::min(max_x, gx0 + kMaxCandGridXY - 1);
+      gy0 = std::max(min_y, cy - kMaxCandGridXY / 2);
+      gy1 = std::min(max_y, gy0 + kMaxCandGridXY - 1);
+      gz0 = std::max(min_z, cz - kMaxCandGridZ / 2);
+      gz1 = std::min(max_z, gz0 + kMaxCandGridZ - 1);
+    }
+    if (use_grid) {
+      candidate_grid_.reset(gx0, gx1, gy0, gy1, gz0, gz1);
+      for (auto &node : nodes) {
+        if (candidate_grid_.contains(node.key.x, node.key.y, node.key.z)) {
+          candidate_grid_.set(candidate_grid_.bitIndex(node.key.x, node.key.y, node.key.z));
+          node.in_grid = 1U;
         }
       }
     }
-    if (candidate.keys.size() < config_.dynamic_min_cells) {
-      continue;
-    }
-    candidate.cluster.x = sx / static_cast<double>(candidate.keys.size());
-    candidate.cluster.y = sy / static_cast<double>(candidate.keys.size());
-    candidate.cluster.z = sz / static_cast<double>(candidate.keys.size());
-    candidate.cluster.cells = candidate.keys.size();
-    candidate.cluster.min_z = std::numeric_limits<double>::infinity();
-    candidate.cluster.max_z = -std::numeric_limits<double>::infinity();
-    candidate.support.max_proj.fill(-std::numeric_limits<double>::infinity());
-    candidate.support.cx = candidate.cluster.x;
-    candidate.support.cy = candidate.cluster.y;
+
+    auto &queue = cluster_queue_scratch_;
+    queue.clear();
     const auto &dirs = supportDirections();
-    for (const auto &key : candidate.keys) {
-      const auto cell_it = candidate_cells.find(key);
-      if (cell_it == candidate_cells.end()) {
+    for (std::size_t start_i = 0U; start_i < nodes.size(); ++start_i) {
+      if (nodes[start_i].visited) {
         continue;
       }
-      const Cell &cell = *cell_it->second;
-      for (std::size_t d = 0; d < SupportProfile::kDirections; ++d) {
-        const double proj = static_cast<double>(cell.x) * dirs[d][0] +
-                            static_cast<double>(cell.y) * dirs[d][1];
-        candidate.support.max_proj[d] = std::max(candidate.support.max_proj[d], proj);
+      nodes[start_i].visited = 1U;
+      if (nodes[start_i].in_grid) {
+        const auto &sk = nodes[start_i].key;
+        candidate_grid_.clearBit(candidate_grid_.bitIndex(sk.x, sk.y, sk.z));
       }
-      candidate.cluster.radius_xy =
-          std::max(candidate.cluster.radius_xy,
-                   std::hypot(static_cast<double>(cell.x) - candidate.cluster.x,
-                              static_cast<double>(cell.y) - candidate.cluster.y));
-      candidate.cluster.height = std::max(candidate.cluster.height, cell.dynamic_height);
-      candidate.cluster.min_z = std::min(candidate.cluster.min_z, static_cast<double>(cell.z));
-      candidate.cluster.max_z = std::max(candidate.cluster.max_z, static_cast<double>(cell.z));
+      queue.clear();
+      queue.push_back(static_cast<std::uint32_t>(start_i));
+      std::size_t q_head = 0U;
+      double sx = 0.0;
+      double sy = 0.0;
+      double sz = 0.0;
+      Candidate candidate;
+      while (q_head < queue.size()) {
+        const std::uint32_t u = queue[q_head++];
+        const VoxelKey key = nodes[u].key;
+        const Cell &cell = *nodes[u].cell;
+        sx += cell.x;
+        sy += cell.y;
+        sz += cell.z;
+        candidate.members.push_back(u);
+        // Count a free-to-hit transition once, not on every later observation.
+        if (sameFrame(cell.entered_free_space_s, current_stamp_s_)) {
+          ++candidate.prior_free_cells;
+        }
+        // Sparse scans may leave one voxel between returns on the same object.
+        if (use_grid) {
+          const std::int64_t nx0_i = std::max<std::int64_t>(gx0, static_cast<std::int64_t>(key.x) - 2);
+          const std::int64_t nx1_i = std::min<std::int64_t>(gx1, static_cast<std::int64_t>(key.x) + 2);
+          const std::int64_t ny0_i = std::max<std::int64_t>(gy0, static_cast<std::int64_t>(key.y) - 2);
+          const std::int64_t ny1_i = std::min<std::int64_t>(gy1, static_cast<std::int64_t>(key.y) + 2);
+          const std::int64_t nz0_i = std::max<std::int64_t>(gz0, static_cast<std::int64_t>(key.z) - 2);
+          const std::int64_t nz1_i = std::min<std::int64_t>(gz1, static_cast<std::int64_t>(key.z) + 2);
+          if (nx0_i <= nx1_i && ny0_i <= ny1_i && nz0_i <= nz1_i) {
+            const int nx0 = static_cast<int>(nx0_i);
+            const unsigned x_count = static_cast<unsigned>(nx1_i - nx0_i + 1);
+            const std::size_t rel_x0 = static_cast<std::size_t>(nx0 - gx0);
+            for (int nz = static_cast<int>(nz0_i); nz <= static_cast<int>(nz1_i); ++nz) {
+              const std::size_t z_off =
+                  static_cast<std::size_t>(nz - gz0) * candidate_grid_.stride_z;
+              for (int ny = static_cast<int>(ny0_i); ny <= static_cast<int>(ny1_i); ++ny) {
+                const std::size_t base_bit =
+                    z_off + static_cast<std::size_t>(ny - gy0) * candidate_grid_.stride_y + rel_x0;
+                std::uint32_t mask = candidate_grid_.extractSmall(base_bit, x_count);
+                while (mask != 0U) {
+                  const unsigned bit = countTrailingZeros32(mask);
+                  mask &= mask - 1U;
+                  candidate_grid_.clearBit(base_bit + bit);
+                  const VoxelKey next{nx0 + static_cast<int>(bit), ny, nz};
+                  if (const std::uint32_t *next_idx = cand_index.find(next)) {
+                    const std::uint32_t v = *next_idx;
+                    if (!nodes[v].visited) {
+                      nodes[v].visited = 1U;
+                      queue.push_back(v);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (!all_in_grid) {
+          for (int dx = -2; dx <= 2; ++dx) {
+            for (int dy = -2; dy <= 2; ++dy) {
+              for (int dz = -2; dz <= 2; ++dz) {
+                if (dx == 0 && dy == 0 && dz == 0) {
+                  continue;
+                }
+                const VoxelKey next{key.x + dx, key.y + dy, key.z + dz};
+                if (use_grid && candidate_grid_.contains(next.x, next.y, next.z)) {
+                  continue;
+                }
+                if (const std::uint32_t *next_idx = cand_index.find(next)) {
+                  const std::uint32_t v = *next_idx;
+                  if (!nodes[v].visited) {
+                    nodes[v].visited = 1U;
+                    queue.push_back(v);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (candidate.members.size() < config_.dynamic_min_cells) {
+        continue;
+      }
+      candidate.cluster.x = sx / static_cast<double>(candidate.members.size());
+      candidate.cluster.y = sy / static_cast<double>(candidate.members.size());
+      candidate.cluster.z = sz / static_cast<double>(candidate.members.size());
+      candidate.cluster.cells = candidate.members.size();
+      candidate.cluster.min_z = std::numeric_limits<double>::infinity();
+      candidate.cluster.max_z = -std::numeric_limits<double>::infinity();
+      candidate.support.max_proj.fill(-std::numeric_limits<double>::infinity());
+      candidate.support.cx = candidate.cluster.x;
+      candidate.support.cy = candidate.cluster.y;
+      for (const std::uint32_t member_idx : candidate.members) {
+        const Cell &cell = *nodes[member_idx].cell;
+        for (std::size_t d = 0; d < SupportProfile::kDirections; ++d) {
+          const double proj = static_cast<double>(cell.x) * dirs[d][0] +
+                              static_cast<double>(cell.y) * dirs[d][1];
+          candidate.support.max_proj[d] = std::max(candidate.support.max_proj[d], proj);
+        }
+        candidate.cluster.radius_xy =
+            std::max(candidate.cluster.radius_xy,
+                     std::hypot(static_cast<double>(cell.x) - candidate.cluster.x,
+                                static_cast<double>(cell.y) - candidate.cluster.y));
+        candidate.cluster.height = std::max(candidate.cluster.height, cell.dynamic_height);
+        candidate.cluster.min_z = std::min(candidate.cluster.min_z, static_cast<double>(cell.z));
+        candidate.cluster.max_z = std::max(candidate.cluster.max_z, static_cast<double>(cell.z));
+      }
+      candidates.push_back(std::move(candidate));
     }
-    candidates.push_back(std::move(candidate));
   }
 
   std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
@@ -963,7 +1258,9 @@ std::vector<DynamicCluster> MotionLayer::dynamicClusters(std::size_t max_cluster
                                 static_cast<double>(config_.dynamic_confirm_frames));
       track.confidence = cluster.confidence;
       last_dynamic_clusters_.push_back(cluster);
-      current_dynamic_keys_.insert(candidate.keys.begin(), candidate.keys.end());
+      for (const std::uint32_t member_idx : candidate.members) {
+        current_dynamic_keys_.insert(nodes[member_idx].key);
+      }
     }
     track.cells = cluster.cells;
     track.radius_xy = cluster.radius_xy;
@@ -1015,15 +1312,20 @@ std::vector<DynamicCluster> MotionLayer::dynamicClusters(std::size_t max_cluster
 }
 
 void MotionLayer::clear() {
-  cells_.clear();
+  hit_cells_.clear();
+  free_cells_.clear();
   output_cells_scratch_.clear();
   reduced_cells_scratch_.clear();
   obstacle_scratch_.clear();
+  output_rank_scratch_.clear();
   current_hit_keys_.clear();
+  hit_dilated_grid_.clear();
+  free_seen_grid_.clear();
   free_keys_scratch_.clear();
   current_dynamic_keys_.clear();
-  candidate_cells_scratch_.clear();
-  visited_scratch_.clear();
+  candidate_nodes_scratch_.clear();
+  candidate_index_scratch_.clear();
+  candidate_grid_.clear();
   cluster_queue_scratch_.clear();
   cluster_tracks_.clear();
   last_dynamic_clusters_.clear();
@@ -1054,10 +1356,11 @@ void MotionLayer::refreshStats() {
   stats_.raycast_voxels = raycast_voxels;
   stats_.ray_cleared_cells = ray_cleared_cells;
   stats_.prune_passes = prune_passes;
-  stats_.cells = cells_.size();
+  stats_.free_cells = free_cells_.size();
+  stats_.cells = hit_cells_.size() + stats_.free_cells;
   stats_.dynamic_cells = current_dynamic_keys_.size();
-  for (const auto &entry : cells_) {
-    switch (entry.second.state) {
+  const auto tally = [&](const Cell &cell) {
+    switch (cell.state) {
       case CellState::Free:
         ++stats_.free_cells;
         break;
@@ -1076,6 +1379,12 @@ void MotionLayer::refreshStats() {
         ++stats_.unknown_cells;
         break;
     }
+  };
+  for (const auto &entry : hit_cells_.entries()) {
+    tally(entry.value);
+  }
+  for (const auto &entry : hit_cells_.overflow()) {
+    tally(entry.second);
   }
 }
 
