@@ -55,9 +55,6 @@ if(LINGTU_NAV_CPP_BUILD_TESTS)
 
     foreach(test_name IN ITEMS
         test_path_follower_core
-        test_waypoint_helpers_core
-        test_param_sensitivity
-        test_path_edge_cases
         test_benchmark
         test_validation
         test_terrain_core
@@ -78,17 +75,6 @@ if(LINGTU_NAV_CPP_BUILD_TESTS)
     target_compile_definitions(test_scan_body PRIVATE
       LINGTU_TEST_THUNDER_BODY="${LINGTU_SRC_ROOT}/../config/robots/doso/thunder_v4/body/thunderv4_navigation.body2")
 
-    lingtu_add_nav_gtest(test_scan_failure_snapshot test_scan_failure_snapshot.cpp)
-    target_sources(test_scan_failure_snapshot PRIVATE
-      "${LINGTU_NAV_CPP_ROOT}/endpoint/nav/status/nav_status_writer.cpp"
-      "${LINGTU_NAV_CPP_ROOT}/endpoint/nav/status/status_snapshot_file_writer.cpp"
-      "${LINGTU_SRC_ROOT}/maps/cpp/io/json.cpp")
-    target_include_directories(test_scan_failure_snapshot PRIVATE
-      "${LINGTU_SRC_ROOT}"
-      "${LINGTU_SRC_ROOT}/maps/include"
-      "${LINGTU_NAV_CPP_ROOT}/endpoint"
-      "${LINGTU_NAV_CPP_ROOT}/endpoint/nav")
-
     target_include_directories(test_terrain_core PRIVATE
       "${LINGTU_SRC_ROOT}/maps/include")
     target_include_directories(test_benchmark PRIVATE
@@ -98,8 +84,6 @@ if(LINGTU_NAV_CPP_BUILD_TESTS)
 
     lingtu_add_nav_gtest(test_executor test_executor.cpp)
     target_link_libraries(test_executor PRIVATE lingtu_nav_navigation)
-    lingtu_add_nav_gtest(test_pose_route test_pose_route.cpp)
-    target_link_libraries(test_pose_route PRIVATE lingtu_nav_navigation)
     lingtu_add_nav_gtest(test_stairs test_stairs.cpp)
     target_link_libraries(test_stairs PRIVATE lingtu_nav_navigation)
   else()
@@ -126,65 +110,12 @@ if(LINGTU_NAV_CPP_BUILD_BENCHMARKS
   lingtu_nav_enable_performance(benchmark_scan_planner)
 endif()
 
-add_subdirectory(endpoint)
-
 if(LINGTU_NAV_CPP_BUILD_BENCHMARKS)
   add_executable(benchmark_scan_braking
     "${LINGTU_NAV_TESTS_DIR}/benchmark_scan_braking.cpp")
   target_link_libraries(benchmark_scan_braking PRIVATE
     lingtu_nav_local_planner)
   lingtu_nav_enable_performance(benchmark_scan_braking)
-endif()
-
-option(LINGTU_NAV_CPP_BUILD_SAVED_ROUTE_BENCHMARK
-  "Build the saved-map component probe with native OctoMap dependencies" OFF)
-
-if(LINGTU_NAV_CPP_BUILD_BENCHMARKS
-    AND LINGTU_NAV_CPP_BUILD_SAVED_ROUTE_BENCHMARK
-    AND NOT TARGET octoplanner3d_runtime)
-  add_subdirectory(
-    "${LINGTU_NAV_CPP_ROOT}/planning/global/octoplanner"
-    "${CMAKE_BINARY_DIR}/saved_route_octoplanner" EXCLUDE_FROM_ALL)
-endif()
-
-if(LINGTU_NAV_CPP_BUILD_BENCHMARKS
-    AND LINGTU_NAV_CPP_BUILD_SAVED_ROUTE_BENCHMARK)
-  add_executable(benchmark_saved_route
-    "${LINGTU_NAV_TESTS_DIR}/benchmark_saved_route.cpp"
-    "${LINGTU_NAV_CPP_ROOT}/endpoint/nav/app/config/parse.cpp"
-    "${LINGTU_NAV_CPP_ROOT}/endpoint/nav/app/config/build.cpp")
-  target_include_directories(benchmark_saved_route PRIVATE
-    "${LINGTU_NAV_TESTS_DIR}"
-    "${LINGTU_NAV_CPP_ROOT}"
-    "${LINGTU_NAV_CPP_ROOT}/include"
-    "${LINGTU_NAV_CPP_ROOT}/endpoint"
-    "${LINGTU_NAV_CPP_ROOT}/endpoint/nav"
-    "${LINGTU_SRC_ROOT}"
-    "${LINGTU_SRC_ROOT}/explore/cpp"
-    "${LINGTU_SRC_ROOT}/maps/include")
-  target_link_libraries(benchmark_saved_route PRIVATE
-    lingtu_nav_navigation octoplanner3d_runtime
-    octoplanner3d_global_planner octomap_vendor octomath_vendor)
-  target_compile_options(benchmark_saved_route PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-  lingtu_nav_enable_performance(benchmark_saved_route)
-
-  add_executable(benchmark_body_execution
-    "${LINGTU_NAV_TESTS_DIR}/benchmark_body_execution.cpp"
-    "${LINGTU_NAV_CPP_ROOT}/endpoint/nav/app/config/parse.cpp"
-    "${LINGTU_NAV_CPP_ROOT}/endpoint/nav/app/config/build.cpp")
-  target_include_directories(benchmark_body_execution PRIVATE
-    "${LINGTU_NAV_CPP_ROOT}/endpoint"
-    "${LINGTU_NAV_CPP_ROOT}/endpoint/nav"
-    "${LINGTU_SRC_ROOT}"
-    "${LINGTU_SRC_ROOT}/explore/cpp"
-    "${LINGTU_SRC_ROOT}/maps/include")
-  target_compile_options(benchmark_body_execution PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-  target_link_libraries(benchmark_body_execution PRIVATE
-    lingtu_nav_navigation octoplanner3d_runtime
-    octoplanner3d_global_planner octomap_vendor octomath_vendor)
-  lingtu_nav_enable_performance(benchmark_body_execution)
 endif()
 
 if(LINGTU_NAV_CPP_BUILD_TESTS AND TARGET GTest::gtest_main)

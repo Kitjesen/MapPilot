@@ -39,11 +39,6 @@ struct Twist {
   double wz = 0;    // yaw rate (rad/s)
 };
 
-// Recovery is a navigation execution state shared by the native endpoint and
-// the Recovery component. Candidate search remains an internal detail of
-// Recovery; this value crosses the execution/status boundary only.
-enum class RecoveryAction { None, Translate, Rotate };
-
 // One body-relative sample of an executable local trajectory.
 struct TrajectoryPoint {
   Vec3 position{};

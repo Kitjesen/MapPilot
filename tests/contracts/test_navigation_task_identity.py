@@ -42,6 +42,10 @@ def test_navigation_task_identity_is_distinct_from_command_attempt_identity() ->
             "map_id",
             "map_content_epoch",
             "continue_motion",
+            "control_mode",
+            "teleop_local_planner",
+            "map_path",
+            "map_frame",
         ],
         "NavigationCommandAck": [
             "header",
@@ -67,6 +71,7 @@ def test_navigation_task_identity_is_distinct_from_command_attempt_identity() ->
             "boot_id",
             "state_sequence",
             "control_mode",
+            "teleop_local_planner",
             "lifecycle_state",
             "active_task_id",
             "active_request_id",

@@ -80,12 +80,7 @@ int main(int argc, char** argv) {
 
   nav_kernel::LocalPlannerParams params;
   params.backend = nav_kernel::LocalPlannerBackend::Scan;
-  params.vehicleLength = 0.60;
-  params.vehicleWidth = 0.45;
-  params.footprintPadding = 0.10;
-  params.autonomySpeed = 0.40;
   params.maxSpeed = 1.0;
-  params.useTraversabilityCost = false;
 
   nav_kernel::local::scan::Backend planner(params);
   const std::vector<nav_kernel::Vec3> route{
@@ -114,7 +109,7 @@ int main(int argc, char** argv) {
     input.objective = nav_kernel::RouteTarget{{
         route.data(), static_cast<int>(route.size()),
         1}};
-    input.identity = {1, 1, 0};
+    input.identity = {1, 1};
     input.clock.timestampS = 1.0 + 0.01 * static_cast<double>(iteration + 5);
     input.environment.collision = collision.view(input.clock.timestampS, 1);
 

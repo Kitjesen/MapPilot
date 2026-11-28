@@ -86,9 +86,9 @@ struct MapIdentity {
   }
 };
 
+// A map is identified by its id and content epoch; the frame name is a label.
 inline bool sameMapIdentity(const MapIdentity& lhs, const MapIdentity& rhs) {
-  return lhs.map_id == rhs.map_id && lhs.content_epoch == rhs.content_epoch &&
-      lhs.frame_id == rhs.frame_id;
+  return lhs.map_id == rhs.map_id && lhs.content_epoch == rhs.content_epoch;
 }
 
 struct GlobalPlanRequest {

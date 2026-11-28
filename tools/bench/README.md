@@ -132,10 +132,10 @@ export LINGTU_OCTOPLANNER3D_BUILD_DIR=build/official-global-planner
 export LINGTU_BUILD_JOBS=4
 bash scripts/build/build_octoplanner3d.sh --require-pcl
 cmake --build "$LINGTU_OCTOPLANNER3D_BUILD_DIR" --target \
-  octoplanner3d_verify_path octoplanner3d_neighborhood_smoke \
-  octoplanner3d_no_air_climb_smoke octoplanner3d_make_test_octomap -j4
+  octoplanner3d_verify_path octoplanner3d_runtime_constraints_test \
+  octoplanner3d_make_test_octomap -j4
 ctest --test-dir "$LINGTU_OCTOPLANNER3D_BUILD_DIR" \
-  -R 'octoplanner3d_(verify_path_self_test|neighborhood_smoke|no_air_climb_smoke|edit_octomap_binary_ot_smoke)' \
+  -R 'octoplanner3d_(verify_path_self_test|runtime_constraints_test|edit_octomap_binary_ot_smoke)' \
   --output-on-failure
 
 python3 tools/bench/official_global_planner.py \

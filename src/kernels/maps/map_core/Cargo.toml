@@ -1,0 +1,16 @@
+[package]
+name = "lingtu_map_core_rs"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu zero-dependency Rust spatial, voxel, occupancy, no-go, stair, PCD, and grid compute kernel"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_map_core_rs"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "prune"
+path = "src/bin/prune.rs"
+
+[dependencies]

@@ -1,75 +1,113 @@
 #include "kinematics.hpp"
 
-#include <cmath>
+#include "lingtu_leg_odometry_core.h"
+
+#include <cstring>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace lingtu::localization::leg_odometry {
 namespace {
 
-bool rigid(const Eigen::Isometry3d& transform) {
-  if (!transform.matrix().allFinite()) return false;
-  const auto& rotation = transform.linear();
-  return (rotation.transpose() * rotation - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff() < 1e-9 &&
-         std::abs(rotation.determinant() - 1.0) < 1e-9 &&
-         (transform.matrix().row(3) - Eigen::RowVector4d(0, 0, 0, 1)).cwiseAbs().maxCoeff() < 1e-9;
+std::vector<LtLegRevoluteJoint> packJoints(const LegChain& chain) {
+  std::vector<LtLegRevoluteJoint> packed;
+  packed.reserve(chain.joints.size());
+  for (const auto& joint : chain.joints) {
+    LtLegRevoluteJoint raw{};
+    std::memcpy(raw.parent_from_joint, joint.parent_from_joint.matrix().data(),
+                sizeof(raw.parent_from_joint));
+    raw.axis_joint[0] = joint.axis_joint.x();
+    raw.axis_joint[1] = joint.axis_joint.y();
+    raw.axis_joint[2] = joint.axis_joint.z();
+    packed.push_back(raw);
+  }
+  return packed;
 }
 
-ContactVelocityResult unavailable(ContactVelocityStatus status) {
-  return {status, std::nullopt};
+uint32_t toCContact(ContactState contact) noexcept {
+  switch (contact) {
+    case ContactState::Unknown: return LT_LEG_CONTACT_UNKNOWN;
+    case ContactState::Swing: return LT_LEG_CONTACT_SWING;
+    case ContactState::Stance: return LT_LEG_CONTACT_STANCE;
+    case ContactState::Slipping: return LT_LEG_CONTACT_SLIPPING;
+  }
+  return LT_LEG_CONTACT_UNKNOWN;
+}
+
+uint32_t toCStatus(ContactVelocityStatus status) noexcept {
+  switch (status) {
+    case ContactVelocityStatus::Available: return LT_LEG_STATUS_AVAILABLE;
+    case ContactVelocityStatus::UnknownContact: return LT_LEG_STATUS_UNKNOWN_CONTACT;
+    case ContactVelocityStatus::Swing: return LT_LEG_STATUS_SWING;
+    case ContactVelocityStatus::Slipping: return LT_LEG_STATUS_SLIPPING;
+    case ContactVelocityStatus::UnalignedTime: return LT_LEG_STATUS_UNALIGNED_TIME;
+    case ContactVelocityStatus::InvalidTime: return LT_LEG_STATUS_INVALID_TIME;
+    case ContactVelocityStatus::FutureSample: return LT_LEG_STATUS_FUTURE_SAMPLE;
+    case ContactVelocityStatus::StaleSample: return LT_LEG_STATUS_STALE_SAMPLE;
+    case ContactVelocityStatus::SampleSkew: return LT_LEG_STATUS_SAMPLE_SKEW;
+    case ContactVelocityStatus::InvalidInput: return LT_LEG_STATUS_INVALID_INPUT;
+  }
+  return LT_LEG_STATUS_INVALID_INPUT;
+}
+
+ContactVelocityStatus fromCStatus(uint32_t status) noexcept {
+  switch (status) {
+    case LT_LEG_STATUS_AVAILABLE: return ContactVelocityStatus::Available;
+    case LT_LEG_STATUS_UNKNOWN_CONTACT: return ContactVelocityStatus::UnknownContact;
+    case LT_LEG_STATUS_SWING: return ContactVelocityStatus::Swing;
+    case LT_LEG_STATUS_SLIPPING: return ContactVelocityStatus::Slipping;
+    case LT_LEG_STATUS_UNALIGNED_TIME: return ContactVelocityStatus::UnalignedTime;
+    case LT_LEG_STATUS_INVALID_TIME: return ContactVelocityStatus::InvalidTime;
+    case LT_LEG_STATUS_FUTURE_SAMPLE: return ContactVelocityStatus::FutureSample;
+    case LT_LEG_STATUS_STALE_SAMPLE: return ContactVelocityStatus::StaleSample;
+    case LT_LEG_STATUS_SAMPLE_SKEW: return ContactVelocityStatus::SampleSkew;
+    case LT_LEG_STATUS_INVALID_INPUT: return ContactVelocityStatus::InvalidInput;
+    default: return ContactVelocityStatus::InvalidInput;
+  }
 }
 
 }  // namespace
 
 Kinematics forwardKinematics(const LegChain& chain, const Eigen::VectorXd& q_rad,
                             const Eigen::Vector3d& point_tip) {
-  if (chain.joints.empty() || q_rad.size() != static_cast<Eigen::Index>(chain.joints.size()) ||
-      !q_rad.allFinite() || !point_tip.allFinite() || !rigid(chain.last_link_from_tip))
-    throw std::invalid_argument("invalid leg model or joint position");
-
-  Eigen::Isometry3d body_from_link = Eigen::Isometry3d::Identity();
-  std::vector<Eigen::Vector3d> origins;
-  std::vector<Eigen::Vector3d> axes;
-  origins.reserve(chain.joints.size());
-  axes.reserve(chain.joints.size());
-  for (std::size_t i = 0; i < chain.joints.size(); ++i) {
-    const auto& joint = chain.joints[i];
-    const double axis_norm = joint.axis_joint.norm();
-    if (!rigid(joint.parent_from_joint) || !joint.axis_joint.allFinite() ||
-        !std::isfinite(axis_norm) || axis_norm <= 0.0)
-      throw std::invalid_argument("invalid revolute joint transform or axis");
-    const Eigen::Vector3d axis = joint.axis_joint / axis_norm;
-    body_from_link = body_from_link * joint.parent_from_joint;
-    origins.push_back(body_from_link.translation());
-    axes.push_back(body_from_link.linear() * axis);
-    body_from_link.rotate(Eigen::AngleAxisd(q_rad[static_cast<Eigen::Index>(i)], axis));
-  }
+  const auto joints = packJoints(chain);
+  const double tip_point[3] = {point_tip.x(), point_tip.y(), point_tip.z()};
 
   Kinematics result;
-  result.point_position_body = body_from_link * chain.last_link_from_tip * point_tip;
-  result.position_jacobian_body.resize(3, q_rad.size());
-  for (Eigen::Index i = 0; i < q_rad.size(); ++i)
-    result.position_jacobian_body.col(i) =
-        axes[static_cast<std::size_t>(i)].cross(result.point_position_body - origins[static_cast<std::size_t>(i)]);
-  if (!result.point_position_body.allFinite() || !result.position_jacobian_body.allFinite())
+  result.position_jacobian_body.resize(3, static_cast<Eigen::Index>(joints.size()));
+  double pos_out[3] = {0.0, 0.0, 0.0};
+
+  const int32_t rc = lt_leg_forward_kinematics(
+      joints.empty() ? nullptr : joints.data(),
+      joints.size(),
+      chain.last_link_from_tip.matrix().data(),
+      q_rad.size() == 0 ? nullptr : q_rad.data(),
+      static_cast<size_t>(q_rad.size()),
+      tip_point,
+      pos_out,
+      joints.empty() ? nullptr : result.position_jacobian_body.data(),
+      joints.size() * 3U);
+
+  if (rc == LT_LEG_ERR_INVALID_MODEL) {
+    throw std::invalid_argument("invalid leg model or joint position");
+  }
+  if (rc == LT_LEG_ERR_INVALID_JOINT) {
+    throw std::invalid_argument("invalid revolute joint transform or axis");
+  }
+  if (rc == LT_LEG_ERR_NONFINITE) {
     throw std::invalid_argument("nonfinite leg kinematics");
+  }
+  if (rc != LT_LEG_OK) {
+    throw std::invalid_argument("invalid leg kinematics input");
+  }
+
+  result.point_position_body = Eigen::Vector3d(pos_out[0], pos_out[1], pos_out[2]);
   return result;
 }
 
 const char* contactVelocityStatusName(ContactVelocityStatus status) noexcept {
-  switch (status) {
-    case ContactVelocityStatus::Available: return "available";
-    case ContactVelocityStatus::UnknownContact: return "unknown_contact";
-    case ContactVelocityStatus::Swing: return "swing";
-    case ContactVelocityStatus::Slipping: return "slipping";
-    case ContactVelocityStatus::UnalignedTime: return "unaligned_time";
-    case ContactVelocityStatus::InvalidTime: return "invalid_time";
-    case ContactVelocityStatus::FutureSample: return "future_sample";
-    case ContactVelocityStatus::StaleSample: return "stale_sample";
-    case ContactVelocityStatus::SampleSkew: return "sample_skew";
-    case ContactVelocityStatus::InvalidInput: return "invalid_input";
-  }
-  return "invalid_input";
+  return lt_leg_contact_velocity_status_name(toCStatus(status));
 }
 
 ContactVelocityResult evaluateContactVelocity(
@@ -77,44 +115,63 @@ ContactVelocityResult evaluateContactVelocity(
     const EvaluationWindow& window, const Eigen::Vector3d& point_tip,
     const Eigen::Vector3d& velocity_origin_body,
     const Eigen::Vector3d& predicted_velocity_body_mps) {
-  switch (observation.contact) {
-    case ContactState::Unknown: return unavailable(ContactVelocityStatus::UnknownContact);
-    case ContactState::Swing: return unavailable(ContactVelocityStatus::Swing);
-    case ContactState::Slipping: return unavailable(ContactVelocityStatus::Slipping);
-    case ContactState::Stance: break;
-    default: return unavailable(ContactVelocityStatus::UnknownContact);
+  const auto joints = packJoints(chain);
+  LtLegContactObservation raw_obs{};
+  raw_obs.q_rad = observation.q_rad.size() == 0 ? nullptr : observation.q_rad.data();
+  raw_obs.q_len = static_cast<size_t>(observation.q_rad.size());
+  raw_obs.dq_rps = observation.dq_rps.size() == 0 ? nullptr : observation.dq_rps.data();
+  raw_obs.dq_len = static_cast<size_t>(observation.dq_rps.size());
+  raw_obs.omega_body_rps[0] = observation.unbiased_angular_velocity_body_rps.x();
+  raw_obs.omega_body_rps[1] = observation.unbiased_angular_velocity_body_rps.y();
+  raw_obs.omega_body_rps[2] = observation.unbiased_angular_velocity_body_rps.z();
+  raw_obs.contact = toCContact(observation.contact);
+  raw_obs.timestamps_aligned = observation.timestamps_aligned ? 1U : 0U;
+  raw_obs.joint_stamp_s = observation.joint_stamp_s;
+  raw_obs.gyro_stamp_s = observation.gyro_stamp_s;
+
+  const LtLegEvaluationWindow raw_window{
+      window.query_stamp_s, window.max_age_s, window.max_skew_s};
+  const double tip_point[3] = {point_tip.x(), point_tip.y(), point_tip.z()};
+  const double origin[3] = {
+      velocity_origin_body.x(), velocity_origin_body.y(), velocity_origin_body.z()};
+  const double predicted[3] = {
+      predicted_velocity_body_mps.x(), predicted_velocity_body_mps.y(),
+      predicted_velocity_body_mps.z()};
+
+  LtLegContactVelocityOut raw_out{};
+  Eigen::Matrix<double, 3, Eigen::Dynamic> jacobian(3, static_cast<Eigen::Index>(joints.size()));
+
+  const uint32_t status_code = lt_leg_evaluate_contact_velocity(
+      joints.empty() ? nullptr : joints.data(),
+      joints.size(),
+      chain.last_link_from_tip.matrix().data(),
+      &raw_obs,
+      &raw_window,
+      tip_point,
+      origin,
+      predicted,
+      &raw_out,
+      joints.empty() ? nullptr : jacobian.data(),
+      joints.size() * 3U);
+
+  const auto status = fromCStatus(status_code);
+  if (status != ContactVelocityStatus::Available) {
+    return {status, std::nullopt};
   }
-  if (!observation.timestamps_aligned) return unavailable(ContactVelocityStatus::UnalignedTime);
-  if (!std::isfinite(window.query_stamp_s) || !std::isfinite(window.max_age_s) ||
-      !std::isfinite(window.max_skew_s) || window.max_age_s < 0.0 || window.max_skew_s < 0.0 ||
-      !std::isfinite(observation.joint_stamp_s) || !std::isfinite(observation.gyro_stamp_s))
-    return unavailable(ContactVelocityStatus::InvalidTime);
-  if (observation.joint_stamp_s > window.query_stamp_s || observation.gyro_stamp_s > window.query_stamp_s)
-    return unavailable(ContactVelocityStatus::FutureSample);
-  if (window.query_stamp_s - observation.joint_stamp_s > window.max_age_s ||
-      window.query_stamp_s - observation.gyro_stamp_s > window.max_age_s)
-    return unavailable(ContactVelocityStatus::StaleSample);
-  if (std::abs(observation.joint_stamp_s - observation.gyro_stamp_s) > window.max_skew_s)
-    return unavailable(ContactVelocityStatus::SampleSkew);
-  if (observation.dq_rps.size() != observation.q_rad.size() || !observation.dq_rps.allFinite() ||
-      !observation.unbiased_angular_velocity_body_rps.allFinite() || !velocity_origin_body.allFinite() ||
-      !predicted_velocity_body_mps.allFinite())
-    return unavailable(ContactVelocityStatus::InvalidInput);
 
   ContactVelocity value;
-  value.measurement_stamp_s = observation.joint_stamp_s;
-  try {
-    value.kinematics = forwardKinematics(chain, observation.q_rad, point_tip);
-  } catch (const std::invalid_argument&) {
-    return unavailable(ContactVelocityStatus::InvalidInput);
-  }
-  const Eigen::Vector3d point_velocity_relative =
-      observation.unbiased_angular_velocity_body_rps.cross(value.kinematics.point_position_body - velocity_origin_body) +
-      value.kinematics.position_jacobian_body * observation.dq_rps;
-  value.velocity_at_origin_body_mps = -point_velocity_relative;
-  value.contact_velocity_residual_body_mps = predicted_velocity_body_mps + point_velocity_relative;
-  if (!value.velocity_at_origin_body_mps.allFinite() || !value.contact_velocity_residual_body_mps.allFinite())
-    return unavailable(ContactVelocityStatus::InvalidInput);
+  value.measurement_stamp_s = raw_out.measurement_stamp_s;
+  value.kinematics.point_position_body = Eigen::Vector3d(
+      raw_out.point_position_body[0], raw_out.point_position_body[1],
+      raw_out.point_position_body[2]);
+  value.kinematics.position_jacobian_body = std::move(jacobian);
+  value.velocity_at_origin_body_mps = Eigen::Vector3d(
+      raw_out.velocity_at_origin_body_mps[0], raw_out.velocity_at_origin_body_mps[1],
+      raw_out.velocity_at_origin_body_mps[2]);
+  value.contact_velocity_residual_body_mps = Eigen::Vector3d(
+      raw_out.contact_velocity_residual_body_mps[0],
+      raw_out.contact_velocity_residual_body_mps[1],
+      raw_out.contact_velocity_residual_body_mps[2]);
   return {ContactVelocityStatus::Available, std::move(value)};
 }
 

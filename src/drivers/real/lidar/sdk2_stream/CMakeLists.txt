@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.10)
 project(lingtu_livox_sdk2_stream LANGUAGES C CXX)
 include(GNUInstallDirs)
 
-option(LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS "Build native CycloneDDS publisher mode" OFF)
+option(LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS "Build native Zenoh publisher mode" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,15 +22,9 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../../../../scripts/build/cmake/settings.c
 target_link_libraries(livox_sdk2_stream PRIVATE livox_lidar_sdk_static lingtu_settings)
 
 if(LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS)
-  find_package(iceoryx_binding_c QUIET)
-  find_package(CycloneDDS REQUIRED)
-
   set(_LINGTU_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../..")
 
-  include("${_LINGTU_ROOT}/cmake/LingTuDDS.cmake")
-  set(_LINGTU_SLAM_IDL "${_LINGTU_ROOT}/src/message/idl/messages.idl")
-  lingtu_add_dds_c_messages(
-    livox_sdk2_stream_messages "${_LINGTU_SLAM_IDL}")
+  include("${_LINGTU_ROOT}/cmake/LingTuZenoh.cmake")
   target_sources(livox_sdk2_stream PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/../native/dds_module.cpp")
   target_compile_definitions(livox_sdk2_stream PRIVATE
@@ -38,8 +32,7 @@ if(LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS)
   target_include_directories(livox_sdk2_stream PRIVATE
     "${_LINGTU_ROOT}/src")
   target_link_libraries(livox_sdk2_stream PRIVATE
-    livox_sdk2_stream_messages
-    lingtu_dds_contracts)
+    lingtu_zenoh_contracts)
 endif()
 
 if(UNIX)

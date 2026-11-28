@@ -444,68 +444,64 @@ def _binary_source_provenance(
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Record binary identity and reject core artifacts older than their sources."""
 
-    nav_cpp = ROOT / "src" / "nav" / "cpp"
-    endpoint_cpp = nav_cpp / "endpoint"
+    nav_rt = ROOT / "src" / "kernels" / "nav" / "nav_rt"
+    nav_core_rs = ROOT / "src" / "kernels" / "nav" / "nav_core"
+    mls_core_rs = ROOT / "src" / "kernels" / "nav" / "mls_core"
+    inspection_core_rs = ROOT / "src" / "kernels" / "nav" / "inspection_core"
+    explore_core_rs = ROOT / "src" / "kernels" / "explore" / "explore_core"
+    map_core_rs = ROOT / "src" / "kernels" / "maps" / "map_core"
+    maps_rt = ROOT / "src" / "kernels" / "maps" / "maps_rt"
+    slam_rt = ROOT / "src" / "kernels" / "slam" / "slam_rt"
+    slam_core_rs = ROOT / "src" / "kernels" / "slam" / "lidar_frontend"
+    map_opt_core_rs = ROOT / "src" / "kernels" / "slam" / "map_opt_core"
     message_protocol = ROOT / "src" / "message" / "protocol"
-    snapshot_file = ROOT / "src" / "native" / "snapshot_file.hpp"
-    maps_core_sources = [
-        ROOT / "src" / "maps" / "CMakeLists.txt",
-        ROOT / "src" / "maps" / "cpp",
-        ROOT / "src" / "maps" / "include" / "lingtu" / "maps",
-    ]
     inspection_core_sources = [
-        ROOT / "src" / "nav" / "inspection" / "CMakeLists.txt",
-        ROOT / "src" / "nav" / "inspection" / "inspection.cpp",
-        ROOT / "src" / "nav" / "inspection" / "inspection.hpp",
-        ROOT / "src" / "nav" / "inspection" / "store.cpp",
-        ROOT / "src" / "nav" / "inspection" / "store.hpp",
+        inspection_core_rs / "Cargo.toml",
+        inspection_core_rs / "src",
     ]
-    vendored_small_gicp = ROOT / "third_party" / "research_localization" / "small_gicp" / "include" / "small_gicp"
-    optional_small_gicp_sources = [vendored_small_gicp] if vendored_small_gicp.is_dir() else []
     common_sources = [
         ROOT / "src" / "message" / "idl",
         ROOT / "src" / "message" / "topics",
         ROOT / "src" / "message" / "generated" / "topics.hpp",
-        ROOT / "src" / "transport" / "dds" / "qos.hpp",
-        ROOT / "cmake" / "LingTuDDS.cmake",
+        ROOT / "src" / "transport" / "dds" / "profile.hpp",
+        ROOT / "src" / "transport" / "zenoh" / "bus.hpp",
+        ROOT / "cmake" / "LingTuZenoh.cmake",
     ]
-    adapter_dds = ROOT / "sim" / "adapters" / "dds"
-    driver_native = ROOT / "src" / "drivers" / "real" / "motion"
+    sim_adapters = ROOT / "src" / "kernels" / "sim" / "sim_adapters"
+    motion_core_rs = ROOT / "src" / "kernels" / "drivers" / "motion_core"
+    zenoh_bus_rs = ROOT / "src" / "kernels" / "transport" / "zenoh_bus"
     source_exclusions = {
         "navigation": (
-            endpoint_cpp / "tools" / "navctl.cpp",
-            endpoint_cpp / "tools" / "mock.cpp",
-            endpoint_cpp / "traversability",
-            endpoint_cpp / "explore",
+            nav_rt / "src" / "bin" / "lingtu_nav_control.rs",
+            nav_rt / "src" / "bin" / "lingtu_motion_mock_dds.rs",
+            nav_rt / "src" / "bin" / "lingtu_traversability_dds.rs",
+            nav_rt / "src" / "bin" / "lingtu_explore_dds.rs",
         ),
     }
     source_specs = {
         "navigation": [
-            endpoint_cpp,
-            nav_cpp / "planning",
-            nav_cpp / "navigation",
-            nav_cpp / "platform",
-            nav_cpp / "tracking",
-            nav_cpp / "trajectory",
-            nav_cpp / "include",
-            nav_cpp / "CMakeLists.txt",
-            nav_cpp / "cmake" / "NavCoreTargets.cmake",
-            endpoint_cpp / "CMakeLists.txt",
-            nav_cpp / "planning" / "global" / "octoplanner" / "CMakeLists.txt",
-            ROOT / "src" / "explore" / "cpp" / "explore_contract.hpp",
-            message_protocol / "inspection.hpp",
-            message_protocol / "navigation.hpp",
-            message_protocol / "operator_motion.hpp",
-            snapshot_file,
+            nav_rt / "Cargo.toml",
+            nav_rt / "src",
+            nav_core_rs / "Cargo.toml",
+            nav_core_rs / "src",
+            mls_core_rs / "Cargo.toml",
+            mls_core_rs / "src",
+            explore_core_rs / "Cargo.toml",
+            explore_core_rs / "src",
+            map_core_rs / "Cargo.toml",
+            map_core_rs / "src",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             *inspection_core_sources,
-            *maps_core_sources,
             *common_sources,
         ],
         "navigation_control": [
-            nav_cpp / "client",
-            endpoint_cpp / "tools" / "navctl.cpp",
-            nav_cpp / "CMakeLists.txt",
-            endpoint_cpp / "CMakeLists.txt",
+            nav_rt / "Cargo.toml",
+            nav_rt / "src" / "bin" / "lingtu_nav_control.rs",
+            nav_rt / "src" / "client.rs",
+            nav_rt / "src" / "nav_client_c_api.rs",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             message_protocol / "exploration.hpp",
             message_protocol / "inspection.hpp",
             message_protocol / "navigation.hpp",
@@ -513,40 +509,41 @@ def _binary_source_provenance(
             *common_sources,
         ],
         "explore": [
-            endpoint_cpp / "explore",
-            ROOT / "src" / "explore" / "cpp",
-            nav_cpp / "CMakeLists.txt",
-            endpoint_cpp / "CMakeLists.txt",
+            nav_rt / "Cargo.toml",
+            nav_rt / "src" / "bin" / "lingtu_explore_dds.rs",
+            nav_rt / "src" / "explore.rs",
+            explore_core_rs / "Cargo.toml",
+            explore_core_rs / "src",
+            map_core_rs / "Cargo.toml",
+            map_core_rs / "src",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             message_protocol / "exploration.hpp",
             *common_sources,
         ],
         "traversability": [
-            endpoint_cpp / "traversability",
-            endpoint_cpp / "nav" / "dds" / "frame.hpp",
-            endpoint_cpp / "nav" / "dds" / "drain.hpp",
-            endpoint_cpp / "nav" / "input" / "gate.hpp",
-            nav_cpp / "include" / "nav_kernel" / "dynamic_clear_core.hpp",
-            nav_cpp / "include" / "nav_kernel" / "terrain_core.hpp",
-            nav_cpp / "include" / "nav_kernel" / "types.hpp",
-            nav_cpp / "CMakeLists.txt",
-            nav_cpp / "cmake" / "NavCoreTargets.cmake",
-            endpoint_cpp / "CMakeLists.txt",
-            snapshot_file,
-            *maps_core_sources,
+            nav_rt / "Cargo.toml",
+            nav_rt / "src" / "bin" / "lingtu_traversability_dds.rs",
+            nav_rt / "src" / "traversability.rs",
+            nav_core_rs / "Cargo.toml",
+            nav_core_rs / "src",
+            map_core_rs / "Cargo.toml",
+            map_core_rs / "src",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             *common_sources,
         ],
         "slam": [
-            ROOT / "src" / "localization" / "slam" / "cpp",
-            ROOT / "src" / "localization" / "slam" / "cpp" / "CMakeLists.txt",
-            ROOT / "src" / "localization" / "ltlio" / "frontend.hpp",
-            ROOT / "src" / "localization" / "ltlio" / "frontend.cpp",
-            ROOT / "src" / "localization" / "ltlio" / "detail",
-            ROOT / "src" / "localization" / "ltlio" / "CMakeLists.txt",
-            ROOT / "src" / "localization" / "relocalization" / "src" / "localizers",
-            ROOT / "src" / "maps" / "cpp" / "semantic" / "store.cpp",
-            ROOT / "src" / "maps" / "include" / "lingtu" / "maps" / "semantic" / "store.hpp",
-            snapshot_file,
-            *optional_small_gicp_sources,
+            slam_rt / "Cargo.toml",
+            slam_rt / "src",
+            slam_core_rs / "Cargo.toml",
+            slam_core_rs / "src",
+            map_opt_core_rs / "Cargo.toml",
+            map_opt_core_rs / "src",
+            map_core_rs / "Cargo.toml",
+            map_core_rs / "src",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             *common_sources,
         ],
         "sensor_publisher": [
@@ -556,34 +553,39 @@ def _binary_source_provenance(
             *common_sources,
         ],
         "sensor_publisher_windows": [
-            adapter_dds / "sensor_publisher.cpp",
-            adapter_dds / "CMakeLists.txt",
+            sim_adapters / "Cargo.toml",
+            sim_adapters / "src",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             *common_sources,
         ],
         "driver_bridge": [
-            adapter_dds / "mujoco_driver_bridge.cpp",
-            adapter_dds / "mujoco_driver_bridge_core.cpp",
-            adapter_dds / "mujoco_driver_bridge_core.hpp",
-            adapter_dds / "mujoco_driver_bridge_protocol.cpp",
-            adapter_dds / "mujoco_driver_bridge_protocol.hpp",
-            adapter_dds / "CMakeLists.txt",
-            driver_native / "core.cpp",
-            driver_native / "core.hpp",
-            driver_native / "cmd_vel_writer_gate.hpp",
-            driver_native / "command_freshness_gate.hpp",
+            sim_adapters / "Cargo.toml",
+            sim_adapters / "src",
+            motion_core_rs / "Cargo.toml",
+            motion_core_rs / "src",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             *common_sources,
         ],
         "mapd": [
-            *maps_core_sources,
+            maps_rt / "Cargo.toml",
+            maps_rt / "src",
+            map_core_rs / "Cargo.toml",
+            map_core_rs / "src",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             *common_sources,
         ],
     }
     runtime_dependency_source_specs = {
         "navigation_control": {
             "lingtu_nav_client": [
-                nav_cpp / "client",
-                nav_cpp / "CMakeLists.txt",
-                endpoint_cpp / "CMakeLists.txt",
+                nav_rt / "Cargo.toml",
+                nav_rt / "src" / "client.rs",
+                nav_rt / "src" / "nav_client_c_api.rs",
+                zenoh_bus_rs / "Cargo.toml",
+                zenoh_bus_rs / "src",
                 message_protocol / "exploration.hpp",
                 message_protocol / "inspection.hpp",
                 message_protocol / "navigation.hpp",
@@ -651,6 +653,7 @@ def _binary_source_provenance(
                         "*.hh",
                         "*.hpp",
                         "*.idl",
+                        "*.rs",
                     )
                     for path in source.rglob(suffix)
                     if path.is_file()
@@ -746,7 +749,7 @@ def _teleop_product_contract_evidence(
     if str(asset_builder.get("kind") or "") != "scene_only":
         blockers.append("teleop_asset_builder_not_scene_only")
     if str(manifest.get("extends") or ""):
-        blockers.append("teleop_manifest_must_not_inherit_navigation_acceptance")
+        blockers.append("teleop_inherits_nav_manifest")
     if str(manifest.get("map_dir") or "") or manifest.get("map_files"):
         blockers.append("teleop_saved_map_contract_forbidden")
     if manifest.get("goal"):

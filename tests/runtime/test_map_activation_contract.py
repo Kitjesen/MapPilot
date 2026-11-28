@@ -64,42 +64,41 @@ def test_map_activation_topics_and_qos_are_canonical() -> None:
     assert "/slam/map_activation" not in cpp_topics
 
 def test_mapd_owns_exact_stage_restore_verify_and_stale_rollback() -> None:
-    activation = _read("src/maps/cpp/mapd/activation.cpp")
-    assert "SetActiveMapWhileLocked" in activation
-    assert activation.count("CheckMapActivationWhileLocked") == 1
-    assert activation.index("CheckMapActivationWhileLocked") < activation.index(
-        "SetActiveMapWhileLocked"
+    assert not (REPO / "src/maps/cpp/mapd").exists()
+    activation = _read("src/kernels/maps/maps_rt/src/activation.rs")
+    assert "set_active_map_unlocked" in activation
+    assert activation.count("check_map_activation_unlocked") == 1
+    assert activation.index("check_map_activation_unlocked") < activation.index(
+        "set_active_map_unlocked"
     )
-    assert "request.target.map_id, false, *map_lock, expected_active" in activation
-    assert "ValidateArtifacts" not in activation
-    assert '"target_identity_mismatch:"' in activation
-    assert '"previous_identity_mismatch:"' in activation
-    assert 'Reject(request, "stale_rollback")' in activation
-    assert 'Reject(request, "active_identity_mismatch")' in activation
+    assert "(&req.target.map_id, false, Some(expected_active))" in activation
+    assert "validate_artifacts" not in activation
+    assert '"target_identity_mismatch:{}"' in activation
+    assert '"previous_identity_mismatch:{}"' in activation
+    assert 'self.reject(req, "stale_rollback")' in activation
+    assert 'self.reject(req, "active_identity_mismatch")' in activation
 
-    main = _read("src/maps/cpp/mapd/main.cpp")
-    assert "MapsServiceCore maps_service(" in main
-    assert "ActivationCoordinator activation(maps_service.Store());" in main
-    assert "MapQueryCore query_core(maps_service, &save_coordinator);" in main
-    assert "activation.Execute(request)" in main
+    main = _read("src/kernels/maps/maps_rt/src/bin/mapd.rs")
+    assert "MapsService::new(" in main
+    assert "ActivationCoordinator::new(" in main
+    assert "dispatch_query_json(" in main
+    assert ".execute(&req)" in main
     assert '"request_id_conflict"' in main
-    assert "SetActiveMap(request->map_id" not in main
+    assert "set_active_map(" not in main
 
 
 def test_native_mapctl_is_built_for_map_activation() -> None:
-    cmake = _read("src/maps/CMakeLists.txt")
+    manifest = _read("src/kernels/maps/maps_rt/Cargo.toml")
     build = _read("scripts/build/build_mapd.sh")
-    mapctl = _read("src/maps/cpp/tools/mapctl.cpp")
-    assert "add_executable(lingtu_mapctl" in cmake
-    assert 'OUTPUT_NAME "lingtu-mapctl"' in cmake
-    assert "lingtu_mapctl" in build
+    mapctl = _read("src/kernels/maps/maps_rt/src/bin/lingtu_mapctl.rs")
+    assert 'name = "lingtu-mapctl"' in manifest
+    assert 'name = "mapd"' in manifest
+    assert "src/kernels/maps/maps_rt/Cargo.toml" in build
     assert 'MAPCTL="${BUILD_DIR}/lingtu-mapctl"' in build
+    assert "cmake -S" not in build
     assert "--offline" not in mapctl
-    assert "identities.Execute(request)" not in mapctl
-    assert 'operation == "prepare"' in mapctl
-    assert "request = identities.PrepareStage(options.operand)" in mapctl
-    assert 'PrintResult(prepared, operation_name)' in mapctl
-    assert "CallMapd(options.domain_id, request, options.timeout)" in mapctl
+    assert "coord.prepare_stage(&opts.operand)" in mapctl
+    assert "call_mapd(opts.domain_id, &req, opts.timeout)" in mapctl
 
 
 def test_native_mapctl_is_required_in_field_releases() -> None:
@@ -110,7 +109,7 @@ def test_native_mapctl_is_required_in_field_releases() -> None:
     assert f'${{PACKAGE_DIR}}/{artifact}' in install_release
     mapd_unit = _read("scripts/deploy/thunder/lt-maps.service")
     assert "LINGTU_MAPD_MAX_STRING_BYTES" not in mapd_unit
-    assert "EnvironmentFile=/run/lingtu/session.env" in mapd_unit
+    assert "EnvironmentFile=-/run/lingtu/session.env" in mapd_unit
     environment = mapd_environment(default_map_settings(), {})
     assert environment["LINGTU_MAPD_MAX_STRING_BYTES"] == "4096"
 
@@ -122,8 +121,8 @@ def test_native_save_map_prune_is_required_in_field_releases() -> None:
     artifact = "build/prune/prune"
 
     assert artifact in package_release
-    assert "lingtu_maps_mapd_save_coordinator_test" in build
-    assert "lingtu_maps_save_map_test" in build
+    assert "build_prune.sh" in build
+    assert "cargo test" in build
     assert "packager accepted a mapd bundle without prune" in package_release
     assert f"native-release/{artifact}" in package_release
     assert "LINGTU_PRUNE_BIN=/opt/lingtu/current/bin/prune" in mapd_unit
@@ -135,7 +134,7 @@ def test_saved_map_products_declare_activation_boundary() -> None:
         "request": "/maps/activation/request",
         "ack": "/maps/activation/ack",
         "client_completion": "matching_business_ack_required",
-        "operations": ["stage", "restore", "verify"],
+        "operations": ["stage", "restore", "verify", "clear"],
         "request_identity_fields": ["target", "previous"],
         "stale_rollback_policy": "reject_unless_active_exactly_matches_target",
     }

@@ -1,0 +1,1798 @@
+//! Pure-Rust SaveMap coordinator (`rt/slam/map_command` <-> `rt/slam/map_event`)
+//! and atomic map-commit pipeline using `lingtu_map_core_rs::{pcd, dufo, grids}`.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lingtu_map_core_rs::common::LtMapPointXyz;
+use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions};
+use lingtu_map_core_rs::grids::{
+    compute_esdf_2d, encode_esdf_npz, encode_occupancy_npz, encode_pgm_p5,
+    encode_traversability_npz, fuse_traversability_2d, occupancy_to_cost_2d, LtMapGridMeta,
+    LtMapTraversabilityParams,
+};
+use lingtu_map_core_rs::pcd::{load_pcd_file, validate_pcd_file, write_binary_xyz_pcd_file};
+use lingtu_map_core_rs::spatial_chunks::{
+    build_spatial_chunk_plan, clamp_chunk_size, DEFAULT_CHUNK_SIZE_M,
+    DEFAULT_MIN_POINTS_FOR_CHUNKING,
+};
+use lingtu_map_opt_core::cloud_io::{read_poses, sorted_point_cloud_files};
+use lingtu_map_opt_core::constraints::read_constraints;
+use lingtu_map_opt_core::loop_icp::LtMapOptLoopOptions;
+use lingtu_map_opt_core::map as opt_map;
+use lingtu_map_opt_core::pipeline::{assemble_pose_graph_constraints, pgo};
+use lingtu_zenoh_bus::generated::messages as msg;
+use serde_json::{json, Value};
+
+use crate::store::{
+    atomic_commit_dir, copy_dir_recursive, copy_preserved_annotations, create_staging_dir,
+    verify_staged_map_artifacts, write_text_atomic, MapLock, MapStore,
+};
+
+pub const PREVIEW_MAX_POINTS: usize = 150_000;
+
+static SAVE_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveCoordinatorConfig {
+    pub product: String,
+    pub product_session_id: String,
+    pub save_patches: bool,
+}
+
+impl Default for SaveCoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            product: "persistent".into(),
+            product_session_id: "persistent".into(),
+            save_patches: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveJob {
+    pub job_id: String,
+    pub request_id: String,
+    pub source_job_id: String,
+    pub map_id: String,
+    pub product_session_id: String,
+    pub state: String,
+    pub reason_code: String,
+    pub message: String,
+    pub capture_dir: PathBuf,
+    pub output_path: PathBuf,
+    pub auto_process: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub frame_id: String,
+    pub point_count: u64,
+    pub content_epoch: i64,
+}
+
+impl SaveJob {
+    pub fn to_status_json(&self) -> Value {
+        let mut obj = json!({
+            "job_id": self.job_id,
+            "operation_id": self.job_id,
+            "request_id": self.request_id,
+            "map_id": self.map_id,
+            "product_session_id": self.product_session_id,
+            "state": self.state,
+            "reason_code": self.reason_code,
+            "message": self.message,
+            "capture_dir": self.capture_dir.to_string_lossy(),
+            "auto_process": self.auto_process,
+            "created_at_ms": self.created_at_ms,
+            "updated_at_ms": self.updated_at_ms,
+            "frame_id": self.frame_id,
+            "point_count": self.point_count,
+            "content_epoch": self.content_epoch,
+        });
+        if !self.source_job_id.is_empty() {
+            obj["source_job_id"] = Value::String(self.source_job_id.clone());
+        }
+        obj
+    }
+}
+
+struct PendingCapture {
+    job_id: String,
+    map_id: String,
+    output_path: PathBuf,
+}
+
+pub struct SaveCoordinator {
+    store: MapStore,
+    config: SaveCoordinatorConfig,
+    jobs: HashMap<String, SaveJob>,
+    job_order: Vec<String>,
+    request_to_job: HashMap<String, String>,
+    pending_captures: HashMap<String, PendingCapture>,
+    outbound_requests: Vec<msg::SlamMapSnapshotRequest>,
+    next_capture_attempt: u64,
+}
+
+impl SaveCoordinator {
+    pub fn new(store: MapStore, config: SaveCoordinatorConfig) -> Self {
+        Self {
+            store,
+            config,
+            jobs: HashMap::new(),
+            job_order: Vec::new(),
+            request_to_job: HashMap::new(),
+            pending_captures: HashMap::new(),
+            outbound_requests: Vec::new(),
+            next_capture_attempt: 0,
+        }
+    }
+
+    pub fn drain_outbound_requests(&mut self) -> Vec<msg::SlamMapSnapshotRequest> {
+        std::mem::take(&mut self.outbound_requests)
+    }
+
+    fn session_allowed(&self) -> bool {
+        !self.config.product_session_id.is_empty()
+            && matches!(
+                self.config.product.as_str(),
+                "" | "map" | "teleop_avoid" | "explore" | "persistent"
+            )
+    }
+
+    pub fn save_map_json(
+        &mut self,
+        request_id: &str,
+        map_id: &str,
+        auto_process: bool,
+    ) -> String {
+        if !self.session_allowed() {
+            return save_failure(
+                "save_map",
+                "map_product_required",
+                "SaveMap requires a mapping-capable session",
+            );
+        }
+        if request_id.trim().is_empty() {
+            return save_failure("save_map", "invalid_request", "request_id is required");
+        }
+        let clean_map_id = match MapStore::normalize_map_id(map_id) {
+            Ok(id) => id,
+            Err(e) => return save_failure("save_map", "invalid_map_name", &e),
+        };
+        if let Some(existing_id) = self.request_to_job.get(request_id) {
+            if let Some(job) = self.jobs.get(existing_id) {
+                return json!({
+                    "action": "save_map",
+                    "accepted": true,
+                    "success": true,
+                    "status": job.to_status_json(),
+                })
+                .to_string();
+            }
+        }
+
+        let seq = SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now = now_unix_ms();
+        let job_id = format!("save-{now}-{seq}");
+        let capture_dir = self
+            .store
+            .root_dir()
+            .join(".save_jobs")
+            .join(&job_id)
+            .join("capture");
+        if let Err(e) = fs::create_dir_all(&capture_dir) {
+            return save_failure(
+                "save_map",
+                "capture_dir_failed",
+                &format!("failed to create capture dir: {e}"),
+            );
+        }
+        let output_path = capture_dir.join("map.pcd");
+        let job = SaveJob {
+            job_id: job_id.clone(),
+            request_id: request_id.to_owned(),
+            source_job_id: String::new(),
+            map_id: clean_map_id.clone(),
+            product_session_id: self.config.product_session_id.clone(),
+            state: "WAITING_SNAPSHOT".into(),
+            reason_code: String::new(),
+            message: "waiting for SLAM snapshot".into(),
+            capture_dir,
+            output_path: output_path.clone(),
+            auto_process,
+            created_at_ms: now,
+            updated_at_ms: now,
+            frame_id: "map".into(),
+            point_count: 0,
+            content_epoch: 0,
+        };
+        let status = job.to_status_json();
+        self.jobs.insert(job_id.clone(), job);
+        self.job_order.push(job_id.clone());
+        self.request_to_job
+            .insert(request_id.to_owned(), job_id.clone());
+        self.enqueue_snapshot_request(&job_id, &clean_map_id, &output_path);
+
+        json!({
+            "action": "save_map",
+            "accepted": true,
+            "success": true,
+            "status": status,
+        })
+        .to_string()
+    }
+
+    fn enqueue_snapshot_request(&mut self, job_id: &str, map_id: &str, output_path: &Path) {
+        self.next_capture_attempt += 1;
+        let capture_req_id = format!("{job_id}-capture-{}", self.next_capture_attempt);
+        let req = msg::SlamMapSnapshotRequest {
+            request_id: capture_req_id.clone(),
+            map_id: map_id.to_owned(),
+            product_session_id: self.config.product_session_id.clone(),
+            output_path: output_path.to_string_lossy().into_owned(),
+            save_patches: self.config.save_patches,
+        };
+        self.pending_captures.insert(
+            capture_req_id,
+            PendingCapture {
+                job_id: job_id.to_owned(),
+                map_id: map_id.to_owned(),
+                output_path: output_path.to_path_buf(),
+            },
+        );
+        self.outbound_requests.push(req);
+    }
+
+    pub fn handle_snapshot_ack(&mut self, ack: &msg::SlamMapSnapshotAck) {
+        let Some(pending) = self.pending_captures.remove(&ack.request_id) else {
+            return;
+        };
+        let now = now_unix_ms();
+        let Some(job) = self.jobs.get_mut(&pending.job_id) else {
+            return;
+        };
+        if job.state != "WAITING_SNAPSHOT" {
+            return;
+        }
+        if !ack.success {
+            let reason = if !ack.message.is_empty() {
+                ack.message.clone()
+            } else if !ack.health_message.is_empty() {
+                ack.health_message.clone()
+            } else {
+                "SLAM rejected the map snapshot request".into()
+            };
+            job.state = "FAILED".into();
+            job.reason_code = "slam_snapshot_failed".into();
+            job.message = reason;
+            job.updated_at_ms = now;
+            return;
+        }
+        let ack_path = PathBuf::from(&ack.output_path);
+        if ack.map_id != pending.map_id
+            || ack_path != pending.output_path
+            || ack.product_session_id != self.config.product_session_id
+        {
+            job.state = "FAILED".into();
+            job.reason_code = "snapshot_ack_identity_mismatch".into();
+            job.message =
+                "SLAM snapshot acknowledgement does not match the requested map, path, or session"
+                    .into();
+            job.updated_at_ms = now;
+            return;
+        }
+
+        job.frame_id = if ack.frame_id.is_empty() {
+            "map".into()
+        } else {
+            ack.frame_id.clone()
+        };
+        job.point_count = ack.point_count;
+        let should_process = job.auto_process;
+        job.state = if should_process {
+            "QUEUED".into()
+        } else {
+            "CAPTURED".into()
+        };
+        job.message = if should_process {
+            "snapshot captured".into()
+        } else {
+            "source saved; ready for processing".into()
+        };
+        job.updated_at_ms = now;
+        let job_id = job.job_id.clone();
+        if should_process {
+            let _ = self.process_job_internal(&job_id);
+        }
+    }
+
+    pub fn process_save_map_json(&mut self, job_id: &str) -> String {
+        match self.process_job_internal(job_id) {
+            Ok(status) => json!({
+                "action": "process_save_map",
+                "accepted": true,
+                "success": true,
+                "status": status,
+            })
+            .to_string(),
+            Err((code, msg)) => save_failure("process_save_map", &code, &msg),
+        }
+    }
+
+    pub fn reoptimize_save_map_json(&mut self, job_id: &str, request_id: &str) -> String {
+        let req_id = request_id.trim();
+        if req_id.is_empty()
+            || !req_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return save_failure(
+                "reoptimize_save_map",
+                "invalid_request",
+                "request_id must contain only letters, digits, '_' or '-'",
+            );
+        }
+        if let Some(existing_id) = self.request_to_job.get(req_id) {
+            if let Some(job) = self.jobs.get(existing_id) {
+                if job.source_job_id != job_id {
+                    return save_failure(
+                        "reoptimize_save_map",
+                        "idempotency_conflict",
+                        "request_id already belongs to a different SaveMap request",
+                    );
+                }
+                return json!({
+                    "action": "reoptimize_save_map",
+                    "accepted": true,
+                    "success": true,
+                    "replayed": true,
+                    "status": job.to_status_json(),
+                })
+                .to_string();
+            }
+        }
+        let Some(source) = self.jobs.get(job_id).cloned() else {
+            return save_failure(
+                "reoptimize_save_map",
+                "job_not_found",
+                &format!("save job not found: {job_id}"),
+            );
+        };
+        if !matches!(
+            source.state.as_str(),
+            "SUCCEEDED" | "FAILED" | "CANCELLED" | "CAPTURED"
+        ) {
+            return save_failure(
+                "reoptimize_save_map",
+                "job_not_ready",
+                "wait for the current map save to finish",
+            );
+        }
+        if !source.output_path.is_file() {
+            return save_failure(
+                "reoptimize_save_map",
+                "source_not_saved",
+                "the archived map source is unavailable",
+            );
+        }
+        if !source.capture_dir.join("poses.txt").is_file()
+            || !source.capture_dir.join("patches").is_dir()
+        {
+            return save_failure(
+                "reoptimize_save_map",
+                "patch_bundle_incomplete",
+                "reoptimization requires saved poses and scan patches",
+            );
+        }
+        let new_capture_dir = self
+            .store
+            .root_dir()
+            .join(".save_jobs")
+            .join(req_id)
+            .join("capture");
+        if let Err(e) = copy_dir_recursive(&source.capture_dir, &new_capture_dir) {
+            let _ = fs::remove_dir_all(&new_capture_dir);
+            return save_failure(
+                "reoptimize_save_map",
+                "capture_dir_failed",
+                &format!("failed to clone capture dir: {e}"),
+            );
+        }
+        let new_output_path = new_capture_dir.join("map.pcd");
+        let now = now_unix_ms();
+        let job = SaveJob {
+            job_id: req_id.to_owned(),
+            request_id: req_id.to_owned(),
+            source_job_id: job_id.to_owned(),
+            map_id: source.map_id.clone(),
+            product_session_id: source.product_session_id.clone(),
+            state: "QUEUED".into(),
+            reason_code: String::new(),
+            message: "reoptimization queued".into(),
+            capture_dir: new_capture_dir,
+            output_path: new_output_path,
+            auto_process: true,
+            created_at_ms: now,
+            updated_at_ms: now,
+            frame_id: source.frame_id.clone(),
+            point_count: source.point_count,
+            content_epoch: 0,
+        };
+        self.jobs.insert(req_id.to_owned(), job);
+        self.job_order.push(req_id.to_owned());
+        self.request_to_job
+            .insert(req_id.to_owned(), req_id.to_owned());
+        match self.process_job_internal(req_id) {
+            Ok(status) => json!({
+                "action": "reoptimize_save_map",
+                "accepted": true,
+                "success": true,
+                "replayed": false,
+                "status": status,
+            })
+            .to_string(),
+            Err((code, msg)) => save_failure("reoptimize_save_map", &code, &msg),
+        }
+    }
+
+    fn process_job_internal(&mut self, job_id: &str) -> Result<Value, (String, String)> {
+        let (map_id, capture_dir, src_pcd, frame_id, force_reoptimize) = {
+            let job = self
+                .jobs
+                .get_mut(job_id)
+                .ok_or_else(|| ("job_not_found".into(), format!("save job not found: {job_id}")))?;
+            if job.state == "SUCCEEDED" {
+                return Ok(job.to_status_json());
+            }
+            if !matches!(job.state.as_str(), "QUEUED" | "CAPTURED" | "FAILED") {
+                return Err((
+                    "invalid_job_state".into(),
+                    format!("save job {job_id} is in state {}", job.state),
+                ));
+            }
+            job.state = "RUNNING".into();
+            job.message = "committing saved map artifacts".into();
+            job.updated_at_ms = now_unix_ms();
+            (
+                job.map_id.clone(),
+                job.capture_dir.clone(),
+                job.output_path.clone(),
+                job.frame_id.clone(),
+                !job.source_job_id.is_empty(),
+            )
+        };
+
+        let commit_res = commit_captured_map_inner(
+            &self.store,
+            &map_id,
+            &capture_dir,
+            &src_pcd,
+            &frame_id,
+            force_reoptimize,
+        );
+        let now = now_unix_ms();
+        let job = self.jobs.get_mut(job_id).unwrap();
+        match commit_res {
+            Ok((epoch, pts)) => {
+                job.state = "SUCCEEDED".into();
+                job.reason_code.clear();
+                job.message = "saved".into();
+                job.content_epoch = epoch;
+                job.point_count = pts;
+                job.updated_at_ms = now;
+                Ok(job.to_status_json())
+            }
+            Err(err) => {
+                job.state = "FAILED".into();
+                job.reason_code = "save_commit_failed".into();
+                job.message = err.clone();
+                job.updated_at_ms = now;
+                Err(("save_commit_failed".into(), err))
+            }
+        }
+    }
+
+    pub fn cancel_save_map_json(&mut self, job_id: &str) -> String {
+        self.pending_captures
+            .retain(|_, pending| pending.job_id != job_id);
+        let Some(job) = self.jobs.get_mut(job_id) else {
+            return save_failure(
+                "cancel_save_map",
+                "job_not_found",
+                &format!("save job not found: {job_id}"),
+            );
+        };
+        if matches!(job.state.as_str(), "WAITING_SNAPSHOT" | "QUEUED" | "RUNNING") {
+            job.state = "CANCELLED".into();
+            job.message = "cancelled".into();
+            job.updated_at_ms = now_unix_ms();
+        }
+        json!({
+            "action": "cancel_save_map",
+            "accepted": true,
+            "success": true,
+            "status": job.to_status_json(),
+        })
+        .to_string()
+    }
+
+    pub fn retry_save_map_json(&mut self, job_id: &str) -> String {
+        let Some((map_id, output_path, has_pcd)) = self.jobs.get(job_id).map(|j| {
+            (
+                j.map_id.clone(),
+                j.output_path.clone(),
+                j.output_path.is_file(),
+            )
+        }) else {
+            return save_failure(
+                "retry_save_map",
+                "job_not_found",
+                &format!("save job not found: {job_id}"),
+            );
+        };
+        if has_pcd {
+            if let Some(j) = self.jobs.get_mut(job_id) {
+                j.state = "QUEUED".into();
+                j.updated_at_ms = now_unix_ms();
+            }
+            return self.process_save_map_json(job_id);
+        }
+        if !self.session_allowed() {
+            return save_failure(
+                "retry_save_map",
+                "map_product_required",
+                "Capturing a new snapshot requires a mapping-capable session",
+            );
+        }
+        if let Some(j) = self.jobs.get_mut(job_id) {
+            j.state = "WAITING_SNAPSHOT".into();
+            j.reason_code.clear();
+            j.message = "retrying SLAM snapshot".into();
+            j.updated_at_ms = now_unix_ms();
+        }
+        self.enqueue_snapshot_request(job_id, &map_id, &output_path);
+        let status = self.jobs.get(job_id).unwrap().to_status_json();
+        json!({
+            "action": "retry_save_map",
+            "accepted": true,
+            "success": true,
+            "status": status,
+        })
+        .to_string()
+    }
+
+    pub fn get_status_json(&self, job_id: &str) -> String {
+        let Some(job) = self.jobs.get(job_id) else {
+            return save_failure(
+                "get_save_map_status",
+                "job_not_found",
+                &format!("save job not found: {job_id}"),
+            );
+        };
+        json!({
+            "action": "get_save_map_status",
+            "success": true,
+            "status": job.to_status_json(),
+        })
+        .to_string()
+    }
+
+    pub fn list_jobs_json(&self, action: &str, limit: usize) -> String {
+        let mut items = Vec::new();
+        for id in self.job_order.iter().rev().take(limit.max(1)) {
+            if let Some(job) = self.jobs.get(id) {
+                items.push(job.to_status_json());
+            }
+        }
+        json!({
+            "action": action,
+            "success": true,
+            "jobs": items,
+            "operations": items,
+        })
+        .to_string()
+    }
+}
+
+fn save_failure(action: &str, reason: &str, message: &str) -> String {
+    json!({
+        "action": action,
+        "accepted": false,
+        "success": false,
+        "reason_code": reason,
+        "message": message,
+    })
+    .to_string()
+}
+
+struct PgoOutcome {
+    source_dir: PathBuf,
+    performed: bool,
+    code: String,
+    pose_count: usize,
+    sequential_count: usize,
+    loop_count: usize,
+}
+
+impl PgoOutcome {
+    fn skipped(source_dir: &Path, code: &str, pose_count: usize) -> Self {
+        Self {
+            source_dir: source_dir.to_path_buf(),
+            performed: false,
+            code: code.to_owned(),
+            pose_count,
+            sequential_count: 0,
+            loop_count: 0,
+        }
+    }
+}
+
+fn write_pgo_skip_report(
+    dir: &Path,
+    code: &str,
+    message: &str,
+    pose_count: usize,
+    sequential_count: usize,
+    loop_count: usize,
+) -> Result<(), String> {
+    let report = json!({
+        "schema": "lingtu.map_optimization.v1",
+        "success": true,
+        "performed": false,
+        "code": code,
+        "message": message,
+        "pose_count": pose_count,
+        "factor_count": sequential_count + loop_count,
+        "sequential_count": sequential_count,
+        "loop_count": loop_count,
+    });
+    write_text_atomic(&dir.join("map_optimization.json"), &format!("{report}\n"))
+}
+
+fn write_synthetic_manifest(dir: &Path, patch_count: usize) -> Result<(), String> {
+    let last_seq = patch_count.saturating_sub(1);
+    let body = format!(
+        "LINGTU_PATCH_BUNDLE_V1\ncomplete 1\ndropped_count 0\nfirst_sequence 0\nlast_sequence {last_seq}\npatch_count {patch_count}\n"
+    );
+    write_text_atomic(&dir.join("patch_bundle.manifest"), &body)
+}
+
+fn is_empty_poses_file(path: &Path) -> Result<bool, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("failed to read poses.txt: {e}"))?;
+    Ok(text.lines().all(|line| {
+        let content = match line.find('#') {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        content.trim().is_empty()
+    }))
+}
+
+fn run_pgo_stage(
+    source_work: &Path,
+    optimized_work: &Path,
+    force_reoptimize: bool,
+) -> Result<PgoOutcome, String> {
+    let patches_dir = source_work.join("patches");
+    let poses_path = source_work.join("poses.txt");
+    if !patches_dir.is_dir() || !poses_path.is_file() {
+        if force_reoptimize {
+            return Err("reoptimization requires saved poses and scan patches".into());
+        }
+        return Ok(PgoOutcome::skipped(source_work, "no_patch_bundle", 0));
+    }
+
+    let report_path = source_work.join("map_optimization.json");
+    let existing_report = if report_path.is_file() {
+        let raw = fs::read_to_string(&report_path)
+            .map_err(|e| format!("failed to read map_optimization.json: {e}"))?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt map_optimization.json: {e}"))?;
+        if !val.is_object() {
+            return Err("corrupt map_optimization.json: expected JSON object".into());
+        }
+        Some(val)
+    } else {
+        None
+    };
+
+    let constraints_path = source_work.join("pose_graph.constraints");
+    let has_explicit_constraints = !force_reoptimize && constraints_path.is_file();
+    let manifest_path = source_work.join("patch_bundle.manifest");
+
+    if let Some(ref rep) = existing_report {
+        let backend = rep.get("backend").and_then(Value::as_str);
+        let success = rep.get("success").and_then(Value::as_bool) == Some(true);
+        let performed = rep.get("performed").and_then(Value::as_bool) == Some(true);
+        let code = rep.get("code").and_then(Value::as_str);
+        if backend == Some("lio_sam_isam2") && !force_reoptimize {
+            if has_explicit_constraints || !success {
+                return Err(
+                    "online LIO-SAM snapshot is invalid or conflicts with offline constraints"
+                        .into(),
+                );
+            }
+            if manifest_path.exists() {
+                let m = opt_map::read_patch_bundle_manifest(&manifest_path)
+                    .map_err(|c| format!("invalid patch_bundle.manifest: {c}"))?;
+                if !m.complete || m.dropped_count != 0 {
+                    return Err("online LIO-SAM snapshot patch bundle is incomplete".into());
+                }
+                if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
+                    if rep_poses as usize != m.patch_count {
+                        return Err(
+                            "online LIO-SAM snapshot pose_count does not match patch_bundle.manifest"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            let pose_count = rep.get("pose_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let loop_count = rep.get("loop_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            return Ok(PgoOutcome {
+                source_dir: source_work.to_path_buf(),
+                performed: false,
+                code: "online_isam2_preserved".into(),
+                pose_count,
+                sequential_count: 0,
+                loop_count,
+            });
+        }
+        if success && performed && code == Some("optimized") && !force_reoptimize && !has_explicit_constraints {
+            let pose_count = rep.get("pose_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            return Ok(PgoOutcome::skipped(source_work, "already_optimized", pose_count));
+        }
+    }
+
+    if manifest_path.exists() {
+        let m = opt_map::read_patch_bundle_manifest(&manifest_path)
+            .map_err(|c| format!("corrupt patch_bundle.manifest: {c}"))?;
+        if !m.complete || m.dropped_count != 0 {
+            if force_reoptimize || has_explicit_constraints {
+                return Err("patch_bundle_incomplete: PGO requires a complete patch bundle".into());
+            }
+            write_pgo_skip_report(
+                source_work,
+                "patch_bundle_incomplete",
+                "automatic pose graph optimization requires a complete patch bundle",
+                m.patch_count,
+                0,
+                0,
+            )?;
+            return Ok(PgoOutcome::skipped(
+                source_work,
+                "patch_bundle_incomplete",
+                m.patch_count,
+            ));
+        }
+    }
+
+    let patches = sorted_point_cloud_files(&patches_dir);
+    if has_explicit_constraints {
+        let constraints = read_constraints(&constraints_path)
+            .map_err(|e| format!("invalid pose_graph.constraints: {e}"))?;
+        if constraints.is_empty() {
+            return Err("pose_graph.constraints contains no graph factors".into());
+        }
+        let keyframes = read_poses(&poses_path).map_err(|e| format!("invalid poses.txt: {e}"))?;
+        if patches.len() != keyframes.len() {
+            return Err(format!(
+                "patch/pose count mismatch: {} patches vs {} poses",
+                patches.len(),
+                keyframes.len()
+            ));
+        }
+        if !manifest_path.exists() {
+            write_synthetic_manifest(source_work, keyframes.len())?;
+        }
+        let mut sequential_count = 0usize;
+        let mut loop_count = 0usize;
+        for edge in &constraints {
+            if edge.to_index == edge.from_index + 1 {
+                sequential_count += 1;
+            } else {
+                loop_count += 1;
+            }
+        }
+        let map_files = opt_map::files(source_work, Some(optimized_work));
+        let res = pgo(&map_files, constraints);
+        if !res.ok || !res.changed {
+            return Err(format!("PGO optimization failed ({}): {}", res.code, res.message));
+        }
+        if !optimized_work.join("map.pcd").is_file() || !optimized_work.join("poses.txt").is_file() {
+            return Err("PGO did not produce map.pcd and poses.txt".into());
+        }
+        return Ok(PgoOutcome {
+            source_dir: optimized_work.to_path_buf(),
+            performed: true,
+            code: res.code,
+            pose_count: res.pose_count,
+            sequential_count,
+            loop_count,
+        });
+    }
+
+    if patches.is_empty() && is_empty_poses_file(&poses_path)? {
+        if force_reoptimize {
+            return Err("reoptimization requires at least two keyframes".into());
+        }
+        write_pgo_skip_report(
+            source_work,
+            "insufficient_keyframes",
+            "automatic PGO requires at least two keyframes",
+            0,
+            0,
+            0,
+        )?;
+        return Ok(PgoOutcome::skipped(source_work, "insufficient_keyframes", 0));
+    }
+
+    let keyframes = read_poses(&poses_path).map_err(|e| format!("invalid poses.txt: {e}"))?;
+    if patches.len() != keyframes.len() {
+        return Err(format!(
+            "patch/pose count mismatch: {} patches vs {} poses",
+            patches.len(),
+            keyframes.len()
+        ));
+    }
+    if keyframes.len() < 2 {
+        if force_reoptimize {
+            return Err("reoptimization requires at least two keyframes".into());
+        }
+        write_pgo_skip_report(
+            source_work,
+            "insufficient_keyframes",
+            "automatic PGO requires at least two keyframes",
+            keyframes.len(),
+            0,
+            0,
+        )?;
+        return Ok(PgoOutcome::skipped(
+            source_work,
+            "insufficient_keyframes",
+            keyframes.len(),
+        ));
+    }
+
+    let map_files = opt_map::files(source_work, Some(optimized_work));
+    let assembly = assemble_pose_graph_constraints(&map_files, &LtMapOptLoopOptions::default());
+    if !assembly.ready {
+        if assembly.evidence_insufficient && !force_reoptimize {
+            write_pgo_skip_report(
+                source_work,
+                &assembly.code,
+                &assembly.message,
+                assembly.pose_count,
+                assembly.sequential_count,
+                assembly.loop_count,
+            )?;
+            return Ok(PgoOutcome {
+                source_dir: source_work.to_path_buf(),
+                performed: false,
+                code: assembly.code,
+                pose_count: assembly.pose_count,
+                sequential_count: assembly.sequential_count,
+                loop_count: assembly.loop_count,
+            });
+        }
+        return Err(format!(
+            "PGO constraint assembly failed ({}): {}",
+            assembly.code, assembly.message
+        ));
+    }
+
+    // `optimize_map` requires `patch_bundle.manifest`; synthesize one only inside the isolated work copy
+    // when the capture omitted it (explicitly incomplete manifests were already honored above).
+    if !manifest_path.exists() {
+        write_synthetic_manifest(source_work, keyframes.len())?;
+    }
+    let res = pgo(&map_files, assembly.constraints);
+    if !res.ok || !res.changed {
+        return Err(format!("PGO optimization failed ({}): {}", res.code, res.message));
+    }
+    if !optimized_work.join("map.pcd").is_file() || !optimized_work.join("poses.txt").is_file() {
+        return Err("PGO did not produce map.pcd and poses.txt".into());
+    }
+    Ok(PgoOutcome {
+        source_dir: optimized_work.to_path_buf(),
+        performed: true,
+        code: res.code,
+        pose_count: res.pose_count,
+        sequential_count: assembly.sequential_count,
+        loop_count: assembly.loop_count,
+    })
+}
+
+fn copy_saved_aux_artifacts(
+    processed_dir: &Path,
+    source_work: &Path,
+    staging_dir: &Path,
+    pgo_performed: bool,
+) -> Result<(), String> {
+    for name in [
+        "poses.txt",
+        "poses.raw.txt",
+        "trajectory.raw.txt",
+        "patch_bundle.manifest",
+        "scan_origin.txt",
+        "map_optimization.json",
+        "map.removed.pcd",
+    ] {
+        let src = processed_dir.join(name);
+        if src.is_file() {
+            fs::copy(&src, staging_dir.join(name))
+                .map_err(|e| format!("failed to stage {name}: {e}"))?;
+        }
+    }
+
+    let before_clean = processed_dir.join("map.before_clean.pcd");
+    let preclean_fallback = processed_dir.join("map.pcd.preclean");
+    if before_clean.is_file() {
+        fs::copy(&before_clean, staging_dir.join("map.before_clean.pcd"))
+            .map_err(|e| format!("failed to stage map.before_clean.pcd: {e}"))?;
+    } else if preclean_fallback.is_file() {
+        fs::copy(&preclean_fallback, staging_dir.join("map.before_clean.pcd"))
+            .map_err(|e| format!("failed to stage map.before_clean.pcd: {e}"))?;
+    }
+
+    let patches_src = processed_dir.join("patches");
+    if patches_src.is_dir() {
+        copy_dir_recursive(&patches_src, &staging_dir.join("patches"))?;
+    }
+
+    for name in [
+        "keyframes.timestamps.txt",
+        "sam_loops.json",
+        "mapping_state.yaml",
+        "semantic_map.bin",
+    ] {
+        let dst = staging_dir.join(name);
+        if dst.exists() {
+            continue;
+        }
+        let primary = processed_dir.join(name);
+        let fallback = source_work.join(name);
+        if primary.is_file() {
+            fs::copy(&primary, &dst).map_err(|e| format!("failed to stage {name}: {e}"))?;
+        } else if fallback.is_file() {
+            fs::copy(&fallback, &dst).map_err(|e| format!("failed to stage {name}: {e}"))?;
+        }
+    }
+
+    if !pgo_performed {
+        let traj = processed_dir.join("trajectory.txt");
+        if traj.is_file() {
+            fs::copy(&traj, staging_dir.join("trajectory.txt"))
+                .map_err(|e| format!("failed to stage trajectory.txt: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically commits a captured `map.pcd` using an isolated work copy (running `lingtu_map_opt_core`
+/// PGO loop-closure optimization before pure-Rust DUFOMap dynamic cleanup when `patches/` + `poses.txt`
+/// exist) and a crash-safe staged directory swap into `<root>/<map_id>`.
+pub fn commit_captured_map(
+    store: &MapStore,
+    map_id: &str,
+    capture_dir: &Path,
+    src_pcd: &Path,
+    frame_id: &str,
+) -> Result<(i64, u64), String> {
+    commit_captured_map_inner(store, map_id, capture_dir, src_pcd, frame_id, false)
+}
+
+fn commit_captured_map_inner(
+    store: &MapStore,
+    map_id: &str,
+    capture_dir: &Path,
+    src_pcd: &Path,
+    frame_id: &str,
+    force_reoptimize: bool,
+) -> Result<(i64, u64), String> {
+    let id = MapStore::normalize_map_id(map_id)?;
+    let frame = if frame_id.trim().is_empty() {
+        "map"
+    } else {
+        frame_id.trim()
+    };
+    let Some(_lock) = MapLock::try_acquire(store.root_dir(), &id, "save-map-commit") else {
+        return Err(format!("map write in progress: {id}"));
+    };
+    if store.read_active_map_id_strict()? == id {
+        return Err(format!("active map conflict: {id}"));
+    }
+    validate_pcd_file(src_pcd).map_err(|e| format!("invalid captured map.pcd: {}", e.message))?;
+
+    let target_dir = store.map_path(&id)?;
+
+    // Work on an isolated copy inside store root so retries/reoptimize preserve the raw capture
+    // and any failure/panic leaves zero stray directories behind.
+    let work_guard = create_staging_dir(store.root_dir(), "save_work", &id)?;
+    let source_work = work_guard.path().join("source");
+    let optimized_work = work_guard.path().join("optimized");
+    if capture_dir.is_dir() {
+        copy_dir_recursive(capture_dir, &source_work)?;
+    } else {
+        fs::create_dir_all(&source_work)
+            .map_err(|e| format!("failed to create work source dir: {e}"))?;
+    }
+    let work_pcd = source_work.join("map.pcd");
+    let same_as_capture_pcd = fs::canonicalize(src_pcd)
+        .ok()
+        .zip(fs::canonicalize(capture_dir.join("map.pcd")).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same_as_capture_pcd || !work_pcd.is_file() {
+        fs::copy(src_pcd, &work_pcd)
+            .map_err(|e| format!("failed to copy captured map.pcd to work dir: {e}"))?;
+    }
+
+    // 1. Auto/explicit PGO loop-closure optimization BEFORE DUFO dynamic pruning.
+    let pgo_outcome = run_pgo_stage(&source_work, &optimized_work, force_reoptimize)?;
+    let processed_dir = pgo_outcome.source_dir.as_path();
+
+    // 2. DUFOMap dynamic-point pruning against PGO-corrected poses and patches.
+    let mut dufo_applied = false;
+    let mut dufo_removed = 0u64;
+    if processed_dir.join("patches").is_dir() && processed_dir.join("poses.txt").is_file() {
+        let mut opts = CleanStaticOptions::default();
+        opts.map_dir = processed_dir.to_path_buf();
+        opts.apply_to_map = true;
+        opts.overwrite = true;
+        let clean_res = clean_static_map(&opts);
+        if clean_res.stats.success != 0 && clean_res.stats.applied != 0 {
+            dufo_applied = true;
+            dufo_removed = clean_res.stats.removed_points;
+        }
+    }
+
+    let processed_pcd = processed_dir.join("map.pcd");
+    let pts = load_pcd_file(&processed_pcd)
+        .map_err(|e| format!("failed to read processed map.pcd: {}", e.message))?;
+    let point_count = pts.len() as u64;
+    if point_count == 0 {
+        return Err("committed map.pcd has zero finite points".into());
+    }
+
+    // 3. Stage ALL artifacts into a sibling directory on the same filesystem.
+    let staging = create_staging_dir(store.root_dir(), "save_staging", &id)?;
+    let staging_dir = staging.path().to_path_buf();
+
+    write_map_pcd_with_preview(&staging_dir, &pts)?;
+    let _ = prewarm_spatial_chunks(&staging_dir.join("map.pcd"), &pts);
+    let occ_ok = build_2d_artifacts(&staging_dir, &pts).is_ok();
+    copy_saved_aux_artifacts(processed_dir, &source_work, &staging_dir, pgo_outcome.performed)?;
+    copy_preserved_annotations(&target_dir, &staging_dir)?;
+
+    let epoch = store.allocate_content_epoch()?;
+    write_text_atomic(&staging_dir.join(".content_epoch"), &format!("{epoch}\n"))?;
+    let mut artifacts = json!({
+        "map_pcd": {
+            "path": "map.pcd",
+            "frame_id": frame,
+            "data_source": "mapd_rust",
+            "source_profile": "save_map",
+            "point_count": point_count,
+        }
+    });
+    if occ_ok {
+        artifacts["occupancy_grid"] = json!({
+            "path": "occupancy.npz",
+            "frame_id": frame,
+            "data_source": "mapd_rust",
+            "source_profile": "save_map",
+        });
+        artifacts["esdf"] = json!({
+            "path": "esdf.npz",
+            "frame_id": frame,
+            "data_source": "mapd_rust",
+            "source_profile": "save_map",
+        });
+        artifacts["traversability"] = json!({
+            "path": "traversability.npz",
+            "frame_id": frame,
+            "data_source": "mapd_rust",
+            "source_profile": "save_map",
+        });
+    }
+    let metadata = json!({
+        "schema_version": "lingtu.saved_map_artifacts.v1",
+        "map_name": id,
+        "frame_id": frame,
+        "data_source": "mapd_rust",
+        "source_profile": "save_map",
+        "created_at": now_unix_ms().to_string(),
+        "point_count": point_count,
+        "pgo": {
+            "performed": pgo_outcome.performed,
+            "code": pgo_outcome.code,
+            "pose_count": pgo_outcome.pose_count,
+            "sequential_count": pgo_outcome.sequential_count,
+            "loop_count": pgo_outcome.loop_count,
+        },
+        "dynamic_clean": {
+            "applied": dufo_applied,
+            "removed_points": dufo_removed,
+        },
+        "artifacts": artifacts,
+    });
+    write_text_atomic(&staging_dir.join("metadata.json"), &metadata.to_string())?;
+
+    // 4. Verify required artifacts exist & are non-empty, then atomically swap into place.
+    verify_staged_map_artifacts(&staging_dir)?;
+    atomic_commit_dir(store.root_dir(), &id, staging, &target_dir, true)?;
+    Ok((epoch, point_count))
+}
+
+/// Builds 2D occupancy (`occupancy.npz`, `map.pgm`, `map.yaml`), `esdf.npz`, and
+/// `traversability.npz` from 3D points using `lingtu_map_core_rs::grids`.
+pub fn build_2d_artifacts(
+    map_dir: &Path,
+    pts: &[lingtu_map_core_rs::common::LtMapPointXyz],
+) -> Result<LtMapGridMeta, String> {
+    if pts.is_empty() {
+        return Err("cannot build 2D grids from empty point cloud".into());
+    }
+    let resolution = 0.1_f64;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in pts {
+        let (x, y) = (p.x as f64, p.y as f64);
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if !min_x.is_finite() {
+        return Err("no finite XY points".into());
+    }
+    let pad = 0.5_f64;
+    let origin_x = (min_x - pad).floor();
+    let origin_y = (min_y - pad).floor();
+    let cols = (((max_x + pad - origin_x) / resolution).ceil() as i32).clamp(1, 4096);
+    let rows = (((max_y + pad - origin_y) / resolution).ceil() as i32).clamp(1, 4096);
+    let n = (rows as usize) * (cols as usize);
+    let mut grid = vec![-1i8; n];
+    for p in pts {
+        let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
+        let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
+        if col < 0 || col >= cols || row < 0 || row >= rows {
+            continue;
+        }
+        let idx = (row as usize) * (cols as usize) + (col as usize);
+        if p.z > 0.25 && p.z < 1.8 {
+            grid[idx] = 100;
+        } else if grid[idx] < 0 {
+            grid[idx] = 0;
+        }
+    }
+    let meta = LtMapGridMeta {
+        rows,
+        cols,
+        resolution,
+        origin_x,
+        origin_y,
+    };
+
+    let occ_npz = encode_occupancy_npz(&grid, &meta).map_err(|e| e.message)?;
+    fs::write(map_dir.join("occupancy.npz"), occ_npz).map_err(|e| e.to_string())?;
+    let pgm = encode_pgm_p5(&grid, rows, cols).map_err(|e| e.message)?;
+    fs::write(map_dir.join("map.pgm"), pgm).map_err(|e| e.to_string())?;
+    let yaml = format!(
+        "image: map.pgm\nresolution: {resolution}\norigin: [{origin_x}, {origin_y}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
+    );
+    write_text_atomic(&map_dir.join("map.yaml"), &yaml)?;
+
+    let cost = occupancy_to_cost_2d(&grid);
+    let (dist, gx, gy) = compute_esdf_2d(&cost, rows, cols, resolution, 50.0).map_err(|e| e.message)?;
+    let esdf_npz = encode_esdf_npz(&dist, &gx, &gy, &meta).map_err(|e| e.message)?;
+    fs::write(map_dir.join("esdf.npz"), esdf_npz).map_err(|e| e.to_string())?;
+
+    let trav = fuse_traversability_2d(
+        &cost,
+        None,
+        Some(&dist),
+        None,
+        &LtMapTraversabilityParams::default(),
+    )
+    .map_err(|e| e.message)?;
+    let trav_npz = encode_traversability_npz(&trav, &meta).map_err(|e| e.message)?;
+    fs::write(map_dir.join("traversability.npz"), trav_npz).map_err(|e| e.to_string())?;
+    Ok(meta)
+}
+
+/// Writes `map.pcd` as binary XYZ and maintains `preview.pcd` (uniformly sampled to
+/// `PREVIEW_MAX_POINTS` when larger, removed when <= threshold).
+pub fn write_map_pcd_with_preview(
+    map_dir: &Path,
+    points: &[LtMapPointXyz],
+) -> Result<(), String> {
+    write_binary_xyz_pcd_file(&map_dir.join("map.pcd"), points)
+        .map_err(|e| format!("failed to write binary map.pcd: {}", e.message))?;
+    let preview_path = map_dir.join("preview.pcd");
+    if points.len() <= PREVIEW_MAX_POINTS {
+        let _ = fs::remove_file(&preview_path);
+        return Ok(());
+    }
+    let total = points.len() as u64;
+    let mut preview = Vec::with_capacity(PREVIEW_MAX_POINTS);
+    for i in 0..PREVIEW_MAX_POINTS {
+        let idx = ((i as u64 * total) / (PREVIEW_MAX_POINTS as u64)) as usize;
+        preview.push(points[idx]);
+    }
+    write_binary_xyz_pcd_file(&preview_path, &preview)
+        .map_err(|e| format!("failed to write preview.pcd: {}", e.message))
+}
+
+fn file_stamp(path: &Path) -> Result<(u64, i64), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    let size = meta.len();
+    let modified = meta
+        .modified()
+        .map_err(|e| format!("failed to read mtime {}: {e}", path.display()))?;
+    let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
+        Ok(dur) => dur.as_nanos().min(i64::MAX as u128) as i64,
+        Err(err) => -(err.duration().as_nanos().min(i64::MAX as u128) as i64),
+    };
+    Ok((size, mtime_ns))
+}
+
+fn write_bytes_atomic(final_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp_os = final_path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    {
+        let mut file = File::create(&tmp_path)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+    }
+    if fs::rename(&tmp_path, final_path).is_ok() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(final_path);
+        if fs::rename(&tmp_path, final_path).is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!("failed to rename {} -> {}", tmp_path.display(), final_path.display()))
+}
+
+fn default_chunk_options() -> (f32, usize) {
+    let chunk_size_m = std::env::var("LINGTU_SLAM_CHUNK_SIZE_M")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(clamp_chunk_size)
+        .unwrap_or(DEFAULT_CHUNK_SIZE_M);
+    let min_points = std::env::var("LINGTU_SLAM_CHUNK_MIN_POINTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MIN_POINTS_FOR_CHUNKING);
+    (chunk_size_m, min_points)
+}
+
+/// Pre-warms `.chunks/` (`LTCHNK01` v1) beside `pcd_path` using env/default chunking thresholds.
+/// Removes any stale `.chunks/` directory when `points` falls below threshold.
+pub fn prewarm_spatial_chunks(
+    pcd_path: &Path,
+    points: &[LtMapPointXyz],
+) -> Result<bool, String> {
+    let (chunk_size_m, min_points) = default_chunk_options();
+    prewarm_spatial_chunks_with_options(pcd_path, points, chunk_size_m, min_points)
+}
+
+/// Pre-warms `.chunks/` (`LTCHNK01` v1) beside `pcd_path` with explicit chunking options.
+pub fn prewarm_spatial_chunks_with_options(
+    pcd_path: &Path,
+    points: &[LtMapPointXyz],
+    chunk_size_m: f32,
+    min_points_for_chunking: usize,
+) -> Result<bool, String> {
+    let (pcd_size_bytes, pcd_mtime_ns) = file_stamp(pcd_path)?;
+    let plan = build_spatial_chunk_plan(
+        points,
+        chunk_size_m,
+        min_points_for_chunking,
+        pcd_size_bytes,
+        pcd_mtime_ns,
+    );
+    let chunks_dir = pcd_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".chunks");
+    if !plan.should_write {
+        let _ = fs::remove_dir_all(&chunks_dir);
+        return Ok(false);
+    }
+    let _ = fs::remove_dir_all(&chunks_dir);
+    fs::create_dir_all(&chunks_dir)
+        .map_err(|e| format!("failed to create .chunks dir: {e}"))?;
+
+    for tile in &plan.tiles {
+        let tile_path = chunks_dir.join(format!("c_{}_{}.bin", tile.cx, tile.cy));
+        if let Err(e) = write_bytes_atomic(&tile_path, &tile.payload_bytes) {
+            let _ = fs::remove_dir_all(&chunks_dir);
+            return Err(e);
+        }
+    }
+    if let Err(e) = write_bytes_atomic(&chunks_dir.join("manifest.bin"), &plan.manifest_bytes) {
+        let _ = fs::remove_dir_all(&chunks_dir);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtu_map_core_rs::pcd::read_pcd_declared_point_count;
+    use lingtu_map_core_rs::spatial_chunks::{MANIFEST_MAGIC, MANIFEST_VERSION};
+    use lingtu_map_opt_core::cloud_io::{read_poses, write_pcd_binary};
+    use lingtu_map_opt_core::se3::LtMapOptPoint;
+
+    static SAVE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let seq = SAVE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_maps_save_{tag}_{}_{}_{seq}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test root");
+        dir
+    }
+
+    fn assert_no_temp_dirs(root: &Path) {
+        let leftovers: Vec<String> = fs::read_dir(root)
+            .expect("read store root")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| {
+                n.starts_with(".save_staging_")
+                    || n.starts_with(".save_backup_")
+                    || n.starts_with(".save_work_")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover temp directories in {}: {:?}",
+            root.display(),
+            leftovers
+        );
+    }
+
+    fn seed_existing_map(store: &MapStore, map_id: &str) -> PathBuf {
+        let dir = store.map_path(map_id).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let seed_pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.5 },
+            LtMapPointXyz { x: 0.0, y: 1.0, z: 0.5 },
+        ];
+        write_binary_xyz_pcd_file(&dir.join("map.pcd"), &seed_pts).unwrap();
+        fs::write(dir.join(".content_epoch"), "42\n").unwrap();
+        fs::write(
+            dir.join("metadata.json"),
+            r#"{"frame_id":"map","data_source":"seed","source_profile":"seed"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("no_go.json"),
+            r#"{"schema":"lingtu.no_go.v1","regions":[{"id":"z1","min":[0,0,0],"max":[1,1,1],"label":"Keep","kind":"no_go"}]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("pois.tsv"), "dock\tmap\t1\t2\t0\t1\t0.5\t{}\n").unwrap();
+        fs::write(dir.join("stairs.json"), r#"{"stairs":[{"id":"s1"}]}"#).unwrap();
+        fs::write(dir.join("semantic_map.bin"), b"SEMANTIC_PAYLOAD_V1").unwrap();
+        dir
+    }
+
+    fn dense_scene_patch(body_x: f64, amplitude: f32, phase: f32, with_ghost: bool) -> Vec<LtMapOptPoint> {
+        let mut pts = Vec::with_capacity(47 * 47 * 3 + 21 * 21 + 4);
+        let bx = body_x as f32;
+        for a in -23..=23 {
+            for b in -23..=23 {
+                let u = (a as f32) * 0.105;
+                let v = (b as f32) * 0.105;
+                let noise = amplitude * (0.7 * u + 0.3 * v + phase).sin();
+                pts.push(LtMapOptPoint {
+                    x: u - bx,
+                    y: v,
+                    z: noise,
+                    intensity: 1.0,
+                });
+                pts.push(LtMapOptPoint {
+                    x: u - bx,
+                    y: -2.2 + noise,
+                    z: v,
+                    intensity: 1.0,
+                });
+                pts.push(LtMapOptPoint {
+                    x: 2.4 + noise - bx,
+                    y: u,
+                    z: v,
+                    intensity: 1.0,
+                });
+            }
+        }
+        // Dense 0.05m wall patch at world x = 2.4 so DUFO rays clear the ghost voxel cleanly.
+        for iy in -10..=10 {
+            for iz in -10..=10 {
+                pts.push(LtMapOptPoint {
+                    x: 2.4 - bx,
+                    y: (iy as f32) * 0.05,
+                    z: (iz as f32) * 0.05,
+                    intensity: 1.0,
+                });
+            }
+        }
+        if with_ghost {
+            pts.push(LtMapOptPoint {
+                x: 1.225 - bx,
+                y: 0.025,
+                z: 0.025,
+                intensity: 1.0,
+            });
+        }
+        pts
+    }
+
+    fn small_scene_patch(body_x: f64, phase: f32) -> Vec<LtMapOptPoint> {
+        let mut pts = Vec::with_capacity(11 * 11 * 3);
+        let bx = body_x as f32;
+        for a in -5..=5 {
+            for b in -5..=5 {
+                let u = (a as f32) * 0.3;
+                let v = (b as f32) * 0.3;
+                let noise = 0.005 * (0.7 * u + 0.3 * v + phase).sin();
+                pts.push(LtMapOptPoint { x: u - bx, y: v, z: noise, intensity: 1.0 });
+                pts.push(LtMapOptPoint { x: u - bx, y: -2.2 + noise, z: v, intensity: 1.0 });
+                pts.push(LtMapOptPoint { x: 2.4 + noise - bx, y: u, z: v, intensity: 1.0 });
+            }
+        }
+        pts
+    }
+
+    // Verifies atomic overwrite preserves annotations and failed commits leave existing map untouched.
+    #[test]
+    fn atomic_overwrite_and_rollback() {
+        let tmp = temp_root("atomic_rollback");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let existing_dir = seed_existing_map(&store, "site_a");
+
+        let orig_pcd = fs::read(existing_dir.join("map.pcd")).unwrap();
+        let orig_epoch = fs::read_to_string(existing_dir.join(".content_epoch")).unwrap();
+        let orig_nogo = fs::read_to_string(existing_dir.join("no_go.json")).unwrap();
+        let orig_pois = fs::read_to_string(existing_dir.join("pois.tsv")).unwrap();
+        let orig_stairs = fs::read_to_string(existing_dir.join("stairs.json")).unwrap();
+        let orig_sem = fs::read(existing_dir.join("semantic_map.bin")).unwrap();
+
+        let check_untouched = || {
+            assert_eq!(fs::read(existing_dir.join("map.pcd")).unwrap(), orig_pcd);
+            assert_eq!(fs::read_to_string(existing_dir.join(".content_epoch")).unwrap(), orig_epoch);
+            assert_eq!(fs::read_to_string(existing_dir.join("no_go.json")).unwrap(), orig_nogo);
+            assert_eq!(fs::read_to_string(existing_dir.join("pois.tsv")).unwrap(), orig_pois);
+            assert_eq!(fs::read_to_string(existing_dir.join("stairs.json")).unwrap(), orig_stairs);
+            assert_eq!(fs::read(existing_dir.join("semantic_map.bin")).unwrap(), orig_sem);
+            assert_no_temp_dirs(store.root_dir());
+        };
+
+        // 1. Corrupt source PCD fails without modifying existing map.
+        let bad_cap = tmp.join("cap_bad");
+        fs::create_dir_all(&bad_cap).unwrap();
+        fs::write(bad_cap.join("map.pcd"), b"not a valid pcd").unwrap();
+        assert!(commit_captured_map(&store, "site_a", &bad_cap, &bad_cap.join("map.pcd"), "map").is_err());
+        check_untouched();
+
+        // 2. Empty (0-point) PCD fails mid-pipeline without modifying existing map.
+        let empty_cap = tmp.join("cap_empty");
+        fs::create_dir_all(&empty_cap).unwrap();
+        write_binary_xyz_pcd_file(&empty_cap.join("map.pcd"), &[]).unwrap();
+        assert!(commit_captured_map(&store, "site_a", &empty_cap, &empty_cap.join("map.pcd"), "map").is_err());
+        check_untouched();
+
+        // 3. Corrupt poses.txt fails PGO cleanly without modifying existing map.
+        let corrupt_cap = tmp.join("cap_corrupt_poses");
+        fs::create_dir_all(corrupt_cap.join("patches")).unwrap();
+        write_binary_xyz_pcd_file(
+            &corrupt_cap.join("map.pcd"),
+            &[LtMapPointXyz { x: 1.0, y: 2.0, z: 0.0 }],
+        )
+        .unwrap();
+        write_pcd_binary(&corrupt_cap.join("patches").join("0.pcd"), &small_scene_patch(0.0, 0.0)).unwrap();
+        fs::write(corrupt_cap.join("poses.txt"), "0.pcd nan 0 0 1 0 0 0\n").unwrap();
+        assert!(commit_captured_map(&store, "site_a", &corrupt_cap, &corrupt_cap.join("map.pcd"), "map").is_err());
+        check_untouched();
+
+        // 4. Direct atomic_commit_dir failure restores backup cleanly when staging rename fails.
+        let missing_staging = crate::store::TempDirGuard::new(store.root_dir().join(".save_staging_nonexistent"));
+        assert!(atomic_commit_dir(store.root_dir(), "site_a", missing_staging, &existing_dir, true).is_err());
+        check_untouched();
+
+        // 5. Valid overwrite commits new map and preserves all existing user annotations.
+        let good_cap = tmp.join("cap_good");
+        fs::create_dir_all(&good_cap).unwrap();
+        let new_pts: Vec<LtMapPointXyz> = (0..64)
+            .map(|i| LtMapPointXyz {
+                x: (i % 8) as f32 * 0.2,
+                y: (i / 8) as f32 * 0.2,
+                z: if i % 5 == 0 { 0.6 } else { 0.0 },
+            })
+            .collect();
+        write_binary_xyz_pcd_file(&good_cap.join("map.pcd"), &new_pts).unwrap();
+        let (new_epoch, new_count) =
+            commit_captured_map(&store, "site_a", &good_cap, &good_cap.join("map.pcd"), "map")
+                .expect("valid overwrite commit");
+        assert!(new_epoch > 42);
+        assert_eq!(new_count, new_pts.len() as u64);
+        assert_eq!(fs::read_to_string(existing_dir.join("no_go.json")).unwrap(), orig_nogo);
+        assert_eq!(fs::read_to_string(existing_dir.join("pois.tsv")).unwrap(), orig_pois);
+        assert_eq!(fs::read_to_string(existing_dir.join("stairs.json")).unwrap(), orig_stairs);
+        assert_eq!(fs::read(existing_dir.join("semantic_map.bin")).unwrap(), orig_sem);
+        assert!(existing_dir.join("occupancy.npz").is_file());
+        assert!(existing_dir.join("esdf.npz").is_file());
+        assert!(existing_dir.join("traversability.npz").is_file());
+        assert_no_temp_dirs(store.root_dir());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // End-to-end SaveMap commit with closed-loop patches/ + poses.txt verifying PGO, DUFO clean,
+    // >150k preview.pcd, .chunks/, 2D grids, metadata, content_epoch, and zero leftover temp dirs.
+    #[test]
+    fn commit_pgo_dufo_and_artifacts() {
+        let tmp = temp_root("pgo_dufo_e2e");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let capture_dir = tmp.join("capture");
+        let patches_dir = capture_dir.join("patches");
+        fs::create_dir_all(&patches_dir).unwrap();
+
+        let mut positions = Vec::new();
+        for x in 0..=12 {
+            positions.push(x as f64);
+        }
+        for x in (0..=11).rev() {
+            positions.push(x as f64);
+        }
+        let mut poses_txt = String::new();
+        for (idx, &pos) in positions.iter().enumerate() {
+            let name = format!("{idx}.pcd");
+            let est_x = pos + 0.005 * (idx as f64);
+            poses_txt.push_str(&format!("{name} {est_x} 0 0 1 0 0 0\n"));
+            let patch = dense_scene_patch(pos, 0.006, (idx as f32) * 0.37, idx == 0);
+            write_pcd_binary(&patches_dir.join(&name), &patch).unwrap();
+        }
+        fs::write(capture_dir.join("poses.txt"), &poses_txt).unwrap();
+        fs::write(capture_dir.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
+        write_pcd_binary(
+            &capture_dir.join("map.pcd"),
+            &dense_scene_patch(0.0, 0.0, 0.0, true),
+        )
+        .unwrap();
+
+        let (epoch, committed_pts) = commit_captured_map(
+            &store,
+            "loop_site",
+            &capture_dir,
+            &capture_dir.join("map.pcd"),
+            "map",
+        )
+        .expect("commit closed-loop capture");
+        assert!(epoch > 0);
+        assert!(
+            committed_pts > PREVIEW_MAX_POINTS as u64,
+            "expected >150k committed points, got {committed_pts}"
+        );
+
+        let map_dir = store.map_path("loop_site").unwrap();
+        // Raw capture directory must remain pristine.
+        assert_eq!(fs::read_to_string(capture_dir.join("poses.txt")).unwrap(), poses_txt);
+
+        // PGO executed and reduced drift on the closed trajectory.
+        let opt_report: Value = serde_json::from_str(
+            &fs::read_to_string(map_dir.join("map_optimization.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(opt_report["success"], true);
+        assert_eq!(opt_report["performed"], true);
+        assert_eq!(opt_report["code"], "optimized");
+        assert_eq!(opt_report["converged"], true);
+        let raw_kfs = read_poses(&capture_dir.join("poses.txt")).unwrap();
+        let opt_kfs = read_poses(&map_dir.join("poses.txt")).unwrap();
+        assert_eq!(opt_kfs.len(), raw_kfs.len());
+        let raw_end_err = raw_kfs.last().unwrap().pose.x.abs();
+        let opt_end_err = opt_kfs.last().unwrap().pose.x.abs();
+        assert!(
+            opt_end_err < raw_end_err,
+            "expected PGO to reduce loop drift: raw={raw_end_err}, opt={opt_end_err}"
+        );
+
+        // DUFO dynamic cleaning ran after PGO and preserved backup/removed PCDs.
+        assert!(map_dir.join("map.before_clean.pcd").is_file());
+        assert!(map_dir.join("map.removed.pcd").is_file());
+        let preclean_cnt = read_pcd_declared_point_count(&map_dir.join("map.before_clean.pcd")).unwrap();
+        assert!(
+            committed_pts < preclean_cnt,
+            "expected DUFO to remove ghost point: before={preclean_cnt}, after={committed_pts}"
+        );
+
+        // Core, preview, spatial chunks, 2D grids, metadata, and epoch all exist & match.
+        let pcd_path = map_dir.join("map.pcd");
+        assert!(pcd_path.is_file());
+        assert!(map_dir.join("preview.pcd").is_file());
+        assert_eq!(
+            read_pcd_declared_point_count(&map_dir.join("preview.pcd")).unwrap(),
+            PREVIEW_MAX_POINTS as u64
+        );
+        let manifest_bytes = fs::read(map_dir.join(".chunks").join("manifest.bin")).unwrap();
+        assert!(manifest_bytes.len() >= 72);
+        assert_eq!(&manifest_bytes[0..8], &MANIFEST_MAGIC);
+        assert_eq!(u32::from_le_bytes(manifest_bytes[8..12].try_into().unwrap()), MANIFEST_VERSION);
+        let stored_size = u64::from_le_bytes(manifest_bytes[16..24].try_into().unwrap());
+        let stored_pts = u64::from_le_bytes(manifest_bytes[32..40].try_into().unwrap());
+        assert_eq!(stored_size, fs::metadata(&pcd_path).unwrap().len());
+        assert_eq!(stored_pts, committed_pts);
+
+        for name in [
+            "occupancy.npz",
+            "map.pgm",
+            "map.yaml",
+            "esdf.npz",
+            "traversability.npz",
+            "metadata.json",
+            ".content_epoch",
+        ] {
+            let p = map_dir.join(name);
+            assert!(
+                fs::metadata(&p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false),
+                "missing or empty artifact: {name}"
+            );
+        }
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["frame_id"], "map");
+        assert_eq!(meta["pgo"]["performed"], true);
+        assert_eq!(meta["dynamic_clean"]["applied"], true);
+        assert!(meta["dynamic_clean"]["removed_points"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            fs::read_to_string(map_dir.join(".content_epoch")).unwrap().trim(),
+            epoch.to_string()
+        );
+        assert_no_temp_dirs(store.root_dir());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies non-fatal PGO skips for online ISAM2, <2 patches, no-loop open trajectory, and incomplete manifest.
+    #[test]
+    fn pgo_skip_policies() {
+        let tmp = temp_root("pgo_skips");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+
+        // 1. Online LIO-SAM ISAM2 marker skips redundant PGO and preserves report.
+        let isam_cap = tmp.join("cap_isam");
+        fs::create_dir_all(isam_cap.join("patches")).unwrap();
+        let patch0 = small_scene_patch(0.0, 0.0);
+        write_pcd_binary(&isam_cap.join("map.pcd"), &patch0).unwrap();
+        write_pcd_binary(&isam_cap.join("patches").join("0.pcd"), &patch0).unwrap();
+        fs::write(isam_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(
+            isam_cap.join("patch_bundle.manifest"),
+            "LINGTU_PATCH_BUNDLE_V1\ncomplete 1\ndropped_count 0\nfirst_sequence 0\nlast_sequence 0\npatch_count 1\n",
+        )
+        .unwrap();
+        let online_rep = r#"{"schema":"lingtu.map_optimization.v1","backend":"lio_sam_isam2","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":1,"loop_count":1}"#;
+        fs::write(isam_cap.join("map_optimization.json"), online_rep).unwrap();
+        commit_captured_map(&store, "isam_map", &isam_cap, &isam_cap.join("map.pcd"), "map")
+            .expect("online ISAM2 commit");
+        let kept_rep: Value = serde_json::from_str(
+            &fs::read_to_string(store.map_path("isam_map").unwrap().join("map_optimization.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kept_rep["backend"], "lio_sam_isam2");
+
+        // Conflicting explicit constraints alongside online ISAM2 fails cleanly.
+        fs::write(isam_cap.join("pose_graph.constraints"), "LINGTU_PGO_CONSTRAINTS_V1\n").unwrap();
+        assert!(commit_captured_map(&store, "isam_conflict", &isam_cap, &isam_cap.join("map.pcd"), "map").is_err());
+
+        // 2. Single patch (<2) skips PGO cleanly.
+        let one_cap = tmp.join("cap_one");
+        fs::create_dir_all(one_cap.join("patches")).unwrap();
+        write_pcd_binary(&one_cap.join("map.pcd"), &patch0).unwrap();
+        write_pcd_binary(&one_cap.join("patches").join("0.pcd"), &patch0).unwrap();
+        fs::write(one_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        commit_captured_map(&store, "one_patch", &one_cap, &one_cap.join("map.pcd"), "map")
+            .expect("single patch commit");
+        let one_rep: Value = serde_json::from_str(
+            &fs::read_to_string(store.map_path("one_patch").unwrap().join("map_optimization.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(one_rep["performed"], false);
+        assert_eq!(one_rep["code"], "insufficient_keyframes");
+
+        // 3. Open trajectory with no loop constraints skips PGO cleanly.
+        let open_cap = tmp.join("cap_open");
+        fs::create_dir_all(open_cap.join("patches")).unwrap();
+        write_pcd_binary(&open_cap.join("map.pcd"), &patch0).unwrap();
+        let mut open_poses = String::new();
+        for idx in 0..3 {
+            let x = idx as f64;
+            let name = format!("{idx}.pcd");
+            open_poses.push_str(&format!("{name} {x} 0 0 1 0 0 0\n"));
+            write_pcd_binary(
+                &open_cap.join("patches").join(&name),
+                &small_scene_patch(x, idx as f32 * 0.2),
+            )
+            .unwrap();
+        }
+        fs::write(open_cap.join("poses.txt"), open_poses).unwrap();
+        commit_captured_map(&store, "open_traj", &open_cap, &open_cap.join("map.pcd"), "map")
+            .expect("open trajectory commit");
+        let open_rep: Value = serde_json::from_str(
+            &fs::read_to_string(store.map_path("open_traj").unwrap().join("map_optimization.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(open_rep["performed"], false);
+        assert!(
+            matches!(
+                open_rep["code"].as_str(),
+                Some("no_verified_loops" | "sequential_chain_incomplete")
+            ),
+            "unexpected skip code: {open_rep}"
+        );
+
+        // 4. Incomplete patch_bundle.manifest skips PGO cleanly.
+        let trunc_cap = tmp.join("cap_trunc");
+        fs::create_dir_all(trunc_cap.join("patches")).unwrap();
+        write_pcd_binary(&trunc_cap.join("map.pcd"), &patch0).unwrap();
+        write_pcd_binary(&trunc_cap.join("patches").join("0.pcd"), &patch0).unwrap();
+        write_pcd_binary(&trunc_cap.join("patches").join("1.pcd"), &small_scene_patch(1.0, 0.2)).unwrap();
+        fs::write(
+            trunc_cap.join("poses.txt"),
+            "0.pcd 0 0 0 1 0 0 0\n1.pcd 1 0 0 1 0 0 0\n",
+        )
+        .unwrap();
+        fs::write(
+            trunc_cap.join("patch_bundle.manifest"),
+            "LINGTU_PATCH_BUNDLE_V1\ncomplete 0\ndropped_count 2\nfirst_sequence 2\nlast_sequence 3\npatch_count 2\n",
+        )
+        .unwrap();
+        commit_captured_map(&store, "trunc_map", &trunc_cap, &trunc_cap.join("map.pcd"), "map")
+            .expect("truncated manifest commit");
+        let trunc_rep: Value = serde_json::from_str(
+            &fs::read_to_string(store.map_path("trunc_map").unwrap().join("map_optimization.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(trunc_rep["performed"], false);
+        assert_eq!(trunc_rep["code"], "patch_bundle_incomplete");
+        assert_no_temp_dirs(store.root_dir());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

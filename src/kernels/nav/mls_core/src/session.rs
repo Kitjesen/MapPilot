@@ -1,0 +1,1707 @@
+//! Single-source-of-truth OctoPlanner3D planning session, `.nav/` disk cache,
+//! temporary-overlay validation, live obstacle clearing, and slice projection.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Instant, UNIX_EPOCH};
+
+use crate::cache::{self, CacheMeta};
+use crate::planner::{
+    self, LtMlsExternalBlockedRegion, LtMlsPlanMeta, LtMlsPlannerConfig,
+    LT_MLS_ENDPOINT_FAIL_GOAL_SNAP, LT_MLS_ENDPOINT_FAIL_START_SNAP, LT_MLS_OUTCOME_CANCELLED,
+    LT_MLS_OUTCOME_EXHAUSTED, LT_MLS_OUTCOME_FOUND, LT_MLS_OUTCOME_ITERATION_LIMIT,
+    LT_MLS_SLICE_CANCELLED, LT_MLS_SLICE_GRID_LIMIT, LT_MLS_SLICE_OK,
+    LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BELOW, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY,
+    LT_MLS_TRAV_FAIL_GROUND_SUPPORT, LT_MLS_TRAV_FAIL_OCCUPIED_BODY,
+};
+use crate::route_check::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+use crate::{
+    GraphConfig, PlannerState, SurfaceConfig, LT_MLS_QUERY_BUDGET, LT_MLS_QUERY_CANCELLED,
+    LT_MLS_QUERY_EDGE_SEARCH, LT_MLS_QUERY_ENDPOINT_ATTACH, LT_MLS_QUERY_GOAL_ATTACH,
+    LT_MLS_QUERY_ROUTE_GEOMETRY, LT_MLS_QUERY_START_ATTACH,
+};
+
+pub const MAX_TEMPORARY_BLOCKED_REGIONS: usize = 64;
+pub const MAX_TEMPORARY_OVERLAY_RASTER_CELLS: f64 = 500_000.0;
+pub const DEFAULT_SLICE_MAX_CELLS: u64 = 250_000;
+pub const PREPARATION_PROFILE_LEN: usize = 13;
+
+const METRIC_TOLERANCE_EPSILON_M: f64 = 1e-6;
+const DEFAULT_MAX_ITERATIONS: i32 = 500_000;
+const DEFAULT_ROBOT_RADIUS_FALLBACK_M: f64 = 0.20;
+const DEFAULT_MAX_STEP_HEIGHT_M: f64 = 0.45;
+const DEFAULT_SAME_FLOOR_Z_TOLERANCE_M: f64 = 0.75;
+const DEFAULT_OBSTACLE_CLEARANCE_WEIGHT: f64 = 0.5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionError(pub String);
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// Stable identity of a saved map asset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MapIdentity {
+    pub map_id: String,
+    pub content_epoch: i64,
+    pub frame_id: String,
+}
+
+impl MapIdentity {
+    pub fn new(
+        map_id: impl Into<String>,
+        content_epoch: i64,
+        frame_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            map_id: map_id.into(),
+            content_epoch,
+            frame_id: frame_id.into(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.map_id.is_empty() && self.content_epoch > 0 && !self.frame_id.is_empty()
+    }
+
+    /// A map is identified by `map_id` and `content_epoch`; `frame_id` is a label.
+    pub fn same_map(&self, other: &Self) -> bool {
+        self.map_id == other.map_id && self.content_epoch == other.content_epoch
+    }
+}
+
+/// Request-scoped temporary blockage cylinders overlaying an immutable map.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TemporaryOverlay {
+    pub revision: u64,
+    pub frame_epoch: u64,
+    pub obstacle_generation: u64,
+    pub blocked_regions: Vec<LtMlsExternalBlockedRegion>,
+}
+
+impl TemporaryOverlay {
+    pub fn is_empty(&self) -> bool {
+        self.blocked_regions.is_empty()
+    }
+}
+
+/// Global planning request consumed by [`PlannerSession::run`] and [`run_plan_once`].
+#[derive(Clone, Debug)]
+pub struct PlanRequest {
+    pub start: LtMlsPose,
+    pub goal: LtMlsPose,
+    pub options: LtMlsPlannerConfig,
+    pub temporary_overlay: TemporaryOverlay,
+}
+
+impl Default for PlanRequest {
+    fn default() -> Self {
+        Self {
+            start: LtMlsPose::default(),
+            goal: LtMlsPose::default(),
+            options: default_planner_config(),
+            temporary_overlay: TemporaryOverlay::default(),
+        }
+    }
+}
+
+/// Result of a global route query.
+#[derive(Clone, Debug)]
+pub struct PlanResult {
+    pub ok: bool,
+    pub reached_goal: bool,
+    pub cancelled: bool,
+    pub failure_reason: String,
+    pub path: Vec<LtMlsPose>,
+    pub goal_error_m: f64,
+    pub goal_xy_error_m: f64,
+    pub goal_z_error_m: f64,
+    pub elapsed_ms: f64,
+    pub options: LtMlsPlannerConfig,
+    pub meta: LtMlsPlanMeta,
+    pub rust_fallback: bool,
+    pub rust_failure_kind: &'static str,
+    pub rust_failure: String,
+    pub rust_failure_stage: &'static str,
+    pub rust_query_failures: u32,
+    pub rust_geometry_rejections: u32,
+    pub rust_other_failures: u32,
+    pub overlay_revision: u64,
+    pub overlay_frame_epoch: u64,
+    pub overlay_obstacle_generation: u64,
+}
+
+/// Result of a 2D height-slice traversability projection.
+#[derive(Clone, Debug)]
+pub struct ProjectionResult {
+    pub available: bool,
+    pub reason: String,
+    pub resolution: f64,
+    pub rows: i32,
+    pub cols: i32,
+    pub origin: LtMlsPoint,
+    pub reference_z: f64,
+    pub cells: Vec<u8>,
+}
+
+/// World-frame cleared column passed to [`PlannerSession::clear_observed`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LtMlsObservedClearColumn {
+    pub x: f64,
+    pub y: f64,
+    pub floor_z: f64,
+    pub clear_min_z: f64,
+    pub clear_max_z: f64,
+}
+
+pub type ObservedClearColumn = LtMlsObservedClearColumn;
+
+/// Result of non-blocking in-memory obstacle clearing.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LtMlsLiveClearResult {
+    pub cleared_cells: u64,
+    pub resolution_m: f64,
+    pub applied: u8,
+    pub _pad: [u8; 7],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveClearResult {
+    pub applied: bool,
+    pub cleared_cells: u64,
+    pub resolution_m: f64,
+}
+
+/// Session lifecycle counters exposed for observability and benchmarks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LtMlsSessionStats {
+    pub map_load_count: u64,
+    pub prepare_count: u64,
+    pub cache_load_count: u64,
+}
+
+pub type SessionStats = LtMlsSessionStats;
+
+/// Default runtime options matching `config/system/settings/global.yaml` and
+/// `lingtu::nav::plan::GlobalPlannerOptions`.
+pub fn default_planner_config() -> LtMlsPlannerConfig {
+    LtMlsPlannerConfig {
+        surface_closing_radius_m: 0.20,
+        search_resolution_m: 0.10,
+        robot_radius: 0.25,
+        body_offset_m: 0.0,
+        body_clearance_below_m: 0.0,
+        body_clearance_above_m: 0.0,
+        terminal_goal_tolerance_m: 0.5,
+        terminal_goal_xy_tolerance_m: 0.35,
+        terminal_goal_z_tolerance_m: 0.75,
+        support_height_m: 0.0,
+        support_height_tolerance_m: 0.0,
+        preblocked_costmap_weight: 0.0,
+        floor_change_penalty: 0.0,
+        max_step_height: DEFAULT_MAX_STEP_HEIGHT_M,
+        max_slope: 0.0,
+        same_floor_z_tolerance: DEFAULT_SAME_FLOOR_Z_TOLERANCE_M,
+        obstacle_clearance_weight: DEFAULT_OBSTACLE_CLEARANCE_WEIGHT,
+        max_iterations: DEFAULT_MAX_ITERATIONS,
+        snap_search_radius_cells: 24,
+        support_depth_cells: 2,
+        support_patch_radius_cells: 0,
+        support_patch_min_samples: 0,
+        preblocked_costmap_radius_cells: 3,
+        obstacle_clearance_radius_cells: 2,
+        _reserved: 0,
+        body_collision: 0,
+        ground_support: 1,
+        direct_support_only: 0,
+        enable_preblocked_costmap: 0,
+        lowest_traversable_only: 0,
+        same_floor_preference: 0,
+        _pad: [0; 2],
+    }
+}
+
+#[inline]
+fn nonnegative_or_default(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// Sanitize raw caller options with finite/nonnegative clamping matching
+/// legacy `octoplanner3d_core.cpp:192-272`.
+pub fn sanitize_planner_config(options: &LtMlsPlannerConfig) -> LtMlsPlannerConfig {
+    let terminal_goal_tolerance_m = nonnegative_or_default(options.terminal_goal_tolerance_m, 0.5);
+    LtMlsPlannerConfig {
+        surface_closing_radius_m: nonnegative_or_default(options.surface_closing_radius_m, 0.20),
+        search_resolution_m: nonnegative_or_default(options.search_resolution_m, 0.10),
+        robot_radius: if options.robot_radius.is_finite() && options.robot_radius > 0.0 {
+            options.robot_radius
+        } else {
+            DEFAULT_ROBOT_RADIUS_FALLBACK_M
+        },
+        body_offset_m: nonnegative_or_default(options.body_offset_m, 0.0),
+        body_clearance_below_m: if options.body_clearance_below_m.is_finite()
+            && options.body_clearance_below_m > 0.0
+        {
+            options.body_clearance_below_m
+        } else {
+            0.0
+        },
+        body_clearance_above_m: if options.body_clearance_above_m.is_finite()
+            && options.body_clearance_above_m > 0.0
+        {
+            options.body_clearance_above_m
+        } else {
+            0.0
+        },
+        terminal_goal_tolerance_m,
+        terminal_goal_xy_tolerance_m: nonnegative_or_default(
+            options.terminal_goal_xy_tolerance_m,
+            terminal_goal_tolerance_m,
+        ),
+        terminal_goal_z_tolerance_m: nonnegative_or_default(
+            options.terminal_goal_z_tolerance_m,
+            0.75,
+        ),
+        support_height_m: if options.support_height_m.is_finite() && options.support_height_m > 0.0
+        {
+            options.support_height_m
+        } else {
+            0.0
+        },
+        support_height_tolerance_m: nonnegative_or_default(options.support_height_tolerance_m, 0.0),
+        preblocked_costmap_weight: nonnegative_or_default(options.preblocked_costmap_weight, 0.0),
+        floor_change_penalty: nonnegative_or_default(options.floor_change_penalty, 0.0),
+        max_step_height: nonnegative_or_default(options.max_step_height, DEFAULT_MAX_STEP_HEIGHT_M),
+        max_slope: nonnegative_or_default(options.max_slope, 0.0),
+        same_floor_z_tolerance: nonnegative_or_default(
+            options.same_floor_z_tolerance,
+            DEFAULT_SAME_FLOOR_Z_TOLERANCE_M,
+        ),
+        obstacle_clearance_weight: nonnegative_or_default(
+            options.obstacle_clearance_weight,
+            DEFAULT_OBSTACLE_CLEARANCE_WEIGHT,
+        ),
+        max_iterations: if options.max_iterations > 0 {
+            options.max_iterations
+        } else {
+            DEFAULT_MAX_ITERATIONS
+        },
+        snap_search_radius_cells: options.snap_search_radius_cells.max(0),
+        support_depth_cells: options.support_depth_cells.max(1),
+        support_patch_radius_cells: options.support_patch_radius_cells.max(0),
+        support_patch_min_samples: options.support_patch_min_samples.clamp(0, 5),
+        preblocked_costmap_radius_cells: options.preblocked_costmap_radius_cells.max(0),
+        obstacle_clearance_radius_cells: options.obstacle_clearance_radius_cells.max(0),
+        _reserved: 0,
+        body_collision: u8::from(options.body_collision != 0),
+        ground_support: u8::from(options.ground_support != 0),
+        direct_support_only: u8::from(options.direct_support_only != 0),
+        enable_preblocked_costmap: u8::from(options.enable_preblocked_costmap != 0),
+        lowest_traversable_only: u8::from(options.lowest_traversable_only != 0),
+        same_floor_preference: u8::from(options.same_floor_preference != 0),
+        _pad: [0; 2],
+    }
+}
+
+/// Effective-only 13-element preparation profile key covering every parameter
+/// that affects surface extraction, sparse graph build, or voxelization.
+/// Inert legacy fields are excluded so changing them never invalidates cache.
+pub fn preparation_profile(cfg: &LtMlsPlannerConfig) -> [f64; PREPARATION_PROFILE_LEN] {
+    let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
+    [
+        norm(cfg.surface_closing_radius_m),
+        norm(cfg.search_resolution_m),
+        norm(cfg.robot_radius),
+        norm(cfg.body_offset_m),
+        norm(cfg.body_clearance_below_m),
+        norm(cfg.body_clearance_above_m),
+        f64::from(u8::from(cfg.direct_support_only != 0)),
+        norm(cfg.support_height_m),
+        norm(cfg.floor_change_penalty),
+        norm(cfg.max_step_height),
+        norm(cfg.max_slope),
+        f64::from(cfg.obstacle_clearance_radius_cells),
+        norm(cfg.obstacle_clearance_weight),
+    ]
+}
+
+/// Deterministic FNV-1a `.nav/profile-<16hex>.bin` slot path so distinct
+/// effective profiles coexist while map/epoch updates atomically replace one slot.
+pub fn profile_slot_path(
+    cache_dir: &Path,
+    identity: &MapIdentity,
+    profile: &[f64; PREPARATION_PROFILE_LEN],
+) -> PathBuf {
+    let mut h: u64 = 14_695_981_039_346_656_037;
+    let mut mix_bytes = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+    };
+    let mut mix_str = |s: &str| {
+        mix_bytes(&(s.len() as u64).to_le_bytes());
+        mix_bytes(s.as_bytes());
+    };
+    mix_str(&identity.map_id);
+    mix_str(&identity.frame_id);
+    for &v in profile {
+        let normalized = if v == 0.0 { 0.0 } else { v };
+        mix_bytes(&normalized.to_bits().to_le_bytes());
+    }
+    cache_dir.join(format!("profile-{h:016x}.bin"))
+}
+
+pub fn pcd_voxel_resolution(cfg: &LtMlsPlannerConfig) -> f64 {
+    if cfg.search_resolution_m.is_finite() && cfg.search_resolution_m >= 0.20 {
+        cfg.search_resolution_m
+    } else {
+        0.20
+    }
+}
+
+pub fn is_pcd_map_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("pcd") | Some("PCD")
+    )
+}
+
+pub fn require_pcd_map_path(path: &Path) -> Result<(), SessionError> {
+    if path.as_os_str().is_empty() {
+        return Err(SessionError("map_path must not be empty".to_string()));
+    }
+    if !path.exists() {
+        return Err(SessionError(format!(
+            "map_path does not exist: {}",
+            path.display()
+        )));
+    }
+    if !is_pcd_map_path(path) {
+        return Err(SessionError(format!(
+            "OctoPlanner3D requires a .pcd point-cloud map (OctoMap .ot/.bt is no longer supported): {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_temporary_overlay(overlay: &TemporaryOverlay) -> Option<&'static str> {
+    if overlay.is_empty() {
+        return None;
+    }
+    if overlay.revision == 0 {
+        return Some("temporary_overlay_revision_missing");
+    }
+    if overlay.frame_epoch == 0 {
+        return Some("temporary_overlay_frame_epoch_missing");
+    }
+    if overlay.obstacle_generation == 0 {
+        return Some("temporary_overlay_obstacle_generation_missing");
+    }
+    if overlay.blocked_regions.len() > MAX_TEMPORARY_BLOCKED_REGIONS {
+        return Some("temporary_overlay_region_limit_exceeded");
+    }
+    for region in &overlay.blocked_regions {
+        let min_x = region.center.x - region.radius_xy_m;
+        let max_x = region.center.x + region.radius_xy_m;
+        let min_y = region.center.y - region.radius_xy_m;
+        let max_y = region.center.y + region.radius_xy_m;
+        if !region.center.finite()
+            || !region.radius_xy_m.is_finite()
+            || !region.min_z.is_finite()
+            || !region.max_z.is_finite()
+            || !min_x.is_finite()
+            || !max_x.is_finite()
+            || !min_y.is_finite()
+            || !max_y.is_finite()
+            || region.radius_xy_m <= 0.0
+            || region.min_z > region.max_z
+        {
+            return Some("temporary_overlay_region_invalid");
+        }
+    }
+    None
+}
+
+pub fn validate_temporary_overlay_for_bounds(
+    resolution: f64,
+    bounds: LtMlsMetricRegion,
+    overlay: &TemporaryOverlay,
+) -> Option<&'static str> {
+    if overlay.is_empty() {
+        return None;
+    }
+    if !resolution.is_finite() || resolution <= 0.0 {
+        return Some("temporary_overlay_map_resolution_invalid");
+    }
+    let mut total_cells = 0.0_f64;
+    for region in &overlay.blocked_regions {
+        let min_x = bounds.min.x.max(region.center.x - region.radius_xy_m);
+        let max_x = bounds.max.x.min(region.center.x + region.radius_xy_m);
+        let min_y = bounds.min.y.max(region.center.y - region.radius_xy_m);
+        let max_y = bounds.max.y.min(region.center.y + region.radius_xy_m);
+        let min_z = bounds.min.z.max(region.min_z);
+        let max_z = bounds.max.z.min(region.max_z);
+        if min_x > max_x || min_y > max_y || min_z > max_z {
+            continue;
+        }
+        let x_cells = ((max_x - min_x) / resolution).ceil() + 1.0;
+        let y_cells = ((max_y - min_y) / resolution).ceil() + 1.0;
+        let z_cells = ((max_z - min_z) / resolution).ceil() + 1.0;
+        let region_cells = x_cells * y_cells * z_cells;
+        if !region_cells.is_finite()
+            || region_cells <= 0.0
+            || region_cells > MAX_TEMPORARY_OVERLAY_RASTER_CELLS - total_cells
+        {
+            return Some("temporary_overlay_raster_budget_exceeded");
+        }
+        total_cells += region_cells;
+    }
+    None
+}
+
+pub fn query_stage_name(stage: u32) -> &'static str {
+    match stage {
+        LT_MLS_QUERY_GOAL_ATTACH => "goal_attach",
+        LT_MLS_QUERY_START_ATTACH => "start_attach",
+        LT_MLS_QUERY_ENDPOINT_ATTACH => "endpoint_attach",
+        LT_MLS_QUERY_EDGE_SEARCH => "edge_search",
+        LT_MLS_QUERY_ROUTE_GEOMETRY => "route_geometry",
+        LT_MLS_QUERY_BUDGET => "budget",
+        LT_MLS_QUERY_CANCELLED => "cancelled",
+        _ => "none",
+    }
+}
+
+fn validate_pose(pose: LtMlsPose) -> Result<(), SessionError> {
+    if !pose.point.finite() || (pose.has_yaw != 0 && !pose.yaw.is_finite()) {
+        return Err(SessionError("point contains non-finite value".to_string()));
+    }
+    Ok(())
+}
+
+fn elapsed_ms_since(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+fn empty_plan_result(req: &PlanRequest) -> PlanResult {
+    PlanResult {
+        ok: false,
+        reached_goal: false,
+        cancelled: false,
+        failure_reason: String::new(),
+        path: Vec::new(),
+        goal_error_m: -1.0,
+        goal_xy_error_m: -1.0,
+        goal_z_error_m: -1.0,
+        elapsed_ms: 0.0,
+        options: req.options,
+        meta: LtMlsPlanMeta {
+            failure_segment: -1,
+            ..LtMlsPlanMeta::default()
+        },
+        rust_fallback: false,
+        rust_failure_kind: "none",
+        rust_failure: String::new(),
+        rust_failure_stage: "none",
+        rust_query_failures: 0,
+        rust_geometry_rejections: 0,
+        rust_other_failures: 0,
+        overlay_revision: req.temporary_overlay.revision,
+        overlay_frame_epoch: req.temporary_overlay.frame_epoch,
+        overlay_obstacle_generation: req.temporary_overlay.obstacle_generation,
+    }
+}
+
+fn cancelled_result(req: &PlanRequest, started: Instant) -> PlanResult {
+    let mut res = empty_plan_result(req);
+    res.cancelled = true;
+    res.failure_reason = "cancelled".to_string();
+    res.elapsed_ms = elapsed_ms_since(started);
+    res
+}
+
+fn invalid_overlay_result(req: &PlanRequest, reason: &str, started: Instant) -> PlanResult {
+    let mut res = empty_plan_result(req);
+    res.failure_reason = reason.to_string();
+    res.elapsed_ms = elapsed_ms_since(started);
+    res
+}
+
+fn endpoint_failure_reason(meta: &LtMlsPlanMeta) -> &'static str {
+    match meta.endpoint_failure {
+        LT_MLS_ENDPOINT_FAIL_START_SNAP => {
+            if meta.start_raw_outside_bounds != 0 {
+                return "start_outside_static_map";
+            }
+            match meta.start_failure {
+                LT_MLS_TRAV_FAIL_OCCUPIED_BODY => "start_occupied",
+                LT_MLS_TRAV_FAIL_GROUND_SUPPORT => "start_unsupported",
+                LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BELOW
+                | LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY => "start_temporary_obstacle",
+                _ => "start_snap_exhausted",
+            }
+        }
+        LT_MLS_ENDPOINT_FAIL_GOAL_SNAP => {
+            if meta.goal_raw_outside_bounds != 0 {
+                "goal_outside_static_map"
+            } else {
+                "goal_snap_exhausted"
+            }
+        }
+        _ => "",
+    }
+}
+
+fn file_cache_stamp(map_path: &Path) -> Option<(u64, i64)> {
+    let meta = std::fs::metadata(map_path).ok()?;
+    let size = meta.len();
+    let modified = meta.modified().ok()?;
+    let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+        Err(e) => -(i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX)),
+    };
+    Some((size, mtime_ns))
+}
+
+pub(crate) fn build_state_from_pcd(
+    map_path: &Path,
+    sanitized_cfg: &LtMlsPlannerConfig,
+    resolution: f64,
+) -> Result<PlannerState, SessionError> {
+    let (sc, gc) = planner::derive_surface_and_graph_config(sanitized_cfg, resolution)
+        .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
+    PlannerState::from_pcd_path(
+        map_path,
+        resolution,
+        SurfaceConfig {
+            clearance_cells: sc.clearance_cells,
+            closing_passes: sc.closing_passes,
+            closing_radius_cells: sc.closing_radius_cells,
+        },
+        GraphConfig {
+            node_spacing_cells: gc.node_spacing_cells,
+            max_link_cells: gc.max_link_cells,
+            wall_clearance_cells: gc.wall_clearance_cells,
+            wall_buffer_cells: gc.wall_buffer_cells,
+            wall_buffer_weight: gc.wall_buffer_weight,
+            step_penalty_weight: gc.step_penalty_weight,
+            max_slope: gc.max_slope,
+            max_step_cells: gc.max_step_cells,
+            horizontal_hop_cells: gc.horizontal_hop_cells,
+        },
+    )
+    .map_err(|e| SessionError(e.0))
+}
+
+fn execute_prepared_plan(
+    state: &PlannerState,
+    resolution: f64,
+    bounds: Option<LtMlsMetricRegion>,
+    sanitized_cfg: &LtMlsPlannerConfig,
+    req: &PlanRequest,
+    no_go: &[LtMlsMetricRegion],
+    mut cancel: impl FnMut() -> bool,
+    started: Instant,
+) -> Result<PlanResult, SessionError> {
+    if cancel() {
+        return Ok(cancelled_result(req, started));
+    }
+    validate_pose(req.start)?;
+    validate_pose(req.goal)?;
+
+    let mut result = empty_plan_result(req);
+    let plan_outcome = planner::plan_route(
+        state,
+        sanitized_cfg,
+        resolution,
+        bounds,
+        req.start,
+        req.goal,
+        no_go,
+        &req.temporary_overlay.blocked_regions,
+        &mut cancel,
+    );
+
+    match plan_outcome {
+        Err(code) => {
+            if cancel() {
+                return Ok(cancelled_result(req, started));
+            }
+            result.rust_failure_kind = "query";
+            result.rust_failure = if code == -5 {
+                "Rust ground route has no poses".to_string()
+            } else {
+                format!("Rust ground query failed: {code}")
+            };
+            result.rust_query_failures = 1;
+            result.failure_reason = "empty_path".to_string();
+            result.elapsed_ms = elapsed_ms_since(started);
+            Ok(result)
+        }
+        Ok((poses, meta)) => {
+            result.meta = meta;
+            result.rust_failure_stage = query_stage_name(meta.failure_stage);
+            if meta.outcome == LT_MLS_OUTCOME_CANCELLED || cancel() {
+                return Ok(cancelled_result(req, started));
+            }
+            match meta.outcome {
+                LT_MLS_OUTCOME_ITERATION_LIMIT => {
+                    result.rust_failure_kind = "query";
+                    result.rust_failure = "Rust ground route budget exhausted".to_string();
+                    result.failure_reason = "search_iteration_limit".to_string();
+                }
+                LT_MLS_OUTCOME_EXHAUSTED => {
+                    result.rust_failure_kind = "query";
+                    result.rust_query_failures = 1;
+                    result.rust_failure = match meta.endpoint_failure {
+                        LT_MLS_ENDPOINT_FAIL_GOAL_SNAP => {
+                            "Rust goal has no admissible surface".to_string()
+                        }
+                        LT_MLS_ENDPOINT_FAIL_START_SNAP => {
+                            "Rust start has no admissible surface".to_string()
+                        }
+                        _ => format!(
+                            "Rust ground route exhausted at {}",
+                            result.rust_failure_stage
+                        ),
+                    };
+                    let ep = endpoint_failure_reason(&meta);
+                    result.failure_reason = if ep.is_empty() {
+                        "empty_path".to_string()
+                    } else {
+                        ep.to_string()
+                    };
+                }
+                LT_MLS_OUTCOME_FOUND if !poses.is_empty() => {
+                    let last = poses.last().unwrap().point;
+                    let dx = last.x - req.goal.point.x;
+                    let dy = last.y - req.goal.point.y;
+                    let dz = last.z - req.goal.point.z;
+                    result.goal_error_m = (dx * dx + dy * dy + dz * dz).sqrt();
+                    result.goal_xy_error_m = dx.hypot(dy);
+                    result.goal_z_error_m = dz.abs();
+                    let terminal_xy_tol = nonnegative_or_default(
+                        req.options.terminal_goal_xy_tolerance_m,
+                        nonnegative_or_default(req.options.terminal_goal_tolerance_m, 0.5),
+                    );
+                    result.reached_goal =
+                        result.goal_xy_error_m <= terminal_xy_tol + METRIC_TOLERANCE_EPSILON_M;
+                    result.path = poses;
+                    result.ok = true;
+                }
+                _ => {
+                    let ep = endpoint_failure_reason(&meta);
+                    result.failure_reason = if ep.is_empty() {
+                        "empty_path".to_string()
+                    } else {
+                        ep.to_string()
+                    };
+                }
+            }
+            result.elapsed_ms = elapsed_ms_since(started);
+            Ok(result)
+        }
+    }
+}
+
+struct PreparedState {
+    state: PlannerState,
+    resolution: f64,
+    bounds: Option<LtMlsMetricRegion>,
+    profile: [f64; PREPARATION_PROFILE_LEN],
+}
+
+struct SessionInner {
+    cache_dir: Option<PathBuf>,
+    map_loaded: bool,
+    map_identity: MapIdentity,
+    map_path: PathBuf,
+    prepared: Option<PreparedState>,
+    map_load_count: u64,
+    prepare_count: u64,
+    cache_load_count: u64,
+}
+
+impl SessionInner {
+    fn load_map(&mut self, map_path: &Path, identity: &MapIdentity) -> Result<(), SessionError> {
+        if self.map_loaded && self.map_identity.same_map(identity) {
+            return Ok(());
+        }
+        require_pcd_map_path(map_path)?;
+        self.map_loaded = true;
+        self.map_identity = identity.clone();
+        self.map_path = map_path.to_path_buf();
+        self.prepared = None;
+        Ok(())
+    }
+
+    fn prepare_state(
+        &mut self,
+        sanitized_cfg: &LtMlsPlannerConfig,
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<bool, SessionError> {
+        let profile = preparation_profile(sanitized_cfg);
+        if let Some(ref prep) = self.prepared {
+            if prep.profile == profile {
+                return Ok(true);
+            }
+        }
+        if cancel() {
+            return Ok(false);
+        }
+
+        let resolution = pcd_voxel_resolution(sanitized_cfg);
+        let cache_stamp = self
+            .cache_dir
+            .as_ref()
+            .and_then(|_| file_cache_stamp(&self.map_path));
+        let cache_slot = self
+            .cache_dir
+            .as_ref()
+            .map(|dir| profile_slot_path(dir, &self.map_identity, &profile));
+
+        let mut loaded_state: Option<PlannerState> = None;
+        if let (Some(slot), Some((source_file_size, source_mtime_ns))) =
+            (cache_slot.as_ref(), cache_stamp)
+        {
+            let meta = CacheMeta {
+                map_id: &self.map_identity.map_id,
+                content_epoch: self.map_identity.content_epoch,
+                frame_id: &self.map_identity.frame_id,
+                source_file_size,
+                source_mtime_ns,
+                profile: &profile,
+            };
+            if let Ok((state, _rev)) = cache::load_from_file(slot, &meta) {
+                self.cache_load_count += 1;
+                loaded_state = Some(state);
+            }
+        }
+
+        let state = match loaded_state {
+            Some(s) => s,
+            None => {
+                if cancel() {
+                    return Ok(false);
+                }
+                let built = build_state_from_pcd(&self.map_path, sanitized_cfg, resolution)?;
+                if cancel() {
+                    return Ok(false);
+                }
+                self.map_load_count += 1;
+                if let (Some(slot), Some((source_file_size, source_mtime_ns))) =
+                    (cache_slot.as_ref(), cache_stamp)
+                {
+                    let meta = CacheMeta {
+                        map_id: &self.map_identity.map_id,
+                        content_epoch: self.map_identity.content_epoch,
+                        frame_id: &self.map_identity.frame_id,
+                        source_file_size,
+                        source_mtime_ns,
+                        profile: &profile,
+                    };
+                    let _ = cache::save_to_file(&built, 1, slot, &meta);
+                }
+                built
+            }
+        };
+
+        let bounds = planner::compute_metric_bounds(&state, sanitized_cfg, resolution);
+        self.prepared = Some(PreparedState {
+            state,
+            resolution,
+            bounds,
+            profile,
+        });
+        self.prepare_count += 1;
+        Ok(true)
+    }
+}
+
+/// Thread-safe planning session that reuses the prepared MLS state while the
+/// map identity and effective preparation profile remain unchanged.
+///
+/// Cancellation callbacks are strictly per-call and never stored on the session.
+pub struct PlannerSession {
+    inner: Mutex<SessionInner>,
+}
+
+impl PlannerSession {
+    pub fn new(cache_dir: Option<PathBuf>) -> Self {
+        let cache_dir = cache_dir.filter(|p| !p.as_os_str().is_empty());
+        Self {
+            inner: Mutex::new(SessionInner {
+                cache_dir,
+                map_loaded: false,
+                map_identity: MapIdentity::default(),
+                map_path: PathBuf::new(),
+                prepared: None,
+                map_load_count: 0,
+                prepare_count: 0,
+                cache_load_count: 0,
+            }),
+        }
+    }
+
+    /// Prepare map-derived state at activation without running a route query.
+    /// Returns `Ok(true)` if prepared or `Ok(false)` if cancelled.
+    pub fn prepare(
+        &self,
+        map_path: impl AsRef<Path>,
+        identity: &MapIdentity,
+        options: &LtMlsPlannerConfig,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<bool, SessionError> {
+        let map_path = map_path.as_ref();
+        if map_path.as_os_str().is_empty() || !identity.is_valid() {
+            return Err(SessionError(
+                "planner preparation requires an active map identity".to_string(),
+            ));
+        }
+        let sanitized = sanitize_planner_config(options);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.load_map(map_path, identity)?;
+        inner.prepare_state(&sanitized, cancel)
+    }
+
+    /// Execute a global route query, reusing the prepared artifact when the map
+    /// identity and effective preparation profile match.
+    pub fn run(
+        &self,
+        map_path: impl AsRef<Path>,
+        identity: &MapIdentity,
+        req: &PlanRequest,
+        no_go: &[LtMlsMetricRegion],
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<PlanResult, SessionError> {
+        let map_path = map_path.as_ref();
+        if map_path.as_os_str().is_empty() {
+            return Err(SessionError("map_path must not be empty".to_string()));
+        }
+        if !identity.is_valid() {
+            return Err(SessionError("map_identity must be complete".to_string()));
+        }
+        let started = Instant::now();
+        if cancel() {
+            return Ok(cancelled_result(req, started));
+        }
+        if let Some(reason) = validate_temporary_overlay(&req.temporary_overlay) {
+            return Ok(invalid_overlay_result(req, reason, started));
+        }
+
+        let sanitized = sanitize_planner_config(&req.options);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.load_map(map_path, identity)?;
+        if !inner.prepare_state(&sanitized, &mut cancel)? {
+            return Ok(cancelled_result(req, started));
+        }
+        let prep = inner
+            .prepared
+            .as_ref()
+            .expect("prepare_state succeeded without populating prepared state");
+        if let Some(bounds) = prep.bounds {
+            if let Some(reason) = validate_temporary_overlay_for_bounds(
+                prep.resolution,
+                bounds,
+                &req.temporary_overlay,
+            ) {
+                return Ok(invalid_overlay_result(req, reason, started));
+            }
+        }
+        execute_prepared_plan(
+            &prep.state,
+            prep.resolution,
+            prep.bounds,
+            &sanitized,
+            req,
+            no_go,
+            cancel,
+            started,
+        )
+    }
+
+    /// Project a 2D height slice at `reference_z` over the prepared map.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project(
+        &self,
+        map_path: impl AsRef<Path>,
+        identity: &MapIdentity,
+        options: &LtMlsPlannerConfig,
+        reference_z: f64,
+        max_cells: u64,
+        no_go: &[LtMlsMetricRegion],
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<ProjectionResult, SessionError> {
+        let map_path = map_path.as_ref();
+        if map_path.as_os_str().is_empty() || !identity.is_valid() {
+            return Err(SessionError(
+                "planning projection requires an active map identity".to_string(),
+            ));
+        }
+        let sanitized = sanitize_planner_config(options);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.load_map(map_path, identity)?;
+        if !inner.prepare_state(&sanitized, &mut cancel)? {
+            return Ok(ProjectionResult {
+                available: false,
+                reason: "cancelled".to_string(),
+                resolution: 0.0,
+                rows: 0,
+                cols: 0,
+                origin: LtMlsPoint::default(),
+                reference_z,
+                cells: Vec::new(),
+            });
+        }
+        let prep = inner
+            .prepared
+            .as_ref()
+            .expect("prepare_state succeeded without populating prepared state");
+        let cell_limit = if max_cells == 0 {
+            DEFAULT_SLICE_MAX_CELLS
+        } else {
+            max_cells
+        };
+        let slice = planner::project_planning_slice(
+            &prep.state,
+            &sanitized,
+            prep.resolution,
+            prep.bounds,
+            reference_z,
+            cell_limit,
+            no_go,
+            &[],
+            cancel,
+        );
+        match slice {
+            Err(_) => Ok(ProjectionResult {
+                available: false,
+                reason: "planning_map_not_ready".to_string(),
+                resolution: 0.0,
+                rows: 0,
+                cols: 0,
+                origin: LtMlsPoint::default(),
+                reference_z,
+                cells: Vec::new(),
+            }),
+            Ok((cells, origin, rows, cols, status)) => match status {
+                LT_MLS_SLICE_OK => Ok(ProjectionResult {
+                    available: true,
+                    reason: String::new(),
+                    resolution: prep.resolution,
+                    rows,
+                    cols,
+                    origin,
+                    reference_z,
+                    cells,
+                }),
+                LT_MLS_SLICE_GRID_LIMIT => Ok(ProjectionResult {
+                    available: false,
+                    reason: "planning_map_grid_limit".to_string(),
+                    resolution: prep.resolution,
+                    rows: 0,
+                    cols: 0,
+                    origin: LtMlsPoint::default(),
+                    reference_z,
+                    cells: Vec::new(),
+                }),
+                LT_MLS_SLICE_CANCELLED => Ok(ProjectionResult {
+                    available: false,
+                    reason: "planning_map_cancelled".to_string(),
+                    resolution: prep.resolution,
+                    rows: 0,
+                    cols: 0,
+                    origin: LtMlsPoint::default(),
+                    reference_z,
+                    cells: Vec::new(),
+                }),
+                _ => Ok(ProjectionResult {
+                    available: false,
+                    reason: "planning_map_not_ready".to_string(),
+                    resolution: 0.0,
+                    rows: 0,
+                    cols: 0,
+                    origin: LtMlsPoint::default(),
+                    reference_z,
+                    cells: Vec::new(),
+                }),
+            },
+        }
+    }
+
+    /// Non-blocking in-memory clearing of static obstacles confirmed absent by
+    /// live LiDAR rays. Never modifies disk `map.pcd` or `.nav/` cache files.
+    pub fn clear_observed(
+        &self,
+        map_id: &str,
+        content_epoch: i64,
+        columns: &[ObservedClearColumn],
+    ) -> LiveClearResult {
+        if map_id.is_empty() || content_epoch <= 0 || columns.is_empty() {
+            return LiveClearResult::default();
+        }
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return LiveClearResult::default();
+        };
+        if !inner.map_loaded
+            || inner.map_identity.map_id != map_id
+            || inner.map_identity.content_epoch != content_epoch
+        {
+            return LiveClearResult::default();
+        }
+        let Some(ref mut prep) = inner.prepared else {
+            return LiveClearResult::default();
+        };
+        let r = prep.resolution;
+        if !r.is_finite() || r <= 0.0 {
+            return LiveClearResult::default();
+        }
+        let mut cells = Vec::with_capacity(columns.len());
+        for c in columns {
+            if !c.x.is_finite()
+                || !c.y.is_finite()
+                || !c.clear_min_z.is_finite()
+                || !c.clear_max_z.is_finite()
+                || c.clear_min_z > c.clear_max_z
+            {
+                continue;
+            }
+            // Match pcd.rs voxelization: floor(x/r), floor(y/r), floor(z/r - 0.5).
+            let gx = (c.x / r).floor() as i32;
+            let gy = (c.y / r).floor() as i32;
+            let has_live_floor = c.floor_z.is_finite();
+            let floor_gz = if has_live_floor {
+                (c.floor_z / r - 0.5).floor() as i32
+            } else {
+                i32::MIN
+            };
+            let raw_min_gz = (c.clear_min_z / r - 0.5).floor() as i32;
+            let min_gz = if has_live_floor {
+                (floor_gz + 1).max(raw_min_gz)
+            } else {
+                raw_min_gz
+            };
+            let max_gz = (c.clear_max_z / r - 0.5).floor() as i32;
+            if min_gz > max_gz {
+                continue;
+            }
+            cells.push((gx, gy, floor_gz, min_gz, max_gz));
+        }
+        let cleared_cells = if cells.is_empty() {
+            0
+        } else {
+            prep.state
+                .clear_observed_columns(&cells)
+                .map(|(cleared, _)| cleared as u64)
+                .unwrap_or(0)
+        };
+        LiveClearResult {
+            applied: cleared_cells > 0,
+            cleared_cells,
+            resolution_m: r,
+        }
+    }
+
+    pub fn stats(&self) -> SessionStats {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        SessionStats {
+            map_load_count: inner.map_load_count,
+            prepare_count: inner.prepare_count,
+            cache_load_count: inner.cache_load_count,
+        }
+    }
+}
+
+/// Stateless one-shot global route query for a `.pcd` map.
+pub fn run_plan_once(
+    map_path: impl AsRef<Path>,
+    req: &PlanRequest,
+    no_go: &[LtMlsMetricRegion],
+    mut cancel: impl FnMut() -> bool,
+) -> Result<PlanResult, SessionError> {
+    let map_path = map_path.as_ref();
+    if map_path.as_os_str().is_empty() {
+        return Err(SessionError("map_path must not be empty".to_string()));
+    }
+    let started = Instant::now();
+    if cancel() {
+        return Ok(cancelled_result(req, started));
+    }
+    if let Some(reason) = validate_temporary_overlay(&req.temporary_overlay) {
+        return Ok(invalid_overlay_result(req, reason, started));
+    }
+    require_pcd_map_path(map_path)?;
+    let sanitized = sanitize_planner_config(&req.options);
+    let resolution = pcd_voxel_resolution(&sanitized);
+    if cancel() {
+        return Ok(cancelled_result(req, started));
+    }
+    let state = build_state_from_pcd(map_path, &sanitized, resolution)?;
+    if cancel() {
+        return Ok(cancelled_result(req, started));
+    }
+    let bounds = planner::compute_metric_bounds(&state, &sanitized, resolution);
+    if let Some(b) = bounds {
+        if let Some(reason) =
+            validate_temporary_overlay_for_bounds(resolution, b, &req.temporary_overlay)
+        {
+            return Ok(invalid_overlay_result(req, reason, started));
+        }
+    }
+    execute_prepared_plan(
+        &state,
+        resolution,
+        bounds,
+        &sanitized,
+        req,
+        no_go,
+        cancel,
+        started,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::{
+        lt_mls_free_string, lt_mls_live_clear_result_size, lt_mls_observed_clear_column_size,
+        lt_mls_run_plan_once, lt_mls_session_clear_observed, lt_mls_session_create,
+        lt_mls_session_free, lt_mls_session_free_plan_result, lt_mls_session_free_projection,
+        lt_mls_session_plan_result_size, lt_mls_session_prepare, lt_mls_session_project,
+        lt_mls_session_projection_size, lt_mls_session_run, lt_mls_session_run_request_size,
+        lt_mls_session_stats, lt_mls_session_stats_size, LtMlsSessionPlanResult,
+        LtMlsSessionProjection, LtMlsSessionRunRequest,
+    };
+    use std::ffi::{CStr, CString};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_mls_session_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_ascii_pcd(path: &Path, points: &[[f64; 3]]) {
+        let mut out = format!(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {}\nHEIGHT 1\nPOINTS {}\nDATA ascii\n",
+            points.len(),
+            points.len()
+        );
+        for p in points {
+            out.push_str(&format!("{} {} {}\n", p[0], p[1], p[2]));
+        }
+        std::fs::write(path, out).expect("write pcd");
+    }
+
+    fn floor_points(x_half: i32, y_half: i32, wall_x: Option<i32>) -> Vec<[f64; 3]> {
+        let mut pts = Vec::new();
+        for x in -x_half..=x_half {
+            for y in -y_half..=y_half {
+                pts.push([(x as f64 + 0.5) * 0.2, (y as f64 + 0.5) * 0.2, 0.0]);
+                if wall_x == Some(x) {
+                    for z in 1..=5 {
+                        pts.push([(x as f64 + 0.5) * 0.2, (y as f64 + 0.5) * 0.2, z as f64 * 0.2]);
+                    }
+                }
+            }
+        }
+        pts
+    }
+
+    fn pose(x: f64, y: f64, z: f64) -> LtMlsPose {
+        LtMlsPose {
+            point: LtMlsPoint { x, y, z },
+            yaw: 0.0,
+            has_yaw: 0,
+        }
+    }
+
+    fn test_cfg() -> LtMlsPlannerConfig {
+        let mut cfg = default_planner_config();
+        cfg.robot_radius = 0.15;
+        cfg.body_clearance_below_m = 0.10;
+        cfg.body_clearance_above_m = 0.25;
+        cfg.support_height_m = 0.35;
+        cfg.support_height_tolerance_m = 0.05;
+        cfg.direct_support_only = 1;
+        cfg.surface_closing_radius_m = 0.0;
+        cfg.max_step_height = 0.45;
+        cfg.max_slope = 0.0;
+        cfg.max_iterations = 20_000;
+        cfg.snap_search_radius_cells = 4;
+        cfg.terminal_goal_tolerance_m = 0.20;
+        cfg.terminal_goal_xy_tolerance_m = 0.20;
+        cfg.terminal_goal_z_tolerance_m = 0.10;
+        cfg.obstacle_clearance_radius_cells = 0;
+        cfg
+    }
+
+    // Verifies finite/nonnegative clamping and fallback defaults in sanitize_planner_config.
+    #[test]
+    fn sanitize_config_clamps_invalid() {
+        let raw = LtMlsPlannerConfig {
+            surface_closing_radius_m: f64::NAN,
+            search_resolution_m: -1.0,
+            robot_radius: 0.0,
+            body_offset_m: f64::INFINITY,
+            body_clearance_below_m: -0.5,
+            body_clearance_above_m: f64::NEG_INFINITY,
+            terminal_goal_tolerance_m: -2.0,
+            terminal_goal_xy_tolerance_m: f64::NAN,
+            terminal_goal_z_tolerance_m: -0.1,
+            support_height_m: -0.2,
+            support_height_tolerance_m: -0.1,
+            preblocked_costmap_weight: -1.0,
+            floor_change_penalty: f64::NAN,
+            max_step_height: -0.5,
+            max_slope: f64::NAN,
+            same_floor_z_tolerance: -1.0,
+            obstacle_clearance_weight: -0.5,
+            max_iterations: 0,
+            snap_search_radius_cells: -4,
+            support_depth_cells: 0,
+            support_patch_radius_cells: -2,
+            support_patch_min_samples: 99,
+            preblocked_costmap_radius_cells: -3,
+            obstacle_clearance_radius_cells: -1,
+            _reserved: 7,
+            body_collision: 3,
+            ground_support: 2,
+            direct_support_only: 0,
+            enable_preblocked_costmap: 9,
+            lowest_traversable_only: 0,
+            same_floor_preference: 4,
+            _pad: [1, 2],
+        };
+        let s = sanitize_planner_config(&raw);
+        assert_eq!(s.surface_closing_radius_m, 0.20);
+        assert_eq!(s.search_resolution_m, 0.10);
+        assert_eq!(s.robot_radius, 0.20);
+        assert_eq!(s.body_offset_m, 0.0);
+        assert_eq!(s.body_clearance_below_m, 0.0);
+        assert_eq!(s.body_clearance_above_m, 0.0);
+        assert_eq!(s.terminal_goal_tolerance_m, 0.5);
+        assert_eq!(s.terminal_goal_xy_tolerance_m, 0.5);
+        assert_eq!(s.terminal_goal_z_tolerance_m, 0.75);
+        assert_eq!(s.support_height_m, 0.0);
+        assert_eq!(s.support_height_tolerance_m, 0.0);
+        assert_eq!(s.max_step_height, 0.45);
+        assert_eq!(s.same_floor_z_tolerance, 0.75);
+        assert_eq!(s.obstacle_clearance_weight, 0.5);
+        assert_eq!(s.max_iterations, 500_000);
+        assert_eq!(s.snap_search_radius_cells, 0);
+        assert_eq!(s.support_depth_cells, 1);
+        assert_eq!(s.support_patch_radius_cells, 0);
+        assert_eq!(s.support_patch_min_samples, 5);
+        assert_eq!(s.preblocked_costmap_radius_cells, 0);
+        assert_eq!(s.obstacle_clearance_radius_cells, 0);
+        assert_eq!(s.body_collision, 1);
+        assert_eq!(s.ground_support, 1);
+        assert_eq!(s.enable_preblocked_costmap, 1);
+        assert_eq!(s.same_floor_preference, 1);
+    }
+
+    // Cache hits reuse .nav slots, ignore inert legacy fields, separate effective profiles,
+    // invalidate on epoch/PCD change, and self-heal on corruption.
+    #[test]
+    fn session_cache_and_inert_fields() {
+        let dir = temp_dir("cache");
+        let pcd = dir.join("map.pcd");
+        let cache_dir = dir.join(".nav");
+        let pts = floor_points(10, 5, None);
+        write_ascii_pcd(&pcd, &pts);
+
+        let id = MapIdentity::new("office", 1, "map");
+        let cfg = test_cfg();
+        let req = PlanRequest {
+            start: pose(-1.5, 0.1, 0.35),
+            goal: pose(1.5, 0.1, 0.35),
+            options: cfg,
+            temporary_overlay: TemporaryOverlay::default(),
+        };
+
+        let cold = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(cold.prepare(&pcd, &id, &cfg, || false).unwrap());
+        let first = cold.run(&pcd, &id, &req, &[], || false).unwrap();
+        assert!(first.ok && first.reached_goal);
+        assert_eq!(cold.stats(), SessionStats { map_load_count: 1, prepare_count: 1, cache_load_count: 0 });
+
+        // Changing inert fields must NOT trigger in-memory rebuild OR disk cache miss.
+        let mut inert_cfg = cfg;
+        inert_cfg.body_collision = 1;
+        inert_cfg.ground_support = 0;
+        inert_cfg.support_depth_cells = 9;
+        inert_cfg.support_height_tolerance_m = 0.25;
+        inert_cfg.support_patch_radius_cells = 3;
+        inert_cfg.support_patch_min_samples = 4;
+        inert_cfg.enable_preblocked_costmap = 1;
+        inert_cfg.preblocked_costmap_radius_cells = 8;
+        inert_cfg.preblocked_costmap_weight = 4.0;
+        inert_cfg.lowest_traversable_only = 1;
+        inert_cfg.max_iterations = 9999;
+        inert_cfg.snap_search_radius_cells = 12;
+        inert_cfg.same_floor_preference = 1;
+        inert_cfg.same_floor_z_tolerance = 1.25;
+        assert_eq!(
+            preparation_profile(&sanitize_planner_config(&cfg)),
+            preparation_profile(&sanitize_planner_config(&inert_cfg))
+        );
+        assert!(cold.prepare(&pcd, &id, &inert_cfg, || false).unwrap());
+        assert_eq!(cold.stats().prepare_count, 1);
+
+        let warm = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(warm.prepare(&pcd, &id, &inert_cfg, || false).unwrap());
+        assert_eq!(warm.stats(), SessionStats { map_load_count: 0, prepare_count: 1, cache_load_count: 1 });
+
+        // Changing an effective field creates a second slot without clobbering the first.
+        let mut alt_cfg = cfg;
+        alt_cfg.robot_radius = 0.30;
+        let alt = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(alt.prepare(&pcd, &id, &alt_cfg, || false).unwrap());
+        assert_eq!(alt.stats(), SessionStats { map_load_count: 1, prepare_count: 1, cache_load_count: 0 });
+        let warm_orig = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(warm_orig.prepare(&pcd, &id, &cfg, || false).unwrap());
+        assert_eq!(warm_orig.stats().cache_load_count, 1);
+
+        // Epoch bump invalidates cached slot; truncating slot self-heals on rebuild.
+        let id2 = MapIdentity::new("office", 2, "map");
+        let bumped = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(bumped.prepare(&pcd, &id2, &cfg, || false).unwrap());
+        assert_eq!(bumped.stats(), SessionStats { map_load_count: 1, prepare_count: 1, cache_load_count: 0 });
+
+        let slot = profile_slot_path(&cache_dir, &id2, &preparation_profile(&sanitize_planner_config(&cfg)));
+        std::fs::write(&slot, b"LTMLS").expect("corrupt slot");
+        let healed = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(healed.prepare(&pcd, &id2, &cfg, || false).unwrap());
+        assert_eq!(healed.stats(), SessionStats { map_load_count: 1, prepare_count: 1, cache_load_count: 0 });
+        let post_heal = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(post_heal.prepare(&pcd, &id2, &cfg, || false).unwrap());
+        assert_eq!(post_heal.stats().cache_load_count, 1);
+
+        // Mutating map.pcd invalidates via source_file_size/mtime.
+        let mut pts2 = pts;
+        pts2.push([0.1, 0.1, 0.0]);
+        write_ascii_pcd(&pcd, &pts2);
+        let after_edit = PlannerSession::new(Some(cache_dir));
+        assert!(after_edit.prepare(&pcd, &id2, &cfg, || false).unwrap());
+        assert_eq!(after_edit.stats().map_load_count, 1);
+        assert_eq!(after_edit.stats().cache_load_count, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Verifies all temporary overlay validation reasons and endpoint/budget failure reasons.
+    #[test]
+    fn session_overlay_and_failures() {
+        let dir = temp_dir("errors");
+        let pcd = dir.join("map.pcd");
+        write_ascii_pcd(&pcd, &floor_points(10, 5, None));
+        let id = MapIdentity::new("errs", 1, "map");
+        let session = PlannerSession::new(None);
+        let cfg = test_cfg();
+        let base_reg = LtMlsExternalBlockedRegion {
+            center: LtMlsPoint { x: 0.0, y: 0.1, z: 0.35 },
+            radius_xy_m: 0.3,
+            min_z: -0.2,
+            max_z: 1.0,
+        };
+
+        // Missing revision / epoch / generation / region limit / invalid region.
+        let cases: &[(&str, TemporaryOverlay)] = &[
+            ("temporary_overlay_revision_missing", TemporaryOverlay { revision: 0, frame_epoch: 1, obstacle_generation: 1, blocked_regions: vec![base_reg] }),
+            ("temporary_overlay_frame_epoch_missing", TemporaryOverlay { revision: 1, frame_epoch: 0, obstacle_generation: 1, blocked_regions: vec![base_reg] }),
+            ("temporary_overlay_obstacle_generation_missing", TemporaryOverlay { revision: 1, frame_epoch: 1, obstacle_generation: 0, blocked_regions: vec![base_reg] }),
+            ("temporary_overlay_region_limit_exceeded", TemporaryOverlay { revision: 1, frame_epoch: 1, obstacle_generation: 1, blocked_regions: vec![base_reg; MAX_TEMPORARY_BLOCKED_REGIONS + 1] }),
+            ("temporary_overlay_region_invalid", TemporaryOverlay { revision: 1, frame_epoch: 1, obstacle_generation: 1, blocked_regions: vec![LtMlsExternalBlockedRegion { radius_xy_m: 0.0, ..base_reg }] }),
+        ];
+        for (expected, overlay) in cases {
+            let req = PlanRequest {
+                start: pose(-1.5, 0.1, 0.35),
+                goal: pose(1.5, 0.1, 0.35),
+                options: cfg,
+                temporary_overlay: overlay.clone(),
+            };
+            let res = session.run(&pcd, &id, &req, &[], || false).unwrap();
+            assert!(!res.ok);
+            assert_eq!(res.failure_reason, *expected);
+        }
+
+        // Raster budget exceeded against huge bounds.
+        let huge_bounds = LtMlsMetricRegion {
+            min: LtMlsPoint { x: -100.0, y: -100.0, z: -100.0 },
+            max: LtMlsPoint { x: 100.0, y: 100.0, z: 100.0 },
+        };
+        let big_overlay = TemporaryOverlay {
+            revision: 1,
+            frame_epoch: 1,
+            obstacle_generation: 1,
+            blocked_regions: vec![LtMlsExternalBlockedRegion {
+                center: LtMlsPoint { x: 0.0, y: 0.0, z: 0.0 },
+                radius_xy_m: 50.0,
+                min_z: -50.0,
+                max_z: 50.0,
+            }],
+        };
+        assert_eq!(
+            validate_temporary_overlay_for_bounds(0.20, huge_bounds, &big_overlay),
+            Some("temporary_overlay_raster_budget_exceeded")
+        );
+
+        // Start outside static map.
+        let out_start = PlanRequest {
+            start: pose(-20.0, 0.1, 0.35),
+            goal: pose(1.5, 0.1, 0.35),
+            options: cfg,
+            temporary_overlay: TemporaryOverlay::default(),
+        };
+        assert_eq!(
+            session.run(&pcd, &id, &out_start, &[], || false).unwrap().failure_reason,
+            "start_outside_static_map"
+        );
+
+        // Goal outside static map.
+        let out_goal = PlanRequest {
+            start: pose(-1.5, 0.1, 0.35),
+            goal: pose(20.0, 0.1, 0.35),
+            options: cfg,
+            temporary_overlay: TemporaryOverlay::default(),
+        };
+        assert_eq!(
+            session.run(&pcd, &id, &out_goal, &[], || false).unwrap().failure_reason,
+            "goal_outside_static_map"
+        );
+
+        // Start inside temporary obstacle.
+        let start_blocked = PlanRequest {
+            start: pose(-1.5, 0.1, 0.35),
+            goal: pose(1.5, 0.1, 0.35),
+            options: cfg,
+            temporary_overlay: TemporaryOverlay {
+                revision: 2,
+                frame_epoch: 1,
+                obstacle_generation: 1,
+                blocked_regions: vec![LtMlsExternalBlockedRegion {
+                    center: LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 },
+                    radius_xy_m: 0.3,
+                    min_z: -0.2,
+                    max_z: 1.0,
+                }],
+            },
+        };
+        assert_eq!(
+            session.run(&pcd, &id, &start_blocked, &[], || false).unwrap().failure_reason,
+            "start_temporary_obstacle"
+        );
+
+        // Iteration limit & cancellation.
+        let mut budget_cfg = cfg;
+        budget_cfg.max_iterations = 1;
+        let budget_req = PlanRequest {
+            start: pose(-1.5, 0.1, 0.35),
+            goal: pose(1.5, 0.1, 0.35),
+            options: budget_cfg,
+            temporary_overlay: TemporaryOverlay::default(),
+        };
+        assert_eq!(
+            session.run(&pcd, &id, &budget_req, &[], || false).unwrap().failure_reason,
+            "search_iteration_limit"
+        );
+        let cancel_req = PlanRequest {
+            start: pose(-1.5, 0.1, 0.35),
+            goal: pose(1.5, 0.1, 0.35),
+            options: cfg,
+            temporary_overlay: TemporaryOverlay::default(),
+        };
+        let cancelled = session.run(&pcd, &id, &cancel_req, &[], || true).unwrap();
+        assert!(cancelled.cancelled && cancelled.failure_reason == "cancelled");
+        // Subsequent call on same session is unaffected (no stored cancel callback).
+        let ok = session.run(&pcd, &id, &cancel_req, &[], || false).unwrap();
+        assert!(ok.ok && ok.reached_goal);
+
+        // Non-.pcd extension rejected cleanly.
+        let ot = dir.join("legacy.ot");
+        std::fs::write(&ot, b"# legacy").unwrap();
+        assert!(run_plan_once(&ot, &cancel_req, &[], || false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Live observed clearing unlocks a sealed wall in-memory and leaves disk map untouched.
+    #[test]
+    fn session_live_clear_and_project() {
+        let dir = temp_dir("clear");
+        let pcd = dir.join("map.pcd");
+        write_ascii_pcd(&pcd, &floor_points(10, 5, Some(0)));
+        let raw_before = std::fs::read(&pcd).unwrap();
+
+        let id = MapIdentity::new("door", 1, "map");
+        let cfg = test_cfg();
+        let req = PlanRequest {
+            start: pose(-1.5, 0.1, 0.35),
+            goal: pose(1.5, 0.1, 0.35),
+            options: cfg,
+            temporary_overlay: TemporaryOverlay::default(),
+        };
+        let session = PlannerSession::new(None);
+        assert!(!session.run(&pcd, &id, &req, &[], || false).unwrap().ok);
+
+        // Wrong map_id is ignored.
+        let cols: Vec<ObservedClearColumn> = (-2..=2)
+            .map(|y| ObservedClearColumn {
+                x: 0.1,
+                y: (y as f64 + 0.5) * 0.2,
+                floor_z: f64::NAN,
+                clear_min_z: 0.2,
+                clear_max_z: 1.0,
+            })
+            .collect();
+        assert!(!session.clear_observed("other", 1, &cols).applied);
+
+        let cleared = session.clear_observed("door", 1, &cols);
+        assert!(cleared.applied && cleared.cleared_cells >= 20);
+        assert!((cleared.resolution_m - 0.20).abs() < 1e-9);
+
+        let replanned = session.run(&pcd, &id, &req, &[], || false).unwrap();
+        assert!(replanned.ok && replanned.reached_goal);
+        assert_eq!(std::fs::read(&pcd).unwrap(), raw_before);
+
+        // Slice projection + grid limit + cancellation.
+        let slice = session.project(&pcd, &id, &cfg, 0.35, 0, &[], || false).unwrap();
+        assert!(slice.available && slice.rows > 0 && slice.cols > 0);
+        assert_eq!(slice.cells.len(), (slice.rows * slice.cols) as usize);
+        let limited = session.project(&pcd, &id, &cfg, 0.35, 4, &[], || false).unwrap();
+        assert!(!limited.available && limited.reason == "planning_map_grid_limit");
+        let cancelled = session.project(&pcd, &id, &cfg, 0.35, 0, &[], || true).unwrap();
+        assert!(!cancelled.available && cancelled.reason == "planning_map_cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Exercises the entire LtMlsSession C FFI surface, struct-size probes, and error/cancel paths.
+    #[test]
+    fn ffi_session_abi_roundtrip() {
+        assert_eq!(lt_mls_observed_clear_column_size(), std::mem::size_of::<LtMlsObservedClearColumn>() as u64);
+        assert_eq!(lt_mls_live_clear_result_size(), std::mem::size_of::<LtMlsLiveClearResult>() as u64);
+        assert_eq!(lt_mls_session_stats_size(), std::mem::size_of::<LtMlsSessionStats>() as u64);
+        assert_eq!(lt_mls_session_run_request_size(), std::mem::size_of::<LtMlsSessionRunRequest>() as u64);
+        assert_eq!(lt_mls_session_plan_result_size(), std::mem::size_of::<LtMlsSessionPlanResult>() as u64);
+        assert_eq!(lt_mls_session_projection_size(), std::mem::size_of::<LtMlsSessionProjection>() as u64);
+
+        let dir = temp_dir("ffi");
+        let pcd = dir.join("map.pcd");
+        write_ascii_pcd(&pcd, &floor_points(10, 5, Some(0)));
+        let c_pcd = CString::new(pcd.to_str().unwrap()).unwrap();
+        let c_cache = CString::new(dir.join(".nav").to_str().unwrap()).unwrap();
+        let c_id = CString::new("ffi-map").unwrap();
+        let c_frame = CString::new("map").unwrap();
+        let cfg = test_cfg();
+
+        unsafe {
+            let sess = lt_mls_session_create(c_cache.as_ptr());
+            assert!(!sess.is_null());
+
+            let mut err: *mut std::ffi::c_char = std::ptr::null_mut();
+            assert_eq!(
+                lt_mls_session_prepare(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &cfg, None, std::ptr::null_mut(), &mut err),
+                0
+            );
+            assert!(err.is_null());
+
+            let mut stats = LtMlsSessionStats::default();
+            assert_eq!(lt_mls_session_stats(sess, &mut stats), 0);
+            assert_eq!(stats.map_load_count, 1);
+            assert_eq!(stats.prepare_count, 1);
+
+            let req = LtMlsSessionRunRequest {
+                start: pose(-1.5, 0.1, 0.35),
+                goal: pose(1.5, 0.1, 0.35),
+                config: cfg,
+                overlay_revision: 0,
+                overlay_frame_epoch: 0,
+                overlay_obstacle_generation: 0,
+                overlay_regions: std::ptr::null(),
+                overlay_regions_len: 0,
+                no_go_regions: std::ptr::null(),
+                no_go_regions_len: 0,
+            };
+            let mut res = LtMlsSessionPlanResult::default();
+            assert_eq!(
+                lt_mls_session_run(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err),
+                0
+            );
+            assert_eq!(res.ok, 0);
+            assert!(!res.failure_reason.is_null());
+
+            // Clear doorway via FFI and replan cleanly.
+            let cols: Vec<LtMlsObservedClearColumn> = (-2..=2)
+                .map(|y| LtMlsObservedClearColumn {
+                    x: 0.1,
+                    y: (y as f64 + 0.5) * 0.2,
+                    floor_z: 0.0,
+                    clear_min_z: 0.2,
+                    clear_max_z: 1.0,
+                })
+                .collect();
+            let mut clear_res = LtMlsLiveClearResult::default();
+            assert_eq!(
+                lt_mls_session_clear_observed(sess, c_id.as_ptr(), 1, cols.as_ptr(), cols.len() as u64, &mut clear_res),
+                0
+            );
+            assert_eq!(clear_res.applied, 1);
+
+            assert_eq!(
+                lt_mls_session_run(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err),
+                0
+            );
+            assert_eq!(res.ok, 1);
+            assert_eq!(res.reached_goal, 1);
+            assert!(res.poses_len >= 2);
+            lt_mls_session_free_plan_result(&mut res);
+
+            // Project slice via FFI.
+            let mut proj = LtMlsSessionProjection::default();
+            assert_eq!(
+                lt_mls_session_project(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &cfg, 0.35, 0, std::ptr::null(), 0, None, std::ptr::null_mut(), &mut proj, &mut err),
+                0
+            );
+            assert_eq!(proj.available, 1);
+            assert!(proj.cells_len > 0);
+            lt_mls_session_free_projection(&mut proj);
+
+            // Stateless run_plan_once + error string handling on missing path.
+            let missing = CString::new(dir.join("missing.pcd").to_str().unwrap()).unwrap();
+            let rc = lt_mls_run_plan_once(missing.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err);
+            assert!(rc < 0);
+            assert!(!err.is_null());
+            assert!(CStr::from_ptr(err).to_str().unwrap().contains("does not exist"));
+            lt_mls_free_string(err);
+            lt_mls_session_free_plan_result(&mut res);
+
+            lt_mls_session_free(sess);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

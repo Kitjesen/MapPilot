@@ -29,9 +29,6 @@ class _CoreInspectionLibrary:
         self.lingtu_nav_client_abi_version = _Function(
             lambda: navigation_abi.NATIVE_COMMAND_ABI_VERSION
         )
-        self.lingtu_nav_client_capabilities = _Function(
-            lambda: navigation_abi.NATIVE_COMMAND_CAP_INSPECTION
-        )
         self.lingtu_nav_client_create = _Function(self._create)
         self.lingtu_nav_client_destroy = _Function(self._destroy)
         self.lingtu_nav_client_last_error = _Function(lambda _handle: self.error)
@@ -74,28 +71,9 @@ class _InspectionTaskLibrary(_CoreInspectionLibrary):
 class _CombinedLibrary(_InspectionTaskLibrary):
     def __init__(self) -> None:
         super().__init__()
-        self.lingtu_nav_client_capabilities = _Function(
-            lambda: (
-                navigation_abi.NATIVE_COMMAND_CAP_NAVIGATION
-                | navigation_abi.NATIVE_COMMAND_CAP_INSPECTION
-                | navigation_abi.NATIVE_COMMAND_CAP_NAVIGATION_COMMAND_RECEIPT
-            )
-        )
-        for name in (
-            "lingtu_nav_client_stop",
-            "lingtu_nav_client_stop_with_id",
-            "lingtu_nav_client_estop",
-            "lingtu_nav_client_estop_with_id",
-            "lingtu_nav_client_clear_estop",
-            "lingtu_nav_client_clear_estop_with_id",
-            "lingtu_nav_client_resume_autonomy",
-            "lingtu_nav_client_resume_autonomy_with_id",
-            "lingtu_nav_client_start_task_with_receipt_v1",
-            "lingtu_nav_client_cancel_task_with_receipt_v1",
-            "lingtu_nav_client_pause_task_with_receipt_v1",
-            "lingtu_nav_client_resume_task_with_receipt_v1",
-        ):
-            setattr(self, name, _Function(lambda *_args: 0))
+        for name in navigation_abi._ABI_SIGNATURES:
+            if not hasattr(self, name):
+                setattr(self, name, _Function(lambda *_args: 0))
 
 
 def test_task_addressed_inspection_client_uses_only_task_commands(tmp_path) -> None:
@@ -183,11 +161,16 @@ def test_task_client_rejects_missing_identity_and_task_abi(tmp_path) -> None:
         client.close()
     assert [call for call in library.calls if call[0].startswith("task_")] == []
 
-    with pytest.raises(InspectionTaskClientError, match="inspection task command ABI"):
-        NativeInspectionTaskClient(
-            tmp_path / "liblingtu_nav_client.so",
-            library=_CoreInspectionLibrary(),
-        )
+    missing_lib = _CoreInspectionLibrary()
+    client_missing = NativeInspectionTaskClient(
+        tmp_path / "liblingtu_nav_client.so",
+        library=missing_lib,
+    )
+    try:
+        with pytest.raises(InspectionTaskClientError, match="lingtu_nav_client_start_inspection_task"):
+            client_missing.start("task-42", "route-a")
+    finally:
+        client_missing.close()
 
 
 def test_task_inspection_command_surfaces_native_rejection(tmp_path) -> None:
@@ -253,18 +236,15 @@ def test_inspection_task_start_rejects_revision_outside_uint64(tmp_path, revisio
     assert [call for call in library.calls if call[0] == "task_start"] == []
 
 
-def test_inspection_task_client_requires_capability_and_releases_handle(tmp_path) -> None:
-    library = _InspectionTaskLibrary()
-    library.lingtu_nav_client_capabilities = _Function(lambda: 0)
+def test_inspection_task_client_missing_cdll_symbol_fails_closed(tmp_path, monkeypatch) -> None:
+    library = _CombinedLibrary()
+    del library.lingtu_nav_client_start_inspection_task
+    library_path = tmp_path / "liblingtu_nav_client.so"
+    library_path.touch()
+    monkeypatch.setattr(navigation_abi.ctypes, "CDLL", lambda _path: library)
 
-    with pytest.raises(InspectionTaskClientError, match="inspection task commands capability"):
-        NativeInspectionTaskClient(
-            tmp_path / "liblingtu_nav_client.so",
-            domain_id=9,
-            library=library,
-        )
-
-    assert library.calls == [("create", 9), ("destroy", 73)]
+    with pytest.raises(InspectionTaskClientError, match="lingtu_nav_client_start_inspection_task"):
+        NativeInspectionTaskClient(library_path, domain_id=9)
 
 
 def test_navigation_and_inspection_task_views_share_one_process_handle(tmp_path, monkeypatch) -> None:

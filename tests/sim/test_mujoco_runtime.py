@@ -1143,9 +1143,8 @@ def test_mujoco_native_dds_odom_prior_contract_is_wired():
 
     bridge_source = Path("sim/scripts/mujoco/native_dds_sensors.py").read_text(encoding="utf-8")
     sdk_source = Path("src/drivers/real/lidar/sdk2_stream/main.cpp").read_text(encoding="utf-8")
-    runtime_source = Path("src/localization/slam/cpp/cyclone_runtime.cpp").read_text(encoding="utf-8")
-    ltlio_source = Path("src/localization/slam/cpp/ltlio.cpp").read_text(encoding="utf-8")
-    config_source = Path("src/localization/ltlio/config/sim_mid360_slam.yaml").read_text(encoding="utf-8")
+    runtime_source = Path("src/kernels/slam/slam_rt/src/slamd_runtime.rs").read_text(encoding="utf-8")
+    ltlio_source = Path("src/kernels/slam/slam_rt/src/ltlio_backend.rs").read_text(encoding="utf-8")
     topics_source = Path("src/message/generated/topics.hpp").read_text(encoding="utf-8")
 
     assert native_sensor_records.RECORD_ODOM_PRIOR == 3
@@ -1154,9 +1153,9 @@ def test_mujoco_native_dds_odom_prior_contract_is_wired():
     assert "sensor_counts[TOPICS.odom_prior]" in bridge_source
     assert "kRecordOdomPrior = 3" in sdk_source
     assert "publish_odom_prior" in sdk_source
-    assert "drainOdomPrior" in runtime_source
-    assert "tracking_with_odom_prior" in ltlio_source
-    assert _ltlio_profile("src/localization/ltlio/config/sim_mid360_slam.yaml")["odom_prior_enabled"] is False
+    assert "drain_odom_prior" in runtime_source
+    assert "fn feed_visual_odom" in ltlio_source
+    assert _ltlio_profile("config/system/settings/sim_mid360_slam.yaml")["odom_prior_enabled"] is False
     assert "kSlamOdomPrior" in topics_source
     assert "rt/slam/odom_prior" in topics_source
 
@@ -2603,7 +2602,7 @@ def test_mujoco_native_dds_sensor_bridge_auto_keeps_policy_imu_identity():
 def test_mujoco_native_dds_ltlio_config_uses_sim_gravity_scale():
     import yaml
 
-    cfg = Path("src/localization/ltlio/config/sim_mid360_slam.yaml")
+    cfg = Path("config/system/settings/sim_mid360_slam.yaml")
     config = _ltlio_profile(cfg)
 
     assert config["acc_scale"] == pytest.approx(9.80665)
@@ -2723,7 +2722,7 @@ def test_semantic_namespace_wrappers_expose_runtime_import_paths():
 
 
 @pytest.mark.parametrize("profile", [
-    "src/localization/ltlio/config/sim_mid360_slam.yaml",
+    "config/system/settings/sim_mid360_slam.yaml",
     "config/robots/unitree/go2/sensors/mid360_ltlio.yaml",
     "config/robots/doso/thunder_v4/sensors/mid360_ltlio.yaml",
 ])
@@ -2836,6 +2835,20 @@ def test_mujoco_sensor_helper_preserves_signed_imu_gyro_z():
     assert msg.angular_velocity.x == pytest.approx(0.01)
     assert msg.angular_velocity.y == pytest.approx(-0.02)
     assert msg.angular_velocity.z == pytest.approx(-0.25)
+
+
+def test_yaw_from_quat_xyzw_is_scale_invariant_for_unnormalized_quaternions():
+    from drivers.sim.mujoco.sensors import yaw_from_quat_xyzw
+
+    expected_yaw = math.pi / 2.0
+    unit_q90 = np.array([0.0, 0.0, math.sin(expected_yaw / 2.0), math.cos(expected_yaw / 2.0)])
+    for scale in (0.5, 1.0, 1.01, 2.0, -3.0):
+        assert yaw_from_quat_xyzw(unit_q90 * scale) == pytest.approx(expected_yaw, abs=1e-12)
+
+    tilted = np.array([0.15, -0.25, 0.65, 0.7017834423809099], dtype=np.float64)
+    tilted_yaw = yaw_from_quat_xyzw(tilted)
+    assert yaw_from_quat_xyzw(tilted * 2.5) == pytest.approx(tilted_yaw, abs=1e-12)
+    assert yaw_from_quat_xyzw(np.zeros(4, dtype=np.float64)) == 0.0
 
 
 def test_navigation_runtime_dataflow_documents_native_slam_and_truth_boundary():

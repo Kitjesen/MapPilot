@@ -43,7 +43,7 @@ from lingtu.switch_contracts import InitialPose, ProcessReport, SwitchFailed
 _BOOT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _LIFECYCLE_PRODUCTS = frozenset({"teleop", "teleop_avoid", "map", "explore", "nav"})
 _SENSOR_MIN_WINDOW_S = 3.0
-_SIM_TRUTH_SLAM_CONFIG = "src/localization/ltlio/config/sim_mid360.yaml"
+_SIM_TRUTH_SLAM_CONFIG = "config/system/settings/sim_mid360.yaml"
 
 
 @dataclass(frozen=True)

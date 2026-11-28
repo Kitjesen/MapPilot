@@ -17,6 +17,62 @@ else()
   set(_LINGTU_DRIVER_WARNINGS -Wall -Wextra -Wpedantic)
 endif()
 
+if(NOT TARGET lingtu_motion_core_rs)
+  set(LINGTU_MOTION_CORE_DIR "${_LINGTU_ROOT}/src/kernels/drivers/motion_core")
+  find_program(CARGO_EXECUTABLE cargo
+    HINTS "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin"
+    REQUIRED)
+  if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
+    set(LINGTU_MOTION_CORE_TARGET_DIR "$ENV{CARGO_TARGET_DIR}")
+  else()
+    set(LINGTU_MOTION_CORE_TARGET_DIR "${_LINGTU_ROOT}/build/cargo-target")
+  endif()
+  if(WIN32)
+    set(LINGTU_MOTION_CORE_LIBRARY
+      "${LINGTU_MOTION_CORE_TARGET_DIR}/release/lingtu_motion_core_rs.lib")
+  else()
+    set(LINGTU_MOTION_CORE_LIBRARY
+      "${LINGTU_MOTION_CORE_TARGET_DIR}/release/liblingtu_motion_core_rs.a")
+  endif()
+  add_custom_command(
+    OUTPUT "${LINGTU_MOTION_CORE_LIBRARY}"
+    COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${LINGTU_MOTION_CORE_TARGET_DIR}"
+            "${CARGO_EXECUTABLE}" build --release
+            --manifest-path "${LINGTU_MOTION_CORE_DIR}/Cargo.toml"
+    DEPENDS
+      "${LINGTU_MOTION_CORE_DIR}/Cargo.toml"
+      "${LINGTU_MOTION_CORE_DIR}/include/lingtu_motion_core.h"
+      "${LINGTU_MOTION_CORE_DIR}/src/lib.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/common.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/writer_gate.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/freshness.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/core.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/config.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/profile_switch.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/posture.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/status.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/ffi/mod.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/ffi/gates.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/ffi/config.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/ffi/profile_switch.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/ffi/posture.rs"
+      "${LINGTU_MOTION_CORE_DIR}/src/ffi/status.rs"
+    VERBATIM)
+  add_custom_target(lingtu_motion_core_rs_build DEPENDS "${LINGTU_MOTION_CORE_LIBRARY}")
+  add_library(lingtu_motion_core_rs STATIC IMPORTED GLOBAL)
+  set_target_properties(lingtu_motion_core_rs PROPERTIES
+    IMPORTED_LOCATION "${LINGTU_MOTION_CORE_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${LINGTU_MOTION_CORE_DIR}/include")
+  if(WIN32)
+    set_property(TARGET lingtu_motion_core_rs APPEND PROPERTY
+      INTERFACE_LINK_LIBRARIES "ws2_32;userenv;bcrypt;ntdll;advapi32")
+  elseif(UNIX)
+    set_property(TARGET lingtu_motion_core_rs APPEND PROPERTY
+      INTERFACE_LINK_LIBRARIES "dl;pthread;m")
+  endif()
+  add_dependencies(lingtu_motion_core_rs lingtu_motion_core_rs_build)
+endif()
+
 add_library(lingtu_driver_core STATIC
   cmd_vel_writer_gate.cpp
   command_freshness_gate.cpp
@@ -26,6 +82,7 @@ add_library(lingtu_driver_core STATIC
   config.cpp)
 target_include_directories(lingtu_driver_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(lingtu_driver_core PUBLIC "${_LINGTU_ROOT}/src")
+target_link_libraries(lingtu_driver_core PUBLIC lingtu_motion_core_rs)
 target_compile_options(lingtu_driver_core PRIVATE ${_LINGTU_DRIVER_WARNINGS})
 
 if(BUILD_TESTING)
@@ -91,6 +148,21 @@ if(BUILD_TESTING)
   target_link_libraries(test_driver_status PRIVATE lingtu_driver_core)
   target_compile_options(test_driver_status PRIVATE ${_LINGTU_DRIVER_WARNINGS})
   add_test(NAME test_driver_status COMMAND test_driver_status)
+
+  if(UNIX)
+    include("${_LINGTU_ROOT}/cmake/LingTuZenoh.cmake")
+    add_library(lingtu_driver_bus STATIC dds.cpp)
+    target_include_directories(lingtu_driver_bus PUBLIC
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${_LINGTU_ROOT}/src")
+    target_link_libraries(lingtu_driver_bus PUBLIC lingtu_zenoh_contracts_test)
+    target_compile_options(lingtu_driver_bus PRIVATE ${_LINGTU_DRIVER_WARNINGS})
+
+    add_executable(test_driver_dds "${_LINGTU_DRIVER_TEST_DIR}/test_dds.cpp")
+    target_link_libraries(test_driver_dds PRIVATE lingtu_driver_bus Threads::Threads)
+    target_compile_options(test_driver_dds PRIVATE ${_LINGTU_DRIVER_WARNINGS})
+    add_test(NAME test_driver_dds COMMAND test_driver_dds)
+  endif()
 endif()
 
 if(UNIX)
@@ -120,15 +192,8 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
     endif()
     list(PREPEND CMAKE_PREFIX_PATH "${LINGTU_UNITREE_SDK2_PREFIX}")
     find_package(unitree_sdk2 REQUIRED CONFIG)
-    if(NOT TARGET CycloneDDS::ddsc)
-      add_library(CycloneDDS::ddsc ALIAS ddsc)
-    endif()
-  else()
-    find_package(CycloneDDS REQUIRED)
   endif()
-  include("${_LINGTU_ROOT}/cmake/LingTuDDS.cmake")
-  set(_LINGTU_IDL "${_LINGTU_ROOT}/src/message/idl/messages.idl")
-  lingtu_add_dds_c_messages(lingtu_driver_messages "${_LINGTU_IDL}")
+  include("${_LINGTU_ROOT}/cmake/LingTuZenoh.cmake")
 
   add_library(lingtu_driver_io STATIC
     dds.cpp)
@@ -136,9 +201,7 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${_LINGTU_ROOT}/src")
   target_link_libraries(lingtu_driver_io PUBLIC
-    lingtu_driver_messages
-    lingtu_dds_contracts
-    CycloneDDS::ddsc)
+    lingtu_zenoh_contracts)
 
   if(LINGTU_DRIVER_BACKEND STREQUAL "doso")
     set(LINGTU_BRAINSTEM_CLIENT_PREFIX "$ENV{LINGTU_BRAINSTEM_CLIENT_PREFIX}"
@@ -185,7 +248,7 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
       COMPONENT lingtu_runtime)
 
-  if(BUILD_TESTING)
+  if(BUILD_TESTING AND NOT TARGET test_driver_dds)
     add_executable(test_driver_dds "${_LINGTU_DRIVER_TEST_DIR}/test_dds.cpp")
     target_link_libraries(test_driver_dds PRIVATE lingtu_driver_io pthread)
     target_compile_options(test_driver_dds PRIVATE ${_LINGTU_DRIVER_WARNINGS})
@@ -210,6 +273,7 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
       "${CMAKE_CURRENT_SOURCE_DIR}/robots/doso/protocol/brainstem_api")
     set(_PROTO_CMS_FILE "${_BRAINSTEM_API_ROOT}/brainstem_api/cms.proto")
     set(_PROTO_COMMON_FILE "${_BRAINSTEM_API_ROOT}/brainstem_api/common.proto")
+    set(_PROTO_RECOVERY_FILE "${_BRAINSTEM_API_ROOT}/brainstem_api/recovery.proto")
     set(_PROTO_OUT "${CMAKE_CURRENT_BINARY_DIR}/test_proto")
     set(_PROTO_GENERATED
       "${_PROTO_OUT}/brainstem_api/cms.pb.cc"
@@ -217,7 +281,9 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
       "${_PROTO_OUT}/brainstem_api/cms.grpc.pb.cc"
       "${_PROTO_OUT}/brainstem_api/cms.grpc.pb.h"
       "${_PROTO_OUT}/brainstem_api/common.pb.cc"
-      "${_PROTO_OUT}/brainstem_api/common.pb.h")
+      "${_PROTO_OUT}/brainstem_api/common.pb.h"
+      "${_PROTO_OUT}/brainstem_api/recovery.pb.cc"
+      "${_PROTO_OUT}/brainstem_api/recovery.pb.h")
     if(TARGET protobuf::protoc)
       set(_PROTOC "$<TARGET_FILE:protobuf::protoc>")
     else()
@@ -241,8 +307,9 @@ if(LINGTU_DRIVER_BUILD_RUNTIME)
         "--plugin=protoc-gen-grpc=${_GRPC_CPP_PLUGIN}"
         ${_PROTO_IMPORT_ARGS}
         "${_PROTO_COMMON_FILE}"
+        "${_PROTO_RECOVERY_FILE}"
         "${_PROTO_CMS_FILE}"
-      DEPENDS "${_PROTO_CMS_FILE}" "${_PROTO_COMMON_FILE}"
+      DEPENDS "${_PROTO_CMS_FILE}" "${_PROTO_COMMON_FILE}" "${_PROTO_RECOVERY_FILE}"
       VERBATIM)
     add_custom_target(lingtu_brainstem_test_protocol DEPENDS ${_PROTO_GENERATED})
 

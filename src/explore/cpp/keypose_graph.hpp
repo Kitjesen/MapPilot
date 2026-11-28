@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,12 @@ struct KeyposeGraphStats {
 class KeyposeGraph {
  public:
   explicit KeyposeGraph(KeyposeGraphConfig config = {});
+  ~KeyposeGraph();
+
+  KeyposeGraph(const KeyposeGraph& other);
+  KeyposeGraph& operator=(const KeyposeGraph& other);
+  KeyposeGraph(KeyposeGraph&& other) noexcept;
+  KeyposeGraph& operator=(KeyposeGraph&& other) noexcept;
 
   void Reset();
   [[nodiscard]] bool Update(
@@ -39,29 +46,8 @@ class KeyposeGraph {
   [[nodiscard]] KeyposeGraphStats Stats() const;
 
  private:
-  struct Node {
-    std::uint64_t id{0U};
-    Pose2D pose;
-    std::uint64_t generation{0U};
-  };
-
-  struct Edge {
-    std::size_t from{0U};
-    std::size_t to{0U};
-    double cost_m{0.0};
-  };
-
-  [[nodiscard]] bool HasEdge(std::size_t from, std::size_t to) const;
-  [[nodiscard]] bool AddEdge(
-      std::size_t from,
-      std::size_t to,
-      double cost_m,
-      std::string* reason);
-
-  KeyposeGraphConfig config_;
-  std::vector<Node> nodes_;
-  std::vector<Edge> edges_;
-  std::uint64_t next_node_id_{1U};
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace lingtu::explore::detail

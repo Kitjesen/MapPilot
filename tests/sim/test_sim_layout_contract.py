@@ -95,7 +95,8 @@ def test_runtime_uses_role_named_paths() -> None:
     assert (SIM_ROOT / "runtime" / "physics" / "CMakeLists.txt").is_file()
     assert (SIM_ROOT / "runtime" / "coordinator" / "coordinator.py").is_file()
     assert (SIM_ROOT / "runtime" / "visual" / "RobotSimUE" / "RobotSimUE.uproject").is_file()
-    assert (SIM_ROOT / "adapters" / "dds" / "CMakeLists.txt").is_file()
+    assert (REPO_ROOT / "src" / "kernels" / "sim" / "sim_adapters" / "Cargo.toml").is_file()
+    assert not (SIM_ROOT / "adapters" / "dds").exists()
 
 
 def test_public_python_surfaces_import() -> None:

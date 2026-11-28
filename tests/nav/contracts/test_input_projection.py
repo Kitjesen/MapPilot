@@ -1,17 +1,17 @@
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-ENDPOINT_ROOT = REPO_ROOT / "src/nav/cpp/endpoint"
-ENDPOINT_DIR = ENDPOINT_ROOT / "nav"
-MAIN_PATH = ENDPOINT_DIR / "main.cpp"
-LOOP_PATH = ENDPOINT_DIR / "app" / "loop.cpp"
-CMAKE_PATH = ENDPOINT_ROOT / "CMakeLists.txt"
+NAV_RT_ROOT = REPO_ROOT / "src/kernels/nav/nav_rt"
+CARGO_TOML = NAV_RT_ROOT / "Cargo.toml"
+NAVD_BIN = NAV_RT_ROOT / "src/bin/navd.rs"
+NAVD_LIB = NAV_RT_ROOT / "src/navd.rs"
+TRAV_LIB = NAV_RT_ROOT / "src/traversability.rs"
+SCAN_LOCAL = NAV_RT_ROOT / "src/scan_local.rs"
+GEOFENCE_LIB = NAV_RT_ROOT / "src/geofence.rs"
+ZENOH_SESSION = REPO_ROOT / "src/kernels/transport/zenoh_bus/src/session.rs"
 ENDPOINT_BUILD_SCRIPT = REPO_ROOT / "scripts/build/build_nav_endpoint.sh"
 NATIVE_MOTION_WORKFLOW = REPO_ROOT / ".github/workflows/native-motion-build.yml"
-PROJECTOR_HPP = ENDPOINT_DIR / "input/projector.hpp"
-PROJECTOR_SOURCES = tuple(
-    ENDPOINT_DIR / "input" / name for name in ("pose.cpp", "map.cpp", "health.cpp")
-)
+NAV_RT_SOURCES = (NAVD_BIN, NAVD_LIB, TRAV_LIB, SCAN_LOCAL, GEOFENCE_LIB)
 
 
 def _read(path: Path) -> str:
@@ -35,63 +35,59 @@ def _block_after(source: str, start: str, end: str) -> str:
 
 def _main_loop() -> str:
     return _block_after(
-        _read(LOOP_PATH),
-        "while (running)",
-        "current_timing = nullptr;",
+        _read(NAVD_BIN),
+        "while !STOP_REQUESTED.load(Ordering::Relaxed)",
+        "let elapsed = loop_start.elapsed();",
     )
 
 
 def _sensor_drain_stage() -> str:
     return _block_after(
-        _read(LOOP_PATH),
-        "auto drain_sensors =",
-        "auto drain_operator_motion =",
-    )
-
-
-def _operator_motion_drain_stage() -> str:
-    return _block_after(
-        _read(LOOP_PATH),
-        "auto drain_operator_motion =",
-        "auto drain_commands =",
+        _main_loop(),
+        "// 1. Drain latest sensor & state inputs.",
+        "// 2. Process control commands & queries.",
     )
 
 
 def _command_drain_stage() -> str:
     return _block_after(
-        _read(LOOP_PATH),
-        "auto drain_commands =",
-        "auto advance_runtime =",
+        _main_loop(),
+        "// 2. Process control commands & queries.",
+        "// 3. Collect async 3D global planner results & advance inspection FSM.",
     )
 
 
 def test_native_input_projector_files_exist() -> None:
-    assert PROJECTOR_HPP.exists()
-    assert all(path.exists() for path in PROJECTOR_SOURCES)
+    assert CARGO_TOML.exists()
+    assert all(path.exists() for path in NAV_RT_SOURCES)
 
 
 def test_navd_build_wires_input_projector_and_endpoint_loop() -> None:
-    cmake = _read(CMAKE_PATH)
-    navd_target = _block_after(cmake, "add_executable(navd", "target_link_libraries(navd")
-    for source in ("input/pose.cpp", "input/map.cpp", "input/health.cpp"):
-        assert source in navd_target
-    assert "app/loop.cpp" in navd_target
+    cargo = _read(CARGO_TOML)
+    assert 'name = "navd"' in cargo
+    assert 'path = "src/bin/navd.rs"' in cargo
+    for dep in ("lingtu_nav_core", "lingtu_mls_core", "lingtu_zenoh_bus"):
+        assert dep in cargo
 
 
 def test_linux_endpoint_build_requires_input_projector_regression_test() -> None:
     build_script = _read(ENDPOINT_BUILD_SCRIPT)
     workflow = _read(NATIVE_MOTION_WORKFLOW)
-    assert "test_input_projector" in build_script
+    assert "cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs" in build_script
+    assert (NAV_RT_ROOT / "tests/navd_e2e.rs").is_file()
+    assert (NAV_RT_ROOT / "tests/traversability_e2e.rs").is_file()
     assert "bash scripts/build/build_nav_endpoint.sh" in workflow
 
 
 def test_nav_native_main_includes_and_constructs_input_projector() -> None:
-    main = _read(MAIN_PATH)
-    main_body = main.split("int main(int argc, char **argv)", 1)[1]
+    source = _read(NAVD_BIN)
+    runtime_new = _block_after(source, "fn new(cfg: NavdConfig) -> Self", "fn map_identity(&self)")
 
-    assert '#include "input/projector.hpp"' in main
-    assert "InputProjector" in main_body
-    assert "InputProjector inputs(" in main_body
+    assert "ObstacleScene3D::new(&cfg)" in runtime_new
+    assert "TransformBuffer::new(" in runtime_new
+    assert "OperatorAuthority::default()" in runtime_new
+    assert "GeofenceStore::new(" in runtime_new
+    assert "let mut rt = NavdRuntime::new(cfg);" in source
 
 
 def test_endpoint_loop_batches_dds_input_before_runtime_work() -> None:
@@ -100,137 +96,139 @@ def test_endpoint_loop_batches_dds_input_before_runtime_work() -> None:
     _assert_in_order(
         loop,
         [
-            "drain_sensors(timing);",
-            "command_batch = dds.takeCommands(steadySeconds());",
-            "drain_operator_motion();",
-            "drain_commands();",
-            "const double publish_now = advance_runtime(input_start, timing);",
-            "publish_state(publish_now, timing);",
+            "while let Ok(Some((tf, _))) = tf_sub.take()",
+            "while let Ok(Some((odom, _))) = odom_sub.take()",
+            "while let Ok(Some((cloud, _))) = cloud_sub.take()",
+            "while let Ok(Some((req, _))) = nav_cmd_sub.take()",
+            "while let Ok(Some((ctrl, _))) = op_ctrl_sub.take()",
+            "while let Ok(Some((sample, _))) = op_sample_sub.take()",
+            "rt.drain_planner_replies(",
+            "rt.tick_inspection(",
+            "let final_cmd = rt.compute_control(",
+            "cmd_vel_pub.publish(",
+            "nav_state_pub.publish(",
         ],
     )
 
 
 def test_sensor_batch_delegates_projection_to_input_projector() -> None:
     sensors = _sensor_drain_stage()
-    _assert_in_order(sensors, [
-        "auto batch = sensor_mailbox.takeLatest();",
-        "if (!batch) return;",
-        "ctx.observe_stop_inputs(*batch)",
-        "inputs.apply(std::move(*batch), timing);",
-    ])
+    _assert_in_order(
+        sensors,
+        [
+            "while let Ok(Some((cloud, _))) = cloud_sub.take()",
+            "rt.scene.ingest_cloud_transformed(",
+        ],
+    )
+    assert "local_map.update(" not in sensors
+    assert "motion_layer.update_from_scan(" not in sensors
     assert "dds.drain" not in sensors
-    assert "dds.takeSensors" not in sensors
 
 
 def test_sensor_ingress_keeps_dds_work_off_the_control_thread() -> None:
-    loop = _read(LOOP_PATH)
-    assert "class SensorMailbox" in loop
-    assert "if (!hasSensorData(batch))" in loop
-    assert "result.swap(latest_)" in loop
-    assert "latest_ = std::move(batch)" in loop
-    assert "sensor_mailbox.stop();" in loop
+    navd_lib = _read(NAVD_LIB)
+    session = _read(ZENOH_SESSION)
+    worker = _block_after(navd_lib, "impl GlobalPlanWorker", "impl Drop for GlobalPlanWorker")
+
+    assert "VecDeque" in session
+    assert "thread::spawn" in worker
+    assert "mpsc::channel::<PlanWorkerJob>()" in worker
+    assert "self.rx.try_recv().ok()" in worker
 
 
 def test_endpoint_loop_uses_projector_and_only_typed_motion_inputs() -> None:
-    main = _read(MAIN_PATH)
-    main_body = main.split("int main(int argc, char **argv)", 1)[1]
+    source = _read(NAVD_BIN)
     sensors = _sensor_drain_stage()
-    operator_motion = _operator_motion_drain_stage()
     commands = _command_drain_stage()
     loop = _main_loop()
-    endpoint_input = sensors + operator_motion + commands + loop
-    input_assembly = _block_after(
-        _read(LOOP_PATH),
-        "auto drain_commands =",
-        "auto advance_runtime =",
-    )
+    endpoint_input = sensors + commands + loop
 
-    assert "InputSnapshot input_snapshot" not in input_assembly
-    assert "input_gate.evaluate(" not in input_assembly
-    for marker in [
-        "sensorOriginFromBody(",
-        "cloudToXyzh(",
-        "clear_planner_terrain_inputs()",
-        "live_obstacles.updateFromScan",
-    ]:
+    for marker in (
+        "local_map.update(",
+        "motion_layer.update_from_scan(",
+        "evaluate_final_safety_with_grid(",
+    ):
         assert marker not in sensors
 
-    assert "runEndpointLoop(loop_ctx, g_running)" in main_body
     for marker in (
-        "CommandBatch command_batch",
-        "command_batch.ordered",
-        "std::get_if<OperatorMotionControlSample>",
-        "std::get_if<OperatorMotionInputSample>",
-        "std::get_if<NavigationCommandSample>",
-        "std::get_if<InspectionCommandRequest>",
+        "topics::NAV_COMMAND_REQUEST.wire_key",
+        "topics::OPERATOR_MOTION_CONTROL.wire_key",
+        "topics::OPERATOR_MOTION_SAMPLE.wire_key",
+        "topics::INSPECTION_TASK_REQUEST.wire_key",
+        "topics::EXPLORATION_SEGMENT_REQUEST.wire_key",
     ):
-        assert marker in endpoint_input
+        assert marker in source
+    assert "rt.handle_nav_command(" in commands
+    assert "rt.operator.handle_control(" in commands
+    assert ".handle_sample(&sample," in commands
+    assert "rt.handle_inspection_request(" in commands
+    assert "rt.handle_segment_request(" in commands
     assert "dds.drain" not in endpoint_input
-    assert "drain" + "Legacy" not in endpoint_input
+    assert "drain" + "Legacy" not in source
 
 
 def test_epoch_reset_keeps_synchronous_external_side_effects_in_main() -> None:
-    main = _read(MAIN_PATH)
-    reset_block = _block_after(
-        main,
-        "auto reset_navigation_epoch = [&](",
-        "InputActions inputs_actions;",
+    source = _read(NAVD_BIN)
+    navd_lib = _read(NAVD_LIB)
+    mode_switch = _block_after(
+        source,
+        "enums::NavigationCommandKind::CONFIGURE_MODE =>",
+        "enums::NavigationCommandKind::RESUME_AUTONOMY =>",
     )
 
-    assert "rolling_segment.step(RollingSegmentObserveInvalidInput" in reset_block
-    assert "inspection_executor.Pause" in reset_block
-    assert "goal_replan_runtime_ptr->interrupt" in reset_block
-    assert "sync_goal_plan_diagnostics" in reset_block
-    assert "clear_motion_outputs" in reset_block
-    assert "PathEcho" not in main
-    assert "path_echo" not in main
+    assert "self.cancel_active_goal(" in mode_switch
+    assert "self.cancel_active_segment(" in mode_switch
+    assert "self.operator.clear(" in mode_switch
+    assert "self.smoother.reset()" in mode_switch
+    assert "rt.inspection_exec\n" in source or "inspection_exec" in source
+    assert ".on_map_changed(" in source
+    assert "PathEcho" not in source + navd_lib
+    assert "path_echo" not in source + navd_lib
 
 
-def test_stop_confirm_loop_observes_driver_zero_state_and_keeps_sensor_inputs_current() -> None:
-    main = _read(MAIN_PATH)
-    stop_block = _block_after(
-        main,
-        "auto poll_stop_confirmation =",
-        "MotionStopActions motion_stop_actions;",
+def test_zero_publish_records_synchronous_stop_evidence() -> None:
+    source = _read(NAVD_BIN)
+    navd_lib = _read(NAVD_LIB)
+    shutdown = _block_after(source, "// Motion-safe shutdown:", "fn main() -> ExitCode")
+    stop_evidence = _block_after(
+        source,
+        "let motion_stop_evidence = if zero_output && self.driver_zero_output {",
+        "let operator_takeover_latched =",
     )
 
-    assert "stop_speed_monitor = OdometrySpeedMonitor" in stop_block
-    assert "const auto confirmation_state = stop_confirmation->state();" in stop_block
-    assert "stop_confirmation->observeDriverState" in stop_block
-    _assert_in_order(stop_block, ["observeQuietOdometry", "observeDriverState"])
-    loop = _read(LOOP_PATH)
-    _assert_in_order(loop, ["ctx.observe_stop_inputs(batch)", "inputs.apply(std::move(batch)"])
-    assert "loop_ctx.observe_stop_inputs = observe_stop_inputs" in main
-    assert "projectOdometry" not in stop_block
+    assert '"state": "CONFIRMED"' in stop_evidence
+    assert '"reason": "stop_confirmed"' in stop_evidence
+    assert '"state": "NOT_REQUESTED"' in stop_evidence
+    assert "twist_to_msg(LtNavTwist::default())" in shutdown
+    assert "StopConfirmation" not in source + navd_lib
 
 
 def test_projector_owns_sensor_input_projection_only() -> None:
-    assert PROJECTOR_HPP.exists()
-    assert all(path.exists() for path in PROJECTOR_SOURCES)
-    projector = "\n".join(_read(path) for path in (PROJECTOR_HPP, *PROJECTOR_SOURCES))
+    navd_lib = _read(NAVD_LIB)
+    scene_block = _block_after(
+        navd_lib,
+        "pub struct ObstacleScene3D",
+        "// Async 3D MLS Global Planner Worker",
+    )
 
-    for marker in [
-        "InputGate",
-        "SensorBatch",
-        "clearPlannerInputs",
-        "MotionLayer",
-        "apply(SensorBatch",
-        "projectTf",
-        "projectOdometry",
-        "projectDriverControl",
-        "projectCloud",
-        "projectTerrainMap",
-        "projectTraversability",
-        "projectLocalizationHealth",
-    ]:
-        assert marker in projector
+    for marker in (
+        "local_map: LocalObstacleMap",
+        "motion_layer: MotionLayer",
+        "pub fn clear(&mut self)",
+        "pub fn ingest_cloud_transformed(",
+        "pub fn evaluate_safety(",
+        "pub fn plan_scan_spline(",
+        "pub fn plan_local_detour(",
+        "self.local_map.update(",
+        "self.motion_layer",
+    ):
+        assert marker in scene_block
 
-    for marker in [
-        "decodeGoal",
-        "decodePath",
-        "commandIngressRequestFromDds",
-        "InspectionRuntimeController",
-        "RollingSegmentCommand",
+    for marker in (
+        "NavigationCommandRequest",
+        "InspectionTaskRequest",
         "ExplorationSegmentRequest",
-    ]:
-        assert marker not in projector
+        "handle_nav_command",
+        "InspectionExecutor",
+    ):
+        assert marker not in scene_block

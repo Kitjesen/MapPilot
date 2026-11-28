@@ -7,24 +7,13 @@ def _read_repo_file(path: str) -> str:
     return (REPO_ROOT / path).read_text(encoding="utf-8", errors="ignore")
 
 
-def test_disabled_bbs3d_stub_never_advertises_map_available():
-    source = _read_repo_file(
-        "src/localization/relocalization/src/localizers/bbs3d_global_localizer.cpp"
-    )
-    disabled_branch = source.rsplit("#else", 1)[1].split("#endif", 1)[0]
+def test_pure_rust_bbs3d_localizer_owns_global_relocalization():
+    bbs = _read_repo_file("src/kernels/slam/lidar_frontend/src/bbs3d.rs")
+    reloc = _read_repo_file("src/kernels/slam/slam_rt/src/native_relocalizer.rs")
 
-    assert "has_map_ = false;" in disabled_branch
-    assert "return false;" in disabled_branch
-    assert "has_map_ = bool(map_cloud && !map_cloud->empty())" not in disabled_branch
-
-
-def test_localizer_can_enable_bbs3d_from_local_prefix():
-    cmake = _read_repo_file("src/localization/relocalization/CMakeLists.txt")
-
-    assert "CPU_BBS3D_ROOT" in cmake
-    assert "$ENV{CPU_BBS3D_ROOT}" in cmake
-    assert "PATH_SUFFIXES lib lib64" in cmake
-    assert "PATH_SUFFIXES include" in cmake
+    assert "pub struct Bbs3dLocalizer" in bbs
+    assert "pub struct Bbs3dGlobalLocalizer" in reloc
+    assert not (REPO_ROOT / "src/localization/relocalization").exists()
 
 
 def test_nav_cpp_propagates_openmp_to_local_planning():

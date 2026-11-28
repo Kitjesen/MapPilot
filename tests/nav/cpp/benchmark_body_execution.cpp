@@ -3,7 +3,7 @@
 #include "navigation/executor.hpp"
 #include "planning/local/scan/grid.hpp"
 #include "octoplanner3d_core.hpp"
-#include "global_planner.h"
+#include "planner.hpp"
 #include "collision/body_io.hpp"
 #include "app/config/config.hpp"
 #include "app/goal/task.hpp"
@@ -11,6 +11,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -166,16 +167,32 @@ int main(int argc,char** argv) try {
     selected->horizontal_margin_m=native_config.teleop_obstacle_margin_m;
     body=std::move(selected);
   }
+  const char* obb_file = std::getenv("LINGTU_NAV_BODY_FILE");
   if(obb) {
-    body=lingtu::nav::endpoint::buildNavigationBody(native_config);
+    auto selected = std::make_shared<c::Body>();
+    selected->margin_m = 0.0;
+    if (obb_file && *obb_file) {
+      *selected = *loadBody(obb_file);
+      selected->margin_m = 0.0;
+      selected->horizontal_margin_m = native_config.teleop_obstacle_margin_m;
+    } else {
+      c::Part box;
+      box.link = "navigation_body";
+      box.center.z = (native_config.collision_clearance_above_m - native_config.collision_clearance_below_m) / 2;
+      box.half_size = {native_config.vehicle_length_m / 2 + native_config.teleop_obstacle_margin_m,
+                       native_config.vehicle_width_m / 2 + native_config.teleop_obstacle_margin_m,
+                       (native_config.collision_clearance_above_m + native_config.collision_clearance_below_m) / 2};
+      selected->parts.push_back(box);
+    }
+    body = std::move(selected);
     if(body->parts.size()!=1 || body->parts.front().shape!=c::Shape::Box)
       throw std::runtime_error("obb_requires_single_box_navigation_geometry");
   }
   if(!legacy) {
     std::ofstream geometry(out/"navigation-body.json");
     geometry<<std::setprecision(12)<<"{\"source\":"
-      <<std::quoted(obb?"native buildNavigationBody from parsed native config":"--body BODY2 snapshot")
-      <<",\"model_file\":"<<std::quoted(obb?native_config.navigation_body_file:args.at("--body"))
+      <<std::quoted(obb?"benchmark OBB from native config":"--body BODY2 snapshot")
+      <<",\"model_file\":"<<std::quoted(obb ? (obb_file ? obb_file : "") : args.at("--body"))
       <<",\"collision_model\":"<<std::quoted(obb?"single_obb":"articulated_parts")
       <<",\"parts\":"<<body->parts.size()<<",\"margin_m\":"<<body->margin_m
       <<",\"horizontal_margin_m\":"<<body->horizontal_margin_m;
@@ -235,7 +252,7 @@ int main(int argc,char** argv) try {
       ? std::stod(args.at("--yaw-tolerance-deg"))*std::acos(-1.)/180. : .025;
   if(!std::isfinite(yaw_tolerance) || yaw_tolerance<=0 || yaw_tolerance>std::acos(-1.))
     throw std::runtime_error("invalid_yaw_tolerance");
-  n::Route route;route.goalToleranceM=.025;route.yawToleranceRad=yaw_tolerance;route.maxSpeedMps=.5;
+  n::Route route;route.goalToleranceM=.025;route.maxSpeedMps=.5;
   // The ablation retains the original checked stages with the same binary,
   // map and control limits; it does not disable any final support check.
   if(options.ground_support) {
@@ -252,8 +269,8 @@ int main(int argc,char** argv) try {
   nav_kernel::LocalPlannerParams params;params.backend=nav_kernel::LocalPlannerBackend::Scan;
   params.scan.voxelResolution=tree->getResolution();params.scan.cylinderRadius=.25;params.scan.cylinderOffset=.19;
   params.scan.bodyClearanceBelow=.25;params.scan.bodyClearanceAbove=.25;params.scan.maxVelocity=.5;
-  params.maxSpeed=params.autonomySpeed=.5;params.useTraversabilityCost=false;
-  n::ExecutorConfig config;config.planning_frame=n::PlanningFrame::Map;
+  params.maxSpeed=.5;
+  n::ExecutorConfig config;
   config.max_speed=.5;config.follower.maxSpeed=.5;config.follower.nominalDt=.02;
   config.goal_height_tolerance_m=.03;
   if(!legacy) {
@@ -290,7 +307,7 @@ int main(int argc,char** argv) try {
       <<",\"final_geometry_braking_included\":true,\"full_final_control_dds_driver_included\":false}\n";
   }
   nav_kernel::LocalPlanner configured_planner(params);
-  if(!configured_planner.configure("")) throw std::runtime_error("scan_configure");
+  if(!configured_planner.configure()) throw std::runtime_error("scan_configure");
   n::Executor executor(config,std::move(configured_planner));executor.setRoute(std::move(route));
   const auto base_view=bitmap(*tree,legacy);
   auto view=base_view;
@@ -301,7 +318,7 @@ int main(int argc,char** argv) try {
   support_config.ground_support=options.ground_support;
   support_config.direct_support_only=options.direct_support_only;
   support_config.support_depth_cells=options.support_depth_cells;
-  support.setConfig(support_config);support.setOctomap(tree);support.preparePoseQueries({start.x,start.y,start.z});
+  support.setConfig(support_config);support.setOctomap(tree);
   std::ofstream states(out/"states.csv");
   std::ofstream events(out/"attempts.csv");
   // This is a sampled latest-attempt view, not a lossless worker event stream.
@@ -376,7 +393,7 @@ int main(int argc,char** argv) try {
     const auto tick_start=Clock::now();
     if(first_t<0) first_t=t;
     travel+=nav_kernel::distance3D(previous.position,pose.position);previous=pose;
-    n::ExecutionInput input;input.mapBody=input.odomBody=pose;input.timestampS=t;
+    n::ExecutionInput input;input.mapBody=pose;input.timestampS=t;
     auto& obs=input.observation;obs.frame_epoch=1;
     // Repeat the unchanged synthetic scene observation at 5 Hz. A static
     // content generation must not freeze the recovery observation barrier.
@@ -449,11 +466,13 @@ int main(int argc,char** argv) try {
       const auto started=Clock::now();
       const nav_kernel::Vec3 next{pose.position.x+(cs*cmd.vx-sn*cmd.vy)*dt,
         pose.position.y+(sn*cmd.vx+cs*cmd.vy)*dt,pose.position.z};
-      safe=support.supportConnectionFree({pose.position.x,pose.position.y,pose.position.z},{next.x,next.y,next.z});
+      const global_planner::PointPose from_pose{pose.position.x,pose.position.y,pose.position.z};
+      const global_planner::PointPose to_pose{next.x,next.y,next.z};
+      safe=support.hasSurfaceSupport(to_pose) &&
+           support.metricConnectionWithinLimits(from_pose,to_pose);
       final_support_ms=std::chrono::duration<double,std::milli>(Clock::now()-started).count();
     }
     if(!safe) {cmd={};final_scale=0.;++blocked;}
-    executor.reportFinalMotionBlocked(!safe);
     const double tick_ms=std::chrono::duration<double,std::milli>(Clock::now()-tick_start).count();
     max_tick=std::max(max_tick,tick_ms);++ticks;++reasons[output.reason];
     if(output.tracking.active && !output.trajectory_frozen) ++tracking_ticks;
@@ -462,7 +481,7 @@ int main(int argc,char** argv) try {
         : output.local_path_map.front();
     states<<t<<','<<pose.position.x<<','<<pose.position.y<<','<<pose.position.z<<','<<pose.yaw<<','
       <<velocity.x<<','<<velocity.y<<','<<yaw_rate<<','<<cmd.vx<<','<<cmd.vy<<','<<cmd.wz<<','
-      <<output.pose_stage_index<<','<<output.pose_stage_count<<','<<output.tracking.trajectoryId<<','
+      <<0<<','<<0<<','<<output.tracking.trajectoryId<<','
       <<output.tracking.positionErrorM<<','<<tick_ms<<','<<!safe<<','<<output.reason<<','<<output.local_planner_debug.searchReason<<','
       <<(actual_occupancy==1 ? "occupied_body" : grid.reason())<<",,"<<contact_parts<<','
       <<output.tracking.executionTimeS<<','<<output.tracking.durationS<<','

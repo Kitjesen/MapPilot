@@ -305,30 +305,35 @@ def test_truth_odometry_endpoint_factory_matches_only_the_canonical_stream(
 
 
 def test_truth_odometry_cyclonedds_process_loopback() -> None:
-    configured = os.environ.get("LINGTU_TRUTH_ODOM_PROCESS_TEST_BIN")
-    candidates = [
-        Path(configured) if configured else None,
-        Path("build/windows-native-dds-adapter/Release") / "test_truth_odom_publisher_dds_process.exe",
-        Path("build/mujoco_native_dds/test_truth_odom_publisher_dds_process"),
-    ]
-    test_binary = next(
-        (candidate.resolve() for candidate in candidates if candidate and candidate.is_file()),
-        None,
-    )
-    if test_binary is None:
-        pytest.skip("CycloneDDS process-loopback binary is unavailable; build sim/adapters/dds")
-    suffix = ".exe" if os.name == "nt" else ""
-    publisher = test_binary.with_name(f"lingtu_truth_odom_publisher{suffix}")
-    if not publisher.is_file():
-        pytest.skip("truth odometry publisher binary is unavailable beside loopback test")
+    import shutil
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        pytest.skip("cargo is unavailable to run pure-Rust lingtu_sim_adapters process loopback")
+    manifest = repo_root / "src/kernels/sim/sim_adapters/Cargo.toml"
+    assert manifest.is_file()
 
     completed = subprocess.run(
-        [str(test_binary), str(publisher)],
+        [
+            cargo,
+            "test",
+            "--release",
+            "-p",
+            "lingtu_sim_adapters",
+            "--test",
+            "zenoh_process_tests",
+            "truth_odom_publisher_process",
+            "--locked",
+            "--",
+            "--exact",
+        ],
+        cwd=repo_root,
         check=False,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "topic=rt/sim/truth/odom" in completed.stdout
+    assert "test truth_odom_publisher_process ... ok" in completed.stdout

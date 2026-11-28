@@ -2,28 +2,48 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cmake_fast.sh"
 BUILD_DIR="${LINGTU_GNSS_DDS_BUILD_DIR:-${ROOT}/build/gnss_dds}"
+CRATE_MANIFEST="${ROOT}/src/kernels/drivers/gnss/Cargo.toml"
+TARGET_DIR="${LINGTU_GNSS_CARGO_TARGET_DIR:-${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
-JOBS="${LINGTU_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
-if [ -n "${LINGTU_CYCLONEDDS_PREFIX:-}" ]; then
-  export CMAKE_PREFIX_PATH="${LINGTU_CYCLONEDDS_PREFIX}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
-  if [ -d "${LINGTU_CYCLONEDDS_PREFIX}/bin" ]; then
-    export PATH="${LINGTU_CYCLONEDDS_PREFIX}/bin:${PATH}"
-  fi
-  multiarch="$(cc -dumpmachine 2>/dev/null || true)"
-  for lib_dir in "${LINGTU_CYCLONEDDS_PREFIX}/lib" "${LINGTU_CYCLONEDDS_PREFIX}/lib/${multiarch}"; do
-    if [ -d "${lib_dir}" ]; then
-      export LD_LIBRARY_PATH="${lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-    fi
-  done
+if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "ERROR: cargo is required to build lingtu_gnss_dds." >&2
+  exit 2
 fi
 
-cmake -S "${ROOT}/src/drivers/real/gnss" -B "${BUILD_DIR}" \
-  -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
-cmake --build "${BUILD_DIR}" --target lingtu_gnss_dds --parallel "${JOBS}"
+PROFILE_ARGS=(--release)
+PROFILE_DIR="release"
+if [[ "${BUILD_TYPE}" == "Debug" || "${BUILD_TYPE}" == "debug" ]]; then
+  PROFILE_ARGS=()
+  PROFILE_DIR="debug"
+fi
 
+mkdir -p "${BUILD_DIR}"
+
+(
+  cd "${ROOT}"
+  if [[ "${LINGTU_GNSS_RUN_TESTS:-0}" == "1" || "${BUILD_TESTING:-OFF}" == "ON" ]]; then
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo test "${PROFILE_ARGS[@]}" -p lingtu_gnss_dds
+  fi
+
+  CARGO_TARGET_DIR="${TARGET_DIR}" \
+    cargo build "${PROFILE_ARGS[@]}" -p lingtu_gnss_dds --bin lingtu_gnss_dds
+)
+
+BUILT_BIN="${TARGET_DIR}/${PROFILE_DIR}/lingtu_gnss_dds"
 BIN="${BUILD_DIR}/lingtu_gnss_dds"
+if [[ ! -x "${BUILT_BIN}" ]]; then
+  echo "ERROR: cargo finished but native GNSS binary is missing: ${BUILT_BIN}" >&2
+  exit 1
+fi
+
+install -m 0755 "${BUILT_BIN}" "${BIN}"
 if [[ ! -x "${BIN}" ]]; then
   echo "ERROR: build finished but native GNSS DDS publisher is missing: ${BIN}" >&2
   exit 1

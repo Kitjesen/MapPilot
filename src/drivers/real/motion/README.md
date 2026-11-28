@@ -87,11 +87,12 @@ zero, while acquisition counts each stop/query/configuration call.
 
 `Body` also exposes the neutral actions `Stand`, `Sit`, `Recover`, and `Damp`,
 plus body and health snapshots. Go2 maps all four actions to SDK2. Doso maps
-`Stand` and `Sit` to its authenticated Brainstem posture RPCs and reports
-`Recover`/`Damp` as unsupported. `Damp` is never used as navigation stop or
-fault handling. In SDK2 it selects damping mode:
-LingTu treats that as an explicit posture-releasing action, not as motor power
-isolation or an emergency stop, because the robot may lower under gravity.
+`Stand`, `Sit`, and `Damp` to its authenticated Brainstem RPCs (`StandUp`,
+`SitDown`, `Damp`) and reports `Recover` as unsupported. `Damp` is never used as
+navigation stop or fault handling. In SDK2 and Brainstem `v0.0.1` it selects
+analytic damping mode: LingTu treats that as an explicit posture-releasing
+action, not as motor power isolation or a normal stop, because the robot may
+lower under gravity.
 
 The robot driver is physical robot configuration, not a Product or operating mode.
 Change it in the selected model's `robot.yaml`, then rebuild and deploy the matching

@@ -7,8 +7,6 @@
 
 namespace nav_kernel::local::scan {
 
-namespace upstream { struct TrajectoryHandoff; }
-
 struct ExecutionFeedback {
   double nowS{0.0};
   std::int64_t trajectoryId{0};
@@ -35,7 +33,6 @@ class Backend {
   LocalPlan checkCollision(const LocalPlanRequest &request,
                            const LocalPlanCancel &cancel = {});
   void setExecutionFeedback(std::function<ExecutionFeedback()> feedback);
-  std::shared_ptr<upstream::TrajectoryHandoff> handoff() const;
   void reset();
   LocalPlannerDebugSnapshot debugSnapshot() const;
 

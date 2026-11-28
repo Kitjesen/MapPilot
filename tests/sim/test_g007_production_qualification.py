@@ -12,8 +12,8 @@ from sim.runtime.qualification.production import (
     build_g007_production_qualification_record,
     write_g007_production_qualification_result,
 )
-from sim.runtime.recording import SimulationRecordingWriter
 from sim.runtime.qualification.thunderv4 import THUNDERV4_NAVIGATION_STREAM_IDS
+from sim.runtime.recording import SimulationRecordingWriter
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SESSION = (

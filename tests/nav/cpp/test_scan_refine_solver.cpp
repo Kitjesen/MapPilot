@@ -68,9 +68,10 @@ TEST(ScanRefineSolver, LineSearchFailureIsRejectedWithoutChangingFixedBoundaries
   optimizer.setEnvironment(std::make_shared<GridMap>(grid));
 
   // Finite, positive inputs with a short interval cause the fixed-Z cost to
-  // dominate the tiny XY change. The real line search fails and rolls back.
+  // dominate the tiny XY change and keep 1-ULP XY gradient steps above g_epsilon
+  // across x86_64 and ARM64 FMA rounding. The line search fails and rolls back.
   const Eigen::MatrixXd controls = roundingFailureControls();
-  constexpr double interval = 5e-5;
+  constexpr double interval = 1e-6;
   referenceFrom(optimizer, controls, interval);
   Eigen::MatrixXd output;
   EXPECT_FALSE(optimizer.BsplineOptimizeTrajRefine(controls, interval, output));

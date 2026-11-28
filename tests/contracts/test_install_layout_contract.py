@@ -108,7 +108,6 @@ CURRENT_RELEASE="${test_root}/dual"
 
 def test_native_release_owners_install_only_published_executables() -> None:
     owners = {
-        "src/localization/slam/cpp/CMakeLists.txt": "install(TARGETS slamd slamctl",
         "src/drivers/real/lidar/sdk2_stream/CMakeLists.txt": (
             "install(TARGETS livox_sdk2_stream"
         ),
@@ -116,12 +115,6 @@ def test_native_release_owners_install_only_published_executables() -> None:
         "src/drivers/real/camera/native/CMakeLists.txt": (
             "install(TARGETS lingtu_camera_dds"
         ),
-        "src/drivers/real/gnss/CMakeLists.txt": "install(TARGETS lingtu_gnss_dds",
-        "src/maps/prune/cpp/CMakeLists.txt": "install(TARGETS prune",
-        "src/nav/cpp/planning/global/octoplanner/CMakeLists.txt": (
-            "install(TARGETS octoplanner3d_pcd_to_octomap"
-        ),
-        "src/localization/map_optimization/CMakeLists.txt": "install(TARGETS lt_pgo",
     }
 
     for path, install_rule in owners.items():
@@ -131,11 +124,41 @@ def test_native_release_owners_install_only_published_executables() -> None:
         assert "RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}" in cmake
         assert "COMPONENT lingtu_runtime" in cmake
 
+    octoplanner_cmake = _read("src/nav/cpp/planning/global/octoplanner/CMakeLists.txt")
+    assert "octoplanner3d_headless" in octoplanner_cmake
+    assert "octoplanner3d_verify_path" in octoplanner_cmake
+    assert "lingtu_mls_core" in octoplanner_cmake
+    assert "octoplanner3d_pcd_to_octomap" not in octoplanner_cmake
+
+    package = _read("scripts/deploy/package_native_release.sh")
+    assert 'install_pure_rust_bin_list "${ROOT}/build/slam_core" slamd slamctl' in package
+    assert 'install_pure_rust_bin_list "${ROOT}/build/map_optimization" lt_pgo lt_loop_verify' in package
+    for retired in (
+        "src/localization/slam",
+        "src/localization/ltlio",
+        "src/localization/relocalization",
+        "src/localization/online_mapping",
+        "src/localization/map_optimization",
+    ):
+        assert not (ROOT / retired).exists(), retired
+
     livox_vendor = _read(
         "src/drivers/real/lidar/deps/livox/Livox-SDK2/sdk_core/CMakeLists.txt"
     )
     assert "install(TARGETS" in livox_vendor
     assert "COMPONENT lingtu_runtime" not in livox_vendor
+
+
+def test_native_release_prune_is_pure_rust_with_preserved_licenses() -> None:
+    prune_cargo = _read("src/kernels/maps/map_core/Cargo.toml")
+    package = _read("scripts/deploy/package_native_release.sh")
+    assert 'name = "prune"' in prune_cargo
+    assert not (ROOT / "src/maps/prune/cpp").exists()
+    for license_file in ("NOTICE", "DUFOMap-BSD-3-Clause.txt", "UFOMap-BSD-3-Clause.txt"):
+        assert (ROOT / "src/kernels/maps/map_core/licenses" / license_file).is_file()
+    assert 'install_pure_rust_bin_list "${ROOT}/build/prune" prune' in package
+    assert "share/licenses/lingtu-prune" in package
+    assert "build/prune/cmake_install.cmake" not in package
 
 
 def test_direct_orbbec_build_is_relocatable_between_build_and_install() -> None:

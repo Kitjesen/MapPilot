@@ -23,11 +23,11 @@ SYNC_PATHS = [
     "sim/scripts/mujoco/continuous_mapping_quality_gate.py",
     "sim/scripts/mujoco/native_dds_sensors.py",
 
-    "src/localization/ltlio/config/sim_mid360_slam.yaml",
-    "src/localization/ltlio/config/sim_mid360_slam_tight.yaml",
+    "config/system/settings/sim_mid360_slam.yaml",
+    "config/system/settings/sim_mid360_slam_tight.yaml",
 ]
-DEFAULT_SLAM_CONFIG = ROOT / "src" / "localization" / "ltlio" / "config" / "sim_mid360_slam.yaml"
-VEL_TIGHT_SLAM_CONFIG = ROOT / "src" / "localization" / "ltlio" / "config" / "sim_mid360_slam_tight.yaml"
+DEFAULT_SLAM_CONFIG = ROOT / "config" / "system" / "settings" / "sim_mid360_slam.yaml"
+VEL_TIGHT_SLAM_CONFIG = ROOT / "config" / "system" / "settings" / "sim_mid360_slam_tight.yaml"
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,7 @@
 #include "collision/body.hpp"
 #include "collision/terrain.hpp"
 #include "planning/local/scan/grid.hpp"
-#include "planning/local/scan/upstream/plan_manage/planner_fsm.h"
+#include "planning/local/scan/upstream/plan_manage/planner_manager.h"
 
 namespace {
 using namespace nav_kernel::local::scan::upstream;
@@ -44,27 +44,64 @@ struct ElevationFixture {
   bool plan(const std::vector<Eigen::Vector3d> &route,
             Eigen::Vector3d initialVelocity=Eigen::Vector3d::Zero(),
             std::optional<Eigen::Vector3d> observedPosition=std::nullopt) {
-    ScanReplanParams settings;
-    settings.navigationMode=ScanNavigationMode::REFERENCE_PATH;
-    settings.planningHorizon=8;
-    settings.noReplanThreshold=.1;
-    settings.replanThreshold=.25;
-    PlannerFsm fsm(manager,settings);
-    FsmInput input;
-    input.nowS=1;
-    FsmOdometry odometry;
-    odometry.position=observedPosition.value_or(route.front());
-    odometry.velocity=initialVelocity;
-    input.odometry=odometry;
-    input.referencePath=route;
-    if(!fsm.tick(input).targetAccepted) return false;
-    input.referencePath.reset();
-    for(int tick=0;tick<8;++tick) {
-      input.nowS+=.01;
-      const auto output=fsm.tick(input);
-      if(output.trajectory && output.state==ScanReplanState::EXEC_TRAJ) return true;
+    if (route.size() < 2U) return false;
+    std::vector<Eigen::Vector3d> waypoints;
+    constexpr double kSpacing = nav_kernel::ScanPlannerParams::kMinReferenceWaypointDistanceM;
+    for (const Eigen::Vector3d &pt : route) {
+      if (waypoints.empty()) {
+        waypoints.push_back(pt);
+        continue;
+      }
+      const Eigen::Vector3d prev = waypoints.back();
+      const double dist = (pt - prev).norm();
+      if (dist <= 1e-6) continue;
+      const int intervals = std::max(1, static_cast<int>(std::ceil(dist / kSpacing)));
+      for (int i = 1; i < intervals; ++i)
+        waypoints.push_back(prev + (pt - prev) * i / intervals);
+      waypoints.push_back(pt);
     }
-    return false;
+    if (waypoints.size() < 2U) return false;
+    const std::vector<Eigen::Vector3d> tail(waypoints.begin() + 1, waypoints.end());
+    if (!manager.planGlobalTrajWaypoints(waypoints.front(), Eigen::Vector3d::Zero(),
+                                         Eigen::Vector3d::Zero(), tail,
+                                         Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), 1.0)) {
+      return false;
+    }
+    const Eigen::Vector3d startPt = observedPosition.value_or(route.front());
+    const double duration = manager.global_data_.global_duration_;
+    const double dt = 0.01;
+    double projT = 0.0;
+    double bestDist = 1e9;
+    for (double t = 0.0; t < duration; t += dt) {
+      const double d = (manager.global_data_.getPosition(t) - startPt).norm();
+      if (d < bestDist) {
+        bestDist = d;
+        projT = t;
+      }
+    }
+    double targetT = duration;
+    double accDist = 0.0;
+    Eigen::Vector3d prev = manager.global_data_.getPosition(projT);
+    Eigen::Vector3d targetPt = route.back();
+    for (double t = projT; t < duration; t += dt) {
+      const Eigen::Vector3d p = manager.global_data_.getPosition(t);
+      accDist += (p - prev).norm();
+      if (accDist >= 8.0) {
+        targetPt = p;
+        targetT = t;
+        break;
+      }
+      prev = p;
+    }
+    const Eigen::Vector3d startVel =
+        initialVelocity.norm() < 0.1 ? Eigen::Vector3d::Zero() : initialVelocity;
+    const auto interval = std::make_pair(projT, targetT);
+    if (manager.reboundReplan(startPt, startVel, Eigen::Vector3d::Zero(),
+                              targetPt, Eigen::Vector3d::Zero(), true, false, 1.01, interval)) {
+      return true;
+    }
+    return manager.reboundReplan(startPt, startVel, Eigen::Vector3d::Zero(),
+                                 targetPt, Eigen::Vector3d::Zero(), true, true, 1.02, interval);
   }
 };
 
@@ -277,7 +314,7 @@ TEST(ScanElevation, OptimizedRouteCanCrossMissingFloorEvidence) {
   EXPECT_TRUE(crossed_gap);
 }
 
-TEST(ScanElevation, MeasuredObstacleStillBlocksTheSegmentAcrossMissingFloorEvidence) {
+TEST(ScanElevation, MeasuredObstacleBlocksOverMissingFloor) {
   FloorGapFixture fixture;
   ASSERT_EQ(fixture.grid->trajectoryOccupancy({.1,0,.35},{1,0,0},{.9,0,.35},{1,0,0},0,1),0);
   fixture.floor.occupy({.55,.05,.35});

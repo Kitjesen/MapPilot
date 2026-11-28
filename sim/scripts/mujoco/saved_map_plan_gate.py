@@ -31,6 +31,9 @@ INDUSTRIAL_PARK_SCENE_XML = (
 NAV_3D_COURSE_SCENE_XML = (
     ROOT / "sim" / "packages" / "worlds" / "nav_3d_course" / "physics" / "nav_3d_course.xml"
 )
+STAIR_SHOWCASE_SCENE_XML = (
+    ROOT / "sim" / "compat" / "engine" / "worlds" / "thunderv4_stair_showcase.xml"
+)
 CORRIDOR_DEFAULT_START = [0.0, 0.0, 0.0]
 CORRIDOR_DEFAULT_GOAL = [2.4, 0.0, 0.0]
 BUILDING_DEFAULT_START = [2.0, 3.0, 0.5]
@@ -60,9 +63,11 @@ MULTILEVEL_SCENE_PRESETS = (
     "rough_terrain_traversability",
 )
 SCENE_PRESETS = ("corridor", "building", "industrial_park", *MULTILEVEL_SCENE_PRESETS)
-SCENE_PRESETS = (*SCENE_PRESETS, "nav_3d_course")
+SCENE_PRESETS = (*SCENE_PRESETS, "nav_3d_course", "stair_showcase")
 NAV_3D_COURSE_DEFAULT_START = [2.0, 5.65, 0.465]
 NAV_3D_COURSE_DEFAULT_GOAL = [27.0, 11.0, 0.655]
+STAIR_SHOWCASE_DEFAULT_START = [-1.0, 0.0, 0.465]
+STAIR_SHOWCASE_DEFAULT_GOAL = [5.9, 0.0, 1.155]
 STAIR_SCENE_PROFILES: dict[str, dict[str, Any]] = {
     "stairs3d": {
         "label": "legacy_stairs3d_limit",
@@ -351,6 +356,9 @@ def generate_scene_xml(
     if scene_preset == "nav_3d_course":
         shutil.copyfile(NAV_3D_COURSE_SCENE_XML, path)
         return
+    if scene_preset == "stair_showcase":
+        shutil.copyfile(STAIR_SHOWCASE_SCENE_XML, path)
+        return
     if scene_preset in MULTILEVEL_SCENE_PRESETS:
         path.write_text(_stairs3d_scene_xml(scene_preset), encoding="utf-8")
         return
@@ -638,6 +646,135 @@ def _multifloor_run_length(profile: dict[str, Any]) -> float:
     steps = int(round(float(profile["level_height_m"]) / float(profile["rise_m"])))
     _, landing_length = _multifloor_mid_landing(profile)
     return steps * float(profile["tread_m"]) + landing_length
+
+
+def _multifloor_stair_annotations(
+    scene_preset: str = "multifloor_stack_3",
+    *,
+    content_epoch: int,
+) -> list[dict[str, Any]]:
+    """Describe the physical stair flights in the saved-map POI format."""
+
+    if scene_preset != "multifloor_stack_3":
+        return []
+    profile = stair_scene_profile(scene_preset)
+    levels = int(profile["levels"])
+    level_height = float(profile["level_height_m"])
+    tread = float(profile["tread_m"])
+    rise = float(profile["rise_m"])
+    steps = int(round(level_height / rise))
+    run_length = _multifloor_run_length(profile)
+    after_steps, landing_length = _multifloor_mid_landing(profile)
+    floor_x = 3.90
+    floor_y_step = MULTIFLOOR_FLOOR_Y_STEP_M
+    floor_half_y = 1.75
+    stair_start_x = floor_x - 2.15
+    stair_half_width = float(profile["stair_width_m"]) / 2.0
+    # Match the physical landing half extent used by the MuJoCo scene.
+    landing_half_x = 0.72
+    landing_length = 2.0 * landing_half_x
+    annotations: list[dict[str, Any]] = []
+    for level in range(levels - 1):
+        base_z = level * level_height
+        lower_floor_y = level * floor_y_step
+        upper_floor_y = (level + 1) * floor_y_step
+        y = max(lower_floor_y, upper_floor_y) + floor_half_y + stair_half_width + 0.04
+        direction = 1.0 if level % 2 == 0 else -1.0
+        run_start_x = stair_start_x if direction > 0.0 else stair_start_x + run_length
+        run_end_x = run_start_x + direction * run_length
+        origin_x = run_start_x
+        surfaces = [{
+            "s_min": -landing_length,
+            "s_max": 0.0,
+            "lateral_min": -stair_half_width,
+            "lateral_max": stair_half_width,
+            "surface_z": base_z,
+            "observed_points": 1,
+        }]
+        for index in range(steps):
+            start = _multifloor_step_progress(profile, index, center=False)
+            surfaces.append({
+                "s_min": start,
+                "s_max": start + tread,
+                "lateral_min": -stair_half_width,
+                "lateral_max": stair_half_width,
+                "surface_z": base_z + (index + 1) * rise,
+                "observed_points": 1,
+            })
+            if after_steps and index + 1 == after_steps:
+                surfaces.append({
+                    "s_min": after_steps * tread,
+                    "s_max": after_steps * tread + landing_length,
+                    "lateral_min": -stair_half_width,
+                    "lateral_max": stair_half_width,
+                    "surface_z": base_z + after_steps * rise,
+                    "observed_points": 1,
+                })
+        surfaces.append({
+            "s_min": run_length,
+            "s_max": run_length + landing_length,
+            "lateral_min": -stair_half_width,
+            "lateral_max": stair_half_width,
+            "surface_z": base_z + level_height,
+            "observed_points": 1,
+        })
+        entry_x = run_start_x - direction * landing_length
+        exit_x = run_end_x + direction * landing_length
+        min_x = min(entry_x, exit_x)
+        max_x = max(entry_x, exit_x)
+        annotations.append({
+            "id": f"multifloor_l{level + 1}",
+            "name": f"Multifloor stair {level + 1}",
+            "frame_id": "map",
+            "content_epoch": int(content_epoch),
+            "bounds": {
+                "min": {"x": min_x, "y": y - stair_half_width, "z": base_z - 0.01},
+                "max": {"x": max_x, "y": y + stair_half_width, "z": base_z + level_height + 0.01},
+            },
+            "lower": {"x": run_start_x - direction * landing_half_x, "y": y, "z": base_z},
+            "upper": {"x": run_end_x + direction * landing_half_x, "y": y, "z": base_z + level_height},
+            "geometry": {
+                "recognized": True,
+                "reason": "mujoco_fixture",
+                "origin": {"x": origin_x, "y": y, "z": base_z},
+                "lower": {"x": run_start_x - direction * landing_half_x, "y": y, "z": base_z},
+                "upper": {"x": run_end_x + direction * landing_half_x, "y": y, "z": base_z + level_height},
+                "axis_x": direction,
+                "axis_y": 0.0,
+                "width_m": 2.0 * stair_half_width,
+                "mean_rise_m": rise,
+                "mean_run_m": tread,
+                "surfaces": surfaces,
+            },
+        })
+    return annotations
+
+
+def _write_multifloor_stair_annotations(
+    map_dir: Path,
+    scene_preset: str,
+    content_epoch: int,
+) -> int:
+    """Write fixture stair records without changing mapd or nav behavior."""
+
+    annotations = _multifloor_stair_annotations(scene_preset, content_epoch=content_epoch)
+    if not annotations:
+        return 0
+    path = map_dir / "pois.tsv"
+    existing = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    kept = [line for line in existing if not line.startswith("stair:multifloor_l")]
+    for annotation in annotations:
+        tags = {
+            "schema_version": "lingtu.stair.v1",
+            "type": "stairs",
+            "stair": annotation,
+        }
+        kept.append(
+            f"stair:{annotation['id']}\tmap\t0\t0\t0\t0\t0\t"
+            f"{json.dumps(tags, separators=(',', ':'), ensure_ascii=False)}"
+        )
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return len(annotations)
 
 
 def _multifloor_stack_geoms(scene_preset: str = "multifloor_stack_3") -> list[dict[str, Any]]:
@@ -1320,6 +1457,56 @@ def generate_nav_3d_course_points(*, spacing: float, hits_per_cell: int = 4) -> 
         else:
             _sample_cylinder_surfaces(points, pos=geom["pos"], size=geom["size"], spacing=spacing,
                                       offsets=offsets)
+    return points
+
+
+def _stair_showcase_map_geoms() -> list[dict[str, Any]]:
+    root = ET.parse(STAIR_SHOWCASE_SCENE_XML).getroot()
+    geoms: list[dict[str, Any]] = []
+    for geom in root.findall("./worldbody/geom"):
+        if geom.attrib.get("contype", "1").strip() == "0":
+            continue
+        geom_type = geom.attrib.get("type", "box").strip().lower()
+        if geom_type != "box":
+            continue
+        pos = _parse_vec(geom.attrib.get("pos"), 3)
+        size = _parse_vec(geom.attrib.get("size"), 3)
+        if not pos or not size:
+            continue
+        euler = _parse_vec(geom.attrib.get("euler"), 3)
+        geoms.append({
+            "name": geom.attrib.get("name", ""),
+            "type": geom_type,
+            "pos": pos,
+            "size": size,
+            "yaw": float(euler[2]) if euler else 0.0,
+        })
+    return geoms
+
+
+def generate_stair_showcase_points(
+    *, spacing: float, hits_per_cell: int = 4
+) -> list[tuple[float, float, float]]:
+    points: list[tuple[float, float, float]] = []
+    offsets = _hit_offsets(spacing, max(1, int(hits_per_cell)))
+    # Sample the z=0 plane explicitly across the showcase footprint.
+    _sample_box_top(
+        points,
+        pos=[2.35, 0.0, 0.0],
+        size=[4.85, 3.0, 0.0],
+        spacing=spacing,
+        offsets=offsets,
+    )
+    for geom in _stair_showcase_map_geoms():
+        # Sample exact tread/landing top faces; _sample_box_surfaces's _frange on Z
+        # can overshoot step heights by up to 0.5*spacing.
+        _sample_box_top(
+            points,
+            pos=geom["pos"],
+            size=geom["size"],
+            spacing=spacing,
+            offsets=offsets,
+        )
     return points
 
 
@@ -2116,6 +2303,13 @@ def planner_constraint_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["max_step_height"] = 0.25
         overrides["max_slope"] = 0.65
         overrides["lowest_traversable_only"] = False
+    elif getattr(args, "scene_preset", "") == "stair_showcase":
+        overrides["ground_support"] = True
+        overrides["support_height_m"] = 0.43
+        overrides["support_height_tolerance_m"] = 0.10
+        overrides["max_step_height"] = 0.25
+        overrides["max_slope"] = 0.65
+        overrides["lowest_traversable_only"] = False
     return overrides
 
 
@@ -2163,6 +2357,11 @@ def effective_start_goal(args: argparse.Namespace) -> tuple[list[float], list[fl
             start = list(NAV_3D_COURSE_DEFAULT_START)
         if _same_triplet(goal, CORRIDOR_DEFAULT_GOAL):
             goal = list(NAV_3D_COURSE_DEFAULT_GOAL)
+    elif scene_preset == "stair_showcase":
+        if _same_triplet(start, CORRIDOR_DEFAULT_START):
+            start = list(STAIR_SHOWCASE_DEFAULT_START)
+        if _same_triplet(goal, CORRIDOR_DEFAULT_GOAL):
+            goal = list(STAIR_SHOWCASE_DEFAULT_GOAL)
     elif scene_preset in MULTILEVEL_SCENE_PRESETS:
         if _same_triplet(start, CORRIDOR_DEFAULT_START):
             start = stair_scene_default_start_goal(scene_preset)[0]
@@ -2235,6 +2434,11 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             spacing=args.spacing,
             hits_per_cell=args.hits_per_cell,
         )
+    elif scene_preset == "stair_showcase":
+        points = generate_stair_showcase_points(
+            spacing=args.spacing,
+            hits_per_cell=args.hits_per_cell,
+        )
     elif scene_preset in MULTILEVEL_SCENE_PRESETS:
         points = generate_stairs3d_points(
             spacing=args.spacing,
@@ -2259,6 +2463,13 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         lidar_map_source=lidar_map_source,
     )
     build["ok"] = build.get("success") is True
+    stair_annotation_count = 0
+    if build["ok"] and scene_preset == "multifloor_stack_3":
+        epoch_path = map_dir / ".content_epoch"
+        if epoch_path.exists():
+            stair_annotation_count = _write_multifloor_stair_annotations(
+                map_dir, scene_preset, int(epoch_path.read_text(encoding="utf-8").strip())
+            )
     artifact_gate = _validate_map_native(map_dir.parent, map_dir.name)
 
     plan: dict[str, Any] = {"skipped": bool(args.skip_plan)}
@@ -2294,6 +2505,10 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         "scene_profile": stair_scene_profile(scene_preset) if scene_preset in MULTILEVEL_SCENE_PRESETS else None,
         "scan": scan_report,
         "build": build,
+        "stair_annotations": {
+            "count": stair_annotation_count,
+            "path": str(map_dir / "pois.tsv") if stair_annotation_count else None,
+        },
         "artifact_gate": artifact_gate,
         "plan": plan,
         "scene_acceptance": acceptance,

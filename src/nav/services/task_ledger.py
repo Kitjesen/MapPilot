@@ -1209,7 +1209,7 @@ class NavigationTaskLedger:
             SELECT request_id, native_request_id, kind, payload_json, state,
                    accepted, reason, endpoint_boot_id, native_ack_json, created_at, updated_at
             FROM navigation_task_attempts
-            WHERE task_id = ? ORDER BY created_at, request_id
+            WHERE task_id = ? ORDER BY created_at, rowid
             """,
             (task_id,),
         ).fetchall()

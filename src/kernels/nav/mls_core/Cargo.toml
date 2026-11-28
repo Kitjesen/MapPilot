@@ -4,9 +4,18 @@ version = "0.1.0"
 edition = "2021"
 description = "LingTu multi-level surface and sparse graph core"
 license = "Apache-2.0"
+autobins = false
 
 [lib]
 crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "octoplanner3d_headless"
+path = "src/bin/headless.rs"
+
+[[bin]]
+name = "octoplanner3d_verify_path"
+path = "src/bin/verify_path.rs"
 
 [features]
 default = []

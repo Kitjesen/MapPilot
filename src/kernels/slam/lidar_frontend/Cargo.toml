@@ -1,0 +1,12 @@
+[package]
+name = "lingtu_slam_core"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu zero-dependency Rust LiDAR SLAM & ICP front-end compute kernel"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_slam_core"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]

@@ -124,9 +124,7 @@ def test_cpp_protocol_consumers_compile_with_preserved_values() -> None:
     source = "\n".join(
         f'#include "message/protocol/{domain}.hpp"'
         for domain in ("navigation", "operator_motion", "inspection", "exploration", "geofence", "posture", "external")
-    )
-    source += '\n#include "nav/cpp/endpoint/nav/status/navigation_state.hpp"'
-    source += '\n#include "nav/inspection/inspection.hpp"\n'
+    ) + "\n"
     cpp_names = {
         "NavigationControlMode": "NavigationControlState",
         "NavigationLifecycle": "NavigationLifecycleState",

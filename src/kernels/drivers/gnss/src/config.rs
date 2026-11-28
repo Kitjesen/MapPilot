@@ -1,0 +1,322 @@
+//! CLI flag and environment variable parsing for `lingtu_gnss_dds`.
+
+use lingtu_zenoh_bus::generated::topics;
+
+use crate::state::Origin;
+
+pub const USAGE: &str = "\
+usage: lingtu_gnss_dds [--device DEV] [--baud N]
+                       [--domain-id N] [--frame-id FRAME]
+                       [--fix-topic TOPIC] [--status-topic TOPIC]
+                       [--publish-odom 0|1 --origin-lat LAT --origin-lon LON]";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub device: String,
+    pub baud: i32,
+    pub timeout_ms: i32,
+    pub domain_id: i32,
+    pub frame_id: String,
+    pub map_frame_id: String,
+    pub status_file: String,
+    pub fix_topic: String,
+    pub status_topic: String,
+    pub odom_topic: String,
+    pub origin: Option<Origin>,
+    pub publish_odom: bool,
+    pub max_samples: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device: "/dev/wtrtk980".to_owned(),
+            baud: 115_200,
+            timeout_ms: 1000,
+            domain_id: 0,
+            frame_id: "gnss_antenna".to_owned(),
+            map_frame_id: "map".to_owned(),
+            status_file: "/dev/shm/lingtu/gnss_status.json".to_owned(),
+            fix_topic: topics::GNSS_FIX.wire_key.to_owned(),
+            status_topic: topics::GNSS_STATUS.wire_key.to_owned(),
+            odom_topic: topics::GNSS_ODOM.wire_key.to_owned(),
+            origin: None,
+            publish_odom: false,
+            max_samples: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CliOutcome {
+    Run(Config),
+    Help,
+}
+
+pub fn parse_bool(value: &str) -> bool {
+    matches!(value, "1" | "true" | "TRUE" | "yes" | "on")
+}
+
+fn env_non_empty(get_env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    get_env(name).filter(|v| !v.is_empty())
+}
+
+fn env_i32(get_env: &impl Fn(&str) -> Option<String>, name: &str, fallback: i32) -> Result<i32, String> {
+    match env_non_empty(get_env, name) {
+        Some(raw) => raw
+            .parse::<i32>()
+            .map_err(|_| format!("invalid integer for {name}: {raw}")),
+        None => Ok(fallback),
+    }
+}
+
+fn env_f64(get_env: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Option<f64>, String> {
+    match env_non_empty(get_env, name) {
+        Some(raw) => raw
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| format!("invalid float for {name}: {raw}")),
+        None => Ok(None),
+    }
+}
+
+pub fn parse_args<I, S>(args: I) -> Result<CliOutcome, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_args_with_env(args, |name| std::env::var(name).ok())
+}
+
+pub fn parse_args_with_env<I, S, F>(args: I, get_env: F) -> Result<CliOutcome, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: Fn(&str) -> Option<String>,
+{
+    let mut cfg = Config::default();
+
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_DEVICE") {
+        cfg.device = v;
+    }
+    cfg.baud = env_i32(&get_env, "LINGTU_GNSS_BAUD", cfg.baud)?;
+    cfg.timeout_ms = env_i32(&get_env, "LINGTU_GNSS_TIMEOUT_MS", cfg.timeout_ms)?;
+    cfg.domain_id = env_i32(&get_env, "LINGTU_DDS_DOMAIN_ID", cfg.domain_id)?;
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_FRAME_ID") {
+        cfg.frame_id = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_MAP_FRAME_ID") {
+        cfg.map_frame_id = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_STATUS_FILE") {
+        cfg.status_file = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_FIX_TOPIC") {
+        cfg.fix_topic = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_STATUS_TOPIC") {
+        cfg.status_topic = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_ODOM_TOPIC") {
+        cfg.odom_topic = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_PUBLISH_ODOM") {
+        cfg.publish_odom = parse_bool(&v);
+    }
+    if let (Some(lat), Some(lon)) = (
+        env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LAT")?,
+        env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LON")?,
+    ) {
+        let alt = env_f64(&get_env, "LINGTU_GNSS_ORIGIN_ALT")?.unwrap_or(0.0);
+        cfg.origin = Some(Origin {
+            latitude_deg: lat,
+            longitude_deg: lon,
+            altitude_m: alt,
+        });
+    }
+
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let mut i = 0;
+    while i < items.len() {
+        let arg = items[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            if *idx + 1 >= items.len() {
+                return Err(format!("missing value for {flag}"));
+            }
+            *idx += 1;
+            Ok(items[*idx].clone())
+        };
+        match arg {
+            "--device" => cfg.device = next(&mut i, arg)?,
+            "--baud" => {
+                let raw = next(&mut i, arg)?;
+                cfg.baud = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid value for --baud: {raw}"))?;
+            }
+            "--timeout-ms" => {
+                let raw = next(&mut i, arg)?;
+                cfg.timeout_ms = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid value for --timeout-ms: {raw}"))?;
+            }
+            "--domain-id" | "--domain" => {
+                let raw = next(&mut i, arg)?;
+                cfg.domain_id = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid value for {arg}: {raw}"))?;
+            }
+            "--frame-id" => cfg.frame_id = next(&mut i, arg)?,
+            "--map-frame-id" => cfg.map_frame_id = next(&mut i, arg)?,
+            "--status-file" => cfg.status_file = next(&mut i, arg)?,
+            "--fix-topic" => cfg.fix_topic = next(&mut i, arg)?,
+            "--status-topic" => cfg.status_topic = next(&mut i, arg)?,
+            "--odom-topic" => cfg.odom_topic = next(&mut i, arg)?,
+            "--origin-lat" => {
+                let raw = next(&mut i, arg)?;
+                let val = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid value for --origin-lat: {raw}"))?;
+                cfg.origin.get_or_insert_with(Origin::default).latitude_deg = val;
+            }
+            "--origin-lon" => {
+                let raw = next(&mut i, arg)?;
+                let val = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid value for --origin-lon: {raw}"))?;
+                cfg.origin.get_or_insert_with(Origin::default).longitude_deg = val;
+            }
+            "--origin-alt" => {
+                let raw = next(&mut i, arg)?;
+                let val = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid value for --origin-alt: {raw}"))?;
+                cfg.origin.get_or_insert_with(Origin::default).altitude_m = val;
+            }
+            "--publish-odom" => {
+                let raw = next(&mut i, arg)?;
+                cfg.publish_odom = parse_bool(&raw);
+            }
+            "--max-samples" => {
+                let raw = next(&mut i, arg)?;
+                cfg.max_samples = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid value for --max-samples: {raw}"))?;
+            }
+            "--help" | "-h" => return Ok(CliOutcome::Help),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if cfg.publish_odom && cfg.origin.is_none() {
+        return Err("GNSS odometry requires --origin-lat and --origin-lon".to_owned());
+    }
+    Ok(CliOutcome::Run(cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    // Verifies all flags used by run_gnss_dds.sh parse into Config.
+    #[test]
+    fn parse_cli_flags() {
+        let env: HashMap<&str, &str> = HashMap::new();
+        let outcome = parse_args_with_env(
+            [
+                "--device",
+                "/dev/ttyUSB0",
+                "--baud",
+                "230400",
+                "--timeout-ms",
+                "750",
+                "--domain-id",
+                "7",
+                "--frame-id",
+                "gps_link",
+                "--map-frame-id",
+                "world",
+                "--status-file",
+                "/tmp/gnss.json",
+                "--fix-topic",
+                "rt/custom/fix",
+                "--status-topic",
+                "rt/custom/status",
+                "--odom-topic",
+                "rt/custom/odom",
+                "--publish-odom",
+                "1",
+                "--origin-lat",
+                "31.23",
+                "--origin-lon",
+                "121.47",
+                "--origin-alt",
+                "12.5",
+                "--max-samples",
+                "42",
+            ],
+            |k| env.get(k).map(|v| (*v).to_owned()),
+        )
+        .unwrap();
+
+        let CliOutcome::Run(cfg) = outcome else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.device, "/dev/ttyUSB0");
+        assert_eq!(cfg.baud, 230_400);
+        assert_eq!(cfg.timeout_ms, 750);
+        assert_eq!(cfg.domain_id, 7);
+        assert_eq!(cfg.frame_id, "gps_link");
+        assert_eq!(cfg.map_frame_id, "world");
+        assert_eq!(cfg.status_file, "/tmp/gnss.json");
+        assert_eq!(cfg.fix_topic, "rt/custom/fix");
+        assert_eq!(cfg.status_topic, "rt/custom/status");
+        assert_eq!(cfg.odom_topic, "rt/custom/odom");
+        assert!(cfg.publish_odom);
+        assert_eq!(
+            cfg.origin,
+            Some(Origin {
+                latitude_deg: 31.23,
+                longitude_deg: 121.47,
+                altitude_m: 12.5,
+            })
+        );
+        assert_eq!(cfg.max_samples, 42);
+    }
+
+    // Verifies env fallback, --domain alias, --help outcome, and validation errors.
+    #[test]
+    fn parse_env_and_help() {
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("LINGTU_GNSS_DEVICE", "/dev/ttyACM0"),
+            ("LINGTU_DDS_DOMAIN_ID", "3"),
+            ("LINGTU_GNSS_ORIGIN_LAT", "48.1"),
+            ("LINGTU_GNSS_ORIGIN_LON", "11.5"),
+            ("LINGTU_GNSS_PUBLISH_ODOM", "true"),
+        ]);
+        let CliOutcome::Run(cfg) =
+            parse_args_with_env(["--domain", "9"], |k| env.get(k).map(|v| (*v).to_owned()))
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.device, "/dev/ttyACM0");
+        assert_eq!(cfg.domain_id, 9);
+        assert!(cfg.publish_odom);
+        assert_eq!(cfg.origin.unwrap().altitude_m, 0.0);
+
+        let help = parse_args_with_env(["--help"], |_| None).unwrap();
+        assert_eq!(help, CliOutcome::Help);
+
+        let missing_origin = parse_args_with_env(["--publish-odom", "1"], |_| None);
+        assert!(missing_origin.unwrap_err().contains("--origin-lat"));
+
+        let unknown = parse_args_with_env(["--bogus"], |_| None);
+        assert!(unknown.unwrap_err().contains("unknown argument"));
+
+        let missing_val = parse_args_with_env(["--baud"], |_| None);
+        assert!(missing_val.unwrap_err().contains("missing value"));
+    }
+}

@@ -41,8 +41,8 @@
     <geom name="door_left" type="box" pos="16.0 9.00 1.15" size="0.10 1.00 1.15" material="door" conaffinity="1"/>
     <geom name="door_right" type="box" pos="16.0 13.50 1.15" size="0.10 0.50 1.15" material="door" conaffinity="1"/>
     <geom name="door_header" type="box" pos="16.0 11.0 2.40" size="0.10 2.60 0.12" material="door" conaffinity="1"/>
-    <geom name="raised_landing" type="box" pos="22.5 11.0 0.095" size="5.0 4.0 0.095" material="landing" conaffinity="1"/>
-    <geom name="ramp" type="box" pos="17.5 11.0 0.09" euler="0 0.05 0" size="1.8 3.0 0.10" material="ramp" conaffinity="1" condim="3"/>
+    <geom name="raised_landing" type="box" pos="23.4 11.0 0.095" size="4.1 4.0 0.095" material="landing" conaffinity="1"/>
+    <geom name="ramp" type="box" pos="17.5 11.0 -0.00486" euler="0 -0.05280 0" size="1.8 3.0 0.10" material="ramp" conaffinity="1" condim="3"/>
 
     <!-- Static obstacles requiring a global detour and a local corner check. -->
     <geom name="box_blue" type="box" pos="6.0 3.0 0.45" size="0.55 0.55 0.45" material="box_blue" conaffinity="1" condim="3"/>

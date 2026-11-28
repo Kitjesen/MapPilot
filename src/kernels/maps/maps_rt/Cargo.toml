@@ -1,0 +1,28 @@
+[package]
+name = "lingtu_maps_rt"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Zenoh maps runtime daemon (mapd) and activation CLI (lingtu-mapctl)"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_maps_rt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lingtu-mapctl"
+path = "src/bin/lingtu_mapctl.rs"
+
+[[bin]]
+name = "mapd"
+path = "src/bin/mapd.rs"
+
+[dependencies]
+lingtu_map_core_rs = { path = "../map_core" }
+lingtu_map_opt_core = { path = "../../slam/map_opt_core" }
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,39 +1,58 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-NAV = ROOT / "src/nav/cpp/endpoint/nav"
+NAV_RT = ROOT / "src/kernels/nav/nav_rt/src"
+NAVD_BIN = NAV_RT / "bin/navd.rs"
+NAVD_LIB = NAV_RT / "navd.rs"
+CONTROL_SETTINGS = ROOT / "config/system/settings/control.yaml"
 
 
 def test_performance_metrics_do_not_own_motion() -> None:
-    bootstrap = (NAV / "main.cpp").read_text(encoding="utf-8")
-    loop = (NAV / "app/loop.cpp").read_text(encoding="utf-8")
-    assert "control_loop_guard" not in bootstrap + loop
-    assert "loop_health.observe" in loop
-    assert "inputs.evaluateGate" in loop
-    assert "motion_stop.resumeAutonomy(request)" in loop
-    assert "motion_stop.resumeTeleop(request)" in loop
+    navd_bin = NAVD_BIN.read_text(encoding="utf-8")
+    navd_lib = NAVD_LIB.read_text(encoding="utf-8")
+    compute_control = navd_bin.split("fn compute_control(", 1)[1].split("fn build_nav_state(", 1)[0]
+
+    assert "control_loop_guard" not in navd_bin + navd_lib
+    assert "rt.loop_overrun_history.push_back(overrun_ms)" in navd_bin
+    assert "loop_overrun_history" not in compute_control
+    assert "self.operator.evaluate(now_s)" in compute_control
+    assert "self.scene.evaluate_safety(" in compute_control
+    assert "enums::NavigationCommandKind::RESUME_AUTONOMY =>" in navd_bin
 
 
 def test_driver_status_does_not_interrupt_navigation() -> None:
-    loop = (NAV / "app/loop.cpp").read_text(encoding="utf-8")
-    assert "driver_authority_previous" not in loop
-    assert "GoalReplanRuntimeInterruption::kDriverAuthorityLost" not in loop
+    navd_bin = NAVD_BIN.read_text(encoding="utf-8")
+    navd_lib = NAVD_LIB.read_text(encoding="utf-8")
+    driver_drain = navd_bin.split("while let Ok(Some((ds, _))) = driver_sub.take()", 1)[1].split(
+        "while let Ok(Some((ms, _))) = maps_state_sub.take()", 1
+    )[0]
+
+    assert "driver_authority_previous" not in navd_bin + navd_lib
+    assert "DriverAuthorityLost" not in navd_bin + navd_lib
+    assert "rt.driver_zero_output = ds.zero_output;" in driver_drain
+    assert "cancel_active_goal" not in driver_drain
+    assert "fail_active_goal" not in driver_drain
 
 
 def test_resume_does_not_latch_temporary_input_gaps() -> None:
-    loop = (NAV / "app/loop.cpp").read_text(encoding="utf-8")
-    resume = loop.split("auto handle_resume_motion =", 1)[1].split("auto handle_teleop =", 1)[0]
-    assert "evaluate_input_gate" not in resume
-    assert "hold(" not in resume
+    navd_bin = NAVD_BIN.read_text(encoding="utf-8")
+    resume = navd_bin.split("enums::NavigationCommandKind::RESUME_AUTONOMY =>", 1)[1].split(
+        "enums::NavigationCommandKind::PREWARM_MAP =>", 1
+    )[0]
+
+    assert "if self.estop" in resume
     assert '"estop_latched"' in resume
-    assert "deferred_control_ack && stop_result->accepted" not in loop
+    assert "odom_fresh" not in resume
+    assert "last_odom_at_s" not in resume
+    assert "deferred_control_ack" not in navd_bin
 
 
 def test_idle_does_not_refresh_zero_from_navigation() -> None:
-    loop = (NAV / "app/loop.cpp").read_text(encoding="utf-8")
-    runtime_tail = loop.split("const double publish_now = nowSeconds();", 1)[1].split(
-        "flush_inspection_events();", 1
-    )[0]
-    assert "motion_stop.keepZeroFresh()" not in runtime_tail
-    assert "idle_zero_publish_failed" not in runtime_tail
-    assert "driver watchdog" in loop
+    navd_bin = NAVD_BIN.read_text(encoding="utf-8")
+    navd_lib = NAVD_LIB.read_text(encoding="utf-8")
+    control_settings = CONTROL_SETTINGS.read_text(encoding="utf-8")
+
+    assert "keep_zero_fresh" not in navd_bin + navd_lib
+    assert "keepZeroFresh" not in navd_bin + navd_lib
+    assert "idle_zero_publish_failed" not in navd_bin + navd_lib
+    assert "200 ms command watchdog" in control_settings

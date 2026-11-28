@@ -18,6 +18,10 @@
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
 #include "planning/local/scan/upstream/plan_manage/plan_container.hpp"
 
+extern "C" {
+struct LtScanOptWorkspaceHandle;
+}
+
 namespace nav_kernel::local::scan::upstream {
 
 struct ReboundPlanDebug : OptimizationDebug {
@@ -44,8 +48,12 @@ struct ReboundPlanDebug : OptimizationDebug {
 
 class SCANPlannerManager {
  public:
-  SCANPlannerManager() = default;
-  ~SCANPlannerManager() = default;
+  SCANPlannerManager();
+  ~SCANPlannerManager();
+  SCANPlannerManager(const SCANPlannerManager &) = delete;
+  SCANPlannerManager &operator=(const SCANPlannerManager &) = delete;
+  SCANPlannerManager(SCANPlannerManager &&other) noexcept;
+  SCANPlannerManager &operator=(SCANPlannerManager &&other) noexcept;
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
@@ -93,6 +101,8 @@ class SCANPlannerManager {
 
  private:
   BsplineOptimizer::Ptr bspline_optimizer_rebound_;
+  BsplineOptimizerParams optimizer_params_{};
+  LtScanOptWorkspaceHandle *retime_workspace_{nullptr};
   std::function<double()> timeSource_;
   int continuous_failures_count_{0};
   ReboundPlanDebug rebound_debug_;

@@ -12,7 +12,6 @@
       "binaryDir": "${sourceDir}/../../../build/nav-cpp/${presetName}",
       "cacheVariables": {
         "LINGTU_NAV_CPP_BUILD_BENCHMARKS": "OFF",
-        "LINGTU_NAV_CPP_BUILD_ENDPOINT": "OFF",
         "LINGTU_NAV_CPP_BUILD_TESTS": "ON"
       }
     },
@@ -23,19 +22,6 @@
       "inherits": "nav-portable-base",
       "generator": "Visual Studio 17 2022",
       "architecture": "x64"
-    },
-    {
-      "name": "windows-x64-nav-endpoint",
-      "displayName": "Windows x64 native navigation endpoint",
-      "description": "Build navd and DDS endpoint tests with an official CycloneDDS SDK prefix.",
-      "inherits": "windows-x64-nav-portable",
-      "cacheVariables": {
-        "CMAKE_PREFIX_PATH": "$env{LINGTU_CYCLONEDDS_PREFIX};$env{LINGTU_OCTOMAP_PREFIX}",
-        "LINGTU_NAV_CPP_BUILD_ENDPOINT": "ON"
-      },
-      "environment": {
-        "PATH": "$env{LINGTU_CYCLONEDDS_PREFIX}/bin;$penv{PATH}"
-      }
     },
     {
       "name": "linux-x64-nav-portable",
@@ -65,11 +51,6 @@
       "configuration": "Release"
     },
     {
-      "name": "windows-x64-nav-endpoint",
-      "configurePreset": "windows-x64-nav-endpoint",
-      "configuration": "Release"
-    },
-    {
       "name": "linux-x64-nav-portable",
       "configurePreset": "linux-x64-nav-portable",
       "configuration": "Release"
@@ -84,14 +65,6 @@
     {
       "name": "windows-x64-nav-portable",
       "configurePreset": "windows-x64-nav-portable",
-      "configuration": "Release",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "windows-x64-nav-endpoint",
-      "configurePreset": "windows-x64-nav-endpoint",
       "configuration": "Release",
       "output": {
         "outputOnFailure": true

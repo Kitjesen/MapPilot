@@ -1136,27 +1136,7 @@ def test_sim_mujoco_process_catalog_declares_exact_native_platform_paths() -> No
         del argv[domain_index : domain_index + 2]
     assert windows_slam_without_domain[1:] == linux_slam_without_domain[1:]
     assert windows_slam["readiness"] == processes["slam_runtime"]["platforms"]["linux"]["readiness"]
-    assert {Path(item["path"]).name for item in windows_slam["dependencies"]} == {
-        "boost_filesystem-vc143-mt-x64-1_91.dll",
-        "boost_iostreams-vc143-mt-x64-1_91.dll",
-        "bz2.dll",
-        "ddsc.dll",
-        "liblzma.dll",
-        "libpng16.dll",
-        "lz4.dll",
-        "pcl_common.dll",
-        "pcl_filters.dll",
-        "pcl_io.dll",
-        "pcl_io_ply.dll",
-        "pcl_kdtree.dll",
-        "pcl_octree.dll",
-        "pcl_registration.dll",
-        "pcl_sample_consensus.dll",
-        "pcl_search.dll",
-        "yaml-cpp.dll",
-        "z.dll",
-        "zstd.dll",
-    }
+    assert "dependencies" not in windows_slam
     for name in (
         "lidar_publisher",
         "imu_publisher",
@@ -1165,7 +1145,7 @@ def test_sim_mujoco_process_catalog_declares_exact_native_platform_paths() -> No
     ):
         windows = processes[name]["platforms"]["windows"]
         assert windows["artifact"]["path"].startswith("build/windows-native-dds-adapter/Release/")
-        assert windows["dependencies"] == [{"path": ("build/windows-native-dds-adapter/Release/ddsc.dll")}]
+        assert "dependencies" not in windows
     for stream in ("lidar", "imu", "camera"):
         process = processes[f"{stream}_publisher"]
         assert process["provides"] == [stream]
@@ -1179,28 +1159,25 @@ def test_sim_mujoco_process_catalog_declares_exact_native_platform_paths() -> No
     canonical_native_paths = {
         "map_runtime": (
             "build/maps-windows/Release/mapd.exe",
-            (
-                "build/maps-windows/Release/ddsc.dll",
-                "build/map_optimization/Release/lt_pgo.exe",
-            ),
+            ("build/map_optimization/Release/lt_pgo.exe",),
         ),
         "traversability_runtime": (
             "build/nav-cpp/windows-x64-nav-endpoint/Release/lingtu_traversability_dds.exe",
-            ("build/nav-cpp/windows-x64-nav-endpoint/Release/ddsc.dll",),
+            (),
         ),
         "nav_runtime": (
             "build/nav-cpp/windows-x64-nav-endpoint/Release/navd.exe",
-            ("build/nav-cpp/windows-x64-nav-endpoint/Release/ddsc.dll",),
+            (),
         ),
         "explore_runtime": (
             "build/nav-cpp/windows-x64-nav-endpoint/Release/lingtu_explore_dds.exe",
-            ("build/nav-cpp/windows-x64-nav-endpoint/Release/ddsc.dll",),
+            (),
         ),
     }
     for name, (artifact_path, dependency_paths) in canonical_native_paths.items():
         windows = processes[name]["platforms"]["windows"]
         assert windows["artifact"]["path"] == artifact_path
-        assert tuple(item["path"] for item in windows["dependencies"]) == (dependency_paths)
+        assert tuple(item["path"] for item in windows.get("dependencies", ())) == (dependency_paths)
 
     windows_host = processes["host_runtime"]["platforms"]["windows"]
     nav_client_path = "build/nav-cpp/windows-x64-nav-endpoint/Release/lingtu_nav_client.dll"
@@ -1209,7 +1186,6 @@ def test_sim_mujoco_process_catalog_declares_exact_native_platform_paths() -> No
     assert windows_host["env"]["LINGTU_SLAM_CONTROL"] == slam_control_path
     assert windows_host["dependencies"] == [
         {"path": nav_client_path},
-        {"path": ("build/nav-cpp/windows-x64-nav-endpoint/Release/ddsc.dll")},
         {"path": slam_control_path},
     ]
     for name in (
@@ -1406,8 +1382,7 @@ def test_sim_mujoco_every_product_compiles_for_windows_with_complete_pe_chain_an
     assert plan.native_process_environment["LINGTU_SLAM_CONFIG"].replace("\\", "/") == (
         "config/system/settings/sim_mid360_slam.yaml"
     )
-    assert len(slam.dependencies) == 19
-    assert all(item.path.endswith(".dll") for item in slam.dependencies)
+    assert slam.dependencies == ()
 
 
 @pytest.mark.parametrize("process_platform", ("windows", "linux"))
@@ -1696,8 +1671,9 @@ def test_sim_mujoco_windows_slam_selected_artifact_paths_are_required(
     assert unchanged == baseline
 
     windows_slam = baseline.process("slam").command
-    selected_dependency = tmp_path / windows_slam.dependencies[0].path
-    selected_dependency.write_bytes(b"changed-selected-windows-slam-dependency")
+    assert windows_slam.dependencies == ()
+    selected_dependency = tmp_path / baseline.process("maps").command.dependencies[0].path
+    selected_dependency.write_bytes(b"changed-selected-windows-maps-dependency")
     changed = compile_run_plan(
         resolved.product,
         resolved.env,
@@ -1715,7 +1691,7 @@ def test_sim_mujoco_windows_slam_selected_artifact_paths_are_required(
             graph=graph,
         )
 
-    selected_dependency.write_bytes(b"restored-selected-windows-slam-dependency")
+    selected_dependency.write_bytes(b"restored-selected-windows-maps-dependency")
     selected_artifact = tmp_path / windows_slam.artifact.path
     selected_artifact.unlink()
     with pytest.raises(ValueError, match="direct process artifact does not exist"):
@@ -1877,7 +1853,6 @@ def test_sim_mujoco_teleop_compiles_persistent_native_processes_and_host_guards(
     expected_dependencies = (
         (
             "build/nav-cpp/windows-x64-nav-endpoint/Release/lingtu_nav_client.dll",
-            "build/nav-cpp/windows-x64-nav-endpoint/Release/ddsc.dll",
             "build/slam-core-windows-x64/stage/bin/slamctl.exe",
         ) if process_platform == "windows" else ("build/nav_endpoint/liblingtu_nav_client.so",)
     )

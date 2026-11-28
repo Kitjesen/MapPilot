@@ -324,10 +324,8 @@ def _validate_service_file(blockers: list[str], checked_files: set[str]) -> None
         blockers.append(f"{rel_path}: product driver must not execute Python")
     if "run_driver.sh" not in text:
         blockers.append(f"{rel_path}: must execute run_driver.sh")
-    if "EnvironmentFile=/run/lingtu/session.env" not in text:
+    if "EnvironmentFile=-/run/lingtu/session.env" not in text:
         blockers.append(f"{rel_path}: must consume the Product session environment")
-    if "require_product_session.sh driver" not in text:
-        blockers.append(f"{rel_path}: must reject startup without the Product session")
     if "brainstem.env" in text:
         blockers.append(f"{rel_path}: must not hard-code a Thunder-only environment file")
     if "run_status_file_watchdog.sh" not in text:

@@ -1,0 +1,12 @@
+[package]
+name = "lingtu_recording_core_rs"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu zero-dependency Rust native recording core (MCAP v0, catalog, timeline, manager, camera index)"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_recording_core_rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]

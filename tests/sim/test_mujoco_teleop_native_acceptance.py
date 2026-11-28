@@ -126,8 +126,6 @@ def test_windows_native_library_path_uses_only_pinned_binary_directories(
     bridge_dir = tmp_path / "bridge"
     nav_dir.mkdir()
     bridge_dir.mkdir()
-    (nav_dir / "ddsc.dll").write_bytes(b"nav-dds")
-    (bridge_dir / "ddsc.dll").write_bytes(b"dds")
     binaries = {
         "navigation": nav_dir / "navd.exe",
         "driver_bridge": bridge_dir / "bridge.exe",
@@ -138,139 +136,133 @@ def test_windows_native_library_path_uses_only_pinned_binary_directories(
     environment = acceptance._process_environment({"IDENTITY": "x"}, binaries["navigation"])
 
     assert evidence["ok"] is True
-    assert evidence["runtime_dlls"] == {
-        "navigation": str(nav_dir / "ddsc.dll"),
-        "driver_bridge": str(bridge_dir / "ddsc.dll"),
-    }
+    assert evidence["required"] is False
+    assert evidence["runtime_dlls"] == {}
     assert environment["PATH"].split(acceptance.os.pathsep)[0] == str(nav_dir)
 
 
-def test_windows_native_library_evidence_rejects_cross_process_dll_fallback(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    nav_dir = tmp_path / "nav"
-    bridge_dir = tmp_path / "bridge"
-    nav_dir.mkdir()
-    bridge_dir.mkdir()
-    (bridge_dir / "ddsc.dll").write_bytes(b"bridge-dds")
-    monkeypatch.setattr(acceptance, "os", _platform_os("nt"))
-
-    evidence = acceptance._native_library_evidence(
-        {
-            "navigation": nav_dir / "navd.exe",
-            "driver_bridge": bridge_dir / "bridge.exe",
-        }
-    )
-
-    assert evidence["ok"] is False
-    assert evidence["blockers"] == ["native_runtime_library_missing:navigation:ddsc.dll"]
-
-
-def test_nav_runtime_bundles_its_linked_cyclonedds_dll() -> None:
+def test_nav_runtime_links_static_zenoh_bus() -> None:
     root_cmake = (acceptance.ROOT / "src/nav/cpp/CMakeLists.txt").read_text(encoding="utf-8")
-    endpoint_cmake = (acceptance.ROOT / "src/nav/cpp/endpoint/CMakeLists.txt").read_text(
+    nav_rt_cargo = (acceptance.ROOT / "src/kernels/nav/nav_rt/Cargo.toml").read_text(
         encoding="utf-8"
     )
 
-    assert "function(lingtu_endpoint_bundle_cyclonedds target)" in root_cmake
-    assert "$<TARGET_FILE:CycloneDDS::ddsc>" in root_cmake
-    assert "lingtu_endpoint_bundle_cyclonedds(${_target})" in endpoint_cmake
+    assert not (acceptance.ROOT / "src/nav/cpp/endpoint").exists()
+    assert "lingtu_zenoh_bus" in nav_rt_cargo
+    assert "CycloneDDS::ddsc" not in root_cmake
+    assert "CycloneDDS::ddsc" not in nav_rt_cargo
 
 
 def test_mujoco_dds_targets_use_an_app_local_runtime_closure() -> None:
-    cmake = (acceptance.ROOT / "sim/adapters/dds/CMakeLists.txt").read_text(encoding="utf-8")
+    manifest = (acceptance.ROOT / "src/kernels/sim/sim_adapters/Cargo.toml").read_text(
+        encoding="utf-8"
+    )
+    assert not (acceptance.ROOT / "sim/adapters/dds").exists()
+    assert 'name = "lingtu_sim_adapters"' in manifest
+    assert "lingtu_zenoh_bus" in manifest
+    assert "lingtu_motion_core_rs" in manifest
 
-    assert "function(lingtu_mujoco_bundle_cyclonedds target)" in cmake
-    assert 'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")' in cmake
-    assert "_LINGTU_MUJOCO_TARGETS_BEFORE_DDS_RUNTIME" in cmake
-    assert "_LINGTU_MUJOCO_TARGETS_AFTER_DDS_RUNTIME" in cmake
-    assert "lingtu_mujoco_bundle_cyclonedds(${_LINGTU_MUJOCO_DDS_TARGET})" in cmake
-    assert "_LINGTU_CYCLONEDDS_TEST_PATH" not in cmake
+    expected_binaries = (
+        "lingtu_mujoco_driver_bridge",
+        "lingtu_mujoco_sensor_publisher",
+        "lingtu_truth_odom_publisher",
+        "lingtu_imu_publisher",
+        "lingtu_gnss_publisher",
+        "lingtu_mujoco_cmd_vel_tap",
+        "sensor_topic_rate_probe",
+    )
+    for binary in expected_binaries:
+        assert f'name = "{binary}"' in manifest
 
-    build_script = (acceptance.ROOT / "scripts/build/build_mujoco_native_dds_windows.ps1").read_text(encoding="utf-8")
-    assert "Get-Command ctest -ErrorAction Stop" in build_script
-    assert 'Join-Path $env:SystemRoot "System32"' in build_script
-    assert "function Assert-WindowsVcRuntime" in build_script
-    assert "Microsoft Visual C++ Redistributable x64 is incomplete" in build_script
-    assert "VC\\Runtimes\\x64" in build_script
-    assert "[Environment+SpecialFolder]::System" in build_script
-    assert "[Environment]::Is64BitProcess" in build_script
-    assert "function Get-ConfiguredMsvcToolsetVersion" in build_script
-    assert "$Reader.ReadUInt16() -ne 0x8664" in build_script
-    assert "$Reader.ReadUInt16() -ne 0x020B" in build_script
-    for runtime_dll in (
-        "msvcp140.dll",
-        "msvcp140_2.dll",
-        "vcruntime140.dll",
-        "vcruntime140_1.dll",
-        "vcomp140.dll",
-    ):
-        assert runtime_dll in build_script
-    assert "\"$(Join-Path $CycloneDDSPrefix 'bin');$OriginalPath\"" not in build_script
-    assert "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=" not in build_script
-    assert "$OutputDirectory = if ($UsesMultiConfigGenerator)" in build_script
+    win_script = (
+        acceptance.ROOT / "scripts/build/build_mujoco_native_dds_windows.ps1"
+    ).read_text(encoding="utf-8")
+    linux_script = (
+        acceptance.ROOT / "scripts/build/build_mujoco_native_dds.sh"
+    ).read_text(encoding="utf-8")
+
+    for script in (win_script, linux_script):
+        assert "lingtu_sim_adapters" in script
+        assert "--locked" in script
+        assert "cmake" not in script.lower() or "CMAKE_BUILD_TYPE" in script
+        assert "ctest" not in script.lower()
+        assert "CycloneDDS" not in script
+        for binary in expected_binaries:
+            assert binary in script
+
+    assert "[Environment]::Is64BitProcess" in win_script
+    assert "src\\kernels\\sim\\sim_adapters\\Cargo.toml" in win_script
+    assert "build\\windows-native-dds-adapter" in win_script
+    assert "cmake" not in win_script.lower()
+    assert "src/kernels/sim/sim_adapters/Cargo.toml" in linux_script
+    assert "build/mujoco_native_dds" in linux_script
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell contract")
 @pytest.mark.parametrize(
-    ("linker_path", "accepted"),
+    ("configuration", "profile_dir", "skip_tests"),
     (
-        ("C:/VS/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/link.exe", True),
-        ("C:/VS/VC/Tools/MSVC/14.44.35207/bin/Hostx86/x86/link.exe", False),
+        ("Release", "release", True),
+        ("Debug", "debug", False),
     ),
 )
-def test_windows_adapter_build_reuses_cached_single_config_generator(
+def test_windows_adapter_build_stages_pure_rust_binaries(
     tmp_path: Path,
-    linker_path: str,
-    accepted: bool,
+    configuration: str,
+    profile_dir: str,
+    skip_tests: bool,
 ) -> None:
-    pwsh = shutil.which("pwsh")
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if pwsh is None:
-        pytest.skip("pwsh is required for the Windows build-script contract")
+        pytest.skip("PowerShell is required for the Windows build-script contract")
 
+    expected_binaries = (
+        "lingtu_mujoco_driver_bridge.exe",
+        "lingtu_mujoco_sensor_publisher.exe",
+        "lingtu_truth_odom_publisher.exe",
+        "lingtu_imu_publisher.exe",
+        "lingtu_gnss_publisher.exe",
+        "lingtu_mujoco_cmd_vel_tap.exe",
+        "sensor_topic_rate_probe.exe",
+    )
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
-    command_log = tmp_path / "cmake-commands.txt"
-    (fake_bin / "cmake.cmd").write_text(
-        '@echo off\r\necho %*>>"%LINGTU_FAKE_CMAKE_LOG%"\r\nexit /b 0\r\n',
+    cargo_target = tmp_path / "cargo-target"
+    profile_output = cargo_target / profile_dir
+    profile_output.mkdir(parents=True)
+    for binary in expected_binaries:
+        (profile_output / binary).write_bytes(b"MZ-fake")
+
+    command_log = tmp_path / "cargo-commands.txt"
+    fake_cargo = fake_bin / "cargo.cmd"
+    fake_cargo.write_text(
+        '@echo off\r\necho %*>>"%LINGTU_FAKE_CARGO_LOG%"\r\nexit /b 0\r\n',
         encoding="ascii",
     )
-    cyclone_prefix = tmp_path / "cyclonedds"
-    for relative in (
-        "lib/cmake/CycloneDDS/CycloneDDSConfig.cmake",
-        "bin/idlc.exe",
-        "bin/cycloneddsidlc.dll",
-        "bin/ddsc.dll",
-    ):
-        path = cyclone_prefix / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"fixture")
-    build_directory = tmp_path / "build"
-    build_directory.mkdir()
-    (build_directory / "CMakeCache.txt").write_text(
-        f"CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_LINKER:FILEPATH={linker_path}\n",
-        encoding="utf-8",
-    )
+    build_directory = tmp_path / "staged"
     env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
-    env["LINGTU_FAKE_CMAKE_LOG"] = str(command_log)
-    env.pop("CMAKE_GENERATOR", None)
+    env["CARGO_TARGET_DIR"] = str(cargo_target)
+    env["LINGTU_FAKE_CARGO_LOG"] = str(command_log)
+
+    command = [
+        pwsh,
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(acceptance.ROOT / "scripts/build/build_mujoco_native_dds_windows.ps1"),
+        "-CargoExecutable",
+        str(fake_cargo),
+        "-BuildDirectory",
+        str(build_directory),
+        "-Configuration",
+        configuration,
+    ]
+    if skip_tests:
+        command.append("-SkipTests")
 
     result = subprocess.run(
-        [
-            pwsh,
-            "-NoProfile",
-            "-File",
-            str(acceptance.ROOT / "scripts/build/build_mujoco_native_dds_windows.ps1"),
-            "-CycloneDDSPrefix",
-            str(cyclone_prefix),
-            "-BuildDirectory",
-            str(build_directory),
-            "-Configuration",
-            "Release",
-            "-SkipTests",
-        ],
+        command,
         cwd=acceptance.ROOT,
         env=env,
         capture_output=True,
@@ -279,17 +271,22 @@ def test_windows_adapter_build_reuses_cached_single_config_generator(
         check=False,
     )
 
-    if not accepted:
-        assert result.returncode != 0
-        assert "Configured linker is not from an MSVC x64 toolset" in result.stderr
-        return
-
     assert result.returncode == 0, result.stderr
-    configure_command = command_log.read_text(encoding="utf-8").splitlines()[0]
-    assert "-A x64" not in configure_command
-    assert "-G Ninja" in configure_command
-    assert "-DCMAKE_BUILD_TYPE=Release" in configure_command
-    assert f"Built Windows native MuJoCo DDS adapter in {build_directory}" in result.stdout
+    logged = command_log.read_text(encoding="utf-8").splitlines()
+    assert len(logged) == (1 if skip_tests else 2)
+    assert logged[0].startswith("build ")
+    assert ("--release" in logged[0]) is (configuration == "Release")
+    assert "--locked" in logged[0]
+    assert "--bins" in logged[0]
+    assert "sim_adapters" in logged[0]
+    if not skip_tests:
+        assert logged[1].startswith("test ")
+        assert "-p lingtu_sim_adapters" in logged[1]
+        assert "--locked" in logged[1]
+    staged_dir = build_directory / configuration
+    for binary in expected_binaries:
+        assert (staged_dir / binary).is_file()
+    assert f"Built Windows native MuJoCo DDS adapter in {staged_dir}" in result.stdout
 
 
 def test_attach_only_case_uses_existing_product_processes(

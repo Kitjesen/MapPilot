@@ -129,26 +129,35 @@ ACTUATOR_ORDER = [
 ]
 
 
-# Match the policy_1119 nominal joint reference so reset and policy warmup start
-# from the same pose.
-NOMINAL_STAND_JOINT_POS = {
-    "FR_hip_joint": -0.10,
-    "FR_thigh_joint": -0.80,
-    "FR_calf_joint": 1.80,
+# Match the deployed Brainstem flat_w5_model89999_kp80_policy_zero_20260929
+# standingPose. The MJCF stores each wheel angle beside its leg joints.
+BOARD_STAND_JOINT_POS = {
+    "FR_hip_joint": -0.12,
+    "FR_thigh_joint": -0.93,
+    "FR_calf_joint": 1.96,
     "FR_foot_joint": 0.0,
-    "FL_hip_joint": 0.10,
-    "FL_thigh_joint": 0.80,
-    "FL_calf_joint": -1.80,
+    "FL_hip_joint": 0.12,
+    "FL_thigh_joint": 0.93,
+    "FL_calf_joint": -1.96,
     "FL_foot_joint": 0.0,
-    "RR_hip_joint": 0.10,
-    "RR_thigh_joint": 0.80,
-    "RR_calf_joint": -1.80,
+    "RR_hip_joint": 0.12,
+    "RR_thigh_joint": 0.93,
+    "RR_calf_joint": -1.96,
     "RR_foot_joint": 0.0,
-    "RL_hip_joint": -0.10,
-    "RL_thigh_joint": -0.80,
-    "RL_calf_joint": 1.80,
+    "RL_hip_joint": -0.12,
+    "RL_thigh_joint": -0.93,
+    "RL_calf_joint": 1.96,
     "RL_foot_joint": 0.0,
 }
+
+# Geometry export uses the original calibrated pose for the shared BODY2 model.
+NAVIGATION_REFERENCE_QPOS = (
+    0, 0, 0.60, 1, 0, 0, 0,
+    -0.1, -0.8, 1.8, 0,
+    0.1, 0.8, -1.8, 0,
+    0.1, 0.8, -1.8, 0,
+    -0.1, -0.8, 1.8, 0,
+)
 
 
 def _float_list(value: str | None, default: str = "0 0 0") -> list[float]:
@@ -571,13 +580,16 @@ def _build_model(urdf_path: Path, scene: str = "flat", show_collisions: bool = F
     )
     ET.SubElement(sensor, "magnetometer", {"name": "magnetometer", "site": "imu"})
 
-    stand_qpos = [0.0, 0.0, 0.60, 1.0, 0.0, 0.0, 0.0]
-    stand_qpos.extend(NOMINAL_STAND_JOINT_POS[joint_name] for joint_name in JOINT_ORDER)
+    # Match the 0.46 m training reset height, with about 19 mm wheel clearance.
+    stand_qpos = [0.0, 0.0, 0.46, 1.0, 0.0, 0.0, 0.0]
+    stand_qpos.extend(BOARD_STAND_JOINT_POS[joint_name] for joint_name in JOINT_ORDER)
     keyframe = ET.SubElement(mujoco_root, "keyframe")
+    ET.SubElement(keyframe, "key", {"name": "v4_board_stand", "qpos": _fmt(stand_qpos)})
+    keyframe.append(ET.Comment(" Reference pose for the shared navigation geometry export. "))
     ET.SubElement(
         keyframe,
         "key",
-        {"name": "v4_nominal_stand", "qpos": _fmt(stand_qpos)},
+        {"name": "v4_nominal_stand", "qpos": _fmt(NAVIGATION_REFERENCE_QPOS)},
     )
 
     return ET.ElementTree(mujoco_root)
@@ -606,9 +618,9 @@ def _validate(
     mass = float(model.body_mass.sum())
     if abs(mass - 45.8086) > 1e-3:
         raise RuntimeError(f"Unexpected V4 mass {mass:.6f}; expected 45.8086 kg")
-    key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "v4_nominal_stand")
-    if key_id < 0:
-        raise RuntimeError("Generated XML is missing the v4_nominal_stand keyframe")
+    for key_name in ("v4_board_stand", "v4_nominal_stand"):
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, key_name) < 0:
+            raise RuntimeError(f"Generated XML is missing the {key_name} keyframe")
     sensor_names = {
         mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_SENSOR, sensor_id) for sensor_id in range(model.nsensor)
     }

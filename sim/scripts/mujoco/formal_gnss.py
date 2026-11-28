@@ -130,7 +130,7 @@ class FormalGnss:
             "sampled_count": self._sample_count,
             "missed_deadlines": self._dropped,
             "clock": "simulation",
-            "delivery": "queued_on_product_imu_endpoint_not_subscriber_ack",
+            "delivery": "imu_endpoint_queued_no_ack",
             "latest": None
             if self._last is None
             else {

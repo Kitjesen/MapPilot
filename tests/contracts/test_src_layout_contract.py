@@ -74,14 +74,18 @@ def test_src_readme_assigns_every_root_to_one_category_without_wrappers() -> Non
 
 
 def test_exploration_endpoint_is_owned_by_exploration_domain() -> None:
-    endpoint = ROOT / "src/explore/cpp/endpoint"
-    nav_endpoint = ROOT / "src/nav/cpp/endpoint"
-    cmake = (nav_endpoint / "CMakeLists.txt").read_text(encoding="utf-8")
+    nav_rt = ROOT / "src/kernels/nav/nav_rt"
+    explore_core = ROOT / "src/kernels/explore/explore_core"
+    cargo_toml = (nav_rt / "Cargo.toml").read_text(encoding="utf-8")
 
-    assert (endpoint / "main.cpp").is_file()
-    assert not (nav_endpoint / "explore").exists()
-    assert 'set(_EXPLORE_ENDPOINT_DIR "${_EXPLORE_CPP_DIR}/endpoint")' in cmake
-    assert "lingtu_explore_dds" in cmake
+    assert not (ROOT / "src/explore/cpp/endpoint").exists()
+    assert not (ROOT / "src/nav/cpp/endpoint").exists()
+    assert not (ROOT / "src/nav/cpp/client").exists()
+    assert (nav_rt / "src/nav_client_c_api.rs").is_file()
+    assert (nav_rt / "src/bin/lingtu_explore_dds.rs").is_file()
+    assert (explore_core / "Cargo.toml").is_file()
+    assert 'name = "lingtu_explore_dds"' in cargo_toml
+    assert "lingtu_explore_core_rs" in cargo_toml
 
 
 def test_removed_empty_roots_are_not_current_documented_owners() -> None:

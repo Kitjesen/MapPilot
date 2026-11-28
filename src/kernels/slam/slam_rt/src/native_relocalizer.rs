@@ -1,0 +1,819 @@
+#![forbid(unsafe_code)]
+
+//! Native saved-map relocalizer combining `SpatialChunkStore`, `MapIcp`,
+//! saved-pose candidate selection (`lingtu_slam_core::reloc_core`), and an
+//! extensible `GlobalLocalizer` trait for Phase 2 BBS3D integration.
+//!
+//! Ported from `src/localization/slam/cpp/native_relocalizer.{hpp,cpp}`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use lingtu_slam_core::bbs3d::{Bbs3dConfig, Bbs3dLocalizer};
+use lingtu_slam_core::math::row_major_to_mat3;
+use lingtu_slam_core::reloc_core::{
+    body_to_gravity_frame, compose_map_odom, load_saved_pose_candidates, pose_to_matrix,
+    select_saved_pose_candidate, with_measured_tilt, LtSlamPose3d, LtSlamSavedCandidateEval,
+    LT_SLAM_CANDIDATE_CANCELLED, LT_SLAM_CANDIDATE_FAILED, LT_SLAM_CANDIDATE_GEN_MISMATCH,
+    LT_SLAM_CANDIDATE_OK, LT_SLAM_SAVED_SELECT_AMBIGUOUS, LT_SLAM_SAVED_SELECT_CANCELLED,
+    LT_SLAM_SAVED_SELECT_GEN_MISMATCH, LT_SLAM_SAVED_SELECT_OK,
+};
+
+use crate::map_chunks::{ChunkPoint, SpatialChunkStore};
+use crate::map_icp::{MapIcp, MapIcpConfig, MapIcpResult};
+use crate::semantic_map_client::SEMANTIC_MAP_ARTIFACT_FILENAME;
+use crate::types::{LoadedMapMetadata, Pose3d};
+
+const IDENTITY_COL_MAJOR: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0,
+];
+
+#[derive(Clone, Debug)]
+pub struct GlobalLocalizationResult {
+    pub success: bool,
+    pub pose_col_major: [f32; 16],
+    pub score_percentage: f64,
+    pub elapsed_ms: f64,
+    pub message: String,
+}
+
+impl Default for GlobalLocalizationResult {
+    fn default() -> Self {
+        Self {
+            success: false,
+            pose_col_major: IDENTITY_COL_MAJOR,
+            score_percentage: 0.0,
+            elapsed_ms: 0.0,
+            message: String::new(),
+        }
+    }
+}
+
+/// Pluggable 3D global localizer interface.
+///
+/// Phase 2 wraps `lingtu_slam_core::bbs3d::Bbs3dLocalizer` directly behind this
+/// trait without modifying `NativeRelocalizer` or `LtlioBackend`.
+pub trait GlobalLocalizer: Send + Sync {
+    fn available(&self) -> bool;
+    fn set_map(&mut self, points: &[ChunkPoint]) -> Result<(), String>;
+    fn has_map(&self) -> bool;
+    fn localize(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+    ) -> GlobalLocalizationResult;
+    fn clear_map(&mut self) {}
+    fn cancel(&self) {}
+    fn clear_cancel(&self) {}
+}
+
+fn chunk_points_to_f32(points: &[ChunkPoint]) -> Vec<[f32; 3]> {
+    points.iter().map(|p| [p.x, p.y, p.z]).collect()
+}
+
+fn load_finite_chunk_points(pcd_path: &Path) -> Option<Vec<ChunkPoint>> {
+    let raw = lingtu_map_core_rs::pcd::load_pcd_file(pcd_path).ok()?;
+    let pts: Vec<ChunkPoint> = raw
+        .iter()
+        .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        .map(|p| ChunkPoint {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            intensity: 0.0,
+        })
+        .collect();
+    if pts.is_empty() {
+        None
+    } else {
+        Some(pts)
+    }
+}
+
+impl GlobalLocalizer for Bbs3dLocalizer {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn set_map(&mut self, points: &[ChunkPoint]) -> Result<(), String> {
+        let pts = chunk_points_to_f32(points);
+        if Bbs3dLocalizer::set_map_f32(self, &pts) {
+            Ok(())
+        } else {
+            Err("bbs3d_set_map_failed".to_owned())
+        }
+    }
+
+    fn has_map(&self) -> bool {
+        Bbs3dLocalizer::has_map(self)
+    }
+
+    fn localize(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+    ) -> GlobalLocalizationResult {
+        let scan = chunk_points_to_f32(scan_body);
+        let rot = row_major_to_mat3(body_to_level_row_major);
+        let res = Bbs3dLocalizer::localize_f32(self, &scan, rot, None);
+        GlobalLocalizationResult {
+            success: res.success,
+            pose_col_major: res.pose_to_col_major_f32(),
+            score_percentage: res.score_percentage,
+            elapsed_ms: res.elapsed_ms,
+            message: res.message,
+        }
+    }
+
+    fn clear_map(&mut self) {
+        Bbs3dLocalizer::clear_map(self);
+    }
+}
+
+/// Pure-Rust `Bbs3dLocalizer` adapter with cooperative cancellation for `NativeRelocalizer`.
+pub struct Bbs3dGlobalLocalizer {
+    inner: Bbs3dLocalizer,
+    cancel_flag: AtomicBool,
+}
+
+impl Default for Bbs3dGlobalLocalizer {
+    fn default() -> Self {
+        Self::new(Bbs3dConfig::indoor_field())
+    }
+}
+
+impl Bbs3dGlobalLocalizer {
+    pub fn new(config: Bbs3dConfig) -> Self {
+        Self {
+            inner: Bbs3dLocalizer::new(config),
+            cancel_flag: AtomicBool::new(false),
+        }
+    }
+}
+
+impl GlobalLocalizer for Bbs3dGlobalLocalizer {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn set_map(&mut self, points: &[ChunkPoint]) -> Result<(), String> {
+        let pts = chunk_points_to_f32(points);
+        if self.inner.set_map_f32(&pts) {
+            Ok(())
+        } else {
+            Err("bbs3d_set_map_failed".to_owned())
+        }
+    }
+
+    fn has_map(&self) -> bool {
+        self.inner.has_map()
+    }
+
+    fn localize(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+    ) -> GlobalLocalizationResult {
+        let scan = chunk_points_to_f32(scan_body);
+        let rot = row_major_to_mat3(body_to_level_row_major);
+        let res = self.inner.localize_f32(&scan, rot, Some(&self.cancel_flag));
+        GlobalLocalizationResult {
+            success: res.success,
+            pose_col_major: res.pose_to_col_major_f32(),
+            score_percentage: res.score_percentage,
+            elapsed_ms: res.elapsed_ms,
+            message: res.message,
+        }
+    }
+
+    fn clear_map(&mut self) {
+        self.inner.clear_map();
+    }
+
+    fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+    }
+
+    fn clear_cancel(&self) {
+        self.cancel_flag.store(false, Ordering::Release);
+    }
+}
+
+/// Default fallback global localizer when no BBS3D backend is attached.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnavailableGlobalLocalizer;
+
+impl GlobalLocalizer for UnavailableGlobalLocalizer {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn set_map(&mut self, _points: &[ChunkPoint]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn has_map(&self) -> bool {
+        false
+    }
+
+    fn localize(
+        &self,
+        _scan_body: &[ChunkPoint],
+        _body_to_level_row_major: &[f64; 9],
+    ) -> GlobalLocalizationResult {
+        GlobalLocalizationResult {
+            success: false,
+            message: "global_localizer_unavailable".to_owned(),
+            ..GlobalLocalizationResult::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NativeRelocalizerConfig {
+    pub map_icp: MapIcpConfig,
+    pub chunk_size_m: f32,
+    pub chunk_load_radius_m: f64,
+    pub min_points_for_chunking: usize,
+    pub recenter_distance_m: f64,
+    pub global_max_fitness: f64,
+    pub global_min_overlap: f64,
+}
+
+impl Default for NativeRelocalizerConfig {
+    fn default() -> Self {
+        Self {
+            map_icp: MapIcpConfig::default(),
+            chunk_size_m: SpatialChunkStore::DEFAULT_CHUNK_SIZE_M,
+            chunk_load_radius_m: SpatialChunkStore::DEFAULT_LOAD_RADIUS_M as f64,
+            min_points_for_chunking: SpatialChunkStore::DEFAULT_MIN_POINTS_FOR_CHUNKING,
+            recenter_distance_m: 15.0,
+            global_max_fitness: 0.12 * 0.12,
+            global_min_overlap: 0.80,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RelocalizeOutcome {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub ambiguous: bool,
+    pub engine: String,
+    pub message: String,
+    pub map_body: Pose3d,
+    pub map_odom: Pose3d,
+    pub icp: MapIcpResult,
+}
+
+fn pose_to_lt(p: &Pose3d) -> LtSlamPose3d {
+    LtSlamPose3d {
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        qx: p.qx,
+        qy: p.qy,
+        qz: p.qz,
+        qw: p.qw,
+    }
+}
+
+fn lt_to_pose(p: LtSlamPose3d) -> Pose3d {
+    Pose3d {
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        qx: p.qx,
+        qy: p.qy,
+        qz: p.qz,
+        qw: p.qw,
+    }
+}
+
+pub struct NativeRelocalizer {
+    cfg: NativeRelocalizerConfig,
+    map_icp: Arc<MapIcp>,
+    chunk_store: SpatialChunkStore,
+    global_localizer: Box<dyn GlobalLocalizer>,
+    saved_pose_candidates: Vec<LtSlamPose3d>,
+    metadata: LoadedMapMetadata,
+    chunked: bool,
+    active_center: Option<(f64, f64)>,
+    map_path: Option<PathBuf>,
+    map_loaded: bool,
+    semantic_loaded: bool,
+    direct_cloud: Vec<ChunkPoint>,
+}
+
+impl NativeRelocalizer {
+    pub fn new(cfg: NativeRelocalizerConfig) -> Self {
+        Self::with_global_localizer(cfg, Box::new(Bbs3dGlobalLocalizer::default()))
+    }
+
+    pub fn with_bbs3d(cfg: NativeRelocalizerConfig, bbs_cfg: Bbs3dConfig) -> Self {
+        Self::with_global_localizer(cfg, Box::new(Bbs3dGlobalLocalizer::new(bbs_cfg)))
+    }
+
+    pub fn with_global_localizer(
+        cfg: NativeRelocalizerConfig,
+        global_localizer: Box<dyn GlobalLocalizer>,
+    ) -> Self {
+        Self {
+            map_icp: Arc::new(MapIcp::new(cfg.map_icp)),
+            chunk_store: SpatialChunkStore::default(),
+            global_localizer,
+            saved_pose_candidates: Vec::new(),
+            metadata: LoadedMapMetadata::default(),
+            chunked: false,
+            active_center: None,
+            map_path: None,
+            map_loaded: false,
+            semantic_loaded: false,
+            direct_cloud: Vec::new(),
+            cfg,
+        }
+    }
+
+    pub fn set_global_localizer(&mut self, mut global_localizer: Box<dyn GlobalLocalizer>) {
+        if global_localizer.available() {
+            if self.chunked {
+                if let Some(full_pts) = self
+                    .map_path
+                    .as_deref()
+                    .and_then(|p| load_finite_chunk_points(p))
+                {
+                    let _ = global_localizer.set_map(&full_pts);
+                } else if !self.direct_cloud.is_empty() {
+                    let _ = global_localizer.set_map(&self.direct_cloud);
+                }
+            } else if !self.direct_cloud.is_empty() {
+                let _ = global_localizer.set_map(&self.direct_cloud);
+            }
+        }
+        self.global_localizer = global_localizer;
+    }
+
+    pub fn set_config(&mut self, cfg: NativeRelocalizerConfig) {
+        self.cfg = cfg;
+        self.map_icp.set_config(cfg.map_icp);
+    }
+
+    pub fn map_icp(&self) -> &Arc<MapIcp> {
+        &self.map_icp
+    }
+
+    pub fn has_map(&self) -> bool {
+        self.map_loaded && self.map_icp.has_map()
+    }
+
+    pub fn metadata(&self) -> LoadedMapMetadata {
+        self.metadata
+    }
+
+    pub fn saved_pose_candidates(&self) -> &[LtSlamPose3d] {
+        &self.saved_pose_candidates
+    }
+
+    pub fn global_localizer_available(&self) -> bool {
+        self.global_localizer.available()
+    }
+
+    pub fn is_chunked(&self) -> bool {
+        self.chunked
+    }
+
+    pub fn semantic_loaded(&self) -> bool {
+        self.semantic_loaded
+    }
+
+    pub fn saved_map_cloud(&self) -> &[ChunkPoint] {
+        &self.direct_cloud
+    }
+
+    pub fn map_path(&self) -> Option<&Path> {
+        self.map_path.as_deref()
+    }
+
+    pub fn cancel(&self) {
+        self.map_icp.cancel();
+        self.global_localizer.cancel();
+    }
+
+    pub fn clear_cancel(&self) {
+        self.map_icp.clear_cancel();
+        self.global_localizer.clear_cancel();
+    }
+
+    pub fn clear(&mut self) {
+        self.map_icp.clear();
+        self.global_localizer.clear_map();
+        self.chunk_store = SpatialChunkStore::default();
+        self.saved_pose_candidates.clear();
+        self.metadata = LoadedMapMetadata::default();
+        self.chunked = false;
+        self.active_center = None;
+        self.map_path = None;
+        self.map_loaded = false;
+        self.semantic_loaded = false;
+        self.direct_cloud.clear();
+    }
+
+    /// Loads a map directory or `.pcd` file.
+    /// Priority: sibling `semantic_map.bin` -> `SpatialChunkStore::open_or_build` on `map.pcd`.
+    pub fn load_map(&mut self, path: &Path) -> Result<LoadedMapMetadata, String> {
+        self.clear();
+        let pcd_path = if path.is_dir() {
+            path.join("map.pcd")
+        } else {
+            path.to_path_buf()
+        };
+        let map_dir = pcd_path.parent().unwrap_or_else(|| Path::new(""));
+        self.saved_pose_candidates = load_saved_pose_candidates(&pcd_path);
+
+        let semantic_path = map_dir.join(SEMANTIC_MAP_ARTIFACT_FILENAME);
+        if semantic_path.is_file() {
+            if let Ok((_, snapshot)) = self.map_icp.load_semantic_map(&semantic_path) {
+                let pts: Vec<ChunkPoint> = snapshot
+                    .points
+                    .iter()
+                    .map(|p| ChunkPoint {
+                        x: p.x,
+                        y: p.y,
+                        z: p.z,
+                        intensity: p.confidence,
+                    })
+                    .collect();
+                if self.global_localizer.available() {
+                    let _ = self.global_localizer.set_map(&pts);
+                }
+                self.metadata = self.map_icp.metadata();
+                self.direct_cloud = pts;
+                self.map_path = Some(pcd_path);
+                self.map_loaded = true;
+                self.semantic_loaded = true;
+                return Ok(self.metadata);
+            }
+        }
+
+        let opened = self.chunk_store.open_or_build(
+            &pcd_path,
+            self.cfg.chunk_size_m,
+            self.cfg.min_points_for_chunking,
+        );
+        if !opened.ok {
+            return Err(opened.error);
+        }
+
+        self.metadata = opened.metadata;
+        self.chunked = opened.chunked;
+        self.map_path = Some(pcd_path.clone());
+
+        if !opened.chunked {
+            self.map_icp.set_map_points(&opened.direct_cloud)?;
+            if self.global_localizer.available() {
+                let _ = self.global_localizer.set_map(&opened.direct_cloud);
+            }
+            self.direct_cloud = opened.direct_cloud;
+        } else {
+            let seed_xy = self
+                .saved_pose_candidates
+                .first()
+                .map(|p| (p.x, p.y))
+                .or_else(|| self.chunk_store.nearest_tile_center(0.0, 0.0))
+                .unwrap_or((0.0, 0.0));
+            let local_pts =
+                self.chunk_store
+                    .load_radius(seed_xy.0, seed_xy.1, self.cfg.chunk_load_radius_m);
+            if local_pts.is_empty() {
+                return Err("chunked_map_empty_window".to_owned());
+            }
+            self.map_icp.set_map_points(&local_pts)?;
+            if self.global_localizer.available() {
+                // Feed the full map to the global localizer so 3D-BBS covers the
+                // whole building instead of only the initial chunk window.
+                // Bbs3dLocalizer builds its own 0.10 m / 0.20 m pyramid and drops the input.
+                if let Some(full_pts) = load_finite_chunk_points(&pcd_path) {
+                    let _ = self.global_localizer.set_map(&full_pts);
+                } else {
+                    let _ = self.global_localizer.set_map(&local_pts);
+                }
+            }
+            self.active_center = Some(seed_xy);
+            self.direct_cloud = local_pts;
+        }
+
+        self.map_loaded = true;
+        Ok(self.metadata)
+    }
+
+    /// Loads an in-memory cloud directly (used by unit/integration tests and live handoffs).
+    pub fn load_points(
+        &mut self,
+        points: &[ChunkPoint],
+        saved_poses: Vec<Pose3d>,
+    ) -> Result<LoadedMapMetadata, String> {
+        self.clear();
+        self.map_icp.set_map_points(points)?;
+        if self.global_localizer.available() {
+            let _ = self.global_localizer.set_map(points);
+        }
+        self.metadata = self.map_icp.metadata();
+        self.saved_pose_candidates = saved_poses.iter().map(pose_to_lt).collect();
+        self.direct_cloud = points.to_vec();
+        self.map_loaded = true;
+        Ok(self.metadata)
+    }
+
+    pub fn ensure_local_map_around(&mut self, x: f64, y: f64) -> Result<(), String> {
+        if !self.chunked || !self.chunk_store.is_open() {
+            return Ok(());
+        }
+        if let Some((cx, cy)) = self.active_center {
+            if (x - cx).hypot(y - cy) < self.cfg.recenter_distance_m {
+                return Ok(());
+            }
+        }
+        let local_pts = self
+            .chunk_store
+            .load_radius(x, y, self.cfg.chunk_load_radius_m);
+        if local_pts.is_empty() {
+            return Ok(());
+        }
+        self.map_icp.set_map_points(&local_pts)?;
+        self.active_center = Some((x, y));
+        Ok(())
+    }
+
+    /// Seeded relocalization or periodic prediction refinement against the loaded map.
+    pub fn relocalize(
+        &mut self,
+        scan_body: &[ChunkPoint],
+        odom_body: &Pose3d,
+        guess_map_body: &Pose3d,
+        refine_prediction: bool,
+    ) -> RelocalizeOutcome {
+        if !self.has_map() {
+            return RelocalizeOutcome {
+                engine: if refine_prediction {
+                    "icp_refine"
+                } else {
+                    "seeded_gicp"
+                }
+                .to_owned(),
+                message: "map_not_loaded".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        }
+        if !guess_map_body.is_finite() || !odom_body.is_finite() {
+            return RelocalizeOutcome {
+                engine: if refine_prediction {
+                    "icp_refine"
+                } else {
+                    "seeded_gicp"
+                }
+                .to_owned(),
+                message: "invalid_pose_input".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        }
+
+        let _ = self.ensure_local_map_around(guess_map_body.x, guess_map_body.y);
+        let odom_lt = pose_to_lt(odom_body);
+        let raw_guess = pose_to_matrix(&pose_to_lt(guess_map_body));
+        let is_yaw_only_seed =
+            guess_map_body.qx.abs() < 1.0e-12 && guess_map_body.qy.abs() < 1.0e-12;
+        let seed_mat = if refine_prediction || !is_yaw_only_seed {
+            raw_guess
+        } else {
+            with_measured_tilt(&raw_guess, &odom_lt)
+        };
+        let gen = self.map_icp.generation();
+
+        let icp = if refine_prediction {
+            self.map_icp.refine(scan_body, &seed_mat, Some(gen))
+        } else {
+            self.map_icp.verify_seed(scan_body, &seed_mat, Some(gen))
+        };
+
+        let engine = if refine_prediction {
+            "icp_refine"
+        } else {
+            "seeded_gicp"
+        };
+        if icp.cancelled {
+            return RelocalizeOutcome {
+                cancelled: true,
+                engine: engine.to_owned(),
+                message: "relocalization_cancelled".to_owned(),
+                icp,
+                ..RelocalizeOutcome::default()
+            };
+        }
+        if !icp.ok {
+            return RelocalizeOutcome {
+                engine: engine.to_owned(),
+                message: icp.message.clone(),
+                icp,
+                ..RelocalizeOutcome::default()
+            };
+        }
+
+        let (map_body_lt, map_odom_lt) = compose_map_odom(&icp.transform_col_major, &odom_lt);
+        RelocalizeOutcome {
+            ok: true,
+            cancelled: false,
+            ambiguous: false,
+            engine: engine.to_owned(),
+            message: icp.message.clone(),
+            map_body: lt_to_pose(map_body_lt),
+            map_odom: lt_to_pose(map_odom_lt),
+            icp,
+        }
+    }
+
+    /// Global relocalization: tries saved `poses.txt` endpoint candidates first,
+    /// then delegates to the plugged `GlobalLocalizer` + `MapIcp::refine`.
+    pub fn global_relocalize(
+        &mut self,
+        scan_body: &[ChunkPoint],
+        odom_body: &Pose3d,
+    ) -> RelocalizeOutcome {
+        if !self.has_map() {
+            return RelocalizeOutcome {
+                engine: "global_relocalize".to_owned(),
+                message: "map_not_loaded".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        }
+        let odom_lt = pose_to_lt(odom_body);
+
+        // Phase 1: Saved-pose endpoint verification (`poses.txt`).
+        let mut last_saved_icp = MapIcpResult::default();
+        if !self.saved_pose_candidates.is_empty() {
+            let candidates = self.saved_pose_candidates.clone();
+            let mut evals = Vec::with_capacity(candidates.len());
+            let mut icp_results = Vec::with_capacity(candidates.len());
+
+            for cand in &candidates {
+                let _ = self.ensure_local_map_around(cand.x, cand.y);
+                let gen = self.map_icp.generation();
+                let seed_mat = with_measured_tilt(&pose_to_matrix(cand), &odom_lt);
+                let res = self.map_icp.verify_seed(scan_body, &seed_mat, Some(gen));
+                let status = if res.cancelled {
+                    LT_SLAM_CANDIDATE_CANCELLED
+                } else if res.generation_mismatch {
+                    LT_SLAM_CANDIDATE_GEN_MISMATCH
+                } else if res.ok {
+                    LT_SLAM_CANDIDATE_OK
+                } else {
+                    LT_SLAM_CANDIDATE_FAILED
+                };
+                evals.push(LtSlamSavedCandidateEval {
+                    map_body_col_major: res.transform_col_major,
+                    quality: res.fitness,
+                    status,
+                    _pad: [0; 7],
+                });
+                let stop = res.cancelled || res.generation_mismatch;
+                last_saved_icp = res.clone();
+                icp_results.push(res);
+                if stop {
+                    break;
+                }
+            }
+
+            let selected = select_saved_pose_candidate(&evals, &odom_lt);
+            match selected.status {
+                LT_SLAM_SAVED_SELECT_OK => {
+                    let idx = selected.selected_index.max(0) as usize;
+                    let icp = icp_results.get(idx).cloned().unwrap_or_default();
+                    return RelocalizeOutcome {
+                        ok: true,
+                        cancelled: false,
+                        ambiguous: false,
+                        engine: "saved_pose_icp".to_owned(),
+                        message: "saved_pose_verified".to_owned(),
+                        map_body: lt_to_pose(selected.map_body),
+                        map_odom: lt_to_pose(selected.map_odom),
+                        icp,
+                    };
+                }
+                LT_SLAM_SAVED_SELECT_CANCELLED => {
+                    return RelocalizeOutcome {
+                        cancelled: true,
+                        engine: "saved_pose_icp".to_owned(),
+                        message: "relocalization_cancelled".to_owned(),
+                        icp: last_saved_icp,
+                        ..RelocalizeOutcome::default()
+                    };
+                }
+                LT_SLAM_SAVED_SELECT_GEN_MISMATCH => {
+                    return RelocalizeOutcome {
+                        engine: "saved_pose_icp".to_owned(),
+                        message: "map_generation_changed".to_owned(),
+                        icp: last_saved_icp,
+                        ..RelocalizeOutcome::default()
+                    };
+                }
+                LT_SLAM_SAVED_SELECT_AMBIGUOUS => {
+                    return RelocalizeOutcome {
+                        ok: false,
+                        cancelled: false,
+                        ambiguous: true,
+                        engine: "saved_pose_icp".to_owned(),
+                        message: "saved_pose_ambiguous".to_owned(),
+                        icp: last_saved_icp,
+                        ..RelocalizeOutcome::default()
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        // Phase 2: Pluggable global localizer (e.g. BBS3D) + ICP refinement.
+        if self.global_localizer.available() && self.global_localizer.has_map() {
+            let body_to_level = body_to_gravity_frame(&odom_lt);
+            let gl_res = self.global_localizer.localize(scan_body, &body_to_level);
+            if self.map_icp.is_cancelled() {
+                return RelocalizeOutcome {
+                    cancelled: true,
+                    engine: "bbs3d_gicp".to_owned(),
+                    message: "relocalization_cancelled".to_owned(),
+                    ..RelocalizeOutcome::default()
+                };
+            }
+            if !gl_res.success {
+                return RelocalizeOutcome {
+                    engine: "bbs3d_gicp".to_owned(),
+                    message: if gl_res.message.is_empty() {
+                        "global_localization_failed".to_owned()
+                    } else {
+                        gl_res.message
+                    },
+                    ..RelocalizeOutcome::default()
+                };
+            }
+
+            let guess_x = gl_res.pose_col_major[12] as f64;
+            let guess_y = gl_res.pose_col_major[13] as f64;
+            let _ = self.ensure_local_map_around(guess_x, guess_y);
+            let gen = self.map_icp.generation();
+            let refined = self
+                .map_icp
+                .refine(scan_body, &gl_res.pose_col_major, Some(gen));
+            if refined.cancelled {
+                return RelocalizeOutcome {
+                    cancelled: true,
+                    engine: "bbs3d_gicp".to_owned(),
+                    message: "relocalization_cancelled".to_owned(),
+                    icp: refined,
+                    ..RelocalizeOutcome::default()
+                };
+            }
+            let quality_ok = refined.ok
+                && refined.fitness >= 0.0
+                && refined.fitness <= self.cfg.global_max_fitness
+                && refined.overlap_inlier_ratio >= self.cfg.global_min_overlap;
+            if !quality_ok {
+                return RelocalizeOutcome {
+                    engine: "bbs3d_gicp".to_owned(),
+                    message: "global_icp_quality_rejected".to_owned(),
+                    icp: refined,
+                    ..RelocalizeOutcome::default()
+                };
+            }
+
+            let (map_body_lt, map_odom_lt) =
+                compose_map_odom(&refined.transform_col_major, &odom_lt);
+            return RelocalizeOutcome {
+                ok: true,
+                cancelled: false,
+                ambiguous: false,
+                engine: "bbs3d_gicp".to_owned(),
+                message: "global_relocalized".to_owned(),
+                map_body: lt_to_pose(map_body_lt),
+                map_odom: lt_to_pose(map_odom_lt),
+                icp: refined,
+            };
+        }
+
+        if !self.saved_pose_candidates.is_empty() {
+            RelocalizeOutcome {
+                engine: "saved_pose_icp".to_owned(),
+                message: "saved_pose_icp_failed".to_owned(),
+                icp: last_saved_icp,
+                ..RelocalizeOutcome::default()
+            }
+        } else {
+            RelocalizeOutcome {
+                engine: "bbs3d_gicp".to_owned(),
+                message: "global_localizer_unavailable".to_owned(),
+                ..RelocalizeOutcome::default()
+            }
+        }
+    }
+}

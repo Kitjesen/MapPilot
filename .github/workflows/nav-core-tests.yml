@@ -1,10 +1,14 @@
-name: Navigation C++ portable tests
+name: Navigation portable and Rust tests
 
 on:
   push:
     paths:
       - 'src/nav/cpp/**'
       - 'src/kernels/nav/mls_core/**'
+      - 'src/kernels/nav/nav_core/**'
+      - 'src/kernels/nav/nav_rt/**'
+      - 'src/kernels/nav/inspection_core/**'
+      - 'src/kernels/explore/explore_core/**'
       - 'src/maps/**'
       - 'config/system/settings/**'
       - 'scripts/build/settings.py'
@@ -20,6 +24,10 @@ on:
     paths:
       - 'src/nav/cpp/**'
       - 'src/kernels/nav/mls_core/**'
+      - 'src/kernels/nav/nav_core/**'
+      - 'src/kernels/nav/nav_rt/**'
+      - 'src/kernels/nav/inspection_core/**'
+      - 'src/kernels/explore/explore_core/**'
       - 'src/maps/**'
       - 'config/system/settings/**'
       - 'scripts/build/settings.py'
@@ -41,6 +49,9 @@ jobs:
           lfs: true
           submodules: false
 
+      - name: Configure stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install native test dependencies
         run: |
           sudo apt-get update
@@ -56,14 +67,16 @@ jobs:
         run: |
           cmake -S src/nav/cpp -B build/nav-cpp \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DLINGTU_NAV_CPP_BUILD_TESTS=ON \
-            -DLINGTU_NAV_CPP_BUILD_ENDPOINT=OFF
+            -DLINGTU_NAV_CPP_BUILD_TESTS=ON
 
       - name: Build
         run: cmake --build build/nav-cpp --parallel 4
 
-      - name: Run tests
+      - name: Run C++ portable tests
         run: ctest --test-dir build/nav-cpp --output-on-failure
+
+      - name: Test Rust navigation and exploration crates
+        run: cargo test -p lingtu_nav_rt -p lingtu_nav_core -p lingtu_inspection_core_rs -p lingtu_explore_core_rs
 
   global:
     runs-on: ubuntu-22.04
@@ -79,7 +92,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential cmake python3-yaml liboctomap-dev
 
       - name: Test Rust MLS
-        run: cargo test --manifest-path src/kernels/nav/mls_core/Cargo.toml
+        run: cargo test -p lingtu_mls_core
 
       - name: Build global planner
         run: |

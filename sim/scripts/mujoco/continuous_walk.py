@@ -99,7 +99,7 @@ def _build_engine(
         drive_mode="policy",
         start=[0.0, 0.0, 0.0],
         start_orientation_wxyz=[1.0, 0.0, 0.0, 0.0],
-        initial_keyframe="v4_nominal_stand",
+        initial_keyframe="v4_board_stand",
         policy_path=policy_path,
         policy_freq_hz=50.0,
         mujoco_memory="64M",

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace lingtu::nav::navigation {
@@ -52,6 +53,18 @@ bool onSurface(const StairFlight& flight, const nav_kernel::Vec3& point,
   return false;
 }
 
+bool withinFlightEnvelope(const StairFlight& flight,
+                          const nav_kernel::Vec3& point,
+                          double body_height, double tolerance) {
+  // OctoPlanner routes are voxel heights, so a valid stair crossing can span
+  // adjacent observed treads between samples.
+  const double u = lateral(flight, point);
+  if (u < flight.lateralMin || u > flight.lateralMax) return false;
+  const double low = flight.treads.front().height + body_height - tolerance;
+  const double high = flight.treads.back().height + body_height + tolerance;
+  return point.z >= low && point.z <= high;
+}
+
 struct Crossing {
   double distance;
   bool upper;
@@ -64,6 +77,7 @@ bool matchesSection(const std::vector<nav_kernel::Vec3>& path,
                     const StairFlight& flight, double body_height,
                     double tolerance) {
   double last_s = along(flight, from.point);
+  double last_height = from.point.z;
   const double direction = from.upper ? -1.0 : 1.0;
   for (std::size_t i = 1; i < path.size(); ++i) {
     const double a = std::max(distances[i - 1], from.distance);
@@ -75,9 +89,12 @@ bool matchesSection(const std::vector<nav_kernel::Vec3>& path,
       const auto point = interpolate(path[i - 1], path[i],
           (d - distances[i - 1]) / (distances[i] - distances[i - 1]));
       const double s = along(flight, point);
-      if (!onSurface(flight, point, body_height, tolerance) ||
-          direction * (s - last_s) < -0.05) return false;
+      const bool on_tread = onSurface(flight, point, body_height, tolerance);
+      if ((!on_tread && !withinFlightEnvelope(flight, point, body_height, tolerance)) ||
+          direction * (s - last_s) < -0.05 ||
+          direction * (point.z - last_height) < -tolerance) return false;
       last_s = s;
+      last_height = point.z;
     }
   }
   return true;
@@ -225,12 +242,11 @@ StairTraversalOutput StairTraversal::step(const nav_kernel::Pose& body,
       s - extent >= exit_landing.begin && s + extent <= exit_landing.end && within_width &&
       body.position.z >= exit_landing.height - config_.heightTolerance &&
       body.position.z <= exit_landing.height + segment.bodyHeight + config_.heightTolerance;
-  const bool overlaps_flight =
-      s + extent > flight.treads.front().end && s - extent < flight.treads.back().begin &&
-      u + lateral_extent > flight.lateralMin && u - lateral_extent < flight.lateralMax &&
+  const bool center_on_flight =
+      s > flight.treads.front().end && s < flight.treads.back().begin &&
       onSurface(flight, body.position, segment.bodyHeight, config_.heightTolerance);
   out.flightId = flight.id;
-  out.onFlight = overlaps_flight && !entry_clear && !exit_clear;
+  out.onFlight = center_on_flight && !entry_clear && !exit_clear;
   if (out.onFlight || profile_requested_) out.speedLimit = config_.maxSpeed;
 
   if (exit_clear && profile_requested_ && !cancelled_ && !pending_.empty() &&
@@ -294,6 +310,21 @@ StairTraversalOutput StairTraversal::step(const nav_kernel::Pose& body,
     out.phase = phase_;
     out.request = profile;
     out.bodyYaw = std::atan2(sign * flight.axis.y, sign * flight.axis.x);
+    // Cap the local planning reference at this flight's exit landing while bodyHeading
+    // is locked to flight.axis, so SCAN does not stretch spline duration across a
+    // post-landing U-turn in crabbing mode.
+    const double exit_clear_s =
+        exit_s + sign * (0.5 * config_.bodyLength + config_.entryMargin + 0.08);
+    const double min_s = exit_landing.begin + 0.5 * config_.bodyLength;
+    const double max_s = exit_landing.end - 0.5 * config_.bodyLength;
+    const double clamped_s =
+        min_s <= max_s ? std::clamp(exit_clear_s, min_s, max_s) : exit_clear_s;
+    auto exit_target = segment.exit;
+    const double shift = clamped_s - along(flight, exit_target);
+    exit_target.x += flight.axis.x * shift;
+    exit_target.y += flight.axis.y * shift;
+    exit_target.z = exit_landing.height + segment.bodyHeight;
+    out.traverseTarget = exit_target;
     out.hold = !confirmed(profile, now, feedback);
     out.reason = out.hold ? "stair_profile_wait" :
         (segment.ascending ? "stair_ascending" : "stair_descending");
@@ -318,6 +349,8 @@ StairTraversalOutput StairTraversal::step(const nav_kernel::Pose& body,
   out.approachTarget = target;
   out.bodyYaw = std::atan2(sign * flight.axis.y, sign * flight.axis.x);
   const double distance = nav_kernel::distance3D(body.position, target);
+  const double horizontal_distance = std::hypot(
+      body.position.x - target.x, body.position.y - target.y);
   const bool near_entrance = distance <= std::max(1.0, 2.0 * config_.bodyLength);
   if (near_entrance) out.speedLimit = config_.maxSpeed;
   const double target_u = lateral(flight, target);
@@ -338,7 +371,11 @@ StairTraversalOutput StairTraversal::step(const nav_kernel::Pose& body,
     return out;
   }
   const bool aligned = std::abs(nav_kernel::normalizeAngle(body.yaw - *out.bodyYaw)) <= 0.12;
-  if (distance > 0.08 || !aligned || !within_width) {
+  // The landing profile owns the elevation transition. The measured base
+  // height can differ from the map support height while the robot is still
+  // standing safely on the approach landing.
+  if (horizontal_distance > config_.heightTolerance + config_.entryMargin ||
+      !aligned || !within_width) {
     out.phase = StairPhase::Approach;
     out.reason = "stair_approach";
     return out;
@@ -356,82 +393,6 @@ StairTraversalOutput StairTraversal::step(const nav_kernel::Pose& body,
   out.hold = true;
   out.reason = feedback.unsupported ? "stair_profile_unsupported" : "stair_switching";
   return out;
-}
-
-StairGoalGuide StairTraversal::guideGoal(const nav_kernel::Vec3& goal,
-                                        double tolerance, double yaw) const {
-  StairGoalGuide guide;
-  if (!active_) return guide;
-  const auto& segment = *active_;
-  const auto& flight = segment.flight;
-  const double goal_s = along(flight, goal);
-  const bool goal_on_flight = goal_s > flight.treads.front().end &&
-      goal_s < flight.treads.back().begin &&
-      onSurface(flight, goal, segment.bodyHeight, config_.heightTolerance);
-  guide.arrivalAllowed = goal_on_flight && phase_ == StairPhase::Traversing;
-  if (guide.arrivalAllowed || phase_ != StairPhase::Traversing) return guide;
-
-  const double sign = segment.ascending ? 1.0 : -1.0;
-  const auto& landing = segment.ascending ? flight.treads.back() : flight.treads.front();
-  const double boundary = segment.ascending ? landing.begin : landing.end;
-  // Five centimetres beyond the clearance boundary lets the existing 4 cm
-  // local follower finish tolerance settle with the complete footprint clear.
-  const double extent = std::max(0.5 * config_.bodyLength, extentAlong(yaw, flight));
-  const double clear_s = boundary + sign * (extent + config_.entryMargin + 0.05);
-  if (sign * (goal_s - boundary) < 0.0 || sign * (goal_s - clear_s) >= 0.0)
-    return guide;
-
-  auto target = goal;
-  target.x += flight.axis.x * (clear_s - goal_s);
-  target.y += flight.axis.y * (clear_s - goal_s);
-  target.z = landing.height + segment.bodyHeight;
-  const double u = lateral(flight, target);
-  const double lateral_extent = std::max(0.5 * config_.bodyWidth,
-      extentAlong(yaw + 1.5707963267948966, flight));
-  const bool fits = clear_s - extent >= landing.begin &&
-      clear_s + extent <= landing.end && u - lateral_extent >= flight.lateralMin &&
-      u + lateral_extent <= flight.lateralMax;
-  const bool within_goal = std::hypot(target.x - goal.x, target.y - goal.y) <= tolerance &&
-      std::abs(target.z - goal.z) <= config_.heightTolerance;
-  if (!fits || !within_goal) guide.hold = true;
-  else guide.target = target;
-  return guide;
-}
-
-bool StairTraversal::localPathAllowed(const std::vector<nav_kernel::Vec3>& path,
-                                      double yaw) const {
-  if (!active_ || phase_ != StairPhase::Traversing) return true;
-  const auto& flight = active_->flight;
-  if (path.size() < 2) {
-    const double width = flight.lateralMax - flight.lateralMin;
-    return width > config_.bodyWidth + 2.0 * config_.entryMargin;
-  }
-  const double axis_yaw = std::atan2(flight.axis.y, flight.axis.x);
-  const double target = active_->ascending ? 0.0 : 3.14159265358979323846;
-  const double from = nav_kernel::normalizeAngle(yaw - axis_yaw);
-  const double to = from + nav_kernel::normalizeAngle(target - from);
-  const double low = std::min(from, to), high = std::max(from, to);
-  const auto lateral_extent = [&](double angle) {
-    return 0.5 * (config_.bodyLength * std::abs(std::sin(angle)) +
-                  config_.bodyWidth * std::abs(std::cos(angle)));
-  };
-  double extent = std::max(lateral_extent(from), lateral_extent(to));
-  // The controller holds the flight heading during side steps. Cover its
-  // entire shortest turn from measured yaw, including interior maxima.
-  const double peak = std::atan2(config_.bodyLength, config_.bodyWidth);
-  const double pi = 3.14159265358979323846;
-  for (double sign : {-1.0, 1.0}) {
-    const double angle = sign * peak + std::ceil((low - sign * peak) / pi) * pi;
-    if (angle <= high) extent = std::max(extent, lateral_extent(angle));
-  }
-  for (std::size_t i = 0; i < path.size(); ++i) {
-    const auto& point = path[i];
-    const double s = along(flight, point);
-    if (s < flight.treads.front().end || s > flight.treads.back().begin) continue;
-    const double u = lateral(flight, point);
-    if (u - extent < flight.lateralMin || u + extent > flight.lateralMax) return false;
-  }
-  return true;
 }
 
 const char* stairPhaseName(StairPhase phase) {
@@ -452,6 +413,50 @@ const char* stairProfileName(StairProfile profile) {
     case StairProfile::Restore: return "restore";
     default: return "";
   }
+}
+
+std::optional<nav_kernel::Vec3> adaptStairReference(
+    const StairTraversalOutput& step,
+    std::vector<nav_kernel::Vec3>& reference) {
+  const auto& target_opt = step.approachTarget ? step.approachTarget : step.traverseTarget;
+  if (!target_opt) {
+    return std::nullopt;
+  }
+  const auto& landing_target = *target_opt;
+  if (!reference.empty()) {
+    std::size_t nearest = 0;
+    double closest = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 1; i < reference.size(); ++i) {
+      const auto& a = reference[i - 1];
+      const auto& b = reference[i];
+      const double dx = b.x - a.x;
+      const double dy = b.y - a.y;
+      const double dz = b.z - a.z;
+      const double length = dx * dx + dy * dy + dz * dz;
+      const double t = length <= 1e-12
+                           ? 0.0
+                           : std::clamp(((landing_target.x - a.x) * dx +
+                                         (landing_target.y - a.y) * dy +
+                                         (landing_target.z - a.z) * dz) /
+                                            length,
+                                        0.0, 1.0);
+      const double distance = nav_kernel::distance3D(
+          landing_target, {a.x + t * dx, a.y + t * dy, a.z + t * dz});
+      if (distance < closest) {
+        closest = distance;
+        nearest = i - 1;
+      }
+    }
+    if (!step.approachTarget) {
+      const double end_dist = nav_kernel::distance3D(reference.back(), landing_target);
+      if (end_dist <= closest + 0.15) {
+        return std::nullopt;
+      }
+    }
+    reference.resize(nearest + 1);
+    reference.push_back(landing_target);
+  }
+  return landing_target;
 }
 
 }  // namespace lingtu::nav::navigation

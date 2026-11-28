@@ -14,8 +14,9 @@ Use this folder only for portable compute kernels and ABI contracts.
 
 | Path | Role |
 | --- | --- |
-| `nav/path_safety/` | 2D path safety C ABI kernel |
 | `calibration/camera_lidar_optimizer/` | Camera-LiDAR calibration optimizer kernel |
+| `gateway/pointcloud_codec/` | Gateway PCLD v1/v2 wire codec + `LtCloudSceneCache` voxel accumulation/eviction C ABI (`cdylib`) |
+| `perception/vision_core/` | Safe (`#![forbid(unsafe_code)]`) Rust PyO3 (`abi3-py310`) perception, tracking, BPU/TRT postprocess, belief, scene-graph, goal & frontier kernel (`lingtu_vision_core`) |
 
 The production navigation kernel lives with its owning domain at `src/nav/cpp/`.
 

@@ -1,78 +1,80 @@
 #include "keypose_graph.hpp"
 
-#include "frontier.hpp"
-
-#include <algorithm>
-#include <cmath>
-#include <limits>
-#include <queue>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
+#include "explore_ffi_bridge.hpp"
+
 namespace lingtu::explore::detail {
-namespace {
 
-double Distance(const Pose2D& lhs, const Pose2D& rhs) {
-  return std::hypot(lhs.x - rhs.x, lhs.y - rhs.y);
-}
+struct KeyposeGraph::Impl {
+  explicit Impl(LtExploreKeyposeGraphHandle* raw) : handle(raw) { RefreshHome(); }
+  ~Impl() { lt_explore_keypose_graph_destroy(handle); }
 
-bool FinitePose(const Pose2D& pose) {
-  return std::isfinite(pose.x) && std::isfinite(pose.y) &&
-      std::isfinite(pose.yaw);
-}
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
 
-}  // namespace
-
-KeyposeGraph::KeyposeGraph(KeyposeGraphConfig config)
-    : config_(std::move(config)) {
-  if (!(config_.min_node_distance_m > 0.0) ||
-      !(config_.connect_distance_m >= config_.min_node_distance_m) ||
-      config_.max_nodes < 2U || config_.max_edges < 1U ||
-      config_.max_neighbor_links == 0U) {
-    throw std::invalid_argument("invalid keypose graph configuration");
+  void RefreshHome() {
+    LtExplorePose2D pose{};
+    if (handle != nullptr && lt_explore_keypose_graph_home(handle, &pose) == 1) {
+      home_cache = ffi::FromPose(pose);
+      has_home = true;
+    } else {
+      has_home = false;
+    }
   }
+
+  LtExploreKeyposeGraphHandle* handle{nullptr};
+  Pose2D home_cache{};
+  bool has_home{false};
+};
+
+KeyposeGraph::KeyposeGraph(KeyposeGraphConfig config) {
+  ffi::EnsureAbiMatch();
+  const LtExploreKeyposeConfig c_cfg{
+      config.min_node_distance_m,
+      config.connect_distance_m,
+      config.max_nodes,
+      config.max_edges,
+      config.max_neighbor_links,
+  };
+  LtExploreKeyposeGraphHandle* raw = lt_explore_keypose_graph_create(&c_cfg);
+  if (raw == nullptr) {
+    const char* err = lt_explore_last_error();
+    throw std::invalid_argument(err != nullptr && err[0] != '\0'
+                                    ? err
+                                    : "invalid keypose graph configuration");
+  }
+  impl_ = std::make_unique<Impl>(raw);
+}
+
+KeyposeGraph::~KeyposeGraph() = default;
+KeyposeGraph::KeyposeGraph(KeyposeGraph&& other) noexcept = default;
+KeyposeGraph& KeyposeGraph::operator=(KeyposeGraph&& other) noexcept = default;
+
+KeyposeGraph::KeyposeGraph(const KeyposeGraph& other) {
+  if (other.impl_ && other.impl_->handle != nullptr) {
+    LtExploreKeyposeGraphHandle* cloned = lt_explore_keypose_graph_clone(other.impl_->handle);
+    if (cloned == nullptr) {
+      throw std::runtime_error("failed to clone keypose graph");
+    }
+    impl_ = std::make_unique<Impl>(cloned);
+  }
+}
+
+KeyposeGraph& KeyposeGraph::operator=(const KeyposeGraph& other) {
+  if (this != &other) {
+    KeyposeGraph copy(other);
+    impl_ = std::move(copy.impl_);
+  }
+  return *this;
 }
 
 void KeyposeGraph::Reset() {
-  nodes_.clear();
-  edges_.clear();
-  next_node_id_ = 1U;
-}
-
-bool KeyposeGraph::HasEdge(std::size_t from, std::size_t to) const {
-  return std::any_of(
-      edges_.begin(),
-      edges_.end(),
-      [from, to](const Edge& edge) {
-        return (edge.from == from && edge.to == to) ||
-            (edge.from == to && edge.to == from);
-      });
-}
-
-bool KeyposeGraph::AddEdge(
-    std::size_t from,
-    std::size_t to,
-    double cost_m,
-    std::string* reason) {
-  if (from == to || from >= nodes_.size() || to >= nodes_.size() ||
-      !std::isfinite(cost_m) || cost_m <= 0.0) {
-    if (reason != nullptr) {
-      *reason = "invalid_keypose_edge";
-    }
-    return false;
+  if (impl_ && impl_->handle != nullptr) {
+    lt_explore_keypose_graph_reset(impl_->handle);
+    impl_->has_home = false;
   }
-  if (HasEdge(from, to)) {
-    return true;
-  }
-  if (edges_.size() >= config_.max_edges) {
-    if (reason != nullptr) {
-      *reason = "resource_limit_keypose_edges";
-    }
-    return false;
-  }
-  edges_.push_back({from, to, cost_m});
-  return true;
 }
 
 bool KeyposeGraph::Update(
@@ -81,163 +83,65 @@ bool KeyposeGraph::Update(
     std::uint64_t generation,
     const ExploreCancelCheck& cancel,
     std::string* reason) {
-  if (!FinitePose(robot) || generation == 0U) {
+  if (!impl_ || impl_->handle == nullptr) {
     if (reason != nullptr) {
       *reason = "invalid_keypose_input";
     }
     return false;
   }
-  if (cancel && cancel()) {
-    if (reason != nullptr) {
-      *reason = "cancelled";
-    }
-    return false;
-  }
-
-  if (nodes_.empty()) {
-    nodes_.push_back({next_node_id_++, robot, generation});
+  const LtExplorePose2D c_robot = ffi::ToPose(robot);
+  const LtExploreGridView c_grid = ffi::ToGridView(grid);
+  char reason_buf[64]{};
+  const int32_t rc = lt_explore_keypose_graph_update(
+      impl_->handle,
+      &c_robot,
+      &c_grid,
+      generation,
+      cancel ? &ffi::CancelTrampoline : nullptr,
+      cancel ? &cancel : nullptr,
+      reason_buf,
+      sizeof(reason_buf));
+  if (rc == LT_EXPLORE_OK) {
+    impl_->RefreshHome();
     return true;
   }
-  if (Distance(nodes_.back().pose, robot) < config_.min_node_distance_m) {
-    return true;
+  if (reason != nullptr) {
+    *reason = reason_buf[0] != '\0' ? std::string(reason_buf) : "keypose_update_failed";
   }
-  if (nodes_.size() >= config_.max_nodes) {
-    if (reason != nullptr) {
-      *reason = "resource_limit_keypose_nodes";
-    }
-    return false;
-  }
-  if (edges_.size() >= config_.max_edges) {
-    if (reason != nullptr) {
-      *reason = "resource_limit_keypose_edges";
-    }
-    return false;
-  }
-
-  const std::size_t previous = nodes_.size() - 1U;
-  std::vector<std::pair<double, std::size_t>> nearby;
-  nearby.reserve(std::min(nodes_.size(), config_.max_neighbor_links * 4U));
-  for (std::size_t index = 0; index < nodes_.size(); ++index) {
-    if (index == previous) {
-      continue;
-    }
-    const double distance = Distance(nodes_[index].pose, robot);
-    if (distance > config_.connect_distance_m) {
-      continue;
-    }
-    if (HasFreeLineOfSight(grid, nodes_[index].pose, robot)) {
-      nearby.emplace_back(distance, index);
-    }
-    if ((index & 255U) == 0U && cancel && cancel()) {
-      if (reason != nullptr) {
-        *reason = "cancelled";
-      }
-      return false;
-    }
-  }
-  std::sort(nearby.begin(), nearby.end());
-
-  const std::size_t available_optional =
-      config_.max_edges - edges_.size() - 1U;
-  const std::size_t optional_count = std::min(
-      {nearby.size(), config_.max_neighbor_links, available_optional});
-
-  nodes_.push_back({next_node_id_++, robot, generation});
-  const std::size_t current = nodes_.size() - 1U;
-  if (!AddEdge(
-          previous,
-          current,
-          Distance(nodes_[previous].pose, robot),
-          reason)) {
-    return false;
-  }
-  for (std::size_t index = 0; index < optional_count; ++index) {
-    if (!AddEdge(nearby[index].second, current, nearby[index].first, reason)) {
-      return false;
-    }
-  }
-  return true;
+  return false;
 }
 
 std::vector<Pose2D> KeyposeGraph::RouteHome() const {
-  if (nodes_.empty()) {
+  if (!impl_ || impl_->handle == nullptr) {
     return {};
   }
-  if (nodes_.size() == 1U) {
-    return {nodes_.front().pose};
-  }
-
-  const std::size_t start = nodes_.size() - 1U;
-  const std::size_t goal = 0U;
-  std::vector<double> distance(
-      nodes_.size(),
-      std::numeric_limits<double>::infinity());
-  std::vector<std::size_t> predecessor(
-      nodes_.size(),
-      std::numeric_limits<std::size_t>::max());
-  using Entry = std::pair<double, std::size_t>;
-  std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
-  distance[start] = 0.0;
-  queue.emplace(0.0, start);
-
-  while (!queue.empty()) {
-    const auto [cost, node] = queue.top();
-    queue.pop();
-    if (cost > distance[node] + 1e-9) {
-      continue;
-    }
-    if (node == goal) {
-      break;
-    }
-    for (const Edge& edge : edges_) {
-      std::size_t next = std::numeric_limits<std::size_t>::max();
-      if (edge.from == node) {
-        next = edge.to;
-      } else if (edge.to == node) {
-        next = edge.from;
-      } else {
-        continue;
-      }
-      const double next_cost = cost + edge.cost_m;
-      if (next_cost + 1e-9 < distance[next]) {
-        distance[next] = next_cost;
-        predecessor[next] = node;
-        queue.emplace(next_cost, next);
-      }
-    }
-  }
-  if (!std::isfinite(distance[goal])) {
+  const KeyposeGraphStats stats = Stats();
+  if (stats.nodes == 0U) {
     return {};
   }
-
-  std::vector<std::size_t> indices;
-  for (std::size_t node = goal;
-       node != std::numeric_limits<std::size_t>::max();
-       node = predecessor[node]) {
-    indices.push_back(node);
-    if (node == start) {
-      break;
-    }
-  }
-  if (indices.empty() || indices.back() != start) {
+  std::vector<LtExplorePose2D> buf(stats.nodes);
+  const int64_t count = lt_explore_keypose_graph_route_home(impl_->handle, buf.data(), buf.size());
+  if (count <= 0) {
     return {};
   }
-  std::reverse(indices.begin(), indices.end());
-
   std::vector<Pose2D> route;
-  route.reserve(indices.size());
-  for (const std::size_t index : indices) {
-    route.push_back(nodes_[index].pose);
+  route.reserve(static_cast<std::size_t>(count));
+  for (int64_t i = 0; i < count; ++i) {
+    route.push_back(ffi::FromPose(buf[static_cast<std::size_t>(i)]));
   }
   return route;
 }
 
 const Pose2D* KeyposeGraph::Home() const {
-  return nodes_.empty() ? nullptr : &nodes_.front().pose;
+  return (impl_ && impl_->has_home) ? &impl_->home_cache : nullptr;
 }
 
 KeyposeGraphStats KeyposeGraph::Stats() const {
-  return {nodes_.size(), edges_.size()};
+  LtExploreKeyposeStats stats{};
+  if (impl_ && impl_->handle != nullptr) {
+    lt_explore_keypose_graph_stats(impl_->handle, &stats);
+  }
+  return {stats.nodes, stats.edges};
 }
 
 }  // namespace lingtu::explore::detail

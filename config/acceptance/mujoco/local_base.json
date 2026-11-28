@@ -10,7 +10,7 @@
   "windows_cpu_isolation": true,
   "windows_navigation_physical_cores": 3,
   "paths": {
-    "slam_config": "src/localization/ltlio/config/sim_mid360.yaml",
+    "slam_config": "config/system/settings/sim_mid360.yaml",
     "path_library": null
   },
   "asset_builder": {

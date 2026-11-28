@@ -14,8 +14,8 @@ class PlannerFixture {
       const LocalPlannerParams& params = LocalPlannerParams())
       : planner_(params) {}
 
-  bool configure(const std::string& pathsDir) {
-    return planner_.configure(pathsDir);
+  bool configure(const std::string& = {}) {
+    return planner_.configure();
   }
 
   bool configured() const { return planner_.configured(); }
@@ -30,17 +30,14 @@ class PlannerFixture {
 
   void setGoal(double x, double y) { target_ = {x, y, 0.0}; }
 
-  void setTraversabilityGrid(const float* values,
-                             int rows,
-                             int cols,
-                             double resolution,
-                             double originX,
-                             double originY) {
-    traversability_ = {
-        values, rows, cols, resolution, originX, originY};
-  }
+  void setTraversabilityGrid(const float*,
+                             int,
+                             int,
+                             double,
+                             double,
+                             double) {}
 
-  void clearTraversabilityGrid() { traversability_ = {}; }
+  void clearTraversabilityGrid() {}
 
   LocalPlan plan(
       const float* obstaclePoints, int pointCount, double timestampS) {
@@ -101,16 +98,14 @@ class PlannerFixture {
 
  private:
   LocalPlanRequest makeRequest(
-      const float* obstaclePoints,
-      int pointCount,
+      const float*,
+      int,
       double timestampS) const {
     LocalPlanRequest request;
     request.robot.pose = vehicle_;
     route_ = {vehicle_.position, target_};
     request.objective = RouteTarget{{
         route_.data(), static_cast<int>(route_.size()), 0}};
-    request.environment.obstacles = {obstaclePoints, pointCount};
-    request.environment.traversability = traversability_;
     request.clock.timestampS = timestampS;
     return request;
   }
@@ -119,7 +114,6 @@ class PlannerFixture {
   Pose vehicle_{};
   Vec3 target_{};
   mutable std::array<Vec3, 2> route_{};
-  LocalTraversabilityView traversability_{};
 };
 
 }  // namespace nav_kernel

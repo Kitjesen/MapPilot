@@ -51,6 +51,9 @@ User requirements recorded on 2026-10-29:
   do not turn the flow into a chain of trivial one-use wrappers.
 - Comments explain non-obvious constraints and counterintuitive decisions.
   Do not narrate code whose purpose is already clear.
+- Keep new function, variable, and test names concise (2-4 words, typically
+  <= 36 characters); never encode full sentences or test conditions into
+  symbol names. Put scenario details in a short comment above the symbol.
 
 These rules do not remove the required trust-boundary, data-loss and motion-safety
 work below. Domain decisions are distinct from repeated input validation.
@@ -86,28 +89,24 @@ Use the following terms with exactly one meaning:
 
 ## Product And Process Ownership
 
-- `lingtu.assembly` resolves Product + env without side effects. Resolve once;
-  do not independently resolve the same Product in CLI, systemd, Gateway, or
-  Host.
-- `ProductControl` is the only public Product lifecycle entry. It publishes one
-  exact RunPlan, owns the mutation lock/current record/session/readiness, and
-  routes by the resolved execution contract:
-  - `real + systemd` -> `real_switch` -> `SystemdRunner`.
-  - `sim + subprocess` -> `sim_switch` -> direct-child process management.
-- One Product run is identified only by `product_session_id`. A RunPlan path is
-  an internal file location, while process `launch_id` and protocol `boot_id`
-  values stay private to their owning runtime boundary.
-- Real and simulation switches share only `SwitchRequest`, `SwitchReport`,
-  `SwitchFailed`, `MapIdentity`, and RunPlan/ProcessReport semantics. They do
-  not share rollback implementation, process operations, session/map
-  transports, or runtime identity evidence. Do not introduce `BaseSwitch` or a
-  generic phase engine.
-- Field lifecycle commands must call `python -m lingtu.control` directly or use
-  the thin `scripts/lingtu` adapter. Do not put Product policy, ordering, map
-  activation, or readiness loops in Bash or Gateway.
-- Host constructs and connects its Modules through its internal assembly code.
-  This does not own Product switching or native process lifecycle. Do not add
-  a second Product-specific lifecycle implementation inside Host.
+- Startup hardware assembly (`Profile`: `standard`, `camera`, `semantic` under
+  `config/system/profiles/`) is launched once and stays resident (`lingtu up` /
+  `lt-stack.target` on port `5050`). Default boot mode is `teleop_avoid`.
+- Runtime mode transitions (`teleop`, `teleop_avoid`, `map`, `nav`, `explore`
+  under `config/system/modes/`) run online without restarting services through
+  `RuntimeModeController` (`src/lingtu/mode_controller.py`), exposed directly
+  on `GatewayModule` at `/api/v1/mode` (`GET`, `POST /switch`, `POST /stop`)
+  and `lingtu mode <mode>` / `lingtu status` / `lingtu down`.
+- `tracking` and `inspection` are tasks/skills inside `nav` mode (enabled by
+  the `camera` / `semantic` Profile), not separate top-level modes.
+- Every online mode switch preserves motion-safety gates: block while
+  `SaveMap` or `lingtu_recorder` is active, confirm `navd` zero-speed stop
+  before reconfiguring `mapd`/`slamd`/`navd`/`lingtu_explore_dds`, and fall
+  back safely to stationary `teleop_avoid` on failure.
+- `lingtu.assembly` resolves startup configuration without side effects.
+- Field lifecycle commands call `python -m lingtu.control` (`up`, `mode`,
+  `status`, `down`) directly or via `scripts/lingtu`. Do not put mode policy
+  or readiness loops in Bash.
 
 ## Dependency Direction
 
@@ -132,13 +131,15 @@ imports. Machine-enforced ownership lives in
 
 | Change | Source of truth |
 | --- | --- |
+| Startup hardware profiles and runtime modes | `config/system/profiles/*.yaml`, `config/system/modes/*.yaml`, `src/lingtu/assembly/profiles.py` |
+| Online mode controller (shared real + sim) | `src/lingtu/mode_controller.py`, `src/gateway/routes/mode.py` |
 | Product capabilities, logical roles, topics | `config/system/products/*.yaml` |
 | Real or sim implementation mapping | `config/system/envs/*.yaml` |
 | Product resolution and immutable artifact | `src/lingtu/run_plan.py`, `src/lingtu/assembly/compile_plan.py`, `src/lingtu/assembly/config/` |
-| Public lifecycle routing and locking | `src/lingtu/control.py` |
+| Public stack CLI (`up`/`mode`/`status`/`down`) | `src/lingtu/control.py` |
 | Shared switch values | `src/lingtu/switch_contracts.py` |
-| Real/systemd transaction and rollback | `src/lingtu/real/switch.py` |
-| Sim/subprocess transaction and rollback | `src/lingtu/sim/switch.py`, `src/lingtu/sim/journal.py` |
+| Real/systemd persistent stack start and stop | `src/lingtu/real/switch.py` |
+| Sim/subprocess stack start and stop | `src/lingtu/sim/switch.py` |
 | systemd process execution/readiness | `src/lingtu/real/systemd.py` |
 | Sim direct-child execution | `src/lingtu/sim/process.py`, `src/lingtu/sim/identity.py` |
 | Host Module graph | `src/lingtu/assembly/host/`, `src/runtime/host.py` |
@@ -159,10 +160,12 @@ imports. Machine-enforced ownership lives in
   distinct surfaces at the same XY. Retain observed ground, unknown-space
   evidence, and the robot's executable motion constraints. A projection may
   suggest candidates or aid inspection, but cannot authorize motion.
-- Global routes own support, step, slope, no-go regions and occupancy at the
-  route centre. Exact body-to-voxel collision belongs to SCAN, which checks the
-  body against live data; the global planner keeps it off by default
-  (`native_nav.global.body_collision`).
+- Global routes own support, step, slope and no-go regions. Support, step and
+  slope are encoded once in the prepared multi-level surface graph (as in
+  DimOS `mls_planner`); route queries search that graph and apply only policy
+  (bounds, no-go, temporary blocks) instead of re-sweeping every edge,
+  connector and shortcut. Exact body-to-voxel collision belongs to SCAN, which
+  checks the body against live data.
 - Field `mapd` owns live map state, standalone traversability owns
   `/nav/traversability`, and save-time pruning owns persistent-map cleanup.
   Python map layers are development/simulation fallbacks and must not compete

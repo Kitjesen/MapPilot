@@ -16,6 +16,26 @@ The [controller selection guide](packages/controllers/doso/thunder_v4/README.md)
 owns the single default, model source and runtime binding contract. Historical
 locomotion results retain their original policy identities.
 
+## Brainstem speed tracking
+
+With the `sim-mujoco` and `thunder` extras and a Brainstem checkout prepared
+with `dart pub get`, run this diagnostic from the LingTu root.
+
+```sh
+python -m sim.scripts.mujoco.brainstem_speed_tracking \
+  --brainstem-root ../brainstem --out-dir build/brainstem-tracking
+```
+
+The default uses the deployed walking gains and feeds measured MuJoCo lateral
+speed back into the policy reference. The loopback Dart simulation service
+returns the joint targets and gains that drive MuJoCo. Select `--mode direct`
+for the open-loop baseline or `--gains reference` for the training gains.
+Use a different output directory for each run.
+`tracking.csv` records the desired, sent, policy-observed, and measured body
+velocities alongside MuJoCo odometry and contact counts. Repeat
+`--segment SECONDS VX VY WZ` for a custom sequence. Durations use 0.1 s
+increments, linear velocities use m/s, and yaw rate uses rad/s.
+
 ## Sensor selection and viewing
 
 The robot-selection step now includes a sensor-configuration drawer, without a
@@ -272,6 +292,39 @@ evidence; Product acceptance additionally requires the exact RunPlan and the
 The wrapper checks the manifest against the RunPlan, including the selected
 local planner. `scan_goal.json` is a native test fixture without a
 `product_contract` and cannot be passed to `product_acceptance.py`.
+
+#### Navigation with a Brainstem profile from the robot
+
+Use a prepared Brainstem source checkout with its Dart packages and Python
+gRPC stubs. Copy the active profile JSON and its ONNX file into the test assets,
+keeping the profile's relative `modelPath` valid. For the Sunrise profile pair,
+select **W5 model89999** for flat routes and **CTS v39 model61128** for stairs.
+Run one profile per manifest.
+
+In a copy of the native DDS navigation manifest, set
+`paths.sensor_runner` to `sim/scripts/mujoco/brainstem_navigation_sensors.py`
+and select policy drive. Keep the packaged CTS path in `paths.policy` for
+MuJoCo engine initialization. During this run, Brainstem loads the selected
+profile's ONNX and supplies the actual joint targets and gains.
+
+```bash
+export LINGTU_MUJOCO_BRAINSTEM_ROOT=/path/to/brainstem
+export LINGTU_MUJOCO_BRAINSTEM_PROFILE=/path/to/test-assets/profile.json
+# Set these if Dart or the ONNX Runtime library needs an explicit path.
+export LINGTU_MUJOCO_BRAINSTEM_DART=/path/to/dart
+export LINGTU_MUJOCO_BRAINSTEM_ONNXRUNTIME=/path/to/libonnxruntime.so
+PYTHONPATH=src:. python sim/scripts/mujoco/native_navigation_acceptance.py \
+  --manifest /path/to/profile-navigation.json --mode motion \
+  --out-dir artifacts/brainstem_navigation
+```
+
+The runner applies the Brainstem profile's sixteen initial joint angles at the
+manifest spawn, completes Brainstem's StandUp in MuJoCo, and then forwards
+checked native DDS velocity commands to the loopback Brainstem service.
+`brainstem-run.json` records the selected model and stance.
+`brainstem-commands.jsonl` records each control tick's native command,
+WalkChecked dispatch, policy command, joint targets, and gains. The default
+sensor runner continues to use the packaged CTS controller for policy drive.
 
 The command below is a Linux/WSL component-diagnostic compatibility path. If it
 is used from a Windows shell, keep high-rate native status/log files on WSL

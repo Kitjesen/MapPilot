@@ -20,7 +20,7 @@ def test_lingtu_lidar_uses_native_typed_dds_contract() -> None:
     assert not (real_lidar / "compat").exists()
     assert not (real_lidar / "_dds.py").exists()
     assert not (real_lidar / "source.py").exists()
-    assert "lingtu_dds_LivoxFrame_desc" in dds
+    assert "lingtu::msg::LivoxFrame" in dds
     assert "livox_ros_driver2" not in dds
     assert "sdk2_tcp" not in source
     assert "Sdk2TcpSource" not in source

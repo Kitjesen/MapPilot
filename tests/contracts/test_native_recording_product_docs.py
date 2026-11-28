@@ -27,8 +27,9 @@ def test_native_recording_has_one_truthful_operator_guide() -> None:
 
     implementation = _read(IMPLEMENTATION)
     for expected in (
-        "C++",
-        "CycloneDDS",
+        "Rust",
+        "Zenoh",
+        "Cargo",
         "--min-free-gib",
         "5 GiB",
         "isolated DDS domain 84",

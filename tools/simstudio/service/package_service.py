@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import tempfile
 from collections.abc import Mapping
@@ -137,10 +138,9 @@ class PackageImportService:
         # Importers create several nested evidence paths.  Keeping their
         # staging root short is important on Windows, where a managed Studio
         # store may itself live below a long pytest/workspace path.
-        store_name = store.root.name or "store"
-        store_scope = store.root.parent.name or "root"
+        store_key = hashlib.sha256(os.fspath(store.root.resolve()).encode("utf-8")).hexdigest()[:16]
         self.import_root = (
-            Path(tempfile.gettempdir()) / "lingtu-simstudio" / store_scope / store_name
+            Path(tempfile.gettempdir()) / "lingtu-simstudio" / store_key
         ).resolve()
         self.import_root.mkdir(parents=True, exist_ok=True)
         self.intake = intake or SourceIntake()

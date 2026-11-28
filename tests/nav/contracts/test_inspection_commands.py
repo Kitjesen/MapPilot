@@ -1,39 +1,25 @@
-import re
+from __future__ import annotations
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-ENDPOINT_DIR = ROOT / "src" / "nav" / "cpp" / "endpoint"
-NAV_ENDPOINT_DIR = ENDPOINT_DIR / "nav"
-INSPECTION_DIR = NAV_ENDPOINT_DIR / "app" / "inspection"
-COORDINATOR_HEADER = INSPECTION_DIR / "commands.hpp"
-COORDINATOR_SOURCE = INSPECTION_DIR / "commands.cpp"
-COORDINATOR_TEST = (
-    ROOT
-    / "tests"
-    / "nav"
-    / "cpp"
-    / "endpoint"
-    / "test_commands.cpp"
-)
-ENDPOINT = NAV_ENDPOINT_DIR / "main.cpp"
-ENDPOINT_LOOP = NAV_ENDPOINT_DIR / "app" / "loop.cpp"
-DDS_HEADER = NAV_ENDPOINT_DIR / "dds" / "runtime.hpp"
-DDS_SOURCE = NAV_ENDPOINT_DIR / "dds" / "runtime.cpp"
-CLIENT_DIR = ROOT / "src" / "nav" / "cpp" / "client"
-CLIENT_HEADER = CLIENT_DIR / "client.hpp"
-CLIENT_SOURCE = CLIENT_DIR / "client.cpp"
-CLIENT_C_HEADER = CLIENT_DIR / "client_c.h"
-CLIENT_C_SOURCE = CLIENT_DIR / "client_c.cpp"
-ENDPOINT_CMAKE = ENDPOINT_DIR / "CMakeLists.txt"
-NAV_CPP_CMAKE = ROOT / "src" / "nav" / "cpp" / "CMakeLists.txt"
-NAV_TEST_CMAKE = ROOT / "tests" / "nav" / "cpp" / "endpoint" / "CMakeLists.txt"
+INSPECTION_CORE = ROOT / "src" / "kernels" / "nav" / "inspection_core"
+INSPECTION_CARGO = INSPECTION_CORE / "Cargo.toml"
+INSPECTION_EXECUTOR = INSPECTION_CORE / "src" / "executor.rs"
+INSPECTION_STORE = INSPECTION_CORE / "src" / "store.rs"
+INSPECTION_TYPES = INSPECTION_CORE / "src" / "types.rs"
+INSPECTION_TESTS = INSPECTION_CORE / "src" / "tests.rs"
+NAV_RT = ROOT / "src" / "kernels" / "nav" / "nav_rt"
+NAV_RT_CARGO = NAV_RT / "Cargo.toml"
+NAVD_BIN = NAV_RT / "src" / "bin" / "navd.rs"
+NAV_CLIENT_C_API = NAV_RT / "src" / "nav_client_c_api.rs"
 BUILD_SCRIPT = ROOT / "scripts" / "build" / "build_nav_endpoint.sh"
-ENDPOINT_README = ENDPOINT_DIR / "README.md"
+INSPECTION_README = ROOT / "src" / "nav" / "inspection" / "README.md"
 
 
 def _read(path: Path) -> str:
-    assert path.exists(), f"expected file to exist: {path.relative_to(ROOT)}"
-    return path.read_text(encoding="utf-8", errors="ignore")
+    assert path.is_file(), f"expected file to exist: {path.relative_to(ROOT)}"
+    return path.read_text(encoding="utf-8")
 
 
 def _block_after(source: str, start: str, end: str) -> str:
@@ -43,185 +29,125 @@ def _block_after(source: str, start: str, end: str) -> str:
     return tail.split(end, 1)[0]
 
 
-def test_declares_transport_free_inspection_command_coordinator_files() -> None:
-    assert COORDINATOR_HEADER.exists()
-    assert COORDINATOR_SOURCE.exists()
+def test_declares_transport_free_inspection_core_crate() -> None:
+    assert not (ROOT / "src" / "nav" / "cpp" / "endpoint").exists()
+    assert not (ROOT / "src" / "nav" / "cpp" / "client").exists()
+    assert INSPECTION_CARGO.is_file()
+    assert INSPECTION_EXECUTOR.is_file()
+    assert INSPECTION_STORE.is_file()
+    assert INSPECTION_TYPES.is_file()
+
+    deps_tail = _read(INSPECTION_CARGO).split("[dependencies]", 1)[1].strip()
+    assert deps_tail == ""
 
 
-def test_adds_focused_cpp_test_for_inspection_command_coordinator() -> None:
-    test_source = _read(COORDINATOR_TEST)
-    assert "InspectionCommandCoordinator" in test_source
+def test_adds_focused_rust_tests_for_inspection_core() -> None:
+    test_source = _read(INSPECTION_TESTS)
+    assert "Executor" in test_source
+    assert "Store" in test_source
 
 
-def test_dds_runtime_reports_inspection_task_ack_write_success() -> None:
-    header = _read(DDS_HEADER)
-    source = _read(DDS_SOURCE)
+def test_navd_publishes_inspection_task_ack_events_and_status() -> None:
+    navd = _read(NAVD_BIN)
 
-    assert re.search(
-        r"bool\s+writeInspectionTaskAck\s*\(\s*const char\s*\*\s*task_id",
-        header,
-    )
-    assert re.search(
-        r"bool\s+Dds::writeInspectionTaskAck\s*\(",
-        source,
-    )
-    ack_body = _block_after(
-        source,
-        "Dds::writeInspectionTaskAck(",
-        "bool Dds::writeInspectionStatus",
-    )
-    assert "const dds_return_t result = dds_write(inspection_task_ack_writer_, &msg)" in ack_body
-    assert 'logDdsError(result, "dds_write(inspection_task_ack)")' in ack_body
-    assert "return result >= 0;" in ack_body
+    assert "topics::INSPECTION_TASK_REQUEST.wire_key" in navd
+    assert "topics::INSPECTION_TASK_ACK.wire_key" in navd
+    assert "topics::INSPECTION_TASK_EVENT.wire_key" in navd
+    assert "topics::INSPECTION_STATUS.wire_key" in navd
+    assert "topics::INSPECTION_EVIDENCE_RESULT.wire_key" in navd
+
+    handler = _block_after(navd, "fn handle_inspection_request(", "fn tick_inspection(")
+    assert "ack_pub.publish(&msg::InspectionTaskAck" in handler
 
 
-def test_endpoint_cmake_builds_coordinator_into_navd() -> None:
-    cmake = _read(ENDPOINT_CMAKE)
-    navd_target = _block_after(cmake, "add_executable(navd", "target_link_libraries(navd")
+def test_nav_rt_cargo_builds_inspection_core_into_navd() -> None:
+    cargo = _read(NAV_RT_CARGO)
 
-    assert "inspection/commands.cpp" in navd_target
-
-
-def test_portable_cmake_registers_command_coordinator_ctest() -> None:
-    cmake = _read(NAV_TEST_CMAKE)
-
-    assert "test_commands.cpp" in cmake
-    assert "inspection/commands.cpp" in cmake
-    assert re.search(r"add_test\s*\(\s*NAME\s+test_inspection_command_coordinator\b", cmake)
+    assert 'name = "navd"' in cargo
+    assert 'lingtu_inspection_core_rs = { path = "../inspection_core" }' in cargo
 
 
-def test_linux_endpoint_build_script_requires_command_coordinator_ctest() -> None:
+def test_linux_endpoint_build_script_runs_inspection_core_cargo_tests() -> None:
     script = _read(BUILD_SCRIPT)
 
-    assert "test_inspection_command_coordinator" in script
+    assert "cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
+    assert "cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
+    assert "lingtu_inspection" in script
 
 
-def test_native_endpoint_only_forwards_inspection_command_requests_to_coordinator() -> None:
-    endpoint = _read(ENDPOINT)
-    endpoint_loop = _read(ENDPOINT_LOOP)
-    command_block = _block_after(
-        endpoint_loop,
-        "auto process_inspection_command =",
-        "auto process_geofence_command =",
+def test_navd_delegates_inspection_lifecycle_to_inspection_executor() -> None:
+    navd = _read(NAVD_BIN)
+    handler = _block_after(navd, "fn handle_inspection_request(", "fn tick_inspection(")
+
+    assert "enums::InspectionCommandKind::START" in handler
+    assert "self.inspection_exec.start(" in handler
+    assert "enums::InspectionCommandKind::PAUSE" in handler
+    assert "enums::InspectionCommandKind::RESUME" in handler
+    assert "enums::InspectionCommandKind::CANCEL" in handler
+
+    pause_block = _block_after(
+        handler,
+        "enums::InspectionCommandKind::PAUSE",
+        "enums::InspectionCommandKind::RESUME",
     )
+    assert "self.inspection_exec.request_pause(" in pause_block
+    assert 'self.cancel_active_goal("inspection_paused", goal_pub);' in pause_block
+    assert "self.inspection_exec.commit_pause(now_s);" in pause_block
+    assert pause_block.index("request_pause") < pause_block.index("cancel_active_goal")
+    assert pause_block.index("cancel_active_goal") < pause_block.index("commit_pause")
 
-    assert '#include "app/inspection/commands.hpp"' in endpoint
-    assert "InspectionCommandCoordinator inspection_command_coordinator" in endpoint
-    assert "inspection_commands.handle" in command_block
-    assert "InspectionTaskAckOutput" in endpoint
-    assert "dds.publish" in endpoint
-    assert "inspection_runtime.requestStatus()" in endpoint
-    assert "InspectionTaskAckOutput" not in command_block
-    assert "inspection_runtime.requestStatus()" not in command_block
+    cancel_block = handler.split("enums::InspectionCommandKind::CANCEL", 1)[1]
+    assert "self.inspection_exec.request_cancel(" in cancel_block
+    assert 'self.cancel_active_goal("inspection_cancelled", goal_pub);' in cancel_block
+    assert "self.inspection_exec.commit_cancel(now_s);" in cancel_block
+    assert cancel_block.index("request_cancel") < cancel_block.index("cancel_active_goal")
+    assert cancel_block.index("cancel_active_goal") < cancel_block.index("commit_cancel")
 
-    forbidden_command_ownership = (
-        "InspectionAckRecord",
-        "inspection_ack_cache",
-        "remember_inspection_ack",
-        "inspection_executor.Start",
-        "inspection_executor.Pause",
-        "inspection_executor.Resume",
-        "inspection_executor.Cancel",
-        "inspection_store->Get",
-        "active_map_identity()",
-        "control_authority.held()",
-        "motion_stop.clearEndpointMotion",
+
+def test_inspection_core_stays_transport_free() -> None:
+    combined = "\n".join(
+        _read(path) for path in (INSPECTION_EXECUTOR, INSPECTION_STORE, INSPECTION_TYPES)
     )
-    for token in forbidden_command_ownership:
-        assert token not in command_block
-
-
-def test_native_endpoint_no_longer_owns_inspection_ack_cache_or_admission() -> None:
-    endpoint = _read(ENDPOINT)
-
     forbidden_tokens = (
-        "struct InspectionAckRecord",
-        "inspection_ack_order",
-        "inspection_ack_cache",
-        "remember_inspection_ack",
-        "inspection_request_id_empty",
-        "unknown_inspection_command",
-        "inspection_route_not_found",
-        "inspection_route_revision_mismatch",
-        "inspection_pause_zero_publish_failed",
-        "inspection_cancel_zero_publish_failed",
-    )
-    for token in forbidden_tokens:
-        assert token not in endpoint
-
-
-def test_command_coordinator_stays_transport_free() -> None:
-    combined = _read(COORDINATOR_HEADER) + "\n" + _read(COORDINATOR_SOURCE)
-    forbidden_tokens = (
-        "DdsRuntime",
+        "lingtu_zenoh_bus",
+        "BusSession",
         "dds_",
         "dds/dds.h",
-        "messages.h",
         "lingtu_dds_",
         "nav_dds_runtime",
-        "navigation/executor.hpp",
     )
     for token in forbidden_tokens:
         assert token not in combined
 
 
-def test_command_coordinator_owns_resume_autonomy_and_zero_downgrade_policy() -> None:
-    source = _read(COORDINATOR_SOURCE)
-    resume_block = source.split("CommandKind::kResume", 1)[1].split("CommandKind::kCancel", 1)[0]
-    pause_block = source.split("CommandKind::kPause", 1)[1].split("CommandKind::kResume", 1)[0]
-    cancel_block = source.split("CommandKind::kCancel", 1)[1]
-
-    assert "actions_.motion_held()" in resume_block
-    assert "inspection_resume_requires_autonomy" in resume_block
-    assert resume_block.index("motion_held") < resume_block.index("executor_.Resume")
-
-    assert "executor_.RequestPause" in pause_block
-    assert "actions_.stop_and_commit" in pause_block
-    assert pause_block.index("executor_.RequestPause") < pause_block.index("actions_.stop_and_commit")
-
-    assert "executor_.RequestCancel" in cancel_block
-    assert "actions_.stop_and_commit" in cancel_block
-    assert cancel_block.index("executor_.RequestCancel") < cancel_block.index("actions_.stop_and_commit")
-
-
 def test_taskless_inspection_client_and_endpoint_wire_are_removed() -> None:
-    client_header = _read(CLIENT_HEADER)
-    client_source = _read(CLIENT_SOURCE)
-    c_api = _read(CLIENT_C_HEADER) + "\n" + _read(CLIENT_C_SOURCE)
-    dds_runtime = _read(DDS_HEADER) + "\n" + _read(DDS_SOURCE)
-    endpoint_loop = _read(ENDPOINT_LOOP)
-    coordinator = _read(COORDINATOR_HEADER) + "\n" + _read(COORDINATOR_SOURCE)
+    c_api = _read(NAV_CLIENT_C_API)
+    navd = _read(NAVD_BIN)
+    combined = c_api + "\n" + navd
 
     for token in (
-        "InspectionCommands::start(",
-        "InspectionCommands::pause(",
-        "InspectionCommands::resume(",
-        "InspectionCommands::cancel(",
-        "writeInspectionCommand(",
         "lingtu_dds_InspectionCommandRequest",
         "lingtu_dds_InspectionCommandAck",
-        "drainInspectionCommands",
-        "writeInspectionAck",
+        "InspectionCommandRequest",
+        "InspectionCommandAck",
         "InspectionCommandWireVersion",
-    ):
-        assert token not in client_header + client_source + dds_runtime + endpoint_loop + coordinator
-
-    for symbol in (
         "lingtu_nav_client_start_inspection(",
         "lingtu_nav_client_pause_inspection(",
         "lingtu_nav_client_resume_inspection(",
         "lingtu_nav_client_cancel_inspection(",
     ):
-        assert symbol not in c_api
+        assert token not in combined
 
-    assert "startTask(" in client_header
-    assert "drainInspectionTaskRequests" in dds_runtime
-    assert "writeInspectionTaskAck" in dds_runtime
+    for symbol in (
+        "lingtu_nav_client_start_inspection_task(",
+        "lingtu_nav_client_pause_inspection_task(",
+        "lingtu_nav_client_resume_inspection_task(",
+        "lingtu_nav_client_cancel_inspection_task(",
+    ):
+        assert symbol in c_api
 
 
-def test_endpoint_readme_documents_completed_command_coordinator_split() -> None:
-    readme = _read(ENDPOINT_README)
+def test_inspection_readme_documents_pure_rust_owner() -> None:
+    readme = _read(INSPECTION_README)
 
-    assert "nav/app/" in readme
-    assert "inspection" in readme
-    assert "command admission" in readme
+    assert "inspection_core" in readme or "lingtu_inspection_core_rs" in readme

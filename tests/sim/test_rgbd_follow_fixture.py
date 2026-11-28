@@ -16,11 +16,11 @@ from sim.scripts.mujoco.rgbd_follow_worker import FollowController, observe_fram
 from sim.scripts.mujoco.rgbd_goal_acceptance import camera_optical_transform
 
 from decision.modules.visual_servo import VisualServoModule
-from perception.detection.detector_base import Detection2D
 from perception.backends import RgbdObservationSource
-from runtime.msgs.sensor import Image, ImageFormat
+from perception.detection.detector_base import Detection2D
 from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
 from runtime.msgs.nav import VisualGoalCancel, VisualGoalRequest
+from runtime.msgs.sensor import Image, ImageFormat
 
 
 class SyntheticPersonDetector:

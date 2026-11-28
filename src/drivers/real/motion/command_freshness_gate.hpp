@@ -32,7 +32,8 @@ class CommandFreshnessGate {
  public:
   CommandFreshnessGate(
       Boottime max_age,
-      std::string expected_host_boot_id);
+      std::string expected_host_boot_id,
+      bool cross_board_clock = false);
 
   CommandFreshnessDecision evaluate(
       const CommandFreshnessInput& input) noexcept;
@@ -40,6 +41,11 @@ class CommandFreshnessGate {
  private:
   Boottime max_age_;
   std::string expected_host_boot_id_;
+  bool cross_board_clock_{false};
+  std::string anchored_producer_boot_id_;
+  bool has_offset_{false};
+  Boottime min_offset_{};
+  Boottime last_source_boottime_{};
 };
 
 const char* freshnessReasonName(CommandFreshnessReason reason) noexcept;

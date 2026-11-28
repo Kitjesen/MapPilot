@@ -722,7 +722,7 @@ pub fn linearize_ct_icp_fixed_correspondences_with_step(
     let mut output = empty_two_pose_linearization();
     let delta01 = pose0.between(pose1).log();
     let perturbations = EndpointPerturbations::new(pose0, pose1, derivative_eps);
-    let mut derivative_cache: FxHashMap<u64, CachedTimeEvaluation> = FxHashMap::default();
+    let mut sample_cache: FxHashMap<u64, CachedTimeEvaluation> = FxHashMap::default();
 
     for (index, correspondence) in correspondences.iter().copied().enumerate() {
         if !correspondence.is_valid() {
@@ -732,7 +732,7 @@ pub fn linearize_ct_icp_fixed_correspondences_with_step(
         let target = Vector3::from_row_slice(&correspondence.target_xyz);
         let normal = normalized_normal(correspondence);
         let time = correspondence.time.clamp(0.0, 1.0);
-        let sample = *derivative_cache.entry(time.to_bits()).or_insert_with(|| {
+        let sample = *sample_cache.entry(time.to_bits()).or_insert_with(|| {
             let pose = pose0.compose(Pose3::exp(&(delta01 * time)));
             CachedTimeEvaluation {
                 pose,
@@ -802,7 +802,7 @@ pub fn linearize_ct_gicp_fixed_correspondences_with_step(
     let mut output = empty_two_pose_linearization();
     let delta01 = pose0.between(pose1).log();
     let perturbations = EndpointPerturbations::new(pose0, pose1, derivative_eps);
-    let mut derivative_cache: FxHashMap<u64, CachedTimeEvaluation> = FxHashMap::default();
+    let mut sample_cache: FxHashMap<u64, CachedTimeEvaluation> = FxHashMap::default();
 
     for (index, correspondence) in correspondences.iter().copied().enumerate() {
         if !correspondence.is_valid() {
@@ -811,7 +811,7 @@ pub fn linearize_ct_gicp_fixed_correspondences_with_step(
         let source = Vector3::from_row_slice(&correspondence.source_xyz);
         let target = Vector3::from_row_slice(&correspondence.target_xyz);
         let time = correspondence.time.clamp(0.0, 1.0);
-        let sample = *derivative_cache.entry(time.to_bits()).or_insert_with(|| {
+        let sample = *sample_cache.entry(time.to_bits()).or_insert_with(|| {
             let pose = pose0.compose(Pose3::exp(&(delta01 * time)));
             CachedTimeEvaluation {
                 pose,

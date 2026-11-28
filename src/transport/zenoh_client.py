@@ -470,6 +470,7 @@ class ZenohSession:
     """Scoped Zenoh 1.x session backed by native Rust ``lingtu_zenoh_bus``."""
 
     def __init__(self, domain_id: int = 0, config_json: str | None = None) -> None:
+        self._raw = 0
         self._lib = load_zenoh_bus_lib()
         cfg = config_json.encode("utf-8") if config_json else None
         raw = self._lib.lt_zbus_session_open(int(domain_id), cfg)

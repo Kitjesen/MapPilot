@@ -2,7 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BUILD_DIR="${LINGTU_CAMERA_VIDEO_BUILD_DIR:-${ROOT}/build/camera_video}"
+source "${ROOT}/scripts/build/cmake_fast.sh"
+OUT_DIR="${ROOT}/build/camera_video"
+BUILD_DIR="${LINGTU_CAMERA_VIDEO_BUILD_DIR:-$(lingtu_wsl_ext4_build_dir camera_video "${OUT_DIR}")}"
 RUNTIME_PREFIX="${LINGTU_VIDEO_RUNTIME_PREFIX:-${ROOT}/build/deps/video/prefix}"
 if [[ ! -r "${RUNTIME_PREFIX}/env.sh" || ! -r "${RUNTIME_PREFIX}/runtime-arch" ]]; then
   echo "Prepared camera-video runtime is missing under ${RUNTIME_PREFIX}." >&2
@@ -26,11 +28,21 @@ if [[ -z "${RUNTIME_MULTIARCH}" || ! -d "${RUNTIME_PREFIX}/lib/${RUNTIME_MULTIAR
   echo "Prepared camera-video runtime has no native compiler libdir under ${RUNTIME_PREFIX}." >&2
   exit 2
 fi
-cmake -S "${ROOT}/src/drivers/real/camera/native/video" -B "${BUILD_DIR}" \
-  -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}" -DBUILD_TESTING=OFF \
-  -DLINGTU_VIDEO_RUNTIME_PREFIX="${RUNTIME_PREFIX}" \
-  -DLINGTU_VIDEO_RUNTIME_MULTIARCH="${RUNTIME_MULTIARCH}"
+BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
+lingtu_cmake_fast_args "${BUILD_DIR}"
+if lingtu_cmake_needs_configure "${BUILD_DIR}" \
+  "CMAKE_BUILD_TYPE=${BUILD_TYPE}" \
+  "BUILD_TESTING=OFF" \
+  "LINGTU_VIDEO_RUNTIME_PREFIX=${RUNTIME_PREFIX}" \
+  "LINGTU_VIDEO_RUNTIME_MULTIARCH=${RUNTIME_MULTIARCH}"; then
+  cmake -S "${ROOT}/src/drivers/real/camera/native/video" -B "${BUILD_DIR}" \
+    "${LINGTU_CMAKE_FAST_ARGS[@]}" \
+    -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DBUILD_TESTING=OFF \
+    -DLINGTU_VIDEO_RUNTIME_PREFIX="${RUNTIME_PREFIX}" \
+    -DLINGTU_VIDEO_RUNTIME_MULTIARCH="${RUNTIME_MULTIARCH}"
+fi
 cmake --build "${BUILD_DIR}" --target lingtu_camera_webrtc lingtu_camera_video \
   --parallel "${LINGTU_BUILD_JOBS:-$(nproc)}"
-echo "${BUILD_DIR}/lingtu_camera_webrtc"
-echo "${BUILD_DIR}/lingtu_camera_video"
+lingtu_sync_build_artifacts "${BUILD_DIR}" "${OUT_DIR}" lingtu_camera_webrtc lingtu_camera_video
+echo "${OUT_DIR}/lingtu_camera_webrtc"
+echo "${OUT_DIR}/lingtu_camera_video"

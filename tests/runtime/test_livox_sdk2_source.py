@@ -65,36 +65,25 @@ def test_sdk2_imu_record_maps_to_runtime_imu() -> None:
 
 def test_sdk2_stream_declares_optional_native_dds_publisher() -> None:
     cmake = Path("src/drivers/real/lidar/sdk2_stream/CMakeLists.txt").read_text(encoding="utf-8")
-    message_cmake = Path("cmake/LingTuDDS.cmake").read_text(encoding="utf-8")
+    zenoh_cmake = Path("cmake/LingTuZenoh.cmake").read_text(encoding="utf-8")
     main = Path("src/drivers/real/lidar/sdk2_stream/main.cpp").read_text(encoding="utf-8")
     dds_module = Path("src/drivers/real/lidar/native/dds_module.cpp").read_text(encoding="utf-8")
     build_script = Path("scripts/build/build_livox_sdk2_stream.sh").read_text(encoding="utf-8")
 
     assert "LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS" in cmake
-    assert "lingtu_dds_contracts" in cmake
-    assert "CycloneDDS::ddsc" in message_cmake
-    assert "CycloneDDS-CXX" not in cmake
-    assert "src/message/idl/messages.idl" in cmake
+    assert "LingTuZenoh.cmake" in cmake
+    assert "lingtu_zenoh_contracts" in cmake
+    assert "lingtu_zenoh_bus" in zenoh_cmake
+    assert "CycloneDDS" not in cmake
     assert "LINGTU_LIVOX_SDK2_STREAM_HAS_DDS=1" in cmake
     assert '#include "native/dds_module.hpp"' in main
     assert '#include "dds/dds.h"' not in main
-    assert "dds_create_writer" in dds_module
-    assert "lingtu_dds_LivoxFrame_desc" in dds_module
-    assert "lingtu_dds_Imu_desc" in dds_module
+    assert '#include "transport/zenoh/bus.hpp"' in dds_module
+    assert "lingtu::zenoh_bus::Publisher<lingtu::msg::LivoxFrame>" in dds_module
+    assert "lingtu::zenoh_bus::Publisher<lingtu::msg::Imu>" in dds_module
+    assert "kLidarRawFrame" in dds_module
     assert "kLidarRawPacket" in dds_module
-    assert "qos_for_topic(lingtu::message::kLidarRawFrame.dds_topic)" in dds_module
-    assert "qos_for_topic(lingtu::message::kLidarRawPacket.dds_topic)" in dds_module
-    assert "dds_create_writer(publisher_, lidar_topic_, lidar_qos.get(), nullptr)" in dds_module
-    assert (
-        "dds_create_writer(publisher_, raw_packet_topic_, raw_packet_qos.get(), nullptr)"
-        in dds_module
-    )
-    assert "make_qos(lingtu::dds::QosProfile::SensorStream)" in dds_module
-    assert "dds_create_writer(publisher_, imu_topic_, sensor_qos.get(), nullptr)" in dds_module
-    assert (
-        "dds_create_writer(publisher_, odom_prior_topic_, sensor_qos.get(), nullptr)"
-        in dds_module
-    )
+    assert "lingtu::dds::QosProfile::SensorStream" in dds_module
     assert "ScanAccumulator" in main
     assert "--publish-freq" in main
     assert "--stdin-records" in main
@@ -104,7 +93,6 @@ def test_sdk2_stream_declares_optional_native_dds_publisher() -> None:
     assert "LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS" in build_script
     assert "LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS:-ON" in build_script
     assert '-DLIVOX_SDK2_DIR="$ROOT/src/drivers/real/lidar/deps/livox/Livox-SDK2"' in build_script
-    assert "LINGTU_CYCLONEDDS_PREFIX" in build_script
 
 
 def test_native_lidar_dds_write_diagnostics_are_explicit_and_opt_in() -> None:
@@ -114,15 +102,10 @@ def test_native_lidar_dds_write_diagnostics_are_explicit_and_opt_in() -> None:
 
     assert "LINGTU_LIVOX_DDS_WRITE_DIAGNOSTICS" in dds_module
     assert 'std::strcmp(value, "1") == 0' in dds_module
-    assert "dds_get_qos(writer, qos.get())" in dds_module
     assert '\\"profile\\":\\"RawLidarStream\\"' in dds_module
-    assert "dds_qget_reliability" in dds_module
-    assert "dds_qget_durability" in dds_module
-    assert "dds_qget_history" in dds_module
-    assert "dds_qget_lifespan" in dds_module
-    assert "dds_qget_resource_limits" in dds_module
+    assert '\\"transport\\":\\"zenoh\\"' in dds_module
     assert "std::chrono::steady_clock::now()" in dds_module
-    assert "const dds_return_t write_rc = dds_write(writer, &msg)" in dds_module
-    assert "dds_get_publication_matched_status(writer, &matched_status)" in dds_module
+    assert "const bool ok = writer.publish(msg);" in dds_module
+    assert "writer.matched_subscribers()" in dds_module
     assert "kLivoxPointPayloadBytes = 24" in dds_module
-    assert "checked(write_rc, \"dds_write(livox)\")" in dds_module
+    assert 'zenoh_publish(livox)' in dds_module

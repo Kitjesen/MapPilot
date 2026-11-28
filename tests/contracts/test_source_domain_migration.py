@@ -144,7 +144,19 @@ def test_removed_source_domain_imports_do_not_return() -> None:
 
 def test_removed_source_domain_tokens_do_not_return_to_active_surfaces() -> None:
     offenders: list[str] = []
-    forbidden = OLD_PATH_TOKENS + OLD_NAME_TOKENS
+    forbidden_patterns = [
+        (
+            token,
+            re.compile(rf"(?<![A-Za-z0-9_/-]){re.escape(token)}(?=$|[/\\'\"`\s),;:])"),
+        )
+        for token in OLD_PATH_TOKENS
+    ] + [
+        (
+            token,
+            re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])"),
+        )
+        for token in OLD_NAME_TOKENS
+    ]
 
     for root in ACTIVE_TEXT_ROOTS:
         if not root.exists():
@@ -161,8 +173,8 @@ def test_removed_source_domain_tokens_do_not_return_to_active_surfaces() -> None
                 continue
             source = path.read_text(encoding="utf-8", errors="ignore")
             normalized = source.replace("\\", "/")
-            for token in forbidden:
-                if token in normalized:
+            for token, pattern in forbidden_patterns:
+                if pattern.search(normalized):
                     offenders.append(f"{rel} contains {token}")
 
     assert offenders == [], "Removed source-domain token(s) found:\n" + "\n".join(offenders)

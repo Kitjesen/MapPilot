@@ -33,11 +33,11 @@
   },
   "map_files": {
     "slam": "map.pcd",
-    "planner": "octomap.ot",
+    "planner": "map.pcd",
     "metadata": "metadata.json"
   },
   "paths": {
-    "slam_config": "src/localization/ltlio/config/sim_mid360_slam.yaml",
+    "slam_config": "config/system/settings/sim_mid360_slam.yaml",
     "sensor_runner": "sim/scripts/mujoco/native_dds_sensors.py"
   },
   "binaries": {

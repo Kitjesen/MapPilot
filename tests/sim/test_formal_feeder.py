@@ -340,7 +340,7 @@ def _run_plan(
             **(
                 {
                     "LINGTU_SLAM_CONFIG": (
-                        "src/localization/ltlio/config/sim_mid360.yaml"
+                        "config/system/settings/sim_mid360.yaml"
                     )
                 }
                 if truth_localization

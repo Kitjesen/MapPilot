@@ -38,28 +38,24 @@ def test_native_odom_local_risk_wiring_preserves_map_safety_authority() -> None:
     """Odom risk may guide local planning but must not replace map safety input."""
 
     topics = _read("src/message/generated/topics.hpp")
-    qos = _read("src/transport/dds/qos.hpp")
-    producer = _read("src/nav/cpp/endpoint/traversability/main.cpp")
-    projector = _read("src/nav/cpp/endpoint/nav/input/map.cpp")
-    dds = _read("src/nav/cpp/endpoint/nav/dds/runtime.cpp")
-    loop = _read("src/nav/cpp/endpoint/nav/app/loop.cpp")
-    navd = _read("src/nav/cpp/endpoint/nav/main.cpp")
-    decoder = _read("src/nav/cpp/endpoint/nav/dds/codec.cpp")
+    profile = _read("src/transport/dds/profile.hpp")
+    qos = _read("src/kernels/transport/zenoh_bus/src/qos.rs")
+    producer = _read("src/kernels/nav/nav_rt/src/bin/lingtu_traversability_dds.rs")
+    trav_lib = _read("src/kernels/nav/nav_rt/src/traversability.rs")
+    navd_lib = _read("src/kernels/nav/nav_rt/src/navd.rs")
+    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
 
     assert '"/nav/local_traversability", "rt/nav/local_traversability"' in topics
-    assert "QosProfile::LocalRiskGrid" in qos
-    assert "DDS_DURABILITY_VOLATILE" in qos
-    assert "DDS_MSECS(500)" in qos
-    assert 'toOccupancyMessage(grid, source_stamp_s, "odom")' in producer
-    assert "projectRollingRiskGridToOdom" in producer
-    assert "projectLocalTraversability" in projector
-    assert 'copyGridSample(message, "odom")' in dds
-    assert "auto batch = sensor_mailbox.takeLatest()" in loop
-    assert "inputs.apply(std::move(*batch), timing)" in loop
-    assert "state.odom_requires_tf" in navd
-    assert "ExecutionMode::Route" in navd
-    assert "local_traversability" in navd
-    assert "kLocalTraversabilityMaxAgeS = 0.5" in navd
-    assert "std::min(cfg.traversability_max_age_s, kLocalTraversabilityMaxAgeS)" in navd
-    assert "decodeGrid" in decoder and 'if (frame != "map")' in decoder
-    assert "decodeLocalRiskGrid" in decoder and 'if (frame != "odom")' in decoder
+    assert "LocalRiskGrid" in profile
+    assert "Self::LocalRiskGrid => mk(false, false, 1, Priority::RealTime, true)" in qos
+    assert "topics::TRAVERSABILITY.wire_key" in producer
+    assert "topics::LOCAL_TRAVERSABILITY.wire_key" in producer
+    assert 'trav_pub.publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"))' in producer
+    assert "project_risk_to_odom(" in producer
+    assert 'local_trav_pub.publish(&to_occupancy_msg(&local, c_stamp, "odom"))' in producer
+    assert "pub fn project_risk_to_odom(" in trav_lib
+    assert '"map" => None,' in trav_lib
+    assert '"odom" => Some(map_odom.ok_or("map_odom_tf_missing")?),' in trav_lib
+    assert "evaluate_final_safety_with_grid" in navd_lib
+    assert "self.scene.evaluate_safety(" in navd_bin
+    assert "topics::LOCAL_TRAVERSABILITY" not in navd_bin

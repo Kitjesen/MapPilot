@@ -1,0 +1,12 @@
+[package]
+name = "lingtu_inspection_core_rs"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu zero-dependency Rust inspection mission state machine, outbox, and filesystem store"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_inspection_core_rs"
+crate-type = ["staticlib", "rlib", "cdylib"]
+
+[dependencies]

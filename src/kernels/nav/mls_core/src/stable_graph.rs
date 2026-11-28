@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{Edge, GraphConfig, RegionBounds, SurfaceCell, SurfaceGraph};
 
-use crate::edges::build_graph;
+use crate::edges::{build_graph, build_graph_with_cache_occupied};
+use crate::fast_grid::ColumnGrid;
 
 pub type StableNodeId = u32;
 pub type StableEdgeId = u64;
@@ -59,7 +60,7 @@ impl IncrementalGraph {
                     from: edge.a,
                     to: edge.b,
                     cost: edge.cost,
-                    corridor: edge.corridor.clone(),
+                    corridor: graph.edge_corridor(edge).to_vec(),
                 },
             );
         }
@@ -67,6 +68,19 @@ impl IncrementalGraph {
     }
 
     pub fn to_surface_graph(&self) -> SurfaceGraph {
+        let mut edges = Vec::with_capacity(self.edges.len());
+        let mut corridor_pool = Vec::new();
+        for edge in self.edges.values() {
+            let offset = corridor_pool.len() as u32;
+            corridor_pool.extend_from_slice(&edge.corridor);
+            edges.push(Edge {
+                a: edge.from,
+                b: edge.to,
+                cost: edge.cost,
+                corridor_offset: offset,
+                corridor_len: edge.corridor.len() as u32,
+            });
+        }
         SurfaceGraph {
             nodes: self
                 .nodes
@@ -76,16 +90,8 @@ impl IncrementalGraph {
                     cell: node.cell,
                 })
                 .collect(),
-            edges: self
-                .edges
-                .values()
-                .map(|edge| Edge {
-                    a: edge.from,
-                    b: edge.to,
-                    cost: edge.cost,
-                    corridor: edge.corridor.clone(),
-                })
-                .collect(),
+            edges,
+            corridor_pool,
         }
     }
 
@@ -95,6 +101,16 @@ impl IncrementalGraph {
         region: RegionBounds,
         config: GraphConfig,
     ) -> GraphRepairReport {
+        self.update_with_occupied(cells, region, config, None)
+    }
+
+    pub(crate) fn update_with_occupied(
+        &mut self,
+        cells: &[SurfaceCell],
+        region: RegionBounds,
+        config: GraphConfig,
+        occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
+    ) -> GraphRepairReport {
         let next_cells: BTreeSet<_> = cells.iter().copied().collect();
         let changed_cells = self.cells.symmetric_difference(&next_cells).count();
         let window = region.expand(
@@ -102,10 +118,12 @@ impl IncrementalGraph {
             config.max_link_cells.max(1),
         );
         let relocation = crate::node_relocation::relocate_nodes(self, &next_cells, window, config);
-        let repair = crate::edge_repair::repair_edges(self, cells, window, config);
+        let repair =
+            crate::edge_repair::repair_edges(self, cells, window, config, occupied_clearance);
         self.cells = next_cells;
         if repair.global_fallback {
-            let rebuilt = build_graph(cells, config);
+            let rebuilt =
+                build_graph_with_cache_occupied(cells, config, &[], occupied_clearance).0;
             let (removed_nodes, added_nodes, reused_edges, rebuilt_edges) =
                 self.replace_from_graph(rebuilt);
             return GraphRepairReport {
@@ -148,9 +166,14 @@ impl IncrementalGraph {
             .copied()
             .unwrap_or(0)
             .saturating_add(1);
+        let SurfaceGraph {
+            nodes: rebuilt_nodes,
+            edges: rebuilt_edge_list,
+            corridor_pool,
+        } = graph;
         let mut remap = HashMap::new();
         let mut nodes = BTreeMap::new();
-        for node in graph.nodes {
+        for node in rebuilt_nodes {
             let id = *id_by_cell.entry(node.cell).or_insert_with(|| {
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
@@ -168,7 +191,7 @@ impl IncrementalGraph {
         let mut edges = BTreeMap::new();
         let mut reused_edges = 0;
         let mut rebuilt_edges = 0;
-        for edge in graph.edges {
+        for edge in rebuilt_edge_list {
             let (Some(&from), Some(&to)) = (remap.get(&edge.a), remap.get(&edge.b)) else {
                 continue;
             };
@@ -178,6 +201,8 @@ impl IncrementalGraph {
             } else {
                 rebuilt_edges += 1;
             }
+            let start = edge.corridor_offset as usize;
+            let end = start + edge.corridor_len as usize;
             edges.insert(
                 id,
                 StableEdge {
@@ -185,7 +210,7 @@ impl IncrementalGraph {
                     from,
                     to,
                     cost: edge.cost,
-                    corridor: edge.corridor,
+                    corridor: corridor_pool[start..end].to_vec(),
                 },
             );
         }

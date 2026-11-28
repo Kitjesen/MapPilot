@@ -1,0 +1,17 @@
+[package]
+name = "lingtu_gnss_dds"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu pure-Rust WTRTK-980 NMEA-0183 serial to Zenoh GNSS publisher"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_gnss_dds"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lingtu_gnss_dds"
+path = "src/main.rs"
+
+[dependencies]
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }

@@ -1,39 +1,66 @@
 #!/usr/bin/env bash
-# Build and test the short-lived native saved-map optimizer tools.
-# Set LINGTU_POSE_GRAPH_OPT_LIBRARY to reuse a prebuilt Rust kernel library;
-# otherwise the standalone CMake project builds the kernel with Cargo.
+# Build and test the pure-Rust saved-map optimizer tools (lt_pgo, lt_loop_verify).
+# Zero C++ / GTSAM / PCL runtime dependencies.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BUILD_DIR="${LINGTU_MAP_OPT_BUILD_DIR:-${ROOT}/build/map_optimization}"
+OUT_DIR="${LINGTU_MAP_OPT_OUT_DIR:-${ROOT}/build/map_optimization}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
-JOBS="${LINGTU_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-PGO_BIN="${BUILD_DIR}/lt_pgo"
-LOOP_VERIFY_BIN="${BUILD_DIR}/lt_loop_verify"
-CMAKE_ARGS=(
-  -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
-  -DBUILD_TESTING=ON
-)
-if [[ -n "${LINGTU_POSE_GRAPH_OPT_LIBRARY:-}" ]]; then
-  CMAKE_ARGS+=(
-    -DLINGTU_POSE_GRAPH_OPT_LIBRARY="${LINGTU_POSE_GRAPH_OPT_LIBRARY}"
-  )
+BUILD_TESTS="${LINGTU_MAP_OPT_BUILD_TESTS:-ON}"
+if [[ "${LINGTU_SKIP_TESTS:-0}" == "1" ]]; then
+  BUILD_TESTS="OFF"
 fi
 
-cmake -S "${ROOT}/src/localization/map_optimization" -B "${BUILD_DIR}" \
-  "${CMAKE_ARGS[@]}"
-cmake --build "${BUILD_DIR}" \
-  --target \
-    lt_pgo \
-    lt_loop_verify \
-    pgo_test \
-    loop_information_test \
-    constraint_assembly_test \
-  --parallel "${JOBS}"
-ctest --test-dir "${BUILD_DIR}" \
-  --output-on-failure \
-  -R '^(pgo_core|loop_information|constraint_assembly)$'
+bool_on() {
+  case "${1^^}" in
+    1|ON|TRUE|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME:-}/.cargo/bin/cargo" ]]; then
+  PATH="${HOME}/.cargo/bin:${PATH}"
+  export PATH
+fi
+command -v cargo >/dev/null 2>&1 || {
+  echo "ERROR: cargo is required to build lt_pgo and lt_loop_verify." >&2
+  exit 2
+}
+
+PROFILE_ARGS=(--release)
+PROFILE_DIR="release"
+if [[ "${BUILD_TYPE}" == "Debug" || "${BUILD_TYPE}" == "debug" ]]; then
+  PROFILE_ARGS=()
+  PROFILE_DIR="debug"
+fi
+
+EXT=""
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) EXT=".exe" ;;
+esac
+
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
+mkdir -p "${OUT_DIR}"
+
+(
+  cd "${ROOT}"
+  CARGO_TARGET_DIR="${TARGET_DIR}" \
+    cargo build "${PROFILE_ARGS[@]}" -p lingtu_map_opt_core --bin lt_pgo --bin lt_loop_verify
+)
+
+PGO_BIN="${OUT_DIR}/lt_pgo${EXT}"
+LOOP_VERIFY_BIN="${OUT_DIR}/lt_loop_verify${EXT}"
+install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/lt_pgo${EXT}" "${PGO_BIN}"
+install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/lt_loop_verify${EXT}" "${LOOP_VERIFY_BIN}"
+
+if bool_on "${BUILD_TESTS}"; then
+  (
+    cd "${ROOT}"
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo test "${PROFILE_ARGS[@]}" -p lingtu_map_opt_core
+  )
+fi
 
 if [[ ! -x "${PGO_BIN}" ]]; then
   echo "ERROR: native saved-map optimizer is missing after build: ${PGO_BIN}" >&2

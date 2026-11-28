@@ -237,6 +237,8 @@
     <magnetometer name="magnetometer" site="imu" />
   </sensor>
   <keyframe>
+    <key name="v4_board_stand" qpos="0 0 0.46 1 0 0 0 -0.12 -0.93 1.96 0 0.12 0.93 -1.96 0 0.12 0.93 -1.96 0 -0.12 -0.93 1.96 0" />
+    <!-- Reference pose for the shared navigation geometry export. -->
     <key name="v4_nominal_stand" qpos="0 0 0.6 1 0 0 0 -0.1 -0.8 1.8 0 0.1 0.8 -1.8 0 0.1 0.8 -1.8 0 -0.1 -0.8 1.8 0" />
   </keyframe>
 </mujoco>

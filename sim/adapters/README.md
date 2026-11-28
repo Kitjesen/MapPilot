@@ -7,9 +7,13 @@ lifecycle.
 
 | Path | Responsibility |
 | --- | --- |
-| `dds/` | Convert simulation state, sensors, and commands to LingTu typed DDS contracts. |
 | `shm/` | Carry RobotSimUE RGB/depth frames through camera shared memory. |
 | `gazebo/` | Keep the explicit ROS/Gazebo compatibility bridge and TF smoke surface. |
+
+Native typed Zenoh/DDS MuJoCo simulation adapters now live in the pure-Rust
+workspace crate `src/kernels/sim/sim_adapters/` (`lingtu_sim_adapters`), built
+via `scripts/build/build_mujoco_native_dds.sh` (Linux) and
+`scripts/build/build_mujoco_native_dds_windows.ps1` (Windows).
 
 ## Boundary
 

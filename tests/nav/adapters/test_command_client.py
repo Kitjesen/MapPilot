@@ -23,24 +23,10 @@ from runtime.msgs import (
     OperatorMotionReceipt,
 )
 
-_DEFAULT_CAPABILITIES = (
-    native_abi.NATIVE_COMMAND_CAP_NAVIGATION
-    | native_abi.NATIVE_COMMAND_CAP_INSPECTION
-    | native_abi.NATIVE_COMMAND_CAP_EXPLORATION
-    | native_abi.NATIVE_COMMAND_CAP_DIRECTED_EXPLORATION
-    | native_abi.NATIVE_COMMAND_CAP_OPERATOR_MOTION
-    | native_abi.NATIVE_COMMAND_CAP_OPERATOR_MOTION_RECEIPT
-    | native_abi.NATIVE_COMMAND_CAP_NAVIGATION_COMMAND_RECEIPT
-    | native_abi.NATIVE_COMMAND_CAP_NAVIGATION_TASK_STATUS
-    | native_abi.NATIVE_COMMAND_CAP_PLAN_PREVIEW
-    | native_abi.NATIVE_COMMAND_CAP_SEMANTIC_VIEW_QUERY
-    | native_abi.NATIVE_COMMAND_CAP_NAVIGATION_MAP_BINDING
-)
-
 
 def test_navigation_task_enums_are_append_only_and_paused_is_not_terminal():
     assert [int(kind) for kind in NavigationCommandKind] == [
-        1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
     ]
     assert [int(state) for state in NavigationGoalState] == list(range(1, 7))
 
@@ -85,51 +71,38 @@ class _Library:
         self.operator_motion_reason = b"accepted"
         self.operator_motion_generated_request_id = b"native-generated-request"
         self.operator_motion_endpoint_timestamp_s = 123.5
-        self.operator_motion_receipt_abi_version = native_abi.NATIVE_OPERATOR_MOTION_RECEIPT_ABI_VERSION
-        self.operator_motion_receipt_struct_size = ctypes.sizeof(native_abi._NativeOperatorMotionReceiptV1)
         self.navigation_command_accepted = True
         self.navigation_command_reason = b"accepted"
         self.navigation_command_endpoint_timestamp_s = 124.5
-        self.navigation_command_receipt_abi_version = native_abi.NATIVE_NAVIGATION_COMMAND_RECEIPT_ABI_VERSION
-        self.navigation_command_receipt_struct_size = ctypes.sizeof(native_abi._NativeNavigationCommandReceiptV1)
         self.lingtu_nav_client_abi_version = _Function(lambda: native_abi.NATIVE_COMMAND_ABI_VERSION)
-        self.lingtu_nav_client_capabilities = _Function(lambda: _DEFAULT_CAPABILITIES)
         self.lingtu_nav_client_create = _Function(self._create)
         self.lingtu_nav_client_destroy = _Function(self._destroy)
-        self.lingtu_nav_client_start_task_with_receipt_v1 = _Function(self._start_task_with_receipt)
-        self.lingtu_nav_client_cancel_task_with_receipt_v1 = _Function(self._cancel_task_with_receipt)
-        self.lingtu_nav_client_pause_task_with_receipt_v1 = _Function(self._pause_task_with_receipt)
-        self.lingtu_nav_client_resume_task_with_receipt_v1 = _Function(self._resume_task_with_receipt)
-        self.lingtu_nav_client_set_task_speed_limit_with_receipt_v1 = _Function(self._set_task_speed_limit)
+        self.lingtu_nav_client_start_task = _Function(self._start_task)
+        self.lingtu_nav_client_cancel_task = _Function(self._cancel_task)
+        self.lingtu_nav_client_pause_task = _Function(self._pause_task)
+        self.lingtu_nav_client_resume_task = _Function(self._resume_task)
+        self.lingtu_nav_client_set_task_speed_limit = _Function(self._set_task_speed_limit)
         self.lingtu_nav_client_stop = _Function(self._stop)
-        self.lingtu_nav_client_stop_with_id = _Function(self._stop_with_id)
         self.lingtu_nav_client_estop = _Function(self._estop)
-        self.lingtu_nav_client_estop_with_id = _Function(self._estop_with_id)
         self.lingtu_nav_client_clear_estop = _Function(self._clear_estop)
-        self.lingtu_nav_client_clear_estop_with_id = _Function(self._clear_estop_with_id)
         self.lingtu_nav_client_resume_autonomy = _Function(self._resume_autonomy)
-        self.lingtu_nav_client_resume_autonomy_with_id = _Function(self._resume_autonomy_with_id)
-        self.lingtu_nav_client_resume_autonomy_with_receipt_v1 = _Function(
+        self.lingtu_nav_client_resume_autonomy_with_receipt = _Function(
             self._resume_autonomy_with_receipt
         )
-        self.lingtu_nav_client_preview_plan_v2 = _Function(self._preview_plan)
-        self.lingtu_nav_client_query_semantic_views_v1 = _Function(
+        self.lingtu_nav_client_preview_plan = _Function(self._preview_plan)
+        self.lingtu_nav_client_query_semantic_views = _Function(
             self._query_semantic_views
         )
-        self.lingtu_nav_client_operator_motion_claim = _Function(self._operator_motion_claim)
-        self.lingtu_nav_client_operator_motion_claim_with_receipt_v1 = _Function(
-            self._operator_motion_claim_with_receipt
-        )
-        self.lingtu_nav_client_operator_motion_hold_with_receipt_v1 = _Function(self._operator_motion_hold_with_receipt)
-        self.lingtu_nav_client_operator_motion_release_with_receipt_v1 = _Function(
-            self._operator_motion_release_with_receipt
-        )
-        self.lingtu_nav_client_operator_motion_sample = _Function(self._operator_motion_sample)
-        self.lingtu_nav_client_operator_motion_sample_v2 = _Function(
-            self._operator_motion_sample_v2
+        self.lingtu_nav_client_operator_motion_claim = _Function(
+            self._operator_motion_claim
         )
         self.lingtu_nav_client_operator_motion_hold = _Function(self._operator_motion_hold)
-        self.lingtu_nav_client_operator_motion_release = _Function(self._operator_motion_release)
+        self.lingtu_nav_client_operator_motion_release = _Function(
+            self._operator_motion_release
+        )
+        self.lingtu_nav_client_operator_motion_sample = _Function(
+            self._operator_motion_sample
+        )
         self.lingtu_nav_client_last_error = _Function(lambda _handle: self.error)
 
     def _create(self, domain_id):
@@ -157,10 +130,8 @@ class _Library:
     ):
         output = ctypes.cast(
             result,
-            ctypes.POINTER(native_abi._NativeSemanticViewResultV1),
+            ctypes.POINTER(native_abi._NativeSemanticViewResult),
         ).contents
-        output.abi_version = native_abi.NATIVE_SEMANTIC_VIEW_ABI_VERSION
-        output.struct_size = ctypes.sizeof(native_abi._NativeSemanticViewResultV1)
         output.timestamp_s = 42.5
         output.frame_id = frame_id
         output.request_id = b"semantic-view-1"
@@ -196,8 +167,6 @@ class _Library:
         reason=None,
     ):
         receipt = pointer._obj
-        receipt.abi_version = self.navigation_command_receipt_abi_version
-        receipt.struct_size = self.navigation_command_receipt_struct_size
         receipt.task_id = task_id
         receipt.request_id = request_id
         receipt.accepted = 1 if self.navigation_command_accepted else 0
@@ -205,8 +174,41 @@ class _Library:
         receipt.reason = reason or self.navigation_command_reason
         receipt.endpoint_timestamp_s = self.navigation_command_endpoint_timestamp_s
 
-    def _start_task_with_receipt(self, handle, task_id, request_id, x, y, z, yaw, timeout_ms, receipt):
-        self.calls.append(("start_task", handle, task_id, request_id, x, y, z, yaw, timeout_ms))
+    def _start_task(
+        self,
+        handle,
+        task_id,
+        request_id,
+        x,
+        y,
+        z,
+        yaw,
+        map_id,
+        map_content_epoch,
+        max_speed_mps,
+        acceptance_radius_m,
+        continue_motion,
+        timeout_ms,
+        receipt,
+    ):
+        self.calls.append(
+            (
+                "start_task",
+                handle,
+                task_id,
+                request_id,
+                x,
+                y,
+                z,
+                yaw,
+                map_id,
+                map_content_epoch,
+                max_speed_mps,
+                acceptance_radius_m,
+                continue_motion,
+                timeout_ms,
+            )
+        )
         self._navigation_command_receipt(
             receipt,
             task_id=task_id,
@@ -215,7 +217,7 @@ class _Library:
         )
         return 0
 
-    def _cancel_task_with_receipt(self, handle, task_id, request_id, reason, timeout_ms, receipt):
+    def _cancel_task(self, handle, task_id, request_id, reason, timeout_ms, receipt):
         self.calls.append(("cancel_task", handle, task_id, request_id, reason, timeout_ms))
         self._navigation_command_receipt(
             receipt,
@@ -225,7 +227,8 @@ class _Library:
             reason=b"cancel_requested",
         )
         return 0
-    def _pause_task_with_receipt(self, handle, task_id, request_id, reason, timeout_ms, receipt):
+
+    def _pause_task(self, handle, task_id, request_id, reason, timeout_ms, receipt):
         self.calls.append(("pause_task", handle, task_id, request_id, reason, timeout_ms))
         self._navigation_command_receipt(
             receipt,
@@ -244,7 +247,7 @@ class _Library:
         )
         return 0
 
-    def _resume_task_with_receipt(self, handle, task_id, request_id, reason, timeout_ms, receipt):
+    def _resume_task(self, handle, task_id, request_id, reason, timeout_ms, receipt):
         self.calls.append(("resume_task", handle, task_id, request_id, reason, timeout_ms))
         self._navigation_command_receipt(
             receipt,
@@ -255,36 +258,19 @@ class _Library:
         )
         return 0
 
-
-    def _stop(self, handle, reason, timeout_ms):
-        self.calls.append(("stop", handle, reason, timeout_ms))
-        return 0
-
-    def _stop_with_id(self, handle, request_id, reason, timeout_ms):
+    def _stop(self, handle, request_id, reason, timeout_ms):
         self.calls.append(("stop", handle, request_id, reason, timeout_ms))
         return 0
 
-    def _estop(self, handle, reason, timeout_ms):
-        self.calls.append(("estop", handle, reason, timeout_ms))
-        return 0
-
-    def _estop_with_id(self, handle, request_id, reason, timeout_ms):
+    def _estop(self, handle, request_id, reason, timeout_ms):
         self.calls.append(("estop", handle, request_id, reason, timeout_ms))
         return 0
 
-    def _clear_estop(self, handle, reason, timeout_ms):
-        self.calls.append(("clear_estop", handle, reason, timeout_ms))
-        return 0
-
-    def _clear_estop_with_id(self, handle, request_id, reason, timeout_ms):
+    def _clear_estop(self, handle, request_id, reason, timeout_ms):
         self.calls.append(("clear_estop", handle, request_id, reason, timeout_ms))
         return 0
 
-    def _resume_autonomy(self, handle, reason, timeout_ms):
-        self.calls.append(("resume_autonomy", handle, reason, timeout_ms))
-        return 0
-
-    def _resume_autonomy_with_id(self, handle, request_id, reason, timeout_ms):
+    def _resume_autonomy(self, handle, request_id, reason, timeout_ms):
         self.calls.append(("resume_autonomy", handle, request_id, reason, timeout_ms))
         return 0
 
@@ -334,8 +320,6 @@ class _Library:
             )
         )
         result = result_pointer._obj
-        result.abi_version = native_abi.NATIVE_PLAN_RESULT_ABI_VERSION
-        result.struct_size = ctypes.sizeof(native_abi._NativePlanResultV1)
         result.timestamp_s = 125.5
         result.frame_id = b"map"
         result.request_id = request_id
@@ -357,63 +341,7 @@ class _Library:
         points[1] = native_abi._NativePathPoint(x, y, z)
         return 1
 
-    def _operator_motion_claim(
-        self,
-        handle,
-        request_id,
-        source_id,
-        source_epoch,
-        sequence,
-        lease_ttl_ms,
-        timeout_ms,
-    ):
-        self.calls.append(
-            (
-                "operator_claim",
-                handle,
-                request_id,
-                source_id,
-                source_epoch,
-                sequence,
-                lease_ttl_ms,
-                timeout_ms,
-            )
-        )
-        return 0
-
     def _operator_motion_sample(
-        self,
-        handle,
-        request_id,
-        source_id,
-        source_epoch,
-        sequence,
-        deadman,
-        vx,
-        vy,
-        wz,
-        freshness_budget_ms,
-        timeout_ms,
-    ):
-        self.calls.append(
-            (
-                "operator_sample",
-                handle,
-                request_id,
-                source_id,
-                source_epoch,
-                sequence,
-                deadman,
-                vx,
-                vy,
-                wz,
-                freshness_budget_ms,
-                timeout_ms,
-            )
-        )
-        return 0
-
-    def _operator_motion_sample_v2(
         self,
         handle,
         request_id,
@@ -447,34 +375,6 @@ class _Library:
         )
         return 0
 
-    def _operator_motion_hold(self, handle, request_id, source_id, source_epoch, sequence, reason, timeout_ms):
-        self.calls.append(("operator_hold", handle, request_id, source_id, source_epoch, sequence, reason, timeout_ms))
-        return 0
-
-    def _operator_motion_release(
-        self,
-        handle,
-        request_id,
-        source_id,
-        source_epoch,
-        sequence,
-        reason,
-        timeout_ms,
-    ):
-        self.calls.append(
-            (
-                "operator_release",
-                handle,
-                request_id,
-                source_id,
-                source_epoch,
-                sequence,
-                reason,
-                timeout_ms,
-            )
-        )
-        return 0
-
     def _populate_operator_motion_receipt(
         self,
         receipt_pointer,
@@ -486,11 +386,6 @@ class _Library:
         sequence,
     ):
         receipt = receipt_pointer._obj
-        expected_size = ctypes.sizeof(native_abi._NativeOperatorMotionReceiptV1)
-        assert receipt.abi_version == native_abi.NATIVE_OPERATOR_MOTION_RECEIPT_ABI_VERSION
-        assert receipt.struct_size >= expected_size
-        receipt.abi_version = self.operator_motion_receipt_abi_version
-        receipt.struct_size = self.operator_motion_receipt_struct_size
         receipt.accepted = 1 if self.operator_motion_accepted else 0
         receipt.action = int(action)
         receipt.request_id = request_id or self.operator_motion_generated_request_id
@@ -507,7 +402,7 @@ class _Library:
         receipt.endpoint_timestamp_s = self.operator_motion_endpoint_timestamp_s
         receipt.reason = self.operator_motion_reason
 
-    def _operator_motion_claim_with_receipt(
+    def _operator_motion_claim(
         self,
         handle,
         request_id,
@@ -540,7 +435,7 @@ class _Library:
         )
         return 0
 
-    def _operator_motion_hold_with_receipt(
+    def _operator_motion_hold(
         self,
         handle,
         request_id,
@@ -573,7 +468,7 @@ class _Library:
         )
         return 0
 
-    def _operator_motion_release_with_receipt(
+    def _operator_motion_release(
         self,
         handle,
         request_id,
@@ -642,7 +537,22 @@ def test_native_client_reuses_one_cpp_handle_for_commands(tmp_path):
 
     assert library.calls == [
         ("create", 7),
-        ("start_task", 41, b"task-001", b"goal-001", 1.0, 2.0, 0.3, 0.4, 250),
+        (
+            "start_task",
+            41,
+            b"task-001",
+            b"goal-001",
+            1.0,
+            2.0,
+            0.3,
+            0.4,
+            b"",
+            0,
+            0.0,
+            0.0,
+            0,
+            250,
+        ),
         ("cancel_task", 41, b"task-001", b"cancel-001", b"operator_cancel", 250),
         ("stop", 41, b"stop-001", b"operator_stop", 250),
         ("estop", 41, b"estop-001", b"operator_estop", 250),
@@ -744,7 +654,7 @@ def test_native_posture_preserves_correlated_rejection(tmp_path, action, kind):
         )
         return 0
 
-    setattr(library, f"lingtu_nav_client_{action}_with_receipt_v1", _Function(posture))
+    setattr(library, f"lingtu_nav_client_{action}", _Function(posture))
     client = NativeNavigationClient(tmp_path / "liblingtu_nav_client.so", timeout_ms=250, library=library)
     receipt = getattr(client, action)("operator_posture", request_id="posture-1")
     client.close()
@@ -765,7 +675,7 @@ def test_native_switch_profile_preserves_name_and_receipt(tmp_path):
         )
         return 0
 
-    library.lingtu_nav_client_switch_profile_with_receipt_v1 = _Function(switch_profile)
+    library.lingtu_nav_client_switch_profile = _Function(switch_profile)
     client = NativeNavigationClient(tmp_path / "liblingtu_nav_client.so", timeout_ms=250, library=library)
     receipt = client.switch_profile("stairs", "manual_profile", request_id="profile-1")
     client.close()
@@ -787,7 +697,7 @@ def test_external_commands_preserve_session_and_receipt(tmp_path, action, kind):
         )
         return 0
 
-    library.lingtu_nav_client_external_control_v1 = _Function(control)
+    library.lingtu_nav_client_external_control = _Function(control)
     client = NativeNavigationClient(tmp_path / "liblingtu_nav_client.so", library=library)
     operation = getattr(client, action)
     if action == "external_enter":
@@ -806,7 +716,7 @@ def test_external_frame_preserves_original_window_and_full_targets(tmp_path):
         library.calls.append((session_id, sequence, input_window, count, joints[15].tau, joints[0].q))
         return 0
 
-    library.lingtu_nav_client_external_frame_v1 = _Function(write)
+    library.lingtu_nav_client_external_frame = _Function(write)
     client = NativeNavigationClient(tmp_path / "liblingtu_nav_client.so", library=library)
     joints = [{"q": i * 0.1, "dq": 0, "kp": 4, "kd": 1, "tau": i} for i in range(16)]
     assert client.external_frame("session-1", 7, joints, 314)
@@ -820,13 +730,13 @@ def test_external_status_preserves_motor_disable_confirmation(tmp_path):
     library = _Library()
 
     def read(handle, output):
-        state = ctypes.cast(output, ctypes.POINTER(native_abi._NativeExternalStateV1)).contents
+        state = ctypes.cast(output, ctypes.POINTER(native_abi._NativeExternalState)).contents
         state.session_id = b"session-1"
         state.fresh = True
         state.motor_disable_confirmed = True
         return 1
 
-    library.lingtu_nav_client_external_status_v1 = _Function(read)
+    library.lingtu_nav_client_external_status = _Function(read)
     client = NativeNavigationClient(tmp_path / "liblingtu_nav_client.so", library=library)
     state = client.external_status()
     client.close()
@@ -835,9 +745,9 @@ def test_external_status_preserves_motor_disable_confirmation(tmp_path):
     assert state["motor_disable_confirmed"] is True
 
 
-def test_native_client_legacy_resume_autonomy_does_not_require_receipt_symbol(tmp_path):
+def test_native_client_missing_resume_receipt_symbol_fails_closed(tmp_path):
     library = _Library()
-    del library.lingtu_nav_client_resume_autonomy_with_receipt_v1
+    del library.lingtu_nav_client_resume_autonomy_with_receipt
     client = NativeNavigationClient(
         tmp_path / "liblingtu_nav_client.so",
         timeout_ms=250,
@@ -850,7 +760,7 @@ def test_native_client_legacy_resume_autonomy_does_not_require_receipt_symbol(tm
     ) is None
     with pytest.raises(
         NativeCommandClientError,
-        match="resume autonomy receipt ABI is unavailable",
+        match="lingtu_nav_client_resume_autonomy_with_receipt",
     ):
         client.resume_autonomy_with_receipt(
             "operator_resume",
@@ -906,7 +816,7 @@ def test_native_client_pauses_and_resumes_the_same_task_with_typed_receipts(tmp_
 def test_native_client_surfaces_cpp_delivery_error(tmp_path):
     library = _Library()
     library.error = b"no matched DDS reader for goal_pose"
-    library.lingtu_nav_client_start_task_with_receipt_v1 = _Function(lambda *_args: -1)
+    library.lingtu_nav_client_start_task = _Function(lambda *_args: -1)
     client = NativeNavigationClient(
         tmp_path / "liblingtu_nav_client.so",
         library=library,
@@ -937,37 +847,20 @@ def test_native_navigation_client_rejects_incompatible_abi(tmp_path):
         raise AssertionError("incompatible native client ABI was accepted")
 
 
-def test_native_navigation_client_requires_navigation_capability(tmp_path):
-    library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(lambda: 0x1E)
-
-    try:
-        NativeNavigationClient(
-            tmp_path / "liblingtu_nav_client.so",
-            library=library,
-        )
-    except NavigationClientError as exc:
-        assert "navigation commands capability" in str(exc)
-    else:
-        raise AssertionError("missing navigation capability was accepted")
-
-    assert library.calls == [("create", 0), ("destroy", 41)]
-
-
 @pytest.mark.parametrize(
     ("method", "symbol"),
     [
         (
             "pause_navigation_task",
-            "lingtu_nav_client_pause_task_with_receipt_v1",
+            "lingtu_nav_client_pause_task",
         ),
         (
             "resume_navigation_task",
-            "lingtu_nav_client_resume_task_with_receipt_v1",
+            "lingtu_nav_client_resume_task",
         ),
     ],
 )
-def test_native_task_lifecycle_reports_incomplete_abi_before_symbol_lookup(
+def test_native_task_lifecycle_reports_missing_symbol(
     tmp_path,
     method,
     symbol,
@@ -982,7 +875,7 @@ def test_native_task_lifecycle_reports_incomplete_abi_before_symbol_lookup(
     try:
         with pytest.raises(
             NativeCommandClientError,
-            match="native navigation command ABI is incomplete",
+            match=symbol,
         ):
             getattr(session, method)(
                 "task-1",
@@ -995,7 +888,6 @@ def test_native_task_lifecycle_reports_incomplete_abi_before_symbol_lookup(
 
 def test_native_session_reads_and_looks_up_goal_status(tmp_path):
     library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(lambda: 1 << 6)
     take_count = 0
 
     def populate(pointer, *, sequence):
@@ -1049,21 +941,14 @@ def test_native_session_reads_and_looks_up_goal_status(tmp_path):
 
 def test_native_session_reads_ordered_inspection_task_event(tmp_path):
     library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(
-        lambda: native_abi.NATIVE_COMMAND_CAP_INSPECTION_TASK_EVENTS
-    )
     taken = False
 
     def take(_handle, pointer):
         nonlocal taken
         event = pointer._obj
-        assert event.abi_version == native_abi.NATIVE_INSPECTION_TASK_EVENT_ABI_VERSION
-        assert event.struct_size == ctypes.sizeof(native_abi._NativeInspectionTaskEventV1)
         if taken:
             return 0
         taken = True
-        event.abi_version = native_abi.NATIVE_INSPECTION_TASK_EVENT_ABI_VERSION
-        event.struct_size = ctypes.sizeof(native_abi._NativeInspectionTaskEventV1)
         event.timestamp_s = 42.5
         event.frame_id = b"map"
         event.boot_id = b"navd-boot"
@@ -1086,7 +971,7 @@ def test_native_session_reads_ordered_inspection_task_event(tmp_path):
         event.reason = b"operator_pause_waiting_for_stop"
         return 1
 
-    library.lingtu_nav_client_take_inspection_task_event_v1 = _Function(take)
+    library.lingtu_nav_client_take_inspection_task_event = _Function(take)
     session = NativeCommandSession(
         tmp_path / "liblingtu_nav_client.so",
         library=library,
@@ -1120,9 +1005,6 @@ def test_native_session_reads_ordered_inspection_task_event(tmp_path):
 
 def test_native_session_rejects_missing_inspection_task_event_symbol(tmp_path):
     library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(
-        lambda: native_abi.NATIVE_COMMAND_CAP_INSPECTION_TASK_EVENTS
-    )
     session = NativeCommandSession(
         tmp_path / "liblingtu_nav_client.so",
         library=library,
@@ -1131,7 +1013,7 @@ def test_native_session_rejects_missing_inspection_task_event_symbol(tmp_path):
     try:
         with pytest.raises(
             NativeCommandClientError,
-            match="native inspection task event ABI is incomplete",
+            match="lingtu_nav_client_take_inspection_task_event",
         ):
             session.take_inspection_task_event()
     finally:
@@ -1140,12 +1022,6 @@ def test_native_session_rejects_missing_inspection_task_event_symbol(tmp_path):
 
 def test_native_session_looks_up_goal_status_by_task_identity(tmp_path):
     library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(
-        lambda: (
-            native_abi.NATIVE_COMMAND_CAP_GOAL_STATUS
-            | native_abi.NATIVE_COMMAND_CAP_NAVIGATION_TASK_STATUS
-        )
-    )
 
     def no_event(*_args):
         return 0
@@ -1153,15 +1029,6 @@ def test_native_session_looks_up_goal_status_by_task_identity(tmp_path):
     def get_task(_handle, task_id, pointer):
         assert task_id == b"navigation-task-42"
         status = pointer._obj
-        assert (
-            status.abi_version
-            == native_abi.NATIVE_NAVIGATION_GOAL_STATUS_ABI_VERSION
-        )
-        assert status.struct_size == ctypes.sizeof(
-            native_abi._NativeNavigationGoalStatusV1
-        )
-        status.abi_version = native_abi.NATIVE_NAVIGATION_GOAL_STATUS_ABI_VERSION
-        status.struct_size = ctypes.sizeof(native_abi._NativeNavigationGoalStatusV1)
         status.timestamp_s = 42.5
         status.frame_id = b"map"
         status.boot_id = b"navd-boot"
@@ -1175,7 +1042,7 @@ def test_native_session_looks_up_goal_status_by_task_identity(tmp_path):
 
     library.lingtu_nav_client_take_navigation_goal_status = _Function(no_event)
     library.lingtu_nav_client_get_navigation_goal_status = _Function(no_event)
-    library.lingtu_nav_client_get_navigation_task_status_v1 = _Function(get_task)
+    library.lingtu_nav_client_get_navigation_task_status = _Function(get_task)
     session = NativeCommandSession(
         tmp_path / "liblingtu_nav_client.so",
         library=library,
@@ -1197,7 +1064,6 @@ def test_native_session_looks_up_goal_status_by_task_identity(tmp_path):
 
 def test_native_session_reads_complete_variable_length_paths(tmp_path):
     library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(lambda: 1 << 7)
 
     def path_reader(z_offset):
         consumed = False
@@ -1247,12 +1113,9 @@ def test_native_session_reads_complete_variable_length_paths(tmp_path):
 
 def test_native_session_reads_bounded_map_scene_and_health(tmp_path):
     library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(lambda: native_abi.NATIVE_COMMAND_CAP_MAP_SCENE)
     take_calls = 0
 
     def populate_header(header):
-        header.abi_version = native_abi.NATIVE_MAP_SCENE_ABI_VERSION
-        header.struct_size = ctypes.sizeof(native_abi._NativeMapSceneHeaderV1)
         header.timestamp_s = 52.5
         header.frame_id = b"map"
         header.producer_boot_id = b"mapd-boot"
@@ -1324,8 +1187,6 @@ def test_native_session_reads_bounded_map_scene_and_health(tmp_path):
 
     def health(_handle, health_pointer):
         value = health_pointer._obj
-        value.abi_version = native_abi.NATIVE_MAP_SCENE_ABI_VERSION
-        value.struct_size = ctypes.sizeof(native_abi._NativeMapSceneHealthV1)
         value.received_samples = 2
         value.valid_samples = 1
         value.consumer_buffer_retries = 1
@@ -1347,8 +1208,8 @@ def test_native_session_reads_bounded_map_scene_and_health(tmp_path):
         value.state_scene_published_generation = 5
         return 0
 
-    library.lingtu_nav_client_take_map_scene_v1 = _Function(take)
-    library.lingtu_nav_client_read_map_scene_health_v1 = _Function(health)
+    library.lingtu_nav_client_take_map_scene = _Function(take)
+    library.lingtu_nav_client_read_map_scene_health = _Function(health)
     session = NativeCommandSession(
         tmp_path / "liblingtu_nav_client.so",
         library=library,
@@ -1377,17 +1238,12 @@ def test_native_session_reads_bounded_map_scene_and_health(tmp_path):
 
 def test_native_session_reads_native_traversability_grid(tmp_path):
     library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(
-        lambda: native_abi.NATIVE_COMMAND_CAP_TRAVERSABILITY_GRID
-    )
     take_calls = 0
 
     def take(_handle, header_pointer, cells, capacity):
         nonlocal take_calls
         take_calls += 1
         header = header_pointer._obj
-        header.abi_version = native_abi.NATIVE_TRAVERSABILITY_GRID_ABI_VERSION
-        header.struct_size = ctypes.sizeof(native_abi._NativeTraversabilityGridHeaderV1)
         header.timestamp_s = 52.5
         header.frame_id = b"map"
         header.receive_sequence = 7
@@ -1406,7 +1262,7 @@ def test_native_session_reads_native_traversability_grid(tmp_path):
             cells[index] = value
         return 1
 
-    library.lingtu_nav_client_take_traversability_grid_v1 = _Function(take)
+    library.lingtu_nav_client_take_traversability_grid = _Function(take)
     session = NativeCommandSession(tmp_path / "liblingtu_nav_client.so", library=library)
 
     grid = session.take_traversability_grid()
@@ -1418,45 +1274,6 @@ def test_native_session_reads_native_traversability_grid(tmp_path):
     assert grid["height"] == 2
     assert grid["origin"] == {"x": 1.0, "y": -2.0, "z": 0.0}
     assert grid["cells_u8"] == bytes((0, 25, 80, 100))
-    session.close()
-
-
-def test_native_session_rejects_oversized_map_scene_before_allocation(tmp_path):
-    library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(lambda: native_abi.NATIVE_COMMAND_CAP_MAP_SCENE)
-    take_calls = 0
-
-    def take(_handle, header_pointer, _buffers_pointer):
-        nonlocal take_calls
-        take_calls += 1
-        header = header_pointer._obj
-        header.abi_version = native_abi.NATIVE_MAP_SCENE_ABI_VERSION
-        header.struct_size = ctypes.sizeof(native_abi._NativeMapSceneHeaderV1)
-        header.timestamp_s = 52.5
-        header.frame_id = b"map"
-        header.producer_boot_id = b"mapd-boot"
-        header.receive_sequence = 1
-        header.observation_sequence = 1
-        header.generation = 1
-        header.live = 1
-        header.sensor_qw = 1.0
-        header.live_point_count = native_abi.NATIVE_MAP_SCENE_MAX_POINTS_PER_LAYER + 1
-        header.payload_bytes = int(header.live_point_count) * 16
-        return 2
-
-    library.lingtu_nav_client_take_map_scene_v1 = _Function(take)
-    library.lingtu_nav_client_read_map_scene_health_v1 = _Function(lambda *_args: 0)
-    session = NativeCommandSession(
-        tmp_path / "liblingtu_nav_client.so",
-        library=library,
-    )
-
-    with pytest.raises(
-        NativeCommandClientError,
-        match="point count exceeds Python product limit",
-    ):
-        session.take_map_scene()
-    assert take_calls == 1
     session.close()
 
 
@@ -1579,63 +1396,29 @@ def test_native_operator_motion_preserves_endpoint_generated_request_id(tmp_path
     assert receipt.final_output_sequence == 105
 
 
-def test_native_operator_motion_requires_receipt_capability(tmp_path):
-    library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(lambda: native_abi.NATIVE_COMMAND_CAP_OPERATOR_MOTION)
-
-    with pytest.raises(
-        NativeCommandClientError,
-        match="operator motion receipt capability",
-    ):
-        NativeOperatorMotionClient(
-            tmp_path / "liblingtu_nav_client.so",
-            library=library,
-        )
-
-    assert library.calls == [("create", 0), ("destroy", 41)]
-
-
-@pytest.mark.parametrize(
-    ("attribute", "value", "error_pattern"),
-    [
-        ("operator_motion_receipt_abi_version", 2, "ABI version mismatch"),
-        ("operator_motion_receipt_struct_size", 0, "struct size mismatch"),
-    ],
-)
-def test_native_operator_motion_rejects_invalid_receipt_metadata(
-    tmp_path,
-    attribute,
-    value,
-    error_pattern,
-):
-    library = _Library()
-    setattr(library, attribute, value)
-    client = NativeOperatorMotionClient(
-        tmp_path / "liblingtu_nav_client.so",
-        library=library,
-    )
-
-    try:
-        with pytest.raises(NativeCommandClientError, match=error_pattern):
-            client.claim(
-                "ws:operator-a",
-                1,
-                1,
-                lease_ttl_ms=500,
-                request_id="claim-invalid-metadata",
-            )
-    finally:
-        client.close()
-
-
 def test_python_session_does_not_serialize_estop_behind_goal(tmp_path):
     library = _Library()
     goal_started = threading.Event()
     release_goal = threading.Event()
     estop_seen = threading.Event()
 
-    def blocked_goal(handle, task_id, request_id, x, y, z, yaw, timeout_ms, receipt):
-        del handle, x, y, z, yaw, timeout_ms
+    def blocked_goal(
+        handle,
+        task_id,
+        request_id,
+        x,
+        y,
+        z,
+        yaw,
+        map_id,
+        map_content_epoch,
+        max_speed_mps,
+        acceptance_radius_m,
+        continue_motion,
+        timeout_ms,
+        receipt,
+    ):
+        del handle, x, y, z, yaw, map_id, map_content_epoch, max_speed_mps, acceptance_radius_m, continue_motion, timeout_ms
         goal_started.set()
         release_goal.wait(timeout=1.0)
         library._navigation_command_receipt(
@@ -1650,8 +1433,8 @@ def test_python_session_does_not_serialize_estop_behind_goal(tmp_path):
         estop_seen.set()
         return 0
 
-    library.lingtu_nav_client_start_task_with_receipt_v1 = _Function(blocked_goal)
-    library.lingtu_nav_client_estop_with_id = _Function(immediate_estop)
+    library.lingtu_nav_client_start_task = _Function(blocked_goal)
+    library.lingtu_nav_client_estop = _Function(immediate_estop)
     client = NativeNavigationClient(
         tmp_path / "liblingtu_nav_client.so",
         library=library,
@@ -1728,10 +1511,14 @@ def test_native_operator_motion_rejects_non_boolean_manual_mode(tmp_path, manual
 def test_goal_limits_cross_ctypes_boundary(tmp_path):
     library = _Library()
     received = []
-    def limited(handle, task, request, x, y, z, yaw, speed, radius, timeout, receipt):
+
+    def limited(handle, task, request, x, y, z, yaw, map_id, epoch, speed, radius, continue_motion, timeout, receipt):
         received.append((speed, radius))
-        return library._start_task_with_receipt(handle, task, request, x, y, z, yaw, timeout, receipt)
-    library.lingtu_nav_client_start_task_with_receipt_v2 = _Function(limited)
+        return library._start_task(
+            handle, task, request, x, y, z, yaw, map_id, epoch, speed, radius, continue_motion, timeout, receipt
+        )
+
+    library.lingtu_nav_client_start_task = _Function(limited)
     client = NativeNavigationClient(tmp_path / "client.so", library=library)
     try:
         receipt = client.start_task(1, 2, 0, None, task_id="task", request_id="request",
@@ -1746,11 +1533,13 @@ def test_saved_map_identity_crosses_ctypes_boundary(tmp_path):
     library = _Library()
     received = []
 
-    def mapped(handle, task, request, x, y, z, yaw, map_id, epoch, speed, radius, timeout, receipt):
+    def mapped(handle, task, request, x, y, z, yaw, map_id, epoch, speed, radius, continue_motion, timeout, receipt):
         received.append((map_id, epoch, speed, radius))
-        return library._start_task_with_receipt(handle, task, request, x, y, z, yaw, timeout, receipt)
+        return library._start_task(
+            handle, task, request, x, y, z, yaw, map_id, epoch, speed, radius, continue_motion, timeout, receipt
+        )
 
-    library.lingtu_nav_client_start_task_with_receipt_v3 = _Function(mapped)
+    library.lingtu_nav_client_start_task = _Function(mapped)
     client = NativeNavigationClient(tmp_path / "client.so", library=library)
     try:
         receipt = client.start_task(
@@ -1771,16 +1560,15 @@ def test_saved_map_identity_crosses_ctypes_boundary(tmp_path):
 
 def test_continue_motion_goal_crosses_ctypes_boundary(tmp_path):
     library = _Library()
-    library.lingtu_nav_client_capabilities = _Function(
-        lambda: _DEFAULT_CAPABILITIES | native_abi.NATIVE_COMMAND_CAP_NAVIGATION_CONTINUE_MOTION
-    )
     received = []
 
     def continued(handle, task, request, x, y, z, yaw, map_id, epoch, speed, radius, flag, timeout, receipt):
         received.append((map_id, epoch, speed, radius, flag))
-        return library._start_task_with_receipt(handle, task, request, x, y, z, yaw, timeout, receipt)
+        return library._start_task(
+            handle, task, request, x, y, z, yaw, map_id, epoch, speed, radius, flag, timeout, receipt
+        )
 
-    library.lingtu_nav_client_start_task_with_receipt_v4 = _Function(continued)
+    library.lingtu_nav_client_start_task = _Function(continued)
     client = NativeNavigationClient(tmp_path / "client.so", library=library)
     try:
         receipt = client.start_task(
@@ -1788,16 +1576,6 @@ def test_continue_motion_goal_crosses_ctypes_boundary(tmp_path):
         )
         assert receipt.accepted
         assert received == [(b"", 0, 0.0, 0.0, 1)]
-    finally:
-        client.close()
-
-
-def test_continue_motion_goal_requires_native_capability(tmp_path):
-    client = NativeNavigationClient(tmp_path / "client.so", library=_Library())
-    try:
-        with pytest.raises(native_abi.NativeCommandClientError, match="continue-motion"):
-            client.start_task(1, 2, 0, None, task_id="follow-b", request_id="follow-req-b",
-                              continue_motion=True)
     finally:
         client.close()
 
@@ -1874,7 +1652,7 @@ def test_semantic_view_query_keeps_native_handle_alive_until_call_finishes(tmp_p
         assert release_query.wait(timeout=1.0)
         return original_query(*args)
 
-    library.lingtu_nav_client_query_semantic_views_v1 = _Function(blocked_query)
+    library.lingtu_nav_client_query_semantic_views = _Function(blocked_query)
     client = NativeNavigationClient(tmp_path / "client.so", library=library)
     query_result: list[dict[str, object]] = []
     query_thread = threading.Thread(
@@ -1929,13 +1707,65 @@ def test_native_client_updates_task_speed_through_receipt_abi(tmp_path):
 @pytest.mark.parametrize("field, value", [("kind", 2), ("task_id", b"another-task"), ("request_id", b"another-request")])
 def test_task_ack_identity_checked_at_native_boundary(tmp_path, field, value):
     library = _Library()
-    original = library._start_task_with_receipt
+    original = library._start_task
     def mismatched(*args):
         result = original(*args)
         receipt = args[-1]._obj
         setattr(receipt, field, value)
         return result
-    library.lingtu_nav_client_start_task_with_receipt_v1 = _Function(mismatched)
+    library.lingtu_nav_client_start_task = _Function(mismatched)
     client = NativeNavigationClient(tmp_path / "client.so", library=library)
     with pytest.raises(NavigationClientError):
         client.start_task(1, 2, 0, None, task_id="task-1", request_id="request-1")
+
+
+def test_native_client_prewarm_map_crosses_ctypes_boundary(tmp_path):
+    library = _Library()
+
+    def prewarm_map(handle, map_path, map_id, epoch, map_frame, request_id, reason, timeout_ms, receipt):
+        library.calls.append(
+            ("prewarm_map", handle, map_path, map_id, epoch, map_frame, request_id, reason, timeout_ms)
+        )
+        library._navigation_command_receipt(
+            receipt,
+            task_id=b"",
+            request_id=request_id,
+            kind=int(NavigationCommandKind.PREWARM_MAP),
+            reason=b"prewarm_queued",
+        )
+        return 0
+
+    library.lingtu_nav_client_prewarm_map = _Function(prewarm_map)
+    client = NativeNavigationClient(tmp_path / "liblingtu_nav_client.so", timeout_ms=250, library=library)
+    try:
+        receipt = client.prewarm_map(
+            map_path="/maps/yard/map.pcd",
+            map_id="yard",
+            map_content_epoch=4,
+            map_frame="map",
+            reason="save_map_prewarm",
+            timeout_ms=1500,
+            request_id="prewarm-1",
+        )
+    finally:
+        client.close()
+
+    assert receipt == {
+        "accepted": True,
+        "kind": int(NavigationCommandKind.PREWARM_MAP),
+        "task_id": "",
+        "request_id": "prewarm-1",
+        "endpoint_timestamp_s": 124.5,
+        "reason": "prewarm_queued",
+    }
+    assert library.calls[1] == (
+        "prewarm_map",
+        41,
+        b"/maps/yard/map.pcd",
+        b"yard",
+        4,
+        b"map",
+        b"prewarm-1",
+        b"save_map_prewarm",
+        1500,
+    )

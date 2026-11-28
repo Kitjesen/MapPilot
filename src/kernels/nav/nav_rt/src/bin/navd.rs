@@ -1,0 +1,3657 @@
+//! Pure-Rust `navd` navigation daemon directly backed by `lingtu_nav_core`,
+//! `lingtu_mls_core_rs`, `lingtu_inspection_core_rs`, and `lingtu_zenoh_bus`.
+
+#![recursion_limit = "256"]
+
+use std::collections::VecDeque;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use lingtu_inspection_core_rs::{
+    ArrivalSample, Executor as InspectionExecutor, RunState as InspectionRunState,
+    Store as InspectionStore,
+};
+use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
+use lingtu_nav_core::control::{
+    cmd_safety_reason_cstr, linear_speed, LtNavSmootherState, LtNavTwist, LT_SMOOTHER_ERR_OK,
+};
+use lingtu_nav_core::nav_fsm::{
+    GoalReplanIdentity, MapIdentity as FsmMapIdentity, NavDecision, NavFsm, NavGoal as FsmGoal,
+    LT_NAV_ACTION_FAIL, LT_NAV_ACTION_START_RECOVERY, LT_NAV_ACTION_START_REPLAN,
+    LT_TRIGGER_LOCAL_PLANNING_BLOCKED, LT_TRIGGER_RECOVERY_DONE, LT_TRIGGER_UNLOCATED_BLOCKED,
+};
+use lingtu_nav_core::recovery::{
+    recovery_reason_cstr, BlockageGate, LtNavBlockageGateInput, RotateRecovery,
+    LT_BLOCKAGE_ACTION_REPLAN_LOCATED, LT_BLOCKAGE_ACTION_REPLAN_STUCK,
+    LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP, LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP,
+    LT_LOCAL_PLAN_STATUS_READY, LT_RECOVERY_PHASE_ESCAPE_TRANSLATE,
+    LT_RECOVERY_REASON_SURROUNDED_BLOCKED, LT_RECOVERY_REASON_TURN_BLOCKED,
+    LT_RECOVERY_STATUS_BLOCKED, LT_RECOVERY_STATUS_DONE, LT_RECOVERY_STATUS_RUNNING,
+    LT_RECOVERY_STATUS_TIMEOUT,
+};
+use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
+use lingtu_zenoh_bus::BusSession;
+use serde_json::json;
+
+use lingtu_nav_rt::client::{now_header, now_unix_ns};
+use lingtu_nav_rt::geofence::GeofenceStore;
+use lingtu_nav_rt::navd::{
+    build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls,
+    load_estop_latch, mls_pose, plan_execution_segment, save_estop_latch, twist_to_msg,
+    yaw_from_quat, GlobalPlanWorker, NavdConfig, ObstacleScene3D, OperatorAuthority, PathTracker,
+    PlanWorkerJob, PlanWorkerReply, TrackOutcome, SEGMENT_CMD_CANCEL, SEGMENT_CMD_EXECUTE,
+    SEGMENT_STATE_ACCEPTED, SEGMENT_STATE_CANCELLED, SEGMENT_STATE_EXECUTING,
+    SEGMENT_STATE_FAILED, SEGMENT_STATE_REACHED, SEGMENT_STATE_STALE_BINDING,
+};
+use lingtu_nav_rt::scan_local::{
+    ScanLocalPlanner, ScanPlanRequest, ScanPlanWorker, ScanStepOutcome, ScanWorkerOutcome,
+    EMERGENCY_COLLISION_TIME_S,
+};
+use lingtu_nav_rt::traversability::{RigidTransform, TransformBuffer};
+
+#[path = "lingtu_explore_dds.rs"]
+#[allow(dead_code)]
+mod explore_bin;
+#[path = "lingtu_motion_mock_dds.rs"]
+#[allow(dead_code)]
+mod motion_mock_bin;
+#[path = "lingtu_nav_control.rs"]
+#[allow(dead_code)]
+mod nav_control_bin;
+#[path = "lingtu_traversability_dds.rs"]
+#[allow(dead_code)]
+mod traversability_bin;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as usize);
+        libc::signal(libc::SIGTERM, handle_signal as usize);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
+
+fn now_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Host monotonic boot clock in nanoseconds, matching `QueryPerformanceCounter`
+/// (Windows) and `CLOCK_BOOTTIME` (Linux) used by `lt-driver` and `mujoco_driver_bridge`.
+#[cfg(windows)]
+fn now_boottime_ns() -> u64 {
+    extern "system" {
+        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+    }
+    let mut counter: i64 = 0;
+    let mut freq: i64 = 0;
+    unsafe {
+        if QueryPerformanceCounter(&mut counter) != 0
+            && QueryPerformanceFrequency(&mut freq) != 0
+            && counter > 0
+            && freq > 0
+        {
+            let ticks = counter as u64;
+            let tps = freq as u64;
+            let secs = ticks / tps;
+            let rem = ticks % tps;
+            return secs
+                .saturating_mul(1_000_000_000)
+                .saturating_add(((rem as u128) * 1_000_000_000 / (tps as u128)) as u64);
+        }
+    }
+    now_unix_ns()
+}
+
+#[cfg(target_os = "linux")]
+fn now_boottime_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        if libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0
+        {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+    }
+    now_unix_ns()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn now_boottime_ns() -> u64 {
+    now_unix_ns()
+}
+
+fn cstr_str(bytes: &'static [u8]) -> &'static str {
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..len]).unwrap_or("unknown")
+}
+
+struct ActiveGoal {
+    task_id: String,
+    request_id: String,
+    goal_epoch: u64,
+    plan_job_id: u64,
+    goal_xyz: [f64; 3],
+    goal_yaw: f64,
+    align_terminal_yaw: bool,
+    acceptance_radius_m: f64,
+    paused: bool,
+    planning: bool,
+    replan_in_flight: bool,
+    spline_dirty: bool,
+    from_inspection: bool,
+    reference_path: Vec<[f64; 3]>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct ActiveSegment {
+    request_id: String,
+    session_id: String,
+    reset_epoch: u64,
+    generation: u64,
+    live: bool,
+}
+
+struct Counters {
+    ticks: u64,
+    odom_rx: u64,
+    cloud_rx: u64,
+    nav_cmd_rx: u64,
+    command_acks: u64,
+    op_ctrl_rx: u64,
+    op_sample_rx: u64,
+    geofence_rx: u64,
+    segment_rx: u64,
+    cmd_vel_tx: u64,
+    plans_started: u64,
+    plans_succeeded: u64,
+    plans_failed: u64,
+    goals_reached: u64,
+    safety_brakes: u64,
+    recoveries: u64,
+    local_detours: u64,
+    replans: u64,
+    splines_planned: u64,
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Self {
+            ticks: 0,
+            odom_rx: 0,
+            cloud_rx: 0,
+            nav_cmd_rx: 0,
+            command_acks: 0,
+            op_ctrl_rx: 0,
+            op_sample_rx: 0,
+            geofence_rx: 0,
+            segment_rx: 0,
+            cmd_vel_tx: 0,
+            plans_started: 0,
+            plans_succeeded: 0,
+            plans_failed: 0,
+            goals_reached: 0,
+            safety_brakes: 0,
+            recoveries: 0,
+            local_detours: 0,
+            replans: 0,
+            splines_planned: 0,
+        }
+    }
+}
+
+struct NavdRuntime {
+    cfg: NavdConfig,
+    boot_id: String,
+    host_boot_id: String,
+    start_instant: Instant,
+    control_mode: i32,
+    estop: bool,
+    task_speed_limit: Option<f64>,
+    map_path: String,
+    map_id: String,
+    map_content_epoch: i64,
+    map_frame: String,
+    pose: Option<([f64; 3], f64)>,
+    pose_tf: Option<RigidTransform>,
+    pose_buf: TransformBuffer,
+    map_odom_tf: Option<RigidTransform>,
+    map_odom_buf: TransformBuffer,
+    last_sensor_origin: [f64; 3],
+    measured_twist: LtNavTwist,
+    last_odom_at_s: f64,
+    odom_clock_origin_s: Option<f64>,
+    last_odom_rel_s: f64,
+    driver_zero_output: bool,
+    operator: OperatorAuthority,
+    geofence: GeofenceStore,
+    scene: ObstacleScene3D,
+    smoother: LtNavSmootherState,
+    planner: GlobalPlanWorker,
+    scan_worker: ScanPlanWorker,
+    scan_plan_in_flight: Option<u64>,
+    scan_plan_seq: u64,
+    scan_plan_submitted_at_s: f64,
+    tracker: PathTracker,
+    scan_local: ScanLocalPlanner,
+    nav_fsm: NavFsm,
+    recovery: RotateRecovery,
+    blockage_gate: BlockageGate,
+    last_detour_attempt_s: f64,
+    active_goal: Option<ActiveGoal>,
+    pending_goal: Option<ActiveGoal>,
+    active_segment: Option<ActiveSegment>,
+    exec_grid: Option<(msg::ExplorationExecutionGrid, f64)>,
+    inspection_store: Option<InspectionStore>,
+    inspection_exec: InspectionExecutor,
+    inspection_goal_dispatched: bool,
+    goal_epoch_seq: u64,
+    plan_job_seq: u64,
+    goal_event_seq: u64,
+    state_seq: u64,
+    output_seq: u64,
+    lifecycle_state: i32,
+    planning_state: i32,
+    execution_state: i32,
+    recovery_state: i32,
+    progress: f32,
+    authority_label: String,
+    hold_reason: String,
+    failure_code: String,
+    last_final_cmd: LtNavTwist,
+    last_raw_cmd: LtNavTwist,
+    last_teleop_cmd: LtNavTwist,
+    last_command_accepted: bool,
+    last_plan_accepted: bool,
+    last_global_path_points: usize,
+    last_local_path_points: usize,
+    last_global_path: Vec<[f64; 3]>,
+    last_local_path: Vec<[f64; 3]>,
+    last_local_reason: String,
+    last_near_field_stop: bool,
+    last_safety_stopped: bool,
+    last_safety_reason: String,
+    loop_overrun_history: VecDeque<f64>,
+    loop_history_first_seq: u64,
+    last_geofence_alert_active: bool,
+    last_geofence_alert_zone: String,
+    counters: Counters,
+}
+
+impl NavdRuntime {
+    fn new(cfg: NavdConfig) -> Self {
+        let pid_mix = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let fallback_host = format!("{:016x}{:016x}", pid_mix, now_unix_ns());
+        let host_boot_id = env::var("LINGTU_HOST_BOOT_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                if !cfg.product_session_id.trim().is_empty() {
+                    Some(cfg.product_session_id.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(fallback_host);
+        // Match C++ platform::producerBootId: "<host_boot_id>:<pid>:<boottime_ns>"
+        let boot_id = format!(
+            "{}:{}:{}",
+            host_boot_id,
+            std::process::id(),
+            now_boottime_ns().max(1)
+        );
+        let cache_dir = if !cfg.map_path.is_empty() {
+            Path::new(&cfg.map_path).parent().map(|p| p.join(".nav"))
+        } else {
+            None
+        };
+        let mut smoother = LtNavSmootherState::default();
+        let _ = smoother.configure(&cfg.smoother_config());
+        let estop = load_estop_latch(cfg.estop_latch_file.as_deref());
+        let geofence = GeofenceStore::new(cfg.geofence_file.clone());
+        let scene = ObstacleScene3D::new(&cfg);
+        let nav_fsm = NavFsm::new(cfg.fsm_config())
+            .unwrap_or_else(|_| NavFsm::new(Default::default()).unwrap());
+        let recovery = RotateRecovery::new(cfg.recovery_config());
+        let inspection_store = cfg.inspection_dir.clone().map(InspectionStore::new);
+        let control_mode = cfg.control_mode;
+        let map_path = cfg.map_path.clone();
+        let map_id = cfg.map_id.clone();
+        let map_content_epoch = cfg.map_content_epoch;
+        let map_frame = cfg.map_frame.clone();
+        let sensor_offset_z_m = cfg.sensor_offset_z_m;
+        let scan_worker = ScanPlanWorker::spawn(cfg.obstacle_voxel_size_m.clamp(0.04, 0.20));
+
+        Self {
+            cfg,
+            boot_id,
+            host_boot_id,
+            start_instant: Instant::now(),
+            control_mode,
+            estop,
+            task_speed_limit: None,
+            map_path,
+            map_id,
+            map_content_epoch,
+            map_frame,
+            pose: None,
+            pose_tf: None,
+            pose_buf: TransformBuffer::new(2.0),
+            map_odom_tf: None,
+            map_odom_buf: TransformBuffer::new(2.0),
+            last_sensor_origin: [0.0, 0.0, sensor_offset_z_m],
+            measured_twist: LtNavTwist::default(),
+            last_odom_at_s: 0.0,
+            odom_clock_origin_s: None,
+            last_odom_rel_s: 0.0,
+            driver_zero_output: true,
+            operator: OperatorAuthority::default(),
+            geofence,
+            scene,
+            smoother,
+            planner: GlobalPlanWorker::spawn(cache_dir),
+            scan_worker,
+            scan_plan_in_flight: None,
+            scan_plan_seq: 0,
+            scan_plan_submitted_at_s: -10.0,
+            tracker: PathTracker::default(),
+            scan_local: ScanLocalPlanner::new(),
+            nav_fsm,
+            recovery,
+            blockage_gate: BlockageGate::default(),
+            last_detour_attempt_s: -10.0,
+            active_goal: None,
+            pending_goal: None,
+            active_segment: None,
+            exec_grid: None,
+            inspection_store,
+            inspection_exec: InspectionExecutor::new(),
+            inspection_goal_dispatched: false,
+            goal_epoch_seq: 0,
+            plan_job_seq: 0,
+            goal_event_seq: 0,
+            state_seq: 0,
+            output_seq: 0,
+            lifecycle_state: enums::NavigationLifecycle::IDLE,
+            planning_state: enums::NavigationPlanningState::IDLE,
+            execution_state: enums::NavigationExecutionState::IDLE,
+            recovery_state: enums::NavigationRecoveryState::IDLE,
+            progress: 0.0,
+            authority_label: control_mode_name(control_mode).to_owned(),
+            hold_reason: if estop { "estop_latched".to_owned() } else { String::new() },
+            failure_code: String::new(),
+            last_final_cmd: LtNavTwist::default(),
+            last_raw_cmd: LtNavTwist::default(),
+            last_teleop_cmd: LtNavTwist::default(),
+            last_command_accepted: false,
+            last_plan_accepted: false,
+            last_global_path_points: 0,
+            last_local_path_points: 0,
+            last_global_path: Vec::new(),
+            last_local_path: Vec::new(),
+            last_local_reason: String::new(),
+            last_near_field_stop: false,
+            last_safety_stopped: false,
+            last_safety_reason: String::new(),
+            loop_overrun_history: VecDeque::with_capacity(512),
+            loop_history_first_seq: 1,
+            last_geofence_alert_active: false,
+            last_geofence_alert_zone: String::new(),
+            counters: Counters::default(),
+        }
+    }
+
+    fn map_identity(&self) -> MlsMapIdentity {
+        let id = if self.map_id.is_empty() {
+            "active_map".to_owned()
+        } else {
+            self.map_id.clone()
+        };
+        let epoch = self.map_content_epoch.max(1);
+        let frame = if self.map_frame.is_empty() {
+            "map".to_owned()
+        } else {
+            self.map_frame.clone()
+        };
+        MlsMapIdentity::new(id, epoch, frame)
+    }
+
+    fn has_valid_static_map(&self) -> bool {
+        !self.map_path.is_empty() && Path::new(&self.map_path).is_file()
+    }
+
+    fn fsm_map_identity(&self) -> FsmMapIdentity {
+        let m = self.map_identity();
+        FsmMapIdentity {
+            map_id: m.map_id,
+            content_epoch: m.content_epoch,
+            frame_id: m.frame_id,
+        }
+    }
+
+    fn fsm_goal_for(&self, g: &ActiveGoal) -> FsmGoal {
+        FsmGoal {
+            task_id: g.task_id.clone(),
+            request_id: g.task_id.clone(),
+            active_goal_epoch: g.goal_epoch,
+            map_identity: self.fsm_map_identity(),
+        }
+    }
+
+    fn fsm_trigger_id_for(&self, g: &ActiveGoal) -> GoalReplanIdentity {
+        GoalReplanIdentity {
+            task_id: g.task_id.clone(),
+            request_id: g.task_id.clone(),
+            map_identity: self.fsm_map_identity(),
+        }
+    }
+
+    fn cancel_pending_goal(
+        &mut self,
+        reason: &str,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+    ) {
+        if let Some(p) = self.pending_goal.take() {
+            p.cancel_flag.store(true, Ordering::SeqCst);
+            self.emit_goal_status(
+                goal_pub,
+                &p.task_id,
+                &p.request_id,
+                p.goal_epoch,
+                enums::NavigationGoalState::CANCELLED,
+                reason,
+            );
+        }
+    }
+
+    fn cancel_active_goal(
+        &mut self,
+        reason: &str,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+    ) {
+        self.cancel_pending_goal(reason, goal_pub);
+        if let Some(g) = self.active_goal.take() {
+            g.cancel_flag.store(true, Ordering::SeqCst);
+            self.emit_goal_status(
+                goal_pub,
+                &g.task_id,
+                &g.request_id,
+                g.goal_epoch,
+                enums::NavigationGoalState::CANCELLED,
+                reason,
+            );
+        }
+        self.tracker.clear();
+        self.scan_local.reset();
+        self.nav_fsm.reset();
+        self.recovery.reset_history();
+        self.blockage_gate.reset();
+        self.lifecycle_state = enums::NavigationLifecycle::CANCELLED;
+        self.planning_state = enums::NavigationPlanningState::IDLE;
+        self.execution_state = enums::NavigationExecutionState::IDLE;
+        self.recovery_state = enums::NavigationRecoveryState::IDLE;
+        self.progress = 0.0;
+    }
+
+    fn fail_active_goal(
+        &mut self,
+        reason: &str,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+    ) {
+        self.cancel_pending_goal(reason, goal_pub);
+        let from_insp = if let Some(g) = self.active_goal.take() {
+            g.cancel_flag.store(true, Ordering::SeqCst);
+            self.emit_goal_status(
+                goal_pub,
+                &g.task_id,
+                &g.request_id,
+                g.goal_epoch,
+                enums::NavigationGoalState::FAILED,
+                reason,
+            );
+            g.from_inspection
+        } else {
+            false
+        };
+        self.tracker.clear();
+        self.scan_local.reset();
+        self.nav_fsm.reset();
+        self.recovery.reset_history();
+        self.blockage_gate.reset();
+        self.lifecycle_state = enums::NavigationLifecycle::FAILED;
+        self.planning_state = enums::NavigationPlanningState::FAILED;
+        self.execution_state = enums::NavigationExecutionState::IDLE;
+        self.recovery_state = enums::NavigationRecoveryState::FAILED;
+        self.failure_code = reason.to_owned();
+        if from_insp {
+            self.inspection_goal_dispatched = false;
+            self.inspection_exec
+                .on_navigation_failed(reason.as_bytes(), now_seconds());
+        }
+    }
+
+    fn try_local_3d_detour(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        mono_s: f64,
+        local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+    ) -> bool {
+        if mono_s - self.last_detour_attempt_s < 0.45 {
+            return false;
+        }
+        let Some(goal) = self.active_goal.as_ref() else {
+            return false;
+        };
+        self.last_detour_attempt_s = mono_s;
+        let goal_xyz = goal.goal_xyz;
+        let goal_yaw = goal.goal_yaw;
+        let align_yaw = goal.align_terminal_yaw;
+        let radius = goal.acceptance_radius_m;
+        let ref_path = goal.reference_path.clone();
+
+        // Pick a rejoin point 1.5..4.5 m ahead along the reference route (or the final goal).
+        let (rejoin_idx, target) = if ref_path.len() >= 2 {
+            let mut closest_idx = 0usize;
+            let mut best_d = f64::INFINITY;
+            for (idx, p) in ref_path.iter().enumerate() {
+                let d = (p[0] - pos[0]).hypot(p[1] - pos[1]);
+                if d < best_d {
+                    best_d = d;
+                    closest_idx = idx;
+                }
+            }
+            let mut chosen_idx = ref_path.len() - 1;
+            let mut chosen_pt = *ref_path.last().unwrap();
+            let mut accum = 0.0;
+            let mut prev = ref_path[closest_idx];
+            for (idx, &p) in ref_path.iter().enumerate().skip(closest_idx + 1) {
+                let seg = (p[0] - prev[0]).hypot(p[1] - prev[1]);
+                if accum + seg >= 4.5 {
+                    let frac = if seg > 1e-9 {
+                        ((4.5 - accum) / seg).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    chosen_idx = idx - 1;
+                    chosen_pt = [
+                        prev[0] + frac * (p[0] - prev[0]),
+                        prev[1] + frac * (p[1] - prev[1]),
+                        prev[2] + frac * (p[2] - prev[2]),
+                    ];
+                    break;
+                }
+                accum += seg;
+                prev = p;
+                if accum >= 1.5 {
+                    let free = self.scene.with_grid_view(
+                        pos,
+                        yaw,
+                        &self.geofence,
+                        false,
+                        |v| v.is_none_or(|g| g.pose_clear(p, yaw)),
+                    );
+                    if free {
+                        chosen_idx = idx;
+                        chosen_pt = p;
+                        break;
+                    }
+                }
+            }
+            (Some(chosen_idx), chosen_pt)
+        } else {
+            (None, goal_xyz)
+        };
+
+        let Some(mut detour) = self.scene.plan_local_detour(pos, yaw, target, &self.geofence) else {
+            return false;
+        };
+        if let Some(idx) = rejoin_idx {
+            if idx + 1 < ref_path.len() {
+                detour.extend_from_slice(&ref_path[idx + 1..]);
+            }
+        }
+        self.last_local_path_points = detour.len();
+        self.last_local_path = detour.clone();
+        self.last_local_reason = "local_3d_detour".to_owned();
+        let _ = local_path_pub.publish(&build_path_msg(&detour, &self.map_frame));
+        self.tracker.set_path_with_yaw(
+            detour,
+            radius,
+            self.cfg.goal_height_tolerance_m,
+            Some(goal_yaw),
+            align_yaw,
+        );
+        self.counters.local_detours += 1;
+        self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+        true
+    }
+
+    fn submit_goal_replan(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        mono_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+    ) {
+        let Some(g_info) = self.active_goal.as_ref().map(|g| {
+            (
+                g.task_id.clone(),
+                g.request_id.clone(),
+                g.goal_xyz,
+                g.goal_yaw,
+                g.align_terminal_yaw,
+                g.acceptance_radius_m,
+            )
+        }) else {
+            return;
+        };
+        let (task_id, request_id, goal_xyz, goal_yaw, align_yaw, radius) = g_info;
+        let overlay = fsm_overlay_to_mls(
+            &self
+                .nav_fsm
+                .build_overlay(self.counters.ticks, self.scene.generation()),
+        );
+        self.counters.replans += 1;
+
+        if self.has_valid_static_map() {
+            let goal_epoch = match self.active_goal.as_ref() {
+                Some(g) => g.goal_epoch,
+                None => return,
+            };
+            self.plan_job_seq += 1;
+            let plan_job_id = self.plan_job_seq;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let job = PlanWorkerJob::PlanGoal {
+                goal_epoch: plan_job_id,
+                task_id: task_id.clone(),
+                request_id: request_id.clone(),
+                map_path: PathBuf::from(&self.map_path),
+                identity: self.map_identity(),
+                start: mls_pose(pos, yaw),
+                goal: mls_pose(goal_xyz, goal_yaw),
+                options: self.cfg.octo_options,
+                no_go: self.geofence.mls_no_go_regions(),
+                temporary_overlay: overlay,
+                cancel: Arc::clone(&cancel_flag),
+            };
+            if self.planner.submit(job).is_ok() {
+                if let Some(g) = self.active_goal.as_mut() {
+                    g.cancel_flag.store(true, Ordering::SeqCst);
+                    g.plan_job_id = plan_job_id;
+                    g.replan_in_flight = true;
+                    g.cancel_flag = cancel_flag;
+                }
+                self.counters.plans_started += 1;
+                self.planning_state = enums::NavigationPlanningState::PLANNING;
+                self.emit_goal_status(
+                    goal_pub,
+                    &task_id,
+                    &request_id,
+                    goal_epoch,
+                    enums::NavigationGoalState::PLANNING,
+                    "replanning_after_blockage",
+                );
+            }
+        } else {
+            // Mapless replan: run 3D DynAStar directly over the live obstacle scene.
+            let replanned = self.scene.plan_local_detour(pos, yaw, goal_xyz, &self.geofence);
+            let fsm_goal = match self.active_goal.as_ref() {
+                Some(g) => self.fsm_goal_for(g),
+                None => return,
+            };
+            if let Some(pts) = replanned {
+                let _ = local_path_pub.publish(&build_path_msg(&pts, &self.map_frame));
+                if let Some(g) = self.active_goal.as_mut() {
+                    g.reference_path = pts.clone();
+                    g.spline_dirty = true;
+                }
+                self.tracker.set_path_with_yaw(
+                    pts,
+                    radius,
+                    self.cfg.goal_height_tolerance_m,
+                    Some(goal_yaw),
+                    align_yaw,
+                );
+                let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
+                self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                self.planning_state = enums::NavigationPlanningState::READY;
+                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+            } else {
+                let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
+                self.apply_fsm_decision(&dec, pos, yaw, mono_s, goal_pub, local_path_pub);
+            }
+        }
+    }
+
+    fn apply_fsm_decision(
+        &mut self,
+        dec: &NavDecision,
+        pos: [f64; 3],
+        yaw: f64,
+        mono_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+    ) {
+        match dec.action {
+            LT_NAV_ACTION_START_REPLAN => {
+                self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+            }
+            LT_NAV_ACTION_START_RECOVERY => {
+                self.scan_local.reset();
+                self.recovery.reset();
+                self.blockage_gate.clear_blocked_timer();
+                self.smoother.reset();
+                self.lifecycle_state = enums::NavigationLifecycle::RECOVERING;
+                self.recovery_state = enums::NavigationRecoveryState::ACTIVE;
+                self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                self.counters.recoveries += 1;
+            }
+            LT_NAV_ACTION_FAIL => {
+                self.fail_active_goal(&dec.reason, goal_pub);
+            }
+            _ => {}
+        }
+    }
+
+    fn cancel_active_segment(
+        &mut self,
+        reason: &str,
+        state: i32,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) {
+        if let Some(seg) = self.active_segment.take() {
+            let _ = seg_status_pub.publish(&msg::ExplorationSegmentStatus {
+                header: now_header("map"),
+                request_id: seg.request_id,
+                state,
+                session_id: seg.session_id,
+                reset_epoch: seg.reset_epoch,
+                generation: seg.generation,
+                live: seg.live,
+                reason: reason.to_owned(),
+            });
+        }
+        self.tracker.clear();
+        self.scan_local.reset();
+    }
+
+    fn emit_goal_status(
+        &mut self,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        task_id: &str,
+        request_id: &str,
+        goal_epoch: u64,
+        state: i32,
+        reason: &str,
+    ) {
+        self.goal_event_seq += 1;
+        let _ = goal_pub.publish(&msg::NavigationGoalStatus {
+            header: now_header("map"),
+            boot_id: self.boot_id.clone(),
+            event_sequence: self.goal_event_seq,
+            task_id: task_id.to_owned(),
+            request_id: request_id.to_owned(),
+            state,
+            goal_epoch,
+            reason: reason.to_owned(),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_goal(
+        &mut self,
+        task_id: String,
+        request_id: String,
+        goal_xyz: [f64; 3],
+        goal_yaw: f64,
+        acceptance_radius_m: f64,
+        from_inspection: bool,
+        continue_motion: bool,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) -> Result<(), String> {
+        if self.estop {
+            return Err("estop_active".to_owned());
+        }
+        if self.control_mode != enums::NavigationControlMode::AUTONOMY {
+            return Err(format!(
+                "control_mode_not_autonomy:{}",
+                control_mode_name(self.control_mode)
+            ));
+        }
+        let Some((start_pos, start_yaw)) = self.pose else {
+            return Err("odometry_unavailable".to_owned());
+        };
+        if let Some(zone) = self.geofence.violated_zone(goal_xyz[0], goal_xyz[1]) {
+            return Err(format!("goal_in_geofence:{zone}"));
+        }
+
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+        let radius = if acceptance_radius_m.is_finite() && acceptance_radius_m > 0.01 {
+            acceptance_radius_m
+        } else {
+            self.cfg.goal_reached_m
+        };
+        let start_to_goal_xy = (goal_xyz[0] - start_pos[0]).hypot(goal_xyz[1] - start_pos[1]);
+        let align_terminal_yaw = continue_motion || start_to_goal_xy <= radius + 0.25;
+        let keep_running = continue_motion
+            && self.active_goal.is_some()
+            && !self.nav_fsm.recovering()
+            && self.tracker.has_path();
+
+        self.cancel_active_segment("preempted_by_goal", SEGMENT_STATE_CANCELLED, seg_status_pub);
+        if keep_running {
+            self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
+        } else {
+            self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
+            if let Some(prev) = self.active_goal.take() {
+                prev.cancel_flag.store(true, Ordering::SeqCst);
+                self.emit_goal_status(
+                    goal_pub,
+                    &prev.task_id,
+                    &prev.request_id,
+                    prev.goal_epoch,
+                    enums::NavigationGoalState::CANCELLED,
+                    "superseded_by_new_goal",
+                );
+            }
+            self.tracker.clear();
+            self.scan_local.reset();
+            self.nav_fsm.reset();
+            self.recovery.reset_history();
+            self.blockage_gate.reset();
+            self.recovery_state = enums::NavigationRecoveryState::IDLE;
+        }
+
+        self.goal_epoch_seq += 1;
+        let goal_epoch = self.goal_epoch_seq;
+        self.plan_job_seq += 1;
+        let plan_job_id = self.plan_job_seq;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        self.emit_goal_status(
+            goal_pub,
+            &task_id,
+            &request_id,
+            goal_epoch,
+            enums::NavigationGoalState::PLANNING,
+            "planning",
+        );
+
+        if self.has_valid_static_map() {
+            self.counters.plans_started += 1;
+            let job = PlanWorkerJob::PlanGoal {
+                goal_epoch: plan_job_id,
+                task_id: task_id.clone(),
+                request_id: request_id.clone(),
+                map_path: PathBuf::from(&self.map_path),
+                identity: self.map_identity(),
+                start: mls_pose(start_pos, start_yaw),
+                goal: mls_pose(goal_xyz, goal_yaw),
+                options: self.cfg.octo_options,
+                no_go: self.geofence.mls_no_go_regions(),
+                temporary_overlay: TemporaryOverlay::default(),
+                cancel: Arc::clone(&cancel_flag),
+            };
+            self.planner.submit(job)?;
+            let new_goal = ActiveGoal {
+                task_id,
+                request_id,
+                goal_epoch,
+                plan_job_id,
+                goal_xyz,
+                goal_yaw,
+                align_terminal_yaw,
+                acceptance_radius_m: radius,
+                paused: false,
+                planning: true,
+                replan_in_flight: false,
+                spline_dirty: true,
+                from_inspection,
+                reference_path: Vec::new(),
+                cancel_flag,
+            };
+            if keep_running {
+                self.pending_goal = Some(new_goal);
+            } else {
+                self.active_goal = Some(new_goal);
+                self.lifecycle_state = enums::NavigationLifecycle::PLANNING;
+                self.planning_state = enums::NavigationPlanningState::PLANNING;
+                self.execution_state = enums::NavigationExecutionState::IDLE;
+                self.failure_code.clear();
+            }
+        } else {
+            // Open-space / mapless 3D path checked against geofence & live 3D LocalObstacleMap.
+            if let Some(zone) = self
+                .geofence
+                .segment_violates([start_pos[0], start_pos[1]], [goal_xyz[0], goal_xyz[1]])
+                .map(str::to_owned)
+            {
+                let reason = format!("path_in_geofence:{zone}");
+                self.emit_goal_status(
+                    goal_pub,
+                    &task_id,
+                    &request_id,
+                    goal_epoch,
+                    enums::NavigationGoalState::FAILED,
+                    &reason,
+                );
+                return Err(reason);
+            }
+            let straight = sample_straight_line(start_pos, goal_xyz, 0.35);
+            let waypoints = if start_to_goal_xy > radius
+                && self.scene.path_segment_blocked(
+                    start_pos,
+                    start_yaw,
+                    &straight,
+                    0,
+                    start_to_goal_xy.min(4.5),
+                    &self.geofence,
+                ) {
+                self.scene
+                    .plan_local_detour(start_pos, start_yaw, goal_xyz, &self.geofence)
+                    .unwrap_or(straight)
+            } else {
+                straight
+            };
+            if keep_running {
+                if let Some(prev) = self.active_goal.take() {
+                    prev.cancel_flag.store(true, Ordering::SeqCst);
+                    self.emit_goal_status(
+                        goal_pub,
+                        &prev.task_id,
+                        &prev.request_id,
+                        prev.goal_epoch,
+                        enums::NavigationGoalState::CANCELLED,
+                        "superseded_by_new_goal",
+                    );
+                }
+            }
+            self.last_plan_accepted = true;
+            self.last_global_path_points = waypoints.len();
+            self.last_global_path = waypoints.clone();
+            self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
+            if self.last_local_path.is_empty() {
+                self.last_local_path = waypoints.clone();
+            }
+            let _ = path_pub.publish(&build_path_msg(&waypoints, &self.map_frame));
+            self.tracker.set_path_with_yaw(
+                waypoints.clone(),
+                radius,
+                self.cfg.goal_height_tolerance_m,
+                Some(goal_yaw),
+                align_terminal_yaw,
+            );
+            let goal = ActiveGoal {
+                task_id: task_id.clone(),
+                request_id: request_id.clone(),
+                goal_epoch,
+                plan_job_id,
+                goal_xyz,
+                goal_yaw,
+                align_terminal_yaw,
+                acceptance_radius_m: radius,
+                paused: false,
+                planning: false,
+                replan_in_flight: false,
+                spline_dirty: true,
+                from_inspection,
+                reference_path: waypoints,
+                cancel_flag,
+            };
+            let fsm_goal = self.fsm_goal_for(&goal);
+            let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
+            self.active_goal = Some(goal);
+            self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+            self.planning_state = enums::NavigationPlanningState::READY;
+            self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+            self.recovery_state = enums::NavigationRecoveryState::IDLE;
+            self.failure_code.clear();
+            self.emit_goal_status(
+                goal_pub,
+                &task_id,
+                &request_id,
+                goal_epoch,
+                enums::NavigationGoalState::PATH_ACTIVE,
+                "path_active",
+            );
+        }
+        Ok(())
+    }
+
+    fn handle_nav_command(
+        &mut self,
+        req: &msg::NavigationCommandRequest,
+        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) {
+        self.counters.nav_cmd_rx += 1;
+        let (accepted, reason) = match req.kind {
+            enums::NavigationCommandKind::GOAL => {
+                let goal_xyz = [
+                    req.goal.position.x,
+                    req.goal.position.y,
+                    req.goal.position.z,
+                ];
+                if !goal_xyz.iter().all(|v| v.is_finite()) {
+                    (false, "non_finite_goal".to_owned())
+                } else {
+                    if req.max_speed_mps.is_finite() && req.max_speed_mps > 0.0 {
+                        self.task_speed_limit = Some(req.max_speed_mps);
+                    }
+                    if !req.map_path.is_empty() {
+                        self.map_path = req.map_path.clone();
+                    }
+                    if !req.map_id.is_empty() {
+                        self.map_id = req.map_id.clone();
+                    }
+                    if req.map_content_epoch > 0 {
+                        self.map_content_epoch = req.map_content_epoch;
+                    }
+                    let yaw = yaw_from_quat(&req.goal.orientation);
+                    match self.start_goal(
+                        req.task_id.clone(),
+                        req.request_id.clone(),
+                        goal_xyz,
+                        yaw,
+                        req.acceptance_radius_m,
+                        false,
+                        req.continue_motion,
+                        goal_pub,
+                        path_pub,
+                        seg_status_pub,
+                    ) {
+                        Ok(()) => (true, "accepted".to_owned()),
+                        Err(e) => (false, e),
+                    }
+                }
+            }
+            enums::NavigationCommandKind::TASK_CANCEL => {
+                if !req.task_id.is_empty()
+                    && self
+                        .pending_goal
+                        .as_ref()
+                        .is_some_and(|p| p.task_id == req.task_id)
+                    && self
+                        .active_goal
+                        .as_ref()
+                        .is_none_or(|a| a.task_id != req.task_id)
+                {
+                    self.cancel_pending_goal("cancelled_by_command", goal_pub);
+                } else {
+                    self.cancel_active_goal("cancelled_by_command", goal_pub);
+                    self.cancel_active_segment(
+                        "cancelled_by_command",
+                        SEGMENT_STATE_CANCELLED,
+                        seg_status_pub,
+                    );
+                    self.smoother.reset();
+                }
+                (true, "cancelled".to_owned())
+            }
+            enums::NavigationCommandKind::STOP => {
+                self.cancel_active_goal("stopped_by_command", goal_pub);
+                self.cancel_active_segment(
+                    "stopped_by_command",
+                    SEGMENT_STATE_CANCELLED,
+                    seg_status_pub,
+                );
+                self.operator.clear("stop_command");
+                self.last_teleop_cmd = LtNavTwist::default();
+                self.last_final_cmd = LtNavTwist::default();
+                self.smoother.reset();
+                (true, "stopped".to_owned())
+            }
+            enums::NavigationCommandKind::ESTOP => {
+                self.estop = true;
+                save_estop_latch(self.cfg.estop_latch_file.as_deref(), true);
+                self.cancel_active_goal("estop", goal_pub);
+                self.cancel_active_segment("estop", SEGMENT_STATE_CANCELLED, seg_status_pub);
+                self.operator.clear("estop");
+                self.smoother.reset();
+                self.hold_reason = "estop_latched".to_owned();
+                (true, "estop_latched".to_owned())
+            }
+            enums::NavigationCommandKind::CLEAR_ESTOP => {
+                self.estop = false;
+                save_estop_latch(self.cfg.estop_latch_file.as_deref(), false);
+                if self.hold_reason == "estop_latched" {
+                    self.hold_reason.clear();
+                }
+                (true, "estop_cleared".to_owned())
+            }
+            enums::NavigationCommandKind::PAUSE_TASK => {
+                let mono_s = self.start_instant.elapsed().as_secs_f64();
+                if let Some(g) = self.active_goal.as_mut() {
+                    g.paused = true;
+                    let tid = g.task_id.clone();
+                    let rid = g.request_id.clone();
+                    let ep = g.goal_epoch;
+                    let busy = g.planning || g.replan_in_flight;
+                    let _ = self.nav_fsm.sync_paused(true, mono_s, busy);
+                    self.scan_local.reset();
+                    self.recovery.reset();
+                    self.blockage_gate.reset();
+                    self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                    self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                    self.emit_goal_status(
+                        goal_pub,
+                        &tid,
+                        &rid,
+                        ep,
+                        enums::NavigationGoalState::PAUSED,
+                        "paused",
+                    );
+                    (true, "paused".to_owned())
+                } else {
+                    (false, "no_active_goal".to_owned())
+                }
+            }
+            enums::NavigationCommandKind::RESUME_TASK => {
+                let mono_s = self.start_instant.elapsed().as_secs_f64();
+                if self.estop {
+                    (false, "estop_active".to_owned())
+                } else if self.active_goal.is_some() {
+                    let (tid, rid, ep, fsm_goal) = {
+                        let g = self.active_goal.as_mut().unwrap();
+                        g.paused = false;
+                        (
+                            g.task_id.clone(),
+                            g.request_id.clone(),
+                            g.goal_epoch,
+                            FsmGoal {
+                                task_id: g.task_id.clone(),
+                                request_id: g.task_id.clone(),
+                                active_goal_epoch: g.goal_epoch,
+                                map_identity: self.fsm_map_identity(),
+                            },
+                        )
+                    };
+                    let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
+                    self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                    self.emit_goal_status(
+                        goal_pub,
+                        &tid,
+                        &rid,
+                        ep,
+                        enums::NavigationGoalState::PATH_ACTIVE,
+                        "resumed",
+                    );
+                    (true, "resumed".to_owned())
+                } else {
+                    (false, "no_active_goal".to_owned())
+                }
+            }
+            enums::NavigationCommandKind::TASK_SPEED_LIMIT => {
+                if req.max_speed_mps.is_finite() && req.max_speed_mps > 0.0 {
+                    self.task_speed_limit = Some(req.max_speed_mps);
+                    (true, "speed_limit_updated".to_owned())
+                } else if req.max_speed_mps == 0.0 {
+                    self.task_speed_limit = None;
+                    (true, "speed_limit_cleared".to_owned())
+                } else {
+                    (false, "invalid_speed_limit".to_owned())
+                }
+            }
+            enums::NavigationCommandKind::CONFIGURE_MODE => {
+                let target_mode = req.control_mode;
+                if matches!(
+                    target_mode,
+                    enums::NavigationControlMode::AUTONOMY
+                        | enums::NavigationControlMode::TELEOP
+                        | enums::NavigationControlMode::TELEOP_AVOID
+                ) {
+                    // Atomically stop active motion before applying new mode/map bindings.
+                    self.cancel_active_goal("mode_switched", goal_pub);
+                    self.cancel_active_segment(
+                        "mode_switched",
+                        SEGMENT_STATE_CANCELLED,
+                        seg_status_pub,
+                    );
+                    self.operator.clear("mode_switched");
+                    self.last_teleop_cmd = LtNavTwist::default();
+                    self.last_final_cmd = LtNavTwist::default();
+                    self.smoother.reset();
+                    self.control_mode = target_mode;
+                    self.cfg.teleop_local_planner = match target_mode {
+                        enums::NavigationControlMode::TELEOP => false,
+                        enums::NavigationControlMode::TELEOP_AVOID => true,
+                        _ => req.teleop_local_planner,
+                    };
+                    // Replace/clear map identity on full mode switches (mode_name set, non-autonomy,
+                    // or explicit map fields), while allowing bare CLI `mode autonomy` to keep `--map`.
+                    let replace_map = !req.profile_name.is_empty()
+                        || !req.map_path.is_empty()
+                        || !req.map_id.is_empty()
+                        || target_mode != enums::NavigationControlMode::AUTONOMY;
+                    if replace_map {
+                        self.map_path = req.map_path.clone();
+                        self.map_id = req.map_id.clone();
+                        self.map_content_epoch = req.map_content_epoch;
+                        self.map_frame = if req.map_frame.is_empty() {
+                            "map".to_owned()
+                        } else {
+                            req.map_frame.clone()
+                        };
+                    }
+                    if self.has_valid_static_map() {
+                        let _ = self.planner.submit(PlanWorkerJob::Prewarm {
+                            request_id: req.request_id.clone(),
+                            map_path: PathBuf::from(&self.map_path),
+                            identity: self.map_identity(),
+                            options: self.cfg.octo_options,
+                        });
+                    }
+                    self.authority_label = control_mode_name(target_mode).to_owned();
+                    (true, format!("mode:{}", control_mode_name(target_mode)))
+                } else {
+                    (false, "invalid_control_mode".to_owned())
+                }
+            }
+            enums::NavigationCommandKind::RESUME_AUTONOMY => {
+                if self.estop {
+                    (false, "estop_active".to_owned())
+                } else {
+                    // Release operator takeover and transient holds without overriding control_mode.
+                    self.operator.clear("resume_autonomy");
+                    if self.hold_reason != "estop_latched" {
+                        self.hold_reason.clear();
+                    }
+                    self.authority_label = control_mode_name(self.control_mode).to_owned();
+                    (true, "autonomy_resumed".to_owned())
+                }
+            }
+            enums::NavigationCommandKind::PREWARM_MAP => {
+                if !req.map_path.is_empty() {
+                    self.map_path = req.map_path.clone();
+                }
+                if !req.map_id.is_empty() {
+                    self.map_id = req.map_id.clone();
+                }
+                if req.map_content_epoch > 0 {
+                    self.map_content_epoch = req.map_content_epoch;
+                }
+                if !req.map_frame.is_empty() {
+                    self.map_frame = req.map_frame.clone();
+                }
+                if self.has_valid_static_map() {
+                    let _ = self.planner.submit(PlanWorkerJob::Prewarm {
+                        request_id: req.request_id.clone(),
+                        map_path: PathBuf::from(&self.map_path),
+                        identity: self.map_identity(),
+                        options: self.cfg.octo_options,
+                    });
+                    (true, "prewarm_scheduled".to_owned())
+                } else {
+                    (false, "map_path_missing".to_owned())
+                }
+            }
+            enums::NavigationCommandKind::SELECT_PLANNER => {
+                if req.local_planner.is_empty() || req.local_planner.eq_ignore_ascii_case("scan") {
+                    (true, "scan".to_owned())
+                } else {
+                    (false, "only_scan_supported".to_owned())
+                }
+            }
+            enums::NavigationCommandKind::STAND
+            | enums::NavigationCommandKind::SIT
+            | enums::NavigationCommandKind::ENABLE_MOTORS
+            | enums::NavigationCommandKind::DISABLE_MOTORS
+            | enums::NavigationCommandKind::SWITCH_PROFILE
+            | enums::NavigationCommandKind::ENTER_EXTERNAL
+            | enums::NavigationCommandKind::EXIT_EXTERNAL
+            | enums::NavigationCommandKind::ENABLE_EXTERNAL => {
+                (true, "acknowledged".to_owned())
+            }
+            _ => (false, "unsupported_command_kind".to_owned()),
+        };
+
+        self.counters.command_acks += 1;
+        self.last_command_accepted = accepted;
+        let _ = ack_pub.publish(&msg::NavigationCommandAck {
+            header: now_header("map"),
+            task_id: req.task_id.clone(),
+            request_id: req.request_id.clone(),
+            kind: req.kind,
+            accepted,
+            duplicate: false,
+            reason,
+        });
+    }
+
+    fn handle_segment_request(
+        &mut self,
+        req: &msg::ExplorationSegmentRequest,
+        now_s: f64,
+        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentAck>,
+        status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+    ) {
+        self.counters.segment_rx += 1;
+        if req.kind == SEGMENT_CMD_CANCEL {
+            let (gen, live) = self
+                .active_segment
+                .as_ref()
+                .map(|s| (s.generation, s.live))
+                .unwrap_or((req.minimum_generation, true));
+            self.cancel_active_segment("cancelled", SEGMENT_STATE_CANCELLED, status_pub);
+            let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
+                header: now_header("map"),
+                request_id: req.request_id.clone(),
+                kind: req.kind,
+                accepted: true,
+                session_id: req.session_id.clone(),
+                reset_epoch: req.reset_epoch,
+                generation: gen,
+                live,
+                reason: "cancelled".to_owned(),
+            });
+            return;
+        }
+        if req.kind != SEGMENT_CMD_EXECUTE {
+            let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
+                header: now_header("map"),
+                request_id: req.request_id.clone(),
+                kind: req.kind,
+                accepted: false,
+                session_id: req.session_id.clone(),
+                reset_epoch: req.reset_epoch,
+                generation: 0,
+                live: false,
+                reason: "unknown_segment_kind".to_owned(),
+            });
+            return;
+        }
+
+        let reject = |reason: &str, gen: u64, live: bool, stale: bool| {
+            let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
+                header: now_header("map"),
+                request_id: req.request_id.clone(),
+                kind: req.kind,
+                accepted: false,
+                session_id: req.session_id.clone(),
+                reset_epoch: req.reset_epoch,
+                generation: gen,
+                live,
+                reason: reason.to_owned(),
+            });
+            if stale {
+                let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
+                    header: now_header("map"),
+                    request_id: req.request_id.clone(),
+                    state: SEGMENT_STATE_STALE_BINDING,
+                    session_id: req.session_id.clone(),
+                    reset_epoch: req.reset_epoch,
+                    generation: gen,
+                    live,
+                    reason: reason.to_owned(),
+                });
+            }
+        };
+
+        if self.estop {
+            reject("estop_active", 0, false, false);
+            return;
+        }
+        if self.control_mode != enums::NavigationControlMode::AUTONOMY {
+            reject("control_mode_not_autonomy", 0, false, false);
+            return;
+        }
+        let Some((pose_pos, _)) = self.pose else {
+            reject("odometry_unavailable", 0, false, false);
+            return;
+        };
+        let Some((grid, grid_at)) = self.exec_grid.as_ref() else {
+            reject("execution_grid_missing", 0, false, false);
+            return;
+        };
+        if now_s - *grid_at > self.cfg.segment_map_max_age_s {
+            reject("execution_grid_stale", grid.generation, grid.live, true);
+            return;
+        }
+        if (!req.session_id.is_empty() && grid.session_id != req.session_id)
+            || grid.reset_epoch != req.reset_epoch
+            || grid.generation < req.minimum_generation
+        {
+            reject("binding_mismatch", grid.generation, grid.live, true);
+            return;
+        }
+
+        let target_xy = [req.target.position.x, req.target.position.y];
+        match plan_execution_segment(
+            grid,
+            pose_pos,
+            target_xy,
+            self.cfg.segment_risk_stop,
+            self.cfg.segment_max_distance_m,
+        ) {
+            Ok(waypoints) => {
+                let gen = grid.generation;
+                let live = grid.live;
+                let session_id = grid.session_id.clone();
+                let reset_epoch = grid.reset_epoch;
+                self.cancel_active_goal("preempted_by_segment", goal_pub);
+                self.last_plan_accepted = true;
+            self.last_global_path_points = waypoints.len();
+            self.last_global_path = waypoints.clone();
+            self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
+            if self.last_local_path.is_empty() {
+                self.last_local_path = waypoints.clone();
+            }
+            let _ = path_pub.publish(&build_path_msg(&waypoints, &self.map_frame));
+                self.tracker.set_path(
+                    waypoints,
+                    self.cfg.goal_reached_m,
+                    self.cfg.goal_height_tolerance_m,
+                );
+                self.active_segment = Some(ActiveSegment {
+                    request_id: req.request_id.clone(),
+                    session_id: session_id.clone(),
+                    reset_epoch,
+                    generation: gen,
+                    live,
+                });
+                self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                self.planning_state = enums::NavigationPlanningState::READY;
+                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+                let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
+                    header: now_header("map"),
+                    request_id: req.request_id.clone(),
+                    kind: req.kind,
+                    accepted: true,
+                    session_id: session_id.clone(),
+                    reset_epoch,
+                    generation: gen,
+                    live,
+                    reason: "accepted".to_owned(),
+                });
+                let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
+                    header: now_header("map"),
+                    request_id: req.request_id.clone(),
+                    state: SEGMENT_STATE_ACCEPTED,
+                    session_id: session_id.clone(),
+                    reset_epoch,
+                    generation: gen,
+                    live,
+                    reason: "accepted".to_owned(),
+                });
+                let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
+                    header: now_header("map"),
+                    request_id: req.request_id.clone(),
+                    state: SEGMENT_STATE_EXECUTING,
+                    session_id,
+                    reset_epoch,
+                    generation: gen,
+                    live,
+                    reason: "executing".to_owned(),
+                });
+            }
+            Err(reason) => {
+                let gen = grid.generation;
+                let live = grid.live;
+                let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
+                    header: now_header("map"),
+                    request_id: req.request_id.clone(),
+                    kind: req.kind,
+                    accepted: false,
+                    session_id: req.session_id.clone(),
+                    reset_epoch: req.reset_epoch,
+                    generation: gen,
+                    live,
+                    reason: reason.clone(),
+                });
+                let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
+                    header: now_header("map"),
+                    request_id: req.request_id.clone(),
+                    state: SEGMENT_STATE_FAILED,
+                    session_id: req.session_id.clone(),
+                    reset_epoch: req.reset_epoch,
+                    generation: gen,
+                    live,
+                    reason,
+                });
+            }
+        }
+    }
+
+    fn drain_planner_replies(
+        &mut self,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        plan_result_pub: &lingtu_zenoh_bus::TypedPublisher<msg::PlanResult>,
+    ) {
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+        while let Some(reply) = self.planner.try_recv() {
+            match reply {
+                PlanWorkerReply::Prewarmed { .. } => {}
+                PlanWorkerReply::QueryPlanned {
+                    request_id,
+                    start,
+                    goal,
+                    result,
+                } => {
+                    let msg_out = match result {
+                        Ok(pr) => msg::PlanResult {
+                            header: now_header(&self.map_frame),
+                            request_id,
+                            feasible: pr.ok && !pr.path.is_empty(),
+                            start_valid: pr.ok,
+                            reason: if pr.ok {
+                                "ok".to_owned()
+                            } else {
+                                pr.failure_reason
+                            },
+                            elapsed_ms: pr.elapsed_ms,
+                            planner: "octoplanner3d_rs".to_owned(),
+                            start: msg::Point {
+                                x: start[0],
+                                y: start[1],
+                                z: start[2],
+                            },
+                            goal: msg::Point {
+                                x: goal[0],
+                                y: goal[1],
+                                z: goal[2],
+                            },
+                            path: pr
+                                .path
+                                .iter()
+                                .map(|p| msg::Point {
+                                    x: p.point.x,
+                                    y: p.point.y,
+                                    z: p.point.z,
+                                })
+                                .collect(),
+                        },
+                        Err(e) => msg::PlanResult {
+                            header: now_header(&self.map_frame),
+                            request_id,
+                            feasible: false,
+                            start_valid: false,
+                            reason: e,
+                            elapsed_ms: 0.0,
+                            planner: "octoplanner3d_rs".to_owned(),
+                            start: msg::Point {
+                                x: start[0],
+                                y: start[1],
+                                z: start[2],
+                            },
+                            goal: msg::Point {
+                                x: goal[0],
+                                y: goal[1],
+                                z: goal[2],
+                            },
+                            path: Vec::new(),
+                        },
+                    };
+                    let _ = plan_result_pub.publish(&msg_out);
+                }
+                PlanWorkerReply::GoalPlanned {
+                    goal_epoch: plan_job_id,
+                    task_id,
+                    request_id,
+                    result,
+                } => {
+                    // Check background `continue_motion` replacement goal first.
+                    if self
+                        .pending_goal
+                        .as_ref()
+                        .is_some_and(|p| p.plan_job_id == plan_job_id)
+                    {
+                        let mut pending = self.pending_goal.take().unwrap();
+                        let goal_epoch = pending.goal_epoch;
+                        match result {
+                            Ok(pr) if pr.ok && !pr.path.is_empty() => {
+                                self.counters.plans_succeeded += 1;
+                                let mut pts: Vec<[f64; 3]> = pr
+                                    .path
+                                    .iter()
+                                    .map(|p| [p.point.x, p.point.y, p.point.z])
+                                    .collect();
+                                if pts.last().is_none_or(|last| {
+                                    (last[0] - pending.goal_xyz[0])
+                                        .hypot(last[1] - pending.goal_xyz[1])
+                                        > 0.05
+                                }) {
+                                    let mut append_pt = pending.goal_xyz;
+                                    if self.cfg.octo_options.support_height_m > 0.0 {
+                                        if let Some(last) = pts.last() {
+                                            if (last[2] - pending.goal_xyz[2]).abs()
+                                                <= self.cfg.goal_height_tolerance_m
+                                            {
+                                                append_pt[2] = last[2];
+                                            }
+                                        }
+                                    }
+                                    pts.push(append_pt);
+                                }
+                                if let Some(prev) = self.active_goal.take() {
+                                    prev.cancel_flag.store(true, Ordering::SeqCst);
+                                    self.emit_goal_status(
+                                        goal_pub,
+                                        &prev.task_id,
+                                        &prev.request_id,
+                                        prev.goal_epoch,
+                                        enums::NavigationGoalState::CANCELLED,
+                                        "superseded_by_new_goal",
+                                    );
+                                }
+                                self.last_plan_accepted = true;
+                                self.last_global_path_points = pts.len();
+                                self.last_global_path = pts.clone();
+                                let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
+                                self.tracker.set_path_with_yaw(
+                                    pts.clone(),
+                                    pending.acceptance_radius_m,
+                                    self.cfg.goal_height_tolerance_m,
+                                    Some(pending.goal_yaw),
+                                    pending.align_terminal_yaw,
+                                );
+                                pending.planning = false;
+                                pending.spline_dirty = true;
+                                pending.reference_path = pts;
+                                let fsm_goal = self.fsm_goal_for(&pending);
+                                let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
+                                self.active_goal = Some(pending);
+                                self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                                self.planning_state = enums::NavigationPlanningState::READY;
+                                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                                self.failure_code.clear();
+                                self.emit_goal_status(
+                                    goal_pub,
+                                    &task_id,
+                                    &request_id,
+                                    goal_epoch,
+                                    enums::NavigationGoalState::PATH_ACTIVE,
+                                    "path_active",
+                                );
+                            }
+                            Ok(pr) => {
+                                self.counters.plans_failed += 1;
+                                let reason = if pr.failure_reason.is_empty() {
+                                    "plan_failed".to_owned()
+                                } else {
+                                    pr.failure_reason
+                                };
+                                self.emit_goal_status(
+                                    goal_pub,
+                                    &task_id,
+                                    &request_id,
+                                    goal_epoch,
+                                    enums::NavigationGoalState::FAILED,
+                                    &reason,
+                                );
+                            }
+                            Err(reason) => {
+                                self.counters.plans_failed += 1;
+                                self.emit_goal_status(
+                                    goal_pub,
+                                    &task_id,
+                                    &request_id,
+                                    goal_epoch,
+                                    enums::NavigationGoalState::FAILED,
+                                    &reason,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    let matches = self
+                        .active_goal
+                        .as_ref()
+                        .is_some_and(|g| g.plan_job_id == plan_job_id);
+                    if !matches {
+                        continue;
+                    }
+                    let (goal_epoch, was_replan) = {
+                        let g = self.active_goal.as_ref().unwrap();
+                        (g.goal_epoch, g.replan_in_flight)
+                    };
+                    match result {
+                        Ok(pr) if pr.ok && !pr.path.is_empty() => {
+                            self.counters.plans_succeeded += 1;
+                            let mut pts: Vec<[f64; 3]> = pr
+                                .path
+                                .iter()
+                                .map(|p| [p.point.x, p.point.y, p.point.z])
+                                .collect();
+                            let (radius, goal_yaw, align_yaw, fsm_goal) = {
+                                let g = self.active_goal.as_mut().unwrap();
+                                g.planning = false;
+                                g.replan_in_flight = false;
+                                g.spline_dirty = true;
+                                if pts.last().is_none_or(|last| {
+                                    (last[0] - g.goal_xyz[0]).hypot(last[1] - g.goal_xyz[1]) > 0.05
+                                }) {
+                                    let mut append_pt = g.goal_xyz;
+                                    if self.cfg.octo_options.support_height_m > 0.0 {
+                                        if let Some(last) = pts.last() {
+                                            if (last[2] - g.goal_xyz[2]).abs()
+                                                <= self.cfg.goal_height_tolerance_m
+                                            {
+                                                append_pt[2] = last[2];
+                                            }
+                                        }
+                                    }
+                                    pts.push(append_pt);
+                                }
+                                g.reference_path = pts.clone();
+                                (
+                                    g.acceptance_radius_m,
+                                    g.goal_yaw,
+                                    g.align_terminal_yaw,
+                                    FsmGoal {
+                                        task_id: g.task_id.clone(),
+                                        request_id: g.task_id.clone(),
+                                        active_goal_epoch: g.goal_epoch,
+                                        map_identity: self.fsm_map_identity(),
+                                    },
+                                )
+                            };
+                            self.last_plan_accepted = true;
+                            self.last_global_path_points = pts.len();
+                            self.last_global_path = pts.clone();
+                            let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
+                            self.tracker.set_path_with_yaw(
+                                pts,
+                                radius,
+                                self.cfg.goal_height_tolerance_m,
+                                Some(goal_yaw),
+                                align_yaw,
+                            );
+                            if was_replan {
+                                let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
+                            } else {
+                                let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
+                            }
+                            self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                            self.planning_state = enums::NavigationPlanningState::READY;
+                            self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+                            self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                            self.failure_code.clear();
+                            self.emit_goal_status(
+                                goal_pub,
+                                &task_id,
+                                &request_id,
+                                goal_epoch,
+                                enums::NavigationGoalState::PATH_ACTIVE,
+                                if was_replan {
+                                    "path_replanned"
+                                } else {
+                                    "path_active"
+                                },
+                            );
+                        }
+                        Ok(pr) => {
+                            self.counters.plans_failed += 1;
+                            let reason = if pr.failure_reason.is_empty() {
+                                "plan_failed".to_owned()
+                            } else {
+                                pr.failure_reason
+                            };
+                            if was_replan {
+                                let fsm_goal = {
+                                    let g = self.active_goal.as_mut().unwrap();
+                                    g.replan_in_flight = false;
+                                    FsmGoal {
+                                        task_id: g.task_id.clone(),
+                                        request_id: g.task_id.clone(),
+                                        active_goal_epoch: g.goal_epoch,
+                                        map_identity: self.fsm_map_identity(),
+                                    }
+                                };
+                                let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
+                                if let Some((pos, yaw)) = self.pose {
+                                    self.apply_fsm_decision(
+                                        &dec,
+                                        pos,
+                                        yaw,
+                                        mono_s,
+                                        goal_pub,
+                                        local_path_pub,
+                                    );
+                                } else {
+                                    self.fail_active_goal(&reason, goal_pub);
+                                }
+                            } else {
+                                self.fail_active_goal(&reason, goal_pub);
+                            }
+                        }
+                        Err(reason) => {
+                            self.counters.plans_failed += 1;
+                            if was_replan {
+                                let fsm_goal = {
+                                    let g = self.active_goal.as_mut().unwrap();
+                                    g.replan_in_flight = false;
+                                    FsmGoal {
+                                        task_id: g.task_id.clone(),
+                                        request_id: g.task_id.clone(),
+                                        active_goal_epoch: g.goal_epoch,
+                                        map_identity: self.fsm_map_identity(),
+                                    }
+                                };
+                                let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
+                                if let Some((pos, yaw)) = self.pose {
+                                    self.apply_fsm_decision(
+                                        &dec,
+                                        pos,
+                                        yaw,
+                                        mono_s,
+                                        goal_pub,
+                                        local_path_pub,
+                                    );
+                                } else {
+                                    self.fail_active_goal(&reason, goal_pub);
+                                }
+                            } else {
+                                self.fail_active_goal(&reason, goal_pub);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_odom_clock(&mut self, odom_stamp_s: f64) {
+        if !odom_stamp_s.is_finite() || odom_stamp_s <= 0.0 {
+            return;
+        }
+        if let Some(origin) = self.odom_clock_origin_s {
+            let delta = odom_stamp_s - origin;
+            if delta >= self.last_odom_rel_s && delta <= self.last_odom_rel_s + 10.0 {
+                self.last_odom_rel_s = delta;
+            } else if delta < 0.0 || delta > self.last_odom_rel_s + 10.0 {
+                // Keep SCAN's relative clock monotonic across external clock resets or jumps.
+                self.odom_clock_origin_s = Some(odom_stamp_s - self.last_odom_rel_s);
+            }
+        } else {
+            self.odom_clock_origin_s = Some(odom_stamp_s);
+            self.last_odom_rel_s = 0.0;
+        }
+    }
+
+    fn scan_clock_s(&self, mono_s: f64) -> f64 {
+        if self.odom_clock_origin_s.is_some() {
+            self.last_odom_rel_s
+        } else {
+            mono_s
+        }
+    }
+
+    fn drain_scan_replies(
+        &mut self,
+        local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+    ) {
+        let scan_s = self.scan_clock_s(self.start_instant.elapsed().as_secs_f64());
+        while let Some(reply) = self.scan_worker.try_recv() {
+            if self.scan_plan_in_flight == Some(reply.job_id) {
+                self.scan_plan_in_flight = None;
+            }
+            if self
+                .active_goal
+                .as_ref()
+                .is_none_or(|g| g.goal_epoch != reply.goal_epoch)
+            {
+                continue;
+            }
+            match reply.outcome {
+                ScanWorkerOutcome::Ready(planned) => {
+                    match self.scan_local.install_spline(planned, scan_s) {
+                        Ok(local_path) => {
+                            self.last_local_path_points = local_path.len();
+                            self.last_local_path = local_path.clone();
+                            self.last_local_reason = "scan_execute_trajectory".to_owned();
+                            let _ = local_path_pub
+                                .publish(&build_path_msg(&local_path, &self.map_frame));
+                            self.counters.splines_planned += 1;
+                        }
+                        Err(reason) => {
+                            self.scan_local.record_replan_failure();
+                            self.last_local_reason = reason.to_owned();
+                        }
+                    }
+                }
+                ScanWorkerOutcome::TooShort => {}
+                ScanWorkerOutcome::Blocked(reason) => {
+                    self.last_local_reason = reason.to_owned();
+                    self.scan_local.record_replan_failure();
+                    let imminent_hit = reply.collision_hit.is_some_and(|t| {
+                        t < EMERGENCY_COLLISION_TIME_S || self.scan_local.execution_frozen()
+                    });
+                    if self.scan_local.is_finished() || imminent_hit {
+                        self.scan_local.reset();
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_inspection_request(
+        &mut self,
+        req: &msg::InspectionTaskRequest,
+        now_s: f64,
+        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionTaskAck>,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+    ) {
+        let (accepted, reason) = match req.kind {
+            enums::InspectionCommandKind::START => {
+                if let Some(store) = self.inspection_store.as_ref() {
+                    if let Some(route) =
+                        store.get(self.map_id.as_bytes(), req.route_id.as_bytes())
+                    {
+                        match self.inspection_exec.start(
+                            route,
+                            req.task_id.as_bytes().to_vec(),
+                            req.request_id.as_bytes().to_vec(),
+                            self.map_id.as_bytes(),
+                            self.map_content_epoch.max(1),
+                            now_s,
+                        ) {
+                            Ok(()) => {
+                                self.inspection_goal_dispatched = false;
+                                (true, "started".to_owned())
+                            }
+                            Err(err) => (
+                                false,
+                                String::from_utf8_lossy(&err).into_owned(),
+                            ),
+                        }
+                    } else {
+                        (false, "route_not_found".to_owned())
+                    }
+                } else {
+                    (false, "inspection_store_unconfigured".to_owned())
+                }
+            }
+            enums::InspectionCommandKind::PAUSE => {
+                let ok = self.inspection_exec.request_pause(
+                    req.reason.as_bytes(),
+                    req.request_id.as_bytes(),
+                    now_s,
+                );
+                if ok {
+                    self.cancel_active_goal("inspection_paused", goal_pub);
+                    self.inspection_goal_dispatched = false;
+                    self.inspection_exec.commit_pause(now_s);
+                    (true, "paused".to_owned())
+                } else {
+                    (false, "inspection_not_running".to_owned())
+                }
+            }
+            enums::InspectionCommandKind::RESUME => {
+                let ok = self.inspection_exec.resume(
+                    self.map_id.as_bytes(),
+                    self.map_content_epoch.max(1),
+                    now_s,
+                    req.request_id.as_bytes(),
+                );
+                if ok {
+                    self.inspection_goal_dispatched = false;
+                    (true, "resumed".to_owned())
+                } else {
+                    (false, "inspection_not_paused".to_owned())
+                }
+            }
+            enums::InspectionCommandKind::CANCEL => {
+                let ok = self.inspection_exec.request_cancel(
+                    req.reason.as_bytes(),
+                    req.request_id.as_bytes(),
+                    now_s,
+                );
+                if ok {
+                    self.cancel_active_goal("inspection_cancelled", goal_pub);
+                    self.inspection_goal_dispatched = false;
+                    self.inspection_exec.commit_cancel(now_s);
+                    (true, "cancelled".to_owned())
+                } else {
+                    (false, "inspection_not_active".to_owned())
+                }
+            }
+            _ => (false, "unknown_inspection_command".to_owned()),
+        };
+
+        let _ = ack_pub.publish(&msg::InspectionTaskAck {
+            header: now_header("map"),
+            task_id: req.task_id.clone(),
+            request_id: req.request_id.clone(),
+            kind: req.kind,
+            accepted,
+            reason,
+        });
+    }
+
+    fn tick_inspection(
+        &mut self,
+        now_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+        insp_event_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionTaskEvent>,
+        insp_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionStatus>,
+    ) {
+        if !self.inspection_exec.active() {
+            return;
+        }
+        self.inspection_exec.tick(now_s);
+
+        if self.pose.is_some()
+            && self.inspection_exec.status().state == InspectionRunState::Settling as i32
+        {
+            let sample = ArrivalSample {
+                sample_time_s: now_s,
+                linear_speed_mps: linear_speed(self.measured_twist),
+                angular_speed_radps: self.measured_twist.wz.abs(),
+            };
+            self.inspection_exec.on_arrival_sample(sample, now_s);
+        }
+
+        if !self.inspection_goal_dispatched {
+            if let Some(pt) = self.inspection_exec.pending_goal().cloned() {
+                let st = self.inspection_exec.status().clone();
+                let task_id = String::from_utf8_lossy(&st.task_id).into_owned();
+                let req_id = format!("insp-{}-{}", task_id, st.point_index);
+                self.inspection_exec.on_planning_started(now_s);
+                match self.start_goal(
+                    task_id,
+                    req_id,
+                    [pt.x_m, pt.y_m, pt.z_m],
+                    pt.yaw_rad,
+                    pt.position_tolerance_m,
+                    true,
+                    false,
+                    goal_pub,
+                    path_pub,
+                    seg_status_pub,
+                ) {
+                    Ok(()) => {
+                        self.inspection_goal_dispatched = true;
+                        self.inspection_exec.on_plan_ready(now_s);
+                    }
+                    Err(reason) => {
+                        self.inspection_exec
+                            .on_navigation_failed(reason.as_bytes(), now_s);
+                    }
+                }
+            }
+        }
+
+        if self.inspection_exec.route_completion_pending() {
+            self.inspection_exec.commit_route_completion(now_s);
+        }
+
+        for ev in self.inspection_exec.take_task_events() {
+            let _ = insp_event_pub.publish(&msg::InspectionTaskEvent {
+                header: now_header("map"),
+                boot_id: self.boot_id.clone(),
+                event_sequence: ev.sequence,
+                kind: ev.kind,
+                task_id: String::from_utf8_lossy(&ev.status.task_id).into_owned(),
+                request_id: String::from_utf8_lossy(&ev.request_id).into_owned(),
+                state: ev.status.state,
+                map_id: String::from_utf8_lossy(&ev.status.map_id).into_owned(),
+                map_content_epoch: ev.status.map_content_epoch,
+                route_id: String::from_utf8_lossy(&ev.status.route_id).into_owned(),
+                route_revision: ev.status.route_revision,
+                point_index: ev.status.point_index as u32,
+                point_count: ev.status.point_count as u32,
+                loop_index: ev.status.loop_index as u32,
+                retry_count: ev.status.retry_count as u32,
+                action: String::from_utf8_lossy(&ev.status.action).into_owned(),
+                action_request_id: String::from_utf8_lossy(&ev.status.action_request_id)
+                    .into_owned(),
+                evidence_id: String::from_utf8_lossy(&ev.status.evidence_id).into_owned(),
+                reason: String::from_utf8_lossy(&ev.status.reason).into_owned(),
+            });
+        }
+
+        let st = self.inspection_exec.status();
+        let _ = insp_status_pub.publish(&msg::InspectionStatus {
+            header: now_header("map"),
+            task_id: String::from_utf8_lossy(&st.task_id).into_owned(),
+            route_id: String::from_utf8_lossy(&st.route_id).into_owned(),
+            route_revision: st.route_revision,
+            state: st.state as i32,
+            point_index: st.point_index as u32,
+            point_count: st.point_count as u32,
+            loop_index: st.loop_index as u32,
+            retry_count: st.retry_count as u32,
+            action: String::from_utf8_lossy(&st.action).into_owned(),
+            action_request_id: String::from_utf8_lossy(&st.action_request_id).into_owned(),
+            evidence_id: String::from_utf8_lossy(&st.evidence_id).into_owned(),
+            phase_started_at: st.phase_started_at_s,
+            stable_since: st.stable_since_s,
+            deadline: st.deadline_s,
+            reason: String::from_utf8_lossy(&st.reason).into_owned(),
+        });
+    }
+
+    fn compute_control(
+        &mut self,
+        now_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+        geofence_alert_pub: &lingtu_zenoh_bus::TypedPublisher<msg::GeofenceAlert>,
+    ) -> LtNavTwist {
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+
+        // Check geofence breach on robot's current pose.
+        let breached_zone = self
+            .pose
+            .and_then(|(p, _)| self.geofence.violated_zone(p[0], p[1]))
+            .map(str::to_owned);
+        let alert_active = breached_zone.is_some();
+        let alert_zone = breached_zone.clone().unwrap_or_default();
+        if alert_active != self.last_geofence_alert_active
+            || (alert_active && alert_zone != self.last_geofence_alert_zone)
+        {
+            self.last_geofence_alert_active = alert_active;
+            self.last_geofence_alert_zone = alert_zone.clone();
+            let pos = self.pose.map(|(p, _)| p).unwrap_or([0.0; 3]);
+            let _ = geofence_alert_pub.publish(&msg::GeofenceAlert {
+                header: now_header(&self.map_frame),
+                active: alert_active,
+                name: alert_zone,
+                robot_position: msg::Point {
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                },
+                revision: self.geofence.revision(),
+                reason: if alert_active {
+                    "inside_geofence".to_owned()
+                } else {
+                    "cleared".to_owned()
+                },
+            });
+        }
+
+        if self.estop {
+            self.hold_reason = "estop_latched".to_owned();
+            self.last_teleop_cmd = LtNavTwist::default();
+            self.smoother.reset();
+            return LtNavTwist::default();
+        }
+        if let Some(zone) = breached_zone {
+            self.hold_reason = format!("geofence:{zone}");
+            self.last_teleop_cmd = LtNavTwist::default();
+            self.smoother.reset();
+            return LtNavTwist::default();
+        }
+
+        let op_cmd = self.operator.evaluate(now_s);
+        let in_teleop_mode = self.control_mode != enums::NavigationControlMode::AUTONOMY;
+        let operator_takeover = !in_teleop_mode
+            && self.cfg.allow_teleop_takeover
+            && op_cmd.is_some();
+
+        let mut recovery_escaping = false;
+        let mut recovery_active = false;
+        let mut using_scan_spline = false;
+        let mut awaiting_scan = false;
+        let mut scan_blocked = false;
+
+        let (raw_cmd, manual_mode, is_autonomy_path) = if in_teleop_mode || operator_takeover {
+            self.authority_label = if operator_takeover {
+                "operator_takeover".to_owned()
+            } else {
+                control_mode_name(self.control_mode).to_owned()
+            };
+            match op_cmd {
+                Some((twist, manual)) => {
+                    self.last_teleop_cmd = twist;
+                    let force_manual =
+                        manual || self.control_mode == enums::NavigationControlMode::TELEOP;
+                    (twist, force_manual, false)
+                }
+                None => {
+                    self.last_teleop_cmd = LtNavTwist::default();
+                    (LtNavTwist::default(), false, false)
+                }
+            }
+        } else {
+            self.authority_label = "autonomy".to_owned();
+            self.last_teleop_cmd = LtNavTwist::default();
+            let odom_fresh =
+                self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
+            if !odom_fresh {
+                if self.active_goal.is_some() || self.active_segment.is_some() {
+                    self.hold_reason = "odometry_stale".to_owned();
+                }
+                (LtNavTwist::default(), false, false)
+            } else if let Some((pos, yaw)) = self.pose {
+                // Advance NavFsm backoff timers before stepping motion.
+                if let Some(fsm_goal) = self
+                    .active_goal
+                    .as_ref()
+                    .filter(|g| !g.paused && !g.planning)
+                    .map(|g| self.fsm_goal_for(g))
+                {
+                    let tick_dec = self.nav_fsm.tick_planning(&fsm_goal, mono_s);
+                    if tick_dec.action == LT_NAV_ACTION_START_REPLAN {
+                        self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                    }
+                }
+
+                let goal_running = self
+                    .active_goal
+                    .as_ref()
+                    .is_some_and(|g| !g.paused && !g.planning);
+                let seg_running = self.active_segment.is_some();
+
+                if goal_running && self.nav_fsm.recovering() {
+                    // Deterministic two-phase 3D RotateRecovery (escape translate + clearance-scored rotate).
+                    let max_yaw = self.cfg.max_yaw_rate_rad_s;
+                    let max_lin = self.cfg.recovery_translation_speed_mps;
+                    let step = self.scene.with_grid_view(pos, yaw, &self.geofence, true, |view| {
+                        self.recovery
+                            .step(view.as_ref(), pos, yaw, max_yaw, mono_s, max_lin)
+                    });
+                    if step.status == LT_RECOVERY_STATUS_RUNNING {
+                        recovery_active = true;
+                        recovery_escaping = step.phase == LT_RECOVERY_PHASE_ESCAPE_TRANSLATE;
+                        self.lifecycle_state = enums::NavigationLifecycle::RECOVERING;
+                        self.recovery_state = enums::NavigationRecoveryState::ACTIVE;
+                        self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                        self.hold_reason =
+                            cstr_str(recovery_reason_cstr(step.reason_code)).to_owned();
+                        (step.cmd, false, false)
+                    } else {
+                        let reason = cstr_str(recovery_reason_cstr(step.reason_code)).to_owned();
+                        let retryable_block = step.status == LT_RECOVERY_STATUS_BLOCKED
+                            && matches!(
+                                step.reason_code,
+                                LT_RECOVERY_REASON_TURN_BLOCKED
+                                    | LT_RECOVERY_REASON_SURROUNDED_BLOCKED
+                            );
+                        let hand_back = step.status == LT_RECOVERY_STATUS_DONE
+                            || step.status == LT_RECOVERY_STATUS_TIMEOUT
+                            || retryable_block;
+                        self.recovery_state = if step.status == LT_RECOVERY_STATUS_DONE {
+                            enums::NavigationRecoveryState::SUCCEEDED
+                        } else {
+                            enums::NavigationRecoveryState::FAILED
+                        };
+                        if hand_back {
+                            if let Some((fsm_goal, trig_id)) = self
+                                .active_goal
+                                .as_ref()
+                                .map(|g| (self.fsm_goal_for(g), self.fsm_trigger_id_for(g)))
+                            {
+                                // Promote any deferred near-start blockage after backing out.
+                                self.nav_fsm.record_blockage(
+                                    &trig_id,
+                                    None,
+                                    None,
+                                    0,
+                                    pos,
+                                    self.cfg.collision_cylinder_radius_m,
+                                    self.cfg.collision_cylinder_offset_m,
+                                );
+                                let dec = self.nav_fsm.on_trigger(
+                                    &fsm_goal,
+                                    LT_TRIGGER_RECOVERY_DONE,
+                                    Some(pos),
+                                    mono_s,
+                                    true,
+                                    &reason,
+                                );
+                                self.apply_fsm_decision(
+                                    &dec,
+                                    pos,
+                                    yaw,
+                                    mono_s,
+                                    goal_pub,
+                                    local_path_pub,
+                                );
+                            }
+                        } else {
+                            self.fail_active_goal(&reason, goal_pub);
+                        }
+                        (LtNavTwist::default(), false, false)
+                    }
+                } else if (goal_running || seg_running) && self.tracker.has_path() {
+                    let replan_busy = self
+                        .active_goal
+                        .as_ref()
+                        .is_some_and(|g| g.replan_in_flight)
+                        || self.nav_fsm.attempt_active();
+                    if replan_busy && !seg_running {
+                        (LtNavTwist::default(), false, false)
+                    } else {
+                        let mut scan_outcome: Option<ScanStepOutcome> = None;
+                        if goal_running && self.cfg.scan_local_enabled {
+                            let scan_s = self.scan_clock_s(mono_s);
+                            let collision_hit = self.scene.check_scan_spline_collision(
+                                &mut self.scan_local,
+                                pos,
+                                yaw,
+                                scan_s,
+                                &self.geofence,
+                            );
+                            if collision_hit.is_some_and(|t| t < 0.25) {
+                                self.scan_local.reset();
+                            }
+                            let dirty = self
+                                .active_goal
+                                .as_ref()
+                                .is_some_and(|g| g.spline_dirty);
+                            let need_plan = dirty
+                                || collision_hit.is_some()
+                                || (!self.scan_local.has_trajectory()
+                                    && self.scan_local.can_replan(scan_s));
+                            if need_plan && self.scan_plan_in_flight.is_none() {
+                                if let Some(goal_snapshot) = self.active_goal.as_mut().map(|g| {
+                                    g.spline_dirty = false;
+                                    (
+                                        g.goal_epoch,
+                                        g.reference_path.clone(),
+                                        g.goal_xyz,
+                                        g.goal_yaw,
+                                        g.align_terminal_yaw,
+                                        g.acceptance_radius_m,
+                                    )
+                                }) {
+                                    let (
+                                        goal_epoch,
+                                        ref_path,
+                                        goal_xyz,
+                                        goal_yaw,
+                                        align_yaw,
+                                        radius,
+                                    ) = goal_snapshot;
+                                    let vmax = self
+                                        .task_speed_limit
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                        .map(|v| v.min(self.cfg.max_speed_mps))
+                                        .unwrap_or(self.cfg.max_speed_mps)
+                                        .clamp(0.15, 2.5);
+                                    let amax = self.cfg.max_accel_mps2.clamp(0.25, 4.0);
+                                    let handoff = self.scan_local.prepare_handoff_state(
+                                        pos,
+                                        yaw,
+                                        self.measured_twist,
+                                        vmax,
+                                    );
+                                    let grid_snapshot = self.scene.snapshot_scan_grid(
+                                        pos,
+                                        yaw,
+                                        &self.geofence,
+                                        mono_s,
+                                    );
+                                    self.scan_plan_seq = self.scan_plan_seq.wrapping_add(1).max(1);
+                                    let job_id = self.scan_plan_seq;
+                                    if self.scan_worker.submit(ScanPlanRequest {
+                                        job_id,
+                                        goal_epoch,
+                                        collision_hit,
+                                        replan_failures: self.scan_local.replan_failures(),
+                                        handoff,
+                                        pos,
+                                        yaw,
+                                        measured_body_vel: self.measured_twist,
+                                        reference_path: ref_path,
+                                        goal_xyz,
+                                        goal_yaw: Some(goal_yaw),
+                                        align_terminal_yaw: align_yaw,
+                                        acceptance_radius_m: radius,
+                                        height_tolerance_m: self.cfg.goal_height_tolerance_m,
+                                        max_vel: vmax,
+                                        max_acc: amax,
+                                        submit_s: scan_s,
+                                        grid_snapshot,
+                                    }) {
+                                        self.scan_plan_in_flight = Some(job_id);
+                                        self.scan_plan_submitted_at_s = mono_s;
+                                        self.scan_local.mark_replan_submitted(scan_s);
+                                    }
+                                }
+                            }
+                            if self.scan_local.has_trajectory() {
+                                if let Some(goal_xyz) =
+                                    self.active_goal.as_ref().map(|g| g.goal_xyz)
+                                {
+                                    scan_outcome = Some(self.scan_local.step(
+                                        pos,
+                                        yaw,
+                                        goal_xyz,
+                                        scan_s,
+                                        &self.cfg,
+                                        self.task_speed_limit,
+                                    ));
+                                }
+                            }
+                        }
+
+                        match scan_outcome {
+                            Some(ScanStepOutcome::Command {
+                                twist,
+                                progress,
+                                execution_frozen,
+                                yaw_error_rad,
+                                needs_replan,
+                            }) => {
+                                using_scan_spline = true;
+                                self.progress = progress;
+                                self.tracker.aligning_heading = execution_frozen;
+                                self.tracker.last_heading_error_rad = yaw_error_rad;
+                                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+                                let scan_s = self.scan_clock_s(mono_s);
+                                if needs_replan && self.scan_local.can_replan(scan_s) {
+                                    if let Some(g) = self.active_goal.as_mut() {
+                                        g.spline_dirty = true;
+                                    }
+                                }
+                                (twist, false, true)
+                            }
+                            Some(ScanStepOutcome::Reached) => {
+                                self.counters.goals_reached += 1;
+                                self.progress = 1.0;
+                                self.tracker.clear();
+                                self.scan_local.reset();
+                                self.nav_fsm.reset();
+                                self.recovery.reset_history();
+                                self.blockage_gate.reset();
+                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                                if let Some(g) = self.active_goal.take() {
+                                    self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
+                                    self.execution_state = enums::NavigationExecutionState::REACHED;
+                                    self.emit_goal_status(
+                                        goal_pub,
+                                        &g.task_id,
+                                        &g.request_id,
+                                        g.goal_epoch,
+                                        enums::NavigationGoalState::REACHED,
+                                        "reached",
+                                    );
+                                    if g.from_inspection {
+                                        self.inspection_goal_dispatched = false;
+                                        self.inspection_exec.on_goal_reached(now_s);
+                                    }
+                                }
+                                (LtNavTwist::default(), false, false)
+                            }
+                            Some(ScanStepOutcome::NoSpline) | None => {
+                                let near_goal_terminal = goal_running
+                                    && self.cfg.scan_local_enabled
+                                    && self.active_goal.as_ref().is_some_and(|g| {
+                                        (g.goal_xyz[0] - pos[0]).hypot(g.goal_xyz[1] - pos[1])
+                                            < 0.35
+                                    });
+                                if goal_running
+                                    && self.cfg.scan_local_enabled
+                                    && self.scan_plan_in_flight.is_some()
+                                    && (mono_s - self.scan_plan_submitted_at_s) < 0.5
+                                {
+                                    awaiting_scan = true;
+                                    (LtNavTwist::default(), false, false)
+                                } else if goal_running
+                                    && self.cfg.scan_local_enabled
+                                    && !near_goal_terminal
+                                {
+                                    scan_blocked = true;
+                                    self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                                    if self.last_local_reason.is_empty()
+                                        || self.last_local_reason == "scan_execute_trajectory"
+                                    {
+                                        self.last_local_reason = "local_blocked".to_owned();
+                                    }
+                                    (LtNavTwist::default(), false, true)
+                                } else {
+                                    self.tracker.project_cursor(pos, self.cfg.waypoint_reached_m);
+                                    // Proactive 3D local obstacle detour before braking to a stop.
+                                    if goal_running
+                                        && !self.cfg.scan_local_enabled
+                                        && self.scene.path_segment_blocked(
+                                            pos,
+                                            yaw,
+                                            &self.tracker.waypoints,
+                                            self.tracker.cursor,
+                                            1.6,
+                                            &self.geofence,
+                                        )
+                                    {
+                                        let _ =
+                                            self.try_local_3d_detour(pos, yaw, mono_s, local_path_pub);
+                                    }
+                                    match self.tracker.step(pos, yaw, &self.cfg, self.task_speed_limit)
+                                    {
+                                        TrackOutcome::Follow { twist, progress } => {
+                                            self.progress = progress;
+                                            self.execution_state =
+                                                enums::NavigationExecutionState::FOLLOWING;
+                                            (twist, false, true)
+                                        }
+                                        TrackOutcome::Reached => {
+                                            self.counters.goals_reached += 1;
+                                            self.progress = 1.0;
+                                            self.tracker.clear();
+                                            self.scan_local.reset();
+                                            self.nav_fsm.reset();
+                                            self.recovery.reset_history();
+                                            self.blockage_gate.reset();
+                                            self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                                            if let Some(g) = self.active_goal.take() {
+                                                self.lifecycle_state =
+                                                    enums::NavigationLifecycle::SUCCESS;
+                                                self.execution_state =
+                                                    enums::NavigationExecutionState::REACHED;
+                                                self.emit_goal_status(
+                                                    goal_pub,
+                                                    &g.task_id,
+                                                    &g.request_id,
+                                                    g.goal_epoch,
+                                                    enums::NavigationGoalState::REACHED,
+                                                    "reached",
+                                                );
+                                                if g.from_inspection {
+                                                    self.inspection_goal_dispatched = false;
+                                                    self.inspection_exec.on_goal_reached(now_s);
+                                                }
+                                            } else if let Some(seg) = self.active_segment.take() {
+                                                self.lifecycle_state =
+                                                    enums::NavigationLifecycle::SUCCESS;
+                                                self.execution_state =
+                                                    enums::NavigationExecutionState::REACHED;
+                                                let _ = seg_status_pub.publish(
+                                                    &msg::ExplorationSegmentStatus {
+                                                        header: now_header("map"),
+                                                        request_id: seg.request_id,
+                                                        state: SEGMENT_STATE_REACHED,
+                                                        session_id: seg.session_id,
+                                                        reset_epoch: seg.reset_epoch,
+                                                        generation: seg.generation,
+                                                        live: seg.live,
+                                                        reason: "reached".to_owned(),
+                                                    },
+                                                );
+                                            }
+                                            (LtNavTwist::default(), false, false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    (LtNavTwist::default(), false, false)
+                }
+            } else {
+                (LtNavTwist::default(), false, false)
+            }
+        };
+
+        // Run unified 3D safety gate (`LocalObstacleMap` + `ScanGridView` + `evaluate_final_safety_with_grid`).
+        let measured_valid =
+            self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
+        let eval_in = build_final_eval_input(
+            &self.cfg,
+            self.control_mode,
+            self.tracker.has_path(),
+            operator_takeover,
+            manual_mode,
+            self.geofence.has_enabled_zones(),
+            raw_cmd,
+            self.measured_twist,
+            measured_valid,
+            self.pose,
+            self.task_speed_limit,
+            recovery_escaping,
+        );
+        let enforce_autonomy_braking =
+            is_autonomy_path && (!using_scan_spline || self.scene.predicted_volume_count() > 0);
+        let mut decision = self.scene.evaluate_safety(
+            &eval_in,
+            &self.geofence,
+            enforce_autonomy_braking,
+            mono_s,
+        );
+
+        let safety_stopped = decision.stopped != 0 && linear_speed(raw_cmd) > 1e-4;
+        self.last_safety_stopped = decision.stopped != 0;
+        self.last_safety_reason = cstr_str(cmd_safety_reason_cstr(decision.reason_code)).to_owned();
+        self.last_raw_cmd = raw_cmd;
+        self.last_near_field_stop = scan_blocked || safety_stopped;
+        if safety_stopped {
+            self.counters.safety_brakes += 1;
+            self.hold_reason = self.last_safety_reason.clone();
+            self.last_local_reason = self.hold_reason.clone();
+            if is_autonomy_path {
+                self.execution_state = enums::NavigationExecutionState::BLOCKED;
+            }
+        } else if scan_blocked {
+            self.hold_reason = self.last_local_reason.clone();
+            self.execution_state = enums::NavigationExecutionState::BLOCKED;
+        } else if decision.stopped == 0 && !recovery_active {
+            self.hold_reason.clear();
+            if self.execution_state == enums::NavigationExecutionState::REACHED {
+                self.last_local_reason = "goal_reached".to_owned();
+            }
+        }
+
+        // Feed BlockageGate & NavFsm on active autonomy goals so static blockages escalate
+        // to temporary-overlay replanning and deterministic 3D RotateRecovery.
+        if is_autonomy_path && self.active_goal.is_some() {
+            if let Some((pos, yaw)) = self.pose {
+                let blocked_linear =
+                    scan_blocked || (decision.stopped != 0 && linear_speed(raw_cmd) > 1e-4);
+                if blocked_linear && !self.cfg.scan_local_enabled {
+                    let _ = self.try_local_3d_detour(pos, yaw, mono_s, local_path_pub);
+                }
+                let ref_flat = self
+                    .active_goal
+                    .as_ref()
+                    .filter(|g| !g.reference_path.is_empty())
+                    .map(|g| {
+                        let mut v = Vec::with_capacity(g.reference_path.len() * 3);
+                        for p in &g.reference_path {
+                            v.push(p[0]);
+                            v.push(p[1]);
+                            v.push(p[2]);
+                        }
+                        v
+                    })
+                    .unwrap_or_else(|| self.tracker.waypoints_flat_xyz());
+
+                let gate_in = LtNavBlockageGateInput {
+                    timestamp_s: mono_s,
+                    local_block_replan_timeout_s: self.cfg.local_block_replan_timeout_s,
+                    recovery_check_step: 0.25,
+                    heading_error_threshold: self.cfg.heading_align_enter_rad,
+                    direction_error: self.tracker.last_heading_error_rad,
+                    heading_error_rad: self.tracker.last_heading_error_rad,
+                    robot_pos: pos,
+                    robot_yaw: yaw,
+                    cmd_vx: raw_cmd.vx,
+                    cmd_vy: raw_cmd.vy,
+                    cmd_wz: raw_cmd.wz,
+                    body_vx: self.measured_twist.vx,
+                    body_vy: self.measured_twist.vy,
+                    voxel_resolution: self.scene.voxel_resolution(),
+                    prediction_count: self.scene.predicted_volume_count() as u64,
+                    plan_status: if blocked_linear {
+                        LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP
+                    } else {
+                        LT_LOCAL_PLAN_STATUS_READY
+                    },
+                    body_velocity_valid: u8::from(measured_valid),
+                    plan_ready: u8::from(!blocked_linear),
+                    local_plan_failed: u8::from(blocked_linear),
+                    near_field_stop: u8::from(blocked_linear),
+                    has_stair_override: 0,
+                    stair_ordinary: 1,
+                    execution_frozen: u8::from(self.tracker.aligning_heading),
+                    awaiting_trajectory: u8::from(awaiting_scan),
+                    has_reference_route: u8::from(!ref_flat.is_empty()),
+                    _pad: [0; 3],
+                };
+                let gate_out =
+                    self.scene
+                        .with_grid_view(pos, yaw, &self.geofence, false, |view| {
+                            self.blockage_gate
+                                .step(&gate_in, view.as_ref(), view.as_ref(), &ref_flat)
+                        });
+                if gate_out.action == LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP {
+                    decision.cmd = LtNavTwist::default();
+                    decision.stopped = 1;
+                    self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                    self.hold_reason = "turn_blocked".to_owned();
+                } else if gate_out.align_turn_blocked == 0
+                    && linear_speed(raw_cmd) <= 1e-6
+                    && gate_out.cmd_wz.is_finite()
+                {
+                    decision.cmd.wz = gate_out.cmd_wz;
+                }
+
+                if gate_out.action == LT_BLOCKAGE_ACTION_REPLAN_LOCATED {
+                    let obs_gen = self.scene.generation().max(1);
+                    if let Some((fsm_goal, trig_id)) = self
+                        .active_goal
+                        .as_ref()
+                        .map(|g| (self.fsm_goal_for(g), self.fsm_trigger_id_for(g)))
+                    {
+                        self.nav_fsm.record_blockage(
+                            &trig_id,
+                            Some(gate_out.blocked_center),
+                            Some(gate_out.blocked_radius_m),
+                            obs_gen,
+                            pos,
+                            self.cfg.collision_cylinder_radius_m,
+                            self.cfg.collision_cylinder_offset_m,
+                        );
+                        let trigger_kind = if self.has_valid_static_map() {
+                            LT_TRIGGER_LOCAL_PLANNING_BLOCKED
+                        } else {
+                            LT_TRIGGER_UNLOCATED_BLOCKED
+                        };
+                        let dec = self.nav_fsm.on_trigger(
+                            &fsm_goal,
+                            trigger_kind,
+                            Some(pos),
+                            mono_s,
+                            true,
+                            "local_planning_blocked",
+                        );
+                        self.apply_fsm_decision(&dec, pos, yaw, mono_s, goal_pub, local_path_pub);
+                    }
+                } else if gate_out.action == LT_BLOCKAGE_ACTION_REPLAN_STUCK {
+                    if let Some(fsm_goal) =
+                        self.active_goal.as_ref().map(|g| self.fsm_goal_for(g))
+                    {
+                        let dec = self.nav_fsm.on_trigger(
+                            &fsm_goal,
+                            LT_TRIGGER_UNLOCATED_BLOCKED,
+                            Some(pos),
+                            mono_s,
+                            true,
+                            "local_stuck",
+                        );
+                        self.apply_fsm_decision(&dec, pos, yaw, mono_s, goal_pub, local_path_pub);
+                    }
+                } else if decision.stopped == 0 {
+                    self.nav_fsm.observe_progress(pos);
+                }
+            }
+        }
+
+        // Apply velocity smoother (SCAN ClosedLoopController already shapes dynamically
+        // feasible B-spline commands; bypass a redundant second smoother while spline-active).
+        // Fail-closed to zero on invalid smoother state and never allow smoother lag to
+        // exceed an active safety-braking speed cap.
+        let final_cmd = if decision.stopped != 0 {
+            self.smoother.reset();
+            LtNavTwist::default()
+        } else if self.cfg.velocity_smoother_enabled && !using_scan_spline {
+            if self.smoother.set_target(decision.cmd, mono_s) == LT_SMOOTHER_ERR_OK {
+                let out = self.smoother.step(mono_s);
+                if out.valid != 0 {
+                    let mut cmd = out.command;
+                    if decision.slowed != 0 {
+                        let cap = linear_speed(decision.cmd);
+                        let cur = linear_speed(cmd);
+                        if cur > cap + 1e-6 && cur > 1e-9 {
+                            let s = cap / cur;
+                            cmd.vx *= s;
+                            cmd.vy *= s;
+                        }
+                        if cmd.wz.abs() > decision.cmd.wz.abs() + 1e-6 {
+                            cmd.wz = decision.cmd.wz.abs().copysign(cmd.wz);
+                        }
+                    }
+                    cmd
+                } else {
+                    self.smoother.reset();
+                    LtNavTwist::default()
+                }
+            } else {
+                self.smoother.reset();
+                LtNavTwist::default()
+            }
+        } else {
+            decision.cmd
+        };
+
+        self.last_final_cmd = final_cmd;
+        final_cmd
+    }
+
+    fn build_nav_state(&mut self) -> msg::NavigationState {
+        self.state_seq += 1;
+        let (task_id, req_id, goal_epoch) = match self.active_goal.as_ref() {
+            Some(g) => (g.task_id.clone(), g.request_id.clone(), g.goal_epoch),
+            None => (String::new(), String::new(), 0),
+        };
+        msg::NavigationState {
+            header: now_header(&self.map_frame),
+            boot_id: self.boot_id.clone(),
+            state_sequence: self.state_seq,
+            control_mode: self.control_mode,
+            teleop_local_planner: self.cfg.teleop_local_planner,
+            lifecycle_state: self.lifecycle_state,
+            active_task_id: task_id,
+            active_request_id: req_id,
+            goal_epoch,
+            map_id: self.map_id.clone(),
+            map_content_epoch: self.map_content_epoch,
+            planning_state: self.planning_state,
+            execution_state: self.execution_state,
+            recovery_state: self.recovery_state,
+            progress: self.progress,
+            authority: self.authority_label.clone(),
+            hold_reason: self.hold_reason.clone(),
+            failure_code: self.failure_code.clone(),
+        }
+    }
+
+    fn write_status_file(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let now_s = now_seconds();
+        let odom_fresh =
+            self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
+        let (gate_ready, gate_reason) = if self.control_mode == enums::NavigationControlMode::TELEOP
+            || !self.cfg.check_obstacle
+        {
+            (true, "ready")
+        } else if !odom_fresh {
+            (false, "waiting_for_odometry")
+        } else {
+            (true, "ready")
+        };
+        let zero_output = linear_speed(self.last_final_cmd) < 1e-4
+            && self.last_final_cmd.wz.abs() < 1e-4;
+        let goal_reached = self.execution_state == enums::NavigationExecutionState::REACHED
+            || self.lifecycle_state == enums::NavigationLifecycle::SUCCESS;
+        let counters = json!({
+            "ticks": self.counters.ticks,
+            "odom": self.counters.odom_rx,
+            "odom_rx": self.counters.odom_rx,
+            "cloud_rx": self.counters.cloud_rx,
+            "nav_cmd_rx": self.counters.nav_cmd_rx,
+            "command_acks": self.counters.command_acks,
+            "op_ctrl_rx": self.counters.op_ctrl_rx,
+            "op_sample_rx": self.counters.op_sample_rx,
+            "geofence_rx": self.counters.geofence_rx,
+            "segment_rx": self.counters.segment_rx,
+            "cmd_vel_tx": self.counters.cmd_vel_tx,
+            "cmd_vel_published": self.counters.cmd_vel_tx,
+            "plans_started": self.counters.plans_started,
+            "plans_succeeded": self.counters.plans_succeeded,
+            "plans_failed": self.counters.plans_failed,
+            "goals_reached": self.counters.goals_reached,
+            "safety_brakes": self.counters.safety_brakes,
+            "recoveries": self.counters.recoveries,
+            "local_detours": self.counters.local_detours,
+            "replans": self.counters.replans,
+            "splines_planned": self.counters.splines_planned,
+        });
+        let debug_pts = self
+            .scene
+            .sample_debug_obstacle_points(self.last_sensor_origin, self.cfg.local_map_debug_points);
+        let local_map_info = json!({
+            "enabled": self.cfg.local_map_debug_points > 0,
+            "frame_id": self.map_frame,
+            "occupied_cells": self.scene.occupied_cells(),
+            "obstacle_points_fresh": true,
+            "obstacle_points_total": self.scene.occupied_cells(),
+            "obstacle_points_returned": debug_pts.len(),
+            "obstacle_points": debug_pts,
+            "collision": {
+                "live": true,
+                "complete": true,
+                "generation": self.scene.generation(),
+            },
+        });
+        let command_boundary = json!({
+            "transport": "typed_dds_request_ack",
+            "received": self.counters.nav_cmd_rx,
+            "ack_sent": self.counters.command_acks,
+            "last_accepted": self.last_command_accepted,
+        });
+        let last_local = json!({
+            "path_found": self.last_local_path_points >= 2 || self.scan_local.has_trajectory(),
+            "local_path_points": self.last_local_path_points,
+            "goal_reached": goal_reached,
+            "near_field_stop": self.last_near_field_stop,
+            "prediction_count": self.scene.predicted_volume_count(),
+            "reason": self.last_local_reason,
+            "cmd_vel": {
+                "vx": self.last_final_cmd.vx,
+                "vy": self.last_final_cmd.vy,
+                "wz": self.last_final_cmd.wz,
+            },
+            "path_follower_cmd_vel": {
+                "vx": self.last_raw_cmd.vx,
+                "vy": self.last_raw_cmd.vy,
+                "wz": self.last_raw_cmd.wz,
+            },
+            "final_safety": {
+                "stopped": self.last_safety_stopped,
+                "reason": self.last_safety_reason,
+                "traversability_cost": -1.0,
+            },
+        });
+        let overruns_slice: Vec<f64> = self.loop_overrun_history.iter().copied().collect();
+        let control_loop_health = json!({
+            "ready": true,
+            "healthy": true,
+            "reason": "healthy",
+            "total_samples": self.counters.ticks,
+            "history": {
+                "first_sequence": self.loop_history_first_seq,
+                "overruns_ms": overruns_slice,
+                "overruns": [],
+            },
+        });
+        let motion_stop_evidence = if zero_output && self.driver_zero_output {
+            json!({
+                "state": "CONFIRMED",
+                "reason": "stop_confirmed",
+                "output_sequence": self.output_seq,
+            })
+        } else {
+            json!({
+                "state": "NOT_REQUESTED",
+                "reason": "nonzero_output_published",
+                "output_sequence": self.output_seq,
+            })
+        };
+        let operator_takeover_latched = self.control_mode == enums::NavigationControlMode::AUTONOMY
+            && self.operator.has_authority;
+        let resume_required = operator_takeover_latched;
+        let active_cmd_source = if self.estop {
+            "estop"
+        } else if self.operator.has_authority {
+            if self.operator.holding {
+                "manual_hold"
+            } else {
+                "teleop"
+            }
+        } else if self.control_mode == enums::NavigationControlMode::AUTONOMY
+            && (self.active_goal.is_some() || self.active_segment.is_some())
+        {
+            "autonomy"
+        } else {
+            "none"
+        };
+        let control_authority = json!({
+            "owner": "native_endpoint",
+            "estop_latched": self.estop,
+            "operator_takeover_latched": operator_takeover_latched,
+            "resume_required": resume_required,
+            "hold_reason": self.hold_reason,
+        });
+        let operator_motion = json!({
+            "schema_version": 1,
+            "interface_enabled": true,
+            "authority_owner": "native_endpoint",
+            "control_mode": control_mode_name(self.control_mode),
+            "allow_teleop_takeover": self.cfg.allow_teleop_takeover,
+            "control_ack_scope": "claim_hold_release",
+            "sample_evidence": "status_sequences",
+        });
+        let body = json!({
+            "schema_version": "lingtu.nav.endpoint.status.v1",
+            "endpoint": "navd",
+            "runtime": "rust",
+            "native_product": {
+                "product": self.cfg.product,
+                "product_session_id": self.cfg.product_session_id,
+            },
+            "input_gate": {
+                "ready": gate_ready,
+                "reason": gate_reason,
+                "require_odom": true,
+                "require_localization_health": true,
+            },
+            "ready": gate_ready,
+            "navigation_ready": gate_ready && !self.estop && !resume_required,
+            "stamp_s": now_s,
+            "domain_id": self.cfg.domain_id,
+            "boot_id": self.boot_id,
+            "host_boot_id": self.host_boot_id,
+            "control_mode": control_mode_name(self.control_mode),
+            "active_cmd_source": active_cmd_source,
+            "control_authority": control_authority,
+            "operator_motion": operator_motion,
+            "publish_cmd_vel": self.cfg.publish_cmd_vel,
+            "teleop_local_planner": self.cfg.teleop_local_planner,
+            "check_obstacle": self.cfg.check_obstacle,
+            "use_traversability_cost": false,
+            "global_planner": "octoplanner3d",
+            "planner_map": self.map_path,
+            "local_planner": "scan",
+            "estop": self.estop,
+            "zero_output": zero_output,
+            "driver_zero_output": self.driver_zero_output,
+            "authority": self.authority_label,
+            "hold_reason": self.hold_reason,
+            "recovery_state": self.recovery_state,
+            "map_id": self.map_id,
+            "map_path": self.map_path,
+            "has_pose": self.pose.is_some(),
+            "has_odom": self.pose.is_some(),
+            "local_map": local_map_info,
+            "local_map_occupied_cells": self.scene.occupied_cells(),
+            "local_map_generation": self.scene.generation(),
+            "dynamic_clusters": self.scene.dynamic_cluster_count(),
+            "predicted_volumes": self.scene.predicted_volume_count(),
+            "scan_spline_active": self.scan_local.has_trajectory(),
+            "local_path_role": "dds_telemetry_and_preview",
+            "path_follower_role": "embedded_before_cmd_vel_gate",
+            "global_path_points": self.last_global_path_points,
+            "local_path_points": self.last_local_path_points,
+            "global_path": self.last_global_path,
+            "local_path": self.last_local_path,
+            "command_boundary": command_boundary,
+            "last_plan": { "accepted": self.last_plan_accepted },
+            "last_local": last_local,
+            "motion_stop_evidence": motion_stop_evidence,
+            "control_loop_health": control_loop_health,
+            "geofence_revision": self.geofence.revision(),
+            "final_cmd_vel": {
+                "vx": self.last_final_cmd.vx,
+                "vy": self.last_final_cmd.vy,
+                "wz": self.last_final_cmd.wz,
+            },
+            "counters": counters,
+        });
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, format!("{body}\n")).is_ok() {
+            for attempt in 0..4 {
+                if fs::rename(&tmp, path).is_ok() {
+                    break;
+                }
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+}
+
+fn sample_straight_line(start: [f64; 3], goal: [f64; 3], step_m: f64) -> Vec<[f64; 3]> {
+    let dx = goal[0] - start[0];
+    let dy = goal[1] - start[1];
+    let dz = goal[2] - start[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let n = ((dist / step_m).ceil() as usize).clamp(1, 512);
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = i as f64 / n as f64;
+        pts.push([start[0] + t * dx, start[1] + t * dy, start[2] + t * dz]);
+    }
+    pts
+}
+
+fn run(cfg: NavdConfig) -> Result<(), String> {
+    let session = BusSession::open(cfg.domain_id, None)?;
+
+    // Subscribers
+    let tf_sub = session.declare_typed_subscriber::<msg::TFMessage>(
+        topics::TF.wire_key,
+        topics::TF.qos,
+    )?;
+    let odom_sub = session.declare_typed_subscriber::<msg::Odometry>(
+        topics::ODOMETRY.wire_key,
+        topics::ODOMETRY.qos,
+    )?;
+    let cloud_sub = session.declare_typed_subscriber::<msg::PointCloud2>(
+        topics::REGISTERED_CLOUD.wire_key,
+        topics::REGISTERED_CLOUD.qos,
+    )?;
+    let driver_sub = session.declare_typed_subscriber::<msg::DriverControlState>(
+        topics::DRIVER_CONTROL_STATE.wire_key,
+        topics::DRIVER_CONTROL_STATE.qos,
+    )?;
+    let nav_cmd_sub = session.declare_typed_subscriber::<msg::NavigationCommandRequest>(
+        topics::NAV_COMMAND_REQUEST.wire_key,
+        topics::NAV_COMMAND_REQUEST.qos,
+    )?;
+    let plan_req_sub = session.declare_typed_subscriber::<msg::PlanRequest>(
+        topics::PLAN_REQUEST.wire_key,
+        topics::PLAN_REQUEST.qos,
+    )?;
+    let op_ctrl_sub = session.declare_typed_subscriber::<msg::OperatorMotionControl>(
+        topics::OPERATOR_MOTION_CONTROL.wire_key,
+        topics::OPERATOR_MOTION_CONTROL.qos,
+    )?;
+    let op_sample_sub = session.declare_typed_subscriber::<msg::OperatorMotionSample>(
+        topics::OPERATOR_MOTION_SAMPLE.wire_key,
+        topics::OPERATOR_MOTION_SAMPLE.qos,
+    )?;
+    let geofence_sub = session.declare_typed_subscriber::<msg::GeofenceCommandRequest>(
+        topics::GEOFENCE_COMMAND.wire_key,
+        topics::GEOFENCE_COMMAND.qos,
+    )?;
+    let exec_grid_sub = session.declare_typed_subscriber::<msg::ExplorationExecutionGrid>(
+        topics::EXPLORATION_EXECUTION_SNAPSHOT.wire_key,
+        topics::EXPLORATION_EXECUTION_SNAPSHOT.qos,
+    )?;
+    let seg_req_sub = session.declare_typed_subscriber::<msg::ExplorationSegmentRequest>(
+        topics::EXPLORATION_SEGMENT_REQUEST.wire_key,
+        topics::EXPLORATION_SEGMENT_REQUEST.qos,
+    )?;
+    let insp_req_sub = session.declare_typed_subscriber::<msg::InspectionTaskRequest>(
+        topics::INSPECTION_TASK_REQUEST.wire_key,
+        topics::INSPECTION_TASK_REQUEST.qos,
+    )?;
+    let insp_evid_sub = session.declare_typed_subscriber::<msg::InspectionEvidenceResult>(
+        topics::INSPECTION_EVIDENCE_RESULT.wire_key,
+        topics::INSPECTION_EVIDENCE_RESULT.qos,
+    )?;
+    let map_clear_sub = session.declare_typed_subscriber::<msg::Bool>(
+        topics::MAP_CLEARING.wire_key,
+        topics::MAP_CLEARING.qos,
+    )?;
+    let cloud_clear_sub = session.declare_typed_subscriber::<msg::Bool>(
+        topics::CLOUD_CLEARING.wire_key,
+        topics::CLOUD_CLEARING.qos,
+    )?;
+    let maps_state_sub = session.declare_typed_subscriber::<msg::MapRuntimeState>(
+        topics::MAPS_STATE.wire_key,
+        topics::MAPS_STATE.qos,
+    )?;
+
+    // Publishers
+    let cmd_vel_pub = session.declare_typed_publisher::<msg::FinalVelocityCommand>(
+        topics::CMD_VEL.wire_key,
+        topics::CMD_VEL.qos,
+    )?;
+    let nav_ack_pub = session.declare_typed_publisher::<msg::NavigationCommandAck>(
+        topics::NAV_COMMAND_ACK.wire_key,
+        topics::NAV_COMMAND_ACK.qos,
+    )?;
+    let nav_state_pub = session.declare_typed_publisher::<msg::NavigationState>(
+        topics::NAV_STATE.wire_key,
+        topics::NAV_STATE.qos,
+    )?;
+    let goal_status_pub = session.declare_typed_publisher::<msg::NavigationGoalStatus>(
+        topics::NAV_GOAL_STATUS.wire_key,
+        topics::NAV_GOAL_STATUS.qos,
+    )?;
+    let global_path_pub = session.declare_typed_publisher::<msg::Path>(
+        topics::GLOBAL_PATH.wire_key,
+        topics::GLOBAL_PATH.qos,
+    )?;
+    let local_path_pub = session.declare_typed_publisher::<msg::Path>(
+        topics::LOCAL_PATH.wire_key,
+        topics::LOCAL_PATH.qos,
+    )?;
+    let plan_result_pub = session.declare_typed_publisher::<msg::PlanResult>(
+        topics::PLAN_RESULT.wire_key,
+        topics::PLAN_RESULT.qos,
+    )?;
+    let op_ack_pub = session.declare_typed_publisher::<msg::OperatorMotionAck>(
+        topics::OPERATOR_MOTION_ACK.wire_key,
+        topics::OPERATOR_MOTION_ACK.qos,
+    )?;
+    let op_status_pub = session.declare_typed_publisher::<msg::OperatorMotionStatus>(
+        topics::OPERATOR_MOTION_STATUS.wire_key,
+        topics::OPERATOR_MOTION_STATUS.qos,
+    )?;
+    let geofence_ack_pub = session.declare_typed_publisher::<msg::GeofenceCommandAck>(
+        topics::GEOFENCE_RESPONSE.wire_key,
+        topics::GEOFENCE_RESPONSE.qos,
+    )?;
+    let geofence_alert_pub = session.declare_typed_publisher::<msg::GeofenceAlert>(
+        topics::GEOFENCE_ALERT.wire_key,
+        topics::GEOFENCE_ALERT.qos,
+    )?;
+    let seg_ack_pub = session.declare_typed_publisher::<msg::ExplorationSegmentAck>(
+        topics::EXPLORATION_SEGMENT_ACK.wire_key,
+        topics::EXPLORATION_SEGMENT_ACK.qos,
+    )?;
+    let seg_status_pub = session.declare_typed_publisher::<msg::ExplorationSegmentStatus>(
+        topics::EXPLORATION_SEGMENT_STATUS.wire_key,
+        topics::EXPLORATION_SEGMENT_STATUS.qos,
+    )?;
+    let insp_ack_pub = session.declare_typed_publisher::<msg::InspectionTaskAck>(
+        topics::INSPECTION_TASK_ACK.wire_key,
+        topics::INSPECTION_TASK_ACK.qos,
+    )?;
+    let insp_event_pub = session.declare_typed_publisher::<msg::InspectionTaskEvent>(
+        topics::INSPECTION_TASK_EVENT.wire_key,
+        topics::INSPECTION_TASK_EVENT.qos,
+    )?;
+    let insp_status_pub = session.declare_typed_publisher::<msg::InspectionStatus>(
+        topics::INSPECTION_STATUS.wire_key,
+        topics::INSPECTION_STATUS.qos,
+    )?;
+
+    let mut rt = NavdRuntime::new(cfg);
+
+    // Prewarm static map in background if configured at startup.
+    if rt.has_valid_static_map() {
+        let _ = rt.planner.submit(PlanWorkerJob::Prewarm {
+            request_id: "startup-prewarm".to_owned(),
+            map_path: PathBuf::from(&rt.map_path),
+            identity: rt.map_identity(),
+            options: rt.cfg.octo_options,
+        });
+    }
+
+    if let Some(ref p) = rt.cfg.status_file {
+        rt.write_status_file(p);
+    }
+
+    let tick_period = Duration::from_secs_f64(1.0 / rt.cfg.tick_hz);
+    let status_period = Duration::from_secs_f64(rt.cfg.status_s);
+    let mut last_status = Instant::now();
+    let mut last_nav_state = Instant::now() - Duration::from_secs(1);
+
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        if let Some(ref stop_path) = rt.cfg.stop_file {
+            if stop_path.exists() {
+                break;
+            }
+        }
+        let loop_start = Instant::now();
+        let now_s = now_seconds();
+        rt.counters.ticks += 1;
+
+        // 1. Drain latest sensor & state inputs.
+        while let Ok(Some((tf, _))) = tf_sub.take() {
+            if let Some(next_tf) = RigidTransform::from_tf_map_odom(&tf) {
+                rt.map_odom_tf = Some(next_tf);
+                if next_tf.stamp_s.is_finite() && next_tf.stamp_s > 0.0 {
+                    rt.map_odom_buf.push(next_tf.stamp_s, next_tf);
+                }
+            }
+        }
+
+        while let Ok(Some((odom, _))) = odom_sub.take() {
+            let p = &odom.pose.pose.position;
+            let q = &odom.pose.pose.orientation;
+            if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                let odom_stamp = (odom.header.stamp.sec as f64)
+                    + (odom.header.stamp.nanosec as f64) * 1e-9;
+                let ob = RigidTransform::from_odometry(&odom).unwrap_or(RigidTransform {
+                    tx: p.x,
+                    ty: p.y,
+                    tz: p.z,
+                    qx: 0.0,
+                    qy: 0.0,
+                    qz: 0.0,
+                    qw: 1.0,
+                    stamp_s: odom_stamp,
+                });
+                let map_body = if odom.header.frame_id == "odom" {
+                    let mo = if odom_stamp.is_finite() && odom_stamp > 0.0 {
+                        rt.map_odom_buf
+                            .sample(odom_stamp, 0.50)
+                            .map(|(t, _)| t)
+                            .or_else(|| {
+                                rt.map_odom_tf.filter(|tf| {
+                                    tf.stamp_s <= 0.0 || (odom_stamp - tf.stamp_s).abs() <= 1.0
+                                })
+                            })
+                    } else {
+                        rt.map_odom_tf
+                    };
+                    mo.map(|mo| mo.compose(&ob)).unwrap_or(ob)
+                } else {
+                    ob
+                };
+                let pos = [map_body.tx, map_body.ty, map_body.tz];
+                let yaw = if q.x == 0.0 && q.y == 0.0 && q.z == 0.0 && q.w == 0.0 {
+                    yaw_from_quat(q)
+                } else {
+                    map_body.to_pose6d().yaw
+                };
+                rt.pose = Some((pos, yaw));
+                rt.pose_tf = Some(map_body);
+                if odom_stamp.is_finite() && odom_stamp > 0.0 {
+                    rt.pose_buf.push(odom_stamp, map_body);
+                    rt.update_odom_clock(odom_stamp);
+                }
+                rt.measured_twist = LtNavTwist {
+                    vx: odom.twist.twist.linear.x,
+                    vy: odom.twist.twist.linear.y,
+                    wz: odom.twist.twist.angular.z,
+                };
+                rt.last_odom_at_s = now_s;
+                rt.counters.odom_rx += 1;
+                rt.scene.ensure_initialized(pos);
+            }
+        }
+
+        let mut latest_cloud = None;
+        while let Ok(Some((cloud, _))) = cloud_sub.take() {
+            latest_cloud = Some(cloud);
+            rt.counters.cloud_rx += 1;
+        }
+        if let Some(cloud) = latest_cloud {
+            let c_stamp = (cloud.header.stamp.sec as f64)
+                + (cloud.header.stamp.nanosec as f64) * 1e-9;
+            let map_body = if c_stamp.is_finite() && c_stamp > 0.0 {
+                rt.pose_buf
+                    .sample(c_stamp, 0.35)
+                    .map(|(t, _)| t)
+                    .or_else(|| {
+                        rt.pose_tf.filter(|tf| {
+                            tf.stamp_s <= 0.0 || (c_stamp - tf.stamp_s).abs() <= 0.35
+                        })
+                    })
+            } else {
+                rt.pose_tf
+            };
+            let map_odom = if c_stamp.is_finite() && c_stamp > 0.0 {
+                rt.map_odom_buf
+                    .sample(c_stamp, 0.50)
+                    .map(|(t, _)| t)
+                    .or_else(|| {
+                        rt.map_odom_tf.filter(|tf| {
+                            tf.stamp_s <= 0.0 || (c_stamp - tf.stamp_s).abs() <= 0.50
+                        })
+                    })
+            } else {
+                rt.map_odom_tf
+            };
+            let origin = map_body
+                .map(|tf| {
+                    tf.transform_point([
+                        rt.cfg.sensor_offset_x_m,
+                        rt.cfg.sensor_offset_y_m,
+                        rt.cfg.sensor_offset_z_m,
+                    ])
+                })
+                .or_else(|| {
+                    rt.pose.map(|(p, _)| {
+                        [
+                            p[0] + rt.cfg.sensor_offset_x_m,
+                            p[1] + rt.cfg.sensor_offset_y_m,
+                            p[2] + rt.cfg.sensor_offset_z_m,
+                        ]
+                    })
+                })
+                .unwrap_or([0.0, 0.0, rt.cfg.sensor_offset_z_m]);
+            rt.last_sensor_origin = origin;
+            let mono_s = rt.start_instant.elapsed().as_secs_f64();
+            rt.scene.ingest_cloud_transformed(
+                origin,
+                &cloud,
+                map_body.as_ref(),
+                map_odom.as_ref(),
+                now_s,
+                mono_s,
+            );
+        }
+
+        while let Ok(Some((ds, _))) = driver_sub.take() {
+            rt.driver_zero_output = ds.zero_output;
+        }
+
+        while let Ok(Some((ms, _))) = maps_state_sub.take() {
+            if ms.active_map.present && !ms.active_map.map_id.is_empty() {
+                if ms.active_map.map_id != rt.map_id
+                    || ms.active_map.content_epoch != rt.map_content_epoch
+                {
+                    rt.map_id = ms.active_map.map_id.clone();
+                    rt.map_content_epoch = ms.active_map.content_epoch.max(1);
+                    if !ms.active_map.frame_id.is_empty() {
+                        rt.map_frame = ms.active_map.frame_id.clone();
+                    }
+                    rt.inspection_exec
+                        .on_map_changed(rt.map_id.as_bytes(), rt.map_content_epoch);
+                }
+            }
+        }
+
+        while let Ok(Some((flag, _))) = map_clear_sub.take() {
+            if flag.data {
+                rt.scene.clear();
+            }
+        }
+        while let Ok(Some((flag, _))) = cloud_clear_sub.take() {
+            if flag.data {
+                rt.scene.clear();
+            }
+        }
+
+        while let Ok(Some((grid, _))) = exec_grid_sub.take() {
+            rt.exec_grid = Some((grid, now_s));
+        }
+
+        // 2. Process control commands & queries.
+        let mut status_dirty = false;
+        while let Ok(Some((req, _))) = nav_cmd_sub.take() {
+            rt.handle_nav_command(
+                &req,
+                &nav_ack_pub,
+                &goal_status_pub,
+                &global_path_pub,
+                &seg_status_pub,
+            );
+            status_dirty = true;
+        }
+
+        while let Ok(Some((req, _))) = plan_req_sub.take() {
+            if let Some((start_pos, start_yaw)) = rt.pose {
+                if rt.has_valid_static_map() {
+                    let _ = rt.planner.submit(PlanWorkerJob::PlanQuery {
+                        request_id: req.request_id,
+                        map_path: PathBuf::from(&rt.map_path),
+                        identity: rt.map_identity(),
+                        start: mls_pose(start_pos, start_yaw),
+                        goal: mls_pose([req.goal.x, req.goal.y, req.goal.z], 0.0),
+                        options: rt.cfg.octo_options,
+                        no_go: rt.geofence.mls_no_go_regions(),
+                    });
+                } else {
+                    let pts = sample_straight_line(start_pos, [req.goal.x, req.goal.y, req.goal.z], 0.5);
+                    let _ = plan_result_pub.publish(&msg::PlanResult {
+                        header: now_header(&rt.map_frame),
+                        request_id: req.request_id,
+                        feasible: true,
+                        start_valid: true,
+                        reason: "open_space".to_owned(),
+                        elapsed_ms: 0.1,
+                        planner: "direct_3d".to_owned(),
+                        start: msg::Point {
+                            x: start_pos[0],
+                            y: start_pos[1],
+                            z: start_pos[2],
+                        },
+                        goal: req.goal,
+                        path: pts
+                            .into_iter()
+                            .map(|p| msg::Point { x: p[0], y: p[1], z: p[2] })
+                            .collect(),
+                    });
+                }
+            }
+        }
+
+        while let Ok(Some((ctrl, _))) = op_ctrl_sub.take() {
+            rt.counters.op_ctrl_rx += 1;
+            let ack = rt.operator.handle_control(
+                &ctrl,
+                now_s,
+                rt.control_mode,
+                rt.cfg.allow_teleop_takeover,
+                rt.output_seq,
+            );
+            let _ = op_ack_pub.publish(&ack);
+            status_dirty = true;
+        }
+
+        while let Ok(Some((sample, _))) = op_sample_sub.take() {
+            rt.counters.op_sample_rx += 1;
+            rt.operator
+                .handle_sample(&sample, now_s, rt.cfg.teleop_cmd_max_age_s);
+        }
+
+        while let Ok(Some((req, _))) = geofence_sub.take() {
+            rt.counters.geofence_rx += 1;
+            let ack = rt.geofence.handle_command(&req);
+            let _ = geofence_ack_pub.publish(&ack);
+        }
+
+        while let Ok(Some((req, _))) = seg_req_sub.take() {
+            rt.handle_segment_request(
+                &req,
+                now_s,
+                &seg_ack_pub,
+                &seg_status_pub,
+                &goal_status_pub,
+                &local_path_pub,
+            );
+        }
+
+        while let Ok(Some((req, _))) = insp_req_sub.take() {
+            rt.handle_inspection_request(&req, now_s, &insp_ack_pub, &goal_status_pub);
+        }
+        while let Ok(Some((res, _))) = insp_evid_sub.take() {
+            rt.inspection_exec.on_action_result(
+                res.request_id.as_bytes(),
+                res.persisted,
+                res.evidence_id.as_bytes(),
+                res.reason.as_bytes(),
+                now_s,
+            );
+        }
+
+        // 3. Collect async 3D global planner results & advance inspection FSM.
+        rt.drain_planner_replies(
+            &goal_status_pub,
+            &global_path_pub,
+            &local_path_pub,
+            &plan_result_pub,
+        );
+        rt.drain_scan_replies(&local_path_pub);
+        rt.tick_inspection(
+            now_s,
+            &goal_status_pub,
+            &global_path_pub,
+            &seg_status_pub,
+            &insp_event_pub,
+            &insp_status_pub,
+        );
+
+        // 4. Compute safe final velocity command & publish `/nav/cmd_vel`.
+        let final_cmd = rt.compute_control(
+            now_s,
+            &goal_status_pub,
+            &local_path_pub,
+            &seg_status_pub,
+            &geofence_alert_pub,
+        );
+        if rt.cfg.publish_cmd_vel {
+            rt.output_seq += 1;
+            rt.counters.cmd_vel_tx += 1;
+            let _ = cmd_vel_pub.publish(&msg::FinalVelocityCommand {
+                host_boot_id: rt.host_boot_id.clone(),
+                producer_boot_id: rt.boot_id.clone(),
+                output_seq: rt.output_seq,
+                source_boottime_ns: now_boottime_ns(),
+                source_wall_ns: now_unix_ns(),
+                twist: twist_to_msg(final_cmd),
+            });
+        }
+
+        // 5. Publish periodic NavigationState & OperatorMotionStatus (10 Hz or immediately on control change).
+        if status_dirty || last_nav_state.elapsed() >= Duration::from_millis(100) {
+            let nav_state = rt.build_nav_state();
+            let _ = nav_state_pub.publish(&nav_state);
+            let op_status =
+                rt.operator
+                    .status_msg(rt.last_teleop_cmd, rt.last_final_cmd, rt.output_seq);
+            let _ = op_status_pub.publish(&op_status);
+            last_nav_state = Instant::now();
+        }
+
+        let elapsed = loop_start.elapsed();
+        let overrun_ms = elapsed
+            .checked_sub(tick_period)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        if rt.loop_overrun_history.len() >= 512 {
+            rt.loop_overrun_history.pop_front();
+            rt.loop_history_first_seq += 1;
+        }
+        rt.loop_overrun_history.push_back(overrun_ms);
+
+        if let Some(ref p) = rt.cfg.status_file {
+            if status_dirty || last_status.elapsed() >= status_period {
+                rt.write_status_file(p);
+                last_status = Instant::now();
+            }
+        }
+
+        if elapsed < tick_period {
+            thread::sleep(tick_period - elapsed);
+        }
+    }
+
+    // Motion-safe shutdown: emit final zero command and flush status JSON.
+    if rt.cfg.publish_cmd_vel {
+        rt.output_seq += 1;
+        rt.last_final_cmd = LtNavTwist::default();
+        let _ = cmd_vel_pub.publish(&msg::FinalVelocityCommand {
+            host_boot_id: rt.host_boot_id.clone(),
+            producer_boot_id: rt.boot_id.clone(),
+            output_seq: rt.output_seq,
+            source_boottime_ns: now_boottime_ns(),
+            source_wall_ns: now_unix_ns(),
+            twist: twist_to_msg(LtNavTwist::default()),
+        });
+    }
+    if let Some(ref p) = rt.cfg.status_file {
+        rt.write_status_file(p);
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Some(stem) = env::args_os()
+        .next()
+        .as_deref()
+        .and_then(|a| Path::new(a).file_stem())
+        .and_then(|s| s.to_str())
+    {
+        match stem {
+            "lingtu_traversability_dds" => return traversability_bin::run_cli(),
+            "lingtu_explore_dds" => return explore_bin::run_cli(),
+            "lingtu_nav_control" => return nav_control_bin::run_cli(),
+            "lingtu_motion_mock_dds" => return motion_mock_bin::run_cli(),
+            _ => {}
+        }
+    }
+    install_signal_handlers();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cfg = match NavdConfig::parse_args(&args) {
+        Ok(Some(c)) => c,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("navd: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(cfg) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("navd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

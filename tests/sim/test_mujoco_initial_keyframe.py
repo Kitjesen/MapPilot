@@ -20,7 +20,7 @@ def test_reset_keeps_leased_measurement_time_on_the_public_engine_clock(drive_mo
     root = Path(__file__).resolve().parents[2]
     config = RobotConfig.default_thunder_v4()
     config.robot_xml = str(root / "sim/packages/robots/doso/thunder_v4/mjcf/thunderv4.xml")
-    engine = MuJoCoEngine(robot_config=config, drive_mode=drive_mode, initial_keyframe="v4_nominal_stand")
+    engine = MuJoCoEngine(robot_config=config, drive_mode=drive_mode, initial_keyframe="v4_board_stand")
     try:
         engine.load(config.robot_xml)
         for _ in range(2):
@@ -36,38 +36,42 @@ def test_reset_keeps_leased_measurement_time_on_the_public_engine_clock(drive_mo
 
 
 @pytest.mark.parametrize(
-    ("initial_keyframe", "expected_mj"),
+    ("initial_keyframe", "expected_mj", "spawn_height_offset"),
     [
         (
-            "v4_nominal_stand",
+            "v4_board_stand",
             np.asarray(
                 [
-                    -0.1,
-                    -0.8,
-                    1.8,
+                    -0.12,
+                    -0.93,
+                    1.96,
                     0.0,
-                    0.1,
-                    0.8,
-                    -1.8,
+                    0.12,
+                    0.93,
+                    -1.96,
                     0.0,
-                    0.1,
-                    0.8,
-                    -1.8,
+                    0.12,
+                    0.93,
+                    -1.96,
                     0.0,
-                    -0.1,
-                    -0.8,
-                    1.8,
+                    -0.12,
+                    -0.93,
+                    1.96,
                     0.0,
                 ]
             ),
+            0.46,
         ),
-        (None, np.zeros(16)),
+        (None, np.zeros(16), 0.0),
     ],
 )
+@pytest.mark.parametrize("scene", ["thunderv4.xml", "thunderv4_stairs.xml"])
 def test_reset_uses_keyframe_joints_or_standing_pose(
     monkeypatch: pytest.MonkeyPatch,
     initial_keyframe: str | None,
     expected_mj: np.ndarray,
+    spawn_height_offset: float,
+    scene: str,
 ) -> None:
     mujoco = pytest.importorskip("mujoco")
     from sim.compat.engine.core.robot import RobotConfig
@@ -75,7 +79,7 @@ def test_reset_uses_keyframe_joints_or_standing_pose(
 
     root = Path(__file__).resolve().parents[2]
     config = RobotConfig.default_thunder_v4()
-    config.robot_xml = str(root / "sim/packages/robots/doso/thunder_v4/mjcf/thunderv4.xml")
+    config.robot_xml = str(root / "sim/packages/robots/doso/thunder_v4/mjcf" / scene)
     config.standing_pose = [0.0] * 16
     engine = MuJoCoEngine(
         robot_config=config,
@@ -90,6 +94,7 @@ def test_reset_uses_keyframe_joints_or_standing_pose(
 
         np.testing.assert_allclose(state.joint_positions, expected_mj)
         np.testing.assert_allclose(engine._last_leg_targets_mj, expected_mj)
+        assert state.position[2] == pytest.approx(config.init_position[2] + spawn_height_offset)
     finally:
         engine.close()
 
@@ -103,7 +108,7 @@ def test_product_keyframe_and_spawn_offset_form_a_stable_base_pose() -> None:
         drive_mode="kinematic",
         start=[1.0, 2.0, 0.0],
         start_orientation_wxyz=[1.0, 0.0, 0.0, 0.0],
-        initial_keyframe="v4_nominal_stand",
+        initial_keyframe="v4_board_stand",
         mujoco_memory="64M",
         mid360_pattern=None,
         mid360_samples_per_frame=32,
@@ -208,7 +213,7 @@ def test_controller_channel_order_does_not_replace_physical_joint_order() -> Non
         drive_mode="policy",
         start=[0.0, 0.0, 0.0],
         start_orientation_wxyz=[1.0, 0.0, 0.0, 0.0],
-        initial_keyframe="v4_nominal_stand",
+        initial_keyframe="v4_board_stand",
         controller_actuator_names=list(DART_ACTUATOR_ORDER),
         policy_path=(root / "sim/packages/controllers/doso/thunder_v4/locomotion/policy/policy_1119.onnx"),
         policy_freq_hz=50.0,
@@ -245,7 +250,7 @@ def test_exact_package_policy_remains_upright_at_the_formal_sensor_period() -> N
             drive_mode="policy",
             start=[0.0, 0.0, 0.0],
             start_orientation_wxyz=[1.0, 0.0, 0.0, 0.0],
-            initial_keyframe="v4_nominal_stand",
+        initial_keyframe="v4_board_stand",
             controller_actuator_names=list(DART_ACTUATOR_ORDER),
             policy_path=(root / "sim/packages/controllers/doso/thunder_v4/locomotion/policy/policy_1119.onnx"),
             policy_freq_hz=50.0,

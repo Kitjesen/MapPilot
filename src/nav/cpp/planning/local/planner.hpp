@@ -26,6 +26,8 @@ namespace lingtu::nav::collision { struct Body; class Terrain; }
 
 namespace nav_kernel {
 
+namespace local::scan { class Task; }
+
 enum class LocalPlannerBackend { Scan };
 
 using LocalPlanCancel = std::function<bool()>;
@@ -57,6 +59,11 @@ struct ScanPlannerParams {
   // governed by the vector speed limit alone.
   double maxBodyVx = 0.0;
   double maxBodyVy = 0.0;
+  // Controller heading-preview, alignment-gate, and yaw-rate limits shared
+  // with soft clearance and clearance-buffer departure checks.
+  double headingPreviewTimeS{::lingtu::settings::follower::parameters::scan_follower::time_forward_s};
+  double headingErrorThresholdRad{::lingtu::settings::follower::parameters::scan_follower::heading_error_rad};
+  double maxYawRateRadS{1.0};
 };
 
 struct LocalPlannerParams {
@@ -64,32 +71,12 @@ struct LocalPlannerParams {
   ScanPlannerParams scan{};
   // Endpoint input policy shared with recovery collision queries.
   double localCollisionMaxAge{::lingtu::settings::local::parameters::local_collision_max_age_s};
-  double vehicleLength = 0.6;
-  double vehicleWidth = 0.6;
-  bool twoWayDrive = true;
-  double adjacentRange{::lingtu::settings::follower::native_nav::corridor_lookahead_m};
-  double obstacleHeightThre{::lingtu::settings::local::native_nav::local_planner_obstacle_height_min_m};
-  double obstacleHeightMax{::lingtu::settings::local::native_nav::local_planner_obstacle_height_max_m};
   bool checkObstacle = true;
-  bool useTerrainAnalysis = false;
   double maxSpeed = kDefaultLinearSpeedMps;
-  double autonomySpeed = kDefaultLinearSpeedMps;
-  double nearFieldStopDis = 0.5;
-  double footprintPadding = 0.1;
-  bool useTraversabilityCost = false;
-  bool traversabilityNearFieldStop = false;
-  double traversabilityHardCost{::lingtu::settings::local::native_nav::traversability_hard_cost};
-  double traversabilitySoftCost{::lingtu::settings::local::native_nav::traversability_soft_cost};
-  double traversabilityWeight{::lingtu::settings::local::native_nav::traversability_weight};
-  int scoringThreads{::lingtu::settings::local::native_nav::local_planner_threads};
 };
 
 // Non-owning views used only for the duration of one synchronous plan call.
 // All geometry in a LocalPlanRequest must use the same planning frame.
-struct LocalObstacleView {
-  const float *xyzh{nullptr};
-  int count{0};
-};
 
 // Conservative swept volume of one confirmed moving cluster over a short
 // prediction horizon. Geometry is in the request's planning frame, not a map
@@ -168,21 +155,6 @@ struct LocalCollisionMapView {
                                  bool requireAllFree) const noexcept;
 };
 
-struct LocalTraversabilityView {
-  // Optional 2D risk input for the CMU backend. SCAN consumes the 3D
-  // LocalCollisionMapView instead and must never receive this view.
-  const float *values{nullptr};
-  int rows{0};
-  int cols{0};
-  double resolution{0.0};
-  double originX{0.0};
-  double originY{0.0};
-
-  [[nodiscard]] bool valid() const noexcept {
-    return values != nullptr && rows > 0 && cols > 0 && resolution > 0.0;
-  }
-};
-
 // Non-owning route geometry in the planning frame. Generation is the reference
 // event identity and must change whenever the geometry is intentionally
 // replaced. Robot-pose updates alone do not create a new reference event.
@@ -208,10 +180,6 @@ struct LocalKinematicState {
 struct LocalPlanIdentity {
   std::uint64_t frameEpoch{0};
   std::uint64_t obstacleGeneration{0};
-  // Used only by a backend that consumes LocalTraversabilityView (currently
-  // CMU). SCAN keeps this at zero and keys replanning from its 3D collision
-  // generation instead.
-  std::uint64_t traversabilityGeneration{0};
 };
 
 struct LocalMotionIntent {
@@ -219,6 +187,7 @@ struct LocalMotionIntent {
   double speedNormalized{0.0};
   double horizonM{0.0};
   double maxDirectionDeviationDeg{0.0};
+  bool operatorTurning{false};
 };
 
 enum class LocalPlanStatus {
@@ -255,9 +224,7 @@ struct MotionIntentTarget {
 using LocalObjective = std::variant<RouteTarget, MotionIntentTarget>;
 
 struct EnvironmentView {
-  LocalObstacleView obstacles{};
   LocalCollisionMapView collision{};
-  LocalTraversabilityView traversability{};
   PredictionView predictions{};
   std::shared_ptr<const std::vector<lingtu::maps::NoGoRegion>> no_go_regions{};
 };
@@ -314,12 +281,6 @@ struct LocalPlanRequest {
   [[nodiscard]] const LocalMotionIntent *intent() const noexcept;
 };
 
-struct PathTarget {
-  std::vector<Vec3> points;
-};
-
-using FollowTarget = std::variant<PathTarget, SplineTarget>;
-
 struct ControlHints {
   int slowdownLevel{0};
   // Planner-approved reuse of the visible path as a short route guide.
@@ -332,14 +293,11 @@ class LocalPlan {
   LocalPlan();
 
   static LocalPlan stopped(LocalPlanStatus status, ControlHints hints = {});
-  static LocalPlan path(std::vector<Vec3> points, ControlHints hints = {});
-  static LocalPlan path(std::vector<Vec3> points, LocalPlanStatus status,
-                        ControlHints hints = {});
   static LocalPlan spline(SplineTarget target, ControlHints hints = {});
 
   [[nodiscard]] LocalPlanStatus status() const noexcept;
   [[nodiscard]] bool ready() const noexcept;
-  [[nodiscard]] const FollowTarget &target() const noexcept;
+  [[nodiscard]] const SplineTarget *spline() const noexcept;
   // The preview is materialized once with the plan payload. Repeated control
   // ticks borrow the same samples instead of resampling and reallocating the
   // spline for visualization.
@@ -391,38 +349,6 @@ struct LocalCollisionEvidence {
   std::shared_ptr<const std::vector<Vec3>> measuredPoints{};
 };
 
-// Final attempted result of the first failed FSM tick in the latest episode.
-// A tick that recovers through an internal retry is not a failure episode.
-// Large map bytes retain
-// immutable ownership and are persisted separately from periodic status.
-struct ScanFailureSnapshot {
-  std::uint64_t sequence{0};
-  ScanAttemptDiagnostics attempt;
-  PlanClock clock;
-  PlanIdentity identity;
-  RobotState robot;
-  ScanPlannerParams params;
-  bool checkObstacle{true};
-  double maxLinearSpeedMps{0.0};
-  std::optional<double> bodyHeading{};
-  std::shared_ptr<const lingtu::nav::collision::Body> body{};
-  std::shared_ptr<const lingtu::nav::collision::Body> observedBody{};
-  std::optional<double> supportHeightM;
-  std::optional<double> supportHeightToleranceM;
-  std::optional<LocalMotionIntent> intent;
-  std::vector<Vec3> reference;
-  std::uint64_t referenceGeneration{0};
-  LocalCollisionMapView collision;
-  std::vector<PredictedObstacle> predictions;
-  double predictionsObservedAtS{0.0}, predictionsHorizonS{1.0};
-  double predictionsExpiresAtS{0.0};
-  Vec3 startPosition{}, startVelocity{}, startAcceleration{};
-  Vec3 targetPosition{}, targetVelocity{};
-  bool polyInit{false}, randomPolyInit{false};
-  double candidateIntervalS{0.0};
-  std::vector<Vec3> candidateControlPoints;
-};
-
 struct LocalPlannerDebugSnapshot {
   bool valid{false};
   LocalPlannerBackend backend{LocalPlannerBackend::Scan};
@@ -448,7 +374,6 @@ struct LocalPlannerDebugSnapshot {
   Vec3 localTarget{};
   ScanAttemptDiagnostics scanAttempt;
   std::optional<LocalCollisionEvidence> collisionEvidence;
-  std::shared_ptr<const ScanFailureSnapshot> lastScanFailure;
 };
 
 
@@ -463,8 +388,7 @@ class LocalPlanner {
   LocalPlanner(const LocalPlanner &) = delete;
   LocalPlanner &operator=(const LocalPlanner &) = delete;
 
-  // SCAN needs no external path library. The argument is ignored.
-  bool configure(const std::string &pathLibraryDir = {});
+  bool configure();
   bool configured() const;
   LocalPlannerDebugSnapshot debugSnapshot() const;
 
@@ -473,12 +397,16 @@ class LocalPlanner {
   [[nodiscard]] bool turnClear(const LocalPlanRequest &request, double targetYaw) const;
   [[nodiscard]] bool sweepClear(const LocalPlanRequest &request,
                                 const std::vector<Pose> &poses) const;
-  [[nodiscard]] bool boundaryDepartureClear(const LocalPlanRequest &request,
-                                            const Vec3 &target) const;
-  // First reference point ahead of the robot whose approach is occupied in the
-  // live collision grid. Stops without a result where the reference leaves
-  // the observed window, so unobserved space is never reported as blocked.
-  [[nodiscard]] std::optional<Vec3> firstBlockedReferencePoint(
+  [[nodiscard]] bool poseClear(const LocalPlanRequest &request) const;
+  [[nodiscard]] bool escapeClear(const LocalPlanRequest &request, const Vec3 &targetPos) const;
+  struct BlockedReferenceSpan {
+    Vec3 center{};
+    double radiusM{0.3};
+  };
+
+  // Contiguous occupied span along the remaining reference inside the live
+  // collision window, clustered into one keep-out centre and radius.
+  [[nodiscard]] std::optional<BlockedReferenceSpan> blockedReferenceSpan(
       const LocalPlanRequest &request) const;
   void pause();
   void reset();
@@ -486,8 +414,10 @@ class LocalPlanner {
   const LocalPlannerParams &params() const;
 
  private:
-  class Impl;
-  std::unique_ptr<Impl> impl_;
+  LocalPlannerParams params_;
+  std::unique_ptr<local::scan::Task> task_;
+  LocalPlannerDebugSnapshot last_debug_{};
+  bool configured_{false};
 };
 
 }  // namespace nav_kernel

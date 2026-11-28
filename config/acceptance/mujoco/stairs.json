@@ -45,6 +45,10 @@
         5.9,
         0.0,
         1.155
+      ],
+      "profile_sequence": [
+        "stairs_up",
+        "restore"
       ]
     },
     {
@@ -58,6 +62,10 @@
         -1.0,
         0.0,
         0.465
+      ],
+      "profile_sequence": [
+        "stairs_down",
+        "restore"
       ]
     }
   ],

@@ -12,9 +12,6 @@ if [[ -r "$runtime_env" ]]; then
 elif [[ -r "$repo_root/scripts/deploy/thunder/runtime-env.sh" ]]; then
   source "$repo_root/scripts/deploy/thunder/runtime-env.sh"
 fi
-if declare -F prepend_cyclonedds_libs >/dev/null 2>&1; then
-  prepend_cyclonedds_libs
-fi
 
 : "${LINGTU_PYTHON:=python3}"
 export PYTHONPATH="$repo_root/src${PYTHONPATH:+:$PYTHONPATH}"

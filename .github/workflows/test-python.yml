@@ -92,7 +92,8 @@ jobs:
           tests/sim/test_ue_build_preflight.py
           tests/sim/test_ue_build_runner.py
           tests/sim/test_windows_distribution.py
-          tests/localization/test_cyclonedds_windows_stage.py
+          tests/localization/test_windows_slam_build_script.py
+          tests/localization/test_windows_slam_dependency_manifest.py
           tests/sim/test_recording_qualification.py
           tests/sim/test_e2e_qualification_record.py
           tests/sim/test_robotsimue_skeleton.py

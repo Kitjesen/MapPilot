@@ -8,8 +8,6 @@ set -euo pipefail
 SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="${LINGTU_NATIVE_RELEASE_SOURCE_ROOT:-${SCRIPT_ROOT}}"
 INSTALLER_SOURCE="${SCRIPT_ROOT}/scripts/deploy/install_native_release.sh"
-GTSAM_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' \
-  "${SCRIPT_ROOT}/scripts/build/locks/gtsam.json")"
 
 NATIVE_EXECUTABLES=(
   build/livox_sdk2_stream/livox_sdk2_stream
@@ -169,7 +167,6 @@ run_self_test() {
   local mapd_tar_listing
   local mapd_missing_output
   local map_optimization_missing_output
-  local gtsam_missing_output
   local preflight_output
   local unexpected_root_output
   local fake_control
@@ -205,11 +202,10 @@ run_self_test() {
   trap cleanup_self_test RETURN
 
   mkdir -p \
-    "${test_root}/source/config" \
+    "${test_root}/source/config/system/settings" \
     "${test_root}/source/docs" \
     "${test_root}/source/sim/runtime/qualification" \
     "${test_root}/source/src/diagnostics/field" \
-    "${test_root}/source/src/localization/ltlio/config" \
     "${test_root}/source/src/nav/cpp" \
     "${test_root}/source/src/nav/inspection" \
     "${test_root}/source/scripts/deploy" \
@@ -224,7 +220,7 @@ run_self_test() {
   printf '0.0.0\n' > "${test_root}/source/VERSION"
   printf 'native release self-test\n' > "${test_root}/source/config/self-test.txt"
   printf 'native: true\n' \
-    > "${test_root}/source/src/localization/ltlio/config/self-test.yaml"
+    > "${test_root}/source/config/system/settings/self-test.yaml"
   printf 'runtime_evidence = True\n' \
     > "${test_root}/source/src/diagnostics/field/runtime_evidence.py"
   : > "${test_root}/source/sim/__init__.py"
@@ -237,8 +233,8 @@ run_self_test() {
     "${test_root}/source/scripts/deploy/python-runtime.sh"
   install -m 0644 "${SCRIPT_ROOT}/scripts/deploy/prepare_runtime.py" \
     "${test_root}/source/scripts/deploy/prepare_runtime.py"
-  install -m 0644 "${SCRIPT_ROOT}/docs/customer-deployment.md" \
-    "${test_root}/source/docs/customer-deployment.md"
+  install -m 0644 "${SCRIPT_ROOT}/docs/operations.md" \
+    "${test_root}/source/docs/operations.md"
   printf 'internal only\n' > "${test_root}/source/src/nav/cpp/internal.hpp"
   : > "${test_root}/source/src/nav/inspection/__init__.py"
   printf 'runtime = True\n' > "${test_root}/source/src/nav/inspection/service.py"
@@ -279,10 +275,6 @@ run_self_test() {
   for relative in "${NAV_LIBRARIES[@]}"; do
     install -m 0644 /dev/null "${install_prefix}/lib/${relative}"
   done
-  install -m 0644 /dev/null "${install_prefix}/lib/libgtsam.so.${GTSAM_VERSION}"
-  ln -s "libgtsam.so.${GTSAM_VERSION}" "${install_prefix}/lib/libgtsam.so.${GTSAM_VERSION%%.*}"
-  install -m 0644 /dev/null "${install_prefix}/lib/libmetis-gtsam.so"
-  install -m 0644 /dev/null "${install_prefix}/lib/libcephes-gtsam.so.1"
   printf '%s\n' aarch64 > "${install_prefix}/lib/lingtu/video/runtime-arch"
   cat > "${install_prefix}/lib/lingtu/video/env.sh" <<'EOF'
 _lingtu_video_prefix="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -395,21 +387,6 @@ PY
     <<<"${unexpected_root_output}"
   rmdir "${install_prefix}/debug"
 
-  mv "${install_prefix}/lib/libgtsam.so.${GTSAM_VERSION}" "${test_root}/gtsam-library"
-  if gtsam_missing_output="$(
-    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
-      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
-      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
-      SOURCE_DATE_EPOCH=1704067200 \
-      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-gtsam-missing" 2>&1
-  )"; then
-    echo "packager accepted a release without its locked GTSAM runtime" >&2
-    return 1
-  fi
-  grep -Fq "Standard install prefix is missing library: ${install_prefix}/lib/libgtsam.so.${GTSAM_VERSION}" \
-    <<<"${gtsam_missing_output}"
-  mv "${test_root}/gtsam-library" "${install_prefix}/lib/libgtsam.so.${GTSAM_VERSION}"
-
   # A robot release must work without any Web build; later packaging also
   # checks that an existing Web build is not silently bundled.
   mv "${test_root}/source/web" "${test_root}/web"
@@ -473,7 +450,7 @@ with tarfile.open(archive_path) as archive:
     metadata = json.loads(archive.extractfile(prefix + "metadata.json").read())
     found = []
     for member in archive.getmembers():
-        if not member.isfile() or not member.name.startswith(prefix + "lib/"):
+        if not (member.isfile() or member.issym() or member.islnk()) or not member.name.startswith(prefix + "lib/"):
             continue
         relative = member.name.removeprefix(prefix + "lib/")
         filename = relative.rsplit("/", 1)[-1]
@@ -490,13 +467,13 @@ PY
   grep -Fq 'lingtu-0.0.0-aarch64-native-release/metadata.json' \
     <<<"${tar_listing}"
   grep -Fq \
-    'lingtu-0.0.0-aarch64-native-release/src/localization/ltlio/config/self-test.yaml' \
+    'lingtu-0.0.0-aarch64-native-release/config/system/settings/self-test.yaml' \
     <<<"${tar_listing}"
   grep -Fq 'lingtu-0.0.0-aarch64-native-release/install_nav.sh' \
     <<<"${tar_listing}"
   grep -Fq 'lingtu-0.0.0-aarch64-native-release/scripts/deploy/prepare_runtime.py' \
     <<<"${tar_listing}" || { echo "Package is missing Python runtime preparation" >&2; return 1; }
-  grep -Fq 'lingtu-0.0.0-aarch64-native-release/docs/customer-deployment.md' \
+  grep -Fq 'lingtu-0.0.0-aarch64-native-release/docs/operations.md' \
     <<<"${tar_listing}" || { echo "Package is missing customer deployment instructions" >&2; return 1; }
   if grep -Fq 'lingtu-0.0.0-aarch64-native-release/web/' <<<"${tar_listing}"; then
     echo "native release unexpectedly contains the Web application" >&2
@@ -1075,6 +1052,20 @@ trap cleanup EXIT
 PACKAGE_ROOT="${STAGING_DIR}/${PACKAGE_NAME}"
 mkdir -p "${PACKAGE_ROOT}"
 
+ROBOT_MESH_SOURCE_EXCLUDES=()
+ROBOT_MESH_ETC_EXCLUDES=()
+if [[ -n "${LINGTU_PACKAGE_ROBOT:-}" && -d "${ROOT}/config/robots" ]]; then
+  TARGET_ROBOT_VENDOR="${LINGTU_PACKAGE_ROBOT%%/*}"
+  for vendor_dir in "${ROOT}/config/robots/"*; do
+    [[ -d "${vendor_dir}" ]] || continue
+    vendor_name="$(basename "${vendor_dir}")"
+    if [[ "${vendor_name}" != "${TARGET_ROBOT_VENDOR}" ]]; then
+      ROBOT_MESH_SOURCE_EXCLUDES+=("--exclude=/config/robots/${vendor_name}/*/description/meshes/***")
+      ROBOT_MESH_ETC_EXCLUDES+=("--exclude=/robots/${vendor_name}/*/description/meshes/***")
+    fi
+  done
+fi
+
 # Mirror the deployable Host tree while omitting development-only and explicit
 # compatibility surfaces. Native LTLIO only needs its runtime config here;
 # the algorithm implementation is already linked into the packaged binary.
@@ -1097,6 +1088,7 @@ list_checkout_files "${ROOT}" \
   --exclude='/**/__pycache__/' \
   --exclude='*.pyc' \
   --exclude='/tools/calibration/' \
+  "${ROBOT_MESH_SOURCE_EXCLUDES[@]}" \
   --include='/docs/' \
   --include='/docs/customer-deployment.md' \
   --include='/docs/operations.md' \
@@ -1117,18 +1109,21 @@ list_checkout_files "${ROOT}" \
   --exclude='/docker-compose.dev.yml' \
   --include='/src/' \
   --include='/src/localization/' \
-  --include='/src/localization/ltlio/' \
-  --include='/src/localization/ltlio/config/***' \
-  --exclude='/src/localization/ltlio/***' \
-  --exclude='/src/localization/relocalization/***' \
   --exclude='/src/nav/cpp/***' \
+  --exclude='/src/kernels/**/*.rs' \
+  --exclude='/src/kernels/**/Cargo.toml' \
+  --exclude='/src/kernels/**/Cargo.lock' \
+  --exclude='/src/kernels/**/*.c' \
+  --exclude='/src/kernels/**/*.cpp' \
+  --exclude='/src/kernels/**/*.h' \
+  --exclude='/src/kernels/**/*.hpp' \
+  --exclude='/src/kernels/**/CMakeLists.txt' \
   --exclude='/src/nav/inspection/*.c' \
   --exclude='/src/nav/inspection/*.cc' \
   --exclude='/src/nav/inspection/*.cpp' \
   --exclude='/src/nav/inspection/*.cxx' \
   --exclude='/src/nav/inspection/*.h' \
   --exclude='/src/nav/inspection/*.hpp' \
-  --exclude='/src/nav/inspection/CMakeLists.txt' \
   --exclude='/src/nav/inspection/README.md' \
   --exclude='/scripts/deploy/s100p/***' \
   "${ROOT}/" "${PACKAGE_ROOT}/"
@@ -1162,6 +1157,49 @@ install_cmake_tree() {
     --component lingtu_runtime
 }
 
+install_pure_rust_nav_endpoint() {
+  local build_directory="$1"
+  local sources=()
+  local item
+  for item in "${NAV_EXECUTABLES[@]}"; do
+    sources+=("${build_directory}/${item}")
+  done
+  cp -a -- "${sources[@]}" "${INSTALL_PREFIX}/bin/"
+  for item in "${NAV_EXECUTABLES[@]}"; do
+    chmod 0755 "${INSTALL_PREFIX}/bin/${item}"
+  done
+  install -m 0644 "${build_directory}/liblingtu_nav_client.so" \
+    "${INSTALL_PREFIX}/lib/liblingtu_nav_client.so"
+  if cmp -s \
+      "${build_directory}/liblingtu_nav_client.so" \
+      "${build_directory}/liblingtu_inspection_evidence_bridge.so"; then
+    ln -f \
+      "${INSTALL_PREFIX}/lib/liblingtu_nav_client.so" \
+      "${INSTALL_PREFIX}/lib/liblingtu_inspection_evidence_bridge.so"
+  else
+    install -m 0644 "${build_directory}/liblingtu_inspection_evidence_bridge.so" \
+      "${INSTALL_PREFIX}/lib/liblingtu_inspection_evidence_bridge.so"
+  fi
+  install -m 0644 "${build_directory}/inspection/liblingtu_inspection.so" \
+    "${INSTALL_PREFIX}/lib/liblingtu_inspection.so"
+}
+
+install_pure_rust_bin_list() {
+  local build_directory="$1"
+  shift
+  local sources=()
+  local item
+  for item in "$@"; do
+    sources+=("${build_directory}/${item}")
+  done
+  if [[ "${#sources[@]}" -gt 0 ]]; then
+    cp -a -- "${sources[@]}" "${INSTALL_PREFIX}/bin/"
+    for item in "$@"; do
+      chmod 0755 "${INSTALL_PREFIX}/bin/${item}"
+    done
+  fi
+}
+
 prepare_default_install_prefix() {
   if [[ "${INSTALL_PREFIX}" != "${ROOT}/install/"* ]]; then
     echo "Default native install prefix must stay under ${ROOT}/install" >&2
@@ -1173,27 +1211,36 @@ prepare_default_install_prefix() {
 
   for component in \
     livox_sdk2_stream \
-    slam_core \
     camera_dds \
     camera_video \
-    gnss_dds \
-    nav_endpoint \
-    driver \
-    native-recording; do
+    driver; do
     install_cmake_tree "${ROOT}/build/${component}"
   done
+
+  install_pure_rust_bin_list "${ROOT}/build/slam_core" slamd slamctl
+  install_pure_rust_nav_endpoint "${ROOT}/build/nav_endpoint"
+  install_pure_rust_bin_list "${ROOT}/build/native-recording" "${RECORDING_EXECUTABLES[@]}"
   if git -C "${ROOT}" ls-files --error-unmatch -- \
       scripts/build/build_mapd.sh >/dev/null 2>&1; then
-    install_cmake_tree "${ROOT}/build/maps"
-    install_cmake_tree "${ROOT}/build/prune"
+    install_pure_rust_bin_list "${ROOT}/build/maps" mapd lingtu-mapctl
+    install_pure_rust_bin_list "${ROOT}/build/prune" prune
+    mkdir -p "${INSTALL_PREFIX}/share/licenses/lingtu-prune"
+    for license_file in NOTICE DUFOMap-BSD-3-Clause.txt UFOMap-BSD-3-Clause.txt; do
+      install -m 0644 \
+        "${ROOT}/src/kernels/maps/map_core/licenses/${license_file}" \
+        "${INSTALL_PREFIX}/share/licenses/lingtu-prune/${license_file}"
+    done
   fi
   if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
-    install_cmake_tree "${ROOT}/build/map_optimization"
+    install_pure_rust_bin_list "${ROOT}/build/map_optimization" lt_pgo lt_loop_verify
   fi
 
   install -m 0755 \
     "${ROOT}/build/dds_probe/lingtu_dds_probe" \
     "${INSTALL_PREFIX}/bin/lingtu_dds_probe"
+  install -m 0755 \
+    "${ROOT}/build/gnss_dds/lingtu_gnss_dds" \
+    "${INSTALL_PREFIX}/bin/lingtu_gnss_dds"
   if [[ "${CAMERA_DRIVER}" == realsense_native ]]; then
     install_cmake_tree "${ROOT}/build/realsense_native"
   else
@@ -1201,11 +1248,27 @@ prepare_default_install_prefix() {
       "${INSTALL_PREFIX}/bin/$(basename "${CAMERA_CAPTURE}")"
   fi
   if [[ "${CAMERA_DRIVER}" == orbbec_native ]]; then
-    rsync -aL \
+    rsync -aH --copy-unsafe-links \
       "${ROOT}/build/orbbec_native/lib/" \
       "${INSTALL_PREFIX}/lib/"
   fi
-  rsync -a --delete "${ROOT}/config/" "${INSTALL_PREFIX}/etc/lingtu/"
+  if [[ -d "${ROOT}/build/kernels" ]]; then
+    for kernel_lib in "${ROOT}/build/kernels/"*.so; do
+      if [[ -f "${kernel_lib}" ]]; then
+        install -m 0755 "${kernel_lib}" "${INSTALL_PREFIX}/lib/$(basename "${kernel_lib}")"
+      fi
+    done
+    if [[ -f "${INSTALL_PREFIX}/lib/liblingtu_vision_core.so" ]] \
+        && [[ -f "${INSTALL_PREFIX}/lib/lingtu_vision_core.so" ]] \
+        && cmp -s \
+          "${INSTALL_PREFIX}/lib/liblingtu_vision_core.so" \
+          "${INSTALL_PREFIX}/lib/lingtu_vision_core.so"; then
+      ln -f \
+        "${INSTALL_PREFIX}/lib/liblingtu_vision_core.so" \
+        "${INSTALL_PREFIX}/lib/lingtu_vision_core.so"
+    fi
+  fi
+  rsync -a --delete "${ROBOT_MESH_ETC_EXCLUDES[@]}" "${ROOT}/config/" "${INSTALL_PREFIX}/etc/lingtu/"
   mkdir -p "${INSTALL_PREFIX}/share/lingtu/schemas"
   rsync -a \
     "${ROOT}/src/message/idl/" \
@@ -1279,10 +1342,6 @@ done
 for relative in "${NAV_LIBRARIES[@]}"; do
   require_install_library "${relative}"
 done
-require_install_library "libgtsam.so.${GTSAM_VERSION}"
-require_install_library "libgtsam.so.${GTSAM_VERSION%%.*}"
-require_install_library "libmetis-gtsam.so"
-require_install_library "libcephes-gtsam.so.1"
 if [[ ! -s "${INSTALL_PREFIX}/share/lingtu/schemas/messages.idl" ]]; then
   echo "Standard install prefix is missing the native DDS schema" >&2
   exit 1
@@ -1316,64 +1375,73 @@ fi
 
 for directory in bin lib etc share; do
   if [[ -d "${INSTALL_PREFIX}/${directory}" ]]; then
-    rsync -aL "${INSTALL_PREFIX}/${directory}/" "${PACKAGE_ROOT}/${directory}/"
+    rsync -aH --copy-unsafe-links "${INSTALL_PREFIX}/${directory}/" "${PACKAGE_ROOT}/${directory}/"
   fi
 done
+if [[ -d "${PACKAGE_ROOT}/config" && -d "${PACKAGE_ROOT}/etc/lingtu" && -d "${INSTALL_PREFIX}/etc/lingtu" ]]; then
+  rsync -aH --delete --copy-unsafe-links \
+    --link-dest="${PACKAGE_ROOT}/config/" \
+    "${INSTALL_PREFIX}/etc/lingtu/" "${PACKAGE_ROOT}/etc/lingtu/"
+fi
 
 copy_legacy_file() {
   local source="$1"
   local relative="$2"
   local mode="$3"
-  mkdir -p "$(dirname "${PACKAGE_ROOT}/${relative}")"
-  install -m "${mode}" "${source}" "${PACKAGE_ROOT}/${relative}"
+  local dest="${PACKAGE_ROOT}/${relative}"
+  mkdir -p "$(dirname "${dest}")"
+  if [[ -f "${source}" && ! -L "${source}" ]] && ln -f "${source}" "${dest}" 2>/dev/null; then
+    return 0
+  fi
+  install -m "${mode}" "${source}" "${dest}"
 }
 
 stage_legacy_build_layout() {
   local relative
   for relative in "${NATIVE_EXECUTABLES[@]}"; do
     copy_legacy_file \
-      "${INSTALL_PREFIX}/bin/$(basename "${relative}")" \
+      "${PACKAGE_ROOT}/bin/$(basename "${relative}")" \
       "${relative}" 0755
   done
   for relative in "${NAV_EXECUTABLES[@]}"; do
     copy_legacy_file \
-      "${INSTALL_PREFIX}/bin/${relative}" \
+      "${PACKAGE_ROOT}/bin/${relative}" \
       "build/nav_endpoint/${relative}" 0755
   done
   copy_legacy_file \
-    "${INSTALL_PREFIX}/lib/liblingtu_nav_client.so" \
+    "${PACKAGE_ROOT}/lib/liblingtu_nav_client.so" \
     "build/nav_endpoint/liblingtu_nav_client.so" 0644
   copy_legacy_file \
-    "${INSTALL_PREFIX}/lib/liblingtu_inspection_evidence_bridge.so" \
+    "${PACKAGE_ROOT}/lib/liblingtu_inspection_evidence_bridge.so" \
     "build/nav_endpoint/liblingtu_inspection_evidence_bridge.so" 0644
   copy_legacy_file \
-    "${INSTALL_PREFIX}/lib/liblingtu_inspection.so" \
+    "${PACKAGE_ROOT}/lib/liblingtu_inspection.so" \
     "build/nav_endpoint/inspection/liblingtu_inspection.so" 0644
   for relative in "${RECORDING_EXECUTABLES[@]}"; do
     copy_legacy_file \
-      "${INSTALL_PREFIX}/bin/${relative}" \
+      "${PACKAGE_ROOT}/bin/${relative}" \
       "build/native-recording/${relative}" 0755
   done
   if git -C "${ROOT}" ls-files --error-unmatch -- \
       scripts/build/build_mapd.sh >/dev/null 2>&1; then
     for relative in "${MAPD_EXECUTABLES[@]}"; do
       copy_legacy_file \
-        "${INSTALL_PREFIX}/bin/$(basename "${relative}")" \
+        "${PACKAGE_ROOT}/bin/$(basename "${relative}")" \
         "${relative}" 0755
     done
   fi
   if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
     for relative in "${MAP_OPT_EXECUTABLES[@]}"; do
       copy_legacy_file \
-        "${INSTALL_PREFIX}/bin/$(basename "${relative}")" \
+        "${PACKAGE_ROOT}/bin/$(basename "${relative}")" \
         "${relative}" 0755
     done
   fi
   if [[ "${CAMERA_DRIVER}" == orbbec_native ]]; then
     mkdir -p "${PACKAGE_ROOT}/build/orbbec_native/lib"
-    cp -aL "${INSTALL_PREFIX}/lib"/libOrbbecSDK.so* \
+    cp -a "${INSTALL_PREFIX}/lib"/libOrbbecSDK.so* \
       "${PACKAGE_ROOT}/build/orbbec_native/lib/"
-    rsync -aL \
+    rsync -aH --copy-unsafe-links \
       "${INSTALL_PREFIX}/lib/extensions/" \
       "${PACKAGE_ROOT}/build/orbbec_native/lib/extensions/"
   fi
@@ -1481,6 +1549,13 @@ SHA_FILE="${OUTPUT_DIR}/${PACKAGE_NAME}.sha256"
 MANIFEST="${OUTPUT_DIR}/${PACKAGE_NAME}-manifest.json"
 SYSTEM_MANIFEST="${OUTPUT_DIR}/${PACKAGE_NAME}-system-manifest.json"
 
+GZIP_LEVEL="${LINGTU_GZIP_LEVEL:-6}"
+if command -v pigz >/dev/null 2>&1; then
+  GZIP_CMD=(pigz -n "-${GZIP_LEVEL}")
+else
+  GZIP_CMD=(gzip -n "-${GZIP_LEVEL}")
+fi
+
 tar \
   --sort=name \
   --mtime="@${BUILD_EPOCH}" \
@@ -1489,7 +1564,7 @@ tar \
   --numeric-owner \
   -C "${STAGING_DIR}" \
   -cf - "${PACKAGE_NAME}" \
-  | gzip -n -9 > "${TARBALL}"
+  | "${GZIP_CMD[@]}" > "${TARBALL}"
 
 TARBALL_SHA="$(sha256sum "${TARBALL}" | awk '{print $1}')"
 printf '%s  %s\n' "${TARBALL_SHA}" "$(basename "${TARBALL}")" > "${SHA_FILE}"
