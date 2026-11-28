@@ -157,19 +157,19 @@ impl Default for LtlioFrontendConfig {
             zupt_vel_sigma_mps: 0.02,
             elevator_mode: "off".to_owned(),
             door_config: LtSlamDoorConfig {
-                filter_percent: 0.05,
+                filter_percent: 0.06,
                 dist_threshold: 3.0,
-                cooldown_time: 10.0,
-                time_threshold: 3.25,
-                entry_motion_m: 0.15,
+                cooldown_time: 5.0,
+                time_threshold: 2.0,
+                entry_motion_m: 0.30,
                 elevator_enable: 0,
                 door_detector_enable: 0,
                 _pad: [0; 6],
             },
             self_exit_config: LtSlamSelfExitConfig {
-                waiting_zupt_vz_abs_thresh: 0.15,
-                waiting_zupt_az_abs_thresh: 0.20,
-                waiting_zupt_period_s: 0.5,
+                waiting_zupt_vz_abs_thresh: 0.10,
+                waiting_zupt_az_abs_thresh: 0.10,
+                waiting_zupt_period_s: 3.0,
                 elevator_enable: 0,
                 zupt_enable: 1,
                 waiting_zupt_enable: 1,
@@ -521,17 +521,20 @@ impl LtlioFrontend {
             .collect()
     }
 
-    fn imu_to_world_points(&self, pts_imu: &[LtSlamPoint], state: &LtSlamEskfState) -> Vec<LtSlamPoint> {
-        let r_wb = quat_wxyz_to_rot(state.q_wxyz).unwrap_or([
+    fn transform_imu_points(
+        pts_imu: &[LtSlamPoint],
+        q_wxyz: [f64; 4],
+        origin: [f64; 3],
+    ) -> Vec<LtSlamPoint> {
+        let r_wb = quat_wxyz_to_rot(q_wxyz).unwrap_or([
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
         ]);
-        let pos = [state.p[0], state.p[1], state.p[2] + state.z];
         pts_imu
             .iter()
             .map(|p| {
-                let pw = add3(mat3_vec(&r_wb, [p.x as f64, p.y as f64, p.z as f64]), pos);
+                let pw = add3(mat3_vec(&r_wb, [p.x as f64, p.y as f64, p.z as f64]), origin);
                 LtSlamPoint {
                     x: pw[0] as f32,
                     y: pw[1] as f32,
@@ -564,7 +567,9 @@ impl LtlioFrontend {
         }
         let ext = self.extrinsic();
         let imu_pts = self.lidar_to_imu_points(lidar_pts);
-        let world_pts = self.imu_to_world_points(&imu_pts, state);
+        // Correspondence lookup compares against `state.p` (cabin frame while riding,
+        // building frame after mode_exit).
+        let map_pts = Self::transform_imu_points(&imu_pts, state.q_wxyz, state.p);
         let mut covs = vec![0.0_f64; lidar_pts.len() * 9];
         let cov_arg = if compute_map_point_covariances_aniso(
             lidar_pts,
@@ -582,7 +587,7 @@ impl LtlioFrontend {
             None
         };
         let _ = self.ikd_map.remove_far(state.p);
-        let _ = self.ikd_map.add(&world_pts, cov_arg);
+        let _ = self.ikd_map.add(&map_pts, cov_arg);
         self.last_insert_pos = Some(state.p);
         self.last_insert_q = Some(state.q_wxyz);
     }
@@ -712,6 +717,10 @@ impl LtlioFrontend {
             .get_state_at_t(scan_end_s)
             .or_else(|| self.imu.latest_state())
             .ok_or_else(|| "imu_state_unavailable".to_owned())?;
+        let state_t = match self.imu.latest_time() {
+            Some(last_imu_t) if scan_end_s > last_imu_t + 1.0e-6 => last_imu_t,
+            _ => prior.time,
+        };
 
         // Elevator door detector on selected raw points.
         let mut exit_from_elevator = false;
@@ -736,7 +745,7 @@ impl LtlioFrontend {
         }
         if self.elevator_trigger && prior.in_elevator == 0 {
             self.door_detector.mode_enter(&mut prior);
-            let _ = self.imu.set_state_at_t(scan_end_s, prior, true);
+            let _ = self.imu.set_state_at_t(state_t, prior, true);
             self.elevator_trigger = false;
             self.elevator_entries += 1;
             self.self_exit.reset();
@@ -745,7 +754,8 @@ impl LtlioFrontend {
         // Process causal IMU samples through the elevator self-exit FSM.
         let mut self_exit_out = self.self_exit.snapshot(false, false);
         if self.cfg.self_exit_config.elevator_enable != 0 {
-            let imu_entries = self.imu.entries_in_range(self.last_self_exit_imu_s, scan_end_s);
+            let mut pending_waiting_zupt = false;
+            let imu_entries = self.imu.entries_in_range(self.last_self_exit_imu_s, state_t);
             for (s_i, raw_i) in imu_entries {
                 self.last_self_exit_imu_s = s_i.time;
                 let world_acc_z = world_linear_acc(&s_i, raw_i.acc)[2];
@@ -758,37 +768,18 @@ impl LtlioFrontend {
                     _pad: [0; 7],
                 };
                 self_exit_out = self.self_exit.process(&frame_ev, &self.cfg.self_exit_config);
-                if self_exit_out.apply_waiting_zupt != 0 && prior.in_elevator != 0 {
-                    let _ = apply_zupt_z(&mut prior, Some(&mut self.world_from_odom));
-                    let _ = self.imu.set_state_at_t(scan_end_s, prior, false);
+                if self_exit_out.apply_waiting_zupt != 0 {
+                    pending_waiting_zupt = true;
                 }
             }
-            if prior.in_elevator != 0 {
-                if self.elevator_exit_requested {
-                    mode_exit(&mut prior);
-                    let _ = self.imu.set_state_at_t(scan_end_s, prior, false);
-                    self.elevator_exit_requested = false;
-                    self.elevator_exits += 1;
-                    self_exit_out = self.self_exit.reset();
-                    exit_from_elevator = true;
-                } else if self_exit_out.stop_check_confirmed != 0 {
-                    let _ = apply_zupt_z(&mut prior, Some(&mut self.world_from_odom));
-                    let _ = self.imu.set_state_at_t(scan_end_s, prior, false);
-                    let next_count = self_exit_out.stop_check_lidar_zupt_count + 1;
-                    self.self_exit.set_stop_check_lidar_zupt_count(next_count);
-                    if next_count >= STOP_CHECK_ZUPT_SCANS {
-                        mode_exit(&mut prior);
-                        let _ = self.imu.set_state_at_t(scan_end_s, prior, false);
-                        self.elevator_exits += 1;
-                        self_exit_out = self.self_exit.reset();
-                        exit_from_elevator = true;
-                    }
-                }
+            if pending_waiting_zupt && prior.in_elevator != 0 {
+                let _ = apply_zupt_z(&mut prior, Some(&mut self.world_from_odom));
+                let _ = self.imu.set_state_at_t(state_t, prior, false);
             }
         }
 
         let ext = self.extrinsic();
-        if self.cfg.use_deskew && (prior.in_elevator == 0 || exit_from_elevator) {
+        if self.cfg.use_deskew && prior.in_elevator == 0 {
             if let Some(imu_poses) = self.imu.get_imu_poses_for_scan(scan_start_s, scan_end_s) {
                 let end_state = LtSlamEndState {
                     q_wxyz: prior.q_wxyz,
@@ -863,13 +854,6 @@ impl LtlioFrontend {
             {
                 self.map_ready = true;
             }
-            let (fin, pos_d, _) = cov_checks(&prior.cov);
-            diag.posterior_covariance_evaluated = true;
-            diag.posterior_covariance_finite = fin;
-            diag.posterior_covariance_positive_diagonal = pos_d;
-        } else if prior.in_elevator != 0 {
-            // Inside an elevator cabin: skip scan-to-map registration so moving cabin
-            // walls do not corrupt building-frame odometry.
             let (fin, pos_d, _) = cov_checks(&prior.cov);
             diag.posterior_covariance_evaluated = true;
             diag.posterior_covariance_finite = fin;
@@ -1022,7 +1006,11 @@ impl LtlioFrontend {
                 let v_prior = [prior.v[0], prior.v[1], prior.v[2] + prior.vz];
                 let d_trans = norm3(sub3(p_next, p_prior));
                 let d_rot = quat_angular_distance(prior.q_wxyz, s_next.q_wxyz);
-                let vel = norm3(v_next);
+                let vel = if s_next.in_elevator != 0 {
+                    norm3(s_next.v)
+                } else {
+                    norm3(v_next)
+                };
                 let d_vel = norm3(sub3(v_next, v_prior));
                 diag.candidate_translation_m = d_trans;
                 diag.candidate_rotation_rad = d_rot;
@@ -1077,15 +1065,47 @@ impl LtlioFrontend {
                 diag.accepted = true;
                 diag.rejection_reason = "none".to_owned();
                 diag.consecutive_rejections = 0;
+
+                if self.cfg.self_exit_config.elevator_enable != 0 && final_state.in_elevator != 0 {
+                    if self.elevator_exit_requested {
+                        mode_exit(&mut final_state);
+                        self.elevator_exit_requested = false;
+                        self.elevator_exits += 1;
+                        self_exit_out = self.self_exit.reset();
+                        exit_from_elevator = true;
+                    } else if self_exit_out.stop_check_confirmed != 0 {
+                        if self.cfg.self_exit_config.zupt_enable != 0 {
+                            let _ = apply_zupt_z(&mut final_state, Some(&mut self.world_from_odom));
+                            let next_count = self_exit_out.stop_check_lidar_zupt_count + 1;
+                            self.self_exit.set_stop_check_lidar_zupt_count(next_count);
+                            if next_count >= STOP_CHECK_ZUPT_SCANS {
+                                mode_exit(&mut final_state);
+                                self.elevator_exits += 1;
+                                self_exit_out = self.self_exit.reset();
+                                exit_from_elevator = true;
+                            }
+                        } else {
+                            mode_exit(&mut final_state);
+                            self.elevator_exits += 1;
+                            self_exit_out = self.self_exit.reset();
+                            exit_from_elevator = true;
+                        }
+                    }
+                }
+
                 let (fin, pos_d, _) = cov_checks(&final_state.cov);
                 diag.posterior_covariance_evaluated = true;
                 diag.posterior_covariance_finite = fin;
                 diag.posterior_covariance_positive_diagonal = pos_d;
 
-                let _ = self.imu.set_state_at_t(scan_end_s, final_state, false);
+                let _ = self.imu.set_state_at_t(state_t, final_state, false);
                 let _ = self.observe_ground_zupt(scan_start_s, scan_end_s, &mut final_state);
 
-                if exit_from_elevator || self.should_insert_map(&final_state) {
+                if exit_from_elevator {
+                    self.last_insert_pos = None;
+                    self.last_insert_q = None;
+                    self.insert_into_map(&mapping_pts, &final_state);
+                } else if final_state.in_elevator == 0 && self.should_insert_map(&final_state) {
                     self.insert_into_map(&mapping_pts, &final_state);
                 }
             }
@@ -1093,7 +1113,15 @@ impl LtlioFrontend {
 
         let (_, _, pos_cov_trace) = cov_checks(&final_state.cov);
         let registered_points_imu = self.lidar_to_imu_points(&selected);
-        let registered_points_world = self.imu_to_world_points(&registered_points_imu, &final_state);
+        let registered_points_world = Self::transform_imu_points(
+            &registered_points_imu,
+            final_state.q_wxyz,
+            [
+                final_state.p[0],
+                final_state.p[1],
+                final_state.p[2] + final_state.z,
+            ],
+        );
 
         self.last_elevator = ElevatorStatus {
             mode: self.cfg.elevator_mode.clone(),

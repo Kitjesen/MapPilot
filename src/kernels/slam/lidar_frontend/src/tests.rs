@@ -1691,6 +1691,72 @@ fn elevator_door_and_exit() {
     assert!(reconfirmed);
 }
 
+fn feed_self_exit_step(
+    fsm: &mut elevator::SelfExitMachine,
+    scfg: &LtSlamSelfExitConfig,
+    timestamp: f64,
+    vel_z: f64,
+    state_az: f64,
+    acc_z: f64,
+) -> LtSlamSelfExitOutput {
+    fsm.process(
+        &LtSlamSelfExitFrame {
+            timestamp,
+            acc_z,
+            vel_z,
+            state_az,
+            in_elevator: 1,
+            _pad: [0; 7],
+        },
+        scfg,
+    )
+}
+
+#[test]
+fn waiting_zupt_liftoff_gate() {
+    let mut fsm = elevator::SelfExitMachine::new(150);
+    let scfg = LtSlamSelfExitConfig {
+        waiting_zupt_vz_abs_thresh: 0.10,
+        waiting_zupt_az_abs_thresh: 0.10,
+        waiting_zupt_period_s: 3.0,
+        elevator_enable: 1,
+        zupt_enable: 1,
+        waiting_zupt_enable: 1,
+        self_exit_detector: 1,
+        _pad: [0; 4],
+    };
+
+    // Genuine quiet waiting inside cabin: must hold >= 0.5 s before triggering once,
+    // then wait waiting_zupt_period_s (3.0 s) before triggering again.
+    let mut zupt_times = Vec::new();
+    for i in 0..80 {
+        let t = 22.0 + (i as f64) * 0.05;
+        let out = feed_self_exit_step(&mut fsm, &scfg, t, 0.0, 0.0, 0.0);
+        if out.apply_waiting_zupt != 0 {
+            zupt_times.push(t);
+        }
+    }
+    assert_eq!(zupt_times.len(), 2, "expected 2 waiting ZUPTs: {zupt_times:?}");
+    assert!(zupt_times[0] >= 22.5 - 1e-6);
+    assert!(zupt_times[1] - zupt_times[0] >= 3.0 - 1e-6);
+
+    // Simulate Office1-style liftoff vibration followed by a momentary zero-crossing
+    // shortly after the 3.0 s period expires: quiet hold must reset and block ZUPT.
+    fsm.reset();
+    for i in 0..20 {
+        let t = 22.0 + (i as f64) * 0.05;
+        let _ = feed_self_exit_step(&mut fsm, &scfg, t, 0.0, 0.0, 0.0);
+    }
+    // Liftoff onset excursion at t = 25.06..25.10 s resets hold.
+    let _ = feed_self_exit_step(&mut fsm, &scfg, 25.06, -0.077, -0.170, -0.22);
+    let _ = feed_self_exit_step(&mut fsm, &scfg, 25.10, -0.055, -0.120, -0.18);
+    // Momentary zero-crossing 0.04..0.10 s later must NOT fire waiting_zupt.
+    let bounce1 = feed_self_exit_step(&mut fsm, &scfg, 25.14, -0.025, 0.014, 0.01);
+    let bounce2 = feed_self_exit_step(&mut fsm, &scfg, 25.16, -0.020, 0.010, 0.01);
+    assert_eq!(bounce1.apply_waiting_zupt, 0);
+    assert_eq!(bounce2.apply_waiting_zupt, 0);
+}
+
 // Verify ScaleAwareVoxelizer handles NaN curvature and signed zeros without panicking.
 #[test]
 fn voxel_nan_curvature_safe() {

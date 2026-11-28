@@ -819,10 +819,27 @@ fn elevator_transition_smoke() {
     assert!(riding.elevator.active);
     assert_eq!(riding.elevator.entries, 1);
     assert_eq!(riding.elevator.exits, 0);
-    // While inside elevator, scan-to-map registration & map growth are suppressed.
+    // While inside elevator, map growth is suppressed while cabin-frame IEKF tracks transport.
     assert_eq!(backend.frontend().ikd_map_point_count(), map_pts_before);
 
-    // Exit elevator mode.
+    // Accelerate upward inside the cabin for 1.0 s while LiDAR continues observing cabin walls.
+    for _ in 0..10 {
+        feed_static_imu_range(&mut backend, t, 20, 0.005, g + 1.0);
+        let moving_cabin = observe_room_frame(&world_pts, &Pose3d::default(), t, 0);
+        assert!(backend.process_lidar(&moving_cabin).ok);
+        t += 0.10;
+    }
+    let riding_up = backend.outputs();
+    assert!(riding_up.elevator.active);
+    assert!(riding_up.ltlio_lidar_update.accepted);
+    assert!(
+        riding_up.elevator.velocity_mps > 0.3 && riding_up.elevator.height_m > 0.1,
+        "expected transport state tracking in cabin: {:?}",
+        riding_up.elevator
+    );
+    assert_eq!(backend.frontend().ikd_map_point_count(), map_pts_before);
+
+    // Exit elevator mode: mode_exit commits after IEKF update and inserts exit floor cloud.
     assert!(backend.set_elevator(false).ok);
     feed_static_imu_range(&mut backend, t, 20, 0.005, g);
     let exit_frame = observe_room_frame(&world_pts, &Pose3d::default(), t, 0);
@@ -830,8 +847,13 @@ fn elevator_transition_smoke() {
 
     let exited = backend.outputs();
     assert!(!exited.elevator.active);
+    assert!(exited.ltlio_lidar_update.accepted);
     assert_eq!(exited.elevator.entries, 1);
     assert_eq!(exited.elevator.exits, 1);
+    assert!(
+        exited.odometry_odom_body.expect("exited odom").z > 0.1,
+        "expected folded floor elevation after exit"
+    );
 
     // Auto mode: sustained tight cabin enclosure triggers DoorDetector automatically.
     let mut auto_cfg = make_fast_frontend_config();

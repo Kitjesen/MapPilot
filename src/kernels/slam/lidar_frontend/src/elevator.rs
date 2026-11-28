@@ -363,9 +363,13 @@ pub struct SelfExitMachine {
     stop_check_lidar_zupt_count: i32,
     stop_check_confirmed: bool,
     low_var_hold_s: f64,
+    waiting_quiet_hold_s: f64,
     last_exit_eval_time: f64,
     last_waiting_zupt_time: f64,
     rolling_var: WindowVariance,
+    acc_z_hist: VecDeque<f64>,
+    acc_z_sum: f64,
+    acc_z_win: usize,
     debug_acc_z: f64,
     debug_vel_z: f64,
     debug_std_dev: f64,
@@ -374,14 +378,19 @@ pub struct SelfExitMachine {
 
 impl SelfExitMachine {
     pub fn new(window_size: usize) -> Self {
+        let acc_z_win = (window_size / 15).clamp(5, 20);
         Self {
             phase: LT_SLAM_ELEV_PHASE_IDLE,
             stop_check_lidar_zupt_count: 0,
             stop_check_confirmed: false,
             low_var_hold_s: 0.0,
+            waiting_quiet_hold_s: 0.0,
             last_exit_eval_time: -1.0,
             last_waiting_zupt_time: f64::NEG_INFINITY,
             rolling_var: WindowVariance::new(window_size),
+            acc_z_hist: VecDeque::with_capacity(acc_z_win + 1),
+            acc_z_sum: 0.0,
+            acc_z_win,
             debug_acc_z: 0.0,
             debug_vel_z: 0.0,
             debug_std_dev: 0.0,
@@ -409,11 +418,14 @@ impl SelfExitMachine {
 
     pub fn invalidate_imu_continuity(&mut self) -> LtSlamSelfExitOutput {
         self.low_var_hold_s = 0.0;
+        self.waiting_quiet_hold_s = 0.0;
         self.stop_check_lidar_zupt_count = 0;
         self.stop_check_confirmed = false;
         self.last_waiting_zupt_time = f64::NEG_INFINITY;
         self.last_exit_eval_time = -1.0;
         self.rolling_var.clear();
+        self.acc_z_hist.clear();
+        self.acc_z_sum = 0.0;
         self.debug_std_dev = 0.0;
         self.debug_state = self.phase;
         self.snapshot(false, false)
@@ -424,9 +436,12 @@ impl SelfExitMachine {
         self.stop_check_lidar_zupt_count = 0;
         self.stop_check_confirmed = false;
         self.low_var_hold_s = 0.0;
+        self.waiting_quiet_hold_s = 0.0;
         self.last_exit_eval_time = -1.0;
         self.last_waiting_zupt_time = f64::NEG_INFINITY;
         self.rolling_var.clear();
+        self.acc_z_hist.clear();
+        self.acc_z_sum = 0.0;
         self.debug_acc_z = 0.0;
         self.debug_vel_z = 0.0;
         self.debug_std_dev = 0.0;
@@ -457,10 +472,19 @@ impl SelfExitMachine {
         self.debug_acc_z = frame.acc_z;
         self.debug_vel_z = frame.vel_z;
         self.debug_std_dev = self.rolling_var.update(frame.vel_z);
+        self.acc_z_hist.push_back(frame.acc_z);
+        self.acc_z_sum += frame.acc_z;
+        if self.acc_z_hist.len() > self.acc_z_win {
+            if let Some(oldest) = self.acc_z_hist.pop_front() {
+                self.acc_z_sum -= oldest;
+            }
+        }
+        let mean_acc_z = self.acc_z_sum / (self.acc_z_hist.len().max(1) as f64);
 
         if frame.in_elevator == 0 {
             self.phase = LT_SLAM_ELEV_PHASE_IDLE;
             self.low_var_hold_s = 0.0;
+            self.waiting_quiet_hold_s = 0.0;
             self.stop_check_lidar_zupt_count = 0;
             self.stop_check_confirmed = false;
             self.last_waiting_zupt_time = f64::NEG_INFINITY;
@@ -471,11 +495,25 @@ impl SelfExitMachine {
         let waiting_like = frame.vel_z.abs() < cfg.waiting_zupt_vz_abs_thresh
             && frame.state_az.abs() < cfg.waiting_zupt_az_abs_thresh;
 
+        // Require sustained quietness across vel_z, state_az, mean world acc_z, and
+        // rolling variance so liftoff vibration zero-crossings cannot falsely fire ZUPT.
+        const WAITING_ZUPT_QUIET_HOLD_S: f64 = 0.5;
+        let acc_z_thresh = cfg.waiting_zupt_az_abs_thresh.max(0.15);
+        let waiting_quiet = waiting_like
+            && mean_acc_z.abs() < acc_z_thresh
+            && (!self.rolling_var.full() || self.debug_std_dev < 0.01);
+        if self.phase == LT_SLAM_ELEV_PHASE_IDLE && waiting_quiet {
+            self.waiting_quiet_hold_s += eval_dt.max(0.0);
+        } else {
+            self.waiting_quiet_hold_s = 0.0;
+        }
+
         let mut apply_waiting_zupt = false;
         if cfg.zupt_enable != 0
             && cfg.waiting_zupt_enable != 0
             && self.phase == LT_SLAM_ELEV_PHASE_IDLE
-            && waiting_like
+            && waiting_quiet
+            && self.waiting_quiet_hold_s >= WAITING_ZUPT_QUIET_HOLD_S
             && (frame.timestamp - self.last_waiting_zupt_time) >= cfg.waiting_zupt_period_s
         {
             apply_waiting_zupt = true;
