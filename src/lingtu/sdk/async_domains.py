@@ -986,36 +986,34 @@ class AsyncSystemClient:
             self._client.system.switch_profile, name, request_id=request_id, client_id=client_id,
         )
 
-    async def product_status(self) -> dict[str, Any]:
-        """Read the current ProductControl session and latest switch operation."""
-        return await asyncio.to_thread(
-            self._client.system.product_status,
-        )
+    async def mode_status(self) -> dict[str, Any]:
+        """Read the current persistent-stack runtime mode."""
+        return await asyncio.to_thread(self._client.system.mode_status)
 
-    async def switch_product(
-        self, product: str, *, expected_product_session_id: str,
-        map_name: str | None = None, initial_pose: dict[str, float] | None = None,
-        request_id: str | None = None,
+    async def switch_mode(
+        self,
+        mode: str,
+        *,
+        map_name: str | None = None,
+        initial_pose: dict[str, float] | list[float] | tuple[float, ...] | None = None,
+        teleop_avoid: bool | None = None,
+        reset_map: bool = False,
+        reason: str = "sdk_switch",
     ) -> dict[str, Any]:
-        """Submit one durable switch operation to ProductControl."""
+        """Switch active runtime mode online without restarting services."""
         return await asyncio.to_thread(
-            self._client.system.switch_product,
-            product,
-            expected_product_session_id=expected_product_session_id,
+            self._client.system.switch_mode,
+            mode,
             map_name=map_name,
             initial_pose=initial_pose,
-            request_id=request_id,
+            teleop_avoid=teleop_avoid,
+            reset_map=reset_map,
+            reason=reason,
         )
 
-    async def product_operation(self, request_id: str) -> dict[str, Any]:
-        """Read a retained switch result by its submitted request identity."""
-        return await asyncio.to_thread(
-            self._client.system.product_operation, request_id,
-        )
-
-    async def stop_product(self, expected_product_session_id: str, *, request_id: str | None = None) -> dict[str, Any]:
-        """Submit a durable stop for the selected Product session."""
-        return await asyncio.to_thread(self._client.system.stop_product, expected_product_session_id, request_id=request_id)
+    async def stop_mode(self, *, reason: str = "sdk_stop") -> dict[str, Any]:
+        """Stop active task and return to safe teleop_avoid standby."""
+        return await asyncio.to_thread(self._client.system.stop_mode, reason=reason)
 
 
 class AsyncLocalizationClient:

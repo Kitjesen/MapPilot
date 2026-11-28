@@ -6,7 +6,6 @@ import argparse
 import json
 import math
 import os
-import select
 import signal
 import subprocess
 import sys
@@ -19,7 +18,7 @@ from typing import Any
 
 from lingtu.run_plan import RunPlan
 from lingtu.sim.identity import ProcessIdentity, ProcessIdentityError
-from lingtu.sim.process import SimProcessManager
+from lingtu.sim.process import SIM_PYTHON_SITE_PACKAGES_ENV, SimProcessManager
 from lingtu.sim.rpc import (
     LocalRpcServer,
     SupervisorProtocolError,
@@ -51,17 +50,21 @@ class _SimulationRequestHandler:
     def handle(self, request: SupervisorRequest) -> SupervisorResponse:
         with self._lock:
             try:
-                plan = RunPlan.load(request.run_plan_path)
-                binding = (plan, request.run_plan_path, request.product_session_id)
-                if binding == self._binding:
+                if (
+                    self._binding is not None
+                    and (request.run_plan_path, request.product_session_id)
+                    == self._binding[1:]
+                ):
+                    plan = self._binding[0]
                     self._manager.assert_bound(plan)
                 else:
+                    plan = RunPlan.load(request.run_plan_path)
                     self._manager.bind(
                         plan,
                         run_plan_path=request.run_plan_path,
                         product_session_id=request.product_session_id,
                     )
-                    self._binding = binding
+                    self._binding = (plan, request.run_plan_path, request.product_session_id)
                     self._apply_report = None
                 if request.action == "status":
                     if self._apply_report is None:
@@ -346,6 +349,7 @@ def _spawn_daemon(
         if executable != base_executable:
             daemon_site = Path(sys.prefix) / "Lib" / "site-packages"
             if daemon_site.is_dir():
+                environment[SIM_PYTHON_SITE_PACKAGES_ENV] = str(daemon_site)
                 inherited_site = environment.get("PYTHONPATH")
                 environment["PYTHONPATH"] = (
                     f"{daemon_site}{os.pathsep}{inherited_site}"
@@ -404,7 +408,7 @@ def _terminate_exact_process(identity: ProcessIdentity) -> bool:
     if os.name == "nt":
         return _terminate_windows_process(identity.pid)
     if os.name == "posix":
-        return _terminate_posix_process(identity.pid)
+        return _terminate_posix_process(identity)
     return False
 
 
@@ -454,27 +458,22 @@ def _terminate_windows_process(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
-def _terminate_posix_process(pid: int) -> bool:
-    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-        return False
-    try:
-        descriptor = os.pidfd_open(pid, 0)
-    except OSError:
-        return False
-    try:
-        term_signal = int(signal.SIGTERM)
-        kill_signal = int(getattr(signal, "SIGKILL", 9))
-        signal.pidfd_send_signal(descriptor, term_signal, None, 0)
-        readable, _writable, _errors = select.select([descriptor], [], [], 1.0)
-        if readable:
+def _terminate_posix_process(identity: ProcessIdentity) -> bool:
+    for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        if not identity.matches():
             return True
-        signal.pidfd_send_signal(descriptor, kill_signal, None, 0)
-        readable, _writable, _errors = select.select([descriptor], [], [], 1.0)
-        return bool(readable)
-    except OSError:
-        return False
-    finally:
-        os.close(descriptor)
+        try:
+            os.kill(identity.pid, int(sig))
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if not identity.matches():
+                return True
+            time.sleep(0.02)
+    return not identity.matches()
 
 
 def _clean_supervisor_files(session_root: Path) -> None:

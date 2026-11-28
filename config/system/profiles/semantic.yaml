@@ -1,0 +1,26 @@
+schema_version: lingtu.runtime_graph.profile.v1
+name: semantic
+extends: camera
+summary: Persistent core stack with camera, semantic perception, visual tracking, and LLM planning skills.
+default_mode: teleop_avoid
+gateway_port: 5050
+topics_add:
+  - /nav/semantic/views/request
+  - /nav/semantic/views/result
+  - /nav/inspection/task/request
+  - /nav/inspection/task/ack
+  - /nav/inspection/status
+  - /nav/inspection/task/event
+  - /nav/inspection/evidence/request
+  - /nav/inspection/evidence/result
+capabilities_add:
+  - inspection_evidence_capture_and_result_ack
+host:
+  # Visual tracking (VisualServoModule) is enabled as part of the semantic stack.
+  capabilities_add:
+    - semantic
+    - semantic_planning
+    - inspection_evidence
+  detector: yolo_world
+  llm: kimi
+  default_classes: person . bottle . cup

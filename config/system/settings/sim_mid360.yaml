@@ -1,0 +1,22 @@
+# Installation calibration and explicit overrides for the shared SLAM settings.
+defaults: slam.yaml
+acc_scale: 9.80665
+time_diff_lidar_to_imu: 0.0
+max_lidar_buffer: 3
+track_against_map_max_translation_m: 3.0
+odom_prior_enabled: true
+odom_prior_bypass_ltlio: true
+imu_init_num: 200
+max_update_translation_m: 0.35
+max_update_rotation_rad: 0.35
+max_update_velocity_delta_mps: 0.35
+r_il: [0.7071067812, 0.0, 0.7071067812, 0.0, -1.0, 0.0, 0.7071067812, 0.0, -0.7071067812]
+t_il: [0.402876074867229, 0.0, 0.0582019450665819]
+navigation_body_from_imu_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+navigation_body_from_imu_translation: [0.0, 0.0, 0.0]
+imu_static_acc_thresh: 0.22
+imu_static_gyro_thresh: 0.022
+zupt_min_static_frames: 6
+zupt_sigma_v: 0.015
+relocalization_min_evaluated_points: 30
+track_against_map_max_yaw_deg: 15.0

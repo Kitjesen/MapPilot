@@ -48,18 +48,13 @@ class NativeInspectionTaskClient:
             library=library,
         )
         self._owns_session = True
-        try:
-            self._session.ensure_inspection_task_abi()
-        except Exception:
-            self._session.close()
-            raise
 
     @classmethod
     def _from_session(cls, session: NativeCommandSession) -> NativeInspectionTaskClient:
         instance = cls.__new__(cls)
         instance._session = session
         instance._owns_session = False
-        session.ensure_inspection_task_abi()
+        session.require_open()
         return instance
 
     def start(

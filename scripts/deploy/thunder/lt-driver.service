@@ -12,12 +12,14 @@ WatchdogSignal=SIGTERM
 KillMode=control-group
 User=lingtu
 Group=lingtu
+# Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
+LimitMEMLOCK=256M
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_DDS_DOMAIN_ID=0
 Environment=LINGTU_DRIVER_RPC_TIMEOUT_MS=100
 Environment=LINGTU_DRIVER_STATUS_FILE=/dev/shm/lingtu/driver_status.json
-EnvironmentFile=/run/lingtu/session.env
-ExecStartPre=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh driver
+EnvironmentFile=-/etc/lingtu/stack.env
+EnvironmentFile=-/run/lingtu/session.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_status_file_watchdog.sh --status-file ${LINGTU_DRIVER_STATUS_FILE} --startup-timeout-s 30 --poll-interval-s 0.5 -- /bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_driver.sh
 Restart=on-failure
 RestartSec=2

@@ -88,10 +88,11 @@ class NativeSlamRelocalizationService:
             return False
         return True
 
-    def trigger_global_relocalize(
+    def _invoke(
         self,
-        *,
-        timeout_s: float = 45.0,
+        subcommand: str,
+        *extra_args: str,
+        timeout_s: float,
     ) -> RelocalizationResult:
         try:
             binary = _control_binary()
@@ -104,7 +105,8 @@ class NativeSlamRelocalizationService:
         return _run_control(
             [
                 binary,
-                "global-relocalize",
+                subcommand,
+                *extra_args,
                 "--domain-id",
                 domain_id,
                 "--timeout-s",
@@ -113,30 +115,19 @@ class NativeSlamRelocalizationService:
             timeout_s=timeout_s,
         )
 
+    def trigger_global_relocalize(
+        self,
+        *,
+        timeout_s: float = 45.0,
+    ) -> RelocalizationResult:
+        return self._invoke("global-relocalize", timeout_s=timeout_s)
+
     def query_global_relocalize_status(
         self,
         *,
         timeout_s: float = 5.0,
     ) -> RelocalizationResult:
-        try:
-            binary = _control_binary()
-        except Exception as exc:
-            return RelocalizationResult(
-                success=False,
-                message=f"native SLAM relocalization unavailable: {exc}",
-            )
-        domain_id = os.environ.get("LINGTU_DDS_DOMAIN_ID", "0").strip() or "0"
-        return _run_control(
-            [
-                binary,
-                "status",
-                "--domain-id",
-                domain_id,
-                "--timeout-s",
-                f"{float(timeout_s):g}",
-            ],
-            timeout_s=timeout_s,
-        )
+        return self._invoke("status", timeout_s=timeout_s)
 
     def relocalize_saved_map(
         self,
@@ -148,17 +139,9 @@ class NativeSlamRelocalizationService:
         z: float = 0.0,
         timeout_s: float = 30.0,
     ) -> RelocalizationResult:
-        try:
-            binary = _control_binary()
-        except Exception as exc:
-            return RelocalizationResult(
-                success=False,
-                message=f"native SLAM relocalization unavailable: {exc}",
-            )
-
-        domain_id = os.environ.get("LINGTU_DDS_DOMAIN_ID", "0").strip() or "0"
-        argv = [
-            binary,
+        # ProductControl already loaded map_id into slamd; the native command
+        # intentionally has no second map-selection argument.
+        return self._invoke(
             "relocalize",
             "--x",
             f"{float(x):g}",
@@ -168,37 +151,12 @@ class NativeSlamRelocalizationService:
             f"{float(z):g}",
             "--yaw",
             f"{float(yaw):g}",
-            "--domain-id",
-            domain_id,
-            "--timeout-s",
-            f"{float(timeout_s):g}",
-        ]
-        # ProductControl already loaded map_id into slamd; the native command
-        # intentionally has no second map-selection argument.
-        return _run_control(argv, timeout_s=timeout_s)
+            timeout_s=timeout_s,
+        )
 
     def track_against_map(
         self,
         *,
         timeout_s: float = 10.0,
     ) -> RelocalizationResult:
-        try:
-            binary = _control_binary()
-        except Exception as exc:
-            return RelocalizationResult(
-                success=False,
-                message=f"native SLAM relocalization unavailable: {exc}",
-            )
-
-        domain_id = os.environ.get("LINGTU_DDS_DOMAIN_ID", "0").strip() or "0"
-        return _run_control(
-            [
-                binary,
-                "track-against-map",
-                "--domain-id",
-                domain_id,
-                "--timeout-s",
-                f"{float(timeout_s):g}",
-            ],
-            timeout_s=timeout_s,
-        )
+        return self._invoke("track-against-map", timeout_s=timeout_s)

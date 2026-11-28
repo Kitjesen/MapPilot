@@ -1461,3 +1461,146 @@ def test_perception_timeout_preserves_a_locked_identity_for_reacquisition():
         assert mod.get_servo_status()["state"] == "reacquiring"
     finally:
         mod.stop()
+
+
+# Mapless live odometry (empty map_id, valid map-frame pose) publishes follow goals
+# and still cancels cleanly on a subsequent context switch to a saved map.
+def test_mapless_follow_publishes_goals():
+    mod = VisualServoModule()
+    mod.setup()
+    goals = []
+    cancels = []
+    mod.goal_pose._add_callback(goals.append)
+    mod.goal_cancel._add_callback(cancels.append)
+    mod._on_servo_target("follow_id:person-1")
+
+    now = time.time()
+    mod._on_observation(SemanticObservation(
+        sequence=1,
+        source_ts=now,
+        completed_ts=now,
+        source_generation=1,
+        map_id="",
+        content_epoch=0,
+        status="positive",
+        robot_pose=PoseStamped(
+            pose=Pose(position=Vector3(0.0, 0.0, 0.2)),
+            ts=now,
+            frame_id="map",
+        ),
+        detections=(
+            Detection3D(
+                id="person-1",
+                label="person",
+                confidence=0.95,
+                position=Vector3(4.0, 0.0, 1.2),
+                bbox_2d=[10.0, 10.0, 30.0, 50.0],
+                ts=now,
+            ),
+        ),
+    ))
+
+    assert mod._motion_observation_ready is True
+    assert len(goals) == 1
+    assert _goal(goals[0]).x == pytest.approx(2.5)
+    assert _goal(goals[0]).frame_id == "map"
+
+    # Switching from mapless ("") to a loaded static map ("office") still cancels cleanly.
+    mod._on_observation(SemanticObservation(
+        sequence=2,
+        source_ts=now + 0.2,
+        completed_ts=now + 0.2,
+        source_generation=1,
+        map_id="office",
+        content_epoch=1,
+        status="negative",
+        robot_pose=PoseStamped(
+            pose=Pose(position=Vector3(0.0, 0.0, 0.2)),
+            ts=now + 0.2,
+            frame_id="map",
+        ),
+        detections=(),
+    ))
+    assert cancels, "mapless -> saved-map context switch must cancel active follow goal"
+
+
+# After the stale forward goal is cancelled on target disappearance, VisualServoModule
+# rotates in place toward the person's last exit side in bounded steps and stops on reacquire or exhaustion.
+def test_lost_target_inplace_search(monkeypatch):
+    mono = [100.0]
+    monkeypatch.setattr("decision.modules.visual_servo.time.monotonic", lambda: mono[0])
+
+    mod = VisualServoModule(
+        lost_timeout=5.0,
+        lost_search_enabled=True,
+        lost_search_timeout_s=8.0,
+        lost_search_step_deg=45.0,
+        lost_search_max_angle_deg=90.0,
+    )
+    mod.setup()
+    goals = []
+    cancels = []
+    mod.goal_pose._add_callback(goals.append)
+    mod.goal_cancel._add_callback(cancels.append)
+    mod._on_servo_target("follow_id:person-1")
+
+    _deliver_pose(mod, PoseStamped(
+        pose=Pose(position=Vector3(0.0, 0.0, 0.2), orientation=Quaternion.from_yaw(0.0)),
+        ts=1.0,
+        frame_id="map",
+    ))
+    # Track target moving left (+Y) so exit_sign resolves to +1 (CCW / left).
+    _deliver_detections(mod, [Detection3D(
+        id="person-1", label="person", confidence=0.95,
+        position=Vector3(3.0, 0.1, 1.2), bbox_2d=[2.0, 10.0, 14.0, 40.0], ts=1.0,
+    )])
+    mono[0] += 0.5
+    _deliver_detections(mod, [Detection3D(
+        id="person-1", label="person", confidence=0.95,
+        position=Vector3(3.0, 1.0, 1.2), bbox_2d=[0.0, 10.0, 10.0, 40.0], ts=1.5,
+    )])
+    assert len(goals) == 2
+    chase_task_id = mod._navigation_task_id
+    chase_req_id = mod._goal_requests[chase_task_id]
+
+    # Target disappears past 0.5s grace -> first cancels forward chase goal, no blind forward goal.
+    mod._person_tracker._person.last_seen -= 1.0
+    mono[0] += 0.6
+    _deliver_detections(mod, [])
+    assert _cancel_reasons(cancels) == ["visual_servo_target_lost"]
+    assert len(goals) == 2
+
+    # Native endpoint confirms CANCELLED on the chase goal -> next frame starts bounded in-place search.
+    _deliver_native_goal_status(
+        mod,
+        NavigationGoalState.CANCELLED,
+        task_id=chase_task_id,
+        request_id=chase_req_id,
+        reason="visual_servo_target_lost",
+        sequence=1,
+    )
+    # Mark earlier chase task terminal cleanly and deliver empty observation.
+    for tid in list(mod._navigation_tasks):
+        _deliver_native_goal_status(
+            mod,
+            NavigationGoalState.CANCELLED,
+            task_id=tid,
+            request_id=mod._goal_requests[tid],
+            reason="superseded",
+            sequence=2,
+        )
+    mono[0] += 0.5
+    _deliver_detections(mod, [])
+    assert len(goals) == 3
+    search_goal = _goal(goals[-1])
+    assert search_goal.x == pytest.approx(0.0)
+    assert search_goal.y == pytest.approx(0.0)
+    assert search_goal.yaw > 0.0, "search must rotate left (+yaw) toward exit side"
+    assert mod.get_servo_status()["state"] == "searching"
+    assert mod.get_servo_status()["search_active"] is True
+
+    # Exhausting search timeout stops searching cleanly without spinning forever.
+    mono[0] += 9.0
+    _deliver_detections(mod, [])
+    assert mod.get_servo_status()["search_active"] is False
+    assert "visual_servo_search_exhausted" in _cancel_reasons(cancels)

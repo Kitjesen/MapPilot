@@ -7,7 +7,7 @@ from typing import Any
 
 from message.topics import dds_topic_name, topic_spec
 
-from .loader import REPO_ROOT, load_route_contract
+from .loader import load_route_contract
 from .model import RouteBackend, RouteContract, TopicContract
 
 _PORT_BINDING_DIRECTIONS = frozenset({"in", "out"})
@@ -76,20 +76,8 @@ def validate_route_contract(contract: RouteContract | None = None, *, route: str
     return issues
 
 
-def assert_route_contract_valid(contract: RouteContract | None = None, *, route: str = "robot") -> RouteContract:
-    """Return *contract* if valid, otherwise raise ValueError."""
-
-    contract = contract or load_route_contract(route)
-    issues = validate_route_contract(contract)
-    if issues:
-        joined = "; ".join(f"{issue.code}: {issue.message}" for issue in issues)
-        raise ValueError(f"Route validation failed: {joined}")
-    return contract
-
-
 def _validate_protocol_bindings(contract: RouteContract) -> list[RouteIssue]:
     issues: list[RouteIssue] = []
-    cpp_topics = _read_cpp_topic_header()
     for topic in sorted(contract.topics):
         backend = contract.route_for(topic)
         if backend == RouteBackend.DDS.value:
@@ -102,9 +90,7 @@ def _validate_protocol_bindings(contract: RouteContract) -> list[RouteIssue]:
                         topic,
                     )
                 )
-            issues.extend(_validate_dds_binding(contract, topic, cpp_topics))
-        elif backend == RouteBackend.LCM.value:
-            issues.extend(_validate_lcm_binding(contract, topic))
+            issues.extend(_validate_dds_binding(contract, topic))
     return issues
 
 
@@ -135,7 +121,7 @@ def _validate_port_bindings(topic: str, bindings: Any) -> list[RouteIssue]:
     return issues
 
 
-def _validate_dds_binding(contract: RouteContract, topic: str, cpp_topics: str) -> list[RouteIssue]:
+def _validate_dds_binding(contract: RouteContract, topic: str) -> list[RouteIssue]:
     issues: list[RouteIssue] = []
     spec = topic_spec(topic)
     if spec is None:
@@ -154,47 +140,7 @@ def _validate_dds_binding(contract: RouteContract, topic: str, cpp_topics: str) 
         )
     if not expected_channel.startswith("rt/"):
         issues.append(_issue("dds_channel_invalid", f"{topic} DDS channel must start with rt/", topic))
-
-    expected_literal = f'"{topic}", "{expected_channel}"'
-    if expected_literal not in cpp_topics:
-        issues.append(
-            _issue(
-                "dds_cpp_topic_missing",
-                f"C++ DDS topic registry is missing {topic} -> {expected_channel}",
-                topic,
-            )
-        )
-    if spec.idl_type not in cpp_topics:
-        issues.append(
-            _issue(
-                "dds_cpp_idl_type_missing",
-                f"C++ DDS topic registry is missing IDL type {spec.idl_type}",
-                topic,
-            )
-        )
     return issues
-
-
-def _validate_lcm_binding(contract: RouteContract, topic: str) -> list[RouteIssue]:
-    binding = contract.route.binding_for(RouteBackend.LCM.value, topic)
-    missing = [field for field in ("channel", "type") if not str(binding.get(field) or "").strip()]
-    if not missing:
-        return []
-    return [
-        _issue(
-            "lcm_binding_missing",
-            f"LCM-routed topic {topic} missing binding fields: {', '.join(missing)}",
-            topic,
-        )
-    ]
-
-
-def _read_cpp_topic_header() -> str:
-    path = REPO_ROOT / "src" / "message" / "generated" / "topics.hpp"
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
 
 
 def _valid_topic_name(topic: str) -> bool:

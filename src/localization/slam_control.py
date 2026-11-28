@@ -36,7 +36,7 @@ def slam_control_binary() -> str:
     if resolved:
         return resolved
     raise FileNotFoundError(
-        "native SLAM control binary not found; build src/localization/slam/cpp "
+        "native SLAM control binary not found; build lingtu_slam_rt (scripts/build/build_slam_core.sh) "
         "with LINGTU_SLAM_BUILD_DDS_RUNTIME=ON or set LINGTU_SLAM_CONTROL"
     )
 

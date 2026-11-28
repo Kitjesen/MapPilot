@@ -281,14 +281,6 @@ class Buffer:
                 latest_times.append(float(edge["latest_ts"]))
         return min(latest_times) if latest_times else 0.0
 
-    lookupTransform = lookup_transform
-    canTransform = can_transform
-    lookupTransformFull = lookup_transform_full
-    waitForTransform = wait_for_transform
-    allFramesAsYAML = all_frames_as_yaml
-    allFramesAsString = all_frames_as_string
-    getLatestCommonTime = get_latest_common_time
-
 
 class TransformBroadcaster:
     def __init__(self, bus: TfBus = default_bus) -> None:

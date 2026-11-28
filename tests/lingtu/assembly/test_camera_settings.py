@@ -4,9 +4,9 @@ import pytest
 import yaml
 
 from lingtu.assembly.config.camera import camera_environment
+from lingtu.real.service_catalog import service_metadata
 from lingtu.real.systemd import _ServiceInspector
 from runtime.config import CameraConfig
-from runtime.service_catalogs.real import service_metadata
 
 
 @pytest.fixture

@@ -13,7 +13,7 @@ supported_products:
   - inspection
   - explore
 host_config:
-  gateway_port: 5053
+  gateway_port: 5050
   _endpoint_transport: dds
   _endpoint_contract: field_dds_v1
   enable_robot_driver: false
@@ -196,7 +196,7 @@ endpoints:
       request: /maps/activation/request
       ack: /maps/activation/ack
       client_completion: matching_business_ack_required
-      operations: [stage, restore, verify]
+      operations: [stage, restore, verify, clear]
       request_identity_fields: [target, previous]
       stale_rollback_policy: reject_unless_active_exactly_matches_target
     source_topics:

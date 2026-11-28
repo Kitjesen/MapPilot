@@ -103,8 +103,9 @@ def test_load_plan_requires_real_systemd_host(
         with pytest.raises(RuntimeError, match=match):
             host_process._load_plan({"LINGTU_RUN_PLAN": str(path)})
 
-    with pytest.raises(RuntimeError, match="LINGTU_RUN_PLAN"):
+    with pytest.raises(ValueError, match="Robot is required"):
         host_process._load_plan({})
+    assert host_process._load_plan({"LINGTU_ROBOT": "unitree/go2", "LINGTU_PROFILE": "standard"}).env == "real"
 
 
 def test_run_builds_starts_runs_gateway_and_stops(

@@ -1,0 +1,9 @@
+schema_version: lingtu.runtime_graph.mode.v1
+name: teleop
+summary: Direct manual teleoperation without local obstacle avoidance.
+session_mode: idle
+slam_mode: odometry
+control_mode: teleop
+teleop_local_planner: false
+requires_map: false
+map_save_allowed: false

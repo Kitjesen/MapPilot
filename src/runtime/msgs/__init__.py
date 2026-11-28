@@ -39,7 +39,7 @@ from .nav import (
     VisualGoalCancel,
     VisualGoalRequest,
 )
-from .protocol import LingtuMsg, is_lingtu_msg, resolve_msg_type
+from .protocol import LingtuMsg
 from .semantic import (
     Detection3D,
     GoalResult,
@@ -102,6 +102,4 @@ __all__ = [
     "Vector3",
     "VisualGoalCancel",
     "VisualGoalRequest",
-    "is_lingtu_msg",
-    "resolve_msg_type",
 ]

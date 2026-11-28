@@ -179,10 +179,10 @@ class TAREExplorerModule(ExploreModule, layer=5):
         self.navigation_status.subscribe(self._on_navigation_status)
         if self._transport_mode == "in_process":
             return
-        if self._try_cyclonedds():
+        if self._try_native_transport():
             return
         logger.warning(
-            "TAREExplorerModule: cyclonedds unavailable or failed to initialize; no waypoints will be produced."
+            "TAREExplorerModule: native Zenoh transport unavailable or failed to initialize; no waypoints will be produced."
         )
 
     def start(self) -> None:
@@ -224,29 +224,29 @@ class TAREExplorerModule(ExploreModule, layer=5):
             self._dds_transport = None
         super().stop()
 
-    # ── DDS transports ──────────────────────────────────────────────────
+    # ── Native Zenoh transport ──────────────────────────────────────────
 
-    def _try_cyclonedds(self) -> bool:
-        """Preferred path: delegate DDS to the native C++ TareDdsTransport."""
+    def _try_native_transport(self) -> bool:
+        """Preferred path: delegate transport to the native C++ TareDdsTransport (Zenoh)."""
         try:
             import lingtu_explore_kernel as kernel
 
             if not getattr(kernel, "HAS_DDS", False):
-                logger.debug("TARE: lingtu_explore_kernel compiled without DDS support")
+                logger.debug("TARE: lingtu_explore_kernel compiled without native Zenoh transport support")
                 return False
 
             domain_id = self._ros_domain_id()
             transport = kernel.TareDdsTransport(domain_id)
             self._dds_transport = transport
-            logger.info("TAREExplorerModule: using native C++ DDS domain_id=%s", domain_id)
+            logger.info("TAREExplorerModule: using native Zenoh transport domain_id=%s", domain_id)
             return True
         except ImportError:
             return False
         except RuntimeError as exc:
-            logger.warning("TAREExplorerModule: C++ DDS init failed: %s", exc)
+            logger.warning("TAREExplorerModule: native Zenoh transport init failed: %s", exc)
             return False
         except Exception as exc:
-            logger.warning("TAREExplorerModule: DDS transport init failed: %s", exc)
+            logger.warning("TAREExplorerModule: native transport init failed: %s", exc)
             return False
 
     @staticmethod

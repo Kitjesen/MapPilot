@@ -79,6 +79,7 @@ include = [
     "localization*",
     "maps*",
     "message*",
+    "transport*",
 ]
 
 [tool.setuptools.package-data]
@@ -91,7 +92,7 @@ target-version = "py310"
 line-length = 120
 src = ["src"]
 cache-dir = "build/ruff-cache"
-exclude = ["**/legacy/*", "src/gateway/rpc/generated"]
+exclude = ["**/legacy/*", "**/target/*", ".claude/*", "build/*", "src/gateway/rpc/generated"]
 
 [tool.ruff.lint]
 select = [
@@ -176,8 +177,11 @@ norecursedirs = [
     ".venv",
     "venv",
     ".omc",
+    ".claude",
+    "node_modules",
     "artifacts",
     "build",
+    "target",
 ]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]

@@ -37,17 +37,19 @@ def services(
             inspection_task_topics <= required_topic_set
             and "inspection_evidence_capture_and_result_ack" in required_capability_set
         )
+        require_map_scene = bool(
+            config.get(
+                "require_map_scene",
+                TOPICS.maps_state in required_topic_set
+                or TOPICS.maps_scene in required_topic_set,
+            )
+        )
         bp.add(
             HostBus,
             alias="host.bus",
             env=env,
-            require_map_scene=bool(
-                config.get(
-                    "require_map_scene",
-                    TOPICS.maps_state in required_topic_set
-                    or TOPICS.maps_scene in required_topic_set,
-                )
-            ),
+            require_map_scene=require_map_scene,
+            enable_map_scene=bool(config.get("enable_map_scene", require_map_scene)),
             require_inspection_task_events=(
                 TOPICS.inspection_task_event in required_topic_set
             ),

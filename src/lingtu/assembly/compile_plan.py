@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from collections.abc import Mapping
@@ -23,6 +24,7 @@ from lingtu.assembly.config.native_navigation import (
 from lingtu.assembly.config.native_parameters import PARAMETER_SPECS, resolve_parameters
 from lingtu.assembly.config.product import (
     EnvSpec,
+    resolve_env_spec,
     resolve_product_host_runtime,
 )
 from lingtu.assembly.config.simulation import compile_simulation_snapshot
@@ -34,14 +36,124 @@ from lingtu.assembly.graph import (
     resolve_stop_before_start,
     valid_process_name,
 )
-from lingtu.assembly.graph.loader import RuntimeGraph, product_requirements
+from lingtu.assembly.graph.loader import (
+    PRODUCT_HOST_CAPABILITIES,
+    RuntimeGraph,
+    product_requirements,
+    resolve_product_variant_spec,
+)
+from lingtu.assembly.graph.settings import load_settings
 from lingtu.assembly.host.build import host_builder
+from lingtu.assembly.profiles import load_mode, load_profile
 from lingtu.products import ProductLifecycle, product_name
 from lingtu.run_plan import RunPlan
 from runtime.host import HostBuilder
 
-_SIM_TRUTH_SLAM_CONFIG = "src/localization/ltlio/config/sim_mid360.yaml"
-_SIM_LTLIO_SLAM_CONFIG = "src/localization/ltlio/config/sim_mid360_slam.yaml"
+_SIM_TRUTH_SLAM_CONFIG = "config/system/settings/sim_mid360.yaml"
+_SIM_LTLIO_SLAM_CONFIG = "config/system/settings/sim_mid360_slam.yaml"
+
+
+def compile_profile_run_plan(
+    profile: str,
+    env: str,
+    *,
+    robot: str | None = None,
+    env_config: Mapping[str, Any] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    parameter_overrides: Mapping[str, Any] | None = None,
+    graph: RuntimeGraph | None = None,
+) -> RunPlan:
+    """Compile the persistent startup stack for one hardware Profile in default mode."""
+
+    graph = graph or load_runtime_graph()
+    env_name = _env_name(env)
+    profile_spec = load_profile(profile)
+    mode_spec = load_mode(profile_spec.default_mode)
+    env_spec = resolve_env_spec(env_name, robot=robot, env_config=env_config, graph=graph)
+    provided_roles = set(env_spec.implementation.get("provided_roles") or ())
+
+    # Start from the nav Product variant so all hardware/camera/semantic/global/local
+    # settings stay in one place, then overlay the Profile processes and default mode.
+    spec = copy.deepcopy(
+        resolve_product_variant_spec(
+            "nav",
+            graph.products["nav"],
+            product_variant=profile_spec.name,
+        )
+    )
+    explore_settings: dict[str, Any] = {"includes": ["explore"]}
+    load_settings(explore_settings, graph.root / "settings")
+    spec["explore"] = explore_settings["explore"]
+
+    processes = [role for role in profile_spec.processes if role in provided_roles]
+    optional = [role for role in profile_spec.optional_processes if role in processes]
+    spec["name"] = mode_spec.name
+    spec["product_variant"] = profile_spec.name
+    spec["session_mode"] = mode_spec.session_mode
+    spec["native_control_mode"] = mode_spec.nav_control_mode
+    spec["slam_mode"] = mode_spec.slam_mode
+    spec["requires_map"] = mode_spec.requires_map
+    spec["switch_policy"] = "online"
+    spec["online_hot_switch_supported"] = True
+    spec["processes"] = processes
+    if optional:
+        spec["optional_processes"] = optional
+    else:
+        spec.pop("optional_processes", None)
+
+    topics = list(dict.fromkeys([*(spec.get("topics") or ()), *profile_spec.topics, "/nav/traversability"]))
+    spec["topics"] = topics
+    spec["capabilities"] = list(
+        dict.fromkeys(
+            [
+                *(spec.get("capabilities") or ()),
+                *(cap for cap in profile_spec.capabilities if cap not in PRODUCT_HOST_CAPABILITIES),
+            ]
+        )
+    )
+    host_cfg = dict(spec.get("host") or {})
+    host_caps = list(
+        dict.fromkeys(
+            [
+                *(cap for cap in profile_spec.capabilities if cap in PRODUCT_HOST_CAPABILITIES),
+                "exploration_adapter",
+            ]
+        )
+    )
+    host_cfg["capabilities"] = host_caps
+    if env_name == "real" and "semantic" in host_caps and env_spec.robot_config is not None:
+        robot_detector = str(env_spec.robot_config.perception.detector.backend or "").strip()
+        if robot_detector:
+            host_cfg["detector"] = robot_detector
+    spec["host"] = host_cfg
+
+    native_nav = dict(spec.get("native_nav") or {})
+    teleop_cfg = dict(native_nav.get("teleop") or {})
+    teleop_cfg["planner"] = bool(mode_spec.teleop_local_planner)
+    teleop_cfg.setdefault("takeover", True)
+    native_nav["teleop"] = teleop_cfg
+    spec["native_nav"] = native_nav
+
+    # Persistent stack boots in teleop_avoid (odometry), where mapd.live is False until
+    # the operator switches to map/nav/explore. Keep MapScene streaming enabled without
+    # blocking startup readiness on an active map.
+    merged_overrides = {
+        "require_map_scene": False,
+        "enable_map_scene": True,
+        **dict(overrides or {}),
+    }
+
+    return compile_run_plan(
+        mode_spec.name,
+        env_name,
+        robot=robot,
+        product_variant=profile_spec.name,
+        env_config=env_config,
+        overrides=merged_overrides,
+        parameter_overrides=parameter_overrides,
+        graph=graph,
+        _product_spec_override=spec,
+    )
 
 
 def compile_run_plan(
@@ -55,6 +167,7 @@ def compile_run_plan(
     overrides: Mapping[str, Any] | None = None,
     parameter_overrides: Mapping[str, Any] | None = None,
     graph: RuntimeGraph | None = None,
+    _product_spec_override: Mapping[str, Any] | None = None,
 ) -> RunPlan:
     """Compile one Product without starting Modules or native processes."""
 
@@ -73,6 +186,7 @@ def compile_run_plan(
         env_config=env_config,
         overrides=overrides,
         graph=graph,
+        product_spec_override=_product_spec_override,
     )
     resolved_config = dict(resolved.config)
     product_spec = resolved.product_spec
@@ -250,11 +364,18 @@ def compile_run_plan(
         for axis in ("scan_follower.max_vx_mps", "scan_follower.max_vy_mps"):
             if axis in product_parameters:
                 product_parameters[axis] = min(float(product_parameters[axis]), path_speed)
-        forward_limit = compiled_native_nav.parameters[
-            "teleop_max_speed_mps"
-            if compiled_native_nav.native_nav["control_mode"] == "teleop_avoid"
-            else "path_follower_max_speed_mps"
-        ]
+        if product_spec.get("switch_policy") == "online":
+            # Online-switching stacks boot in teleop_avoid; keep autonomous speed budget available.
+            forward_limit = max(
+                compiled_native_nav.parameters["teleop_max_speed_mps"],
+                compiled_native_nav.parameters["path_follower_max_speed_mps"],
+            )
+        else:
+            forward_limit = compiled_native_nav.parameters[
+                "teleop_max_speed_mps"
+                if compiled_native_nav.native_nav["control_mode"] == "teleop_avoid"
+                else "path_follower_max_speed_mps"
+            ]
         env_parameters = {
             "scan_planner.max_velocity_mps": planner_speed,
             "scan_planner.max_acceleration_mps2": compiled_native_nav.parameters["path_follower_max_accel_mps2"],
@@ -559,7 +680,7 @@ def _process_environment(
         environment["LINGTU_MAPD_EXTENDED_LAYERS"] = "1" if product == "map" else "0"
     if "traversability" in roles:
         environment["LINGTU_EXPLORE_ROUTE"] = (
-            "live" if lifecycle["slam_mode"] == "mapping" else "map"
+            "live" if lifecycle["slam_mode"] in {"mapping", "odometry"} else "map"
         )
     if "maps" in roles:
         environment.update(mapd_environment(settings["maps"], native_environment))
@@ -646,6 +767,10 @@ def _process_environment(
         environment.pop("LINGTU_PRODUCT", None)
         if "slam" in roles:
             environment["LINGTU_SLAM_MODE"] = str(lifecycle["slam_mode"])
+    # Prevent OpenMP/BLAS thread oversubscription across concurrent native daemons.
+    environment.setdefault("OMP_NUM_THREADS", "1")
+    environment.setdefault("OPENBLAS_NUM_THREADS", "1")
+    environment.setdefault("MKL_NUM_THREADS", "1")
     return environment
 
 

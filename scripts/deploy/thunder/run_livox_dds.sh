@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the native Livox SDK2 -> CycloneDDS publisher.
+# Start the native Livox SDK2 -> Zenoh publisher.
 #
 # The important bit is that this script generates a field config before SDK2
 # starts. Never point production at the vendor sample JSON: the host IP is
@@ -7,8 +7,13 @@
 
 set -euo pipefail
 
-source /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh lidar
 source /opt/lingtu/config/thunder-runtime-env.sh
+if [ -r /run/lingtu/session.env ]; then
+    set -a
+    # shellcheck disable=SC1091
+    source /run/lingtu/session.env
+    set +a
+fi
 
 : "${LINGTU_REPO:=/opt/lingtu/current}"
 : "${LINGTU_LIVOX_BIN:=${LINGTU_REPO}/bin/livox_sdk2_stream}"
@@ -22,11 +27,6 @@ source /opt/lingtu/config/thunder-runtime-env.sh
 : "${LINGTU_LIVOX_SCAN_HZ:?required from the Product session}"
 : "${LINGTU_LIVOX_IMU_HZ:?required from the Product session}"
 : "${LINGTU_DDS_DOMAIN_ID:=0}"
-: "${LINGTU_CYCLONEDDS_PREFIX:=}"
-
-if [ -n "${LINGTU_CYCLONEDDS_PREFIX}" ] && [ -d "${LINGTU_CYCLONEDDS_PREFIX}/lib" ]; then
-    export LD_LIBRARY_PATH="${LINGTU_CYCLONEDDS_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-fi
 
 if [ ! -x "${LINGTU_LIVOX_BIN}" ]; then
     echo "ERROR: native Livox DDS publisher is missing or not executable: ${LINGTU_LIVOX_BIN}" >&2

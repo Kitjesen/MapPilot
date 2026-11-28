@@ -28,6 +28,13 @@ from runtime.msgs import (
 from runtime.registry import register
 
 
+def _require_client(getter: Callable[..., Any], label: str) -> Any:
+    client = getter(required=True)
+    if client is None:
+        raise RuntimeError(f"native {label} boundary is unavailable")
+    return client
+
+
 @register("nav_commands", "native", description="Typed native navigation command boundary")
 class Commands(Module, layer=3):
     """Own the process-wide C++ DDS command client.
@@ -41,23 +48,15 @@ class Commands(Module, layer=3):
 
     def __init__(self, **config: Any) -> None:
         super().__init__(**config)
-        self._require_inspection_task_commands = bool(
-            config.get("require_inspection_task_commands", False)
-        )
         self._session: NativeCommandSession | None = None
-        self._navigation_abi_ready = False
-        self._operator_motion_abi_ready = False
-        self._inspection_task_abi_ready = False
         self._failure = ""
 
     def setup(self) -> None:
-        """Validate both map-product command ABIs on the shared session."""
+        """Bind the shared native command session."""
 
         self._failure = ""
         self._session = None
-        self._navigation_abi_ready = False
-        self._operator_motion_abi_ready = False
-        self._inspection_task_abi_ready = False
+
         try:
             session = get_native_command_session(required=True)
         except Exception as exc:
@@ -72,25 +71,6 @@ class Commands(Module, layer=3):
         except Exception as exc:
             self._failure = f"native_command_handle_unavailable:{exc}"
             raise RuntimeError(self._failure) from exc
-        try:
-            session.ensure_navigation_abi()
-            self._navigation_abi_ready = True
-        except Exception as exc:
-            self._failure = f"native_navigation_abi_unavailable:{exc}"
-            raise RuntimeError(self._failure) from exc
-        try:
-            session.ensure_operator_motion_abi()
-            self._operator_motion_abi_ready = True
-        except Exception as exc:
-            self._failure = f"native_operator_motion_abi_unavailable:{exc}"
-            raise RuntimeError(self._failure) from exc
-        if self._require_inspection_task_commands:
-            try:
-                session.ensure_inspection_task_abi()
-                self._inspection_task_abi_ready = True
-            except Exception as exc:
-                self._failure = f"native_inspection_task_abi_unavailable:{exc}"
-                raise RuntimeError(self._failure) from exc
 
     def startup_readiness(self) -> str | None:
         if self._failure:
@@ -102,12 +82,6 @@ class Commands(Module, layer=3):
             session.require_open()
         except Exception as exc:
             return f"native_command_handle_unavailable:{exc}"
-        if not self._navigation_abi_ready:
-            return "native_navigation_abi_unverified"
-        if not self._operator_motion_abi_ready:
-            return "native_operator_motion_abi_unverified"
-        if self._require_inspection_task_commands and not self._inspection_task_abi_ready:
-            return "native_inspection_task_abi_unverified"
         if not self._running:
             return "not_running"
         return None
@@ -131,8 +105,6 @@ class Commands(Module, layer=3):
             "native": {
                 "session_acquired": self._session is not None,
                 "handle_open": handle_open,
-                "navigation_abi_ready": self._navigation_abi_ready,
-                "operator_motion_abi_ready": self._operator_motion_abi_ready,
             },
         }
 
@@ -219,13 +191,113 @@ class Commands(Module, layer=3):
     def set_task_speed_limit(
         self, task_id: str, max_speed_mps: float, request_id: str | None = None,
     ) -> NavigationCommandReceipt:
-        return self._navigation_client.set_task_speed_limit(task_id, max_speed_mps, request_id=request_id)
+        return self._navigation_client.set_task_speed_limit(
+            task_id, max_speed_mps, request_id=request_id,
+        )
 
     @rpc
     def select_planner(self, name: str, request_id: str | None = None) -> dict[str, object]:
-        return self._navigation_control_receipt(
-            lambda client: client.select_planner(name, request_id=request_id),
-            action="select_planner", expected_kind=NavigationCommandKind.SELECT_PLANNER,
+        result = self._navigation_client.select_planner(name, request_id=request_id)
+        if isinstance(result, Mapping):
+            kind = result.get("kind")
+            if kind is not None and (isinstance(kind, bool) or int(kind) != int(NavigationCommandKind.SELECT_PLANNER)):
+                raise RuntimeError("native select_planner returned wrong command kind")
+            if request_id and str(result.get("request_id") or "") != str(request_id):
+                raise RuntimeError("native select_planner returned wrong request_id")
+        return result
+
+    @rpc
+    def configure_mode(
+        self,
+        *,
+        control_mode: int,
+        teleop_local_planner: bool,
+        map_path: str = "",
+        map_id: str = "",
+        map_content_epoch: int = 0,
+        map_frame: str = "map",
+        mode_name: str = "",
+        reason: str = "mode_switch",
+        timeout_ms: int = 10000,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        return self._navigation_client.configure_mode(
+            control_mode=control_mode,
+            teleop_local_planner=teleop_local_planner,
+            map_path=map_path,
+            map_id=map_id,
+            map_content_epoch=map_content_epoch,
+            map_frame=map_frame,
+            mode_name=mode_name,
+            reason=reason,
+            timeout_ms=timeout_ms,
+            request_id=request_id,
+        )
+
+    @rpc
+    def prewarm_map(
+        self,
+        *,
+        map_path: str,
+        map_id: str,
+        map_content_epoch: int,
+        map_frame: str = "map",
+        reason: str = "save_map_prewarm",
+        timeout_ms: int = 2000,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        return self._navigation_client.prewarm_map(
+            map_path=map_path,
+            map_id=map_id,
+            map_content_epoch=map_content_epoch,
+            map_frame=map_frame,
+            reason=reason,
+            timeout_ms=timeout_ms,
+            request_id=request_id,
+        )
+
+    @rpc
+    def slam_command(
+        self,
+        action: str,
+        *,
+        map_path: str = "",
+        initial_pose: tuple[float, ...] | None = None,
+        timeout_ms: int = 20000,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        return self._navigation_client.slam_command(
+            action,
+            map_path=map_path,
+            initial_pose=initial_pose,
+            timeout_ms=timeout_ms,
+            request_id=request_id,
+        )
+
+    @rpc
+    def configure_exploration_route(
+        self,
+        route: str,
+        product_session_id: str,
+        *,
+        map_id: str = "",
+        map_content_epoch: int = 0,
+        map_frame: str = "map",
+        occupancy_path: str = "",
+        reason: str = "mode_switch",
+        timeout_ms: int = 5000,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        client = _require_client(get_native_exploration_command_client, "exploration command")
+        return client.configure_route(
+            route=route,
+            product_session_id=product_session_id,
+            map_id=map_id,
+            map_content_epoch=map_content_epoch,
+            map_frame=map_frame,
+            occupancy_path=occupancy_path,
+            reason=reason,
+            timeout_ms=timeout_ms,
             request_id=request_id,
         )
 
@@ -244,10 +316,9 @@ class Commands(Module, layer=3):
     @rpc
     def operator_motion_status(self, max_age_ms: int = 250) -> dict[str, object] | None:
         """Read the native authority snapshot, including its freshness."""
-        client = get_native_operator_motion_client(required=True)
-        if client is None:
-            raise RuntimeError("native operator motion status boundary is unavailable")
-        return client.status(max_age_ms)
+        return _require_client(
+            get_native_operator_motion_client, "operator motion status"
+        ).status(max_age_ms)
 
     @rpc
     def claim(
@@ -288,21 +359,21 @@ class Commands(Module, layer=3):
             raise TypeError("operator motion deadman must be a boolean")
         if not isinstance(manual_mode, bool):
             raise TypeError("operator motion manual_mode must be a boolean")
-        return self._operator_motion_sample(
-            lambda client: client.sample(
-                str(source_id),
-                int(source_epoch),
-                int(sequence),
-                float(vx),
-                float(vy),
-                float(wz),
-                deadman=deadman,
-                manual_mode=manual_mode,
-                freshness_budget_ms=int(freshness_budget_ms),
-                request_id=request_id,
-            ),
-            action="sample",
+        _require_client(
+            get_native_operator_motion_client, "operator motion command"
+        ).sample(
+            str(source_id),
+            int(source_epoch),
+            int(sequence),
+            float(vx),
+            float(vy),
+            float(wz),
+            deadman=deadman,
+            manual_mode=manual_mode,
+            freshness_budget_ms=int(freshness_budget_ms),
+            request_id=request_id,
         )
+        return True
 
     @rpc
     def hold(
@@ -314,14 +385,8 @@ class Commands(Module, layer=3):
         reason: str = "operator_hold",
         request_id: str | None = None,
     ) -> OperatorMotionReceipt:
-        return self._operator_motion_receipt(
-            lambda client: client.hold(
-                str(source_id),
-                int(source_epoch),
-                int(sequence),
-                reason=str(reason or "operator_hold"),
-                request_id=request_id,
-            )
+        return self._operator_hold_or_release(
+            "hold", "operator_hold", source_id, source_epoch, sequence, reason, request_id,
         )
 
     @rpc
@@ -334,14 +399,8 @@ class Commands(Module, layer=3):
         reason: str = "operator_release",
         request_id: str | None = None,
     ) -> OperatorMotionReceipt:
-        return self._operator_motion_receipt(
-            lambda client: client.release(
-                str(source_id),
-                int(source_epoch),
-                int(sequence),
-                reason=str(reason or "operator_release"),
-                request_id=request_id,
-            )
+        return self._operator_hold_or_release(
+            "release", "operator_release", source_id, source_epoch, sequence, reason, request_id,
         )
 
     @rpc
@@ -356,126 +415,79 @@ class Commands(Module, layer=3):
 
     @rpc
     def clear_estop(
-        self,
-        reason: str = "clear_estop",
-        request_id: str | None = None,
+        self, reason: str = "clear_estop", request_id: str | None = None,
     ) -> bool:
         self._navigation_client.clear_estop(reason, request_id=request_id)
         return True
 
     @rpc
     def resume_autonomy(
-        self,
-        reason: str = "resume_autonomy",
-        request_id: str | None = None,
+        self, reason: str = "resume_autonomy", request_id: str | None = None,
     ) -> bool:
         self._navigation_client.resume_autonomy(reason, request_id=request_id)
         return True
 
     @rpc
     def resume_autonomy_with_receipt(
-        self,
-        reason: str = "resume_autonomy",
-        request_id: str | None = None,
+        self, reason: str = "resume_autonomy", request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._navigation_control_receipt(
-            lambda client: client.resume_autonomy_with_receipt(
-                str(reason or "resume_autonomy"),
-                request_id=request_id,
-            ),
-            action="resume_autonomy",
-            expected_kind=NavigationCommandKind.RESUME_AUTONOMY,
-            request_id=request_id,
+        return self._navigation_client.resume_autonomy_with_receipt(
+            str(reason or "resume_autonomy"), request_id=request_id,
         )
 
     @rpc
     def stand(self, reason: str = "stand", request_id: str | None = None) -> dict[str, object]:
-        return self._navigation_control_receipt(
-            lambda client: client.stand(str(reason or "stand"), request_id=request_id),
-            action="stand", expected_kind=NavigationCommandKind.STAND, request_id=request_id,
-        )
+        return self._navigation_client.stand(str(reason or "stand"), request_id=request_id)
 
     @rpc
     def sit(self, reason: str = "sit", request_id: str | None = None) -> dict[str, object]:
-        return self._navigation_control_receipt(
-            lambda client: client.sit(str(reason or "sit"), request_id=request_id),
-            action="sit", expected_kind=NavigationCommandKind.SIT, request_id=request_id,
-        )
+        return self._navigation_client.sit(str(reason or "sit"), request_id=request_id)
 
     @rpc
     def enable_motors(
         self, reason: str = "enable_motors", request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._navigation_control_receipt(
-            lambda client: client.enable_motors(reason, request_id=request_id),
-            action="enable_motors", expected_kind=NavigationCommandKind.ENABLE_MOTORS,
-            request_id=request_id,
-        )
+        return self._navigation_client.enable_motors(reason, request_id=request_id)
 
     @rpc
     def disable_motors(
         self, reason: str = "disable_motors", request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._navigation_control_receipt(
-            lambda client: client.disable_motors(reason, request_id=request_id),
-            action="disable_motors", expected_kind=NavigationCommandKind.DISABLE_MOTORS,
-            request_id=request_id,
-        )
+        return self._navigation_client.disable_motors(reason, request_id=request_id)
 
     @rpc
     def switch_profile(
         self, name: str, reason: str = "switch_profile", request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._navigation_control_receipt(
-            lambda client: client.switch_profile(name, reason, request_id=request_id),
-            action="switch_profile", expected_kind=NavigationCommandKind.SWITCH_PROFILE,
-            request_id=request_id,
-        )
+        return self._navigation_client.switch_profile(name, reason, request_id=request_id)
 
     @rpc
     def external_enter(self, reason="external_enter", request_id=None):
-        return self._navigation_control_receipt(
-            lambda client: client.external_enter(reason, request_id=request_id),
-            action="external_enter", expected_kind=NavigationCommandKind.ENTER_EXTERNAL,
-            request_id=request_id,
-        )
+        return self._navigation_client.external_enter(reason, request_id=request_id)
 
     @rpc
     def external_enable(self, session_id, reason="external_enable", request_id=None):
-        return self._navigation_control_receipt(
-            lambda client: client.external_enable(session_id, reason, request_id=request_id),
-            action="external_enable", expected_kind=NavigationCommandKind.ENABLE_EXTERNAL,
-            request_id=request_id,
-        )
+        return self._navigation_client.external_enable(session_id, reason, request_id=request_id)
 
     @rpc
     def external_disable(self, session_id, reason="external_disable", request_id=None):
-        return self._navigation_control_receipt(
-            lambda client: client.external_disable(session_id, reason, request_id=request_id),
-            action="external_disable", expected_kind=NavigationCommandKind.DISABLE_MOTORS,
-            request_id=request_id,
-        )
+        return self._navigation_client.external_disable(session_id, reason, request_id=request_id)
 
     @rpc
     def external_exit(self, session_id, reason="external_exit", request_id=None):
-        return self._navigation_control_receipt(
-            lambda client: client.external_exit(session_id, reason, request_id=request_id),
-            action="external_exit", expected_kind=NavigationCommandKind.EXIT_EXTERNAL,
-            request_id=request_id,
-        )
+        return self._navigation_client.external_exit(session_id, reason, request_id=request_id)
 
     @rpc
     def external_frame(self, session_id, sequence, joints, input_window):
-        client = get_native_navigation_client(required=True)
-        return client.external_frame(session_id, sequence, joints, input_window)
+        return self._navigation_client.external_frame(session_id, sequence, joints, input_window)
 
     @rpc
     def external_heartbeat(self, session_id):
-        return get_native_navigation_client(required=True).external_heartbeat(session_id)
+        return self._navigation_client.external_heartbeat(session_id)
 
     @rpc
     def external_status(self):
-        return get_native_navigation_client(required=True).external_status()
+        return self._navigation_client.external_status()
 
     @rpc
     def start_exploration(
@@ -485,16 +497,9 @@ class Commands(Module, layer=3):
         reason: str = "operator_start",
         request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._exploration_receipt(
-            lambda client: client.start(
-                exploration_run_id=str(exploration_run_id or ""),
-                product_session_id=str(product_session_id or ""),
-                reason=str(reason or "operator_start"),
-                request_id=request_id,
-            ),
-            action="start",
-            exploration_run_id=exploration_run_id,
-            request_id=request_id,
+        return self._exploration_command(
+            "start", exploration_run_id, product_session_id,
+            reason, "operator_start", request_id,
         )
 
     @rpc
@@ -505,16 +510,9 @@ class Commands(Module, layer=3):
         reason: str = "operator_pause",
         request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._exploration_receipt(
-            lambda client: client.pause(
-                exploration_run_id=str(exploration_run_id or ""),
-                product_session_id=str(product_session_id or ""),
-                reason=str(reason or "operator_pause"),
-                request_id=request_id,
-            ),
-            action="pause",
-            exploration_run_id=exploration_run_id,
-            request_id=request_id,
+        return self._exploration_command(
+            "pause", exploration_run_id, product_session_id,
+            reason, "operator_pause", request_id,
         )
 
     @rpc
@@ -525,16 +523,9 @@ class Commands(Module, layer=3):
         reason: str = "operator_resume",
         request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._exploration_receipt(
-            lambda client: client.resume(
-                exploration_run_id=str(exploration_run_id or ""),
-                product_session_id=str(product_session_id or ""),
-                reason=str(reason or "operator_resume"),
-                request_id=request_id,
-            ),
-            action="resume",
-            exploration_run_id=exploration_run_id,
-            request_id=request_id,
+        return self._exploration_command(
+            "resume", exploration_run_id, product_session_id,
+            reason, "operator_resume", request_id,
         )
 
     @rpc
@@ -545,16 +536,9 @@ class Commands(Module, layer=3):
         reason: str = "operator_stop",
         request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._exploration_receipt(
-            lambda client: client.stop(
-                exploration_run_id=str(exploration_run_id or ""),
-                product_session_id=str(product_session_id or ""),
-                reason=str(reason or "operator_stop"),
-                request_id=request_id,
-            ),
-            action="stop",
-            exploration_run_id=exploration_run_id,
-            request_id=request_id,
+        return self._exploration_command(
+            "stop", exploration_run_id, product_session_id,
+            reason, "operator_stop", request_id,
         )
 
     @rpc
@@ -568,19 +552,11 @@ class Commands(Module, layer=3):
         reason: str = "operator_directed_explore",
         request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._exploration_receipt(
-            lambda client: client.set_directed_target(
-                float(x),
-                float(y),
-                float(ttl_s),
-                exploration_run_id=str(exploration_run_id or ""),
-                product_session_id=str(product_session_id or ""),
-                reason=str(reason or "operator_directed_explore"),
-                request_id=request_id,
-            ),
-            action="set_directed_target",
-            exploration_run_id=exploration_run_id,
-            request_id=request_id,
+        return self._exploration_command(
+            "set_directed_target",
+            exploration_run_id, product_session_id,
+            reason, "operator_directed_explore", request_id,
+            float(x), float(y), float(ttl_s),
         )
 
     @rpc
@@ -591,16 +567,10 @@ class Commands(Module, layer=3):
         reason: str = "operator_clear_directed_explore",
         request_id: str | None = None,
     ) -> dict[str, object]:
-        return self._exploration_receipt(
-            lambda client: client.clear_directed_target(
-                exploration_run_id=str(exploration_run_id or ""),
-                product_session_id=str(product_session_id or ""),
-                reason=str(reason or "operator_clear_directed_explore"),
-                request_id=request_id,
-            ),
-            action="clear_directed_target",
-            exploration_run_id=exploration_run_id,
-            request_id=request_id,
+        return self._exploration_command(
+            "clear_directed_target",
+            exploration_run_id, product_session_id,
+            reason, "operator_clear_directed_explore", request_id,
         )
 
     @rpc
@@ -634,12 +604,7 @@ class Commands(Module, layer=3):
         reason: str = "operator_pause",
         request_id: str | None = None,
     ) -> bool:
-        return self._inspection_task_command(
-            "pause",
-            task_id,
-            reason,
-            request_id,
-        )
+        return self._inspection_task_command("pause", task_id, reason, request_id)
 
     @rpc
     def resume_inspection_task(
@@ -648,12 +613,7 @@ class Commands(Module, layer=3):
         reason: str = "operator_resume",
         request_id: str | None = None,
     ) -> bool:
-        return self._inspection_task_command(
-            "resume",
-            task_id,
-            reason,
-            request_id,
-        )
+        return self._inspection_task_command("resume", task_id, reason, request_id)
 
     @rpc
     def cancel_inspection_task(
@@ -662,140 +622,59 @@ class Commands(Module, layer=3):
         reason: str = "operator_cancel",
         request_id: str | None = None,
     ) -> bool:
-        return self._inspection_task_command(
-            "cancel",
-            task_id,
-            reason,
-            request_id,
-        )
+        return self._inspection_task_command("cancel", task_id, reason, request_id)
 
     @cached_property
     def _navigation_client(self):
-        client = get_native_navigation_client(required=True)
-        if client is None:
-            raise RuntimeError("native navigation command boundary is unavailable")
-        return client
-
-    def _navigation_control_receipt(
-        self, operation: Callable[[Any], Any],
-        *,
-        action: str,
-        expected_kind: NavigationCommandKind,
-        request_id: str | None,
-    ) -> dict[str, object]:
-        raw_receipt = operation(self._navigation_client)
-        if not isinstance(raw_receipt, Mapping):
-            raise RuntimeError(f"native navigation {action} returned an invalid receipt")
-
-        accepted = raw_receipt.get("accepted")
-        kind = raw_receipt.get("kind")
-        task_id = raw_receipt.get("task_id")
-        receipt_request_id = raw_receipt.get("request_id")
-        endpoint_timestamp_s = raw_receipt.get("endpoint_timestamp_s")
-        reason = raw_receipt.get("reason")
-        if (
-            not isinstance(accepted, bool)
-            or kind != int(expected_kind)
-            or task_id not in (None, "")
-            or not isinstance(receipt_request_id, str)
-            or not receipt_request_id
-            or not isinstance(endpoint_timestamp_s, (int, float))
-            or isinstance(endpoint_timestamp_s, bool)
-            or not isinstance(reason, str)
-        ):
-            raise RuntimeError(f"native navigation {action} returned an invalid receipt")
-
-        expected_request_id = str(request_id or "").strip()
-        request_matches = receipt_request_id == expected_request_id
-        request_matches = request_matches or receipt_request_id.startswith(
-            f"{expected_request_id}-clock-retry-"
-        )
-        if expected_request_id and not request_matches:
-            raise RuntimeError(f"native navigation {action} returned the wrong request_id")
-        return {
-            "accepted": accepted,
-            "kind": int(kind),
-            "task_id": task_id,
-            "request_id": receipt_request_id,
-            "endpoint_timestamp_s": float(endpoint_timestamp_s),
-            "reason": reason,
-        }
+        return _require_client(get_native_navigation_client, "navigation command")
 
     @staticmethod
-    def _operator_motion_receipt(
-        operation: Callable[[Any], Any],
+    def _operator_motion_receipt(operation: Callable[[Any], Any]) -> OperatorMotionReceipt:
+        return operation(_require_client(get_native_operator_motion_client, "operator motion command"))
+
+    @classmethod
+    def _operator_hold_or_release(
+        cls,
+        method_name: str,
+        default_reason: str,
+        source_id: str,
+        source_epoch: int,
+        sequence: int,
+        reason: str,
+        request_id: str | None,
     ) -> OperatorMotionReceipt:
-        client = get_native_operator_motion_client(required=True)
-        if client is None:
-            raise RuntimeError("native operator motion command boundary is unavailable")
-        return operation(client)
-
-    @staticmethod
-    def _operator_motion_sample(
-        operation: Callable[[Any], Any],
-        *,
-        action: str,
-    ) -> bool:
-        client = get_native_operator_motion_client(required=True)
-        if client is None:
-            raise RuntimeError("native operator motion command boundary is unavailable")
-        submitted = operation(client)
-        if submitted is not True:
-            raise RuntimeError(f"native operator motion {action} returned an invalid submission result")
-        return True
-
-    @staticmethod
-    def _exploration_receipt(
-        operation: Callable[[Any], Any],
-        *,
-        action: str,
-        exploration_run_id: str,
-        request_id: str | None,
-    ) -> dict[str, object]:
-        client = get_native_exploration_command_client(required=True)
-        if client is None:
-            raise RuntimeError("native exploration command boundary is unavailable")
-        raw_receipt = operation(client)
-        if not isinstance(raw_receipt, Mapping):
-            raise RuntimeError(f"native exploration {action} returned an invalid receipt")
-
-        accepted = raw_receipt.get("accepted")
-        duplicate = raw_receipt.get("duplicate")
-        receipt_request_id = raw_receipt.get("request_id")
-        receipt_run_id = raw_receipt.get("exploration_run_id")
-        reason = raw_receipt.get("reason")
-        if (
-            not isinstance(accepted, bool)
-            or not isinstance(duplicate, bool)
-            or not isinstance(receipt_request_id, str)
-            or not receipt_request_id
-            or not isinstance(receipt_run_id, str)
-            or not isinstance(reason, str)
-        ):
-            raise RuntimeError(f"native exploration {action} returned an invalid receipt")
-
-        expected_run_id = str(exploration_run_id or "")
-        if receipt_run_id != expected_run_id:
-            raise RuntimeError(
-                f"native exploration {action} returned the wrong exploration_run_id"
+        return cls._operator_motion_receipt(
+            lambda client: getattr(client, method_name)(
+                str(source_id),
+                int(source_epoch),
+                int(sequence),
+                reason=str(reason or default_reason),
+                request_id=request_id,
             )
-        expected_request_id = str(request_id or "")
-        if expected_request_id and receipt_request_id != expected_request_id:
-            raise RuntimeError(f"native exploration {action} returned the wrong request_id")
-        return {
-            "accepted": accepted,
-            "request_id": receipt_request_id,
-            "exploration_run_id": receipt_run_id,
-            "reason": reason,
-            "duplicate": duplicate,
-        }
+        )
+
+    @staticmethod
+    def _exploration_command(
+        method_name: str,
+        exploration_run_id: str,
+        product_session_id: str,
+        reason: str,
+        default_reason: str,
+        request_id: str | None,
+        *args: Any,
+    ) -> dict[str, object]:
+        client = _require_client(get_native_exploration_command_client, "exploration command")
+        return getattr(client, method_name)(
+            *args,
+            exploration_run_id=str(exploration_run_id or ""),
+            product_session_id=str(product_session_id or ""),
+            reason=str(reason or default_reason),
+            request_id=request_id,
+        )
 
     @staticmethod
     def _inspection_task(operation: Callable[[Any], None]) -> bool:
-        client = get_native_inspection_task_client(required=True)
-        if client is None:
-            raise RuntimeError("native inspection task command boundary is unavailable")
-        operation(client)
+        operation(_require_client(get_native_inspection_task_client, "inspection task command"))
         return True
 
     @classmethod

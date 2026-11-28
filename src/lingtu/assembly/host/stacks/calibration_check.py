@@ -1,38 +1,25 @@
 """Startup calibration self-check — validates sensor calibration before system start.
 
-Called automatically by product host_builders when native SLAM or camera is enabled.
+Called automatically by Host assembly when native SLAM or camera is enabled.
 Returns structured results so callers can block startup on FAIL-level issues.
-
-Usage::
-
-    from runtime.utils.calibration_check import run_calibration_check
-
-    errors, warnings = run_calibration_check()
-    if errors:
-        raise RuntimeError(f"Calibration check failed: {errors}")
 """
 
 from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 logger = logging.getLogger(__name__)
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-LTLIO_CONFIG = (
-    REPO_ROOT
-    / "config"
-    / "robots"
-    / "unitree"
-    / "go2"
-    / "sensors"
-    / "mid360_ltlio.yaml"
-)
+REPO_ROOT = Path(__file__).resolve().parents[5]
 
-# Plausible LiDAR↔IMU clock offset range (seconds). Hardware-synchronised systems
+# Plausible LiDAR<->IMU clock offset range (seconds). Hardware-synchronised systems
 # typically calibrate to <10 ms; values beyond this likely indicate a parsing bug
 # or hardware sync failure.
 TIME_OFFSET_MAX_ABS_S = 0.1
@@ -75,7 +62,6 @@ def _matvec3(matrix: list[list[float]], vector: list[float]) -> list[float]:
 
 def _rotation_from_rpy(roll: float, pitch: float, yaw: float) -> list[list[float]]:
     """Return the URDF fixed-axis Rz(yaw) * Ry(pitch) * Rx(roll) rotation."""
-
     cr, sr = math.cos(roll), math.sin(roll)
     cp, sp = math.cos(pitch), math.sin(pitch)
     cy, sy = math.cos(yaw), math.sin(yaw)
@@ -108,6 +94,71 @@ def _orthogonality_error3(m: list[list[float]]) -> float:
     return max_err
 
 
+def _resolve_repo_path(raw: Path | str) -> Path:
+    path = Path(raw)
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
+def resolve_ltlio_config(
+    config: Any = None,
+    ltlio_config: Path | str | None = None,
+) -> Path | None:
+    """Resolve the active robot's LTLIO sensor config without hardcoding a robot model.
+
+    Resolution order:
+    1. Explicit ``ltlio_config`` argument.
+    2. ``LINGTU_SLAM_CONFIG`` environment variable (emitted by RunPlan compilation).
+    3. ``sensors/mid360_ltlio.yaml`` adjacent to ``LINGTU_CONFIG_PATH``.
+    4. Matching ``config/robots/<vendor>/<model>/sensors/mid360_ltlio.yaml`` for
+       ``config.raw["robot"]["hw_id"]``.
+    """
+    if ltlio_config is not None:
+        return _resolve_repo_path(ltlio_config)
+
+    env_slam = os.environ.get("LINGTU_SLAM_CONFIG", "").strip()
+    if env_slam:
+        return _resolve_repo_path(env_slam)
+
+    env_cfg = os.environ.get("LINGTU_CONFIG_PATH", "").strip()
+    if env_cfg:
+        candidate = _resolve_repo_path(env_cfg).parent / "sensors" / "mid360_ltlio.yaml"
+        if candidate.is_file():
+            return candidate
+
+    raw = getattr(config, "raw", None)
+    robot_section = raw.get("robot") if isinstance(raw, dict) else None
+    hw_id = str(robot_section.get("hw_id") or "").strip() if isinstance(robot_section, dict) else ""
+    if hw_id:
+        robots_dir = REPO_ROOT / "config" / "robots"
+        for candidate in sorted(robots_dir.glob("*/*/sensors/mid360_ltlio.yaml")):
+            if f"{candidate.parents[2].name}_{candidate.parents[1].name}" == hw_id:
+                return candidate
+    return None
+
+
+def _load_ltlio_config(
+    path: Path | None,
+    report: CalibrationReport,
+    *,
+    required: bool,
+) -> dict[str, Any] | None:
+    if path is None or not path.exists():
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            payload = yaml.safe_load(fh) or {}
+        if not isinstance(payload, dict):
+            raise TypeError(f"expected mapping, got {type(payload).__name__}")
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError) as exc:
+        message = f"Cannot read LTLIO calibration data: {exc}"
+        if required:
+            report.errors.append(message)
+        else:
+            report.warnings.append(message)
+        return None
+    return payload
+
+
 @dataclass
 class CalibrationReport:
     """Structured calibration check results."""
@@ -137,22 +188,10 @@ def run_calibration_check(
     config=None,
     require_camera: bool = False,
     require_slam: bool = False,
+    *,
+    ltlio_config: Path | str | None = None,
 ) -> CalibrationReport:
-    """Run all calibration sanity checks against robot_config.yaml.
-
-    Parameters
-    ----------
-    config : RobotConfig, optional
-        If None, loads via get_config().
-    require_camera : bool
-        If True, camera extrinsics all-zero is an ERROR (not warning).
-    require_slam : bool
-        If True, LiDAR-IMU extrinsic mismatch is an ERROR.
-
-    Returns
-    -------
-    CalibrationReport with errors, warnings, info lists.
-    """
+    """Run all calibration sanity checks against RobotConfig and its LTLIO config."""
     if config is None:
         from runtime.config import get_config
 
@@ -170,11 +209,17 @@ def run_calibration_check(
     _check_camera_extrinsics(config, report, require_camera)
     _check_lidar_extrinsics(config, report)
     _check_depth_scale(config, report)
-    _check_lidar_imu_consistency(config, report, require_slam)
-    _check_rotation_validity(report)
-    _check_time_offset(report, require_slam)
 
-    # Log results
+    lio = _load_ltlio_config(
+        resolve_ltlio_config(config, ltlio_config),
+        report,
+        required=require_slam,
+    )
+    if lio is not None:
+        _check_lidar_imu_consistency(config, lio, report, require_slam)
+        _check_rotation_validity(lio, report)
+        _check_time_offset(lio, report, require_slam)
+
     for msg in report.errors:
         logger.error("CALIB FAIL: %s", msg)
     for msg in report.warnings:
@@ -232,7 +277,6 @@ def _check_camera_intrinsics(config, report: CalibrationReport, required: bool) 
         report.errors.append(f"Camera focal length non-positive: fx={fx}, fy={fy}")
         return
 
-    # Aspect ratio sanity: fx and fy should be within 10% of each other
     if abs(fx - fy) / max(fx, fy) > 0.15:
         report.warnings.append(f"Camera fx ({fx:.1f}) and fy ({fy:.1f}) differ by >{15}%")
 
@@ -241,7 +285,6 @@ def _check_camera_intrinsics(config, report: CalibrationReport, required: bool) 
         report.errors.append(f"Camera image size invalid: {w}x{h}")
         return
 
-    # Principal point should be within 20% of image center
     cx_off = abs(cam.cx - w / 2) / w
     cy_off = abs(cam.cy - h / 2) / h
     if cx_off > 0.2 or cy_off > 0.2:
@@ -250,7 +293,6 @@ def _check_camera_intrinsics(config, report: CalibrationReport, required: bool) 
             f"({w / 2:.0f}, {h / 2:.0f}) — may need intrinsic calibration"
         )
 
-    # Focal length plausibility (for typical 60-90 deg FOV cameras)
     diag = math.hypot(w, h)
     fov_deg = 2 * math.degrees(math.atan2(diag / 2, fx))
     if fov_deg < 20 or fov_deg > 170:
@@ -280,8 +322,7 @@ def _check_camera_extrinsics(config, report: CalibrationReport, required: bool) 
     else:
         report.info.append(f"Camera extrinsics: ({pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}) m")
 
-    # Rotation sanity — identity rotation means camera Z = body Z (up)
-    # For a forward-facing camera, we expect a ~90 deg rotation
+    # Identity rotation aligns camera Z with body Z (up); a forward-facing camera needs pitch or yaw.
     rot = (cam.roll, cam.pitch, cam.yaw)
     rot_mag = math.sqrt(sum(r**2 for r in rot))
     if rot_mag < 0.01 and not all(v == 0 for v in pos):
@@ -324,22 +365,16 @@ def _check_depth_scale(config, report: CalibrationReport) -> None:
     elif ds == 1.0:
         report.warnings.append("depth_scale=1.0 (identity) — confirm depth sensor outputs meters")
     else:
-        report.info.append(f"depth_scale: {ds} (raw → meters)")
+        report.info.append(f"depth_scale: {ds} (raw -> meters)")
 
 
-def _check_lidar_imu_consistency(config, report: CalibrationReport, required: bool) -> None:
+def _check_lidar_imu_consistency(
+    config,
+    lio: dict[str, Any],
+    report: CalibrationReport,
+    required: bool,
+) -> None:
     """Cross-check the composed LTLIO body-to-LiDAR mount transform."""
-    if not LTLIO_CONFIG.exists():
-        return
-
-    try:
-        import yaml
-
-        with open(LTLIO_CONFIG, encoding="utf-8") as f:
-            lio = yaml.safe_load(f) or {}
-    except Exception:
-        return
-
     t_il_raw = lio.get("t_il")
     if not t_il_raw:
         return
@@ -369,9 +404,8 @@ def _check_lidar_imu_consistency(config, report: CalibrationReport, required: bo
         report.errors.append("LTLIO LiDAR/IMU rotations must be 3x3 matrices")
         return
 
-    # LTLIO uses p_imu = R_il * p_lidar + t_il. The public navigation
-    # contract uses p_body = R_bi * p_imu + t_bi, so compose both transforms
-    # before comparing with robot_config's T_body_lidar mount.
+    # LTLIO uses p_imu = R_il * p_lidar + t_il; public navigation uses
+    # p_body = R_bi * p_imu + t_bi, so compose both before comparing to RobotConfig.
     r_bl = _matmul3(r_bi, r_il)
     rotated_t_il = _matvec3(r_bi, t_il)
     t_bl = [t_bi[index] + rotated_t_il[index] for index in range(3)]
@@ -414,24 +448,9 @@ def _check_lidar_imu_consistency(config, report: CalibrationReport, required: bo
             report.warnings.append(f"High IMU noise: {name}={noise} — consider Allan variance calibration")
 
 
-def _check_time_offset(report: CalibrationReport, required: bool) -> None:
-    """Validate the LTLIO LiDAR↔IMU time offset physical range."""
-    import yaml
-
-    lio_offset = None
-    if LTLIO_CONFIG.exists():
-        try:
-            with open(LTLIO_CONFIG, encoding="utf-8") as f:
-                lio = yaml.safe_load(f) or {}
-            lio_offset = lio.get("time_diff_lidar_to_imu")
-        except (OSError, UnicodeError, yaml.YAMLError, AttributeError) as exc:
-            message = f"Cannot read LTLIO calibration data: {exc}"
-            if required:
-                report.errors.append(message)
-            else:
-                report.warnings.append(message)
-            return
-
+def _check_time_offset(lio: dict[str, Any], report: CalibrationReport, required: bool) -> None:
+    """Validate the LTLIO LiDAR<->IMU time offset physical range."""
+    lio_offset = lio.get("time_diff_lidar_to_imu")
     if lio_offset is None:
         return
     try:
@@ -450,19 +469,8 @@ def _check_time_offset(report: CalibrationReport, required: bool) -> None:
             report.warnings.append(msg)
 
 
-def _check_rotation_validity(report: CalibrationReport) -> None:
+def _check_rotation_validity(lio: dict[str, Any], report: CalibrationReport) -> None:
     """Validate rotation matrices in SLAM config are proper rotations."""
-    if not LTLIO_CONFIG.exists():
-        return
-
-    try:
-        import yaml
-
-        with open(LTLIO_CONFIG, encoding="utf-8") as f:
-            lio = yaml.safe_load(f) or {}
-    except Exception:
-        return
-
     for name in ("r_il", "navigation_body_from_imu_rotation"):
         values = lio.get(name)
         if not values:
@@ -478,7 +486,6 @@ def _check_rotation_validity(report: CalibrationReport) -> None:
         elif abs(det - 1.0) > 0.001:
             report.warnings.append(f"{name} determinant slightly off: {det:.6f}")
 
-        # Check orthogonality: R^T @ R should be close to I.
         ortho_err = _orthogonality_error3(rotation)
         if ortho_err > 0.01:
             report.errors.append(f"{name} not orthogonal: max |R^T R - I| = {ortho_err:.6f}")

@@ -5,11 +5,9 @@ on:
     paths:
       - "sdk/**"
       - "src/lingtu/sdk/**"
-      - "src/lingtu/control_server.py"
       - "src/gateway/**"
       - "pyproject.toml"
       - "tests/lingtu/sdk/**"
-      - "tests/lingtu/test_control_server.py"
       - "tests/gateway/test_body_http.py"
       - "tests/contracts/test_public_proto.py"
       - "tests/contracts/test_sdk_package.py"
@@ -30,7 +28,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[dev]" "setuptools>=77" "websockets>=15"
-      - run: python -m pytest -q tests/lingtu/sdk tests/lingtu/test_control_server.py tests/gateway/test_body_http.py tests/contracts/test_public_proto.py tests/contracts/test_sdk_package.py
+      - run: python -m pytest -q tests/lingtu/sdk tests/gateway/test_body_http.py tests/contracts/test_public_proto.py tests/contracts/test_sdk_package.py
       - run: python tools/sdk/package_python.py
       - uses: actions/upload-artifact@v4
         with:

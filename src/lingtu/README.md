@@ -1,70 +1,34 @@
-# LingTu Product Control
+# LingTu Runtime Stack & Online Mode Control
 
-A Product is one complete robot working mode. `ProductControl` fixes one Robot
-and one Env (`real` or `sim`), then exposes only `switch`, `status`, and `stop`.
-Process selection, Host assembly, readiness, rollback, and the internal plan
-file stay behind that interface.
+LingTu separates **boot-time hardware assembly (`Profile`)** from **online operating modes (`Mode`)**:
 
-Remote control of an already deployed robot belongs to `lingtu.sdk`, not this
-package.
+- **Boot once (`lingtu up` / `lt-stack.target`)**: Launches the persistent native stack (`lidar`, `driver`, `slamd`, `mapd`, `traversability`, `navd`, `explore`, and `Host` listening directly on HTTP port `5050`) in default `teleop_avoid` mode. Profiles (`standard`, `camera`, `semantic` under `config/system/profiles/`) select hardware and perception modules.
+- **Switch online (`lingtu mode` / `POST /api/v1/mode/switch`)**: `RuntimeModeController` (`src/lingtu/mode_controller.py`) transitions cleanly across the five first-class modes without restarting processes or dropping Web/SSE connections:
+  - `teleop`: direct manual teleoperation (no local obstacle avoidance)
+  - `teleop_avoid`: default standby; SCAN obstacle-avoiding teleop (hold `M` for raw manual escape)
+  - `map`: live mapping or resume mapping (`--map NAME`), with toggleable SCAN obstacle avoidance (`--avoid` / `--no-avoid`)
+  - `nav`: saved-map localization + autonomous navigation (`--map NAME`, optional `--initial-pose`), absorbing `tracking` and `inspection` as nav tasks/skills
+  - `explore`: autonomous exploration (live mapping when `--map` omitted; saved-map coverage when `--map` provided)
+- **Shut down (`lingtu down`)**: Confirms zero-speed stop and stops the persistent stack.
 
 ## Quick Start
 
-```python
-from lingtu.control import ProductControl
+```bash
+# Start persistent stack once (defaults to teleop_avoid)
+scripts/lingtu up --robot doso/thunder_v4 --env real --profile standard
 
-control = ProductControl(robot="doso/thunder_v4", env="sim")
-control.switch("teleop")
-control.status()
-control.stop()
+# Switch modes online without restarting services
+scripts/lingtu mode map --avoid
+scripts/lingtu mode nav --map office --initial-pose 0 0 0
+scripts/lingtu mode explore --map office
+scripts/lingtu mode teleop_avoid
+
+# Inspect live mode and stop cleanly
+scripts/lingtu status --json
+scripts/lingtu down
 ```
 
-To continue a previously saved mapping archive after restart, use
-`control.switch("map", map_name="office", initial_pose=(x, y, z, yaw))`.
-The native SLAM service restores original keyframes and accepted constraints,
-registers the current scan against the saved map, then starts appending frames.
-The initial pose is optional when global localization is available. Archives
-must contain the new `mapping_state.yaml`, original patches/poses/timestamps
-and `sam_loops.json`; a PCD or OctoMap alone is insufficient. Old map packages
-without that metadata remain navigation maps, not restorable mapping archives.
-
-The same request is supported by `python -m lingtu.control switch map --map
-office --robot <vendor/model> --env real --initial-pose X Y Z YAW --json` and
-the existing `/api/v1/product-control/switch` route (`product: "map"`,
-`map_name: "office"`). Product switching still uses the existing cold lifecycle;
-the standalone SLAM mode commands do not constitute a complete Product hot switch.
-
-## Public API
-
-| Entry | Purpose |
-|-------|---------|
-| `ProductControl` | Local `switch`, `status`, and `stop` |
-| `lingtu.sdk` | Remote client for an already running robot |
-
-`assembly`, real/sim switching, process runners, and plan files are internal
-implementation. Host assembly manages only Modules inside the Python Host;
-ProductControl owns the complete Product lifecycle.
-
-`switch()` returns the committed `product_session_id` and typed readiness
-evidence, but never exposes the RunPlan path. `stop()` accepts optional
-`expected_product` and `expected_product_session_id` guards so in-repo
-coordinators can stop only the exact Product run they started.
-
-`status()` includes the current `product_session_id`. A caller can pass that
-value as `switch(expected_product_session_id=...)` to reject a stale request
-under the existing mutation lock, before resolving or stopping a Product.
-
-`python -m lingtu.control serve --robot unitree/go2 --env real` exposes a
-persistent Web/API entry on 5050 and loopback lifecycle transport on 5051.
-The real Product Host uses HTTP port 5053. `gateway.entry` serves Web assets,
-dispatches lifecycle requests and streams runtime HTTP/SSE/WebSockets to Host.
-It runs inside the independent control service and survives Product shutdown.
-The simulation entry defaults to public 15050 and the existing Host port 5050.
-Request receipts survive transport restarts in the selected state
-directory; unfinished requests are reported as interrupted and never replayed.
-The Web offers mapping and saved-map navigation only. See
-[operations](../../docs/operations.md#web-mapping-and-navigation-switches)
-for deployment and the fixed robot/environment configuration.
+Remote HTTP/gRPC access to an already running robot belongs to `lingtu.sdk` (`/api/v1/mode`, `/api/v1/mode/switch`, `/api/v1/mode/stop`).
 
 Standalone camera, LiDAR, SLAM, navigator, and detector wrappers were removed.
 Those capabilities live in domain Module packages and are selected by
@@ -210,8 +174,8 @@ The complete external contract is documented in [API](../../docs/api.md).
 
 | Path | Responsibility |
 | --- | --- |
-| `control.py` | Public `switch`, `status`, `stop` and the CLI |
-| `control_server.py` | Loopback request receipts and forwarding into ProductControl, outside Host |
+| `control.py` | Public persistent-stack CLI (`up`, `mode`, `status`, `down`) |
+| `mode_controller.py` | Unified online 5-mode controller (`teleop`, `teleop_avoid`, `map`, `nav`, `explore`) |
 | `products.py` | Shared lifecycle parsing through `ProductLifecycle.from_spec` and operator metadata |
 | `run_plan.py` | Internal resolved Product data and JSON load/save |
 | `real/` | Real-robot switch transaction and systemd ownership |

@@ -6,7 +6,7 @@ import json
 import time
 from typing import Any, Mapping
 
-from runtime.algorithm_gates import DIMOS_BENCHMARK_REQUIRED_GATES
+from sim.diagnostics.algorithm_gates import DIMOS_BENCHMARK_REQUIRED_GATES
 from sim.diagnostics.dataflow_report import RUNTIME_DATAFLOW_GATES
 
 SCHEMA_VERSION = "lingtu.dimos_gap_report.v1"

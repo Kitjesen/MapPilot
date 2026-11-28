@@ -99,10 +99,6 @@ topics:
       port: map_cloud_frame
       direction: out
       boundary: module
-    - owner: GatewayModule
-      port: map_cloud_frame
-      direction: in
-      boundary: module
   slam_map_snapshot_request:
     topic: /slam/map_command
     transport: dds

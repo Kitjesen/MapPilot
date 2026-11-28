@@ -29,8 +29,24 @@ def _prepare_direct_script_import_path() -> None:
 _prepare_direct_script_import_path()
 
 from lingtu.run_plan import RunPlan
-from lingtu.sim.readiness import publish_host_readiness
-from lingtu.switch_contracts import is_product_session_id
+
+
+def publish_host_readiness(
+    session_root: str | os.PathLike[str],
+    *,
+    product_session_id: str,
+    product: str,
+    process: str,
+) -> Path:
+    """Publish the ready document owned by the simulation Host process."""
+    from lingtu.sim.readiness import publish_host_readiness as _publish_host_readiness
+
+    return _publish_host_readiness(
+        session_root,
+        product_session_id=product_session_id,
+        product=product,
+        process=process,
+    )
 
 
 def run(stop_event: threading.Event | None = None) -> int:
@@ -94,6 +110,8 @@ def _required_environment(environment: Mapping[str, str], key: str) -> str:
 
 
 def _load_plan(environment: Mapping[str, str]) -> tuple[RunPlan, Path, str]:
+    from lingtu.switch_contracts import is_product_session_id
+
     run_plan_path = Path(_required_environment(environment, "LINGTU_RUN_PLAN"))
     if not run_plan_path.is_absolute():
         raise RuntimeError("LINGTU_RUN_PLAN must be an absolute path")

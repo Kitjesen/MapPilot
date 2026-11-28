@@ -84,14 +84,15 @@ def test_gateway_runtime_is_direct_product_control_process() -> None:
 
 
 @pytest.mark.parametrize("unit_name", PRODUCT_MODE_UNITS)
-def test_product_mode_units_do_not_self_manage_lifecycle(unit_name: str) -> None:
+def test_product_mode_units_belong_to_persistent_stack_target(unit_name: str) -> None:
     text = _read(unit_name)
 
     assert "WantedBy=multi-user.target" not in text
-    assert "Restart=on-failure" not in text
+    assert "Restart=on-failure" in text
     assert "run_status_file_watchdog.sh" not in text
     assert "run_http_watchdog.sh" not in text
     assert "KillMode=control-group" not in text
+    assert "require_product_session.sh" not in text
 
 
 def test_persistent_driver_keeps_motion_output_supervision() -> None:
@@ -110,12 +111,12 @@ def test_persistent_driver_keeps_motion_output_supervision() -> None:
     assert "WantedBy=multi-user.target" in text
 
 
-def test_field_driver_reads_selected_backend_from_product_session() -> None:
+def test_field_driver_reads_optional_session_env_without_product_session_gate() -> None:
     text = _read("lt-driver.service")
 
     assert "Environment=LINGTU_BRAINSTEM_HOST=127.0.0.1" not in text
-    assert "EnvironmentFile=/run/lingtu/session.env" in text
-    assert "require_product_session.sh driver" in text
+    assert "EnvironmentFile=-/run/lingtu/session.env" in text
+    assert "require_product_session.sh" not in text
     assert "run_driver.sh --require-remote" not in text
 
 

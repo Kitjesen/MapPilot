@@ -13,11 +13,13 @@ native_nav:
   control_loop_deadline_miss_ratio_limit: 0.05
   control_loop_p95_utilization_limit: 0.90
 
-  # Freshness requirements for the native safety gate.
-  localization_health_max_age_s: 0.5
-  driver_control_max_age_s: 0.35
-  odom_max_age_s: 0.25
-  tf_max_age_s: 0.25
+  # Freshness for the native input gate: stream-driven, "a recent pose and a
+  # recent collision map". 1 s detects a dead stream; the driver keeps its own
+  # 200 ms command watchdog. Future stamps are clock skew, not a stop.
+  localization_health_max_age_s: 1.0
+  driver_control_max_age_s: 1.0
+  odom_max_age_s: 1.0
+  tf_max_age_s: 1.0
   cloud_max_age_s: 0.35
   cloud_pose_max_gap_s: 0.10
   input_future_tolerance_s: 0.05

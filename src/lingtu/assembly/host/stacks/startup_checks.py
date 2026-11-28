@@ -8,7 +8,7 @@ def run_startup_preflight(
     enable_semantic: bool,
     slam_profile: str,
 ) -> None:
-    from runtime.utils.calibration_check import run_calibration_check
+    from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 
     needs_camera = enable_semantic
     needs_slam = slam_profile not in ("", "none")

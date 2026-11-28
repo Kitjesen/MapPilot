@@ -141,9 +141,6 @@ ADAPTER_TOPIC_ALIASES = {
 }
 
 
-ADAPTER_RELAY_ALIASES = {}
-
-
 def adapter_aliases(surface: str) -> tuple[AdapterTopicAlias, ...]:
     """Return adapter-only legacy/native aliases for one endpoint surface."""
 
@@ -158,23 +155,3 @@ def adapter_remappings(surface: str) -> dict[str, str]:
     """Return source->target remappings for a native launch/service surface."""
 
     return {alias.source: alias.target for alias in adapter_aliases(surface)}
-
-
-def adapter_source_for_target(surface: str, target: str) -> str:
-    """Return the native source topic or service remapped to one target."""
-
-    for alias in adapter_aliases(surface):
-        if alias.target == target:
-            return alias.source
-    available = ", ".join(alias.target for alias in adapter_aliases(surface))
-    raise ValueError(f"surface {surface!r} has no adapter alias targeting {target!r}; available targets: {available}")
-
-
-def adapter_relay_aliases(surface: str) -> tuple[AdapterTopicAlias, ...]:
-    """Return bidirectional relay aliases for simulation bridge surfaces."""
-
-    try:
-        return ADAPTER_RELAY_ALIASES[surface]
-    except KeyError as exc:
-        available = ", ".join(sorted(ADAPTER_RELAY_ALIASES))
-        raise ValueError(f"unknown adapter relay surface {surface!r}; available: {available}") from exc

@@ -17,7 +17,7 @@ from perception.backends import DinoEncoderProvider
 install_builtin_plugin_catalog()
 
 
-@pytest.mark.parametrize(("env", "port"), [("real", 5053), ("sim", 5050)])
+@pytest.mark.parametrize(("env", "port"), [("real", 5050), ("sim", 5050)])
 def test_gateway_port_reaches_host(env, port, allow_unbuilt_process_artifacts) -> None:
     plan = compile_run_plan("map", env, robot="unitree/go2" if env == "real" else "doso/thunder_v4")
     builder = host_builder_from_run_plan(plan)
@@ -393,7 +393,6 @@ def test_tracking_product_builds_person_following_and_conversation(
         "VisualServoModule",
         "AgentPlannerModule",
         "GatewayModule",
-        "AgentPlannerModule",
         "host.bus",
         "nav.commands",
         "nav.goals",
@@ -412,7 +411,7 @@ def test_tracking_product_builds_person_following_and_conversation(
     assert len(llm_entries) == 1
     assert llm_entries[0].config == {
         "backend": "kimi",
-        "model": "kimi-k3",
+        "model": "kimi-k3.1-pro",
         "base_url": "https://api.moonshot.cn/v1",
         "api_key_env": "MOONSHOT_API_KEY",
         "timeout_sec": 30.0,

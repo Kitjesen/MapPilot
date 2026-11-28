@@ -9,7 +9,6 @@ from runtime.route_contract import (
     RouteContract,
     RouteSpec,
     load_route_contract,
-    replay,
     robot,
     sim,
     validate_route_contract,
@@ -93,15 +92,6 @@ def test_robot_route_exposes_module_and_endpoint_port_bindings() -> None:
     assert ("native_slam_runtime", "odometry", "out", "endpoint") in odometry_bindings
     assert ("native_nav_endpoint", "cmd_vel", "out", "native") in cmd_vel_bindings
     assert ("driver", "cmd_vel", "in", "native") in cmd_vel_bindings
-
-
-def test_replay_route_is_protocol_neutral_and_valid() -> None:
-    contract = load_route_contract(replay())
-
-    assert validate_route_contract(contract) == []
-    assert contract.route_for(TOPICS.odometry) == "lcm"
-    assert contract.binding_for(TOPICS.odometry)["channel"] == "LT_SLAM_ODOMETRY"
-    assert contract.route_for(TOPICS.global_path) == "local"
 
 
 def test_route_rejects_dds_topic_without_typed_spec() -> None:
@@ -274,3 +264,22 @@ def test_route_name_loads_builtin_preset() -> None:
 
     assert validate_route_contract(contract) == []
     assert contract.route.name == "robot"
+
+
+def test_dds_route_topics_match_generated_cpp_header() -> None:
+    from pathlib import Path
+
+    from message.topics import dds_topic_name, topic_spec
+
+    cpp_topics = (
+        Path(__file__).resolve().parents[2] / "src" / "message" / "generated" / "topics.hpp"
+    ).read_text(encoding="utf-8")
+    contract = load_route_contract("robot")
+    for topic in sorted(contract.topics):
+        if contract.route_for(topic) != "dds":
+            continue
+        spec = topic_spec(topic)
+        assert spec is not None
+        expected_channel = dds_topic_name(topic)
+        assert f'"{topic}", "{expected_channel}"' in cpp_topics
+        assert spec.idl_type in cpp_topics

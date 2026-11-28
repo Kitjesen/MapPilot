@@ -58,6 +58,24 @@ _STREAM_KIND_TO_CODE = {"cloud": 0, "map": 1, "scan": 2, "reset": 3}
 _STREAM_CODE_TO_KIND = {value: key for key, value in _STREAM_KIND_TO_CODE.items()}
 
 
+class _LtPointCloudHeader(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+        ("stream_code", ctypes.c_uint8),
+        ("frame_id_len", ctypes.c_uint8),
+        ("count", ctypes.c_uint32),
+        ("scale", ctypes.c_float),
+        ("origin_x", ctypes.c_float),
+        ("origin_y", ctypes.c_float),
+        ("origin_z", ctypes.c_float),
+        ("epoch", ctypes.c_uint32),
+        ("sequence", ctypes.c_uint32),
+        ("stamp_s", ctypes.c_double),
+        ("frame_id", ctypes.c_uint8 * 256),
+    ]
+
+
 @dataclass(frozen=True)
 class DecodedPointCloudFrame:
     """Decoded point cloud plus viewer alignment metadata."""
@@ -89,6 +107,20 @@ class _NativeCodec:
         self._free.argtypes = [ctypes.c_void_p]
         self._free.restype = None
 
+        encode_v1_f64 = getattr(lib, "lingtu_encode_pointcloud_v1_f64", None)
+        if encode_v1_f64 is not None:
+            encode_v1_f64.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_double,
+                ctypes.c_void_p,
+                ctypes.c_uint8,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            encode_v1_f64.restype = ctypes.c_int
+        self._encode_v1_f64 = encode_v1_f64
+
         encode_v2 = getattr(lib, "lingtu_encode_pointcloud_v2", None)
         if encode_v2 is not None:
             encode_v2.argtypes = [
@@ -109,9 +141,36 @@ class _NativeCodec:
             encode_v2.restype = ctypes.c_int
         self._encode_v2 = encode_v2
 
+        decode = getattr(lib, "lingtu_decode_pointcloud", None)
+        if decode is not None:
+            decode.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(_LtPointCloudHeader),
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            decode.restype = ctypes.c_int
+        self._decode = decode
+        self._is_rust = getattr(lib, "lt_pointcloud_codec_abi_version", None) is not None
+
+    @property
+    def backend_name(self) -> str:
+        return "rust" if self._is_rust else "cpp"
+
+    @property
+    def has_v1_f64(self) -> bool:
+        return self._encode_v1_f64 is not None
+
     @property
     def has_v2(self) -> bool:
         return self._encode_v2 is not None
+
+    @property
+    def has_decode(self) -> bool:
+        return self._decode is not None
 
     def encode(
         self,
@@ -120,23 +179,42 @@ class _NativeCodec:
         scale: float,
         colors: np.ndarray | None,
     ) -> bytes:
-        pts = np.ascontiguousarray(pts[:, :3], dtype=np.float32)
-        count = int(pts.shape[0])
+        count = 0
+        pts_ptr = 0
         rgb: np.ndarray | None = None
-        if colors is not None and len(colors) == count:
-            rgb = np.ascontiguousarray(colors[:, :3], dtype=np.uint8)
+        if pts.size > 0:
+            pts = np.ascontiguousarray(pts[:, :3], dtype=np.float32)
+            count = int(pts.shape[0])
+            pts_ptr = pts.ctypes.data
+            if colors is not None and len(colors) == count:
+                rgb = np.ascontiguousarray(colors[:, :3], dtype=np.uint8)
 
         out = ctypes.c_void_p()
         out_len = ctypes.c_size_t()
-        rc = self._encode(
-            ctypes.c_void_p(pts.ctypes.data),
-            ctypes.c_uint32(count),
-            ctypes.c_float(float(scale)),
-            ctypes.c_void_p(0 if rgb is None else rgb.ctypes.data),
-            ctypes.c_uint8(1 if rgb is not None else 0),
-            ctypes.byref(out),
-            ctypes.byref(out_len),
-        )
+        if self._encode_v1_f64 is not None:
+            rc = self._encode_v1_f64(
+                ctypes.c_void_p(pts_ptr),
+                ctypes.c_uint32(count),
+                ctypes.c_double(float(scale)),
+                ctypes.c_void_p(0 if rgb is None else rgb.ctypes.data),
+                ctypes.c_uint8(1 if rgb is not None else 0),
+                ctypes.byref(out),
+                ctypes.byref(out_len),
+            )
+        else:
+            rc = self._encode(
+                ctypes.c_void_p(pts_ptr),
+                ctypes.c_uint32(count),
+                ctypes.c_float(float(scale)),
+                ctypes.c_void_p(0 if rgb is None else rgb.ctypes.data),
+                ctypes.c_uint8(1 if rgb is not None else 0),
+                ctypes.byref(out),
+                ctypes.byref(out_len),
+            )
+        if rc == -5:
+            raise ValueError("point cloud contains non-finite coordinates")
+        if rc == -6:
+            raise ValueError("point cloud extent exceeds int16 quantization range")
         if rc != 0:
             raise RuntimeError(f"native pointcloud codec failed: {rc}")
         try:
@@ -204,6 +282,75 @@ class _NativeCodec:
             if out:
                 self._free(out)
 
+    def decode_frame(self, buf: bytes | bytearray | memoryview) -> DecodedPointCloudFrame:
+        assert self._decode is not None
+        raw = buf if isinstance(buf, bytes) else bytes(buf)
+        data_len = len(raw)
+        if data_len < HEADER_SIZE:
+            raise ValueError("buffer too small for header")
+
+        hdr = _LtPointCloudHeader()
+        flags = raw[5]
+        count = int.from_bytes(raw[8:12], "little")
+        has_color = bool(flags & FLAG_HAS_COLOR)
+        min_hdr = V2_HEADER_BASE_SIZE if raw[4] == VERSION_V2 else HEADER_SIZE
+        bytes_per_pt = 9 if has_color else 6
+
+        # Guard output allocation against truncated or corrupt `count` fields.
+        if min_hdr + count * bytes_per_pt > data_len:
+            rc = self._decode(raw, data_len, ctypes.byref(hdr), 0, 0, 0, 0)
+            _raise_decode_error(rc, data_len)
+            raise ValueError("invalid payload size")
+
+        xyz = np.empty((count, 3), dtype=np.float32)
+        rgb = np.empty((count, 3), dtype=np.uint8) if has_color else None
+        xyz_ptr = xyz.ctypes.data if count > 0 else 0
+        rgb_ptr = rgb.ctypes.data if (rgb is not None and count > 0) else 0
+        rc = self._decode(
+            raw,
+            data_len,
+            ctypes.byref(hdr),
+            ctypes.c_void_p(xyz_ptr),
+            ctypes.c_size_t(count if count > 0 else 1),
+            ctypes.c_void_p(rgb_ptr),
+            ctypes.c_size_t(count if (rgb is not None and count > 0) else 0),
+        )
+        if rc != 0:
+            _raise_decode_error(rc, data_len)
+
+        fid_len = int(hdr.frame_id_len)
+        frame_id = bytes(hdr.frame_id[:fid_len]).decode("utf-8") if fid_len > 0 else ""
+        stream_kind = _STREAM_CODE_TO_KIND.get(int(hdr.stream_code), "cloud")
+        return DecodedPointCloudFrame(
+            points=xyz,
+            colors=rgb,
+            frame_id=frame_id,
+            epoch=int(hdr.epoch),
+            stamp_s=float(hdr.stamp_s),
+            sequence=int(hdr.sequence),
+            stream_kind=stream_kind,
+        )
+
+
+def _raise_decode_error(rc: int, data_len: int) -> None:
+    if rc == -2:
+        raise ValueError("buffer too small for header")
+    if rc == -3:
+        raise ValueError("bad magic")
+    if rc == -4:
+        raise ValueError("unsupported version")
+    if rc == -5:
+        raise ValueError("unsupported flags or reserved header field")
+    if rc == -6:
+        raise ValueError("invalid scale or non-finite origin")
+    if rc == -7:
+        raise ValueError("invalid v2 header")
+    if rc == -8:
+        raise ValueError("frame_id is not valid UTF-8")
+    if rc == -9:
+        raise ValueError(f"invalid payload size (got {data_len} bytes)")
+    raise ValueError(f"pointcloud decode failed ({rc})")
+
 
 def _library_names() -> tuple[str, ...]:
     if sys.platform.startswith("win"):
@@ -220,6 +367,11 @@ def _native_library_candidates() -> list[Path]:
     repo = Path(__file__).resolve().parents[3]
     kernel = repo / "src" / "kernels" / "gateway" / "pointcloud_codec"
     roots = (
+        repo / "lib",
+        repo / "build" / "kernels",
+        kernel / "target" / "release",
+        kernel / "target" / "debug",
+        repo / "target" / "release",
         kernel / "build",
         kernel / "build" / "Release",
         kernel / "build" / "Debug",
@@ -234,26 +386,43 @@ def _native_library_candidates() -> list[Path]:
 
 
 @lru_cache(maxsize=1)
-def _load_native_codec() -> _NativeCodec | None:
+def load_pointcloud_codec_cdll() -> ctypes.CDLL | None:
+    """Discover and load the shared `lingtu_pointcloud_codec` library if available."""
+    if os.environ.get("LINGTU_DISABLE_NATIVE_CODEC") in ("1", "true", "TRUE"):
+        return None
     for candidate in _native_library_candidates():
         if candidate.is_file():
             try:
-                return _NativeCodec(ctypes.CDLL(str(candidate)))
+                return ctypes.CDLL(str(candidate))
             except OSError:
                 continue
     found = ctypes.util.find_library("lingtu_pointcloud_codec")
     if found:
         try:
-            return _NativeCodec(ctypes.CDLL(found))
+            return ctypes.CDLL(found)
         except OSError:
             return None
     return None
 
 
+@lru_cache(maxsize=1)
+def _load_native_codec() -> _NativeCodec | None:
+    lib = load_pointcloud_codec_cdll()
+    if lib is None:
+        return None
+    try:
+        return _NativeCodec(lib)
+    except AttributeError:
+        return None
+
+
 def encoder_backend() -> str:
     """Return the active point-cloud encoder backend name."""
 
-    return "cpp" if _load_native_codec() is not None else "numpy"
+    native = _load_native_codec()
+    if native is None:
+        return "numpy"
+    return native.backend_name
 
 
 def encode_pointcloud(
@@ -273,7 +442,7 @@ def encode_pointcloud(
     origin is the cloud bounding-box center; larger outdoor extents increase
     the effective scale just enough to avoid int16 saturation.
 
-    All work stays in numpy / struct, no per-point Python objects.
+    All work stays in Rust / numpy, no per-point Python objects.
     """
     if not math.isfinite(float(scale)) or scale <= 0:
         raise ValueError("scale must be finite and greater than zero")
@@ -298,16 +467,26 @@ def encode_pointcloud(
             except Exception as exc:
                 logger.debug("native pointcloud v2 codec failed, falling back to numpy: %s", exc)
     else:
-        if native is not None and pts.size:
-            native_pts = np.asarray(pts[:, :3], dtype=np.float32)
-            native_span = np.ptp(native_pts, axis=0)
-            if not np.isfinite(native_pts).all() or float(np.max(native_span)) > 32766.0 * float(scale):
-                native = None
-        if native is not None:
+        if native is not None and getattr(native, "has_v1_f64", False):
             try:
                 return native.encode(pts, scale=scale, colors=colors)
+            except ValueError:
+                raise
             except Exception as exc:
-                logger.debug("native pointcloud codec failed, falling back to numpy: %s", exc)
+                logger.debug("native pointcloud v1 codec failed, falling back to numpy: %s", exc)
+        else:
+            if native is not None and pts.size:
+                native_pts = np.asarray(pts[:, :3], dtype=np.float32)
+                native_span = np.ptp(native_pts, axis=0)
+                if not np.isfinite(native_pts).all() or float(np.max(native_span)) > 32766.0 * float(scale):
+                    native = None
+            if native is not None and hasattr(native, "encode"):
+                try:
+                    return native.encode(pts, scale=scale, colors=colors)
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    logger.debug("native pointcloud codec failed, falling back to numpy: %s", exc)
 
     if pts.size == 0:
         if use_v2:
@@ -379,6 +558,10 @@ def decode_pointcloud(buf: bytes) -> tuple[np.ndarray, np.ndarray | None]:
 
 def decode_pointcloud_frame(buf: bytes) -> DecodedPointCloudFrame:
     """Decode a cloud frame, including v2 alignment metadata."""
+    native = _load_native_codec()
+    if native is not None and getattr(native, "has_decode", False):
+        return native.decode_frame(buf)
+
     if len(buf) < HEADER_SIZE:
         raise ValueError("buffer too small for header")
     magic, version, flags, header_field, count, scale, ox, oy, oz = struct.unpack_from(

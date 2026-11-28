@@ -750,19 +750,32 @@ def test_cpp_slam_status_adapter_rejects_runaway_ltlio_velocity() -> None:
     adapter.localization_status.subscribe(status_seen.append)
     adapter.alive.subscribe(alive_seen.append)
 
+    # C++ ltlio.cpp owns the 3.0 m/s velocity fault gate and reports LOST +
+    # ltlio_velocity_out_of_bounds; the adapter forwards that fault without
+    # overriding state or publishing odometry.
     payload = _status_payload()
-    payload["ltlio_velocity"] = {
-        "x": -58.9,
-        "y": 58.1,
-        "z": -2804.8,
-    }
+    payload.update(
+        {
+            "state": "LOST",
+            "reason": "ltlio_velocity_out_of_bounds",
+            "has_odom": False,
+            "confidence": 0.0,
+            "localization_quality": 0.0,
+            "ltlio_velocity": {
+                "x": -58.9,
+                "y": 58.1,
+                "z": -2804.8,
+            },
+        }
+    )
     adapter._publish_status_snapshot(payload)
 
     assert odometry_seen == []
-    assert status_seen[-1]["state"] == "DIVERGED"
+    assert status_seen[-1]["state"] == "LOST"
     assert status_seen[-1]["reason"] == "ltlio_velocity_out_of_bounds"
     assert status_seen[-1]["ltlio_speed_mps"] > 2800.0
     assert status_seen[-1]["alive"] is False
+    assert status_seen[-1]["has_odom"] is False
     assert alive_seen[-1] is False
 
 

@@ -7,6 +7,8 @@ Wants=network-online.target
 Type=simple
 User=lingtu
 Group=lingtu
+# Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
+LimitMEMLOCK=256M
 SupplementaryGroups=video render
 WorkingDirectory=/opt/lingtu/current
 Environment=HOME=/var/lib/lingtu
@@ -27,6 +29,7 @@ Environment=LINGTU_INSPECTION_EVIDENCE_DIR=/var/lib/lingtu/inspection_evidence
 Environment=LINGTU_INSPECTION_TASK_JOURNAL=/var/lib/lingtu/task_journal/inspection_tasks.json
 Environment=LINGTU_EXPLORE_RUN_JOURNAL=/var/lib/lingtu/task_journal/explore_runs.json
 Environment=LINGTU_TASK_LEDGER_PATH=/var/lib/lingtu/task_journal/navigation_tasks.sqlite3
+Environment=LINGTU_RUNTIME_LOG_PATH=/var/lib/lingtu/logs/runtime_events.jsonl
 Environment=LINGTU_INSPECTION_EVIDENCE_STATUS_FILE=/dev/shm/lingtu/inspection_evidence_status.json
 Environment=LINGTU_NAV_COMMANDS_REQUIRED=1
 Environment=LINGTU_NAV_GOAL_TIMEOUT_MS=10000
@@ -41,9 +44,15 @@ Environment=LINGTU_CLOUD_VIEWER_MAX_HZ=2
 Environment=LINGTU_SCAN_VIEWER_MAX_HZ=10
 Environment=LINGTU_SCAN_VIEWER_MAX_POINTS=5000
 Environment=LINGTU_SLAM_LIDAR_SCAN_INTERVAL_S=0.005
-EnvironmentFile=/run/lingtu/session.env
+Environment=LINGTU_GATEWAY_PORT=5050
+Environment=LINGTU_PROFILE=standard
+Environment=LINGTU_MODE_DEFAULT=teleop_avoid
+Environment=LINGTU_PRODUCT_SESSION_ID=persistent
+EnvironmentFile=-/etc/lingtu/stack.env
+EnvironmentFile=-/run/lingtu/session.env
 EnvironmentFile=-/etc/doso/robot-cloud/agent/agent.env
-ExecStartPre=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh host
 ExecStart=/bin/bash -lc 'source /opt/lingtu/config/thunder-runtime-env.sh && exec "$${LINGTU_PYTHON}" -m lingtu.real.host'
+Restart=on-failure
+RestartSec=2
 KillSignal=SIGINT
 TimeoutStopSec=20

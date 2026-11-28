@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from lingtu.assembly.graph import ProcessSpec
+from lingtu.real.service_catalog import ServiceSpec, service_spec
 from lingtu.run_plan import RunPlan
 from lingtu.switch_contracts import (
     PROCESS_REPORT_SCHEMA,
@@ -21,7 +22,6 @@ from lingtu.switch_contracts import (
     ProcessFailed,
     ProcessReport,
 )
-from runtime.service_catalogs.real import ServiceSpec, camera_service_spec, service_spec
 
 
 class ProcessManager(Protocol):
@@ -211,15 +211,16 @@ class _ServiceInspector:
         http_check: bool,
         target: str | None = None,
     ) -> dict[str, Mapping[str, Any]]:
-        spec = service_spec(service)
-        if spec is None:
-            return {service: {"ready": False, "blockers": ["readiness_catalog_missing"]}}
         if service == "camera":
-            driver = self._environment.get("LINGTU_CAMERA_DRIVER", "orbbec_native")
+            camera_driver = self._environment.get("LINGTU_CAMERA_DRIVER", "orbbec_native")
             try:
-                spec = camera_service_spec(spec, driver)
+                spec = service_spec(service, camera_driver=camera_driver)
             except ValueError as exc:
                 raise ProcessError(str(exc)) from exc
+        else:
+            spec = service_spec(service)
+        if spec is None:
+            return {service: {"ready": False, "blockers": ["readiness_catalog_missing"]}}
         if target is None:
             target = (spec.start_units or spec.units)[0]
         blockers: list[str] = []
@@ -696,387 +697,6 @@ class SystemdRunner:
         report.status = "active"
         return report
 
-    def apply_deferred(
-        self,
-        plan: RunPlan,
-        *,
-        dry_run: bool = False,
-        on_process_ready: Callable[[ProcessSpec], None] | None = None,
-        on_process_started: Callable[[ProcessSpec], None] | None = None,
-    ) -> ProcessReport:
-        """Apply while leaving target cleanup to an outer transaction."""
-
-        return self.apply(
-            plan,
-            dry_run=dry_run,
-            defer_rollback=True,
-            on_process_ready=on_process_ready,
-            on_process_started=on_process_started,
-        )
-
-    def transition(
-        self,
-        previous: RunPlan,
-        plan: RunPlan,
-        *,
-        dry_run: bool = False,
-        defer_rollback: bool = False,
-        on_process_ready: Callable[[ProcessSpec], None] | None = None,
-        on_process_started: Callable[[ProcessSpec], None] | None = None,
-    ) -> ProcessReport:
-        """Cold-restart mode processes between two exact RunPlans.
-
-        Persistent processes remain active by lifecycle declaration. By
-        default, processes started for the target are reclaimed on failure.
-        ProductControl sets ``defer_rollback`` because resource compensation
-        (notably map activation RESTORE through mapd) must run while the target
-        process is still alive.  It then owns stop_transition_target().
-        """
-
-        self._validate_transition(previous, plan)
-        previous_processes = self._require_processes(previous)
-        processes = tuple(
-            sorted(
-                self._require_processes(plan),
-                key=lambda item: (item.order, item.name),
-            )
-        )
-        self._require_supported_managers(
-            tuple({process.target: process for process in (*previous_processes, *processes)}.values())
-        )
-        self._validate_readiness_contracts(processes, plan)
-        report = ProcessReport(
-            product=plan.product,
-            env=plan.env,
-            action="transition",
-            dry_run=dry_run,
-            planned=[process.target for process in processes],
-        )
-        if dry_run:
-            report.ok = True
-            report.status = "planned"
-            return report
-
-        stopped_targets: set[str] = set()
-        started: list[ProcessSpec] = []
-        mutation_processes = tuple(
-            {process.target: process for process in (*previous_processes, *processes)}.values()
-        )
-        self._before_process_mutation(mutation_processes)
-        try:
-            for process in self._processes_in_stop_order(
-                previous,
-                previous.managed_processes,
-            ):
-                if not self._should_stop_process(process):
-                    continue
-                evidence = self._stop_process(process, float(process.timeout_s))
-                if evidence:
-                    report.stop_evidence[process.name] = evidence
-                report.stopped.append(process.target)
-                stopped_targets.add(process.target)
-
-            process_by_target = {
-                process.target: process
-                for process in (*previous.available_processes, *plan.available_processes)
-            }
-            timeouts = {
-                process.target: process.timeout_s
-                for process in (*previous.available_processes, *plan.available_processes)
-            }
-            for target in plan.stop_before_start:
-                if target in stopped_targets:
-                    continue
-                conflicting_process = process_by_target.get(target)
-                if conflicting_process is None:
-                    if not self._manager.active(target):
-                        continue
-                    self._manager.stop(target, float(timeouts.get(target, 15)))
-                else:
-                    if conflicting_process.lifecycle == "persistent":
-                        continue
-                    if not self._should_stop_process(conflicting_process):
-                        continue
-                    evidence = self._stop_process(
-                        conflicting_process,
-                        float(conflicting_process.timeout_s),
-                    )
-                    if evidence:
-                        report.stop_evidence[conflicting_process.name] = evidence
-                report.stopped.append(target)
-                stopped_targets.add(target)
-
-            for stage in self._stages(processes):
-                stage_start = self._monotonic()
-                stage_deadline = self._stage_deadline(stage_start, stage)
-                for process in stage:
-                    process_deadline = self._process_deadline(stage_start, process)
-                    if self._manager.active(process.target):
-                        if process.lifecycle != "persistent":
-                            raise ProcessError(
-                                "mode process remained active after transition stop: "
-                                f"{process.target}"
-                            )
-                        report.preserved.append(process.target)
-                        continue
-                    started.append(process)
-                    report.started.append(process.target)
-                    try:
-                        self._manager.start(
-                            process.target,
-                            self._remaining_timeout(
-                                min(stage_deadline, process_deadline),
-                            ),
-                        )
-                    except ProcessError as exc:
-                        if process.required:
-                            raise
-                        self._record_degraded(report, process, "start", exc)
-                for process in sorted(
-                    stage,
-                    key=lambda item: (
-                        self._process_deadline(stage_start, item),
-                        item.name,
-                    ),
-                ):
-                    if process.name in report.degraded:
-                        continue
-                    process_deadline = self._process_deadline(stage_start, process)
-                    if on_process_started is not None:
-                        on_process_started(process)
-                    try:
-                        report.ready[process.name] = self._wait_ready(
-                            process,
-                            self._remaining_timeout(
-                                min(stage_deadline, process_deadline),
-                            ),
-                        )
-                    except ProcessError as exc:
-                        if process.required:
-                            raise
-                        self._record_degraded(report, process, "readiness", exc)
-                        continue
-                    identity = self._runtime_identity(process.target, required=False)
-                    if identity is not None:
-                        report.identities[process.name] = identity
-                    if on_process_ready is not None:
-                        on_process_ready(process)
-        except Exception as exc:
-            report.error = str(exc) or exc.__class__.__name__
-            report.status = "failed"
-            if not defer_rollback:
-                self._rollback(plan, started, report)
-            raise ProcessFailed(report) from exc
-
-        report.ok = True
-        report.status = "active"
-        return report
-
-    def stop_transition_target(
-        self,
-        plan: RunPlan,
-        transition: ProcessReport,
-    ) -> ProcessReport:
-        """Stop target processes activated or rejected by one transition."""
-
-        self._validate_plan(plan)
-        changed_targets = (
-            set(transition.started) | set(transition.stopped)
-        ) - set(transition.preserved)
-        processes = self._processes_in_stop_order(
-            plan,
-            tuple(
-                process
-                for process in self._require_processes(plan)
-                if process.target in changed_targets
-            ),
-        )
-        self._require_supported_managers(processes)
-        report = ProcessReport(
-            product=plan.product,
-            env=plan.env,
-            action="transition-stop-target",
-            planned=[process.target for process in processes],
-        )
-        self._before_process_mutation(processes)
-        failures: list[tuple[str, Exception]] = []
-        for process in processes:
-            try:
-                if not self._should_stop_process(process):
-                    continue
-                evidence = self._stop_process(process, float(process.timeout_s))
-                if evidence:
-                    report.stop_evidence[process.name] = evidence
-                report.stopped.append(process.target)
-            except Exception as exc:
-                failures.append((process.target, exc))
-        if failures:
-            details = "; ".join(
-                f"{target}: {str(error) or error.__class__.__name__}"
-                for target, error in failures
-            )
-            report.error = f"failed to stop transitioned target processes: {details}"
-            report.status = "failed"
-            raise ProcessFailed(report) from failures[0][1]
-        report.ok = True
-        report.status = "stopped"
-        return report
-
-    def ensure_transition_process_active(
-        self,
-        plan: RunPlan,
-        transition: ProcessReport,
-        process_name: str,
-    ) -> ProcessReport:
-        """Activate one changed process needed by an outer compensation."""
-
-        self._validate_plan(plan)
-        process = next(
-            (
-                candidate
-                for candidate in self._require_processes(plan)
-                if candidate.name == process_name
-            ),
-            None,
-        )
-        if process is None:
-            raise ProcessError(
-                f"transition compensation process is absent: {process_name}"
-            )
-        report = ProcessReport(
-            product=plan.product,
-            env=plan.env,
-            action="transition-ensure-process",
-            planned=[process.target],
-        )
-        if self._manager.active(process.target):
-            report.ok = True
-            report.status = "active"
-            return report
-        if process.target not in transition.stopped:
-            transition.stopped.append(process.target)
-        if process.target not in transition.started:
-            transition.started.append(process.target)
-        self._before_process_mutation((process,))
-        try:
-            self._manager.start(process.target, float(process.timeout_s))
-        except Exception as exc:
-            if not self._manager.active(process.target):
-                report.error = str(exc) or exc.__class__.__name__
-                report.status = "failed"
-                raise ProcessFailed(report) from exc
-        report.started.append(process.target)
-        report.ok = True
-        report.status = "active"
-        return report
-
-    def restore_transition_previous(
-        self,
-        previous: RunPlan,
-        transition: ProcessReport,
-        *,
-        on_process_ready: Callable[[ProcessSpec], None] | None = None,
-    ) -> ProcessReport:
-        """Restart only previous processes stopped by one transition."""
-
-        self._validate_plan(previous)
-        processes = tuple(
-            sorted(
-                self._require_processes(previous),
-                key=lambda item: (item.order, item.name),
-            )
-        )
-        self._require_supported_managers(processes)
-        self._validate_readiness_contracts(processes, previous)
-        stopped_targets = set(transition.stopped)
-        to_restore = tuple(
-            process
-            for process in processes
-            if process.target in stopped_targets
-        )
-        report = ProcessReport(
-            product=previous.product,
-            env=previous.env,
-            action="transition-restore-previous",
-            planned=[process.target for process in to_restore],
-        )
-        self._before_process_mutation(to_restore)
-        started: list[ProcessSpec] = []
-        try:
-            for stage in self._stages(processes):
-                stage_start = self._monotonic()
-                stage_deadline = self._stage_deadline(stage_start, stage)
-                for process in stage:
-                    process_deadline = self._process_deadline(stage_start, process)
-                    if process in to_restore:
-                        if self._manager.active(process.target):
-                            raise ProcessError(
-                                "target process remained active before previous restore: "
-                                f"{process.target}"
-                            )
-                        started.append(process)
-                        report.started.append(process.target)
-                        try:
-                            self._manager.start(
-                                process.target,
-                                self._remaining_timeout(
-                                    min(stage_deadline, process_deadline),
-                                ),
-                            )
-                        except ProcessError as exc:
-                            if process.required:
-                                raise
-                            self._record_degraded(report, process, "start", exc)
-                            continue
-                    if not self._manager.active(process.target):
-                        if process.required:
-                            raise ProcessError(
-                                f"previous process is inactive after restore: {process.target}"
-                            )
-                        self._record_degraded(
-                            report,
-                            process,
-                            "inactive",
-                            ProcessError(
-                                f"previous optional process is inactive after restore: {process.target}"
-                            ),
-                        )
-                for process in sorted(
-                    stage,
-                    key=lambda item: (
-                        self._process_deadline(stage_start, item),
-                        item.name,
-                    ),
-                ):
-                    if process.name in report.degraded:
-                        continue
-                    process_deadline = self._process_deadline(stage_start, process)
-                    try:
-                        report.ready[process.name] = self._wait_ready(
-                            process,
-                            self._remaining_timeout(
-                                min(stage_deadline, process_deadline),
-                            ),
-                        )
-                    except ProcessError as exc:
-                        if process.required:
-                            raise
-                        self._record_degraded(report, process, "readiness", exc)
-                        continue
-                    identity = self._runtime_identity(process.target, required=False)
-                    if identity is not None:
-                        report.identities[process.name] = identity
-                    if on_process_ready is not None:
-                        on_process_ready(process)
-        except Exception as exc:
-            report.error = str(exc) or exc.__class__.__name__
-            report.status = "failed"
-            self._rollback(previous, started, report)
-            raise ProcessFailed(report) from exc
-        report.ok = True
-        report.status = "active"
-        return report
-
     def stop(self, plan: RunPlan, *, dry_run: bool = False) -> ProcessReport:
         """Stop the plan's mode processes and preserve persistent ones."""
 
@@ -1175,16 +795,6 @@ class SystemdRunner:
         report.ok = True
         report.status = "stopped"
         return report
-
-    def _validate_transition(self, previous: RunPlan, plan: RunPlan) -> None:
-        self._validate_plan(previous)
-        self._validate_plan(plan)
-        if previous.env != plan.env:
-            raise ProcessError("process transition RunPlans must use the same Env")
-        if previous.process_control != plan.process_control:
-            raise ProcessError(
-                "process transition RunPlans must use the same controller"
-            )
 
     def _runtime_identity(
         self,

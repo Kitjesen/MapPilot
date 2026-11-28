@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_first_wave_targets_cover_deployment_blockers():
     first_wave = {target.key for target in first_wave_targets()}
 
-    assert first_wave == {"path_safety", "gateway_pointcloud_codec"}
+    assert first_wave == {"gateway_pointcloud_codec", "vision_core"}
 
 
 def test_every_kernel_has_stable_boundary_and_target_path():
@@ -30,8 +30,38 @@ def test_rust_candidates_are_portable_dependency_reduction_targets():
 
     assert rust_targets == {
         "camera_lidar_calibration_optimizer",
-        "path_safety",
+        "gateway_pointcloud_codec",
+        "vision_core",
     }
+
+
+def test_vision_core_target_tracks_all_consumers():
+    vision = target_by_key("vision_core")
+
+    assert vision.boundary == "c_abi"
+    assert vision.lane == "rust_candidate"
+    assert vision.status == "first_wave"
+    assert vision.first_wave is True
+    assert vision.target_path == "src/kernels/perception/vision_core"
+    assert vision.current_paths == (
+        "src/perception/tracking/projection.py",
+        "src/perception/reconstruction/color_projector.py",
+        "src/perception/reconstruction/semantic_labeler.py",
+        "src/perception/reconstruction/splat_io.py",
+        "src/perception/reconstruction/structural_mesh.py",
+        "src/perception/tracking/native_byte_tracker.py",
+        "src/perception/detection/bpu_detector.py",
+        "src/perception/detection/yolo_trt.py",
+        "src/perception/tracking/instance_tracker.py",
+        "src/perception/tracking/scene_graph_builder.py",
+        "src/memory/knowledge/belief/propagation.py",
+        "src/decision/frontiers/scorer.py",
+        "src/decision/goals/resolver.py",
+    )
+    for rel_path in vision.current_paths:
+        assert (ROOT / rel_path).is_file()
+    assert "lingtu_vision_core" in vision.notes
+    assert "LINGTU_VISION_CORE_DISABLE=1" in vision.notes
 
 
 def test_camera_lidar_migration_surface_has_a_kernel_target():
@@ -51,6 +81,8 @@ def test_camera_lidar_migration_surface_has_a_kernel_target():
     assert "Pose3::Expmap" in calibration.notes
     assert "dynamic integrator header" in calibration.notes
     assert "Eigen poses" in calibration.notes
+    assert "GTSAM-free" in calibration.notes
+    assert "Rust-owned correspondence search" in calibration.notes
 
 
 def test_camera_lidar_source_is_backed_by_kernel_catalog_target():

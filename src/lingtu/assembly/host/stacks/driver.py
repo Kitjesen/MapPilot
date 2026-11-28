@@ -1,38 +1,95 @@
 """Local and simulation Host driver stack.
 
-Real Thunder motion is intentionally absent from this Module factory. Field
+Real robot motion is intentionally absent from this Module factory. Field
 Products use ProductControl and the native ``lingtu-driver`` process.
 """
 
 from __future__ import annotations
 
-from runtime.adapters.driver_runtime import (
-    ensure_driver_runtime_registered,
-    seed_driver_plugins_for_runtime,
-)
+import platform
+import sys
+from importlib import import_module, reload
+
 from runtime.config import get_config
 from runtime.host import HostBuilder
+from runtime.plugin_seed import seed_registered_plugins
 from runtime.registry import auto_select, get
 
-_RETIRED_FIELD_DRIVER_KEYS = frozenset(
-    {"thunder", "thunder_remote", "grpc_brainstem"}
-)
+_SIM_DRIVER_KEYS = frozenset({"sim", "sim_mujoco", "mujoco_inproc", "sim_endpoint"})
+_RETIRED_FIELD_DRIVER_KEYS = frozenset({"thunder", "thunder_remote", "grpc_brainstem"})
+_DRIVER_KEY_ALIASES = {
+    "sim": "sim_mujoco",
+    "mujoco_inproc": "sim_mujoco",
+}
+_DRIVER_FALLBACK_MODULES: dict[str, tuple[str, ...]] = {
+    "auto": ("drivers.sim.stub",),
+    "stub": ("drivers.sim.stub",),
+    "sim": ("drivers.sim.mujoco.driver",),
+    "sim_mujoco": ("drivers.sim.mujoco.driver",),
+    "mujoco_inproc": ("drivers.sim.mujoco.driver",),
+    "sim_endpoint": ("drivers.sim.endpoint",),
+}
 
 
-def _reject_retired_field_driver(name: object) -> None:
-    key = str(name or "").strip()
-    if key in _RETIRED_FIELD_DRIVER_KEYS:
+def seed_driver_plugins_for_runtime(
+    key: str | None = None,
+    *,
+    reload_loaded: bool = False,
+) -> None:
+    """Seed driver plugin groups needed by a runtime key or protocol."""
+    groups = ["driver"]
+    if key in _SIM_DRIVER_KEYS:
+        groups.append("driver_sim")
+    seed_registered_plugins(groups=tuple(groups), reload_loaded=reload_loaded)
+
+
+def _registered_key(category: str, key: str) -> str | None:
+    candidates = (key,)
+    if category == "driver":
+        alias = _DRIVER_KEY_ALIASES.get(key)
+        if alias is not None and alias != key:
+            candidates = (key, alias)
+    for candidate in candidates:
+        try:
+            get(category, candidate)
+            return candidate
+        except KeyError:
+            pass
+    return None
+
+
+def ensure_driver_runtime_registered(category: str, key: str) -> str:
+    """Ensure a local or simulation driver registry key can be resolved."""
+    normalized = str(key or "").strip()
+    if (category == "driver" and normalized in _RETIRED_FIELD_DRIVER_KEYS) or (
+        category == "driver_protocol" and normalized == "grpc_brainstem"
+    ):
         raise RuntimeError(
-            f"Python driver {key!r} was removed; start a real Product through "
+            f"Python driver {normalized!r} was removed; start a real Product through "
             "ProductControl so the native lingtu-driver owns motion"
         )
 
+    registered = _registered_key(category, normalized)
+    if registered is not None:
+        return registered
+
+    for reload_loaded in (False, True):
+        seed_driver_plugins_for_runtime(normalized, reload_loaded=reload_loaded)
+        registered = _registered_key(category, normalized)
+        if registered is not None:
+            return registered
+
+    for module_name in _DRIVER_FALLBACK_MODULES.get(normalized, ()):
+        if module_name in sys.modules:
+            reload(sys.modules[module_name])
+        else:
+            import_module(module_name)
+
+    return _registered_key(category, normalized) or normalized
+
 
 def _driver_module(name: str) -> type:
-    _reject_retired_field_driver(name)
     if name == "auto":
-        import platform
-
         seed_driver_plugins_for_runtime()
         name = auto_select("driver", platform=platform.machine().lower()) or "stub"
     key = ensure_driver_runtime_registered("driver", name)

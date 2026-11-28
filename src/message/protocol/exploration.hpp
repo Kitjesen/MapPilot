@@ -53,7 +53,8 @@ inline bool isKnownExplorationCommandKind(std::int32_t value) noexcept {
       value == static_cast<std::int32_t>(ExplorationCommandKind::kResume) ||
       value == static_cast<std::int32_t>(ExplorationCommandKind::kStop) ||
       value == static_cast<std::int32_t>(ExplorationCommandKind::kSetDirectedTarget) ||
-      value == static_cast<std::int32_t>(ExplorationCommandKind::kClearDirectedTarget);
+      value == static_cast<std::int32_t>(ExplorationCommandKind::kClearDirectedTarget) ||
+      value == static_cast<std::int32_t>(ExplorationCommandKind::kConfigureRoute);
 }
 
 inline const char* explorationCommandKindName(
@@ -71,6 +72,8 @@ inline const char* explorationCommandKindName(
       return "set_directed_target";
     case ExplorationCommandKind::kClearDirectedTarget:
       return "clear_directed_target";
+    case ExplorationCommandKind::kConfigureRoute:
+      return "configure_route";
   }
   return "unknown";
 }

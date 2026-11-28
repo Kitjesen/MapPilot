@@ -91,6 +91,7 @@ class SimulationSupervisorClient:
         *,
         product_session_id: str,
         timeout_s: float | None = None,
+        resolved_plan: RunPlan | None = None,
     ) -> ProcessReport:
         """Read the latest monitored Product process state."""
 
@@ -99,6 +100,7 @@ class SimulationSupervisorClient:
             plan_path,
             product_session_id=product_session_id,
             timeout_s=timeout_s,
+            resolved_plan=resolved_plan,
         )
 
     def _execute(
@@ -108,9 +110,10 @@ class SimulationSupervisorClient:
         *,
         product_session_id: str,
         timeout_s: float | None,
+        resolved_plan: RunPlan | None = None,
     ) -> ProcessReport:
         exact_path = self._exact_plan_path(plan_path)
-        plan = RunPlan.load(exact_path)
+        plan = resolved_plan if resolved_plan is not None else RunPlan.load(exact_path)
         if plan.env != "sim" or plan.process_control != "subprocess":
             raise SimulationSupervisorError(
                 "simulation supervisor requires a subprocess RunPlan"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 
 @dataclass
@@ -47,13 +47,3 @@ class BackendStatus:
             "degraded": self.degraded,
             "degraded_reason": self.degraded_reason,
         }
-
-
-def require_backend(category: str, backend: str, available: Iterable[str]) -> None:
-    """Fail fast when a configured backend name is not a known plugin alias."""
-    names = sorted(set(available))
-    if backend not in names:
-        choices = ", ".join(names) if names else "<none>"
-        raise ValueError(
-            f"Unknown {category} backend '{backend}'. Available: {choices}"
-        )

@@ -464,3 +464,36 @@ def test_mcp_discovery_queries_and_cancels_the_same_owner(chain):
     assert view(servo, ref)["state"] == "cancelled"
     schema = next(info for info in servo.get_skill_infos() if info.func_name == "cancel_follow_task")
     assert json.loads(schema.args_schema)["required"] == ["follow_task_id", "product_session_id"]
+
+
+def test_cancel_for_mode_switch_cancels_active_follow_and_find(chain):
+    servo, goals, commands = chain
+
+    # Idle servo is a no-op.
+    assert servo.cancel_for_mode_switch("mode_switch:map") is False
+
+    # Active follow with an in-flight native child cancels it unconditionally without follow_task_id.
+    ref = start(servo)
+    publish(servo)
+    child = commands.goals[-1]
+    assert servo.cancel_for_mode_switch("mode_switch:map") is True
+    assert commands.cancels[-1][0] == child[0]
+    assert servo.get_servo_status()["mode"] == "idle"
+    assert view(servo, ref)["state"] == "cancelling"
+    assert view(servo, ref)["reason"] == "mode_switch:map"
+    native(goals, child, NavigationGoalState.CANCELLED, 1)
+    assert view(servo, ref)["state"] == "cancelled"
+    assert view(servo, ref)["terminal"] is True
+    assert servo.cancel_for_mode_switch("mode_switch:map") is False
+
+    # Active follow without any submitted native goal terminates immediately.
+    ref_no_goal = start(servo, "person-b")
+    assert servo.cancel_for_mode_switch("mode_switch:teleop") is True
+    assert view(servo, ref_no_goal)["state"] == "cancelled"
+    assert view(servo, ref_no_goal)["terminal"] is True
+
+    # Active find mode is also cleared to idle.
+    servo._mode = "find"
+    servo._target_label = "cup"
+    assert servo.cancel_for_mode_switch("mode_switch:teleop") is True
+    assert servo.get_servo_status()["mode"] == "idle"

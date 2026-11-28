@@ -7,10 +7,14 @@ already-normalized odometry/cloud callbacks from that process.
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import os
 import struct
+import sys
 import time
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any
 
 from message.topics import TOPICS
@@ -23,10 +27,57 @@ from runtime.msgs.sensor import CameraIntrinsics, Image, ImageFormat, PointCloud
 from runtime.registry import register
 from runtime.stream import In, Out
 from runtime.tf.frames import runtime_fixed_path_frame_ids, topic_default_frame_id
+from runtime.utils.binary_codec import load_pointcloud_codec_cdll
 
 logger = logging.getLogger(__name__)
 
 _XYZI_POINT_STEP = 16
+
+
+class _NativeSimUnpackLib:
+    """ctypes binding for strided PointCloud2 XYZ unpacking in `lingtu_pointcloud_codec`."""
+
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        self._lib = lib
+        self.unpack_xyz_strided = lib.lt_unpack_pointcloud2_xyz_strided
+        self.unpack_xyz_strided.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint8,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        self.unpack_xyz_strided.restype = ctypes.c_int
+
+
+def _native_codec_disabled() -> bool:
+    return (
+        os.environ.get("LINGTU_POINTCLOUD_CODEC_DISABLE") in ("1", "true", "TRUE")
+        or os.environ.get("LINGTU_DISABLE_NATIVE_CODEC") in ("1", "true", "TRUE")
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_native_sim_unpack_lib() -> _NativeSimUnpackLib | None:
+    lib = load_pointcloud_codec_cdll()
+    if lib is None or getattr(lib, "lt_unpack_pointcloud2_xyz_strided", None) is None:
+        return None
+    try:
+        return _NativeSimUnpackLib(lib)
+    except AttributeError:
+        return None
+
+
+def _native_sim_unpack_lib() -> _NativeSimUnpackLib | None:
+    if _native_codec_disabled():
+        return None
+    return _load_native_sim_unpack_lib()
 
 SIM_ENDPOINT_ODOM_FRAME_ID = topic_default_frame_id(TOPICS.odometry)
 SIM_ENDPOINT_REGISTERED_CLOUD_FRAME_ID = topic_default_frame_id(TOPICS.registered_cloud)
@@ -216,11 +267,61 @@ class SimEndpointDriverModule(Module, layer=1):
             if n_pts <= 0:
                 return None
 
-            raw = bytes(getattr(msg, "data", b""))
+            raw_data = getattr(msg, "data", b"")
             step = int(getattr(msg, "point_step", 0))
             if step <= 0:
                 return None
 
+            native = _native_sim_unpack_lib()
+            if native is not None and sys.byteorder == "little":
+                try:
+                    raw_buf = np.frombuffer(raw_data, dtype=np.uint8)
+                except TypeError:
+                    raw_buf = np.frombuffer(bytes(raw_data), dtype=np.uint8)
+                if step == _XYZI_POINT_STEP:
+                    if int(raw_buf.nbytes) != n_pts * _XYZI_POINT_STEP:
+                        raise ValueError(
+                            f"cannot reshape PointCloud2 buffer of {raw_buf.nbytes} bytes "
+                            f"for {n_pts} XYZI points"
+                        )
+                    ox, oy, oz = 0, 4, 8
+                else:
+                    offsets = _parse_xyz_offsets(getattr(msg, "fields", []))
+                    if offsets is None:
+                        logger.warning("SimEndpointDriverModule: cannot parse PointCloud2 fields")
+                        return None
+                    ox, oy, oz = offsets
+                    if ox < 0 or oy < 0 or oz < 0:
+                        raise ValueError("negative PointCloud2 field offset")
+
+                out = np.empty((n_pts, 3), dtype=np.float32)
+                kept = ctypes.c_uint32(0)
+                rc = native.unpack_xyz_strided(
+                    ctypes.c_void_p(raw_buf.ctypes.data if raw_buf.nbytes > 0 else 0),
+                    ctypes.c_size_t(int(raw_buf.nbytes)),
+                    ctypes.c_uint32(n_pts),
+                    ctypes.c_uint32(step),
+                    ctypes.c_uint32(ox),
+                    ctypes.c_uint32(oy),
+                    ctypes.c_uint32(oz),
+                    ctypes.c_uint8(1),
+                    ctypes.c_void_p(out.ctypes.data),
+                    ctypes.c_uint32(n_pts),
+                    ctypes.byref(kept),
+                )
+                if rc != 0:
+                    raise ValueError(f"native strided PointCloud2 unpack failed: {rc}")
+                k = int(kept.value)
+                if k == 0:
+                    return None
+                pts = out if k == n_pts else out[:k].copy()
+                return PointCloud2(
+                    points=pts,
+                    frame_id=_header_frame_id(msg) or default_frame,
+                    ts=time.time(),
+                )
+
+            raw = bytes(raw_data)
             if step == _XYZI_POINT_STEP:
                 arr = np.frombuffer(raw, dtype=np.float32).reshape(n_pts, 4)
                 pts = np.ascontiguousarray(arr[:, :3])

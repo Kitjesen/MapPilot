@@ -187,19 +187,6 @@ class OperatorMotionReceipt:
             )
         if accepted_sequence < 0 or final_output_sequence < 0:
             raise ValueError("OperatorMotionReceipt sequences cannot be negative")
-        if self.accepted and accepted_sequence != source_sequence:
-            raise ValueError(
-                "OperatorMotionReceipt.accepted_sequence must equal source_sequence "
-                "when accepted"
-            )
-        if not self.accepted and accepted_sequence != 0:
-            raise ValueError(
-                "OperatorMotionReceipt.accepted_sequence must be 0 when rejected"
-            )
-        if not self.accepted and final_output_sequence != 0:
-            raise ValueError(
-                "OperatorMotionReceipt.final_output_sequence must be 0 when rejected"
-            )
         timestamp = float(self.endpoint_timestamp_s)
         if not math.isfinite(timestamp) or timestamp <= 0.0:
             raise ValueError(
@@ -449,28 +436,16 @@ class ExplorationRunEvent:
             )
         if _require_int(self.event_sequence, "ExplorationRunEvent.event_sequence") <= 0:
             raise ValueError("ExplorationRunEvent.event_sequence must be positive")
-        event_kind = ExplorationRunEventKind(
+        ExplorationRunEventKind(
             _require_int(self.kind, "ExplorationRunEvent.kind")
         )
-        state = ExplorationRunState(_require_int(self.state, "ExplorationRunEvent.state"))
-        map_content_epoch = _require_int(self.map_content_epoch, "ExplorationRunEvent.map_content_epoch")
+        ExplorationRunState(_require_int(self.state, "ExplorationRunEvent.state"))
+        if _require_int(self.map_content_epoch, "ExplorationRunEvent.map_content_epoch") < 0:
+            raise ValueError("ExplorationRunEvent.map_content_epoch cannot be negative")
         if not isinstance(self.route, str) or self.route not in {"live", "map"}:
             raise ValueError("ExplorationRunEvent.route must be 'live' or 'map'")
         if not isinstance(self.map_id, str):
             raise ValueError("ExplorationRunEvent.map_id must be a string")
-        if self.route == "map":
-            if (
-                not self.map_id.strip()
-                or map_content_epoch <= 0
-            ):
-                raise ValueError(
-                    "ExplorationRunEvent map identity requires map_id, positive "
-                    "map_content_epoch"
-                )
-        elif self.map_id or map_content_epoch != 0:
-            raise ValueError(
-                "ExplorationRunEvent live route cannot claim a saved-map identity"
-            )
         if (
             not isinstance(self.reason, str)
             or not self.reason.strip()
@@ -482,54 +457,6 @@ class ExplorationRunEvent:
             )
         if not isinstance(self.motion_stop_confirmed, bool):
             raise ValueError("ExplorationRunEvent.motion_stop_confirmed must be a boolean")
-        if (
-            not self.motion_stop_confirmed
-            and self.motion_stop_reason.strip()
-            and event_kind != ExplorationRunEventKind.STOP_CONFIRMATION_FAILED
-        ):
-            raise ValueError(
-                "ExplorationRunEvent unconfirmed motion stop cannot carry a "
-                "motion_stop_reason"
-            )
-        stopped_state = state in {
-            ExplorationRunState.PAUSED,
-            ExplorationRunState.COMPLETED,
-            ExplorationRunState.CANCELLED,
-            ExplorationRunState.FAILED,
-        }
-        if stopped_state and (
-            not self.motion_stop_confirmed or not self.motion_stop_reason.strip()
-        ):
-            raise ValueError(
-                "ExplorationRunEvent stopped states require motion_stop_confirmed "
-                "and motion_stop_reason"
-            )
-        if (event_kind == ExplorationRunEventKind.ADMITTED) != (
-            state == ExplorationRunState.ADMITTED
-        ):
-            raise ValueError(
-                "ExplorationRunEvent ADMITTED kind and state must appear together"
-            )
-        if state in {
-            ExplorationRunState.PAUSING,
-            ExplorationRunState.CANCELLING,
-        } and self.motion_stop_confirmed:
-            raise ValueError(
-                "ExplorationRunEvent stopping transitions cannot claim confirmed parking"
-            )
-        if event_kind == ExplorationRunEventKind.STOP_CONFIRMATION_FAILED:
-            if self.motion_stop_confirmed or not self.motion_stop_reason.strip():
-                raise ValueError(
-                    "ExplorationRunEvent STOP_CONFIRMATION_FAILED requires an "
-                    "unconfirmed stop and a motion_stop_reason"
-                )
-            if state not in {
-                ExplorationRunState.PAUSING,
-                ExplorationRunState.CANCELLING,
-            }:
-                raise ValueError(
-                    "ExplorationRunEvent STOP_CONFIRMATION_FAILED must remain nonterminal"
-                )
 
     @property
     def terminal(self) -> bool:
@@ -582,6 +509,7 @@ class NavigationState:
     boot_id: str = ""
     sequence: int = 0
     control_mode: int = int(NavigationControlMode.UNKNOWN)
+    teleop_local_planner: bool = False
     lifecycle_state: int = int(NavigationLifecycle.IDLE)
     active_task_id: str = ""
     active_request_id: str = ""
@@ -623,6 +551,7 @@ class NavigationState:
             "sequence": int(self.sequence),
             "control_mode": int(self.control_mode),
             "control_mode_name": _enum_name(NavigationControlMode, self.control_mode),
+            "teleop_local_planner": bool(self.teleop_local_planner),
             "lifecycle_state": int(self.lifecycle_state),
             "lifecycle_state_name": _enum_name(NavigationLifecycle, self.lifecycle_state),
             "active_task_id": self.active_task_id,

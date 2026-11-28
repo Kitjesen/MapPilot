@@ -23,14 +23,9 @@ case "${LINGTU_CAMERA_DRIVER}" in
     *) echo "Unsupported camera driver: ${LINGTU_CAMERA_DRIVER}" >&2; exit 2 ;;
 esac
 : "${LINGTU_DDS_DOMAIN_ID:=0}"
-: "${LINGTU_CYCLONEDDS_PREFIX:=}"
 : "${LINGTU_ORBBEC_SERIAL_NUMBER:=}"
 : "${LINGTU_ORBBEC_UID:=}"
 : "${LINGTU_CAMERA_CAPTURE_MAX_FRAMES:=}"
-
-if [ -n "${LINGTU_CYCLONEDDS_PREFIX}" ] && [ -d "${LINGTU_CYCLONEDDS_PREFIX}/lib" ]; then
-    export LD_LIBRARY_PATH="${LINGTU_CYCLONEDDS_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-fi
 
 if [ ! -x "${LINGTU_CAMERA_DDS_BIN}" ]; then
     echo "ERROR: native camera DDS publisher is missing or not executable: ${LINGTU_CAMERA_DDS_BIN}" >&2

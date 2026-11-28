@@ -1,0 +1,12 @@
+schema_version: lingtu.runtime_graph.mode.v1
+name: explore
+summary: Autonomous exploration (live mapping when map_name omitted; saved-map coverage when map_name provided).
+session_mode: exploring
+slam_mode: mapping
+slam_mode_with_map: localization
+control_mode: autonomy
+teleop_local_planner: true
+requires_map: false
+optional_map_coverage: true
+map_save_allowed_live: true
+map_save_allowed_with_map: false

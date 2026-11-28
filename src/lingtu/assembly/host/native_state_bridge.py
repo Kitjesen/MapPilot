@@ -10,11 +10,6 @@ from typing import Any
 
 from message.topics import TOPICS
 from nav.adapters.native.abi import (
-    NATIVE_COMMAND_CAP_EXPLORATION_RUN_EVENTS,
-    NATIVE_COMMAND_CAP_INSPECTION_TASK_EVENTS,
-    NATIVE_COMMAND_CAP_JOINT_STATE,
-    NATIVE_COMMAND_CAP_MAP_SCENE,
-    NATIVE_COMMAND_CAP_TRAVERSABILITY_GRID,
     NativeCommandClientError,
     NativeCommandSession,
     get_native_command_session,
@@ -74,6 +69,7 @@ class HostBus(Module):
         self._session: NativeCommandSession | None = None
         self._simulation_clock = config.get("env") == "sim"
         self._require_map_scene = bool(config.get("require_map_scene", False))
+        self._enable_map_scene = bool(config.get("enable_map_scene", self._require_map_scene))
         self._require_inspection_task_events = bool(
             config.get("require_inspection_task_events", False)
         )
@@ -145,35 +141,13 @@ class HostBus(Module):
         session = get_native_command_session(required=True)
         if session is None:
             raise RuntimeError("native HostBus session is unavailable")
-        session.ensure_host_state_abi()
-        session.ensure_goal_status_abi()
-        session.ensure_path_telemetry_abi()
-        capabilities = int(getattr(session, "capabilities", 0))
-        # MapScene is optional display telemetry. Native mapd/nav own the
-        # executable 3D map, so capability presence alone must not force the
-        # Host to initialize a large saved scene during navigation startup.
-        if self._require_map_scene:
-            session.ensure_map_scene_abi()
-            self._map_scene_enabled = True
-        if capabilities & NATIVE_COMMAND_CAP_TRAVERSABILITY_GRID:
-            session.ensure_traversability_abi()
-            self._traversability_enabled = True
-        if capabilities & NATIVE_COMMAND_CAP_JOINT_STATE:
-            try:
-                session.ensure_joint_state_abi()
-                self._joint_state_enabled = True
-            except Exception as exc:
-                logger.warning("Joint display telemetry unavailable: %s", exc)
-        if self._require_inspection_task_events:
-            if not (capabilities & NATIVE_COMMAND_CAP_INSPECTION_TASK_EVENTS):
-                raise RuntimeError("native inspection task event ABI is unavailable")
-            session.ensure_inspection_task_event_abi()
-            self._inspection_task_events_enabled = True
-        if self._require_exploration_run_events:
-            if not (capabilities & NATIVE_COMMAND_CAP_EXPLORATION_RUN_EVENTS):
-                raise RuntimeError("native exploration run event ABI is unavailable")
-            session.ensure_exploration_run_event_abi()
-            self._exploration_run_events_enabled = True
+        session.require_open()
+        # MapScene is optional display telemetry; native mapd/nav own the 3D map.
+        self._map_scene_enabled = self._enable_map_scene
+        self._traversability_enabled = True
+        self._joint_state_enabled = True
+        self._inspection_task_events_enabled = self._require_inspection_task_events
+        self._exploration_run_events_enabled = self._require_exploration_run_events
         self._session = session
 
     def start(self) -> None:
@@ -361,57 +335,28 @@ class HostBus(Module):
             self._traversability_error = "numpy_unavailable"
             return
         try:
-            frame_id = str(payload["frame_id"])
-            timestamp_s = float(payload["timestamp_s"])
             width = int(payload["width"])
             height = int(payload["height"])
-            resolution = float(payload["resolution"])
-            yaw = float(payload["yaw"])
-            reset_epoch = int(payload["reset_epoch"])
-            sequence = int(payload["receive_sequence"])
-            origin_raw = payload.get("origin")
-            raw_cells = payload.get("cells_u8")
-            if (
-                frame_id != "map"
-                or not math.isfinite(timestamp_s)
-                or timestamp_s <= 0.0
-                or width <= 0
-                or height <= 0
-                or width * height > 1_000_000
-                or not math.isfinite(resolution)
-                or resolution <= 0.0
-                or not math.isfinite(yaw)
-                or abs(yaw) > 1e-6
-                or reset_epoch <= 0
-                or sequence <= 0
-                or not isinstance(origin_raw, dict)
-                or not isinstance(raw_cells, bytes)
-                or len(raw_cells) != width * height
-            ):
-                raise ValueError("native traversability identity or dimensions invalid")
+            origin_raw = payload["origin"]
             origin = [
                 float(origin_raw["x"]),
                 float(origin_raw["y"]),
                 float(origin_raw["z"]),
             ]
-            if not all(math.isfinite(value) for value in origin):
-                raise ValueError("native traversability origin invalid")
-            cells = np.frombuffer(raw_cells, dtype=np.uint8).reshape(height, width).copy()
-            if np.any(cells > 100):
-                raise ValueError("native traversability cell outside 0..100")
+            cells = np.frombuffer(payload["cells_u8"], dtype=np.uint8).reshape(height, width).copy()
             self.traversability.publish(
                 {
                     "type": "native_traversability",
                     "grid": cells,
                     "width": width,
                     "height": height,
-                    "resolution": resolution,
+                    "resolution": float(payload["resolution"]),
                     "origin": origin,
-                    "yaw": yaw,
-                    "frame_id": frame_id,
-                    "stamp_s": timestamp_s,
-                    "reset_epoch": reset_epoch,
-                    "sequence": sequence,
+                    "yaw": float(payload["yaw"]),
+                    "frame_id": str(payload["frame_id"]),
+                    "stamp_s": float(payload["timestamp_s"]),
+                    "reset_epoch": int(payload["reset_epoch"]),
+                    "sequence": int(payload["receive_sequence"]),
                     "source": "native_nav_client",
                     "control_authority": True,
                     "value_semantics": "control_risk_0_100",

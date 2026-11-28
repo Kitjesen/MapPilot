@@ -16,13 +16,6 @@ CORE_RUNTIME_BOUNDARY_SOURCES = {
     "runtime_policy": SRC / "runtime" / "runtime_policy.py",
 }
 
-HOST_BUILDER_COMPAT_ADAPTER_SOURCES = {
-    "driver_runtime": SRC
-    / "runtime"
-    / "adapters"
-    / "driver_runtime.py",
-}
-
 STACK_COMPOSITION_SOURCES_WITH_ADAPTER_BOUNDARY = {
     "driver_stack": SRC / "lingtu" / "assembly" / "host" / "stacks" / "driver.py",
     "gateway_stack": SRC / "lingtu" / "assembly" / "host" / "stacks" / "gateway.py",
@@ -52,25 +45,6 @@ REMOVED_DRIVER_CATALOG_PATHS = (
 
 def _repo_rel(path: Path) -> str:
     return path.relative_to(ROOT).as_posix()
-
-
-def _assert_sources_exist_under_owner(sources: dict[str, Path], owner: Path) -> None:
-    missing = [
-        f"{name}: {_repo_rel(path)}"
-        for name, path in sources.items()
-        if not path.exists()
-    ]
-    assert missing == [], "Missing layer boundary source(s):\n" + "\n".join(missing)
-
-    owner_rel = _repo_rel(owner)
-    for name, path in sources.items():
-        rel = _repo_rel(path)
-        assert path == owner or owner in path.parents, (
-            f"{name} moved outside {owner_rel} ownership boundary: {rel}"
-        )
-        assert "/tests/" not in rel and not rel.startswith("tests/"), (
-            f"{name} must be production boundary code, not test-only code: {rel}"
-        )
 
 
 def test_architecture_validator_is_contract_entrypoint() -> None:
@@ -142,13 +116,6 @@ def test_retired_python_driver_catalog_is_removed() -> None:
 
 def test_directory_stage_keeps_lcm_adapter_layer_removed() -> None:
     assert not (SRC / "runtime" / "adapters" / ("lc" + "m")).exists()
-
-
-def test_compat_adapter_helpers_live_in_host_builder_adapter_layer() -> None:
-    _assert_sources_exist_under_owner(
-        HOST_BUILDER_COMPAT_ADAPTER_SOURCES,
-        SRC / "runtime" / "adapters",
-    )
 
 
 def test_stack_composition_files_do_not_own_ros_fallback_strings() -> None:

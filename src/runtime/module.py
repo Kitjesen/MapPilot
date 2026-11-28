@@ -230,10 +230,36 @@ class Module:
     # the module still starts and related features degrade gracefully.
     SOFT_DEPENDS: list[str] = []
 
+    # Cached (port_name, In|Out, inner_type) tuples resolved from MRO hints.
+    # None means class-time resolution failed (e.g. forward ref) and retries on first __init__.
+    _port_declarations: tuple[tuple[str, type[In[Any]] | type[Out[Any]], Any], ...] | None = ()
+
+    @classmethod
+    def _resolve_port_declarations(
+        cls,
+    ) -> tuple[tuple[str, type[In[Any]] | type[Out[Any]], Any], ...] | None:
+        # Merge MRO module globals so inherited forward references resolve.
+        globalns: dict[str, Any] = {}
+        for base in reversed(cls.__mro__):
+            mod = sys.modules.get(base.__module__)
+            if mod:
+                globalns.update(mod.__dict__)
+        try:
+            hints = get_type_hints(cls, globalns=globalns, include_extras=True)
+        except (NameError, AttributeError, TypeError):
+            return None
+        declarations: list[tuple[str, type[In[Any]] | type[Out[Any]], Any]] = []
+        for name, ann in hints.items():
+            origin = get_origin(ann)
+            if origin in (In, Out):
+                args = get_args(ann)
+                declarations.append((name, origin, args[0] if args else Any))
+        return tuple(declarations)
+
     # -- dimos-style __init_subclass__: set None placeholders at class definition ---
 
     def __init_subclass__(cls, layer: int | None = None, **kwargs: Any) -> None:
-        """Subclass hook 鈥?set class-level In/Out placeholder attributes.
+        """Subclass hook -- set class-level In/Out placeholder attributes.
 
         dimos needs this because Dask Actor proxies look up attributes on the class.
         We keep this pattern so hasattr() finds ports at class level.
@@ -243,23 +269,11 @@ class Module:
         if layer is not None:
             cls._layer = layer
 
-        # merge namespaces from MRO modules so forward refs resolve
-        globalns: dict[str, Any] = {}
-        for c in reversed(cls.__mro__):
-            mod = sys.modules.get(c.__module__)
-            if mod:
-                globalns.update(mod.__dict__)
-
-        try:
-            hints = get_type_hints(cls, globalns=globalns, include_extras=True)
-        except (NameError, AttributeError, TypeError):
-            hints = {}
-
-        for name, ann in hints.items():
-            origin = get_origin(ann)
-            if origin in (In, Out):
-                if not hasattr(cls, name) or getattr(cls, name) is None:
-                    setattr(cls, name, None)
+        declarations = cls._resolve_port_declarations()
+        cls._port_declarations = declarations
+        for name, _, _ in declarations or ():
+            if not hasattr(cls, name) or getattr(cls, name) is None:
+                setattr(cls, name, None)
 
     # -- instance initialisation ---------------------------------------------
 
@@ -271,29 +285,21 @@ class Module:
         self._closed = False
         self._closed_lock = __import__("threading").Lock()
 
-        # scan type hints and instantiate ports
-        globalns: dict[str, Any] = {}
-        for c in reversed(type(self).__mro__):
-            mod = sys.modules.get(c.__module__)
-            if mod:
-                globalns.update(mod.__dict__)
+        cls = type(self)
+        declarations = cls.__dict__.get("_port_declarations")
+        if declarations is None:
+            declarations = cls._resolve_port_declarations()
+            if declarations is not None:
+                cls._port_declarations = declarations
+            else:
+                declarations = ()
 
-        try:
-            hints = get_type_hints(type(self), globalns=globalns, include_extras=True)
-        except (NameError, AttributeError, TypeError):
-            hints = {}
-
-        for name, ann in hints.items():
-            origin = get_origin(ann)
+        for name, origin, inner in declarations:
+            port = origin(inner, name, self)
+            setattr(self, name, port)
             if origin is Out:
-                inner = get_args(ann)[0] if get_args(ann) else Any
-                port = Out(inner, name, self)
-                setattr(self, name, port)
                 self._ports_out[name] = port
-            elif origin is In:
-                inner = get_args(ann)[0] if get_args(ann) else Any
-                port = In(inner, name, self)
-                setattr(self, name, port)
+            else:
                 self._ports_in[name] = port
 
     # -- lifecycle -----------------------------------------------------------

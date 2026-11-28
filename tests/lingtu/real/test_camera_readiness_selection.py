@@ -6,7 +6,7 @@ import pytest
 
 from lingtu.control import ProductControl
 from lingtu.real.systemd import ServiceReadiness, SystemdRunner, _ServiceInspector
-from lingtu.switch_contracts import ProcessError, ProcessReport
+from lingtu.switch_contracts import ProcessError
 
 
 @lru_cache(maxsize=2)
@@ -89,5 +89,5 @@ def test_restore_rebinds_previous_plan_camera_selection(tmp_path, monkeypatch):
     previous, other = _plan("unitree/go2"), _plan("doso/thunder_v4")
     runner.apply(other, dry_run=True)
     assert readiness.inspect(other.process("camera"))["contract"]["binaries"][1]["name"] == "orbbec_capture"
-    runner.restore_transition_previous(previous, ProcessReport(product="nav", env="real", action="transition"))
+    runner.apply(previous, dry_run=True)
     assert readiness.inspect(previous.process("camera"))["contract"]["binaries"][1]["name"] == "realsense_capture"

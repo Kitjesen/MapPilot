@@ -57,41 +57,39 @@ class SystemClient:
             product_session_id=raw.get("product_session_id"),
         )
 
-    def product_status(self) -> dict[str, Any]:
-        """Read the current ProductControl session and latest switch operation."""
-        return self._client._get("/api/v1/product-control")
+    def mode_status(self) -> dict[str, Any]:
+        """Read the current persistent-stack runtime mode."""
+        return self._client._get("/api/v1/mode")
 
-    def switch_product(
-        self, product: str, *, expected_product_session_id: str,
-        map_name: str | None = None, initial_pose: dict[str, float] | None = None,
-        request_id: str | None = None,
+    def switch_mode(
+        self,
+        mode: str,
+        *,
+        map_name: str | None = None,
+        initial_pose: dict[str, float] | list[float] | tuple[float, ...] | None = None,
+        teleop_avoid: bool | None = None,
+        reset_map: bool = False,
+        reason: str = "sdk_switch",
     ) -> dict[str, Any]:
-        """Submit one durable switch operation to ProductControl."""
-        body: dict[str, Any] = {
-            "product": product,
-            "expected_product_session_id": expected_product_session_id,
-            "request_id": request_id or _new_request_id(),
-        }
+        """Switch active runtime mode online without restarting services."""
+        body: dict[str, Any] = {"mode": mode, "reason": reason}
         if map_name is not None:
             body["map_name"] = map_name
         if initial_pose is not None:
             body["initial_pose"] = initial_pose
-        return self._client._request_json("/api/v1/product-control/switch", body)
+        if teleop_avoid is not None:
+            body["teleop_avoid"] = teleop_avoid
+        if reset_map:
+            body["reset_map"] = True
+        return self._client._request_json("/api/v1/mode/switch", body)
 
-    def product_operation(self, request_id: str) -> dict[str, Any]:
-        """Read a retained switch result by its submitted request identity."""
-        return self._client._get(f"/api/v1/product-control/operations/{quote(request_id, safe='')}")
-
-    def stop_product(self, expected_product_session_id: str, *, request_id: str | None = None) -> dict[str, Any]:
-        """Submit a durable stop for the selected Product session."""
-        return self._client._request_json("/api/v1/product-control/stop", {
-            "expected_product_session_id": expected_product_session_id,
-            "request_id": request_id or _new_request_id(),
-        })
+    def stop_mode(self, *, reason: str = "sdk_stop") -> dict[str, Any]:
+        """Stop active task and return to safe teleop_avoid standby."""
+        return self._client._request_json("/api/v1/mode/stop", {"reason": reason})
 
     def set_mode(self, mode: str) -> CommandResult:
         """Set robot operating mode."""
-        return self._client._command("/api/v1/mode", {"mode": mode})
+        return self._client._command("/api/v1/mode/switch", {"mode": mode})
 
     def capabilities(self) -> dict[str, Any]:
         """Get the API capability manifest from the robot."""
