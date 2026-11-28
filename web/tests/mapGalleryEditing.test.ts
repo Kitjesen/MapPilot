@@ -185,15 +185,14 @@ test('only a ready full cloud can mount the editor and cleaning uses the same so
   assert.equal(editor.props.points, cloud.positions)
 })
 
-test('editing a voxel view switches the same scene to full source points', () => {
+test('editing stays on the same full source point-cloud scene', () => {
   const h = gallery()
-  const tree = h.render()
-  ;(tree.find(item => item.type === 'button' && item.props.children === '体素地图')!.props.onClick as () => void)()
-  const voxel = h.render().find(item => item.type === 'map-scene')!
-  assert.ok(voxel.props.octomap)
+  const preview = h.render().find(item => item.type === 'map-scene')!
+  assert.equal(preview.props.cloud, cloud)
+  assert.equal(preview.props.octomap, undefined)
   h.props.editing = h.editing
   const point = h.render().find(item => item.type === 'map-scene')!
-  assert.equal(point.key, voxel.key)
+  assert.equal(point.key, preview.key)
   assert.equal(point.props.cloud, cloud)
   assert.equal(point.props.octomap, undefined)
 })

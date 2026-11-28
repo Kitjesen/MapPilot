@@ -1,14 +1,9 @@
 /**
- * LocalizationCard — 合并 SLAM / GNSS / 融合 的极简信息卡.
- *
- * 原则:
- *   - 沿用 design tokens(var(--glass), var(--border), var(--accent))
- *   - 不做装饰性动画(没有旋转球、卫星天空图)— 信息密度优先
- *   - 一个 accent 只用在:活动指示点 + 链接高亮,其余全部 neutral
+ * LocalizationCard — compact pose / satellite / fusion status card.
  */
 import { useEffect, useState } from 'react'
-import { sensorRequest } from '../services/sensors.ts'
 import { ChevronDown } from 'lucide-react'
+import { sensorRequest } from '../services/sensors.ts'
 import type { Locale } from '../i18n'
 import { mapLocalizationLabel, mapLocalizationState } from '../services/mapLabel.ts'
 import type { SSEState } from '../types'
@@ -22,10 +17,15 @@ interface LocalizationCardProps {
   sseState: SSEState
   localNowS: number
   locale: Locale
+  debug?: boolean
+}
+
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
 }
 
 function fmtInt(n: number | undefined): string {
-  return typeof n === 'number' && Number.isFinite(n) ? Math.round(n).toLocaleString() : '--'
+  return typeof n === 'number' && Number.isFinite(n) ? Math.round(n).toLocaleString() : '—'
 }
 
 function num(data: Record<string, unknown>, key: string): number | undefined {
@@ -38,7 +38,7 @@ function num(data: Record<string, unknown>, key: string): number | undefined {
   return undefined
 }
 
-function text(data: Record<string, unknown>, key: string): string | undefined {
+function readText(data: Record<string, unknown>, key: string): string | undefined {
   const value = data[key]
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
@@ -61,8 +61,9 @@ function object(data: Record<string, unknown>, key: string): Record<string, unkn
     : {}
 }
 
-export function LocalizationCard({ sseState, localNowS, locale, initialTab = 'slam', embedded = false }: LocalizationCardProps) {
+export function LocalizationCard({ sseState, localNowS, locale, initialTab = 'slam', embedded = false, debug }: LocalizationCardProps) {
   const [tab, setTab] = useState<TabKey>(initialTab)
+  const debugMode = debug ?? isDebugMode()
 
   return (
     <div className={embedded ? styles.embedded : styles.card}>
@@ -70,44 +71,48 @@ export function LocalizationCard({ sseState, localNowS, locale, initialTab = 'sl
         {(['slam', 'gnss', 'fusion'] as TabKey[]).map((t) => (
           <button
             key={t}
+            type="button"
             role="tab"
             aria-selected={tab === t}
             className={tab === t ? styles.tabActive : styles.tab}
             onClick={() => setTab(t)}
           >
-            {labelFor(t)}
+            {labelFor(t, locale)}
           </button>
         ))}
       </div>
       <div className={styles.body}>
-        {tab === 'slam' && <SlamPanel sseState={sseState} localNowS={localNowS} locale={locale} />}
-        {tab === 'gnss' && <GnssPanel localNowS={localNowS} />}
-        {tab === 'fusion' && <FusionPanel sseState={sseState} />}
+        {tab === 'slam' && <PosePanel sseState={sseState} localNowS={localNowS} locale={locale} debug={debugMode} />}
+        {tab === 'gnss' && <GnssPanel localNowS={localNowS} locale={locale} />}
+        {tab === 'fusion' && <FusionPanel sseState={sseState} locale={locale} />}
       </div>
     </div>
   )
 }
 
-function labelFor(t: TabKey): string {
+function labelFor(t: TabKey, locale: Locale): string {
+  if (locale === 'en') {
+    switch (t) {
+      case 'slam': return 'Pose'
+      case 'gnss': return 'Satellite'
+      case 'fusion': return 'Fusion'
+    }
+  }
   switch (t) {
-    case 'slam':   return '定位'
-    case 'gnss':   return '卫星'
+    case 'slam': return '位姿'
+    case 'gnss': return '卫星'
     case 'fusion': return '融合'
   }
 }
 
-function modeLabel(mode: string): string {
-  if (mode === 'native_dds' || mode === 'cpp_slam_status') return '原生定位'
-  if (mode === 'ltlio') return 'LTLIO'
-  if (mode === 'mapping') return '建图'
-  if (mode === 'localization') return '地图定位'
-  if (mode.includes('ros2')) return '兼容桥'
-  return mode
-}
+/* ─── Pose panel ───────────────────────────────────────────────── */
 
-/* ─── SLAM panel ───────────────────────────────────────────────── */
-
-function SlamPanel({ sseState, localNowS, locale }: LocalizationCardProps) {
+function PosePanel({ sseState, localNowS, locale, debug }: {
+  sseState: SSEState
+  localNowS: number
+  locale: Locale
+  debug: boolean
+}) {
   const odom = sseState.odometry
   const slam = sseState.slamStatus
   const diag = sseState.slamDiag?.data ?? {}
@@ -118,73 +123,78 @@ function SlamPanel({ sseState, localNowS, locale }: LocalizationCardProps) {
   const yawDeg =
     typeof odom?.yaw === 'number' ? ((odom.yaw * 180) / Math.PI).toFixed(1) : '—'
   const vx = fmt(odom?.vx, 2)
-  const mode = slam?.mode ?? '离线'
   const hasOdometry = connected && odom != null
   const localizationState = mapLocalizationState(sseState, localNowS)
   const poseFresh = sseState.stateSnapshot?.localization?.pose_fresh
   const odometryStatus = mapLocalizationLabel(localizationState, locale)
   const stale = localizationState === 'stale'
+
   const processedHz = num(diag, 'processed_scan_hz') ?? slam?.slam_hz
   const lidarHz = num(diag, 'lidar_input_hz')
   const imuHz = num(diag, 'imu_input_hz')
-  const tickHz = num(diag, 'slam_tick_hz')
-  const targetHz = num(diag, 'status_target_hz')
   const registeredPoints = num(diag, 'registered_points')
   const mapPoints = num(diag, 'map_points') ?? slam?.map_points
   const imuBuffer = num(diag, 'imu_buffer')
   const lidarBuffer = num(diag, 'lidar_buffer')
   const droppedLidar = num(diag, 'dropped_lidar_frames')
   const droppedImu = num(diag, 'dropped_imu_frames')
-  const syncWait = num(diag, 'sync_wait_count')
-  const sceneMode = text(diag, 'scene_mode') ?? 'unknown'
   const mapLoaded = bool(diag, 'map_loaded')
   const mapFrameJump = bool(diag, 'map_frame_jump')
   const tf = object(diag, 'map_odom_tf')
   const hasTf = bool(diag, 'has_map_odom_tf') ?? bool(tf, 'valid') ?? false
-  const icpQuality = sseState.session?.icp_quality
-  const icpText = typeof icpQuality === 'number' && Number.isFinite(icpQuality)
-    ? icpQuality.toFixed(3)
-    : '--'
-  const icpGood = typeof icpQuality === 'number' && icpQuality > 0 && icpQuality < 0.3
+  const sceneMode = readText(diag, 'scene_mode') ?? '—'
 
   return (
     <>
-      <Header title="定位里程计" live={localizationState === 'tracking'} status={odometryStatus} />
+      <Header title={locale === 'en' ? 'Live pose' : '实时位姿'} live={localizationState === 'tracking'} status={odometryStatus} />
 
       <div className={styles.grid}>
-        <Field label="X · Y" value={`${posX}, ${posY}`} unit="m" />
-        <Field label="航向" value={yawDeg} unit="°" />
-        <Field label="线速度" value={vx} unit="m/s" />
-        <Field label="数据时效" value={!connected ? '连接断开' : !hasOdometry ? '未收到' : stale ? '已过期' : poseFresh === true ? '最新' : '未报告'} dim={poseFresh !== true || !connected || stale} />
+        <Field label={locale === 'en' ? 'Position' : '坐标'} value={`${posX}, ${posY}`} unit="m" />
+        <Field label={locale === 'en' ? 'Heading' : '朝向'} value={yawDeg} unit="°" />
+        <Field label={locale === 'en' ? 'Speed' : '速度'} value={vx} unit="m/s" />
+        <Field
+          label={locale === 'en' ? 'Freshness' : '数据时效'}
+          value={!connected ? (locale === 'en' ? 'Offline' : '未连接')
+            : !hasOdometry ? (locale === 'en' ? 'No data' : '未收到')
+              : stale ? (locale === 'en' ? 'Stale' : '已过期')
+                : poseFresh === true ? (locale === 'en' ? 'Fresh' : '最新')
+                  : '—'}
+          dim={poseFresh !== true || !connected || stale}
+        />
       </div>
-      <details className={styles.details}>
-        <summary>定位详情<ChevronDown size={14} /></summary>
-        <div className={styles.grid}>
-          <Field label="链路" value={modeLabel(mode)} dim title={mode} />
-          <Field label="处理频率" value={fmt(processedHz, 1)} unit="Hz" title="定位输出频率；和雷达原始输入不是同一个计数窗口。" />
-          <Field label="目标频率" value={fmt(targetHz, 1)} unit="Hz" dim title="配置目标频率，不是实测雷达吞吐。" />
-          <Field label="雷达输入" value={fmt(lidarHz, 1)} unit="Hz" title="原生运行时报告的雷达输入频率。" />
-          <Field label="IMU 输入" value={fmt(imuHz, 1)} unit="Hz" />
-          <Field label="匹配质量" value={icpText} dim={!icpGood} title="越低越好；大于 0.3 需要重定位或重新建图。" />
-          <Field label="内部时钟" value={fmt(tickHz, 1)} unit="Hz" dim />
-          <Field label="地图变换" value={hasTf ? '正常' : '缺失'} dim={!hasTf} />
-          <Field label="匹配点数" value={fmtInt(registeredPoints)} />
-          <Field label="地图点数" value={fmtInt(mapPoints)} />
-          <Field label="缓存" value={`${fmtInt(imuBuffer)} / ${fmtInt(lidarBuffer)}`} unit="I/L" dim />
-          <Field label="丢帧" value={`${fmtInt(droppedImu)} / ${fmtInt(droppedLidar)}`} unit="I/L" dim />
-          <Field label="同步等待" value={fmtInt(syncWait)} dim />
-          <Field label="场景" value={sceneMode} dim />
-          <Field label="地图加载" value={mapLoaded ? '是' : '否'} dim={!mapLoaded} />
-          <Field label="坐标跳变" value={mapFrameJump ? '是' : '否'} dim={!mapFrameJump} />
-        </div>
-      </details>
+
+      {debug && (
+        <details className={styles.details}>
+          <summary>{locale === 'en' ? 'Internal telemetry' : '底层遥测'}<ChevronDown size={14} /></summary>
+          <div className={styles.grid}>
+            <Field label="处理频率" value={fmt(processedHz, 1)} unit="Hz" />
+            <Field label="雷达输入" value={fmt(lidarHz, 1)} unit="Hz" />
+            <Field label="惯导输入" value={fmt(imuHz, 1)} unit="Hz" />
+            <Field label="地图变换" value={hasTf ? '正常' : '缺失'} dim={!hasTf} />
+            <Field label="匹配点数" value={fmtInt(registeredPoints)} />
+            <Field label="地图点数" value={fmtInt(mapPoints)} />
+            <Field label="队列" value={`${fmtInt(imuBuffer)} / ${fmtInt(lidarBuffer)}`} dim />
+            <Field label="丢帧" value={`${fmtInt(droppedImu)} / ${fmtInt(droppedLidar)}`} dim />
+            <Field label="场景" value={sceneMode} dim />
+            <Field label="地图加载" value={mapLoaded ? '是' : '否'} dim={!mapLoaded} />
+            <Field label="坐标跳变" value={mapFrameJump ? '是' : '否'} dim={!mapFrameJump} />
+          </div>
+        </details>
+      )}
     </>
   )
 }
 
-/* ─── GNSS panel ───────────────────────────────────────────────── */
+/* ─── Satellite panel ──────────────────────────────────────────── */
 
-function GnssPanel({ localNowS }: { localNowS: number }) {
+function fixTypeLabel(code: number | undefined, locale: Locale): string {
+  const zh: Record<number, string> = { 1: '单点', 2: '差分', 4: '高精度固定', 5: '高精度浮点' }
+  const en: Record<number, string> = { 1: 'Single', 2: 'Differential', 4: 'Fixed', 5: 'Float' }
+  if (code === undefined) return '—'
+  return (locale === 'en' ? en[code] : zh[code]) ?? String(code)
+}
+
+function GnssPanel({ localNowS, locale }: { localNowS: number; locale: Locale }) {
   const [snapshot, setSnapshot] = useState<{ data: Record<string, unknown>; receivedAt: number } | null>(null)
   const [error, setError] = useState('')
   useEffect(() => {
@@ -208,16 +218,25 @@ function GnssPanel({ localNowS }: { localNowS: number }) {
   const age = typeof data?.age_s === 'number' ? data.age_s + Math.max(0, localNowS - snapshot!.receivedAt) : undefined
   const ready = data?.state === 'ready' && age !== undefined && age <= 3
   const location = ready ? object(data!, 'location') : {}
-  const states: Record<string, string> = { unavailable: '来源未连接', invalid: '来源数据无效', no_fix: '尚未定位', stale: '定位已过期' }
+  const states: Record<string, string> = locale === 'en'
+    ? { unavailable: 'Disconnected', invalid: 'Invalid data', no_fix: 'No fix', stale: 'Stale' }
+    : { unavailable: '未接入', invalid: '数据无效', no_fix: '搜索信号', stale: '已过期' }
   return <>
-    <Header title="GNSS 定位" live={ready} status={ready ? '已定位' : error ? '读取失败' : data?.state === 'ready' ? '定位已过期' : states[String(data?.state)] ?? '正在读取'} />
+    <Header
+      title={locale === 'en' ? 'Satellite positioning' : '卫星定位'}
+      live={ready}
+      status={ready ? (locale === 'en' ? 'Active' : '已定位')
+        : error ? (locale === 'en' ? 'Unavailable' : '读取失败')
+          : data?.state === 'ready' ? (locale === 'en' ? 'Stale' : '已过期')
+            : states[String(data?.state)] ?? (locale === 'en' ? 'Loading' : '读取中')}
+    />
     {ready ? <div className={styles.grid}>
-      <Field label="纬度" value={fmt(num(location, 'latitude'), 7)} unit="°" />
-      <Field label="经度" value={fmt(num(location, 'longitude'), 7)} unit="°" />
-      <Field label="精度" value={fmt(num(location, 'accuracy_m'), 3)} unit="m" />
-      <Field label="定位类型" value={({ 1: 'SINGLE', 2: 'DGPS', 4: 'RTK FIX', 5: 'RTK FLOAT' } as Record<number, string>)[num(location, 'fix_type') ?? 0] ?? String(location.fix_type ?? '—')} />
-      <Field label="观测年龄" value={fmt(age, 1)} unit="s" />
-    </div> : <Empty text={error || '暂无有效地理位置'} hint="读取原生 GNSS 保存的 WGS84 位置，不打开或重新配置接收机。" />}
+      <Field label={locale === 'en' ? 'Latitude' : '纬度'} value={fmt(num(location, 'latitude'), 7)} unit="°" />
+      <Field label={locale === 'en' ? 'Longitude' : '经度'} value={fmt(num(location, 'longitude'), 7)} unit="°" />
+      <Field label={locale === 'en' ? 'Accuracy' : '精度'} value={fmt(num(location, 'accuracy_m'), 3)} unit="m" />
+      <Field label={locale === 'en' ? 'Fix quality' : '定位级别'} value={fixTypeLabel(num(location, 'fix_type'), locale)} />
+      <Field label={locale === 'en' ? 'Age' : '更新间隔'} value={fmt(age, 1)} unit="s" />
+    </div> : <Empty text={error || (locale === 'en' ? 'No satellite fix' : '暂无卫星定位')} />}
   </>
 }
 
@@ -232,7 +251,7 @@ interface FusionStatusData {
   last_fuse_age_s?: number
 }
 
-function FusionPanel({ sseState }: { sseState: SSEState }) {
+function FusionPanel({ sseState, locale }: { sseState: SSEState; locale: Locale }) {
   const events = sseState.events as unknown as Array<{ type?: string; data?: FusionStatusData }>
   const evt = events.slice().reverse().find((e) => e?.type === 'gnss_fusion')
   const d = evt?.data
@@ -242,11 +261,8 @@ function FusionPanel({ sseState }: { sseState: SSEState }) {
   if (!hasData) {
     return (
       <>
-        <Header title="定位 ↔ 卫星" live={false} status="关闭" />
-        <Empty
-          text="融合未启用"
-          hint={<>设置 <code>slam.gnss_fusion: true</code></>}
-        />
+        <Header title={locale === 'en' ? 'Satellite fusion' : '卫星融合'} live={false} status={locale === 'en' ? 'Off' : '未开启'} />
+        <Empty text={locale === 'en' ? 'Fusion inactive' : '未开启卫星融合'} />
       </>
     )
   }
@@ -254,17 +270,17 @@ function FusionPanel({ sseState }: { sseState: SSEState }) {
   return (
     <>
       <Header
-        title="定位 ↔ 卫星"
+        title={locale === 'en' ? 'Satellite fusion' : '卫星融合'}
         live={aligned}
-        status={aligned ? '已对齐' : '等待对齐'}
+        status={aligned ? (locale === 'en' ? 'Aligned' : '已对齐') : (locale === 'en' ? 'Aligning' : '对齐中')}
       />
 
       <div className={styles.grid}>
-        <Field label="融合次数" value={String(d!.fused_count ?? 0)} />
-        <Field label="α 权重" value={fmt(d!.alpha, 2)} />
-        <Field label="残差" value={fmt(d!.residual_m, 3)} unit="m" />
-        <Field label="上次更新" value={fmt(d!.last_fuse_age_s, 1)} unit="s" dim />
-        <Field label="RTK" value={d!.rtk_available ? '可用' : '不可用'} dim />
+        <Field label={locale === 'en' ? 'Updates' : '融合次数'} value={String(d!.fused_count ?? 0)} />
+        <Field label={locale === 'en' ? 'Weight' : '融合权重'} value={fmt(d!.alpha, 2)} />
+        <Field label={locale === 'en' ? 'Offset' : '偏差'} value={fmt(d!.residual_m, 3)} unit="m" />
+        <Field label={locale === 'en' ? 'Age' : '更新间隔'} value={fmt(d!.last_fuse_age_s, 1)} unit="s" dim />
+        <Field label={locale === 'en' ? 'High precision' : '高精度差分'} value={d!.rtk_available ? (locale === 'en' ? 'Available' : '可用') : (locale === 'en' ? 'Unavailable' : '不可用')} dim />
       </div>
     </>
   )
@@ -308,11 +324,10 @@ function Field({
   )
 }
 
-function Empty({ text, hint }: { text: string; hint?: React.ReactNode }) {
+function Empty({ text }: { text: string }) {
   return (
     <div className={styles.empty}>
       <div className={styles.emptyText}>{text}</div>
-      {hint && <div className={styles.emptyHint}>{hint}</div>}
     </div>
   )
 }

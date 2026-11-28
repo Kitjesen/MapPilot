@@ -7,10 +7,9 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  background: rgba(10, 11, 20, 0.55);
+  background: rgba(12, 12, 14, 0.68);
   backdrop-filter: blur(12px) saturate(130%);
-  -webkit-backdrop-filter: blur(12px) saturate(130%);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 0;
   border-radius: var(--r-md);
   padding: 8px 10px;
   min-width: 106px;

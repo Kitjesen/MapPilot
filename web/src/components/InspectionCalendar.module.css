@@ -10,7 +10,7 @@
 .rangeFields button + button::before { content: ''; position: absolute; left: 0; top: 14px; bottom: 14px; width: 1px; background: color-mix(in srgb, var(--text) 9%, transparent); }
 .rangeFields span { font-size: 11px; }
 .rangeFields strong { font-size: 14px; font-weight: 550; color: var(--text); }
-.rangeFields button[data-active='true']::after { content: ''; position: absolute; bottom: 0; left: 4px; width: 22px; height: 2px; border-radius: 2px; background: #739ce8; }
+.rangeFields button[data-active='true']::after { content: ''; position: absolute; bottom: 0; left: 4px; width: 22px; height: 2px; border-radius: 2px; background: var(--hud-accent); }
 .rangeFields button:disabled { cursor: default; }
 .calendarPaper { padding: 0; background: transparent; }
 .monthHeading { padding: 2px 2px 10px; }
@@ -20,23 +20,23 @@
 .days { row-gap: 2px; }
 .day { position: relative; display: grid; place-items: center; height: 32px; min-height: 32px; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; cursor: pointer; isolation: isolate; }
 .day::before { content: ''; position: absolute; inset: 2px 0; z-index: -1; }
-.day[data-range='true']::before { background: #e1ecff; }
+.day[data-range='true']::before { background: var(--hud-accent-fill); }
 .day[data-start='true']::before, .day[data-week-start='true']::before { border-radius: 20px 0 0 20px; }
 .day[data-end='true']::before, .day[data-week-end='true']::before { border-radius: 0 20px 20px 0; }
 .day[data-start='true'][data-end='true']::before, .day[data-week-start='true'][data-end='true']::before, .day[data-start='true'][data-week-end='true']::before { border-radius: 20px; }
 .day > span { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; }
-.day[data-endpoint='true'] > span { background: #bcd4ff; color: #19469c; }
-.day[aria-pressed='true']:not([data-endpoint='true']) > span { box-shadow: inset 0 0 0 1px #8aaee9; }
+.day[data-endpoint='true'] > span { background: var(--hud-accent); color: var(--on-accent); }
+.day[aria-pressed='true']:not([data-endpoint='true']) > span { box-shadow: inset 0 0 0 1px var(--hud-accent); }
 .day[data-muted='true'] { color: var(--text-faint); }
 .day[aria-current='date'] > span { font-weight: 650; }
-.day:hover > span { background: #edf3fd; }
-.day[data-endpoint='true']:hover > span { background: #acc9fa; }
-.day i { position: absolute; width: 3px; height: 3px; bottom: 2px; border-radius: 50%; background: #648cc9; }
+.day:hover > span { background: var(--hud-hover); }
+.day[data-endpoint='true']:hover > span { background: var(--hud-accent); opacity: 0.9; }
+.day i { position: absolute; width: 3px; height: 3px; bottom: 2px; border-radius: 50%; background: var(--hud-accent); }
 .quickDates { order: 3; display: flex; gap: 5px; padding: 12px 0 0; }
-.quickDates button { padding: 5px 10px; min-height: 28px; border: 1px solid color-mix(in srgb, var(--text) 8%, transparent); border-radius: 20px; color: var(--text-dim); background: var(--bg-layer-1); font: inherit; font-size: 11px; cursor: pointer; }
-.quickDates button:last-child { margin-left: auto; border-color: transparent; background: transparent; }
-.form, .agenda { padding: 14px; background: var(--bg-layer-1); border: 1px solid color-mix(in srgb, var(--text) 7%, transparent); }
-.form { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; border-radius: 16px 16px 0 0; border-bottom: 0; }
+.quickDates button { padding: 5px 10px; min-height: 28px; border: 0; border-radius: 20px; color: var(--text-dim); background: var(--hud-field); font: inherit; font-size: 11px; cursor: pointer; }
+.quickDates button:last-child { margin-left: auto; background: transparent; }
+.form, .agenda { padding: 14px; background: var(--hud-field); border: 0; }
+.form { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; border-radius: 16px 16px 0 0; border-bottom: 1px solid var(--hud-sep); }
 .form header, .form footer, .form .note, .form .saved, .form > .textButton, .weekdays { grid-column: 1 / -1; }
 .form header strong { font-weight: 600; }
 .headingHint { margin-left: 10px; font-size: 12px; font-weight: 400; color: var(--text-dim); }
@@ -45,21 +45,21 @@
 .form label:not(.enable) { display: grid; gap: 5px; min-width: 0; }
 .form label > span { font-size: 12px; color: var(--text-dim); }
 .formRow { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.form input:not([type='checkbox']), .form select { min-width: 0; width: 100%; min-height: 36px; padding: 6px 10px; border: 1px solid color-mix(in srgb, var(--text) 10%, transparent); border-radius: 10px; font: inherit; font-size: 13px; color: var(--text); background: var(--bg-layer-1); }
+.form input:not([type='checkbox']), .form select { min-width: 0; width: 100%; min-height: 36px; padding: 6px 10px; border: 0; border-radius: 10px; font: inherit; font-size: 13px; color: var(--text); background: var(--hud-surface); }
 .fullField { width: 100%; }
 .enable { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
-.enable input { accent-color: #7599cf; }
+.enable input { accent-color: var(--hud-accent); }
 .primaryButton, .softButton { display: inline-flex; justify-content: center; align-items: center; gap: 5px; min-height: 34px; padding: 6px 12px; border: 0; border-radius: 11px; font: inherit; font-size: 12px; cursor: pointer; }
-.primaryButton { color: #365c8c; background: #e4edfa; }
+.primaryButton { color: var(--hud-accent); background: var(--hud-accent-fill); }
 .softButton { color: var(--text); background: var(--bg-layer-2); }
 .iconButton { display: inline-grid; place-items: center; flex-shrink: 0; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 9px; background: transparent; color: var(--text-dim); cursor: pointer; }
 .textButton { min-height: 30px; padding: 4px 6px; border: 0; border-radius: 8px; background: transparent; color: var(--text-dim); font: inherit; font-size: 12px; cursor: pointer; }
 .iconButton:hover, .textButton:hover { color: var(--text); background: var(--bg-layer-2); }
 .root button:disabled, .root input:disabled, .root select:disabled { opacity: .5; cursor: default; }
-.root button:focus-visible, .root input:focus-visible, .root select:focus-visible { outline: 2px solid #7fa5e1; outline-offset: 2px; }
+.root button:focus-visible, .root input:focus-visible, .root select:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
 .weekdays { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
 .weekdays button { min-height: 30px; padding: 4px; border: 0; border-radius: 10px; color: var(--text-dim); background: var(--bg-layer-2); font: inherit; font-size: 11px; cursor: pointer; }
-.weekdays button[aria-pressed='true'] { color: #29538e; background: #e1ecff; }
+.weekdays button[aria-pressed='true'] { color: var(--hud-accent); background: var(--hud-accent-fill); }
 .agenda { grid-column: 2; grid-row: 2; min-height: 0; border-radius: 0 0 16px 16px; }
 .agenda > header { gap: 8px; margin-bottom: 10px; }
 .agenda > header span { color: var(--text-dim); font-size: 12px; }

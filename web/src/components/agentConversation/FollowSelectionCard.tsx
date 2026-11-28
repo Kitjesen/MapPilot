@@ -9,6 +9,9 @@ const reasons: Record<string, string> = {
   selection_stale: '画面已失效，请刷新重选', selection_target_invalid: '请选择画面中的人员',
   person_not_verified: '该目标尚未通过真人核验', follow_task_not_active: '这次跟随已结束',
   product_session_mismatch: '机器人会话已变化', follow_task_not_found: '找不到这次跟随任务',
+  follow_blocked_in_map_mode: '请先退出建图模式', follow_blocked_in_explore_mode: '请先停止探索任务',
+  mode_switch_in_progress: '模式切换中', map_save_in_progress: '正在保存地图',
+  recording_in_progress: '正在录制数据',
 }
 
 export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {

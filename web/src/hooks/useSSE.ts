@@ -3,8 +3,11 @@ import * as api from '../services/api'
 import { observeAuthoritativeTruth } from '../services/authoritativeTruth'
 import { latestNavigationStatus } from '../services/navigationStatus'
 import type {
+  AgentStreamEvent,
   AppBootstrapResponse,
   AppCapabilitiesResponse,
+  GlobalPathEvent,
+  LocalPathEvent,
   LocationsResponse,
   MapSceneEvent,
   OdometryEvent,
@@ -17,6 +20,7 @@ import type {
 } from '../types'
 import { mergeMapSceneElevation } from '../services/mapSceneState.ts'
 import { createJointTelemetryStream } from '../services/jointTelemetryStream.ts'
+import { createMotionTelemetryStream } from '../services/motionTelemetryStream.ts'
 
 // Re-export types for backward compatibility
 export type {
@@ -44,6 +48,9 @@ export type {
   MapSceneEvent,
   NativeTraversabilityEvent,
   AgentMessageEvent,
+  AgentTurnEvent,
+  AgentApprovalEvent,
+  AgentStreamEvent,
   PathPoint,
   SSEEvent,
   SSEState,
@@ -60,6 +67,7 @@ const INITIAL_STATE: SSEState = {
   mapCloud: null,
   mapScene: null,
   session: null,
+  mode: null,
   navigationStatus: null,
   inspectionTaskEvent: null,
   lease: null,
@@ -96,7 +104,63 @@ const INITIAL_STATE: SSEState = {
 
 const TRAFFIC_REFRESH_MS = 5000
 const AUTHORITATIVE_TRUTH_REFRESH_MS = 3000
+const PERIODIC_MOVING_SYNC_MS = 1000
+const PERIODIC_IDLE_SYNC_MS = 2000
+const PERIODIC_COALESCE_WINDOW_MS = 50
 type SnapshotRefreshMode = 'full' | 'auxiliary' | 'truth'
+
+interface PendingPeriodicPatch {
+  hasOdometry: boolean
+  odometry: OdometryEvent | null
+  odometryEvent?: SSEEvent
+  slamStatus?: SSEState['slamStatus']
+  slamDiag?: SSEState['slamDiag']
+  navigationStatus?: SSEState['navigationStatus']
+  navigationStatusEvent?: SSEEvent
+  lastEventId: number | null
+}
+
+function odometryMoved(prev: OdometryEvent | null, next: OdometryEvent | null): boolean {
+  if (!prev || !next) return prev !== next
+  if (Math.abs(next.vx ?? 0) > 0.02 || Math.abs(next.wz ?? 0) > 0.05) return true
+  return Math.abs(next.x - prev.x) > 0.01
+    || Math.abs(next.y - prev.y) > 0.01
+    || Math.abs((next.z ?? 0) - (prev.z ?? 0)) > 0.01
+    || Math.abs(next.yaw - prev.yaw) > 0.02
+}
+
+function appendBoundedEvents(existing: SSEEvent[], added: SSEEvent[]): SSEEvent[] {
+  if (added.length === 0) return existing
+  return existing.length + added.length <= 100
+    ? [...existing, ...added]
+    : [...existing.slice(-(100 - added.length)), ...added]
+}
+
+function isNewerOdometry(prev: OdometryEvent | null, next: OdometryEvent | null): boolean {
+  if (!next) return true
+  if (!prev) return true
+  if (typeof prev.ts === 'number' && typeof next.ts === 'number' && prev.frame_id === next.frame_id) {
+    return next.ts >= prev.ts
+  }
+  return true
+}
+
+function navStatusMateriallyChanged(
+  prev: SSEState['navigationStatus'],
+  next: SSEState['navigationStatus'],
+): boolean {
+  if (!prev || !next) return prev !== next
+  return prev.task?.state !== next.task?.state
+    || prev.task?.task_id !== next.task?.task_id
+    || prev.task?.reason !== next.task?.reason
+    || prev.goal_admission?.state !== next.goal_admission?.state
+    || prev.control?.authority !== next.control?.authority
+    || prev.control?.resume_required !== next.control?.resume_required
+    || prev.motion?.permission !== next.motion?.permission
+    || prev.motion?.observation !== next.motion?.observation
+    || prev.motion?.stop_confirmation !== next.motion?.stop_confirmation
+    || prev.motion?.reason !== next.motion?.reason
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -200,7 +264,18 @@ function snapshotSceneGraph(scene: Awaited<ReturnType<typeof api.fetchSceneGraph
 
 export function useSSE(url: string = '/api/v1/events', enabled = true) {
   const [jointTelemetry] = useState(createJointTelemetryStream)
-  const [state, setState] = useState<SSEState>(() => ({ ...INITIAL_STATE, jointTelemetry }))
+  const [motionTelemetry] = useState(createMotionTelemetryStream)
+  const [state, setState] = useState<SSEState>(() => ({ ...INITIAL_STATE, jointTelemetry, motionTelemetry }))
+  const poseRef = useRef<OdometryEvent | null>(null)
+  const poseListenersRef = useRef<Set<(odom: OdometryEvent | null) => void> | null>(null)
+  const lastSyncedOdomRef = useRef<OdometryEvent | null>(null)
+  const lastPeriodicSyncRef = useRef(-Infinity)
+  const periodicDeadlineRef = useRef(Infinity)
+  const periodicFlushTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingPeriodicRef = useRef<PendingPeriodicPatch | null>(null)
+  const lastSlamStatusModeRef = useRef<string | null>(null)
+  const lastSlamDiagKeyRef = useRef<string>('')
+  const lastNavStatusRef = useRef<SSEState['navigationStatus']>(null)
   const esRef = useRef<EventSource | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -218,8 +293,117 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
   const initialSnapshotSeenRef = useRef(false)
   const lastEventIdRef = useRef<number | null>(null)
   const lastReliableSeqRef = useRef<number | null>(null)
-  const connectRef = useRef<() => void>(() => {})
-  const refreshRef = useRef<(reason: string, mode?: SnapshotRefreshMode) => void>(() => {})
+  const connectRef = useRef<() => void>(() => { })
+  const refreshRef = useRef<(reason: string, mode?: SnapshotRefreshMode) => void>(() => { })
+  const agentListenersRef = useRef<Set<(event: AgentStreamEvent) => void> | null>(null)
+
+  const emitPose = useCallback((nextOdom: OdometryEvent | null, receivedAtMs: number) => {
+    poseRef.current = nextOdom
+    motionTelemetry.ingestOdometry(nextOdom, receivedAtMs)
+    const listeners = poseListenersRef.current
+    if (listeners && listeners.size > 0) {
+      for (const listener of [...listeners]) {
+        try {
+          listener(nextOdom)
+        } catch {
+          // Isolate subscriber failures so SSE ingestion continues.
+        }
+      }
+    }
+  }, [motionTelemetry])
+
+  const subscribePose = useCallback((listener: (odom: OdometryEvent | null) => void) => {
+    const listeners = poseListenersRef.current ?? (poseListenersRef.current = new Set())
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }, [])
+
+  const clearPeriodicFlush = useCallback(() => {
+    if (periodicFlushTimer.current) {
+      clearTimeout(periodicFlushTimer.current)
+      periodicFlushTimer.current = null
+    }
+    periodicDeadlineRef.current = Infinity
+    pendingPeriodicRef.current = null
+  }, [])
+
+  const takePendingPeriodic = useCallback((): PendingPeriodicPatch | null => {
+    if (periodicFlushTimer.current) {
+      clearTimeout(periodicFlushTimer.current)
+      periodicFlushTimer.current = null
+    }
+    periodicDeadlineRef.current = Infinity
+    const pending = pendingPeriodicRef.current
+    pendingPeriodicRef.current = null
+    return pending
+  }, [])
+
+  const applyPeriodicPatch = useCallback((
+    base: SSEState,
+    pending: PendingPeriodicPatch,
+  ): { patch: Partial<SSEState>; events: SSEEvent[]; lastEventId: number | null } => {
+    const patch: Partial<SSEState> = {}
+    const events: SSEEvent[] = []
+    if (pending.hasOdometry && isNewerOdometry(base.odometry, pending.odometry)) {
+      patch.odometry = pending.odometry
+      lastSyncedOdomRef.current = pending.odometry
+      if (pending.odometryEvent) events.push(pending.odometryEvent)
+    }
+    if (pending.slamStatus) {
+      patch.slamStatus = pending.slamStatus
+      events.push(pending.slamStatus)
+    }
+    if (pending.slamDiag) {
+      patch.slamDiag = pending.slamDiag
+      events.push(pending.slamDiag)
+    }
+    if (pending.navigationStatus) {
+      const nextNav = latestNavigationStatus(base.navigationStatus, pending.navigationStatus)
+      patch.navigationStatus = nextNav
+      lastNavStatusRef.current = nextNav
+      if (pending.navigationStatusEvent) events.push(pending.navigationStatusEvent)
+    }
+    return { patch, events, lastEventId: pending.lastEventId }
+  }, [])
+
+  const flushPeriodicState = useCallback(() => {
+    periodicFlushTimer.current = null
+    periodicDeadlineRef.current = Infinity
+    const pending = pendingPeriodicRef.current
+    pendingPeriodicRef.current = null
+    if (!pending || !mountedRef.current) return
+    lastPeriodicSyncRef.current = performance.now()
+    setState(prev => {
+      const { patch, events, lastEventId } = applyPeriodicPatch(prev, pending)
+      if (Object.keys(patch).length === 0 && lastEventId === null) return prev
+      return {
+        ...prev,
+        ...patch,
+        lastEventId: lastEventId ?? prev.lastEventId,
+        events: appendBoundedEvents(prev.events, events),
+      }
+    })
+  }, [applyPeriodicPatch])
+
+  const schedulePeriodicFlush = useCallback((intervalMs: number, nowMs: number) => {
+    const elapsed = nowMs - lastPeriodicSyncRef.current
+    const delayMs = elapsed >= intervalMs ? PERIODIC_COALESCE_WINDOW_MS : intervalMs - elapsed
+    const targetDeadline = nowMs + delayMs
+    if (periodicFlushTimer.current && periodicDeadlineRef.current <= targetDeadline + 10) return
+    if (periodicFlushTimer.current) clearTimeout(periodicFlushTimer.current)
+    periodicDeadlineRef.current = targetDeadline
+    periodicFlushTimer.current = setTimeout(flushPeriodicState, delayMs)
+  }, [flushPeriodicState])
+
+  const subscribeAgentEvents = useCallback((listener: (event: AgentStreamEvent) => void) => {
+    const listeners = agentListenersRef.current ?? (agentListenersRef.current = new Set())
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }, [])
 
   const refreshSnapshot = useCallback((
     reason: string,
@@ -235,9 +419,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
         let stateReceivedAt: number | null = null
         const statePromise: Promise<StateResponse | null> = includeState
           ? api.fetchState().then(snapshot => {
-              stateReceivedAt = Date.now()
-              return snapshot
-            })
+            stateReceivedAt = Date.now()
+            return snapshot
+          })
           : Promise.resolve(null)
         const [stateResult, pathResult, sceneResult, locationsResult] = await Promise.allSettled([
           statePromise,
@@ -257,49 +441,69 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           .filter(result => result.status === 'rejected').length
         const odometry = statePayload ? snapshotOdometry(statePayload) : null
         const safety = statePayload ? snapshotSafety(statePayload) : null
+        const snapshotGlobalPath: GlobalPathEvent | null = pathPayload
+          ? {
+            type: 'global_path',
+            points: pathPayload.path,
+            frame_id: pathPayload.frame_id ?? null,
+            stamp_s: pathPayload.ts ?? null,
+          }
+          : null
 
         const refreshedAt = Date.now()
+        if (statePayload && isNewerOdometry(poseRef.current, odometry)) {
+          emitPose(odometry, performance.now())
+        }
+        if (snapshotGlobalPath) motionTelemetry.ingestGlobalPath(snapshotGlobalPath)
+        const periodic = takePendingPeriodic()
+        lastPeriodicSyncRef.current = performance.now()
         setState(prev => {
-          if (statePayload && prev.stateSnapshot && statePayload.ts < prev.stateSnapshot.ts) return prev
+          const folded = periodic ? applyPeriodicPatch(prev, periodic) : null
+          const base = folded && (Object.keys(folded.patch).length > 0 || folded.lastEventId !== null)
+            ? {
+              ...prev,
+              ...folded.patch,
+              lastEventId: folded.lastEventId ?? prev.lastEventId,
+              events: appendBoundedEvents(prev.events, folded.events),
+            }
+            : prev
+          if (statePayload && base.stateSnapshot && statePayload.ts < base.stateSnapshot.ts) return base
           const truth = !includeState
             ? {
-                authoritativeStateSeen: prev.authoritativeStateSeen,
-                lastTruthAt: prev.lastTruthAt,
-                truthError: prev.truthError,
-              }
+              authoritativeStateSeen: base.authoritativeStateSeen,
+              lastTruthAt: base.lastTruthAt,
+              truthError: base.truthError,
+            }
             : observeAuthoritativeTruth(
-                prev,
-                statePayload
-                  ? { ok: true }
-                  : {
-                      ok: false,
-                      error: stateResult.status === 'rejected'
-                        ? stateResult.reason
-                        : 'authoritative_state_missing',
-                    },
-                refreshedAt,
-              )
+              base,
+              statePayload
+                ? { ok: true }
+                : {
+                  ok: false,
+                  error: stateResult.status === 'rejected'
+                    ? stateResult.reason
+                    : 'authoritative_state_missing',
+                },
+              refreshedAt,
+            )
+          const nextNav = latestNavigationStatus(base.navigationStatus, statePayload?.navigation)
+          lastNavStatusRef.current = nextNav
+          const nextOdom = statePayload && isNewerOdometry(base.odometry, odometry) ? odometry : base.odometry
+          lastSyncedOdomRef.current = nextOdom
           return {
-            ...prev,
+            ...base,
             ...truth,
-            odometry: statePayload ? odometry : prev.odometry,
-            safetyState: safety ?? prev.safetyState,
-            session: (statePayload?.session as SSEState['session'] | undefined) ?? prev.session,
-            navigationStatus: latestNavigationStatus(prev.navigationStatus, statePayload?.navigation),
-            visualServoStatus: statePayload?.visual_servo ?? prev.visualServoStatus,
-            lease: statePayload?.lease ?? prev.lease,
-            stateSnapshot: statePayload ?? prev.stateSnapshot,
-            stateSnapshotReceivedAt: statePayload ? stateReceivedAt : prev.stateSnapshotReceivedAt,
-            globalPath: pathPayload
-              ? {
-                  type: 'global_path',
-                  points: pathPayload.path,
-                  frame_id: pathPayload.frame_id ?? null,
-                  stamp_s: pathPayload.ts ?? null,
-                }
-              : prev.globalPath,
-            sceneGraph: scenePayload ? snapshotSceneGraph(scenePayload) : prev.sceneGraph,
-            locations: locationsPayload ?? prev.locations,
+            odometry: nextOdom,
+            safetyState: safety ?? base.safetyState,
+            session: (statePayload?.session as SSEState['session'] | undefined) ?? base.session,
+            navigationStatus: nextNav,
+            visualServoStatus: statePayload?.visual_servo ?? base.visualServoStatus,
+            lease: statePayload?.lease ?? base.lease,
+            stateSnapshot: statePayload ?? base.stateSnapshot,
+            stateSnapshotReceivedAt: statePayload ? stateReceivedAt : base.stateSnapshotReceivedAt,
+            globalPath: snapshotGlobalPath ?? base.globalPath,
+            sceneGraph: scenePayload ? snapshotSceneGraph(scenePayload) : base.sceneGraph,
+            locations: locationsPayload ?? base.locations,
             lastRefreshAt: refreshedAt,
             lastRefreshReason: reason,
             refreshError: failures > 0 ? `${failures}_snapshot_fetch_failed` : null,
@@ -321,7 +525,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       }
     })()
     return refreshInFlight.current
-  }, [enabled])
+  }, [applyPeriodicPatch, emitPose, enabled, motionTelemetry, takePendingPeriodic])
 
   const refresh = useCallback(async () => {
     await refreshInFlight.current
@@ -348,20 +552,32 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     trafficDiscoveryInFlight.current = true
     const epoch = connectionEpoch.current
     try {
-      const [bootstrapResult, capabilitiesResult] = await Promise.allSettled([
-        api.fetchAppBootstrap(),
-        api.fetchAppCapabilities(),
-      ])
-      if (!mountedRef.current || epoch !== connectionEpoch.current) return null
-      const bootstrap = bootstrapResult.status === 'fulfilled' ? bootstrapResult.value : null
-      const capabilities = capabilitiesResult.status === 'fulfilled' ? capabilitiesResult.value : null
-      if (mountedRef.current) {
-        setState(prev => ({ ...prev, robotModel: typeof bootstrap?.robot.model === 'string' ? bootstrap.robot.model : null }))
+      let bootstrap: AppBootstrapResponse | null = null
+      try {
+        bootstrap = await api.fetchAppBootstrap()
+      } catch {
+        bootstrap = null
       }
-      const endpoint = trafficEndpointFrom(bootstrap, capabilities)
+      if (!mountedRef.current || epoch !== connectionEpoch.current) return null
+      if (mountedRef.current) {
+        const nextModel = typeof bootstrap?.robot?.model === 'string' ? bootstrap.robot.model : null
+        setState(prev => (prev.robotModel === nextModel ? prev : { ...prev, robotModel: nextModel }))
+      }
+      let endpoint = trafficEndpointFrom(bootstrap, null)
+      // Avoid fetching the 40 KB capabilities manifest on startup when bootstrap already provided the link.
+      if (!endpoint) {
+        let capabilities: AppCapabilitiesResponse | null = null
+        try {
+          capabilities = await api.fetchAppCapabilities()
+        } catch {
+          capabilities = null
+        }
+        if (!mountedRef.current || epoch !== connectionEpoch.current) return null
+        endpoint = trafficEndpointFrom(bootstrap, capabilities)
+      }
       trafficEndpointRef.current = endpoint
       if (!endpoint && mountedRef.current) {
-        setState(prev => ({ ...prev, traffic: null }))
+        setState(prev => (prev.traffic === null ? prev : { ...prev, traffic: null }))
       }
       return endpoint
     } finally {
@@ -412,6 +628,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       if (!mountedRef.current || esRef.current !== es) return
       lastReliableSeqRef.current = null
       jointTelemetry.setConnected(true)
+      motionTelemetry.setConnected(true)
       setState(prev => ({ ...prev, connected: true, lastError: null }))
       if (everConnectedRef.current) {
         queueRefresh('event_stream_reconnected')
@@ -429,8 +646,12 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
 
     es.onmessage = (e: MessageEvent) => {
       if (!mountedRef.current || esRef.current !== es) return
-      // Handle NDJSON: each line is a JSON object
+      // Handle NDJSON: each line is a JSON object; coalesce into one React setState per batch.
       const lines = (e.data as string).split('\n').filter(l => l.trim())
+      const pendingEvents: Array<{ event: SSEEvent; eventId: number | null; missedByEvent: number; receivedAtMs: number }> = []
+      let skippedMissed = 0
+      let skippedLastEventId: number | null = null
+
       for (const line of lines) {
         try {
           const event = JSON.parse(line) as SSEEvent
@@ -450,152 +671,324 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           if (missedByEvent > 0) queueRefresh('event_id_gap')
           if (event.type === 'joint_state') {
             jointTelemetry.ingest(event, receivedAtMs)
-            if (missedByEvent > 0) setState(prev => ({ ...prev,
-              missedEvents: prev.missedEvents + missedByEvent, lastEventId: eventId ?? prev.lastEventId }))
+            if (missedByEvent > 0) {
+              skippedMissed += missedByEvent
+              if (eventId !== null) skippedLastEventId = eventId
+            }
             continue
           }
-          setState(prev => {
-            const missedEvents = prev.missedEvents + missedByEvent
-            const next = {
-              ...prev,
-              events: [...prev.events.slice(-99), event],
-              lastEventId: eventId ?? prev.lastEventId,
-              missedEvents,
+          if (event.type === 'odometry') {
+            const evt = event as unknown as { reset?: boolean; data?: Record<string, unknown> | null;[k: string]: unknown }
+            const nextOdom: OdometryEvent | null = evt.reset === true || evt.data === null
+              ? null
+              : ({ type: 'odometry', ...(evt.data as object || evt) } as OdometryEvent)
+            const prevOdom = poseRef.current
+            emitPose(nextOdom, receivedAtMs)
+            const transition = (prevOdom === null) !== (nextOdom === null) || prevOdom?.frame_id !== nextOdom?.frame_id
+            if (missedByEvent === 0 && !transition) {
+              const pending = pendingPeriodicRef.current ?? (pendingPeriodicRef.current = {
+                hasOdometry: false, odometry: null, lastEventId: null,
+              })
+              pending.hasOdometry = true
+              pending.odometry = nextOdom
+              pending.odometryEvent = event
+              if (eventId !== null) pending.lastEventId = eventId
+              const interval = odometryMoved(lastSyncedOdomRef.current, nextOdom)
+                ? PERIODIC_MOVING_SYNC_MS
+                : PERIODIC_IDLE_SYNC_MS
+              schedulePeriodicFlush(interval, receivedAtMs)
+              continue
             }
-            const evt = event as { type: string; data?: Record<string, unknown>; [k: string]: unknown }
-            switch (evt.type) {
-              case 'snapshot': {
-                // Backend sends nested {type: snapshot, data: {odometry, safety, mission, ...}}
-                const isInitialSnapshot = !initialSnapshotSeenRef.current
-                initialSnapshotSeenRef.current = true
-                clearInitialSnapshotFallback()
-                if (isInitialSnapshot) {
-                  queueRefresh('event_stream_initial_snapshot_auxiliary', 'auxiliary')
-                }
-                const d = evt.data || {}
-                const snapshot = d as unknown as StateResponse
-                if (!isInitialSnapshot && prev.stateSnapshot && snapshot.ts < prev.stateSnapshot.ts) break
-                next.stateSnapshot = snapshot
-                next.stateSnapshotReceivedAt = Date.now()
-                next.odometry = snapshotOdometry(snapshot)
-                const safety = snapshotSafety(snapshot)
-                if (safety) next.safetyState = safety
-                if (d.session)  next.session = d.session as never
-                if (snapshot.navigation) next.navigationStatus = isInitialSnapshot ? snapshot.navigation : latestNavigationStatus(prev.navigationStatus, snapshot.navigation)
-                if (d.visual_servo) next.visualServoStatus = d.visual_servo as never
-                if (d.lease) next.lease = d.lease as never
-                Object.assign(next, observeAuthoritativeTruth(prev, { ok: true }))
-                break
-              }
-              case 'odometry':
-                if (evt.reset === true || evt.data === null) {
-                  next.odometry = null
-                } else {
-                  next.odometry = { type: 'odometry', ...(evt.data as object || evt) } as never
-                }
-                break
-              case 'safety':
-              case 'safety_state':
-                next.safetyState = { type: 'safety_state', ...(evt.data as object || evt) } as never
-                break
-              case 'navigation_status':
-                next.navigationStatus = latestNavigationStatus(prev.navigationStatus, (evt.data ?? evt) as never)
-                break
-              case 'inspection_task_event':
-                next.inspectionTaskEvent = event as never
-                break
-              case 'lease':
-                next.lease = (evt.data ?? evt) as never
-                break
-              case 'locations':
-                next.locations = (evt.data ?? evt) as never
-                break
-              case 'location': {
-                const data = evt.data as { locations?: unknown } | undefined
-                if (data?.locations) next.locations = data.locations as never
-                break
-              }
-              case 'command_ack':
-                next.commandAck = (evt.data ?? evt) as never
-                break
-              case 'scene_graph':
-                next.sceneGraph = event as never
-                break
-              case 'slam_status':
-                next.slamStatus = event as never
-                break
-              case 'gnss_fusion':
-                next.gnssFusion = event as never
-                break
-              case 'slam_diag':
-                next.slamDiag = event as never
-                break
-              case 'slam_drift':
-                next.slamDrift = event as never
-                break
-              case 'tare_stats':
-                next.tareStats = event as never
-                break
-              case 'exploration_supervisor':
-                next.explorationSupervisor = event as never
-                break
-              case 'exploring':
-                next.exploring = event as never
-                break
-              case 'eval':
-                next.evalEvent = event as never
-                break
-              case 'dialogue':
-                next.dialogue = event as never
-                break
-              case 'robot_status':
-                next.robotStatus = event as never
-                break
-              case 'global_path':
-                next.globalPath = event as never
-                break
-              case 'local_path':
-                next.localPath = event as never
-                break
-              case 'map_cloud':
-                next.mapCloud = event as never
-                break
-              case 'map_scene': {
-                const mapScene = event as MapSceneEvent
-                if (Array.isArray(mapScene.layers)) {
-                  next.mapScene = mergeMapSceneElevation(prev.mapScene, mapScene)
-                } else {
-                  next.mapScene = mapScene
-                }
-                break
-              }
-              case 'session':
-                next.session = (evt.data ?? evt) as never
-                break
-              case 'native_traversability':
-                next.nativeTraversability = event as NativeTraversabilityEvent
-                break
-              case 'agent_message':
-                next.agentMessage = event as never
-                break
-              case 'visual_servo_status':
-                next.visualServoStatus = (evt.data ?? evt) as never
-                break
-              case 'ping':
-                next.lastHeartbeat = Date.now()
-                break
+          }
+          if (event.type === 'local_path') {
+            const prevLocal = motionTelemetry.getSnapshot().localPath
+            const nextLocal = event as LocalPathEvent
+            motionTelemetry.ingestLocalPath(nextLocal)
+            const prevNonEmpty = (prevLocal?.points?.length ?? 0) > 0
+            const nextNonEmpty = (nextLocal?.points?.length ?? 0) > 0
+            // Scene3D consumes high-rate local_path directly via motionTelemetry; only sync React on state transitions.
+            if (missedByEvent === 0 && prevNonEmpty === nextNonEmpty) {
+              continue
             }
-            return next
-          })
+          }
+          if (event.type === 'global_path') {
+            motionTelemetry.ingestGlobalPath(event as GlobalPathEvent)
+          }
+          if (event.type === 'slam_status') {
+            const mode = typeof (event as { mode?: unknown }).mode === 'string' ? (event as { mode: string }).mode : null
+            const changed = mode !== lastSlamStatusModeRef.current
+            lastSlamStatusModeRef.current = mode
+            if (missedByEvent === 0 && !changed) {
+              const pending = pendingPeriodicRef.current ?? (pendingPeriodicRef.current = {
+                hasOdometry: false, odometry: null, lastEventId: null,
+              })
+              pending.slamStatus = event as SSEState['slamStatus']
+              if (eventId !== null) pending.lastEventId = eventId
+              schedulePeriodicFlush(PERIODIC_IDLE_SYNC_MS, receivedAtMs)
+              continue
+            }
+          }
+          if (event.type === 'slam_diag') {
+            const d = (event as { data?: Record<string, unknown> }).data
+            const key = `${String(d?.state ?? '')}|${String(d?.localizer_health ?? '')}`
+            const changed = key !== lastSlamDiagKeyRef.current
+            lastSlamDiagKeyRef.current = key
+            if (missedByEvent === 0 && !changed) {
+              const pending = pendingPeriodicRef.current ?? (pendingPeriodicRef.current = {
+                hasOdometry: false, odometry: null, lastEventId: null,
+              })
+              pending.slamDiag = event as SSEState['slamDiag']
+              if (eventId !== null) pending.lastEventId = eventId
+              schedulePeriodicFlush(PERIODIC_IDLE_SYNC_MS, receivedAtMs)
+              continue
+            }
+          }
+          if (event.type === 'navigation_status') {
+            const rawNav = ((event as { data?: unknown }).data ?? event) as SSEState['navigationStatus']
+            const candidate = latestNavigationStatus(lastNavStatusRef.current, rawNav)
+            const changed = navStatusMateriallyChanged(lastNavStatusRef.current, candidate)
+            lastNavStatusRef.current = candidate
+            if (missedByEvent === 0 && !changed) {
+              const pending = pendingPeriodicRef.current ?? (pendingPeriodicRef.current = {
+                hasOdometry: false, odometry: null, lastEventId: null,
+              })
+              pending.navigationStatus = candidate
+              pending.navigationStatusEvent = event
+              if (eventId !== null) pending.lastEventId = eventId
+              schedulePeriodicFlush(PERIODIC_IDLE_SYNC_MS, receivedAtMs)
+              continue
+            }
+          }
+          if (event.type === 'agent_message' || event.type === 'agent_turn' || event.type === 'agent_approval' || event.type === 'agent_thought') {
+            const listeners = agentListenersRef.current
+            if (listeners && listeners.size > 0) {
+              for (const listener of [...listeners]) {
+                try {
+                  listener(event as AgentStreamEvent)
+                } catch {
+                  // Isolate subscriber failures so SSE ingestion continues.
+                }
+              }
+            }
+            if (event.type === 'agent_turn' || event.type === 'agent_approval' || event.type === 'agent_thought') {
+              if (missedByEvent > 0) {
+                skippedMissed += missedByEvent
+                if (eventId !== null) skippedLastEventId = eventId
+              }
+              continue
+            }
+          }
+          pendingEvents.push({ event, eventId, missedByEvent, receivedAtMs })
         } catch {
           // malformed line — ignore
         }
       }
+
+      if (pendingEvents.length === 0) {
+        if (skippedMissed > 0) {
+          setState(prev => ({
+            ...prev,
+            missedEvents: prev.missedEvents + skippedMissed,
+            lastEventId: skippedLastEventId ?? prev.lastEventId,
+          }))
+        }
+        return
+      }
+
+      // Push snapshot odometry to the direct pose channel outside React's state updater.
+      let sawInitialSnap = initialSnapshotSeenRef.current
+      for (const { event, receivedAtMs } of pendingEvents) {
+        if (event.type !== 'snapshot') continue
+        const snapshot = ((event as { data?: Record<string, unknown> }).data || {}) as unknown as StateResponse
+        const snapOdom = snapshotOdometry(snapshot)
+        if (!sawInitialSnap || isNewerOdometry(poseRef.current, snapOdom)) {
+          emitPose(snapOdom, receivedAtMs)
+        }
+        sawInitialSnap = true
+      }
+
+      const periodic = takePendingPeriodic()
+      lastPeriodicSyncRef.current = performance.now()
+
+      setState(prev => {
+        let next = prev
+        if (skippedMissed > 0) {
+          next = {
+            ...next,
+            missedEvents: next.missedEvents + skippedMissed,
+            lastEventId: skippedLastEventId ?? next.lastEventId,
+          }
+        }
+        const folded = periodic ? applyPeriodicPatch(next, periodic) : null
+        const appendedEvents: SSEEvent[] = folded ? [...folded.events] : []
+        let totalMissed = next.missedEvents
+        let latestId = folded?.lastEventId ?? next.lastEventId
+        const patch: Partial<SSEState> = folded ? { ...folded.patch } : {}
+
+        for (const { event, eventId, missedByEvent } of pendingEvents) {
+          totalMissed += missedByEvent
+          if (eventId !== null) latestId = eventId
+          appendedEvents.push(event)
+          const evt = event as { type: string; data?: Record<string, unknown>;[k: string]: unknown }
+          const curState = { ...next, ...patch }
+          switch (evt.type) {
+            case 'snapshot': {
+              // Backend sends nested {type: snapshot, data: {odometry, safety, mission, ...}}
+              const isInitialSnapshot = !initialSnapshotSeenRef.current
+              initialSnapshotSeenRef.current = true
+              clearInitialSnapshotFallback()
+              if (isInitialSnapshot) {
+                queueRefresh('event_stream_initial_snapshot_auxiliary', 'auxiliary')
+              }
+              const d = evt.data || {}
+              const snapshot = d as unknown as StateResponse
+              if (!isInitialSnapshot && curState.stateSnapshot && snapshot.ts < curState.stateSnapshot.ts) break
+              patch.stateSnapshot = snapshot
+              patch.stateSnapshotReceivedAt = Date.now()
+              const snapOdom = snapshotOdometry(snapshot)
+              if (isInitialSnapshot || isNewerOdometry(curState.odometry, snapOdom)) {
+                patch.odometry = snapOdom
+                lastSyncedOdomRef.current = snapOdom
+              }
+              const safety = snapshotSafety(snapshot)
+              if (safety) patch.safetyState = safety
+              if (d.session) patch.session = d.session as never
+              if (snapshot.navigation) {
+                const nextNav = isInitialSnapshot
+                  ? snapshot.navigation
+                  : latestNavigationStatus(curState.navigationStatus, snapshot.navigation)
+                patch.navigationStatus = nextNav
+                lastNavStatusRef.current = nextNav
+              }
+              if (d.visual_servo) patch.visualServoStatus = d.visual_servo as never
+              if (d.lease) patch.lease = d.lease as never
+              Object.assign(patch, observeAuthoritativeTruth(curState, { ok: true }))
+              break
+            }
+            case 'odometry':
+              if (evt.reset === true || evt.data === null) {
+                patch.odometry = null
+                lastSyncedOdomRef.current = null
+              } else {
+                const nextOdom = { type: 'odometry', ...(evt.data as object || evt) } as OdometryEvent
+                patch.odometry = nextOdom
+                lastSyncedOdomRef.current = nextOdom
+              }
+              break
+            case 'safety':
+            case 'safety_state':
+              patch.safetyState = { type: 'safety_state', ...(evt.data as object || evt) } as never
+              break
+            case 'navigation_status': {
+              const nextNav = latestNavigationStatus(curState.navigationStatus, (evt.data ?? evt) as never)
+              patch.navigationStatus = nextNav
+              lastNavStatusRef.current = nextNav
+              break
+            }
+            case 'inspection_task_event':
+              patch.inspectionTaskEvent = event as never
+              break
+            case 'lease':
+              patch.lease = (evt.data ?? evt) as never
+              break
+            case 'locations':
+              patch.locations = (evt.data ?? evt) as never
+              break
+            case 'location': {
+              const data = evt.data as { locations?: unknown } | undefined
+              if (data?.locations) patch.locations = data.locations as never
+              break
+            }
+            case 'command_ack':
+              patch.commandAck = (evt.data ?? evt) as never
+              break
+            case 'scene_graph':
+              patch.sceneGraph = event as never
+              break
+            case 'slam_status':
+              patch.slamStatus = event as never
+              break
+            case 'gnss_fusion':
+              patch.gnssFusion = event as never
+              break
+            case 'slam_diag':
+              patch.slamDiag = event as never
+              break
+            case 'slam_drift':
+              patch.slamDrift = event as never
+              break
+            case 'tare_stats':
+              patch.tareStats = event as never
+              break
+            case 'exploration_supervisor':
+              patch.explorationSupervisor = event as never
+              break
+            case 'exploring':
+              patch.exploring = event as never
+              break
+            case 'eval':
+              patch.evalEvent = event as never
+              break
+            case 'dialogue':
+              patch.dialogue = event as never
+              break
+            case 'robot_status':
+              patch.robotStatus = event as never
+              break
+            case 'global_path':
+              patch.globalPath = event as never
+              break
+            case 'local_path':
+              patch.localPath = event as never
+              break
+            case 'map_cloud':
+              patch.mapCloud = event as never
+              break
+            case 'map_scene': {
+              const mapScene = event as MapSceneEvent
+              if (Array.isArray(mapScene.layers)) {
+                patch.mapScene = mergeMapSceneElevation(curState.mapScene, mapScene)
+              } else {
+                patch.mapScene = mapScene
+              }
+              break
+            }
+            case 'session':
+              patch.session = (evt.data ?? evt) as never
+              break
+            case 'mode':
+              patch.mode = (evt.data ?? evt) as never
+              break
+            case 'native_traversability':
+              patch.nativeTraversability = event as NativeTraversabilityEvent
+              break
+            case 'agent_message':
+              patch.agentMessage = event as never
+              break
+            case 'visual_servo_status':
+              patch.visualServoStatus = (evt.data ?? evt) as never
+              break
+            case 'ping':
+              patch.lastHeartbeat = Date.now()
+              break
+          }
+        }
+
+        return {
+          ...next,
+          ...patch,
+          events: appendBoundedEvents(next.events, appendedEvents),
+          lastEventId: latestId,
+          missedEvents: totalMissed,
+        }
+      })
     }
 
     es.onerror = () => {
       if (!mountedRef.current || esRef.current !== es) return
+      clearPeriodicFlush()
       jointTelemetry.setConnected(false)
+      motionTelemetry.setConnected(false)
       clearInitialSnapshotFallback()
       es.close()
       esRef.current = null
@@ -610,7 +1003,11 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
         if (mountedRef.current) connectRef.current()
       }, 3000)
     }
-  }, [clearInitialSnapshotFallback, queueRefresh, url, jointTelemetry])
+  }, [
+    applyPeriodicPatch, clearInitialSnapshotFallback, clearPeriodicFlush, emitPose,
+    jointTelemetry, motionTelemetry, queueRefresh, schedulePeriodicFlush,
+    takePendingPeriodic, url,
+  ])
 
   useEffect(() => {
     connectRef.current = connect
@@ -631,7 +1028,15 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       refreshInFlight.current = null
       trafficInFlight.current = false
       trafficDiscoveryInFlight.current = false
+      clearPeriodicFlush()
+      poseRef.current = null
+      lastSyncedOdomRef.current = null
+      lastPeriodicSyncRef.current = -Infinity
+      lastSlamStatusModeRef.current = null
+      lastSlamDiagKeyRef.current = ''
+      lastNavStatusRef.current = null
       jointTelemetry.setConnected(false)
+      motionTelemetry.setConnected(false)
       if (refreshTimer.current) clearTimeout(refreshTimer.current)
       refreshTimer.current = null
       clearInitialSnapshotFallback()
@@ -643,7 +1048,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       }
       setState(prev => ({ ...prev, connected: false, authoritativeStateSeen: false, lastTruthAt: null }))
     }
-  }, [clearInitialSnapshotFallback, connect, jointTelemetry, enabled])
+  }, [clearInitialSnapshotFallback, clearPeriodicFlush, connect, jointTelemetry, motionTelemetry, enabled])
 
   useEffect(() => {
     if (!enabled) return
@@ -678,5 +1083,13 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     }
   }, [enabled])
 
-  return { ...(enabled ? state : INITIAL_STATE), jointTelemetry, refresh }
+  return {
+    ...(enabled ? state : INITIAL_STATE),
+    jointTelemetry,
+    motionTelemetry,
+    poseRef,
+    subscribePose,
+    refresh,
+    subscribeAgentEvents,
+  }
 }

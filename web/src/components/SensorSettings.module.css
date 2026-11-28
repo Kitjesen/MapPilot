@@ -1,0 +1,224 @@
+.settings {
+  display: grid;
+  gap: 16px;
+}
+
+.intro {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.intro h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--hud-fg);
+}
+
+.refreshButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--hud-field);
+  color: var(--hud-muted);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.refreshButton:hover {
+  background: var(--hud-hover);
+  color: var(--hud-fg);
+}
+
+.catalog {
+  display: grid;
+  gap: 4px;
+}
+
+.sensorRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--hud-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sensorRow:hover:not(:disabled) {
+  background: var(--hud-hover);
+}
+
+.sensorRow:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sensorRow strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--hud-fg);
+}
+
+.sensorRow small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--hud-muted);
+}
+
+.sensorRow em {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-style: normal;
+  color: var(--hud-muted);
+  white-space: nowrap;
+}
+
+.sensorRow em[data-ready='true'] {
+  color: var(--hud-ok, #22c55e);
+}
+
+.sensorRow > svg {
+  color: var(--hud-dim);
+  flex-shrink: 0;
+}
+
+.logo {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.unconfigured {
+  border-top: 1px solid var(--hud-sep);
+  padding-top: 10px;
+}
+
+.unconfigured summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 2px;
+  color: var(--hud-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+
+.unconfigured summary::-webkit-details-marker {
+  display: none;
+}
+
+.unconfigured summary svg {
+  transition: transform 160ms var(--ease-out);
+}
+
+.unconfigured[open] summary svg {
+  transform: rotate(180deg);
+}
+
+.unconfigured .catalog {
+  margin-top: 6px;
+}
+
+.preferences {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 12px 0 0;
+  border: 0;
+}
+
+.empty {
+  margin: 0;
+  padding: 12px 2px;
+  font-size: 13px;
+  color: var(--hud-muted);
+}
+
+.preferences legend {
+  float: left;
+  width: 100%;
+  margin-bottom: 4px;
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--hud-fg);
+}
+
+.prefRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--hud-muted);
+}
+
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--hud-field);
+  gap: 2px;
+}
+
+.segmented button {
+  min-width: 52px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--hud-muted);
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.segmented button:hover {
+  color: var(--hud-fg);
+}
+
+.segmented button[aria-pressed='true'] {
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
+  font-weight: 550;
+}
+
+.settings :is(button, summary):focus-visible {
+  outline: 2px solid var(--hud-accent);
+  outline-offset: 2px;
+}
+
+.error {
+  margin: 0;
+  color: var(--hud-danger, var(--red));
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .unconfigured summary svg {
+    transition: none;
+  }
+}

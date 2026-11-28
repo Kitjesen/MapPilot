@@ -15,7 +15,7 @@ function visit(node: ts.Node) {
 }
 visit(source)
 
-test('standby requires a confirmed stop and ends as soon as startup begins', () => {
+test('persistent stack keeps the workspace live without a cold-restart standby screen', () => {
   let expression = ''
   function find(node: ts.Node) {
     if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'standby') {
@@ -24,19 +24,7 @@ test('standby requires a confirmed stop and ends as soon as startup begins', () 
     ts.forEachChild(node, find)
   }
   find(source)
-  assert.ok(expression)
-  for (const [available, status, busy, expected] of [
-    [true, 'stopped', false, true],
-    [true, 'stopped', true, false],
-    [false, 'stopped', false, false],
-    [true, 'active', false, false],
-    [false, undefined, false, false],
-  ]) {
-    const result = runInNewContext(expression, {
-      productControl: { available, current: status ? { status } : null, busy },
-    })
-    assert.equal(result, expected)
-  }
+  assert.equal(expression, 'false')
 })
 
 function callback(name: string, context: Record<string, unknown>) {
@@ -58,7 +46,7 @@ test('business switching only selects a page and closes manual input', () => {
   }
 })
 
-test('map management remembers its business parent and returns after a confirmed Product switch', () => {
+test('map management remembers its business parent and returns after a confirmed mode switch', () => {
   const changes: unknown[][] = []
   callback('handleOpenSavedMap', {
     activeTab: 'mapping', leaveMapEditor: (next: () => void) => next(),
@@ -67,14 +55,14 @@ test('map management remembers its business parent and returns after a confirmed
     setActiveTab: (value: string) => changes.push(['page', value]),
   })(null)
   assert.deepEqual(changes, [['return', 'mapping'], ['map', null], ['page', 'map']])
-  for (const product of ['map', 'nav']) {
+  for (const mode of ['map', 'nav', 'teleop_avoid', 'explore']) {
     changes.length = 0
-    callback('handleProductChanged', {
+    callback('handleModeChanged', {
       setTeleopOpen: (value: boolean) => changes.push(['teleop', value]),
       setActiveTab: (value: string | ((current: string) => string)) => changes.push([
         'page', typeof value === 'function' ? value('map') : value,
       ]),
-    })(product, false)
-    assert.deepEqual(changes, [['page', product === 'map' ? 'mapping' : 'scene']])
+    })(mode, false)
+    assert.deepEqual(changes, [['page', mode === 'map' ? 'mapping' : 'scene']])
   }
 })

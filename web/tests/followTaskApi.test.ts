@@ -103,4 +103,8 @@ test('legacy visual stop carries a Follow ref only when one is supplied', async 
   assert.equal('product_session_id' in bodies[0]!, false)
   assert.equal(bodies[1]?.follow_task_id, 'follow-old')
   assert.equal(bodies[1]?.product_session_id, 'product-session-a')
+
+  await sendVisualServo('follow', 'person', null, null, true)
+  assert.equal(bodies[2]?.mode, 'follow')
+  assert.equal(bodies[2]?.require_confirmation, true)
 })

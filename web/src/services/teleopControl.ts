@@ -1,7 +1,17 @@
 import type { NavigationStatusResponse, ProductName } from '../types/index.ts'
 
 export function supportsWebTeleop(product: ProductName | null | undefined): boolean {
-  return product === 'map' || product === 'teleop' || product === 'teleop_avoid' || product === 'nav'
+  return product === 'map' || product === 'teleop' || product === 'teleop_avoid' || product === 'nav' || product === 'explore'
+}
+
+export function teleopAvoidanceActive(
+  product: ProductName | null | undefined,
+  sessionTeleopAvoid?: boolean | null,
+): boolean {
+  if (product === 'teleop') return false
+  if (product === 'teleop_avoid' || product === 'nav' || product === 'explore') return true
+  if (product === 'map') return sessionTeleopAvoid !== false
+  return false
 }
 
 /** A takeover requires confirmation before autonomy resumes, not between manual inputs. */

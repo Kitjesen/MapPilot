@@ -1,36 +1,65 @@
-/* Modal — theme-aware product dialog with restrained depth. */
+/* Modal — borderless OKLCH matte smoked-glass dialog & non-blocking popover. */
 
 .dialog::backdrop {
-  background: rgb(4 8 12 / 8%);
+  background: rgb(0 0 0 / 44%);
+  backdrop-filter: blur(4px);
   animation: fade var(--duration-ui, 160ms) var(--ease-out);
 }
 
 @keyframes fade {
-  from { opacity: 0; }
-  to   { opacity: 1; }
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
 }
 
 .dialog {
   position: fixed;
   inset: 0;
   margin: auto;
-  width: 344px;
+  width: 364px;
   max-width: calc(100vw - 32px);
   max-height: calc(100dvh - 32px);
   overflow: auto;
-  padding: 18px;
-  background: var(--bg-layer-1);
+  padding: 20px;
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(var(--hud-blur)) saturate(120%);
   border: 0;
-  border-radius: 18px;
-  box-shadow: var(--shadow-lg);
-  color: var(--text);
+  border-radius: var(--hud-radius);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-fg);
 }
-.dialog:has(input) { width: 380px; }
-.dialog[open] { animation: dialogIn var(--duration-panel, 180ms) var(--ease-out); }
+
+.dialog:has(input) {
+  width: 396px;
+}
+
+.dialog.nonBlocking {
+  inset: auto;
+  top: 72px;
+  right: 20px;
+  margin: 0;
+  z-index: 46;
+  width: min(376px, calc(100vw - 32px));
+}
+
+.dialog[open] {
+  animation: dialogIn var(--duration-panel, 180ms) var(--ease-out);
+}
 
 @keyframes dialogIn {
-  from { opacity: 0; transform: translateY(6px) scale(0.99); }
-  to   { opacity: 1; transform: translateY(0) scale(1); }
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .dialog::before {
@@ -47,11 +76,11 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--control-bg);
-  color: var(--text);
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--hud-field);
+  color: var(--hud-fg);
   flex-shrink: 0;
   box-shadow: none;
 }
@@ -59,31 +88,34 @@
 .iconWrapDanger {
   composes: iconWrap;
   background: var(--red-glow);
-  color: var(--red);
+  color: var(--hud-danger);
   box-shadow: none;
 }
 
 .title {
-  font-size: 18px;
+  font-size: 16.5px;
   font-weight: 600;
   letter-spacing: 0;
-  color: var(--text);
+  color: var(--hud-fg);
   margin: 0;
   line-height: 1.3;
 }
 
 .body {
-  margin-top: 6px;
-  color: var(--text-dim);
+  margin-top: 8px;
+  color: var(--hud-muted);
   font-size: 14px;
-  line-height: 1.5;
+  line-height: 1.55;
   letter-spacing: 0;
   overflow-wrap: anywhere;
 }
-.dialog[data-has-icon="true"]:not(:has(input)) .body { margin-left: 38px; }
+
+.dialog[data-has-icon="true"]:not(:has(input)) .body {
+  margin-left: 40px;
+}
 
 .body strong {
-  color: var(--text);
+  color: var(--hud-fg);
   font-weight: 600;
 }
 
@@ -91,53 +123,52 @@
   min-height: 44px;
   width: 100%;
   margin-top: 14px;
-  padding: 12px 14px;
-  background: var(--bg-layer-2);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  color: var(--text);
+  padding: 10px 14px;
+  background: var(--hud-field);
+  border: 0;
+  border-radius: 8px;
+  color: var(--hud-fg);
   font-size: 15px;
   font-family: var(--font-mono);
   letter-spacing: 0;
   outline: none;
-  transition: background var(--duration-ui, 160ms) var(--ease-out), border-color var(--duration-ui, 160ms) var(--ease-out);
+  transition: background var(--duration-ui, 160ms) var(--ease-out), box-shadow var(--duration-ui, 160ms) var(--ease-out);
 }
 
 .input::placeholder {
-  color: var(--text-faint);
+  color: var(--hud-dim);
   font-family: var(--font-ui);
 }
 
 .input:focus {
-  background: var(--bg-layer-1);
-  border-color: var(--border-focus);
-  box-shadow: none;
+  background: var(--hud-hover);
+  box-shadow: 0 0 0 2px var(--hud-accent-fill);
 }
 
 .error {
   margin-top: 8px;
   font-size: 13px;
-  color: var(--red);
+  color: var(--hud-danger);
   letter-spacing: 0;
 }
 
 .actions {
   display: flex;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: 16px;
   justify-content: flex-end;
 }
 
 .btnBase {
-  min-height: 44px;
+  min-height: 40px;
   padding: 8px 16px;
-  border-radius: 12px;
+  border-radius: 8px;
   font-family: var(--font-ui);
   font-size: 14px;
   font-weight: 600;
   letter-spacing: 0;
   cursor: pointer;
-  transition: background var(--duration-ui, 160ms) var(--ease-out), border-color var(--duration-ui, 160ms) var(--ease-out), color var(--duration-ui, 160ms) var(--ease-out), transform var(--duration-ui, 160ms) var(--ease-out);
+  transition: background var(--duration-ui, 160ms) var(--ease-out), color var(--duration-ui, 160ms) var(--ease-out), transform var(--duration-ui, 160ms) var(--ease-out);
   border: 0;
 }
 
@@ -154,55 +185,62 @@
 .btnCancel {
   composes: btnBase;
   background: transparent;
-  color: var(--text-dim);
+  color: var(--hud-muted);
 }
 
 .btnCancel:hover:not(:disabled) {
-  background: var(--bg-layer-3);
-  color: var(--text);
+  background: var(--hud-hover);
+  color: var(--hud-fg);
 }
 
 .btnPrimary {
   composes: btnBase;
-  background: var(--control-bg);
-  border-color: var(--control-bg);
-  color: var(--text);
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
   box-shadow: none;
 }
 
 .btnPrimary:hover:not(:disabled) {
-  transform: translateY(-1px);
-  background: var(--control-hover);
-  border-color: var(--control-hover);
-  box-shadow: none;
+  background: var(--hud-accent-hover);
+  color: var(--hud-fg);
 }
 
 .btnPrimary:active:not(:disabled) {
-  transform: translateY(0) scale(0.98);
+  transform: scale(0.98);
 }
 
 .btnDanger {
   composes: btnBase;
   background: var(--red-glow);
-  border-color: color-mix(in srgb, var(--red) 30%, transparent);
-  color: var(--red);
+  color: var(--hud-danger);
   box-shadow: none;
 }
 
 .btnDanger:hover:not(:disabled) {
-  transform: translateY(-1px);
-  background: color-mix(in srgb, var(--red) 18%, var(--bg-layer-1));
-  border-color: var(--red);
-  box-shadow: none;
+  background: color-mix(in oklch, var(--hud-danger) 28%, transparent);
+  color: #ffffff;
 }
 
 .btnDanger:active:not(:disabled) {
-  transform: translateY(0) scale(0.98);
+  transform: scale(0.98);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dialog::backdrop, .dialog[open] { animation: none; }
-  .input, .btnBase { transition: none; }
-  .btnPrimary:hover:not(:disabled), .btnPrimary:active:not(:disabled),
-  .btnDanger:hover:not(:disabled), .btnDanger:active:not(:disabled) { transform: none; }
+
+  .dialog::backdrop,
+  .dialog[open] {
+    animation: none;
+  }
+
+  .input,
+  .btnBase {
+    transition: none;
+  }
+
+  .btnPrimary:hover:not(:disabled),
+  .btnPrimary:active:not(:disabled),
+  .btnDanger:hover:not(:disabled),
+  .btnDanger:active:not(:disabled) {
+    transform: none;
+  }
 }

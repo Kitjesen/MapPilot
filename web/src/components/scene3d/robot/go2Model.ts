@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import {
   GO2_JOINT_NAMES,
   GO2_JOINT_SOURCE_MAX_AGE_S,
@@ -6,7 +7,7 @@ import {
   type Go2JointName,
   type Go2JointSample,
 } from '../../../services/robotJointState.ts'
-import { GO2_URDF } from './go2UrdfSpec.ts'
+import { GO2_URDF, resolveGo2GlbPath } from './go2UrdfSpec.ts'
 
 export const GO2_ASSET_ROOT = '/assets/robots/go2/'
 // Display pose only. Joint telemetry is not currently provided by the scene.
@@ -48,35 +49,50 @@ function disposeMeshTree(root: THREE.Object3D): void {
   materials.forEach(material => material.dispose())
 }
 
-/** Return the original URDF Z-up mesh, undoing only ColladaLoader's Y-up wrapper. */
-async function loadCollada(path: string): Promise<THREE.Object3D> {
-  const { ColladaLoader } = await import('three/examples/jsm/loaders/ColladaLoader.js')
-  const collada = await new ColladaLoader().loadAsync(`${GO2_ASSET_ROOT}${path}`)
-  if (!collada) throw new Error(`Go2 mesh could not be parsed: ${path}`)
-  const { scene } = collada
-  scene.rotation.set(0, 0, 0)
-  const converted = new Map<THREE.Material, THREE.MeshStandardMaterial>()
-  scene.traverse(node => {
-    if (!(node instanceof THREE.Mesh)) return
-    const neutral = (original: THREE.Material): THREE.MeshStandardMaterial => {
-      const existing = converted.get(original)
-      if (existing) return existing
-      const color = (original as THREE.MeshPhongMaterial).color ?? new THREE.Color(0x808080)
-      const gray = color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722
-      const material = new THREE.MeshStandardMaterial({ color: new THREE.Color(gray, gray, gray),
-        roughness: 0.64, metalness: 0.16, opacity: original.opacity, transparent: original.transparent })
-      material.name = original.name
-      converted.set(original, material)
-      original.dispose()
-      return material
-    }
-    node.material = Array.isArray(node.material) ? node.material.map(neutral) : neutral(node.material)
-  })
-  return scene
+const GO2_GLB_FETCH_CONCURRENCY = 4
+const go2GlbBufferCache = new Map<string, Promise<ArrayBuffer>>()
+const go2GlbFetchQueue: Array<() => void> = []
+let go2GlbActiveFetches = 0
+let sharedGltfLoader: GLTFLoader | null = null
+
+async function runWithGlbFetchSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (go2GlbActiveFetches >= GO2_GLB_FETCH_CONCURRENCY) {
+    await new Promise<void>(resolve => { go2GlbFetchQueue.push(resolve) })
+  }
+  go2GlbActiveFetches++
+  try {
+    return await task()
+  } finally {
+    go2GlbActiveFetches--
+    go2GlbFetchQueue.shift()?.()
+  }
+}
+
+/** Load pre-converted URDF Z-up Go2 binary glTF (.glb) mesh with bounded fetch concurrency and buffer caching. */
+export async function loadGo2Glb(path: string): Promise<THREE.Object3D> {
+  const glbPath = resolveGo2GlbPath(path)
+  let bufferPromise = go2GlbBufferCache.get(glbPath)
+  if (!bufferPromise) {
+    const url = `${GO2_ASSET_ROOT}${glbPath}`
+    bufferPromise = runWithGlbFetchSlot(async () => {
+      const response = await fetch(url)
+      if (!response.ok) throw new Error(`HTTP ${response.status} loading Go2 mesh: ${glbPath}`)
+      return response.arrayBuffer()
+    }).catch(err => {
+      go2GlbBufferCache.delete(glbPath)
+      throw err
+    })
+    go2GlbBufferCache.set(glbPath, bufferPromise)
+  }
+  const buffer = await bufferPromise
+  if (!sharedGltfLoader) sharedGltfLoader = new GLTFLoader()
+  const gltf = await sharedGltfLoader.parseAsync(buffer, '')
+  if (!gltf?.scene) throw new Error(`Go2 GLB mesh could not be parsed: ${glbPath}`)
+  return gltf.scene
 }
 
 /** Build the complete official Go2 URDF tree, anchored at the published body/base origin. */
-export function createGo2Model(loadMesh: MeshLoader = loadCollada): Go2Model {
+export function createGo2Model(loadMesh: MeshLoader = loadGo2Glb): Go2Model {
   const display = new THREE.Group() as Go2Model
   display.name = 'go2-official-urdf-model'
   display.userData.anchor = 'body'

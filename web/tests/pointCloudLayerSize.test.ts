@@ -99,6 +99,17 @@ test('saved-map default height window keeps other floors and rejects non-finite 
   assert.equal(positions.getY(1), 80)
 })
 
+test('saved-map layer accepts Float32Array directly without number[] boxing', () => {
+  const typed = new Float32Array([1, 0, 2, 3, -4, 5])
+  const saved = createSavedMapLayer(typed, SAVED_MAP_Z_FLOOR, SAVED_MAP_Z_CEIL)
+  assert.ok(saved)
+  const positions = saved.geometry.getAttribute('position')
+  assert.equal(positions.count, 2)
+  assert.deepEqual(Array.from((positions as THREE.BufferAttribute).array), [1, 2, 0, 3, 5, 4])
+  saved.geometry.dispose()
+  ;(saved.material as THREE.Material).dispose()
+})
+
 test('periodic map-scene events do not rebuild the saved-map GPU layer', () => {
   assert.doesNotMatch(scene3dSource, /\[savedMapFlat,\s*mapScene\]/)
   assert.match(

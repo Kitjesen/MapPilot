@@ -415,7 +415,7 @@ function buildRiskItems(values: TuningState): Array<{ kind: 'ok' | 'warn'; text:
     risks.push({ kind: 'warn', text: '同层目标可能绕到其他楼层再回来。' })
   }
   if (values.max_slope > 0) {
-    risks.push({ kind: 'warn', text: '坡度约束已启用，但 OctoMap 原始体素还不是稳定坡度来源。' })
+    risks.push({ kind: 'warn', text: '坡度约束已启用，原始点云体素化可能限制楼梯/斜坡连通（建议设为 0，由底层 30° 倾角保护兜底）。' })
   }
   if (!values.ground_support) {
     risks.push({ kind: 'warn', text: '关闭地面支撑只适合排查连通性，不适合直接实机运动。' })

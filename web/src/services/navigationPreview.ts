@@ -46,11 +46,15 @@ export function navigationGoalErrorMessage(error: unknown, locale: Locale): stri
   return formatCommandError(error, locale === 'zh' ? '发送目标失败' : 'Goal submission failed')
 }
 
-export function navigationPreviewIsCurrent(preview: PlanPreviewResponse | null, pose: Pick<OdometryEvent, 'x' | 'y' | 'z'> | null): boolean {
+export function navigationPreviewIsCurrent(
+  preview: PlanPreviewResponse | null,
+  pose: Pick<OdometryEvent, 'x' | 'y' | 'z'> | null,
+  maxStartDriftM = 0.25,
+): boolean {
   const start = preview?.start
   return preview?.feasible === true && preview.frame_id === 'map' && !!start && !!pose
-    && Math.hypot(start.x - pose.x, start.y - pose.y) <= 0.25
-    && typeof pose.z === 'number' && Math.abs(start.z - pose.z) <= 0.15
+    && Math.hypot(start.x - pose.x, start.y - pose.y) <= maxStartDriftM
+    && typeof pose.z === 'number' && Math.abs(start.z - pose.z) <= Math.max(0.15, maxStartDriftM * 0.25)
 }
 
 export function navigationSupportHeightFromRunPlan(plan: unknown): number | null {

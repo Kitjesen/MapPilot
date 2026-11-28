@@ -1348,6 +1348,7 @@ export interface VisualServoRequest {
   mode: VisualServoMode
   target?: string | null
   target_id?: string | null
+  require_confirmation?: boolean
   follow_task_id?: string | null
   product_session_id?: string | null
   client_id?: string
@@ -1364,6 +1365,7 @@ export interface FollowTaskCommandResponse extends ControlCommandResponse {
   product_session_id: string
   state: string
   terminal: boolean
+  confirmation_required?: boolean
 }
 
 export interface FollowTaskStatusResponse {
@@ -1925,6 +1927,10 @@ export interface SessionEvent {
   type: 'session'
   data: {
     mode: 'idle' | 'mapping' | 'navigating' | 'exploring'
+    runtime_mode?: 'teleop' | 'teleop_avoid' | 'map' | 'nav' | 'explore' | null
+    profile?: string | null
+    teleop_avoid?: boolean | null
+    explore_route?: 'live' | 'map' | null
     env: EnvName
     product?: ProductName | null
     product_session_id?: string | null
@@ -2030,11 +2036,44 @@ export interface AgentMessageEvent {
   ts: number
 }
 
+export interface AgentTurnEvent {
+  type: 'agent_turn'
+  conversation_id: string
+  turn: import('../services/agentConversation.ts').ConversationTurn
+  ts?: number
+}
+
+export interface AgentApprovalEvent {
+  type: 'agent_approval'
+  conversation_id: string
+  approval: import('../services/agentConversation.ts').ConversationApproval
+  ts?: number
+}
+
+export interface AgentThoughtEvent {
+  type: 'agent_thought'
+  conversation_id: string
+  turn_id: string
+  text: string
+  stage?: string
+  done?: boolean
+  started_at?: number
+  duration_ms?: number
+  ts?: number
+}
+
+export type AgentStreamEvent = AgentMessageEvent | AgentTurnEvent | AgentApprovalEvent | AgentThoughtEvent
+
 export interface SSEEnvelopeFields {
   schema_version?: number
   event_id?: number
   reliable_seq?: number
   ts?: number
+}
+
+export interface ModeEvent {
+  type: 'mode'
+  data: import('../services/modeControl.ts').ModeSnapshot
 }
 
 export type SSEEvent = SSEEnvelopeFields & (
@@ -2065,8 +2104,12 @@ export type SSEEvent = SSEEnvelopeFields & (
   | MapCloudEvent
   | MapSceneEvent
   | SessionEvent
+  | ModeEvent
   | NativeTraversabilityEvent
   | AgentMessageEvent
+  | AgentTurnEvent
+  | AgentApprovalEvent
+  | AgentThoughtEvent
   | VisualServoStatusEvent
   | LocalPathEvent
 )
@@ -2074,6 +2117,8 @@ export type SSEEvent = SSEEnvelopeFields & (
 export interface SSEState {
   robotModel?: string | null
   jointTelemetry?: import('../services/jointTelemetryStream.ts').JointTelemetryStream
+  motionTelemetry?: import('../services/motionTelemetryStream.ts').MotionTelemetryStream
+  subscribeAgentEvents?: (listener: (event: AgentStreamEvent) => void) => () => void
   odometry: OdometryEvent | null
   safetyState: SafetyStateEvent | null
   sceneGraph: SceneGraphEvent | null
@@ -2084,6 +2129,7 @@ export interface SSEState {
   mapCloud: MapCloudEvent | null
   mapScene: MapSceneEvent | null
   session: SessionEvent['data'] | null
+  mode?: import('../services/modeControl.ts').ModeSnapshot | null
   navigationStatus: NavigationStatusResponse | null
   inspectionTaskEvent: InspectionTaskEvent | null
   lease: LeaseResponse | Record<string, unknown> | null
@@ -2119,11 +2165,26 @@ export interface SSEState {
 }
 
 export type ToastKind = 'success' | 'error' | 'info'
+export type NotificationKind = ToastKind | 'warn'
 
 export interface Toast {
   id: number
   message: string
   kind: ToastKind
+  count?: number
+  durationMs?: number
+  exiting?: boolean
+}
+
+export interface AppNotification {
+  id: string
+  message: string
+  kind: NotificationKind
+  createdAt: number
+  updatedAt: number
+  count: number
+  read: boolean
+  source: 'action' | 'alert'
 }
 
 export type Tab = 'mapping' | 'scene' | 'map'
@@ -2289,6 +2350,43 @@ export interface RecordingSessionSummary {
   manager_pid?: number | null
 }
 
+export interface RecordingEvent {
+  t_ns: number
+  kind: string
+  level: 'info' | 'warn' | 'incident'
+  topic?: string
+  detail?: string
+}
+
+export interface RecordingEventsResponse {
+  ok: boolean
+  session_id: string
+  events: RecordingEvent[]
+}
+
+export interface RecordingIncident {
+  kind: string
+  detail: string
+  trigger_unix_ns: number
+  window_start_unix_ns: number
+  window_end_unix_ns: number
+  source_session_id: string
+}
+
+export interface BlackboxStatusResponse {
+  ok: boolean
+  available: boolean
+  enabled: boolean
+  state: string
+  session_id?: string | null
+  segments?: number
+  bytes?: number
+  retained_s?: number
+  disk_free?: number
+  disk_total?: number
+  events: RecordingEvent[]
+}
+
 export interface RecordingListResponse {
   ok: boolean
   sessions: RecordingSessionSummary[]
@@ -2313,6 +2411,7 @@ export interface RecordingDetailResponse {
     ended_at_unix_ns?: number
     context?: Record<string, unknown>
     error?: string | null
+    incident?: RecordingIncident | null
     children: Array<{
       name?: string
       required?: boolean

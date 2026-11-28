@@ -4,7 +4,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { liveNavigationStatus } from '../src/services/navigationStatus.ts'
-import { gamepadCommand, supportsWebTeleop, teleopInputBlocked } from '../src/services/teleopControl.ts'
+import { gamepadCommand, supportsWebTeleop, teleopAvoidanceActive, teleopInputBlocked } from '../src/services/teleopControl.ts'
 import type { NavigationStatusResponse, ProductName } from '../src/types/index.ts'
 
 const sceneViewSource = readFileSync(
@@ -235,7 +235,7 @@ function inputHarness(connected = true, connectionReady = true, statusAgeS = 0, 
     setGamepadStatus: (value: string) => { state.gamepadStatus = value },
     clientRef: { current: { hold: () => { state.holds += 1 }, move: (command: Record<string, unknown>) => state.moves.push(command) } },
     precisionMode: false, PRECISION_SCALE: 0.4, teleopLimits: { linearMps: 0.5, yawRadS: 1.0 },
-    product, enabled: componentValue('enabled', {
+    product, avoidActive: teleopAvoidanceActive(product), enabled: componentValue('enabled', {
       controlKnown, product, teleopPath: '/ws/teleop',
     }), connectionReady, resumeRequired: componentValue('resumeRequired', { navigation }),
     inputBlocked: teleopInputBlocked(product, navigation),
@@ -265,11 +265,13 @@ function inputHarness(connected = true, connectionReady = true, statusAgeS = 0, 
   return { ...handlers, ...context, body, panel, state, updateNavigation, context }
 }
 test('teleop panel is gated by bootstrap teleop_ws and one supported-product policy', () => {
+  const hudSource = readFileSync(new URL('../src/components/scene/SceneHud.tsx', import.meta.url), 'utf8')
   assert.match(panelSource, /api\.fetchAppBootstrap\(\)/)
   assert.match(panelSource, /BOOTSTRAP_RETRY_MS/)
   assert.match(panelSource, /teleopPathFromBootstrap/)
   assert.match(panelSource, /supportsWebTeleop\(product\)/)
-  assert.equal(sceneViewSource.match(/!observe && supportsWebTeleop\(currentProduct\)/g)?.length, 2)
+  assert.equal((sceneViewSource.match(/!observe && supportsWebTeleop\(currentProduct\)/g)?.length ?? 0)
+    + (hudSource.match(/!observe && supportsWebTeleop\(currentProduct\)/g)?.length ?? 0), 2)
   assert.match(panelSource, /正在准备遥控/)
   assert.match(panelSource, /teleopLimitsFromBootstrap/)
   assert.match(panelSource, /linear_mps/)
@@ -287,17 +289,25 @@ test('mapping and navigation admit the actual panel without admitting undeclared
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
   ).outputText
   const resolve = runInNewContext(code, { supportsWebTeleop }) as (state: { session?: { product: string } }) => string | null
-  for (const product of ['map', 'teleop', 'teleop_avoid', 'nav']) {
+  for (const product of ['map', 'teleop', 'teleop_avoid', 'nav', 'explore']) {
     assert.equal(resolve({ session: { product } }), product)
   }
-  for (const product of ['explore', 'tracking', 'inspection']) {
+  for (const product of ['tracking', 'inspection']) {
     assert.equal(resolve({ session: { product } }), null)
   }
+  assert.equal(teleopAvoidanceActive('teleop'), false)
+  assert.equal(teleopAvoidanceActive('teleop_avoid'), true)
+  assert.equal(teleopAvoidanceActive('nav'), true)
+  assert.equal(teleopAvoidanceActive('explore'), true)
+  assert.equal(teleopAvoidanceActive('map', true), true)
+  assert.equal(teleopAvoidanceActive('map', false), false)
   assert.equal(resolve({}), null)
-  assert.match(sceneViewSource, /supportsWebTeleop\(currentProduct\) && \([\s\S]*?setTeleopMode/)
-  assert.match(panelSource, /建图直接遥控/)
-  assert.match(panelSource, /局部规划器继续避障/)
-  assert.match(panelSource, /退出接管后，在任务卡点击“继续导航”/)
+  const hudSource = readFileSync(new URL('../src/components/scene/SceneHud.tsx', import.meta.url), 'utf8')
+  assert.match(hudSource, /supportsWebTeleop\(currentProduct\) && \([\s\S]*?onToggleTeleop/)
+  assert.match(sceneViewSource, /const handleToggleTeleop = useCallback\(\(\) => \{ setDrawerOpen\(false\); setTeleopMode\(v => !v\) \}, \[\]\)/)
+  assert.match(panelSource, /避障遥控/)
+  assert.match(panelSource, /直接遥控/)
+  assert.doesNotMatch(panelSource, /SCAN|局部规划器/)
 })
 
 function navTakeoverStatus(): NavigationStatusResponse {
@@ -529,7 +539,7 @@ test('only the explicitly chosen input adapter and controller can publish motion
 
 test('keyboard mode uses hold-to-move and keeps native control rejection handling', () => {
   assert.match(panelSource, /<kbd>W<\/kbd><kbd>S<\/kbd>/)
-  assert.match(panelSource, /按住慢行（40%）/)
+  assert.match(panelSource, /慢行 40%/)
   assert.match(panelSource, /<kbd>Space<\/kbd><\/dt><dd>停止/)
   assert.match(panelSource, /const SEND_INTERVAL_MS = 20/)
   assert.match(panelSource, /const PRECISION_SCALE = 0\.4/)

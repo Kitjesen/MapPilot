@@ -105,9 +105,9 @@ window.fetch = async (input, init) => {
     }
     return reply(task)
   }
-  if (path === '/api/v1/agent/options') return reply({ available: true, provider: 'preview', default_model: 'kimi-k3',
+  if (path === '/api/v1/agent/options') return reply({ available: true, provider: 'preview', default_model: 'kimi-k2.5',
     default_reasoning: 'default', default_permission_mode: 'full_access', permission_modes: ['read_only', 'default', 'full_access'],
-    models: [{ id: 'kimi-k3', label: 'Kimi K3', configured: true, provider: 'moonshot',
+    models: [{ id: 'kimi-k2.5', label: 'Kimi K2.5', configured: true, provider: 'moonshot',
       reasoning: [{ id: 'default', label: '默认' }], image_input: false }],
     attachments: { accept: '.txt', max_files: 1, max_file_bytes: 1000 } })
   if (path === '/api/v1/agent/conversations' && method === 'POST') return reply({ conversation_id: cid }, 201)

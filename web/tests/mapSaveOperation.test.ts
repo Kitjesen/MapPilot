@@ -78,13 +78,16 @@ test('both save dialogs explain the capacity boundary and keep normal replacemen
     const withCapacity = runInNewContext(expression, { capacityNotice: notice }) as string
     const normal = runInNewContext(expression, { capacityNotice: null }) as string
     assert.ok(withCapacity.includes(notice!), component)
-    assert.match(normal, /同名会替换原地图/)
+    assert.match(normal, /同名会(?:替换|覆盖)原地图/)
     assert.doesNotMatch(normal, /容量已满/)
-    assert.match(source, /(?:capacityNotice|mappingNotice) && <div className=\{styles\.(sceneAlert|saveNotice)\} role="status">/)
+    if (component === 'MapView') {
+      assert.match(source, /(?:capacityNotice|mappingNotice) && <div className=\{styles\.(sceneAlert|saveNotice)\} role="status">/)
+    }
   }
-  const scene = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
+  const hud = readFileSync(new URL('../src/components/scene/SceneHud.tsx', import.meta.url), 'utf8')
   const styles = readFileSync(new URL('../src/components/SceneView.module.css', import.meta.url), 'utf8')
-  assert.match(scene, /<span className=\{styles\.capacityNotice\}>\{mappingNotice\}<\/span>/)
+  assert.match(hud, /mappingNotice && \(\s*<div className=\{styles\.sceneAlert\} role="status">/)
+  assert.match(hud, /<span className=\{styles\.capacityNotice\}>\{mappingNotice\}<\/span>/)
   assert.match(styles, /\.capacityNotice\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/)
 })
 

@@ -18,7 +18,7 @@ const walk = (node: unknown): View[] => {
   const view = node as View
   return [view, ...walk(view.props.children)]
 }
-function render(states: unknown[], api: Record<string, unknown> = {}, onClose = () => {}, clipboard?: { writeText(value: string): Promise<void> }, updates: Array<[number, unknown]> = [], options?: unknown) {
+function render(states: unknown[], api: Record<string, unknown> = {}, onClose = () => {}, clipboard?: { writeText(value: string): Promise<void> }, updates: Array<[number, unknown]> = [], options?: unknown, onChanged = () => {}) {
   let index = 0
   const exports: Record<string, (props: unknown) => View> = {}
   runInNewContext(source, { exports, navigator: { clipboard }, require: (name: string) => {
@@ -29,7 +29,7 @@ function render(states: unknown[], api: Record<string, unknown> = {}, onClose = 
     // Relative imports belong to the component, not to this test file.
     return require(name.startsWith('.') ? fileURLToPath(new URL(name, componentUrl)) : name)
   } })
-  return exports.ModelConnections({ onClose, onChanged() {}, options })
+  return exports.ModelConnections({ onClose, onChanged, options })
 }
 test('opening model settings does not initiate authorization', () => {
   let starts = 0
@@ -119,4 +119,54 @@ test('switching the panel preserves pending authorization and supports arrow nav
   nodes.find(node => node.props.role === 'tablist')!.props.onKeyDown({ key: 'ArrowRight', preventDefault() {}, currentTarget: { querySelectorAll: () => buttons } })
   assert.deepEqual(updates.pop(), [6, 'moonshot'])
   assert.equal(focused, 1)
+})
+
+test('live test and refresh buttons probe the active provider and report latency or error', async () => {
+  const probed: Array<[string, string | undefined]> = []
+  let refreshed = 0
+  const updates: Array<[number, unknown]> = []
+  const providerOptions = {
+    models: [
+      { id: 'codex:gpt-5.4', provider: 'codex', label: 'GPT-5.4 · Codex', configured: true },
+      { id: 'claude-sonnet-4-6', provider: 'claude', label: 'Claude Sonnet 4.6', key_env: 'ANTHROPIC_API_KEY', configured: true },
+      { id: 'acp:grok', provider: 'acp', label: 'Grok Build · ACP', configured: true },
+    ],
+  }
+  const tree = render(
+    [{ connected: false }, null, false, '', '', '', 'claude', [], false, {}],
+    {
+      testModelConnection: async (provider: string, model?: string) => {
+        probed.push([provider, model])
+        return { ok: true, provider, model, latency_ms: 142, inference_verified: false }
+      },
+    },
+    () => {},
+    undefined,
+    updates,
+    providerOptions,
+    () => { refreshed++ },
+  )
+  const nodes = walk(tree)
+  const testButton = nodes.find(node => node.type === 'button' && node.props.children === '测试连接')
+  const refreshButton = nodes.find(node => node.type === 'button' && Array.isArray(node.props.children) && node.props.children.includes('刷新状态'))
+  assert.ok(testButton)
+  assert.ok(refreshButton)
+  ;(refreshButton.props.onClick as () => void)()
+  assert.equal(refreshed, 1)
+  ;(testButton.props.onClick as () => void)()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(probed, [['claude', 'claude-sonnet-4-6']])
+  const resultUpdate = updates.find(([slot]) => slot === 9)?.[1] as Record<string, { ok: boolean; latency_ms?: number }>
+  assert.equal(resultUpdate.claude.ok, true)
+  assert.equal(resultUpdate.claude.latency_ms, 142)
+
+  const okMarkup = require('react-dom/server').renderToStaticMarkup(
+    render([{ connected: false }, null, false, '', '', '', 'claude', [], false, { claude: { ok: true, latency_ms: 142 } }], {}, () => {}, undefined, [], providerOptions),
+  )
+  assert.match(okMarkup, /连接正常 · 142 ms/)
+
+  const failMarkup = require('react-dom/server').renderToStaticMarkup(
+    render([{ connected: false }, null, false, '', '', '', 'acp', [], false, { acp: { ok: false, error: '未检测到可用的 ACP Agent 命令。' } }], {}, () => {}, undefined, [], providerOptions),
+  )
+  assert.match(failMarkup, /测试失败：未检测到可用的 ACP Agent 命令。/)
 })

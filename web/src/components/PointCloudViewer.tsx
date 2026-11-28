@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState, useCallback, type CSSProperties } from 'react'
 import { Blend, ChevronDown, ChevronUp, CircleDot, Maximize2, Monitor, Moon, Palette, RotateCcw, SlidersHorizontal, Sun, X } from 'lucide-react'
 import styles from './PointCloudViewer.module.css'
-import { parsePcd, pcdCameraDistance, pcdPointCount } from '../services/pcdPreview.ts'
+import { pcdCameraDistance, type PcdCloud } from '../services/pcdPreview.ts'
 import { pickVisiblePcdPoint, projectPcdPoint, type PointCloudPick } from '../services/pcdPicking.ts'
-import { fetchMapPreview } from '../services/mapPreview.ts'
+import { decodePcdBuffer, fetchMapPreview } from '../services/mapPreview.ts'
 import { CLOUD_PALETTES, DEFAULT_CLOUD_STYLE, readCloudStyle, saveCloudStyle, cloudStyleColors, type CloudStyle } from '../services/cloudStyle.ts'
 import { CLOUD_HEIGHT_GLSL, CLOUD_HEIGHT_GRADIENT, cloudColorRange } from '../services/cloudHeightColor.ts'
 import type { RecordingCloudView } from '../types/recordingScene.ts'
@@ -166,17 +166,29 @@ function disposeCloudScene(scene: GLS) {
   scene.gl.deleteProgram(scene.prog)
 }
 
-function uploadCloudScene(canvas: HTMLCanvasElement, pts: Float32Array, style: CloudStyle, previous?: GLS, lines: RecordingCloudView['lines'] = []) {
+function uploadCloudScene(
+  canvas: HTMLCanvasElement,
+  pts: Float32Array,
+  style: CloudStyle,
+  previous?: GLS,
+  lines: RecordingCloudView['lines'] = [],
+  precomputed?: Pick<PcdCloud, 'bounds' | 'colorRange'>,
+) {
   let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity,z0=Infinity,z1=-Infinity
-  for (const positions of [pts, ...lines.map(line => line.points)]) for (let i = 0; i < positions.length; i += 3) {
-    if (!Number.isFinite(positions[i]) || !Number.isFinite(positions[i + 1]) || !Number.isFinite(positions[i + 2])) continue
-    x0 = Math.min(x0, positions[i]); x1 = Math.max(x1, positions[i])
-    y0 = Math.min(y0, positions[i + 1]); y1 = Math.max(y1, positions[i + 1])
-    z0 = Math.min(z0, positions[i + 2]); z1 = Math.max(z1, positions[i + 2])
+  if (precomputed && lines.length === 0) {
+    ;[x0, y0, z0] = precomputed.bounds.min
+    ;[x1, y1, z1] = precomputed.bounds.max
+  } else {
+    for (const positions of [pts, ...lines.map(line => line.points)]) for (let i = 0; i < positions.length; i += 3) {
+      if (!Number.isFinite(positions[i]) || !Number.isFinite(positions[i + 1]) || !Number.isFinite(positions[i + 2])) continue
+      x0 = Math.min(x0, positions[i]); x1 = Math.max(x1, positions[i])
+      y0 = Math.min(y0, positions[i + 1]); y1 = Math.max(y1, positions[i + 1])
+      z0 = Math.min(z0, positions[i + 2]); z1 = Math.max(z1, positions[i + 2])
+    }
   }
   if (!Number.isFinite(x0)) { x0 = y0 = z0 = -.5; x1 = y1 = z1 = .5 }
   const radius = Math.max(.1, Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2)
-  const colorRange = cloudColorRange(pts) ?? { min: z0, max: z1 }
+  const colorRange = precomputed?.colorRange ?? cloudColorRange(pts) ?? { min: z0, max: z1 }
   const gl = previous?.gl ?? canvas.getContext('webgl')
   if (!gl) throw new Error('WebGL unavailable')
   gl.clearColor(0, 0, 0, 0); gl.enable(gl.DEPTH_TEST)
@@ -388,18 +400,19 @@ export function PointCloudViewer({
     const load = async (name: string) => {
       try {
         const preview = await fetchMapPreview(name, contentEpoch, controller.signal)
-        const buffer = preview.buffer
         if (controller.signal.aborted) return
-        const pts = parsePcd(buffer)
-        if (!pts || pts.length < 3) throw new Error('PCD 为空或格式不支持')
+        const decoded = await decodePcdBuffer(preview.buffer, controller.signal)
+        if (controller.signal.aborted) return
+        const pts = decoded.positions
+        if (pts.length < 3) throw new Error('PCD 为空或格式不支持')
         const canvas = canvasRef.current!
         resizeCanvas()
-        const uploaded = uploadCloudScene(canvas, pts, appearanceRef.current)
+        const uploaded = uploadCloudScene(canvas, pts, appearanceRef.current, undefined, [], decoded)
         scene = uploaded.scene
         glRef.current = scene
         draw()
         setCeiling(uploaded.maxZ)
-        setInfo({ count: pts.length/3, visibleCount: pts.length/3, originalCount: pcdPointCount(buffer),
+        setInfo({ count: pts.length/3, visibleCount: pts.length/3, originalCount: decoded.sourceCount,
           width: uploaded.width, depth: uploaded.depth, minZ: uploaded.minZ, maxZ: uploaded.maxZ, gridStep: uploaded.gridStep,
           colorRange: uploaded.colorRange, contentEpoch: preview.contentEpoch, frameId: preview.frameId })
         setStatus('done')

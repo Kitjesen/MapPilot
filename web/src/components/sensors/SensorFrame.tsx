@@ -5,7 +5,7 @@ import { sensorCards, type SensorId } from '../../services/sensors.ts'
 import { SensorMark } from './SensorMark.tsx'
 import styles from '../SensorMonitor.module.css'
 
-const heights: Record<SensorId, number> = { imu: 640, joints: 560, motors: 560, voltages: 540, camera: 390, lidar: 430, gnss: 380, thermal: 480, acoustic: 330, semantic: 450 }
+const heights: Record<SensorId, number> = { imu: 560, joints: 440, motors: 480, voltages: 460, camera: 390, lidar: 430, gnss: 380, thermal: 480, acoustic: 330, semantic: 450 }
 type Size = { width?: number; height: number }
 type Edge = 'right' | 'bottom' | 'corner'
 

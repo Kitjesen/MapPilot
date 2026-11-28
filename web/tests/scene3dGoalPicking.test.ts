@@ -104,13 +104,14 @@ test('surface misses propose no target while plane picking retains the current b
 })
 
 test('scene uses explicit surface mode, keeps mapping/Shift semantics, and forwards all three coordinates', () => {
-  const source = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
-  assert.match(source, /goalPickMode = 'plane'/)
-  assert.match(source, /mappingObservationVisible \? observationDisplayZ \?\? robotZ : robotZ/)
-  assert.match(source, /shiftDown \|\| down\.alt \|\| e\.altKey \? 'surface' : goalPickMode/)
-  assert.match(source, /pickNavigationPoint\(raycaster\.current, pickableClouds, pickingZ, mode, octomapRef\.current\)/)
-  assert.match(source, /onRelocalize\(wx, wy\)/)
-  assert.match(source, /onPendingGoal\?\.\(wx, wy, wz, mode\)/)
+  const sceneSource = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
+  const pointerSource = readFileSync(new URL('../src/components/scene3d/useScenePointers.ts', import.meta.url), 'utf8')
+  assert.match(sceneSource, /goalPickMode = 'plane'/)
+  assert.match(pointerSource, /mappingObservationVisible \? observationDisplayZ \?\? robotZ : robotZ/)
+  assert.match(pointerSource, /shiftDown \|\| down\.alt \|\| e\.altKey \? 'surface' : goalPickMode/)
+  assert.match(pointerSource, /pickNavigationPoint\(raycaster\.current, pickableClouds, pickingZ, mode\)/)
+  assert.match(pointerSource, /onRelocalize\(wx, wy\)/)
+  assert.match(pointerSource, /onPendingGoal\?\.\(wx, wy, wz, mode\)/)
 })
 
 

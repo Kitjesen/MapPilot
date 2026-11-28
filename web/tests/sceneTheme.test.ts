@@ -12,7 +12,7 @@ const source = ts.createSourceFile('Scene3D.tsx', readFileSync(
 test('scene background follows light and dark themes without rebuilding the scene', () => {
   let callback = ''
   function visit(node: ts.Node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'applyTheme') {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'syncSceneTheme') {
       callback = node.initializer!.getText(source)
     }
     ts.forEachChild(node, visit)
@@ -22,12 +22,13 @@ test('scene background follows light and dark themes without rebuilding the scen
   const css = readFileSync(new URL('../src/App.css', import.meta.url), 'utf8')
   const scene = new THREE.Scene()
   const grid = { material: { opacity: 0 } }
+  const majorGrid = { material: { opacity: 0 } }
   const document = { documentElement: { dataset: { theme: 'light' } } }
   let background = ''
   const apply = runInNewContext(ts.transpileModule(`(${callback})`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText, {
-    THREE, scene, grid, document, mount: {},
+    THREE, scene, grid, majorGrid, document, mount: {},
     getComputedStyle: () => ({ getPropertyValue: () => background }),
   }) as () => void
   for (const theme of ['light', 'dark', 'light']) {
@@ -37,5 +38,6 @@ test('scene background follows light and dark themes without rebuilding the scen
     apply()
     assert.equal((scene.background as THREE.Color).getHexString(), background.slice(1))
     assert.equal(grid.material.opacity, theme === 'dark' ? .18 : .55)
+    assert.equal(majorGrid.material.opacity, theme === 'dark' ? .28 : .72)
   }
 })

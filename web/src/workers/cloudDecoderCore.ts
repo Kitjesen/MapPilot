@@ -1,12 +1,18 @@
-import { writeCloudHeightColor } from '../services/cloudHeightColor.ts'
-import { lingtuToThree } from '../services/coordinateFrame.ts'
+import { CLOUD_HEIGHT_MAX, CLOUD_HEIGHT_MIN, writeCloudHeightColor } from '../services/cloudHeightColor.ts'
 
 const MAGIC = 0x44_4c_43_50 // "PCLD" as a little-endian uint32
+export const LTQ1_MAGIC = 0x31_51_54_4c // "LTQ1" as a little-endian uint32
+export const LTQ1_HEADER_SIZE = 40
+export const LTQ1_FLAG_PREVIEW = 0x01
+export const LTQ1_FLAG_STATIC = 0x02
+const LTQ1_KNOWN_LOW_FLAGS = LTQ1_FLAG_PREVIEW | LTQ1_FLAG_STATIC
 const FLAG_HAS_COLOR = 0x01
 const KNOWN_FLAGS = FLAG_HAS_COLOR
 const V1_HEADER_SIZE = 28
 const V2_HEADER_BASE_SIZE = 48
 const MAX_POINT_COUNT = 1_000_000
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true })
+const U8_TO_F32 = Float32Array.from({ length: 256 }, (_, value) => value / 255)
 
 export type CloudStreamKind = 'cloud' | 'map' | 'scan' | 'reset'
 export type CloudEndpointKind = 'cloud' | 'scan'
@@ -27,6 +33,8 @@ export interface DecodedCloudFrame extends CloudFrameMetadata {
   positions: Float32Array
   colors: Float32Array
   count: number
+  isProgressivePreview?: boolean
+  isStaticCloud?: boolean
 }
 
 export interface CloudSequenceCursor {
@@ -113,9 +121,7 @@ function decodeFrameId(buf: ArrayBuffer, offset: number, length: number): string
   if (length === 0) return null
   let frameId: string
   try {
-    frameId = new TextDecoder('utf-8', { fatal: true }).decode(
-      new Uint8Array(buf, offset, length),
-    )
+    frameId = UTF8_DECODER.decode(new Uint8Array(buf, offset, length))
   } catch {
     decodeError('PCLD v2 frame_id is not valid UTF-8')
   }
@@ -239,10 +245,111 @@ export function validateCloudFrameContract(
   return { epoch: frame.epoch, sequence: frame.sequence }
 }
 
+function decodeLtq1Frame(buf: ArrayBuffer, view: DataView): DecodedCloudFrame {
+  if (buf.byteLength < LTQ1_HEADER_SIZE) {
+    decodeError('LTQ1 header is truncated')
+  }
+  const version = view.getUint32(4, true)
+  if (version !== 1) {
+    decodeError(`unsupported LTQ1 version: ${version}`)
+  }
+  const count = view.getUint32(8, true)
+  if (count > MAX_POINT_COUNT) {
+    decodeError(`LTQ1 point count exceeds browser limit: ${count}`)
+  }
+  const rawFlags = view.getUint32(12, true)
+  const lowFlags = rawFlags & 0xffff
+  if ((lowFlags & ~LTQ1_KNOWN_LOW_FLAGS) !== 0) {
+    decodeError('LTQ1 flags contain unknown bits')
+  }
+  const isProgressivePreview = (lowFlags & LTQ1_FLAG_PREVIEW) !== 0
+  const isStaticCloud = (lowFlags & LTQ1_FLAG_STATIC) !== 0
+  // Upper 16 bits optionally carry scene epoch for scan overlay alignment.
+  const epochField = (rawFlags >>> 16) & 0xffff
+  const epoch = epochField > 0 ? epochField : null
+
+  const minX = view.getFloat32(16, true)
+  const minY = view.getFloat32(20, true)
+  const minZ = view.getFloat32(24, true)
+  const scaleX = view.getFloat32(28, true)
+  const scaleY = view.getFloat32(32, true)
+  const scaleZ = view.getFloat32(36, true)
+  if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(minZ)) {
+    decodeError('LTQ1 origin must be finite')
+  }
+  if (
+    !Number.isFinite(scaleX) || scaleX < 0
+    || !Number.isFinite(scaleY) || scaleY < 0
+    || !Number.isFinite(scaleZ) || scaleZ < 0
+  ) {
+    decodeError('LTQ1 scale must be finite and non-negative')
+  }
+
+  const expectedByteLength = LTQ1_HEADER_SIZE + count * 3 * Uint16Array.BYTES_PER_ELEMENT
+  if (buf.byteLength !== expectedByteLength) {
+    decodeError(`LTQ1 length mismatch: expected ${expectedByteLength}, received ${buf.byteLength}`)
+  }
+
+  const metadata: CloudFrameMetadata = {
+    protocolVersion: 1,
+    frameId: 'map',
+    epoch,
+    stampS: null,
+    sequence: null,
+    streamKind: null,
+  }
+  if (count === 0) {
+    return {
+      ...metadata,
+      positions: new Float32Array(0),
+      colors: new Float32Array(0),
+      count: 0,
+      isProgressivePreview,
+      isStaticCloud,
+    }
+  }
+
+  if (
+    !Number.isFinite(minX + 65535 * scaleX)
+    || !Number.isFinite(minY + 65535 * scaleY)
+    || !Number.isFinite(minZ + 65535 * scaleZ)
+  ) {
+    decodeError('LTQ1 point range expands to a non-finite coordinate')
+  }
+
+  const totalFloats = count * 3
+  const xyz = new Uint16Array(buf, LTQ1_HEADER_SIZE, totalFloats)
+  const positions = new Float32Array(totalFloats)
+  const colors = new Float32Array(totalFloats)
+  for (let off = 0; off < totalFloats; off += 3) {
+    const wx = minX + xyz[off] * scaleX
+    const wy = minY + xyz[off + 1] * scaleY
+    const wz = minZ + xyz[off + 2] * scaleZ
+    positions[off] = wx
+    positions[off + 1] = wz
+    positions[off + 2] = 0 - wy
+    writeCloudHeightColor(wz, colors, off, CLOUD_HEIGHT_MIN, CLOUD_HEIGHT_MAX)
+  }
+
+  return {
+    ...metadata,
+    positions,
+    colors,
+    count,
+    isProgressivePreview,
+    isStaticCloud,
+  }
+}
+
 export function decodePointCloudFrame(buf: ArrayBuffer): DecodedCloudFrame {
-  if (buf.byteLength < 5) decodeError('PCLD buffer is too small')
+  if (buf.byteLength < 4) decodeError('PCLD buffer is too small')
   const view = new DataView(buf)
-  if (view.getUint32(0, true) !== MAGIC) decodeError('PCLD magic mismatch')
+  const magic = view.getUint32(0, true)
+  if (magic === LTQ1_MAGIC) {
+    return decodeLtq1Frame(buf, view)
+  }
+  if (buf.byteLength < 5) decodeError('PCLD buffer is too small')
+  if (magic !== MAGIC) decodeError('PCLD magic mismatch')
 
   const version = view.getUint8(4)
   if (version !== 1 && version !== 2) {
@@ -269,7 +376,7 @@ export function decodePointCloudFrame(buf: ArrayBuffer): DecodedCloudFrame {
   const oy = view.getFloat32(20, true)
   const oz = view.getFloat32(24, true)
   if (!Number.isFinite(scale) || scale <= 0) decodeError('PCLD scale must be finite and positive')
-  if (![ox, oy, oz].every(Number.isFinite)) decodeError('PCLD origin must be finite')
+  if (!Number.isFinite(ox) || !Number.isFinite(oy) || !Number.isFinite(oz)) decodeError('PCLD origin must be finite')
 
   let payloadOffset = V1_HEADER_SIZE
   let metadata: CloudFrameMetadata = {
@@ -338,41 +445,61 @@ export function decodePointCloudFrame(buf: ArrayBuffer): DecodedCloudFrame {
     }
   }
 
-  const xyz = int16PayloadView(buf, payloadOffset, count * 3)
+  const totalFloats = count * 3
+  const xyz = int16PayloadView(buf, payloadOffset, totalFloats)
   const rgb = colorBytes > 0
-    ? new Uint8Array(buf, payloadOffset + positionBytes, count * 3)
+    ? new Uint8Array(buf, payloadOffset + positionBytes, totalFloats)
     : null
-  const positions = new Float32Array(count * 3)
-  const colors = new Float32Array(count * 3)
-  let written = 0
+  const positions = new Float32Array(totalFloats)
+  const colors = new Float32Array(totalFloats)
 
-  for (let i = 0; i < count; i++) {
-    const wx = xyz[i * 3] * scale + ox
-    const wy = xyz[i * 3 + 1] * scale + oy
-    const wz = xyz[i * 3 + 2] * scale + oz
-    if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) {
-      decodeError('PCLD point expands to a non-finite coordinate')
+  // Int16 payloads have |xyz| <= 32768, so one bound check proves every point is finite.
+  const maxAbs = 32768 * scale
+  if (
+    !Number.isFinite(maxAbs + Math.abs(ox))
+    || !Number.isFinite(maxAbs + Math.abs(oy))
+    || !Number.isFinite(maxAbs + Math.abs(oz))
+  ) {
+    for (let off = 0; off < totalFloats; off += 3) {
+      if (
+        !Number.isFinite(xyz[off] * scale + ox)
+        || !Number.isFinite(xyz[off + 1] * scale + oy)
+        || !Number.isFinite(xyz[off + 2] * scale + oz)
+      ) {
+        decodeError('PCLD point expands to a non-finite coordinate')
+      }
     }
+  }
 
-    const off = written * 3
-    const [tx, ty, tz] = lingtuToThree([wx, wy, wz])
-    positions[off] = tx
-    positions[off + 1] = ty
-    positions[off + 2] = tz
-    if (rgb) {
-      colors[off] = rgb[i * 3] / 255
-      colors[off + 1] = rgb[i * 3 + 1] / 255
-      colors[off + 2] = rgb[i * 3 + 2] / 255
-    } else {
-      writeCloudHeightColor(wz, colors, off)
+  if (rgb) {
+    for (let off = 0; off < totalFloats; off += 3) {
+      const wx = xyz[off] * scale + ox
+      const wy = xyz[off + 1] * scale + oy
+      const wz = xyz[off + 2] * scale + oz
+      // Inline LingTu (x, y, z) -> Three.js (x, z, -y); 0 - wy yields +0 for both ±0 without branching.
+      positions[off] = wx
+      positions[off + 1] = wz
+      positions[off + 2] = 0 - wy
+      colors[off] = U8_TO_F32[rgb[off]]
+      colors[off + 1] = U8_TO_F32[rgb[off + 1]]
+      colors[off + 2] = U8_TO_F32[rgb[off + 2]]
     }
-    written++
+  } else {
+    for (let off = 0; off < totalFloats; off += 3) {
+      const wx = xyz[off] * scale + ox
+      const wy = xyz[off + 1] * scale + oy
+      const wz = xyz[off + 2] * scale + oz
+      positions[off] = wx
+      positions[off + 1] = wz
+      positions[off + 2] = 0 - wy
+      writeCloudHeightColor(wz, colors, off, CLOUD_HEIGHT_MIN, CLOUD_HEIGHT_MAX)
+    }
   }
 
   return {
     ...metadata,
-    positions: positions.subarray(0, written * 3),
-    colors: colors.subarray(0, written * 3),
-    count: written,
+    positions,
+    colors,
+    count,
   }
 }

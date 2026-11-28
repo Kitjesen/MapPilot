@@ -1,0 +1,165 @@
+.mapSection {
+  color: var(--hud-fg);
+}
+
+.mapSectionToggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  font-size: 13.5px;
+  font-weight: 550;
+  list-style: none;
+  cursor: pointer;
+}
+
+.mapSectionToggle::-webkit-details-marker {
+  display: none;
+}
+
+.mapSectionToggle:focus-visible {
+  outline: 2px solid var(--hud-fg);
+  outline-offset: 2px;
+}
+
+.mapSectionToggle svg {
+  transition: transform 200ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.mapSection[open] > .mapSectionToggle svg {
+  transform: rotate(180deg);
+}
+
+.note {
+  margin: 10px 0 0;
+  color: var(--hud-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.error {
+  margin: 10px 0 0;
+  color: var(--hud-danger);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.regionList {
+  list-style: none;
+  margin: 10px 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.regionList li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: var(--hud-field);
+}
+
+.regionList button {
+  border: 0;
+  padding: 4px 6px;
+  border-radius: 6px;
+  color: var(--hud-fg);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.regionList button:first-child {
+  font-weight: 550;
+}
+
+.regionList button:hover:not(:disabled) {
+  background: var(--hud-hover);
+}
+
+.regionList span {
+  flex: 1;
+  min-width: 0;
+  color: var(--hud-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.actionButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.actionButton:hover:not(:disabled) {
+  background: var(--hud-accent-hover);
+  color: var(--hud-fg);
+}
+
+.actionButton:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
+
+.form {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.regionName,
+.regionBounds label {
+  display: grid;
+  gap: 5px;
+  color: var(--hud-muted);
+  font-size: 12.5px;
+}
+
+.regionBounds {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.regionName input,
+.regionName select,
+.regionBounds input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 7px 8px;
+  min-height: 36px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mapSectionToggle svg {
+    transition: none;
+  }
+}

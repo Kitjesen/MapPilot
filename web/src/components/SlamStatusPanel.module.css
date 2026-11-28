@@ -1,7 +1,7 @@
 .panel {
   display: grid;
-  gap: 18px;
-  padding: 20px;
+  gap: 12px;
+  padding: 4px 0 8px;
 }
 
 .header,
@@ -15,53 +15,54 @@
   justify-content: space-between;
 }
 
-.header h1 {
-  margin: 3px 0 0;
-  font-size: var(--fs-xl);
+.header h4 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--hud-fg);
 }
 
 .header button,
 .action {
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  color: var(--text);
-  background: var(--glass);
+  border: 0;
+  border-radius: 8px;
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  cursor: pointer;
+}
+
+.header button:hover:not(:disabled),
+.action:hover:not(:disabled) {
+  background: var(--hud-hover);
 }
 
 .header button {
   display: grid;
-  width: 36px;
-  height: 36px;
+  width: 32px;
+  height: 32px;
   place-items: center;
-}
-
-.eyebrow {
-  color: var(--text-dim);
-  font-size: var(--fs-xs);
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
 }
 
 .cards {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .cards div {
   flex-wrap: wrap;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--glass);
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--hud-field);
 }
 
 .cards span {
   flex: 1 1 auto;
-  color: var(--text-dim);
-  font-size: var(--fs-sm);
+  color: var(--hud-muted);
+  font-size: 12px;
 }
 
 .cards strong {
@@ -69,13 +70,20 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--hud-fg);
+  font-variant-numeric: tabular-nums;
 }
 
 .action {
   justify-content: center;
-  gap: 8px;
-  min-height: 42px;
-  cursor: pointer;
+  gap: 7px;
+  min-height: 36px;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .action:disabled,
@@ -85,8 +93,18 @@
 }
 
 .hint {
+  display: grid;
+  gap: 4px;
   margin: 0;
-  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--hud-muted);
+}
+
+.debugVector {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--hud-dim);
 }
 
 .spin {
@@ -97,10 +115,6 @@
   to { transform: rotate(360deg); }
 }
 
-@media (max-width: 900px) {
-  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-
-@media (max-width: 620px) {
+@media (max-width: 520px) {
   .cards { grid-template-columns: 1fr; }
 }

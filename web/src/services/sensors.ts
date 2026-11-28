@@ -1,16 +1,16 @@
 import { dashboardFetch } from './observationMode.ts'
 
 export const sensorCards = [
-  { id: 'imu', name: 'IMU', detail: '角速度、加速度 · 实时曲线与记录', en: 'Angular velocity, acceleration and records', color: '#5584c7' },
-  { id: 'joints', name: '关节', detail: '位置、速度、力矩 · 按实际关节排列', en: 'Joint position, velocity and torque', color: '#8270b8' },
-  { id: 'motors', name: '电机与温度', detail: '在线状态、温度、设备错误', en: 'Motor status, temperature and errors', color: '#bd8155' },
-  { id: 'voltages', name: '供电电压', detail: '各供电通道与电压趋势', en: 'Channel voltages', color: '#b09a45' },
-  { id: 'camera', name: '相机', detail: '实时画面 · 保留最后接收时间', en: 'Live camera and receipt time', color: '#599786' },
-  { id: 'lidar', name: 'LiDAR', detail: '三维扫描、坐标系与来源时间', en: '3D scans, reference frame and source time', color: '#548fac' },
-  { id: 'gnss', name: 'GNSS 与定位', detail: '经纬度、定位精度与融合状态', en: 'Position, accuracy and fusion', color: '#758e50' },
-  { id: 'thermal', name: '热成像', detail: '温度图、像素读数与原始数组', en: 'Temperature image and raw arrays', color: '#bf716c' },
-  { id: 'acoustic', name: '声学', detail: '声压波形、采样率与原始数组', en: 'Pressure waveform and sample rate', color: '#9b71a4' },
-  { id: 'semantic', name: '语义真值', detail: '来源声明的类别与实例 · 用于仿真检查', en: 'Declared semantic ground truth', color: '#74889c' },
+  { id: 'imu', name: '惯导', detail: '角速度与加速度', en: 'Angular rate and acceleration', color: '#5584c7' },
+  { id: 'joints', name: '关节', detail: '位置、速度与力矩', en: 'Position, velocity and torque', color: '#8270b8' },
+  { id: 'motors', name: '电机', detail: '状态与温度', en: 'Status and temperature', color: '#bd8155' },
+  { id: 'voltages', name: '电源', detail: '通道供电电压', en: 'Channel voltages', color: '#b09a45' },
+  { id: 'camera', name: '相机', detail: '实时画面', en: 'Live video', color: '#599786' },
+  { id: 'lidar', name: '激光雷达', detail: '三维点云扫描', en: '3D scan', color: '#548fac' },
+  { id: 'gnss', name: '卫星定位', detail: '经纬度与精度', en: 'Position and accuracy', color: '#758e50' },
+  { id: 'thermal', name: '热成像', detail: '温度分布', en: 'Thermal image', color: '#bf716c' },
+  { id: 'acoustic', name: '声学', detail: '声压波形', en: 'Acoustic waveform', color: '#9b71a4' },
+  { id: 'semantic', name: '语义标注', detail: '类别与实例', en: 'Semantic labels', color: '#74889c' },
 ] as const
 export type SensorId = typeof sensorCards[number]['id']
 export type SensorView = SensorId | 'catalog'

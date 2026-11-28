@@ -4,7 +4,8 @@ import { SensorFrame } from './sensors/SensorFrame.tsx'
 import { ImuPanel } from './ImuMonitor.tsx'
 import { ImuMonitorContext } from '../hooks/useImuMonitor.ts'
 import { SensorMonitorContext } from '../hooks/useSensorMonitor.ts'
-import { sensorCards, type SensorId, type SensorView } from '../services/sensors.ts'
+import { sensorCards, sensorRequest, type SensorId, type SensorView } from '../services/sensors.ts'
+import { listMeasurements } from '../services/measurements.ts'
 import type { SSEState } from '../types'
 import type { Locale } from '../i18n'
 import { NumericCard } from './sensors/NumericCard.tsx'
@@ -17,9 +18,41 @@ const Measurements = lazy(() => import('./MeasurementInspector.tsx'))
 const Localization = lazy(() => import('./LocalizationCard.tsx').then(module => ({ default: module.LocalizationCard })))
 interface CardState { id: SensorId; collapsed: boolean; expanded: boolean }
 
+function isAvailableSensor(
+  id: SensorId,
+  capabilities: Record<string, unknown> | null,
+  modalities: ReadonlySet<string>,
+): boolean {
+  if (!capabilities) return true
+  if (id === 'thermal' || id === 'acoustic' || id === 'semantic') return modalities.has(id)
+  const source = (id === 'imu' || id === 'joints' || id === 'motors' || id === 'voltages')
+    ? (capabilities.sensors as Record<string, Record<string, unknown>> | undefined)?.[id]
+    : (capabilities[id] as Record<string, unknown> | undefined)
+  if (!source) return false
+  if (typeof source.configured === 'boolean') return source.configured
+  if (typeof source.available === 'boolean') return source.available
+  return false
+}
+
 function SensorPicker({ cards, anchor, opener, onOpen, onClose }: { cards: CardState[]; anchor: DOMRect | null; opener: HTMLElement | null; onOpen: (id: SensorId) => void; onClose: () => void }) {
   const [query, setQuery] = useState('')
+  const [capabilities, setCapabilities] = useState<Record<string, unknown> | null>(null)
+  const [modalities, setModalities] = useState<ReadonlySet<string>>(() => new Set())
   const menu = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const abort = new AbortController()
+    void Promise.allSettled([
+      sensorRequest('/api/v1/robot/capabilities', abort.signal),
+      listMeasurements(abort.signal),
+    ]).then(([robot, extra]) => {
+      if (abort.signal.aborted) return
+      if (robot.status === 'fulfilled') setCapabilities(robot.value)
+      if (extra.status === 'fulfilled') {
+        setModalities(new Set(extra.value.sensors.map(s => s.modality).filter((m): m is string => typeof m === 'string')))
+      }
+    })
+    return () => abort.abort()
+  }, [])
   useEffect(() => {
     const previous = opener ?? document.activeElement as HTMLElement | null
     let restoreFocus = true
@@ -28,7 +61,10 @@ function SensorPicker({ cards, anchor, opener, onOpen, onClose }: { cards: CardS
     document.addEventListener('pointerdown', outside)
     return () => { document.removeEventListener('pointerdown', outside); if (restoreFocus && previous?.isConnected) previous.focus() }
   }, [onClose, opener])
-  const matches = sensorCards.filter(item => `${item.id} ${item.name} ${item.detail}`.toLowerCase().includes(query.trim().toLowerCase()))
+  const availableCards = sensorCards.filter(item =>
+    cards.some(card => card.id === item.id) || isAvailableSensor(item.id, capabilities, modalities),
+  )
+  const matches = availableCards.filter(item => `${item.id} ${item.name} ${item.detail}`.toLowerCase().includes(query.trim().toLowerCase()))
   const position: CSSProperties = anchor ? {
     left: `max(12px, min(${anchor.left}px, calc(100vw - 348px)))`,
     ...(anchor.top > window.innerHeight / 2

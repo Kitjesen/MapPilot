@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { ArrowLeft, Ban, BoxSelect, BrushCleaning, Layers, MapPin, Navigation, Pencil, RefreshCw, Save, X } from 'lucide-react'
+import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react'
+import { ArrowLeft, Ban, BoxSelect, BrushCleaning, Compass, Layers, MapPin, Navigation, Pencil, PlusCircle, RefreshCw, Save, X } from 'lucide-react'
 import { useMapSettings } from '../hooks/useMapSettings.ts'
 import type { MapInfo, SessionEvent, ToastKind } from '../types'
 import * as api from '../services/api'
@@ -14,12 +14,13 @@ import { mapLibraryEntries, mapLibraryStatus } from '../services/mapSavePresenta
 import type { Locale } from '../i18n'
 import { isObservationMode } from '../services/observationMode.ts'
 import { parseInitialPose, type InitialPoseInput, type LocalizationInitialPose } from '../services/localizationInitialPose.ts'
-import { mapEditNameError } from '../services/mapEdit.ts'
 import styles from './MapView.module.css'
 
 interface MapViewProps {
   initialSelectedMap: string | null
   onUseMap: (name: string, initialPose?: LocalizationInitialPose) => void
+  onResumeMap?: (name: string, initialPose?: LocalizationInitialPose) => void
+  onExploreMap?: (name: string, initialPose?: LocalizationInitialPose) => void
   productSwitchAllowed: boolean
   productSwitchReason: string
   onReturnLive: () => void
@@ -29,11 +30,14 @@ interface MapViewProps {
   slamDiag: Record<string, unknown> | null
   showToast: (msg: string, kind?: ToastKind) => void
   locale: Locale
+  notificationBell?: ReactNode
 }
 // ── Main ───────────────────────────────────────────────────────
 export function MapView({
   initialSelectedMap,
   onUseMap,
+  onResumeMap,
+  onExploreMap,
   productSwitchAllowed,
   productSwitchReason,
   onReturnLive,
@@ -42,6 +46,7 @@ export function MapView({
   session,
   slamDiag,
   showToast,
+  notificationBell = null,
 }: MapViewProps) {
   const observe = isObservationMode()
   const mapSettings = useMapSettings()
@@ -70,12 +75,7 @@ export function MapView({
   // Modal state
   const [saveOpen,   setSaveOpen  ] = useState(false)
   const [autoProcess, setAutoProcess] = useState(true)
-  const [resolution, setResolution] = useState(0.1)
-  const [resolutionCopyOpen, setResolutionCopyOpen] = useState(false)
-  const [resolutionBuild, setResolutionBuild] = useState<{
-    source: string; name: string; options: Record<string, unknown>; state: 'copying' | 'building' | 'ready' | 'failed'; message: string
-  } | null>(null)
-  const [useMapFrom, setUseMapFrom] = useState<string | null>(null)
+  const [useMapTarget, setUseMapTarget] = useState<{ name: string; action: 'nav' | 'map' | 'explore' } | null>(null)
   const [useInitialPose, setUseInitialPose] = useState(false)
   const [initialPose, setInitialPose] = useState<InitialPoseInput>({ x: '0', y: '0', z: '0', yaw: '0' })
   useEffect(() => {
@@ -121,7 +121,13 @@ export function MapView({
       if (request !== listRequest.current) return null
       setMaps([])
       setSelectedMap(null)
-      setError(`无法获取地图列表: ${e instanceof Error ? e.message : String(e)}`)
+      const raw = e instanceof Error ? e.message : String(e)
+      const friendly = /Failed to fetch|Load failed|NetworkError/i.test(raw)
+        ? '服务暂未响应'
+        : /AbortError|TimeoutError|timed out/i.test(raw)
+          ? '请求超时'
+          : raw
+      setError(`无法获取地图列表：${friendly}`)
       return null
     } finally { if (request === listRequest.current) setLoading(false) }
   }, [])
@@ -190,7 +196,7 @@ export function MapView({
       if (outcome.state === 'source_saved') {
         updateProgress(outcome.result)
         setSaveStatus(archivedMapStatus(outcome.result))
-        showToast(`PCD 已保存 ${outcome.result.name}`, 'success')
+        showToast(`点云已保存 ${outcome.result.name}`, 'success')
         return
       }
       const r = outcome.result
@@ -227,35 +233,6 @@ export function MapView({
     if (await loadMaps()) setPreviewRefresh(value => value + 1)
   }
 
-  const rebuildResolution = async (target: { source: string; name: string; options: Record<string, unknown> }) => {
-    setResolutionBuild({ ...target, state: 'building', message: '正在从保存的原始点云与射线重建导航地图…' })
-    try {
-      const result = await api.buildMapOctomap(target.name, target.options)
-      setResolutionBuild({ ...target, state: 'ready', message: `已生成 ${Number(result.resolution ?? target.options.resolution) * 100} cm 导航地图；使用此地图导航后生效。原图 ${target.source} 已保留。` })
-      hasAutoSelected.current = true
-      setSelectedMap(target.name)
-      await refreshMapsAndPreview()
-    } catch (reason) {
-      setResolutionBuild({ ...target, state: 'failed', message: `${target.name} 的源数据已保存，导航重建失败：${reason instanceof Error ? reason.message : String(reason)}` })
-      await loadMaps()
-    }
-  }
-
-  const createResolutionCopy = async (name: string) => {
-    if (!selectedMap || !selectedInfo?.content_epoch) return
-    setResolutionCopyOpen(false)
-    const target = { source: selectedMap, name, options: { resolution } }
-    setResolutionBuild({ ...target, state: 'copying', message: '正在复制地图源数据与测量射线…' })
-    try {
-      const copied = await api.saveEditedMap({ name: selectedMap, contentEpoch: selectedInfo.content_epoch }, name, [])
-      await rebuildResolution({ ...target, options: { ...copied.build_options, resolution } })
-    } catch (reason) {
-      setResolutionBuild(null)
-      showToast(`副本 ${name} 未确认保存：${reason instanceof Error ? reason.message : String(reason)}`, 'error')
-      await loadMaps()
-    }
-  }
-
   const saves = useMapSaves({
     refreshKey: `${session?.product_session_id ?? ''}:${saveStatus?.state ?? ''}`,
     currentOperationId: saveStatus && 'operation' in saveStatus ? saveStatus.operation?.operation_id : undefined,
@@ -286,53 +263,56 @@ export function MapView({
       {!editing && <div className={styles.toolsBar} role="group" aria-label="地图工具">
         {!observe && <>
           <button type="button" aria-label="裁剪点云" data-tool="crop" disabled={!editAvailable}
-            title={managementAvailable ? '框选三维范围，删除选中或仅保留选区' : '地图编辑服务未连接'}
+            title={managementAvailable ? '框选裁剪点云' : '编辑服务未连接'}
             onClick={() => setEditTool('crop')}><BoxSelect size={16} /><span>裁剪</span></button>
-          <button type="button" aria-label="清洗点云" data-tool="clean" disabled={!editAvailable || !mapSettings}
-            title={managementAvailable ? '降采样、离群点过滤和小簇清理，预览后另存' : '地图编辑服务未连接'}
+          <button type="button" aria-label="清洗点云" data-tool="clean" disabled={!editAvailable}
+            title={managementAvailable ? '点云降采样与滤波' : '编辑服务未连接'}
             onClick={() => setEditTool('clean')}><BrushCleaning size={16} /><span>清洗</span></button>
           <span className={styles.toolDivider} aria-hidden="true" />
         </>}
         <button type="button" aria-label="设置禁行区" data-tool="no-go" disabled={observe || !editAvailable || selectedInfo?.is_active}
-          title={selectedInfo?.is_active ? '退出当前地图导航后修改区域' : '在地图上框选并命名禁行区或玻璃障碍'} onClick={() => setEditTool('region')}>
+          title={selectedInfo?.is_active ? '退出当前地图导航后修改' : '框选并管理禁行区'} onClick={() => setEditTool('region')}>
           <Ban size={16} /><span>禁区</span></button>
         <button type="button" disabled={observe || !editAvailable} aria-label="人工补面" data-tool="surface"
-          title="框选地面或墙面缺口，预览人工补面后另存并重建" onClick={() => setEditTool('surface')}>
+          title="框选并补充地面或墙面" onClick={() => setEditTool('surface')}>
           <Layers size={16} /><span>补面</span></button>
         <button type="button" disabled={observe || !editAvailable} aria-label="编辑巡检点" data-tool="point"
-          title="在地图设置巡检点、区域名称与到点动作" onClick={() => setEditTool('point')}>
+          title="设置巡检点位" onClick={() => setEditTool('point')}>
           <MapPin size={16} /><span>巡检点</span></button>
       </div>}
       <header className={styles.mapHeader}>
-        <button className={styles.backButton} onClick={onReturnLive}><ArrowLeft size={17} />{returnLabel}</button>
-        <div className={styles.headerActions}>
-          <button className={styles.quietButton} disabled={editing} onClick={() => void refreshMapsAndPreview()}
-            aria-label="刷新地图" title="重新读取地图"><RefreshCw size={16} /></button>
-          {!observe && !editing && session?.product === 'map' && <button className={styles.primaryButton}
-            onClick={handleSave} disabled={Boolean(saveBlockedReason) || saveStatus?.state === 'saving' || saveStatus?.state === 'pending'}
-            title={saveBlockedReason || '保存当前建图并查看整图'}>
-            <Save size={16} />{saveStatus?.state === 'saving' ? '保存中…' : '保存地图'}
-          </button>}
+        <div className={styles.mapToolGroup} role="group" aria-label="地图操作">
+          <button type="button" className={styles.groupButton} onClick={onReturnLive}>
+            <ArrowLeft size={16} aria-hidden="true" /><span>{returnLabel}</span>
+          </button>
+          <span className={styles.toolDivider} aria-hidden="true" />
+          <button type="button" className={styles.groupIconButton} disabled={editing} onClick={() => void refreshMapsAndPreview()}
+            aria-label="刷新地图" title="重新读取地图"><RefreshCw size={16} aria-hidden="true" /></button>
+          {!observe && !editing && (session?.product === 'map' || session?.runtime_mode === 'map' || ((session?.product === 'explore' || session?.runtime_mode === 'explore') && session?.explore_route === 'live')) && <>
+            <span className={styles.toolDivider} aria-hidden="true" />
+            <button type="button" className={styles.groupPrimaryButton}
+              onClick={handleSave} disabled={Boolean(saveBlockedReason) || saveStatus?.state === 'saving' || saveStatus?.state === 'pending'}
+              title={saveBlockedReason || '保存当前建图并查看整图'}>
+              <Save size={15} aria-hidden="true" /><span>{saveStatus?.state === 'saving' ? '保存中…' : '保存地图'}</span>
+            </button>
+          </>}
+          {notificationBell && <>
+            <span className={styles.toolDivider} aria-hidden="true" />
+            {notificationBell}
+          </>}
         </div>
       </header>
       {capacityNotice && <div className={styles.saveNotice} role="status">{capacityNotice}</div>}
-      {resolutionBuild && <div className={styles.saveNotice} role="status">
-        <span>{resolutionBuild.message}</span>
-        {resolutionBuild.state === 'failed' && <button className={styles.quietButton}
-          onClick={() => void rebuildResolution(resolutionBuild)}>重试导航重建</button>}
-        {(resolutionBuild.state === 'ready' || resolutionBuild.state === 'failed') && <button className={styles.iconButton}
-          aria-label="关闭导航地图重建提示" onClick={() => setResolutionBuild(null)}><X size={16} /></button>}
-      </div>}
-      <PromptModal open={resolutionCopyOpen} title="生成新分辨率导航地图"
-        message={`将 ${selectedMap ?? ''} 另存并重建为 ${resolution * 100} cm 导航地图。原地图和当前导航不受影响。`}
-        initialValue={`${(selectedMap ?? 'map').slice(0, 88)}-${Math.round(resolution * 100)}cm`}
-        validate={name => mapEditNameError(name, selectedMap ?? '')} confirmLabel="复制并重建"
-        onConfirm={name => void createResolutionCopy(name)} onCancel={() => setResolutionCopyOpen(false)} />
-      <ConfirmModal open={useMapFrom !== null} title="使用此地图导航"
+      <ConfirmModal open={useMapTarget !== null}
+        title={useMapTarget?.action === 'map' ? '基于此图续建图' : useMapTarget?.action === 'explore' ? '基于此图探索' : '使用此地图导航'}
         message={<>
-          <p>{session?.product === 'map'
-          ? '将结束本次建图并加载所选地图。请确认最新补扫已保存；随后在导航页选择目标并预览路线。'
-          : '将停止当前任务并加载所选地图，随后在导航页选择目标并预览路线。'}</p>
+          <p>{useMapTarget?.action === 'map'
+            ? '加载所选地图并继续建图，完成后可另存或覆盖。'
+            : useMapTarget?.action === 'explore'
+            ? '加载所选地图并继续自主探索未知区域。'
+            : session?.product === 'map'
+            ? '将结束本次建图并加载所选地图，随后在导航页选择目标并预览路线。'
+            : '将停止当前任务并加载所选地图，随后在导航页选择目标并预览路线。'}</p>
           <label className={styles.poseOption}>
             <input type="checkbox" checked={useInitialPose} onChange={event => setUseInitialPose(event.target.checked)} />
             指定初始位姿
@@ -348,13 +328,18 @@ export function MapView({
             </div>
           </> : <p>优先尝试此地图的上次定位；匹配失败后自动全局搜索。已知当前位置时可指定初值。</p>}
         </>}
-        confirmLabel="切换导航" onCancel={() => setUseMapFrom(null)}
+        confirmLabel={useMapTarget?.action === 'map' ? '开始续建图' : useMapTarget?.action === 'explore' ? '开始探索' : '切换导航'}
+        onCancel={() => setUseMapTarget(null)}
         onConfirm={() => {
           try {
             const pose = useInitialPose ? parseInitialPose(initialPose) : undefined
-            const name = useMapFrom
-            if (name) onUseMap(name, pose)
-            setUseMapFrom(null)
+            const target = useMapTarget
+            if (target) {
+              if (target.action === 'map') onResumeMap?.(target.name, pose)
+              else if (target.action === 'explore') onExploreMap?.(target.name, pose)
+              else onUseMap(target.name, pose)
+            }
+            setUseMapTarget(null)
           } catch (cause) { showToast(cause instanceof Error ? cause.message : String(cause), 'error') }
         }} />
       {saveStatus && !['archived', 'saved'].includes(saveStatus.state) && <div
@@ -364,7 +349,7 @@ export function MapView({
           {saveActive ? '已等待' : '耗时'} {formatMapSaveElapsed(saveTiming.elapsedMs + (saveActive ? Math.max(0, saveClock - saveTiming.observedAt) : 0))}
           {saveActive && <>
             <progress aria-label="地图保存阶段进度" max={1} value={saveProgress} />
-            <small>{saveStatus.state === 'pending' ? '状态待确认；显示最近进度' : '阶段进度，非剩余时间估计'}</small>
+            <small>{saveStatus.state === 'pending' ? '状态待确认' : '处理中'}</small>
           </>}
         </span>
         {saveStatus.summary && <span>{saveStatus.summary}</span>}
@@ -384,6 +369,40 @@ export function MapView({
               onOpenMap: name => { setEditTool(null); selectMap(name); void loadMaps() },
               onMapsChanged: () => void loadMaps(), onExitGuardChange: registerEditGuard,
             } : null}
+            inlineActions={!observe && !editing && selectedMap ? <>
+              {selectedInfo && mapIsActivationReady(selectedInfo) && !selectedNavigationMap && (
+                <button type="button" className={styles.directNavButton} disabled={!productSwitchAllowed}
+                  title={productSwitchReason || '直接加载并开始导航'} onClick={() => onUseMap(selectedMap)}>
+                  <Navigation size={15} />开始导航
+                </button>
+              )}
+              {selectedNavigationMap && (
+                <button type="button" className={styles.directNavButton} onClick={onReturnLive}>
+                  <Navigation size={15} />返回{returnLabel}
+                </button>
+              )}
+              {selectedInfo && mapIsActivationReady(selectedInfo) && !selectedNavigationMap && (
+                <button type="button" className={styles.inlineSubButton} disabled={!productSwitchAllowed}
+                  title={productSwitchReason || '指定初始位姿后导航'}
+                  onClick={() => { setUseInitialPose(true); setUseMapTarget({ name: selectedMap, action: 'nav' }) }}>
+                  指定位姿
+                </button>
+              )}
+              {selectedInfo?.has_pcd && onResumeMap && (
+                <button type="button" className={styles.inlineSubButton} disabled={!productSwitchAllowed}
+                  title={productSwitchReason || '基于此图续建图'}
+                  onClick={() => { setUseInitialPose(false); setUseMapTarget({ name: selectedMap, action: 'map' }) }}>
+                  <PlusCircle size={14} />续建图
+                </button>
+              )}
+              {selectedInfo && mapIsActivationReady(selectedInfo) && onExploreMap && (
+                <button type="button" className={styles.inlineSubButton} disabled={!productSwitchAllowed}
+                  title={productSwitchReason || '基于此图探索'}
+                  onClick={() => { setUseInitialPose(false); setUseMapTarget({ name: selectedMap, action: 'explore' }) }}>
+                  <Compass size={14} />探索
+                </button>
+              )}
+            </> : undefined}
             actions={<>
                 {selectedMap && <details className={styles.mapDetailsToggle} key={selectedMap} data-hover-menu>
                   <summary aria-label={`地图状态：${selectedIcon.label}`} title={selectedIcon.label} data-status={selectedIcon.kind}><MapStatusIcon kind={selectedIcon.kind} /></summary>
@@ -393,21 +412,7 @@ export function MapView({
                     {selectedNavigationMap && <p>{selectedStatus.detail}</p>}
                     {selectedInfo && <dl className={styles.snapshotArtifacts}>
                       <div><dt>保存点云</dt><dd>{selectedInfo.has_pcd ? '已保存' : '缺失'}</dd></div>
-                      <div><dt>规划地图</dt><dd data-missing={!selectedInfo.has_octomap}>{selectedInfo.has_octomap ? '已保存' : '缺失'}</dd></div>
                     </dl>}
-                    {!observe && !editing && selectedInfo?.has_pcd && selectedInfo.content_epoch && <>
-                      <label className={styles.resolutionOption}>全局导航地图分辨率
-                        <select aria-label="全局导航地图分辨率" value={resolution} onChange={event => setResolution(Number(event.target.value))}>
-                          <option value={0.05}>5 cm</option>
-                          <option value={0.06}>6 cm</option>
-                          <option value={0.1}>10 cm</option>
-                          <option value={0.2}>20 cm</option>
-                        </select>
-                      </label>
-                      <button className={styles.quietButton} disabled={resolutionBuild?.state === 'copying' || resolutionBuild?.state === 'building'}
-                        onClick={() => setResolutionCopyOpen(true)}>另存为此分辨率导航地图</button>
-                      <p>重建全局规划实际读取的地图，实时局部避障保持原有精度。原图保留，生成后需使用新地图导航。</p>
-                    </>}
                     {!!selectedInfo?.activation_blockers?.length && <details>
                       <summary>服务原因</summary>
                       {selectedInfo.activation_blockers.map(blocker => <p key={blocker}>{blocker}</p>)}
@@ -420,8 +425,20 @@ export function MapView({
                 </details>}
                 {!observe && !editing && selectedMap && selectedInfo && mapIsActivationReady(selectedInfo) && !selectedNavigationMap && (
                   <button className={styles.primaryButton} disabled={!productSwitchAllowed}
-                    title={productSwitchReason || '加载这张地图并切换导航'} onClick={() => setUseMapFrom(selectedMap)}>
-                    <Navigation size={16} />使用此地图导航
+                    title={productSwitchReason || '加载这张地图并切换导航'} onClick={() => onUseMap(selectedMap)}>
+                    <Navigation size={16} />开始导航
+                  </button>
+                )}
+                {!observe && !editing && selectedMap && selectedInfo?.has_pcd && onResumeMap && (
+                  <button className={styles.quietButton} disabled={!productSwitchAllowed}
+                    title={productSwitchReason || '基于此图继续建图补扫'} onClick={() => setUseMapTarget({ name: selectedMap, action: 'map' })}>
+                    <PlusCircle size={16} />续建图
+                  </button>
+                )}
+                {!observe && !editing && selectedMap && selectedInfo && mapIsActivationReady(selectedInfo) && onExploreMap && (
+                  <button className={styles.quietButton} disabled={!productSwitchAllowed}
+                    title={productSwitchReason || '加载此图并进入自主探索'} onClick={() => setUseMapTarget({ name: selectedMap, action: 'explore' })}>
+                    <Compass size={16} />基于此图探索
                   </button>
                 )}
                 {!observe && !editing && selectedNavigationMap && <button className={styles.primaryButton}
@@ -432,8 +449,9 @@ export function MapView({
 
       <PromptModal
         open={saveOpen}
+        nonBlocking
         title="保存地图"
-        message={`${capacityNotice ? `${capacityNotice} ` : ''}先保存建图点云存档，可下载 PCD。处理成功后，同名会替换原地图；要保留原图请使用新名称。`}
+        message={`${capacityNotice ? `${capacityNotice} ` : ''}保存当前建图存档；同名会覆盖原地图。`}
         placeholder="例如 building_2f"
         confirmLabel="保存"
         icon={<Save size={18} />}
@@ -443,7 +461,7 @@ export function MapView({
       >
         <label style={{ display: 'flex', gap: 8, marginTop: 14, alignItems: 'flex-start' }}>
           <input type="checkbox" checked={autoProcess} onChange={event => setAutoProcess(event.target.checked)} />
-          <span>保存点云后自动后台处理<br /><small>取消勾选后，点击地图库中的状态图标开始处理。</small></span>
+          <span>保存后自动处理地图</span>
         </label>
       </PromptModal>
 

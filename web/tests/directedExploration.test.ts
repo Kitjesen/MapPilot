@@ -7,8 +7,12 @@ import {
   setDirectedExplorationTarget,
 } from '../src/services/api.ts'
 
-const sceneSource = readFileSync(
-  new URL('../src/components/SceneView.tsx', import.meta.url),
+const goalPreviewSource = readFileSync(
+  new URL('../src/hooks/useGoalPreview.ts', import.meta.url),
+  'utf8',
+)
+const goalCardSource = readFileSync(
+  new URL('../src/components/scene/GoalConfirmCard.tsx', import.meta.url),
   'utf8',
 )
 const originalFetch = globalThis.fetch
@@ -59,14 +63,14 @@ test('directed exploration checks status and posts only its schema fields', asyn
 })
 
 test('the selected-point action is explicit and never reuses navigation dispatch', () => {
-  const handlerStart = sceneSource.indexOf('const handleDirectedExploration = useCallback')
-  const handlerEnd = sceneSource.indexOf('const handleSaveCurrentLocation', handlerStart)
-  const handlerSource = sceneSource.slice(handlerStart, handlerEnd)
+  const handlerStart = goalPreviewSource.indexOf('const handleDirectedExploration = useCallback')
+  const handlerEnd = goalPreviewSource.indexOf('const pendingGoalStatus', handlerStart)
+  const handlerSource = goalPreviewSource.slice(handlerStart, handlerEnd)
 
   assert.ok(handlerStart >= 0)
   assert.match(handlerSource, /api\.fetchExplorationStatus\(\)/)
   assert.match(handlerSource, /api\.setDirectedExplorationTarget/)
   assert.doesNotMatch(handlerSource, /api\.sendGoal|api\.constructGoalCandidate/)
-  assert.match(sceneSource, /onClick=\{handleDirectedExploration\}/)
-  assert.match(sceneSource, /引导探索至此 \(30 秒\)/)
+  assert.match(goalCardSource, /onClick=\{onDirectedExploration\}/)
+  assert.match(goalCardSource, /引导探索至此 \(30 秒\)/)
 })

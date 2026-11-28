@@ -84,10 +84,10 @@ test('no-go action opens the region editor directly', () => {
   assert.equal((gallery.props.editing as { tool: string }).tool, 'region')
 })
 
-test('cleaning stays unavailable without the global settings provider', () => {
+test('cleaning works inline without requiring the global settings provider', () => {
   const { render } = mapView('garage', false)
   const tree = render()
-  assert.equal(tree.find(e => e.props['aria-label'] === '清洗点云')!.props.disabled, true)
+  assert.equal(tree.find(e => e.props['aria-label'] === '清洗点云')!.props.disabled, false)
   assert.equal(tree.find(e => e.props['aria-label'] === '裁剪点云')!.props.disabled, false)
 })
 

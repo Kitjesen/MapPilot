@@ -1,0 +1,141 @@
+import { text, type Locale } from '../i18n.ts'
+import type { NavigationStatusResponse, SSEState } from '../types'
+import { mapLocalizationState } from './mapLabel.ts'
+import { operatorReasonMessage } from './navigationStatus.ts'
+
+export interface SystemAlert {
+  id: string
+  severity: 'danger' | 'warn'
+  label: string
+  dismissible: boolean
+  action?: 'reset_estop'
+}
+
+function numericField(data: Record<string, unknown> | undefined, key: string): number | null {
+  const value = data?.[key]
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  return null
+}
+
+/** Derive concise abnormal-only alerts from live authoritative telemetry. */
+export function deriveSystemAlerts(
+  sseState: SSEState,
+  liveNavigation: NavigationStatusResponse | null,
+  localNowS: number,
+  locale: Locale,
+): SystemAlert[] {
+  const alerts: SystemAlert[] = []
+
+  if (!sseState.connected && sseState.lastTruthAt !== null) {
+    alerts.push({
+      id: 'disconnected',
+      severity: 'danger',
+      label: text(locale, 'Connection lost', '连接中断'),
+      dismissible: false,
+    })
+  }
+
+  if (sseState.safetyState?.estop) {
+    alerts.push({
+      id: 'estop',
+      severity: 'danger',
+      label: text(locale, 'E-stop active', '急停生效中'),
+      dismissible: false,
+      action: 'reset_estop',
+    })
+  }
+
+  const battery = sseState.robotStatus?.battery
+  if (sseState.connected && typeof battery === 'number' && Number.isFinite(battery)) {
+    const pct = Math.round(battery)
+    if (pct <= 15) {
+      alerts.push({
+        id: 'battery-critical',
+        severity: 'danger',
+        label: text(locale, `Critical battery ${pct}%`, `电量不足 ${pct}%`),
+        dismissible: false,
+      })
+    } else if (pct <= 25) {
+      alerts.push({
+        id: 'battery-low',
+        severity: 'warn',
+        label: text(locale, `Low battery ${pct}%`, `电量偏低 ${pct}%`),
+        dismissible: true,
+      })
+    }
+  }
+
+  const product = sseState.session?.product
+  const isMapping = product === 'map'
+  if (sseState.connected && !isMapping) {
+    const locState = mapLocalizationState(sseState, localNowS)
+    const rawConf = sseState.stateSnapshot?.localization?.confidence
+    const confRatio = typeof rawConf === 'number' && Number.isFinite(rawConf)
+      ? (rawConf <= 1 ? rawConf : rawConf / 100)
+      : null
+    if (locState === 'lost') {
+      alerts.push({
+        id: 'loc-lost',
+        severity: 'danger',
+        label: text(locale, 'Localization lost', '定位丢失'),
+        dismissible: false,
+      })
+    } else if (locState === 'degraded') {
+      alerts.push({
+        id: 'loc-degraded',
+        severity: 'warn',
+        label: text(locale, 'Localization degraded', '定位质量下降'),
+        dismissible: true,
+      })
+    } else if (locState === 'stale') {
+      alerts.push({
+        id: 'loc-stale',
+        severity: 'warn',
+        label: text(locale, 'Localization stale', '定位更新超时'),
+        dismissible: true,
+      })
+    } else if (confRatio !== null && confRatio < 0.35) {
+      alerts.push({
+        id: 'loc-low-conf',
+        severity: 'warn',
+        label: text(locale, 'Weak localization', '定位偏弱'),
+        dismissible: true,
+      })
+    }
+  }
+
+  const lidarHz = numericField(sseState.slamDiag?.data, 'lidar_input_hz')
+  if (sseState.connected && (product === 'map' || product === 'nav' || product === 'explore') && lidarHz === 0) {
+    alerts.push({
+      id: 'lidar-lost',
+      severity: 'warn',
+      label: text(locale, 'No LiDAR input', '雷达无输入'),
+      dismissible: true,
+    })
+  }
+
+  if (sseState.connected && liveNavigation && !sseState.safetyState?.estop) {
+    const perm = liveNavigation.motion.permission
+    const reason = liveNavigation.motion.reason || liveNavigation.task.reason
+    if (perm === 'HELD') {
+      const nonAutonomyMode = product === 'map' || product === 'teleop' || product === 'teleop_avoid'
+      const expectedInNonAutonomy = nonAutonomyMode
+        && (reason === 'navigation_session_inactive' || reason === 'native_resume_required')
+      const nonFaultReason = reason === 'goal_reached'
+        || reason === 'reached'
+        || reason === 'stop_confirmed'
+        || reason === 'motion_clear'
+      if (!expectedInNonAutonomy && !nonFaultReason) {
+        const msg = reason ? operatorReasonMessage(reason, locale) : text(locale, 'Motion held', '避障或控制暂停')
+        alerts.push({
+          id: `motion-held:${reason || 'held'}`,
+          severity: 'warn',
+          label: msg,
+          dismissible: true,
+        })
+      }
+    }
+  }
+
+  return alerts.slice(0, 3)
+}

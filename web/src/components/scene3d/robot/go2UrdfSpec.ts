@@ -105,3 +105,25 @@ export const GO2_URDF = {
     {"name":"livox_imu_joint","type":"fixed","parent":"livox_frame","child":"livox_imu","origin":{"xyz":[0.011,0.02329,-0.04412],"rpy":[0.0,0.0,0.0]},"axis":[1.0,0.0,0.0]},
   ],
 } as const
+
+// Pre-converted quantized binary glTF 2.0 assets under /assets/robots/go2/glb/.
+export const GO2_GLB_MESH_MAP: Readonly<Record<string, string>> = {
+  'dae/base.dae': 'glb/base.glb',
+  'dae/hip.dae': 'glb/hip.glb',
+  'dae/thigh.dae': 'glb/thigh.glb',
+  'dae/thigh_mirror.dae': 'glb/thigh_mirror.glb',
+  'dae/calf.dae': 'glb/calf.glb',
+  'dae/calf_mirror.dae': 'glb/calf_mirror.glb',
+  'dae/foot.dae': 'glb/foot.glb',
+  'meshes/mid360_flatpack/base.dae': 'glb/mid360_flatpack_base.glb',
+  'meshes/mid360_flatpack/left_side.dae': 'glb/mid360_flatpack_left_side.glb',
+  'meshes/mid360_flatpack/right_side.dae': 'glb/mid360_flatpack_right_side.glb',
+  'meshes/mid360_flatpack/lid.dae': 'glb/mid360_flatpack_lid.glb',
+  'meshes/mid360_flatpack/left_foot.dae': 'glb/mid360_flatpack_left_foot.glb',
+  'meshes/mid360_flatpack/right_foot.dae': 'glb/mid360_flatpack_right_foot.glb',
+  'meshes/mid360_ground_mount/mid360_official.dae': 'glb/mid360_official.glb',
+}
+
+export function resolveGo2GlbPath(urdfMeshPath: string): string {
+  return GO2_GLB_MESH_MAP[urdfMeshPath] ?? urdfMeshPath
+}

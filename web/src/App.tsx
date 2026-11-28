@@ -1,11 +1,14 @@
 import { isObservationMode } from './services/observationMode.ts'
 import { initialMapEntry } from './services/mapEntry.ts'
-import { lazy, Suspense, useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { useSSE } from './hooks/useSSE'
 import { useToast } from './hooks/useToast'
-import { useProductControl } from './hooks/useProductControl'
+import { useModeControl } from './hooks/useModeControl'
+import type { RuntimeMode } from './services/modeControl.ts'
+import { deriveModeCapabilities } from './services/modeCapabilities.ts'
 import { Topbar } from './components/Topbar'
+import { SystemAlertStrip } from './components/SystemAlertStrip'
 import { useMenuDismiss } from './components/menuEvents.ts'
 import { MapSettingsProvider } from './components/MapSettings.tsx'
 const MapView = lazy(() => import('./components/MapView').then(m => ({ default: m.MapView })))
@@ -14,15 +17,22 @@ import { CurrentTaskCard } from './components/CurrentTaskCard'
 import { InstructionTaskBar } from './components/InstructionTaskBar'
 import { AgentConversation } from './components/AgentConversation'
 import { SensorMonitorProvider } from './components/SensorMonitor'
-import { SharedConversation } from './components/SharedConversation'
+const SharedConversation = lazy(() => import('./components/SharedConversation').then(m => ({ default: m.SharedConversation })))
 import { useInstructionTask } from './hooks/useInstructionTask'
 import { useAgentConversation } from './hooks/useAgentConversation'
 import { instructionTaskCanDismiss } from './services/instructionTask'
+import { extractAgentGoalPreview } from './services/agentTargetPreview.ts'
+import { extractAgentRecipe, type AgentRecipe } from './services/agentRecipe.ts'
+import { AgentRecipeOverlay } from './components/AgentRecipeOverlay'
+import { freshScenePose, projectScenePose } from './services/sceneTelemetry.ts'
 import { useTheme } from './components/useTheme'
 import { readStoredLocale, text, writeStoredLocale, type Locale } from './i18n'
 import { readCurrentBotId, setCurrentBotId } from './services/botProfile.ts'
 
 import { ToastContainer } from './components/Toast'
+import { NotificationBell } from './components/NotificationBell'
+import type { SystemAlert } from './services/systemAlerts.ts'
+const SlideReleaseModal = lazy(() => import('./components/SlideReleaseModal').then(m => ({ default: m.SlideReleaseModal })))
 import * as api from './services/api'
 import { currentNavigationTaskStore } from './services/currentNavigationTask'
 import { liveNavigationStatus } from './services/navigationStatus'
@@ -31,32 +41,32 @@ import {
   MotionGateReason,
   evaluateMotionAction,
 } from './services/motionTruth'
-import type { Tab } from './types'
+import type { FollowTaskRef, Tab } from './types'
 import './App.css'
-import { AIAnswerShowcase } from './components/AIAnswer'
+const AIAnswerShowcase = lazy(() => import('./components/AIAnswer').then(m => ({ default: m.AIAnswerShowcase })))
 
 const MOTION_TRUTH_MAX_AGE_MS = 7_000
 
 function motionBlockedMessage(reason: string, locale: Locale): string {
   switch (reason) {
     case MotionGateReason.DISCONNECTED:
-      return text(locale, 'Realtime connection is offline', '实时连接已断开')
+      return text(locale, 'Connection offline', '实时连接已断开')
     case MotionGateReason.INITIAL_SNAPSHOT_MISSING:
-      return text(locale, 'Waiting for authoritative robot state', '正在等待机器人权威状态')
+      return text(locale, 'Waiting for robot state', '等待机器人状态')
     case MotionGateReason.REFRESH_ERROR:
-      return text(locale, 'Authoritative state refresh failed', '机器人权威状态刷新失败')
+      return text(locale, 'State refresh failed', '机器人状态刷新失败')
     case MotionGateReason.STALE_TIMESTAMP:
-      return text(locale, 'Robot state is stale', '机器人状态已过期')
+      return text(locale, 'Robot state stale', '机器人状态已过期')
     case MotionGateReason.INVALID_TIMESTAMP:
-      return text(locale, 'Robot state timestamp is invalid', '状态时间异常，等待更新')
+      return text(locale, 'Invalid state time', '状态时间异常')
     case MotionGateReason.SNAPSHOT_NOT_AUTHORITATIVE:
-      return text(locale, 'Waiting for confirmed robot state', '等待机器人状态确认')
+      return text(locale, 'Waiting for state sync', '等待状态确认')
     case MotionGateReason.EMERGENCY_STOP_NOT_ACTIVE:
-      return text(locale, 'Emergency stop is not active', '当前没有激活的急停锁')
+      return text(locale, 'Emergency stop inactive', '当前未急停')
     case MotionGateReason.EMERGENCY_STOP_ACTIVE:
-      return text(locale, 'Emergency stop is active', '急停锁仍处于激活状态')
+      return text(locale, 'Emergency stop active', '急停已激活')
     default:
-      return text(locale, 'Motion is not ready', '运动尚未就绪')
+      return text(locale, 'Motion not ready', '运动尚未就绪')
   }
 }
 
@@ -65,9 +75,23 @@ function Dashboard() {
   useMenuDismiss(appRef)
   const [mapEntry] = useState(() => initialMapEntry(window.location.search))
   const [taskPanelTarget, setTaskPanelTarget] = useState<HTMLDivElement | null>(null)
+  const [missionPanelTarget, setMissionPanelTarget] = useState<HTMLDivElement | null>(null)
   const [globalTaskPanelTarget, setGlobalTaskPanelTarget] = useState<HTMLDivElement | null>(null)
   const [elevationSubscription, setElevationSubscription] = useState(false)
-  const { toasts, show: showToast, dismiss } = useToast()
+  const {
+    toasts,
+    show: showToast,
+    dismiss,
+    pauseAll: pauseToasts,
+    resumeAll: resumeToasts,
+    notifications,
+    unreadCount,
+    recordAlert,
+    markAllRead,
+    markRead,
+    removeNotification,
+    clearNotifications,
+  } = useToast()
   const { theme, resolvedTheme, setTheme } = useTheme()
   const [locale, setLocale] = useState<Locale>(() => readStoredLocale())
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -75,6 +99,7 @@ function Dashboard() {
   const [mapReturnTab, setMapReturnTab] = useState<'scene' | 'mapping'>('scene')
   const sceneWorkspace = activeTab === 'scene' || activeTab === 'mapping'
   const currentTaskPanelTarget = sceneWorkspace ? taskPanelTarget : globalTaskPanelTarget
+  const currentMissionPanelTarget = sceneWorkspace ? missionPanelTarget : globalTaskPanelTarget
   const [selectedSavedMap, setSelectedSavedMap] = useState<string | null>(mapEntry.map)
   const mapEditorExitGuard = useRef<((proceed: () => void) => void) | null>(null)
   const handleMapEditorExitGuardChange = useCallback((guard: ((proceed: () => void) => void) | null) => {
@@ -84,18 +109,18 @@ function Dashboard() {
     if (mapEditorExitGuard.current) mapEditorExitGuard.current(proceed)
     else proceed()
   }, [])
-  const handleProductChanged = useCallback((product: 'map' | 'nav' | 'inspection', restoring: boolean) => {
+  const handleModeChanged = useCallback((mode: RuntimeMode, restoring: boolean) => {
     setActiveTab(current => {
       if (restoring && current !== 'scene') return current
-      return product === 'map' ? 'mapping' : 'scene'
+      return mode === 'map' ? 'mapping' : 'scene'
     })
   }, [])
-  const productControl = useProductControl(handleProductChanged)
-  const standby = productControl.available && productControl.current?.status === 'stopped' && !productControl.busy
   const sseState = useSSE(
     elevationSubscription ? '/api/v1/events?include_elevation=1' : '/api/v1/events',
-    !standby,
+    true,
   )
+  const modeControl = useModeControl(sseState.mode, handleModeChanged)
+  const standby = false
   const liveNavigation = liveNavigationStatus(sseState, nowMs / 1000)
   const activeTaskId = liveNavigation?.task.task_id
   const handleOpenSavedMap = useCallback((name: string | null) => {
@@ -115,6 +140,7 @@ function Dashboard() {
     else leaveMapEditor(proceed)
   }, [activeTab, leaveMapEditor])
   const [estopResetIssuedAt, setEstopResetIssuedAt] = useState<number | null>(null)
+  const [estopReleaseDialogOpen, setEstopReleaseDialogOpen] = useState(false)
   const estop = sseState.safetyState?.estop ?? false
   const motionTruth = {
     connected: sseState.connected,
@@ -122,10 +148,10 @@ function Dashboard() {
     snapshot: sseState.lastTruthAt === null
       ? null
       : {
-          authoritative: sseState.authoritativeStateSeen,
-          timestampMs: sseState.lastTruthAt,
-          emergencyStopActive: estop,
-        },
+        authoritative: sseState.authoritativeStateSeen,
+        timestampMs: sseState.lastTruthAt,
+        emergencyStopActive: estop,
+      },
   }
   // Both values are browser receipt times; a new receipt may precede the next
   // UI timer tick. Use the latest observed local clock, not the older tick.
@@ -153,11 +179,200 @@ function Dashboard() {
     motionStartBlockedReason,
   })
   const [activeBotId, setActiveBotId] = useState(readCurrentBotId)
-  const agentConversation = useAgentConversation(instructionTask.adopt, !standby, sseState.agentMessage, activeBotId)
+  const agentConversation = useAgentConversation(
+    instructionTask.adopt,
+    !standby,
+    sseState.agentMessage,
+    activeBotId,
+    sseState.subscribeAgentEvents,
+    sseState.connected,
+  )
   const handleBotChange = useCallback((botId: string) => {
     try { setActiveBotId(setCurrentBotId(botId).id) }
     catch { /* The roster can change in another tab; keep the current Bot. */ }
   }, [])
+  const [sceneFocusRequest, setSceneFocusRequest] = useState<{ x: number; y: number; z: number; nonce: number } | null>(null)
+  const handleFocusScenePoint = useCallback((x: number, y: number, z: number) => {
+    setActiveTab('scene')
+    setSceneFocusRequest({ x, y, z, nonce: Date.now() })
+  }, [])
+  const agentGoalPreview = useMemo(
+    () => extractAgentGoalPreview(agentConversation.snapshot),
+    [agentConversation.snapshot],
+  )
+  const [dismissedRecipeTurnId, setDismissedRecipeTurnId] = useState<string | null>(null)
+  const agentRecipe = useMemo(
+    () => extractAgentRecipe(agentConversation.snapshot, locale),
+    [agentConversation.snapshot, locale],
+  )
+  const visibleAgentRecipe = useMemo(() => {
+    if (!agentRecipe) return null
+    const isActive = agentRecipe.state === 'running' || agentRecipe.state === 'awaiting'
+    if (!isActive && dismissedRecipeTurnId === agentRecipe.turnId) return null
+    return agentRecipe
+  }, [agentRecipe, dismissedRecipeTurnId])
+  const effectiveAgentGoal = useMemo(() => {
+    if (agentGoalPreview) return agentGoalPreview
+    const latestSpatial = visibleAgentRecipe?.spatialPoints.at(-1)
+    if (!latestSpatial) return null
+    return {
+      key: `recipe:${visibleAgentRecipe!.turnId}:${latestSpatial.stepIndex}`,
+      x: latestSpatial.x,
+      y: latestSpatial.y,
+      z: latestSpatial.z,
+      yaw: latestSpatial.yaw,
+      label: latestSpatial.title,
+      pendingApproval: latestSpatial.state === 'awaiting',
+    }
+  }, [agentGoalPreview, visibleAgentRecipe])
+  const handleExecuteRecipePlan = useCallback((recipe: AgentRecipe) => {
+    if (!recipe.planMessageId) return
+    setDismissedRecipeTurnId(null)
+    void agentConversation.answerQuestion(
+      recipe.planMessageId,
+      text(
+        locale,
+        'Execute this plan step by step and wait for my confirmation before motion.',
+        '按上述方案逐步执行，关键动作执行前请等待确认。',
+      ),
+    )
+  }, [agentConversation, locale])
+  const robotPose = useMemo(() => {
+    const odom = sseState.odometry
+    const loc = sseState.stateSnapshot?.localization
+    if (!sseState.connected || !freshScenePose(odom?.ts, nowMs / 1000, sseState.session?.env, loc)) return null
+    const mapOdom = projectScenePose(odom)
+    if (!mapOdom) return null
+    return {
+      x: mapOdom.x,
+      y: mapOdom.y,
+      z: mapOdom.z ?? 0,
+      yawDeg: (mapOdom.yaw * 180) / Math.PI,
+      mapName: sseState.session?.active_map ?? null,
+    }
+  }, [sseState.connected, sseState.odometry, sseState.stateSnapshot?.localization, sseState.session?.env, sseState.session?.active_map, nowMs])
+  const [quickFollowTask, setQuickFollowTask] = useState<FollowTaskRef | null>(null)
+  const [quickFollowBusy, setQuickFollowBusy] = useState(false)
+  const visualServo = sseState.visualServoStatus
+  const activeFollowRef = useMemo<FollowTaskRef | null>(() => {
+    if (
+      visualServo?.mode === 'follow'
+      && visualServo.follow_task_id
+      && visualServo.product_session_id
+      && visualServo.task_terminal !== true
+    ) {
+      return {
+        follow_task_id: visualServo.follow_task_id,
+        product_session_id: visualServo.product_session_id,
+      }
+    }
+    return quickFollowTask
+  }, [
+    quickFollowTask,
+    visualServo?.follow_task_id,
+    visualServo?.mode,
+    visualServo?.product_session_id,
+    visualServo?.task_terminal,
+  ])
+
+  useEffect(() => {
+    if (!quickFollowTask || !visualServo) return
+    const sameTask = visualServo.follow_task_id === quickFollowTask.follow_task_id
+    if (sameTask && visualServo.task_terminal === true) {
+      setQuickFollowTask(null)
+    } else if (visualServo.mode === 'idle' && (!visualServo.follow_task_id || sameTask)) {
+      setQuickFollowTask(null)
+    }
+  }, [quickFollowTask, visualServo])
+
+  const handleQuickFollow = useCallback(async () => {
+    if (quickFollowBusy) return
+    if (activeFollowRef) {
+      setQuickFollowBusy(true)
+      try {
+        const res = await api.cancelFollowTask(activeFollowRef, 'web_operator_cancel')
+        if (res.ok) {
+          setQuickFollowTask(null)
+          showToast(text(locale, 'Follow stopped', '已停止跟人'), 'info')
+        } else {
+          showToast(api.formatCommandAck(res, text(locale, 'Stop follow failed', '停止跟人失败')), 'error')
+        }
+      } catch (error: unknown) {
+        showToast(api.formatCommandError(error, text(locale, 'Stop follow failed', '停止跟人失败')), 'error')
+      } finally {
+        setQuickFollowBusy(false)
+      }
+      return
+    }
+    if (!motionStartGate.allowed) {
+      showToast(motionStartBlockedReason, 'error')
+      return
+    }
+    setQuickFollowBusy(true)
+    try {
+      const res = await api.sendVisualServo('follow', 'person', null, null, true)
+      if (
+        res.ok
+        && 'follow_task_id' in res
+        && typeof res.follow_task_id === 'string'
+        && typeof res.product_session_id === 'string'
+      ) {
+        setQuickFollowTask({
+          follow_task_id: res.follow_task_id,
+          product_session_id: res.product_session_id,
+        })
+        agentConversation.setOpen(true)
+        showToast(text(locale, 'Select a person in chat', '请在对话中选人'), 'info')
+      } else {
+        showToast(api.formatCommandAck(res, text(locale, 'Follow unavailable', '无法开启跟人')), 'error')
+      }
+    } catch (error: unknown) {
+      showToast(api.formatCommandError(error, text(locale, 'Follow unavailable', '无法开启跟人')), 'error')
+    } finally {
+      setQuickFollowBusy(false)
+    }
+  }, [
+    activeFollowRef,
+    agentConversation,
+    locale,
+    motionStartBlockedReason,
+    motionStartGate.allowed,
+    quickFollowBusy,
+    showToast,
+  ])
+
+  const modeCapabilities = useMemo(() => deriveModeCapabilities({
+    mode: modeControl.mode,
+    activeMap: modeControl.activeMap ?? sseState.session?.active_map ?? null,
+    exploreRoute: modeControl.exploreRoute ?? sseState.session?.explore_route ?? null,
+    savedMapRelocalizeSupported: sseState.session?.saved_map_relocalization_supported ?? sseState.session?.relocalization_supported,
+    hasVisualServo: visualServo !== null,
+    followActive: Boolean(activeFollowRef),
+  }), [
+    activeFollowRef,
+    modeControl.activeMap,
+    modeControl.exploreRoute,
+    modeControl.mode,
+    sseState.session?.active_map,
+    sseState.session?.explore_route,
+    sseState.session?.relocalization_supported,
+    sseState.session?.saved_map_relocalization_supported,
+    visualServo,
+  ])
+
+  const triggerRuntimeMode = useCallback((mode: RuntimeMode) => {
+    if (mode === 'nav') {
+      const mapCandidate = modeControl.activeMap || sseState.session?.saved_active_map || null
+      if (mapCandidate) {
+        void modeControl.switchMode('nav', { mapName: mapCandidate })
+      } else {
+        showToast(text(locale, 'Select a map first', '请先选择地图'), 'info')
+        handleOpenSavedMap(null)
+      }
+      return
+    }
+    void modeControl.switchMode(mode)
+  }, [modeControl, sseState.session?.saved_active_map, handleOpenSavedMap, locale, showToast])
   const nativeTaskIdentity = useSyncExternalStore(
     currentNavigationTaskStore.subscribe,
     currentNavigationTaskStore.getSnapshot,
@@ -194,18 +409,12 @@ function Dashboard() {
     }
   }, [locale, showToast])
 
-  const handleResetEstop = useCallback(async () => {
+  const executeResetEstop = useCallback(async () => {
+    setEstopReleaseDialogOpen(false)
     if (!estopResetGate.allowed) {
       showToast(estopResetBlockedReason, 'error')
       return
     }
-    const confirmed = window.confirm(text(
-      locale,
-      'Release the software emergency-stop latch? The robot remains stopped and the old task will not resume automatically.',
-      '解除软件急停锁？机器人仍会保持停止，旧任务不会自动恢复。',
-    ))
-    if (!confirmed) return
-
     setEstopResetIssuedAt(Date.now())
     try {
       const response = await api.resetEstop()
@@ -215,7 +424,7 @@ function Dashboard() {
         return
       }
       showToast(
-        text(locale, 'Reset accepted; waiting for fresh safety confirmation', '解除请求已受理，等待新的安全状态确认'),
+        text(locale, 'Reset submitted', '解除请求已提交'),
         'info',
       )
     } catch (error: unknown) {
@@ -226,6 +435,14 @@ function Dashboard() {
       )
     }
   }, [estopResetBlockedReason, estopResetGate.allowed, locale, showToast])
+
+  const handleResetEstop = useCallback(() => {
+    if (!estopResetGate.allowed) {
+      showToast(estopResetBlockedReason, 'error')
+      return
+    }
+    setEstopReleaseDialogOpen(true)
+  }, [estopResetBlockedReason, estopResetGate.allowed, showToast])
 
   const handleLocaleChange = useCallback((nextLocale: Locale) => {
     setLocale(nextLocale)
@@ -248,120 +465,289 @@ function Dashboard() {
     const confirmationTimer = window.setTimeout(() => {
       setEstopResetIssuedAt(null)
       showToast(
-        text(locale, 'Emergency-stop release confirmed; robot remains stopped', '急停锁已确认解除；机器人仍保持停止'),
+        text(locale, 'Emergency stop released', '急停已解除，机器人保持停止'),
         'success',
       )
     }, 0)
     return () => window.clearTimeout(confirmationTimer)
   }, [estop, estopResetIssuedAt, locale, motionStartGate.allowed, showToast])
 
+  useEffect(() => {
+    if (isObservationMode()) return
+    const modes: readonly RuntimeMode[] = ['teleop', 'teleop_avoid', 'map', 'nav', 'explore']
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return
+      if (event.code === 'Space') {
+        if (target && ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return
+        // Yield Space to active teleop soft-hold so driving does not latch a hard stop.
+        if (document.querySelector('[aria-label="遥控模式"] [data-connected="true"]')) return
+        event.preventDefault()
+        void handleStop()
+        return
+      }
+      const digit = Number(event.key)
+      if (digit >= 1 && digit <= 5 && modeControl.allowed) {
+        if (target && ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return
+        event.preventDefault()
+        triggerRuntimeMode(modes[digit - 1])
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [handleStop, modeControl.allowed, triggerRuntimeMode])
+
+  const handleAlertsActivated = useCallback((alerts: SystemAlert[]) => {
+    for (const alert of alerts) {
+      recordAlert(alert.label, alert.severity === 'danger' ? 'error' : 'warn')
+    }
+  }, [recordAlert])
+
+  const renderNotificationBell = (variant: 'inline' | 'standalone') => (
+    <NotificationBell
+      notifications={notifications}
+      unreadCount={unreadCount}
+      locale={locale}
+      nowMs={nowMs}
+      variant={variant}
+      onMarkAllRead={markAllRead}
+      onMarkRead={markRead}
+      onRemove={removeNotification}
+      onClearAll={clearNotifications}
+    />
+  )
+
   return (
     <SensorMonitorProvider sseState={sseState} localNowS={nowMs / 1000} locale={locale} onAnalyze={(id, start, end) => {
-      const prompt = `请读取 IMU 记录 ${id} 中 ${start.toFixed(3)} 到 ${end.toFixed(3)} 秒的观测，并用 Python 分析角速度和加速度。说明缺失数据与时间间断。`
+      const prompt = `请读取惯导记录 ${id} 中 ${start.toFixed(3)} 到 ${end.toFixed(3)} 秒的观测并分析角速度和加速度。`
       agentConversation.setDraft(agentConversation.draft.trim() ? `${agentConversation.draft}\n\n${prompt}` : prompt)
       agentConversation.setOpen(true)
     }}>
-    <div ref={appRef} className="app">
-      <Topbar
-        sseState={sseState}
-        standby={standby}
-        localNowS={nowMs / 1000}
-        activeTab={activeTab === 'map' ? mapReturnTab : activeTab}
-        onTabChange={handleTabChange}
-        theme={theme}
-        resolvedTheme={resolvedTheme}
-        onThemeChange={setTheme}
-        locale={locale}
-        onLocaleChange={handleLocaleChange}
-        onStop={handleStop}
-        showToast={showToast}
-      />
-
-      <main className="main-content" data-scene={sceneWorkspace} key={activeTab}>
-        {(productControl.message || standby) && <div className="product-transition" role="status">
-          <span>{productControl.message ? productControl.message : text(locale, 'Standby. Ready to start mapping.', '机器人待机中，可以开始建图。')}</span>
-          {standby && <button disabled={!productControl.allowed} onClick={() => void productControl.switchProduct('map')}>{text(locale, 'Start mapping', '开始建图')}</button>}
-          {!standby && !productControl.busy && <button onClick={productControl.dismiss} aria-label="关闭模式切换提示">关闭</button>}
-        </div>}
-        {!standby && <Suspense fallback={<div className="view-loading" role="status">{text(locale, 'Loading view…', '正在打开视图…')}</div>}>
-        {sceneWorkspace && (
-          <>
-          <SceneView
-            workspace={activeTab === 'mapping' ? 'mapping' : 'navigation'}
-            instructionStatus={instructionTask.task?.status ?? null}
-            onResetEstop={handleResetEstop}
-            resetEstopReason={estopResetBusy ? text(locale, 'Waiting for confirmation', '等待解除确认') : estopResetBlockedReason}
-            onTaskPanelMount={setTaskPanelTarget}
-            sseState={sseState}
-            showToast={showToast}
-            locale={locale}
-            instructionActive={instructionActive}
-            motionStartAllowed={motionStartGate.allowed && !instructionActive}
-            motionStartBlockedReason={instructionActive
-              ? text(locale, 'End the current instruction before starting a map goal', '请先结束当前指令任务，再开始地图导航')
-              : motionStartBlockedReason}
-            onElevationSubscriptionChange={setElevationSubscription}
-            onOpenSavedMap={handleOpenSavedMap}
-            onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
-            onStartMapping={() => void productControl.switchProduct('map')}
-            productSwitchAllowed={productControl.allowed}
-            productSwitchReason={productControl.reason}
-          />
-          </>
-        )}
-        {activeTab === 'map' && (
-          <MapView
-            initialSelectedMap={selectedSavedMap}
-            onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
-            onUseMap={(name, pose) => void productControl.switchProduct('nav', name, pose)}
-            productSwitchAllowed={productControl.allowed}
-            productSwitchReason={productControl.reason}
-            onReturnLive={() => handleTabChange(mapReturnTab)}
-            returnLabel={mapReturnTab === 'mapping' ? text(locale, 'Mapping', '建图') : text(locale, 'Navigation', '导航')}
-            session={sseState.session}
-            slamDiag={sseState.slamDiag?.data ?? null}
-            showToast={showToast}
-            locale={locale}
-          />
-        )}
-        </Suspense>}
-      </main>
-
-      <div data-chat-slot="global" className="global-task-slot" ref={setGlobalTaskPanelTarget} />
-      {!standby && !isObservationMode() && currentTaskPanelTarget && createPortal(
-        <>
-        <InstructionTaskBar
-          controller={instructionTask}
-          showComposer={false}
+      <div ref={appRef} className="app">
+        <Topbar
+          sseState={sseState}
+          standby={standby}
+          localNowS={nowMs / 1000}
+          activeTab={activeTab === 'map' ? mapReturnTab : activeTab}
+          onTabChange={handleTabChange}
+          theme={theme}
+          resolvedTheme={resolvedTheme}
+          onThemeChange={setTheme}
           locale={locale}
-          motionStartAllowed={motionStartGate.allowed}
-          motionStartBlockedReason={sseState.connected ? motionStartBlockedReason : ''}
-          hasNativeTask={Boolean(nativeTaskIdentity) && !instructionOwnsNativeTask}
+          onLocaleChange={handleLocaleChange}
+          onStop={handleStop}
+          showToast={showToast}
+          agentOptions={agentConversation.options}
+          onAgentOptionsChanged={() => { void agentConversation.reconnect() }}
         />
-        <AgentConversation locale={locale} controller={agentConversation} onBotChange={handleBotChange} />
-        </>,
-        currentTaskPanelTarget,
-      )}
-      {!standby && !isObservationMode() && !instructionOwnsNativeTask && <CurrentTaskCard
-        container={currentTaskPanelTarget}
-        locale={locale}
-        showToast={showToast}
-        resumeAllowed={motionResumeGate.allowed}
-        resumeBlockedReason={motionResumeBlockedReason}
-      />
-      }
-      <ToastContainer toasts={toasts} dismiss={dismiss} />
-    </div>
+
+        <main className="main-content" data-scene={sceneWorkspace} key={sceneWorkspace ? 'scene-workspace' : activeTab}>
+          {!isObservationMode() && sceneWorkspace && (
+            <div className="mode-switcher-bar" role="toolbar" aria-label={text(locale, 'Runtime mode', '运行模式')}>
+              {([
+                { id: 'teleop', zh: '纯遥控', en: 'Teleop', key: '1' },
+                { id: 'teleop_avoid', zh: '避障遥控', en: 'Avoid', key: '2' },
+                { id: 'map', zh: '建图', en: 'Map', key: '3' },
+                { id: 'nav', zh: '导航', en: 'Nav', key: '4' },
+                { id: 'explore', zh: '探索', en: 'Explore', key: '5' },
+              ] as const).map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={modeControl.mode === item.id ? 'mode-pill mode-pill-active' : 'mode-pill'}
+                  aria-pressed={modeControl.mode === item.id}
+                  disabled={!modeControl.allowed}
+                  title={modeControl.reason || text(locale, `Switch to ${item.en} (${item.key})`, `切换到${item.zh} (${item.key})`)}
+                  onClick={() => triggerRuntimeMode(item.id)}
+                >
+                  {text(locale, item.en, item.zh)}
+                </button>
+              ))}
+              {modeControl.mode === 'map' && (
+                <button
+                  type="button"
+                  className={modeControl.teleopAvoid ? 'mode-pill mode-pill-avoid-on' : 'mode-pill'}
+                  aria-pressed={modeControl.teleopAvoid}
+                  disabled={!modeControl.allowed}
+                  title={text(locale, 'Toggle obstacle avoidance while mapping', '切换建图避障遥控')}
+                  onClick={() => void modeControl.toggleMapTeleopAvoid()}
+                >
+                  {text(
+                    locale,
+                    modeControl.teleopAvoid ? 'Avoid: ON' : 'Avoid: OFF',
+                    modeControl.teleopAvoid ? '避障: 开' : '避障: 关',
+                  )}
+                </button>
+              )}
+              {modeCapabilities.canStopTask && (
+                <button
+                  type="button"
+                  className="mode-pill mode-pill-stop"
+                  disabled={!modeControl.allowed}
+                  title={modeControl.reason || text(locale, 'Stop active task and return to obstacle-avoiding standby', '停止当前任务并返回避障待机')}
+                  onClick={() => void modeControl.stopToStandby()}
+                >
+                  {text(locale, 'Stop Task', '停止任务')}
+                </button>
+              )}
+            </div>
+          )}
+          {modeControl.message && <div className="product-transition" data-busy={modeControl.busy || undefined} role="status">
+            {modeControl.busy && <span className="product-transition-dot" aria-hidden="true" />}
+            <span>{modeControl.message}</span>
+            {!modeControl.busy && <button onClick={modeControl.dismiss} aria-label="关闭模式切换提示">关闭</button>}
+          </div>}
+          {sceneWorkspace && (
+            <SystemAlertStrip
+              sseState={sseState}
+              liveNavigation={liveNavigation}
+              localNowS={nowMs / 1000}
+              locale={locale}
+              observe={isObservationMode()}
+              canResetEstop={estopResetGate.allowed && !estopResetBusy}
+              onResetEstop={() => void handleResetEstop()}
+              onAlertsActivated={handleAlertsActivated}
+            />
+          )}
+          {!sceneWorkspace && activeTab !== 'map' && (
+            <div className="global-notification-slot">{renderNotificationBell('standalone')}</div>
+          )}
+          <Suspense fallback={<div className="view-loading" role="status">{text(locale, 'Loading view…', '正在打开视图…')}</div>}>
+            {sceneWorkspace && (
+              <>
+                <SceneView
+                  workspace={activeTab === 'mapping' ? 'mapping' : 'navigation'}
+                  instructionStatus={instructionTask.task?.status ?? null}
+                  onResetEstop={handleResetEstop}
+                  resetEstopReason={estopResetBusy ? text(locale, 'Waiting for confirmation', '等待解除确认') : estopResetBlockedReason}
+                  onTaskPanelMount={setTaskPanelTarget}
+                  onMissionPanelMount={setMissionPanelTarget}
+                  sseState={sseState}
+                  showToast={showToast}
+                  locale={locale}
+                  instructionActive={instructionActive}
+                  motionStartAllowed={motionStartGate.allowed && !instructionActive}
+                  motionStartBlockedReason={instructionActive
+                    ? text(locale, 'End the current instruction before starting a map goal', '请先结束当前指令任务，再开始地图导航')
+                    : motionStartBlockedReason}
+                  onElevationSubscriptionChange={setElevationSubscription}
+                  onOpenSavedMap={handleOpenSavedMap}
+                  onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
+                  onStartMapping={() => void modeControl.switchMode('map')}
+                  productSwitchAllowed={modeControl.allowed}
+                  productSwitchReason={modeControl.reason}
+                  agentGoalPreview={effectiveAgentGoal}
+                  agentRecipePoints={visibleAgentRecipe?.spatialPoints}
+                  focusRequest={sceneFocusRequest}
+                  notificationBell={renderNotificationBell('inline')}
+                  canFollow={modeCapabilities.canFollow}
+                  followActive={Boolean(activeFollowRef)}
+                  followBusy={quickFollowBusy || (!activeFollowRef && modeControl.busy)}
+                  onToggleFollow={() => void handleQuickFollow()}
+                />
+                {!standby && !isObservationMode() && visibleAgentRecipe && (
+                  <AgentRecipeOverlay
+                    recipe={visibleAgentRecipe}
+                    locale={locale}
+                    approvalBusyId={agentConversation.approvalBusy}
+                    cancelling={agentConversation.cancelling}
+                    canExecutePlan={!agentConversation.active && !agentConversation.sending && Boolean(agentConversation.options)}
+                    onApprove={(approvalId, approved) => { void agentConversation.decideApproval(approvalId, approved) }}
+                    onFocusPoint={handleFocusScenePoint}
+                    onCancelTurn={() => { void agentConversation.cancelTurn() }}
+                    onExecutePlan={handleExecuteRecipePlan}
+                    onDismiss={() => setDismissedRecipeTurnId(visibleAgentRecipe.turnId)}
+                  />
+                )}
+              </>
+            )}
+            {activeTab === 'map' && (
+              <MapView
+                initialSelectedMap={selectedSavedMap}
+                onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
+                onUseMap={(name, pose) => {
+                  setActiveTab('scene')
+                  void modeControl.switchMode('nav', { mapName: name, initialPose: pose })
+                }}
+                onResumeMap={(name, pose) => {
+                  setActiveTab('mapping')
+                  void modeControl.switchMode('map', { mapName: name, initialPose: pose })
+                }}
+                onExploreMap={(name, pose) => {
+                  setActiveTab('scene')
+                  void modeControl.switchMode('explore', { mapName: name, initialPose: pose })
+                }}
+                productSwitchAllowed={modeControl.allowed}
+                productSwitchReason={modeControl.reason}
+                onReturnLive={() => handleTabChange(mapReturnTab)}
+                returnLabel={mapReturnTab === 'mapping' ? text(locale, 'Mapping', '建图') : text(locale, 'Navigation', '导航')}
+                session={sseState.session}
+                slamDiag={sseState.slamDiag?.data ?? null}
+                showToast={showToast}
+                locale={locale}
+                notificationBell={renderNotificationBell('inline')}
+              />
+            )}
+          </Suspense>
+        </main>
+
+        <div data-chat-slot="global" className="global-task-slot" ref={setGlobalTaskPanelTarget} />
+        {!standby && !isObservationMode() && currentTaskPanelTarget && createPortal(
+          <>
+            <InstructionTaskBar
+              controller={instructionTask}
+              showComposer={false}
+              locale={locale}
+              motionStartAllowed={motionStartGate.allowed}
+              motionStartBlockedReason={sseState.connected ? motionStartBlockedReason : ''}
+              hasNativeTask={Boolean(nativeTaskIdentity) && !instructionOwnsNativeTask}
+            />
+            <AgentConversation
+              locale={locale}
+              controller={agentConversation}
+              onBotChange={handleBotChange}
+              robotPose={robotPose}
+              onFocusScenePoint={handleFocusScenePoint}
+              recipeOverlayActive={Boolean(sceneWorkspace && visibleAgentRecipe)}
+              activeFollowSelection={quickFollowTask}
+            />
+          </>,
+          currentTaskPanelTarget,
+        )}
+        {!standby && !isObservationMode() && !instructionOwnsNativeTask && <CurrentTaskCard
+          container={currentMissionPanelTarget}
+          locale={locale}
+          showToast={showToast}
+          resumeAllowed={motionResumeGate.allowed}
+          resumeBlockedReason={motionResumeBlockedReason}
+        />
+        }
+        {estopReleaseDialogOpen && estop && (
+          <Suspense fallback={null}>
+            <SlideReleaseModal
+              open
+              locale={locale}
+              disabled={!estopResetGate.allowed || estopResetBusy}
+              disabledReason={!estopResetGate.allowed ? estopResetBlockedReason : ''}
+              onConfirm={() => void executeResetEstop()}
+              onCancel={() => setEstopReleaseDialogOpen(false)}
+            />
+          </Suspense>
+        )}
+        <ToastContainer toasts={toasts} dismiss={dismiss} onPause={pauseToasts} onResume={resumeToasts} />
+      </div>
     </SensorMonitorProvider>
   )
 }
 
 function App() {
   if (window.location.pathname === '/ai-answer' || window.location.pathname === '/components/ai-answer') {
-    return <AIAnswerShowcase />
+    return <Suspense fallback={null}><AIAnswerShowcase /></Suspense>
   }
   const shareToken = new URLSearchParams(window.location.search).get('conversation-share')
-  if (shareToken) return <SharedConversation token={shareToken} locale={readStoredLocale()} />
+  if (shareToken) return <Suspense fallback={null}><SharedConversation token={shareToken} locale={readStoredLocale()} /></Suspense>
   return <MapSettingsProvider><Dashboard /></MapSettingsProvider>
 }
 

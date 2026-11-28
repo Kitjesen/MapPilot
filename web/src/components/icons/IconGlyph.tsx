@@ -18,7 +18,7 @@ const sensorMarks: Record<SensorId, ReactNode> = {
 
 const marks: Record<IconName, ReactNode> = {
   ...sensorMarks,
-  brand: <><rect x="3" y="3" width="26" height="26" rx="9" fill="currentColor" opacity=".12" /><path d="M7 19.5C9.5 19.5 9.8 13 12.3 13C14.8 13 15 20 17.5 20C20 20 20.3 10 23 10C25 10 25.2 14.5 27 14.5" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" /><path d="M8 24.5H24" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" opacity=".42" /><circle cx="23" cy="10" r="2.4" fill="currentColor" /></>,
+  brand: <><path d="M8.24 25.93A12.6 12.6 0 0 1 8.24 6.07M23.76 6.07A12.6 12.6 0 0 1 23.76 25.93" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" opacity=".34" /><path d="M16 5.8L23 21.2L16 17.6L9 21.2Z" fill="currentColor" fillOpacity=".1" stroke="currentColor" strokeWidth="2.1" strokeLinejoin="round" /><circle cx="16" cy="25.2" r="1.75" fill="currentColor" opacity=".78" /></>,
   online: <><circle cx="16" cy="16" r="7" fill="currentColor" opacity=".16" /><circle cx="16" cy="16" r="4" fill="currentColor" /></>,
   offline: <><circle cx="16" cy="16" r="8" fill="none" stroke="currentColor" strokeWidth="2" opacity=".4" /><path d="M11 11L21 21M21 11L11 21" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></>,
   warning: <><path d="M16 4L28 26H4L16 4Z" fill="currentColor" opacity=".16" /><path d="M16 10V18M16 22V22.5" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" /></>,

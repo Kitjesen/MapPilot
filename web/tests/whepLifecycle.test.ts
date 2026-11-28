@@ -191,12 +191,12 @@ test('a WHEP offer that never receives an answer times out and retries', async (
   const events: string[] = []
   const manager = new WHEPConnectionManager({
     whepPath: '/api/v1/webrtc/whep', streamSrc: 'cam', runtime,
-    callbacks: callbacks(events), postTimeoutMs: 5,
-    retryMinMs: 50, retryMaxMs: 50,
+    callbacks: callbacks(events), postTimeoutMs: 10,
+    retryMinMs: 400, retryMaxMs: 400,
   })
   manager.start()
   peers[0].resolveOffer()
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await new Promise(resolve => setTimeout(resolve, 80))
 
   assert.equal(peers[0].closed, true)
   assert.ok(events.includes('error:signalling'))

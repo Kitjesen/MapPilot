@@ -1,11 +1,36 @@
 import { useEffect, useState } from 'react'
-import { ChevronRight } from 'lucide-react'
+import { ChevronRight, RefreshCw } from 'lucide-react'
 import { SensorMark } from './sensors/SensorMark.tsx'
 import { useSensorMonitor } from '../hooks/useSensorMonitor.ts'
-import { readDisplay, sensorCards, sensorRequest, type DisplaySettings } from '../services/sensors.ts'
+import { readDisplay, sensorCards, sensorRequest, type DisplaySettings, type SensorId } from '../services/sensors.ts'
 import { listMeasurements, type MeasurementStatus } from '../services/measurements.ts'
 import { text, type Locale } from '../i18n'
-import styles from './SensorMonitor.module.css'
+import styles from './SensorSettings.module.css'
+
+const CORE_SENSORS: ReadonlySet<SensorId> = new Set(['imu', 'joints', 'motors', 'voltages', 'camera', 'lidar', 'gnss'])
+const EXTRA_SENSORS: ReadonlySet<SensorId> = new Set(['thermal', 'acoustic'])
+const ENGLISH_NAMES: Record<Exclude<SensorId, 'semantic'>, string> = {
+  imu: 'IMU',
+  joints: 'Joints',
+  motors: 'Motors',
+  voltages: 'Power',
+  camera: 'Camera',
+  lidar: 'LiDAR',
+  gnss: 'GNSS',
+  thermal: 'Thermal',
+  acoustic: 'Acoustic',
+}
+
+type HardwareCard = Exclude<(typeof sensorCards)[number], { id: 'semantic' }>
+const HARDWARE_CARDS = sensorCards.filter((item): item is HardwareCard => item.id !== 'semantic')
+
+function sensorSource(capabilities: Record<string, unknown> | null, id: HardwareCard['id']): Record<string, unknown> | undefined {
+  if (!capabilities) return undefined
+  if (id === 'imu' || id === 'joints' || id === 'motors' || id === 'voltages') {
+    return (capabilities.sensors as Record<string, Record<string, unknown>> | undefined)?.[id]
+  }
+  return capabilities[id] as Record<string, unknown> | undefined
+}
 
 export function SensorSettings({ locale, onOpen }: { locale: Locale; onOpen?: () => void }) {
   const open = useSensorMonitor()
@@ -14,9 +39,13 @@ export function SensorSettings({ locale, onOpen }: { locale: Locale; onOpen?: ()
   const [errors, setErrors] = useState<string[]>([])
   const [revision, setRevision] = useState(0)
   const [display, setDisplay] = useState(readDisplay)
+
   useEffect(() => {
     const abort = new AbortController()
-    void Promise.allSettled([sensorRequest('/api/v1/robot/capabilities', abort.signal), listMeasurements(abort.signal)]).then(([robot, extra]) => {
+    void Promise.allSettled([
+      sensorRequest('/api/v1/robot/capabilities', abort.signal),
+      listMeasurements(abort.signal),
+    ]).then(([robot, extra]) => {
       if (abort.signal.aborted) return
       setCapabilities(robot.status === 'fulfilled' ? robot.value : null)
       setMeasurements(extra.status === 'fulfilled' ? extra.value.sensors : null)
@@ -24,37 +53,84 @@ export function SensorSettings({ locale, onOpen }: { locale: Locale; onOpen?: ()
     })
     return () => abort.abort()
   }, [revision])
+
   function configure(next: DisplaySettings) {
     setDisplay(next)
     try { localStorage.setItem('lingtu.sensor-display', JSON.stringify(next)) }
-    catch { setErrors(previous => [...previous, text(locale, 'Display settings could not be saved.', '显示设置未能保存到浏览器。')]) }
+    catch { setErrors(previous => [...previous, text(locale, 'Failed to save preferences.', '偏好保存失败。')]) }
   }
+
+  const entries = HARDWARE_CARDS.map(item => {
+    const source = sensorSource(capabilities, item.id)
+    const isExtra = EXTRA_SENSORS.has(item.id)
+    const declared = measurements?.filter(sensor => sensor.modality === item.id) ?? []
+    let ready = false
+    let status = '—'
+    if (isExtra) {
+      ready = declared.length > 0
+      status = ready ? `${declared.length} ${text(locale, 'ready', '路')}` : text(locale, 'Not connected', '未接入')
+    } else if (capabilities) {
+      if (source && typeof source.configured === 'boolean') {
+        ready = source.configured
+      } else if (source && typeof source.available === 'boolean') {
+        ready = source.available
+      } else {
+        ready = false
+      }
+      status = ready ? text(locale, 'Connected', '已接入') : text(locale, 'Not connected', '未接入')
+    } else {
+      ready = CORE_SENSORS.has(item.id)
+      status = '—'
+    }
+    return { item, ready, status }
+  })
+
+  const connectedEntries = entries.filter(entry => entry.ready)
+  const primaryEntries = capabilities ? connectedEntries : entries.filter(entry => CORE_SENSORS.has(entry.item.id))
+
+  const renderRow = ({ item, ready, status }: (typeof entries)[number]) => (
+    <button type="button" key={item.id} className={styles.sensorRow} disabled={!open} onClick={() => { open?.(item.id); onOpen?.() }}>
+      <span className={styles.logo} style={{ color: item.color }}><SensorMark sensor={item.id} size={24} /></span>
+      <span>
+        <strong>{locale === 'en' ? ENGLISH_NAMES[item.id] : item.name}</strong>
+        <small>{locale === 'en' ? item.en : item.detail}</small>
+      </span>
+      <em data-ready={ready && capabilities !== null ? 'true' : undefined}>{status}</em>
+      <ChevronRight size={14} />
+    </button>
+  )
+
   return <div className={styles.settings}>
-    <div className={styles.intro}><div><h3>{text(locale, 'Sensors and cards', '传感器与卡片')}</h3><p>{text(locale, 'Open a monitor beside the conversation.', '在聊天旁打开监测，不打断对话。')}</p></div><button type="button" onClick={() => setRevision(value => value + 1)}>{text(locale, 'Refresh', '刷新来源')}</button></div>
-    <div className={styles.catalog}>{sensorCards.map(item => {
-      const source = (['imu','joints','motors','voltages'].includes(item.id)
-        ? (capabilities?.sensors as Record<string, Record<string, unknown>> | undefined)?.[item.id]
-        : capabilities?.[item.id]) as Record<string, unknown> | undefined
-      const extra = ['thermal','acoustic','semantic'].includes(item.id)
-      const declared = measurements?.filter(sensor => sensor.modality === item.id)
-      let status = text(locale, 'Source unknown', '来源未读取')
-      if (item.id === 'gnss') status = text(locale, 'Native position', '原生位置')
-      else if (extra && measurements !== null) status = declared?.length
-        ? `${declared.length} ${text(locale, 'declared', '个已声明')}` : text(locale, 'No observations yet', '暂无该类观测')
-      else if (!extra && capabilities) status = source?.configured === true ? text(locale, 'Configured', '已配置')
-        : item.id === 'camera' ? text(locale, 'Check media status', '打开查看图传状态') : text(locale, 'Not configured', '未配置')
-      return <button type="button" key={item.id} disabled={!open} onClick={() => { open?.(item.id); onOpen?.() }}>
-        <span className={styles.logo} style={{ color: item.color }}><SensorMark sensor={item.id} size={25} /></span>
-        <span><strong>{locale === 'en' ? item.id === 'imu' ? 'IMU' : item.id === 'lidar' ? 'LiDAR' : item.id[0].toUpperCase() + item.id.slice(1) : item.name}</strong><small>{locale === 'en' ? item.en : item.detail}</small></span><em>{status}</em><ChevronRight size={14} />
+    <div className={styles.intro}>
+      <h3>{text(locale, 'Hardware', '硬件状态')}</h3>
+      <button type="button" className={styles.refreshButton} onClick={() => setRevision(value => value + 1)}>
+        <RefreshCw size={13} />{text(locale, 'Refresh', '刷新')}
       </button>
-    })}</div>
-    <p className={styles.note}>{text(locale, 'Configured sources may be offline. Each card shows actual readings or explains why they are unavailable.', '已配置不代表在线，以卡片收到的数据为准。未连接的传感器会说明原因。')}</p>
-    <fieldset className={styles.preferences}><legend>{text(locale, 'Display defaults', '默认显示')}</legend>
-      <label>{text(locale, 'Numeric refresh', '数值刷新')}<select value={display.interval} onChange={event => configure({ ...display, interval: Number(event.target.value) })}>{[500,1000,2000].map(value => <option value={value} key={value}>{value / 1000} s</option>)}</select></label>
-      <label>{text(locale, 'Trace window', '曲线窗口')}<select value={display.window} onChange={event => configure({ ...display, window: Number(event.target.value) })}>{[15,60,300].map(value => <option value={value} key={value}>{value} s</option>)}</select></label>
-      <label>{text(locale, 'LiDAR point size', '雷达点大小')}<select value={display.pointSize} onChange={event => configure({ ...display, pointSize: Number(event.target.value) })}>{[1,2,3].map(value => <option value={value} key={value}>{value} px</option>)}</select></label>
+    </div>
+    {primaryEntries.length > 0
+      ? <div className={styles.catalog}>{primaryEntries.map(renderRow)}</div>
+      : <p className={styles.empty}>{text(locale, 'No sensors connected', '暂无已接入设备')}</p>}
+    <fieldset className={styles.preferences}>
+      <legend>{text(locale, 'Chart preferences', '曲线偏好')}</legend>
+      <div className={styles.prefRow}>
+        <span>{text(locale, 'Refresh interval', '刷新间隔')}</span>
+        <div className={styles.segmented} role="group" aria-label={text(locale, 'Refresh interval', '刷新间隔')}>
+          {[500, 1000, 2000].map(value => (
+            <button key={value} type="button" aria-pressed={display.interval === value}
+              onClick={() => configure({ ...display, interval: value })}>{value / 1000}s</button>
+          ))}
+        </div>
+      </div>
+      <div className={styles.prefRow}>
+        <span>{text(locale, 'Time window', '显示时长')}</span>
+        <div className={styles.segmented} role="group" aria-label={text(locale, 'Time window', '显示时长')}>
+          {[15, 60, 300].map(value => (
+            <button key={value} type="button" aria-pressed={display.window === value}
+              onClick={() => configure({ ...display, window: value })}>{value}s</button>
+          ))}
+        </div>
+      </div>
     </fieldset>
-    <p className={styles.note}>{text(locale, 'Applied on the next card opening. These settings only affect this browser; sensor rates and calibration are unchanged.', '重新打开卡片时应用。只影响此浏览器的显示，不修改设备采样频率或标定。')}</p>
     {errors.map((error, index) => <p className={styles.error} role="status" key={index}>{error}</p>)}
   </div>
 }
