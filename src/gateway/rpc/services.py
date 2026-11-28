@@ -16,8 +16,8 @@ from gateway.navigation.actions import cancel, go
 from gateway.navigation.status import build_navigation_status
 from gateway.navigation.tasks import query_navigation_task_status
 from gateway.routes.health import build_health
+from gateway.routes.mode import ensure_mode_controller
 from gateway.routes.operations import relocalize
-from gateway.routes.product_control import _forward
 from gateway.schemas import (
     AgentTaskCancelRequest,
     CancelRequest,
@@ -35,6 +35,7 @@ from gateway.services.native_status import read_json_snapshot
 from gateway.services.readiness import build_readiness_snapshot
 from gateway.services.resume import resume
 from gateway.services.runtime_status import build_localization_status, robot_model, runtime_identity
+from gateway.services.safety_status import safety_stop_active
 from gateway.services.state_snapshot import build_state_snapshot
 from gateway.services.stop import clear_emergency_stop, stop, stop_motion
 from gateway.services.telemetry_normalizers import build_path_response
@@ -126,6 +127,9 @@ class System(Source, system_rpc.SystemServicer):
         firmware_version = metadata.get("version")
         if isinstance(firmware_version, str) and firmware_version.strip():
             info.firmware_version = firmware_version.strip()
+        low_level_endpoint = os.environ.get("DOSO_LOW_LEVEL_ENDPOINT", "").strip()
+        if low_level_endpoint:
+            info.low_level_endpoint = low_level_endpoint
         return system_pb.HandshakeReply(protocol_version=PROTOCOL_VERSION, info=info)
 
     def Ping(self, request, context):
@@ -157,7 +161,19 @@ class System(Source, system_rpc.SystemServicer):
         return common_pb.Snapshot(fields=fields(system_view.session(invoke(context, self.gw._session_snapshot))))
 
     def ProductStatus(self, request, context):
-        return common_pb.Snapshot(fields=fields(system_view.product_status(invoke(context, _forward, "/status"))))
+        state = invoke(context, lambda: ensure_mode_controller(self.gw).current_mode().to_dict())
+        snapshot = {
+            "available": True,
+            "env": state.get("env", "real"),
+            "current": {
+                "product": state.get("mode"),
+                "product_session_id": state.get("session_id"),
+                "status": "active",
+            },
+            "mode": state,
+            "operation": None,
+        }
+        return common_pb.Snapshot(fields=fields(system_view.product_status(snapshot)))
 
 
 class Motion(Source, motion_rpc.MotionServicer):
@@ -187,6 +203,10 @@ class Motion(Source, motion_rpc.MotionServicer):
         body = model(context, StopRequest, **command(context, request))
         return receipt(context, invoke(context, change_body, self.gw, body, "sit"), request.request_id)
 
+    def Damp(self, request, context):
+        body = model(context, StopRequest, **command(context, request))
+        return receipt(context, invoke(context, change_body, self.gw, body, "damp"), request.request_id)
+
     def EnableMotors(self, request, context):
         body = model(context, StopRequest, **command(context, request))
         return receipt(context, invoke(context, change_body, self.gw, body, "enable_motors"), request.request_id)
@@ -194,6 +214,99 @@ class Motion(Source, motion_rpc.MotionServicer):
     def DisableMotors(self, request, context):
         body = model(context, StopRequest, **command(context, request))
         return receipt(context, invoke(context, change_body, self.gw, body, "disable_motors"), request.request_id)
+
+    def ClearMotorFault(self, request, context):
+        metadata = command(context, request.command)
+        joint_ids = list(request.joint_ids)
+        if any(joint_id >= 16 for joint_id in joint_ids):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "joint_ids must be between 0 and 15")
+        lease = getattr(self.gw, "_lease", None)
+        if lease is not None and not lease.check(metadata["client_id"]):
+            _abort(context, grpc.StatusCode.PERMISSION_DENIED, {"detail": {
+                "reason_code": "control_lease", "reason": "Another operator owns motion control",
+            }})
+        source = getattr(self.gw, "_observations", None)
+        clearer = getattr(source, "clear_motor_fault", None)
+        if source is None or not callable(clearer):
+            context.abort(grpc.StatusCode.UNAVAILABLE, "Motor fault clear executor is unavailable")
+        remaining = context.time_remaining()
+        timeout = 10.0 if remaining is None else min(10.0, remaining)
+        try:
+            clearer(joint_ids, timeout=timeout)
+        except grpc.RpcError as error:
+            context.set_trailing_metadata(error.trailing_metadata() or ())
+            context.abort(error.code(), error.details())
+        except (OSError, ValueError) as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+        return common_pb.Receipt(
+            ok=True,
+            accepted=True,
+            request_id=metadata["request_id"],
+            stage="motor_fault_cleared",
+        )
+
+    def ListGestures(self, request, context):
+        source = getattr(self.gw, "_observations", None)
+        reader = getattr(source, "list_gestures", None)
+        if source is None or not callable(reader):
+            context.abort(grpc.StatusCode.UNAVAILABLE, "Gesture catalog source is unavailable")
+        remaining = context.time_remaining()
+        timeout = 5.0 if remaining is None else min(5.0, remaining)
+        try:
+            gestures = reader(timeout=timeout)
+        except grpc.RpcError as error:
+            context.set_trailing_metadata(error.trailing_metadata() or ())
+            context.abort(error.code(), error.details())
+        except (OSError, ValueError) as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+        return motion_pb.GestureList(gestures=[
+            motion_pb.GestureInfo(
+                name=item.name,
+                description=item.description,
+                duration_ms=item.duration_ms,
+            )
+            for item in gestures.gestures
+        ])
+
+    def PlayGesture(self, request, context):
+        metadata = command(context, request.command)
+        name = request.name.strip()
+        if not name:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "gesture name is required")
+        lease = getattr(self.gw, "_lease", None)
+        if lease is not None and not lease.check(metadata["client_id"]):
+            _abort(context, grpc.StatusCode.PERMISSION_DENIED, {"detail": {
+                "reason_code": "control_lease", "reason": "Another operator owns motion control",
+            }})
+        lock = getattr(self.gw, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                safety = getattr(self.gw, "_navigation_state", None)
+        else:
+            safety = getattr(self.gw, "_navigation_state", None)
+        if safety_stop_active(safety):
+            _abort(context, grpc.StatusCode.FAILED_PRECONDITION, {"detail": {
+                "reason_code": "safety_stop", "reason": "Safety STOP is active",
+            }})
+        source = getattr(self.gw, "_observations", None)
+        player = getattr(source, "play_gesture", None)
+        if source is None or not callable(player):
+            context.abort(grpc.StatusCode.UNAVAILABLE, "Robot gesture executor is unavailable")
+        remaining = context.time_remaining()
+        timeout = 10.0 if remaining is None else min(10.0, remaining)
+        try:
+            player(name, timeout=timeout)
+        except grpc.RpcError as error:
+            context.set_trailing_metadata(error.trailing_metadata() or ())
+            context.abort(error.code(), error.details())
+        except (OSError, ValueError) as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+        return common_pb.Receipt(
+            ok=True,
+            accepted=True,
+            request_id=metadata["request_id"],
+            stage="gesture_started",
+        )
 
     def Profile(self, request, context):
         profile = self._read("profile", context)
@@ -353,19 +466,43 @@ class Maps(Service, maps_rpc.MapsServicer):
         products = {maps_pb.PRODUCT_MAP: "map", maps_pb.PRODUCT_NAV: "nav"}
         if request.product not in products:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "product must be map or nav")
-        body = {
-            "request_id": metadata["request_id"],
-            "product": products[request.product],
-            "expected_product_session_id": request.expected_product_session_id,
-        }
-        if request.HasField("map_name"):
-            body["map_name"] = request.map_name
-        if request.HasField("initial_pose"):
-            body["initial_pose"] = pose(request.initial_pose)
-        return product_operation(invoke(context, _forward, "/switch", body))
+        target_mode = products[request.product]
+        map_name = request.map_name if request.HasField("map_name") else None
+        initial_pose = pose(request.initial_pose) if request.HasField("initial_pose") else None
+        controller = ensure_mode_controller(self.gw)
+        state = invoke(
+            context,
+            controller.switch_mode,
+            target_mode,
+            map_name=map_name,
+            initial_pose=initial_pose,
+            reason="grpc_switch",
+        )
+        return product_operation(
+            {
+                "request_id": metadata["request_id"],
+                "request": {
+                    "request_id": metadata["request_id"],
+                    "product": target_mode,
+                    "map_name": map_name,
+                },
+                "state": "succeeded",
+                "message": f"switched to {state.mode}",
+                "result": {"ok": True, "product_session_id": state.session_id, **state.to_dict()},
+            }
+        )
 
     def ProductOperation(self, request, context):
-        return product_operation(invoke(context, _forward, f"/operations/{quote(request.request_id, safe='')}"))
+        state = ensure_mode_controller(self.gw).current_mode()
+        return product_operation(
+            {
+                "request_id": request.request_id,
+                "request": {"request_id": request.request_id, "product": state.mode},
+                "state": "running" if state.switching else "succeeded",
+                "message": state.last_error or f"active mode: {state.mode}",
+                "result": {"ok": state.last_error is None, "product_session_id": state.session_id},
+            }
+        )
 
 
 class Navigation(Service, navigation_rpc.NavigationServicer):

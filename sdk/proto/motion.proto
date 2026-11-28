@@ -1,35 +1,38 @@
-// Restored from the public gateway descriptors. See README.md.
 syntax = "proto3";
-
 package doso.v1;
+
 import "common.proto";
 import public "messages/motion.proto";
 import public "messages/controller.proto";
 
 service Motion {
-  rpc Controller (.doso.v1.Empty) returns (.doso.v1.ControllerState);
-  rpc ExternalControl (stream .doso.v1.ExternalControlRequest) returns (stream .doso.v1.ExternalControlReply);
-  rpc StandUp (.doso.v1.Command) returns (.doso.v1.Receipt);
-  rpc SitDown (.doso.v1.Command) returns (.doso.v1.Receipt);
-  rpc EnableMotors (.doso.v1.Command) returns (.doso.v1.Receipt);
-  rpc DisableMotors (.doso.v1.Command) returns (.doso.v1.Receipt);
-  rpc Profile (.doso.v1.Empty) returns (.doso.v1.ProfileInfo);
-  rpc SwitchProfile (.doso.v1.SwitchProfileRequest) returns (.doso.v1.Receipt);
-  rpc Stop (.doso.v1.Command) returns (.doso.v1.Receipt);
-  rpc StopMotion (.doso.v1.Command) returns (.doso.v1.Receipt);
-  rpc ClearEmergencyStop (.doso.v1.Command) returns (.doso.v1.Receipt);
-  rpc Resume (.doso.v1.Command) returns (.doso.v1.Receipt);
-  rpc ControlStatus (.doso.v1.Empty) returns (.doso.v1.BodyControlStatus);
-  rpc ControlState (.doso.v1.Empty) returns (.doso.v1.ControlState);
-  rpc WatchControlState (.doso.v1.Empty) returns (stream .doso.v1.ControlState);
-  rpc Velocity (.doso.v1.Empty) returns (.doso.v1.VelocitySample);
-  rpc WatchVelocity (.doso.v1.Empty) returns (stream .doso.v1.VelocitySample);
-  rpc Odometry (.doso.v1.Empty) returns (.doso.v1.OdometrySample);
-  rpc WatchOdometry (.doso.v1.Empty) returns (stream .doso.v1.OdometrySample);
-  rpc Status (.doso.v1.Empty) returns (.doso.v1.Snapshot);
-  rpc WatchState (.doso.v1.Empty) returns (stream .doso.v1.Snapshot);
-  rpc WatchStateAt (.doso.v1.WatchStateRequest) returns (stream .doso.v1.Snapshot);
-  rpc BodyState (.doso.v1.Empty) returns (.doso.v1.BodyState);
-  rpc WatchBodyState (.doso.v1.Empty) returns (stream .doso.v1.BodyState);
-  rpc Teleop (stream .doso.v1.TeleopRequest) returns (stream .doso.v1.TeleopReply);
+  rpc Controller(Empty) returns (ControllerState);
+  rpc ExternalControl(stream ExternalControlRequest) returns (stream ExternalControlReply);
+  rpc StandUp(Command) returns (Receipt);
+  rpc SitDown(Command) returns (Receipt);
+  rpc Damp(Command) returns (Receipt);
+  rpc EnableMotors(Command) returns (Receipt);
+  rpc DisableMotors(Command) returns (Receipt);
+  rpc ClearMotorFault(ClearMotorFaultRequest) returns (Receipt);
+  rpc ListGestures(Empty) returns (GestureList);
+  rpc PlayGesture(PlayGestureRequest) returns (Receipt);
+  rpc Profile(Empty) returns (ProfileInfo);
+  rpc SwitchProfile(SwitchProfileRequest) returns (Receipt);
+  rpc Stop(Command) returns (Receipt);
+  rpc StopMotion(Command) returns (Receipt);
+  rpc ClearEmergencyStop(Command) returns (Receipt);
+  rpc Resume(Command) returns (Receipt);
+  rpc ControlStatus(Empty) returns (BodyControlStatus);
+  rpc ControlState(Empty) returns (.doso.v1.ControlState);
+  rpc WatchControlState(Empty) returns (stream .doso.v1.ControlState);
+  rpc Velocity(Empty) returns (VelocitySample);
+  rpc WatchVelocity(Empty) returns (stream VelocitySample);
+  rpc Odometry(Empty) returns (OdometrySample);
+  rpc WatchOdometry(Empty) returns (stream OdometrySample);
+  rpc Status(Empty) returns (Snapshot);
+  rpc WatchState(Empty) returns (stream Snapshot);
+  rpc WatchStateAt(WatchStateRequest) returns (stream Snapshot);
+  rpc BodyState(Empty) returns (.doso.v1.BodyState);
+  rpc WatchBodyState(Empty) returns (stream .doso.v1.BodyState);
+  rpc Teleop(stream TeleopRequest) returns (stream TeleopReply);
 }

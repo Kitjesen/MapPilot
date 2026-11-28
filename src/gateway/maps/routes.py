@@ -5,9 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import os
 import re
+import stat
+import struct
+import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -23,6 +29,7 @@ from gateway.maps.transport import (
     safe_map_name,
     voxel_edit_center,
 )
+from gateway.navigation.commands import navigation_commands
 from gateway.schemas import (
     GatewayErrorResponse,
     MapLifecycleResponse,
@@ -44,13 +51,16 @@ from gateway.services.exploration import (
 )
 from gateway.services.global_mapping import global_mapping_frame, global_mapping_points
 from gateway.services.native_status import read_navigation_status, read_traversability_status
-from runtime.endpoints.map_paths import map_import_root, resolve_exchange_path
+from runtime.endpoints.map_paths import map_import_root, nav_map_root, resolve_exchange_path
 from runtime.endpoints.mapd import ArtifactHandle, MapClientError
 from runtime.runtime_policy import backend_capability_defaults
 from runtime.tf.frames import normalize_frame_id
 from runtime.utils.sanitize import sanitize_dict
 
 logger = logging.getLogger(__name__)
+_PREWARM_DEDUP_LOCK = threading.Lock()
+_PREWARM_DEDUP_FALLBACK: dict[tuple[int, str, int], None] = {}
+_PREWARM_DEDUP_MAX = 256
 _PUBLIC_MAP_STATES = frozenset(
     {
         "CREATED",
@@ -498,6 +508,156 @@ async def list_maps(gw: Any):
     }
 
 
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    return None
+
+
+def _extract_save_map_prewarm_target(
+    resp: Any,
+    *,
+    fallback_map_id: str = "",
+    allow_implicit_succeeded: bool = False,
+) -> tuple[str, str, int, str] | None:
+    """Extract (map_id, map_path, content_epoch, map_frame) from a SUCCEEDED SaveMap response."""
+    if not isinstance(resp, dict):
+        return None
+    status = next(
+        (
+            candidate
+            for key in ("status", "operation", "job")
+            if isinstance((candidate := resp.get(key)), dict)
+        ),
+        resp,
+    )
+    state = str(status.get("state") or resp.get("state") or "").strip().upper()
+    if state != "SUCCEEDED" and not (allow_implicit_succeeded and state == ""):
+        return None
+
+    map_id = str(status.get("map_id") or resp.get("map_id") or fallback_map_id or "").strip()
+    if not map_id or public_map_name_error(map_id) is not None:
+        return None
+
+    raw_map_dir = str(status.get("map_dir") or resp.get("map_dir") or "").strip()
+    map_dir = Path(raw_map_dir) if raw_map_dir else nav_map_root() / map_id
+
+    artifact_report = status.get("artifact_report") if isinstance(status.get("artifact_report"), dict) else {}
+    source_report = status.get("source_report") if isinstance(status.get("source_report"), dict) else {}
+    source_record = source_report.get("record") if isinstance(source_report.get("record"), dict) else {}
+
+    raw_pcd = str(artifact_report.get("pcd") or "").strip()
+    map_path = raw_pcd if raw_pcd.lower().endswith(".pcd") else str(map_dir / "map.pcd")
+
+    content_epoch = next(
+        (
+            epoch
+            for candidate in (
+                status.get("content_epoch"),
+                resp.get("content_epoch"),
+                artifact_report.get("content_epoch"),
+                source_report.get("content_epoch"),
+                source_record.get("content_epoch"),
+            )
+            if (epoch := _positive_int(candidate)) is not None
+        ),
+        None,
+    )
+    if content_epoch is None:
+        try:
+            raw_epoch = (map_dir / ".content_epoch").read_text(encoding="utf-8").strip()
+            parsed = int(raw_epoch)
+            if parsed > 0:
+                content_epoch = parsed
+        except (OSError, ValueError):
+            return None
+    if content_epoch is None:
+        return None
+
+    raw_frame = (
+        status.get("frame_id")
+        or artifact_report.get("frame_id")
+        or source_record.get("frame_id")
+        or "map"
+    )
+    map_frame = normalize_frame_id(str(raw_frame)) or "map"
+    return map_id, map_path, content_epoch, map_frame
+
+
+def _claim_prewarm_slot(gw: Any, map_id: str, content_epoch: int) -> bool:
+    """Return True once per (gw, map_id, content_epoch) to deduplicate SaveMap prewarm triggers."""
+    with _PREWARM_DEDUP_LOCK:
+        seen = getattr(gw, "_prewarmed_map_epochs", None)
+        if not isinstance(seen, dict):
+            seen = {}
+            try:
+                gw._prewarmed_map_epochs = seen
+            except (AttributeError, TypeError):
+                key = (id(gw), map_id, content_epoch)
+                if key in _PREWARM_DEDUP_FALLBACK:
+                    return False
+                if len(_PREWARM_DEDUP_FALLBACK) >= _PREWARM_DEDUP_MAX:
+                    _PREWARM_DEDUP_FALLBACK.pop(next(iter(_PREWARM_DEDUP_FALLBACK)))
+                _PREWARM_DEDUP_FALLBACK[key] = None
+                return True
+        pair = (map_id, content_epoch)
+        if pair in seen:
+            return False
+        if len(seen) >= _PREWARM_DEDUP_MAX:
+            seen.pop(next(iter(seen)))
+        seen[pair] = None
+        return True
+
+
+def _maybe_trigger_save_map_prewarm(
+    gw: Any,
+    resp: Any,
+    *,
+    fallback_map_id: str = "",
+    allow_implicit_succeeded: bool = False,
+) -> None:
+    """Best-effort async trigger to warm navd's .nav cache after SaveMap succeeds."""
+    commands = navigation_commands(gw)
+    prewarm = getattr(commands, "prewarm_map", None)
+    if not callable(prewarm):
+        return
+    target = _extract_save_map_prewarm_target(
+        resp,
+        fallback_map_id=fallback_map_id,
+        allow_implicit_succeeded=allow_implicit_succeeded,
+    )
+    if target is None:
+        return
+    map_id, map_path, content_epoch, map_frame = target
+    if not _claim_prewarm_slot(gw, map_id, content_epoch):
+        return
+
+    def _dispatch() -> None:
+        try:
+            prewarm(
+                map_path=map_path,
+                map_id=map_id,
+                map_content_epoch=content_epoch,
+                map_frame=map_frame,
+                reason="save_map_prewarm",
+            )
+        except Exception as exc:
+            logger.debug(
+                "best-effort nav prewarm skipped for map %r epoch %s: %s",
+                map_id,
+                content_epoch,
+                exc,
+            )
+
+    threading.Thread(
+        target=_dispatch,
+        name=f"nav-prewarm-{map_id}",
+        daemon=True,
+    ).start()
+
+
 async def get_operation(gw: Any, operation_id: str):
     if MAP_OPERATION_ID_PATTERN.fullmatch(operation_id) is None:
         return _external_operation_lifecycle_response(
@@ -511,6 +671,8 @@ async def get_operation(gw: Any, operation_id: str):
         gw,
         {"action": "get_save_map_status", "job_id": operation_id},
     )
+    if resp.get("success") is True:
+        _maybe_trigger_save_map_prewarm(gw, resp)
     return _external_operation_service_response(
         resp,
         status_code=200 if resp.get("success") is True else 404,
@@ -530,6 +692,17 @@ async def save_map(gw: Any, body: MapSaveRequest):
             reason_code="invalid_map_name",
             status_code=400,
         )
+    mode_controller = getattr(gw, "_mode_controller", None)
+    if mode_controller is not None:
+        mode_state = mode_controller.current_mode()
+        if not mode_state.map_save_allowed:
+            return _external_operation_lifecycle_response(
+                False,
+                status_code=409,
+                name=name,
+                reason_code="map_save_not_allowed_in_mode",
+                message=f"Map save requires mapping or live exploration mode (current mode: {mode_state.mode}).",
+            )
     if product_control_owns_explore(gw):
         try:
             save_readiness = exploration_map_save_readiness(gw)
@@ -621,6 +794,13 @@ async def save_map(gw: Any, body: MapSaveRequest):
         # Accepted is neither terminal success nor terminal failure.
         payload["success"] = None
         return _external_operation_json_response(payload, status_code=202)
+    if ok:
+        _maybe_trigger_save_map_prewarm(
+            gw,
+            resp,
+            fallback_map_id=name,
+            allow_implicit_succeeded=True,
+        )
     message_lower = str(resp.get("message", "")).lower()
     status_code = 200 if ok else 409 if "unsupported" in message_lower or "not supported" in message_lower else 500
     return _external_operation_service_response(
@@ -630,11 +810,329 @@ async def save_map(gw: Any, body: MapSaveRequest):
     )
 
 
+_CHUNK_MANIFEST_MAGIC = b"LTCHNK01"
+_CHUNK_MANIFEST_HEADER = struct.Struct("<8sIIQqQ7fI")
+_CHUNK_MANIFEST_TILE = struct.Struct("<iiII")
+_CHUNK_POINT = struct.Struct("<4f")
+
+
+def _read_spatial_map_chunks(
+    name: str,
+    *,
+    center_x: float,
+    center_y: float,
+    radius_m: float,
+    max_points: int,
+    binary: bool,
+) -> tuple[bytes | list[list[float]], dict[str, Any]]:
+    """Read local point-cloud tiles from `<map_dir>/.chunks/` without loading map.pcd."""
+
+    import numpy as np
+
+    chunks_dir = nav_map_root() / name / ".chunks"
+    manifest_path = chunks_dir / "manifest.bin"
+    if not manifest_path.is_file():
+        raise FileNotFoundError("chunks_not_available")
+
+    raw_manifest = manifest_path.read_bytes()
+    if len(raw_manifest) < _CHUNK_MANIFEST_HEADER.size:
+        raise ValueError("invalid_chunk_manifest")
+    (
+        magic,
+        version,
+        tile_count,
+        _pcd_size,
+        _pcd_mtime,
+        total_points,
+        chunk_size_m,
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        _reserved,
+    ) = _CHUNK_MANIFEST_HEADER.unpack_from(raw_manifest, 0)
+    if magic != _CHUNK_MANIFEST_MAGIC or version != 1 or chunk_size_m <= 0.0:
+        raise ValueError("invalid_chunk_manifest")
+
+    min_cx = math.floor((center_x - radius_m) / chunk_size_m)
+    max_cx = math.floor((center_x + radius_m) / chunk_size_m)
+    min_cy = math.floor((center_y - radius_m) / chunk_size_m)
+    max_cy = math.floor((center_y + radius_m) / chunk_size_m)
+
+    matching_tiles: list[tuple[int, int]] = []
+    offset = _CHUNK_MANIFEST_HEADER.size
+    for _ in range(tile_count):
+        if offset + _CHUNK_MANIFEST_TILE.size > len(raw_manifest):
+            break
+        cx, cy, point_count, _ = _CHUNK_MANIFEST_TILE.unpack_from(raw_manifest, offset)
+        offset += _CHUNK_MANIFEST_TILE.size
+        if point_count > 0 and min_cx <= cx <= max_cx and min_cy <= cy <= max_cy:
+            matching_tiles.append((cx, cy))
+
+    radius_sq = np.float32(radius_m * radius_m)
+    cx_f = np.float32(center_x)
+    cy_f = np.float32(center_y)
+    tile_arrays: list[np.ndarray] = []
+    for cx, cy in matching_tiles:
+        tile_path = chunks_dir / f"c_{cx}_{cy}.bin"
+        if not tile_path.is_file():
+            continue
+        raw_tile = tile_path.read_bytes()
+        n_pts = len(raw_tile) // _CHUNK_POINT.size
+        if n_pts == 0:
+            continue
+        pts = np.frombuffer(raw_tile, dtype="<f4", count=n_pts * 4).reshape(n_pts, 4)
+        dx = pts[:, 0] - cx_f
+        dy = pts[:, 1] - cy_f
+        inside = pts[(dx * dx + dy * dy) <= radius_sq]
+        if inside.size:
+            tile_arrays.append(inside)
+
+    merged = np.concatenate(tile_arrays, axis=0) if tile_arrays else np.empty((0, 4), dtype="<f4")
+    total_in_radius = int(merged.shape[0])
+    stride = max(1, math.ceil(total_in_radius / max_points)) if max_points > 0 and total_in_radius > max_points else 1
+    if stride > 1:
+        merged = merged[::stride]
+    if max_points > 0 and merged.shape[0] > max_points:
+        merged = merged[:max_points]
+    emitted = int(merged.shape[0])
+    payload_out: bytes | list[list[float]] = (
+        np.ascontiguousarray(merged, dtype="<f4").tobytes()
+        if binary
+        else np.round(merged[:, :3], 3).tolist()
+    )
+
+    meta = {
+        "name": name,
+        "chunked": True,
+        "center": {"x": center_x, "y": center_y},
+        "radius_m": radius_m,
+        "chunk_size_m": float(chunk_size_m),
+        "total_map_points": int(total_points),
+        "bounds": {
+            "min": [float(min_x), float(min_y), float(min_z)],
+            "max": [float(max_x), float(max_y), float(max_z)],
+        },
+        "tiles_loaded": len(matching_tiles),
+        "count": emitted,
+        "stride": stride,
+    }
+    return payload_out, meta
+
+
+def _open_preview_pcd(name: str, source_artifact: ArtifactHandle) -> ArtifactHandle | None:
+    """Open ``<map_dir>/preview.pcd`` while retaining mapd-validated artifact metadata."""
+    preview_path = nav_map_root() / name / "preview.pcd"
+    if preview_path.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(preview_path, flags)
+    except OSError:
+        return None
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size <= 0:
+            os.close(descriptor)
+            return None
+    except OSError:
+        os.close(descriptor)
+        return None
+    return ArtifactHandle(
+        metadata=dict(source_artifact.metadata),
+        size_bytes=int(file_stat.st_size),
+        media_type=source_artifact.media_type,
+        filename="preview.pcd",
+        _descriptor=descriptor,
+    )
+
+
+_SCENE_ASSET_FILES = frozenset({"scene.glb", "scene.splat"})
+
+
+def _resolve_map_dir(name: str) -> Path:
+    error = public_map_name_error(name)
+    if error is not None:
+        raise HTTPException(
+            status_code=400,
+            detail={"reason_code": "invalid_map_id", "message": "Invalid map ID."},
+        )
+    root = nav_map_root().resolve()
+    candidate = root / name
+    if candidate.is_symlink():
+        raise HTTPException(
+            status_code=404,
+            detail={"reason_code": "map_not_found", "message": "Map was not found."},
+        )
+    resolved = candidate.resolve()
+    if resolved.parent != root or not resolved.is_dir():
+        raise HTTPException(
+            status_code=404,
+            detail={"reason_code": "map_not_found", "message": "Map was not found."},
+        )
+    return resolved
+
+
+def _regular_file_stat(path: Path) -> os.stat_result | None:
+    if path.is_symlink():
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return None
+    return st
+
+
+def _read_scene_manifest(map_dir: Path) -> dict[str, Any] | None:
+    manifest_path = map_dir / "scene_manifest.json"
+    st = _regular_file_stat(manifest_path)
+    if st is None or st.st_size > 512 * 1024:
+        return None
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    # Strip any local paths before exposing manifest metadata over HTTP.
+    clean: dict[str, Any] = {}
+    for key in ("schema_version", "coordinate_frame", "updated_at", "mesh", "splat", "alignment", "bounds"):
+        if key in parsed:
+            clean[key] = parsed[key]
+    return clean
+
+
+def _describe_map_scene_assets(name: str) -> dict[str, Any]:
+    map_dir = _resolve_map_dir(name)
+    mesh_stat = _regular_file_stat(map_dir / "scene.glb")
+    splat_stat = _regular_file_stat(map_dir / "scene.splat")
+    pcd_stat = _regular_file_stat(map_dir / "map.pcd")
+    manifest = _read_scene_manifest(map_dir)
+
+    encoded = quote(name, safe="")
+    coord_frame = "gltf_yup"
+    if isinstance(manifest, dict) and manifest.get("coordinate_frame") in ("gltf_yup", "lingtu_zup"):
+        coord_frame = str(manifest["coordinate_frame"])
+
+    return {
+        "schema_version": 1,
+        "ok": True,
+        "name": name,
+        "has_mesh": mesh_stat is not None,
+        "has_splat": splat_stat is not None,
+        "has_pcd": pcd_stat is not None,
+        "mesh_url": f"/api/v1/maps/{encoded}/scene.glb?v={mesh_stat.st_mtime_ns}" if mesh_stat is not None else None,
+        "splat_url": f"/api/v1/maps/{encoded}/scene.splat?v={splat_stat.st_mtime_ns}" if splat_stat is not None else None,
+        "mesh_size_bytes": int(mesh_stat.st_size) if mesh_stat is not None else 0,
+        "splat_size_bytes": int(splat_stat.st_size) if splat_stat is not None else 0,
+        "coordinate_frame": coord_frame,
+        "manifest": manifest,
+        "ts": time.time(),
+    }
+
+
+def _stream_map_scene_file(
+    name: str,
+    filename: str,
+    media_type: str,
+    *,
+    requested_version: str | None = None,
+) -> StreamingResponse:
+    if filename not in _SCENE_ASSET_FILES:
+        raise HTTPException(status_code=404, detail={"reason_code": "asset_not_found"})
+    map_dir = _resolve_map_dir(name)
+    asset_path = map_dir / filename
+    if asset_path.is_symlink():
+        raise HTTPException(status_code=404, detail={"reason_code": "asset_not_found"})
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(asset_path, flags)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"reason_code": "asset_not_found", "message": "Scene asset was not found."},
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            os.close(fd)
+            raise HTTPException(
+                status_code=404,
+                detail={"reason_code": "asset_not_found", "message": "Scene asset was not found."},
+            )
+    except HTTPException:
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise HTTPException(status_code=500, detail={"reason_code": "asset_unreadable"}) from exc
+
+    version = str(st.st_mtime_ns)
+    cache_control = (
+        "private, max-age=31536000, immutable"
+        if requested_version is not None and requested_version.strip() == version
+        else "no-cache"
+    )
+    headers = {
+        "Cache-Control": cache_control,
+        "Content-Length": str(int(st.st_size)),
+        "X-Lingtu-Scene-Version": version,
+    }
+
+    def _iter_fd():
+        try:
+            with os.fdopen(fd, "rb", closefd=True) as stream:
+                while chunk := stream.read(128 * 1024):
+                    yield chunk
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    return StreamingResponse(_iter_fd(), media_type=media_type, headers=headers)
+
+
+def _build_map_scene_structure(name: str) -> dict[str, Any]:
+    map_dir = _resolve_map_dir(name)
+    pcd_path = map_dir / "map.pcd"
+    if _regular_file_stat(pcd_path) is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"reason_code": "map_pcd_not_found", "message": "Map point cloud was not found."},
+        )
+    # Lazy import keeps gateway startup free of perception/numpy initialization.
+    from perception.reconstruction.structural_mesh import build_structural_glb_from_pcd
+
+    try:
+        build_structural_glb_from_pcd(pcd_path, map_dir)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"reason_code": "structure_build_invalid_cloud", "message": str(exc)},
+        ) from exc
+    except Exception as exc:
+        logger.warning("structural scene build failed for map %r: %s", name, exc)
+        raise HTTPException(
+            status_code=500,
+            detail={"reason_code": "structure_build_failed", "message": "Structural model build failed."},
+        ) from exc
+    return _describe_map_scene_assets(name)
+
+
 def _artifact_response(
-    artifact: ArtifactHandle, filename: str, *, operation_id: str | None = None,
+    artifact: ArtifactHandle,
+    filename: str,
+    *,
+    operation_id: str | None = None,
+    cache_control: str = "no-store",
 ) -> StreamingResponse:
     headers = {
-        "Cache-Control": "no-store",
+        "Cache-Control": cache_control,
         "Content-Length": str(artifact.size_bytes),
         "Content-Disposition": f'attachment; filename="{filename}"',
     }
@@ -989,17 +1487,16 @@ def register_map_routes(app, gw) -> None:
             )
         except ValueError as exc:
             return _map_lifecycle_response(False, message=str(exc), status_code=400)
-        resp = await asyncio.to_thread(
-            _mapd_http_request,
-            gw,
-            {
-                "action": "import_pcd",
-                "map_id": name,
-                "source_path": str(source_path),
-                "voxel_size": payload.get("voxel_size", 0.0),
-                "bounds": payload.get("bounds"),
-            },
-        )
+        command: dict[str, Any] = {
+            "action": "import_pcd",
+            "map_id": name,
+            "source_path": str(source_path),
+            "voxel_size": payload.get("voxel_size", 0.0),
+            "bounds": payload.get("bounds"),
+        }
+        if payload.get("operations") is not None:
+            command["operations"] = payload.get("operations")
+        resp = await asyncio.to_thread(_mapd_http_request, gw, command)
         return _customer_map_lifecycle_response(
             resp,
             name=name,
@@ -1190,12 +1687,82 @@ def register_map_routes(app, gw) -> None:
         return sanitize_dict(payload)
 
     @app.get(
+        "/api/v1/maps/{name}/chunks",
+        summary="Stream robot-centered spatial point-cloud chunks for large saved maps",
+    )
+    async def get_map_chunks(
+        name: str,
+        x: float = 0.0,
+        y: float = 0.0,
+        radius: float = 30.0,
+        max_points: int = 60000,
+        format: Literal["binary", "json"] = "binary",
+    ):
+        error = public_map_name_error(name)
+        if error is not None:
+            raise HTTPException(
+                status_code=400,
+                detail={"reason_code": "invalid_map_id", "message": "Invalid map ID."},
+            )
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)):
+            raise HTTPException(
+                status_code=400,
+                detail={"reason_code": "invalid_chunk_query", "message": "Chunk query coordinates must be finite."},
+            )
+        clamped_radius = max(1.0, min(float(radius), 200.0))
+        clamped_points = max(1, min(int(max_points), 200000))
+        try:
+            payload, meta = await asyncio.to_thread(
+                _read_spatial_map_chunks,
+                name,
+                center_x=float(x),
+                center_y=float(y),
+                radius_m=clamped_radius,
+                max_points=clamped_points,
+                binary=(format == "binary"),
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "reason_code": "chunks_not_available",
+                    "message": "Spatial chunks are not built for this map yet.",
+                },
+            ) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={"reason_code": "chunks_unreadable", "message": str(exc)},
+            ) from exc
+        if format == "binary":
+            assert isinstance(payload, bytes)
+            return Response(
+                payload,
+                media_type="application/octet-stream",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Lingtu-Map-Chunks": json.dumps(meta, separators=(",", ":")),
+                },
+            )
+        return JSONResponse({"schema_version": 1, "ok": True, **meta, "points": payload, "ts": time.time()})
+
+    @app.get(
         "/api/v1/maps/{name}/pcd",
         summary="Serve raw PCD file for inline preview",
         responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
     )
-    async def get_map_pcd(name: str):
-        return await stream_map_artifact(name, "source_pointcloud", "map.pcd")
+    async def get_map_pcd(
+        name: str,
+        lod: Literal["full", "preview"] = "full",
+        epoch: str | None = None,
+    ):
+        return await stream_map_artifact(
+            name,
+            "source_pointcloud",
+            "map.pcd",
+            lod=lod,
+            requested_epoch=epoch,
+        )
 
     @app.get(
         "/api/v1/maps/{name}/octomap",
@@ -1204,7 +1771,56 @@ def register_map_routes(app, gw) -> None:
     async def get_map_octomap(name: str):
         return await stream_map_artifact(name, "global_planning_3d", "octomap.ot")
 
-    async def stream_map_artifact(name: str, capability: str, filename: str):
+    @app.get(
+        "/api/v1/maps/{name}/scene-assets",
+        summary="Describe optional 3D visual scene assets (structural GLB / 3DGS splat) for a saved map",
+    )
+    async def get_map_scene_assets(name: str):
+        return await asyncio.to_thread(_describe_map_scene_assets, name)
+
+    @app.get(
+        "/api/v1/maps/{name}/scene.glb",
+        summary="Stream saved structural or textured glTF 2.0 scene mesh",
+        responses={200: {"content": {"model/gltf-binary": {"schema": {"type": "string", "format": "binary"}}}}},
+    )
+    async def get_map_scene_glb(name: str, v: str | None = None):
+        return await asyncio.to_thread(
+            _stream_map_scene_file,
+            name,
+            "scene.glb",
+            "model/gltf-binary",
+            requested_version=v,
+        )
+
+    @app.get(
+        "/api/v1/maps/{name}/scene.splat",
+        summary="Stream saved 3D Gaussian Splatting scene",
+        responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
+    )
+    async def get_map_scene_splat(name: str, v: str | None = None):
+        return await asyncio.to_thread(
+            _stream_map_scene_file,
+            name,
+            "scene.splat",
+            "application/octet-stream",
+            requested_version=v,
+        )
+
+    @app.post(
+        "/api/v1/maps/{name}/scene/build-structure",
+        summary="Build CPU structural scene.glb directly from saved map.pcd",
+    )
+    async def build_map_scene_structure(name: str):
+        return await asyncio.to_thread(_build_map_scene_structure, name)
+
+    async def stream_map_artifact(
+        name: str,
+        capability: str,
+        filename: str,
+        *,
+        lod: Literal["full", "preview"] = "full",
+        requested_epoch: str | None = None,
+    ):
         error = public_map_name_error(name)
         if error is not None:
             raise HTTPException(
@@ -1269,7 +1885,25 @@ def register_map_routes(app, gw) -> None:
                 },
             ) from exc
 
-        return _artifact_response(artifact, filename)
+        if lod == "preview" and capability == "source_pointcloud":
+            preview_artifact = await asyncio.to_thread(_open_preview_pcd, name, artifact)
+            if preview_artifact is not None:
+                artifact.close()
+                artifact = preview_artifact
+                filename = "preview.pcd"
+
+        cache_control = "no-store"
+        if requested_epoch is not None:
+            content_epoch = artifact.metadata.get("content_epoch")
+            if (
+                isinstance(content_epoch, int)
+                and not isinstance(content_epoch, bool)
+                and content_epoch > 0
+                and requested_epoch.strip() == str(content_epoch)
+            ):
+                cache_control = "private, max-age=31536000, immutable"
+
+        return _artifact_response(artifact, filename, cache_control=cache_control)
 
     @app.get(
         "/api/v1/maps/{name}/preview",

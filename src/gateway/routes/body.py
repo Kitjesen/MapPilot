@@ -3,8 +3,18 @@
 import asyncio
 
 from gateway.schemas import BodyCommandResponse, ControlCommandResponse, StopRequest, SwitchProfileRequest
-from gateway.services.body import change
-from gateway.services.stop import stop_motion
+
+
+def change(gw, body, action):
+    from gateway.services.body import change as _change
+
+    return _change(gw, body, action)
+
+
+def stop_motion(gw, body):
+    from gateway.services.stop import stop_motion as _stop_motion
+
+    return _stop_motion(gw, body)
 
 
 def register_body_routes(app, gw) -> None:

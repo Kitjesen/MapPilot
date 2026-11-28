@@ -19,6 +19,7 @@ from gateway.services.commands import CommandJournal, run_control_command
 
 @pytest.fixture
 def gateway(tmp_path, monkeypatch):
+    monkeypatch.setenv("LINGTU_MODEL_CONNECTIONS_PATH", str(tmp_path / "model_connections.json"))
     agent = AgentPlannerModule(conversation_db_path=str(tmp_path / "chat.db"))
     agent._llm_client = SimpleNamespace(config=LLMConfig())
     monkeypatch.setattr(agent, "conversation_available", lambda: True)
@@ -341,3 +342,150 @@ def test_provider_route_reports_acp_setup_without_running_installers(gateway, mo
     assert kilo["install_command"]
     assert kilo["login_command"]
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_http_bot_crud_connection_test_and_turn_cancel_contracts(gateway, monkeypatch):
+    # Bot CRUD contract matches web/src/services/botProfile.ts
+    listed = gateway.client.get("/api/v1/agent/bots")
+    assert listed.status_code == 200
+    assert [bot["id"] for bot in listed.json()["bots"]] == [
+        "lingtu-default", "inspection", "navigation", "maintenance"
+    ]
+    saved = gateway.client.put("/api/v1/agent/bots/field-ops", json={
+        "name": "外勤巡检", "shape": "grok-blob", "color": "blue", "size": 48,
+        "instructions": "优先核查异常。", "role": "外勤助手", "capabilities": ["巡检"],
+    })
+    assert saved.status_code == 200 and saved.json()["id"] == "field-ops"
+    assert saved.json()["role"] == "外勤助手" and saved.json()["capabilities"] == ["巡检"]
+    deleted = gateway.client.delete("/api/v1/agent/bots/field-ops")
+    assert deleted.status_code == 200 and deleted.json() == {"deleted": True, "id": "field-ops"}
+    forbidden = gateway.client.delete("/api/v1/agent/bots/lingtu-default")
+    assert forbidden.status_code == 400 and forbidden.json()["detail"]["reason"] == "bot_delete_forbidden"
+    missing = gateway.client.delete("/api/v1/agent/bots/no-such-bot")
+    assert missing.status_code == 404 and missing.json()["detail"]["reason"] == "bot_not_found"
+
+    # Model connection live test contract matches web/src/services/modelConnections.ts
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    probe = gateway.client.post("/api/v1/agent/connections/test", json={
+        "provider": "claude", "model": "claude-sonnet-5-5",
+    })
+    assert probe.status_code == 200 and probe.headers["cache-control"] == "no-store"
+    body = probe.json()
+    assert body["ok"] is False and body["provider"] == "claude" and body["model"] == "claude-sonnet-5-5"
+    assert body["inference_verified"] is False and isinstance(body["latency_ms"], int)
+    assert "ANTHROPIC_API_KEY" in (body["error"] or "")
+
+    # Turn cancel contract matches web/src/services/agentConversation.ts
+    store = gateway.agent._conversation_store()
+    cid = store.create()["conversation_id"]
+    turn, _ = store.accept(cid, "cancel-msg", "long task", None)
+    cancelled = gateway.client.post(f"/api/v1/agent/conversations/{cid}/turns/{turn['turn_id']}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["turn_id"] == turn["turn_id"]
+    assert cancelled.json()["state"] == "cancelled"
+    assert cancelled.json()["conversation_id"] == cid
+
+
+def test_workspace_id_resolves_to_cwd_and_invalid_workspace_fails_closed(gateway, tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from gateway.services.agent_workspace import AgentWorkspaceStore
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ("init", "-q"),
+        ("config", "user.name", "Test"),
+        ("config", "user.email", "test@example.invalid"),
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, capture_output=True)
+
+    store = AgentWorkspaceStore(repo)
+    workspace = store.create("feature")
+    gateway.gw._agent_workspace_store = store
+
+    seen_cwds: list[str | None] = []
+
+    async def runner(text, history, **kwargs):
+        seen_cwds.append(kwargs.get("workspace_cwd"))
+        return TurnResult("reply", "ok", [*history, {"role": "user", "content": text},
+                                         {"role": "assistant", "content": "ok"}])
+
+    monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", runner)
+    cid = gateway.client.post("/api/v1/agent/conversations", json={}).json()["conversation_id"]
+    path = f"/api/v1/agent/conversations/{cid}"
+
+    accepted = gateway.client.post(f"{path}/messages", json={
+        "message_id": "with-ws", "text": "check", "workspace_id": workspace["workspace_id"],
+    })
+    assert accepted.status_code == 202
+    assert finish(gateway, accepted.json())["state"] == "completed"
+
+    default_msg = gateway.client.post(f"{path}/messages", json={"message_id": "no-ws", "text": "check"})
+    assert default_msg.status_code == 202
+    assert finish(gateway, default_msg.json())["state"] == "completed"
+    assert seen_cwds == [str(Path(workspace["path"]).resolve()), None]
+
+    # Unknown workspace IDs and raw filesystem paths must fail closed without creating a turn.
+    for bad_ws in ("ws_missing", "/tmp", "../outside"):
+        resp = gateway.client.post(f"{path}/messages", json={
+            "message_id": f"bad-{abs(hash(bad_ws))}", "text": "check", "workspace_id": bad_ws,
+        })
+        assert resp.status_code == 404 and resp.json()["detail"]["reason"] == "workspace_not_found"
+
+    raw_path_resp = gateway.client.post(f"{path}/messages", json={
+        "message_id": "bad-raw-path", "text": "check", "workspace_id": workspace["path"],
+    })
+    assert raw_path_resp.status_code in (404, 422)
+
+    blank = gateway.client.post(f"{path}/messages", json={
+        "message_id": "blank-ws", "text": "check", "workspace_id": "   ",
+    })
+    assert blank.status_code == 422
+
+    # Missing worktree directory on disk fails closed with 409.
+    shutil.rmtree(workspace["path"])
+    gone = gateway.client.post(f"{path}/messages", json={
+        "message_id": "gone-ws", "text": "check", "workspace_id": workspace["workspace_id"],
+    })
+    assert gone.status_code == 409 and gone.json()["detail"]["reason"] == "workspace_path_missing"
+    assert len(gateway.client.get(path).json()["turns"]) == 2
+
+
+def test_provider_key_and_default_model_routes(gateway, tmp_path, monkeypatch):
+    from decision.llm import provider_credentials as creds
+
+    monkeypatch.setenv("LINGTU_MODEL_CONNECTIONS_PATH", str(tmp_path / "model_connections.json"))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    creds._ORIGINAL_ENV.clear()
+
+    saved = gateway.client.put(
+        "/api/v1/agent/connections/provider",
+        json={"provider": "claude", "api_key": "sk-ant-secret-value"},
+    )
+    assert saved.status_code == 200
+    assert saved.headers.get("cache-control") == "no-store"
+    assert saved.json() == {"provider": "claude", "configured": True, "saved": True}
+    assert "sk-ant-secret-value" not in saved.text
+
+    status = gateway.client.get("/api/v1/agent/connections/keys")
+    assert status.status_code == 200
+    assert status.headers.get("cache-control") == "no-store"
+    assert status.json()["providers"]["claude"] == {"configured": True, "saved": True}
+    assert "sk-ant-secret-value" not in status.text
+
+    default_resp = gateway.client.put(
+        "/api/v1/agent/connections/default-model",
+        json={"model": "claude-sonnet-5-5"},
+    )
+    assert default_resp.status_code == 200
+    assert default_resp.json() == {"default_model": "claude-sonnet-5-5"}
+
+    deleted = gateway.client.delete("/api/v1/agent/connections/provider/claude")
+    assert deleted.status_code == 200
+    assert deleted.json() == {"provider": "claude", "configured": False, "saved": False}

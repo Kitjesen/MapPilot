@@ -7,9 +7,6 @@ import json
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
-from gateway.services.control_commands import ControlCommandService
-from gateway.services.conversation_tools import workbench_tools
-
 
 def owner(gw):
     agent = (getattr(gw, "_all_modules", {}) or {}).get("AgentPlannerModule")
@@ -32,6 +29,16 @@ def call(gw, method, *args, **kwargs):
 
 
 def submit(gw, conversation_id, body):
+    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.conversation_tools import workbench_tools
+
+    workspace_cwd: str | None = None
+    workspace_id = getattr(body, "workspace_id", None)
+    if workspace_id:
+        from gateway.routes.agent_workspace import _run, _store
+
+        workspace_cwd = str(_run(lambda: _store(gw).resolve_path(workspace_id)))
+
     tools, invoke = workbench_tools(gw, client_id=body.client_id)
     def guard(admit, tool_call_id):
         result = ControlCommandService(gw).run_motion_guarded_command("agent_tool", body, admit)
@@ -41,4 +48,5 @@ def submit(gw, conversation_id, body):
                 body.reply_to_message_id, reply_quote=body.reply_quote, motion_guard=guard, model=body.model,
                 reasoning=body.reasoning, attachment_ids=body.attachment_ids, permission_mode=body.permission_mode, persona=body.persona, enqueue=body.enqueue,
                 domain_tools=tools, invoke_domain_tool=invoke,
-                map_context=body.map_context.model_dump(mode="json") if body.map_context else None)
+                map_context=body.map_context.model_dump(mode="json") if body.map_context else None,
+                workspace_cwd=workspace_cwd)

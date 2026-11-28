@@ -5,10 +5,9 @@ from __future__ import annotations
 from itertools import pairwise
 from typing import Any
 
-from runtime.msgs.numpy_compat import np
-
 from gateway.services.measurements import Measurement
 from runtime.msgs.measurement import AcousticMeasurement, ThermalMeasurement
+from runtime.msgs.numpy_compat import np
 
 
 def _acoustic_preview(sample: AcousticMeasurement) -> dict[str, Any]:

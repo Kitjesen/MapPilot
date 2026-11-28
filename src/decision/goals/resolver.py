@@ -7,6 +7,7 @@ from typing import Any
 
 from decision.llm.client import LLMConfig, create_llm_client
 from memory.spatial.tagged_locations import TaggedLocationStore
+from runtime.msgs.numpy_compat import np
 from runtime.tf.frames import map_frame_id
 
 from .fast import FastPathMixin
@@ -144,26 +145,33 @@ class TargetBeliefManager:
             verified = [h for h in self._hypotheses if h.verified and not h.rejected]
             return max(verified, key=lambda h: h.posterior) if verified else None
 
-        best = None
-        best_utility = -float("inf")
-        for h in active:
-            nav_cost = 0.0
-            if robot_position:
-                dx = h.position[0] - robot_position[0]
-                dy = h.position[1] - robot_position[1]
-                nav_cost = (dx**2 + dy**2) ** 0.5
-
-            info_gain = 0.0
-            for h2 in active:
-                if h2.object_id != h.object_id:
-                    d = sum((a - b) ** 2 for a, b in zip(h.position, h2.position)) ** 0.5
-                    if d < 3.0:
-                        info_gain += 0.3
-            utility = beta * h.posterior - nav_cost / 10.0 + rho * info_gain
-            if utility > best_utility:
-                best_utility = utility
-                best = h
-        return best
+        dim = min(len(h.position) for h in active)
+        positions = np.array([h.position[:dim] for h in active], dtype=np.float64)
+        try:
+            object_ids = np.array([int(h.object_id) for h in active], dtype=np.int64)
+        except (TypeError, ValueError):
+            id_map: dict[Any, int] = {}
+            object_ids = np.array(
+                [id_map.setdefault(h.object_id, len(id_map)) for h in active],
+                dtype=np.int64,
+            )
+        posteriors = np.array([h.posterior for h in active], dtype=np.float64)
+        robot_xy = (
+            np.asarray(robot_position[:2], dtype=np.float64)
+            if robot_position is not None and len(robot_position) >= 2
+            else None
+        )
+        best_idx = _select_next_target_index(
+            positions,
+            object_ids,
+            posteriors,
+            robot_xy,
+            float(beta),
+            float(rho),
+            3.0,
+            0.3,
+        )
+        return active[best_idx] if best_idx is not None else None
 
     @property
     def best_hypothesis(self) -> TargetHypothesis | None:
@@ -351,3 +359,54 @@ class GoalResolver(FastPathMixin, SlowPathMixin):
             candidate_id=next_target.object_id,
             frame_id=GOAL_RESOLVER_MAP_FRAME_ID,
         )
+
+
+def _select_next_target_index(
+    positions: np.ndarray,
+    object_ids: np.ndarray,
+    posteriors: np.ndarray,
+    robot_xy: np.ndarray | None = None,
+    beta: float = 0.5,
+    rho: float = 0.2,
+    info_radius: float = 3.0,
+    info_bonus: float = 0.3,
+) -> int | None:
+    """Pure-Python fallback for expected-utility hypothesis selection."""
+    pos_arr = np.asarray(positions, dtype=np.float64)
+    if pos_arr.ndim != 2 or pos_arr.shape[0] == 0 or pos_arr.shape[1] < 2:
+        return None
+    n = min(pos_arr.shape[0], len(object_ids), len(posteriors))
+    if n == 0:
+        return None
+
+    has_robot = robot_xy is not None and len(robot_xy) >= 2
+    rx = float(robot_xy[0]) if has_robot else 0.0
+    ry = float(robot_xy[1]) if has_robot else 0.0
+
+    best_idx: int | None = None
+    best_utility = -float("inf")
+    for i in range(n):
+        nav_cost = 0.0
+        if has_robot:
+            dx = float(pos_arr[i, 0]) - rx
+            dy = float(pos_arr[i, 1]) - ry
+            nav_cost = (dx * dx + dy * dy) ** 0.5
+
+        info_gain = 0.0
+        oid_i = int(object_ids[i])
+        for j in range(n):
+            if int(object_ids[j]) != oid_i:
+                d = float(np.linalg.norm(pos_arr[i] - pos_arr[j]))
+                if d < info_radius:
+                    info_gain += info_bonus
+        utility = beta * float(posteriors[i]) - nav_cost / 10.0 + rho * info_gain
+        if utility > best_utility:
+            best_utility = utility
+            best_idx = i
+    return best_idx
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_select_next_target_index = _select_next_target_index
+_select_next_target_index = load_vision_fn("select_next_target_index", _py_select_next_target_index)

@@ -10,11 +10,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from runtime.msgs.numpy_compat import np
 import yaml
 
 from decision.frontiers.types import Frontier
 from decision.llm.prompts import build_sgnav_subgraph_prompt
+from runtime.msgs.numpy_compat import np
 
 logger = logging.getLogger(__name__)
 

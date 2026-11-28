@@ -50,30 +50,37 @@ from gateway.services.exploration import (
     product_control_owns_explore,
     start_exploration_run,
 )
-from gateway.services.explore_runs import ensure_explore_runs
 from gateway.services.recording import NativeRecordingError
 from gateway.services.runtime_status import runtime_identity
-from runtime.service_catalogs.real import (
-    runtime_services,
-    service_groups,
-    service_metadata,
-    service_spec,
-    slam_status_services,
-)
 
 logger = logging.getLogger(__name__)
 
 _ACTIVE_SERVICE_STATES = {"running", "active"}
-_SERVICE_STATUS_DEFAULTS = tuple(dict.fromkeys((*runtime_services(), "gateway")))
 _FIELD_SERVICE_READINESS_DEFAULT_PATH = "/tmp/lingtu_service_readiness.json"
-_SLAM_STATUS_SERVICES = slam_status_services()
-_SLAM_SERVICE_GROUPS = service_groups()
 _EXPLORER_UNAVAILABLE_DETAIL = {
     "reason": "explorer_backend_not_running",
     "required_product": "explore",
     "supported_products": ["explore"],
     "action": "switch LingTu to the explore Product before starting exploration",
 }
+
+
+def _service_status_defaults() -> tuple[str, ...]:
+    from lingtu.real.service_catalog import runtime_services
+
+    return tuple(dict.fromkeys((*runtime_services(), "gateway")))
+
+
+def _slam_status_services() -> tuple[str, ...]:
+    from lingtu.real.service_catalog import slam_status_services
+
+    return slam_status_services()
+
+
+def _slam_service_groups() -> dict[str, list[str]]:
+    from lingtu.real.service_catalog import service_groups
+
+    return service_groups()
 
 def _parse_since(since: str) -> float:
     """Parse a human-readable duration into a Unix timestamp."""
@@ -102,9 +109,9 @@ def _parse_since(since: str) -> float:
 
 def _parse_service_names(names: str | None) -> tuple[str, ...]:
     if not names:
-        return _SERVICE_STATUS_DEFAULTS
+        return _service_status_defaults()
     parsed = tuple(item.strip() for item in names.split(",") if item.strip())
-    return parsed or _SERVICE_STATUS_DEFAULTS
+    return parsed or _service_status_defaults()
 
 
 def _mark_gateway_http_observed(service_details: dict[str, Any]) -> None:
@@ -275,6 +282,8 @@ def _field_status_for_service(
     if process is not None:
         units = (str(getattr(process, "target", "") or ""),)
     else:
+        from lingtu.real.service_catalog import service_spec
+
         spec = service_spec(service_name)
         units = tuple(spec.units) if spec is not None else ()
     unit_evidence = {unit: dict(systemd[unit]) for unit in units if unit and isinstance(systemd.get(unit), Mapping)}
@@ -302,6 +311,8 @@ def _field_status_for_service(
 
 
 def _service_metadata(gw: Any) -> dict[str, dict[str, Any]]:
+    from lingtu.real.service_catalog import service_metadata
+
     plan = getattr(gw, "_compiled_run_plan", None)
     environment = getattr(plan, "native_process_environment", {})
     return service_metadata(
@@ -760,6 +771,8 @@ def register_operation_routes(app, gw) -> None:
         responses={404: {"model": GatewayErrorResponse}},
     )
     async def explore_run_get(exploration_run_id: str):
+        from gateway.services.explore_runs import ensure_explore_runs
+
         try:
             result = ensure_explore_runs(gw).query(exploration_run_id)
         except ValueError as exc:
@@ -792,6 +805,8 @@ def register_operation_routes(app, gw) -> None:
         response_model=ExplorationRunListResponse,
     )
     async def explore_runs_list(limit: int = 20):
+        from gateway.services.explore_runs import ensure_explore_runs
+
         runs = ensure_explore_runs(gw)
         return {
             "schema_version": "lingtu.explore.run.list.v1",
@@ -853,26 +868,6 @@ def register_operation_routes(app, gw) -> None:
         },
     )
     async def explore_stop():
-        if product_control_owns_explore(gw):
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "schema_version": 1,
-                    "ok": False,
-                    "error": "product_control_stop_required",
-                    "message": (
-                        "Field exploration stop must use ProductControl so the "
-                        "robot is not reported stopped before parking evidence."
-                    ),
-                    "detail": {
-                        "reason": "parking_evidence_required",
-                        "operator_command": (
-                            "python -m lingtu.control stop "
-                            "--expected-product explore"
-                        ),
-                    },
-                },
-            )
         if not gw._explorer_stop_available():
             return JSONResponse(
                 status_code=503,
@@ -1015,7 +1010,7 @@ def register_operation_routes(app, gw) -> None:
                 field_readiness,
             ),
             "field_readiness": field_readiness,
-            "service_groups": _SLAM_SERVICE_GROUPS,
+            "service_groups": _slam_service_groups(),
             "service_metadata": metadata,
             "product_runtime": "native_dds",
         }
@@ -1030,7 +1025,7 @@ def register_operation_routes(app, gw) -> None:
         metadata = _service_metadata(gw)
         services, service_details = _service_status_snapshot(
             gw,
-            _SLAM_STATUS_SERVICES,
+            _slam_status_services(),
             field_readiness,
             metadata,
         )
@@ -1061,7 +1056,7 @@ def register_operation_routes(app, gw) -> None:
             "native_mode": native_mode,
             "services": services,
             "service_details": service_details,
-            "service_groups": _SLAM_SERVICE_GROUPS,
+            "service_groups": _slam_service_groups(),
             "service_metadata": metadata,
             "product_runtime": "native_dds",
             "manual_systemctl_required": False,

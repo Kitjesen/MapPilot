@@ -71,7 +71,283 @@ from .types import (
     tsp_sort_frontiers,
 )
 
-logger = logging.getLogger(__name__)
+
+def _extract_frontier_clusters(
+    grid: np.ndarray,
+    cluster_radius_cells: int,
+    min_frontier_size: int,
+) -> list[list[tuple[int, int]]]:
+    """Extract connected frontier cell clusters from an occupancy grid."""
+    if grid.ndim != 2:
+        return []
+    rows, cols = grid.shape
+    if rows < 3 or cols < 3:
+        return []
+
+    frontier_mask = np.zeros((rows, cols), dtype=bool)
+    free_mask = grid[1:-1, 1:-1] == FREE_CELL
+    has_unknown_neighbor = (
+        (grid[:-2, 1:-1] == UNKNOWN_CELL)
+        | (grid[2:, 1:-1] == UNKNOWN_CELL)
+        | (grid[1:-1, :-2] == UNKNOWN_CELL)
+        | (grid[1:-1, 2:] == UNKNOWN_CELL)
+    )
+    frontier_mask[1:-1, 1:-1] = free_mask & has_unknown_neighbor
+
+    visited = np.zeros_like(frontier_mask, dtype=bool)
+    clusters: list[list[tuple[int, int]]] = []
+
+    for r in range(rows):
+        for c in range(cols):
+            if frontier_mask[r, c] and not visited[r, c]:
+                cluster: list[tuple[int, int]] = []
+                queue = deque([(r, c)])
+                visited[r, c] = True
+
+                while queue:
+                    cr, cc = queue.popleft()
+                    cluster.append((cr, cc))
+                    for dr in range(-cluster_radius_cells, cluster_radius_cells + 1):
+                        for dc in range(-cluster_radius_cells, cluster_radius_cells + 1):
+                            nr, nc = cr + dr, cc + dc
+                            if (
+                                0 <= nr < rows
+                                and 0 <= nc < cols
+                                and frontier_mask[nr, nc]
+                                and not visited[nr, nc]
+                            ):
+                                visited[nr, nc] = True
+                                queue.append((nr, nc))
+
+                if len(cluster) >= min_frontier_size:
+                    clusters.append(cluster)
+
+    return clusters
+
+
+def _tsp_sort_order(
+    centers_rc: np.ndarray,
+    centers_xy: np.ndarray,
+    sizes: np.ndarray,
+    robot_xy: np.ndarray,
+    grid: np.ndarray | None,
+    frontier_limit: int,
+    ig_radius_cells: int,
+) -> list[int]:
+    """Compute greedy information-gain TSP visitation order for frontiers."""
+    if centers_xy.ndim != 2 or centers_rc.ndim != 2 or centers_xy.shape[1] < 2 or centers_rc.shape[1] < 2:
+        return list(range(len(centers_xy)))
+    n = len(centers_xy)
+    if (
+        n < 2
+        or n > frontier_limit
+        or len(centers_rc) != n
+        or len(sizes) != n
+        or len(robot_xy) < 2
+    ):
+        return list(range(n))
+
+    ig: list[float] = []
+    for idx in range(n):
+        if grid is None or grid.ndim != 2 or ig_radius_cells < 0:
+            ig.append(max(float(sizes[idx]), 1.0))
+            continue
+        r_val = float(centers_rc[idx, 0])
+        c_val = float(centers_rc[idx, 1])
+        if not (math.isfinite(r_val) and math.isfinite(c_val)):
+            ig.append(1.0)
+            continue
+        rows, cols = grid.shape
+        center_r = int(round(r_val))
+        center_c = int(round(c_val))
+        r_lo = max(0, center_r - ig_radius_cells)
+        r_hi = min(rows, center_r + ig_radius_cells + 1)
+        c_lo = max(0, center_c - ig_radius_cells)
+        c_hi = min(cols, center_c + ig_radius_cells + 1)
+        if r_hi <= r_lo or c_hi <= c_lo:
+            ig.append(1.0)
+        else:
+            unknown_count = int(np.count_nonzero(grid[r_lo:r_hi, c_lo:c_hi] == UNKNOWN_CELL))
+            ig.append(max(float(unknown_count), 1.0))
+
+    visited = [False] * n
+    order: list[int] = []
+    curr_x = float(robot_xy[0])
+    curr_y = float(robot_xy[1])
+
+    for _ in range(n):
+        best_idx = -1
+        best_cost = float("inf")
+        for j in range(n):
+            if visited[j]:
+                continue
+            dx = curr_x - float(centers_xy[j, 0])
+            dy = curr_y - float(centers_xy[j, 1])
+            dist = (dx * dx + dy * dy) ** 0.5
+            cost = 1.0 / ig[j] + dist
+            if cost < best_cost:
+                best_cost = cost
+                best_idx = j
+        if best_idx < 0:
+            break
+        visited[best_idx] = True
+        order.append(best_idx)
+        curr_x = float(centers_xy[best_idx, 0])
+        curr_y = float(centers_xy[best_idx, 1])
+
+    return order
+
+
+def _score_frontiers_numeric(
+    frontier_xy: np.ndarray,
+    frontier_dists: np.ndarray,
+    robot_xy: np.ndarray,
+    visited_xy: np.ndarray | None = None,
+    obj_xy: np.ndarray | None = None,
+    obj_kw_match: np.ndarray | None = None,
+    obj_cooc: np.ndarray | None = None,
+    obj_rel_hits: np.ndarray | None = None,
+    failed_xy: np.ndarray | None = None,
+    sticky_xy: np.ndarray | None = None,
+    sticky_ages: np.ndarray | None = None,
+    novelty_distance: float = 5.0,
+    nearby_object_radius: float = 3.0,
+    grounding_angle_threshold: float = 0.7854,
+    grounding_spatial_bonus: float = 0.1,
+    grounding_keyword_bonus: float = 0.4,
+    grounding_relation_bonus: float = 0.15,
+    failure_penalty_radius: float = 3.0,
+    failure_penalty_decay: float = 0.7,
+    sticky_distance: float = 1.5,
+    sticky_cooldown: float = 60.0,
+    sticky_max_penalty: float = 0.5,
+) -> tuple[
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[list[int]],
+]:
+    """Pure-Python numeric frontier scoring fallback matching `lingtu_vision_core`."""
+    nf = len(frontier_dists)
+    if nf == 0:
+        return [], [], [], [], [], [], [], []
+
+    max_dist = max(float(np.max(frontier_dists)), 1.0)
+    rx, ry = float(robot_xy[0]), float(robot_xy[1])
+
+    obj_dirs: list[tuple[float, bool]] = []
+    no = 0
+    if obj_xy is not None and len(obj_xy) > 0:
+        no = len(obj_xy)
+        deltas = obj_xy - np.array([rx, ry], dtype=np.float64)
+        dists = np.linalg.norm(deltas, axis=1)
+        for oi in range(no):
+            if float(dists[oi]) > 0.5:
+                obj_dirs.append(
+                    (
+                        math.atan2(float(deltas[oi, 1]), float(deltas[oi, 0])),
+                        bool(obj_kw_match[oi]) if obj_kw_match is not None else False,
+                    )
+                )
+
+    dist_scores: list[float] = []
+    novelty_scores: list[float] = []
+    language_scores: list[float] = []
+    grounding_scores: list[float] = []
+    frontier_angles: list[float] = []
+    failure_penalties: list[float] = []
+    sticky_penalties: list[float] = []
+    nearby_indices: list[list[int]] = []
+
+    has_visited = visited_xy is not None and len(visited_xy) > 0
+    has_failed = failed_xy is not None and len(failed_xy) > 0 and failure_penalty_radius > 0.0
+    has_sticky = (
+        sticky_xy is not None
+        and sticky_ages is not None
+        and len(sticky_xy) > 0
+        and sticky_distance > 0.0
+        and sticky_cooldown > 0.0
+    )
+
+    for fi in range(nf):
+        fx, fy = float(frontier_xy[fi, 0]), float(frontier_xy[fi, 1])
+        dist_scores.append(1.0 - (float(frontier_dists[fi]) / max_dist))
+
+        if has_visited:
+            min_v = float(np.min(np.linalg.norm(visited_xy - np.array([fx, fy]), axis=1)))
+            novelty_scores.append(min(1.0, min_v / novelty_distance))
+        else:
+            novelty_scores.append(1.0)
+
+        lang = 0.0
+        rel_hits = 0
+        nearby: list[int] = []
+        if no > 0:
+            dists_to_f = np.linalg.norm(obj_xy - np.array([fx, fy]), axis=1)
+            for idx in np.where(dists_to_f < nearby_object_radius)[0]:
+                oi = int(idx)
+                nearby.append(oi)
+                if obj_kw_match is not None and obj_kw_match[oi]:
+                    lang += 0.5
+                if obj_cooc is not None:
+                    lang += float(obj_cooc[oi])
+                if obj_rel_hits is not None:
+                    rel_hits += int(obj_rel_hits[oi])
+        language_scores.append(min(1.0, lang))
+        nearby_indices.append(nearby)
+
+        f_angle = math.atan2(fy - ry, fx - rx)
+        frontier_angles.append(f_angle)
+
+        grounding = 0.0
+        for obj_angle, kw_match in obj_dirs:
+            if abs(angle_diff(f_angle, obj_angle)) < grounding_angle_threshold:
+                grounding += grounding_spatial_bonus
+                if kw_match:
+                    grounding += grounding_keyword_bonus
+        if rel_hits > 0:
+            grounding += rel_hits * grounding_relation_bonus
+        grounding_scores.append(min(1.0, grounding))
+
+        max_fail = 0.0
+        if has_failed:
+            for ki in range(len(failed_xy)):
+                d = math.hypot(fx - float(failed_xy[ki, 0]), fy - float(failed_xy[ki, 1]))
+                if d < failure_penalty_radius:
+                    p = failure_penalty_decay * (1.0 - d / failure_penalty_radius)
+                    if p > max_fail:
+                        max_fail = p
+        failure_penalties.append(min(1.0, max_fail))
+
+        max_sticky = 0.0
+        if has_sticky:
+            for si in range(len(sticky_xy)):
+                age = float(sticky_ages[si])
+                if age > sticky_cooldown:
+                    continue
+                d = math.hypot(fx - float(sticky_xy[si, 0]), fy - float(sticky_xy[si, 1]))
+                if d < sticky_distance:
+                    tf = 1.0 - (age / sticky_cooldown)
+                    df = 1.0 - (d / sticky_distance)
+                    p = sticky_max_penalty * tf * df
+                    if p > max_sticky:
+                        max_sticky = p
+        sticky_penalties.append(min(1.0, max_sticky))
+
+    return (
+        dist_scores,
+        novelty_scores,
+        language_scores,
+        grounding_scores,
+        frontier_angles,
+        failure_penalties,
+        sticky_penalties,
+        nearby_indices,
+    )
 
 
 class FrontierScorer:
@@ -170,59 +446,11 @@ class FrontierScorer:
         if self._grid is None:
             return []
 
-        rows, cols = self._grid.shape
-        frontier_mask = np.zeros((rows, cols), dtype=bool)
-
-        free_mask = self._grid[1:-1, 1:-1] == FREE_CELL
-        has_unknown_neighbor = (
-            (self._grid[:-2, 1:-1] == UNKNOWN_CELL)
-            | (self._grid[2:, 1:-1] == UNKNOWN_CELL)
-            | (self._grid[1:-1, :-2] == UNKNOWN_CELL)
-            | (self._grid[1:-1, 2:] == UNKNOWN_CELL)
+        clusters = _extract_frontier_clusters(
+            self._grid,
+            self.cluster_radius_cells,
+            self.min_frontier_size,
         )
-        frontier_mask[1:-1, 1:-1] = free_mask & has_unknown_neighbor
-
-        visited = np.zeros_like(frontier_mask, dtype=bool)
-        clusters: list[list[tuple[int, int]]] = []
-        _bfs_start = _time_mod.time()
-        _bfs_timeout = False
-
-        for r in range(rows):
-            if _bfs_timeout:
-                break
-            for c in range(cols):
-                if _bfs_timeout:
-                    break
-                if frontier_mask[r, c] and not visited[r, c]:
-                    cluster: list[tuple[int, int]] = []
-                    queue = deque([(r, c)])
-                    visited[r, c] = True
-
-                    while queue:
-                        if len(cluster) % 200 == 0 and _time_mod.time() - _bfs_start > 0.5:
-                            _bfs_timeout = True
-                            break
-                        cr, cc = queue.popleft()
-                        cluster.append((cr, cc))
-                        for dr in range(-self.cluster_radius_cells, self.cluster_radius_cells + 1):
-                            for dc in range(-self.cluster_radius_cells, self.cluster_radius_cells + 1):
-                                nr, nc = cr + dr, cc + dc
-                                if 0 <= nr < rows and 0 <= nc < cols and frontier_mask[nr, nc] and not visited[nr, nc]:
-                                    visited[nr, nc] = True
-                                    queue.append((nr, nc))
-
-                    if not _bfs_timeout and len(cluster) >= self.min_frontier_size:
-                        clusters.append(cluster)
-
-                    if _bfs_timeout or _time_mod.time() - _bfs_start > 0.5:
-                        if not _bfs_timeout:
-                            _bfs_timeout = True
-                        logger.warning(
-                            "Frontier BFS exceeded 500ms budget, returning partial "
-                            "results (%d clusters, last cluster discarded)",
-                            len(clusters),
-                        )
-                        break
 
         self._frontiers = []
         for i, cluster in enumerate(clusters):
@@ -433,7 +661,6 @@ class FrontierScorer:
         if not self._frontiers:
             return []
 
-        max_dist = max(max(f.distance for f in self._frontiers), 1.0)
         inst_lower = instruction.lower()
 
         if inst_lower not in self._bilingual_kw_cache:
@@ -442,73 +669,118 @@ class FrontierScorer:
             self._bilingual_kw_cache[inst_lower] = extract_bilingual_keywords(inst_lower)
         inst_keywords = self._bilingual_kw_cache[inst_lower]
 
-        _obj_positions = None
-        _obj_labels_lower: list[str] = []
-        obj_directions: list[tuple[float, str]] = []
+        obj_xy = None
+        obj_kw_match = None
+        obj_cooc = None
+        obj_rel_hits = None
         if scene_objects:
-            _obj_positions = np.array([[obj["position"]["x"], obj["position"]["y"]] for obj in scene_objects])
-            _obj_labels_lower = [obj["label"].lower() for obj in scene_objects]
-            deltas = _obj_positions - robot_position[:2]
-            dists = np.linalg.norm(deltas, axis=1)
-            for i, (d, dist) in enumerate(zip(deltas, dists)):
-                if dist > 0.5:
-                    obj_directions.append((math.atan2(d[1], d[0]), _obj_labels_lower[i]))
-
-        _visited_arr = np.array([vp[:2] for vp in visited_positions]) if visited_positions else None
-
-        for frontier in self._frontiers:
-            frontier.nearby_labels = []
-
-            dist_score = 1.0 - (frontier.distance / max_dist)
-
-            novelty_score = 1.0
-            if _visited_arr is not None:
-                min_v = float(np.min(np.linalg.norm(_visited_arr - frontier.center_world[:2], axis=1)))
-                novelty_score = min(1.0, min_v / self.novelty_distance)
-
-            language_score = 0.0
-            nearby_labels: list[str] = []
-            if _obj_positions is not None:
-                dists_to_f = np.linalg.norm(_obj_positions - frontier.center_world[:2], axis=1)
-                for idx in np.where(dists_to_f < self.nearby_object_radius)[0]:
-                    lbl = scene_objects[idx]["label"]
-                    nearby_labels.append(lbl)
-                    lbl_lower = _obj_labels_lower[idx]
-                    if any(kw in lbl_lower or lbl_lower in kw for kw in inst_keywords):
-                        language_score += 0.5
-                    language_score += cooccurrence_score(inst_keywords, lbl_lower)
-                frontier.nearby_labels = nearby_labels
-                language_score = min(1.0, language_score)
-
-            frontier_angle = math.atan2(
-                frontier.center_world[1] - robot_position[1],
-                frontier.center_world[0] - robot_position[0],
+            obj_xy = np.array(
+                [[obj["position"]["x"], obj["position"]["y"]] for obj in scene_objects],
+                dtype=np.float64,
             )
-
-            grounding_score = 0.0
-            for obj_angle, obj_label in obj_directions:
-                if abs(angle_diff(frontier_angle, obj_angle)) < self.grounding_angle_threshold:
-                    grounding_score += self.grounding_spatial_bonus
-                    if any(kw in obj_label or obj_label in kw for kw in inst_keywords):
-                        grounding_score += self.grounding_keyword_bonus
-            if scene_relations and scene_objects:
+            obj_labels_lower = [obj["label"].lower() for obj in scene_objects]
+            obj_kw_match = np.fromiter(
+                (1 if any(kw in lbl or lbl in kw for kw in inst_keywords) else 0 for lbl in obj_labels_lower),
+                dtype=np.uint8,
+                count=len(obj_labels_lower),
+            )
+            obj_cooc = np.fromiter(
+                (cooccurrence_score(inst_keywords, lbl) for lbl in obj_labels_lower),
+                dtype=np.float64,
+                count=len(obj_labels_lower),
+            )
+            if scene_relations:
+                # O(O + R) index replaces the O(F * R * L * O) nested generator scan.
+                obj_labels_by_id: dict[Any, set[str]] = {}
+                for obj in scene_objects:
+                    obj_labels_by_id.setdefault(obj.get("id"), set()).add(obj.get("label", "").lower())
+                rel_count_by_label: dict[str, int] = {}
                 for rel in scene_relations:
-                    for nearby_lbl in nearby_labels:
-                        related_obj = next(
-                            (
-                                o
-                                for o in scene_objects
-                                if o.get("id") == rel.get("object_id")
-                                and o.get("label", "").lower() == nearby_lbl.lower()
-                            ),
-                            None,
-                        )
-                        if related_obj:
-                            grounding_score += self.grounding_relation_bonus
-            grounding_score = min(1.0, grounding_score)
+                    for lbl in obj_labels_by_id.get(rel.get("object_id"), ()):
+                        rel_count_by_label[lbl] = rel_count_by_label.get(lbl, 0) + 1
+                obj_rel_hits = np.fromiter(
+                    (rel_count_by_label.get(lbl, 0) for lbl in obj_labels_lower),
+                    dtype=np.int64,
+                    count=len(obj_labels_lower),
+                )
+            else:
+                obj_rel_hits = np.zeros(len(obj_labels_lower), dtype=np.int64)
+
+        visited_arr = (
+            np.array([vp[:2] for vp in visited_positions], dtype=np.float64)
+            if visited_positions
+            else None
+        )
+        failed_arr = (
+            np.array([fp[:2] for fp in self._failed_positions], dtype=np.float64)
+            if self._failed_positions
+            else None
+        )
+        sticky_arr = None
+        sticky_ages = None
+        if self._selected_history:
+            now = _time_mod.time()
+            sticky_arr = np.array([pos[:2] for pos, _ in self._selected_history], dtype=np.float64)
+            sticky_ages = np.array([now - ts for _, ts in self._selected_history], dtype=np.float64)
+
+        frontier_xy = np.array([f.center_world[:2] for f in self._frontiers], dtype=np.float64)
+        frontier_dists = np.array([f.distance for f in self._frontiers], dtype=np.float64)
+        robot_xy = np.asarray(robot_position[:2], dtype=np.float64)
+
+        (
+            dist_scores,
+            novelty_scores,
+            language_scores,
+            grounding_scores,
+            frontier_angles,
+            failure_penalties,
+            sticky_penalties,
+            nearby_indices,
+        ) = _score_frontiers_numeric(
+            frontier_xy,
+            frontier_dists,
+            robot_xy,
+            visited_arr,
+            obj_xy,
+            obj_kw_match,
+            obj_cooc,
+            obj_rel_hits,
+            failed_arr,
+            sticky_arr,
+            sticky_ages,
+            self.novelty_distance,
+            self.nearby_object_radius,
+            self.grounding_angle_threshold,
+            self.grounding_spatial_bonus,
+            self.grounding_keyword_bonus,
+            self.grounding_relation_bonus,
+            self._failure_penalty_radius,
+            self._failure_penalty_decay,
+            self._sticky_distance,
+            self._sticky_cooldown,
+            self._sticky_max_penalty,
+        )
+
+        total_w = (
+            self.distance_weight
+            + self.novelty_weight
+            + self.language_weight
+            + self.grounding_weight
+            + self.vision_weight
+            + self.semantic_prior_weight
+            + self.semantic_uncertainty_weight
+        )
+
+        for fi, frontier in enumerate(self._frontiers):
+            nearby_labels = (
+                [scene_objects[idx]["label"] for idx in nearby_indices[fi]]
+                if scene_objects and nearby_indices[fi]
+                else []
+            )
+            frontier.nearby_labels = nearby_labels
 
             vision_score = (
-                self._compute_vision_score(frontier_angle, instruction)
+                self._compute_vision_score(frontier_angles[fi], instruction)
                 if self.vision_weight > 0.0 and self._clip_encoder
                 else 0.0
             )
@@ -539,21 +811,12 @@ class FrontierScorer:
                 else 0.0
             )
 
-            total_w = (
-                self.distance_weight
-                + self.novelty_weight
-                + self.language_weight
-                + self.grounding_weight
-                + self.vision_weight
-                + self.semantic_prior_weight
-                + self.semantic_uncertainty_weight
-            )
             if total_w > 0:
                 frontier.score = (
-                    self.distance_weight / total_w * dist_score
-                    + self.novelty_weight / total_w * novelty_score
-                    + self.language_weight / total_w * language_score
-                    + self.grounding_weight / total_w * grounding_score
+                    self.distance_weight / total_w * dist_scores[fi]
+                    + self.novelty_weight / total_w * novelty_scores[fi]
+                    + self.language_weight / total_w * language_scores[fi]
+                    + self.grounding_weight / total_w * grounding_scores[fi]
                     + self.vision_weight / total_w * vision_score
                     + self.semantic_prior_weight / total_w * semantic_score
                     + self.semantic_uncertainty_weight / total_w * uncertainty_score
@@ -563,25 +826,33 @@ class FrontierScorer:
 
             frontier.score += 0.1 * kg_room_score
 
-            failure_penalty = self._compute_failure_penalty(frontier.center_world)
+            failure_penalty = failure_penalties[fi]
             if failure_penalty > 0:
                 frontier.score *= 1.0 - failure_penalty
 
             # Sticky frontier: penalize re-selection of recently visited areas
-            sticky_penalty = self._compute_sticky_penalty(frontier.center_world)
+            sticky_penalty = sticky_penalties[fi]
             if sticky_penalty > 0:
                 frontier.score *= 1.0 - sticky_penalty
 
         self._frontiers.sort(key=lambda f: f.score, reverse=True)
 
-        if self.tsp_reorder and len(self._frontiers) >= 2:
-            self._frontiers = tsp_sort_frontiers(
-                self._frontiers,
-                robot_position,
+        if self.tsp_reorder and 2 <= len(self._frontiers) <= self.tsp_frontier_limit:
+            centers_rc = np.array([f.center for f in self._frontiers], dtype=np.float64)
+            centers_xy = np.array([f.center_world for f in self._frontiers], dtype=np.float64)
+            sizes = np.array([f.size for f in self._frontiers], dtype=np.int64)
+            order = _tsp_sort_order(
+                centers_rc,
+                centers_xy,
+                sizes,
+                np.asarray(robot_position[:2], dtype=np.float64),
                 self._grid,
                 self.tsp_frontier_limit,
                 self.tsp_ig_radius_cells,
             )
+            self._frontiers = [self._frontiers[i] for i in order]
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("TSP reorder: %s", [f.frontier_id for f in self._frontiers])
 
         for frontier in self._frontiers:
             frontier.description = generate_frontier_description(
@@ -641,3 +912,13 @@ class FrontierScorer:
                 "frontiers": [f.to_dict() for f in self._frontiers[:5]],
             }
         )
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_extract_frontier_clusters = _extract_frontier_clusters
+_py_tsp_sort_order = _tsp_sort_order
+_py_score_frontiers_numeric = _score_frontiers_numeric
+_extract_frontier_clusters = load_vision_fn("extract_frontier_clusters", _py_extract_frontier_clusters)
+_tsp_sort_order = load_vision_fn("tsp_sort_order", _py_tsp_sort_order)
+_score_frontiers_numeric = load_vision_fn("score_frontiers_numeric", _py_score_frontiers_numeric)

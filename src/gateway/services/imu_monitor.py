@@ -11,8 +11,6 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-import grpc
-
 FIELDS = [f"{group}.{axis}" for group in ("angular_velocity_rad_s", "linear_acceleration_m_s2") for axis in "xyz"]
 
 
@@ -69,6 +67,8 @@ class ImuMonitor:
             self.closed.wait(1)
 
     def _read(self):
+        import grpc
+
         try:
             with self.source.stream("imu") as (samples, cancel):
                 with self.lock:

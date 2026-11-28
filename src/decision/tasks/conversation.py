@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -20,6 +21,50 @@ class ConversationError(ValueError):
 
 
 DEFAULT_BOT_ID = "lingtu-default"
+_BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+DEFAULT_BOT_PROFILES: tuple[dict, ...] = (
+    {
+        "id": "lingtu-default",
+        "name": "LingTu",
+        "shape": "orb",
+        "color": "graphite",
+        "size": 48,
+        "instructions": "",
+        "role": "通用助手",
+        "capabilities": [],
+    },
+    {
+        "id": "inspection",
+        "name": "现场巡检",
+        "shape": "grok-blob",
+        "color": "blue",
+        "size": 48,
+        "instructions": "关注现场巡检、异常记录和证据整理。",
+        "role": "巡检与证据",
+        "capabilities": ["巡检", "证据", "报告"],
+    },
+    {
+        "id": "navigation",
+        "name": "地图导航",
+        "shape": "grok-pebble",
+        "color": "aqua",
+        "size": 48,
+        "instructions": "关注地图、定位、路径规划和导航状态。",
+        "role": "地图与导航",
+        "capabilities": ["地图", "定位", "导航"],
+    },
+    {
+        "id": "maintenance",
+        "name": "设备维护",
+        "shape": "grok-hex",
+        "color": "honey",
+        "size": 48,
+        "instructions": "关注设备状态、传感器诊断和维护记录。",
+        "role": "设备与传感器",
+        "capabilities": ["设备", "传感器", "维护"],
+    },
+)
 
 
 def _bot_id(value: str | None) -> str:
@@ -56,6 +101,8 @@ class ConversationStore:
         path = Path(path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._closed = False
+        self._approval_events: dict[str, threading.Event] = {}
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         with self._db:
@@ -63,6 +110,17 @@ class ConversationStore:
                 CREATE TABLE IF NOT EXISTS conversations (
                     id TEXT PRIMARY KEY,
                     bot_id TEXT NOT NULL DEFAULT 'lingtu-default'
+                );
+                CREATE TABLE IF NOT EXISTS bot_profiles (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    shape TEXT NOT NULL,
+                    color TEXT NOT NULL,
+                    size INTEGER NOT NULL DEFAULT 48,
+                    instructions TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT '',
+                    capabilities TEXT NOT NULL DEFAULT '[]',
+                    updated_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS assistant_preferences (
                     id TEXT PRIMARY KEY, content TEXT NOT NULL
@@ -164,6 +222,115 @@ class ConversationStore:
                         WHERE conversation_id=? AND id=?""",
                         (row["final_text"] or row["text"], row["final_kind"] or row["kind"], json.dumps(metadata),
                          row["conversation_id"], row["id"]))
+            if self._db.execute("SELECT 1 FROM bot_profiles LIMIT 1").fetchone() is None:
+                seeded_at = time.time()
+                for preset in DEFAULT_BOT_PROFILES:
+                    self._db.execute(
+                        """INSERT INTO bot_profiles
+                           (id,name,shape,color,size,instructions,role,capabilities,updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (
+                            preset["id"], preset["name"], preset["shape"], preset["color"],
+                            preset["size"], preset["instructions"], preset["role"],
+                            json.dumps(preset["capabilities"], ensure_ascii=False), seeded_at,
+                        ),
+                    )
+
+    @staticmethod
+    def _bot_profile(row) -> dict:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "shape": row["shape"],
+            "color": row["color"],
+            "size": int(row["size"]),
+            "instructions": row["instructions"],
+            "role": row["role"],
+            "capabilities": json.loads(row["capabilities"] or "[]"),
+            "updated_at": row["updated_at"],
+        }
+
+    def list_bots(self) -> dict:
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM bot_profiles ORDER BY rowid").fetchall()
+            return {"bots": [self._bot_profile(row) for row in rows]}
+
+    def save_bot(self, bot_id: str, profile: dict) -> dict:
+        if not isinstance(bot_id, str) or not _BOT_ID_RE.match(bot_id):
+            raise ConversationError("invalid_bot_id")
+        if not isinstance(profile, dict):
+            raise ConversationError("invalid_bot_profile")
+        if profile.get("id") not in (None, "", bot_id):
+            raise ConversationError("invalid_bot_id")
+        name = profile.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 32:
+            raise ConversationError("invalid_bot_name")
+        name = name.strip()
+        shape = profile.get("shape")
+        if not isinstance(shape, str) or not shape.strip() or len(shape.strip()) > 64:
+            raise ConversationError("invalid_bot_shape")
+        shape = shape.strip()
+        color = profile.get("color")
+        if not isinstance(color, str) or not color.strip() or len(color.strip()) > 64:
+            raise ConversationError("invalid_bot_color")
+        color = color.strip()
+        size = profile.get("size", 48)
+        if size is None:
+            size = 48
+        if isinstance(size, bool) or not isinstance(size, int) or size not in {48, 64}:
+            raise ConversationError("invalid_bot_size")
+        instructions = profile.get("instructions", "")
+        if instructions is None:
+            instructions = ""
+        if not isinstance(instructions, str) or len(instructions) > 1600:
+            raise ConversationError("invalid_bot_instructions")
+        instructions = instructions.strip()
+        role = profile.get("role", "")
+        if role is None:
+            role = ""
+        if not isinstance(role, str):
+            raise ConversationError("invalid_bot_role")
+        role = role.strip()[:80]
+        raw_capabilities = profile.get("capabilities", [])
+        if raw_capabilities is None:
+            raw_capabilities = []
+        if not isinstance(raw_capabilities, list) or any(not isinstance(item, str) for item in raw_capabilities):
+            raise ConversationError("invalid_bot_capabilities")
+        capabilities = [item.strip() for item in raw_capabilities if item.strip()][:12]
+        updated_at = time.time()
+        with self._lock, self._db:
+            self._db.execute(
+                """INSERT INTO bot_profiles
+                   (id,name,shape,color,size,instructions,role,capabilities,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       name=excluded.name,
+                       shape=excluded.shape,
+                       color=excluded.color,
+                       size=excluded.size,
+                       instructions=excluded.instructions,
+                       role=excluded.role,
+                       capabilities=excluded.capabilities,
+                       updated_at=excluded.updated_at""",
+                (
+                    bot_id, name, shape, color, size, instructions, role,
+                    json.dumps(capabilities, ensure_ascii=False), updated_at,
+                ),
+            )
+            row = self._db.execute("SELECT * FROM bot_profiles WHERE id=?", (bot_id,)).fetchone()
+            return self._bot_profile(row)
+
+    def delete_bot(self, bot_id: str) -> dict:
+        if bot_id == DEFAULT_BOT_ID:
+            raise ConversationError("bot_delete_forbidden")
+        with self._lock, self._db:
+            if self._db.execute("SELECT 1 FROM bot_profiles WHERE id=?", (bot_id,)).fetchone() is None:
+                raise ConversationError("bot_not_found")
+            count = self._db.execute("SELECT COUNT(*) FROM bot_profiles").fetchone()[0]
+            if count <= 1:
+                raise ConversationError("bot_delete_forbidden")
+            self._db.execute("DELETE FROM bot_profiles WHERE id=?", (bot_id,))
+            return {"deleted": True, "id": bot_id}
 
     def preferences(self) -> dict:
         with self._lock:
@@ -705,6 +872,7 @@ class ConversationStore:
                 VALUES (?,?,?,?,?,?)""",
                 (conversation_id, approval_id, turn_id, tool_call_id, tool_name,
                  json.dumps(arguments, ensure_ascii=False)))
+            self._approval_events[approval_id] = threading.Event()
             return self.approval(conversation_id, approval_id)
 
     def approval(self, conversation_id: str, approval_id: str) -> dict:
@@ -716,44 +884,106 @@ class ConversationStore:
                 raise ConversationError("approval_not_found")
             return self._approval(row)
 
-    def decide_approval(self, conversation_id: str, approval_id: str, approved: bool) -> dict:
-        with self._lock, self._db:
+    def wait_approval(self, conversation_id: str, approval_id: str, timeout: float = 0.5) -> dict:
+        with self._lock:
             approval = self.approval(conversation_id, approval_id)
-            state = "approved" if approved else "denied"
-            if approval["state"] == state:
-                return approval
             if approval["state"] != "pending":
-                raise ConversationError("approval_decision_conflict")
-            if self.turn(conversation_id, approval["turn_id"])["state"] != "running":
-                raise ConversationError("approval_closed")
-            self._db.execute("UPDATE approvals SET state=? WHERE approval_id=?", (state, approval_id))
-            return {**approval, "state": state}
+                return approval
+            event = self._approval_events.get(approval_id)
+            if event is None:
+                event = threading.Event()
+                self._approval_events[approval_id] = event
+        event.wait(timeout)
+        with self._lock:
+            if self._closed:
+                return {**approval, "state": "cancelled"}
+            return self.approval(conversation_id, approval_id)
+
+    def decide_approval(self, conversation_id: str, approval_id: str, approved: bool) -> dict:
+        event = None
+        with self._lock:
+            with self._db:
+                approval = self.approval(conversation_id, approval_id)
+                state = "approved" if approved else "denied"
+                if approval["state"] == state:
+                    return approval
+                if approval["state"] != "pending":
+                    raise ConversationError("approval_decision_conflict")
+                if self.turn(conversation_id, approval["turn_id"])["state"] != "running":
+                    raise ConversationError("approval_closed")
+                self._db.execute("UPDATE approvals SET state=? WHERE approval_id=?", (state, approval_id))
+            event = self._approval_events.pop(approval_id, None)
+        if event is not None:
+            event.set()
+        return {**approval, "state": state}
+
+    def _finish_turn(self, conversation_id: str, turn_id: str, *, state: str, kind: str,
+                     text: str, model_items: list, failure_reason: str = "", metadata: dict | None = None
+                     ) -> tuple[dict | None, list[dict]]:
+        with self._lock:
+            with self._db:
+                cancelled_rows = self._db.execute(
+                    "SELECT * FROM approvals WHERE conversation_id=? AND turn_id=? AND state='pending'",
+                    (conversation_id, turn_id),
+                ).fetchall()
+                self._db.execute("""UPDATE turns SET state=?,kind=?,text=?,model_items=?,failure_reason=?,
+                    finished_at=COALESCE(finished_at,?)
+                    WHERE conversation_id=? AND turn_id=?""",
+                    (state, kind, text, json.dumps(model_items, ensure_ascii=False), failure_reason,
+                     time.time(), conversation_id, turn_id))
+                self._db.execute("UPDATE approvals SET state='cancelled' WHERE conversation_id=? AND turn_id=? AND state='pending'",
+                                 (conversation_id, turn_id))
+                cancelled_approvals = [{**self._approval(row), "state": "cancelled"} for row in cancelled_rows]
+                rows = self._db.execute("""SELECT id,metadata FROM messages
+                    WHERE conversation_id=? AND turn_id=? AND role='assistant'""", (conversation_id, turn_id)).fetchall()
+                final_message = None
+                for row in rows:
+                    details = json.loads(row["metadata"] or "null")
+                    if details and details.get("status") == "streaming":
+                        details.update(metadata or {})
+                        details["status"] = state
+                        self._db.execute("""UPDATE messages SET text=?,kind=?,metadata=?,revision=revision+1,
+                            run_id=(SELECT run_id FROM turns WHERE turn_id=?) WHERE conversation_id=? AND id=?""",
+                            (text, kind, json.dumps(details), turn_id, conversation_id, row["id"]))
+                        final_message = dict(self._db.execute("SELECT * FROM messages WHERE conversation_id=? AND id=?",
+                                                             (conversation_id, row["id"])).fetchone())
+                        final_message["metadata"] = details
+            events = [
+                event for row in cancelled_rows
+                if (event := self._approval_events.pop(row["approval_id"], None)) is not None
+            ]
+        for event in events:
+            event.set()
+        return final_message, cancelled_approvals
 
     def finish(self, conversation_id: str, turn_id: str, *, state: str, kind: str,
                text: str, model_items: list, failure_reason: str = "", metadata: dict | None = None):
-        with self._lock, self._db:
-            self._db.execute("""UPDATE turns SET state=?,kind=?,text=?,model_items=?,failure_reason=?,
-                finished_at=COALESCE(finished_at,?)
-                WHERE conversation_id=? AND turn_id=?""",
-                (state, kind, text, json.dumps(model_items, ensure_ascii=False), failure_reason,
-                 time.time(), conversation_id, turn_id))
-            self._db.execute("UPDATE approvals SET state='cancelled' WHERE conversation_id=? AND turn_id=? AND state='pending'",
-                             (conversation_id, turn_id))
-            rows = self._db.execute("""SELECT id,metadata FROM messages
-                WHERE conversation_id=? AND turn_id=? AND role='assistant'""", (conversation_id, turn_id)).fetchall()
-            final_message = None
-            for row in rows:
-                details = json.loads(row["metadata"] or "null")
-                if details and details.get("status") == "streaming":
-                    details.update(metadata or {})
-                    details["status"] = state
-                    self._db.execute("""UPDATE messages SET text=?,kind=?,metadata=?,revision=revision+1,
-                        run_id=(SELECT run_id FROM turns WHERE turn_id=?) WHERE conversation_id=? AND id=?""",
-                        (text, kind, json.dumps(details), turn_id, conversation_id, row["id"]))
-                    final_message = dict(self._db.execute("SELECT * FROM messages WHERE conversation_id=? AND id=?",
-                                                         (conversation_id, row["id"])).fetchone())
-                    final_message["metadata"] = details
-            return final_message
+        final_message, _ = self._finish_turn(
+            conversation_id, turn_id, state=state, kind=kind,
+            text=text, model_items=model_items, failure_reason=failure_reason, metadata=metadata,
+        )
+        return final_message
+
+    def _cancel_turn_details(self, conversation_id: str, turn_id: str) -> tuple[dict, dict | None, list[dict], bool]:
+        with self._lock:
+            turn = self.turn(conversation_id, turn_id)
+            state = turn["state"]
+            if state not in {"queued", "running"}:
+                return turn, None, [], False
+            if state == "queued":
+                kind, text = "queue", "已取消待执行消息。"
+            else:
+                kind, text = "control", "本轮执行已取消。"
+            final_message, cancelled_approvals = self._finish_turn(
+                conversation_id, turn_id, state="cancelled", kind=kind,
+                text=text, model_items=[], failure_reason="cancelled",
+                metadata={"status": "cancelled", "activity_type": "model", "activity_state": "cancelled"},
+            )
+            return self.turn(conversation_id, turn_id), final_message, cancelled_approvals, True
+
+    def cancel_turn(self, conversation_id: str, turn_id: str) -> dict:
+        turn, _, _, _ = self._cancel_turn_details(conversation_id, turn_id)
+        return turn
 
     def context_checkpoint(self, conversation_id: str) -> dict:
         with self._lock:
@@ -959,4 +1189,9 @@ class ConversationStore:
 
     def close(self):
         with self._lock:
+            self._closed = True
+            events = list(self._approval_events.values())
+            self._approval_events.clear()
             self._db.close()
+        for event in events:
+            event.set()

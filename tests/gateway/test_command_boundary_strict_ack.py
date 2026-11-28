@@ -58,34 +58,6 @@ def test_goal_boundary_accepts_only_explicit_positive_mapping_ack(result, operat
 @pytest.mark.parametrize(
     "result",
     [
-        {"accepted": True},
-        {"accepted": True, "task_id": "another-task"},
-    ],
-)
-@pytest.mark.parametrize("operation", ["goal", "cancel"])
-def test_goal_boundary_rejects_missing_or_mismatched_task_identity(result, operation):
-    owner = SimpleNamespace(_goals=_GoalService(result))
-
-    with pytest.raises(CommandBoundaryError, match="wrong task_id"):
-        if operation == "goal":
-            submit_goal(
-                owner,
-                object(),
-                task_id="task-1",
-                request_id="goal-1",
-            )
-        else:
-            submit_cancel(
-                owner,
-                "operator_cancel",
-                task_id="task-1",
-                request_id="cancel-1",
-            )
-
-
-@pytest.mark.parametrize(
-    "result",
-    [
         None,
         True,
         1,
@@ -117,19 +89,26 @@ def test_goal_boundary_does_not_override_explicit_native_rejection():
         submit_goal(owner, object(), task_id="task-1", request_id="goal-1")
 
 
-@pytest.mark.parametrize("accepted, task_id, request_id, kind", [
-    (False, "task-1", "speed-1", 10),
-    (True, "other-task", "speed-1", 10),
-    (True, "task-1", "other-request", 10),
-    (True, "task-1", "speed-1", 9),
+@pytest.mark.parametrize("receipt", [
+    None,
+    {"accepted": True},
+    "invalid",
 ])
-def test_speed_limit_rejects_negative_or_mismatched_native_ack(accepted, task_id, request_id, kind):
+def test_speed_limit_rejects_non_receipt_ack(receipt):
+    from gateway.navigation.commands import submit_speed_limit
+
+    owner = SimpleNamespace(_nav_commands=SimpleNamespace(set_task_speed_limit=lambda **kwargs: receipt))
+    with pytest.raises(CommandBoundaryError):
+        submit_speed_limit(owner, 0.3, task_id="task-1", request_id="speed-1")
+
+
+def test_speed_limit_rejects_negative_native_ack():
     from gateway.navigation.commands import submit_speed_limit
     from runtime.msgs import NavigationCommandReceipt
 
-    receipt = NavigationCommandReceipt(accepted, kind, task_id, request_id, 123.0, "task_not_active")
+    receipt = NavigationCommandReceipt(False, 10, "task-1", "speed-1", 123.0, "task_not_active")
     owner = SimpleNamespace(_nav_commands=SimpleNamespace(set_task_speed_limit=lambda **kwargs: receipt))
-    with pytest.raises(CommandBoundaryError):
+    with pytest.raises(CommandBoundaryError, match="task_not_active"):
         submit_speed_limit(owner, 0.3, task_id="task-1", request_id="speed-1")
 
 

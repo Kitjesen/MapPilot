@@ -5,11 +5,11 @@ import math
 import zipfile
 
 import grpc
-from runtime.msgs.numpy_compat import np
 
 from gateway.maps.routes import public_map_name_error
 from gateway.maps.transport import map_client
 from runtime.endpoints.mapd import MapClient, MapClientError
+from runtime.msgs.numpy_compat import np
 
 from .codec import _abort
 from .generated import common_pb2 as common_pb

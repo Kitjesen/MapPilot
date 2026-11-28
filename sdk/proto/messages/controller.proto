@@ -1,22 +1,40 @@
-// Restored from the public gateway descriptors. See README.md.
 syntax = "proto3";
-
 package doso.v1;
+
 import "common.proto";
 
+enum ControllerMode {
+  CONTROLLER_MODE_UNKNOWN = 0;
+  CONTROLLER_MODE_BUILTIN = 1;
+  CONTROLLER_MODE_EXTERNAL = 2;
+}
+
+// Read-only RC stick and switch telemetry forwarded from Board A for untethered RL policies.
+message RemoteState {
+  double lx = 1;
+  double ly = 2;
+  double rx = 3;
+  double ry = 4;
+  uint32 buttons = 5;
+  bool active = 6;
+}
+
 message ControllerState {
-  .doso.v1.ControllerMode mode = 1;
+  ControllerMode mode = 1;
   string session_id = 2;
   bool active = 3;
   bool motor_output_enabled = 4;
+  // Last frame validated by the robot. Disabled output stores targets for Enable.
   uint64 last_sequence = 5;
   string reason = 6;
   optional double received_age_ms = 7;
   bool fresh = 8;
   bool motor_disable_confirmed = 9;
   uint32 joint_count = 10;
+  optional RemoteState remote = 11;
 }
 
+// Robot joint order. q in rad, dq in rad/s, tau in N*m.
 message JointCommand {
   double q = 1;
   double dq = 2;
@@ -26,20 +44,21 @@ message JointCommand {
 }
 
 message JointTargets {
-  repeated .doso.v1.JointCommand joints = 1;
+  repeated JointCommand joints = 1;
 }
 
 message ExternalControlRequest {
-  .doso.v1.Command command = 1;
+  Command command = 1;
   uint64 sequence = 2;
+  // Brainstem-issued window captured with the original targets. Never retag queued frames.
   uint64 input_window = 3;
   oneof action {
-    .doso.v1.Empty enter = 4;
-    .doso.v1.Empty enable = 5;
-    .doso.v1.Empty heartbeat = 6;
-    .doso.v1.JointTargets frame = 7;
-    .doso.v1.Empty close = 8;
-    .doso.v1.Empty disable = 9;
+    Empty enter = 4;
+    Empty enable = 5;
+    Empty heartbeat = 6;
+    JointTargets frame = 7;
+    Empty close = 8;
+    Empty disable = 9;
   }
 }
 
@@ -48,13 +67,8 @@ message ExternalControlReply {
   uint64 sequence = 2;
   bool accepted = 3;
   string reason = 4;
+  // Local native queue admission. ControllerState.last_sequence reports robot validation.
   bool ingress_accepted = 5;
   uint64 input_window = 6;
-  .doso.v1.ControllerState state = 7;
-}
-
-enum ControllerMode {
-  CONTROLLER_MODE_UNKNOWN = 0;
-  CONTROLLER_MODE_BUILTIN = 1;
-  CONTROLLER_MODE_EXTERNAL = 2;
+  ControllerState state = 7;
 }

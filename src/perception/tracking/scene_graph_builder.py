@@ -92,140 +92,32 @@ class SceneGraphBuilder:
                 The last two exist so tests can prove equivalence on the same
                 input; production code should leave it at ``None``.
         """
-        relations: list[SpatialRelation] = []
         objs = list(self.objects.values())
         n = len(objs)
-        if n < 2:
-            return relations
-
-        max_relation_dist = RELATION_NEAR_THRESHOLD * 3
-
-        if strategy is None:
-            use_hash = n > self.SPATIAL_HASH_THRESHOLD
-        elif strategy == "hash":
-            use_hash = True
-        elif strategy == "bruteforce":
-            use_hash = False
-        else:
+        strat = "auto" if strategy is None else strategy
+        if strat not in ("auto", "hash", "bruteforce"):
             raise ValueError(f"unknown strategy: {strategy!r}")
+        if n < 2:
+            return []
 
-        if use_hash:
-            candidate_pairs = self._hash_candidate_pairs(objs, max_relation_dist)
-        else:
-            candidate_pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+        object_ids = np.array([o.object_id for o in objs], dtype=np.int64)
+        positions = np.array([o.position[:3] for o in objs], dtype=np.float64)
+        extents = np.array([o.extent[:3] for o in objs], dtype=np.float64)
 
-        for i, j in candidate_pairs:
-            a, b = objs[i], objs[j]
-            dx = float(a.position[0] - b.position[0])
-            dy = float(a.position[1] - b.position[1])
-            dz = float(a.position[2] - b.position[2])
-            dist_3d = math.sqrt(dx * dx + dy * dy + dz * dz)
-
-            gap_x = max(0.0, abs(dx) - a.extent[0] - b.extent[0])
-            gap_y = max(0.0, abs(dy) - a.extent[1] - b.extent[1])
-            gap_z = max(0.0, abs(dz) - a.extent[2] - b.extent[2])
-            bbox_gap_3d = math.sqrt(gap_x**2 + gap_y**2 + gap_z**2)
-            bbox_gap_2d = math.sqrt(gap_x**2 + gap_y**2)
-
-            overlap_x = abs(dx) < a.extent[0] + b.extent[0]
-            overlap_y = abs(dy) < a.extent[1] + b.extent[1]
-            horizontal_overlap = overlap_x and overlap_y
-
-            if bbox_gap_3d < RELATION_NEAR_THRESHOLD:
-                relations.append(
-                    SpatialRelation(
-                        subject_id=a.object_id,
-                        relation="near",
-                        object_id=b.object_id,
-                        distance=round(dist_3d, 2),
-                    )
-                )
-
-            a_bottom = a.position[2] - a.extent[2]
-            a_top = a.position[2] + a.extent[2]
-            b_bottom = b.position[2] - b.extent[2]
-            b_top = b.position[2] + b.extent[2]
-
-            if horizontal_overlap:
-                on_tolerance = RELATION_ON_THRESHOLD + 0.1 * (a.extent[2] + b.extent[2])
-                if abs(a_bottom - b_top) < on_tolerance and dz > 0:
-                    relations.append(
-                        SpatialRelation(
-                            subject_id=a.object_id,
-                            relation="on",
-                            object_id=b.object_id,
-                            distance=round(abs(a_bottom - b_top), 2),
-                        )
-                    )
-                elif abs(b_bottom - a_top) < on_tolerance and dz < 0:
-                    relations.append(
-                        SpatialRelation(
-                            subject_id=b.object_id,
-                            relation="on",
-                            object_id=a.object_id,
-                            distance=round(abs(b_bottom - a_top), 2),
-                        )
-                    )
-
-                if gap_z > on_tolerance:
-                    if dz > 0:
-                        relations.append(
-                            SpatialRelation(
-                                subject_id=a.object_id,
-                                relation="above",
-                                object_id=b.object_id,
-                                distance=round(gap_z, 2),
-                            )
-                        )
-                    else:
-                        relations.append(
-                            SpatialRelation(
-                                subject_id=a.object_id,
-                                relation="below",
-                                object_id=b.object_id,
-                                distance=round(gap_z, 2),
-                            )
-                        )
-
-            if bbox_gap_2d < RELATION_NEAR_THRESHOLD * 2:
-                dir_threshold_y = a.extent[1] + b.extent[1] + 0.3
-                dir_threshold_x = a.extent[0] + b.extent[0] + 0.3
-
-                if dy > dir_threshold_y:
-                    relations.append(
-                        SpatialRelation(
-                            subject_id=a.object_id,
-                            relation="left_of",
-                            object_id=b.object_id,
-                        )
-                    )
-                elif dy < -dir_threshold_y:
-                    relations.append(
-                        SpatialRelation(
-                            subject_id=a.object_id,
-                            relation="right_of",
-                            object_id=b.object_id,
-                        )
-                    )
-
-                if dx > dir_threshold_x:
-                    relations.append(
-                        SpatialRelation(
-                            subject_id=a.object_id,
-                            relation="in_front_of",
-                            object_id=b.object_id,
-                        )
-                    )
-                elif dx < -dir_threshold_x:
-                    relations.append(
-                        SpatialRelation(
-                            subject_id=a.object_id,
-                            relation="behind",
-                            object_id=b.object_id,
-                        )
-                    )
-
-        return relations
+        raw = _compute_spatial_relations_3d(
+            object_ids,
+            positions,
+            extents,
+            RELATION_NEAR_THRESHOLD,
+            RELATION_ON_THRESHOLD,
+            self.SPATIAL_HASH_CELL_SIZE,
+            self.SPATIAL_HASH_THRESHOLD,
+            strat,
+        )
+        return [
+            SpatialRelation(subject_id=sid, relation=rel, object_id=oid, distance=dist)
+            for sid, rel, oid, dist in raw
+        ]
 
     # ------------------------------------------------------------------
     # Spatial hash (large-scene acceleration for compute_spatial_relations)
@@ -317,27 +209,7 @@ class SceneGraphBuilder:
             return []
 
         positions_2d = np.array([obj.position[:2] for obj in objs], dtype=np.float64)
-
-        try:
-            from sklearn.cluster import DBSCAN
-
-            clustering = DBSCAN(
-                eps=REGION_CLUSTER_RADIUS,
-                min_samples=1,
-                metric="euclidean",
-            ).fit(positions_2d)
-            cluster_labels = clustering.labels_
-        except ImportError:
-            try:
-                from scipy.cluster.hierarchy import fcluster, linkage
-
-                if len(positions_2d) >= 2:
-                    Z = linkage(positions_2d, method="single", metric="euclidean")
-                    cluster_labels = fcluster(Z, t=REGION_CLUSTER_RADIUS, criterion="distance") - 1
-                else:
-                    cluster_labels = np.array([0])
-            except ImportError:
-                cluster_labels = np.arange(len(objs))
+        cluster_labels = _dbscan_regions_3d(positions_2d, REGION_CLUSTER_RADIUS, 1)
 
         cluster_to_objs: dict[int, list[int]] = {}
         for idx, cl in enumerate(cluster_labels):
@@ -869,3 +741,166 @@ class SceneGraphBuilder:
             )
 
         return subgraphs
+
+
+def _dbscan_regions_3d(
+    positions: np.ndarray,
+    eps: float,
+    min_samples: int = 1,
+) -> list[int]:
+    """Pure-Python Euclidean DBSCAN fallback supporting 2D and 3D point sets."""
+    pos_arr = np.asarray(positions, dtype=np.float64)
+    if pos_arr.ndim != 2 or pos_arr.shape[0] == 0:
+        return []
+    n = pos_arr.shape[0]
+    if not (eps >= 0.0 and math.isfinite(eps)):
+        return [-1] * n
+
+    adj: list[list[int]] = [[i] for i in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            if float(np.linalg.norm(pos_arr[i] - pos_arr[j])) <= eps:
+                adj[i].append(j)
+                adj[j].append(i)
+
+    is_core = [len(nbrs) >= min_samples for nbrs in adj]
+    labels = [-2] * n
+    cluster_id = 0
+    for i in range(n):
+        if labels[i] != -2 or not is_core[i]:
+            continue
+        labels[i] = cluster_id
+        stack = [i]
+        while stack:
+            u = stack.pop()
+            for v in adj[u]:
+                if labels[v] in (-2, -1):
+                    was_unvisited = labels[v] == -2
+                    labels[v] = cluster_id
+                    if was_unvisited and is_core[v]:
+                        stack.append(v)
+        cluster_id += 1
+    return [-1 if lbl == -2 else lbl for lbl in labels]
+
+
+def _compute_spatial_relations_3d(
+    object_ids: np.ndarray,
+    positions: np.ndarray,
+    extents: np.ndarray,
+    near_threshold: float = RELATION_NEAR_THRESHOLD,
+    on_threshold: float = RELATION_ON_THRESHOLD,
+    cell_size: float = SceneGraphBuilder.SPATIAL_HASH_CELL_SIZE,
+    hash_threshold: int = SceneGraphBuilder.SPATIAL_HASH_THRESHOLD,
+    strategy: str = "auto",
+) -> list[tuple[int, str, int, float]]:
+    """Pure-Python 3D spatial-hash / brute-force AABB relation fallback."""
+    ids = np.asarray(object_ids, dtype=np.int64)
+    pos = np.asarray(positions, dtype=np.float64)
+    ext = np.asarray(extents, dtype=np.float64)
+    n = len(ids)
+    if strategy == "auto":
+        use_hash = n > hash_threshold
+    elif strategy == "hash":
+        use_hash = True
+    elif strategy == "bruteforce":
+        use_hash = False
+    else:
+        raise ValueError(f"unknown strategy: {strategy!r}")
+
+    if n < 2:
+        return []
+
+    max_relation_dist = near_threshold * 3.0
+    if use_hash and cell_size > 0.0:
+        buckets: dict[tuple[int, int, int], list[int]] = {}
+        cell_of: list[tuple[int, int, int]] = []
+        for idx in range(n):
+            key = (
+                int(math.floor(float(pos[idx, 0]) / cell_size)),
+                int(math.floor(float(pos[idx, 1]) / cell_size)),
+                int(math.floor(float(pos[idx, 2]) / cell_size)),
+            )
+            buckets.setdefault(key, []).append(idx)
+            cell_of.append(key)
+        ring = max(1, int(math.ceil(max_relation_dist / cell_size)))
+        offsets = [
+            (ox, oy, oz)
+            for ox in range(-ring, ring + 1)
+            for oy in range(-ring, ring + 1)
+            for oz in range(-ring, ring + 1)
+        ]
+        pair_set: set[tuple[int, int]] = set()
+        for idx, (cx, cy, cz) in enumerate(cell_of):
+            for ox, oy, oz in offsets:
+                nbrs = buckets.get((cx + ox, cy + oy, cz + oz))
+                if not nbrs:
+                    continue
+                for jdx in nbrs:
+                    if jdx > idx:
+                        pair_set.add((idx, jdx))
+        candidate_pairs = sorted(pair_set)
+    else:
+        candidate_pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+
+    relations: list[tuple[int, str, int, float]] = []
+    for i, j in candidate_pairs:
+        id_a, id_b = int(ids[i]), int(ids[j])
+        dx = float(pos[i, 0] - pos[j, 0])
+        dy = float(pos[i, 1] - pos[j, 1])
+        dz = float(pos[i, 2] - pos[j, 2])
+        dist_3d = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+        gap_x = max(0.0, abs(dx) - float(ext[i, 0]) - float(ext[j, 0]))
+        gap_y = max(0.0, abs(dy) - float(ext[i, 1]) - float(ext[j, 1]))
+        gap_z = max(0.0, abs(dz) - float(ext[i, 2]) - float(ext[j, 2]))
+        bbox_gap_3d = math.sqrt(gap_x * gap_x + gap_y * gap_y + gap_z * gap_z)
+        bbox_gap_2d = math.sqrt(gap_x * gap_x + gap_y * gap_y)
+
+        horizontal_overlap = (
+            abs(dx) < float(ext[i, 0]) + float(ext[j, 0])
+            and abs(dy) < float(ext[i, 1]) + float(ext[j, 1])
+        )
+
+        if bbox_gap_3d < near_threshold:
+            relations.append((id_a, "near", id_b, round(dist_3d, 2)))
+
+        if horizontal_overlap:
+            a_bottom = float(pos[i, 2] - ext[i, 2])
+            a_top = float(pos[i, 2] + ext[i, 2])
+            b_bottom = float(pos[j, 2] - ext[j, 2])
+            b_top = float(pos[j, 2] + ext[j, 2])
+            on_tol = on_threshold + 0.1 * (float(ext[i, 2]) + float(ext[j, 2]))
+            if abs(a_bottom - b_top) < on_tol and dz > 0:
+                relations.append((id_a, "on", id_b, round(abs(a_bottom - b_top), 2)))
+            elif abs(b_bottom - a_top) < on_tol and dz < 0:
+                relations.append((id_b, "on", id_a, round(abs(b_bottom - a_top), 2)))
+
+            if gap_z > on_tol:
+                if dz > 0:
+                    relations.append((id_a, "above", id_b, round(gap_z, 2)))
+                else:
+                    relations.append((id_a, "below", id_b, round(gap_z, 2)))
+
+        if bbox_gap_2d < near_threshold * 2.0:
+            dir_y = float(ext[i, 1]) + float(ext[j, 1]) + 0.3
+            dir_x = float(ext[i, 0]) + float(ext[j, 0]) + 0.3
+            if dy > dir_y:
+                relations.append((id_a, "left_of", id_b, 0.0))
+            elif dy < -dir_y:
+                relations.append((id_a, "right_of", id_b, 0.0))
+            if dx > dir_x:
+                relations.append((id_a, "in_front_of", id_b, 0.0))
+            elif dx < -dir_x:
+                relations.append((id_a, "behind", id_b, 0.0))
+
+    return relations
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_dbscan_regions_3d = _dbscan_regions_3d
+_py_compute_spatial_relations_3d = _compute_spatial_relations_3d
+_dbscan_regions_3d = load_vision_fn("dbscan_regions_3d", _py_dbscan_regions_3d)
+_compute_spatial_relations_3d = load_vision_fn(
+    "compute_spatial_relations_3d", _py_compute_spatial_relations_3d
+)

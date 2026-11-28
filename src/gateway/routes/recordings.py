@@ -4,21 +4,44 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tarfile
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import Query
+from pydantic import BaseModel, Field
 
 from gateway.services.recording import NativeRecordingError
-from gateway.services.recording_files import resolve_declared_artifact
-from gateway.services.recording_media import (
-    clear_recording_media_cache,
-    dds_scene_artifact,
-    recording_camera_frame,
-    recording_scene_info,
-)
+
+
+def resolve_declared_artifact(service, *, session_id: str, artifact_name: str):
+    from gateway.services.recording_files import resolve_declared_artifact as _resolve
+
+    return _resolve(service, session_id=session_id, artifact_name=artifact_name)
+
+
+def recording_scene_info(service, session_id: str):
+    from gateway.services.recording_media import recording_scene_info as _scene_info
+
+    return _scene_info(service, session_id)
+
+
+def dds_scene_artifact(service, session_id: str):
+    from gateway.services.recording_media import dds_scene_artifact as _dds_scene_artifact
+
+    return _dds_scene_artifact(service, session_id)
+
+
+def recording_camera_frame(service, session_id: str, **kwargs):
+    from gateway.services.recording_media import recording_camera_frame as _camera_frame
+
+    return _camera_frame(service, session_id, **kwargs)
+
+
+def clear_recording_media_cache() -> None:
+    from gateway.services.recording_media import clear_recording_media_cache as _clear
+
+    _clear()
 
 
 def _error(exc: NativeRecordingError):
@@ -46,6 +69,7 @@ def _public_manifest(session: dict[str, Any]) -> dict[str, Any]:
             "ended_at_unix_ns",
             "context",
             "error",
+            "incident",
         )
         if key in session
     }
@@ -118,6 +142,8 @@ def _archive_entries(service, session_id: str) -> tuple[dict[str, Any], list[tup
 
 def _tar_stream(session: dict[str, Any], entries: list[tuple[str, Path]]) -> Iterator[bytes]:
     """Stream already-authorized files without staging a second large archive."""
+    import tarfile
+
     prefix = str(session["session_id"])
     manifest = (json.dumps(session, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     info = tarfile.TarInfo(f"{prefix}/session.json")
@@ -136,12 +162,66 @@ def _tar_stream(session: dict[str, Any], entries: list[tuple[str, Path]]) -> Ite
     yield b"\0" * (2 * tarfile.BLOCKSIZE)
 
 
+def _session_events(service, session_id: str) -> list[dict[str, Any]]:
+    """Detected navigation/driver events declared by a stopped session."""
+    session = service.manifest(session_id=session_id)
+    declared = any(
+        "events.jsonl" in (child.get("artifacts") or [])
+        for child in session.get("children", [])
+        if isinstance(child, dict)
+    )
+    if not declared:
+        return []
+    path, _metadata = resolve_declared_artifact(service, session_id=session_id, artifact_name="events.jsonl")
+    events: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[:5000]:
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict) and isinstance(item.get("t_ns"), int):
+            events.append(item)
+    return events
+
+
+class BlackboxSaveRequest(BaseModel):
+    before_s: int = Field(0, ge=0, le=3600)
+    after_s: int = Field(0, ge=0, le=600)
+    note: str = Field("", max_length=200)
+
+
 def register_recording_routes(app, gw) -> None:
     """Register list/detail/download/delete without duplicating native state."""
 
     @app.get("/api/v1/recordings/streams")
     async def recording_streams():
         return await asyncio.to_thread(gw._recording.streams)
+
+    @app.get("/api/v1/recordings/blackbox")
+    async def blackbox_status():
+        try:
+            status = await asyncio.to_thread(gw._recording.blackbox_status)
+        except NativeRecordingError as exc:
+            return _error(exc)
+        return {"ok": True, **status}
+
+    @app.post("/api/v1/recordings/blackbox/start")
+    async def blackbox_start():
+        try:
+            status = await asyncio.to_thread(gw._recording.ensure_blackbox)
+        except NativeRecordingError as exc:
+            return _error(exc)
+        return {"ok": True, **status}
+
+    @app.post("/api/v1/recordings/blackbox/save")
+    async def blackbox_save(body: BlackboxSaveRequest = BlackboxSaveRequest()):
+        try:
+            mark = await asyncio.to_thread(
+                gw._recording.save_blackbox, note=body.note, before_s=body.before_s, after_s=body.after_s,
+            )
+        except NativeRecordingError as exc:
+            return _error(exc)
+        return {"ok": True, "t_ns": mark.get("t_ns"), "kind": mark.get("kind")}
 
     @app.get("/api/v1/recordings/catalog")
     async def recording_topic_catalog():
@@ -230,6 +310,14 @@ def register_recording_routes(app, gw) -> None:
         ]
         summary["missing_topics"] = [topic for topic in selected if counts.get(topic, 0) == 0]
         return {"ok": True, "summary": summary}
+
+    @app.get("/api/v1/recordings/{session_id}/events")
+    async def recording_events(session_id: str):
+        try:
+            events = await asyncio.to_thread(_session_events, gw._recording, session_id)
+        except NativeRecordingError as exc:
+            return _error(exc)
+        return {"ok": True, "session_id": session_id, "events": events}
 
     @app.get("/api/v1/recordings/{session_id}/series")
     async def recording_series(

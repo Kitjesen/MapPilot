@@ -18,7 +18,7 @@ def candidate_geometry(observation: SemanticObservation | None, box: list[float]
                 "depth": {"available": False, "reason": "missing_depth"}}
     if observation is None:
         return geometry
-    if observation.map_id and point.shape == (3,) and np.isfinite(point).all():
+    if (observation.map_id or observation.map_from_camera is not None) and point.shape == (3,) and np.isfinite(point).all():
         geometry["position_m"] = point.tolist()
         transform = observation.map_from_camera
         if transform is not None:

@@ -553,15 +553,18 @@ class MoonshotClient(OpenAIClient):
 
     @property
     def supports_vision(self) -> bool:
-        return self.config.model in {"kimi-k2.6", "kimi-k3"}
+        return self.config.model in {
+            "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.6", "kimi-k2.5",
+        }
 
     def _completion_options(self, temperature: float) -> dict:
-        if self.config.model == "kimi-k3":
-            return {"reasoning_effort": "low", "max_completion_tokens": 4096}
-        if self.config.model == "kimi-k2.6":
-            # K2.6 fixes temperature at 0.6 in non-thinking mode. Omit it as
+        if self.config.model in {"kimi-k2.5", "kimi-k2.6"}:
+            # K2.5/K2.6 fix temperature at 0.6 in non-thinking mode. Omit it as
             # documented instead of forwarding the caller's 0.0/0.2 value.
             return {"extra_body": {"thinking": {"type": "disabled"}}, "max_tokens": 4096}
+        if self.config.model in {"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"}:
+            # K3 models reject the legacy thinking toggle and manage temperature internally.
+            return {"max_tokens": 4096}
         return super()._completion_options(temperature)
 
 

@@ -92,7 +92,7 @@ class TestAgentPlannerInit:
         monkeypatch.setattr(llm_client, "create_llm_client", fake_create)
         mod = AgentPlannerModule(
             llm_backend="kimi",
-            llm_model="kimi-k3",
+            llm_model="kimi-k2.5",
             llm_base_url="https://example.invalid/v1",
             llm_api_key_env="TEST_LLM_KEY",
             llm_timeout_sec=7.5,
@@ -100,7 +100,7 @@ class TestAgentPlannerInit:
         )
         mod._init_llm()
         assert captured["backend"] == "kimi"
-        assert captured["model"] == "kimi-k3"
+        assert captured["model"] == "kimi-k2.5"
         assert captured["base_url"] == "https://example.invalid/v1"
         assert captured["api_key_env"] == "TEST_LLM_KEY"
         assert captured["timeout_sec"] == 7.5

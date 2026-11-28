@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
-
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "datasets" / "tum_rgbd_probe.py"
 SPEC = importlib.util.spec_from_file_location("tum_rgbd_probe", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None

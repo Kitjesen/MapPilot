@@ -163,6 +163,14 @@ class AgentWorkspaceStore:
                 "untracked_files_removed": force,
             }
 
+    def resolve_path(self, workspace_id: str) -> Path:
+        with self._lock:
+            record = self._find(self._read(), workspace_id)
+            path = self._workspace_path(record)
+            if not path.is_dir():
+                raise WorkspaceError("workspace_path_missing")
+            return path
+
     def _view(self, record: dict[str, Any]) -> dict[str, Any]:
         path = Path(record["path"]).resolve()
         return {

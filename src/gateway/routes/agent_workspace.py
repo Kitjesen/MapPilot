@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, Query
 
@@ -13,11 +14,15 @@ from gateway.schemas import (
     AgentWorkspaceCheckpointRequest,
     AgentWorkspaceCreateRequest,
 )
-from gateway.services.agent_environment import AgentEnvironmentStore
-from gateway.services.agent_workspace import AgentWorkspaceStore, WorkspaceError
+
+if TYPE_CHECKING:
+    from gateway.services.agent_environment import AgentEnvironmentStore
+    from gateway.services.agent_workspace import AgentWorkspaceStore
 
 
 def _store(gw) -> AgentWorkspaceStore:
+    from gateway.services.agent_workspace import AgentWorkspaceStore, WorkspaceError
+
     current = getattr(gw, "_agent_workspace_store", None)
     if current is not None:
         return current
@@ -32,6 +37,8 @@ def _store(gw) -> AgentWorkspaceStore:
 
 
 def _run(operation):
+    from gateway.services.agent_workspace import WorkspaceError
+
     try:
         return operation()
     except WorkspaceError as exc:
@@ -44,6 +51,8 @@ def _run(operation):
 
 
 def _environment_store(gw) -> AgentEnvironmentStore:
+    from gateway.services.agent_environment import AgentEnvironmentStore
+
     current = getattr(gw, "_agent_environment_store", None)
     if current is not None:
         return current

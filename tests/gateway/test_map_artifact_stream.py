@@ -159,3 +159,114 @@ def test_pcd_download_reports_map_write_in_progress_as_conflict() -> None:
         "reason_code": "map_write_in_progress",
         "message": "Map artifact is being updated.",
     }
+
+
+def test_pcd_preview_lod_serves_preview_file_and_falls_back_to_full(tmp_path, monkeypatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from gateway.maps.routes import register_map_routes
+    from runtime.endpoints.mapd import ArtifactHandle
+
+    map_dir = tmp_path / "yard"
+    map_dir.mkdir()
+    full_payload = b"VERSION .7\nDATA binary\nfull-map-payload"
+    preview_payload = b"VERSION .7\nDATA binary\npreview"
+    full_path = map_dir / "map.pcd"
+    preview_path = map_dir / "preview.pcd"
+    full_path.write_bytes(full_payload)
+    preview_path.write_bytes(preview_payload)
+    monkeypatch.setenv("NAV_MAP_DIR", str(tmp_path))
+
+    class Client:
+        def open_artifact(self, map_id: str, _capability: str) -> ArtifactHandle:
+            descriptor = os.open(full_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            return ArtifactHandle(
+                metadata={
+                    "success": True,
+                    "map_id": map_id,
+                    "content_epoch": 17,
+                    "frame_id": "map",
+                },
+                size_bytes=len(full_payload),
+                filename="map.pcd",
+                _descriptor=descriptor,
+            )
+
+    app = FastAPI()
+    register_map_routes(app, SimpleNamespace(_map_client=Client()))
+    client = TestClient(app)
+
+    preview_res = client.get("/api/v1/maps/yard/pcd?lod=preview")
+    assert preview_res.status_code == 200
+    assert preview_res.content == preview_payload
+    assert preview_res.headers["content-length"] == str(len(preview_payload))
+    assert preview_res.headers["content-disposition"] == 'attachment; filename="preview.pcd"'
+    assert preview_res.headers["cache-control"] == "no-store"
+    assert preview_res.headers["x-lingtu-map-id"] == "yard"
+    assert preview_res.headers["x-lingtu-content-epoch"] == "17"
+    assert preview_res.headers["x-lingtu-frame-id"] == "map"
+
+    full_res = client.get("/api/v1/maps/yard/pcd?lod=full")
+    assert full_res.status_code == 200
+    assert full_res.content == full_payload
+    assert full_res.headers["content-disposition"] == 'attachment; filename="map.pcd"'
+
+    preview_path.unlink()
+    fallback_res = client.get("/api/v1/maps/yard/pcd?lod=preview")
+    assert fallback_res.status_code == 200
+    assert fallback_res.content == full_payload
+    assert fallback_res.headers["content-disposition"] == 'attachment; filename="map.pcd"'
+
+
+def test_pcd_epoch_query_enables_immutable_cache_only_on_matching_epoch(tmp_path, monkeypatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from gateway.maps.routes import register_map_routes
+    from runtime.endpoints.mapd import ArtifactHandle
+
+    map_dir = tmp_path / "yard"
+    map_dir.mkdir()
+    full_payload = b"VERSION .7\nDATA binary\nfull-map-payload"
+    preview_payload = b"VERSION .7\nDATA binary\npreview"
+    full_path = map_dir / "map.pcd"
+    (map_dir / "preview.pcd").write_bytes(preview_payload)
+    full_path.write_bytes(full_payload)
+    monkeypatch.setenv("NAV_MAP_DIR", str(tmp_path))
+
+    class Client:
+        def open_artifact(self, map_id: str, _capability: str) -> ArtifactHandle:
+            descriptor = os.open(full_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            return ArtifactHandle(
+                metadata={
+                    "success": True,
+                    "map_id": map_id,
+                    "content_epoch": 17,
+                    "frame_id": "map",
+                },
+                size_bytes=len(full_payload),
+                filename="map.pcd",
+                _descriptor=descriptor,
+            )
+
+    app = FastAPI()
+    register_map_routes(app, SimpleNamespace(_map_client=Client()))
+    client = TestClient(app)
+
+    matched_preview = client.get("/api/v1/maps/yard/pcd?lod=preview&epoch=17")
+    assert matched_preview.status_code == 200
+    assert matched_preview.content == preview_payload
+    assert matched_preview.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+    matched_full = client.get("/api/v1/maps/yard/pcd?lod=full&epoch=17")
+    assert matched_full.status_code == 200
+    assert matched_full.content == full_payload
+    assert matched_full.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+    stale = client.get("/api/v1/maps/yard/pcd?lod=preview&epoch=16")
+    assert stale.status_code == 200
+    assert stale.headers["cache-control"] == "no-store"
+
+    invalid_lod = client.get("/api/v1/maps/yard/pcd?lod=bogus")
+    assert invalid_lod.status_code == 422

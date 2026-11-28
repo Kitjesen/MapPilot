@@ -1,0 +1,13 @@
+[package]
+name = "lingtu_pointcloud_codec"
+version = "0.1.0"
+edition = "2021"
+description = "Portable LingTu gateway PCLD v1/v2 wire codec and stateful voxel scene cache kernel"
+license = "Proprietary"
+
+[lib]
+name = "lingtu_pointcloud_codec"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []

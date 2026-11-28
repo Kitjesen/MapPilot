@@ -15,10 +15,9 @@ from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import quote
 
-from runtime.msgs.numpy_compat import np
-
 from runtime.contracts.sensor_control import SensorControlResult
 from runtime.msgs.measurement import AcousticMeasurement, SemanticMeasurement, ThermalMeasurement
+from runtime.msgs.numpy_compat import np
 
 Measurement = ThermalMeasurement | AcousticMeasurement | SemanticMeasurement
 

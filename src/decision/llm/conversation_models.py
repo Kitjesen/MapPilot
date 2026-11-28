@@ -4,24 +4,39 @@ import os
 from dataclasses import replace
 
 from decision.llm.acp import ACP_AGENTS
-from decision.llm.client import LLMConfig
+from decision.llm.client import LLMConfig, resolve_llm_backend
+
+KIMI_MODELS = {
+    "kimi-k3.1-pro": "Kimi K3.1 Pro",
+    "kimi-k3.1-pro-highspeed": "Kimi K3.1 Pro Fast",
+    "kimi-k3": "Kimi K3",
+    "kimi-k2.6": "Kimi K2.6",
+}
 
 PROVIDERS = {
+    "moonshot": ("https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", KIMI_MODELS),
     "qwen": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", {
-        "qwen-plus": "Qwen Plus",
-        "qwen-flash": "Qwen Flash",
-        "qwen3-max": "Qwen3 Max",
+        "qwen4-max": "Qwen4 Max",
+        "qwen3.8-max": "Qwen3.8 Max",
+        "qwen3.7-plus": "Qwen3.7 Plus",
+        "qwen3.8-flash": "Qwen3.8 Flash",
     }),
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", {
-        "gpt-6.1-sol": "GPT-6.1 Sol",
+        "gpt-6.2-astra": "GPT-6.2 Astra",
+        "gpt-6.2-sol": "GPT-6.2 Sol",
+        "gpt-6-luna": "GPT-6 Luna",
+        "gpt-5.6-sol": "GPT-5.6 Sol",
     }),
     "claude": ("https://api.anthropic.com/v1/", "ANTHROPIC_API_KEY", {
-        "claude-sonnet-5-5": "Claude Sonnet 5.5",
         "claude-opus-5-5": "Claude Opus 5.5",
+        "claude-sonnet-5-5": "Claude Sonnet 5.5",
         "claude-haiku-5-5": "Claude Haiku 5.5",
+        "claude-fable-5-2": "Claude Fable 5.2",
     }),
     "grok": ("https://api.x.ai/v1", "XAI_API_KEY", {
         "grok-4.7": "Grok 4.7 · xAI",
+        "grok-420-reasoning": "Grok 4.20 · xAI",
+        "grok-4.6": "Grok 4.6 · xAI",
     }),
 }
 
@@ -39,6 +54,8 @@ def conversation_config(default: LLMConfig, model: str | None) -> LLMConfig:
         return acp_agent_config(default, model)
     if not model or model == default.model:
         return default
+    if resolve_llm_backend(default.backend) == "moonshot" and model in KIMI_MODELS:
+        return replace(default, model=model)
     for backend, (url, key, models) in PROVIDERS.items():
         if model in models:
             return replace(default, backend=backend, model=model, base_url=url,

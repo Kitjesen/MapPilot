@@ -57,6 +57,11 @@ class MotionStub(object):
                 request_serializer=messages_dot_common__pb2.Command.SerializeToString,
                 response_deserializer=messages_dot_common__pb2.Receipt.FromString,
                 _registered_method=True)
+        self.Damp = channel.unary_unary(
+                '/doso.v1.Motion/Damp',
+                request_serializer=messages_dot_common__pb2.Command.SerializeToString,
+                response_deserializer=messages_dot_common__pb2.Receipt.FromString,
+                _registered_method=True)
         self.EnableMotors = channel.unary_unary(
                 '/doso.v1.Motion/EnableMotors',
                 request_serializer=messages_dot_common__pb2.Command.SerializeToString,
@@ -65,6 +70,21 @@ class MotionStub(object):
         self.DisableMotors = channel.unary_unary(
                 '/doso.v1.Motion/DisableMotors',
                 request_serializer=messages_dot_common__pb2.Command.SerializeToString,
+                response_deserializer=messages_dot_common__pb2.Receipt.FromString,
+                _registered_method=True)
+        self.ClearMotorFault = channel.unary_unary(
+                '/doso.v1.Motion/ClearMotorFault',
+                request_serializer=messages_dot_motion__pb2.ClearMotorFaultRequest.SerializeToString,
+                response_deserializer=messages_dot_common__pb2.Receipt.FromString,
+                _registered_method=True)
+        self.ListGestures = channel.unary_unary(
+                '/doso.v1.Motion/ListGestures',
+                request_serializer=messages_dot_common__pb2.Empty.SerializeToString,
+                response_deserializer=messages_dot_motion__pb2.GestureList.FromString,
+                _registered_method=True)
+        self.PlayGesture = channel.unary_unary(
+                '/doso.v1.Motion/PlayGesture',
+                request_serializer=messages_dot_motion__pb2.PlayGestureRequest.SerializeToString,
                 response_deserializer=messages_dot_common__pb2.Receipt.FromString,
                 _registered_method=True)
         self.Profile = channel.unary_unary(
@@ -191,6 +211,12 @@ class MotionServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Damp(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def EnableMotors(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -198,6 +224,24 @@ class MotionServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def DisableMotors(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ClearMotorFault(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListGestures(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def PlayGesture(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -340,6 +384,11 @@ def add_MotionServicer_to_server(servicer, server):
                     request_deserializer=messages_dot_common__pb2.Command.FromString,
                     response_serializer=messages_dot_common__pb2.Receipt.SerializeToString,
             ),
+            'Damp': grpc.unary_unary_rpc_method_handler(
+                    servicer.Damp,
+                    request_deserializer=messages_dot_common__pb2.Command.FromString,
+                    response_serializer=messages_dot_common__pb2.Receipt.SerializeToString,
+            ),
             'EnableMotors': grpc.unary_unary_rpc_method_handler(
                     servicer.EnableMotors,
                     request_deserializer=messages_dot_common__pb2.Command.FromString,
@@ -348,6 +397,21 @@ def add_MotionServicer_to_server(servicer, server):
             'DisableMotors': grpc.unary_unary_rpc_method_handler(
                     servicer.DisableMotors,
                     request_deserializer=messages_dot_common__pb2.Command.FromString,
+                    response_serializer=messages_dot_common__pb2.Receipt.SerializeToString,
+            ),
+            'ClearMotorFault': grpc.unary_unary_rpc_method_handler(
+                    servicer.ClearMotorFault,
+                    request_deserializer=messages_dot_motion__pb2.ClearMotorFaultRequest.FromString,
+                    response_serializer=messages_dot_common__pb2.Receipt.SerializeToString,
+            ),
+            'ListGestures': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListGestures,
+                    request_deserializer=messages_dot_common__pb2.Empty.FromString,
+                    response_serializer=messages_dot_motion__pb2.GestureList.SerializeToString,
+            ),
+            'PlayGesture': grpc.unary_unary_rpc_method_handler(
+                    servicer.PlayGesture,
+                    request_deserializer=messages_dot_motion__pb2.PlayGestureRequest.FromString,
                     response_serializer=messages_dot_common__pb2.Receipt.SerializeToString,
             ),
             'Profile': grpc.unary_unary_rpc_method_handler(
@@ -565,6 +629,33 @@ class Motion(object):
             _registered_method=True)
 
     @staticmethod
+    def Damp(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/doso.v1.Motion/Damp',
+            messages_dot_common__pb2.Command.SerializeToString,
+            messages_dot_common__pb2.Receipt.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def EnableMotors(request,
             target,
             options=(),
@@ -607,6 +698,87 @@ class Motion(object):
             target,
             '/doso.v1.Motion/DisableMotors',
             messages_dot_common__pb2.Command.SerializeToString,
+            messages_dot_common__pb2.Receipt.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ClearMotorFault(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/doso.v1.Motion/ClearMotorFault',
+            messages_dot_motion__pb2.ClearMotorFaultRequest.SerializeToString,
+            messages_dot_common__pb2.Receipt.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListGestures(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/doso.v1.Motion/ListGestures',
+            messages_dot_common__pb2.Empty.SerializeToString,
+            messages_dot_motion__pb2.GestureList.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PlayGesture(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/doso.v1.Motion/PlayGesture',
+            messages_dot_motion__pb2.PlayGestureRequest.SerializeToString,
             messages_dot_common__pb2.Receipt.FromString,
             options,
             channel_credentials,

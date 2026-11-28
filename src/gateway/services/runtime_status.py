@@ -90,7 +90,20 @@ def safe_session(gw: Any) -> dict[str, Any]:
 
 
 def compiled_session_context(gw: Any) -> dict[str, Any] | None:
-    """Read immutable Host session context without querying map resources."""
+    """Read live ModeController session context, falling back to RunPlan."""
+
+    controller = getattr(gw, "_mode_controller", None)
+    if controller is not None and callable(getattr(controller, "current_mode", None)):
+        state = controller.current_mode()
+        return {
+            "env": state.env,
+            "product": state.mode,
+            "state": "active",
+            "product_session_id": state.session_id,
+            "mode": state.session_mode,
+            "slam_profile": state.slam_mode,
+            "requires_map": state.mode == "nav" or (state.mode == "explore" and state.explore_route == "map"),
+        }
 
     plan = getattr(gw, "_compiled_run_plan", None)
     lifecycle = getattr(plan, "lifecycle", None) if plan is not None else None

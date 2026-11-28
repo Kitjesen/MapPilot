@@ -609,3 +609,11 @@ def bbox_median_depth_to_detection3d(
         height_3d=height_3d,
     )
     return det3d
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_mask_to_pointcloud = mask_to_pointcloud
+_py_person_depth_sample = person_depth_sample
+mask_to_pointcloud = load_vision_fn("mask_to_pointcloud", _py_mask_to_pointcloud)
+person_depth_sample = load_vision_fn("person_depth_sample", _py_person_depth_sample)

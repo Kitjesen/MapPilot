@@ -3,18 +3,20 @@
 import asyncio
 import base64
 import json
+import sys
 import time
 
-import grpc
-
-from gateway.routes.camera import snapshot_jpeg
 from gateway.services.media_status import build_camera_status
 from gateway.services.native_status import read_navigation_status
 from gateway.services.runtime_status import robot_model
-from runtime.msgs.numpy_compat import np
-from runtime.utils.binary_codec import decode_pointcloud_frame
 
 SENSORS = ("imu", "joints", "motors", "voltages")
+
+
+def snapshot_jpeg(gw):
+    from gateway.routes.camera import snapshot_jpeg as _snapshot_jpeg
+
+    return _snapshot_jpeg(gw)
 
 
 def capabilities(gw):
@@ -64,6 +66,9 @@ def camera_snapshot(gw):
 
 
 def lidar_snapshot(gw):
+    from runtime.msgs.numpy_compat import np
+    from runtime.utils.binary_codec import decode_pointcloud_frame
+
     viewer = getattr(gw, "_cloud_viewer", None)
     if viewer is None:
         raise ValueError("LiDAR viewer source is not configured")
@@ -102,7 +107,10 @@ async def invoke(gw, name, args):
                   "capture_camera": lambda: camera_snapshot(gw), "inspect_lidar": lambda: lidar_snapshot(gw),
                   "inspect_navigation": navigation_snapshot}[name]
         return await asyncio.to_thread(action)
-    except grpc.RpcError as error:
-        return {"success": False, "error": error.details(), "code": error.code().name}
     except (ValueError, OSError, StopIteration) as error:
         return {"success": False, "error": str(error)}
+    except Exception as error:
+        grpc_mod = sys.modules.get("grpc")
+        if grpc_mod is not None and isinstance(error, grpc_mod.RpcError):
+            return {"success": False, "error": error.details(), "code": error.code().name}
+        raise

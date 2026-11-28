@@ -97,6 +97,8 @@ class VisualServoModule(Module, layer=4):
 
     _GOAL_YAW_DEADBAND_RAD = math.radians(10.0)
     _MISSING_DETECTION_GRACE_S = 0.5
+    _LOST_SEARCH_STEP_DWELL_S = 2.0
+    _LOST_SEARCH_YAW_TOLERANCE_RAD = math.radians(14.0)
     _UNBOUND_PERSON_REFERENCES = frozenset({
         "我", "本人", "他", "她", "这个人", "那个人", "这位", "那位",
         "me", "myself", "him", "her", "this person", "that person",
@@ -130,6 +132,10 @@ class VisualServoModule(Module, layer=4):
         person_provisional_min_similarity: float | None = 0.75,
         vision_service_url: str = "",
         product_session_id: str = "",
+        lost_search_enabled: bool = True,
+        lost_search_timeout_s: float = 8.0,
+        lost_search_step_deg: float = 45.0,
+        lost_search_max_angle_deg: float = 180.0,
         **kw,
     ):
         super().__init__(**kw)
@@ -170,6 +176,19 @@ class VisualServoModule(Module, layer=4):
         self._observation_reason = "waiting_perception"
         self._target_last_seen = 0.0
         self._target_visible = False
+        self._lost_search_enabled = bool(lost_search_enabled)
+        self._lost_search_timeout_s = max(0.0, float(lost_search_timeout_s))
+        self._lost_search_step_rad = math.radians(max(10.0, float(lost_search_step_deg)))
+        self._lost_search_max_angle_rad = math.radians(max(0.0, float(lost_search_max_angle_deg)))
+        self._last_target_bearing_rad: float | None = None
+        self._last_target_exit_sign = 1
+        self._lost_search_active = False
+        self._lost_search_completed = False
+        self._lost_search_started_at = 0.0
+        self._lost_search_step_started_at = 0.0
+        self._lost_search_step = 0
+        self._lost_search_anchor_yaw = 0.0
+        self._lost_search_goal_yaw: float | None = None
 
         self._last_status_time = 0.0
         self._goal_interval_s = 1.0 / float(goal_rate_hz)
@@ -354,6 +373,8 @@ class VisualServoModule(Module, layer=4):
                 self._intent_generation += 1
                 self._clear_target_selection()
                 self._clear_identity_verification()
+                self._clear_lost_search_state()
+                self._last_target_bearing_rad = None
                 self._target_visible = False
                 self._cancel_navigation_goal("visual_servo_perception_stale")
                 self._latest_detections = []
@@ -395,6 +416,8 @@ class VisualServoModule(Module, layer=4):
             self._intent_generation += 1
             self._clear_target_selection()
             self._clear_identity_verification()
+            self._clear_lost_search_state()
+            self._last_target_bearing_rad = None
             self._cancel_navigation_goal(reason or "visual_observation_context_changed")
             self._target_visible = False
             self._target_last_seen = 0.0
@@ -445,6 +468,8 @@ class VisualServoModule(Module, layer=4):
                 self._intent_generation += 1
                 self._clear_target_selection()
                 self._clear_identity_verification()
+                self._clear_lost_search_state()
+                self._last_target_bearing_rad = None
                 self._target_visible = False
                 self._motion_observation_ready = False
                 self._observation_reason = observation.reason or status
@@ -490,7 +515,11 @@ class VisualServoModule(Module, layer=4):
             self._latest_observation = observation
             self._person_reviews.update(
                 self._latest_detections, self._latest_bgr, source_ts,
-                map_valid=bool(observation.map_id), now=time.monotonic(),
+                map_valid=bool(
+                    observation.robot_pose is not None
+                    and observation.robot_pose.frame_id == VISUAL_SERVO_MAP_FRAME_ID
+                ),
+                now=time.monotonic(),
             )
             current_single_id = self._single_person_id()
             single_person_confirmed = current_single_id is not None and current_single_id == previous_single_id
@@ -501,9 +530,9 @@ class VisualServoModule(Module, layer=4):
             if pose_valid:
                 self._robot_pose = (pose.x, pose.y, pose.yaw)
                 self._robot_ground_z = pose.z
+            # Support both saved-map localization (map_id set) and live mapless odometry (map_id empty).
             self._motion_observation_ready = bool(
-                observation.map_id
-                and pose_valid
+                pose_valid
                 and all(
                     detection.position is not None
                     for detection in self._latest_detections
@@ -1139,8 +1168,11 @@ class VisualServoModule(Module, layer=4):
             selected_from_current_frame = True
 
         elif self._follow_select_method and self._person_tracker.is_lost():
-            self._cancel_navigation_goal("visual_servo_target_lost")
+            if not self._lost_search_active:
+                self._cancel_navigation_goal("visual_servo_target_lost")
             if not self._person_tracker.has_identity_reference:
+                self._clear_lost_search_state()
+                self._last_target_bearing_rad = None
                 self._person_tracker.reset()
                 self._person_tracker.set_description(self._target_label)
                 self._follow_select_pending = True
@@ -1220,8 +1252,16 @@ class VisualServoModule(Module, layer=4):
                 self._start_identity_verification(candidate)
             person = self._person_tracker.status()
             last_seen = float((person or {}).get("last_seen") or 0.0)
-            if last_seen <= 0.0 or time.time() - last_seen >= self._MISSING_DETECTION_GRACE_S:
-                self._cancel_navigation_goal("visual_servo_target_lost")
+            missing_for_s = time.time() - last_seen if last_seen > 0.0 else math.inf
+            if missing_for_s >= self._MISSING_DETECTION_GRACE_S:
+                if not self._lost_search_active and (self._goal_published or self._navigation_tasks):
+                    if self._navigation_state != "cancel_requested":
+                        self._cancel_navigation_goal("visual_servo_target_lost")
+                else:
+                    self._maybe_tick_lost_search(
+                        time.monotonic(),
+                        candidate_pending=(candidate is not None),
+                    )
             self._publish_status()
             return
 
@@ -1235,9 +1275,11 @@ class VisualServoModule(Module, layer=4):
         if self._target_id is not None and current_track_id:
             self._target_id = current_track_id
 
+        person_position = self._person_tracker.get_person_position()
+        self._record_visible_target_motion(person_position, tracked)
+
         waypoint = self._person_tracker.get_follow_waypoint(list(self._robot_pose))
         if waypoint is not None and self._motion_observation_ready:
-            person_position = self._person_tracker.get_person_position()
             person_yaw = None
             if person_position is not None:
                 person_yaw = math.atan2(
@@ -1600,6 +1642,128 @@ class VisualServoModule(Module, layer=4):
             return ""
         return await client.chat(messages, temperature=0.3)
 
+    @staticmethod
+    def _wrap_angle(angle: float) -> float:
+        return math.atan2(math.sin(angle), math.cos(angle))
+
+    def _clear_lost_search_state(self) -> None:
+        self._lost_search_active = False
+        self._lost_search_completed = False
+        self._lost_search_started_at = 0.0
+        self._lost_search_step_started_at = 0.0
+        self._lost_search_step = 0
+        self._lost_search_anchor_yaw = 0.0
+        self._lost_search_goal_yaw = None
+
+    def _record_visible_target_motion(
+        self,
+        person_position: list[float] | None,
+        person_status: dict | None,
+    ) -> None:
+        """Remember the target's last bearing and exit side for bounded lost-target search."""
+        self._clear_lost_search_state()
+        if person_position is None or len(person_position) < 2:
+            return
+        rx, ry, ryaw = self._robot_pose
+        bearing = math.atan2(
+            float(person_position[1]) - ry,
+            float(person_position[0]) - rx,
+        )
+        self._last_target_bearing_rad = bearing
+
+        # Priority 1: lateral velocity in robot body frame (+Y is robot left).
+        vel = (person_status or {}).get("velocity")
+        if isinstance(vel, (list, tuple)) and len(vel) >= 2:
+            vx, vy = float(vel[0]), float(vel[1])
+            lateral_v = -math.sin(ryaw) * vx + math.cos(ryaw) * vy
+            if abs(lateral_v) >= 0.15:
+                self._last_target_exit_sign = 1 if lateral_v > 0.0 else -1
+                return
+
+        # Priority 2: last bounding-box horizontal edge in the camera frame.
+        bbox = getattr(self._person_tracker._person, "bbox", None)
+        if bbox is not None and len(bbox) >= 4 and self._latest_bgr is not None:
+            width = float(self._latest_bgr.shape[1])
+            if width > 1.0:
+                center_x = 0.5 * (float(bbox[0]) + float(bbox[2]))
+                if center_x < 0.45 * width:
+                    self._last_target_exit_sign = 1
+                    return
+                if center_x > 0.55 * width:
+                    self._last_target_exit_sign = -1
+                    return
+
+        # Fallback: relative bearing offset from robot heading.
+        rel = self._wrap_angle(bearing - ryaw)
+        if abs(rel) > 0.05:
+            self._last_target_exit_sign = 1 if rel > 0.0 else -1
+
+    def _maybe_tick_lost_search(self, now_mono: float, *, candidate_pending: bool) -> None:
+        """Sweep in place toward the target's exit side through native navd goals."""
+        if (
+            not self._lost_search_enabled
+            or self._lost_search_completed
+            or self._lost_search_timeout_s <= 0.0
+            or self._lost_search_max_angle_rad <= 0.0
+            or not self._motion_observation_ready
+            or self._last_target_bearing_rad is None
+        ):
+            return
+
+        if candidate_pending or self._follow_verify_running:
+            if self._lost_search_active:
+                self._lost_search_active = False
+                self._cancel_navigation_goal("visual_servo_search_paused")
+            return
+
+        if not self._lost_search_active:
+            if self._goal_published or self._navigation_tasks:
+                return
+            self._lost_search_active = True
+            self._lost_search_started_at = now_mono
+            self._lost_search_step_started_at = now_mono
+            self._lost_search_anchor_yaw = self._robot_pose[2]
+            self._lost_search_goal_yaw = None
+            bearing_err = abs(self._wrap_angle(self._last_target_bearing_rad - self._robot_pose[2]))
+            self._lost_search_step = 0 if bearing_err > math.radians(15.0) else 1
+
+        if now_mono - self._lost_search_started_at >= self._lost_search_timeout_s:
+            self._lost_search_active = False
+            self._lost_search_completed = True
+            self._cancel_navigation_goal("visual_servo_search_exhausted")
+            return
+
+        rx, ry, ryaw = self._robot_pose
+        if self._lost_search_goal_yaw is not None:
+            yaw_err = abs(self._wrap_angle(self._lost_search_goal_yaw - ryaw))
+            step_elapsed = now_mono - self._lost_search_step_started_at
+            if yaw_err <= self._LOST_SEARCH_YAW_TOLERANCE_RAD or step_elapsed >= self._LOST_SEARCH_STEP_DWELL_S:
+                self._lost_search_step += 1
+                self._lost_search_step_started_at = now_mono
+                self._lost_search_goal_yaw = None
+
+        if self._lost_search_step == 0:
+            target_yaw = self._last_target_bearing_rad
+        else:
+            offset = self._lost_search_step * self._lost_search_step_rad
+            if offset > self._lost_search_max_angle_rad + 1e-6:
+                self._lost_search_active = False
+                self._lost_search_completed = True
+                self._cancel_navigation_goal("visual_servo_search_exhausted")
+                return
+            target_yaw = self._wrap_angle(
+                self._lost_search_anchor_yaw + self._last_target_exit_sign * offset
+            )
+
+        if self._lost_search_goal_yaw is None:
+            published = self._publish_goal_from_3d(
+                np.array([rx, ry, self._robot_ground_z]),
+                yaw=target_yaw,
+            )
+            if published:
+                self._lost_search_goal_yaw = target_yaw
+                self._lost_search_step_started_at = now_mono
+
     def _reset_tracking_state(self) -> None:
         """Reset local target selection."""
         self._person_tracker.reset()
@@ -1614,6 +1778,9 @@ class VisualServoModule(Module, layer=4):
         self._follow_select_pending = False
         self._clear_target_selection()
         self._clear_identity_verification()
+        self._clear_lost_search_state()
+        self._last_target_bearing_rad = None
+        self._last_target_exit_sign = 1
         self._follow_select_method = ""
         self._follow_reference_crop = None
         self._target_visible = False
@@ -1788,6 +1955,7 @@ class VisualServoModule(Module, layer=4):
             "select": select_state,
             "follow_available": self.can_select_follow_target(),
             "target_visible": self._target_visible,
+            "search_active": self._lost_search_active,
             "state": self._runtime_state(),
             "reason": self._tracking_reason(person),
             "navigation_state": self._navigation_state,
@@ -1868,6 +2036,8 @@ class VisualServoModule(Module, layer=4):
             or not self._person_tracker.target_selected
         ):
             return "selecting"
+        if self._lost_search_active:
+            return "searching"
         if self._person_tracker.has_identity_reference and not self._target_visible:
             return "reacquiring"
         return "following" if self._target_visible else "lost"
@@ -1933,6 +2103,18 @@ class VisualServoModule(Module, layer=4):
                 return self._follow_receipt(False, "", "follow_task_reference_required")
             self._cancel_tracking()
             return {"accepted": True, "reason": "stop_requested", "execution_confirmed": False}
+
+    def cancel_for_mode_switch(self, reason: str = "mode_switch") -> bool:
+        """Unconditionally cancel any active Follow or Find task during a mode switch."""
+        with self._state_lock:
+            task = self._follow_tasks.get(self._follow_task_id)
+            active_follow = task is not None and not task["terminal"]
+            if self._mode == MODE_IDLE and not active_follow and not self._navigation_tasks:
+                return False
+            if active_follow:
+                task["state"], task["reason"] = "cancelling", reason
+            self._cancel_tracking(reason=reason, publish_status=True)
+            return True
 
     @skill(
         description="Read the current visual task, target, navigation state, and machine-readable reason.",

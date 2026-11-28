@@ -148,6 +148,39 @@ def test_module_replies_not_persisted_when_frame_is_stale(tmp_path: Path) -> Non
     assert not (tmp_path / "evidence" / "requests" / "req-stale").exists()
 
 
+@pytest.mark.parametrize("new_frame_arrives", [True, False])
+def test_capture_waits_for_rgb_acquired_after_request(tmp_path, monkeypatch, new_frame_arrives):
+    clock = [1000.0]
+    monkeypatch.setattr("perception.inspection.bridge_module.time.time", lambda: clock[0])
+    bridge = FakeBridge([_request(requested_at_s=1000.0, deadline_s=1000.1)])
+    evidence = tmp_path / "evidence"
+    module = InspectionEvidenceModule(
+        evidence_root=evidence, status_file=tmp_path / "status.json",
+        bridge_factory=lambda: bridge, start_thread=False, jpeg_encoder=_jpeg,
+    )
+    module.setup()
+    module.color_image._deliver(_image(ts=999.15))
+    module.odometry._deliver(_odom(ts=999.15))
+
+    def advance_time(seconds):
+        assert not bridge.results
+        clock[0] += seconds
+        if new_frame_arrives:
+            module.color_image._deliver(_image(ts=clock[0]))
+            module.odometry._deliver(_odom(ts=clock[0]))
+        return False
+
+    monkeypatch.setattr(module._stop_event, "wait", advance_time)
+    assert module.poll_once()
+    assert bridge.results[0]["persisted"] is new_frame_arrives
+    pose_file = evidence / "requests" / "req-1" / "pose.json"
+    if new_frame_arrives:
+        assert json.loads(pose_file.read_text(encoding="utf-8"))["captured_at_s"] >= 1000.0
+    else:
+        assert bridge.results[0]["reason"] == "rgb_after_request_timeout"
+        assert not pose_file.exists()
+
+
 def test_module_rejects_fresh_but_unsynchronized_rgb_and_odometry(tmp_path: Path) -> None:
     now = time.time()
     bridge = FakeBridge([_request(request_id="req-unsynchronized")])

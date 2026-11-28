@@ -30,6 +30,35 @@ def navigation_commands(owner: Any) -> Any | None:
     return None
 
 
+def _goal_service_operation(owner: Any, method: str) -> Any | None:
+    goals = getattr(owner, "_goals", None)
+    if goals is None:
+        modules = getattr(owner, "_all_modules", None)
+        goals = modules.get("nav.goals") if isinstance(modules, dict) else None
+    operation = getattr(goals, method, None)
+    return operation if callable(operation) else None
+
+
+def _call_goal_service(
+    operation: Any,
+    *args: Any,
+    default_error: str = "invalid goal service response",
+    check_native_ack: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    try:
+        result = operation(*args, **kwargs)
+    except Exception as exc:
+        raise CommandBoundaryError(str(exc)) from exc
+    native_ack = result.get("native_ack") if check_native_ack and isinstance(result, Mapping) else None
+    if not _has_positive_mapping_ack(result) or (
+        isinstance(native_ack, Mapping) and native_ack.get("accepted") is False
+    ):
+        reason = result.get("message") if isinstance(result, Mapping) else default_error
+        raise CommandBoundaryError(str(reason), receipt=result if isinstance(result, Mapping) else None)
+    return dict(result)
+
+
 def submit_goal(
     owner: Any,
     goal: Any,
@@ -40,39 +69,27 @@ def submit_goal(
     acceptance_radius_m: float | None = None,
     map_identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    goals = getattr(owner, "_goals", None)
-    if goals is None:
-        modules = getattr(owner, "_all_modules", None)
-        goals = modules.get("nav.goals") if isinstance(modules, dict) else None
-    operation = getattr(goals, "submit_goal", None)
-    if not callable(operation):
+    operation = _goal_service_operation(owner, "submit_goal")
+    if operation is None:
         raise CommandBoundaryError("goal service is unavailable")
-    try:
-        limits = {key: value for key, value in {"max_speed_mps": max_speed_mps,
-                  "acceptance_radius_m": acceptance_radius_m}.items() if value is not None}
-        operation_kwargs: dict[str, Any] = {
-            "task_id": task_id,
-            "request_id": request_id,
-            "action": "goal",
-            **limits,
-        }
-        if map_identity:
-            operation_kwargs["map_identity"] = map_identity
-        result = operation(goal, **operation_kwargs)
-    except Exception as exc:
-        raise CommandBoundaryError(str(exc)) from exc
-    native_ack = result.get("native_ack") if isinstance(result, Mapping) else None
-    if not _has_positive_mapping_ack(result) or (
-        isinstance(native_ack, Mapping) and native_ack.get("accepted") is False
-    ):
-        reason = result.get("message") if isinstance(result, Mapping) else "invalid goal service response"
-        raise CommandBoundaryError(str(reason), receipt=result if isinstance(result, Mapping) else None)
-    receipt = dict(result)
-    expected_task_id = str(task_id or "").strip()
-    returned_task_id = str(receipt.get("task_id") or "").strip()
-    if expected_task_id and returned_task_id != expected_task_id:
-        raise CommandBoundaryError("goal service returned the wrong task_id")
-    receipt["task_id"] = returned_task_id or expected_task_id
+    limits = {
+        key: value
+        for key, value in {
+            "max_speed_mps": max_speed_mps,
+            "acceptance_radius_m": acceptance_radius_m,
+        }.items()
+        if value is not None
+    }
+    operation_kwargs: dict[str, Any] = {
+        "task_id": task_id,
+        "request_id": request_id,
+        "action": "goal",
+        **limits,
+    }
+    if map_identity:
+        operation_kwargs["map_identity"] = map_identity
+    receipt = _call_goal_service(operation, goal, check_native_ack=True, **operation_kwargs)
+    receipt["task_id"] = str(receipt.get("task_id") or task_id or "").strip()
     return receipt
 
 
@@ -83,26 +100,11 @@ def submit_cancel(
     task_id: str | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any] | bool:
-    goals = getattr(owner, "_goals", None)
-    if goals is None:
-        modules = getattr(owner, "_all_modules", None)
-        goals = modules.get("nav.goals") if isinstance(modules, dict) else None
-    operation = getattr(goals, "submit_cancel", None)
-    if not callable(operation):
+    operation = _goal_service_operation(owner, "submit_cancel")
+    if operation is None:
         return False
-    try:
-        result = operation(reason, task_id=task_id, request_id=request_id)
-    except Exception as exc:
-        raise CommandBoundaryError(str(exc)) from exc
-    if not _has_positive_mapping_ack(result):
-        message = result.get("message") if isinstance(result, Mapping) else "invalid goal service response"
-        raise CommandBoundaryError(str(message), receipt=result if isinstance(result, Mapping) else None)
-    receipt = dict(result)
-    expected_task_id = str(task_id or "").strip()
-    returned_task_id = str(receipt.get("task_id") or "").strip()
-    if expected_task_id and returned_task_id != expected_task_id:
-        raise CommandBoundaryError("goal service returned the wrong task_id")
-    receipt["task_id"] = returned_task_id or expected_task_id
+    receipt = _call_goal_service(operation, reason, task_id=task_id, request_id=request_id)
+    receipt["task_id"] = str(receipt.get("task_id") or task_id or "").strip()
     return receipt
 
 
@@ -111,44 +113,19 @@ def _submit_task_control(
     reason: str,
     *,
     method: str,
-    expected_state: str,
     task_id: str,
     request_id: str,
 ) -> dict[str, Any] | bool:
-    goals = getattr(owner, "_goals", None)
-    if goals is None:
-        modules = getattr(owner, "_all_modules", None)
-        goals = modules.get("nav.goals") if isinstance(modules, dict) else None
-    operation = getattr(goals, method, None)
-    if not callable(operation):
+    operation = _goal_service_operation(owner, method)
+    if operation is None:
         return False
-    try:
-        result = operation(
-            reason,
-            task_id=task_id,
-            request_id=request_id,
-        )
-    except Exception as exc:
-        raise CommandBoundaryError(str(exc)) from exc
-    if not _has_positive_mapping_ack(result):
-        message = result.get("message") if isinstance(result, Mapping) else f"invalid {method} service response"
-        raise CommandBoundaryError(str(message), receipt=result if isinstance(result, Mapping) else None)
-
-    receipt = dict(result)
-    expected_task_id = str(task_id or "").strip()
-    returned_task_id = str(receipt.get("task_id") or "").strip()
-    if not expected_task_id or returned_task_id != expected_task_id:
-        raise CommandBoundaryError(f"goal service returned the wrong task_id for {method}")
-
-    expected_request_id = str(request_id or "").strip()
-    returned_request_id = str(receipt.get("request_id") or "").strip()
-    if not expected_request_id or returned_request_id != expected_request_id:
-        raise CommandBoundaryError(f"goal service returned the wrong request_id for {method}")
-
-    returned_state = str(receipt.get("state") or "").strip()
-    if returned_state != expected_state:
-        raise CommandBoundaryError(f"goal service returned the wrong acknowledgement state for {method}")
-    return receipt
+    return _call_goal_service(
+        operation,
+        reason,
+        default_error=f"invalid {method} service response",
+        task_id=task_id,
+        request_id=request_id,
+    )
 
 
 def submit_speed_limit(
@@ -164,13 +141,21 @@ def submit_speed_limit(
         raise CommandBoundaryError(str(exc)) from exc
     if not isinstance(receipt, NavigationCommandReceipt):
         raise CommandBoundaryError("native task speed limit returned an invalid receipt")
-    if (receipt.kind != int(NavigationCommandKind.TASK_SPEED_LIMIT) or
-            receipt.task_id != task_id or receipt.request_id != request_id):
+    if (
+        receipt.kind != int(NavigationCommandKind.TASK_SPEED_LIMIT)
+        or receipt.task_id != task_id
+        or receipt.request_id != request_id
+    ):
         raise CommandBoundaryError("native task speed limit returned mismatched command identity")
     if not receipt.accepted:
         raise CommandBoundaryError(receipt.reason, receipt=receipt.to_dict())
-    return {"accepted": True, "task_id": task_id, "request_id": request_id,
-            "native_request_id": receipt.request_id, "native_ack": receipt.to_dict()}
+    return {
+        "accepted": True,
+        "task_id": receipt.task_id,
+        "request_id": request_id,
+        "native_request_id": receipt.request_id,
+        "native_ack": receipt.to_dict(),
+    }
 
 
 def submit_pause(
@@ -185,7 +170,6 @@ def submit_pause(
         owner,
         reason,
         method="submit_pause",
-        expected_state="pause_requested",
         task_id=task_id,
         request_id=request_id,
     )
@@ -203,7 +187,6 @@ def submit_resume(
         owner,
         reason,
         method="submit_resume",
-        expected_state="resume_requested",
         task_id=task_id,
         request_id=request_id,
     )

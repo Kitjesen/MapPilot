@@ -12,9 +12,9 @@ from fastapi.testclient import TestClient
 from gateway.routes.observations import register_observation_routes
 from gateway.services import robot_tools
 from gateway.services.conversation_tools import workbench_tools
+from gateway.services.python_analysis import run
 from runtime.msgs.sensor import JointState
 from runtime.utils.binary_codec import encode_pointcloud
-from runtime.utils.python_analysis import run
 
 
 class Source:

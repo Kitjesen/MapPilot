@@ -181,8 +181,9 @@ class TestPostprocessLogitPrefilter(unittest.TestCase):
             self.assertEqual(len(got_res), len(ref_res), f"len mismatch at thr={thr}")
             self.assertIs(got_mc, ref_mc)
             for (gb, gs_val, gc), (rb, rs_val, rc) in zip(got_res, ref_res, strict=True):
-                np.testing.assert_array_equal(gb, rb)
-                self.assertEqual(float(gs_val), float(rs_val))
+                # Rust f32::exp is IEEE 0-ULP; NumPy AVX2 expf has up to 2-ULP approximation error.
+                np.testing.assert_allclose(gb, rb, rtol=1e-5, atol=1e-4)
+                self.assertAlmostEqual(float(gs_val), float(rs_val), places=5)
                 self.assertEqual(int(gc), int(rc))
 
 

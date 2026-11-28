@@ -101,12 +101,13 @@ def public_cases():
         }, {"features": {"mapping": True, "teleop": False}, "products": {
             "map": {"available": True}, "nav": {"available": None},
         }}),
-        ("ProductStatus", "_forward", {
-            "available": True,
-            "current": {"ok": True, "status": "active", "product": "nav", "product_session_id": CAS,
-                        "processes": INTERNAL, "evidence": INTERNAL, "env": INTERNAL, "robot": INTERNAL},
-            "operation": INTERNAL, "degraded": INTERNAL,
-        }, {"available": True, "current": {"ok": True, "status": "active", "product": "nav", "product_session_id": CAS}}),
+        ("ProductStatus", "ensure_mode_controller", {
+            "mode": "nav",
+            "session_id": CAS,
+            "env": INTERNAL,
+            "profile": INTERNAL,
+            "active_map": None,
+        }, {"available": True, "current": {"status": "active", "product": "nav", "product_session_id": CAS}}),
     ]
 
 
@@ -119,7 +120,7 @@ def test_public_system_snapshots_keep_business_state_without_mutating_diagnostic
             if method == "Readiness":
                 return source, 503
             if method == "ProductStatus":
-                return JSONResponse(source)
+                return SimpleNamespace(current_mode=lambda: SimpleNamespace(to_dict=lambda: source))
             return source
 
         monkeypatch.setattr(services, owner, read)
@@ -131,16 +132,23 @@ def test_public_system_snapshots_keep_business_state_without_mutating_diagnostic
     assert source == before
 
 
-@pytest.mark.parametrize("source", [
-    {"available": None},
-    {"available": False, "current": None},
-    {"available": True, "current": {"ok": True, "status": "stopped"}},
-])
-def test_product_status_preserves_absent_unknown_and_stopped_fields(monkeypatch, source):
-    monkeypatch.setattr(services, "_forward", lambda _path: JSONResponse(source))
+@pytest.mark.parametrize("mode_name", ["teleop_avoid", "map", "nav", "explore"])
+def test_product_status_projects_active_runtime_mode(monkeypatch, mode_name):
+    monkeypatch.setattr(
+        services,
+        "ensure_mode_controller",
+        lambda _gw: SimpleNamespace(
+            current_mode=lambda: SimpleNamespace(
+                to_dict=lambda: {"mode": mode_name, "session_id": "persistent", "env": "real"}
+            )
+        ),
+    )
     with serve(SimpleNamespace()) as client:
         result = client.ProductStatus(common_pb.Empty(), timeout=3)
-    assert MessageToDict(result.fields) == source
+    assert MessageToDict(result.fields) == {
+        "available": True,
+        "current": {"status": "active", "product": mode_name, "product_session_id": "persistent"},
+    }
 
 
 def test_unexpected_exception_is_private_but_logged_with_traceback(monkeypatch, caplog):

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any, Final
 
 _AUTONOMY_AUTHORITIES: Final = {"autonomy", "recovery", "path_follower"}
-_OPERATOR_AUTHORITIES: Final = {"teleop", "manual_hold", "operator"}
+_OPERATOR_AUTHORITIES: Final = {"teleop", "teleop_avoid", "manual_hold", "operator", "operator_takeover"}
 _NO_AUTHORITIES: Final = {"none", "estop"}
 _STOP_CONFIRMATIONS: Final = {"NOT_REQUESTED", "PENDING", "CONFIRMED", "FAILED"}
 _TASK_STATES: Final = {"IDLE", "PLANNING", "EXECUTING", "PAUSED", "RECOVERING", "SUCCESS", "FAILED", "CANCELLED"}

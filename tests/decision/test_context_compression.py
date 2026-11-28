@@ -16,7 +16,7 @@ def seed(store, count=8, text="旧材料" * 100):
     cid = store.create()["conversation_id"]
     turns = []
     for index in range(count):
-        turn, _ = store.accept(cid, f"input-{index}", f"地图 map-alpha {index}: {text}", None, resolved_model="kimi-k3")
+        turn, _ = store.accept(cid, f"input-{index}", f"地图 map-alpha {index}: {text}", None, resolved_model="kimi-k2.5")
         items = [{"role": "user", "content": f"问题 {index}"},
                  {"type": "function_call", "call_id": f"call-{index}", "name": "inspect", "arguments": "{}"},
                  {"type": "function_call_output", "call_id": f"call-{index}", "output": text},
@@ -24,7 +24,7 @@ def seed(store, count=8, text="旧材料" * 100):
         store.append(cid, turn["turn_id"], "tool", f"map-alpha receipt {index}", kind="inspect")
         store.finish(cid, turn["turn_id"], state="completed", kind="reply", text=f"回答 {index}", model_items=items)
         turns.append(turn)
-    active, _ = store.accept(cid, "active", "继续", None, resolved_model="kimi-k3")
+    active, _ = store.accept(cid, "active", "继续", None, resolved_model="kimi-k2.5")
     return cid, active["turn_id"], turns
 
 
@@ -36,7 +36,7 @@ def result(text=None, kind="reply"):
 
 
 async def prepare(store, cid, active, events):
-    return await compression.prepare_context(store, cid, active, config=LLMConfig(), selected_model="kimi-k3",
+    return await compression.prepare_context(store, cid, active, config=LLMConfig(), selected_model="kimi-k2.5",
                                              overhead="", on_event=events.append, reasoning="low")
 
 
@@ -45,7 +45,7 @@ async def test_checkpoint_keeps_tail_pairs_and_history_and_survives_restart(tmp_
     path = tmp_path / "chat.db"
     store = ConversationStore(path)
     cid, active, turns = seed(store)
-    original = store.history(cid, exclude_turn_id=active, model="kimi-k3")
+    original = store.history(cid, exclude_turn_id=active, model="kimi-k2.5")
     calls = []
 
     async def summarize(**kwargs):
@@ -60,7 +60,7 @@ async def test_checkpoint_keeps_tail_pairs_and_history_and_survives_restart(tmp_
     events = []
     compact = await prepare(store, cid, active, events)
     assert len(compact) == 1 + 4 * 4 and compact[1:] == original[-16:]
-    assert store.history(cid, exclude_turn_id=active, model="kimi-k3") == original
+    assert store.history(cid, exclude_turn_id=active, model="kimi-k2.5") == original
     assert events[-1]["status"] == "completed"
     assert events[-1]["after_characters"] < events[-1]["before_characters"]
     assert store.context_checkpoint(cid)["through_ordinal"] > 0
@@ -81,7 +81,7 @@ async def test_checkpoint_keeps_tail_pairs_and_history_and_survives_restart(tmp_
 async def test_failure_preserves_history_and_checkpoint(tmp_path, monkeypatch, bad):
     store = ConversationStore(tmp_path / "chat.db")
     cid, active, _ = seed(store)
-    original = store.history(cid, exclude_turn_id=active, model="kimi-k3")
+    original = store.history(cid, exclude_turn_id=active, model="kimi-k2.5")
     async def summarize(**_kwargs):
         return result(text=bad, kind="failed" if bad is None else "reply")
     monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", summarize)
@@ -125,7 +125,7 @@ async def test_multi_page_failure_and_timeout_do_not_publish_partial_checkpoint(
         calls.append(kwargs)
         return result() if len(calls) == 1 else result(text="invalid")
     monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", summarize)
-    original = store.history(cid, exclude_turn_id=active, model="kimi-k3")
+    original = store.history(cid, exclude_turn_id=active, model="kimi-k2.5")
     assert await prepare(store, cid, active, []) == original
     assert len(calls) == 2 and "P-17" in calls[1]["text"]
     assert store.context_checkpoint(cid)["through_ordinal"] == 0
@@ -149,11 +149,11 @@ async def test_pending_turn_blocks_prefix_and_cross_chat_recovery(tmp_path, monk
         pytest.fail("Must not summarize across an unfinished turn")
     monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", unexpected)
     monkeypatch.setattr(compression, "TRIGGER_CHARACTERS", 1000)
-    assert await prepare(store, cid, active, []) == store.history(cid, exclude_turn_id=active, model="kimi-k3")
+    assert await prepare(store, cid, active, []) == store.history(cid, exclude_turn_id=active, model="kimi-k2.5")
     other = store.create()["conversation_id"]
     assert store.read_context_turn(other, turns[0]["turn_id"])["error"] == "turn_not_found"
     assert store.search_history(other, "map-alpha")["matches"] == []
-    assert not store.save_context(cid, active, 0, 4, "stale", "kimi-k3")
+    assert not store.save_context(cid, active, 0, 4, "stale", "kimi-k2.5")
     store.close()
 
 

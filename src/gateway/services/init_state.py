@@ -46,6 +46,7 @@ def init_core_state(
     gw._session_map = None
     gw._session_slam_profile = "stopped"
     gw._session_since = time.time()
+    gw._mode_controller = None
     gw._sg_json = "{}"
     gw._navigation_state = None
     gw._navigation_goal_status_by_task = OrderedDict()

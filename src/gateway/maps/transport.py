@@ -194,6 +194,8 @@ def _canonical_request(command: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         arguments["voxel_size"] = float(command.get("voxel_size") or 0.0)
         if action == "import_pcd":
             arguments["source_path"] = str(command.get("source_path") or command.get("path") or "")
+            if command.get("operations") is not None:
+                arguments["operations"] = command["operations"]
         else:
             arguments["invert"] = bool(command.get("invert", False))
     elif action == "get_bundle":

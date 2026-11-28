@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "datasets" / "replicacad_probe.py"
 SPEC = importlib.util.spec_from_file_location("replicacad_probe", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None

@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import sqlite3
 import threading
 import time
 import uuid
@@ -71,6 +70,8 @@ def iso(timestamp: float | None) -> str | None:
 
 class InspectionScheduleStore:
     def __init__(self, path: str | Path, *, clock=time.time):
+        import sqlite3
+
         path = Path(path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
