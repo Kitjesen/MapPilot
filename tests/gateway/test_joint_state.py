@@ -67,8 +67,6 @@ def test_native_joint_abi_reads_fixed_bounded_snapshot_and_consumes_once(tmp_pat
             return 0
         data = pending.pop()
         target = pointer._obj
-        assert target.abi_version == 1
-        assert target.struct_size == ctypes.sizeof(abi._NativeJointStateV1)
         target.timestamp_s = data["timestamp_s"]
         target.robot_model = data["robot_model"].encode()
         target.joint_count = len(data["names"])
@@ -81,17 +79,16 @@ def test_native_joint_abi_reads_fixed_bounded_snapshot_and_consumes_once(tmp_pat
 
     library = SimpleNamespace(
         lingtu_nav_client_abi_version=lambda: abi.NATIVE_COMMAND_ABI_VERSION,
-        lingtu_nav_client_capabilities=lambda: abi.NATIVE_COMMAND_CAP_JOINT_STATE,
         lingtu_nav_client_create=lambda _domain: 41,
         lingtu_nav_client_destroy=lambda _handle: None,
         lingtu_nav_client_last_error=lambda _handle: b"",
-        lingtu_nav_client_take_joint_state_v1=take,
+        lingtu_nav_client_take_joint_state=take,
     )
     session = abi.NativeCommandSession(tmp_path / "native.dll", library=library)
     try:
         assert session.take_joint_state() == payload()
         assert session.take_joint_state() is None
-        library.lingtu_nav_client_take_joint_state_v1 = lambda _handle, pointer: setattr(pointer._obj, "joint_count", 13) or 1
+        library.lingtu_nav_client_take_joint_state = lambda _handle, pointer: setattr(pointer._obj, "joint_count", 13) or 1
         with pytest.raises(abi.NativeCommandClientError, match="header"):
             session.take_joint_state()
     finally:

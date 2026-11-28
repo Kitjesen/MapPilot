@@ -26,6 +26,11 @@ struct NavigationCommandRequest {
   long long map_content_epoch;
   // Goal only: activate the replacement path without stopping the robot first.
   boolean continue_motion;
+  // Runtime mode configuration (CONFIGURE_MODE) and map pre-warming (PREWARM_MAP).
+  long control_mode;
+  boolean teleop_local_planner;
+  string map_path;
+  string map_frame;
 };
 @final
 struct NavigationCommandAck {
@@ -206,6 +211,7 @@ struct NavigationState {
   string boot_id;
   unsigned long long state_sequence;
   long control_mode;
+  boolean teleop_local_planner;
   long lifecycle_state;
   string active_task_id;
   string active_request_id;

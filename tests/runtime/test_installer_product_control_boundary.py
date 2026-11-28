@@ -179,12 +179,10 @@ def test_catalog_installer_does_not_activate_a_product_process() -> None:
     assert "reapply" not in script
 
 
-def test_catalog_installer_boot_enablement_is_catalog_gated() -> None:
+def test_catalog_installer_disables_boot_enablement() -> None:
     script = _read("scripts/deploy/thunder/install_catalog_service.sh")
 
-    assert 'REQUESTED_ENABLE="${LINGTU_ENABLE_SERVICE:-${ENABLE_DEFAULT}}"' in script
-    assert 'if [ "${CATALOG_ENABLE_DEFAULT}" = "1" ]; then' in script
-    assert 'systemctl enable "${SERVICE_NAME}"' in script
+    assert 'systemctl enable "${SERVICE_NAME}"' not in script
     assert 'systemctl disable "${SERVICE_NAME}"' in script
     assert 'systemctl disable --now "${SERVICE_NAME}"' not in script
     assert "ProductControl owns Product role activation" in script

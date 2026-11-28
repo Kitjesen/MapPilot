@@ -50,6 +50,7 @@ class TestChineseTokenizer:
 
     def test_extract_keywords_chinese(self):
         """测试中文关键词提取"""
+        pytest.importorskip("jieba")
         tokenizer = ChineseTokenizer(use_jieba=True)
         result = tokenizer.extract_keywords("请去红色灭火器旁边")
         # 应该过滤掉"请"、"去"等停用词
@@ -81,12 +82,14 @@ class TestChineseTokenizer:
 
     def test_extract_keywords_keep_colors(self):
         """测试保留颜色词"""
+        pytest.importorskip("jieba")
         tokenizer = ChineseTokenizer(use_jieba=True)
         result = tokenizer.extract_keywords("红色椅子", keep_colors=True)
         assert any(kw in result for kw in ["红", "红色"])
 
     def test_extract_keywords_keep_spatial(self):
         """测试保留空间关系词"""
+        pytest.importorskip("jieba")
         tokenizer = ChineseTokenizer(use_jieba=True)
         result = tokenizer.extract_keywords("门的左边", keep_spatial=True)
         assert any(kw in result for kw in ["左", "左边"])
@@ -148,6 +151,7 @@ class TestRobotVocabulary:
 
     def test_color_object_combinations(self):
         """测试颜色+物体组合"""
+        pytest.importorskip("jieba")
         tokenizer = ChineseTokenizer(use_jieba=True)
         result = tokenizer.extract_keywords("去红色灭火器旁边")
         # 应该识别"红色灭火器"或分别识别"红色"和"灭火器"

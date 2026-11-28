@@ -1,0 +1,10 @@
+schema_version: lingtu.runtime_graph.mode.v1
+name: teleop_avoid
+summary: Default standby mode with SCAN obstacle-avoiding teleop (hold M for raw manual escape).
+default: true
+session_mode: idle
+slam_mode: odometry
+control_mode: teleop_avoid
+teleop_local_planner: true
+requires_map: false
+map_save_allowed: false

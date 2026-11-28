@@ -6,8 +6,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from lingtu.real.service_catalog import runtime_status_files
 from runtime.config import CameraConfig
-from runtime.service_catalogs.real import runtime_status_files
 from runtime.tf.frames import FRAMES
 
 _CAPTURE_NUMBERS = {

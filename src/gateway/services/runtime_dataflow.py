@@ -11,7 +11,6 @@ from contextlib import nullcontext
 from typing import Any
 from urllib.parse import quote
 
-from diagnostics.runtime_contract import runtime_contract_manifest, runtime_data_flow_topics
 from gateway.maps.transport import active_map, validate_map_artifacts
 from gateway.services.runtime_status import _runtime_boundary_status
 from message.topics import TOPICS
@@ -217,6 +216,10 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 
 def _json_payload(value: Any) -> Any:
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    if isinstance(value, dict):
+        return dict(value)
     try:
         return json.loads(json.dumps(value, ensure_ascii=False, default=str))
     except Exception:
@@ -906,6 +909,8 @@ def _topic_summaries(
 ) -> list[dict[str, Any]]:
     topics: list[str]
     if runtime_contract:
+        from diagnostics.runtime_contract import runtime_data_flow_topics
+
         try:
             topics = list(runtime_data_flow_topics(runtime_contract))
         except ValueError:
@@ -1134,6 +1139,8 @@ def build_runtime_dataflow_snapshot(gw: Any) -> dict[str, Any]:
         )
         if str(topic)
     }
+    from diagnostics.runtime_contract import runtime_contract_manifest
+
     interface_catalog = runtime_contract_manifest()
     topics = _topic_summaries(
         interface_catalog,

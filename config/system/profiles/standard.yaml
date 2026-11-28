@@ -1,0 +1,24 @@
+schema_version: lingtu.runtime_graph.profile.v1
+name: standard
+summary: Core LiDAR + IMU + persistent SLAM/mapd/traversability/navd/explore/Host stack.
+default_mode: teleop_avoid
+gateway_port: 5050
+processes:
+  - lidar
+  - imu
+  - slam
+  - maps
+  - traversability
+  - nav
+  - driver
+  - explore
+  - host
+host:
+  capabilities:
+    - gateway
+    - operator_motion
+    - navigation_skills
+    - goal_commands
+    - exploration_adapter
+    - conversation
+  run_startup_checks: true

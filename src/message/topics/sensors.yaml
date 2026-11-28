@@ -267,6 +267,30 @@ topics:
       port: imu
       direction: in
       boundary: endpoint
+  imu_body:
+    topic: /imu/body
+    transport: dds
+    dds_topic: rt/imu/body
+    message_type: lingtu.dds.Imu
+    qos_profile: SensorStream
+    cpp_name: kImuBody
+    role: body_imu
+    frame: body
+    nominal_rate_hz: 200.0
+    producer: brainstem_dds_bridge
+    consumers:
+    - host_bus
+    real_equivalent_required: false
+    semantics: motion_board_chassis_imu_distinct_from_lidar_slam_raw_imu
+    port_bindings:
+    - owner: brainstem_dds_bridge
+      port: imu_body
+      direction: out
+      boundary: endpoint
+    - owner: host_bus
+      port: imu_body
+      direction: in
+      boundary: native
   lidar_scan:
     topic: /lidar/raw_frame
     transport: dds

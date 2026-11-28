@@ -4,9 +4,9 @@ import math
 import os
 import time
 
+from gateway.services.health_issues import navigation_health_issues
 from gateway.services.native_control import status_is_fresh
 from gateway.services.native_status import read_json_snapshot, read_navigation_status
-from gateway.services.health_issues import navigation_health_issues
 
 from .generated import system_pb2 as pb
 

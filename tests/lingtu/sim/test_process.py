@@ -177,6 +177,23 @@ def test_bootstrap_environment_keeps_local_map_location(
         assert environment["HOME"] == "/home/robot"
 
 
+def test_bootstrap_environment_uses_declared_sim_python_site(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site_packages = tmp_path / "site-packages"
+    site_packages.mkdir()
+    monkeypatch.setenv(
+        "LINGTU_SIM_PYTHON_SITE_PACKAGES",
+        str(site_packages),
+    )
+    monkeypatch.setenv("PYTHONPATH", "ambient-value")
+
+    environment = SimProcessManager._bootstrap_environment()
+
+    assert environment["PYTHONPATH"] == str(site_packages)
+
+
 def test_host_process_receives_model_runtime_environment_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

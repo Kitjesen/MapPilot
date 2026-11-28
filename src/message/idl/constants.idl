@@ -111,6 +111,8 @@ module NavigationCommandKind {
   const long EXIT_EXTERNAL = 17;
   const long ENABLE_EXTERNAL = 18;
   const long SELECT_PLANNER = 19;
+  const long CONFIGURE_MODE = 20;
+  const long PREWARM_MAP = 21;
 };
 
 module OperatorMotionAction {
@@ -126,6 +128,7 @@ module ExplorationCommandKind {
   const long STOP = 4;
   const long SET_DIRECTED_TARGET = 5;
   const long CLEAR_DIRECTED_TARGET = 6;
+  const long CONFIGURE_ROUTE = 7;
 };
 
 module InspectionCommandKind {

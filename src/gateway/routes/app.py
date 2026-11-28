@@ -22,6 +22,7 @@ def register_app_routes(app, gw) -> None:
     @app.get("/api/v1/geography/location", summary="Fresh WGS84 position from the robot GNSS owner")
     def geographic_location_snapshot():
         from fastapi.responses import JSONResponse
+
         from gateway.services.geography import geographic_location
 
         return JSONResponse(geographic_location(), headers={"Cache-Control": "no-store"})

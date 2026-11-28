@@ -6,14 +6,74 @@ builders receive their message classes from callers and do not import ROS.
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 import struct
+import sys
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from message.topics import TOPICS
 from runtime.tf.frames import FRAME_LINKS, topic_default_frame_id
+from runtime.utils.binary_codec import load_pointcloud_codec_cdll
+
+_LIVOX_POINT_STRUCT = struct.Struct("<IfffBBB")
+
+
+class _NativeSimPackLib:
+    """ctypes binding for sim PointCloud2 and Livox binary packers in `lingtu_pointcloud_codec`."""
+
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        self._lib = lib
+
+        self.pack_pointcloud2_xyzitr = lib.lt_pack_pointcloud2_xyzitr
+        self.pack_pointcloud2_xyzitr.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        self.pack_pointcloud2_xyzitr.restype = ctypes.c_int
+
+        self.pack_livox_custom_points = lib.lt_pack_livox_custom_points
+        self.pack_livox_custom_points.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        self.pack_livox_custom_points.restype = ctypes.c_int
+
+
+def _native_codec_disabled() -> bool:
+    return (
+        os.environ.get("LINGTU_POINTCLOUD_CODEC_DISABLE") in ("1", "true", "TRUE")
+        or os.environ.get("LINGTU_DISABLE_NATIVE_CODEC") in ("1", "true", "TRUE")
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_native_sim_pack_lib() -> _NativeSimPackLib | None:
+    lib = load_pointcloud_codec_cdll()
+    if lib is None or getattr(lib, "lt_pack_pointcloud2_xyzitr", None) is None:
+        return None
+    try:
+        return _NativeSimPackLib(lib)
+    except AttributeError:
+        return None
+
+
+def _native_sim_pack_lib() -> _NativeSimPackLib | None:
+    if _native_codec_disabled():
+        return None
+    return _load_native_sim_pack_lib()
 
 MUJOCO_ODOM_FRAME_ID = topic_default_frame_id(TOPICS.odometry)
 MUJOCO_BODY_FRAME_ID = FRAME_LINKS["odom_to_body"].child
@@ -341,6 +401,71 @@ def sensor_xyzi_to_body_xyzi(pts_xyzi_sensor: np.ndarray, extrinsic: Any) -> np.
     )
 
 
+def pack_pointcloud2_bytes(
+    points_xyzi: np.ndarray,
+    *,
+    relative_times_s: np.ndarray | None = None,
+    rings: np.ndarray | None = None,
+) -> bytes:
+    """Pack `(N, 4)` float32 XYZI points into 24-byte little-endian PointCloud2 records."""
+    pts = np.asarray(points_xyzi, dtype=np.float32)
+    if pts.ndim != 2 or pts.shape[1] != 4:
+        raise ValueError(f"expected XYZI point cloud shape (N, 4), got {pts.shape}")
+    n_pts = int(len(pts))
+    rel_arr: np.ndarray | None = None
+    if relative_times_s is not None:
+        rel_arr = np.asarray(relative_times_s, dtype=np.float32).reshape(-1)
+        if rel_arr.shape[0] != n_pts:
+            raise ValueError(
+                "relative_times_s must have one entry per point "
+                f"({rel_arr.shape[0]} != {n_pts})"
+            )
+    ring_arr: np.ndarray | None = None
+    if rings is not None:
+        ring_arr = np.asarray(rings, dtype=np.uint16).reshape(-1)
+        if ring_arr.shape[0] != n_pts:
+            raise ValueError(
+                f"rings must have one entry per point ({ring_arr.shape[0]} != {n_pts})"
+            )
+    if n_pts == 0:
+        return b""
+
+    native = _native_sim_pack_lib()
+    if native is not None and sys.byteorder == "little":
+        pts_c = np.ascontiguousarray(pts, dtype=np.float32)
+        rel_c = None if rel_arr is None else np.ascontiguousarray(rel_arr, dtype=np.float32)
+        ring_c = None if ring_arr is None else np.ascontiguousarray(ring_arr, dtype=np.uint16)
+        out = np.empty(n_pts * 24, dtype=np.uint8)
+        rc = native.pack_pointcloud2_xyzitr(
+            ctypes.c_void_p(pts_c.ctypes.data),
+            ctypes.c_void_p(0 if rel_c is None else rel_c.ctypes.data),
+            ctypes.c_void_p(0 if ring_c is None else ring_c.ctypes.data),
+            ctypes.c_uint32(n_pts),
+            ctypes.c_void_p(out.ctypes.data),
+            ctypes.c_size_t(out.nbytes),
+        )
+        if rc == 0:
+            return out.tobytes()
+
+    relative_times = np.zeros(n_pts, dtype=np.float32) if rel_arr is None else rel_arr
+    ring_values = np.zeros(n_pts, dtype=np.uint16) if ring_arr is None else ring_arr
+    data = bytearray(24 * n_pts)
+    for idx in range(n_pts):
+        base = idx * 24
+        struct.pack_into(
+            "<fffffH",
+            data,
+            base,
+            float(pts[idx, 0]),
+            float(pts[idx, 1]),
+            float(pts[idx, 2]),
+            float(pts[idx, 3]),
+            float(relative_times[idx]),
+            int(ring_values[idx]),
+        )
+    return bytes(data)
+
+
 def make_pointcloud2(
     *,
     points_xyzi: np.ndarray,
@@ -351,27 +476,12 @@ def make_pointcloud2(
     relative_times_s: np.ndarray | None = None,
     rings: np.ndarray | None = None,
 ) -> Any:
-    pts = np.asarray(points_xyzi, dtype=np.float32)
-    if pts.ndim != 2 or pts.shape[1] != 4:
-        raise ValueError(f"expected XYZI point cloud shape (N, 4), got {pts.shape}")
-    n_pts = int(len(pts))
-    if relative_times_s is None:
-        relative_times = np.zeros(n_pts, dtype=np.float32)
-    else:
-        relative_times = np.asarray(relative_times_s, dtype=np.float32).reshape(-1)
-        if relative_times.shape[0] != n_pts:
-            raise ValueError(
-                "relative_times_s must have one entry per point "
-                f"({relative_times.shape[0]} != {n_pts})"
-            )
-    if rings is None:
-        ring_values = np.zeros(n_pts, dtype=np.uint16)
-    else:
-        ring_values = np.asarray(rings, dtype=np.uint16).reshape(-1)
-        if ring_values.shape[0] != n_pts:
-            raise ValueError(
-                f"rings must have one entry per point ({ring_values.shape[0]} != {n_pts})"
-            )
+    raw = pack_pointcloud2_bytes(
+        points_xyzi,
+        relative_times_s=relative_times_s,
+        rings=rings,
+    )
+    n_pts = len(raw) // 24
 
     msg = pointcloud_cls()
     msg.header.stamp = stamp
@@ -389,23 +499,72 @@ def make_pointcloud2(
         pointfield_cls(name="ring", offset=20, datatype=pointfield_cls.UINT16, count=1),
     ]
     msg.point_step = 24
-    msg.row_step = msg.point_step * n_pts
-    data = bytearray(msg.row_step)
+    msg.row_step = len(raw)
+    msg.data = raw
+    return msg
+
+
+def pack_livox_custom_points(
+    points_xyzi: np.ndarray,
+    *,
+    relative_times_s: np.ndarray,
+    rings: np.ndarray | None = None,
+) -> bytes:
+    """Pack `(N, 4)` float32 XYZI points into 19-byte little-endian Livox CustomPoint records."""
+    pts = np.asarray(points_xyzi, dtype=np.float32)
+    if pts.ndim != 2 or pts.shape[1] != 4:
+        raise ValueError(f"expected XYZI point cloud shape (N, 4), got {pts.shape}")
+    n_pts = int(len(pts))
+    relative_times = np.asarray(relative_times_s, dtype=np.float64).reshape(-1)
+    if relative_times.shape[0] != n_pts:
+        raise ValueError(
+            "relative_times_s must have one entry per point "
+            f"({relative_times.shape[0]} != {n_pts})"
+        )
+    ring_arr: np.ndarray | None = None
+    if rings is not None:
+        ring_arr = np.asarray(rings, dtype=np.uint16).reshape(-1)
+        if ring_arr.shape[0] != n_pts:
+            raise ValueError(
+                f"rings must have one entry per point ({ring_arr.shape[0]} != {n_pts})"
+            )
+    if n_pts == 0:
+        return b""
+
+    native = _native_sim_pack_lib()
+    if native is not None and sys.byteorder == "little":
+        pts_c = np.ascontiguousarray(pts, dtype=np.float32)
+        rel_c = np.ascontiguousarray(relative_times, dtype=np.float64)
+        ring_c = None if ring_arr is None else np.ascontiguousarray(ring_arr, dtype=np.uint16)
+        out = np.empty(n_pts * 19, dtype=np.uint8)
+        rc = native.pack_livox_custom_points(
+            ctypes.c_void_p(pts_c.ctypes.data),
+            ctypes.c_void_p(rel_c.ctypes.data),
+            ctypes.c_void_p(0 if ring_c is None else ring_c.ctypes.data),
+            ctypes.c_uint32(n_pts),
+            ctypes.c_void_p(out.ctypes.data),
+            ctypes.c_size_t(out.nbytes),
+        )
+        if rc == 0:
+            return out.tobytes()
+
+    ring_values = np.zeros(n_pts, dtype=np.uint16) if ring_arr is None else ring_arr
+    data = bytearray(19 * n_pts)
     for idx in range(n_pts):
-        base = idx * msg.point_step
-        struct.pack_into(
-            "<fffffH",
+        offset_time = int(max(0.0, float(relative_times[idx])) * 1_000_000_000.0)
+        reflectivity = int(np.clip(round(float(pts[idx, 3])), 0, 255))
+        _LIVOX_POINT_STRUCT.pack_into(
             data,
-            base,
+            idx * 19,
+            offset_time,
             float(pts[idx, 0]),
             float(pts[idx, 1]),
             float(pts[idx, 2]),
-            float(pts[idx, 3]),
-            float(relative_times[idx]),
+            reflectivity,
+            0x00,
             int(ring_values[idx]),
         )
-    msg.data = bytes(data)
-    return msg
+    return bytes(data)
 
 
 def make_livox_custom_msg(
@@ -428,13 +587,12 @@ def make_livox_custom_msg(
             "relative_times_s must have one entry per point "
             f"({relative_times.shape[0]} != {n_pts})"
         )
-    if rings is None:
-        ring_values = np.zeros(n_pts, dtype=np.uint16)
-    else:
-        ring_values = np.asarray(rings, dtype=np.uint16).reshape(-1)
-        if ring_values.shape[0] != n_pts:
+    ring_arr: np.ndarray | None = None
+    if rings is not None:
+        ring_arr = np.asarray(rings, dtype=np.uint16).reshape(-1)
+        if ring_arr.shape[0] != n_pts:
             raise ValueError(
-                f"rings must have one entry per point ({ring_values.shape[0]} != {n_pts})"
+                f"rings must have one entry per point ({ring_arr.shape[0]} != {n_pts})"
             )
 
     msg = custom_msg_cls()
@@ -450,6 +608,43 @@ def make_livox_custom_msg(
     if hasattr(msg, "rsvd"):
         msg.rsvd = [0, 0, 0]
 
+    if n_pts == 0:
+        msg.points = []
+        return msg
+
+    native = _native_sim_pack_lib()
+    if native is not None and sys.byteorder == "little":
+        pts_c = np.ascontiguousarray(pts, dtype=np.float32)
+        rel_c = np.ascontiguousarray(relative_times, dtype=np.float64)
+        ring_c = None if ring_arr is None else np.ascontiguousarray(ring_arr, dtype=np.uint16)
+        packed = np.empty(n_pts * 19, dtype=np.uint8)
+        rc = native.pack_livox_custom_points(
+            ctypes.c_void_p(pts_c.ctypes.data),
+            ctypes.c_void_p(rel_c.ctypes.data),
+            ctypes.c_void_p(0 if ring_c is None else ring_c.ctypes.data),
+            ctypes.c_uint32(n_pts),
+            ctypes.c_void_p(packed.ctypes.data),
+            ctypes.c_size_t(packed.nbytes),
+        )
+        if rc == 0:
+            points = []
+            append = points.append
+            for offset_time, x, y, z, refl, tag, line in _LIVOX_POINT_STRUCT.iter_unpack(
+                memoryview(packed)
+            ):
+                point = custom_point_cls()
+                point.offset_time = offset_time
+                point.x = x
+                point.y = y
+                point.z = z
+                point.reflectivity = refl
+                point.tag = tag
+                point.line = line
+                append(point)
+            msg.points = points
+            return msg
+
+    ring_values = np.zeros(n_pts, dtype=np.uint16) if ring_arr is None else ring_arr
     points = []
     for idx in range(n_pts):
         point = custom_point_cls()
@@ -620,7 +815,7 @@ def yaw_from_quat_xyzw(quat: Any) -> float:
         return 0.0
     x, y, z, w = [float(v) for v in q[:4]]
     siny_cosp = 2.0 * (w * z + x * y)
-    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    cosy_cosp = w * w + x * x - y * y - z * z
     return float(math.atan2(siny_cosp, cosy_cosp))
 
 

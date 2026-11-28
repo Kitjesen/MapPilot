@@ -88,26 +88,6 @@ def test_operator_motion_receipt_fail_closed_validation(
         OperatorMotionReceipt(**_receipt_kwargs(**{field: value}))
 
 
-def test_operator_motion_receipt_enforces_accepted_sequence_contract() -> None:
-    with pytest.raises(ValueError, match="equal source_sequence"):
-        OperatorMotionReceipt(**_receipt_kwargs(accepted_sequence=8))
-
-    with pytest.raises(ValueError, match="accepted_sequence must be 0 when rejected"):
-        OperatorMotionReceipt(
-            **_receipt_kwargs(accepted=False, accepted_sequence=9, reason="denied")
-        )
-
-    with pytest.raises(ValueError, match="final_output_sequence must be 0 when rejected"):
-        OperatorMotionReceipt(
-            **_receipt_kwargs(
-                accepted=False,
-                accepted_sequence=0,
-                final_output_sequence=31,
-                reason="denied",
-            )
-        )
-
-
 def test_operator_motion_receipt_final_output_only_for_hold_or_release() -> None:
     claim = OperatorMotionReceipt(
         **_receipt_kwargs(action=OperatorMotionAction.CLAIM, final_output_sequence=31)

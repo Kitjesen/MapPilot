@@ -379,6 +379,37 @@ class In(Generic[T]):
             self._buffer_size = max(1, kwargs.get("size", 10))
             self._buffer = []
 
+    def _invoke_callback(
+        self,
+        callback: Callable[[Any], None],
+        payload: Any,
+        *,
+        error_label: str = "callback error",
+        track_in_callback: bool = True,
+        increment_deliver: bool = True,
+    ) -> None:
+        if increment_deliver:
+            with self._lock:
+                self._deliver_count += 1
+        if track_in_callback:
+            self._in_callback = True
+        t0 = time.time()
+        try:
+            callback(payload)
+        except Exception:
+            with self._lock:
+                self._callback_errors += 1
+            logger.exception("In[%s] %s", self._name, error_label)
+        finally:
+            dt_ms = (time.time() - t0) * 1000.0
+            with self._lock:
+                self._total_callback_ms += dt_ms
+                if dt_ms > self._max_callback_ms:
+                    self._max_callback_ms = dt_ms
+                self._record_latency(dt_ms)
+            if track_in_callback:
+                self._in_callback = False
+
     def _deliver(self, msg: T) -> None:
         """Deliver a message (called by Out callback or Transport)."""
         now = time.time()
@@ -429,22 +460,7 @@ class In(Generic[T]):
 
             try:
                 while True:
-                    with self._lock:
-                        self._deliver_count += 1
-                    t0 = time.time()
-                    try:
-                        callback(current)
-                    except Exception:
-                        with self._lock:
-                            self._callback_errors += 1
-                        logger.exception("In[%s] callback error", self._name)
-                    finally:
-                        dt_ms = (time.time() - t0) * 1000.0
-                        with self._lock:
-                            self._total_callback_ms += dt_ms
-                            if dt_ms > self._max_callback_ms:
-                                self._max_callback_ms = dt_ms
-                            self._record_latency(dt_ms)
+                    self._invoke_callback(callback, current, track_in_callback=False)
 
                     with self._deliver_lock:
                         if self._callback is not callback:
@@ -491,43 +507,16 @@ class In(Generic[T]):
                 batch = list(self._buffer)
                 self._buffer.clear()
                 self._deliver_count += 1
-            self._in_callback = True
-            t0 = time.time()
-            try:
-                self._callback(batch)
-            except Exception:
-                with self._lock:
-                    self._callback_errors += 1
-                logger.exception("In[%s] buffer callback error", self._name)
-            finally:
-                dt_ms = (time.time() - t0) * 1000.0
-                with self._lock:
-                    self._total_callback_ms += dt_ms
-                    if dt_ms > self._max_callback_ms:
-                        self._max_callback_ms = dt_ms
-                    self._record_latency(dt_ms)
-                self._in_callback = False
+            self._invoke_callback(
+                self._callback,
+                batch,
+                error_label="buffer callback error",
+                increment_deliver=False,
+            )
             return
 
-        # -- Policy: all / latest / throttle / sample → deliver single --
-        with self._lock:
-            self._deliver_count += 1
-        self._in_callback = True
-        t0 = time.time()
-        try:
-            self._callback(msg)
-        except Exception:
-            with self._lock:
-                self._callback_errors += 1
-            logger.exception("In[%s] callback error", self._name)
-        finally:
-            dt_ms = (time.time() - t0) * 1000.0
-            with self._lock:
-                self._total_callback_ms += dt_ms
-                if dt_ms > self._max_callback_ms:
-                    self._max_callback_ms = dt_ms
-                self._record_latency(dt_ms)
-            self._in_callback = False
+        # -- Policy: all / throttle / sample -> deliver single --
+        self._invoke_callback(self._callback, msg)
 
     # -- properties ----------------------------------------------------------------
 

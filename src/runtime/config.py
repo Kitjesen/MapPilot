@@ -290,6 +290,7 @@ class EncoderConfig:
 class DetectorConfig:
     """Detector-related runtime defaults."""
 
+    backend: str = ""
     confidence_threshold: float = 0.3
     iou_threshold: float = 0.45
     max_detections: int = 64
@@ -297,6 +298,24 @@ class DetectorConfig:
     model_size: str = "l"
     device: str = ""
     model_path: str = ""
+
+
+_DEFAULT_DYNAMIC_LABELS: frozenset[str] = frozenset(
+    {
+        "person",
+        "people",
+        "pedestrian",
+        "car",
+        "vehicle",
+        "truck",
+        "bus",
+        "bicycle",
+        "motorcycle",
+        "dog",
+        "cat",
+        "animal",
+    }
+)
 
 
 @dataclass
@@ -316,24 +335,7 @@ class PerceptionConfig:
     max_rgbd_skew_s: float = 0.05
     max_odom_age_s: float = 0.10
     max_map_odom_age_s: float = 0.50
-    dynamic_labels: frozenset[str] = field(
-        default_factory=lambda: frozenset(
-            {
-                "person",
-                "people",
-                "pedestrian",
-                "car",
-                "vehicle",
-                "truck",
-                "bus",
-                "bicycle",
-                "motorcycle",
-                "dog",
-                "cat",
-                "animal",
-            }
-        )
-    )
+    dynamic_labels: frozenset[str] = _DEFAULT_DYNAMIC_LABELS
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
     encoder: EncoderConfig = field(default_factory=EncoderConfig)
     detector: DetectorConfig = field(default_factory=DetectorConfig)
@@ -398,24 +400,8 @@ def _fill_perception_config(data: dict[str, Any]) -> PerceptionConfig:
     encoder = _fill_dataclass(EncoderConfig, data.get("encoder", {}))
     detector = _fill_dataclass(DetectorConfig, data.get("detector", {}))
 
-    default_dynamic_labels = frozenset(
-        {
-            "person",
-            "people",
-            "pedestrian",
-            "car",
-            "vehicle",
-            "truck",
-            "bus",
-            "bicycle",
-            "motorcycle",
-            "dog",
-            "cat",
-            "animal",
-        }
-    )
     dyn_labels = data.get("dynamic_labels")
-    dynamic_labels = frozenset(dyn_labels) if isinstance(dyn_labels, (list, tuple, set)) else default_dynamic_labels
+    dynamic_labels = frozenset(dyn_labels) if isinstance(dyn_labels, (list, tuple, set)) else _DEFAULT_DYNAMIC_LABELS
 
     return PerceptionConfig(
         default_classes=str(data.get("default_classes", "door . chair . person . desk . stairs . elevator . sign")),

@@ -8,7 +8,6 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from diagnostics.field.gates import gate_catalog
 from gateway.maps.transport import map_management_available
 from gateway.navigation.status import build_navigation_status
 from gateway.services.media_status import build_media_status
@@ -809,6 +808,8 @@ def _enrich_endpoint_specs(
 
 def build_app_capabilities(gw: Any) -> dict[str, Any]:
     """Return stable client-facing API capabilities and traffic policies."""
+    from diagnostics.field.gates import gate_catalog
+
     traffic = _traffic_summary(gw)
     now = time.time()
     return {

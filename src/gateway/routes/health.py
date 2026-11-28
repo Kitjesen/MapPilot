@@ -14,9 +14,9 @@ from fastapi import Query
 from fastapi.responses import JSONResponse
 
 from gateway.schemas import HealthResponse, LivenessResponse, ReadinessResponse
+from gateway.services.health_issues import navigation_health_advisories, navigation_health_issues
 from gateway.services.media_status import build_camera_status
 from gateway.services.native_status import read_json_snapshot, read_navigation_status
-from gateway.services.health_issues import navigation_health_advisories, navigation_health_issues
 from gateway.services.readiness import build_readiness_snapshot
 from gateway.services.traffic import snapshot as traffic_snapshot
 from runtime.contracts import CAMERA_ROLE, LIDAR_ROLE

@@ -1,18 +1,19 @@
 # System configuration
 
-This directory declares operating modes under `products/` and their real/sim
-implementations under `envs/`. ProductControl resolves them once before startup.
+This directory declares startup hardware profiles under `profiles/` (`standard`,
+`camera`, `semantic`), online operating modes under `modes/` (`teleop`,
+`teleop_avoid`, `map`, `nav`, `explore`), shared tuning under `settings/`, and
+real/sim implementations under `envs/`.
 
 ## 从哪里修改配置
 
-先到 `settings/` 按功能找共同配置；某个模式要使用不同的值，再看对应的
-`products/<product>.yaml`。机器人尺寸、安装标定和硬件限制由对应机器人配置负责。
-产品运行时使用启动时生成的 RunPlan；修改 YAML 后需重新切换产品生成新 RunPlan。
+先到 `settings/` 按功能找共同配置；启动硬件与感知装配看 `profiles/<profile>.yaml`；运行期 5 个在线模式的行为契约看 `modes/<mode>.yaml`。机器人尺寸、安装标定和硬件限制由对应机器人配置负责。
 独立运行的原生程序使用编译生成的默认值，修改这些值后还需重新构建对应程序。
 
 | 要修改什么 | 配置位置 |
 | --- | --- |
-| 模式选择、规划器、是否允许遥控接管 | `products/<product>.yaml` |
+| 启动期硬件/感知装配（`standard` / `camera` / `semantic`） | `profiles/<profile>.yaml` |
+| 运行期在线模式契约（`teleop` / `teleop_avoid` / `map` / `nav` / `explore`） | `modes/<mode>.yaml` |
 | 模型名称、服务地址、密钥环境变量、请求超时 | `models.yaml`，产品通过 `host.llm` 选择 |
 | 行走速度、加速度、制动 | `settings/limits.yaml` |
 | SCAN 和 CMU 局部规划、动态障碍和碰撞输入 | `settings/local.yaml` |
@@ -29,7 +30,7 @@ implementations under `envs/`. ProductControl resolves them once before startup.
 | 真实或仿真的进程与接口 | `envs/<env>.yaml` |
 | 机器人尺寸、设备标定、驱动限制 | `config/robots/<vendor>/<model>/robot.yaml` |
 | 实机 IMU 噪声、雷达到 IMU 的外参 | `config/robots/<vendor>/<model>/sensors/*.yaml` |
-| 仿真定位算法的专用参数 | `src/localization/ltlio/config/sim_mid360*.yaml` |
+| 仿真定位算法的专用参数 | `config/system/settings/sim_mid360*.yaml` |
 | 相机设备、标定和明确指定的采集参数 | 选定机器人的 RobotConfig；`config/devices.yaml` 用于兼容驱动 |
 | 设备侧视频编码器和可选视频服务 | `config/video.env.example`、`config/go2rtc.yaml` |
 | DDS 消息类型、话题名称和 QoS | `src/message/topics/*.yaml` |
@@ -305,7 +306,7 @@ The release installer preserves the selected variant when restoring a Product.
 ### Host models
 
 `nav/semantic` and `tracking` select `kimi` in [models.yaml](models.yaml).
-This entry sets `kimi-k3`, `https://api.moonshot.cn/v1`, `MOONSHOT_API_KEY`
+This entry sets `kimi-k2.5`, `https://api.moonshot.cn/v1`, `MOONSHOT_API_KEY`
 and a 30-second timeout. Tracking uses the vision-capable client for person
 selection. Inspection selects `qwen`, which sets `qwen-turbo`,
 `DASHSCOPE_API_KEY`, the SDK's default endpoint and a 10-second timeout.
@@ -544,9 +545,9 @@ Focused tests live in `tests/runtime/test_runtime_graph_contract.py`.
 Route and DDS binding validation:
 
 ```python
-from runtime.route_contract import assert_route_contract_valid
+from runtime.route_contract import validate_route_contract
 
-assert_route_contract_valid(route="robot")
+assert validate_route_contract(route="robot") == []
 ```
 
 Focused route/DDS tests live in `tests/runtime/test_route_contract.py`.

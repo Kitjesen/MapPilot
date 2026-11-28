@@ -70,6 +70,7 @@ def _load_builtin_backends() -> None:
         "perception.reconstruction.server.backends.open3d_backend",
         "perception.reconstruction.server.backends.nerfstudio_backend",
         "perception.reconstruction.server.backends.gsfusion_backend",
+        "perception.reconstruction.server.backends.video_gs_backend",
     ):
         try:
             importlib.import_module(module_name)

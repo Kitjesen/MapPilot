@@ -1,7 +1,6 @@
-// Restored from the public gateway descriptors. See README.md.
 syntax = "proto3";
-
 package doso.v1;
+
 import "common.proto";
 import "google/protobuf/duration.proto";
 
@@ -19,10 +18,11 @@ message Quaternion {
 }
 
 message ImuSample {
-  .doso.v1.Vector3 angular_velocity_rad_s = 1;
-  .doso.v1.Quaternion orientation_world_to_body = 2;
-  .doso.v1.Vector3 linear_acceleration_m_s2 = 3;
-  .google.protobuf.Duration source_elapsed = 4;
+  Vector3 angular_velocity_rad_s = 1;
+  Quaternion orientation_world_to_body = 2;
+  Vector3 linear_acceleration_m_s2 = 3;
+  // Brainstem service-relative time assigned when mapping the source event.
+  google.protobuf.Duration source_elapsed = 4;
 }
 
 message JointState {
@@ -34,8 +34,9 @@ message JointState {
 }
 
 message JointSample {
-  repeated .doso.v1.JointState joints = 1;
-  .google.protobuf.Duration source_elapsed = 2;
+  // One entry for a single-joint event, or all entries from an upstream frame.
+  repeated JointState joints = 1;
+  google.protobuf.Duration source_elapsed = 2;
 }
 
 message MotorState {
@@ -47,10 +48,11 @@ message MotorState {
 }
 
 message MotorStates {
-  repeated .doso.v1.MotorState motors = 1;
+  repeated MotorState motors = 1;
 }
 
 message MotorVoltagesResponse {
+  // Brainstem returns zero for motors that do not respond within its timeout.
   repeated double volts = 1;
 }
 
@@ -58,44 +60,63 @@ message CameraFrame {
   bytes jpeg = 1;
 }
 
+enum CloudKind {
+  CLOUD_KIND_UNSPECIFIED = 0;
+  CLOUD_KIND_MAP = 1;
+  CLOUD_KIND_SCAN = 2;
+}
+
 message CloudRequest {
-  .doso.v1.CloudKind kind = 1;
+  CloudKind kind = 1;
 }
 
 message CloudFrame {
+  // Existing PCLD viewer frame, including its alignment and time metadata.
   bytes pcld = 1;
 }
 
+// Missing device metadata remains absent when the camera source cannot report it.
 message CameraInfo {
   optional string camera_id = 1;
   optional uint32 width_px = 2;
   optional uint32 height_px = 3;
-  string encoding = 4;
+  string encoding = 4;  // For CameraSample, use "jpeg" when known.
   optional string frame_id = 5;
 }
 
+// Calibration of the source color image after source mounting rotation.
+// JPEG preview may apply a separate display transformation.
+message CameraCalibration {
+  uint32 width_px = 1;
+  uint32 height_px = 2;
+  double fx_px = 3;
+  double fy_px = 4;
+  double cx_px = 5;
+  double cy_px = 6;
+  string frame_id = 7;
+  string distortion_model = 8;
+  // Brown-Conrady order: k1, k2, p1, p2, k3.
+  repeated double distortion = 9;
+}
+
 message CameraSample {
-  .doso.v1.CameraFrame frame = 1;
-  .doso.v1.CameraInfo info = 2;
-  .doso.v1.SampleTime time = 3;
+  CameraFrame frame = 1;
+  CameraInfo info = 2;
+  SampleTime time = 3;
+  // Robot service JPEG publication counter. It restarts with the service.
+  // Snapshot fallbacks may not provide a corresponding counter.
   optional uint64 sequence = 4;
 }
 
 message FootContact {
   string foot_id = 1;
   optional bool contact = 2;
-  .doso.v1.Vector3 force_n = 3;
+  Vector3 force_n = 3;
   string frame_id = 4;
-  .doso.v1.SampleTime time = 5;
+  SampleTime time = 5;
 }
 
 message LightSample {
   double lux = 1;
-  .doso.v1.SampleTime time = 2;
-}
-
-enum CloudKind {
-  CLOUD_KIND_UNSPECIFIED = 0;
-  CLOUD_KIND_MAP = 1;
-  CLOUD_KIND_SCAN = 2;
+  SampleTime time = 2;
 }

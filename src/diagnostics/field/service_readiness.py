@@ -21,10 +21,7 @@ from urllib.request import Request, urlopen
 
 from diagnostics.field.dds_readiness import probe as probe_dds
 from lingtu.product_lock import resolve_current_run_path
-from lingtu.run_plan import RunPlan
-from runtime.config import load_config
-from runtime.service_catalogs.real import (
-    camera_service_spec,
+from lingtu.real.service_catalog import (
     runtime_dds_topics,
     runtime_native_binaries,
     runtime_services,
@@ -32,6 +29,8 @@ from runtime.service_catalogs.real import (
     service_install_unit,
     service_spec,
 )
+from lingtu.run_plan import RunPlan
+from runtime.config import load_config
 
 SERVICE_UNITS = {name: service_install_unit(name) for name in runtime_services()}
 SERVICES = tuple(SERVICE_UNITS.values())
@@ -459,7 +458,7 @@ def collect_camera_readiness(
     dds_camera = dict(dds.get("services", {}).get(CAMERA_STATUS_NAME, {}))
     dds_samples = dict(dds_camera.get("samples", {}))
     legacy_lines = list(processes.get("legacy_lines", []))
-    camera_spec = camera_service_spec(service_spec("camera"), camera_driver)
+    camera_spec = service_spec("camera", camera_driver=camera_driver)
     camera_binaries = tuple(name for name, _env, _path in camera_spec.binaries)
 
     blockers: list[str] = []

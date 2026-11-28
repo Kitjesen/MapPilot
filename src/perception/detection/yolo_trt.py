@@ -214,23 +214,64 @@ class YoloTensorRTDetector:
         ]
 
     def _nms(self, boxes: np.ndarray, scores: np.ndarray) -> list[int]:
-        order = np.argsort(-scores, kind="stable")
-        keep: list[int] = []
+        if len(boxes) == 0:
+            return []
+        classes = np.zeros(len(boxes), dtype=np.int64)
+        return _nms_by_class(boxes, scores, classes, float(self.iou_threshold))
+
+
+def _py_nms_by_class(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    classes: np.ndarray,
+    iou_thr: float,
+) -> list[int]:
+    """Pure-Python fallback for class-aware greedy NMS."""
+    if (
+        boxes is None
+        or scores is None
+        or classes is None
+        or boxes.ndim != 2
+        or boxes.shape[1] < 4
+        or scores.ndim != 1
+        or classes.ndim != 1
+    ):
+        return []
+    n = min(len(boxes), len(scores), len(classes))
+    if n == 0:
+        return []
+    b_all = np.asarray(boxes[:n, :4], dtype=np.float32)
+    s_all = np.asarray(scores[:n], dtype=np.float32)
+    c_all = np.asarray(classes[:n], dtype=np.int64)
+    if not (np.isfinite(b_all).all() and np.isfinite(s_all).all()):
+        return []
+
+    keep: list[int] = []
+    for cid in np.unique(c_all):
+        idx = np.flatnonzero(c_all == cid)
+        if len(idx) == 0:
+            continue
+        b = b_all[idx]
+        s = s_all[idx]
+        order = np.argsort(-s, kind="stable")
         while len(order):
             current = int(order[0])
-            keep.append(current)
+            keep.append(int(idx[current]))
             if len(order) == 1:
                 break
             remaining = order[1:]
-            top_left = np.maximum(boxes[current, :2], boxes[remaining, :2])
-            bottom_right = np.minimum(boxes[current, 2:], boxes[remaining, 2:])
+            top_left = np.maximum(b[current, :2], b[remaining, :2])
+            bottom_right = np.minimum(b[current, 2:], b[remaining, 2:])
             intersection_wh = np.maximum(0.0, bottom_right - top_left)
             intersection = intersection_wh[:, 0] * intersection_wh[:, 1]
-            current_area = np.prod(np.maximum(0.0, boxes[current, 2:] - boxes[current, :2]))
-            remaining_area = np.prod(
-                np.maximum(0.0, boxes[remaining, 2:] - boxes[remaining, :2]), axis=1
-            )
-            union = current_area + remaining_area - intersection
-            iou = np.divide(intersection, union, out=np.zeros_like(intersection), where=union > 0)
-            order = remaining[iou <= self.iou_threshold]
-        return keep
+            current_area = (b[current, 2] - b[current, 0]) * (b[current, 3] - b[current, 1])
+            remaining_area = (b[remaining, 2] - b[remaining, 0]) * (b[remaining, 3] - b[remaining, 1])
+            union = np.maximum(current_area + remaining_area - intersection, 1e-6)
+            iou = intersection / union
+            order = remaining[iou < iou_thr]
+    return keep
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_nms_by_class = load_vision_fn("nms_by_class", _py_nms_by_class)

@@ -17,7 +17,6 @@ from runtime.msgs.map import (
     SemanticSaveResult,
 )
 from runtime.msgs.numpy_compat import np
-from runtime.msgs.protocol import resolve_msg_type
 from runtime.msgs.sensor import PointCloud2
 
 
@@ -65,7 +64,6 @@ def test_map_control_request_is_typed_and_transport_round_trips():
         "minimum_point_count": 100,
     }
     assert decoded.to_mapping()["request_id"] == "save-17"
-    assert resolve_msg_type("map.MapControlRequest") is MapControlRequest
 
 
 def test_map_control_request_rejects_untyped_payloads():
@@ -91,7 +89,6 @@ def test_map_cloud_frame_from_pointcloud2_and_resolve_type():
     assert frame.mode == "INCREMENTAL"
     assert frame.frame_id == "map"
     assert frame.finite_xyz().shape == (1, 3)
-    assert resolve_msg_type("map.MapCloudFrame") is MapCloudFrame
 
 
 def test_map_observation_frame_accepts_geometry_only_incremental_scan():
@@ -124,7 +121,6 @@ def test_map_observation_frame_accepts_geometry_only_incremental_scan():
     assert decoded.map_sensor_transform.frame_id == "map"
     assert decoded.map_sensor_transform.child_frame_id == "body"
     assert decoded.pose_quality == {"confidence": 0.91}
-    assert resolve_msg_type("map.MapObservationFrame") is MapObservationFrame
 
 
 def test_map_observation_frame_transforms_sensor_points_exactly_once():
@@ -176,9 +172,9 @@ def test_map_observation_frame_rejects_malformed_or_non_incremental_data():
             points=np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
             **zero_sequence_kwargs,
         )
-    with pytest.raises(ValueError, match="points must be finite"):
+    with pytest.raises(ValueError, match="Nx3 or XYZI Nx4"):
         MapObservationFrame(
-            points=np.array([[float("nan"), 0.0, 0.0]], dtype=np.float32),
+            points=np.array([[0.0, 0.0]], dtype=np.float32),
             **kwargs,
         )
 
@@ -203,7 +199,6 @@ def test_semantic_labels_frame_is_uint16_and_transport_round_trips():
     assert decoded.sequence == 42
     assert decoded.frame_id == "body"
     assert decoded.taxonomy_version == 2
-    assert resolve_msg_type("map.SemanticLabelsFrame") is SemanticLabelsFrame
 
 
 def test_semantic_labels_frame_rejects_invalid_contract() -> None:
@@ -244,8 +239,6 @@ def test_semantic_save_messages_round_trip_and_resolve() -> None:
 
     assert SemanticSaveRequest.decode(request.encode()) == request
     assert SemanticSaveResult.decode(result.encode()) == result
-    assert resolve_msg_type("map.SemanticSaveRequest") is SemanticSaveRequest
-    assert resolve_msg_type("map.SemanticSaveResult") is SemanticSaveResult
 
 
 def test_map_scene_frame_strips_heavy_payload_from_dict():
@@ -277,4 +270,3 @@ def test_map_scene_frame_strips_heavy_payload_from_dict():
     assert decoded.sequence == 7
     assert decoded.layers[0]["id"] == "maps.voxel_cloud"
     assert "payload" not in decoded.layers[0]
-    assert resolve_msg_type("map.MapSceneFrame") is MapSceneFrame

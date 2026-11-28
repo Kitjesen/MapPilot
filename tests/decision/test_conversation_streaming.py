@@ -144,3 +144,24 @@ def test_restart_closes_streaming_message_without_replaying_it(tmp_path):
     assert restored.turn(cid, turn["turn_id"])["state"] == "interrupted"
     assert not restored.accept(cid, "pending", "检查", None)[1]
     restored.close()
+
+
+def test_thought_stream_emits_live_events_and_persists_in_metadata(agent, monkeypatch):
+    thought_events = []
+    agent.agent_event.subscribe(lambda ev: thought_events.append(ev) if ev.get("type") == "agent_thought" else None)
+
+    async def runner(on_event, **kwargs):
+        on_event({"type": "thought_delta", "delta": "先检查定位与地图。"})
+        on_event({"type": "thought_done"})
+        on_event({"type": "text_delta", "item_id": "ans", "delta": "一切正常"})
+        return TurnResult("reply", "一切正常", [])
+
+    monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", runner)
+    cid = agent.create_conversation()["conversation_id"]
+    submit(agent, cid, "thought-1", "检查状态")
+    assert any(ev.get("text") == "先检查定位与地图。" for ev in thought_events)
+    assert any(ev.get("done") is True for ev in thought_events)
+    reply = [row for row in agent.get_conversation(cid)["messages"] if row["role"] == "assistant"][-1]
+    assert reply["text"] == "一切正常"
+    assert reply["metadata"]["thought"] == "先检查定位与地图。"
+    assert isinstance(reply["metadata"].get("thought_ms"), int)

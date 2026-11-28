@@ -6,8 +6,7 @@ from pathlib import Path
 
 import pytest
 from sim.diagnostics import summary as sim_diagnostics
-
-from runtime.algorithm_gates import (
+from sim.diagnostics.algorithm_gates import (
     DIMOS_BENCHMARK_REQUIRED_GATES,
     G4_SERVER_FULL_SIM_REQUIRED_GATES,
     INSPECTION_MVP_REQUIRED_GATES,

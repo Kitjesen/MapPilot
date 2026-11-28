@@ -36,15 +36,41 @@ require_dual_release_layout() {
     done
 }
 
+require_persistent_stack_binaries() {
+    local relative
+    for relative in \
+        bin/navd \
+        bin/slamd \
+        bin/mapd \
+        bin/lingtu-mapctl \
+        bin/lingtu_explore_dds \
+        bin/lingtu_traversability_dds \
+        lib/liblingtu_nav_client.so; do
+        if [ ! -e "${CURRENT_RELEASE}/${relative}" ]; then
+            echo "Refusing to install persistent stack systemd units: ${CURRENT_RELEASE}/${relative} is missing." >&2
+            echo "Build and stage the full native release before running install_services.sh field-cpp." >&2
+            return 2
+        fi
+    done
+}
+
+install_stack_target() {
+    local systemd_dir="${LINGTU_SYSTEMD_DIR:-/etc/systemd/system}"
+    sudo cp "${SCRIPT_DIR}/lt-stack.target" "${systemd_dir}/lt-stack.target"
+    sudo chmod 0644 "${systemd_dir}/lt-stack.target"
+    sudo systemctl daemon-reload
+    sudo systemctl disable lt-stack.target
+}
+
 catalog_services_for_mode() {
     local mode="$1"
     PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" \
-        "${PYTHON_BIN}" -m runtime.service_catalogs.real install-services "${mode}"
+        "${PYTHON_BIN}" -m lingtu.real.service_catalog install-services "${mode}"
 }
 
 catalog_install_modes() {
     PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" \
-        "${PYTHON_BIN}" -m runtime.service_catalogs.real install-modes
+        "${PYTHON_BIN}" -m lingtu.real.service_catalog install-modes
 }
 
 usage() {
@@ -75,7 +101,13 @@ main() {
     local service_text
     if service_text="$(catalog_services_for_mode "${MODE}")"; then
         require_dual_release_layout
+        if [ "${MODE}" = "field-cpp" ]; then
+            require_persistent_stack_binaries
+        fi
         run_catalog_services "${service_text}"
+        if [ "${MODE}" = "field-cpp" ]; then
+            install_stack_target
+        fi
         return
     fi
 

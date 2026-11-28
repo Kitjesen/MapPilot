@@ -588,29 +588,75 @@ class InstanceTracker(BeliefPropagationMixin):
         if n_det == 0 or n_cand == 0:
             return result
 
-        from scipy.optimize import linear_sum_assignment
+        det_positions = np.array([det.position[:3] for det in detections], dtype=np.float64)
+        cand_positions = np.array([obj.position[:3] for obj in candidates], dtype=np.float64)
 
-        INVALID = 999.0
-        cost = np.full((n_det, n_cand), INVALID, dtype=np.float64)
-        for i, det in enumerate(detections):
-            det_has_feat = det.features.size > 0
+        feat_dim = 0
+        mixed_dims = False
+        for det in detections:
+            if det.features.size > 0:
+                if feat_dim == 0:
+                    feat_dim = int(det.features.size)
+                elif int(det.features.size) != feat_dim:
+                    mixed_dims = True
+                    break
+        if not mixed_dims:
+            for obj in candidates:
+                if obj.features.size > 0:
+                    if feat_dim == 0:
+                        feat_dim = int(obj.features.size)
+                    elif int(obj.features.size) != feat_dim:
+                        mixed_dims = True
+                        break
+
+        if mixed_dims:
+            from scipy.optimize import linear_sum_assignment
+
+            INVALID = 999.0
+            cost = np.full((n_det, n_cand), INVALID, dtype=np.float64)
+            for i, det in enumerate(detections):
+                det_has_feat = det.features.size > 0
+                for j, obj in enumerate(candidates):
+                    dist = float(np.linalg.norm(obj.position - det.position))
+                    omega_sem = (
+                        self._cosine_similarity(det.features, obj.features)
+                        if det_has_feat and obj.features.size > 0
+                        else 0.0
+                    )
+                    omega_geo = 1.0 - dist / self.merge_distance if dist < self.merge_distance else 0.0
+                    combined = 0.6 * omega_sem + 0.4 * omega_geo
+                    if combined > 0.3:
+                        cost[i, j] = -combined
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for i, j in zip(row_ind, col_ind):
+                if cost[i, j] < INVALID:
+                    result[int(i)] = candidates[int(j)]
+            return result
+
+        det_features: np.ndarray | None = None
+        cand_features: np.ndarray | None = None
+        if feat_dim > 0:
+            det_features = np.zeros((n_det, feat_dim), dtype=np.float64)
+            for i, det in enumerate(detections):
+                if det.features.size == feat_dim:
+                    det_features[i] = det.features
+            cand_features = np.zeros((n_cand, feat_dim), dtype=np.float64)
             for j, obj in enumerate(candidates):
-                dist = float(np.linalg.norm(obj.position - det.position))
-                omega_sem = 0.0
-                if det_has_feat and obj.features.size > 0:
-                    omega_sem = self._cosine_similarity(det.features, obj.features)
-                omega_geo = 0.0
-                if dist < self.merge_distance:
-                    omega_geo = 1.0 - dist / self.merge_distance
-                combined = 0.6 * omega_sem + 0.4 * omega_geo
-                if combined > 0.3:
-                    cost[i, j] = -combined
+                if obj.features.size == feat_dim:
+                    cand_features[j] = obj.features
 
-        row_ind, col_ind = linear_sum_assignment(cost)
-        for i, j in zip(row_ind, col_ind):
-            # Skip filler assignments landing on an invalid (999) cell.
-            if cost[i, j] < INVALID:
-                result[int(i)] = candidates[int(j)]
+        pairs = _match_detections_3d(
+            det_positions,
+            det_features,
+            cand_positions,
+            cand_features,
+            float(self.merge_distance),
+            0.6,
+            0.4,
+            0.3,
+        )
+        for i, j in pairs:
+            result[int(i)] = candidates[int(j)]
         return result
 
     # ════════════════════════════════════════════════════════════
@@ -702,8 +748,6 @@ class InstanceTracker(BeliefPropagationMixin):
         USS-Nav Eq.1: 几何相似度 — 点云 A 中匹配点的比例。
 
         Ω(Ci, Cj) = (1/|Ci|) Σ_{p∈Ci} I(min_{q∈Cj} ||p-q|| ≤ τ)
-
-        使用 scipy.spatial.cKDTree 加速最近邻查询。
         """
         if tau is None:
             tau = get_config().perception.tracking.geo_point_dist_tau
@@ -711,19 +755,7 @@ class InstanceTracker(BeliefPropagationMixin):
             return 0.0
         if len(cloud_a) == 0 or len(cloud_b) == 0:
             return 0.0
-
-        try:
-            from scipy.spatial import cKDTree
-
-            tree_b = cKDTree(cloud_b)
-            dists, _ = tree_b.query(cloud_a, k=1)
-            matched = np.sum(dists <= tau)
-            return float(matched) / len(cloud_a)
-        except ImportError:
-            diffs = cloud_a[:, None, :] - cloud_b[None, :, :]
-            min_dists = np.min(np.linalg.norm(diffs, axis=2), axis=1)
-            matched = np.sum(min_dists <= tau)
-            return float(matched) / len(cloud_a)
+        return float(_geometric_similarity_kernel(cloud_a, cloud_b, float(tau)))
 
     def _prune_stale(self) -> None:
         """清除长时间未见的实例。"""
@@ -1089,3 +1121,91 @@ class InstanceTracker(BeliefPropagationMixin):
             A dict previously returned by ``json.loads(get_scene_graph_json())``.
         """
         return self._serializer.diff_to_json(self, prev_snapshot)
+
+
+def _geometric_similarity_kernel(
+    cloud_a: np.ndarray,
+    cloud_b: np.ndarray,
+    tau: float,
+) -> float:
+    """Pure-Python fallback for USS-Nav Eq. 1 geometric point-cloud similarity."""
+    if cloud_a is None or cloud_b is None:
+        return 0.0
+    a = np.asarray(cloud_a, dtype=np.float64)
+    b = np.asarray(cloud_b, dtype=np.float64)
+    if a.ndim != 2 or b.ndim != 2 or a.shape[0] == 0 or b.shape[0] == 0 or a.shape[1] < 3 or b.shape[1] < 3:
+        return 0.0
+    if not (tau >= 0.0):
+        return 0.0
+    try:
+        from scipy.spatial import cKDTree
+
+        tree_b = cKDTree(b[:, :3])
+        dists, _ = tree_b.query(a[:, :3], k=1)
+        matched = int(np.sum(dists <= tau))
+        return float(matched) / len(a)
+    except ImportError:
+        diffs = a[:, None, :3] - b[None, :, :3]
+        min_dists = np.min(np.linalg.norm(diffs, axis=2), axis=1)
+        matched = int(np.sum(min_dists <= tau))
+        return float(matched) / len(a)
+
+
+def _match_detections_3d(
+    det_positions: np.ndarray,
+    det_features: np.ndarray | None,
+    cand_positions: np.ndarray,
+    cand_features: np.ndarray | None,
+    merge_distance: float,
+    sem_weight: float = 0.6,
+    geo_weight: float = 0.4,
+    min_combined: float = 0.3,
+) -> list[tuple[int, int]]:
+    """Pure-Python fallback for global-optimal Hungarian 3D detection-to-track assignment."""
+    dp = np.asarray(det_positions, dtype=np.float64)
+    cp = np.asarray(cand_positions, dtype=np.float64)
+    if dp.ndim != 2 or cp.ndim != 2 or dp.shape[0] == 0 or cp.shape[0] == 0 or dp.shape[1] < 3 or cp.shape[1] < 3:
+        return []
+    n_det, n_cand = dp.shape[0], cp.shape[0]
+
+    from scipy.optimize import linear_sum_assignment
+
+    use_feat = (
+        det_features is not None
+        and cand_features is not None
+        and np.asarray(det_features).ndim == 2
+        and np.asarray(cand_features).ndim == 2
+        and np.asarray(det_features).shape[0] == n_det
+        and np.asarray(cand_features).shape[0] == n_cand
+        and np.asarray(det_features).shape[1] == np.asarray(cand_features).shape[1]
+        and np.asarray(det_features).shape[1] > 0
+    )
+    df = np.asarray(det_features, dtype=np.float64) if use_feat else None
+    cf = np.asarray(cand_features, dtype=np.float64) if use_feat else None
+
+    INVALID = 999.0
+    cost = np.full((n_det, n_cand), INVALID, dtype=np.float64)
+    for i in range(n_det):
+        for j in range(n_cand):
+            dist = float(np.linalg.norm(cp[j, :3] - dp[i, :3]))
+            omega_sem = 0.0
+            if df is not None and cf is not None:
+                na = float(np.linalg.norm(df[i]))
+                nb = float(np.linalg.norm(cf[j]))
+                if na > 0.0 and nb > 0.0:
+                    omega_sem = float(np.dot(df[i], cf[j]) / (na * nb))
+            omega_geo = 1.0 - dist / merge_distance if (dist < merge_distance and merge_distance > 0.0) else 0.0
+            combined = sem_weight * omega_sem + geo_weight * omega_geo
+            if combined > min_combined:
+                cost[i, j] = -combined
+
+    row_ind, col_ind = linear_sum_assignment(cost)
+    return [(int(i), int(j)) for i, j in zip(row_ind, col_ind) if cost[i, j] < INVALID]
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_geometric_similarity = _geometric_similarity_kernel
+_py_match_detections_3d = _match_detections_3d
+_geometric_similarity_kernel = load_vision_fn("geometric_similarity", _py_geometric_similarity)
+_match_detections_3d = load_vision_fn("match_detections_3d", _py_match_detections_3d)

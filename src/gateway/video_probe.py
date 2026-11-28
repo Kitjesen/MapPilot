@@ -338,7 +338,7 @@ def create_app(probe_dir: Path | None = None) -> FastAPI:
     async def depth_snapshot():
         try:
             payload = await asyncio.to_thread(_depth_preview, gateway)
-            header, encoded = payload["image_data_url"].split(",", 1)
+            _header, encoded = payload["image_data_url"].split(",", 1)
             import base64 as _base64
             return Response(
                 content=_base64.b64decode(encoded),

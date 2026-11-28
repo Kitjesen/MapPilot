@@ -14,10 +14,7 @@ def start_background_threads(gw: Any) -> None:
     scheduler = getattr(gw, "_inspection_scheduler", None)
     if scheduler is not None:
         scheduler.start()
-    if gw._grpc_server is None:
-        from gateway.rpc.server import start
-
-        gw._grpc_server = start(gw, f"{gw._host}:{gw._grpc_port}")
+    # Start HTTP before importing gRPC/protobuf so :5050 initializes concurrently.
     if not gw._defer_server and (gw._server_thread is None or not gw._server_thread.is_alive()):
         gw._server_thread = threading.Thread(
             target=gw._run_server,
@@ -26,6 +23,14 @@ def start_background_threads(gw: Any) -> None:
             name="gateway",
         )
         gw._server_thread.start()
+    if gw._grpc_server is None:
+        from gateway.rpc.server import start
+
+        gw._grpc_server = start(gw, f"{gw._host}:{gw._grpc_port}")
+    if not gw._defer_server and getattr(gw, "_zenoh_bridge", None) is None:
+        from gateway.services.zenoh_bridge import start_zenoh_bridge
+
+        start_zenoh_bridge(gw)
 
     if gw._drift_watchdog_enabled and (gw._drift_watchdog_thread is None or not gw._drift_watchdog_thread.is_alive()):
         gw._drift_watchdog_thread = threading.Thread(
@@ -45,6 +50,10 @@ def stop_background_threads(gw: Any) -> None:
     if gw._grpc_server is not None:
         gw._grpc_server.stop(0).wait(timeout=2.0)
         gw._grpc_server = None
+    if getattr(gw, "_zenoh_bridge", None) is not None:
+        from gateway.services.zenoh_bridge import stop_zenoh_bridge
+
+        stop_zenoh_bridge(gw)
     server = gw._server
     if server is not None:
         try:

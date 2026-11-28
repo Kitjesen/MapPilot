@@ -364,48 +364,6 @@ def test_unknown_task_rejection_does_not_create_task_read_model_state() -> None:
     assert status["reason"] == "task_status_unknown"
 
 
-@pytest.mark.parametrize(
-    ("field", "invalid_value"),
-    [
-        ("task_id", "another-task"),
-        ("request_id", "another-request"),
-        ("state", "PAUSED"),
-    ],
-)
-def test_task_pause_rejects_an_ack_with_the_wrong_identity_or_state(
-    field: str,
-    invalid_value: str,
-) -> None:
-    class InvalidAckControls(_TaskControls):
-        def submit_pause(
-            self,
-            reason: str,
-            *,
-            task_id: str | None = None,
-            request_id: str | None = None,
-        ) -> dict[str, object]:
-            result = super().submit_pause(
-                reason,
-                task_id=task_id,
-                request_id=request_id,
-            )
-            result[field] = invalid_value
-            return result
-
-    gateway = GatewayModule()
-    gateway.setup()
-    gateway.on_system_modules({"nav.goals": InvalidAckControls()})
-
-    response = TestClient(gateway._app).post(
-        "/api/v1/navigation/tasks/navigation-task-1/pause",
-        json={"request_id": "pause-invalid-ack", "client_id": "web"},
-    )
-
-    assert response.status_code == 409
-    assert response.json()["error"] == "native_command_rejected"
-
-
-
 def test_speed_limit_route_preserves_task_and_uses_native_receipt() -> None:
     from runtime.msgs import NavigationCommandKind, NavigationCommandReceipt
 

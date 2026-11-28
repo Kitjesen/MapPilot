@@ -19,8 +19,6 @@ discoverable, self-describing, and transport-agnostic — no ROS 2 dependency.
 
 from __future__ import annotations
 
-import importlib
-from functools import lru_cache
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -57,77 +55,6 @@ class LingtuMsg(Protocol):
     def decode(cls, data: bytes) -> LingtuMsg:
         """Reconstruct a message instance from bytes produced by :meth:`encode`."""
         ...
-
-
-def is_lingtu_msg(obj: Any) -> bool:
-    """Return ``True`` if *obj* satisfies the :class:`LingtuMsg` protocol.
-
-    Works with both instances and classes.
-    """
-    if isinstance(obj, type):
-        return (
-            hasattr(obj, "msg_name")
-            and hasattr(obj, "encode")
-            and hasattr(obj, "decode")
-        )
-    return (
-        hasattr(obj, "msg_name")
-        and callable(getattr(obj, "encode", None))
-        and hasattr(type(obj), "decode")
-        and callable(getattr(type(obj), "decode", None))
-    )
-
-
-@lru_cache(maxsize=256)
-def resolve_msg_type(type_name: str) -> type[LingtuMsg] | None:
-    """Resolve a message type name to its class.
-
-    Args:
-        type_name: Type name in format ``"module.ClassName"``
-            (e.g. ``"geometry_msgs.Vector3"``, ``"nav_msgs.Odometry"``).
-
-    Returns:
-        The message class, or ``None`` if not found in ``runtime.msgs.*``.
-
-    Example:
-        >>> cls = resolve_msg_type("geometry_msgs.Pose")
-        >>> cls  # runtime.msgs.geometry.Pose
-    """
-    try:
-        module_name, class_name = type_name.rsplit(".", 1)
-    except ValueError:
-        return None
-
-    import_paths = [
-        f"runtime.msgs.{_MSG_MODULE_MAP.get(module_name, module_name)}",
-    ]
-
-    # Fallback: try direct module import
-    if module_name not in _MSG_MODULE_MAP:
-        import_paths.append(f"runtime.msgs.{module_name}")
-
-    for path in import_paths:
-        try:
-            module = importlib.import_module(path)
-            cls = getattr(module, class_name, None)
-            if cls is not None and is_lingtu_msg(cls):
-                return cls  # type: ignore[return-value]
-        except ImportError:
-            continue
-
-    return None
-
-
-# Map ROS2-style package names → LingTu msgs module names.
-# Extended when new message families are added.
-_MSG_MODULE_MAP: dict[str, str] = {
-    "geometry_msgs": "geometry",
-    "nav_msgs": "nav",
-    "sensor_msgs": "sensor",
-    "std_msgs": "nav",          # Header not used standalone; map for completeness
-    "vision_msgs": "semantic",
-    "lingtu_msgs": "semantic",  # LingTu custom semantic types
-}
 
 
 def json_message_encode(msg: Any) -> bytes:

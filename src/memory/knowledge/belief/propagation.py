@@ -41,6 +41,185 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_BP_ROOM_TYPES: tuple[str, ...] = (
+    "office",
+    "kitchen",
+    "corridor",
+    "meeting_room",
+    "bathroom",
+    "stairwell",
+    "lobby",
+    "storage",
+    "server_room",
+    "warehouse",
+    "lab",
+    "parking",
+    "outdoor",
+    "elevator_hall",
+    "factory",
+    "hospital",
+    "entrance",
+    "utility_room",
+    "bedroom",
+    "living_room",
+    "break_room",
+    "laundry",
+)
+
+
+def _propagate_beliefs_step(
+    positions_2d: np.ndarray,
+    label_ids: np.ndarray,
+    detection_counts: np.ndarray,
+    belief_alpha: np.ndarray,
+    belief_beta: np.ndarray,
+    kg_prior_alpha: np.ndarray,
+    credibility: np.ndarray,
+    region_offsets: np.ndarray,
+    region_obj_indices: np.ndarray,
+    expected_matrix: np.ndarray | None,
+    total_room_types: int,
+    obj_to_room_weight: float = BP_OBJ_TO_ROOM_WEIGHT,
+    kg_prior_boost: float = BP_KG_PRIOR_BOOST,
+    room_to_obj_weight: float = BP_ROOM_TO_OBJ_WEIGHT,
+    kg_unexpected_penalty: float = BP_KG_UNEXPECTED_PENALTY,
+    relation_near_threshold: float = RELATION_NEAR_THRESHOLD,
+    lateral_decay: float = BP_LATERAL_DECAY,
+    lateral_share: float = BELIEF_LATERAL_SHARE,
+    do_upward: bool = True,
+    do_downward: bool = True,
+    do_lateral: bool = True,
+):
+    """Pure-Python fallback for one numeric BP iteration."""
+    n_obj = len(belief_alpha)
+    n_regions = max(len(region_offsets) - 1, 0)
+    n_room_types = int(expected_matrix.shape[0]) if expected_matrix is not None and expected_matrix.ndim == 2 else 0
+    n_labels = int(expected_matrix.shape[1]) if expected_matrix is not None and expected_matrix.ndim == 2 else 0
+
+    out_alpha = [float(v) for v in belief_alpha]
+    out_beta = [float(v) for v in belief_beta]
+    out_kg_alpha = [float(v) for v in kg_prior_alpha]
+    expected_state = [-1] * n_obj
+    source_region_idx = [-1] * n_obj
+
+    room_posteriors = [0.0] * (n_regions * n_room_types)
+    room_log_posteriors = [0.0] * (n_regions * n_room_types)
+    room_has_posterior = [False] * n_regions
+    room_best_type_idx = [-1] * n_regions
+    room_best_conf = [0.0] * n_regions
+    messages: list[tuple[int, int, float, float, float]] = []
+
+    matrix_valid = expected_matrix is not None and n_room_types > 0 and n_labels > 0
+
+    if do_upward and matrix_valid and n_regions > 0:
+        log_prior = -math.log(max(total_room_types, 1))
+        log_08 = math.log(0.8)
+        log_005 = math.log(0.05)
+
+        for r in range(n_regions):
+            start = int(region_offsets[r])
+            end = int(region_offsets[r + 1])
+            if start >= end:
+                continue
+            obj_slice = [int(region_obj_indices[k]) for k in range(start, end)]
+            base = r * n_room_types
+            max_log = -float("inf")
+            for t in range(n_room_types):
+                ll = 0.0
+                for oi in obj_slice:
+                    lbl = int(label_ids[oi])
+                    if expected_matrix[t, lbl]:
+                        ll += log_08
+                    else:
+                        ll += log_005
+                lp = log_prior + ll * obj_to_room_weight
+                room_log_posteriors[base + t] = lp
+                if lp > max_log:
+                    max_log = lp
+
+            total = 0.0
+            for t in range(n_room_types):
+                ev = math.exp(room_log_posteriors[base + t] - max_log)
+                room_posteriors[base + t] = ev
+                total += ev
+
+            room_has_posterior[r] = True
+            if total > 0.0:
+                best_t = 0
+                best_p = -1.0
+                for t in range(n_room_types):
+                    p = room_posteriors[base + t] / total
+                    room_posteriors[base + t] = p
+                    if p > best_p:
+                        best_p = p
+                        best_t = t
+                room_best_type_idx[r] = best_t
+                room_best_conf[r] = best_p
+            else:
+                for t in range(n_room_types):
+                    room_posteriors[base + t] = 0.0
+
+    if do_downward and do_upward and matrix_valid and n_regions > 0:
+        for r in range(n_regions):
+            if not room_has_posterior[r] or room_best_type_idx[r] < 0 or room_best_conf[r] < 0.1:
+                continue
+            start = int(region_offsets[r])
+            end = int(region_offsets[r + 1])
+            base = r * n_room_types
+            for k in range(start, end):
+                oi = int(region_obj_indices[k])
+                lbl = int(label_ids[oi])
+                p_expected = 0.0
+                for t in range(n_room_types):
+                    if expected_matrix[t, lbl]:
+                        p_expected += room_posteriors[base + t]
+                if p_expected > 0.3:
+                    delta_a = kg_prior_boost * p_expected * room_to_obj_weight
+                    out_kg_alpha[oi] += delta_a
+                    out_alpha[oi] += delta_a
+                    expected_state[oi] = 1
+                    source_region_idx[oi] = r
+                    messages.append((r, oi, delta_a, 0.0, p_expected))
+                elif p_expected < 0.1 and int(detection_counts[oi]) <= 2:
+                    delta_b = kg_unexpected_penalty * (1.0 - p_expected)
+                    out_beta[oi] += delta_b
+                    expected_state[oi] = 0
+                    messages.append((r, oi, 0.0, delta_b, 1.0 - p_expected))
+
+    if do_lateral and n_obj >= 2:
+        denom = max(lateral_decay * relation_near_threshold, 0.1)
+        pos_arr = np.asarray(positions_2d, dtype=np.float64)
+        for i in range(n_obj):
+            x1, y1 = float(pos_arr[i, 0]), float(pos_arr[i, 1])
+            c1 = float(credibility[i])
+            for j in range(i + 1, n_obj):
+                dist = math.hypot(x1 - float(pos_arr[j, 0]), y1 - float(pos_arr[j, 1]))
+                if dist < relation_near_threshold:
+                    decay = math.exp(-dist / denom)
+                    c2 = float(credibility[j])
+                    if c2 > c1 + 0.1:
+                        delta = lateral_share * decay * (c2 - 0.5)
+                        if delta > 0.0:
+                            out_alpha[i] += delta
+                    elif c1 > c2 + 0.1:
+                        delta = lateral_share * decay * (c1 - 0.5)
+                        if delta > 0.0:
+                            out_alpha[j] += delta
+
+    return (
+        out_alpha,
+        out_beta,
+        out_kg_alpha,
+        expected_state,
+        source_region_idx,
+        room_posteriors,
+        room_log_posteriors,
+        room_has_posterior,
+        room_best_type_idx,
+        room_best_conf,
+        messages,
+    )
+
 
 class BeliefPropagationMixin:
     """KG-Augmented Loopy Belief Propagation — 信念传播 Mixin。
@@ -50,6 +229,25 @@ class BeliefPropagationMixin:
     self._bp_messages_log, self._bp_iteration_count, self._bp_convergence_history,
     self.compute_regions() (由 RoomManagerMixin 提供)。
     """
+
+    def _get_kg_expected_map(self) -> tuple[list[str], dict[str, tuple[list[str], frozenset[str]]]]:
+        """Cache room expected-object lists/sets per KnowledgeGraph instance."""
+        kg = self._knowledge_graph
+        if kg is None:
+            return [], {}
+        cache = getattr(self, "_kg_expected_cache", None)
+        if cache is not None and cache[0] is kg:
+            return cache[1], cache[2]
+
+        valid_types: list[str] = []
+        mapping: dict[str, tuple[list[str], frozenset[str]]] = {}
+        for rtype in _BP_ROOM_TYPES:
+            raw = list(kg.get_room_expected_objects(rtype))
+            if raw:
+                valid_types.append(rtype)
+                mapping[rtype] = (raw, frozenset(raw))
+        self._kg_expected_cache = (kg, valid_types, mapping)
+        return valid_types, mapping
 
     def propagate_beliefs(self, regions: list["Region"] | None = None) -> None:
         """KG-Augmented Iterative Loopy Belief Propagation (BA-HSG v2 核心).
@@ -90,28 +288,202 @@ class BeliefPropagationMixin:
         prev_beliefs: dict[int, float] = {oid: obj.existence_prob for oid, obj in self._objects.items()}
         self._bp_messages_log.clear()
 
+        # Build compact object/region/KG arrays once across all BP iterations.
+        obj_items = list(self._objects.items())
+        obj_ids = [oid for oid, _ in obj_items]
+        obj_list = [obj for _, obj in obj_items]
+        oid_to_idx = {oid: idx for idx, oid in enumerate(obj_ids)}
+        n_obj = len(obj_list)
+
+        positions_2d = np.array([obj.position[:2] for obj in obj_list], dtype=np.float64)
+        detection_counts = np.array([obj.detection_count for obj in obj_list], dtype=np.int64)
+
+        label_to_id: dict[str, int] = {}
+        label_ids = np.empty(n_obj, dtype=np.int64)
+        for idx, obj in enumerate(obj_list):
+            lbl = obj.label.lower()
+            lid = label_to_id.get(lbl)
+            if lid is None:
+                lid = len(label_to_id)
+                label_to_id[lbl] = lid
+            label_ids[idx] = lid
+
+        region_offsets = [0]
+        region_obj_indices: list[int] = []
+        for region in regions:
+            for oid in region.object_ids:
+                oi = oid_to_idx.get(oid)
+                if oi is not None:
+                    region_obj_indices.append(oi)
+            region_offsets.append(len(region_obj_indices))
+        region_offsets_arr = np.array(region_offsets, dtype=np.int64)
+        region_obj_indices_arr = np.array(region_obj_indices, dtype=np.int64)
+
+        has_kg = self._knowledge_graph is not None
+        valid_room_types: list[str] = []
+        expected_matrix: np.ndarray | None = None
+        if has_kg:
+            valid_room_types, kg_map = self._get_kg_expected_map()
+            n_rt = len(valid_room_types)
+            n_lbl = len(label_to_id)
+            if n_rt > 0 and n_lbl > 0:
+                expected_matrix = np.zeros((n_rt, n_lbl), dtype=np.uint8)
+                for t_idx, rtype in enumerate(valid_room_types):
+                    expected_set = kg_map[rtype][1]
+                    for lbl, lid in label_to_id.items():
+                        if lbl in expected_set:
+                            expected_matrix[t_idx, lid] = 1
+
+        n_rt = len(valid_room_types)
+        use_gcn = has_kg and self._belief_model is not None
+
         for iteration in range(BP_MAX_ITERATIONS):
-            # ── Phase 1: 上行传播 — 物体证据 → 房间类型贝叶斯后验 ──
-            self._bp_phase_upward(regions)
+            belief_alpha = np.array([obj.belief_alpha for obj in obj_list], dtype=np.float64)
+            belief_beta = np.array([obj.belief_beta for obj in obj_list], dtype=np.float64)
+            kg_prior_alpha = np.array([obj.kg_prior_alpha for obj in obj_list], dtype=np.float64)
+            credibility = np.array([obj.credibility for obj in obj_list], dtype=np.float64)
 
-            # ── Phase 2: 下行传播 — 房间类型后验 + KG → 物体先验注入 ──
-            self._bp_phase_downward(regions)
+            if use_gcn:
+                # Phase 1 upward in Rust, Phase 2A GCN in Python, Phase 3 lateral in Rust.
+                step1 = _propagate_beliefs_step(
+                    positions_2d,
+                    label_ids,
+                    detection_counts,
+                    belief_alpha,
+                    belief_beta,
+                    kg_prior_alpha,
+                    credibility,
+                    region_offsets_arr,
+                    region_obj_indices_arr,
+                    expected_matrix,
+                    len(_BP_ROOM_TYPES),
+                    BP_OBJ_TO_ROOM_WEIGHT,
+                    BP_KG_PRIOR_BOOST,
+                    BP_ROOM_TO_OBJ_WEIGHT,
+                    BP_KG_UNEXPECTED_PENALTY,
+                    RELATION_NEAR_THRESHOLD,
+                    BP_LATERAL_DECAY,
+                    BELIEF_LATERAL_SHARE,
+                    True,
+                    False,
+                    False,
+                )
+                self._apply_room_posteriors(regions, valid_room_types, n_rt, step1[5], step1[6], step1[7])
+                self._bp_phase_downward_gcn(regions)
+                belief_alpha = np.array([obj.belief_alpha for obj in obj_list], dtype=np.float64)
+                step3 = _propagate_beliefs_step(
+                    positions_2d,
+                    label_ids,
+                    detection_counts,
+                    belief_alpha,
+                    belief_beta,
+                    kg_prior_alpha,
+                    credibility,
+                    region_offsets_arr,
+                    region_obj_indices_arr,
+                    None,
+                    len(_BP_ROOM_TYPES),
+                    BP_OBJ_TO_ROOM_WEIGHT,
+                    BP_KG_PRIOR_BOOST,
+                    BP_ROOM_TO_OBJ_WEIGHT,
+                    BP_KG_UNEXPECTED_PENALTY,
+                    RELATION_NEAR_THRESHOLD,
+                    BP_LATERAL_DECAY,
+                    BELIEF_LATERAL_SHARE,
+                    False,
+                    False,
+                    True,
+                )
+                out_alpha = step3[0]
+                for idx, obj in enumerate(obj_list):
+                    obj.belief_alpha = out_alpha[idx]
+            else:
+                (
+                    out_alpha,
+                    out_beta,
+                    out_kg_alpha,
+                    expected_state,
+                    source_region_idx,
+                    room_posteriors,
+                    room_log_posteriors,
+                    room_has_posterior,
+                    room_best_type_idx,
+                    room_best_conf,
+                    messages,
+                ) = _propagate_beliefs_step(
+                    positions_2d,
+                    label_ids,
+                    detection_counts,
+                    belief_alpha,
+                    belief_beta,
+                    kg_prior_alpha,
+                    credibility,
+                    region_offsets_arr,
+                    region_obj_indices_arr,
+                    expected_matrix,
+                    len(_BP_ROOM_TYPES),
+                    BP_OBJ_TO_ROOM_WEIGHT,
+                    BP_KG_PRIOR_BOOST,
+                    BP_ROOM_TO_OBJ_WEIGHT,
+                    BP_KG_UNEXPECTED_PENALTY,
+                    RELATION_NEAR_THRESHOLD,
+                    BP_LATERAL_DECAY,
+                    BELIEF_LATERAL_SHARE,
+                    has_kg,
+                    has_kg,
+                    True,
+                )
+                if has_kg and n_rt > 0:
+                    self._apply_room_posteriors(
+                        regions,
+                        valid_room_types,
+                        n_rt,
+                        room_posteriors,
+                        room_log_posteriors,
+                        room_has_posterior,
+                    )
+                for idx, obj in enumerate(obj_list):
+                    obj.belief_alpha = out_alpha[idx]
+                    obj.belief_beta = out_beta[idx]
+                    obj.kg_prior_alpha = out_kg_alpha[idx]
+                    est = expected_state[idx]
+                    if est == 1:
+                        obj.is_kg_expected = True
+                        r_idx = source_region_idx[idx]
+                        if r_idx >= 0:
+                            bt = valid_room_types[room_best_type_idx[r_idx]]
+                            bc = room_best_conf[r_idx]
+                            obj.kg_prior_source = f"room_type:{bt}(p={bc:.2f})"
+                    elif est == 0:
+                        obj.is_kg_expected = False
 
-            # ── Phase 3: 横向传播 — 空间邻居信念共享 ──
-            self._bp_phase_lateral()
+                for r_idx, oi, da, db, weight in messages:
+                    self._bp_messages_log.append(
+                        BeliefMessage(
+                            source_type="room",
+                            source_id=regions[r_idx].region_id,
+                            target_type="object",
+                            target_id=obj_ids[oi],
+                            message_type="existence",
+                            delta_alpha=da,
+                            delta_beta=db,
+                            weight=weight,
+                        )
+                    )
 
             # ── Phase 4: Phantom 节点生成 — 基于房间后验的盲节点推理 ──
             if iteration == BP_MAX_ITERATIONS - 1:
                 self._bp_phase_phantom_generation(regions)
 
             # ── Phase 5: 收敛检查 ──
-            for obj in self._objects.values():
+            for obj in obj_list:
                 obj._update_credibility()
 
             max_delta = 0.0
-            for oid, obj in self._objects.items():
+            for oid, obj in obj_items:
                 delta = abs(obj.existence_prob - prev_beliefs.get(oid, 0.5))
-                max_delta = max(max_delta, delta)
+                if delta > max_delta:
+                    max_delta = delta
                 prev_beliefs[oid] = obj.existence_prob
 
             self._bp_convergence_history.append(max_delta)
@@ -122,6 +494,34 @@ class BeliefPropagationMixin:
             if max_delta < BP_CONVERGENCE_EPS:
                 logger.debug("Loopy BP converged at iteration %d (Δ=%.6f)", iteration, max_delta)
                 break
+
+    def _apply_room_posteriors(
+        self,
+        regions: list["Region"],
+        valid_room_types: list[str],
+        n_rt: int,
+        room_posteriors: list[float],
+        room_log_posteriors: list[float],
+        room_has_posterior: list[bool],
+    ) -> None:
+        """Materialize numeric room posteriors into `RoomTypePosterior` records."""
+        for r_idx, region in enumerate(regions):
+            if not room_has_posterior[r_idx]:
+                continue
+            base = r_idx * n_rt
+            posteriors = {
+                valid_room_types[t]: room_posteriors[base + t]
+                for t in range(n_rt)
+            }
+            log_posteriors = {
+                valid_room_types[t]: room_log_posteriors[base + t]
+                for t in range(n_rt)
+            }
+            self._room_type_posteriors[region.region_id] = RoomTypePosterior(
+                room_id=region.region_id,
+                hypotheses=posteriors,
+                _log_posteriors=log_posteriors,
+            )
 
     # ──────────────────────────────────────────────────────────
     #  Phase 1: 上行传播 — Object → Room Type Posterior
@@ -146,30 +546,8 @@ class BeliefPropagationMixin:
         if self._knowledge_graph is None:
             return
 
-        room_types = [
-            "office",
-            "kitchen",
-            "corridor",
-            "meeting_room",
-            "bathroom",
-            "stairwell",
-            "lobby",
-            "storage",
-            "server_room",
-            "warehouse",
-            "lab",
-            "parking",
-            "outdoor",
-            "elevator_hall",
-            "factory",
-            "hospital",
-            "entrance",
-            "utility_room",
-            "bedroom",
-            "living_room",
-            "break_room",
-            "laundry",
-        ]
+        valid_types, kg_map = self._get_kg_expected_map()
+        log_prior = -math.log(max(len(_BP_ROOM_TYPES), 1))
 
         for region in regions:
             labels_in_room = [self._objects[oid].label.lower() for oid in region.object_ids if oid in self._objects]
@@ -177,12 +555,9 @@ class BeliefPropagationMixin:
                 continue
 
             log_posteriors: dict[str, float] = {}
-            log_prior = -math.log(max(len(room_types), 1))
 
-            for rtype in room_types:
-                expected = set(self._knowledge_graph.get_room_expected_objects(rtype))
-                if not expected:
-                    continue
+            for rtype in valid_types:
+                expected = kg_map[rtype][1]
 
                 log_likelihood = 0.0
                 for lbl in labels_in_room:
@@ -321,6 +696,7 @@ class BeliefPropagationMixin:
 
         用 KG.get_room_expected_objects + 房间后验 → 启发式 alpha/beta.
         """
+        _, kg_map = self._get_kg_expected_map()
         for region in regions:
             posterior = self._room_type_posteriors.get(region.region_id)
             if posterior is None:
@@ -337,9 +713,13 @@ class BeliefPropagationMixin:
                     continue
 
                 p_expected = 0.0
+                obj_lbl = obj.label.lower()
                 for rtype, rprob in posterior.hypotheses.items():
-                    rt_expected = set(self._knowledge_graph.get_room_expected_objects(rtype))
-                    if obj.label.lower() in rt_expected:
+                    entry = kg_map.get(rtype)
+                    rt_expected = entry[1] if entry is not None else frozenset(
+                        self._knowledge_graph.get_room_expected_objects(rtype)
+                    )
+                    if obj_lbl in rt_expected:
                         p_expected += rprob
 
                 if p_expected > 0.3:
@@ -471,10 +851,12 @@ class BeliefPropagationMixin:
             phantom_candidates: dict[str, float] = {}  # label → aggregated P
             phantom_safety: dict[str, str] = {}
 
+            _, kg_map = self._get_kg_expected_map()
             for rtype, rprob in posterior.hypotheses.items():
                 if rprob < 0.1:
                     continue
-                expected = self._knowledge_graph.get_room_expected_objects(rtype)
+                entry = kg_map.get(rtype)
+                expected = entry[0] if entry is not None else self._knowledge_graph.get_room_expected_objects(rtype)
                 for obj_label in expected:
                     if obj_label.lower() not in observed_labels:
                         phantom_candidates[obj_label] = phantom_candidates.get(obj_label, 0.0) + rprob
@@ -628,3 +1010,9 @@ class BeliefPropagationMixin:
                 for p in self.get_phantom_nodes()[:10]
             ],
         }
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_propagate_beliefs_step = _propagate_beliefs_step
+_propagate_beliefs_step = load_vision_fn("propagate_beliefs_step", _py_propagate_beliefs_step)

@@ -7,13 +7,12 @@ import os
 from typing import Any
 
 from nav.adapters.native.abi import (
-    NATIVE_OPERATOR_MOTION_RECEIPT_ABI_VERSION,
     NativeCommandClientError,
     NativeCommandSession,
-    _NativeOperatorMotionReceiptV1,
+    _NativeOperatorMotionReceipt,
     get_native_command_session,
 )
-from runtime.msgs import OperatorMotionAction, OperatorMotionReceipt
+from runtime.msgs import OperatorMotionReceipt
 
 OperatorMotionClientError = NativeCommandClientError
 
@@ -41,49 +40,16 @@ def _decode_fixed_text(value: bytes | bytearray | memoryview) -> str:
     return bytes(value).split(b"\0", 1)[0].decode("utf-8", errors="replace")
 
 
-def _receipt_from_native(
-    native: _NativeOperatorMotionReceiptV1,
-    *,
-    expected_action: OperatorMotionAction,
-    request_id: str,
-    source_id: str,
-    source_epoch: int,
-    source_sequence: int,
-) -> OperatorMotionReceipt:
-    expected_size = ctypes.sizeof(_NativeOperatorMotionReceiptV1)
-    if int(native.abi_version) != NATIVE_OPERATOR_MOTION_RECEIPT_ABI_VERSION:
-        raise NativeCommandClientError(
-            "native operator motion receipt ABI version mismatch: "
-            f"expected {NATIVE_OPERATOR_MOTION_RECEIPT_ABI_VERSION}, "
-            f"got {int(native.abi_version)}"
-        )
-    if int(native.struct_size) != expected_size:
-        raise NativeCommandClientError(
-            "native operator motion receipt struct size mismatch: "
-            f"expected {expected_size}, got {int(native.struct_size)}"
-        )
+def _receipt_from_native(native: _NativeOperatorMotionReceipt) -> OperatorMotionReceipt:
     if int(native.accepted) not in (0, 1):
         raise NativeCommandClientError(f"native operator motion receipt has invalid accepted={int(native.accepted)}")
-
-    actual_request_id = _decode_fixed_text(native.request_id)
-    actual_source_id = _decode_fixed_text(native.source_id)
-    if request_id and actual_request_id != request_id:
-        raise NativeCommandClientError("native operator motion receipt request_id mismatch")
-    if actual_source_id != source_id:
-        raise NativeCommandClientError("native operator motion receipt source_id mismatch")
-    if int(native.source_epoch) != source_epoch:
-        raise NativeCommandClientError("native operator motion receipt source_epoch mismatch")
-    if int(native.source_sequence) != source_sequence:
-        raise NativeCommandClientError("native operator motion receipt source_sequence mismatch")
-    if int(native.action) != int(expected_action):
-        raise NativeCommandClientError("native operator motion receipt action mismatch")
 
     try:
         return OperatorMotionReceipt(
             accepted=bool(native.accepted),
             action=int(native.action),
-            request_id=actual_request_id,
-            source_id=actual_source_id,
+            request_id=_decode_fixed_text(native.request_id),
+            source_id=_decode_fixed_text(native.source_id),
             source_epoch=int(native.source_epoch),
             source_sequence=int(native.source_sequence),
             accepted_sequence=int(native.accepted_sequence),
@@ -117,43 +83,23 @@ class NativeOperatorMotionClient:
             library=library,
         )
         self._owns_session = True
-        try:
-            self._session.ensure_operator_motion_abi()
-        except Exception:
-            self._session.close()
-            raise
 
     @classmethod
     def _from_session(cls, session: NativeCommandSession) -> NativeOperatorMotionClient:
         instance = cls.__new__(cls)
         instance._session = session
         instance._owns_session = False
-        session.ensure_operator_motion_abi()
+        session.require_open()
         return instance
 
     def _call_receipt(
         self,
         function_name: str,
-        expected_action: OperatorMotionAction,
-        *,
-        request_id: str,
-        source_id: str,
-        source_epoch: int,
-        source_sequence: int,
-        arguments: tuple[object, ...],
+        *arguments: object,
     ) -> OperatorMotionReceipt:
-        native = _NativeOperatorMotionReceiptV1()
-        native.abi_version = NATIVE_OPERATOR_MOTION_RECEIPT_ABI_VERSION
-        native.struct_size = ctypes.sizeof(_NativeOperatorMotionReceiptV1)
+        native = _NativeOperatorMotionReceipt()
         self._session.call(function_name, *arguments, ctypes.byref(native))
-        return _receipt_from_native(
-            native,
-            expected_action=expected_action,
-            request_id=request_id,
-            source_id=source_id,
-            source_epoch=source_epoch,
-            source_sequence=source_sequence,
-        )
+        return _receipt_from_native(native)
 
     def claim(
         self,
@@ -166,25 +112,14 @@ class NativeOperatorMotionClient:
     ) -> OperatorMotionReceipt:
         """Claim motion authority for one operator source and wait for ACK."""
 
-        clean_request_id = str(request_id or "")
-        clean_source_id = str(source_id)
-        clean_source_epoch = int(source_epoch)
-        clean_sequence = _require_sequence(sequence)
         return self._call_receipt(
-            "lingtu_nav_client_operator_motion_claim_with_receipt_v1",
-            OperatorMotionAction.CLAIM,
-            request_id=clean_request_id,
-            source_id=clean_source_id,
-            source_epoch=clean_source_epoch,
-            source_sequence=clean_sequence,
-            arguments=(
-                clean_request_id.encode("utf-8"),
-                clean_source_id.encode("utf-8"),
-                clean_source_epoch,
-                clean_sequence,
-                int(lease_ttl_ms),
-                self._session.operator_motion_timeout_ms,
-            ),
+            "lingtu_nav_client_operator_motion_claim",
+            str(request_id or "").encode("utf-8"),
+            str(source_id).encode("utf-8"),
+            int(source_epoch),
+            _require_sequence(sequence),
+            int(lease_ttl_ms),
+            self._session.operator_motion_timeout_ms,
         )
 
     def sample(
@@ -206,7 +141,7 @@ class NativeOperatorMotionClient:
         checked_deadman = _require_deadman(deadman)
         checked_manual_mode = _require_manual_mode(manual_mode)
         self._session.call(
-            "lingtu_nav_client_operator_motion_sample_v2",
+            "lingtu_nav_client_operator_motion_sample",
             str(request_id or "").encode("utf-8"),
             str(source_id).encode("utf-8"),
             int(source_epoch),
@@ -232,25 +167,14 @@ class NativeOperatorMotionClient:
     ) -> OperatorMotionReceipt:
         """Ask the native endpoint to enter a zero-output barrier."""
 
-        clean_request_id = str(request_id or "")
-        clean_source_id = str(source_id)
-        clean_source_epoch = int(source_epoch)
-        clean_sequence = _require_sequence(sequence)
         return self._call_receipt(
-            "lingtu_nav_client_operator_motion_hold_with_receipt_v1",
-            OperatorMotionAction.HOLD,
-            request_id=clean_request_id,
-            source_id=clean_source_id,
-            source_epoch=clean_source_epoch,
-            source_sequence=clean_sequence,
-            arguments=(
-                clean_request_id.encode("utf-8"),
-                clean_source_id.encode("utf-8"),
-                clean_source_epoch,
-                clean_sequence,
-                str(reason or "operator_hold").encode("utf-8"),
-                self._session.operator_motion_timeout_ms,
-            ),
+            "lingtu_nav_client_operator_motion_hold",
+            str(request_id or "").encode("utf-8"),
+            str(source_id).encode("utf-8"),
+            int(source_epoch),
+            _require_sequence(sequence),
+            str(reason or "operator_hold").encode("utf-8"),
+            self._session.operator_motion_timeout_ms,
         )
 
     def release(
@@ -264,25 +188,14 @@ class NativeOperatorMotionClient:
     ) -> OperatorMotionReceipt:
         """Release this operator source after the native zero barrier."""
 
-        clean_request_id = str(request_id or "")
-        clean_source_id = str(source_id)
-        clean_source_epoch = int(source_epoch)
-        clean_sequence = _require_sequence(sequence)
         return self._call_receipt(
-            "lingtu_nav_client_operator_motion_release_with_receipt_v1",
-            OperatorMotionAction.RELEASE,
-            request_id=clean_request_id,
-            source_id=clean_source_id,
-            source_epoch=clean_source_epoch,
-            source_sequence=clean_sequence,
-            arguments=(
-                clean_request_id.encode("utf-8"),
-                clean_source_id.encode("utf-8"),
-                clean_source_epoch,
-                clean_sequence,
-                str(reason or "operator_release").encode("utf-8"),
-                self._session.operator_motion_timeout_ms,
-            ),
+            "lingtu_nav_client_operator_motion_release",
+            str(request_id or "").encode("utf-8"),
+            str(source_id).encode("utf-8"),
+            int(source_epoch),
+            _require_sequence(sequence),
+            str(reason or "operator_release").encode("utf-8"),
+            self._session.operator_motion_timeout_ms,
         )
 
     def status(self, max_age_ms: int = 250) -> dict[str, object] | None:

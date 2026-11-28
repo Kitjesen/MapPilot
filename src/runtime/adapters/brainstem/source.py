@@ -11,8 +11,11 @@ from google.protobuf.empty_pb2 import Empty
 from grpc.experimental import ChannelOptions
 
 from .generated.brainstem_api.cms_pb2 import (
+    ClearFaultRequest,
     CmsState,
     ControlStatus,
+    GestureList,
+    GestureRequest,
     Imu,
     Joint,
     MotorStatusResponse,
@@ -120,3 +123,27 @@ class Observations:
                 yield call
             finally:
                 call.cancel()
+
+    def list_gestures(self, timeout: float = 5.0) -> GestureList:
+        with self._channel() as channel:
+            return channel.unary_unary(
+                "/brainstem.api.v1.RobotControl/ListGestures",
+                request_serializer=Empty.SerializeToString,
+                response_deserializer=GestureList.FromString,
+            )(Empty(), timeout=timeout)
+
+    def play_gesture(self, name: str, timeout: float = 10.0) -> Empty:
+        with self._channel() as channel:
+            return channel.unary_unary(
+                "/brainstem.api.v1.RobotControl/PlayGesture",
+                request_serializer=GestureRequest.SerializeToString,
+                response_deserializer=Empty.FromString,
+            )(GestureRequest(name=name), timeout=timeout)
+
+    def clear_motor_fault(self, joint_ids: list[int], timeout: float = 10.0) -> Empty:
+        with self._channel() as channel:
+            return channel.unary_unary(
+                "/brainstem.api.v1.RobotControl/ClearMotorFault",
+                request_serializer=ClearFaultRequest.SerializeToString,
+                response_deserializer=Empty.FromString,
+            )(ClearFaultRequest(joint_ids=joint_ids), timeout=timeout)

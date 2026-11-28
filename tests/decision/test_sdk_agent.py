@@ -177,8 +177,8 @@ async def test_in_loop_budget_changes_model_view_not_history_or_tool_execution()
 async def test_selected_model_settings_and_attachments_reach_sdk():
     model = FakeModel([[message("The attachment says 42")]])
     attachment = {"content": [{"type": "input_text", "text": "Uploaded document: 42"}]}
-    result = await turn(model, config=LLMConfig(backend="kimi", model="kimi-k2.6"),
-                        selected_model="kimi-k3", reasoning="high", attachments=[attachment])
+    result = await turn(model, config=LLMConfig(backend="kimi", model="kimi-k2.5"),
+                        selected_model="kimi-k3.1-pro", reasoning="high", attachments=[attachment])
     assert result.kind == "reply"
     assert model.settings[0].extra_body == {"reasoning_effort": "high"}
     assert model.inputs[0][-1]["content"][-1]["text"] == "Uploaded document: 42"
@@ -397,7 +397,7 @@ async def test_cancel_running_tool_prevents_next_tool():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selected,backend,url,key", [
-    ("gpt-6.1-sol", "responses", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    ("gpt-6.2-astra", "responses", "https://api.openai.com/v1", "OPENAI_API_KEY"),
     ("claude-sonnet-5-5", "chat", "https://api.anthropic.com/v1/", "ANTHROPIC_API_KEY"),
 ])
 async def test_selected_provider_routes_sdk_and_tools(monkeypatch, selected, backend, url, key):
@@ -414,7 +414,7 @@ async def test_selected_provider_routes_sdk_and_tools(monkeypatch, selected, bac
     monkeypatch.setattr("agents.models.openai_responses.OpenAIResponsesModel", factory("responses"))
     monkeypatch.setattr("agents.models.openai_chatcompletions.OpenAIChatCompletionsModel", factory("chat"))
     invoked = AsyncMock(return_value={"ok": True})
-    result = await turn(None, config=LLMConfig(backend="kimi", model="kimi-k3"),
+    result = await turn(None, config=LLMConfig(backend="kimi", model="kimi-k2.5"),
                         selected_model=selected, invoke_tool=invoked)
     assert result.kind == "reply" and result.text == "ready"
     assert captured == [(backend, selected, url.rstrip("/"))]
@@ -433,20 +433,20 @@ async def test_clarification_returns_choices_and_preserves_freeform_question():
 async def test_codex_native_tools_retain_owned_dispatch_and_history(codex_server):
     invoke = AsyncMock(return_value={"ok": True})
     history = [{"role": "user", "content": "上一次"}, {"role": "assistant", "content": "已记录"}]
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke, history=history)
+    result = await turn(None, selected_model="codex:gpt-6.2-astra", invoke_tool=invoke, history=history)
     invoke.assert_awaited_once_with("inspect", {"target": "map"}, "call_1")
     assert result.kind == "reply" and result.text == "地图已检查"
     assert result.model_items[:len(history)] == history
     requests = codex_server.messages()
     thread = next(item["params"] for item in requests if item.get("method") == "thread/start")
-    assert thread["model"] == "gpt-6.1-sol"
+    assert thread["model"] == "gpt-6.2-astra"
     assert thread["baseInstructions"] == "Help the operator"
     assert thread["sandbox"] == "workspace-write" and thread["approvalPolicy"] == "on-request"
     assert "inspect" in {tool["name"] for tool in thread["dynamicTools"]}
     started = next(item["params"] for item in requests if item.get("method") == "turn/start")
     assert "上一次" in json.dumps(started["input"], ensure_ascii=False)
     assert any(item.get("type") == "function_call_output" for item in result.model_items)
-    followup = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke, history=result.model_items)
+    followup = await turn(None, selected_model="codex:gpt-6.2-astra", invoke_tool=invoke, history=result.model_items)
     assert followup.kind == "reply"
     second = [item["params"] for item in codex_server.messages() if item.get("method") == "turn/start"][-1]
     replay = json.dumps(second["input"], ensure_ascii=False)
@@ -458,7 +458,7 @@ async def test_codex_native_tools_retain_owned_dispatch_and_history(codex_server
 async def test_codex_native_duplicate_call_preserves_single_owned_execution(codex_server):
     codex_server.scenario["duplicate"] = True
     invoke = AsyncMock(return_value={"ok": True})
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke)
+    result = await turn(None, selected_model="codex:gpt-6.2-astra", invoke_tool=invoke)
     assert result.kind == "reply" and result.text == "地图已检查"
     invoke.assert_awaited_once_with("inspect", {"target": "map"}, "call_1")
     responses = [item["result"] for item in codex_server.messages()
@@ -477,11 +477,12 @@ async def test_codex_app_server_keeps_history_without_claiming_owned_tool_execut
     monkeypatch.setattr(app_server, "chat", chat)
     invoke = AsyncMock(return_value={"ok": True})
     history = [{"role": "user", "content": "上一次"}, {"role": "assistant", "content": "已记录"}]
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke,
-                        history=history, permission_mode="read_only")
+    result = await turn(None, selected_model="codex:gpt-6.2-astra", invoke_tool=invoke,
+                        history=history, permission_mode="read_only", conversation_id="conv-42")
     assert chat.call_args.args[0][:len(history)] == history
-    assert chat.call_args.kwargs["model"] == "gpt-6.1-sol"
+    assert chat.call_args.kwargs["model"] == "gpt-6.2-astra"
     assert chat.call_args.kwargs["permission_mode"] == "read_only"
+    assert chat.call_args.kwargs["conversation_id"] == "conv-42"
     invoke.assert_not_awaited()
     assert result.kind == "reply" and result.text == "已收到地图问题"
     assert result.model_items[:len(history)] == history
@@ -494,7 +495,7 @@ async def test_codex_app_server_failure_does_not_claim_tool_success(monkeypatch)
 
     monkeypatch.setattr(app_server, "chat", Mock(side_effect=LLMError("app_server_unavailable")))
     invoke = AsyncMock(return_value={"ok": True})
-    result = await turn(None, selected_model="codex:gpt-6.1-sol", invoke_tool=invoke)
+    result = await turn(None, selected_model="codex:gpt-6.2-astra", invoke_tool=invoke)
     assert result.kind == "failed" and "app_server_unavailable" in result.text
     invoke.assert_not_awaited()
 
@@ -511,7 +512,7 @@ async def test_invalid_clarification_options_do_not_finish_turn():
 async def test_camera_tool_is_real_image_content_for_the_next_model_call():
     image = "data:image/jpeg;base64,YWJj"
     model = FakeModel([[call("inspect", {"target": "camera"})], [message("Camera received")]])
-    result = await turn(model, config=LLMConfig(backend="kimi", model="kimi-k3"),
+    result = await turn(model, config=LLMConfig(backend="kimi", model="kimi-k2.5"),
                         invoke_tool=AsyncMock(return_value={"success": True, "image_data_url": image}))
     assert result.kind == "reply"
     output = next(item for item in model.inputs[1] if item.get("type") == "function_call_output")
@@ -559,3 +560,87 @@ async def test_specialist_batch_cannot_repeat_in_one_manager_turn():
     assert len([event for event in events if event['type'] == 'specialist' and event['status'] == 'running']) == 2
     outputs = [json.loads(item['output']) for item in result.model_items if item.get('type') == 'function_call_output']
     assert 'Only one specialist review' in outputs[-1]['error']
+
+
+@pytest.mark.asyncio
+async def test_acp_streams_deltas_incrementally_and_falls_back_when_no_chunks(monkeypatch):
+    from decision.llm.acp import AcpClient
+
+    async def streaming_chat(self, _messages, *, permission_mode="read_only", approval_handler=None, on_event=None):
+        on_event({"type": "text_delta", "delta": "part-1 "})
+        on_event({"type": "acp_event", "method": "tool_call", "params": {"toolCallId": "tc-1"}})
+        on_event({"type": "text_delta", "delta": "part-2"})
+        return "part-1 part-2"
+
+    monkeypatch.setattr(AcpClient, "chat", streaming_chat)
+    events = []
+    result = await turn(None, config=LLMConfig(backend="acp", model="grok"), on_event=events.append)
+    assert result.kind == "reply" and result.text == "part-1 part-2"
+    assert [e for e in events if e["type"] == "text_delta"] == [
+        {"type": "text_delta", "delta": "part-1 "},
+        {"type": "text_delta", "delta": "part-2"},
+    ]
+    assert any(e["type"] == "acp_event" and e["method"] == "tool_call" for e in events)
+    assert result.metrics["first_text_ms"] is not None
+
+    async def non_streaming_chat(self, _messages, *, permission_mode="read_only", approval_handler=None, on_event=None):
+        return "final-only"
+
+    monkeypatch.setattr(AcpClient, "chat", non_streaming_chat)
+    fallback_events = []
+    fallback = await turn(None, config=LLMConfig(backend="acp", model="grok"), on_event=fallback_events.append)
+    assert fallback.kind == "reply" and fallback.text == "final-only"
+    assert fallback_events == [{"type": "text_delta", "delta": "final-only"}]
+    assert fallback.metrics["first_text_ms"] is not None
+
+
+@pytest.mark.asyncio
+async def test_codex_reuses_thread_across_turns_when_conversation_id_is_given(codex_server):
+    invoke = AsyncMock(return_value={"ok": True})
+    first = await turn(None, selected_model="codex:gpt-6.2-astra", invoke_tool=invoke, conversation_id="conv-reuse")
+    assert first.kind == "reply" and first.text == "地图已检查"
+    second = await turn(None, selected_model="codex:gpt-6.2-astra", invoke_tool=invoke,
+                        history=first.model_items, conversation_id="conv-reuse")
+    assert second.kind == "reply"
+    requests = codex_server.messages()
+    thread_starts = [item["params"] for item in requests if item.get("method") == "thread/start"]
+    turn_starts = [item["params"] for item in requests if item.get("method") == "turn/start"]
+    assert len(thread_starts) == 1
+    assert thread_starts[0]["ephemeral"] is False
+    assert len(turn_starts) == 2
+    assert turn_starts[0]["threadId"] == turn_starts[1]["threadId"]
+    assert "assistant tool" not in json.dumps(turn_starts[1]["input"], ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_workspace_cwd_reaches_codex_and_acp_backends(monkeypatch, tmp_path):
+    from decision.llm.acp import AcpClient
+    from decision.llm.codex_app_server import app_server
+
+    ws_dir = str(tmp_path.resolve())
+    codex_chat = Mock(return_value="codex-ok")
+    monkeypatch.setattr(app_server, "chat", codex_chat)
+    codex_result = await turn(
+        None,
+        selected_model="codex:gpt-6.2-astra",
+        conversation_id="conv-cwd",
+        workspace_cwd=ws_dir,
+    )
+    assert codex_result.kind == "reply" and codex_result.text == "codex-ok"
+    assert codex_chat.call_args.kwargs["cwd"] == ws_dir
+    assert codex_chat.call_args.kwargs["conversation_id"] == "conv-cwd"
+
+    seen_acp_cwds: list[str] = []
+
+    async def fake_acp_chat(self, _messages, *, permission_mode="read_only", approval_handler=None, on_event=None):
+        seen_acp_cwds.append(self.config.cwd)
+        return "acp-ok"
+
+    monkeypatch.setattr(AcpClient, "chat", fake_acp_chat)
+    acp_result = await turn(
+        None,
+        config=LLMConfig(backend="acp", model="grok"),
+        workspace_cwd=ws_dir,
+    )
+    assert acp_result.kind == "reply" and acp_result.text == "acp-ok"
+    assert seen_acp_cwds == [ws_dir]

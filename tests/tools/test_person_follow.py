@@ -44,7 +44,7 @@ def _parser_args(*model_args: str):
 
 
 @pytest.mark.parametrize("backend", ["kimi", "moonshot"])
-def test_api_mode_uses_k3_for_moonshot_replay_without_network(
+def test_api_mode_uses_k2_5_for_moonshot_replay_without_network(
     monkeypatch, backend: str
 ) -> None:
     monkeypatch.setenv("MOONSHOT_API_KEY", "test-key-long-enough")
@@ -52,13 +52,13 @@ def test_api_mode_uses_k3_for_moonshot_replay_without_network(
     client, evidence = _create_chat(_parser_args("--backend", backend))
     try:
         assert client.config.backend == backend
-        assert client.config.model == "kimi-k3"
+        assert client.config.model == "kimi-k2.5"
         assert client.config.api_key_env == "MOONSHOT_API_KEY"
         assert client.config.base_url == "https://api.moonshot.cn/v1"
         assert client.config.timeout_sec == 30.0
         assert evidence == {
             "backend": backend,
-            "model": "kimi-k3",
+            "model": "kimi-k2.5",
             "base_url": "https://api.moonshot.cn/v1",
             "real_api_requested": True,
         }

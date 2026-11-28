@@ -94,7 +94,7 @@ class TestLingTuClient(unittest.TestCase):
     def test_simple_command_routes(self) -> None:
         routes = (
             (lambda: self.robot.rename_map("old", "new"), "/api/v1/map/rename", {"old_name": "old", "new_name": "new"}),
-            (lambda: self.robot.set_mode("autonomous"), "/api/v1/mode", {"mode": "autonomous"}),
+            (lambda: self.robot.set_mode("autonomous"), "/api/v1/mode/switch", {"mode": "autonomous"}),
             (self.robot.explore_start, "/api/v1/explore/start", None),
             (self.robot.explore_stop, "/api/v1/explore/stop", None),
             (self.robot.reset_map_cloud, "/api/v1/map_cloud/reset", None),

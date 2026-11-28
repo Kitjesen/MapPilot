@@ -5,7 +5,6 @@ from pathlib import Path
 
 import numpy as np
 
-
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "bench" / "semantic_pcd_scene.py"
 SPEC = importlib.util.spec_from_file_location("semantic_pcd_scene", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None

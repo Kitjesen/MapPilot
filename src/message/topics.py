@@ -46,6 +46,7 @@ class RuntimeTopics:
     goal_point: str = "/nav/goal_point"
     height_rays: str = "/nav/height_rays"
     imu: str = "/imu/raw"
+    imu_body: str = "/imu/body"
     inspection_evidence_request: str = "/nav/inspection/evidence/request"
     inspection_evidence_result: str = "/nav/inspection/evidence/result"
     inspection_status: str = "/nav/inspection/status"
@@ -333,6 +334,12 @@ TOPIC_SPECS = {
     "/imu/raw": TopicSpec(
         "/imu/raw",
         "rt/imu/raw",
+        "lingtu.dds.Imu",
+        "SensorStream",
+    ),
+    "/imu/body": TopicSpec(
+        "/imu/body",
+        "rt/imu/body",
         "lingtu.dds.Imu",
         "SensorStream",
     ),

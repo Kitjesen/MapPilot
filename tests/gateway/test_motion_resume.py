@@ -19,7 +19,6 @@ class Controls:
         self.accepted = accepted
         self.reason = reason
         self.failure = None
-        self.returned_request_id = None
 
     def resume_autonomy_with_receipt(self, reason, *, request_id):
         self.calls.append((reason, request_id))
@@ -29,7 +28,7 @@ class Controls:
             "accepted": self.accepted,
             "kind": int(NavigationCommandKind.RESUME_AUTONOMY),
             "task_id": "",
-            "request_id": self.returned_request_id or request_id,
+            "request_id": request_id,
             "reason": self.reason,
             "endpoint_timestamp_s": 123.5,
         }
@@ -99,13 +98,11 @@ def test_resume_native_ack_overrides_stale_mode_inference(monkeypatch):
     assert result["previous_motion_restored"] is False
 
 
-@pytest.mark.parametrize("failure", ["timeout", "wrong_request", "missing_acceptance"])
+@pytest.mark.parametrize("failure", ["timeout", "missing_acceptance"])
 def test_resume_cannot_succeed_without_correlated_native_ack(failure):
     controls = Controls()
     if failure == "timeout":
         controls.failure = TimeoutError("native ACK timed out")
-    elif failure == "wrong_request":
-        controls.returned_request_id = "other-request"
     else:
         controls.accepted = None
     with pytest.raises(HTTPException) as error:

@@ -14,6 +14,7 @@ from gateway.navigation.commands import (
 )
 from gateway.schemas import (
     AgentTaskCancelRequest,
+    BotProfileRequest,
     CancelRequest,
     ControlCommandResponse,
     ConversationApprovalRequest,
@@ -22,13 +23,16 @@ from gateway.schemas import (
     ConversationMessageRequest,
     ConversationQueueEditRequest,
     ConversationUpdateRequest,
+    DefaultModelRequest,
     FollowTargetConfirmRequest,
     FollowTaskCancelRequest,
     GatewayErrorResponse,
     InstructionRequest,
     LeaseRequest,
     LeaseResponse,
+    ModelConnectionTestRequest,
     ModeRequest,
+    ProviderKeyRequest,
     StopRequest,
     VisualServoRequest,
 )
@@ -87,6 +91,49 @@ def register_command_routes(app, gw) -> None:
     @app.delete("/api/v1/agent/connections/codex")
     async def disconnect_codex():
         return await asyncio.to_thread(conversations.call, gw, "codex_connection", "disconnect")
+
+    @app.post("/api/v1/agent/connections/test")
+    async def test_model_connection(body: ModelConnectionTestRequest):
+        result = await asyncio.to_thread(
+            conversations.call, gw, "test_model_connection", body.provider, body.model
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/agent/connections/keys")
+    async def get_provider_credentials():
+        result = await asyncio.to_thread(conversations.call, gw, "get_provider_credentials")
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/v1/agent/connections/provider")
+    async def save_provider_key(body: ProviderKeyRequest):
+        result = await asyncio.to_thread(
+            conversations.call, gw, "save_provider_key", body.provider, body.api_key
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/v1/agent/connections/provider/{provider}")
+    async def delete_provider_key(provider: str):
+        result = await asyncio.to_thread(conversations.call, gw, "delete_provider_key", provider)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/v1/agent/connections/default-model")
+    async def set_default_model(body: DefaultModelRequest):
+        result = await asyncio.to_thread(conversations.call, gw, "set_default_model", body.model)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/agent/bots")
+    async def list_bots():
+        return await asyncio.to_thread(conversations.call, gw, "list_bots")
+
+    @app.put("/api/v1/agent/bots/{bot_id}")
+    async def save_bot(bot_id: str, body: BotProfileRequest):
+        return await asyncio.to_thread(
+            conversations.call, gw, "save_bot", bot_id, body.model_dump(mode="json")
+        )
+
+    @app.delete("/api/v1/agent/bots/{bot_id}")
+    async def delete_bot(bot_id: str):
+        return await asyncio.to_thread(conversations.call, gw, "delete_bot", bot_id)
 
     @app.post("/api/v1/agent/conversations", status_code=201)
     async def create_conversation(bot_id: str | None = Query(default=None, min_length=1, max_length=120)):
@@ -168,6 +215,12 @@ def register_command_routes(app, gw) -> None:
     async def get_conversation_turn(conversation_id: str, turn_id: str):
         return await asyncio.to_thread(conversations.call, gw, "get_conversation_turn", conversation_id, turn_id)
 
+    @app.post("/api/v1/agent/conversations/{conversation_id}/turns/{turn_id}/cancel")
+    async def cancel_conversation_turn(conversation_id: str, turn_id: str):
+        return await asyncio.to_thread(
+            conversations.call, gw, "cancel_conversation_turn", conversation_id, turn_id
+        )
+
 
     @app.post(
         "/api/v1/stop",
@@ -244,7 +297,7 @@ def register_command_routes(app, gw) -> None:
                         blockers=["visual_perception_unavailable"],
                     ),
                 )
-            if body.mode == "follow" and not body.target_id:
+            if body.mode == "follow" and not body.target_id and not body.require_confirmation:
                 can_select = getattr(visual_servo, "can_select_follow_target", None)
                 if not callable(can_select) or not can_select():
                     return command_service.rejected_response(
@@ -277,12 +330,46 @@ def register_command_routes(app, gw) -> None:
                 )
 
             def _start_follow() -> dict[str, Any]:
-                result = start_follow(
-                    description=body.target or "",
-                    target_id=body.target_id or "",
-                    request_id=body.request_id or "",
-                    client_id=body.client_id,
+                from gateway.routes.mode import (
+                    ensure_follow_autonomy_mode,
+                    follow_mode_blocker,
+                    restore_follow_standby_mode,
                 )
+
+                mode_blocker = follow_mode_blocker(gw)
+                if mode_blocker is not None:
+                    return {
+                        "accepted": False,
+                        "status": "rejected",
+                        "stage": "rejected",
+                        "mode": "follow",
+                        "error": mode_blocker,
+                        "reason": mode_blocker,
+                    }
+
+                auto_switched = False
+                if not body.require_confirmation:
+                    ok, err_code = ensure_follow_autonomy_mode(gw)
+                    if not ok:
+                        return {
+                            "accepted": False,
+                            "status": "rejected",
+                            "stage": "rejected",
+                            "mode": "follow",
+                            "error": err_code or "mode_switch_failed",
+                            "reason": err_code or "mode_switch_failed",
+                        }
+                    auto_switched = bool(getattr(gw, "_follow_auto_standby_mode", None))
+
+                call_kwargs: dict[str, Any] = {
+                    "description": body.target or "",
+                    "target_id": body.target_id or "",
+                    "request_id": body.request_id or "",
+                    "client_id": body.client_id,
+                }
+                if body.require_confirmation:
+                    call_kwargs["require_confirmation"] = True
+                result = start_follow(**call_kwargs)
                 payload = dict(result) if isinstance(result, dict) else {"accepted": False}
                 payload.setdefault("status", str(payload.get("state") or "rejected"))
                 payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
@@ -290,9 +377,14 @@ def register_command_routes(app, gw) -> None:
                 payload.setdefault("mode", "follow")
                 if payload.get("follow_task_id"):
                     payload.setdefault("task_id", payload["follow_task_id"])
+                    if auto_switched and payload.get("accepted") is True:
+                        gw._follow_auto_task_id = str(payload["follow_task_id"])
+                if auto_switched and payload.get("accepted") is not True:
+                    restore_follow_standby_mode(gw, reason="follow_start_rejected")
                 return payload
 
-            return command_service.run_motion_guarded_command(
+            return await asyncio.to_thread(
+                command_service.run_motion_guarded_command,
                 "visual_servo",
                 body,
                 _start_follow,
@@ -315,6 +407,8 @@ def register_command_routes(app, gw) -> None:
                 )
 
             def _cancel_follow() -> dict[str, Any]:
+                from gateway.routes.mode import restore_follow_standby_mode
+
                 result = cancel_follow(
                     body.follow_task_id,
                     body.product_session_id or "",
@@ -327,9 +421,15 @@ def register_command_routes(app, gw) -> None:
                 payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
                 payload.setdefault("mode", "follow")
                 payload.setdefault("task_id", body.follow_task_id)
+                if payload.get("accepted") is True:
+                    restore_follow_standby_mode(
+                        gw,
+                        follow_task_id=body.follow_task_id,
+                        reason=body.reason or "visual_follow_stopped",
+                    )
                 return payload
 
-            return gw._run_control_command("visual_servo", body, _cancel_follow)
+            return await asyncio.to_thread(gw._run_control_command, "visual_servo", body, _cancel_follow)
 
         if body.mode == "stop":
             get_status = getattr(visual_servo, "get_servo_status", None)
@@ -416,12 +516,34 @@ def register_command_routes(app, gw) -> None:
         servo = (getattr(gw, "_all_modules", {}) or {}).get("VisualServoModule")
         if servo is None:
             return {"accepted": False, "reason": "visual_servo_unavailable"}
-        return await asyncio.to_thread(
-            command_service.run_motion_guarded_command, "follow_confirm", body,
-            lambda: servo.confirm_follow_target(
+
+        def _confirm() -> dict[str, Any]:
+            from gateway.routes.mode import ensure_follow_autonomy_mode, restore_follow_standby_mode
+
+            was_auto = bool(getattr(gw, "_follow_auto_standby_mode", None))
+            ok, err_code = ensure_follow_autonomy_mode(gw, follow_task_id=follow_task_id)
+            if not ok:
+                return {
+                    "accepted": False,
+                    "reason": err_code or "mode_switch_failed",
+                    "follow_task_id": follow_task_id,
+                    "product_session_id": body.product_session_id,
+                }
+            switched_here = not was_auto and bool(getattr(gw, "_follow_auto_standby_mode", None))
+            result = servo.confirm_follow_target(
                 follow_task_id, body.product_session_id, body.target_id,
                 body.observation_sequence, body.request_id or "",
-            ),
+            )
+            if switched_here and (not isinstance(result, dict) or result.get("accepted") is not True):
+                restore_follow_standby_mode(
+                    gw,
+                    follow_task_id=follow_task_id,
+                    reason="follow_confirm_rejected",
+                )
+            return result
+
+        return await asyncio.to_thread(
+            command_service.run_motion_guarded_command, "follow_confirm", body, _confirm,
         )
 
     @app.post(
@@ -449,6 +571,8 @@ def register_command_routes(app, gw) -> None:
             )
 
         def _cancel() -> dict[str, Any]:
+            from gateway.routes.mode import restore_follow_standby_mode
+
             result = cancel_follow(
                 follow_task_id,
                 body.product_session_id,
@@ -461,6 +585,12 @@ def register_command_routes(app, gw) -> None:
             payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
             payload.setdefault("mode", "follow")
             payload.setdefault("task_id", follow_task_id)
+            if payload.get("accepted") is True:
+                restore_follow_standby_mode(
+                    gw,
+                    follow_task_id=follow_task_id,
+                    reason=body.reason or "visual_follow_stopped",
+                )
             return payload
 
         journal_body = CancelRequest(
@@ -469,7 +599,7 @@ def register_command_routes(app, gw) -> None:
             request_id=body.request_id,
             client_id=body.client_id,
         )
-        return gw._run_control_command("follow_cancel", journal_body, _cancel)
+        return await asyncio.to_thread(gw._run_control_command, "follow_cancel", journal_body, _cancel)
 
     @app.post(
         "/api/v1/mode",

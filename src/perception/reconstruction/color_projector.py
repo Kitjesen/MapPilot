@@ -11,6 +11,7 @@ color_projector.py — RGB-D 帧 → 世界坐标系彩色点云
   支持动态物体遮罩: exclude_boxes 跳过被检测为动态物体的像素投影。
 """
 
+import math
 import threading
 import time
 
@@ -65,6 +66,130 @@ def _pack_world_points(
     y = idx[:, 1].astype(np.int64) + _VOXEL_KEY_BIAS
     z = idx[:, 2].astype(np.int64) + _VOXEL_KEY_BIAS
     return (x << 42) | (y << 21) | z, in_range
+
+
+def _project_rgbd_frame(
+    color_bgr: np.ndarray,
+    depth_mm: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    camera_to_world: np.ndarray,
+    voxel_size: float,
+    exclude_boxes: np.ndarray | None = None,
+    depth_scale: float = 0.001,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Project subsampled RGB-D pixels to sorted unique biased voxel keys and RGB colors."""
+    if (
+        depth_mm is None
+        or color_bgr is None
+        or camera_to_world is None
+        or depth_mm.ndim != 2
+        or color_bgr.ndim != 3
+        or color_bgr.shape[2] < 3
+        or camera_to_world.ndim != 2
+        or camera_to_world.shape[0] < 3
+        or camera_to_world.shape[1] < 4
+        or not (
+            math.isfinite(fx)
+            and math.isfinite(fy)
+            and fx != 0.0
+            and fy != 0.0
+            and math.isfinite(cx)
+            and math.isfinite(cy)
+            and math.isfinite(voxel_size)
+            and voxel_size > 0.0
+            and math.isfinite(depth_scale)
+            and depth_scale > 0.0
+        )
+    ):
+        return np.empty((0,), dtype=np.int64), np.empty((0, 3), dtype=np.uint8), 0
+
+    h = min(int(depth_mm.shape[0]), int(color_bgr.shape[0]))
+    w = min(int(depth_mm.shape[1]), int(color_bgr.shape[1]))
+    if h <= 0 or w <= 0:
+        return np.empty((0,), dtype=np.int64), np.empty((0, 3), dtype=np.uint8), 0
+
+    rows = np.arange(0, h, SUBSAMPLE_STEP, dtype=np.int64)
+    cols = np.arange(0, w, SUBSAMPLE_STEP, dtype=np.int64)
+    cc, rr = np.meshgrid(cols, rows)
+    cc = cc.ravel()
+    rr = rr.ravel()
+
+    depths = depth_mm[rr, cc].astype(np.float64) * float(depth_scale)
+    valid = np.isfinite(depths) & (depths > MIN_DEPTH) & (depths < MAX_DEPTH)
+    cc, rr, depths = cc[valid], rr[valid], depths[valid]
+    if len(depths) == 0:
+        return np.empty((0,), dtype=np.int64), np.empty((0, 3), dtype=np.uint8), 0
+
+    if exclude_boxes is not None and exclude_boxes.ndim == 2 and exclude_boxes.shape[1] >= 4 and len(exclude_boxes) > 0:
+        dynamic_mask = np.zeros(len(cc), dtype=bool)
+        for box in exclude_boxes:
+            x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+            if not (math.isfinite(x1) and math.isfinite(y1) and math.isfinite(x2) and math.isfinite(y2)):
+                continue
+            in_box = (cc >= x1) & (cc <= x2) & (rr >= y1) & (rr <= y2)
+            dynamic_mask |= in_box
+        keep = ~dynamic_mask
+        cc, rr, depths = cc[keep], rr[keep], depths[keep]
+        if len(depths) == 0:
+            return np.empty((0,), dtype=np.int64), np.empty((0, 3), dtype=np.uint8), 0
+
+    c2w = np.asarray(camera_to_world[:3, :4], dtype=np.float64)
+    if not np.isfinite(c2w).all():
+        return np.empty((0,), dtype=np.int64), np.empty((0, 3), dtype=np.uint8), 0
+
+    x_cam = (cc.astype(np.float64) - float(cx)) * depths / float(fx)
+    y_cam = (rr.astype(np.float64) - float(cy)) * depths / float(fy)
+    z_cam = depths
+
+    wx = (c2w[0, 0] * x_cam + c2w[0, 1] * y_cam + c2w[0, 2] * z_cam) + c2w[0, 3]
+    wy = (c2w[1, 0] * x_cam + c2w[1, 1] * y_cam + c2w[1, 2] * z_cam) + c2w[1, 3]
+    wz = (c2w[2, 0] * x_cam + c2w[2, 1] * y_cam + c2w[2, 2] * z_cam) + c2w[2, 3]
+    pts_world = np.stack([wx, wy, wz], axis=1)
+
+    colors_rgb = color_bgr[rr, cc, :3][:, ::-1]
+
+    packed, in_range = _pack_world_points(pts_world, voxel_size)
+    if len(packed) == 0:
+        return np.empty((0,), dtype=np.int64), np.empty((0, 3), dtype=np.uint8), 0
+    src_colors = colors_rgb if in_range is None else colors_rgb[in_range]
+    n_valid = len(packed)
+
+    u_keys, rev_first = np.unique(packed[::-1], return_index=True)
+    u_colors = np.ascontiguousarray(src_colors[(n_valid - 1) - rev_first], dtype=np.uint8)
+    return u_keys, u_colors, n_valid
+
+
+def _unpack_colored_cloud(
+    keys: np.ndarray,
+    colors: np.ndarray,
+    voxel_size: float,
+) -> np.ndarray:
+    """Unpack 63-bit biased voxel keys and RGB bytes into (N, 6) float32 cloud."""
+    if (
+        keys is None
+        or colors is None
+        or keys.ndim != 1
+        or colors.ndim != 2
+        or colors.shape[1] < 3
+        or not (math.isfinite(voxel_size) and voxel_size > 0.0)
+    ):
+        return np.empty((0, 6), dtype=np.float32)
+    n = min(len(keys), len(colors))
+    if n == 0:
+        return np.empty((0, 6), dtype=np.float32)
+    k = np.asarray(keys[:n], dtype=np.int64)
+    c = np.asarray(colors[:n, :3], dtype=np.uint8)
+    out = np.empty((n, 6), dtype=np.float32)
+    vs = np.float32(voxel_size)
+    half = np.float32(0.5)
+    out[:, 0] = (((k >> 42) - _VOXEL_KEY_BIAS).astype(np.float32) + half) * vs
+    out[:, 1] = ((((k >> 21) & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS).astype(np.float32) + half) * vs
+    out[:, 2] = (((k & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS).astype(np.float32) + half) * vs
+    out[:, 3:] = c
+    return out
 
 
 class _VoxelDictView:
@@ -157,57 +282,21 @@ class ColorProjector:
             原始深度值 → 米的缩放因子（uint16 毫米深度图用 0.001；
             float32 米深度图用 1.0）。
         """
-        h, w = depth_mm.shape
         ts_now = time.time()
-
-        # 降采样像素索引
-        rows = np.arange(0, h, SUBSAMPLE_STEP)
-        cols = np.arange(0, w, SUBSAMPLE_STEP)
-        cc, rr = np.meshgrid(cols, rows)
-        cc = cc.ravel()
-        rr = rr.ravel()
-
-        # 深度过滤
-        depths = depth_mm[rr, cc].astype(np.float32) * float(depth_scale)
-        valid = (depths > MIN_DEPTH) & (depths < MAX_DEPTH)
-        cc, rr, depths = cc[valid], rr[valid], depths[valid]
-        if len(depths) == 0:
+        u_keys, u_colors, n_valid = _project_rgbd_frame(
+            color_bgr,
+            depth_mm,
+            float(fx),
+            float(fy),
+            float(cx),
+            float(cy),
+            camera_to_world,
+            float(self._voxel_size),
+            exclude_boxes,
+            float(depth_scale),
+        )
+        if n_valid == 0 or len(u_keys) == 0:
             return 0
-
-        # 动态遮罩: 跳过落在 exclude_boxes 内的像素
-        if exclude_boxes is not None and len(exclude_boxes) > 0:
-            dynamic_mask = np.zeros(len(cc), dtype=bool)
-            for box in exclude_boxes:
-                x1, y1, x2, y2 = box[0], box[1], box[2], box[3]
-                in_box = (cc >= x1) & (cc <= x2) & (rr >= y1) & (rr <= y2)
-                dynamic_mask |= in_box
-            keep = ~dynamic_mask
-            cc, rr, depths = cc[keep], rr[keep], depths[keep]
-            if len(depths) == 0:
-                return 0
-
-        # 反投影到相机坐标系
-        x_cam = (cc - cx) * depths / fx
-        y_cam = (rr - cy) * depths / fy
-        z_cam = depths
-
-        # 变换到世界坐标系
-        ones = np.ones_like(z_cam)
-        pts_cam = np.stack([x_cam, y_cam, z_cam, ones], axis=1)   # Nx4
-        pts_world = (camera_to_world @ pts_cam.T).T[:, :3]         # Nx3
-
-        # BGR → RGB 颜色
-        colors_rgb = color_bgr[rr, cc][:, ::-1]  # Nx3 uint8
-
-        # Pack floored voxel indices with out-of-range guard; last pixel wins per voxel.
-        packed, in_range = _pack_world_points(pts_world, self._voxel_size)
-        if len(packed) == 0:
-            return 0
-        src_colors = colors_rgb if in_range is None else colors_rgb[in_range]
-        n_valid = len(packed)
-
-        u_keys, rev_first = np.unique(packed[::-1], return_index=True)
-        u_colors = np.ascontiguousarray(src_colors[(n_valid - 1) - rev_first], dtype=np.uint8)
 
         with self._lock:
             if len(self._keys) == 0:
@@ -259,15 +348,7 @@ class ColorProjector:
             # Copy colors under lock because update_from_frame mutates _colors in place.
             colors = self._colors.copy()
 
-        n = len(keys)
-        out = np.empty((n, 6), dtype=np.float32)
-        vs = self._voxel_size
-        out[:, 0] = ((keys >> 42) - _VOXEL_KEY_BIAS).astype(np.float32)
-        out[:, 1] = (((keys >> 21) & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS).astype(np.float32)
-        out[:, 2] = ((keys & _VOXEL_AXIS_MASK) - _VOXEL_KEY_BIAS).astype(np.float32)
-        out[:, :3] = (out[:, :3] + 0.5) * vs
-        out[:, 3:] = colors
-        return out
+        return _unpack_colored_cloud(keys, colors, float(self._voxel_size))
 
     def prune_stale(self) -> int:
         """主动删除超过 TTL 的体素，返回删除数量。TTL=0 时无操作。"""
@@ -374,3 +455,11 @@ class ColorProjector:
             self._keys = np.empty((0,), dtype=np.int64)
             self._colors = np.empty((0, 3), dtype=np.uint8)
             self._timestamps = np.empty((0,), dtype=np.float64)
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_project_rgbd_frame = _project_rgbd_frame
+_py_unpack_colored_cloud = _unpack_colored_cloud
+_project_rgbd_frame = load_vision_fn("project_rgbd_frame", _py_project_rgbd_frame)
+_unpack_colored_cloud = load_vision_fn("unpack_colored_cloud", _py_unpack_colored_cloud)

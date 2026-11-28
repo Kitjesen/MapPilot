@@ -1,8 +1,15 @@
-"""Tests for runtime.utils.calibration_check — startup calibration validation."""
+"""Tests for lingtu.assembly.host.stacks.calibration_check — startup calibration validation."""
 
+import os
+import tempfile
 import unittest
 from dataclasses import dataclass, replace
-from unittest.mock import mock_open, patch
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 # Minimal config stubs for testing (avoid importing real config)
@@ -60,7 +67,7 @@ class TestCalibrationCheck(unittest.TestCase):
     """Test run_calibration_check with various config scenarios."""
 
     def _run(self, config=None, **kw):
-        from runtime.utils.calibration_check import run_calibration_check
+        from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 
         return run_calibration_check(config=config or MockRobotConfig(), **kw)
 
@@ -98,7 +105,7 @@ class TestCalibrationCheck(unittest.TestCase):
         self.assertTrue(any("fx" in w and "fy" in w for w in report.warnings))
 
     def test_slam_approval_does_not_approve_unverified_camera(self):
-        from runtime.utils import calibration_check as cc
+        from lingtu.assembly.host.stacks import calibration_check as cc
 
         cfg = MockRobotConfig(
             raw={
@@ -122,7 +129,7 @@ class TestCalibrationCheck(unittest.TestCase):
         self.assertTrue(any("Camera calibration is unverified" in item for item in report.warnings))
 
     def test_camera_product_stays_blocked_when_only_slam_is_verified(self):
-        from runtime.utils import calibration_check as cc
+        from lingtu.assembly.host.stacks import calibration_check as cc
 
         cfg = MockRobotConfig(
             raw={
@@ -146,7 +153,7 @@ class TestCalibrationCheck(unittest.TestCase):
 
 class TestCameraExtrinsics(unittest.TestCase):
     def _run(self, config, **kw):
-        from runtime.utils.calibration_check import run_calibration_check
+        from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 
         return run_calibration_check(config=config, **kw)
 
@@ -184,16 +191,15 @@ class TestCameraExtrinsics(unittest.TestCase):
 
 
 class TestLidarExtrinsics(unittest.TestCase):
-    def _run(self, config):
-        from runtime.utils.calibration_check import run_calibration_check
+    def _run(self, config, **kw):
+        from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 
-        return run_calibration_check(config=config)
+        return run_calibration_check(config=config, **kw)
 
-    def _go2_config(self):
+    def _robot_config(self, robot: str):
         from runtime.config import load_config
-        from runtime.utils.calibration_check import LTLIO_CONFIG
 
-        return load_config(str(LTLIO_CONFIG.parent.parent / "robot.yaml"))
+        return load_config(str(REPO_ROOT / "config" / "robots" / robot / "robot.yaml"))
 
     def test_near_zero_lidar_offset_warns(self):
         cfg = MockRobotConfig(lidar=MockLidarConfig(offset_x=0, offset_y=0, offset_z=0))
@@ -210,17 +216,37 @@ class TestLidarExtrinsics(unittest.TestCase):
         report = self._run(cfg)
         self.assertTrue(any("lidar offset" in i.lower() for i in report.info))
 
-    def test_product_ltlio_config_path_exists(self):
-        from runtime.utils import calibration_check as cc
+    def test_resolve_ltlio_config_uses_selected_robot_or_env(self):
+        from lingtu.assembly.host.stacks.calibration_check import resolve_ltlio_config
 
-        self.assertTrue(cc.LTLIO_CONFIG.is_file(), cc.LTLIO_CONFIG)
-        self.assertEqual(cc.LTLIO_CONFIG.name, "mid360_ltlio.yaml")
-        self.assertIn("config/robots/unitree/go2/sensors", cc.LTLIO_CONFIG.as_posix())
+        go2 = self._robot_config("unitree/go2")
+        thunder = self._robot_config("doso/thunder_v4")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LINGTU_SLAM_CONFIG", None)
+            os.environ.pop("LINGTU_CONFIG_PATH", None)
+            self.assertIsNone(resolve_ltlio_config(MockRobotConfig()))
+            self.assertEqual(
+                resolve_ltlio_config(go2),
+                REPO_ROOT / "config/robots/unitree/go2/sensors/mid360_ltlio.yaml",
+            )
+            self.assertEqual(
+                resolve_ltlio_config(thunder),
+                REPO_ROOT / "config/robots/doso/thunder_v4/sensors/mid360_ltlio.yaml",
+            )
+
+        with patch.dict(
+            os.environ,
+            {"LINGTU_SLAM_CONFIG": "config/robots/doso/thunder_v4/sensors/mid360_ltlio.yaml"},
+            clear=False,
+        ):
+            self.assertEqual(
+                resolve_ltlio_config(go2),
+                REPO_ROOT / "config/robots/doso/thunder_v4/sensors/mid360_ltlio.yaml",
+            )
 
     def test_omitted_rotations_use_identity_but_explicit_bad_rotations_fail(self):
-        import yaml
-
-        from runtime.utils import calibration_check as cc
+        from lingtu.assembly.host.stacks import calibration_check as cc
 
         for rotations, expected_ok in (
             ({}, True),
@@ -230,38 +256,33 @@ class TestLidarExtrinsics(unittest.TestCase):
             with self.subTest(rotations=rotations):
                 payload = {"t_il": [-0.011, -0.02329, 0.04412], **rotations}
                 report = cc.CalibrationReport()
-                with patch("pathlib.Path.exists", return_value=True), patch(
-                    "builtins.open", mock_open(read_data=yaml.safe_dump(payload))
-                ):
-                    cc._check_lidar_imu_consistency(MockRobotConfig(), report, required=True)
+                cc._check_lidar_imu_consistency(MockRobotConfig(), payload, report, required=True)
                 self.assertEqual(report.ok, expected_ok, report.errors)
                 if expected_ok:
                     self.assertTrue(any("body-to-lidar" in item for item in report.info), report.info)
                 else:
                     self.assertIn("LTLIO LiDAR/IMU rotations must be 3x3 matrices", report.errors)
 
-    def test_go2_body_lidar_transform_matches_ltlio_runtime(self):
-        cfg = self._go2_config()
-
-        report = self._run(cfg)
-
-        self.assertTrue(report.ok, report.errors)
-        self.assertFalse(
-            any("lidar mount" in warning.lower() for warning in report.warnings),
-            report.warnings,
-        )
-        self.assertTrue(
-            any("body-to-lidar" in item.lower() for item in report.info),
-            report.info,
-        )
+    def test_go2_and_thunder_body_lidar_transforms_match_their_own_ltlio_config(self):
+        for robot in ("unitree/go2", "doso/thunder_v4"):
+            with self.subTest(robot=robot):
+                cfg = self._robot_config(robot)
+                report = self._run(cfg)
+                self.assertTrue(report.ok, report.errors)
+                self.assertFalse(
+                    any("lidar mount" in warning.lower() for warning in report.warnings),
+                    report.warnings,
+                )
+                self.assertTrue(
+                    any("body-to-lidar" in item.lower() for item in report.info),
+                    report.info,
+                )
 
     def test_go2_body_lidar_rotation_mismatch_is_error_when_slam_required(self):
-        cfg = self._go2_config()
+        cfg = self._robot_config("unitree/go2")
         cfg.lidar = replace(cfg.lidar, pitch=cfg.lidar.pitch + 0.1)
 
-        from runtime.utils.calibration_check import run_calibration_check
-
-        report = run_calibration_check(config=cfg, require_slam=True)
+        report = self._run(cfg, require_slam=True)
 
         self.assertFalse(report.ok)
         self.assertTrue(
@@ -272,9 +293,7 @@ class TestLidarExtrinsics(unittest.TestCase):
 
 class TestImuNoise(unittest.TestCase):
     def _run(self, noise, *, require_camera=False):
-        import yaml
-
-        from runtime.utils import calibration_check as cc
+        from lingtu.assembly.host.stacks import calibration_check as cc
 
         identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
         payload = {
@@ -291,10 +310,15 @@ class TestImuNoise(unittest.TestCase):
                 }
             }
         )
-        with patch("pathlib.Path.exists", return_value=True), patch(
-            "builtins.open", mock_open(read_data=yaml.safe_dump(payload))
-        ):
-            return cc.run_calibration_check(cfg, require_slam=True, require_camera=require_camera)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ltlio_path = Path(tmpdir) / "mid360_ltlio.yaml"
+            ltlio_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+            return cc.run_calibration_check(
+                cfg,
+                require_slam=True,
+                require_camera=require_camera,
+                ltlio_config=ltlio_path,
+            )
 
     def test_omitted_noise_uses_native_defaults(self):
         report = self._run({})
@@ -328,7 +352,7 @@ class TestImuNoise(unittest.TestCase):
 
 class TestDepthScale(unittest.TestCase):
     def _run(self, config):
-        from runtime.utils.calibration_check import run_calibration_check
+        from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 
         return run_calibration_check(config=config)
 
@@ -356,25 +380,25 @@ class TestDepthScale(unittest.TestCase):
 
 class TestCalibrationReport(unittest.TestCase):
     def test_report_ok_when_no_errors(self):
-        from runtime.utils.calibration_check import CalibrationReport
+        from lingtu.assembly.host.stacks.calibration_check import CalibrationReport
 
         r = CalibrationReport()
         self.assertTrue(r.ok)
 
     def test_report_not_ok_with_error(self):
-        from runtime.utils.calibration_check import CalibrationReport
+        from lingtu.assembly.host.stacks.calibration_check import CalibrationReport
 
         r = CalibrationReport(errors=["bad"])
         self.assertFalse(r.ok)
 
     def test_summary_all_pass(self):
-        from runtime.utils.calibration_check import CalibrationReport
+        from lingtu.assembly.host.stacks.calibration_check import CalibrationReport
 
         r = CalibrationReport()
         self.assertIn("passed", r.summary())
 
     def test_summary_with_errors(self):
-        from runtime.utils.calibration_check import CalibrationReport
+        from lingtu.assembly.host.stacks.calibration_check import CalibrationReport
 
         r = CalibrationReport(errors=["e1", "e2"], warnings=["w1"])
         s = r.summary()
@@ -383,26 +407,14 @@ class TestCalibrationReport(unittest.TestCase):
 
 
 class TestTimeOffset(unittest.TestCase):
-    """Tests for the LTLIO LiDAR↔IMU time-offset check."""
+    """Tests for the LTLIO LiDAR<->IMU time-offset check."""
 
     def _run_check(self, lio_offset=None, required=False):
-        """Invoke _check_time_offset with mocked yaml loads."""
-        from runtime.utils import calibration_check as cc
+        from lingtu.assembly.host.stacks import calibration_check as cc
 
         report = cc.CalibrationReport()
-
-        def fake_open(path, *args, **kwargs):
-            from io import StringIO
-
-            import yaml as _y
-
-            payload = {}
-            if str(path) == str(cc.LTLIO_CONFIG) and lio_offset is not None:
-                payload = {"time_diff_lidar_to_imu": lio_offset}
-            return StringIO(_y.dump(payload))
-
-        with patch("pathlib.Path.exists", return_value=True), patch("builtins.open", side_effect=fake_open):
-            cc._check_time_offset(report, required=required)
+        payload = {"time_diff_lidar_to_imu": lio_offset} if lio_offset is not None else {}
+        cc._check_time_offset(payload, report, required=required)
         return report
 
     def test_in_range_offset_passes(self):
@@ -425,17 +437,18 @@ class TestTimeOffset(unittest.TestCase):
         self.assertEqual(len(report.info), 0)
 
     def test_unreadable_ltlio_config_warns(self):
-        from runtime.utils import calibration_check as cc
+        from lingtu.assembly.host.stacks import calibration_check as cc
 
-        report = cc.CalibrationReport()
-        with patch("pathlib.Path.exists", return_value=True), patch(
-            "builtins.open",
-            side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"),
-        ):
-            cc._check_time_offset(report, required=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_path = Path(tmpdir) / "mid360_ltlio.yaml"
+            bad_path.write_bytes(b"\xff\xfe")
+            report = cc.run_calibration_check(
+                MockRobotConfig(),
+                require_slam=False,
+                ltlio_config=bad_path,
+            )
 
         self.assertTrue(any("Cannot read LTLIO calibration data" in warning for warning in report.warnings))
-
 
 
 if __name__ == "__main__":

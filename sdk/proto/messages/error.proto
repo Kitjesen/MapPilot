@@ -1,10 +1,10 @@
-// Restored from the public gateway descriptors. See README.md.
 syntax = "proto3";
-
 package doso.v1;
+
 import "google/protobuf/struct.proto";
 
+// Sent in doso-error-bin trailing metadata alongside the standard gRPC status.
 message ErrorDetail {
   string reason_code = 1;
-  .google.protobuf.Struct details = 2;
+  google.protobuf.Struct details = 2;
 }

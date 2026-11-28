@@ -58,3 +58,22 @@ def test_semantic_message_retains_the_instruction_owner(harness):
     harness.module._instruction_owner = "agent-semantic"
     harness.module._chat("thinking", "Checking candidate", phase="target_verification")
     assert events[-1]["run_id"] == "agent-semantic"
+
+
+def test_structured_turn_and_approval_events_pass_through_and_strip_private_fields():
+    events = []
+    gw = SimpleNamespace(push_event=events.append)
+    turn = {"conversation_id": "c1", "turn_id": "t1", "state": "running"}
+    approval = {"approval_id": "a1", "turn_id": "t1", "tool_name": "navigate_to", "state": "pending"}
+
+    handle_agent_message(gw, {
+        "event_type": "agent_turn", "conversation_id": "c1", "turn": turn, "ts": 10.5, "secret": "hidden",
+    })
+    handle_agent_message(gw, {
+        "type": "agent_approval", "conversation_id": "c1", "approval": approval, "ts": 11.5, "secret": "hidden",
+    })
+    handle_agent_message(gw, {"type": "untrusted_event", "text": "fallback"})
+
+    assert events[0] == {"type": "agent_turn", "conversation_id": "c1", "turn": turn, "ts": 10.5}
+    assert events[1] == {"type": "agent_approval", "conversation_id": "c1", "approval": approval, "ts": 11.5}
+    assert events[2]["type"] == "agent_message" and events[2]["text"] == "fallback"

@@ -485,11 +485,12 @@ def test_scan_global_corridor_uses_robot_width_and_vertical_clearance(
 
 @pytest.mark.parametrize("robot", ["unitree/go2", "doso/thunder_v4"])
 @pytest.mark.parametrize("product", ["nav", "inspection", "tracking", "explore"])
-def test_global_profile_keeps_platform_support_and_slope(product: str, robot: str) -> None:
+def test_global_profile_keeps_platform_support_and_decouples_slope(product: str, robot: str) -> None:
     config = _compiled_product_config(product, robot)
     compiled = compile_native_nav_config(product, config)
-    assert config["octoplanner3d_max_slope"] > 0
-    for field in ("support_height_m", "support_height_tolerance_m", "max_slope"):
+    assert "octoplanner3d_max_slope" not in config
+    assert float(compiled.environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == 0.0
+    for field in ("support_height_m", "support_height_tolerance_m"):
         env = "LINGTU_NAV_OCTO_" + field.upper()
         assert float(compiled.environment[env]) == pytest.approx(config["octoplanner3d_" + field])
 

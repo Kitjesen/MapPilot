@@ -22,12 +22,13 @@ camera:
   capture_driver: realsense_native
   serial_number: "419522073370"
   # CAD nominal Go2 EDU D435i factory-style carrier pose.
+  # camera_optical_frame -> body Euler ZYX for +10 deg downward pitch (same convention as thunder_v4).
   position_x: 0.28
   position_y: 0.0
   position_z: 0.1
-  roll: 0.0
-  pitch: 0.17453292519943295
-  yaw: 0.0
+  roll: -1.7453292519943295
+  pitch: 0.0
+  yaw: -1.5707963267948966
 
 # Geometry (m)
 geometry:
@@ -115,4 +116,6 @@ perception:
   skip_frames: 2
   default_classes: "door . window . stairs . elevator . exit sign . fire extinguisher . safety cone . barrier . chair . desk . table . shelf . cabinet . monitor . laptop . keyboard . phone . sink . toilet . refrigerator . trash can . bottle . cup . car . truck . bicycle . motorcycle . person . dog . cat . forklift . pallet . pipe . valve . control panel . switch . button . obstacle . rock . pole . backpack"
   detector:
+    backend: "yolo_trt"
     model_path: "/var/lib/lingtu/models/person.engine"
+    confidence_threshold: 0.55

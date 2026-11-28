@@ -385,6 +385,98 @@ class GoalService(Module, layer=6):
             request_id=resolved_request_id,
         )
 
+    def _admit_attempt(
+        self,
+        *,
+        action: str,
+        task_id: str,
+        request_id: str,
+        kind: str,
+        payload: Any,
+        target: Any = None,
+        map_identity: Any = None,
+        status_extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        extra = status_extra or {}
+        try:
+            admission = self._task_ledger.admit(
+                task_id,
+                request_id,
+                kind,
+                payload,
+                source=action,
+                target=target,
+                product_session_id=self._product_session_id,
+                map_identity=map_identity,
+            )
+        except TaskLedgerConflict as exc:
+            return self._publish_status(
+                action,
+                False,
+                f"task admission conflict: {exc}",
+                task_id=task_id,
+                request_id=request_id,
+                sink=self._sink_name,
+                **extra,
+            )
+        except Exception:
+            return self._publish_status(
+                action,
+                False,
+                "task history unavailable; command was not dispatched",
+                task_id=task_id,
+                request_id=request_id,
+                sink=self._sink_name,
+                **extra,
+            )
+        if admission["replay"]:
+            return self._publish_replay_status(
+                admission["record"],
+                action=action,
+                request_id=request_id,
+            )
+        return None
+
+    def _finalize_native_receipt(
+        self,
+        *,
+        action: str,
+        task_id: str,
+        request_id: str,
+        result: NavigationCommandReceipt,
+        verb: str,
+        accepted_message: str,
+        status_extra: dict[str, Any] | None = None,
+        accepted_extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        history_fields = self._record_dispatch_history(result)
+        receipt_fields = self._receipt_status_fields(result)
+        extra = dict(status_extra or {})
+        if not result.accepted:
+            return self._publish_status(
+                action,
+                False,
+                f"{verb} rejected by native endpoint: {result.reason or 'rejected'}",
+                task_id=task_id,
+                request_id=request_id,
+                sink=self._sink_name,
+                **extra,
+                **receipt_fields,
+                **history_fields,
+            )
+        extra.update(accepted_extra or {})
+        return self._publish_status(
+            action,
+            True,
+            accepted_message,
+            task_id=task_id,
+            request_id=request_id,
+            sink=self._sink_name,
+            **extra,
+            **receipt_fields,
+            **history_fields,
+        )
+
     def submit_goal(
         self,
         goal: PoseStamped,
@@ -445,43 +537,18 @@ class GoalService(Module, layer=6):
                 request_id=resolved_request_id,
                 frame_id=frame_id,
             )
-        try:
-            admission = self._task_ledger.admit(
-                resolved_task_id,
-                resolved_request_id,
-                "goal",
-                target,
-                source=action,
-                target=target,
-                product_session_id=self._product_session_id,
-                map_identity=expected_map_identity,
-            )
-        except TaskLedgerConflict as exc:
-            return self._publish_status(
-                action,
-                False,
-                f"task admission conflict: {exc}",
-                task_id=resolved_task_id,
-                request_id=resolved_request_id,
-                frame_id=frame_id,
-                sink=self._sink_name,
-            )
-        except Exception:
-            return self._publish_status(
-                action,
-                False,
-                "task history unavailable; command was not dispatched",
-                task_id=resolved_task_id,
-                request_id=resolved_request_id,
-                frame_id=frame_id,
-                sink=self._sink_name,
-            )
-        if admission["replay"]:
-            return self._publish_replay_status(
-                admission["record"],
-                action=action,
-                request_id=resolved_request_id,
-            )
+        early = self._admit_attempt(
+            action=action,
+            task_id=resolved_task_id,
+            request_id=resolved_request_id,
+            kind="goal",
+            payload=target,
+            target=target,
+            map_identity=expected_map_identity,
+            status_extra={"frame_id": frame_id},
+        )
+        if early is not None:
+            return early
         dispatch_result = self._dispatch_goal(
             normalized_goal,
             yaw=target["yaw"],
@@ -507,37 +574,21 @@ class GoalService(Module, layer=6):
                 sink=self._sink_name,
             )
 
-        history_fields = self._record_dispatch_history(
-            dispatch_result,
-        )
-        receipt_fields = self._receipt_status_fields(dispatch_result)
-        if not dispatch_result.accepted:
-            return self._publish_status(
-                action,
-                False,
-                f"goal rejected by native endpoint: {dispatch_result.reason or 'rejected'}",
-                task_id=resolved_task_id,
-                request_id=resolved_request_id,
-                frame_id=frame_id,
-                sink=self._sink_name,
-                **receipt_fields,
-                **history_fields,
-            )
-        return self._publish_status(
-            action,
-            True,
-            "goal accepted by native endpoint",
+        return self._finalize_native_receipt(
+            action=action,
             task_id=resolved_task_id,
             request_id=resolved_request_id,
-            frame_id=frame_id,
-            sink=self._sink_name,
-            **receipt_fields,
-            **history_fields,
-            target={
-                "x": normalized_goal.x,
-                "y": normalized_goal.y,
-                "z": normalized_goal.z,
-                "yaw": target["yaw"],
+            result=dispatch_result,
+            verb="goal",
+            accepted_message="goal accepted by native endpoint",
+            status_extra={"frame_id": frame_id},
+            accepted_extra={
+                "target": {
+                    "x": normalized_goal.x,
+                    "y": normalized_goal.y,
+                    "z": normalized_goal.z,
+                    "yaw": target["yaw"],
+                },
             },
         )
 
@@ -651,42 +702,17 @@ class GoalService(Module, layer=6):
                 reason=resolved_reason,
                 sink=self._sink_name,
             )
-        try:
-            admission = self._task_ledger.admit(
-                resolved_task_id,
-                resolved_request_id,
-                kind,
-                {"reason": resolved_reason},
-                source=action,
-                product_session_id=self._product_session_id,
-                map_identity=self._map_identity,
-            )
-        except TaskLedgerConflict as exc:
-            return self._publish_status(
-                action,
-                False,
-                f"task admission conflict: {exc}",
-                task_id=resolved_task_id,
-                request_id=resolved_request_id,
-                reason=resolved_reason,
-                sink=self._sink_name,
-            )
-        except Exception:
-            return self._publish_status(
-                action,
-                False,
-                "task history unavailable; command was not dispatched",
-                task_id=resolved_task_id,
-                request_id=resolved_request_id,
-                reason=resolved_reason,
-                sink=self._sink_name,
-            )
-        if admission["replay"]:
-            return self._publish_replay_status(
-                admission["record"],
-                action=action,
-                request_id=resolved_request_id,
-            )
+        early = self._admit_attempt(
+            action=action,
+            task_id=resolved_task_id,
+            request_id=resolved_request_id,
+            kind=kind,
+            payload={"reason": resolved_reason},
+            map_identity=self._map_identity,
+            status_extra={"reason": resolved_reason},
+        )
+        if early is not None:
+            return early
 
         try:
             result = self._call_commands(
@@ -710,34 +736,15 @@ class GoalService(Module, layer=6):
                 sink=self._sink_name,
             )
 
-        history_fields = self._record_dispatch_history(
-            result,
-        )
-
-        receipt_fields = self._receipt_status_fields(result)
-        if not result.accepted:
-            return self._publish_status(
-                action,
-                False,
-                f"{kind} rejected by native endpoint: {result.reason or 'rejected'}",
-                task_id=resolved_task_id,
-                request_id=resolved_request_id,
-                reason=resolved_reason,
-                sink=self._sink_name,
-                **receipt_fields,
-                **history_fields,
-            )
-        return self._publish_status(
-            action,
-            True,
-            f"{kind} accepted by native endpoint",
+        return self._finalize_native_receipt(
+            action=action,
             task_id=resolved_task_id,
             request_id=resolved_request_id,
-            reason=resolved_reason,
-            state=f"{kind}_requested",
-            sink=self._sink_name,
-            **receipt_fields,
-            **history_fields,
+            result=result,
+            verb=kind,
+            accepted_message=f"{kind} accepted by native endpoint",
+            status_extra={"reason": resolved_reason},
+            accepted_extra={"state": f"{kind}_requested"},
         )
 
     def _on_command(self, raw: str) -> None:
@@ -1017,6 +1024,42 @@ class GoalService(Module, layer=6):
             }
         return {"history_recorded": True}
 
+    def _call_inspection_command(
+        self,
+        *,
+        action: str,
+        method: str,
+        task_id: str,
+        request_id: str,
+        rpc_kwargs: dict[str, Any],
+        extra_status: dict[str, Any],
+        accepted_message: str,
+        rejected_message: str,
+    ) -> None:
+        try:
+            accepted = self._call_commands(method, **rpc_kwargs)
+        except RuntimeError as exc:
+            self._publish_status(
+                action,
+                False,
+                str(exc),
+                task_id=task_id,
+                request_id=request_id,
+                sink="native_dds",
+                **extra_status,
+            )
+            return
+        ok = accepted is True
+        self._publish_status(
+            action,
+            ok,
+            accepted_message if ok else rejected_message,
+            task_id=task_id,
+            request_id=request_id,
+            sink="native_dds",
+            **extra_status,
+        )
+
     def _dispatch_inspection(
         self,
         cmd: dict[str, Any],
@@ -1051,47 +1094,20 @@ class GoalService(Module, layer=6):
             )
             return
 
-        try:
-            accepted = self._call_commands(
-                "start_inspection_task",
-                task_id=task_id,
-                route_id=route_id,
-                revision=revision,
-                request_id=request_id,
-            )
-        except RuntimeError as exc:
-            self._publish_status(
-                action,
-                False,
-                str(exc),
-                task_id=task_id,
-                request_id=request_id,
-                route_id=route_id,
-                route_revision=revision,
-                sink="native_dds",
-            )
-            return
-        if accepted is not True:
-            self._publish_status(
-                action,
-                False,
-                "inspection task was rejected by the native endpoint",
-                task_id=task_id,
-                request_id=request_id,
-                route_id=route_id,
-                route_revision=revision,
-                sink="native_dds",
-            )
-            return
-        self._publish_status(
-            action,
-            True,
-            "inspection command dispatched",
+        self._call_inspection_command(
+            action=action,
+            method="start_inspection_task",
             task_id=task_id,
             request_id=request_id,
-            route_id=route_id,
-            route_revision=revision,
-            sink="native_dds",
+            rpc_kwargs={
+                "task_id": task_id,
+                "route_id": route_id,
+                "revision": revision,
+                "request_id": request_id,
+            },
+            extra_status={"route_id": route_id, "route_revision": revision},
+            accepted_message="inspection command dispatched",
+            rejected_message="inspection task was rejected by the native endpoint",
         )
 
     def _dispatch_inspection_lifecycle(
@@ -1115,43 +1131,15 @@ class GoalService(Module, layer=6):
                 sink="native_dds",
             )
             return
-        try:
-            accepted = self._call_commands(
-                method,
-                task_id=task_id,
-                reason=reason,
-                request_id=request_id,
-            )
-        except RuntimeError as exc:
-            self._publish_status(
-                action,
-                False,
-                str(exc),
-                task_id=task_id,
-                request_id=request_id,
-                reason=reason,
-                sink="native_dds",
-            )
-            return
-        if accepted is not True:
-            self._publish_status(
-                action,
-                False,
-                f"{action} was rejected by the native endpoint",
-                task_id=task_id,
-                request_id=request_id,
-                reason=reason,
-                sink="native_dds",
-            )
-            return
-        self._publish_status(
-            action,
-            True,
-            f"{action} command dispatched",
+        self._call_inspection_command(
+            action=action,
+            method=method,
             task_id=task_id,
             request_id=request_id,
-            reason=reason,
-            sink="native_dds",
+            rpc_kwargs={"task_id": task_id, "reason": reason, "request_id": request_id},
+            extra_status={"reason": reason},
+            accepted_message=f"{action} command dispatched",
+            rejected_message=f"{action} was rejected by the native endpoint",
         )
 
     @staticmethod

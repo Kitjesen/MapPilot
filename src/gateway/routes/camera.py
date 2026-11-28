@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-from urllib.parse import urlencode
 from typing import Any
-
-import httpx
+from urllib.parse import urlencode
 
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
@@ -14,6 +12,21 @@ from starlette.responses import Response
 from gateway.schemas import GatewayErrorResponse
 from gateway.services.media_status import build_camera_status
 from runtime.registry import auto_select, get
+
+
+def _httpx():
+    client = globals().get("httpx")
+    if client is None:
+        import httpx as client
+
+        globals()["httpx"] = client
+    return client
+
+
+def __getattr__(name: str) -> Any:
+    if name == "httpx":
+        return _httpx()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _error_response(
@@ -96,7 +109,7 @@ def _go2rtc_snapshot_jpeg(gw: Any | None) -> bytes | None:
         return None
     url = f"{upstream}/api/frame.jpeg?{urlencode({'src': 'cam'})}"
     try:
-        response = httpx.get(url, headers={"Accept": "image/jpeg", "Connection": "close"}, timeout=5.0)
+        response = _httpx().get(url, headers={"Accept": "image/jpeg", "Connection": "close"}, timeout=5.0)
         if response.status_code != 200 or not str(response.headers.get("Content-Type", "")).lower().startswith("image/"):
             return None
         data = response.content

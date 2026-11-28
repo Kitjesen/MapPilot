@@ -638,3 +638,13 @@ def test_motion_commands_validate_identity_before_delivery(method):
             getattr(motion_rpc.MotionStub(channel), method)(common_pb.Command(), timeout=3)
     assert rejected.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     operation.assert_not_called()
+
+
+def test_handshake_advertises_low_level_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setenv("DOSO_LOW_LEVEL_ENDPOINT", "http://192.168.10.2:13146")
+    monkeypatch.setattr(services, "_RELEASE_METADATA", tmp_path / "metadata.json")
+    with serve(SimpleNamespace()) as channel:
+        reply = system_rpc.SystemStub(channel).Handshake(
+            system_pb.Handshake(protocol_version=2, client_id="sdk-test"), timeout=3,
+        )
+    assert reply.info.low_level_endpoint == "http://192.168.10.2:13146"

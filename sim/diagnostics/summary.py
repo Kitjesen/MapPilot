@@ -23,7 +23,7 @@ for import_path in (ROOT, SRC):
         sys.path.insert(0, import_path_text)
 
 from lingtu.control import ProductControl  # noqa: E402
-from runtime.algorithm_gates import (  # noqa: E402
+from sim.diagnostics.algorithm_gates import (  # noqa: E402
     DIMOS_BENCHMARK_REQUIRED_GATES,
     G4_SERVER_FULL_SIM_REQUIRED_GATES,
     INSPECTION_MVP_REQUIRED_GATES,
@@ -33,7 +33,7 @@ MID360_PATTERN_REL = "sim/packages/sensors/livox/mid360/assets/mid360.npy"
 MUJOCO_WORLD_ASSET_REL = "sim/packages/worlds/industrial_park/physics/industrial_park_scene.xml"
 NATIVE_SLAM_RUNTIME_REL = "build/slam_core/slamd"
 NATIVE_SLAM_CONTROL_REL = "build/slam_core/slamctl"
-NATIVE_SLAM_CONFIG_REL = "src/localization/ltlio/config/sim_mid360_slam.yaml"
+NATIVE_SLAM_CONFIG_REL = "config/system/settings/sim_mid360_slam.yaml"
 NATIVE_DDS_SENSOR_PUBLISHER_REL = "build/mujoco_native_dds/lingtu_mujoco_sensor_publisher"
 NAVIGATION_REPLAY_DEVIATION_REPORT_REL = "artifacts/sim_diagnostics/navigation_replay_deviation/report.json"
 NAVIGATION_REPLAY_DEVIATION_TRACE_REL = "artifacts/sim_diagnostics/navigation_replay_deviation/trace.json"

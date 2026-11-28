@@ -13,7 +13,7 @@ from typing import Any
 
 from message.generated.schema import MESSAGE_FIELDS
 from message.topics import TOPIC_SPECS, TOPICS
-from runtime.adapters.topics import ADAPTER_RELAY_ALIASES, ADAPTER_TOPIC_ALIASES
+from runtime.adapters.topics import ADAPTER_TOPIC_ALIASES
 from runtime.tf.frames import (
     FRAME_LINKS,
     FRAMES,
@@ -854,8 +854,6 @@ def runtime_contract_manifest() -> dict[str, object]:
         "adapter_aliases": {
             name: [asdict(alias) for alias in aliases] for name, aliases in ADAPTER_TOPIC_ALIASES.items()
         },
-        "adapter_relays": {
-            name: [asdict(alias) for alias in aliases] for name, aliases in ADAPTER_RELAY_ALIASES.items()
-        },
+        "adapter_relays": {},
         "product_data_sources": {name: asdict(binding) for name, binding in _product_data_sources().items()},
     }

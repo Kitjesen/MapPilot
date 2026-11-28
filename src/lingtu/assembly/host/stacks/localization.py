@@ -35,11 +35,8 @@ def slam(
         )
     if not is_supported_slam_profile(profile):
         raise ValueError(f"unsupported native SLAM profile: {profile}")
+    del endpoint_contract
     module_cls = localization_adapter_module(adapter)
-
-    kwargs = {"backend_profile": profile}
-    if endpoint_contract:
-        kwargs["endpoint_contract"] = endpoint_contract
-    bp.add(module_cls, alias="SlamAdapterModule", **kwargs)
+    bp.add(module_cls, alias="SlamAdapterModule", backend_profile=profile)
 
     return bp

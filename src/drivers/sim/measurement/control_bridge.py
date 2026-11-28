@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 from threading import RLock
@@ -76,15 +77,24 @@ def _read_text(record: ctypes.Structure, name: str, capacity: int) -> str:
     return raw.split(b"\0", 1)[0].decode("utf-8")
 
 
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("settings must contain finite JSON data")
+    return value
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"settings contains non-finite JSON constant: {token}")
+
+
 def _settings_json(settings: dict) -> bytes:
     if not isinstance(settings, dict):
         raise ValueError("settings must be a JSON dictionary")
     try:
         encoded = json.dumps(settings, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    except (TypeError, OverflowError) as exc:
+    except (TypeError, OverflowError, ValueError) as exc:
         raise ValueError("settings must contain finite JSON data") from exc
-    if json.loads(encoded) != settings:
-        raise ValueError("settings must roundtrip as a JSON dictionary without changes")
     return _text(encoded, "settings_json", _SETTINGS_CAP)
 
 
@@ -233,10 +243,17 @@ class NativeSensorControlBridge:
                     if issubclass(field_type, ctypes.Array)
                     else getattr(record, name)
                 )
-            values["settings"] = json.loads(values.pop("settings_json"))
+            settings = json.loads(
+                values.pop("settings_json"),
+                parse_float=_finite_float,
+                parse_constant=_reject_nonfinite,
+            )
+            if not isinstance(settings, dict):
+                raise ValueError("settings must be a JSON dictionary")
+            values["settings"] = settings
             values["applied"] = bool(values["applied"])
             sample = SensorControlResult(**values)
-            self._result_record(sample)
+            self._binding(sample.product_session_id, sample.session_id)
             return sample
 
     def _result_record(self, result: SensorControlResult) -> _Result:

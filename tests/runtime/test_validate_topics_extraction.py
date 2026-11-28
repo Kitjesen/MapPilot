@@ -1,5 +1,4 @@
 import pytest
-
 from tools.validate import validate_topics
 
 

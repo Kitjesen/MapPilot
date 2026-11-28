@@ -22,6 +22,9 @@ from typing import Any, BinaryIO
 DEFAULT_SOCKET_PATH = "/run/lingtu-mapd/mapd.sock"
 SOCKET_PATH_ENV = "LINGTU_MAPD_QUERY_SOCKET"
 SESSION_ROOT_ENV = "LINGTU_SESSION_ROOT"
+MAPD_QUERY_ZENOH_KEY = "rt/maps/query"
+TRANSPORT_ENV = "LINGTU_MAPD_TRANSPORT"
+DOMAIN_ENV = "LINGTU_DDS_DOMAIN"
 
 _MAGIC_REQUEST = b"LTMP"
 _MAGIC_RESPONSE = b"LTMR"
@@ -171,7 +174,7 @@ class _ArtifactChunks(Iterator[bytes]):
 
 
 class MapClient:
-    """Stateless client for ``mapd``'s private Unix-domain query endpoint."""
+    """Stateless client for ``mapd`` queries (Zenoh Queryable/Get + UDS fallback)."""
 
     def __init__(
         self,
@@ -179,14 +182,30 @@ class MapClient:
         *,
         timeout_s: float = 1.0,
         connector: Callable[[], Any] | None = None,
+        transport: str | None = None,
+        domain_id: int | None = None,
     ) -> None:
+        self._explicit_socket = socket_path is not None
         configured = socket_path or os.environ.get(SOCKET_PATH_ENV)
         if not configured:
             session_root = os.environ.get(SESSION_ROOT_ENV)
             configured = os.path.join(session_root, "mapd.sock") if session_root else DEFAULT_SOCKET_PATH
         self.socket_path = os.fspath(configured)
         self.timeout_s = max(0.001, min(_MAX_TIMEOUT_S, float(timeout_s)))
+        self._has_custom_connector = connector is not None
         self._connector = connector or self._new_socket
+        raw_transport = (transport or os.environ.get(TRANSPORT_ENV) or "auto").strip().lower()
+        self.transport = raw_transport if raw_transport in ("auto", "zenoh", "unix") else "auto"
+        if domain_id is not None:
+            self.domain_id = int(domain_id)
+        else:
+            raw_domain = (
+                os.environ.get("LINGTU_DDS_DOMAIN_ID")
+                or os.environ.get(DOMAIN_ENV)
+                or os.environ.get("CYCLONEDDS_DOMAIN_ID")
+                or "0"
+            ).strip()
+            self.domain_id = int(raw_domain) if raw_domain.lstrip("-").isdigit() else 0
 
     @staticmethod
     def _new_socket():
@@ -230,6 +249,61 @@ class MapClient:
         return self._open_artifact({"job_id": str(job_id)})
 
     def _open_artifact(self, arguments: Mapping[str, Any]) -> ArtifactHandle:
+        if not self._has_custom_connector and (
+            self.transport == "zenoh"
+            or (self.transport == "auto" and not os.path.exists(self.socket_path))
+        ):
+            deadline_ms = max(1, min(_MAX_DEADLINE_MS, int(self.timeout_s * 1000.0)))
+            payload = {"action": "open_artifact"}
+            payload.update(arguments)
+            response = self._request_zenoh(_SERVICE, payload, deadline_ms)
+            artifact = response.get("artifact")
+            artifact_metadata = dict(artifact) if isinstance(artifact, Mapping) else {}
+            path = str(artifact_metadata.get("path") or "").strip()
+            if not path:
+                raise MapClientError(
+                    "artifact_path_missing",
+                    "mapd did not return a validated artifact path",
+                    response=response,
+                )
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            try:
+                descriptor = os.open(path, flags)
+            except OSError as exc:
+                raise MapClientError(
+                    "artifact_open_failed",
+                    f"unable to open mapd artifact: {exc}",
+                    response=response,
+                ) from exc
+            try:
+                os.set_inheritable(descriptor, False)
+                file_stat = os.fstat(descriptor)
+                if not stat.S_ISREG(file_stat.st_mode):
+                    raise MapClientError(
+                        "artifact_not_regular",
+                        "mapd artifact is not a regular file",
+                        response=response,
+                    )
+            except Exception:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+                raise
+            media_type = str(
+                artifact_metadata.get("media_type")
+                or artifact_metadata.get("mime")
+                or "application/octet-stream"
+            ).strip()
+            filename = str(artifact_metadata.get("filename") or os.path.basename(path) or "map.pcd").strip()
+            return ArtifactHandle(
+                metadata=response,
+                size_bytes=int(file_stat.st_size),
+                media_type=media_type,
+                filename=os.path.basename(filename),
+                _descriptor=descriptor,
+            )
+
         response, descriptors = self._request(
             _OPEN_ARTIFACT,
             arguments,
@@ -290,6 +364,12 @@ class MapClient:
         if len(body) > _MAX_REQUEST_BYTES:
             raise ValueError("mapd request exceeds the size limit")
         deadline_ms = max(1, min(_MAX_DEADLINE_MS, int(self.timeout_s * 1000.0)))
+        if not expect_fd and not self._has_custom_connector:
+            zenoh_only = self.transport == "zenoh"
+            prefer_zenoh = self.transport == "auto" and not os.path.exists(self.socket_path)
+            if zenoh_only or prefer_zenoh:
+                return self._request_zenoh(opcode, arguments, deadline_ms), []
+
         frame = (
             _REQUEST_HEADER.pack(
                 _MAGIC_REQUEST,
@@ -320,10 +400,45 @@ class MapClient:
         except MapClientError:
             raise
         except (OSError, TimeoutError) as exc:
+            if not expect_fd and not self._has_custom_connector and self.transport == "auto":
+                try:
+                    return self._request_zenoh(opcode, arguments, deadline_ms), []
+                except MapClientError:
+                    pass
             raise MapClientError(
                 "mapd_unavailable",
                 f"mapd query endpoint unavailable: {exc}",
             ) from exc
+
+    def _request_zenoh(
+        self,
+        opcode: int,
+        arguments: Mapping[str, Any],
+        deadline_ms: int,
+    ) -> dict[str, Any]:
+        from transport.zenoh_client import ZenohBusError, ZenohBusUnavailableError, shared_session
+
+        payload: dict[str, Any] = {"action": "ping"} if opcode == _PING else dict(arguments)
+        try:
+            session = shared_session(self.domain_id)
+            decoded = session.get_json(MAPD_QUERY_ZENOH_KEY, payload, timeout_ms=deadline_ms)
+        except (ZenohBusUnavailableError, ZenohBusError, json.JSONDecodeError) as exc:
+            raise MapClientError(
+                "mapd_unavailable",
+                f"mapd Zenoh query unavailable: {exc}",
+            ) from exc
+        if decoded is None:
+            raise MapClientError(
+                "mapd_unavailable",
+                f"mapd Zenoh query timed out on {MAPD_QUERY_ZENOH_KEY}",
+            )
+        if decoded.get("success") is False:
+            raise MapClientError(
+                str(decoded.get("reason_code") or "mapd_query_failed"),
+                str(decoded.get("message") or "mapd query failed"),
+                response=decoded,
+            )
+        return decoded
 
     @staticmethod
     def _decode_response(

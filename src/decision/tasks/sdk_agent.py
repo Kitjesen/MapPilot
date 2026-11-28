@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -121,6 +121,8 @@ async def run_turn(
     attachments: list[dict] | None = None,
     allow_specialists: bool = True,
     conversation_turn_id: str | None = None,
+    conversation_id: str | None = None,
+    workspace_cwd: str | None = None,
 ) -> TurnResult:
     """Return the complete replayable history, with no SDK-managed session."""
     from decision.llm.client import resolve_llm_backend
@@ -158,13 +160,26 @@ async def run_turn(
         if resolve_llm_backend(config.backend) == "acp":
             from decision.llm.acp import AcpClient
 
-            reply = await AcpClient(config).chat(input_items, permission_mode=permission_mode,
-                                                 approval_handler=approval_handler)
-            metrics["first_text_ms"] = round((time.monotonic() - started) * 1000) if reply else None
+            streamed_text = False
+
+            def acp_event(event: dict) -> None:
+                nonlocal streamed_text
+                if event.get("type") == "text_delta" and event.get("delta"):
+                    streamed_text = True
+                    if metrics["first_text_ms"] is None:
+                        metrics["first_text_ms"] = round((time.monotonic() - started) * 1000)
+                on_event(event)
+
+            acp_config = replace(config, cwd=workspace_cwd) if workspace_cwd else config
+            reply = await AcpClient(acp_config).chat(input_items, permission_mode=permission_mode,
+                                                     approval_handler=approval_handler, on_event=acp_event)
+            if reply and not streamed_text:
+                metrics["first_text_ms"] = round((time.monotonic() - started) * 1000)
+                on_event({"type": "text_delta", "delta": reply})
             metrics["model_responses"] = 1
             metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             if reply:
-                on_event({"type": "text_delta", "delta": reply})
+                input_items.append({"role": "assistant", "content": reply})
             return TurnResult("reply", reply, input_items, metrics=metrics)
         from agents import Agent, FunctionTool, RunConfig, Runner
         from agents.agent import ToolsToFinalOutputResult
@@ -351,10 +366,11 @@ async def run_turn(
                 return {"success": False, "contentItems": [{"type": "inputText", "text": "Conversation turn has ended"}]}
 
             codex_worker = asyncio.create_task(asyncio.to_thread(
-                app_server.chat, input_items, model=config.model, permission_mode=permission_mode,
-                reasoning=reasoning,
+                app_server.chat, input_items, model=config.model, cwd=workspace_cwd,
+                permission_mode=permission_mode, reasoning=reasoning,
                 on_event=on_event, approval_handler=approval_handler, tools=definitions,
-                instructions=instructions, invoke_tool=bridge, stop=codex_stop))
+                instructions=instructions, invoke_tool=bridge, stop=codex_stop,
+                conversation_id=conversation_id))
             try:
                 reply = await asyncio.wait_for(asyncio.shield(codex_worker), timeout=timeout)
             except LLMError:
@@ -410,25 +426,38 @@ async def run_turn(
         async def consume() -> None:
             calls: dict[str, str] = {}
             async for event in streamed.stream_events():
-                if event.type == "raw_response_event" and event.data.type == "response.output_text.delta":
-                    if metrics["first_text_ms"] is None and event.data.delta:
-                        metrics["first_text_ms"] = round((time.monotonic() - started) * 1000)
-                    on_event({"type": "text_delta", "delta": event.data.delta, "item_id": event.data.item_id})
-                elif event.type == "raw_response_event" and event.data.type == "response.completed":
-                    metrics["model_responses"] += 1
-                    usage = event.data.response.usage
-                    if usage is not None:
-                        if budget is not None:
-                            budget.observe(usage)
-                        for key in ("input_tokens", "output_tokens"):
-                            metrics[key] = (metrics[key] or 0) + getattr(usage, key)
+                if event.type == "raw_response_event":
+                    ev_type = getattr(event.data, "type", "")
+                    if ev_type == "response.output_text.delta":
+                        if metrics["first_text_ms"] is None and event.data.delta:
+                            metrics["first_text_ms"] = round((time.monotonic() - started) * 1000)
+                        on_event({"type": "text_delta", "delta": event.data.delta, "item_id": event.data.item_id})
+                    elif ev_type in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+                        delta = getattr(event.data, "delta", "")
+                        if delta:
+                            on_event({"type": "thought_delta", "delta": delta, "item_id": getattr(event.data, "item_id", None)})
+                    elif ev_type in {"response.reasoning_summary_part.done", "response.reasoning_text.done"}:
+                        on_event({"type": "thought_done"})
+                    elif ev_type == "response.completed":
+                        metrics["model_responses"] += 1
+                        usage = event.data.response.usage
+                        if usage is not None:
+                            if budget is not None:
+                                budget.observe(usage)
+                            for key in ("input_tokens", "output_tokens"):
+                                metrics[key] = (metrics[key] or 0) + getattr(usage, key)
                 elif event.type == "run_item_stream_event":
                     if event.name == "tool_called":
                         if metrics["first_tool_ms"] is None:
                             metrics["first_tool_ms"] = round((time.monotonic() - started) * 1000)
                         raw = event.item.raw_item
                         calls[raw.call_id] = raw.name
-                        on_event({"type": "tool_start", "name": raw.name, "tool_call_id": raw.call_id})
+                        on_event({
+                            "type": "tool_start",
+                            "name": raw.name,
+                            "tool_call_id": raw.call_id,
+                            "arguments": getattr(raw, "arguments", ""),
+                        })
                     elif event.name == "tool_output":
                         raw = event.item.raw_item
                         call_id = raw["call_id"]

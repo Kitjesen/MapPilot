@@ -57,12 +57,12 @@ def build_gateway_app(gw: Any):
     from gateway.maps.stairs import register_stair_routes
     from gateway.navigation.diagnostics import register_navigation_diagnostic_routes
     from gateway.navigation.routes import register_navigation_routes
+    from gateway.routes.agent_workspace import register_agent_workspace_routes
     from gateway.routes.app import register_app_routes
     from gateway.routes.assets import mount_dashboard_assets, register_asset_routes
     from gateway.routes.body import register_body_routes
     from gateway.routes.camera import register_camera_routes
     from gateway.routes.commands import register_command_routes
-    from gateway.routes.agent_workspace import register_agent_workspace_routes
     from gateway.routes.diagnostics import register_diagnostic_routes
     from gateway.routes.health import register_health_routes
     from gateway.routes.inspection import register_inspection_routes
@@ -148,9 +148,9 @@ def build_gateway_app(gw: Any):
     register_status_routes(app, gw)
     register_health_routes(app, gw)
     register_session_routes(app, gw)
-    from gateway.routes.product_control import register_product_control_routes
+    from gateway.routes.mode import register_mode_routes
 
-    register_product_control_routes(app)
+    register_mode_routes(app, gw)
     register_command_routes(app, gw)
     register_agent_workspace_routes(app, gw)
     register_body_routes(app, gw)

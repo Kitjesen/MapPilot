@@ -1478,8 +1478,8 @@ def test_drift_watchdog_reports_missing_product() -> None:
     assert reported is True
     assert gateway._odom is None
     assert gateway._odom_timestamps == []
-    assert events[-1]["action"] == "product_switch_unavailable"
-    assert events[-1]["reason"] == "current_product_missing"
+    assert events[-1]["action"] == "mode_switch_unavailable"
+    assert events[-1]["reason"] == "current_mode_missing"
     assert "operator_command" not in events[-1]
 
 
@@ -1499,8 +1499,8 @@ def test_native_product_drift_report_requires_operator_control() -> None:
     assert reported is True
     assert gateway._odom is None
     assert gateway._odom_timestamps == []
-    assert events[-1]["action"] == "operator_product_switch_required"
-    assert events[-1]["reason"] == "operator_product_control_required"
+    assert events[-1]["action"] == "operator_mode_switch_required"
+    assert events[-1]["reason"] == "operator_mode_switch_required"
     assert events[-1]["current_product"] == "nav"
     assert "operator_command" not in events[-1]
 

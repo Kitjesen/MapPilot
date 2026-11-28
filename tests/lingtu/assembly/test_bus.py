@@ -355,24 +355,24 @@ def test_host_bus_projects_ordered_native_exploration_run_events() -> None:
     }
 
 
-def test_host_bus_requires_exploration_run_event_capability(monkeypatch) -> None:
+def test_host_bus_setup_enables_configured_streams(monkeypatch) -> None:
     class Session:
-        capabilities = 0
+        def __init__(self) -> None:
+            self.checked_open = False
 
-        def ensure_host_state_abi(self):
-            return None
+        def require_open(self) -> None:
+            self.checked_open = True
 
-        def ensure_goal_status_abi(self):
-            return None
+    session = Session()
+    monkeypatch.setattr(host_bus_module, "get_native_command_session", lambda **_: session)
 
-        def ensure_path_telemetry_abi(self):
-            return None
-
-    monkeypatch.setattr(host_bus_module, "get_native_command_session", lambda **_: Session())
-
-    bus = HostBus(require_exploration_run_events=True)
-    with pytest.raises(RuntimeError, match="exploration run event ABI is unavailable"):
-        bus.setup()
+    bus = HostBus(require_exploration_run_events=True, require_map_scene=True)
+    bus.setup()
+    assert session.checked_open is True
+    assert bus._map_scene_enabled is True
+    assert bus._traversability_enabled is True
+    assert bus._joint_state_enabled is True
+    assert bus._exploration_run_events_enabled is True
 
 
 def test_host_bus_projects_native_global_and_local_paths() -> None:

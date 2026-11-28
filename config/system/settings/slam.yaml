@@ -35,6 +35,10 @@ slam:
   lidar_max_range: 20.0
   scan_resolution: 0.25
   map_resolution: 0.2
+  voxel_map_enabled: true
+  voxel_map_root_size_m: 1.0
+  voxel_map_max_layer: 3
+  voxel_map_max_points_per_cell: 100
   scale_aware_sampling_enabled: false
   hybrid_enabled: false
   correspondence_pruning_enabled: false

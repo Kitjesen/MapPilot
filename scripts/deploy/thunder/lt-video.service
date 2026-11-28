@@ -12,11 +12,13 @@ Environment=LINGTU_VIDEO_BIN=/opt/lingtu/current/bin/lingtu_camera_webrtc
 Environment=LINGTU_VIDEO_RUNTIME_ENV=/opt/lingtu/current/lib/lingtu/video/env.sh
 Environment=LINGTU_VIDEO_GST_REGISTRY=/run/lingtu/video-gst-registry.bin
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/video.env
-EnvironmentFile=/run/lingtu/session.env
-ExecStartPre=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh video
+EnvironmentFile=-/run/lingtu/session.env
 ExecStartPre=/bin/rm -f -- ${LINGTU_VIDEO_STATUS_FILE}
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_video.sh
+Restart=on-failure
+RestartSec=2
 KillSignal=SIGINT
 TimeoutStopSec=20
 

@@ -18,15 +18,12 @@ def _entry_names(bp) -> list[str]:
     return [entry.name for entry in bp._entries]
 
 
-def test_driver_stack_keeps_runtime_compat_resolution_in_adapter():
+def test_driver_stack_keeps_removed_driver_adapters_absent():
     driver_stack_source = Path("src/lingtu/assembly/host/stacks/driver.py").read_text(encoding="utf-8")
-    driver_runtime_source = Path("src/runtime/adapters/driver_runtime.py").read_text(encoding="utf-8")
-
     removed_driver_adapter = "drivers" + ".adapters"
 
-    assert "import_module" not in driver_stack_source
+    assert not Path("src/runtime/adapters/driver_runtime.py").exists()
     assert removed_driver_adapter not in driver_stack_source
-    assert removed_driver_adapter not in driver_runtime_source
 
 
 @pytest.mark.parametrize(
@@ -90,7 +87,7 @@ def test_driver_runtime_rejects_retired_python_hardware_keys(
     category: str,
     key: str,
 ) -> None:
-    from runtime.adapters.driver_runtime import ensure_driver_runtime_registered
+    from lingtu.assembly.host.stacks.driver import ensure_driver_runtime_registered
 
     saved = snapshot()
     try:
@@ -193,7 +190,7 @@ def test_lidar_stack_rejects_unknown_backend_without_mid360_fallback():
         restore(saved)
 
 
-@pytest.mark.parametrize("backend", ["dds", "replay"])
+@pytest.mark.parametrize("backend", ["dds"])
 def test_lidar_stack_rejects_declared_unimplemented_backends(backend):
     from lingtu.assembly.host.stacks.lidar import lidar
 

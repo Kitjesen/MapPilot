@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import math
 import os
+import sys
 import threading
 import time
+from functools import lru_cache
 from typing import Any, Callable
 
 from gateway.services.cloud_scene_cache import CloudSceneCache
@@ -23,13 +26,119 @@ from runtime.msgs.map import MapObservationFrame
 from runtime.msgs.numpy_compat import np
 from runtime.msgs.sensor import PointCloud2
 from runtime.tf.frames import normalize_frame_id, runtime_topic_allowed_frame_ids, topic_default_frame_id
-from runtime.utils.binary_codec import encode_pointcloud
+from runtime.utils.binary_codec import encode_pointcloud, load_pointcloud_codec_cdll
 
 _MAX_BROWSER_CLOUD_POINTS = 1_000_000
 _MAX_BROWSER_ELEVATION_CELLS = 131_072
 _MAX_BROWSER_OCCUPANCY_CELLS = 131_072
 _MAX_BROWSER_GROUND_DIAGNOSTIC_CELLS = 131_072
 _ELEVATION_MIN_INTERVAL_S = 1.0
+
+
+class _LtMinZDownsampleStats(ctypes.Structure):
+    _fields_ = [
+        ("out_rows", ctypes.c_uint32),
+        ("out_cols", ctypes.c_uint32),
+        ("valid_count", ctypes.c_uint32),
+        ("has_valid", ctypes.c_uint32),
+        ("min_z", ctypes.c_float),
+        ("max_z", ctypes.c_float),
+    ]
+
+
+class _LtOccupancyGridSummary(ctypes.Structure):
+    _fields_ = [
+        ("out_rows", ctypes.c_uint32),
+        ("out_cols", ctypes.c_uint32),
+        ("factor", ctypes.c_uint32),
+        ("unknown_count", ctypes.c_uint32),
+        ("free_count", ctypes.c_uint32),
+        ("occupied_count", ctypes.c_uint32),
+    ]
+
+
+class _NativeViewerOpsLib:
+    """ctypes binding for viewer raster and semantic ops in `lingtu_pointcloud_codec`."""
+
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        self._lib = lib
+
+        self.grid_downsample_factor = lib.lt_grid_downsample_factor
+        self.grid_downsample_factor.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        self.grid_downsample_factor.restype = ctypes.c_uint32
+
+        self.downsample_min_z_f32 = lib.lt_downsample_min_observed_z_f32
+        self.downsample_min_z_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(_LtMinZDownsampleStats),
+        ]
+        self.downsample_min_z_f32.restype = ctypes.c_int
+
+        occ_argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(_LtOccupancyGridSummary),
+        ]
+        self.occupancy_f32 = lib.lt_occupancy_grid_downsample_f32
+        self.occupancy_f32.argtypes = occ_argtypes
+        self.occupancy_f32.restype = ctypes.c_int
+
+        self.occupancy_i8 = lib.lt_occupancy_grid_downsample_i8
+        self.occupancy_i8.argtypes = occ_argtypes
+        self.occupancy_i8.restype = ctypes.c_int
+
+        self.occupancy_f64 = lib.lt_occupancy_grid_downsample_f64
+        self.occupancy_f64.argtypes = occ_argtypes
+        self.occupancy_f64.restype = ctypes.c_int
+
+        self.semantic_colors_i32 = lib.lt_semantic_colors_rgb_i32
+        self.semantic_colors_i32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        self.semantic_colors_i32.restype = ctypes.c_int
+
+
+def _native_codec_disabled() -> bool:
+    return (
+        os.environ.get("LINGTU_POINTCLOUD_CODEC_DISABLE") in ("1", "true", "TRUE")
+        or os.environ.get("LINGTU_DISABLE_NATIVE_CODEC") in ("1", "true", "TRUE")
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_native_viewer_ops_lib() -> _NativeViewerOpsLib | None:
+    lib = load_pointcloud_codec_cdll()
+    if lib is None or getattr(lib, "lt_downsample_min_observed_z_f32", None) is None:
+        return None
+    try:
+        return _NativeViewerOpsLib(lib)
+    except AttributeError:
+        return None
+
+
+def _native_viewer_ops_lib() -> _NativeViewerOpsLib | None:
+    if _native_codec_disabled():
+        return None
+    return _load_native_viewer_ops_lib()
 
 
 def _as_layer_dict(layer: Any) -> dict[str, Any] | None:
@@ -134,17 +243,12 @@ def _fallback_label_color(label: int) -> tuple[int, int, int]:
     return int(r * 255), int(g * 255), int(b * 255)
 
 
-_FALLBACK_COLOR_LUT: np.ndarray | None = None
-
-
+@lru_cache(maxsize=1)
 def _fallback_color_lut() -> np.ndarray:
-    global _FALLBACK_COLOR_LUT
-    if _FALLBACK_COLOR_LUT is None:
-        _FALLBACK_COLOR_LUT = np.array(
-            [_fallback_label_color(i) for i in range(360)],
-            dtype=np.uint8,
-        )
-    return _FALLBACK_COLOR_LUT
+    return np.array(
+        [_fallback_label_color(i) for i in range(360)],
+        dtype=np.uint8,
+    )
 
 
 def _parse_label_array(raw_labels: Any, point_count: int) -> np.ndarray | None:
@@ -267,6 +371,49 @@ def _semantic_colors(info: dict[str, Any] | None) -> np.ndarray | None:
         return np.empty((0, 3), dtype=np.uint8)
 
     palette = info.get("palette") if isinstance(info.get("palette"), dict) else {}
+    native = _native_viewer_ops_lib()
+    if native is not None and labels_arr.ndim == 1:
+        labels_c = np.ascontiguousarray(labels_arr, dtype=np.int32)
+        pal_labels_list: list[int] = []
+        pal_rgb_list: list[tuple[int, int, int]] = []
+        if palette:
+            seen_labels: set[int] = set()
+            for raw_key in palette:
+                try:
+                    label = int(raw_key)
+                except (TypeError, ValueError):
+                    continue
+                if label < -0x80000000 or label > 0x7FFFFFFF or label in seen_labels:
+                    continue
+                seen_labels.add(label)
+                entry = palette.get(label) or palette.get(str(label))
+                color = _parse_color(entry.get("color")) if isinstance(entry, dict) else None
+                if color is not None:
+                    pal_labels_list.append(label)
+                    pal_rgb_list.append(color)
+        if pal_labels_list:
+            pal_labels = np.asarray(pal_labels_list, dtype=np.int32)
+            pal_rgb = np.asarray(pal_rgb_list, dtype=np.uint8)
+            pal_labels_ptr = pal_labels.ctypes.data
+            pal_rgb_ptr = pal_rgb.ctypes.data
+            pal_count = len(pal_labels_list)
+        else:
+            pal_labels_ptr = 0
+            pal_rgb_ptr = 0
+            pal_count = 0
+        out = np.empty((len(labels_c), 3), dtype=np.uint8)
+        rc = native.semantic_colors_i32(
+            ctypes.c_void_p(labels_c.ctypes.data),
+            ctypes.c_uint32(len(labels_c)),
+            ctypes.c_void_p(pal_labels_ptr),
+            ctypes.c_void_p(pal_rgb_ptr),
+            ctypes.c_uint32(pal_count),
+            ctypes.c_void_p(out.ctypes.data),
+            ctypes.c_uint32(len(labels_c)),
+        )
+        if rc == 0:
+            return out
+
     min_label = int(labels_arr.min())
     max_label = int(labels_arr.max())
     if min_label < 0 or max_label > 0xFFFF:
@@ -280,7 +427,7 @@ def _semantic_colors(info: dict[str, Any] | None) -> np.ndarray | None:
     lut_size = max_label + 1
     lut = _fallback_color_lut()[np.arange(lut_size, dtype=np.int32) % 360].copy()
     if palette:
-        seen_labels: set[int] = set()
+        seen_labels = set()
         for raw_key in palette:
             label = _finite_label(raw_key)
             if label is None or label >= lut_size or label in seen_labels:
@@ -418,8 +565,35 @@ def _grid_downsample_factor(rows: int, cols: int, max_cells: int) -> int:
     return low
 
 
-def _downsample_min_observed_z(source: np.ndarray, factor: int) -> np.ndarray:
-    """Coarsen a min-Z raster without changing its minimum-observation meaning."""
+def _downsample_min_observed_z_stats(
+    source: np.ndarray,
+    factor: int,
+) -> tuple[np.ndarray, int, float | None, float | None]:
+    """Coarsen a min-Z raster and return `(sampled, valid_count, min_z, max_z)`."""
+    native = _native_viewer_ops_lib()
+    if native is not None and sys.byteorder == "little" and factor >= 1:
+        src_f32 = np.ascontiguousarray(source, dtype="<f4")
+        if src_f32.ndim == 2 and src_f32.shape[0] > 0 and src_f32.shape[1] > 0:
+            rows, cols = int(src_f32.shape[0]), int(src_f32.shape[1])
+            out_rows = (rows + factor - 1) // factor
+            out_cols = (cols + factor - 1) // factor
+            out = np.empty((out_rows, out_cols), dtype="<f4")
+            stats = _LtMinZDownsampleStats()
+            rc = native.downsample_min_z_f32(
+                ctypes.c_void_p(src_f32.ctypes.data),
+                ctypes.c_uint32(rows),
+                ctypes.c_uint32(cols),
+                ctypes.c_uint32(factor),
+                ctypes.c_void_p(out.ctypes.data),
+                ctypes.c_size_t(out_rows * out_cols),
+                ctypes.byref(stats),
+            )
+            if rc == 0:
+                valid_count = int(stats.valid_count)
+                min_z = float(stats.min_z) if stats.has_valid else None
+                max_z = float(stats.max_z) if stats.has_valid else None
+                return out, valid_count, min_z, max_z
+
     values = np.array(source, dtype="<f4", order="C", copy=True)
     values[~np.isfinite(values)] = np.float32(np.inf)
     if factor > 1:
@@ -427,8 +601,109 @@ def _downsample_min_observed_z(source: np.ndarray, factor: int) -> np.ndarray:
         col_starts = np.arange(0, values.shape[1], factor)
         values = np.minimum.reduceat(values, row_starts, axis=0)
         values = np.minimum.reduceat(values, col_starts, axis=1)
-    values[~np.isfinite(values)] = np.float32(np.nan)
-    return np.ascontiguousarray(values, dtype="<f4")
+    finite = np.isfinite(values)
+    values[~finite] = np.float32(np.nan)
+    sampled = np.ascontiguousarray(values, dtype="<f4")
+    finite_values = sampled[finite]
+    valid_count = int(finite_values.size)
+    min_z = float(finite_values.min()) if valid_count else None
+    max_z = float(finite_values.max()) if valid_count else None
+    return sampled, valid_count, min_z, max_z
+
+
+def _downsample_min_observed_z(source: np.ndarray, factor: int) -> np.ndarray:
+    """Coarsen a min-Z raster without changing its minimum-observation meaning."""
+    sampled, _, _, _ = _downsample_min_observed_z_stats(source, factor)
+    return sampled
+
+
+def _downsample_occupancy_cells(
+    source: np.ndarray,
+    rows: int,
+    cols: int,
+    max_cells: int,
+) -> tuple[np.ndarray, int, int, int, int] | None:
+    """Validate occupancy values in `{-1, 0, 100}`, coarsen, and return cell counts."""
+    native = _native_viewer_ops_lib()
+    if native is not None and sys.byteorder == "little":
+        arr: np.ndarray | None = None
+        native_fn = None
+        if source.dtype == np.int8:
+            arr = np.ascontiguousarray(source, dtype=np.int8)
+            native_fn = native.occupancy_i8
+        elif source.dtype == np.float32:
+            arr = np.ascontiguousarray(source, dtype=np.float32)
+            native_fn = native.occupancy_f32
+        elif source.dtype in (
+            np.float64,
+            np.int16,
+            np.int32,
+            np.int64,
+            np.uint8,
+            np.uint16,
+            np.uint32,
+            np.uint64,
+        ):
+            arr = np.ascontiguousarray(source, dtype=np.float64)
+            native_fn = native.occupancy_f64
+
+        if arr is not None and native_fn is not None:
+            factor = int(
+                native.grid_downsample_factor(
+                    ctypes.c_uint32(rows),
+                    ctypes.c_uint32(cols),
+                    ctypes.c_uint32(max_cells),
+                )
+            )
+            out_rows = (rows + factor - 1) // factor
+            out_cols = (cols + factor - 1) // factor
+            sampled = np.empty((out_rows, out_cols), dtype=np.int8)
+            summary = _LtOccupancyGridSummary()
+            rc = native_fn(
+                ctypes.c_void_p(arr.ctypes.data),
+                ctypes.c_uint32(rows),
+                ctypes.c_uint32(cols),
+                ctypes.c_uint32(max_cells),
+                ctypes.c_void_p(sampled.ctypes.data),
+                ctypes.c_size_t(out_rows * out_cols),
+                ctypes.byref(summary),
+            )
+            if rc == 0:
+                return (
+                    sampled,
+                    int(summary.factor),
+                    int(summary.unknown_count),
+                    int(summary.free_count),
+                    int(summary.occupied_count),
+                )
+            if rc == -5:
+                return None
+
+    if not np.all((source == -1) | (source == 0) | (source == 100)):
+        return None
+    factor = _grid_downsample_factor(rows, cols, max_cells)
+    occupied = source == 100
+    free = source == 0
+    if factor > 1:
+        row_starts = np.arange(0, rows, factor)
+        col_starts = np.arange(0, cols, factor)
+        occupied = np.logical_or.reduceat(occupied, row_starts, axis=0)
+        occupied = np.logical_or.reduceat(occupied, col_starts, axis=1)
+        free = np.logical_and.reduceat(free, row_starts, axis=0)
+        free = np.logical_and.reduceat(free, col_starts, axis=1)
+        # A partial edge block extends beyond the observed source window.
+        if rows % factor:
+            free[-1, :] = False
+        if cols % factor:
+            free[:, -1] = False
+    sampled = np.where(occupied, 100, np.where(free, 0, -1)).astype(np.int8)
+    return (
+        sampled,
+        factor,
+        int(np.count_nonzero(sampled == -1)),
+        int(np.count_nonzero(sampled == 0)),
+        int(np.count_nonzero(sampled == 100)),
+    )
 
 
 def _raster_source_shape(layer: dict[str, Any]) -> tuple[int, int] | None:
@@ -466,25 +741,11 @@ def _occupancy_grid_contract(layer: dict[str, Any], frame: dict[str, Any]) -> di
         return None
     try:
         source = np.asarray(layer["grid"])
-        if not np.all((source == -1) | (source == 0) | (source == 100)):
-            return None
         rows, cols = shape
-        factor = _grid_downsample_factor(rows, cols, _MAX_BROWSER_OCCUPANCY_CELLS)
-        occupied = source == 100
-        free = source == 0
-        if factor > 1:
-            row_starts = np.arange(0, rows, factor)
-            col_starts = np.arange(0, cols, factor)
-            occupied = np.logical_or.reduceat(occupied, row_starts, axis=0)
-            occupied = np.logical_or.reduceat(occupied, col_starts, axis=1)
-            free = np.logical_and.reduceat(free, row_starts, axis=0)
-            free = np.logical_and.reduceat(free, col_starts, axis=1)
-            # A partial edge block extends beyond the observed source window.
-            if rows % factor:
-                free[-1, :] = False
-            if cols % factor:
-                free[:, -1] = False
-        sampled = np.where(occupied, 100, np.where(free, 0, -1)).astype(np.int8)
+        downsampled = _downsample_occupancy_cells(source, rows, cols, _MAX_BROWSER_OCCUPANCY_CELLS)
+        if downsampled is None:
+            return None
+        sampled, factor, unknown_count, free_count, occupied_count = downsampled
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -540,9 +801,9 @@ def _occupancy_grid_contract(layer: dict[str, Any], frame: dict[str, Any]) -> di
         "downsample_factor": factor,
         "source_rows": rows,
         "source_cols": cols,
-        "unknown_count": int(np.count_nonzero(sampled == -1)),
-        "free_count": int(np.count_nonzero(sampled == 0)),
-        "occupied_count": int(np.count_nonzero(sampled == 100)),
+        "unknown_count": unknown_count,
+        "free_count": free_count,
+        "occupied_count": occupied_count,
         "payload": "inline",
         "retain_previous": False,
     }
@@ -640,18 +901,14 @@ def _elevation_grid_contract(
             source_cols,
             _MAX_BROWSER_ELEVATION_CELLS,
         )
-        sampled = _downsample_min_observed_z(source, factor)
+        sampled, valid_count, min_z, max_z = _downsample_min_observed_z_stats(source, factor)
     except (TypeError, ValueError, OverflowError):
         return None
 
-    finite = np.isfinite(sampled)
-    sampled[~finite] = np.float32(np.nan)
     grid_b64 = base64.b64encode(sampled.tobytes(order="C")).decode("ascii")
     metadata = layer.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
     source_resolution = _finite_float(layer.get("resolution", metadata.get("resolution", 0.0)))
-    finite_values = sampled[finite]
-    valid_count = int(finite_values.size)
     item = dict(event_layer)
     item.update(contract_metadata)
     item.update(
@@ -661,8 +918,8 @@ def _elevation_grid_contract(
             "cols": int(sampled.shape[1]),
             "resolution": source_resolution * factor,
             "valid_count": valid_count,
-            "min_z": float(finite_values.min()) if valid_count else None,
-            "max_z": float(finite_values.max()) if valid_count else None,
+            "min_z": min_z,
+            "max_z": max_z,
             "downsample_factor": factor,
             "source_rows": source_rows,
             "source_cols": source_cols,

@@ -8,9 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from runtime.msgs.numpy_compat import np
-
 from gateway.services.native_status import read_json_snapshot
+from runtime.msgs.numpy_compat import np
 from runtime.msgs.sensor import PointCloud2
 from runtime.utils.binary_codec import encode_pointcloud
 

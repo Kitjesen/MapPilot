@@ -15,7 +15,7 @@ for path in (SRC, ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from runtime.algorithm_gates import DIMOS_BENCHMARK_REQUIRED_GATES  # noqa: E402
+from sim.diagnostics.algorithm_gates import DIMOS_BENCHMARK_REQUIRED_GATES  # noqa: E402
 from sim.diagnostics import summary as sim_diagnostics  # noqa: E402
 from sim.diagnostics.dataflow_report import build_runtime_dataflow_from_summary  # noqa: E402
 from sim.diagnostics.gap_report import build_dimos_gap_report  # noqa: E402

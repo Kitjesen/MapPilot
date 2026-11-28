@@ -1,0 +1,13 @@
+schema_version: lingtu.runtime_graph.mode.v1
+name: nav
+summary: Saved-map localization and autonomous navigation with avoidance teleop takeover, tracking, and inspection skills.
+session_mode: navigating
+slam_mode: localization
+control_mode: autonomy
+teleop_local_planner: true
+requires_map: true
+map_save_allowed: false
+skills:
+  - goal_navigation
+  - inspection
+  - visual_tracking

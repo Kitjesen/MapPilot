@@ -19,6 +19,7 @@ box off its prediction and fragments track IDs.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -45,6 +46,69 @@ def _iou_matrix(track_boxes: np.ndarray, detection_boxes: np.ndarray) -> np.ndar
         union,
         out=np.zeros_like(intersection, dtype=np.float32),
         where=union > 1e-6,
+    )
+
+
+def _associate_boxes(
+    track_boxes: np.ndarray,
+    track_classes: np.ndarray,
+    detection_boxes: np.ndarray,
+    detection_classes: np.ndarray,
+    max_cost: float,
+) -> tuple[list[tuple[int, int]], list[int], list[int]]:
+    """Compute class-gated IoU cost and minimum-cost partial assignment."""
+    if (
+        track_boxes.ndim != 2
+        or detection_boxes.ndim != 2
+        or track_boxes.shape[1] < 4
+        or detection_boxes.shape[1] < 4
+        or track_classes.ndim != 1
+        or detection_classes.ndim != 1
+    ):
+        return [], list(range(len(track_boxes))), list(range(len(detection_boxes)))
+
+    track_count = min(len(track_boxes), len(track_classes))
+    detection_count = min(len(detection_boxes), len(detection_classes))
+    if track_count == 0 or detection_count == 0:
+        return [], list(range(track_count)), list(range(detection_count))
+    if not math.isfinite(max_cost):
+        raise ValueError("max_cost must be finite")
+
+    t_boxes = np.asarray(track_boxes[:track_count, :4], dtype=np.float32)
+    d_boxes = np.asarray(detection_boxes[:detection_count, :4], dtype=np.float32)
+    if not (np.isfinite(t_boxes).all() and np.isfinite(d_boxes).all()):
+        raise ValueError("boxes must contain finite coordinates")
+
+    cost = 1.0 - _iou_matrix(t_boxes, d_boxes)
+    t_cls = np.asarray(track_classes[:track_count], dtype=np.int32)
+    d_cls = np.asarray(detection_classes[:detection_count], dtype=np.int32)
+    cost[t_cls[:, None] != d_cls[None, :]] = 1e6
+
+    assignment_cost = np.full(
+        (track_count + detection_count, track_count + detection_count),
+        max_cost / 2.0,
+        dtype=np.float64,
+    )
+    assignment_cost[:track_count, :detection_count] = cost
+    assignment_cost[track_count:, detection_count:] = 0.0
+    row_indices, column_indices = linear_sum_assignment(assignment_cost)
+
+    matches: list[tuple[int, int]] = []
+    matched_tracks: set[int] = set()
+    matched_detections: set[int] = set()
+    for row, column in zip(row_indices.tolist(), column_indices.tolist()):
+        if row >= track_count or column >= detection_count:
+            continue
+        if float(cost[row, column]) > max_cost:
+            continue
+        matches.append((row, column))
+        matched_tracks.add(row)
+        matched_detections.add(column)
+
+    return (
+        matches,
+        [i for i in range(track_count) if i not in matched_tracks],
+        [j for j in range(detection_count) if j not in matched_detections],
     )
 
 
@@ -268,44 +332,24 @@ class NativeByteTracker:
             [self.tracked_stracks[index].bbox for index in track_indices],
             dtype=np.float32,
         )
-        detection_boxes = boxes[detection_indices]
-        cost = 1.0 - _iou_matrix(track_boxes, detection_boxes)
-
         track_classes = np.asarray(
             [self.tracked_stracks[index].class_id for index in track_indices],
             dtype=np.int32,
         )
-        detection_classes = classes[detection_indices]
-        cost[track_classes[:, None] != detection_classes[None, :]] = 1e6
+        detection_boxes = np.ascontiguousarray(boxes[detection_indices], dtype=np.float32)
+        detection_classes = np.ascontiguousarray(classes[detection_indices], dtype=np.int32)
 
-        # ByteTrack's cost-limited assignment allows either side to stay unmatched.
-        track_count, detection_count = cost.shape
-        assignment_cost = np.full(
-            (track_count + detection_count, track_count + detection_count),
-            max_cost / 2.0,
-            dtype=np.float64,
+        local_matches, local_unmatched_tracks, local_unmatched_dets = _associate_boxes(
+            track_boxes,
+            track_classes,
+            detection_boxes,
+            detection_classes,
+            float(max_cost),
         )
-        assignment_cost[:track_count, :detection_count] = cost
-        assignment_cost[track_count:, detection_count:] = 0.0
-        row_indices, column_indices = linear_sum_assignment(assignment_cost)
-        matches: list[tuple[int, int]] = []
-        matched_tracks: set[int] = set()
-        matched_detections: set[int] = set()
-        for row, column in zip(row_indices.tolist(), column_indices.tolist()):
-            if row >= track_count or column >= detection_count:
-                continue
-            if float(cost[row, column]) > max_cost:
-                continue
-            track_index = track_indices[row]
-            detection_index = detection_indices[column]
-            matches.append((track_index, detection_index))
-            matched_tracks.add(track_index)
-            matched_detections.add(detection_index)
-
         return (
-            matches,
-            [index for index in track_indices if index not in matched_tracks],
-            [index for index in detection_indices if index not in matched_detections],
+            [(track_indices[r], detection_indices[c]) for r, c in local_matches],
+            [track_indices[r] for r in local_unmatched_tracks],
+            [detection_indices[c] for c in local_unmatched_dets],
         )
 
     def _apply_matches(
@@ -327,3 +371,9 @@ class NativeByteTracker:
         self._next_track_id = 1
         self._last_timestamp = None
         self._camera_motion.reset()
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_associate_boxes = _associate_boxes
+_associate_boxes = load_vision_fn("associate_boxes", _py_associate_boxes)

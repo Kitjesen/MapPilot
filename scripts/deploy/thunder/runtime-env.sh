@@ -27,58 +27,9 @@ fi
 : "${LINGTU_LIVOX_NET_IFACE:=}"
 : "${LINGTU_LIVOX_HOST_IP:=}"
 : "${LINGTU_LIVOX_LIDAR_IP:=}"
-
-prepend_cyclonedds_libs() {
-    local prefix="${LINGTU_CYCLONEDDS_PREFIX:-}"
-    local multiarch="${LINGTU_CYCLONEDDS_MULTIARCH:-${DEB_HOST_MULTIARCH:-}}"
-    local machine
-    local paths=()
-    local joined=""
-    local path
-
-    if [ -z "${prefix}" ] || [ ! -d "${prefix}/lib" ]; then
-        return 0
-    fi
-
-    if [ -z "${multiarch}" ] && command -v dpkg-architecture >/dev/null 2>&1; then
-        multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
-    fi
-
-    if [ -z "${multiarch}" ] && command -v gcc >/dev/null 2>&1; then
-        multiarch="$(gcc -print-multiarch 2>/dev/null || true)"
-    fi
-
-    if [ -z "${multiarch}" ]; then
-        machine="$(uname -m 2>/dev/null || true)"
-        case "${machine}" in
-            aarch64|arm64)
-                multiarch="aarch64-linux-gnu"
-                ;;
-            x86_64|amd64)
-                multiarch="x86_64-linux-gnu"
-                ;;
-            armv7l|armhf)
-                multiarch="arm-linux-gnueabihf"
-                ;;
-        esac
-    fi
-
-    if [ -n "${multiarch}" ]; then
-        if [ -d "${prefix}/lib/${multiarch}" ]; then
-            paths+=("${prefix}/lib/${multiarch}")
-        fi
-    fi
-
-    paths+=("${prefix}/lib")
-    for path in "${paths[@]}"; do
-        if [ -z "${joined}" ]; then
-            joined="${path}"
-        else
-            joined="${joined}:${path}"
-        fi
-    done
-    export LD_LIBRARY_PATH="${joined}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-}
+: "${OMP_NUM_THREADS:=1}"
+: "${OPENBLAS_NUM_THREADS:=1}"
+: "${MKL_NUM_THREADS:=1}"
 
 if [ -d "${LINGTU_REPO}/src" ]; then
     export PYTHONPATH="${LINGTU_REPO}/src${PYTHONPATH:+:${PYTHONPATH}}"
@@ -112,3 +63,6 @@ export LINGTU_LIVOX_NET_IFACE
 export LINGTU_LIVOX_HOST_IP
 export LINGTU_LIVOX_LIDAR_IP
 export LINGTU_LIVOX_BIND_LIDAR_IP
+export OMP_NUM_THREADS
+export OPENBLAS_NUM_THREADS
+export MKL_NUM_THREADS

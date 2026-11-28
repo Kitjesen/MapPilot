@@ -333,33 +333,52 @@ def test_system_commands_reach_actual_http_routes(monkeypatch, method, action, a
     assert result.raw["execution_confirmed"] is False
 
 
-def test_product_switch_retains_durable_receipt(monkeypatch):
-    from gateway.routes import product_control
+def test_mode_switch_reaches_direct_mode_routes(monkeypatch):
+    from gateway.routes import mode as mode_routes
+    from lingtu.mode_controller import ModeState
 
-    calls = []
-    operation = {"request_id": "switch_1", "state": "running", "result": None}
-    def forward(path, body=None):
-        calls.append((path, body))
-        if body and body.get("expected_product_session_id") == "old":
-            return JSONResponse({"message": "session changed"}, status_code=409)
-        return JSONResponse(operation if path != "/status" else {"available": True, "current": None})
+    calls: list[tuple[str, dict]] = []
 
-    monkeypatch.setattr(product_control, "_forward", forward)
+    class _FakeController:
+        def __init__(self) -> None:
+            self._state = ModeState(mode="teleop_avoid", env="sim", profile="standard")
+
+        def current_mode(self) -> ModeState:
+            return self._state
+
+        def switch_mode(self, target_mode: str, **kwargs):
+            calls.append(("switch", {"mode": target_mode, **kwargs}))
+            self._state = ModeState(
+                mode=target_mode,
+                env="sim",
+                profile="standard",
+                map_name=kwargs.get("map_name"),
+                teleop_avoid=(target_mode != "teleop"),
+            )
+            return self._state
+
+        def stop_to_standby(self, *, reason: str = "operator_stop") -> ModeState:
+            calls.append(("stop", {"reason": reason}))
+            self._state = ModeState(mode="teleop_avoid", env="sim", profile="standard")
+            return self._state
+
     app = FastAPI()
-    product_control.register_product_control_routes(app)
+    gw = SimpleNamespace(_mode_controller=_FakeController())
+    mode_routes.register_mode_routes(app, gw)
     with TestClient(app) as http:
         monkeypatch.setattr("urllib.request.urlopen", lambda request, **kwargs: _transport(http, request, **kwargs))
         system = LingTuClient().system
-        assert system.product_status()["available"]
-        assert system.stop_product("session_1", request_id="switch_1") == operation
-        assert calls[-1] == ("/stop", {"expected_product_session_id": "session_1", "request_id": "switch_1"})
-        pose = {"x": 1, "y": 2, "z": 0, "yaw": 0.2}
-        assert system.switch_product("nav", expected_product_session_id="session_1", map_name="hall", initial_pose=pose, request_id="switch_1") == operation
-        assert system.product_operation("switch_1") == operation
-        body = next(body for path, body in calls if path == "/switch")
-        assert body == {"product": "nav", "expected_product_session_id": "session_1", "map_name": "hall", "initial_pose": pose, "request_id": "switch_1"}
-        assert calls[-1] == ("/operations/switch_1", None)
-        assert system.switch_product("map", expected_product_session_id="old") == {"message": "session changed"}
+        assert system.mode_status()["available"] is True
+        assert system.mode_status()["mode"] == "teleop_avoid"
+        pose = {"x": 1.0, "y": 2.0, "z": 0.0, "yaw": 0.2}
+        switched = system.switch_mode("nav", map_name="hall", initial_pose=pose)
+        assert switched["ok"] is True
+        assert switched["mode"] == "nav"
+        assert switched["active_map"] == "hall"
+        stopped = system.stop_mode(reason="sdk_done")
+        assert stopped["mode"] == "teleop_avoid"
+        assert calls[0][0] == "switch" and calls[0][1]["map_name"] == "hall"
+        assert calls[1] == ("stop", {"reason": "sdk_done"})
 
 
 def test_recording_management_reaches_actual_routes(monkeypatch, tmp_path):

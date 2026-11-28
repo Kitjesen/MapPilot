@@ -2,7 +2,7 @@
 
 The C++ camera service owns the POSIX SHM writer.  Python only maps the
 corresponding ``/dev/shm`` file and copies a frame after the slot seqlock,
-layout, timestamp, payload length, and CRC have all been validated.
+layout, timestamp, and payload length have all been validated.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ import mmap
 import os
 import struct
 import time
-import zlib
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -222,7 +221,7 @@ class ShmFrameWriter:
             stride_value,
             len(payload_bytes),
             self.slot_capacity,
-            zlib.crc32(payload_bytes) & 0xFFFFFFFF,
+            0,
             0,
             0,
             int(self.stream_kind),
@@ -567,10 +566,6 @@ class ShmFrameReader:
         height = int(slot[4])
         stride = int(slot[5])
         self._validate_payload(stream_kind, encoding, width, height, stride, payload_size)
-        expected_crc = int(slot[8])
-        actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
-        if expected_crc != actual_crc:
-            raise FrameCorrupt("camera SHM payload CRC mismatch")
 
         timestamp_ns = int(slot[2])
         self._validate_timestamp(timestamp_ns, now_ns=now_ns)

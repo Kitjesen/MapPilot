@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the native WTRTK-980 serial -> CycloneDDS GNSS publisher.
+# Start the native WTRTK-980 serial -> Zenoh GNSS publisher.
 
 set -euo pipefail
 
@@ -18,11 +18,6 @@ source /opt/lingtu/config/thunder-runtime-env.sh
 : "${LINGTU_GNSS_ODOM_TOPIC:=rt/gnss/odom}"
 : "${LINGTU_GNSS_PUBLISH_ODOM:=0}"
 : "${LINGTU_DDS_DOMAIN_ID:=0}"
-: "${LINGTU_CYCLONEDDS_PREFIX:=}"
-
-if [ -n "${LINGTU_CYCLONEDDS_PREFIX}" ] && [ -d "${LINGTU_CYCLONEDDS_PREFIX}/lib" ]; then
-    export LD_LIBRARY_PATH="${LINGTU_CYCLONEDDS_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-fi
 
 if [ ! -x "${LINGTU_GNSS_DDS_BIN}" ]; then
     echo "ERROR: native GNSS DDS publisher is missing or not executable: ${LINGTU_GNSS_DDS_BIN}" >&2

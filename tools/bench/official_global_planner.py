@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import struct
 import subprocess
 import sys
 import urllib.request
@@ -165,74 +166,132 @@ def _materialize_dataset(
     )
 
 
-def _convert_map(
-    *,
-    converter: Path,
-    pcd: Path,
-    target: Path,
-    profile: dict[str, Any],
-    timeout_s: float,
-) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        str(converter),
-        "--input",
-        str(pcd),
-        "--output",
-        str(target),
-        "--resolution",
-        str(profile["resolution_m"]),
-        "--support-dilation-cells",
-        str(profile["support_dilation_cells"]),
-        "--free-layers-above",
-        str(profile["free_layers_above"]),
-        "--free-dilation-cells",
-        str(profile["free_dilation_cells"]),
-    ]
-    completed = _run(command, timeout_s=timeout_s)
-    target.with_suffix(".converter.stdout.txt").write_bytes(completed.stdout)
-    target.with_suffix(".converter.stderr.txt").write_bytes(completed.stderr)
-    if completed.returncode != 0 or not target.is_file():
-        raise RegressionError(f"PCD conversion failed for {pcd} with exit code {completed.returncode}")
+def _read_pcd_xyz(path: Path) -> list[tuple[float, float, float]]:
+    raw = path.read_bytes()
+    pos = 0
+    fields: list[str] = []
+    sizes: list[int] = []
+    types: list[str] = []
+    counts: list[int] = []
+    data_mode = ""
+    while pos < len(raw):
+        end = raw.find(b"\n", pos)
+        if end < 0:
+            end = len(raw)
+        line = raw[pos:end].decode("ascii", errors="replace").strip()
+        pos = end + 1
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        key = parts[0].upper()
+        if key == "FIELDS":
+            fields = parts[1:]
+        elif key == "SIZE":
+            sizes = [int(v) for v in parts[1:]]
+        elif key == "TYPE":
+            types = parts[1:]
+        elif key == "COUNT":
+            counts = [int(v) for v in parts[1:]]
+        elif key == "DATA":
+            data_mode = parts[1].lower()
+            break
+    if not counts:
+        counts = [1] * len(fields)
+    if data_mode == "ascii":
+        ix, iy, iz = fields.index("x"), fields.index("y"), fields.index("z")
+        points: list[tuple[float, float, float]] = []
+        for row in raw[pos:].decode("ascii", errors="replace").splitlines():
+            cols = row.split()
+            if len(cols) > max(ix, iy, iz):
+                x, y, z = float(cols[ix]), float(cols[iy]), float(cols[iz])
+                if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                    points.append((x, y, z))
+        return points
+    if data_mode != "binary":
+        raise RegressionError(f"unsupported PCD data mode {data_mode!r} in {path}")
+    offsets: dict[str, tuple[int, str]] = {}
+    stride = 0
+    for f, sz, ty, ct in zip(fields, sizes, types, counts):
+        fmt_ch = "f" if (ty == "F" and sz == 4) else ("d" if (ty == "F" and sz == 8) else "")
+        if f in ("x", "y", "z") and fmt_ch:
+            offsets[f] = (stride, fmt_ch)
+        stride += sz * ct
+    ox, fx = offsets["x"]
+    oy, fy = offsets["y"]
+    oz, fz = offsets["z"]
+    body = memoryview(raw)[pos:]
+    n = len(body) // stride
+    points = []
+    for i in range(n):
+        base = i * stride
+        x = struct.unpack_from("<" + fx, body, base + ox)[0]
+        y = struct.unpack_from("<" + fy, body, base + oy)[0]
+        z = struct.unpack_from("<" + fz, body, base + oz)[0]
+        if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+            points.append((float(x), float(y), float(z)))
+    return points
 
 
-def _edit_map(
+def _write_binary_pcd(path: Path, points: list[tuple[float, float, float]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        "# .PCD v0.7 - Point Cloud Data file format\n"
+        "VERSION 0.7\n"
+        "FIELDS x y z\n"
+        "SIZE 4 4 4\n"
+        "TYPE F F F\n"
+        "COUNT 1 1 1\n"
+        f"WIDTH {len(points)}\n"
+        "HEIGHT 1\n"
+        "VIEWPOINT 0 0 0 1 0 0 0\n"
+        f"POINTS {len(points)}\n"
+        "DATA binary\n"
+    ).encode("ascii")
+    buf = bytearray(header)
+    pack = struct.Struct("<3f").pack
+    for x, y, z in points:
+        buf.extend(pack(x, y, z))
+    path.write_bytes(bytes(buf))
+
+
+def _edit_pcd_map(
     *,
-    editor: Path,
     source: Path,
     case_dir: Path,
     edits: list[dict[str, Any]],
-    timeout_s: float,
 ) -> Path:
-    current = source
-    for index, edit in enumerate(edits):
-        target = case_dir / f"map-edit-{index + 1}.ot"
-        command = [
-            str(editor),
-            "--map",
-            str(current),
-            "--output",
-            str(target),
-            "--state",
-            edit["state"],
-            "--shape",
-            edit.get("shape", "box"),
-            "--x",
-            str(edit["x"]),
-            "--y",
-            str(edit["y"]),
-            "--z",
-            str(edit["z"]),
-            "--radius",
-            str(edit["radius_m"]),
-        ]
-        completed = _run(command, timeout_s=timeout_s)
-        (case_dir / f"map-edit-{index + 1}.stdout.txt").write_bytes(completed.stdout)
-        (case_dir / f"map-edit-{index + 1}.stderr.txt").write_bytes(completed.stderr)
-        if completed.returncode != 0 or not target.is_file():
-            raise RegressionError(f"map edit {index + 1} failed with exit code {completed.returncode}")
-        current = target
-    return current
+    if not edits:
+        return source
+    points = _read_pcd_xyz(source)
+    for edit in edits:
+        cx, cy, cz = float(edit["x"]), float(edit["y"]), float(edit["z"])
+        radius = float(edit["radius_m"])
+        state = str(edit["state"]).lower()
+        if state == "free":
+            points = [
+                p
+                for p in points
+                if not (
+                    abs(p[0] - cx) <= radius
+                    and abs(p[1] - cy) <= radius
+                    and abs(p[2] - cz) <= radius
+                )
+            ]
+        elif state == "occupied":
+            step = 0.15
+            steps = max(1, int(math.ceil((2.0 * radius) / step)))
+            for ix in range(steps + 1):
+                px = (cx - radius) + ix * (2.0 * radius / steps)
+                for iy in range(steps + 1):
+                    py = (cy - radius) + iy * (2.0 * radius / steps)
+                    for iz in range(steps + 1):
+                        pz = (cz - radius) + iz * (2.0 * radius / steps)
+                        points.append((px, py, pz))
+        else:
+            raise RegressionError(f"unsupported PCD edit state: {state!r}")
+    target = case_dir / "map-edited.pcd"
+    _write_binary_pcd(target, points)
+    return target
 
 
 def _write_xyz(path: Path, points: list[list[float]]) -> None:
@@ -306,8 +365,8 @@ def _lingtu_source_provenance() -> dict[str, Any]:
         raise RegressionError("could not read the LingTu source revision")
     tracked_surfaces = [
         "src/nav/cpp/planning/global/octoplanner",
-        "src/maps/include/lingtu/maps/build",
-        "src/maps/cpp/build",
+        "src/kernels/nav/mls_core",
+        "src/kernels/maps/map_core",
         "tools/bench/official_global_planner.py",
         "config/acceptance/official_global_planner.json",
     ]
@@ -333,14 +392,11 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     _json_dump(output_dir / "manifest.json", manifest)
 
-    converter = _require_binary(build_dir, "octoplanner3d_pcd_to_octomap")
     planner = _require_binary(build_dir, "octoplanner3d_headless")
-    editor = _require_binary(build_dir, "octoplanner3d_edit_octomap")
     verifier = _require_binary(build_dir, "octoplanner3d_verify_path")
     dataset = manifest["dataset"]
-    profiles = manifest["map_profiles"]
     options = manifest["planner_options"]
-    cached_maps: dict[tuple[str, str], Path] = {}
+    cached_pcds: dict[str, Path] = {}
     summaries: list[dict[str, Any]] = []
 
     _materialize_dataset(
@@ -357,10 +413,8 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
         case_dir = output_dir / case_id
         case_dir.mkdir(parents=True, exist_ok=True)
         relative_path = case["pcd"]
-        profile_name = case["map_profile"]
-        cache_key = (relative_path, profile_name)
-        if cache_key not in cached_maps:
-            pcd = _materialize_dataset(
+        if relative_path not in cached_pcds:
+            cached_pcds[relative_path] = _materialize_dataset(
                 dataset=dataset,
                 relative_path=relative_path,
                 data_dir=data_dir,
@@ -368,22 +422,10 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
                 download=args.download,
                 timeout_s=args.timeout,
             )
-            map_name = f"{Path(relative_path).stem}-{profile_name}.ot"
-            map_path = output_dir / "maps" / map_name
-            _convert_map(
-                converter=converter,
-                pcd=pcd,
-                target=map_path,
-                profile=profiles[profile_name],
-                timeout_s=args.timeout,
-            )
-            cached_maps[cache_key] = map_path
-        map_path = _edit_map(
-            editor=editor,
-            source=cached_maps[cache_key],
+        map_path = _edit_pcd_map(
+            source=cached_pcds[relative_path],
             case_dir=case_dir,
             edits=case.get("map_edits", []),
-            timeout_s=args.timeout,
         )
 
         case_options = {**options, **case.get("planner_options", {})}

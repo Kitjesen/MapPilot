@@ -86,6 +86,36 @@ def test_http_workspace_routes_and_main_worktree_protection(repository: Path):
         assert client.delete("/api/v1/agent/workspaces/main").status_code == 409
 
 
+def test_resolve_path_validates_membership_and_directory_presence(repository: Path):
+    import shutil
+
+    store = AgentWorkspaceStore(repository)
+    workspace = store.create("resolve check")
+    expected = Path(workspace["path"]).resolve()
+    assert store.resolve_path(workspace["workspace_id"]) == expected
+
+    for invalid in ("ws_missing", str(repository), str(expected)):
+        with pytest.raises(WorkspaceError) as missing:
+            store.resolve_path(invalid)
+        assert missing.value.reason == "workspace_not_found"
+
+    data = store._read()
+    data["workspaces"].append({"workspace_id": "main", "path": str(repository), "checkpoints": []})
+    data["workspaces"].append({"workspace_id": "outside", "path": str(repository.parent), "checkpoints": []})
+    store._write(data)
+    with pytest.raises(WorkspaceError) as main_err:
+        store.resolve_path("main")
+    assert main_err.value.reason == "workspace_path_outside_root"
+    with pytest.raises(WorkspaceError) as out_err:
+        store.resolve_path("outside")
+    assert out_err.value.reason == "workspace_path_outside_root"
+
+    shutil.rmtree(expected)
+    with pytest.raises(WorkspaceError) as gone_err:
+        store.resolve_path(workspace["workspace_id"])
+    assert gone_err.value.reason == "workspace_path_missing"
+
+
 def test_environment_routes_keep_remote_state_explicit(repository: Path):
     store = AgentWorkspaceStore(repository)
     app = FastAPI()

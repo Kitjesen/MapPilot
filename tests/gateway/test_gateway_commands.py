@@ -17,8 +17,12 @@ pytest.importorskip("fastapi")
 from gateway.services.sse import subscribe, unsubscribe
 
 
-def _endpoint(gateway, path: str):
-    return next(route.endpoint for route in gateway._app.routes if route.path == path)
+def _endpoint(gateway, path: str, method: str | None = None):
+    return next(
+        route.endpoint
+        for route in gateway._app.routes
+        if route.path == path and (method is None or method.upper() in (getattr(route, "methods", None) or ()))
+    )
 
 
 def _payload(response_or_payload):
@@ -1883,7 +1887,7 @@ def test_mode_estop_and_explicit_reset_use_native_boundary(monkeypatch):
     )
     gateway = GatewayModule()
     gateway.setup()
-    post_mode = _endpoint(gateway, "/api/v1/mode")
+    post_mode = _endpoint(gateway, "/api/v1/mode", method="POST")
     post_reset = _endpoint(gateway, "/api/v1/estop/reset")
 
     estop_result = asyncio.run(post_mode(ModeRequest(mode="estop", request_id="estop-1", client_id="web")))
@@ -1911,7 +1915,7 @@ def test_field_estop_mode_failure_does_not_claim_mode_change(monkeypatch):
     )
     gateway = GatewayModule()
     gateway.setup()
-    post_mode = _endpoint(gateway, "/api/v1/mode")
+    post_mode = _endpoint(gateway, "/api/v1/mode", method="POST")
 
     response = asyncio.run(post_mode(ModeRequest(mode="estop", request_id="estop-fail", client_id="web")))
     model = GatewayErrorResponse.model_validate(_payload(response))
@@ -1968,8 +1972,8 @@ def test_navigation_resume_releases_takeover_without_replaying_old_motion(
     monkeypatch,
 ):
     from gateway.gateway_module import GatewayModule
-    from gateway.services import resume as commands
     from gateway.schemas import ControlCommandResponse, StopRequest
+    from gateway.services import resume as commands
 
     calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(
@@ -2009,8 +2013,8 @@ def test_navigation_resume_in_teleop_avoid_requires_fresh_operator_command(
     monkeypatch,
 ):
     from gateway.gateway_module import GatewayModule
-    from gateway.services import resume as commands
     from gateway.schemas import StopRequest
+    from gateway.services import resume as commands
 
     monkeypatch.setattr(commands, "native_resume_control", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
@@ -2128,8 +2132,8 @@ def test_navigation_resume_missing_boundary_is_unavailable(monkeypatch):
 
 def test_active_control_lease_blocks_other_rest_resume_clients(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services import resume as commands
     from gateway.schemas import StopRequest
+    from gateway.services import resume as commands
 
     calls = []
     monkeypatch.setattr(

@@ -1,12 +1,11 @@
-// Restored from the public gateway descriptors. See README.md.
 syntax = "proto3";
-
 package doso.v1;
+
 import "common.proto";
 import "google/protobuf/struct.proto";
 
 message SaveMap {
-  .doso.v1.Command command = 1;
+  Command command = 1;
   optional string name = 2;
 }
 
@@ -23,9 +22,9 @@ message MapRecord {
 }
 
 message MapList {
-  repeated .doso.v1.MapRecord maps = 1;
+  repeated MapRecord maps = 1;
   string active = 2;
-  .google.protobuf.Struct details = 3;
+  google.protobuf.Struct details = 3;
 }
 
 message MapContentRequest {
@@ -40,51 +39,11 @@ message MapContentInfo {
 }
 
 message MapContent {
+  // The first message carries info, followed by PCD byte chunks.
   oneof value {
-    .doso.v1.MapContentInfo info = 1;
+    MapContentInfo info = 1;
     bytes chunk = 2;
   }
-}
-
-message MapOperation {
-  string operation_id = 1;
-  .doso.v1.MapState state = 2;
-  string reason = 3;
-  .google.protobuf.Struct details = 4;
-  string reason_code = 5;
-}
-
-message SwitchProduct {
-  .doso.v1.Command command = 1;
-  .doso.v1.Product product = 2;
-  string expected_product_session_id = 3;
-  optional string map_name = 4;
-  .doso.v1.Pose initial_pose = 5;
-}
-
-message ProductQuery {
-  string request_id = 1;
-}
-
-message ProductOperation {
-  string request_id = 1;
-  .doso.v1.ProductState state = 2;
-  bool active = 3;
-  string reason = 4;
-  .google.protobuf.Struct details = 5;
-  string reason_code = 6;
-}
-
-message MapGrid {
-  string frame_id = 1;
-  uint32 width = 2;
-  uint32 height = 3;
-  double resolution_m = 4;
-  .doso.v1.Pose origin = 5;
-  bytes cells = 6;
-  .doso.v1.SampleTime time = 7;
-  string map_id = 8;
-  optional uint64 content_epoch = 9;
 }
 
 enum MapState {
@@ -97,10 +56,30 @@ enum MapState {
   MAP_CANCELLED = 6;
 }
 
+message MapOperation {
+  string operation_id = 1;
+  MapState state = 2;
+  string reason = 3;
+  google.protobuf.Struct details = 4;
+  string reason_code = 5;
+}
+
 enum Product {
   PRODUCT_UNKNOWN = 0;
   PRODUCT_MAP = 1;
   PRODUCT_NAV = 2;
+}
+
+message SwitchProduct {
+  Command command = 1;
+  Product product = 2;
+  string expected_product_session_id = 3;
+  optional string map_name = 4;
+  Pose initial_pose = 5;
+}
+
+message ProductQuery {
+  string request_id = 1;
 }
 
 enum ProductState {
@@ -109,4 +88,27 @@ enum ProductState {
   PRODUCT_SUCCEEDED = 2;
   PRODUCT_FAILED = 3;
   PRODUCT_INTERRUPTED = 4;
+}
+
+message ProductOperation {
+  string request_id = 1;
+  ProductState state = 2;
+  bool active = 3;
+  string reason = 4;
+  google.protobuf.Struct details = 5;
+  string reason_code = 6;
+}
+
+// Cells are row-major from the origin, x changing fastest, then y.
+// Values 0–100 represent occupancy percent; 255 means unknown.
+message MapGrid {
+  string frame_id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  double resolution_m = 4;
+  Pose origin = 5;
+  bytes cells = 6;
+  SampleTime time = 7;
+  string map_id = 8;
+  optional uint64 content_epoch = 9;
 }

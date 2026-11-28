@@ -252,15 +252,20 @@ def resolve_product_host_runtime(
     env_config: EnvConfig | Mapping[str, Any] | None = None,
     overrides: Mapping[str, Any] | None = None,
     graph: RuntimeGraph | None = None,
+    product_spec_override: Mapping[str, Any] | None = None,
 ) -> ResolvedProductHostConfig:
     """Resolve one Product Host for exactly one public Env."""
 
     resolved_product_name = product_name(product)
     graph = graph or load_runtime_graph()
-    resolved_product_spec = resolve_product_variant_spec(
-        resolved_product_name,
-        graph.products[resolved_product_name],
-        product_variant=product_variant,
+    resolved_product_spec = (
+        dict(product_spec_override)
+        if product_spec_override is not None
+        else resolve_product_variant_spec(
+            resolved_product_name,
+            graph.products[resolved_product_name],
+            product_variant=product_variant,
+        )
     )
     if local_planner is not None:
         native_nav = resolved_product_spec.get("native_nav")
@@ -323,15 +328,16 @@ def resolve_product_host_runtime(
                 f"Robot {resolved_env.robot!r} has incomplete MID-360 network "
                 f"configuration for Product {resolved_product_name!r}"
             )
-    _require_supported_product(
-        resolved_product_name,
-        resolved_env,
-        product_variant=(
-            str(resolved_product_variant)
-            if resolved_product_variant is not None
-            else None
-        ),
-    )
+    if product_spec_override is None:
+        _require_supported_product(
+            resolved_product_name,
+            resolved_env,
+            product_variant=(
+                str(resolved_product_variant)
+                if resolved_product_variant is not None
+                else None
+            ),
+        )
     native_nav = resolved_product_spec.get("native_nav")
     if isinstance(native_nav, Mapping):
         selected_local_planner = local_planner_name(
@@ -370,7 +376,7 @@ def resolve_product_host_runtime(
         )
     config.update(host_config)
 
-    if slam_mode not in {"mapping", "localization", "none"}:
+    if slam_mode not in {"mapping", "localization", "odometry", "none"}:
         raise ValueError(
             f"Product {resolved_product_name!r} has unsupported slam_mode {slam_mode!r}"
         )
@@ -394,7 +400,8 @@ def resolve_product_host_runtime(
                 "collision_clearance_above_m": geometry.collision_clearance_above,
                 "octoplanner3d_support_height_m": geometry.support_height,
                 "octoplanner3d_support_height_tolerance_m": geometry.support_height_tolerance,
-                "octoplanner3d_max_slope": math.tan(math.radians(robot_config.safety.tilt_limit_deg)),
+                # Keep global stair/slope planning decoupled from driver tilt_limit_deg;
+                # global.yaml defaults max_slope to 0.0 (step-height gated) unless overridden.
                 "sensor_offset_x_m": lidar.offset_x,
                 "sensor_offset_y_m": lidar.offset_y,
                 "sensor_offset_z_m": lidar.offset_z,

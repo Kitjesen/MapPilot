@@ -70,34 +70,41 @@ def _target(
 CALIBRATION_NOTES = (
     "Offline calibration path, not a robot runtime blocker. The Rust kernel covers "
     "fixed-correspondence CT-ICP plus CT-GICP Mahalanobis residual/Jacobian/"
-    "Hessian math and a CT-GICP two-pose optimizer behind a C ABI. The dynamic "
-    "integrator calls the Rust optimizer ABI directly and can require Rust "
-    "success instead of silently falling back to GTSAM LM. Visual calibration "
-    "no longer uses GTSAM Pose3::Expmap, and the dynamic integrator header "
-    "stores Eigen poses instead of exposing GTSAM Pose3. Rust-owned "
-    "correspondence search and GTSAM build/package removal remain."
+    "Hessian math, Rust-owned correspondence search, and a CT-GICP two-pose "
+    "optimizer behind a C ABI. The dynamic integrator calls the Rust optimizer "
+    "ABI directly and can require Rust success instead of silently falling back "
+    "to GTSAM LM. Visual calibration no longer uses GTSAM Pose3::Expmap, the "
+    "dynamic integrator header stores Eigen poses instead of exposing GTSAM Pose3, "
+    "and the default build is GTSAM-free."
 )
 
 POINTCLOUD_CODEC_NOTES = (
-    "Gateway/browser live-cloud hot path. Python owns control flow, but the "
-    "PCLD float32->int16 wire packing can be served by this C ABI when the "
-    "shared library is built."
+    "Gateway/browser live-cloud and scene-cache hot path. Materialized as a "
+    "zero-dependency Rust cdylib (`lingtu_pointcloud_codec`) covering PCLD "
+    "v1/v2 float32<->int16 wire encode/decode plus stateful `LtCloudSceneCache` "
+    "63-bit voxel accumulation, hit promotion, and stale-grace eviction, with "
+    "Python/NumPy fallback when the native library is absent."
+)
+
+VISION_CORE_NOTES = (
+    "Safe (`#![forbid(unsafe_code)]`) Rust PyO3 (`abi3-py310`) extension "
+    "(`lingtu_vision_core`) consolidating 22 hot perception, tracking, BPU/TRT "
+    "post-processing, belief-propagation, scene-graph, structural-mesh, "
+    "3DGS splat packing, semantic cloud labeling, goal-selection, and frontier "
+    "compute kernels (`mask_to_pointcloud`, `person_depth_sample`, "
+    "`project_rgbd_frame`, `unpack_colored_cloud`, `build_structural_glb`, "
+    "`build_structural_glb_from_pcd`, `ply_to_splat`, `label_cloud_nearest`, "
+    "`associate_boxes`, `nms_by_class`, `decode_yoloe_detections`, "
+    "`decode_dfl_heads`, `decode_proto_masks`, `extract_frontier_clusters`, "
+    "`tsp_sort_order`, `score_frontiers_numeric`, `select_next_target_index`, "
+    "`propagate_beliefs_step`, `geometric_similarity`, `match_detections_3d`, "
+    "`dbscan_regions_3d`, `compute_spatial_relations_3d`), discovered via "
+    "`kernels.perception.vision_core.loader` with `LINGTU_VISION_CORE_DISABLE=1` "
+    "pure-Python fallback."
 )
 
 
 KERNEL_TARGETS: tuple[KernelTarget, ...] = (
-    _target(
-        "path_safety",
-        "L2 safety gate",
-        "Accept, reject, or trim paths against live cost and geometry",
-        ("src/maps/services/layers/traversability.py",),
-        "src/kernels/nav/path_safety",
-        "c_abi",
-        "rust_candidate",
-        "contract_first",
-        first_wave=True,
-        notes="Good Rust candidate after fixture coverage is frozen.",
-    ),
     _target(
         "camera_lidar_calibration_optimizer",
         "calibration tooling",
@@ -112,14 +119,44 @@ KERNEL_TARGETS: tuple[KernelTarget, ...] = (
     _target(
         "gateway_pointcloud_codec",
         "L6 interface",
-        "Encode live PointCloud2 frames into compact binary PCLD websocket frames",
-        ("src/runtime/utils/binary_codec.py", "src/gateway/gateway_module.py"),
+        "Encode/decode live PCLD v1/v2 websocket frames and accumulate/prune browser voxel scene cache",
+        (
+            "src/runtime/utils/binary_codec.py",
+            "src/gateway/services/cloud_scene_cache.py",
+            "src/gateway/gateway_module.py",
+        ),
         "src/kernels/gateway/pointcloud_codec",
         "c_abi",
-        "cpp_portable",
+        "rust_candidate",
         "first_wave",
         first_wave=True,
         notes=POINTCLOUD_CODEC_NOTES,
+    ),
+    _target(
+        "vision_core",
+        "L4 capability modules",
+        "Accelerate perception projection, RGB-D coloring, ByteTrack/3D Hungarian/DBSCAN/spatial-relations, BPU/TRT NMS+DFL+proto masks, belief propagation, goal selection, and frontier scoring/TSP",
+        (
+            "src/perception/tracking/projection.py",
+            "src/perception/reconstruction/color_projector.py",
+            "src/perception/reconstruction/semantic_labeler.py",
+            "src/perception/reconstruction/splat_io.py",
+            "src/perception/reconstruction/structural_mesh.py",
+            "src/perception/tracking/native_byte_tracker.py",
+            "src/perception/detection/bpu_detector.py",
+            "src/perception/detection/yolo_trt.py",
+            "src/perception/tracking/instance_tracker.py",
+            "src/perception/tracking/scene_graph_builder.py",
+            "src/memory/knowledge/belief/propagation.py",
+            "src/decision/frontiers/scorer.py",
+            "src/decision/goals/resolver.py",
+        ),
+        "src/kernels/perception/vision_core",
+        "c_abi",
+        "rust_candidate",
+        "first_wave",
+        first_wave=True,
+        notes=VISION_CORE_NOTES,
     ),
 )
 

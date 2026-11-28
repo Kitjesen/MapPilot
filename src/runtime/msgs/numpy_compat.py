@@ -8,6 +8,7 @@ on the local numerical runtime even when no arrays are used.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import subprocess
 import sys
 from functools import lru_cache
@@ -46,9 +47,13 @@ def numpy_import_is_safe() -> bool:
 
     if "numpy" in sys.modules:
         return True
+    # Only Windows needs crash isolation (CPython 3.13 wheel / broken DLLs).
+    # On POSIX/Linux, avoid spawning a child interpreter during module import.
+    if sys.platform != "win32":
+        return importlib.util.find_spec("numpy") is not None
     # NumPy's Windows CPython 3.13 wheel can pass a child-process probe and
     # still crash the parent while initializing its dtype registry.
-    if sys.platform == "win32" and sys.version_info >= (3, 13):
+    if sys.version_info >= (3, 13):
         return False
 
     try:

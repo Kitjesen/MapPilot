@@ -76,12 +76,15 @@ def _response(upstream: Any, endpoint: str) -> Response:
     )
 
 
-def register_video_routes(app: Any, gw: Any) -> None:
+def _load_httpx() -> Any | None:
     try:
         import httpx
     except ImportError:
-        httpx = None
+        return None
+    return httpx
 
+
+def register_video_routes(app: Any, gw: Any) -> None:
     go2rtc = gw._go2rtc_upstream.rstrip("/")
     native_endpoint = getattr(gw, "_webrtc_upstream", "")
     endpoint = native_endpoint or go2rtc + "/api/webrtc"
@@ -96,6 +99,7 @@ def register_video_routes(app: Any, gw: Any) -> None:
         response_model=Go2RTCStatusResponse,
     )
     async def go2rtc_status() -> dict[str, Any]:
+        httpx = _load_httpx()
         if httpx is None:
             return {"available": False, "reason": "httpx_missing"}
         try:
@@ -114,6 +118,7 @@ def register_video_routes(app: Any, gw: Any) -> None:
         response_model=WebRTCStatusResponse,
     )
     async def media_status() -> dict[str, Any]:
+        httpx = _load_httpx()
         if httpx is None:
             status = {"available": False, "reason": "httpx_missing"}
         elif not native_endpoint:
@@ -157,6 +162,7 @@ def register_video_routes(app: Any, gw: Any) -> None:
         },
     )
     async def offer(request: Request) -> Response:
+        httpx = _load_httpx()
         if httpx is None:
             return JSONResponse({"error": "httpx_missing"}, status_code=503)
         parameters = None if native_endpoint else {"src": request.query_params.get("src", "cam")}
@@ -180,6 +186,7 @@ def register_video_routes(app: Any, gw: Any) -> None:
 
     @app.delete("/api/v1/webrtc/sessions/{resource_path:path}", summary="Release a video receiver")
     async def delete_session(resource_path: str, request: Request) -> Response:
+        httpx = _load_httpx()
         if httpx is None:
             return JSONResponse({"error": "httpx_missing"}, status_code=503)
         try:

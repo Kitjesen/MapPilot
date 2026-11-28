@@ -13,6 +13,7 @@ Supported model families:
 """
 
 import logging
+import math
 import os
 
 import numpy as np
@@ -160,6 +161,341 @@ _SYNONYMS = {
     "television": "tv",
     "laptop computer": "laptop",
 }
+
+
+def _compute_iou_one_to_many(box: np.ndarray, boxes: np.ndarray) -> np.ndarray:
+    ix1 = np.maximum(box[0], boxes[:, 0])
+    iy1 = np.maximum(box[1], boxes[:, 1])
+    ix2 = np.minimum(box[2], boxes[:, 2])
+    iy2 = np.minimum(box[3], boxes[:, 3])
+    inter = np.maximum(ix2 - ix1, 0) * np.maximum(iy2 - iy1, 0)
+    a1 = (box[2] - box[0]) * (box[3] - box[1])
+    a2 = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    return inter / np.maximum(a1 + a2 - inter, 1e-6)
+
+
+def _nms_by_class(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    classes: np.ndarray,
+    iou_thr: float,
+) -> list[int]:
+    """Run greedy class-aware NMS on xyxy boxes and return kept indices."""
+    if (
+        boxes is None
+        or scores is None
+        or classes is None
+        or boxes.ndim != 2
+        or boxes.shape[1] < 4
+        or scores.ndim != 1
+        or classes.ndim != 1
+    ):
+        return []
+    n = min(len(boxes), len(scores), len(classes))
+    if n == 0:
+        return []
+    b_all = np.asarray(boxes[:n, :4], dtype=np.float32)
+    s_all = np.asarray(scores[:n], dtype=np.float32)
+    c_all = np.asarray(classes[:n], dtype=np.int64)
+    if not (np.isfinite(b_all).all() and np.isfinite(s_all).all()):
+        return []
+
+    keep: list[int] = []
+    for cid in np.unique(c_all):
+        idx = np.flatnonzero(c_all == cid)
+        if len(idx) == 0:
+            continue
+        b = b_all[idx]
+        s = s_all[idx]
+        order = np.argsort(-s, kind="mergesort")
+        picked: list[int] = []
+        while len(order) > 0:
+            i = int(order[0])
+            picked.append(int(idx[i]))
+            if len(order) == 1:
+                break
+            rest = order[1:]
+            ious = _compute_iou_one_to_many(b[i], b[rest])
+            order = rest[ious < iou_thr]
+        keep.extend(picked)
+    return keep
+
+
+def _decode_yoloe_detections(
+    det_out: np.ndarray,
+    allowed: set[int],
+    scale: float,
+    pad_x: int,
+    pad_y: int,
+    h0: int,
+    w0: int,
+    threshold: float,
+    min_box_size_px: int,
+    max_detections: int,
+    proto_h: int,
+    proto_w: int,
+) -> tuple[
+    list[tuple[float, int, int, float, float, float, float]],
+    list[tuple[int, int, int, int] | None],
+    tuple[int, int, int, int],
+]:
+    """Decode YOLOE [N, >=6] rows into ranked candidates and optional proto crop bounds."""
+    if (
+        det_out is None
+        or det_out.ndim != 2
+        or det_out.shape[1] < 6
+        or h0 <= 0
+        or w0 <= 0
+        or not (math.isfinite(scale) and scale > 0.0)
+    ):
+        return [], [], (0, 0, 0, 0)
+
+    h0_f = float(h0)
+    w0_f = float(w0)
+    pad_x_f = float(pad_x)
+    pad_y_f = float(pad_y)
+    min_sz = float(min_box_size_px)
+    has_allowed = len(allowed) > 0
+    candidates: list[tuple[float, int, int, float, float, float, float]] = []
+
+    for i in range(det_out.shape[0]):
+        row = det_out[i]
+        score = float(row[4])
+        if not (score >= threshold):
+            continue
+        r0 = float(row[0])
+        r1 = float(row[1])
+        r2 = float(row[2])
+        r3 = float(row[3])
+        r5 = float(row[5])
+        if not (
+            math.isfinite(r0)
+            and math.isfinite(r1)
+            and math.isfinite(r2)
+            and math.isfinite(r3)
+            and math.isfinite(score)
+            and math.isfinite(r5)
+            and abs(r5) <= 1e9
+        ):
+            continue
+
+        cid = int(r5)
+        x1 = max(0.0, min((r0 - pad_x_f) / scale, w0_f))
+        y1 = max(0.0, min((r1 - pad_y_f) / scale, h0_f))
+        x2 = max(0.0, min((r2 - pad_x_f) / scale, w0_f))
+        y2 = max(0.0, min((r3 - pad_y_f) / scale, h0_f))
+
+        if (x2 - x1) < min_sz or (y2 - y1) < min_sz:
+            continue
+        if has_allowed and cid not in allowed:
+            continue
+        candidates.append((score, i, cid, x1, y1, x2, y2))
+
+    if not candidates:
+        return [], [], (0, 0, 0, 0)
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    if max_detections > 0:
+        candidates = candidates[:max_detections]
+
+    proto_bounds: list[tuple[int, int, int, int] | None] = [None] * len(candidates)
+    if proto_h <= 0 or proto_w <= 0:
+        return candidates, proto_bounds, (0, 0, 0, 0)
+
+    pw_f = float(proto_w)
+    ph_f = float(proto_h)
+    min_x, min_y, max_x, max_y = proto_w, proto_h, 0, 0
+    for idx, (_, _, _, x1, y1, x2, y2) in enumerate(candidates):
+        fx1 = (x1 * scale + pad_x_f) * 0.25
+        fy1 = (y1 * scale + pad_y_f) * 0.25
+        fx2 = (x2 * scale + pad_x_f) * 0.25
+        fy2 = (y2 * scale + pad_y_f) * 0.25
+        if not (math.isfinite(fx1) and math.isfinite(fy1) and math.isfinite(fx2) and math.isfinite(fy2)):
+            continue
+        bx1 = 0 if fx1 <= 0.0 else (proto_w if fx1 >= pw_f else int(fx1))
+        by1 = 0 if fy1 <= 0.0 else (proto_h if fy1 >= ph_f else int(fy1))
+        bx2 = 0 if fx2 <= -1.0 else (proto_w if fx2 >= pw_f else min(proto_w, int(fx2) + 1))
+        by2 = 0 if fy2 <= -1.0 else (proto_h if fy2 >= ph_f else min(proto_h, int(fy2) + 1))
+        if bx2 > bx1 and by2 > by1:
+            proto_bounds[idx] = (bx1, by1, bx2, by2)
+            if bx1 < min_x:
+                min_x = bx1
+            if by1 < min_y:
+                min_y = by1
+            if bx2 > max_x:
+                max_x = bx2
+            if by2 > max_y:
+                max_y = by2
+
+    if max_x > min_x and max_y > min_y:
+        return candidates, proto_bounds, (min_x, min_y, max_x, max_y)
+    return candidates, proto_bounds, (0, 0, 0, 0)
+
+
+def _decode_dfl_heads(
+    heads: list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]],
+    scale: float,
+    pad_x: int,
+    pad_y: int,
+    orig_h: int,
+    orig_w: int,
+    threshold: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Pure-Python 3-stride DFL softmax + box decode fallback."""
+    thr = float(threshold)
+    if not (thr < 1.0) or not (math.isfinite(scale) and scale > 0.0):
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=np.int64),
+            None,
+        )
+    if thr <= 1e-37:
+        logit_thr = -np.inf
+    else:
+        thr_safe = min(thr, 1.0 - 1e-6)
+        logit_thr = float(np.log(thr_safe / (1.0 - thr_safe)) - 1e-4)
+
+    dfl_weights = np.arange(16, dtype=np.float32)
+    all_boxes: list[np.ndarray] = []
+    all_scores: list[np.ndarray] = []
+    all_classes: list[np.ndarray] = []
+    all_mask_coeffs: list[np.ndarray] = []
+
+    for stride, cls_logits, bbox_raw, bbox_scale, mask_arr in heads:
+        max_logits = cls_logits.max(axis=-1)
+        mask = max_logits > logit_thr
+        if not mask.any():
+            continue
+
+        ys, xs = np.where(mask)
+        valid_logits = cls_logits[ys, xs].astype(np.float32)
+        valid_cls = 1.0 / (1.0 + np.exp(-valid_logits))
+        valid_max = valid_cls.max(axis=-1)
+        exact = valid_max > threshold
+        if not exact.any():
+            continue
+        if not exact.all():
+            ys = ys[exact]
+            xs = xs[exact]
+            valid_cls = valid_cls[exact]
+            valid_max = valid_max[exact]
+
+        valid_bbox = bbox_raw[ys, xs]
+        valid_cids = valid_cls.argmax(axis=-1).astype(np.int64, copy=False)
+
+        valid_mc = mask_arr[ys, xs] if mask_arr is not None else None
+
+        if bbox_scale is not None:
+            bbox_f = valid_bbox.astype(np.float32) * bbox_scale
+        else:
+            bbox_f = valid_bbox.astype(np.float32)
+        bbox_f = bbox_f.reshape(-1, 4, 16)
+        bbox_exp = np.exp(bbox_f - bbox_f.max(axis=-1, keepdims=True))
+        bbox_sm = bbox_exp / bbox_exp.sum(axis=-1, keepdims=True)
+        dist = (bbox_sm * dfl_weights).sum(axis=-1)
+
+        cx = (xs.astype(np.float32) + 0.5) * stride
+        cy = (ys.astype(np.float32) + 0.5) * stride
+
+        x1 = np.clip((cx - dist[:, 0] * stride - pad_x) / scale, 0, orig_w).astype(np.float32)
+        y1 = np.clip((cy - dist[:, 1] * stride - pad_y) / scale, 0, orig_h).astype(np.float32)
+        x2 = np.clip((cx + dist[:, 2] * stride - pad_x) / scale, 0, orig_w).astype(np.float32)
+        y2 = np.clip((cy + dist[:, 3] * stride - pad_y) / scale, 0, orig_h).astype(np.float32)
+
+        all_boxes.append(np.stack([x1, y1, x2, y2], axis=-1))
+        all_scores.append(valid_max.astype(np.float32, copy=False))
+        all_classes.append(valid_cids)
+        if valid_mc is not None:
+            all_mask_coeffs.append(valid_mc.astype(np.float32, copy=False))
+
+    if not all_boxes:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=np.int64),
+            None,
+        )
+
+    return (
+        np.concatenate(all_boxes),
+        np.concatenate(all_scores),
+        np.concatenate(all_classes),
+        np.concatenate(all_mask_coeffs) if all_mask_coeffs else None,
+    )
+
+
+def _decode_proto_masks(
+    proto: np.ndarray,
+    coeffs: np.ndarray,
+    boxes: np.ndarray,
+    scale: float,
+    pad_x: int,
+    pad_y: int,
+    is_chw: bool | None = None,
+) -> list[np.ndarray | None]:
+    """Pure-Python prototype mask crop matmul + clip([-50, 50]) + sigmoid fallback."""
+    boxes_arr = np.asarray(boxes, dtype=np.float64)
+    coeffs_arr = np.asarray(coeffs, dtype=np.float32)
+    proto_arr = np.asarray(proto, dtype=np.float32)
+    if boxes_arr.ndim != 2 or coeffs_arr.ndim != 2 or proto_arr.ndim != 3 or boxes_arr.shape[1] < 4:
+        return [None] * (boxes_arr.shape[0] if boxes_arr.ndim >= 1 else 0)
+    k = min(boxes_arr.shape[0], coeffs_arr.shape[0])
+    if k == 0:
+        return []
+    c_ch = coeffs_arr.shape[1]
+    chw = (proto_arr.shape[0] == c_ch and proto_arr.shape[2] != c_ch) if is_chw is None else bool(is_chw)
+    if chw:
+        p_ch, ph, pw = proto_arr.shape
+    else:
+        ph, pw, p_ch = proto_arr.shape
+    if p_ch != c_ch or not (math.isfinite(scale) and scale > 0.0):
+        return [None] * k
+
+    proto_bounds: list[tuple[int, int, int, int] | None] = [None] * k
+    min_x, min_y, max_x, max_y = pw, ph, 0, 0
+    for idx in range(k):
+        box = boxes_arr[idx]
+        fx1 = (box[0] * scale + pad_x) * 0.25
+        fy1 = (box[1] * scale + pad_y) * 0.25
+        fx2 = (box[2] * scale + pad_x) * 0.25
+        fy2 = (box[3] * scale + pad_y) * 0.25
+        if not (math.isfinite(fx1) and math.isfinite(fy1) and math.isfinite(fx2) and math.isfinite(fy2)):
+            continue
+        bx1 = 0 if fx1 <= 0.0 else (pw if fx1 >= pw else int(fx1))
+        by1 = 0 if fy1 <= 0.0 else (ph if fy1 >= ph else int(fy1))
+        bx2 = 0 if fx2 <= -1.0 else (pw if fx2 >= pw else min(pw, int(fx2) + 1))
+        by2 = 0 if fy2 <= -1.0 else (ph if fy2 >= ph else min(ph, int(fy2) + 1))
+        if bx2 > bx1 and by2 > by1:
+            proto_bounds[idx] = (bx1, by1, bx2, by2)
+            min_x = min(min_x, bx1)
+            min_y = min(min_y, by1)
+            max_x = max(max_x, bx2)
+            max_y = max(max_y, by2)
+
+    if max_x <= min_x or max_y <= min_y:
+        return [None] * k
+
+    if chw:
+        proto_sub = np.ascontiguousarray(
+            np.transpose(proto_arr[:, min_y:max_y, min_x:max_x], (1, 2, 0))
+        )
+    else:
+        proto_sub = proto_arr[min_y:max_y, min_x:max_x]
+
+    out: list[np.ndarray | None] = [None] * k
+    for idx in range(k):
+        bounds = proto_bounds[idx]
+        if bounds is None:
+            continue
+        bx1, by1, bx2, by2 = bounds
+        crop_raw = (
+            proto_sub[by1 - min_y : by2 - min_y, bx1 - min_x : bx2 - min_x]
+            @ coeffs_arr[idx]
+        )
+        np.clip(crop_raw, -50.0, 50.0, out=crop_raw)
+        out[idx] = (1.0 / (1.0 + np.exp(-crop_raw))).astype(np.float32, copy=False)
+    return out
 
 
 class BPUDetector(DetectorBase):
@@ -468,77 +804,58 @@ class BPUDetector(DetectorBase):
 
     def _detect_yoloe(self, outputs, allowed, scale, pad_x, pad_y, h0, w0, threshold):
         """Decode YOLOE end-to-end output [1, 300, 38] into detections."""
-        cv2 = _require_cv2()
         det_out = outputs[self._yoloe_det_name][0]  # (300, 38)
-        # 38 = 4(bbox xyxy) + 1(score) + 1(class_id) + 32(mask_coeffs)
-        candidates: list[tuple[float, int, int, float, float, float, float]] = []
+        proto = None
+        proto_h = proto_w = 0
+        if self._yoloe_proto_name and self._yoloe_proto_name in outputs:
+            p_cand = outputs[self._yoloe_proto_name][0]  # (32, 160, 160)
+            if p_cand.ndim == 3:
+                proto = p_cand
+                proto_h, proto_w = int(proto.shape[1]), int(proto.shape[2])
 
-        for i in range(det_out.shape[0]):
-            row = det_out[i]
-            score = float(row[4])
-            if score < threshold:
-                continue
-
-            cid = int(row[5])
-            x1 = (float(row[0]) - pad_x) / scale
-            y1 = (float(row[1]) - pad_y) / scale
-            x2 = (float(row[2]) - pad_x) / scale
-            y2 = (float(row[3]) - pad_y) / scale
-
-            x1 = max(0, min(x1, w0))
-            y1 = max(0, min(y1, h0))
-            x2 = max(0, min(x2, w0))
-            y2 = max(0, min(y2, h0))
-
-            bw, bh = x2 - x1, y2 - y1
-            if not self._is_box_large_enough(bw, bh):
-                continue
-
-            if allowed and cid not in allowed:
-                continue
-
-            candidates.append((score, i, cid, x1, y1, x2, y2))
-
+        candidates, _proto_bounds, union_bounds = _decode_yoloe_detections(
+            det_out,
+            set(allowed) if allowed else set(),
+            float(scale),
+            int(pad_x),
+            int(pad_y),
+            int(h0),
+            int(w0),
+            float(threshold),
+            int(self._min_box_size_px),
+            int(self._max_detections),
+            proto_h,
+            proto_w,
+        )
         if not candidates:
             return []
 
-        # Match _limit_detection_results order before decoding masks so dropped detections pay zero mask work.
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        if self._max_detections > 0:
-            candidates = candidates[: self._max_detections]
-
-        proto_sub: np.ndarray | None = None
-        proto_bounds: list[tuple[int, int, int, int] | None] = [None] * len(candidates)
-        u_bx1 = u_by1 = 0
-        if self._yoloe_proto_name and self._yoloe_proto_name in outputs:
-            proto = outputs[self._yoloe_proto_name][0]  # (32, 160, 160)
-            if proto.ndim == 3:
-                ph, pw = proto.shape[1], proto.shape[2]
-                min_x, min_y, max_x, max_y = pw, ph, 0, 0
-                for idx, (_, _, _, x1, y1, x2, y2) in enumerate(candidates):
-                    bx1 = max(0, int((x1 * scale + pad_x) / 4))
-                    by1 = max(0, int((y1 * scale + pad_y) / 4))
-                    bx2 = min(pw, int((x2 * scale + pad_x) / 4) + 1)
-                    by2 = min(ph, int((y2 * scale + pad_y) / 4) + 1)
-                    if bx2 > bx1 and by2 > by1:
-                        proto_bounds[idx] = (bx1, by1, bx2, by2)
-                        if bx1 < min_x:
-                            min_x = bx1
-                        if by1 < min_y:
-                            min_y = by1
-                        if bx2 > max_x:
-                            max_x = bx2
-                        if by2 > max_y:
-                            max_y = by2
-                if max_x > min_x and max_y > min_y:
-                    u_bx1, u_by1 = min_x, min_y
-                    # Transpose only the covered proto union into contiguous HWC for fast small-crop matmul.
-                    proto_sub = np.ascontiguousarray(
-                        np.transpose(proto[:, min_y:max_y, min_x:max_x], (1, 2, 0))
-                    )
+        u_bx1, u_by1, u_bx2, u_by2 = union_bounds
+        mask_crops: list[np.ndarray | None] | None = None
+        if proto is not None and u_bx2 > u_bx1 and u_by2 > u_by1:
+            cv2 = _require_cv2()
+            cand_boxes = np.array(
+                [[x1, y1, x2, y2] for (_, _, _, x1, y1, x2, y2) in candidates],
+                dtype=np.float64,
+            )
+            cand_coeffs = np.ascontiguousarray(
+                det_out[[row_idx for (_, row_idx, *_rest) in candidates], 6:38],
+                dtype=np.float32,
+            )
+            mask_crops = _decode_proto_masks(
+                proto,
+                cand_coeffs,
+                cand_boxes,
+                float(scale),
+                int(pad_x),
+                int(pad_y),
+                True,
+            )
+        else:
+            cv2 = None
 
         results: list[Detection2D] = []
-        for idx, (score, row_idx, cid, x1, y1, x2, y2) in enumerate(candidates):
+        for idx, (score, _row_idx, cid, x1, y1, x2, y2) in enumerate(candidates):
             # Prefer custom vocab labels, then COCO labels.
             if self._custom_vocab and cid in self._custom_vocab:
                 label = self._custom_vocab[cid]
@@ -548,16 +865,8 @@ class BPUDetector(DetectorBase):
                 label = f"class_{cid}"
 
             mask = None
-            bounds = proto_bounds[idx]
-            if proto_sub is not None and bounds is not None:
-                bx1, by1, bx2, by2 = bounds
-                mask_coeffs = det_out[row_idx, 6:38]  # 32 coefficients
-                crop_raw = (
-                    proto_sub[by1 - u_by1 : by2 - u_by1, bx1 - u_bx1 : bx2 - u_bx1]
-                    @ mask_coeffs
-                )
-                np.clip(crop_raw, -50, 50, out=crop_raw)
-                crop = 1.0 / (1.0 + np.exp(-crop_raw))
+            crop = mask_crops[idx] if mask_crops is not None else None
+            if crop is not None and cv2 is not None:
                 cw, ch = max(1, int(x2 - x1)), max(1, int(y2 - y1))
                 mask_resized = cv2.resize(crop, (cw, ch), interpolation=cv2.INTER_LINEAR)
                 full_mask = np.zeros((h0, w0), dtype=bool)
@@ -681,86 +990,27 @@ class BPUDetector(DetectorBase):
         thr = float(threshold)
         if not (thr < 1.0):
             return [], None
-        if thr <= 1e-37:
-            logit_thr = -np.inf
-        else:
-            # Cap upper clamp below float32 sigmoid saturation and apply a small margin
-            # so float32 rounding at the boundary is resolved by exact sigmoid below.
-            thr_safe = min(thr, 1.0 - 1e-6)
-            logit_thr = float(np.log(thr_safe / (1.0 - thr_safe)) - 1e-4)
 
-        all_boxes = []
-        all_scores = []
-        all_classes = []
-        all_mask_coeffs = []
-
+        heads = []
         for i, stride in enumerate(self.STRIDES):
             cls_name, bbox_name, mask_name = self._output_map[i]
             cls_logits = outputs[cls_name][0]
             bbox_raw = outputs[bbox_name][0]
-            _H, _W = cls_logits.shape[:2]
+            bbox_scale = self._bbox_scales.get(bbox_name)
+            mask_arr = outputs[mask_name][0] if (mask_name and mask_name in outputs) else None
+            heads.append((stride, cls_logits, bbox_raw, bbox_scale, mask_arr))
 
-            max_logits = cls_logits.max(axis=-1)
-            mask = max_logits > logit_thr
-            if not mask.any():
-                continue
-
-            ys, xs = np.where(mask)
-            valid_logits = cls_logits[ys, xs].astype(np.float32)
-            valid_cls = 1.0 / (1.0 + np.exp(-valid_logits))
-            valid_max = valid_cls.max(axis=-1)
-            exact = valid_max > threshold
-            if not exact.any():
-                continue
-            if not exact.all():
-                ys = ys[exact]
-                xs = xs[exact]
-                valid_cls = valid_cls[exact]
-                valid_max = valid_max[exact]
-
-            valid_bbox = bbox_raw[ys, xs]
-            valid_cids = valid_cls.argmax(axis=-1)
-
-            valid_mc = None
-            if mask_name and mask_name in outputs:
-                valid_mc = outputs[mask_name][0][ys, xs]
-
-            if bbox_name in self._bbox_scales:
-                bbox_f = valid_bbox.astype(np.float32) * self._bbox_scales[bbox_name]
-            else:
-                bbox_f = valid_bbox.astype(np.float32)
-            bbox_f = bbox_f.reshape(-1, 4, 16)
-            bbox_exp = np.exp(bbox_f - bbox_f.max(axis=-1, keepdims=True))
-            bbox_sm = bbox_exp / bbox_exp.sum(axis=-1, keepdims=True)
-            dist = (bbox_sm * self._dfl_weights).sum(axis=-1)
-
-            cx = (xs.astype(np.float32) + 0.5) * stride
-            cy = (ys.astype(np.float32) + 0.5) * stride
-
-            x1 = (cx - dist[:, 0] * stride - pad_x) / scale
-            y1 = (cy - dist[:, 1] * stride - pad_y) / scale
-            x2 = (cx + dist[:, 2] * stride - pad_x) / scale
-            y2 = (cy + dist[:, 3] * stride - pad_y) / scale
-
-            x1 = np.clip(x1, 0, orig_w)
-            y1 = np.clip(y1, 0, orig_h)
-            x2 = np.clip(x2, 0, orig_w)
-            y2 = np.clip(y2, 0, orig_h)
-
-            boxes = np.stack([x1, y1, x2, y2], axis=-1)
-            all_boxes.append(boxes)
-            all_scores.append(valid_max)
-            all_classes.append(valid_cids)
-            if valid_mc is not None:
-                all_mask_coeffs.append(valid_mc)
-
-        if not all_boxes:
+        boxes, scores, classes, mask_coeffs = _decode_dfl_heads(
+            heads,
+            float(scale),
+            int(pad_x),
+            int(pad_y),
+            int(orig_h),
+            int(orig_w),
+            thr,
+        )
+        if len(boxes) == 0:
             return [], None
-
-        boxes = np.concatenate(all_boxes)
-        scores = np.concatenate(all_scores)
-        classes = np.concatenate(all_classes)
-        mask_coeffs = np.concatenate(all_mask_coeffs) if all_mask_coeffs else None
 
         keep = self._sort_and_limit_indices(scores, self._nms(boxes, scores, classes))
         results = [(boxes[i], scores[i], classes[i]) for i in keep]
@@ -768,37 +1018,11 @@ class BPUDetector(DetectorBase):
         return results, kept_mc
 
     def _nms(self, boxes, scores, classes):
-        keep = []
-        for cid in np.unique(classes):
-            m = classes == cid
-            idx = np.where(m)[0]
-            if len(idx) == 0:
-                continue
-            b = boxes[idx]
-            s = scores[idx]
-            order = s.argsort()[::-1]
-            picked = []
-            while len(order) > 0:
-                i = order[0]
-                picked.append(idx[i])
-                if len(order) == 1:
-                    break
-                rest = order[1:]
-                ious = self._compute_iou(b[i], b[rest])
-                order = rest[ious < self._iou_thr]
-            keep.extend(picked)
-        return keep
+        return _nms_by_class(boxes, scores, classes, float(self._iou_thr))
 
     @staticmethod
     def _compute_iou(box, boxes):
-        ix1 = np.maximum(box[0], boxes[:, 0])
-        iy1 = np.maximum(box[1], boxes[:, 1])
-        ix2 = np.minimum(box[2], boxes[:, 2])
-        iy2 = np.minimum(box[3], boxes[:, 3])
-        inter = np.maximum(ix2 - ix1, 0) * np.maximum(iy2 - iy1, 0)
-        a1 = (box[2] - box[0]) * (box[3] - box[1])
-        a2 = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-        return inter / np.maximum(a1 + a2 - inter, 1e-6)
+        return _compute_iou_one_to_many(box, boxes)
 
     # ================================================================
     # ================================================================
@@ -836,11 +1060,7 @@ class BPUDetector(DetectorBase):
         # Accept both (ph, pw, 32) and (32, ph, pw) layouts without full-canvas matmul.
         proto = outputs[proto_key][0]
         is_chw = proto.ndim == 3 and proto.shape[0] == 32 and proto.shape[-1] != 32
-        if is_chw:
-            proto_ch, ph, pw = proto.shape[0], proto.shape[1], proto.shape[2]
-        else:
-            ph, pw = proto.shape[:2]
-            proto_ch = proto.shape[-1]
+        proto_ch = proto.shape[0] if is_chw else proto.shape[-1]
         if proto_ch != kept_mc.shape[-1]:
             logger.error(
                 "BPUDetector._generate_masks: proto channels=%d != kept_mc channels=%d",
@@ -849,58 +1069,32 @@ class BPUDetector(DetectorBase):
             )
             return masks_list
 
-        proto_bounds: list[tuple[int, int, int, int] | None] = [None] * len(raw)
-        min_x, min_y, max_x, max_y = pw, ph, 0, 0
-        for idx in range(len(raw)):
-            box = raw[idx][0]
-            bx1 = max(0, int((box[0] * scale + pad_x) / 4))
-            by1 = max(0, int((box[1] * scale + pad_y) / 4))
-            bx2 = min(pw, int((box[2] * scale + pad_x) / 4) + 1)
-            by2 = min(ph, int((box[3] * scale + pad_y) / 4) + 1)
-            if bx2 > bx1 and by2 > by1:
-                proto_bounds[idx] = (bx1, by1, bx2, by2)
-                if bx1 < min_x:
-                    min_x = bx1
-                if by1 < min_y:
-                    min_y = by1
-                if bx2 > max_x:
-                    max_x = bx2
-                if by2 > max_y:
-                    max_y = by2
-
-        if max_x <= min_x or max_y <= min_y:
-            return masks_list
-
-        if is_chw:
-            proto_sub = np.ascontiguousarray(
-                np.transpose(proto[:, min_y:max_y, min_x:max_x], (1, 2, 0))
-            )
-        else:
-            proto_sub = proto[min_y:max_y, min_x:max_x]
+        boxes_arr = np.array([item[0] for item in raw], dtype=np.float64)
+        crops = _decode_proto_masks(
+            proto,
+            kept_mc,
+            boxes_arr,
+            float(scale),
+            int(pad_x),
+            int(pad_y),
+            is_chw,
+        )
 
         try:
             import cv2 as _cv2
         except ImportError:
             _cv2 = None
 
-        for idx in range(len(raw)):
-            bounds = proto_bounds[idx]
-            if bounds is None:
+        for idx, crop in enumerate(crops):
+            if crop is None:
                 continue
-            bx1, by1, bx2, by2 = bounds
-            crop_raw = (
-                proto_sub[by1 - min_y : by2 - min_y, bx1 - min_x : bx2 - min_x]
-                @ kept_mc[idx]
-            )
-            np.clip(crop_raw, -50, 50, out=crop_raw)
-            crop = 1.0 / (1.0 + np.exp(-crop_raw))
             ox1, oy1, ox2, oy2 = raw[idx][0].astype(int)
             cw, ch = max(1, ox2 - ox1), max(1, oy2 - oy1)
             if crop.size == 0:
                 mask_resized = np.zeros((ch, cw), dtype=np.float32)
             elif _cv2 is not None:
                 mask_resized = _cv2.resize(
-                    crop.astype(np.float32),
+                    crop.astype(np.float32, copy=False),
                     (cw, ch),
                     interpolation=_cv2.INTER_LINEAR,
                 )
@@ -912,3 +1106,15 @@ class BPUDetector(DetectorBase):
             masks_list[idx] = (mask_resized > 0.5, ox1, oy1)
 
         return masks_list
+
+
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_py_nms_by_class = _nms_by_class
+_py_decode_yoloe_detections = _decode_yoloe_detections
+_py_decode_dfl_heads = _decode_dfl_heads
+_py_decode_proto_masks = _decode_proto_masks
+_nms_by_class = load_vision_fn("nms_by_class", _py_nms_by_class)
+_decode_yoloe_detections = load_vision_fn("decode_yoloe_detections", _py_decode_yoloe_detections)
+_decode_dfl_heads = load_vision_fn("decode_dfl_heads", _py_decode_dfl_heads)
+_decode_proto_masks = load_vision_fn("decode_proto_masks", _py_decode_proto_masks)

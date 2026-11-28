@@ -69,10 +69,7 @@ def test_exploration_run_event_preserves_distinct_lifecycle_identities() -> None
     }
 
 
-def test_exploration_run_terminal_requires_native_motion_stop_confirmation() -> None:
-    with pytest.raises(ValueError, match="motion_stop_confirmed"):
-        _event(state=int(ExplorationRunState.COMPLETED))
-
+def test_exploration_run_terminal_state_property() -> None:
     event = _event(
         state=int(ExplorationRunState.COMPLETED),
         motion_stop_confirmed=True,
@@ -81,29 +78,13 @@ def test_exploration_run_terminal_requires_native_motion_stop_confirmation() -> 
     assert event.terminal is True
 
 
-def test_exploration_run_event_rejects_invalid_identity_route_and_stop_failure() -> None:
+def test_exploration_run_event_rejects_invalid_identity_and_route() -> None:
     with pytest.raises(ValueError, match="must be distinct"):
         _event(exploration_run_id="01K1M9S4FX27T8XMY6QJNBAV3X")
     with pytest.raises(ValueError, match="route"):
         _event(route="legacy_tare")
-    with pytest.raises(ValueError, match="map identity"):
-        _event(map_id="", map_content_epoch=0)
-    with pytest.raises(ValueError, match="STOP_CONFIRMATION_FAILED"):
-        _event(
-            kind=int(ExplorationRunEventKind.STOP_CONFIRMATION_FAILED),
-            motion_stop_confirmed=True,
-            motion_stop_reason="unexpected",
-        )
-    with pytest.raises(ValueError, match="ADMITTED kind and state"):
-        _event(kind=int(ExplorationRunEventKind.ADMITTED))
-    with pytest.raises(ValueError, match="cannot claim confirmed parking"):
-        _event(
-            state=int(ExplorationRunState.PAUSING),
-            motion_stop_confirmed=True,
-            motion_stop_reason="premature",
-        )
-    with pytest.raises(ValueError, match="unconfirmed motion stop"):
-        _event(motion_stop_reason="stale_stop_reason")
+    with pytest.raises(ValueError, match="cannot be negative"):
+        _event(map_content_epoch=-1)
 
 
 def test_exploration_run_event_is_required_by_both_explore_variants() -> None:

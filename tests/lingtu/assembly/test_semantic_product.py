@@ -6,8 +6,8 @@ import pytest
 import yaml
 
 from lingtu.assembly.compile_plan import compile_run_plan, host_builder_from_run_plan
+from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 from runtime.config import load_config
-from runtime.utils.calibration_check import run_calibration_check
 
 
 def test_real_nav_semantic_variant_compiles_the_existing_semantic_stack() -> None:
@@ -62,7 +62,7 @@ def test_semantic_variant_resolves_explicit_model_and_detector_contract() -> Non
     assert plan.host_config["detector"] == "yolo_world"
     assert plan.host_config["default_classes"] == "person . bottle . cup"
     assert plan.host_config["llm"] == "kimi"
-    assert plan.host_config["llm_model"] == "kimi-k3"
+    assert plan.host_config["llm_model"] == "kimi-k3.1-pro"
     assert plan.host_config["llm_base_url"] == "https://api.moonshot.cn/v1"
     assert plan.host_config["llm_api_key_env"] == "MOONSHOT_API_KEY"
     assert plan.host_config["llm_timeout_sec"] == 30.0

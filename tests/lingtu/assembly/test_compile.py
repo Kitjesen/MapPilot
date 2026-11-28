@@ -94,7 +94,7 @@ def test_thunder_real_and_sim_share_twin_cylinder_geometry() -> None:
         assert float(environment["LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M"]) == .05
         assert float(environment["LINGTU_MAPD_INFLATION_Z_UP_M"]) == .05
         assert float(environment["LINGTU_MAPD_INFLATION_Z_DOWN_M"]) == .35
-        assert float(environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == pytest.approx(math.tan(math.radians(30)))
+        assert float(environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == 0.0
 
 
 @pytest.mark.parametrize("slope", [0.0, 0.25])
@@ -794,12 +794,11 @@ def test_every_field_product_declares_one_host_builder_host_contract(product: st
     assert manifest.has_process("host")
 
 
-def test_saved_map_nav_preserves_go2_slope_limit() -> None:
+def test_saved_map_nav_decouples_go2_global_slope_from_driver_tilt_limit() -> None:
     plan = compile_run_plan("nav", "real", robot="unitree/go2")
 
-    assert float(plan.native_process_environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == pytest.approx(
-        math.tan(math.radians(30.0))
-    )
+    assert float(plan.native_process_environment["LINGTU_DRIVER_TILT_LIMIT_DEG"]) == 30.0
+    assert float(plan.native_process_environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == 0.0
 
 
 def test_real_run_plan_selects_go2_mid360_config() -> None:
@@ -825,7 +824,7 @@ def test_real_run_plan_selects_go2_mid360_config() -> None:
     assert "LINGTU_NAV_BODY_FILE" not in plan.native_process_environment
     assert plan.native_process_environment["LINGTU_NAV_LOCAL_PLANNER_BACKEND"] == "scan"
     assert float(plan.native_process_environment["LINGTU_DRIVER_TILT_LIMIT_DEG"]) == 30.0
-    assert 0.57 < float(plan.native_process_environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) < 0.58
+    assert float(plan.native_process_environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == 0.0
     assert "LINGTU_LOCAL_PLANNER_PATHS" not in plan.native_process_environment
     assert plan.native_process_environment["LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"] == "0.05"
     assert plan.native_process_environment["LINGTU_NAV_VEHICLE_LENGTH_M"] == "0.76"
@@ -1405,7 +1404,7 @@ def test_sim_mujoco_every_product_compiles_for_windows_with_complete_pe_chain_an
     assert slam.readiness.target == "slam.status.json"
     assert "--config" not in slam.argv
     assert plan.native_process_environment["LINGTU_SLAM_CONFIG"].replace("\\", "/") == (
-        "src/localization/ltlio/config/sim_mid360_slam.yaml"
+        "config/system/settings/sim_mid360_slam.yaml"
     )
     assert len(slam.dependencies) == 19
     assert all(item.path.endswith(".dll") for item in slam.dependencies)
@@ -1950,7 +1949,7 @@ def test_sim_mujoco_teleop_avoid_compiles_complete_native_safety_chain(
     assert "--navigation-fixture" not in plan.process("lidar").command.argv
     assert plan.native_process_environment["LINGTU_SLAM_MODE"] == "mapping"
     assert plan.native_process_environment["LINGTU_SLAM_CONFIG"].replace("\\", "/") == (
-        "src/localization/ltlio/config/sim_mid360_slam.yaml"
+        "config/system/settings/sim_mid360_slam.yaml"
     )
     assert "LINGTU_EXPLORE_ROUTE" not in plan.native_process_environment
     assert plan.native_process_environment["LINGTU_MAPD_EXTENDED_LAYERS"] == "0"
