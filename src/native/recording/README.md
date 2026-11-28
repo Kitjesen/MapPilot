@@ -1,8 +1,14 @@
 # Native recording
 
-This directory contains LingTu's ROS-free native recording product surface.
+All seven ROS-free native recording, replay, observation, and camera executables
+(`lingtu_recorder`, `lingtu_dds_recorder`, `lingtu_dds_player`, `ltplay`,
+`lingtu_dds_observer`, `lingtu_camera_recorder`, `lingtu_camera_player`) are
+implemented in pure Rust under `src/kernels/recording/recording_cli/` on top of
+the zero-dependency Rust core `src/kernels/recording/recording_core/`, built
+purely via Cargo with zero CMake, zero C++, and zero CycloneDDS (`libddsc`)
+dependencies.
 `lingtu_recorder` owns one observable recording session and supervises the
-specialized native DDS and camera recorders. It is an explicit field capability;
+specialized native Zenoh/DDS and camera recorders. It is an explicit field capability;
 it is not part of the default Product process graph.
 
 The same root-scoped controller also builds on Windows for native DDS recording
@@ -38,11 +44,12 @@ closed into that temporary container so a short failed run retains its real
 facts. A readable `.tmp` container remains an unpublished, failed recording;
 only the unchanged evidence checks can authorize promotion to `.mcap`.
 
-MCAP C++ 2.1.3 is vendored under this module's `vendor/mcap` under its MIT license.
-LZ4 and Zstd are disabled until measurements on a claimed target platform
-justify either dependency.
+MCAP v0 binary framing, CRC32 verification, and summary indexing are implemented
+directly in pure Rust (`src/kernels/recording/recording_core/src/mcap.rs`) with
+zero external MCAP or compression crates. LZ4 and Zstd remain disabled until
+measurements on a claimed target platform justify either dependency.
 
-Before creating a session or starting workers, the C++ manager checks free
+Before creating a session or starting workers, the native manager checks free
 space on the target filesystem. `--min-free-gib` defaults to 5 GiB and is
 recorded with the observed startup capacity in `session.json`. While recording,
 the manager checks free space at a one-second interval. Falling below the
@@ -99,7 +106,7 @@ Cloud/image previews read at most a 512-byte serialized prefix for metadata;
 their point/pixel arrays are not copied into JSON. The observer retains at most
 one DDS sample reference per stream and writes no recording files or commands.
 
-Gateway and other managed callers use the root-scoped C++ control contract.
+Gateway and other managed callers use the root-scoped native control contract.
 The native process allocates the session ID, serializes start/stop with the
 root lock, launches the foreground manager, and returns bounded versioned JSON:
 
@@ -200,12 +207,14 @@ the signal.
 Recorder selection is explicit when a reduced capture is needed:
 
 ```bash
-# Camera-only build and capture; CycloneDDS/idlc are not required.
-LINGTU_RECORDING_BUILD_DDS=OFF bash scripts/build/build_native_recording.sh
+# Build all 7 pure-Rust recording, replay, observer, and camera binaries via Cargo.
+bash scripts/build/build_native_recording.sh
+
+# Camera-only capture.
 build/native-recording/lingtu_recorder record \
   --output-dir /data/runs/camera-001 --dds off --camera on
 
-# DDS-only capture.
+# DDS/Zenoh-only capture.
 build/native-recording/lingtu_recorder record \
   --output-dir /data/runs/dds-001 --dds on --camera off
 ```
@@ -221,7 +230,7 @@ tools.
 
 Product context and capture policy are deliberately separate. `--product`
 only records the active Product name and Product session ID in the session manifest; it
-does not compile another Product policy inside the C++ tool. The explicit
+does not compile another Product policy inside the native tool. The explicit
 `--dds-preset inspection-evidence-v1` capability records native task events,
 navigation state, driver control state, goal status, operator-motion status,
 global/local paths, final logical `cmd_vel`, inspection evidence results, and
@@ -259,6 +268,76 @@ zero samples without invalidating otherwise useful data. A capture with no sampl
 at all still fails. Task-bound inspection evidence retains its mandatory SLAM,
 driver, task timeline, and terminal-output requirements. The effective selection
 and required topics remain visible in `session.json`.
+
+### Detected events
+
+Every DDS worker also writes `events.jsonl` beside the MCAP: one JSON line per
+navigation or driver fact it decodes from the recorded stream. A completed
+session declares the file as an artifact only when it is non-empty.
+
+| `kind` | `level` | Source transition |
+| --- | --- | --- |
+| `nav_failure` | incident | `/nav/state` `failure_code` becomes a new non-empty value |
+| `recovery_failed` | incident | `/nav/state` `recovery_state` becomes `FAILED` |
+| `goal_failed` | incident | `/nav/goal/status` state becomes `FAILED` |
+| `driver_fault` | incident | `/driver/control_state` `critical_fault` rises |
+| `driver_lost` | incident | `/driver/control_state` `connected` falls |
+| `estop` | incident | `/nav/command/request` with kind `ESTOP` |
+| `nav_hold`, `nav_blocked`, `nav_recovery` | warn | hold reason, `BLOCKED` execution, active recovery |
+| `goal_reached`, `goal_cancelled` | info | goal status transitions |
+
+The first sample of each state topic is a baseline, so latched state seen when
+the recorder starts is not reported as a new fact. Lines have the shape
+`{"t_ns":…,"kind":…,"level":…,"topic":…,"detail":…,"before_s":0,"after_s":0}`
+with `t_ns` on the MCAP log-time clock.
+
+### Always-on blackbox
+
+`nav-debug-v1` records the raw estimator inputs (IMU, LiDAR) together with the
+planner and driver facts needed to explain a stop: TF, driver odometry/control
+state, joint states, SLAM odometry/cloud/health/map events, relocalization,
+map state, navigation state, goal status, command request/ack, plan
+request/result, waypoint, global/local paths, final `cmd_vel`, operator motion
+status, and geofence alerts. It has no required topics, so the recorder keeps
+running while parts of the stack are down.
+
+```bash
+lingtu_recorder start --root ~/data/lingtu/blackbox --prefix blackbox \
+  --seconds 0 --camera off --dds-preset nav-debug-v1 \
+  --dds-segment-seconds 60 --dds-retain-gib 8 --min-free-gib 2 \
+  --incident-root ~/data/lingtu/recordings
+
+lingtu_recorder blackbox --root ~/data/lingtu/blackbox      # retained window + recent events
+lingtu_recorder mark --root ~/data/lingtu/blackbox --kind manual --note "door"
+```
+
+- `--dds-segment-seconds` turns `dds/segments/` into complete MCAP files named by
+  the log time of their first message. `--dds-retain-gib` deletes the oldest
+  committed segments beyond that size; the newest segment always survives. The
+  free-space stop watermark still applies.
+- With `--incident-root`, the manager follows `events.jsonl`. Each
+  incident-level event (or `mark`) is saved once its post-trigger part has been
+  recorded: the worker commits its open segment, and the window
+  `[t − before, t + after]` (defaults 120 s / 20 s, `--incident-before/after`,
+  or `before_s/after_s` on the event) is copied into
+  `<incident-root>/incident_<UTC>_<kind>/` with `dds/sensors.mcap`, the window's
+  `events.jsonl`, and a completed `session.json` carrying an `incident` object
+  (`kind`, `detail`, trigger and window times, source session). Incidents inside
+  a window already being saved join that window. Incident sessions open in the
+  same history viewer and player as manual recordings.
+- The blackbox root is separate from the manual recording root, so the
+  ProductControl mode-switch gate, which checks the manual root, is unaffected.
+- Gateway starts the blackbox for ProductControl-managed Hosts
+  (`LINGTU_PRODUCT_SESSION_ID` set) unless `LINGTU_BLACKBOX_ENABLED=0`, removes
+  stopped blackbox sessions first, and exposes `GET /api/v1/recordings/blackbox`,
+  `POST /api/v1/recordings/blackbox/start`, `POST /api/v1/recordings/blackbox/save`,
+  and `GET /api/v1/recordings/{session_id}/events`. `LINGTU_BLACKBOX_ROOT` and
+  `LINGTU_BLACKBOX_RETAIN_GIB` override the root and budget. The SLAM drift
+  watchdog marks a `slam_drift` incident.
+
+Storage use depends on the LiDAR rate and the registered cloud size and has not
+been measured on a field target; size `--dds-retain-gib` from a measured
+segment before relying on a retained duration.
 
 ### Selectable recording catalog
 
@@ -309,7 +388,7 @@ as a nanosecond string, elapsed sample times, coverage and sample counts. A
 window intersects the file's coverage; no overlap returns empty samples rather
 than changing the origin. The mode returns before DDS participant creation.
 
-Historical decoding and live observation share `message_preview.cpp`; their
+Historical decoding and live observation share `src/kernels/recording/recording_cli/src/preview.rs`; their
 field paths have one native definition. Existing mapped numeric contracts
 include joint position/velocity/estimated torque, IMU, odometry, final velocity,
 driver/navigation state, Float32, path endpoints, GNSS and camera intrinsics.
@@ -372,19 +451,15 @@ readiness, physics, capture and terminal-stop acceptance.
 
 ```bash
 bash scripts/build/build_native_recording.sh
-
-# Camera-only build: no CycloneDDS package or idlc required.
-LINGTU_RECORDING_BUILD_DDS=OFF bash scripts/build/build_native_recording.sh
 ```
 
-The build uses CycloneDDS and `idlc` directly. It does not source or invoke a
-ROS environment. On 2026-07-29 the isolated aarch64 build, typed CDR
-round-trip, CLI record/info/verify/replay flow, and all 14 native tests passed
-on the declared aarch64 CycloneDDS 0.8.2 runtime. That test uses an isolated DDS
-domain and synthetic typed publisher/subscriber; real LiDAR, IMU, and camera
-availability remain separate field acceptance gates. Any other CycloneDDS
-version, including 0.10.x, must rerun the same native suite after a runtime
-upgrade.
+`scripts/build/build_native_recording.sh` builds and tests all seven pure-Rust
+binaries (`lingtu_recorder`, `lingtu_dds_recorder`, `lingtu_dds_player`,
+`ltplay`, `lingtu_dds_observer`, `lingtu_camera_recorder`,
+`lingtu_camera_player`) purely with Rust/Cargo from
+`src/kernels/recording/recording_cli/Cargo.toml` (zero CMake, zero C++, zero
+CycloneDDS/`libddsc`, and zero `idlc`). It does not source or invoke a ROS
+environment.
 
 ## DDS worker
 
@@ -540,10 +615,11 @@ closed if the profile is unavailable. Any observed source-frame drop also gives
 the camera worker exit code `4`, so the session supervisor cannot mark that
 recording as clean.
 
-On Linux, CMake registers `native_camera_software_ffmpeg` when `ffmpeg` is on
-`PATH`. That integration test feeds frames through the same encoder adapter,
-then uses FFmpeg to decode the completed MKV. It is intentionally an external
-runtime test rather than a linked media dependency.
+On Linux, `src/kernels/recording/recording_cli/tests/camera_recording_e2e.rs`
+runs `software_ffmpeg_writes_a_decodable_mkv_if_available` when `ffmpeg` with
+`libx264` is on `PATH`. That integration test feeds frames through the same
+encoder adapter, then uses FFmpeg to decode the completed MKV. It is
+intentionally an external runtime test rather than a linked media dependency.
 
 ## Current boundary
 
@@ -573,9 +649,9 @@ native MuJoCo also needs a record-to-replay terminal-equivalence scenario.
 
 The remaining product gaps are explicit:
 
-- DDS MCAP rotation by elapsed time or file size and an explicit retention
-  policy. The existing disk watermark stops capture; it does not rotate or
-  remove recordings.
+- DDS MCAP rotation and retention for manual (single-file) recordings; the
+  segmented blackbox mode has both, manual sessions still rely on the disk
+  watermark.
 - crash recovery for an interrupted `.mcap.tmp`, including reindex/salvage;
 - typed live discovery and an explicit record-all policy (session listing and
   terminal-session removal are available through the root catalog commands);

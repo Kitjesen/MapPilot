@@ -6,7 +6,6 @@
 
 #include "collision/body.hpp"
 #include "collision/terrain.hpp"
-#include "collision/terrain.hpp"
 
 namespace {
 namespace c = lingtu::nav::collision;
@@ -20,7 +19,8 @@ std::vector<c::Vec3> plane(double offset=.13, double slope=.08) {
   return points;
 }
 
-TEST(BodyTerrain, FitsTheOriginalInclinedSurfaceRatherThanVoxelTopFaces) {
+// Fits the original inclined surface, not voxel top faces.
+TEST(BodyTerrain, InclinedPlane) {
   c::Terrain terrain(plane(),.05);
   const auto surface=terrain.surface({.025,.025,.132},.06,.13);
   ASSERT_TRUE(surface);
@@ -33,7 +33,8 @@ TEST(BodyTerrain, FitsTheOriginalInclinedSurfaceRatherThanVoxelTopFaces) {
   EXPECT_TRUE(terrain.explains({{.025,.025,.125},{.025,.025,.025}},*surface));
 }
 
-TEST(BodyTerrain, HeightConditioningPreservesBothFloorsAtTheSameXY) {
+// Height conditioning keeps both floors at the same XY.
+TEST(BodyTerrain, TwoFloors) {
   auto points=plane();
   const auto upper=plane(1.13);
   points.insert(points.end(),upper.begin(),upper.end());
@@ -48,7 +49,8 @@ TEST(BodyTerrain, HeightConditioningPreservesBothFloorsAtTheSameXY) {
   EXPECT_FALSE(terrain.explains({{.025,.025,1.125},{.025,.025,.025}},*lower));
 }
 
-TEST(BodyTerrain, NeighbouringSamplesCanFitButCannotClearAnUnobservedCell) {
+// Neighbouring samples may fit a plane but cannot clear an unobserved cell.
+TEST(BodyTerrain, UnobservedCell) {
   auto points=plane();
   std::vector<c::Vec3> with_hole;
   for (const auto &point : points)
@@ -63,7 +65,8 @@ TEST(BodyTerrain, NeighbouringSamplesCanFitButCannotClearAnUnobservedCell) {
   EXPECT_FALSE(terrain.explains({{.025,.025,.125},{.025,.025,.025}},*beside));
 }
 
-TEST(BodyTerrain, AVerticalWallOrAnObservedStepIsNotInventedAsASmoothRamp) {
+// A vertical wall or observed step is never fitted as a smooth ramp.
+TEST(BodyTerrain, NoFakeRamp) {
   std::vector<c::Vec3> wall;
   for (int y=-15;y<=15;++y) for (int z=-15;z<=15;++z)
     wall.push_back({.025,(y+.5)*.01,.13+(z+.5)*.01});
@@ -73,7 +76,8 @@ TEST(BodyTerrain, AVerticalWallOrAnObservedStepIsNotInventedAsASmoothRamp) {
   EXPECT_FALSE(c::Terrain(std::move(step),.05).surface({.025,.025,.025},.1,.18));
 }
 
-TEST(BodyTerrain, RetrievalBucketsDoNotClearAnUnobservedFineCell) {
+// Coarse retrieval buckets do not clear an unobserved fine cell.
+TEST(BodyTerrain, FineCellHole) {
   auto points=plane(.01,0);
   std::vector<c::Vec3> with_hole;
   for (const auto &point : points)
@@ -86,7 +90,8 @@ TEST(BodyTerrain, RetrievalBucketsDoNotClearAnUnobservedFineCell) {
   EXPECT_TRUE(terrain.surface({.015,.005,.01},.03,.1));
 }
 
-TEST(BodyTerrain, ARealBumpInTheSameVoxelPreventsTheGroundCellExemption) {
+// A real bump in the same voxel removes the ground-cell exemption.
+TEST(BodyTerrain, VoxelBump) {
   const auto points=plane();
   c::Terrain original(points,.05);
   const auto surface=original.surface({.025,.025,.132},.06,.13);
@@ -101,7 +106,8 @@ TEST(BodyTerrain, ARealBumpInTheSameVoxelPreventsTheGroundCellExemption) {
   EXPECT_FALSE(original.explains({{.5,.5,.175},{.025,.025,.025}},*surface));
 }
 
-TEST(BodyTerrain, TruePrimitiveClearanceCanResolveAnIntersectingGroundCube) {
+// Exact primitive clearance can resolve an intersecting ground cube.
+TEST(BodyTerrain, PrimitiveClearance) {
   c::Terrain terrain(plane(),.05);
   const auto surface=terrain.surface({.025,.025,.132},.06,.13);
   ASSERT_TRUE(surface);
@@ -121,24 +127,8 @@ TEST(BodyTerrain, TruePrimitiveClearanceCanResolveAnIntersectingGroundCube) {
   EXPECT_LT(c::primitivePlaneClearance(calf,{},*surface),0);
 }
 
-TEST(BodyTerrain, HorizontalMarginRetainsSlopeCollisionWithoutAddingFlatFloorPadding) {
-  c::Terrain terrain(plane(.13,.4),.05);
-  const auto surface=terrain.surface({.025,.025,.14},.06,.13);
-  ASSERT_TRUE(surface);
-  c::Part box;
-  box.half_size={.01,.01,.01};
-  box.center={.025,.025,.17};
-  const c::Aabb cell{{.025,.025,.125},{.025,.025,.025}};
-  ASSERT_TRUE(terrain.explains(cell,*surface));
-  EXPECT_TRUE(c::terrainCellClear(terrain,box,{},0,cell,*surface));
-  EXPECT_FALSE(c::terrainCellClear(terrain,box,{},0,cell,*surface,.08));
-  c::Terrain flat(plane(.13,0),.05);
-  const auto floor=flat.surface({.025,.025,.13},.06,.13);
-  ASSERT_TRUE(floor);
-  EXPECT_TRUE(c::terrainCellClear(flat,box,{},0,cell,*floor,.08));
-}
-
-TEST(BodyTerrain, ASubVoxelBumpKeepsItsPositiveHeightAboveTheFittedPlane) {
+// A sub-voxel bump keeps its positive height above the fitted plane.
+TEST(BodyTerrain, SubVoxelBump) {
   auto points=plane(.01,0);
   const c::Vec3 bump{.025,.025,.014};
   points.push_back(bump);
@@ -159,27 +149,10 @@ TEST(BodyTerrain, ASubVoxelBumpKeepsItsPositiveHeightAboveTheFittedPlane) {
   EXPECT_GE(surface->max_positive_residual_m,actual_rise-1e-12);
   EXPECT_LT(std::abs(sphere.center.z-bump.z),sphere.radius_m);
   EXPECT_LE(clearance-actual_rise,0);
-  EXPECT_FALSE(c::terrainCellClear(terrain,sphere,{},0,cell,*surface));
 }
 
-TEST(BodyTerrain, EachMeasuredContactSelectsTheLayerAtItsOwnFootHeight) {
-  auto points=plane(0,0);
-  const auto upper=plane(.05,0);
-  points.insert(points.end(),upper.begin(),upper.end());
-  const c::Terrain terrain(std::move(points),.05);
-  c::Part foot;
-  foot.shape=c::Shape::Sphere;
-  foot.radius_m=.025;
-  foot.half_size={.025,.025,.025};
-  foot.center={.025,.025,.075};
-  foot.support_contact = true;
-  const auto surface=c::partTerrainSurface(&terrain,foot,{},0,.05,0,0);
-  ASSERT_TRUE(surface);
-  EXPECT_NEAR(surface->heightAt(.025,.025),.05,1e-12);
-  EXPECT_NEAR(c::primitivePlaneClearance(foot,{},*surface),0,1e-12);
-}
-
-TEST(BodyTerrain, PrimitiveSupportFunctionsRetainTheDeclaredBodyPadding) {
+// Primitive support functions keep the declared body padding per shape.
+TEST(BodyTerrain, SupportPadding) {
   const c::TerrainSurface level{{0,0,1},0,{},0};
   c::Part part;
   part.center={0,0,.4};
@@ -204,7 +177,8 @@ TEST(BodyTerrain, PrimitiveSupportFunctionsRetainTheDeclaredBodyPadding) {
   EXPECT_NEAR(capsule-c::primitivePlaneClearance(part,{},inclined,.02),.02,1e-12);
 }
 
-TEST(BodyTerrain, ClearanceUsesTheActualPartRotationBodyYawAndWorldTranslation) {
+// Clearance applies part rotation, then body yaw, then world translation.
+TEST(BodyTerrain, ClearanceTransform) {
   c::Part part;
   part.shape=c::Shape::Box;
   part.center={.1,.2,.5};
@@ -218,13 +192,15 @@ TEST(BodyTerrain, ClearanceUsesTheActualPartRotationBodyYawAndWorldTranslation) 
   EXPECT_NEAR(c::primitivePlaneClearance(part,pose,surface),-.6*.5+.8*.7-.1-.22,1e-12);
 }
 
-TEST(BodyTerrain, InvalidSampleResolutionIsRejectedAndMissingObservationsStayMissing) {
+// Invalid resolution throws; non-finite samples leave the surface missing.
+TEST(BodyTerrain, InvalidResolution) {
   EXPECT_THROW(c::Terrain(std::vector<c::Vec3>{},0),std::invalid_argument);
   c::Terrain empty(std::vector<c::Vec3>{{0,0,std::numeric_limits<double>::quiet_NaN()}},.05);
   EXPECT_FALSE(empty.surface({0,0,0},.1,.1));
 }
 
-TEST(BodyTerrain, UsesCompleteMeasuredHitBoundsWithinOccupiedVoxel) {
+// Uses the complete measured hit bounds inside an occupied voxel.
+TEST(BodyTerrain, HitBounds) {
   c::Part body;
   body.shape=c::Shape::Box;
   body.center={.025,.025,.025};

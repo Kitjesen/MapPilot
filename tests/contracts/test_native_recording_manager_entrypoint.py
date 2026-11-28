@@ -1,11 +1,12 @@
 """Contracts for the product-facing native recording supervisor."""
 
 
-
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RECORDING = ROOT / "src" / "native" / "recording"
+RECORDING_CLI_RS = ROOT / "src" / "kernels" / "recording" / "recording_cli"
+RECORDING_CORE_RS = ROOT / "src" / "kernels" / "recording" / "recording_core" / "src"
 
 
 def _read(path: Path) -> str:
@@ -13,14 +14,15 @@ def _read(path: Path) -> str:
 
 
 def test_unified_recorder_is_a_ros_free_argv_supervisor() -> None:
-    cmake = _read(RECORDING / "CMakeLists.txt")
-    source = _read(RECORDING / "src" / "lingtu_recorder_main.cpp")
-    process = _read(RECORDING / "src" / "recording_linux.cpp")
+    cargo = _read(RECORDING_CLI_RS / "Cargo.toml")
+    source = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_recorder.rs")
+    camera_linux = _read(RECORDING_CLI_RS / "src" / "camera_linux.rs")
 
-    assert "add_executable(lingtu_recorder" in cmake
+    assert 'name = "lingtu_recorder"' in cargo
+    assert not (RECORDING / "src").exists()
     assert "RecordingManager" in source
-    assert "PosixRecordingProcessFactory" in source
-    assert "execvp" in process
+    assert "Command::new(" in source
+    assert "Command::new(" in camera_linux
     for forbidden in (
         "rclcpp",
         "rosbag",
@@ -30,18 +32,18 @@ def test_unified_recorder_is_a_ros_free_argv_supervisor() -> None:
         "popen(",
         "bash -c",
     ):
-        assert forbidden not in (source + process).lower()
+        assert forbidden not in (source + camera_linux).lower()
 
 
 def test_unified_recorder_owns_one_session_not_the_product() -> None:
-    source = _read(RECORDING / "src" / "lingtu_recorder_main.cpp")
-    manager = _read(RECORDING / "src" / "recording_manager.cpp")
+    source = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_recorder.rs")
+    manager = _read(RECORDING_CORE_RS / "recording_manager.rs")
 
     for expected in (
-        'command == "start"',
-        'command == "record"',
-        'command == "status"',
-        'command == "stop"',
+        '"start" =>',
+        '"record" =>',
+        '"status" =>',
+        '"stop" =>',
         '"--root"',
         '"--prefix"',
         '"--output-dir"',
@@ -54,45 +56,45 @@ def test_unified_recorder_owns_one_session_not_the_product() -> None:
     assert "ProductControl" not in source + manager
     assert "manager_pid" in manager
     assert '"session.json.tmp"' in manager
-    assert "RecordingContext" in _read(
-        RECORDING / "include" / "lingtu" / "recording" / "recording_manager.hpp"
-    )
-    assert 'environment_or("LINGTU_PRODUCT", "manual")' in source
+    assert "pub struct RecordingContext" in manager
+    assert 'env_or("LINGTU_PRODUCT", "manual")' in source
     assert "LINGTU_PRODUCT_" + "PROFILE" not in source
     assert "product_session_id" in manager
 
 
 def test_root_control_and_catalog_are_native_owned() -> None:
-    source = _read(RECORDING / "src" / "lingtu_recorder_main.cpp")
-    catalog = _read(RECORDING / "src" / "recording_catalog.cpp")
+    source = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_recorder.rs")
+    catalog = _read(RECORDING_CORE_RS / "recording_catalog.rs")
     gateway = _read(ROOT / "src" / "gateway" / "services" / "recording.py")
 
     for expected in (
         "RootControlLock",
-        "start_root_recording",
-        "print_root_status",
-        "print_catalog_list",
-        "print_root_manifest",
-        "remove_root_session",
+        "cmd_start",
+        "print_catalog_status",
+        '"list" =>',
+        '"manifest" =>',
+        '"remove" =>',
         "inspect_recording_catalog",
         '\\"control_version\\":1',
     ):
         assert expected in source
     assert "multiple_recordings_active" in catalog
-    assert "recursive_directory_iterator" in catalog
+    assert "fn directory_size(" in catalog
+    assert "maximum_files" in catalog
     for forbidden in ("os.scandir", "os.walk", "session.json", "subprocess.Popen"):
         assert forbidden not in gateway
 
 
 def test_recording_file_management_is_native_catalog_bound_and_path_scoped() -> None:
-    source = _read(RECORDING / "src" / "lingtu_recorder_main.cpp")
-    catalog_header = _read(RECORDING / "include" / "lingtu" / "recording" / "recording_catalog.hpp")
+    source = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_recorder.rs")
+    catalog = _read(RECORDING_CORE_RS / "recording_catalog.rs")
     routes = _read(ROOT / "src" / "gateway" / "routes" / "recordings.py")
     files = _read(ROOT / "src" / "gateway" / "services" / "recording_files.py")
 
-    for command in ('command == "list"', 'command == "manifest"', 'command == "remove"'):
+    for command in ('"list" =>', '"manifest" =>', '"remove" =>'):
         assert command in source
-    assert "std::vector<RecordingManifestSnapshot> sessions" in catalog_header
+    assert "validated_session_path" in source
+    assert "pub sessions: Vec<RecordingManifestSnapshot>" in catalog
     assert '"/api/v1/recordings"' in routes
     assert '"/api/v1/recordings/{session_id}/files/{artifact_path:path}"' in routes
     assert '"/api/v1/recordings/{session_id}"' in routes
@@ -120,86 +122,78 @@ def test_sdk_domain_uses_canonical_recording_api() -> None:
 
 
 def test_status_and_stop_verify_the_live_manager_identity() -> None:
-    source = _read(RECORDING / "src" / "lingtu_recorder_main.cpp")
+    source = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_recorder.rs")
 
     for expected in (
-        "manager_identity_error",
-        'std::filesystem::canonical("/proc/self/exe"',
-        'arguments[1] != "record"',
-        'arguments[index] == "--output-dir"',
-        "::kill(static_cast<pid_t>(snapshot.manager_process_id), SIGTERM)",
-        "read_manifest(session_directory)",
+        "cmd_stop_session",
+        "read_recording_manifest",
+        "MANAGER_STOP_SENTINEL",
+        "sel.manager_process_id != child_pid",
+        "libc::kill(snap.manager_process_id as libc::pid_t, libc::SIGTERM)",
     ):
         assert expected in source
-    assert "stop_recording(" in source
-    assert "kill(-process_id" not in source
+    assert "kill(-" not in source
 
 
-def test_dds_off_build_keeps_camera_and_unified_manager_available() -> None:
-    cmake = _read(RECORDING / "CMakeLists.txt")
+def test_build_is_pure_cargo_for_supervisor_and_camera_helpers() -> None:
+    cargo = _read(RECORDING_CLI_RS / "Cargo.toml")
     build_script = _read(ROOT / "scripts" / "build" / "build_native_recording.sh")
-    assert '(cd "$BUILD_DIR" && ctest --output-on-failure)' in build_script
-    assert "ctest --test-dir" not in build_script
-
-    linux_manager_block = cmake.split("add_executable(lingtu_recorder", 1)[1]
-    assert "target_link_libraries(lingtu_recorder" in linux_manager_block
-    assert "lingtu_recording_process_linux" in linux_manager_block
-    assert "LINGTU_RECORDING_HAS_DDS=0" in linux_manager_block
-    assert '"$BUILD_DIR/lingtu_recorder"' in build_script
+    assert "cargo build" in build_script
+    assert "-p lingtu_recording_cli" in build_script
+    assert "cargo test" in build_script
+    assert "cmake -S" not in build_script
+    assert "ctest" not in build_script
+    for binary in ("lingtu_recorder", "lingtu_camera_recorder", "lingtu_camera_player"):
+        assert f'name = "{binary}"' in cargo
+        assert binary in build_script
+    assert not (RECORDING / "CMakeLists.txt").exists()
 
 
 def test_product_context_does_not_compile_a_second_recording_policy() -> None:
-    source = _read(RECORDING / "src" / "lingtu_recorder_main.cpp")
+    source = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_recorder.rs")
 
     assert '"--dds-preset"' in source
-    assert "dds_recording_plan(options.dds_preset, options.dds_topics)" in source
-    assert "dds_recording_plan(options.product)" not in source
+    assert "dds_recording_plan(&opts.dds_preset, &opts.dds_topics)" in source
+    assert "dds_recording_plan(&opts.product" not in source
     assert "selected_topics" in source
-    compact_source = " ".join(source.split())
-    assert (
-        "options.dds_topics.empty() ? topic_plan.required_topics : std::vector<std::string>{}"
-        not in compact_source
-    )
     assert '"--inspection-task-id"' in source
     assert "requires --product inspection" in source
     assert "requires --product-session-id" in source
     assert "task-bound inspection recording requires selected topic" in source
-    assert "required_topics.emplace_back(topic)" in source
+    assert "required_topics.push(t.to_owned())" in source
 
 
 def test_manager_manifest_is_atomic_and_fails_closed_on_artifacts() -> None:
-    manager = _read(RECORDING / "src" / "recording_manager.cpp")
+    manager = _read(RECORDING_CORE_RS / "recording_manager.rs")
 
     assert '"session.json.tmp"' in manager
-    assert "fdatasync" in manager
-    assert "sync_directory" in manager
+    assert "sync_data()" in manager
+    assert "durable_sync_directory" in manager
+    assert "replace_file_durable" in manager
     assert "is_regular_file" in manager
-    assert "file_size" in manager
+    assert "meta.len() == 0" in manager
     assert "required recording artifact is empty" in manager
 
 
 def test_native_recorder_storage_admission_is_visible_and_fail_fast() -> None:
-    source = _read(RECORDING / "src" / "lingtu_recorder_main.cpp")
-    manager = _read(RECORDING / "src" / "recording_manager.cpp")
+    source = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_recorder.rs")
+    manager = _read(RECORDING_CORE_RS / "recording_manager.rs")
     manager = manager.replace("\\\"", '"')
-    header = _read(
-        RECORDING / "include" / "lingtu" / "recording" / "recording_manager.hpp"
-    )
 
     for expected in (
         '"--min-free-gib"',
-        "minimum_free_bytes{5 * kBytesPerGib}",
-        "parse_gibibytes",
-        "spec.minimum_free_bytes = options.minimum_free_bytes",
-        '"\\nminimum_free_bytes="',
+        "DEFAULT_MIN_FREE_BYTES",
+        "parse_gib",
+        "minimum_free_bytes: opts.min_free_bytes",
+        'println!("minimum_free_bytes={}"',
     ):
         assert expected in source
 
-    assert "std::uint64_t minimum_free_bytes{0}" in header
-    assert "available_bytes_at_start" in header
-    assert "std::filesystem::space" in manager
+    assert "pub minimum_free_bytes: u64" in manager
+    assert "pub available_bytes_at_start: u64" in manager
+    assert "disk_space(" in manager
     assert "insufficient recording storage: required=" in manager
     assert '\"storage\":{\"minimum_free_bytes\":' in manager
-    assert manager.index("std::filesystem::space") < manager.index(
-        "std::filesystem::create_directory(spec.session_directory)"
+    assert manager.index("self.storage_probe.available_bytes") < manager.index(
+        "fs::create_dir(&spec.session_directory)"
     )

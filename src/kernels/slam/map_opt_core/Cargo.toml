@@ -1,0 +1,20 @@
+[package]
+name = "lingtu_map_opt_core"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu zero-dependency Rust SLAM pose-graph optimization, loop-closure ICP, and map assembly compute kernel"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_map_opt_core"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "lt_pgo"
+path = "src/bin/lt_pgo.rs"
+
+[[bin]]
+name = "lt_loop_verify"
+path = "src/bin/lt_loop_verify.rs"
+
+[dependencies]

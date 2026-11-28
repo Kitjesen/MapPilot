@@ -96,8 +96,6 @@ jobs:
             ccache \
             cmake \
             curl \
-            cyclonedds-dev \
-            cyclonedds-tools \
             libeigen3-dev \
             libgrpc++-dev \
             libgtest-dev \

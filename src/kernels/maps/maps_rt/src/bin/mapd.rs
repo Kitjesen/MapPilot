@@ -1,0 +1,785 @@
+//! Pure-Rust `mapd` daemon (Milestone B Complete).
+//!
+//! Replaces C++ `mapd` directly on top of `lingtu_zenoh_bus` + `lingtu_map_core_rs`:
+//! - Zenoh `Queryable` on `rt/maps/query` (zero `mapd.sock` required)
+//! - `LiveMapEngine` (`VoxelLayer`, `RollingOccupancyGrid`, `PersistentBlockGrid`, 2D ESDF)
+//!   publishing `/maps/live_cloud`, `/maps/voxel_cloud`, `/maps/local_collision`,
+//!   `/maps/accumulated_cloud`, `/maps/occupancy`, `/maps/elevation`, `/maps/esdf`,
+//!   `/maps/scene` (via explicit SHM `publish_in_place` on heavy payloads) and `/maps/state`
+//! - `SaveCoordinator` handling `/slam/map_command` <-> `/slam/map_event` + DUFO + 2D grid build
+//! - `ActivationCoordinator` handling `/maps/activation/request` <-> `/maps/activation/ack`
+//! - Atomic `--status-file` readiness snapshot.
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use lingtu_maps_rt::activation::{
+    format_activation_result_json, ActivationCoordinator, ActivationOperation, ActivationRequest,
+    ActivationResult,
+};
+use lingtu_maps_rt::live_engine::{LiveEngineConfig, LiveEngineStats, LiveMapEngine};
+use lingtu_maps_rt::save_coord::{SaveCoordinator, SaveCoordinatorConfig};
+use lingtu_maps_rt::service::{dispatch_query_json, MapsService};
+use lingtu_maps_rt::store::{write_text_atomic, MapStore};
+use lingtu_zenoh_bus::generated::{messages as msg, topics};
+use lingtu_zenoh_bus::{BusPublisher, BusSession, CdrEncode};
+use serde_json::json;
+
+#[path = "lingtu_mapctl.rs"]
+#[allow(dead_code)]
+mod mapctl_bin;
+
+const ACTIVATION_CACHE_SIZE: usize = 128;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
+
+struct Options {
+    domain_id: u32,
+    map_root: PathBuf,
+    status_file: Option<PathBuf>,
+    stop_file: Option<PathBuf>,
+    product: String,
+    product_session_id: String,
+    state_hz: f64,
+    cloud_hz: f64,
+    map_hz: f64,
+    scene_hz: f64,
+    query_enabled: bool,
+    engine_cfg: LiveEngineConfig,
+}
+
+fn env_or(name: &str, fallback: &str) -> String {
+    env::var(name)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+fn resolve_map_root() -> PathBuf {
+    if let Ok(val) = env::var("NAV_MAP_DIR") {
+        if !val.is_empty() {
+            return PathBuf::from(val);
+        }
+    }
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
+        if !home.is_empty() {
+            return PathBuf::from(home).join("data").join("lingtu").join("maps");
+        }
+    }
+    PathBuf::from("maps")
+}
+
+fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
+    let domain_id: u32 = env_or(
+        "LINGTU_DDS_DOMAIN_ID",
+        &env_or("LINGTU_DDS_DOMAIN", &env_or("CYCLONEDDS_DOMAIN_ID", "0")),
+    )
+    .parse()
+    .map_err(|_| "LINGTU_DDS_DOMAIN_ID is invalid".to_owned())?;
+    let status_file = env::var("LINGTU_MAPD_STATUS_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("LINGTU_SESSION_ROOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|root| PathBuf::from(root).join("mapd.status.json"))
+        });
+    let stop_file = env::var("LINGTU_MAPD_STOP_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut opts = Options {
+        domain_id,
+        map_root: resolve_map_root(),
+        status_file,
+        stop_file,
+        product: env_or("LINGTU_PRODUCT", "persistent"),
+        product_session_id: env_or("LINGTU_PRODUCT_SESSION_ID", "persistent"),
+        state_hz: 2.0,
+        cloud_hz: 10.0,
+        map_hz: 2.0,
+        scene_hz: 1.0,
+        query_enabled: true,
+        engine_cfg: LiveEngineConfig::default(),
+    };
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("{a} requires a value"))
+        };
+        match a {
+            "-h" | "--help" => {
+                println!(
+                    "\
+mapd [options]
+  --domain-id N        Zenoh/DDS domain id (default: 0)
+  --map-root PATH      saved-map root directory
+  --status-file PATH   atomic readiness/status JSON snapshot
+  --stop-file PATH     optional cross-platform graceful stop trigger
+  --state-hz HZ        /maps/state publish rate (default: 2.0)
+  --cloud-hz HZ        live/voxel/local-collision rate limit (default: 10.0)
+  --map-hz HZ          accumulated/occupancy/elevation/esdf rate (default: 2.0)
+  --scene-hz HZ        coherent /maps/scene publish rate (default: 1.0)
+  --max-range M        occupancy ray max range in meters (default: 12.0)
+  --disable-query      disable rt/maps/query Zenoh Queryable"
+                );
+                return Ok(None);
+            }
+            "--domain-id" | "--domain" => {
+                opts.domain_id = next(&mut i)?
+                    .parse()
+                    .map_err(|_| "--domain-id is invalid".to_owned())?;
+            }
+            "--map-root" => opts.map_root = PathBuf::from(next(&mut i)?),
+            "--status-file" => opts.status_file = Some(PathBuf::from(next(&mut i)?)),
+            "--stop-file" => opts.stop_file = Some(PathBuf::from(next(&mut i)?)),
+            "--state-hz" => {
+                opts.state_hz = next(&mut i)?
+                    .parse::<f64>()
+                    .map_err(|_| "--state-hz is invalid".to_owned())?
+                    .max(0.2);
+            }
+            "--cloud-hz" => {
+                opts.cloud_hz = next(&mut i)?
+                    .parse::<f64>()
+                    .map_err(|_| "--cloud-hz is invalid".to_owned())?
+                    .max(0.5);
+            }
+            "--map-hz" => {
+                opts.map_hz = next(&mut i)?
+                    .parse::<f64>()
+                    .map_err(|_| "--map-hz is invalid".to_owned())?
+                    .max(0.2);
+            }
+            "--scene-hz" => {
+                opts.scene_hz = next(&mut i)?
+                    .parse::<f64>()
+                    .map_err(|_| "--scene-hz is invalid".to_owned())?
+                    .max(0.2);
+            }
+            "--max-voxels" => {
+                opts.engine_cfg.max_voxels = next(&mut i)?
+                    .parse::<usize>()
+                    .map_err(|_| "--max-voxels is invalid".to_owned())?
+                    .max(1024);
+            }
+            "--max-voxel-snapshot-points" => {
+                opts.engine_cfg.max_voxel_snapshot_points = next(&mut i)?
+                    .parse::<usize>()
+                    .map_err(|_| "--max-voxel-snapshot-points is invalid".to_owned())?
+                    .max(256);
+            }
+            "--voxel-snapshot-radius" => {
+                opts.engine_cfg.voxel_snapshot_radius_m = next(&mut i)?
+                    .parse::<f32>()
+                    .map_err(|_| "--voxel-snapshot-radius is invalid".to_owned())?
+                    .max(1.0);
+            }
+            "--min-range" => {
+                let v: f64 = next(&mut i)?
+                    .parse()
+                    .map_err(|_| "--min-range is invalid".to_owned())?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("--min-range is invalid".to_owned());
+                }
+            }
+            "--max-range" => {
+                let v: f64 = next(&mut i)?
+                    .parse()
+                    .map_err(|_| "--max-range is invalid".to_owned())?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--max-range is invalid".to_owned());
+                }
+                opts.engine_cfg.occ_max_ray_range_m = v;
+            }
+            "--decay-ms" | "--stale-ms" => {
+                let _: u64 = next(&mut i)?
+                    .parse()
+                    .map_err(|_| format!("{a} is invalid"))?;
+            }
+            "--disable-query" => opts.query_enabled = false,
+            "--query-socket"
+            | "--query-max-json-bytes"
+            | "--max-points"
+            | "--max-cloud-bytes"
+            | "--max-fields"
+            | "--max-point-step"
+            | "--max-string-bytes"
+            | "--max-scene-bytes" => {
+                let _ = next(&mut i)?;
+            }
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Some(opts))
+}
+
+fn now_unix_time() -> (i32, u32) {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    (dur.as_secs() as i32, dur.subsec_nanos())
+}
+
+fn new_boot_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("mapd-rs-{}-{nanos:x}", std::process::id())
+}
+
+fn publish_cdr_shm<T: CdrEncode>(
+    pub_: &BusPublisher,
+    value: &T,
+    attempts: &mut u64,
+    failures: &mut u64,
+) -> bool {
+    let encoded = value.encode_cdr();
+    *attempts += 1;
+    let res = pub_.publish_in_place(encoded.len(), 0, |buf: &mut [u8]| {
+        buf.copy_from_slice(&encoded);
+    });
+    if res.is_err() {
+        *failures += 1;
+        false
+    } else {
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_status_snapshot(
+    path: &PathBuf,
+    running: bool,
+    boot_id: &str,
+    product: &str,
+    product_session_id: &str,
+    stats: &LiveEngineStats,
+    active_map_id: &str,
+    domain_id: u32,
+    dds_received: u64,
+    dds_decoded: u64,
+    last_cloud_gen: u64,
+    last_map_gen: u64,
+    last_scene_gen: u64,
+    write_attempts: u64,
+    write_failures: u64,
+) {
+    let publications_ready = stats.live && last_cloud_gen > 0;
+    let current_generation_published = stats.live && last_cloud_gen == stats.generation;
+    let ready = running
+        && stats.live
+        && stats.observation_sequence > 0
+        && stats.generation > 0
+        && publications_ready
+        && current_generation_published;
+    let status = if !running {
+        "stopped"
+    } else if ready {
+        "ready"
+    } else {
+        "waiting_for_observation"
+    };
+    let payload = json!({
+        "schema_version": "lingtu.maps.runtime.v1",
+        "process": "mapd",
+        "runtime": "rust",
+        "native_product": {
+            "product": product,
+            "product_session_id": product_session_id,
+        },
+        "ready": ready,
+        "status": status,
+        "domain_id": domain_id,
+        "producer_boot_id": boot_id,
+        "active_map_id": active_map_id,
+        "running": running,
+        "live": stats.live,
+        "capacity_limited": false,
+        "required_publications_ready": publications_ready,
+        "current_generation_published": current_generation_published,
+        "state_published_generation": stats.generation,
+        "realtime_clouds_published_generation": last_cloud_gen,
+        "map_layers_published_generation": last_map_gen,
+        "scene_published_generation": last_scene_gen,
+        "reset_epoch": stats.reset_epoch,
+        "observation_sequence": stats.observation_sequence,
+        "generation": stats.generation,
+        "accepted_observations": stats.accepted_observations,
+        "processed_observations": stats.processed_observations,
+        "dds_received": dds_received,
+        "dds_decoded": dds_decoded,
+        "dds_unhealthy_writers": 0,
+        "engine_error": stats.last_error,
+        "input_error": "",
+        "output_error": "",
+        "live_points": stats.live_points,
+        "voxel_cells": stats.voxel_cells,
+        "accumulated_cells": stats.accumulated_cells,
+        "dds_write_attempts": write_attempts,
+        "dds_write_failures": write_failures,
+    });
+    let _ = write_text_atomic(path, &format!("{payload}\n"));
+}
+
+fn main() -> ExitCode {
+    if let Some(stem) = env::args_os()
+        .next()
+        .as_deref()
+        .and_then(|a| std::path::Path::new(a).file_stem())
+        .and_then(|s| s.to_str())
+    {
+        if stem == "lingtu-mapctl" {
+            return mapctl_bin::run_cli();
+        }
+    }
+    install_signal_handlers();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let opts = match parse_options(&args) {
+        Ok(Some(o)) => o,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mapd: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if let Err(e) = run_daemon(opts) {
+        eprintln!("mapd: {e}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_daemon(opts: Options) -> Result<(), String> {
+    let store = MapStore::new(&opts.map_root)?;
+    let boot_id = new_boot_id();
+    let session = BusSession::open(opts.domain_id as i32, None)?;
+    let mut engine = LiveMapEngine::new(opts.engine_cfg)?;
+
+    let activation = Arc::new(Mutex::new(ActivationCoordinator::new(store.clone())));
+    let save_coord = Arc::new(Mutex::new(SaveCoordinator::new(
+        store.clone(),
+        SaveCoordinatorConfig {
+            product: opts.product.clone(),
+            product_session_id: opts.product_session_id.clone(),
+            save_patches: true,
+        },
+    )));
+    let service = Arc::new(MapsService::new(store));
+    let query_seq = Arc::new(AtomicU64::new(1));
+
+    // Subscriptions
+    let act_req_sub = session.declare_typed_subscriber::<msg::MapActivationRequest>(
+        topics::MAPS_ACTIVATION_REQUEST.wire_key,
+        topics::MAPS_ACTIVATION_REQUEST.qos,
+    )?;
+    let obs_sub = session.declare_typed_subscriber::<msg::MapObservation>(
+        topics::MAP_OBSERVATION.wire_key,
+        topics::MAP_OBSERVATION.qos,
+    )?;
+    let snap_ack_sub = session.declare_typed_subscriber::<msg::SlamMapSnapshotAck>(
+        topics::SLAM_MAP_SNAPSHOT_ACK.wire_key,
+        topics::SLAM_MAP_SNAPSHOT_ACK.qos,
+    )?;
+
+    // Publishers
+    let act_ack_pub = session.declare_typed_publisher::<msg::MapActivationAck>(
+        topics::MAPS_ACTIVATION_ACK.wire_key,
+        topics::MAPS_ACTIVATION_ACK.qos,
+    )?;
+    let snap_req_pub = session.declare_typed_publisher::<msg::SlamMapSnapshotRequest>(
+        topics::SLAM_MAP_SNAPSHOT_REQUEST.wire_key,
+        topics::SLAM_MAP_SNAPSHOT_REQUEST.qos,
+    )?;
+    let state_pub = session.declare_typed_publisher::<msg::MapRuntimeState>(
+        topics::MAPS_STATE.wire_key,
+        topics::MAPS_STATE.qos,
+    )?;
+    let live_cloud_pub = session.declare_publisher(
+        topics::MAPS_LIVE_CLOUD.wire_key,
+        topics::MAPS_LIVE_CLOUD.qos,
+    )?;
+    let voxel_cloud_pub = session.declare_publisher(
+        topics::MAPS_VOXEL_CLOUD.wire_key,
+        topics::MAPS_VOXEL_CLOUD.qos,
+    )?;
+    let collision_pub = session.declare_publisher(
+        topics::MAPS_LOCAL_COLLISION.wire_key,
+        topics::MAPS_LOCAL_COLLISION.qos,
+    )?;
+    let accum_cloud_pub = session.declare_publisher(
+        topics::MAPS_ACCUMULATED_CLOUD.wire_key,
+        topics::MAPS_ACCUMULATED_CLOUD.qos,
+    )?;
+    let occupancy_pub = session.declare_publisher(
+        topics::MAPS_OCCUPANCY.wire_key,
+        topics::MAPS_OCCUPANCY.qos,
+    )?;
+    let elevation_pub = session.declare_publisher(
+        topics::MAPS_ELEVATION.wire_key,
+        topics::MAPS_ELEVATION.qos,
+    )?;
+    let esdf_pub = session.declare_publisher(
+        topics::MAPS_ESDF.wire_key,
+        topics::MAPS_ESDF.qos,
+    )?;
+    let scene_pub = session.declare_publisher(
+        topics::MAPS_SCENE.wire_key,
+        topics::MAPS_SCENE.qos,
+    )?;
+
+    let _queryable = if opts.query_enabled {
+        let svc = Arc::clone(&service);
+        let act = Arc::clone(&activation);
+        let sc = Arc::clone(&save_coord);
+        let seq = Arc::clone(&query_seq);
+        let boot = boot_id.clone();
+        Some(session.declare_queryable("rt/maps/query", move |_key, payload| {
+            let req_text = std::str::from_utf8(payload)
+                .map_err(|_| "request payload must be UTF-8 JSON".to_owned())?;
+            let mut handler =
+                |op: &str, map_id: &str, caller: &str, reason: &str| -> Result<String, String> {
+                    if op != "stage" && op != "clear" {
+                        return Err(format!("unsupported activation operation: {op}"));
+                    }
+                    if op == "stage" && map_id.is_empty() {
+                        return Err("map_id is required for stage".into());
+                    }
+                    let req_id = format!("zenoh-activate-{}", seq.fetch_add(1, Ordering::Relaxed));
+                    let mut guard = act.lock().unwrap_or_else(|e| e.into_inner());
+                    let res = match (|| -> Result<ActivationResult, String> {
+                        let mut r = if op == "stage" {
+                            guard.prepare_stage(map_id)?
+                        } else {
+                            guard.prepare_clear()?
+                        };
+                        r.request_id = req_id.clone();
+                        r.caller = caller.to_owned();
+                        r.reason = reason.to_owned();
+                        let mut out = guard.execute(&r);
+                        out.producer_boot_id = boot.clone();
+                        Ok(out)
+                    })() {
+                        Ok(r) => r,
+                        Err(e) => ActivationResult {
+                            request_id: req_id,
+                            operation: if op == "stage" {
+                                ActivationOperation::Stage
+                            } else {
+                                ActivationOperation::Clear
+                            },
+                            accepted: false,
+                            message: e,
+                            changed: false,
+                            target: Default::default(),
+                            previous: Default::default(),
+                            active: guard.active_identity(),
+                            producer_boot_id: boot.clone(),
+                        },
+                    };
+                    Ok(format_activation_result_json(&res, op, false))
+                };
+            let mut sc_guard = sc.lock().unwrap_or_else(|e| e.into_inner());
+            let reply = dispatch_query_json(&svc, Some(&mut sc_guard), req_text, Some(&mut handler));
+            Ok(reply.into_bytes())
+        })?)
+    } else {
+        None
+    };
+
+    let mut dds_received = 0u64;
+    let mut dds_decoded = 0u64;
+    let mut write_attempts = 0u64;
+    let mut write_failures = 0u64;
+    let mut last_cloud_gen = 0u64;
+    let mut last_map_gen = 0u64;
+    let mut last_scene_gen = 0u64;
+
+    let mut act_cache: HashMap<String, (ActivationRequest, ActivationResult)> = HashMap::new();
+    let mut act_order: VecDeque<String> = VecDeque::new();
+
+    let state_period = Duration::from_secs_f64(1.0 / opts.state_hz);
+    let cloud_period = Duration::from_secs_f64(1.0 / opts.cloud_hz);
+    let map_period = Duration::from_secs_f64(1.0 / opts.map_hz);
+    let scene_period = Duration::from_secs_f64(1.0 / opts.scene_hz);
+    let mut next_state = Instant::now();
+    let mut next_cloud = Instant::now();
+    let mut next_map = Instant::now();
+    let mut next_scene = Instant::now();
+
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        if let Some(ref stop_path) = opts.stop_file {
+            if stop_path.exists() {
+                break;
+            }
+        }
+
+        // 1. Drain outbound SaveMap SLAM snapshot requests & inbound SLAM snapshot ACKs.
+        {
+            let mut sc = save_coord.lock().unwrap_or_else(|e| e.into_inner());
+            for req in sc.drain_outbound_requests() {
+                write_attempts += 1;
+                if snap_req_pub.publish(&req).is_err() {
+                    write_failures += 1;
+                }
+            }
+            while let Ok(Some((ack, _))) = snap_ack_sub.take() {
+                sc.handle_snapshot_ack(&ack);
+            }
+        }
+
+        // 2. Drain Zenoh activation requests with 128-entry idempotency cache.
+        while let Ok(Some((wire_req, _))) = act_req_sub.take() {
+            let Ok(req) = ActivationRequest::from_wire(&wire_req) else {
+                continue;
+            };
+            if let Some((prev_req, prev_res)) = act_cache.get(&req.request_id) {
+                if prev_req == &req {
+                    let _ = act_ack_pub.publish(&prev_res.to_wire());
+                } else {
+                    let active = activation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_identity();
+                    let conflict = ActivationResult {
+                        request_id: req.request_id,
+                        operation: req.operation,
+                        accepted: false,
+                        message: "request_id_conflict".into(),
+                        changed: false,
+                        target: req.target,
+                        previous: req.previous,
+                        active,
+                        producer_boot_id: boot_id.clone(),
+                    };
+                    let _ = act_ack_pub.publish(&conflict.to_wire());
+                }
+                continue;
+            }
+            let mut result = activation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .execute(&req);
+            result.producer_boot_id = boot_id.clone();
+            let _ = act_ack_pub.publish(&result.to_wire());
+            act_order.push_back(req.request_id.clone());
+            act_cache.insert(req.request_id.clone(), (req, result));
+            if act_order.len() > ACTIVATION_CACHE_SIZE {
+                if let Some(evicted) = act_order.pop_front() {
+                    act_cache.remove(&evicted);
+                }
+            }
+        }
+
+        // 3. Ingest latest MapObservation into LiveMapEngine.
+        let mut latest_obs: Option<msg::MapObservation> = None;
+        while let Ok(Some((obs, _))) = obs_sub.take() {
+            dds_received += 1;
+            dds_decoded += 1;
+            latest_obs = Some(obs);
+        }
+        if let Some(obs) = latest_obs {
+            engine.ingest_observation(&obs);
+        }
+
+        let now = Instant::now();
+        let gen = engine.stats().generation;
+
+        // 4. Publish realtime clouds + local collision at cloud_hz via SHM zero-copy.
+        if gen > 0 && gen != last_cloud_gen && now >= next_cloud {
+            let live_cloud = engine.build_live_cloud();
+            let voxel_cloud = engine.build_voxel_cloud();
+            let collision = engine.build_local_collision();
+            let ok1 = publish_cdr_shm(&live_cloud_pub, &live_cloud, &mut write_attempts, &mut write_failures);
+            let ok2 = publish_cdr_shm(&voxel_cloud_pub, &voxel_cloud, &mut write_attempts, &mut write_failures);
+            let ok3 = publish_cdr_shm(&collision_pub, &collision, &mut write_attempts, &mut write_failures);
+            if ok1 && ok2 && ok3 {
+                last_cloud_gen = gen;
+            }
+            next_cloud = now + cloud_period;
+        }
+
+        // 5. Publish accumulated cloud + 2D occupancy/elevation/ESDF at map_hz.
+        if gen > 0 && gen != last_map_gen && now >= next_map {
+            let accum = engine.build_accumulated_cloud();
+            let (occ, elev, esdf) = engine.build_map_grids();
+            let ok1 = publish_cdr_shm(&accum_cloud_pub, &accum, &mut write_attempts, &mut write_failures);
+            let ok2 = publish_cdr_shm(&occupancy_pub, &occ, &mut write_attempts, &mut write_failures);
+            let ok3 = publish_cdr_shm(&elevation_pub, &elev, &mut write_attempts, &mut write_failures);
+            let ok4 = publish_cdr_shm(&esdf_pub, &esdf, &mut write_attempts, &mut write_failures);
+            if ok1 && ok2 && ok3 && ok4 {
+                last_map_gen = gen;
+            }
+            next_map = now + map_period;
+        }
+
+        // 6. Publish coherent MapScene at scene_hz.
+        if gen > 0 && gen != last_scene_gen && now >= next_scene {
+            let scene = engine.build_scene(&boot_id);
+            if publish_cdr_shm(&scene_pub, &scene, &mut write_attempts, &mut write_failures) {
+                last_scene_gen = gen;
+            }
+            next_scene = now + scene_period;
+        }
+
+        // 7. Publish /maps/state + atomic status file at state_hz.
+        if now >= next_state {
+            let stats = engine.stats();
+            let active_id = activation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_identity();
+            let (sec, nanosec) = now_unix_time();
+            let state_msg = msg::MapRuntimeState {
+                header: msg::Header {
+                    stamp: msg::Time { sec, nanosec },
+                    frame_id: "map".into(),
+                },
+                producer_boot_id: boot_id.clone(),
+                active_map: active_id.to_wire(),
+                running: true,
+                live: stats.live,
+                reset_epoch: stats.reset_epoch,
+                observation_sequence: stats.observation_sequence,
+                generation: stats.generation,
+                accepted_observations: stats.accepted_observations,
+                processed_observations: stats.processed_observations,
+                epoch_resets: stats.epoch_resets,
+                live_points: stats.live_points,
+                voxel_cells: stats.voxel_cells,
+                accumulated_cells: stats.accumulated_cells,
+                pose_quality: stats.pose_quality,
+                pose_state: stats.pose_state.clone(),
+                pose_reason: stats.pose_reason.clone(),
+                dds_write_attempts: write_attempts,
+                dds_write_failures: write_failures,
+                required_publications_ready: stats.live && last_cloud_gen > 0,
+                current_generation_published: stats.live && last_cloud_gen == stats.generation,
+                state_published_generation: stats.generation,
+                realtime_clouds_published_generation: last_cloud_gen,
+                map_layers_published_generation: last_map_gen,
+                scene_published_generation: last_scene_gen,
+                engine_error: stats.last_error.clone(),
+                ..Default::default()
+            };
+            write_attempts += 1;
+            if state_pub.publish(&state_msg).is_err() {
+                write_failures += 1;
+            }
+            if let Some(ref status_path) = opts.status_file {
+                write_status_snapshot(
+                    status_path,
+                    true,
+                    &boot_id,
+                    &opts.product,
+                    &opts.product_session_id,
+                    stats,
+                    &active_id.map_id,
+                    opts.domain_id,
+                    dds_received,
+                    dds_decoded,
+                    last_cloud_gen,
+                    last_map_gen,
+                    last_scene_gen,
+                    write_attempts,
+                    write_failures,
+                );
+            }
+            next_state = now + state_period;
+        }
+
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    if let Some(ref status_path) = opts.status_file {
+        let active_id = activation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_identity();
+        write_status_snapshot(
+            status_path,
+            false,
+            &boot_id,
+            &opts.product,
+            &opts.product_session_id,
+            engine.stats(),
+            &active_id.map_id,
+            opts.domain_id,
+            dds_received,
+            dds_decoded,
+            last_cloud_gen,
+            last_map_gen,
+            last_scene_gen,
+            write_attempts,
+            write_failures,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_options;
+
+    #[test]
+    fn parse_mujoco_range_flags() {
+        let args: Vec<String> = [
+            "--min-range",
+            "0.1",
+            "--max-range",
+            "12.0",
+            "--decay-ms",
+            "250",
+            "--stale-ms",
+            "1000",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let opts = parse_options(&args)
+            .expect("valid MuJoCo range flags")
+            .expect("options parsed");
+        assert!((opts.engine_cfg.occ_max_ray_range_m - 12.0).abs() < f64::EPSILON);
+
+        for bad in [
+            ["--min-range", "-0.1"],
+            ["--max-range", "0"],
+            ["--max-range", "-1.0"],
+        ] {
+            let bad_args: Vec<String> = bad.iter().map(|s| (*s).to_owned()).collect();
+            assert!(parse_options(&bad_args).is_err(), "expected error for {bad:?}");
+        }
+    }
+}

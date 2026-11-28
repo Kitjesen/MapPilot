@@ -107,6 +107,6 @@ consumer receives body truth only and does not parse the source model:
 
 ```powershell
 build/mujoco-runtime/Release/lingtu_mujoco_snapshot.exe `
-  sim/packages/robots/doso/thunder_v4/mjcf/thunderv4.xml v4_nominal_stand `
+  sim/packages/robots/doso/thunder_v4/mjcf/thunderv4.xml v4_board_stand `
   > build/unreal-assets/thunderv4-nominal.snapshot.json
 ```

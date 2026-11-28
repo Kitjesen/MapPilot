@@ -1,0 +1,25 @@
+{
+  "extends": "local_scan_pedestrian.json",
+  "name": "mujoco_local_scan_physical_pedestrian_pcd",
+  "description": "Thunder V4 truth-localized SCAN navigation through a physical crossing pedestrian using direct map.pcd global planning via Rust MLS ground_query (zero octomap.ot loaded by navd).",
+  "map_files": {
+    "slam": "map.pcd",
+    "planner": "map.pcd",
+    "metadata": "metadata.json"
+  },
+  "acceptance_scope": {
+    "coverage": "component",
+    "claims": [
+      "OctoPlanner3D loads and plans directly on same_source_map/map.pcd without loading octomap.ot",
+      "centered PCD Z quantization aligns the z=0.00 m floor datum and lifts to support_height_m=0.45 m for SCAN",
+      "native SCAN stops for the observed moving pedestrian and resumes toward the goal",
+      "every visible physical step is checked for entity contact, with final arrival and exact driver stop"
+    ],
+    "excluded_claims": [
+      "LTLIO localization quality",
+      "full ProductControl navigation acceptance",
+      "removal of octomap.ot from ProductControl or saved-map metadata schema",
+      "physical robot motion"
+    ]
+  }
+}

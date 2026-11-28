@@ -38,12 +38,10 @@ service seam around it or separate map and relocalization jobs.
 
 | Path | Kind | Owns | Does not own |
 | --- | --- | --- | --- |
-| `ltlio/` | algorithm library | LTLIO state estimation, scan/IMU update, elevator transport mode, and frontend configuration | DDS, Product lifecycle, saved-map activation, navigation decisions |
+| `src/kernels/slam/lidar_frontend/` | Rust core crate | LTLIO state estimation, scan/IMU update, elevator transport mode, 3D-BBS, planar ICP | Zenoh I/O, Product lifecycle, navigation decisions |
+| `src/kernels/slam/slam_rt/` | Rust field runtime | `slamd`, `slamctl`, Zenoh input/output, backend lifecycle, status, map/odom, save/load and relocalization wiring | A second filter or an independent pose solver |
+| `src/kernels/slam/map_opt_core/` | Rust core + tools | online keyframe graph, save-time PGO, loop verification (`lt_pgo`, `lt_loop_verify`) and PCD/pose I/O | Zenoh topics, field motion |
 | `leg_odometry/` | local measurement diagnostics | externally supplied leg-chain FK/Jacobian and contact-velocity residuals with explicit point, time and contact assumptions | contact detection, measurement covariance, production filter updates, DDS or another pose estimator |
-| `slam/cpp/` | field service adapter | `slamd`, DDS input/output, backend lifecycle, status, map/odom publication, save/load and relocalization wiring | A second filter or an independent pose solver |
-| `online_mapping/` | online map backend | online queue, GTSAM/iSAM2 loop backend and corrected preview | sensor ownership, live LTLIO odometry, navigation paths |
-| `map_optimization/` | map optimization and shared file I/O | save-time PGO, loop verification, map-bundle tools and point-cloud/pose readers | online scheduling, DDS topics, field motion |
-| `relocalization/` | relocalization library | seeded/global registration and ICP refinement used by the service adapter | continuous odometry or map persistence |
 | `adapters/` | Python API adapter | normalized localization status and native endpoint calls | estimation, map geometry, or transport policy |
 
 The runtime path is therefore:

@@ -432,3 +432,43 @@ def test_saved_map_relocalize_latest_map_uses_newest_generic_native_artifact(
     monkeypatch.setattr(gate, "ROOT", tmp_path)
 
     assert gate._resolve_latest_map() == new_map
+
+
+def test_saved_map_v1_nested_metadata(tmp_path: Path):
+    from sim.scripts.mujoco.saved_map_relocalization import (
+        _map_metadata_contract,
+        _resolve_live_world_arg,
+    )
+
+    map_pcd = tmp_path / "same_source_map/map.pcd"
+    map_pcd.parent.mkdir()
+    map_pcd.write_text("VERSION 0.7\nDATA ascii\n", encoding="ascii")
+    metadata = {
+        "schema_version": "lingtu.saved_map_artifacts.v1",
+        "source_profile": "mujoco_industrial_park_saved_map_gate",
+        "artifacts": {
+            "map_pcd": {
+                "path": "map.pcd",
+                "point_count": 1026978,
+            }
+        },
+    }
+    (map_pcd.parent / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+    contract = _map_metadata_contract(map_pcd)
+    assert contract["ok"] is True
+    assert contract["world"] == "industrial_park"
+    assert contract["artifacts"]["map_pcd"]["point_count"] == 1026978
+    assert _resolve_live_world_arg("map_metadata", metadata) == "industrial_park"
+
+
+def test_windows_prefers_exe_binaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import sim.scripts.mujoco.saved_map_relocalization as gate
+
+    linux_bin = tmp_path / "sensor_pub"
+    win_exe = tmp_path / "sensor_pub_win.exe"
+    monkeypatch.setattr(gate.os, "name", "nt")
+
+    candidates = gate._binary_candidates("", linux_bin, win_exe)
+    assert candidates.index(win_exe) < candidates.index(linux_bin)
+

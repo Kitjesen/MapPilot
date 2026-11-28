@@ -254,24 +254,22 @@ def test_camera_dds_cpp_publisher_has_typed_writers_and_build_target() -> None:
     runner = (_REPO_ROOT / "scripts" / "deploy" / "thunder" / "run_camera_dds.sh").read_text(encoding="utf-8")
 
     assert "add_executable(lingtu_camera_dds" in camera_cmake
+    assert "lingtu_zenoh_contracts" in camera_cmake
     assert "--target lingtu_camera_dds" in build_script
-    assert "LINGTU_CYCLONEDDS_PREFIX" in build_script
-    assert "CMAKE_PREFIX_PATH" in build_script
-    assert "include/${multiarch}" in build_script
     assert "--parallel" in build_script
     assert "native camera DDS publisher is missing" in build_script
     assert "LINGTU_CAMERA_DDS_BIN" in runner
     assert "ERROR: native camera DDS publisher is missing" in runner
 
+    assert "lingtu::zenoh_bus::Publisher<" in camera_dds_source
     for writer in ("color_writer_", "depth_writer_", "info_writer_"):
-        assert "dds_create_writer(publisher_, topic" in camera_dds_source
         assert writer in camera_dds_source
 
     for topic in ("kCameraColor", "kCameraDepth", "kCameraInfo"):
         assert topic in camera_dds_source
 
-    for dds_type in ("lingtu_dds_Image_desc", "lingtu_dds_CameraInfo_desc"):
-        assert dds_type in camera_dds_source
+    for msg_type in ("lingtu::msg::Image", "lingtu::msg::CameraInfo"):
+        assert msg_type in camera_dds_source
 
     assert "msg.depth_scale = header.depth_scale_m" in camera_dds_source
     assert "last_info_header" in camera_dds_source
@@ -279,9 +277,9 @@ def test_camera_dds_cpp_publisher_has_typed_writers_and_build_target() -> None:
     assert "info_header.timestamp_s = now_s" in camera_dds_source
 
     for write_call in (
-        "dds_write(color_writer_, &msg)",
-        "dds_write(depth_writer_, &msg)",
-        "dds_write(info_writer_, &msg)",
+        "color_writer_.publish(msg)",
+        "depth_writer_.publish(msg)",
+        "info_writer_.publish(msg)",
     ):
         assert write_call in camera_dds_source
 
@@ -415,7 +413,7 @@ def test_orbbec_capture_fails_fast_when_no_frames() -> None:
     assert "no valid Orbbec frames before startup timeout" in capture_source
     assert "camera capture ended before publishing the next record" in camera_dds_source
     assert "LINGTU_CAMERA_STARTUP_FRAME_TIMEOUT_MS" in runner
-    assert "EnvironmentFile=/run/lingtu/session.env" in service
+    assert "EnvironmentFile=-/run/lingtu/session.env" in service
 
 
 def test_orbbec_module_uses_device_inventory_and_robot_mount_config() -> None:

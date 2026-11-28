@@ -70,7 +70,7 @@ private configuration.
 | Session and Product preset | `sessions/` | Chooses package versions and scenario parameters for compilation. | A package. It contains no allocation values and owns no runtime side effects. |
 | Catalog/Compiler | `catalog/` | Resolves `session.yaml` into module-specific plans with one shared `session_id`, direct package identities, paths, schemas, and structures. | Runtime readiness, Product switching, mutable state. |
 | SessionRuntime | `runtime/` | Runs an already-resolved bundle through small Module Interfaces. | Product resolution or bundle compilation. |
-| Adapters | `adapters/`, RobotSimUE plugins | Transport translation to DDS, SHM, Gazebo, Pixel Streaming, and test endpoints. | Physics authority or configuration source. |
+| Adapters | `src/kernels/sim/sim_adapters/`, `adapters/`, RobotSimUE plugins | Transport translation to Zenoh/DDS, SHM, Gazebo, Pixel Streaming, and test endpoints. | Physics authority or configuration source. |
 | Recorder/Replay/Qualification | `runtime/{recording,replay,qualification}/`, `evaluation/`, native recorder hooks | Evidence capture, deterministic replay inputs, episode closure, qualification verdicts. | Simulation truth authority. |
 | Cook/Distribution/Operations | `runtime/visual/RobotSimUE/`, `distribution/`, release tooling | Editor/build/Cook/package/stage/smoke artifacts and operating procedures. | Recompiling or changing the qualified session plans. |
 
@@ -223,9 +223,9 @@ sim/
     replay/                           Timeline and UE-only visual replay
     qualification/                    Verdict and evidence construction
   adapters/
-    dds/                              typed native DDS Adapters
     shm/                              camera SHM Adapter
     gazebo/                           explicit ROS/Gazebo compatibility
+# Pure-Rust native Zenoh/DDS MuJoCo adapters live in src/kernels/sim/sim_adapters/.
   compat/                             direct Python engine and reference assets
   diagnostics/                        simulation-only reports and Gazebo TF smoke
   evaluation/                         SLAM, replay, data, and package qualification records

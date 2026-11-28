@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "src/kernels/calibration/camera_lidar_optimizer",
+    "src/kernels/drivers/gnss",
+    "src/kernels/drivers/motion_core",
+    "src/kernels/explore/explore_core",
+    "src/kernels/gateway/pointcloud_codec",
+    "src/kernels/maps/map_core",
+    "src/kernels/maps/maps_rt",
+    "src/kernels/nav/inspection_core",
+    "src/kernels/nav/mls_core",
+    "src/kernels/nav/nav_core",
+    "src/kernels/nav/nav_rt",
+    "src/kernels/perception/vision_core",
+    "src/kernels/recording/recording_cli",
+    "src/kernels/recording/recording_core",
+    "src/kernels/sim/sim_adapters",
+    "src/kernels/slam/leg_odometry_core",
+    "src/kernels/slam/lidar_frontend",
+    "src/kernels/slam/map_opt_core",
+    "src/kernels/slam/slam_rt",
+    "src/kernels/transport/zenoh_bus",
+]
+# Exclude vision_core from default-members: its default pyo3/extension-module
+# feature omits libpython at link time, which breaks `cargo test` binaries.
+default-members = [
+    "src/kernels/calibration/camera_lidar_optimizer",
+    "src/kernels/drivers/gnss",
+    "src/kernels/drivers/motion_core",
+    "src/kernels/explore/explore_core",
+    "src/kernels/gateway/pointcloud_codec",
+    "src/kernels/maps/map_core",
+    "src/kernels/maps/maps_rt",
+    "src/kernels/nav/inspection_core",
+    "src/kernels/nav/mls_core",
+    "src/kernels/nav/nav_core",
+    "src/kernels/nav/nav_rt",
+    "src/kernels/recording/recording_cli",
+    "src/kernels/recording/recording_core",
+    "src/kernels/sim/sim_adapters",
+    "src/kernels/slam/leg_odometry_core",
+    "src/kernels/slam/lidar_frontend",
+    "src/kernels/slam/map_opt_core",
+    "src/kernels/slam/slam_rt",
+    "src/kernels/transport/zenoh_bus",
+]
+exclude = [
+    "sdk/rust",
+]
+
+[profile.release]
+opt-level = 3
+# ThinLTO on ARM64 Zenoh+tokio adds 3-8 min per target; opt in with CARGO_PROFILE_RELEASE_LTO=thin.
+lto = false
+codegen-units = 16
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

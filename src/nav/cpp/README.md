@@ -1,8 +1,11 @@
 # LingTu Native Navigation
 
-This directory is the C++ source and CMake entry point for LingTu navigation.
-It contains portable planning, tracking, and route-execution code together with
-the native CycloneDDS endpoint that runs those algorithms in a Product.
+This directory is the portable C++ source and CMake entry point for LingTu
+navigation algorithms (planning, trajectory, tracking, and route execution).
+The live Zenoh endpoint daemons (`navd`, `lingtu_traversability_dds`,
+`lingtu_explore_dds`, `lingtu_nav_control`, `lingtu_motion_mock_dds`) and C ABI
+client (`liblingtu_nav_client`) live in pure Rust under
+[`src/kernels/nav/nav_rt/`](../../kernels/nav/nav_rt/).
 
 ## Ownership
 
@@ -12,7 +15,7 @@ This tree owns:
 - local planning with the SCAN backend;
 - path and exact B-spline tracking;
 - route execution and local recovery;
-- native navigation clients, bindings, and the `navd` endpoint.
+- small platform-specific runtime utilities.
 
 It does not own SLAM, live map state, traversability generation, Product
 lifecycle, or robot actuation. Those remain with their native processes and
@@ -85,18 +88,15 @@ require an extra DDS boundary.
 | `planning/rolling/` | Portable observed-free rolling-map prefix planning and revalidation |
 | `trajectory/` | Shared uniform B-spline representation and exact evaluation |
 | `tracking/` | Geometric-path and exact B-spline tracking; bounded velocity shaping |
-| `endpoint/` | DDS, readiness, goal lifecycle, command boundary, authority, and process lifecycle; `RollingSegmentEffectCoordinator` applies transport-free rolling effects |
-| `client/` | Native client and C ABI for endpoint commands/status |
-| `bindings/` | Nanobind access to portable native kernels used by focused development tools and tests |
 | `platform/` | Small platform-specific runtime utilities |
-| [`../../../tests/nav/`](../../../tests/nav/) | Navigation tests; native algorithm and endpoint checks live under `cpp/` |
+| [`../../kernels/nav/nav_rt/`](../../kernels/nav/nav_rt/) | Pure-Rust Zenoh daemons (`navd`, `lingtu_traversability_dds`, `lingtu_explore_dds`, `lingtu_nav_control`, `lingtu_motion_mock_dds`) and C ABI v15 client (`liblingtu_nav_client`) |
+| [`../../../tests/nav/`](../../../tests/nav/) | Navigation tests; portable native algorithm checks live under `cpp/` |
 
 The dependency direction is:
 
 ```text
-endpoint -> navigation -> planning + tracking -> trajectory + portable nav types
-client   -> endpoint message contracts
-bindings -> portable planning/tracking APIs
+nav_rt (Rust) -> lingtu_nav_core / lingtu_mls_core / lingtu_zenoh_bus
+navigation (C++) -> planning + tracking -> trajectory + portable nav types
 ```
 
 Planning code must not depend on DDS or Product lifecycle. Tracking code must
@@ -173,17 +173,23 @@ diagnostics; they are not alternative robot command outputs.
 - one `ExecutionOutput` containing local telemetry and pre-safety velocity.
 
 Normal autonomy always uses local planning before following. Goal completion,
-terminal yaw alignment, verified recovery rotation, and fail-closed stopping are
-the intentional exceptions. See
-[`navigation/README.md`](navigation/README.md).
+terminal yaw alignment, verified two-phase 3D recovery (escape translation +
+deadband-safe rotation), and fail-closed stopping are the intentional
+exceptions. See [`navigation/README.md`](navigation/README.md).
 
-The endpoint retains an accepted goal through ordinary local obstruction. Local
-recovery exhaustion requests a stopped global replacement search. A no-path
-replacement holds zero output and retries after 0.5 s, with one search in flight;
-it does not exhaust a lifetime retry allowance. A successful replacement returns
-to Executor and local tracking. Pause suspends this cycle; cancel and explicit
-interruption retain their own handling. See the
-[runtime contract](../../../docs/runtime.md) for task and motion boundaries.
+The endpoint retains an accepted goal through ordinary local obstruction via a
+three-layer recovery loop: `Executor`/`NavFsm` blockage escalation and
+`blocked_regions_` retention (3 replans -> `Recovering`, preserving discovered
+dead ends across retries `1..max-1` and re-anchoring after backup), two-phase
+3D `RotateRecovery` (`EscapeTranslate` + deadband-safe `Rotate`), and
+`FinalControl` (`FinalMode::kAutonomyRecovery`) 3D safety gating. Recovery
+completion requests a stopped global replacement search; a no-path replacement
+holds zero output and retries after 0.5 s (`>= 1.0 s` on
+`recovery_surrounded_blocked`), with one search in flight, without exhausting a
+lifetime retry allowance. A successful replacement returns to Executor and
+local tracking. Pause suspends this cycle; cancel and explicit interruption
+retain their own handling. See the [runtime contract](../../../docs/runtime.md)
+for task and motion boundaries.
 
 ## Product and Host boundary
 
@@ -237,6 +243,5 @@ belong in the build and endpoint guides rather than this component overview.
 - [Architecture](../../../docs/architecture.md)
 - [Native build guide](../../../docs/getting-started.md)
 - [Navigation execution](navigation/README.md)
-- [Native endpoint](endpoint/README.md)
 - [SCAN backend](planning/local/scan/README.md)
 - [OctoPlanner3D backend](planning/global/octoplanner/README.md)

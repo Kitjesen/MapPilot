@@ -1000,6 +1000,42 @@ class _PhysicalMotionEvidence:
         robot_local = rotation.T @ (data.geom_xpos[robot] - data.geom_xpos[environment])
         return normal_z > .5 and sign * float(robot_local[axis]) > float(size[axis])
 
+    @staticmethod
+    def _step_edge_support_contact(
+        model: Any,
+        data: Any,
+        environment: int,
+        robot: int,
+        point: Any,
+        distance: float,
+        support_normal_z: float,
+    ) -> bool:
+        """Accept wheel/foot roll-over on a stair top-front edge without relaxing riser strikes."""
+        import mujoco
+
+        if support_normal_z <= 0.20 or model.geom_type[environment] != mujoco.mjtGeom.mjGEOM_BOX:
+            return False
+        rotation = data.geom_xmat[environment].reshape(3, 3)
+        local = rotation.T @ (point - data.geom_xpos[environment])
+        size = model.geom_size[environment]
+        robot_local = rotation.T @ (data.geom_xpos[robot] - data.geom_xpos[environment])
+        rounding = 8 * math.ulp(max(1.0, *map(abs, local), *size))
+        edge_tol = max(rounding, abs(distance))
+        for axis in range(3):
+            for sign in (-1, 1):
+                if sign * float(rotation[2, axis]) <= 0.5:
+                    continue
+                if abs(float(local[axis]) - sign * float(size[axis])) > edge_tol:
+                    continue
+                if any(
+                    abs(float(local[other])) > float(size[other]) + edge_tol
+                    for other in range(3) if other != axis
+                ):
+                    continue
+                if sign * float(robot_local[axis]) > float(size[axis]):
+                    return True
+        return False
+
     def _contact_snapshot(self, model: Any, data: Any, index: int) -> dict[str, Any]:
         import numpy as np
 
@@ -1055,8 +1091,9 @@ class _PhysicalMotionEvidence:
                     name in {"front_support", "rear_support"}
                 )
                 support_surface = (
-                    name.startswith(("ground", "floor", "fw_r2_site_paving_", "step_"))
-                    or name.endswith("_landing")
+                    name.startswith(("ground", "floor", "fw_r2_site_paving_", "step_", "ramp"))
+                    or name.endswith(("_landing", "_ramp"))
+                    or "_ramp_" in name
                     or name in {"road_spine", "road_cross", "fw_r2_ground_floor", "fw_r2_site_ground"}
                 )
                 geoms.append((
@@ -1080,15 +1117,25 @@ class _PhysicalMotionEvidence:
             # the robot so tread support is distinct from striking a stair riser.
             support_normal_z = float(contact.frame[2]) * (-1 if robot_geom == a else 1)
             if support_part and support_surface:
+                env_geom = b if robot_geom == a else a
                 normal_support = support_normal_z > 0.5
                 geometric_support = self._box_support_contact(
-                    model, data, b if robot_geom == a else a, robot_geom,
+                    model, data, env_geom, robot_geom,
                     contact.pos, float(contact.dist))
                 if geometric_support is not None and geometric_support != normal_support:
                     self.support_normal_disagreements += 1
                     if self.first_support_normal_disagreement is None:
                         self.first_support_normal_disagreement = self._contact_snapshot(model, data, index)
-                support = geometric_support if geometric_support is not None else normal_support
+                if geometric_support is not None:
+                    support = geometric_support
+                elif normal_support:
+                    support = True
+                elif name.startswith("step_"):
+                    support = self._step_edge_support_contact(
+                        model, data, env_geom, robot_geom,
+                        contact.pos, float(contact.dist), support_normal_z)
+                else:
+                    support = False
                 if support:
                     continue
             if contact.dist <= 0:

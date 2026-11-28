@@ -122,10 +122,9 @@ or robot motion.
 ## Windows native development and simulation
 
 WSL is not required. Use PowerShell 7, Visual Studio 2022 C++ Build Tools
-with the Windows SDK, CMake 3.27+ and Git. The current native SLAM mapping
-chain links GTSAM/iSAM2 and PCL through `localization/online_mapping`; it does not build
-the historical Rust pose-graph kernel. Separate legacy optimization tools
-that still use that kernel require Rust/Cargo at build time.
+with the Windows SDK, CMake 3.27+, Rust/Cargo (`cargo` on `PATH`), and Git.
+The native transport (`lingtu_zenoh_bus`) builds via Cargo and links statically
+into `slamd` and `slamctl`, so no CycloneDDS SDK or `ddsc.dll` is required.
 
 For a new checkout, prepare the pinned native dependencies, then build SLAM.
 The manifest includes GTSAM for the six-degree-of-freedom LIO-SAM backend. Existing
@@ -141,23 +140,10 @@ $vcpkgRoot = Join-Path $lingtuRoot 'third_party/toolchains/vcpkg'
 $slamInstall = Join-Path $lingtuRoot 'third_party/install/slam-windows'
 $slamDeps = Join-Path $slamInstall 'x64-windows'
 $binaryCache = Join-Path $lingtuRoot 'third_party/cache/vcpkg'
-$ddsLock = Get-Content scripts/build/locks/cyclonedds-windows-x64.json -Raw | ConvertFrom-Json
-$ddsSdk = Join-Path $lingtuRoot "third_party/sdk/cyclonedds-$($ddsLock.tag)-windows-x64"
 
-& ./scripts/build/prepare_cyclonedds_windows.ps1 -SdkRoot $ddsSdk
 & ./scripts/build/prepare_slam_dependencies_windows.ps1 -VcpkgRoot $vcpkgRoot -InstallRoot $slamInstall -BinaryCache $binaryCache
-& ./scripts/build/build_slam_core_windows.ps1 -DependencyPrefix $slamDeps -CycloneDDSPrefix $ddsSdk -VcpkgRoot $vcpkgRoot -VcpkgInstallRoot $slamInstall -VcpkgBinaryCache $binaryCache
+& ./scripts/build/build_slam_core_windows.ps1 -DependencyPrefix $slamDeps -VcpkgRoot $vcpkgRoot -VcpkgInstallRoot $slamInstall -VcpkgBinaryCache $binaryCache
 ```
-
-The pinned CycloneDDS source snapshot receives
-`patches/cyclonedds-cdr-geometric-growth.patch` before compilation. It preserves
-CDR encoding and DDS QoS, but grows the serialization buffer geometrically to
-avoid repeated copying when hit bounds follow large occupancy bitmaps. The
-upstream checkout remains unchanged. `evidence/source.json` records the exact
-local patch. Verification rejects an older unpatched SDK even at the same
-upstream commit; prepare the replacement in a new directory and explicitly use
-that prefix when configuring a new consumer build. Existing installed SDKs are
-never overwritten.
 
 `build_slam_core_windows.ps1` builds `slamd`, `slamctl`, and tests, runs CTest,
 and verifies the staged executables. Existing configured trees must keep their
@@ -166,12 +152,12 @@ configuration when changing SDK locations. Do not reuse WSL/Linux CMake caches
 or libraries in a Windows build.
 
 After a successful configuration, the focused LTLIO and online-loop checks
-can be rebuilt independently. Keep `$slamDeps` and `$ddsSdk` set to the actual
-prefixes used by that build so Windows can find their DLLs:
+can be rebuilt independently. Keep `$slamDeps` set to the actual prefix used by
+that build so Windows can find its vcpkg DLLs:
 
 ```powershell
 cmake --build build/slam-core-windows-x64 --config Release --target test_ltlio_mock_flow online_mapping_worker_test --parallel 4
-$env:PATH = "$(Join-Path $slamDeps 'bin');$(Join-Path $ddsSdk 'bin');$env:PATH"
+$env:PATH = "$(Join-Path $slamDeps 'bin');$env:PATH"
 ctest --test-dir build/slam-core-windows-x64 -C Release --output-on-failure -R '^(messages_ltlio_mock_flow|online_mapping_worker)$'
 ```
 
@@ -180,9 +166,13 @@ The earlier versions of these checks passed on Windows for commit `53b2845c` on
 They exercise native SLAM flow and synthetic online loop correction, not
 supervised robot motion or complete saved-map navigation acceptance.
 
-`build_mujoco_native_dds_windows.ps1` builds the simulation sensor bridge;
-`verify_cyclonedds_windows_sdk.ps1` checks a prepared DDS SDK. Preparing or
-building SLAM alone does not stage every native role required by a Product.
+`build_mujoco_native_dds_windows.ps1` (Windows) and `build_mujoco_native_dds.sh`
+(Linux) build all 7 pure-Rust MuJoCo simulation adapter binaries from
+`src/kernels/sim/sim_adapters/` (`lingtu_sim_adapters`, static `lingtu_zenoh_bus`)
+via Cargo with no CMake or C++ compiler required, staging them into
+`build/windows-native-dds-adapter/Release/` and `build/mujoco_native_dds/`
+respectively. Preparing or building SLAM alone does not stage every native role
+required by a Product.
 
 The files under `cmake/`, `locks/`, `vcpkg/`, and `provenance/` are inputs to
 that release build. They are not Product runtime state.

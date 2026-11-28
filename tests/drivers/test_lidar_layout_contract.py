@@ -32,7 +32,9 @@ def test_livox_product_stream_is_cpp_and_ros_free() -> None:
     assert "livox_lidar_api.h" in stream
     assert "native/dds_module.hpp" in stream
     assert "dds_create_participant" not in stream
-    assert "dds_create_participant" in dds_module
+    assert "dds_create_participant" not in dds_module
+    assert '#include "transport/zenoh/bus.hpp"' in dds_module
+    assert "lingtu::zenoh_bus::Publisher" in dds_module
     assert "#include <rclcpp" not in stream
     assert "#include <rclcpp" not in dds_module
     assert "ros2 run" not in stream

@@ -4,8 +4,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cmake_fast.sh"
 SOURCE_DIR="${ROOT}/src/explore/cpp"
-BUILD_DIR="${SOURCE_DIR}/build_nb"
+BUILD_DIR="${LINGTU_EXPLORE_PY_BUILD_DIR:-$(lingtu_wsl_ext4_build_dir explore_py "${SOURCE_DIR}/build_nb")}"
 PYTHON="${PYTHON:-python3}"
 JOBS="${LINGTU_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
@@ -33,24 +34,18 @@ if not header.is_file():
     raise SystemExit("ERROR: Python development headers are required.")
 PY
 
-GEN_DIR="${BUILD_DIR}/dds_generated"
-MESSAGE_IDL="${ROOT}/src/message/idl/messages.idl"
-if command -v idlc >/dev/null 2>&1; then
-  mkdir -p "${GEN_DIR}"
-  (cd "${GEN_DIR}" && idlc -l c "${MESSAGE_IDL}")
+lingtu_cmake_fast_args "${BUILD_DIR}"
+if lingtu_cmake_needs_configure "${BUILD_DIR}" \
+  "CMAKE_BUILD_TYPE=Release" \
+  "LINGTU_EXPLORE_CPP_BUILD_PYTHON_BINDINGS=ON" \
+  "LINGTU_EXPLORE_CPP_WITH_DDS=ON"; then
+  cmake -S "${SOURCE_DIR}" -B "${BUILD_DIR}" \
+    "${LINGTU_CMAKE_FAST_ARGS[@]}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DLINGTU_EXPLORE_CPP_BUILD_PYTHON_BINDINGS=ON \
+    -DLINGTU_EXPLORE_CPP_WITH_DDS=ON \
+    ${LINGTU_ZENOH_BUS_TARGET_DIR:+-DLINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR}"}
 fi
-
-DDS=OFF
-if { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists CycloneDDS; } || \
-   [[ -n "${CycloneDDS_DIR:-}" ]]; then
-  DDS=ON
-fi
-
-cmake -S "${SOURCE_DIR}" -B "${BUILD_DIR}" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DLINGTU_DDS_GEN_DIR="${GEN_DIR}" \
-  -DLINGTU_EXPLORE_CPP_BUILD_PYTHON_BINDINGS=ON \
-  -DLINGTU_EXPLORE_CPP_WITH_DDS="${DDS}"
 cmake --build "${BUILD_DIR}" --target lingtu_explore_kernel --parallel "${JOBS}"
 
 MODULE="$(find "${BUILD_DIR}" -type f -name 'lingtu_explore_kernel*.so' -print -quit)"

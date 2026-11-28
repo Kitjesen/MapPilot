@@ -19,6 +19,9 @@ log/
 # 鈹€鈹€ Runtime state 鈹€鈹€
 .lingtu/
 .local/
+.vite/
+outputs/
+supervisor/
 artifacts/
 !/artifacts/
 /artifacts/*
@@ -69,13 +72,11 @@ src/nav/core/build/
 src/nav/core/build_nb*/
 src/nav/cpp/build_py/
 src/nav/cpp/build_nb*/
-src/localization/ltlio/portable/build/
 src/maps/build*/
 !src/maps/cpp/build/
 !src/maps/cpp/build/**
 !src/maps/include/lingtu/maps/build/
 !src/maps/include/lingtu/maps/build/**
-src/localization/slam/cpp/build*/
 src/nav/services/plan/**/build/
 src/nav/services/plan/**/CMakeFiles/
 

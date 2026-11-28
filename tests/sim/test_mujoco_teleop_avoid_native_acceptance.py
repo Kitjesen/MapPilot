@@ -224,7 +224,7 @@ def test_binary_provenance_includes_native_client_shared_library(tmp_path) -> No
     assert dependency["lingtu_nav_client"]["path"] == str(client_library)
     assert dependency["lingtu_nav_client"]["size_bytes"] == len(b"client")
     dependency_specs = dependency["lingtu_nav_client"]["source_specs"]
-    assert all(not Path(spec).as_posix().endswith("endpoint/tools/navctl.cpp") for spec in dependency_specs)
+    assert all(not Path(spec).as_posix().endswith("bin/lingtu_nav_control.rs") for spec in dependency_specs)
 
 
 def test_binary_provenance_uses_windows_nav_client_dll_for_exe(tmp_path) -> None:
@@ -249,14 +249,16 @@ def test_binary_provenance_uses_current_native_source_tree(tmp_path: Path) -> No
 
     item = provenance["navigation"]
     normalized_specs = [Path(spec).as_posix() for spec in item["source_specs"]]
-    assert any(spec.endswith("src/nav/cpp/endpoint") for spec in normalized_specs)
-    assert any(spec.endswith("src/nav/cpp/cmake/NavCoreTargets.cmake") for spec in normalized_specs)
-    assert any(spec.endswith("src/nav/inspection/CMakeLists.txt") for spec in normalized_specs)
-    assert any(spec.endswith("src/maps/CMakeLists.txt") for spec in normalized_specs)
+    assert any(spec.endswith("src/kernels/nav/nav_rt/Cargo.toml") for spec in normalized_specs)
+    assert any(spec.endswith("src/kernels/nav/nav_rt/src") for spec in normalized_specs)
+    assert any(spec.endswith("src/kernels/nav/nav_core/Cargo.toml") for spec in normalized_specs)
+    assert any(spec.endswith("src/kernels/nav/inspection_core/Cargo.toml") for spec in normalized_specs)
+    assert any(spec.endswith("src/kernels/transport/zenoh_bus/Cargo.toml") for spec in normalized_specs)
     retired_endpoint_root = "src/nav/services/" + "endpoint/cpp"
     assert all(retired_endpoint_root not in spec for spec in normalized_specs)
+    assert all("src/nav/cpp/endpoint" not in spec for spec in normalized_specs)
     excluded_specs = [Path(spec).as_posix() for spec in item["excluded_source_specs"]]
-    assert any(spec.endswith("src/nav/cpp/endpoint/tools/navctl.cpp") for spec in excluded_specs)
+    assert any(spec.endswith("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs") for spec in excluded_specs)
     assert "missing_source_specs" not in item
     assert not any(blocker.startswith("native_source_spec_missing:navigation:") for blocker in blockers)
 
@@ -269,11 +271,12 @@ def test_binary_provenance_includes_slam_build_contract(tmp_path: Path) -> None:
 
     normalized_specs = [Path(spec).as_posix() for spec in provenance["slam"]["source_specs"]]
     for suffix in (
-        "src/localization/slam/cpp/CMakeLists.txt",
-        "src/localization/ltlio/frontend.hpp",
-        "src/localization/ltlio/frontend.cpp",
-        "src/localization/ltlio/detail",
-        "src/localization/ltlio/CMakeLists.txt",
+        "src/kernels/slam/slam_rt/Cargo.toml",
+        "src/kernels/slam/slam_rt/src",
+        "src/kernels/slam/lidar_frontend/Cargo.toml",
+        "src/kernels/slam/lidar_frontend/src",
+        "src/kernels/slam/map_opt_core/Cargo.toml",
+        "src/kernels/slam/map_opt_core/src",
     ):
         assert any(spec.endswith(suffix) for spec in normalized_specs)
     assert not any(spec.endswith("src/localization/ltlio/src") for spec in normalized_specs)
@@ -282,11 +285,10 @@ def test_binary_provenance_includes_slam_build_contract(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("changed_source", (
-    "third_party/research_localization/small_gicp/include/small_gicp/pcl/pcl_registration.hpp",
-    "src/localization/ltlio/frontend.hpp",
-    "src/localization/ltlio/frontend.cpp",
-    "src/localization/ltlio/detail/ESEKF.cpp",
-    "src/localization/ltlio/CMakeLists.txt",
+    "src/kernels/slam/slam_rt/Cargo.toml",
+    "src/kernels/slam/slam_rt/src/slamd_runtime.rs",
+    "src/kernels/slam/lidar_frontend/src/esekf.rs",
+    "src/kernels/slam/map_opt_core/src/loop_icp.rs",
 ))
 def test_binary_provenance_tracks_slam_core_and_dependency_changes(
     tmp_path: Path,
@@ -295,30 +297,26 @@ def test_binary_provenance_tracks_slam_core_and_dependency_changes(
 ) -> None:
     fake_root = tmp_path / "source-root"
     source_files = (
-        fake_root / "src/localization/slam/cpp/slam.cpp",
-        fake_root / "src/localization/slam/cpp/CMakeLists.txt",
-        fake_root / "src/localization/ltlio/frontend.hpp",
-        fake_root / "src/localization/ltlio/frontend.cpp",
-        fake_root / "src/localization/ltlio/detail/ESEKF.cpp",
-        fake_root / "src/localization/ltlio/CMakeLists.txt",
-        fake_root / "src/localization/relocalization/src/localizers/icp_localizer.cpp",
-        fake_root / "src/maps/cpp/semantic/store.cpp",
-        fake_root / "src/maps/include/lingtu/maps/semantic/store.hpp",
-        fake_root / "src/native/snapshot_file.hpp",
+        fake_root / "src/kernels/slam/slam_rt/Cargo.toml",
+        fake_root / "src/kernels/slam/slam_rt/src/slamd_runtime.rs",
+        fake_root / "src/kernels/slam/lidar_frontend/Cargo.toml",
+        fake_root / "src/kernels/slam/lidar_frontend/src/esekf.rs",
+        fake_root / "src/kernels/slam/map_opt_core/Cargo.toml",
+        fake_root / "src/kernels/slam/map_opt_core/src/loop_icp.rs",
+        fake_root / "src/kernels/maps/map_core/Cargo.toml",
+        fake_root / "src/kernels/maps/map_core/src/lib.rs",
+        fake_root / "src/kernels/transport/zenoh_bus/Cargo.toml",
+        fake_root / "src/kernels/transport/zenoh_bus/src/lib.rs",
         fake_root / "src/message/idl/messages.idl",
         fake_root / "src/message/topics/core.yaml",
-        fake_root / "cmake/LingTuDDS.cmake",
+        fake_root / "cmake/LingTuZenoh.cmake",
         fake_root / "src/message/generated/topics.hpp",
-        fake_root / "src/transport/dds/qos.hpp",
+        fake_root / "src/transport/dds/profile.hpp",
+        fake_root / "src/transport/zenoh/bus.hpp",
     )
     for source in source_files:
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("source", encoding="utf-8")
-    small_gicp_header = (
-        fake_root / "third_party/research_localization/small_gicp/include/small_gicp/pcl/pcl_registration.hpp"
-    )
-    small_gicp_header.parent.mkdir(parents=True)
-    small_gicp_header.write_text("header", encoding="utf-8")
     future_ns = time.time_ns() + 1_000_000_000
     os.utime(fake_root / changed_source, ns=(future_ns, future_ns))
     slam = tmp_path / "slamd"
@@ -348,14 +346,15 @@ def test_binary_provenance_covers_transitive_native_build_contracts(
 
     expected_suffixes = {
         "mapd": (
-            "src/maps/CMakeLists.txt",
-            "src/maps/cpp",
-            "src/maps/include/lingtu/maps",
+            "src/kernels/maps/maps_rt/Cargo.toml",
+            "src/kernels/maps/maps_rt/src",
+            "src/kernels/maps/map_core/Cargo.toml",
+            "src/kernels/transport/zenoh_bus/Cargo.toml",
         ),
         "traversability": (
-            "src/maps/CMakeLists.txt",
-            "src/nav/cpp/cmake/NavCoreTargets.cmake",
-            "src/native/snapshot_file.hpp",
+            "src/kernels/nav/nav_rt/src/bin/lingtu_traversability_dds.rs",
+            "src/kernels/nav/nav_core/Cargo.toml",
+            "src/kernels/transport/zenoh_bus/Cargo.toml",
         ),
         "navigation_control": (
             "src/message/protocol/exploration.hpp",
@@ -478,27 +477,28 @@ def test_binary_provenance_tracks_c_abi_header_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_root = tmp_path / "source-root"
-    nav_cpp = fake_root / "src" / "nav" / "cpp"
-    client_dir = nav_cpp / "client"
-    endpoint_dir = nav_cpp / "endpoint"
+    nav_rt = fake_root / "src" / "kernels" / "nav" / "nav_rt"
+    zenoh_bus = fake_root / "src" / "kernels" / "transport" / "zenoh_bus"
     common_files = (
         fake_root / "src" / "message" / "idl" / "messages.idl",
         fake_root / "src" / "message" / "topics" / "core.yaml",
-        fake_root / "cmake" / "LingTuDDS.cmake",
+        fake_root / "cmake" / "LingTuZenoh.cmake",
         fake_root / "src" / "message" / "generated" / "topics.hpp",
-        fake_root / "src" / "transport" / "dds" / "qos.hpp",
+        fake_root / "src" / "transport" / "dds" / "profile.hpp",
+        fake_root / "src" / "transport" / "zenoh" / "bus.hpp",
         fake_root / "src" / "message" / "protocol" / "exploration.hpp",
         fake_root / "src" / "message" / "protocol" / "inspection.hpp",
         fake_root / "src" / "message" / "protocol" / "navigation.hpp",
         fake_root / "src" / "message" / "protocol" / "operator_motion.hpp",
     )
     sources = (
-        endpoint_dir / "tools" / "navctl.cpp",
-        nav_cpp / "CMakeLists.txt",
-        endpoint_dir / "CMakeLists.txt",
+        nav_rt / "Cargo.toml",
+        nav_rt / "src" / "bin" / "lingtu_nav_control.rs",
+        nav_rt / "src" / "client.rs",
+        zenoh_bus / "Cargo.toml",
+        zenoh_bus / "src" / "lib.rs",
         *common_files,
     )
-    client_dir.mkdir(parents=True)
     for source in sources:
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("source", encoding="utf-8")
@@ -507,10 +507,10 @@ def test_binary_provenance_tracks_c_abi_header_changes(
     client_library = tmp_path / "liblingtu_nav_client.so"
     control.write_bytes(b"control")
     client_library.write_bytes(b"client")
-    c_header = client_dir / "client_c.h"
-    c_header.write_text("abi", encoding="utf-8")
+    c_api_source = nav_rt / "src" / "nav_client_c_api.rs"
+    c_api_source.write_text("abi", encoding="utf-8")
     future_ns = time.time_ns() + 1_000_000_000
-    os.utime(c_header, ns=(future_ns, future_ns))
+    os.utime(c_api_source, ns=(future_ns, future_ns))
     monkeypatch.setattr(acceptance, "ROOT", fake_root)
 
     provenance, blockers = acceptance._binary_source_provenance({"navigation_control": control})
@@ -530,9 +530,10 @@ def test_binary_provenance_tracks_sensor_publisher_idl_changes(
     common_files = (
         fake_root / "src" / "message" / "idl" / "messages.idl",
         fake_root / "src" / "message" / "topics" / "core.yaml",
-        fake_root / "cmake" / "LingTuDDS.cmake",
+        fake_root / "cmake" / "LingTuZenoh.cmake",
         fake_root / "src" / "message" / "generated" / "topics.hpp",
-        fake_root / "src" / "transport" / "dds" / "qos.hpp",
+        fake_root / "src" / "transport" / "dds" / "profile.hpp",
+        fake_root / "src" / "transport" / "zenoh" / "bus.hpp",
         fake_root / "src" / "drivers" / "real" / "lidar" / "native" / "dds_module.cpp",
     )
     for source in (publisher_source, publisher_cmake, *common_files):
@@ -935,18 +936,21 @@ def test_preflight_rejects_mixed_native_boot_clock_platforms(
 
 
 def test_typed_operator_motion_cli_owns_fail_closed_lifecycle() -> None:
-    source = Path("src/nav/cpp/endpoint/tools/navctl.cpp").read_text(encoding="utf-8")
-    start = source.index("int runOperatorMotion(")
-    end = source.index("}  // namespace", start)
-    implementation = source[start:end]
+    cli_source = Path("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs").read_text(encoding="utf-8")
+    client_source = Path("src/kernels/nav/nav_rt/src/client.rs").read_text(encoding="utf-8")
+    start = client_source.index("pub fn send_operator_motion(")
+    implementation = client_source[start:]
 
-    assert "client.operatorMotion().claim(" in implementation
-    assert "client.operatorMotion().sample(" in implementation
-    assert "client.operatorMotion().hold(" in implementation
-    assert "client.operatorMotion().release(" in implementation
-    assert 'finishAuthority("operator_motion_error", true);' in implementation
-    assert "requestOperatorMotionStop" in implementation
-    assert "client.navigation().sendTeleop" not in implementation
+    assert '"operator-motion" | "teleop"' in cli_source
+    assert "client.send_operator_motion(" in cli_source
+    assert "topics::OPERATOR_MOTION_CONTROL" in implementation
+    assert "topics::OPERATOR_MOTION_SAMPLE" in implementation
+    assert "topics::OPERATOR_MOTION_ACK" in implementation
+    assert "enums::OperatorMotionAction::CLAIM" in implementation
+    assert "enums::OperatorMotionAction::RELEASE" in implementation
+    assert "deadman: true" in implementation
+    assert "sendTeleop" not in cli_source
+    assert "sendTeleop" not in implementation
 
 
 def test_native_cleanup_stop_blockers_make_product_source_fail_closed() -> None:

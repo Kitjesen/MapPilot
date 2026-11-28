@@ -1,24 +1,166 @@
 # SCAN-Planner upstream
 
-## 2026-11-23: off-route reference-seed guard
+## 2026-11-22: 0.05 m A* search-window parity and frozen-spline collision withdrawal
 
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Upstream uses
+`poolSize = (100, 100, 100)` at `0.10 m` (`10 m × 10 m` XY window). With
+LingTu's `0.05 m` local grid (`local.yaml`, `10 m × 10 m` = `200 × 200` cells),
+keeping a hardcoded `(100, 100, 100)` pool shrank A*'s XY reach to `±2.45 m`,
+trapping detour searches inside pocket walls even when `mapd` already observed
+the exit inside the `10 m` window.
+
+LingTu retains upstream's `10 m` physical XY span on fine grids and fixes two
+paired failure behaviors (local SCAN-only changes):
+
+- `SCANPlannerManager::searchPoolSize(resolution)` scales the A* pool XY extent
+  to `clamp(ceil(10.0 / resolution), 100, 256)` (`200 × 200` at `0.05 m`) and
+  re-checks it in `reboundReplan()` once a resolved `GridMap` is bound.
+- `AStar` stores its fixed `Z = interpolateZIndex(x, y)` surface pool in a
+  contiguous 2D `(x, y)` `std::vector<GridNode>` with an explicit stack
+  `endNode` (preserving `coordinateToIndex` and `neighborIndex` 3D Z checks and
+  avoiding 4M separate 3D heap allocations).
+- `BsplineOptimizer::check_collision_and_rebound()` stops immediately with
+  `STOP_FOR_ERROR` (`reason = "a_star_search_failed"`) instead of setting
+  `STOP_FOR_REBOUND` when it adds zero guides and the spline has no existing
+  guides (`has_any_guide == false`), preventing 21 redundant L-BFGS restarts.
+- `Backend::runFutureCollisionCheck()` withdraws a static-colliding trajectory
+  (`abandonTrajectory()` → `LocalPlanStatus::Blocked`) if replanning fails while
+  the robot is `executionFrozen_` at rest (`|v| < 0.1 m/s`), and
+  `replanFromMeasured()` settles `< 0.1 m/s` stepping sway to zero on
+  `executionFrozen_` fallback retries so the robot never unfreezes into a
+  known static wall.
 - `seed::applyReferenceSeed()` (a LingTu reference-seeding extension absent from
   upstream SCAN) skips planar (`!curved_z`) reference-bend replacement once the
   start has already departed laterally by more than `ctrl_pt_dist` (`spacing`)
   and either the rejoined reference polyline intersects `GridMap` inflated
   occupancy or its initial connector snaps `> 30°` away from a moving
   `startVelocity` (`|v_xy| >= 0.1 m/s`) worse than an already collision-free
-  direct target chord (keeping valid obstacle-wrapping global corners whose
-  direct chord is blocked). 3D height profiles (`curved_z`) and on-route starts
-  (`<= spacing`) retain exact reference seeding; skipped off-route planar
-  detours fall back to the C2 polynomial seed + `applyLinearZReference`.
-  `seed::applyReferenceSeed()` also yields on planar (`!curved_z`)
-  `flag_randomPolyTraj` retries while keeping 3D `curved_z` height profiles
-  intact.
+  direct target chord (keeping valid obstacle-wrapping global corners such as
+  `rack_c6` whose direct chord is blocked). 3D height profiles (`curved_z`) and
+  on-route starts (`<= spacing`) retain exact reference seeding; skipped
+  off-route planar detours fall back to the C2 polynomial seed +
+  `applyLinearZReference`. `seed::applyReferenceSeed()` also yields on planar
+  (`!curved_z`) `flag_randomPolyTraj` retries while keeping 3D `curved_z`
+  height profiles intact.
 - `SCANPlannerManager::reboundReplan()` checks the full `[0, duration]` span
   (`checkTrajectoryCollisionFree(pos, true)`, `random_tail_collision`) on
   `flag_randomPolyTraj` retries (keeping upstream's `2/3` horizon prefix on
-  normal replans).
+  deterministic replans so a random midpoint cannot zig-zag inside a dead-end
+  pocket to push an unpassable wall into the unchecked final third), and rejects
+  route-tracking local splines that retreat `> 0.30 m` opposite the active
+  global reference segment into unreferenced space (`> 0.45 m` off
+  `reference_waypoints_`, `reference_deadend_retreat`) so a 3-wall cul-de-sac
+  reports `Blocked` immediately without wrapping blind-spot loops around the
+  enclosure. `BsplineOptimizer::rebound_optimize()` also invokes
+  `polishClearance()` once on the final restart (`restart_nums + 1 >= MAX_RESART_NUMS_SET`)
+  when a converged candidate collides only after `bspline_interval_`, letting
+  soft 3D measured + preview-yaw clearance on guided corner points resolve
+  lookahead-yaw halo grazes without preempting earlier `new_lambda2_` restarts.
+
+## 2026-11-21: soft 3D measured-obstacle clearance in B-spline rebound
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Its rebound
+optimizer (`BsplineOptimizer::calcDistanceCostRebound`) only applies repulsion
+on control points that already triggered an A* collision detour (`cps_.direction`)
+and uses an unnormalized cubic `dist_err^3` penalty calibrated for upstream's
+`dist0 = 0.50 m`. With LingTu's configured `collision_distance_m = 0.20 m`
+(`local.yaml`), an already collision-free curved global route (e.g. around
+`barrel_b2`) receives zero obstacle repulsion and is straightened by jerk
+smoothing into the inner corner, while convex corner detours (e.g. `rack_c6`)
+under-utilize `dist0 = 0.20 m` and ignore the `0.8 s` heading-preview yaw lag,
+allowing cornering lag (`pe ~ 0.11-0.22 m`) to graze right-side obstacles with
+`FR_wheel`.
+
+LingTu adds a soft 3D measured-obstacle clearance potential on `Grid` / `GridMap`
+/ `BsplineOptimizer::calcDistanceCostRebound` (twin-cylinder mode when
+`measuredOccupiedStorage` is present for the snapshot; synthetic inflated-only
+grids and multipart `Body` remain unchanged):
+
+- `Grid::measuredClearanceHits` scans raw 3D measured voxels within
+  `cylinderRadius + clearance` and the configured vertical band
+  `[-bodyClearanceBelow, +bodyClearanceAbove]` (preserving distinct surfaces at
+  the same XY), folds analytic 3D AABB distances from active `no_go_regions_`
+  into the same octant selection, and returns up to two opposing closest
+  obstacle normals per cylinder in the planning frame.
+- `BsplineOptimizer::rebound_optimize` captures fixed per-pass tangent and
+  configured lookahead headings (`rebound_yaws_`, `rebound_preview_yaws_`,
+  plumbed from `scan_follower.time_forward_s` / `ScanPlannerParams::headingPreviewTimeS`,
+  default `0.8 s`, matching `ClosedLoopController::timeForward` unless a fixed
+  body heading is active) so the C1 Huber soft clearance term (`0.5 * err^2` for
+  `distanceM >= 0`, linear cap inside `inflatedBits`, fixed `2.0 * lambda2_`
+  weight split across distinct tangent/preview headings) has an exact analytic
+  gradient for More-Thuente line search.
+- Hard collision acceptance (`checkTrajectoryCollisionFree`) is unchanged, so
+  narrow passages remain feasible and opposing corridor walls balance smoothly
+  at the centerline. During the initial A* rebound loop, the soft measured term
+  applies only to control points without an A* collision guide (`cps_.direction[i].empty()`)
+  and skips cylinders centered inside occupied voxels so A* collision escape and
+  clearance-buffer departure are never double-counted or destabilized. Once a
+  collision-free curve is found, a single warm-started `polishClearance` pass
+  evaluates feasibility and heading lookahead at the detour's dynamically scaled
+  interval (before `retime` runs), refreshes stale tangent/preview headings, and
+  enables soft 3D measured clearance across all collision-free corner control
+  points (rolling back to the pre-polish curve if the polish violates collision
+  checks). This is a LingTu local extension, not an upstream SCAN default.
+
+## 2026-11-21: twin-cylinder clearance-buffer trajectory departure
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Its optimizer
+and lookahead reject any candidate or active spline whose start pose lies inside
+the inflated occupancy grid (`collision_at_trajectory_start`), even when lateral
+tracking lag around a corner only enters the static inflation margin while the
+physical body remains well clear of raw measured obstacles.
+
+LingTu adds a bounded twin-cylinder clearance-buffer departure check on `Grid`
+/ `GridMap` (used by `BsplineOptimizer::checkTrajectoryCollisionFree` and
+`Backend::runFutureCollisionCheck`) and a local XY ring fallback in
+`AStar::convertAndAdjust` when backing along `-direction` stays inside a
+wall-parallel halo:
+
+- Activates only when `measuredOccupiedStorage` is present for the same snapshot,
+  start is clear of no-go regions and active dynamic predictions, and raw 3D
+  measured obstacle clearance is within static inflation range and at least
+  `max(0.5 * cylinderRadius, resolution)`.
+- Every departure step keeps raw 3D swept clearance at least
+  `max(floor, d0 - resolution) + 0.5 * stepTravel` along a physically
+  rate-limited body yaw (`<= ScanPlannerParams::maxYawRateRadS`, plumbed from
+  `scan_follower.max_yaw_rate_rad_s` capped at `1.0 rad/s`, plus an in-place
+  alignment sweep check to the `headingErrorThresholdRad` release yaw whenever
+  the `headingPreviewTimeS` controller preview exceeds `headingErrorThresholdRad`),
+  respects no-go sweeps and timed dynamic predictions, stays within
+  `max(0.5, 1.5 * cylinderRadius + cylinderOffset)` XY and
+  `max(0.15, resolution)` Z of the departure origin, and must finish in normal
+  `inflatedBits == 0` clearance before the check ends. For twin-cylinder
+  footprints (`cylinderOffset > 0`) clearing a corner narrower than
+  `2 * cylinderOffset`, the front cylinder can briefly exit `inflatedBits`
+  before the rear cylinder sweeps past the same corner; a departure validly
+  started at `t = 0` keeps its bounded origin/clearance envelope across that
+  straddle gap (tracking rate-limited yaw and re-checking live raw 3D clearance,
+  no-go, and predictions during the rear pass) until `maxDistanceM` is exceeded,
+  and `Backend` preserves the active trajectory's departure window for live
+  `checkCollision` ticks while the robot remains inside `maxDistanceM`. Beyond
+  `maxDistanceM`, and for all single-cylinder (`cylinderOffset == 0`) exits,
+  strict inflated occupancy applies.
+- Missing raw measured evidence, physical contact below the clearance floor,
+  no-go overlap, dynamic predictions, and in-place `RotateRecovery::turnClear`
+  remain strictly rejected. This is a LingTu recovery extension, not an upstream
+  SCAN default.
+
+## 2026-11-20: native spline command path
+
+`FollowerSpline` now adapts `SplineTarget` directly to the pinned SCAN
+`ClosedLoopController`. The adapter keeps trajectory construction, trajectory
+IDs, measured pose, explicit heading or yaw-rate inputs, finish reporting and
+the safety-stop input. It no longer applies a second speed pipeline, paused
+reference clock, speed-reduction hold, planar acceleration slew, yaw
+acceleration slew or replacement-command continuity policy.
+
+The Executor no longer injects stair-only speed caps, stair flight headings or
+tangent-only preview settings into ordinary spline tracking. Stair profile
+lifecycle, approach geometry, support metadata, full-body sweep checks,
+collision freshness, braking and final command arbitration remain in their
+own owners. The SCAN heading preview and its translation freeze when the
+heading error exceeds the configured threshold are unchanged.
 
 ## 2026-11-17: tracking comparison and upstream control-law restoration
 
@@ -32,8 +174,8 @@ Restored to upstream in this change:
   translation immediately, as upstream `publishStop(vyaw_cmd)` does. The local
   deceleration during alignment is removed; it let the robot coast up to
   v²/(2a) (about 0.96 m from 1.2 m/s at 0.75 m/s²) past the frozen reference,
-  which the controller then pulled back toward after alignment. Yaw-rate
-  limiting and the command acceleration limit for normal tracking are unchanged.
+  which the controller then pulled back toward after alignment. The native
+  controller's own yaw-rate limit remains in effect.
   This supersedes the alignment sentence in the 2026-11-08 entries below.
 - The alignment comparison uses the upstream threshold without the extra
   0.002 rad band.
@@ -57,10 +199,9 @@ Retained local differences and why:
 
 | Item | Upstream | LingTu | Reason |
 | --- | --- | --- | --- |
-| Command acceleration limit after the controller | none | Product `max_accel_mps2`, `max_yaw_accel_rad_s2` | Platform command limit; see 2026-11-06 acceleration trials |
-| Control gap above 0.2 s | dropped from reference time | advances reference | Planner shares the follower execution clock; see 2026-11-06 |
-| New trajectory clock | `exec_time = 0` on receipt | continues at physical time since spline start | Asynchronous future-boundary handoff |
-| Replan start | reference state at `t_cur` | future handoff boundary; odometry after separation | Asynchronous solve time; bounded tracking lag |
+| Command shaping after the controller | none | none on the spline path | Final safety remains outside the follower |
+| Control gap and replacement clock | native controller clock | native controller clock | The adapter starts each accepted ID at execution time zero |
+| Replan start | reference state at `t_cur` | planner/executor ownership | The follower does not replay an elapsed spline prefix |
 | Planner per-axis optimizer cost and handoff-free retiming | per-axis box | unchanged | Upstream solver code |
 | Heading overrides / tangent feedforward | none | `desiredHeading`, `desiredYawRate`, inactive tangent feedforward when `time_forward <= 0` | Teleop, pose stages and stairs |
 
@@ -78,8 +219,8 @@ physical motion run was made for this change.
 
 LingTu no longer carries the experimental `scan_follower.min_vy_mps` parameter
 or its C++ command-shaping branch. SCAN upstream has no minimum lateral speed;
-the normal follower output now goes directly through the existing acceleration
-limiter and final safety checks.
+the spline adapter now forwards the native controller output directly to the
+final safety checks.
 
 ## 2026-11-11: remove performance-based motion holds
 
@@ -616,6 +757,16 @@ spline endpoint, and asynchronous invalidation after a preview-time change.
 This is an intentional collision-candidate change in the LingTu adapter,
 not an output-parity claim for the pinned upstream or physical stair validation.
 
+## Near-vertical stair-entry heading, 2026-11-19
+
+The pinned controller keeps the upstream 1 cm horizontal-preview fallback. LingTu
+adds one local rule for stair entry: when the 0.8 s preview moves horizontally
+at most 3 cm while changing height by more than 3 cm, it returns no horizontal
+heading. The controller then keeps the measured yaw instead of turning toward
+the small reverse-looking projection. Ordinary horizontal paths retain the
+upstream fallback. Regression coverage is in
+`tests/nav/cpp/test_scan_body.cpp`.
+
 - Repository: https://github.com/wuyi2121/SCAN-Planner
 - Commit: `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`
 - License: Apache-2.0
@@ -623,11 +774,10 @@ not an output-parity claim for the pinned upstream or physical stair validation.
 
 The local `plan_manage/` directory retains the upstream planning-management
 module layout. It contains adapted algorithm sources, not an untouched copy.
-On 2026-10-27, the port's `scan_replan_fsm.{h,cpp}` / `SCANReplanFSM` became
-[`planner_fsm.{h,cpp}`](plan_manage/planner_fsm.h) / `PlannerFsm` to describe its
-full trajectory lifecycle. The corresponding pinned upstream implementation
-remains `src/planner/plan_manage/src/scan_replan_fsm.cpp`. Only the local file
-and class names changed; the six states, timer periods and behavior did not.
+The legacy six-state `scan_replan_fsm.{h,cpp}` / `PlannerFsm` wrapper was
+removed in favor of direct `SCANPlannerManager` orchestration in
+`backend.cpp` under the endpoint's single `NavFsm`. The corresponding pinned
+upstream implementation remains `src/planner/plan_manage/src/scan_replan_fsm.cpp`.
 
 Process and storage adaptations have a parity contract: with the same valid
 sensor/odometry/reference events, effective parameters and callback order,
@@ -1720,3 +1870,197 @@ its existing `hold_reason` field. DDS and detailed JSON status use one boolean
 query per publication. LoopGuard's `held()` query derives from its existing
 state without constructing a full decision. Message and state-projection
 regressions are retained in `artifacts/message/contracts-20261109/`.
+
+### 2026-11-22 — shorten cleared dynamic-detour tails and clear dynamic wake ghosts
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`.
+Upstream SCAN-Planner has no `preferExecutingTail` tail lock and replans on
+every timer/distance tick. LingTu retains `preferExecutingTail` for straight and
+obstacle-blocked segments so static detours stay smooth without oscillation,
+which previously prevented a wide detour spline (`lp_min_dx = -0.989 m`) from
+pulling back after a crossing pedestrian left the reference corridor.
+
+Two complementary local fixes resolve this without changing the upstream
+optimizer objective or introducing blind time decay:
+1. `InputProjector` (`src/nav/cpp/endpoint/nav/input/map.cpp`) and
+   `LocalMapWorker` (`src/nav/cpp/endpoint/nav/input/local_map_worker.cpp`) pass
+   confirmed `MotionLayer` dynamic-cluster swept AABBs (clamped above ground) to
+   `lt_local_map_clear_boxes` (`LocalObstacleMap::clear_occupied_box` in
+   `src/kernels/nav/nav_core/src/local_map.rs`) immediately before ingesting each
+   live scan, removing vacated upper-torso voxels that have no backdrop sky ray
+   while preserving unseen static obstacles and floor geometry.
+2. `Backend` (`src/nav/cpp/planning/local/scan/backend.cpp`) unlocks
+   `preferExecutingTail` for tails exceeding `0.30 m` planar deviation from the
+   reference when a forward rejoin corridor along the reference is clear of both
+   static occupancy and timed dynamic predictions, throttled by a `0.25 s`
+   cooldown and settled-deviation tracking with zeroed boundary acceleration so
+   `seed::boundedVelocitySeed` straightens the path cleanly instead of
+   overshooting via a single long quintic.
+
+Matched before/after MuJoCo evidence (Windows native chain, same IndustrialPark
+world and `same_source_map/map.pcd`; does not prove physical robot hardware):
+- `local_scan_pedestrian_pcd.json` (forward crossing): peak planar deviation
+  `max |x - 42.0|` dropped from `0.9076 m` (`artifacts/mujoco_pedestrian_pcd_v3/`)
+  to `0.2097 m` (`artifacts/mujoco_pedestrian_pcd_fix_v2/`), with `1.318 m` min
+  robot-actor XY distance, `0` contacts, and exact driver stop.
+- `local_scan_pedestrian_reverse.json` (`artifacts/mujoco_pedestrian_reverse_fix_v2/`):
+  `ok=true`, peak `|x - 42.0| = 0.1853 m`, `1.232 m` min XY clearance, `0` contacts.
+- `local_scan_pcd.json` (`artifacts/mujoco_local_scan_pcd_fix_v2/`): `ok=true`,
+  goal reached, `0` contacts.
+- Unit tests: `nav_core` (`9/9`), `test_scan_planner` (`161/161`, including
+  `ScanRouteContinuity.ShortensClearedDetour`), and
+  `test_local_map_worker` (`testClearBoxesKeepFloor`).
+
+### 2026-11-22 — dynamic–static occupancy separation & wait hold without replan churn
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Upstream SCAN
+optimizes a timeless static `t = 0` B-spline (`calcDistanceCostRebound` /
+`initControlPoints`), which caused static detours and in-place yaw alignment
+toward dynamic pedestrians that would already have left the corridor by arrival
+time. Modeled on dynamic–static decoupling (CMU CERLAB `onboard_detector` +
+`map_manager::dynamicMap`, Zhefan Xu et al., ICRA 2023; ROS 2 Nav2 STVL /
+time-indexed prediction critics), confirmed dynamic objects are separated from
+the static occupancy map, checked strictly with arrival time, and held cleanly
+without optimizer churn while waiting:
+
+1. `InputProjector::projectCloud` (`src/nav/cpp/endpoint/nav/input/map.cpp`)
+   with `InputGate::config` (`src/nav/cpp/endpoint/nav/input/gate.hpp`): when
+   fresh confirmed dynamic predictions (`predicted_obstacles` within
+   `cloud_max_age_s`) are present, excludes above-ground returns
+   (`z >= ground_floor_z + 0.10 m`) inside each active `[vol.start, now] + 0.18 m`
+   box from `LocalObstacleMap` ingestion and clears prior voxels in those AABBs,
+   while forwarding the unfiltered point cloud to `MotionWorker`. Once
+   predictions expire or disappear, ingestion falls back fail-closed to full
+   static occupancy.
+2. Static-only `GridMap` (`src/nav/cpp/planning/local/scan/upstream/plan_env/grid_map.h`,
+   `grid_map.cpp`, and `src/nav/cpp/planning/local/scan/backend.cpp`): removed
+   the dead `GridMap::setPredictionMode` / `usePredictions_` toggle so
+   `GridMap::getInflateOccupancy` and `GridMap::getTrajectoryOccupancy` evaluate
+   static `cylinderOccupancy` only (and `adoptManagerTrajectory` checks
+   `grid.cylinderOccupancy` directly), while `getTimedTrajectoryOccupancy`,
+   `runFutureCollisionCheck`, `hitsTimedPrediction`, and `evaluateFinalSafety`
+   (`brakingOccupancy`) enforce confirmed dynamic predictions over future time.
+3. No-churn dynamic wait (`src/nav/cpp/planning/local/scan/backend.cpp`):
+   `runFutureCollisionCheck` separates static hits (`checkPredictions = false`)
+   from pure timed dynamic hits. Pure dynamic intersections at
+   `t_ahead >= kEmergencyTimeS` continue checking remaining static segments
+   without triggering futile static B-spline replans; near-field stops at rest
+   (`t_ahead < kEmergencyTimeS`) cache `dynamicHoldTraj_` so subsequent stopped
+   ticks hold `aegis_estop` without empty optimizer re-runs until the crossing
+   clears.
+
+Matched before/after MuJoCo evidence (Windows native chain, same IndustrialPark
+world and `same_source_map/map.pcd`; does not prove physical robot hardware):
+- `local_scan_pedestrian_pcd.json` (forward crossing):
+  - `fix_v3` (`artifacts/mujoco_pedestrian_pcd_fix_v3/`): `ok=true`, peak `|x - 42.0| = 0.0312 m`
+    (vs baseline `0.9076 m` in `v3` and `0.2097 m` in `fix_v2`), `0` contacts,
+    `attempt_id=253`, `trajectory_id=305`, peak `planning_ms=78.73`.
+  - `fix_v4` (`artifacts/mujoco_pedestrian_pcd_fix_v4/`): `ok=true`, `blockers=[]`,
+    peak `|x - 42.0| = 0.0373 m`, heading in `[89.8, 90.6]` deg, `1.598 m` min
+    robot-actor XY distance, `0` contacts, `attempt_id=15` (`-94.1%`),
+    `trajectory_id=28`, peak `planning_ms=1.17` (`-98.5%`), exact driver stop.
+- `local_scan_pedestrian_reverse.json`:
+  - `fix_v3` (`artifacts/mujoco_pedestrian_reverse_fix_v3/`): `ok=true`, peak `|x - 42.0| = 0.0320 m`,
+    `attempt_id=264`, `trajectory_id=364`, peak `planning_ms=15.15`.
+  - `fix_v4` (`artifacts/mujoco_pedestrian_reverse_fix_v4/`): `ok=true`, `blockers=[]`,
+    peak `|x - 42.0| = 0.0336 m`, heading in `[89.8, 91.1]` deg, `1.787 m` min
+    XY distance, `0` contacts, `attempt_id=7` (`-97.3%`), `trajectory_id=11`,
+    peak `planning_ms=2.96` (`-80.5%`), exact driver stop.
+- `local_scan_pcd.json` (`artifacts/mujoco_local_scan_pcd_fix_v4/`): `ok=true`,
+  goal reached (`end_error_xy = 0.2639 m`), `0` contacts, exact driver stop.
+- Unit tests: Windows `test_scan_planner` (`163/163`); WSL `test_local_map_worker`
+  (including `testClearBoxesKeepFloor`, `testExcludeDynamicPoints`),
+  `test_input_projector`, `test_scan_body` (`45/45`), `test_executor`
+  (`Executor.NearFieldDynamicStopHoldsWithoutReplan`), and `test_scan_planner`
+  (`ScanPredictions.*:ScanRouteContinuity.*`, `23/23`, including
+  `ScanPredictions.ClearingPedestrianStaysStraight` and
+  `ScanPredictions.DynamicWaitDoesNotChurnReplans`).
+
+### 2026-11-22 — per-segment obstacle sampling in `BsplineOptimizer::initControlPoints`
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Its
+`BsplineOptimizer::initControlPoints` derives a single parametric step from the
+global start-to-end chord:
+`step_size = resolution / (||P_0 - P_{N-1}|| / (N - 1)) / 2`, with no upper
+bound and no zero-chord guard. On curved or U-turn trajectories where endpoints
+lie close together (e.g. `res = 0.10 m`, `N = 20`, segment length `0.22 m`,
+global chord `0.20 m`), `step_size` becomes `4.75`, evaluating only `a = 1.0`
+per segment and missing every obstacle between control points; on a closed loop
+(`P_0 == P_{N-1}`), division by zero produces `+inf`.
+
+LingTu replaces the global-chord step inside `initControlPoints` with a
+per-segment sample count
+`steps = max(1, ceil(2 * ||P_i - P_{i-1}|| / resolution))` and samples
+`a = 1 - k / steps` for `k = 0..steps`, keeping each interior chord sampled at
+`<= resolution / 2` while preserving the upstream checked two-thirds prefix and
+`in_id` / `out_id` / `ENOUGH_INTERVAL` state machine. This is a local numerical
+repair rather than an upstream default. Unit regression coverage:
+`ScanReboundInitialization.DetectsObstacleOnUTurnAndLoop` in
+`tests/nav/cpp/test_scan_planner.cpp` (before: `step_size = 4.75` and `+inf`
+returned empty guides; after: detects the interior obstacle and generates a
+collision-free A* guide on both the 0.20 m U-turn chord and zero-chord loop).
+This is native unit-test evidence only, not MuJoCo or field qualification.
+
+### 2026-11-22 — Wave-1 hot-path optimizations (SCAN solver, B-spline, polynomial, A*, collision)
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. The following
+local performance optimizations preserve mathematical and behavioral equivalence
+to the pinned upstream algorithms and existing LingTu adaptations (no threshold,
+objective, or safety-gate changes; these are local runtime implementations, not
+upstream defaults):
+
+- `UniformBspline` (`uniform_bspline.h/.cpp`, `retiming.cpp`,
+  `closed_loop_controller.cpp`, `backend.cpp`):
+  - Replaces `Eigen::SparseQR` in `parameterizeToBspline` with an exact `O(N)`
+    width-3 banded Givens QR solver on the reordered `(N + 4) × (N + 2)` system
+    (stack storage up to `N = 126`, zero fill-in beyond upper bandwidth 2), and
+    preserves constant axes (all samples equal, zero endpoint derivatives) and
+    identical De Boor endpoints bit-for-bit to avoid `±1e-16` drift across exact
+    voxel boundaries.
+  - Tracks uniform knot spacing (`uniformKnots_`) for `O(1)` span lookup with
+    `std::lower_bound` (`O(log N)`) fallback on non-uniform/lengthened knots,
+    adds zero-allocation `evaluateDeBoor3d`/`evaluateDeBoorT3d` and const-ref
+    `controlPoints()`/`knots()` accessors, and reuses `(pos_next, vel_next)`
+    across consecutive 10 ms segments in `Backend::runFutureCollisionCheck`,
+    `trajectoryClear`, `hitsTimedPrediction`, and
+    `BsplineOptimizer::checkTrajectoryCollisionFree`.
+- `BsplineOptimizer` & `lbfgs.hpp`:
+  - Hoists per-evaluation gradient matrices (`g_smoothness_`, `g_distance_`,
+    `g_feasibility_`, `g_fitness_`, `grad_3d_`, `refine_additional_`) and
+    variable scratch vectors to reusable optimizer members, and adds an optional
+    contiguous `lbfgs::lbfgs_workspace_t` eliminating 38 per-solve
+    `malloc`/`free` pairs in `lbfgs_optimize`.
+- `Grid`, `collision::Terrain`, `collision::Body` (`grid.hpp/.cpp`,
+  `terrain.hpp/.cpp`, `body.cpp`, `NavCoreTargets.cmake`):
+  - Caches lazy 2D OR-projected `uint64_t` Z-band bitmasks (4-slot per-`Grid`
+    cache with unaligned word-shift OR + CTZ word scanning) for
+    `measuredClearanceHits` and `measuredCylinderClearance`, precomputes
+    `cos`/`sin(gridFromPlanningYaw)` and `bodySweepRadius_`, replaces
+    `excludingCells`'s full bitmap clone with a sorted excluded-index list, and
+    reuses verified `TerrainSurface` fits inside single `bodySweepOccupancy` /
+    `brakingOccupancy` / `brakingScale` sweeps only while the query remains
+    within `observed_bounds` and height tolerance (falling back to fresh 3D
+    surface fits whenever `terrainCellClear` rejects).
+  - Builds `collision::Terrain`'s sorted CSR coarse-cell and hit-cell indices
+    eagerly in the constructor (making `const Terrain` immutable and race-free
+    across `LocalMapWorker`, `MotionWorker`, and control threads without
+    `mutable` hash tables or `std::call_once`), flattens `fitSurface` to a
+    single local sorted vector, skips `std::sqrt(1.0)` on unit SAT axes in
+    `body.cpp`, and enables `-funroll-loops` + LTO on `lingtu_nav_body`.
+- `PolynomialTraj` & `AStar` (`polynomial_traj.h/.cpp`, `dyn_a_star.h/.cpp`):
+  - `PolynomialTraj::minSnapTraj` solves the reduced quintic minimum-jerk normal
+    system via exact closed-form `2 × 2` block-tridiagonal Cholesky in `O(N)`
+    (zero dense `R`/`Ct`/`A^{-1}` matrices, `seg_num == 1` delegates to
+    closed-form `one_segment_traj_gen`), and `evaluate`/`evaluateVel`/
+    `evaluateAcc`/`getJerk`/`getMeanAndMaxVel`/`getMeanAndMaxAcc` use
+    zero-allocation Horner/scalar evaluation.
+  - `AStar` (on its flat 2D `std::vector<GridNode>` surface pool) reuses a
+    contiguous `std::vector<OpenSetEntry>` min-heap across searches (`clear()`
+    instead of `swap`), precomputes the 8 neighbor `(dx, dy, yaw, stepCost)`
+    offsets in upstream iteration order, fast-paths flat/affine
+    `interpolateZIndex` and branchless `getDiagHeuristic`, and checks
+    `steady_clock::now()` every 64 expansions when no custom `timeSource_` is
+    set.
+  - Both optimizations are mathematically equivalent to pinned SCAN `348e8a5`
+    (verified against dense `legacyMinSnap` to `< 1e-12` relative and
+    fresh-pool A* parity).

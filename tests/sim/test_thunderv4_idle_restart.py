@@ -1,7 +1,6 @@
 """Physical idle and restart regression for the deployed MuJoCo controller."""
 
 import numpy as np
-
 from sim.scripts.mujoco.continuous_walk import (
     MAX_RELEASE_DISPLACEMENT_M,
     MAX_RELEASE_FINAL_SPEED_MPS,

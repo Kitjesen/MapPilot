@@ -10,7 +10,7 @@ from email.parser import Parser
 from pathlib import Path
 
 import pytest
-import setuptools
+setuptools = pytest.importorskip("setuptools")
 from packaging.requirements import Requirement
 from tools.sdk.package_python import SOURCE, build_package, stage_source
 

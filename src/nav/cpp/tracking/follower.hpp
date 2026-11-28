@@ -1,12 +1,8 @@
 /**
- * tracking/follower.hpp -- ROS-free local motion tracking interface.
+ * tracking/follower.hpp -- ROS-free local B-spline motion tracking interface.
  *
- * Callers submit either a geometric path or an exact B-spline through the
- * same Follower::follow entry point. Algorithm selection and state ownership
- * stay inside Follower.
- *
- * The geometric branch tracks a polyline with the caller's operating profile.
- * Recovery supplies its own profile. SCAN trajectories use the spline branch.
+ * Adapts SCAN B-spline plans directly to ClosedLoopController while retaining
+ * endpoint configuration and tracking diagnostics.
  */
 #pragma once
 
@@ -38,10 +34,6 @@ struct SplineFollowerParams {
 struct FollowerParams {
   double baseLookAheadDis{::lingtu::settings::follower::native_nav::follower::lookahead_m};
   double lookAheadRatio = 0.5;
-  double minLookAheadDis = 0.2;
-  double maxLookAheadDis = 2.0;
-  double yawRateGain = 7.5;
-  double stopYawRateGain = 7.5;
   double maxYawRateRadS{::lingtu::settings::limits::native_nav::follower::max_yaw_rate_rad_s};
   double headingAlignEnterRad{::lingtu::settings::follower::native_nav::follower::align_enter_rad};
   double headingAlignExitRad{::lingtu::settings::follower::native_nav::follower::align_exit_rad};
@@ -49,26 +41,12 @@ struct FollowerParams {
   double minSpeed{::lingtu::settings::follower::native_nav::follower::min_speed_mps};
   double maxAccel{::lingtu::settings::limits::native_nav::follower::max_accel_mps2};  // m/s^2
   double maxYawAccelRadS2{::lingtu::settings::limits::native_nav::follower::max_yaw_accel_rad_s2};  // rad/s^2; <=0 disables rate limiting
-  double linearStopThreshold = 1e-4;
   double nominalDt = 0.01;
-  double maxDt = 0.10;
-  double turnSpeedYawRateStart = 0.0;  // rad/s; <=0 disables coupling
-  double turnSpeedMinScale = 1.0;      // [0,1], applied at maxYawRateRadS
-  double switchTimeThre = 1.0;
-  double omniDirGoalThre = 1.0;
-  double omniDirDiffThre = 1.5;  // rad, about 86 deg
   double stopDisThre{::lingtu::settings::follower::native_nav::follower::goal_tolerance_m};
-  double slowDwnDisThre = 1.0;
-  bool cornerGate = false;
-  bool twoWayDrive = true;
-  bool noRotAtGoal = true;
   SplineFollowerParams spline{};
 };
 
-FollowerParams recoveryFollowerParams(FollowerParams params, double speed, double localRange);
-
 enum class FollowerAlgorithm {
-  Path,
   Spline,
 };
 
@@ -80,7 +58,6 @@ struct FollowerState {
   Twist measuredBodyTwist{};
   double requestedSpeed{1.0};  // normalized [0, 1]
   double currentTime{0.0};
-  double slowFactor{1.0};  // speed multiplier [0, 1]
   int safetyStop{0};       // 0=none, 1=stop linear, 2=stop all
   FollowerParams params{};
   double goalDistance{-1.0};
@@ -121,7 +98,7 @@ struct FollowerOutput {
 
 struct FollowerDiagnostics {
   bool active{false};
-  FollowerAlgorithm algorithm{FollowerAlgorithm::Path};
+  FollowerAlgorithm algorithm{FollowerAlgorithm::Spline};
   double linearSpeed{0.0};
   bool forward{true};
   FollowerTracking tracking{};
@@ -138,11 +115,6 @@ class Follower {
   Follower &operator=(const Follower &) = delete;
 
   FollowerOutput follow(const LocalPlan &plan, const FollowerState &state);
-  [[nodiscard]] static double turnRate(double yawError, double gain,
-                                       double maxRate);
-  [[nodiscard]] static Twist rotationCommand(int direction, double rate);
-  // Feed back the command accepted by final control, without advancing time.
-  void commitApplied(const Twist &command);
   void stopLinear();
   void resetTarget();
   void resetIntent();

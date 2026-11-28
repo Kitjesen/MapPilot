@@ -8,10 +8,104 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <utility>
 
+#include "lingtu_nav_core.h"
+
 namespace nav_kernel::local::scan::upstream {
+namespace {
+
+static_assert(sizeof(Eigen::Vector3d) == 3 * sizeof(double),
+              "Eigen::Vector3d must be tightly packed 3 doubles for Rust FFI");
+
+Eigen::Vector3i searchPoolSize(double resolution) {
+  std::int32_t out[3]{100, 100, 100};
+  (void)lt_scan_plan_search_pool_size(resolution, out);
+  return Eigen::Vector3i(out[0], out[1], out[2]);
+}
+
+LtScanBsplineView makeBsplineView(const UniformBspline &spline) noexcept {
+  const Eigen::MatrixXd &ctrl = spline.controlPoints();
+  const Eigen::VectorXd &knots = spline.knots();
+  const std::int32_t cols = static_cast<std::int32_t>(ctrl.cols());
+  const std::int32_t knotsLen = static_cast<std::int32_t>(knots.size());
+  const std::int32_t degree = knotsLen - cols - 1;
+  LtScanBsplineView view{};
+  view.controls = ctrl.size() > 0 ? ctrl.data() : nullptr;
+  view.rows = static_cast<std::int32_t>(ctrl.rows());
+  view.cols = cols;
+  view.degree = degree;
+  view.last_knot = knotsLen - 1;
+  view.knots = knots.size() > 0 ? knots.data() : nullptr;
+  view.knots_len = knotsLen;
+  view.interval = spline.getInterval();
+  view.uniform_step = 0.0;
+  view.uniform_knots = 0U;
+  return view;
+}
+
+std::vector<Eigen::Vector3d> subdivideWaypoints(
+    const std::vector<Eigen::Vector3d> &points, double distThresh) {
+  if (points.empty()) return {};
+  std::vector<Eigen::Vector3d> out(std::max<std::size_t>(points.size() * 2U + 16U, 64U));
+  std::size_t count = 0U;
+  int rc = lt_scan_plan_subdivide_waypoints(
+      points[0].data(), points.size(), distThresh, out[0].data(), out.size(), &count);
+  if (rc == -2 && count > 0U) {
+    out.resize(count);
+    rc = lt_scan_plan_subdivide_waypoints(
+        points[0].data(), points.size(), distThresh, out[0].data(), out.size(), &count);
+  }
+  if (rc != 0) return points;
+  out.resize(count);
+  return out;
+}
+
+}  // namespace
+
+SCANPlannerManager::SCANPlannerManager()
+    : retime_workspace_(lt_scan_opt_workspace_create()) {}
+
+SCANPlannerManager::~SCANPlannerManager() {
+  lt_scan_opt_workspace_destroy(retime_workspace_);
+  retime_workspace_ = nullptr;
+}
+
+SCANPlannerManager::SCANPlannerManager(SCANPlannerManager &&other) noexcept
+    : pp_(std::move(other.pp_)),
+      local_data_(std::move(other.local_data_)),
+      global_data_(std::move(other.global_data_)),
+      grid_map_(std::move(other.grid_map_)),
+      bspline_optimizer_rebound_(std::move(other.bspline_optimizer_rebound_)),
+      optimizer_params_(other.optimizer_params_),
+      retime_workspace_(std::exchange(other.retime_workspace_, nullptr)),
+      timeSource_(std::move(other.timeSource_)),
+      continuous_failures_count_(other.continuous_failures_count_),
+      rebound_debug_(std::move(other.rebound_debug_)),
+      reference_waypoints_(std::move(other.reference_waypoints_)),
+      reference_progress_(other.reference_progress_) {}
+
+SCANPlannerManager &SCANPlannerManager::operator=(SCANPlannerManager &&other) noexcept {
+  if (this != &other) {
+    lt_scan_opt_workspace_destroy(retime_workspace_);
+    pp_ = std::move(other.pp_);
+    local_data_ = std::move(other.local_data_);
+    global_data_ = std::move(other.global_data_);
+    grid_map_ = std::move(other.grid_map_);
+    bspline_optimizer_rebound_ = std::move(other.bspline_optimizer_rebound_);
+    optimizer_params_ = other.optimizer_params_;
+    retime_workspace_ = std::exchange(other.retime_workspace_, nullptr);
+    timeSource_ = std::move(other.timeSource_);
+    continuous_failures_count_ = other.continuous_failures_count_;
+    rebound_debug_ = std::move(other.rebound_debug_);
+    reference_waypoints_ = std::move(other.reference_waypoints_);
+    reference_progress_ = other.reference_progress_;
+  }
+  return *this;
+}
 
 void SCANPlannerManager::setTimeSource(std::function<double()> timeSource) {
   timeSource_ = std::move(timeSource);
@@ -28,6 +122,7 @@ void SCANPlannerManager::initPlanModules(
   auto search = bspline_optimizer_rebound_
       ? std::move(bspline_optimizer_rebound_->a_star_) : std::make_shared<AStar>();
   pp_ = planParams;
+  optimizer_params_ = optimizerParams;
   local_data_ = {};
   global_data_ = {};
   grid_map_ = std::move(gridMap);
@@ -42,13 +137,14 @@ void SCANPlannerManager::initPlanModules(
   bspline_optimizer_rebound_->setEnvironment(grid_map_);
   bspline_optimizer_rebound_->a_star_ = std::move(search);
   bspline_optimizer_rebound_->a_star_->initGridMap(
-      grid_map_, Eigen::Vector3i(100, 100, 100));
+      grid_map_, searchPoolSize(grid_map_ ? grid_map_->getResolution() : 0.0));
 }
 
 void SCANPlannerManager::updatePlanParameters(
     const PlanParameters &planParams,
     const BsplineOptimizerParams &optimizerParams) {
   pp_ = planParams;
+  optimizer_params_ = optimizerParams;
   bspline_optimizer_rebound_->setParam(optimizerParams);
 }
 
@@ -57,7 +153,7 @@ bool SCANPlannerManager::reboundReplan(
     Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
     Eigen::Vector3d local_target_vel, bool flag_polyInit,
     bool flag_randomPolyTraj, double nowS,
-    std::optional<std::pair<double,double>> referenceInterval) {
+    std::optional<std::pair<double, double>> referenceInterval) {
   const std::uint64_t attemptId = rebound_debug_.attemptId + 1U;
   rebound_debug_ = {};
   rebound_debug_.attemptId = attemptId;
@@ -85,201 +181,95 @@ bool SCANPlannerManager::reboundReplan(
   double ts = (start_pt - local_target_pt).norm() > 0.1
                   ? pp_.ctrl_pt_dist / pp_.max_vel_ * 1.2
                   : pp_.ctrl_pt_dist / pp_.max_vel_ * 5.0;
-  std::vector<Eigen::Vector3d> point_set, start_end_derivatives;
+  std::vector<Eigen::Vector3d> point_set;
+  std::vector<Eigen::Vector3d> start_end_derivatives(4);
   static bool flag_first_call = true;
   static bool flag_force_polynomial = false;
   bool flag_regenerate = false;
   do {
     point_set.clear();
-    start_end_derivatives.clear();
     flag_regenerate = false;
 
     if (flag_first_call || flag_polyInit || flag_force_polynomial) {
       flag_first_call = false;
       flag_force_polynomial = false;
 
-      PolynomialTraj gl_traj;
-      const double dist = (start_pt - local_target_pt).norm();
-      double time =
-          std::pow(pp_.max_vel_, 2) / pp_.max_acc_ > dist
-              ? std::sqrt(dist / pp_.max_acc_)
-              : (dist - std::pow(pp_.max_vel_, 2) / pp_.max_acc_) /
-                        pp_.max_vel_ +
-                    2 * pp_.max_vel_ / pp_.max_acc_;
-
-      const double stopToStopTime = time;
-      if (preserveBoundary && dist > pp_.max_vel_ * pp_.max_vel_ / pp_.max_acc_) {
-        // A moving C2 handoff must not turn a lateral or reversing tangent
-        // into extra forward travel time. Only the velocity projected along
-        // this segment contributes to the ramp; a negative projection means
-        // zero forward progress and falls back to the existing baseline.
-        const Eigen::Vector3d direction = (local_target_pt - start_pt) / dist;
-        const double initial = std::clamp(start_vel.dot(direction), 0.0, pp_.max_vel_);
-        const double terminal = std::clamp(local_target_vel.dot(direction), 0.0, pp_.max_vel_);
-        const double initial_deficit = pp_.max_vel_ - initial;
-        const double terminal_deficit = pp_.max_vel_ - terminal;
-        time = std::min(stopToStopTime,
-                        dist / pp_.max_vel_ +
-                            (initial_deficit * initial_deficit +
-                             terminal_deficit * terminal_deficit) /
-                                (2.0 * pp_.max_acc_ * pp_.max_vel_));
+      LtScanReboundPolySeedInput inp{};
+      for (int i = 0; i < 3; ++i) {
+        inp.start_pt[i] = start_pt(i);
+        inp.start_vel[i] = start_vel(i);
+        inp.start_acc[i] = start_acc(i);
+        inp.target_pt[i] = local_target_pt(i);
+        inp.target_vel[i] = local_target_vel(i);
       }
+      inp.max_vel = pp_.max_vel_;
+      inp.max_acc = pp_.max_acc_;
+      inp.max_jerk = pp_.max_jerk_;
+      inp.ctrl_pt_dist = pp_.ctrl_pt_dist;
+      inp.initial_ts = ts;
+      inp.rand_h = flag_randomPolyTraj
+          ? static_cast<double>(std::rand()) / RAND_MAX : 0.5;
+      inp.rand_v = flag_randomPolyTraj
+          ? static_cast<double>(std::rand()) / RAND_MAX : 0.5;
+      inp.continuous_failures_count = continuous_failures_count_;
+      inp.preserve_boundary = preserveBoundary ? 1U : 0U;
+      inp.random_poly_traj = flag_randomPolyTraj ? 1U : 0U;
 
-      if (!flag_randomPolyTraj) {
-        // A long low-speed route needs a bounded acceleration ramp as well.
-        // One quintic spanning its entire duration restarts an unnecessarily
-        // slow acceleration phase on every local replan.
-        if (!seed::boundedVelocitySeed(pp_, start_pt, start_vel, start_acc,
-                                 local_target_pt, local_target_vel, gl_traj,
-                                 time, ts)) {
-          if (start_vel.squaredNorm() == 0.0 && start_acc.squaredNorm() == 0.0 &&
-              local_target_vel.squaredNorm() == 0.0) {
-            // Exact peak bounds of the rest-to-rest quintic; a higher speed
-            // cap must not force a short segment into an infeasible seed.
-            time = std::max({time, 1.875 * dist / pp_.max_vel_,
-                std::sqrt((10.0 * std::sqrt(3.0) / 3.0) * dist / pp_.max_acc_),
-                std::cbrt(60.0 * dist / pp_.max_jerk_)});
-          }
-          gl_traj = PolynomialTraj::one_segment_traj_gen(
-              start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
-              Eigen::Vector3d::Zero(), time);
-        }
-      } else {
-        const Eigen::Vector3d horizon_dir =
-            ((start_pt - local_target_pt).cross(Eigen::Vector3d(0, 0, 1)))
-                .normalized();
-        const Eigen::Vector3d vertical_dir =
-            ((start_pt - local_target_pt).cross(horizon_dir)).normalized();
-        const Eigen::Vector3d random_inserted_pt =
-            (start_pt + local_target_pt) / 2 +
-            (static_cast<double>(std::rand()) / RAND_MAX - 0.5) *
-                (start_pt - local_target_pt).norm() * horizon_dir * 0.8 *
-                (-0.978 / (continuous_failures_count_ + 0.989) + 0.989) +
-            (static_cast<double>(std::rand()) / RAND_MAX - 0.5) *
-                (start_pt - local_target_pt).norm() * vertical_dir * 0.4 *
-                (-0.978 / (continuous_failures_count_ + 0.989) + 0.989);
-        Eigen::MatrixXd pos(3, 3);
-        pos.col(0) = start_pt;
-        pos.col(1) = random_inserted_pt;
-        pos.col(2) = local_target_pt;
-        Eigen::VectorXd segment_time(2);
-        segment_time(0) = segment_time(1) = time / 2;
-        gl_traj = PolynomialTraj::minSnapTraj(
-            pos, start_vel, local_target_vel, start_acc,
-            Eigen::Vector3d::Zero(), segment_time);
+      point_set.resize(256U);
+      std::size_t count = 0U;
+      int rc = lt_scan_plan_rebound_poly_seed(
+          &inp, point_set[0].data(), point_set.size(), &count,
+          start_end_derivatives[0].data(), &ts);
+      if (rc == -2 && count > 0U) {
+        point_set.resize(count);
+        rc = lt_scan_plan_rebound_poly_seed(
+            &inp, point_set[0].data(), point_set.size(), &count,
+            start_end_derivatives[0].data(), &ts);
       }
-
-      double t = 0.0;
-      bool flag_too_far;
-      do {
-        const int intervals = std::max(6, static_cast<int>(std::ceil(time / ts)));
-        ts = time / intervals;
-        point_set.clear();
-        flag_too_far = false;
-        Eigen::Vector3d last_pt = gl_traj.evaluate(0);
-        for (int i = 0; i <= intervals; ++i) {
-          t = i == intervals ? time : i * ts;
-          const Eigen::Vector3d pt = gl_traj.evaluate(t);
-          if ((last_pt - pt).norm() > pp_.ctrl_pt_dist * 1.5) {
-            flag_too_far = true;
-            break;
-          }
-          last_pt = pt;
-          point_set.push_back(pt);
-        }
-        if (flag_too_far)
-          ts /= 1.5;
-      } while (flag_too_far || point_set.size() < 7);
-      start_end_derivatives.push_back(gl_traj.evaluateVel(0));
-      start_end_derivatives.push_back(local_target_vel);
-      start_end_derivatives.push_back(gl_traj.evaluateAcc(0));
-      // Exact-boundary segments use the target's desired zero acceleration,
-      // rather than the last sample before that endpoint.
-      start_end_derivatives.push_back(preserveBoundary
-                                         ? Eigen::Vector3d::Zero().eval()
-                                         : gl_traj.evaluateAcc(t));
+      if (rc != 0) {
+        ++continuous_failures_count_;
+        return false;
+      }
+      point_set.resize(count);
     } else {
-      double t;
-      const double t_cur = currentTimeS(nowS) - local_data_.start_time_;
-
-      std::vector<double> pseudo_arc_length;
-      std::vector<Eigen::Vector3d> segment_point;
-      pseudo_arc_length.push_back(0.0);
-      for (t = t_cur; t < local_data_.duration_ + 1e-3; t += ts) {
-        segment_point.push_back(
-            local_data_.position_traj_.evaluateDeBoorT(t));
-        if (t > t_cur) {
-          pseudo_arc_length.push_back(
-              (segment_point.back() -
-               segment_point[segment_point.size() - 2])
-                      .norm() +
-                  pseudo_arc_length.back());
-        }
+      LtScanReboundContSeedInput inp{};
+      inp.pos_view = makeBsplineView(local_data_.position_traj_);
+      inp.vel_view = makeBsplineView(local_data_.velocity_traj_);
+      inp.acc_view = makeBsplineView(local_data_.acceleration_traj_);
+      inp.t_cur = currentTimeS(nowS) - local_data_.start_time_;
+      inp.duration = local_data_.duration_;
+      inp.ts = ts;
+      for (int i = 0; i < 3; ++i) {
+        inp.target_pt[i] = local_target_pt(i);
+        inp.target_vel[i] = local_target_vel(i);
       }
-      t -= ts;
+      inp.max_vel = pp_.max_vel_;
+      inp.ctrl_pt_dist = pp_.ctrl_pt_dist;
+      inp.planning_horizon = pp_.planning_horizon_;
 
-      const double poly_time =
-          (local_data_.position_traj_.evaluateDeBoorT(t) - local_target_pt)
-              .norm() /
-          pp_.max_vel_ * 2;
-      if (poly_time > ts) {
-        PolynomialTraj gl_traj = PolynomialTraj::one_segment_traj_gen(
-            local_data_.position_traj_.evaluateDeBoorT(t),
-            local_data_.velocity_traj_.evaluateDeBoorT(t),
-            local_data_.acceleration_traj_.evaluateDeBoorT(t),
-            local_target_pt, local_target_vel, Eigen::Vector3d::Zero(),
-            poly_time);
-
-        for (t = ts; t < poly_time; t += ts) {
-          if (pseudo_arc_length.empty()) {
-            rebound_debug_.reason = "continuation_empty";
-            ++continuous_failures_count_;
-            return false;
-          }
-          segment_point.push_back(gl_traj.evaluate(t));
-          pseudo_arc_length.push_back(
-              (segment_point.back() -
-               segment_point[segment_point.size() - 2])
-                      .norm() +
-                  pseudo_arc_length.back());
-        }
+      point_set.resize(256U);
+      std::size_t count = 0U;
+      std::uint8_t forcePoly = 0U;
+      int rc = lt_scan_plan_rebound_cont_seed(
+          &inp, point_set[0].data(), point_set.size(), &count,
+          start_end_derivatives[0].data(), &forcePoly);
+      if (rc == -2 && count > 0U) {
+        point_set.resize(count);
+        rc = lt_scan_plan_rebound_cont_seed(
+            &inp, point_set[0].data(), point_set.size(), &count,
+            start_end_derivatives[0].data(), &forcePoly);
       }
-
-      double sample_length = 0.0;
-      double cps_dist = pp_.ctrl_pt_dist * 1.5;
-      std::size_t id = 0;
-      do {
-        cps_dist /= 1.5;
-        point_set.clear();
-        sample_length = 0.0;
-        id = 0;
-        while (id <= pseudo_arc_length.size() - 2 &&
-               sample_length <= pseudo_arc_length.back()) {
-          if (sample_length >= pseudo_arc_length[id] &&
-              sample_length < pseudo_arc_length[id + 1]) {
-            point_set.push_back(
-                (sample_length - pseudo_arc_length[id]) /
-                        (pseudo_arc_length[id + 1] - pseudo_arc_length[id]) *
-                    segment_point[id + 1] +
-                (pseudo_arc_length[id + 1] - sample_length) /
-                        (pseudo_arc_length[id + 1] - pseudo_arc_length[id]) *
-                    segment_point[id]);
-            sample_length += cps_dist;
-          } else {
-            ++id;
-          }
-        }
-        point_set.push_back(local_target_pt);
-      } while (point_set.size() < 7);
-
-      start_end_derivatives.push_back(
-          local_data_.velocity_traj_.evaluateDeBoorT(t_cur));
-      start_end_derivatives.push_back(local_target_vel);
-      start_end_derivatives.push_back(
-          local_data_.acceleration_traj_.evaluateDeBoorT(t_cur));
-      start_end_derivatives.push_back(Eigen::Vector3d::Zero());
-
-      if (point_set.size() > pp_.planning_horizon_ / pp_.ctrl_pt_dist * 3) {
+      if (rc == 1) {
+        rebound_debug_.reason = "continuation_empty";
+        ++continuous_failures_count_;
+        return false;
+      }
+      if (rc != 0) {
+        ++continuous_failures_count_;
+        return false;
+      }
+      point_set.resize(count);
+      if (forcePoly != 0U) {
         flag_force_polynomial = true;
         flag_regenerate = true;
       }
@@ -295,7 +285,7 @@ bool SCANPlannerManager::reboundReplan(
     start_end_derivatives[2] = start_acc;
     start_end_derivatives[3].setZero();
   }
-  double referenceProgress=reference_progress_;
+  double referenceProgress = reference_progress_;
   if (!referenceInterval || !seed::applyReferenceSeed(
           point_set, ts, global_data_, *referenceInterval, start_pt,
           start_end_derivatives[0], local_target_pt, pp_.ctrl_pt_dist,
@@ -308,8 +298,10 @@ bool SCANPlannerManager::reboundReplan(
                                         start_end_derivatives, ctrl_pts);
   if (preserveBoundary)
     setSplineBoundary(ctrl_pts, ts, start_pt, local_target_pt,
-                            start_end_derivatives);
+                      start_end_derivatives);
 
+  bspline_optimizer_rebound_->a_star_->initGridMap(
+      grid_map_, searchPoolSize(grid_map_ ? grid_map_->getResolution() : 0.0));
   bspline_optimizer_rebound_->initControlPoints(ctrl_pts, true);
 
   const bool flag_step_1_success =
@@ -336,12 +328,37 @@ bool SCANPlannerManager::reboundReplan(
     ++continuous_failures_count_;
     return false;
   }
+  if (!pp_.motion_intent_ && reference_waypoints_.size() >= 2U) {
+    const LtScanBsplineView posView = makeBsplineView(pos);
+    if (lt_scan_plan_check_deadend_retreat(
+            &posView, start_pt.data(), local_target_pt.data(),
+            reference_waypoints_[0].data(), reference_waypoints_.size()) == 1) {
+      rebound_debug_.candidateControlPoints = ctrl_pts;
+      rebound_debug_.candidateIntervalS = ts;
+      rebound_debug_.stage = "detour_horizon";
+      rebound_debug_.reason = "reference_deadend_retreat";
+      ++continuous_failures_count_;
+      return false;
+    }
+  }
   if (!retime(pos, start_pt, local_target_pt, start_end_derivatives, ts, preserveBoundary)) {
     ++continuous_failures_count_;
     return false;
   }
 
-  reference_progress_=referenceProgress;
+  if (pp_.motion_intent_heading_) {
+    const LtScanBsplineView posView = makeBsplineView(pos);
+    if (lt_scan_plan_check_motion_intent_reverses(
+            &posView, start_pt.data(), *pp_.motion_intent_heading_,
+            grid_map_->getResolution()) == 1) {
+      rebound_debug_.stage = "motion_intent_direction";
+      rebound_debug_.reason = "motion_intent_reverses";
+      ++continuous_failures_count_;
+      return false;
+    }
+  }
+
+  reference_progress_ = referenceProgress;
   updateTrajInfo(pos, currentTimeS(nowS));
   continuous_failures_count_ = 0;
   rebound_debug_.success = true;
@@ -357,47 +374,37 @@ bool SCANPlannerManager::decelerate(const Eigen::Vector3d &position,
                                     const Eigen::Vector3d &acceleration,
                                     double cruiseTimeS, double nowS,
                                     double &transitionEndS) {
-  const double initialSpeed = velocity.head<2>().norm();
-  if (!grid_map_ || !position.allFinite() || !velocity.allFinite() ||
-      !acceleration.allFinite() || initialSpeed <= 1e-6 ||
-      acceleration.norm() > pp_.max_acc_ + 1e-9)
-    return false;
-  Eigen::Vector3d target = velocity;
-  target.head<2>() *= std::min(1.0, pp_.max_vel_ / initialSpeed);
-  // The vertical reference belongs to the mapped surface; body heave is not
-  // an instruction to climb. Bring that derivative smoothly to a quiet tail.
-  target.z() = 0.0;
-  target /= std::max(1.0, pp_.speedRatio(target));
-  const Eigen::Vector3d delta = target - velocity;
-  const double interval = std::max({0.05,
-      delta.norm() / (pp_.max_acc_ - 0.5 * acceleration.norm()),
-      (1.5 * acceleration.norm() + std::sqrt(
-          2.25 * acceleration.squaredNorm() + 4.0 * pp_.max_jerk_ * delta.norm())) /
-          (2.0 * pp_.max_jerk_)});
-  const Eigen::Vector3d middleAcceleration = delta / interval - 0.5 * acceleration;
-  const int cruiseSpans = std::max(1, static_cast<int>(std::ceil(cruiseTimeS / interval)));
-  Eigen::MatrixXd controls(3, 5 + cruiseSpans);
-  const double squaredInterval = interval * interval;
-  controls.col(0) = position - interval * velocity + squaredInterval * acceleration / 3.0;
-  controls.col(1) = position - squaredInterval * acceleration / 6.0;
-  controls.col(2) = position + interval * velocity + squaredInterval * acceleration / 3.0;
-  for (Eigen::Index index = 1; index + 2 < controls.cols(); ++index) {
-    const Eigen::Vector3d a = index == 1 ? middleAcceleration : Eigen::Vector3d::Zero();
-    controls.col(index + 2) = squaredInterval * a +
-        2.0 * controls.col(index + 1) - controls.col(index);
+  if (!grid_map_) return false;
+  LtScanDecelerateInput inp{};
+  for (int i = 0; i < 3; ++i) {
+    inp.position[i] = position(i);
+    inp.velocity[i] = velocity(i);
+    inp.acceleration[i] = acceleration(i);
   }
-  UniformBspline curve(controls, 3, interval);
-  const auto curveVelocity = curve.getDerivative();
-  std::optional<double> heading;
-  for (double time = 0.0; time < curve.getTimeSum(); time += 0.01) {
-    const double next = std::min(time + 0.01, curve.getTimeSum());
-    const Eigen::Vector3d position = curve.evaluateDeBoorT(time);
-    if (grid_map_->getTrajectoryOccupancy(position, curveVelocity.evaluateDeBoorT(time),
-            curve.evaluateDeBoorT(next), curveVelocity.evaluateDeBoorT(next), time, next, &heading) != 0)
-      return false;
+  inp.cruise_time_s = cruiseTimeS;
+  inp.max_vel = pp_.max_vel_;
+  inp.max_acc = pp_.max_acc_;
+  inp.max_jerk = pp_.max_jerk_;
+  inp.max_body_vx = pp_.max_body_vx_;
+  inp.max_body_vy = pp_.max_body_vy_;
+  inp.body_yaw = pp_.body_yaw_.value_or(0.0);
+  inp.has_body_yaw = pp_.body_yaw_.has_value() ? 1U : 0U;
+  inp.grid_handle = grid_map_->rustGridHandle();
+
+  std::size_t cap = 64U;
+  Eigen::MatrixXd buf(3, static_cast<Eigen::Index>(cap));
+  LtScanDecelerateOutput out{};
+  int rc = lt_scan_plan_decelerate(&inp, buf.data(), cap, &out);
+  if (rc == -2 && out.cols > 0U) {
+    cap = out.cols;
+    buf.resize(3, static_cast<Eigen::Index>(cap));
+    rc = lt_scan_plan_decelerate(&inp, buf.data(), cap, &out);
   }
-  transitionEndS = 2.0 * interval;
-  updateTrajInfo(curve, nowS);
+  if (rc != 1) return false;
+
+  const Eigen::MatrixXd controls = buf.leftCols(static_cast<Eigen::Index>(out.cols));
+  transitionEndS = out.transition_end_s;
+  updateTrajInfo(UniformBspline(controls, 3, out.interval), nowS);
   return true;
 }
 
@@ -423,41 +430,26 @@ bool SCANPlannerManager::planGlobalTrajWaypoints(
   }
 
   std::vector<Eigen::Vector3d> points;
+  points.reserve(waypoints.size() + 1U);
   points.push_back(start_pos);
   points.insert(points.end(), waypoints.begin(), waypoints.end());
 
   double total_len = 0.0;
-  for (std::size_t i = 0; i < points.size() - 1; ++i) {
-    total_len += (points[i + 1] - points[i]).norm();
+  for (std::size_t i = 0; i + 1U < points.size(); ++i) {
+    total_len += (points[i + 1U] - points[i]).norm();
   }
 
-  std::vector<Eigen::Vector3d> inter_points;
-  const double dist_thresh = std::max(total_len / 8, 4.0);
-  for (std::size_t i = 0; i < points.size() - 1; ++i) {
-    inter_points.push_back(points.at(i));
-    const double dist = (points.at(i + 1) - points.at(i)).norm();
-    if (dist > dist_thresh) {
-      const int id_num = std::floor(dist / dist_thresh) + 1;
-      for (int j = 1; j < id_num; ++j) {
-        inter_points.push_back(
-            points.at(i) * (1.0 - static_cast<double>(j) / id_num) +
-            points.at(i + 1) * static_cast<double>(j) / id_num);
-      }
-    }
-  }
-  inter_points.push_back(points.back());
+  const double dist_thresh = std::max(total_len / 8.0, 4.0);
+  const std::vector<Eigen::Vector3d> inter_points = subdivideWaypoints(points, dist_thresh);
 
   const int pt_num = static_cast<int>(inter_points.size());
   Eigen::MatrixXd pos(3, pt_num);
   for (int i = 0; i < pt_num; ++i) {
-    pos.col(i) = inter_points[i];
+    pos.col(i) = inter_points[static_cast<std::size_t>(i)];
   }
 
-  // A real start-to-route connector may be submillimetric. Distance/speed
-  // timing would force a resting boundary through it in a fraction of a
-  // millisecond and inject metre-scale excursions into the reference fit.
-  const Eigen::VectorXd time=seed::referenceDurations(
-      inter_points,start_vel,end_vel,pp_.max_vel_,pp_.max_acc_);
+  const Eigen::VectorXd time = seed::referenceDurations(
+      inter_points, start_vel, end_vel, pp_.max_vel_, pp_.max_acc_);
 
   PolynomialTraj gl_traj;
   if (pos.cols() >= 3) {
@@ -472,8 +464,8 @@ bool SCANPlannerManager::planGlobalTrajWaypoints(
   }
 
   global_data_.setGlobalTraj(gl_traj, currentTimeS(nowS));
-  reference_waypoints_=inter_points;
-  reference_progress_=0.0;
+  reference_waypoints_ = inter_points;
+  reference_progress_ = 0.0;
   return true;
 }
 
@@ -482,28 +474,13 @@ bool SCANPlannerManager::planGlobalTraj(
     const Eigen::Vector3d &start_acc, const Eigen::Vector3d &end_pos,
     const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc,
     double nowS) {
-  std::vector<Eigen::Vector3d> points{start_pos, end_pos};
-  std::vector<Eigen::Vector3d> inter_points;
-  constexpr double dist_thresh = 4.0;
-
-  for (std::size_t i = 0; i < points.size() - 1; ++i) {
-    inter_points.push_back(points.at(i));
-    const double dist = (points.at(i + 1) - points.at(i)).norm();
-    if (dist > dist_thresh) {
-      const int id_num = std::floor(dist / dist_thresh) + 1;
-      for (int j = 1; j < id_num; ++j) {
-        inter_points.push_back(
-            points.at(i) * (1.0 - static_cast<double>(j) / id_num) +
-            points.at(i + 1) * static_cast<double>(j) / id_num);
-      }
-    }
-  }
-  inter_points.push_back(points.back());
+  const std::vector<Eigen::Vector3d> inter_points =
+      subdivideWaypoints({start_pos, end_pos}, 4.0);
 
   const int pt_num = static_cast<int>(inter_points.size());
   Eigen::MatrixXd pos(3, pt_num);
   for (int i = 0; i < pt_num; ++i) {
-    pos.col(i) = inter_points[i];
+    pos.col(i) = inter_points[static_cast<std::size_t>(i)];
   }
 
   Eigen::VectorXd time(pt_num - 1);
@@ -526,7 +503,7 @@ bool SCANPlannerManager::planGlobalTraj(
 
   global_data_.setGlobalTraj(gl_traj, currentTimeS(nowS));
   reference_waypoints_.clear();
-  reference_progress_=0.0;
+  reference_progress_ = 0.0;
   return true;
 }
 

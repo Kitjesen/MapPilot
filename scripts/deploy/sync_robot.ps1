@@ -1,9 +1,17 @@
-# Deployment helper: pull the current branch on a robot-side checkout.
+# Deployment helper: pull the current branch or push SHA1 delta changes to a robot checkout.
 
 param(
     [string]$TargetHost = $env:LINGTU_TARGET_HOST,
     [string]$TargetUser = $env:LINGTU_TARGET_USER,
     [string]$RemotePath = "~/data/inovxio/lingtu",
+    [ValidateSet("Pull", "Delta")]
+    [string]$Mode = "Pull",
+    [string]$Robot = "",
+    [string]$WebDist = "",
+    [string]$RemoteWebDir = "",
+    [string]$RemoteWebTar = "",
+    [string]$IdentityFile = "",
+    [string]$HostKeyAlias = "",
     [int]$ProxyPort = 0
 )
 
@@ -23,6 +31,27 @@ if ($TargetUser -notmatch '^[A-Za-z_][A-Za-z0-9_-]*$') {
 }
 
 $target = "${TargetUser}@${TargetHost}"
+if ($Mode -eq "Delta") {
+    $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+    $deltaScript = Join-Path $PSScriptRoot "delta_sync.py"
+    $pyArgs = @($deltaScript, "--host", $target, "--source", $repoRoot, "--remote-dir", $RemotePath)
+    if ($IdentityFile) { $pyArgs += @("--identity", $IdentityFile) }
+    if ($HostKeyAlias) { $pyArgs += @("--host-key-alias", $HostKeyAlias) }
+    if ($Robot) { $pyArgs += @("--robot", $Robot) }
+    if ($WebDist) {
+        $pyArgs += @("--web-dist", $WebDist)
+        if ($RemoteWebDir) { $pyArgs += @("--remote-web-dir", $RemoteWebDir) }
+        if ($RemoteWebTar) { $pyArgs += @("--remote-web-tar", $RemoteWebTar) }
+    }
+    Write-Host "=== LingTu delta sync ===" -ForegroundColor Cyan
+    Write-Host "Target: ${target}:$RemotePath"
+    & python @pyArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "delta_sync.py failed"
+    }
+    return
+}
+
 $remoteCommand = "export GIT_DISCOVERY_ACROSS_FILESYSTEM=1; cd '$RemotePath' && git pull --ff-only"
 
 Write-Host "=== LingTu robot sync ===" -ForegroundColor Cyan

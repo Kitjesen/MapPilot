@@ -351,7 +351,7 @@ def _validate_success_status(
             event,
             {
                 "task_id": task_id,
-                "request_id": request_id,
+                "request_id": event.get("action_request_id"),
                 "route_id": route_id,
                 "route_revision": revision,
                 "map_id": map_id,
@@ -362,7 +362,7 @@ def _validate_success_status(
             },
             f"native evidence event {point_index}",
         )
-        if not str(event.get("evidence_id") or ""):
+        if not event.get("action_request_id") or not event.get("evidence_id"):
             raise RuntimeError(f"inspection native evidence event {point_index} has no evidence")
     completions = [event for event in timeline if isinstance(event, Mapping)
                    and event.get("kind") == 3 and event.get("reason") == "point_completed"]
@@ -581,7 +581,7 @@ def _run_attached(plan: Any, run_plan_path: Path, manifest: Mapping[str, Any], t
         "route",
     )
     submission_attempted = False
-    native_failed_status: Mapping[str, Any] | None = None
+    native_terminal_status: Mapping[str, Any] | None = None
     try:
         submission_attempted = True
         ack = client._request_json(
@@ -615,10 +615,9 @@ def _run_attached(plan: Any, run_plan_path: Path, manifest: Mapping[str, Any], t
             "business ACK",
         )
         status = _poll_task(client, task_id, timeout_s, interval_s)
-        if (status.get("current_state") != "SUCCESS"
-                and status.get("terminal_source") == "native_task_event"
+        if (status.get("terminal_source") == "native_task_event"
                 and status.get("execution_confirmed") is True):
-            native_failed_status = status
+            native_terminal_status = status
         evidence_events = _validate_success_status(
             status,
             task_id=task_id,
@@ -784,9 +783,9 @@ def _run_attached(plan: Any, run_plan_path: Path, manifest: Mapping[str, Any], t
         }
     except Exception as exc:
         blockers = [str(exc)]
-        if native_failed_status is not None:
+        if native_terminal_status is not None:
             try:
-                _poll_completed_recording(client, task_id, native_failed_status,
+                _poll_completed_recording(client, task_id, native_terminal_status,
                                           product_session_id, min(timeout_s, 10.0), interval_s)
             except Exception as recording_exc:
                 blockers.append(f"inspection recording finalization failed: {recording_exc}")

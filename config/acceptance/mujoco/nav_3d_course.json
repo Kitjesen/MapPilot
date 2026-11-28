@@ -50,7 +50,7 @@
     "preblocked_radius_cells": 0,
     "lowest_traversable_only": false,
     "max_step_height_m": 0.25,
-    "max_slope": 0.65,
+    "max_slope": 0.0,
     "same_floor_preference": true,
     "same_floor_z_tolerance_m": 0.75,
     "obstacle_clearance_radius_cells": 0,
@@ -68,6 +68,12 @@
   },
   "runtime_tolerances": {
     "sim_hardware_realtime_factor": 1.0
+  },
+  "phases": {
+    "motion": {
+      "duration_s": 75.0,
+      "warmup_s": 10.0
+    }
   },
   "thresholds": {
     "startup_timeout_s": 30.0,

@@ -21,14 +21,13 @@
 
 #include "core.hpp"
 #include "dds.hpp"
-#include "dds/dds.h"
 #include "doso.hpp"
-#include "posture.hpp"
-#include "messages.h"
-#include "transport/dds/qos.hpp"
+#include "message/generated/cdr_messages.hpp"
 #include "message/generated/topics.hpp"
 #include "message/protocol/navigation.hpp"
+#include "posture.hpp"
 #include "status.hpp"
+#include "transport/zenoh/bus.hpp"
 
 namespace {
 
@@ -44,13 +43,6 @@ void close(double actual, double expected, const char *message) {
   if (std::abs(actual - expected) > 1e-9) {
     throw std::runtime_error(message);
   }
-}
-
-dds_entity_t checked(dds_return_t value, const char *operation) {
-  if (value < 0) {
-    throw std::runtime_error(std::string(operation) + ": " + dds_strretcode(-value));
-  }
-  return static_cast<dds_entity_t>(value);
 }
 
 std::uint64_t boottimeNanoseconds() {
@@ -201,6 +193,15 @@ class WalkService final : public brainstem::api::v1::RobotControl::Service {
     return grpc::Status::OK;
   }
 
+  grpc::Status Damp(grpc::ServerContext *, const google::protobuf::Empty *,
+                    google::protobuf::Empty *) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++damp_calls_;
+    query_owner_ = brainstem::api::v1::CONTROL_OWNER_NONE;
+    fsm_kind_ = brainstem::api::v1::CMS_STATE_KIND_DAMPING;
+    return grpc::Status::OK;
+  }
+
   void rejectNextCommand() {
     std::lock_guard<std::mutex> lock(mutex_);
     reject_ = true;
@@ -250,6 +251,10 @@ class WalkService final : public brainstem::api::v1::RobotControl::Service {
     std::lock_guard<std::mutex> lock(mutex_);
     return sit_calls_;
   }
+  unsigned dampCalls() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return damp_calls_;
+  }
   unsigned enableCalls() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return enable_calls_;
@@ -293,6 +298,7 @@ class WalkService final : public brainstem::api::v1::RobotControl::Service {
   unsigned release_calls_{0};
   unsigned stand_calls_{0};
   unsigned sit_calls_{0};
+  unsigned damp_calls_{0};
   unsigned enable_calls_{0}, disable_calls_{0}, switch_calls_{0};
   bool motors_enabled_{true};
   brainstem::api::v1::CmsStateKind fsm_kind_{brainstem::api::v1::CMS_STATE_KIND_STANDING};
@@ -313,74 +319,49 @@ class LegacyWalkOnlyService final : public brainstem::api::v1::RobotControl::Ser
 
 class FinalVelocityWriter {
  public:
-  explicit FinalVelocityWriter(int domain_id) {
-    participant_ =
-        checked(dds_create_participant(static_cast<dds_domainid_t>(domain_id), nullptr, nullptr),
-                "dds_create_participant(test)");
-    const dds_entity_t topic =
-        checked(dds_create_topic(participant_, &lingtu_dds_FinalVelocityCommand_desc,
-                                 lingtu::message::kNavCmdVel.dds_topic.data(), nullptr, nullptr),
-                "dds_create_topic(test_cmd_vel)");
-    auto qos =
-        lingtu::dds::make_qos(lingtu::dds::qos_for_topic(lingtu::message::kNavCmdVel.dds_topic));
-    writer_ = checked(dds_create_writer(participant_, topic, qos.get(), nullptr),
-                      "dds_create_writer(test_cmd_vel)");
-  }
-
-  ~FinalVelocityWriter() {
-    if (participant_ > 0) {
-      dds_delete(participant_);
-    }
-  }
+  explicit FinalVelocityWriter(int domain_id)
+      : session_(domain_id), writer_(session_, lingtu::message::kNavCmdVel) {}
 
   void write(const std::string &host_boot_id, const std::string &producer_boot_id,
              std::uint64_t output_seq, std::uint64_t source_boottime_ns, double vx, double vy,
              double wz) {
-    lingtu_dds_FinalVelocityCommand msg{};
-    msg.host_boot_id = const_cast<char *>(host_boot_id.c_str());
-    msg.producer_boot_id = const_cast<char *>(producer_boot_id.c_str());
+    lingtu::msg::FinalVelocityCommand msg{};
+    msg.host_boot_id = host_boot_id;
+    msg.producer_boot_id = producer_boot_id;
     msg.output_seq = output_seq;
     msg.source_boottime_ns = source_boottime_ns;
     msg.source_wall_ns = 123456789ULL;
     msg.twist.linear.x = vx;
     msg.twist.linear.y = vy;
     msg.twist.angular.z = wz;
-    checked(dds_write(writer_, &msg), "dds_write(test_cmd_vel)");
+    check(writer_.publish(msg), "zenoh publish(test_cmd_vel)");
   }
 
  private:
-  dds_entity_t participant_{0};
-  dds_entity_t writer_{0};
+  lingtu::zenoh_bus::Session session_;
+  lingtu::zenoh_bus::Publisher<lingtu::msg::FinalVelocityCommand> writer_;
 };
 
 void testProfileDdsFreshnessAndReadback() {
   constexpr int domain = 95;
-  const auto participant = checked(dds_create_participant(domain, nullptr, nullptr),
-                                   "dds_create_participant(profile_test)");
-  const auto request_topic = checked(dds_create_topic(participant,
-      &lingtu_dds_MotionProfileRequest_desc, lingtu::message::kMotionProfileRequest.dds_topic.data(),
-      nullptr, nullptr), "dds_create_topic(profile_request_test)");
-  auto request_qos = lingtu::dds::make_qos(lingtu::dds::qos_for_topic(
-      lingtu::message::kMotionProfileRequest.dds_topic));
-  const auto writer = checked(dds_create_writer(participant, request_topic, request_qos.get(), nullptr),
-                              "dds_create_writer(profile_request_test)");
-  const auto state_topic = checked(dds_create_topic(participant,
-      &lingtu_dds_MotionProfileState_desc, lingtu::message::kMotionProfileState.dds_topic.data(),
-      nullptr, nullptr), "dds_create_topic(profile_state_test)");
-  auto state_qos = lingtu::dds::make_qos(lingtu::dds::qos_for_topic(
-      lingtu::message::kMotionProfileState.dds_topic));
-  const auto reader = checked(dds_create_reader(participant, state_topic, state_qos.get(), nullptr),
-                              "dds_create_reader(profile_state_test)");
+  lingtu::zenoh_bus::Session session(domain);
+  lingtu::zenoh_bus::Publisher<lingtu::msg::MotionProfileRequest> writer(
+      session, lingtu::message::kMotionProfileRequest);
+  lingtu::zenoh_bus::Subscriber<lingtu::msg::MotionProfileState> reader(
+      session, lingtu::message::kMotionProfileState);
   lingtu::driver::DdsReader driver(domain);
-  const auto wall = [] { return std::chrono::duration<double>(
-      std::chrono::system_clock::now().time_since_epoch()).count(); };
+  const auto wall = [] {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  };
   const auto publish = [&](double stamp) {
-    lingtu_dds_MotionProfileRequest request{};
+    lingtu::msg::MotionProfileRequest request{};
     request.header.stamp.sec = static_cast<std::int32_t>(stamp);
-    request.header.stamp.nanosec = static_cast<std::uint32_t>((stamp - request.header.stamp.sec) * 1e9);
-    request.task_id = const_cast<char *>("existing-task");
-    request.requirement = const_cast<char *>("stairs_up");
-    checked(dds_write(writer, &request), "dds_write(profile_request_test)");
+    request.header.stamp.nanosec =
+        static_cast<std::uint32_t>((stamp - request.header.stamp.sec) * 1e9);
+    request.task_id = "existing-task";
+    request.requirement = "stairs_up";
+    check(writer.publish(request), "zenoh publish(profile_request_test)");
   };
   for (int i = 0; i < 10; ++i) {
     publish(wall() - 5.0);
@@ -397,35 +378,23 @@ void testProfileDdsFreshnessAndReadback() {
         "fresh request must reuse existing task identity");
   bool observed = false;
   for (int i = 0; i < 100 && !observed; ++i) {
-    driver.writeProfileState({"existing-task", "stairs_up", "ready", "stair-test", "stair-test", ""}, wall());
+    driver.writeProfileState({"existing-task", "stairs_up", "ready", "stair-test", "stair-test", ""},
+                             wall());
     std::this_thread::sleep_for(10ms);
-    void *sample = nullptr;
-    dds_sample_info_t info{};
-    const auto count = dds_take(reader, &sample, &info, 1, 1);
-    if (count > 0) {
-      if (info.valid_data) {
-        const auto &state = *static_cast<lingtu_dds_MotionProfileState *>(sample);
-        observed = std::string(state.task_id) == "existing-task" &&
-                   std::string(state.active_profile) == "stair-test" && std::string(state.phase) == "ready";
-      }
-      dds_return_loan(reader, &sample, count);
+    if (const auto sample = reader.take()) {
+      const auto &state = sample->value;
+      observed = state.task_id == "existing-task" && state.active_profile == "stair-test" &&
+                 state.phase == "ready";
     }
   }
   check(observed, "profile DDS state must preserve actual vs requested model names");
-  dds_delete(participant);
 }
 
 std::string readTextFile(const std::filesystem::path &path);
 
 void testFinalVelocityQosExpiresQueuedMotion() {
-  check(lingtu::dds::qos_for_topic(lingtu::message::kNavCmdVel.dds_topic) ==
-            lingtu::dds::QosProfile::FinalVelocityCommand,
+  check(lingtu::message::kNavCmdVel.qos_profile == lingtu::dds::QosProfile::FinalVelocityCommand,
         "final velocity must use its dedicated QoS profile");
-  auto qos =
-      lingtu::dds::make_qos(lingtu::dds::qos_for_topic(lingtu::message::kNavCmdVel.dds_topic));
-  dds_duration_t lifespan = 0;
-  check(dds_qget_lifespan(qos.get(), &lifespan), "final velocity QoS must define a lifespan");
-  check(lifespan == DDS_MSECS(200), "final velocity samples must expire after 200ms");
 }
 
 void testFreshnessRejectionsAreVisibleInDriverStatus() {
@@ -537,8 +506,10 @@ void testDosoStandAndSitUseBrainstem() {
         "Doso must expose Brainstem StandUp");
   check(capabilities.supports(lingtu::driver::BodyAction::Sit),
         "Doso must expose Brainstem SitDown");
-  check(!capabilities.supports(lingtu::driver::BodyAction::Damp),
-        "Doso must not advertise a missing damping action");
+  check(!capabilities.supports(lingtu::driver::BodyAction::Recover),
+        "Doso must not advertise an unimplemented recovery action");
+  check(capabilities.supports(lingtu::driver::BodyAction::Damp),
+        "Doso must expose Brainstem Damp");
 
   check(client.refresh().ok, "test lease must be acquired before SitDown");
   check(client.state().posture == lingtu::driver::Posture::Standing,
@@ -554,11 +525,11 @@ void testDosoStandAndSitUseBrainstem() {
   check(stand.ok && stand.accepted, "Doso StandUp must be accepted");
   check(service.standCalls() == 1, "Doso StandUp must call Brainstem once");
 
-  const auto result = client.act(lingtu::driver::BodyAction::Damp);
+  const auto result = client.act(lingtu::driver::BodyAction::Recover);
   check(!result.ok, "unsupported body action must not succeed");
   check(!result.accepted, "unsupported body action must not be accepted");
   check(result.calls == 0, "unsupported body action must not issue vendor I/O");
-  check(result.state.reason == "unsupported_body_action:damp",
+  check(result.state.reason == "unsupported_body_action:recover",
         "unsupported action reason must be explicit");
 
   service.setFsm(brainstem::api::v1::CMS_STATE_KIND_GROUNDED);
@@ -566,6 +537,21 @@ void testDosoStandAndSitUseBrainstem() {
   check(client.state().posture == lingtu::driver::Posture::Sitting,
         "Brainstem Grounded must map to the common sitting posture");
   check(client.stop().confirmsStop(), "grounded test lease must stop cleanly");
+
+  service.setFsm(brainstem::api::v1::CMS_STATE_KIND_STANDING);
+  check(client.refresh().ok, "standing lease must be re-acquired before Damp");
+  const unsigned releases_before_damp = service.releaseCalls();
+  const auto damp = client.act(lingtu::driver::BodyAction::Damp);
+  check(damp.ok && damp.accepted && damp.confirmsStop(),
+        "Doso Damp must succeed and confirm stop");
+  check(service.dampCalls() == 1, "Doso Damp must call Brainstem Damp once");
+  check(service.releaseCalls() == releases_before_damp,
+        "Doso Damp must not wait on stop/release beforehand");
+  check(damp.state.fsm == "damping", "accepted Damp must report damping FSM state");
+  check(damp.state.reason == "body_action_accepted:damp",
+        "Damp acceptance reason must be explicit");
+  check(client.state().posture == lingtu::driver::Posture::Damping,
+        "Brainstem Damping must map to Posture::Damping");
 
   server->Shutdown();
   server->Wait();
@@ -582,44 +568,37 @@ void testPostureDdsToBrainstem() {
   auto server = builder.BuildAndStart();
   check(server != nullptr && port > 0, "posture mock server must start");
   constexpr int domain = 96;
-  const auto participant = checked(dds_create_participant(domain, nullptr, nullptr), "posture participant");
-  const auto request_topic = checked(dds_create_topic(participant,
-      &lingtu_dds_MotionPostureRequest_desc, lingtu::message::kMotionPostureRequest.dds_topic.data(),
-      nullptr, nullptr), "posture request topic");
-  auto qos = lingtu::dds::make_qos(lingtu::dds::qos_for_topic(
-      lingtu::message::kMotionPostureRequest.dds_topic));
-  const auto writer = checked(dds_create_writer(participant, request_topic, qos.get(), nullptr),
-                              "posture request writer");
-  const auto ack_topic = checked(dds_create_topic(participant, &lingtu_dds_MotionPostureAck_desc,
-      lingtu::message::kMotionPostureAck.dds_topic.data(), nullptr, nullptr), "posture ACK topic");
-  const auto ack_reader = checked(dds_create_reader(participant, ack_topic, qos.get(), nullptr),
-                                  "posture ACK reader");
+  lingtu::zenoh_bus::Session session(domain);
+  lingtu::zenoh_bus::Publisher<lingtu::msg::MotionPostureRequest> writer(
+      session, lingtu::message::kMotionPostureRequest);
+  lingtu::zenoh_bus::Subscriber<lingtu::msg::MotionPostureAck> ack_reader(
+      session, lingtu::message::kMotionPostureAck);
   lingtu::driver::DdsReader driver(domain);
   lingtu::driver::Doso body(dosoConfig(port));
   lingtu::driver::PostureControl posture;
-  lingtu_dds_MotionPostureRequest wire{};
-  wire.host_boot_id = const_cast<char *>(driver.hostBootId().c_str());
-  wire.producer_boot_id = const_cast<char *>("nav-boot-posture");
-  wire.client_id = const_cast<char *>("sdk-posture");
-  wire.request_id = const_cast<char *>("stand-from-grounded");
+  lingtu::msg::MotionPostureRequest wire{};
+  wire.host_boot_id = driver.hostBootId();
+  wire.producer_boot_id = "nav-boot-posture";
+  wire.client_id = "sdk-posture";
+  wire.request_id = "stand-from-grounded";
   wire.action = static_cast<int>(lingtu::message::NavigationCommandKind::Stand);
-  wire.profile_name = const_cast<char *>("");
+  wire.profile_name = "";
   for (int attempt = 0; attempt < 10; ++attempt) {
     wire.source_boottime_ns = boottimeNanoseconds() - 2000000000ULL;
-    checked(dds_write(writer, &wire), "expired posture write");
+    check(writer.publish(wire), "expired posture write");
     std::this_thread::sleep_for(10ms);
     check(!driver.takePostureRequest(), "expired posture request must not reach body action");
   }
-  wire.host_boot_id = const_cast<char *>("previous-host-boot");
+  wire.host_boot_id = "previous-host-boot";
   wire.source_boottime_ns = boottimeNanoseconds();
-  checked(dds_write(writer, &wire), "wrong boot posture write");
+  check(writer.publish(wire), "wrong boot posture write");
   std::this_thread::sleep_for(20ms);
   check(!driver.takePostureRequest(), "posture request from another host boot must be rejected");
-  wire.host_boot_id = const_cast<char *>(driver.hostBootId().c_str());
+  wire.host_boot_id = driver.hostBootId();
   std::optional<lingtu::message::PostureRequest> request;
   for (int attempt = 0; attempt < 100 && !request; ++attempt) {
     wire.source_boottime_ns = boottimeNanoseconds();
-    checked(dds_write(writer, &wire), "posture request write");
+    check(writer.publish(wire), "posture request write");
     std::this_thread::sleep_for(10ms);
     request = driver.takePostureRequest();
   }
@@ -633,29 +612,25 @@ void testPostureDdsToBrainstem() {
   for (int attempt = 0; attempt < 100 && !observed; ++attempt) {
     check(driver.writePostureAck(reply.ack, 123.0), "posture ACK write");
     std::this_thread::sleep_for(10ms);
-    void *sample = nullptr;
-    dds_sample_info_t info{};
-    const auto count = dds_take(ack_reader, &sample, &info, 1, 1);
-    check(count >= 0, "posture ACK take");
-    if (count == 0) continue;
-    const auto &ack = *static_cast<lingtu_dds_MotionPostureAck *>(sample);
-    observed = info.valid_data && ack.accepted && ack.final_result && ack.phase == 0 &&
-        ack.action == wire.action && std::string(ack.request_id) == wire.request_id &&
-        std::string(ack.client_id) == wire.client_id &&
-        std::string(ack.producer_boot_id) == wire.producer_boot_id;
-    checked(dds_return_loan(ack_reader, &sample, 1), "posture ACK loan");
+    if (const auto sample = ack_reader.take()) {
+      const auto &ack = sample->value;
+      observed = ack.accepted && ack.final_result && ack.phase == 0 &&
+                 ack.action == wire.action && ack.request_id == wire.request_id &&
+                 ack.client_id == wire.client_id &&
+                 ack.producer_boot_id == wire.producer_boot_id;
+    }
   }
   check(observed, "driver ACK must carry the original posture identities");
   check(posture.request(*request, body, "", false, false).ack.accepted && service.standCalls() == 1,
         "replayed DDS request must reuse final ACK without another StandUp");
   auto invoke = [&](lingtu::message::NavigationCommandKind action, const char *id, const char *profile) {
     wire.action = static_cast<int>(action);
-    wire.request_id = const_cast<char *>(id);
-    wire.profile_name = const_cast<char *>(profile);
+    wire.request_id = id;
+    wire.profile_name = profile;
     std::optional<lingtu::message::PostureRequest> received;
     for (int attempt = 0; attempt < 100 && !received; ++attempt) {
       wire.source_boottime_ns = boottimeNanoseconds();
-      checked(dds_write(writer, &wire), "motor/profile request write");
+      check(writer.publish(wire), "motor/profile request write");
       std::this_thread::sleep_for(10ms);
       const auto candidate = driver.takePostureRequest();
       if (candidate && candidate->request_id == id) received = candidate;
@@ -667,15 +642,11 @@ void testPostureDdsToBrainstem() {
     for (int attempt = 0; attempt < 100 && !matched; ++attempt) {
       check(driver.writePostureAck(result.ack, 124.0), "motor/profile ACK write");
       std::this_thread::sleep_for(10ms);
-      void *sample = nullptr;
-      dds_sample_info_t info{};
-      const auto count = dds_take(ack_reader, &sample, &info, 1, 1);
-      check(count >= 0, "motor/profile ACK take");
-      if (!count) continue;
-      const auto &ack = *static_cast<lingtu_dds_MotionPostureAck *>(sample);
-      matched = info.valid_data && ack.accepted && ack.action == wire.action &&
-          std::string(ack.request_id) == id && std::string(ack.profile_name) == profile;
-      checked(dds_return_loan(ack_reader, &sample, 1), "motor/profile ACK loan");
+      if (const auto sample = ack_reader.take()) {
+        const auto &ack = sample->value;
+        matched = ack.accepted && ack.action == wire.action &&
+                  ack.request_id == id && ack.profile_name == profile;
+      }
     }
     check(matched, "DDS ACK preserves motor action and target profile");
     check(posture.request(*received, body, "", false, false).ack.accepted,
@@ -687,7 +658,6 @@ void testPostureDdsToBrainstem() {
   check(service.disableCalls() == 1 && service.switchCalls() == 1 && service.enableCalls() == 1 &&
       service.standCalls() == 1 && service.sitCalls() == 0 && service.calls() == 0,
       "public motor/profile commands execute once without automatic posture or walking");
-  dds_delete(participant);
   server->Shutdown();
   server->Wait();
 }

@@ -26,20 +26,20 @@ def _configure_client(library: ctypes.CDLL) -> None:
     library.lingtu_nav_client_create.argtypes = [ctypes.c_int]
     library.lingtu_nav_client_create.restype = ctypes.c_void_p
     library.lingtu_nav_client_destroy.argtypes = [ctypes.c_void_p]
-    library.lingtu_nav_client_stop_with_id.argtypes = [
+    library.lingtu_nav_client_stop.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
         ctypes.c_char_p,
         ctypes.c_int,
     ]
-    library.lingtu_nav_client_stop_with_id.restype = ctypes.c_int
-    library.lingtu_nav_client_clear_estop_with_id.argtypes = [
+    library.lingtu_nav_client_stop.restype = ctypes.c_int
+    library.lingtu_nav_client_clear_estop.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
         ctypes.c_char_p,
         ctypes.c_int,
     ]
-    library.lingtu_nav_client_clear_estop_with_id.restype = ctypes.c_int
+    library.lingtu_nav_client_clear_estop.restype = ctypes.c_int
     library.lingtu_nav_client_last_error.argtypes = [ctypes.c_void_p]
     library.lingtu_nav_client_last_error.restype = ctypes.c_char_p
 
@@ -119,7 +119,7 @@ def main() -> int:
                 client = library.lingtu_nav_client_create(domain_id)
                 if not client:
                     raise RuntimeError("failed to create native navigation client")
-                if library.lingtu_nav_client_stop_with_id(client, b"clock-prime", b"clock_prime", 3000) != 0:
+                if library.lingtu_nav_client_stop(client, b"clock-prime", b"clock_prime", 3000) != 0:
                     error = library.lingtu_nav_client_last_error(client).decode()
                     raise RuntimeError(f"failed to prime endpoint clock: {error}")
 
@@ -127,7 +127,7 @@ def main() -> int:
                 result: dict[str, object] = {}
 
                 def send_clock_sensitive_command() -> None:
-                    result["code"] = library.lingtu_nav_client_clear_estop_with_id(
+                    result["code"] = library.lingtu_nav_client_clear_estop(
                         client,
                         b"clock-step-clear-estop",
                         b"clock_step_test",

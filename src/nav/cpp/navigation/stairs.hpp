@@ -70,15 +70,10 @@ struct StairTraversalOutput {
   bool onFlight{false};
   double speedLimit{0.0};
   std::optional<nav_kernel::Vec3> approachTarget;
+  std::optional<nav_kernel::Vec3> traverseTarget;
   std::optional<double> bodyYaw;  // Map-frame flight direction, independent of local path tangent.
   std::string flightId;
   std::string reason;
-};
-
-struct StairGoalGuide {
-  bool arrivalAllowed{true};
-  bool hold{false};
-  std::optional<nav_kernel::Vec3> target;
 };
 
 // A phase within Executor, not a second navigation task. Cancellation/replan
@@ -93,10 +88,6 @@ class StairTraversal {
                             const nav_kernel::Twist& velocity,
                             bool velocity_valid, double now,
                             const StairProfileFeedback& feedback);
-  [[nodiscard]] bool localPathAllowed(const std::vector<nav_kernel::Vec3>& path,
-                                      double yaw) const;
-  [[nodiscard]] StairGoalGuide guideGoal(const nav_kernel::Vec3& goal,
-                                         double tolerance, double yaw) const;
 
  private:
   double extentAlong(double yaw, const StairFlight& flight) const;
@@ -112,5 +103,10 @@ class StairTraversal {
 
 const char* stairPhaseName(StairPhase phase);
 const char* stairProfileName(StairProfile profile);
+
+// Shorten a map-frame local reference path to the active stair approach landing target.
+std::optional<nav_kernel::Vec3> adaptStairReference(
+    const StairTraversalOutput& step,
+    std::vector<nav_kernel::Vec3>& reference);
 
 }  // namespace lingtu::nav::navigation

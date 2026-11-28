@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <atomic>
 #include <iostream>
 #include <optional>
 #include <utility>
@@ -19,23 +18,6 @@
 #include "planning/local/scan/upstream/traj_utils/polynomial_traj.h"
 
 namespace nav_kernel::local::scan::upstream {
-
-// Reception and withdrawal race across the planner/control thread boundary.
-// Exactly one may claim an offered trajectory.
-struct TrajectoryHandoff {
-  enum class State { Offered, Received, Withdrawn };
-  explicit TrajectoryHandoff(double deadline) : deadlineS(deadline) {}
-  bool receive() {
-    State expected = State::Offered;
-    return state.compare_exchange_strong(expected, State::Received);
-  }
-  void withdraw() {
-    State expected = State::Offered;
-    state.compare_exchange_strong(expected, State::Withdrawn);
-  }
-  std::atomic<State> state{State::Offered};
-  double deadlineS;
-};
 
 class GlobalTrajData {
  public:
@@ -186,6 +168,7 @@ struct PlanParameters {
   double feasibility_tolerance_{0.0};
   double planning_horizon_{5.0};
   bool motion_intent_{false};
+  std::optional<double> motion_intent_heading_{};
   // Pose-route segments must stop at their collision-checked turn centres.
   bool preserve_boundary_{false};
 

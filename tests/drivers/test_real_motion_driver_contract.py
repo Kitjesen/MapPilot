@@ -5,8 +5,8 @@ from pathlib import Path
 import yaml
 
 from lingtu.assembly.compile_plan import compile_run_plan
+from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 from runtime.config import load_config
-from runtime.utils.calibration_check import run_calibration_check
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -105,7 +105,8 @@ def test_native_driver_has_one_robot_interface_and_two_implementations() -> None
     assert "brainstem::Client" in doso
     assert "client.standUp()" in doso
     assert "client.sitDown()" in doso
-    assert "return {true, true, false, false, true, true};" in doso
+    assert "return {true, true, false, true, true, true};" in doso
+    assert "return {true, true, false, true, true, false};" in doso
     assert "mode == 8" not in go2
     assert 'set(LINGTU_DRIVER_BACKEND "" CACHE STRING' in cmake
     assert 'LINGTU_DRIVER_BACKEND STREQUAL "doso"' in cmake
@@ -151,7 +152,7 @@ def test_send_failure_stops_output_without_resetting_adapter() -> None:
 
 def test_driver_public_state_is_vendor_neutral() -> None:
     interface = _read("src/drivers/real/motion/body.hpp")
-    status = _read("src/drivers/real/motion/status.cpp")
+    status = _read("src/kernels/drivers/motion_core/src/status.rs")
     dds = _read("src/drivers/real/motion/dds.cpp")
 
     control = interface[interface.index("struct ControlState") : interface.index("struct AdapterDiagnostics")]
@@ -162,7 +163,7 @@ def test_driver_public_state_is_vendor_neutral() -> None:
     assert '\\"last_velocity\\"' in status
     assert '\\"last_walk\\"' not in status
     assert '\\"brainstem\\"' not in status
-    assert "msg.owner = const_cast<char*>(state.owner.c_str())" in dds
+    assert "msg.owner = state.owner;" in dds
 
 
 def test_native_driver_tests_live_in_the_repository_test_tree() -> None:
@@ -182,8 +183,8 @@ def test_driver_service_consumes_the_product_session_without_user_identity() -> 
     runner = _read("scripts/deploy/thunder/run_driver.sh")
 
     assert "Description=LingTu native field driver" in unit
-    assert "EnvironmentFile=/run/lingtu/session.env" in unit
-    assert "require_product_session.sh driver" in unit
+    assert "EnvironmentFile=-/run/lingtu/session.env" in unit
+    assert "require_product_session.sh" not in unit
     assert "brainstem.env" not in unit
     assert "User=lingtu" in unit
     assert "Group=lingtu" in unit
@@ -196,11 +197,13 @@ def test_driver_service_consumes_the_product_session_without_user_identity() -> 
 
 
 def test_driver_readiness_contract_is_backend_neutral() -> None:
-    projector = _read("src/nav/cpp/endpoint/nav/input/health.cpp")
+    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    navd_lib = _read("src/kernels/nav/nav_rt/src/navd.rs")
     switch = _read("src/lingtu/real/switch.py")
 
-    assert 'owner == "grpc"' not in projector
-    assert "lingtu-driver@sunrise" not in projector
+    assert "topics::DRIVER_CONTROL_STATE.wire_key" in navd_bin
+    assert 'owner == "grpc"' not in navd_bin + navd_lib
+    assert "lingtu-driver@sunrise" not in navd_bin + navd_lib
     assert 'driver.get("backend") != "thunder"' not in switch
     assert "lingtu-driver@sunrise" not in switch
 

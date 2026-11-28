@@ -13,7 +13,7 @@ physics:
   attach_root: base_link
   root_joint: floating_base_joint
   global_options: inherit_session
-  initial_keyframe: v4_nominal_stand
+  initial_keyframe: v4_board_stand
 visual:
   binding: RobotVisual:ThunderV4
   projection: visual/robot.visual-projection.json

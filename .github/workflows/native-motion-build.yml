@@ -10,15 +10,24 @@ on:
       - 'tests/maps/cpp/**'
       - 'tests/nav/cpp/**'
       - 'src/nav/cpp/**'
+      - 'src/kernels/nav/nav_rt/**'
+      - 'src/kernels/nav/nav_core/**'
+      - 'src/kernels/nav/mls_core/**'
+      - 'src/kernels/nav/inspection_core/**'
+      - 'src/kernels/explore/explore_core/**'
       - 'config/system/settings/**'
       - 'scripts/build/settings.py'
       - 'scripts/build/cmake/settings.cmake'
       - 'src/nav/inspection/**'
       - 'src/maps/**'
       - 'src/message/**'
+      - 'cmake/LingTuZenoh.cmake'
+      - 'src/kernels/transport/zenoh_bus/**'
+      - 'src/transport/zenoh/**'
       - 'scripts/build/build_driver.sh'
       - 'scripts/build/build_dds_probe.sh'
       - 'scripts/build/build_nav_endpoint.sh'
+      - 'scripts/build/build_nav_endpoint_windows.ps1'
       - '.github/workflows/native-motion-build.yml'
   push:
     branches: [main]
@@ -30,15 +39,24 @@ on:
       - 'tests/maps/cpp/**'
       - 'tests/nav/cpp/**'
       - 'src/nav/cpp/**'
+      - 'src/kernels/nav/nav_rt/**'
+      - 'src/kernels/nav/nav_core/**'
+      - 'src/kernels/nav/mls_core/**'
+      - 'src/kernels/nav/inspection_core/**'
+      - 'src/kernels/explore/explore_core/**'
       - 'config/system/settings/**'
       - 'scripts/build/settings.py'
       - 'scripts/build/cmake/settings.cmake'
       - 'src/nav/inspection/**'
       - 'src/maps/**'
       - 'src/message/**'
+      - 'cmake/LingTuZenoh.cmake'
+      - 'src/kernels/transport/zenoh_bus/**'
+      - 'src/transport/zenoh/**'
       - 'scripts/build/build_driver.sh'
       - 'scripts/build/build_dds_probe.sh'
       - 'scripts/build/build_nav_endpoint.sh'
+      - 'scripts/build/build_nav_endpoint_windows.ps1'
       - '.github/workflows/native-motion-build.yml'
   workflow_dispatch:
 
@@ -48,7 +66,7 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Driver and navigation CTest
+    name: Driver and navigation native tests
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:
@@ -71,6 +89,9 @@ jobs:
           ref: 0ae4969c9b6e9e026b14d6129aff10bd842a1241
           path: build/deps/doso-sdk
 
+      - name: Configure stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install native runtime dependencies
         run: |
           sudo apt-get update
@@ -78,8 +99,6 @@ jobs:
             build-essential \
             cmake \
             python3-yaml \
-            cyclonedds-dev \
-            cyclonedds-tools \
             libeigen3-dev \
             libgrpc++-dev \
             libgtest-dev \
@@ -106,39 +125,37 @@ jobs:
       - name: Build native DDS diagnostics probe
         run: bash scripts/build/build_dds_probe.sh
 
-      - name: Build and test native navigation endpoint
+      - name: Build and test pure-Rust navigation endpoint
         run: bash scripts/build/build_nav_endpoint.sh
 
-      - name: Verify native navigation runtime install
+      - name: Verify pure-Rust navigation runtime staging
         run: |
-          install_root="$(mktemp -d)"
-          trap 'rm -rf -- "$install_root"' EXIT
-          cmake --install build/nav_endpoint --prefix "$install_root"
-
           for executable in \
-            bin/navd \
-            bin/lingtu_traversability_dds \
-            bin/lingtu_explore_dds \
-            bin/lingtu_nav_control \
-            bin/octoplanner3d_pcd_to_octomap; do
-            test -x "$install_root/$executable"
+            navd \
+            lingtu_traversability_dds \
+            lingtu_explore_dds \
+            lingtu_nav_control \
+            lingtu_motion_mock_dds; do
+            test -x "build/nav_endpoint/$executable"
+            ! ldd "build/nav_endpoint/$executable" | grep -Eq 'libddsc|libpcl_|libvtk'
           done
           for library in \
-            lib/liblingtu_nav_client.so \
-            lib/liblingtu_inspection_evidence_bridge.so \
-            lib/liblingtu_inspection.so; do
-            test -f "$install_root/$library"
+            liblingtu_nav_client.so \
+            liblingtu_inspection_evidence_bridge.so \
+            inspection/liblingtu_inspection.so; do
+            test -f "build/nav_endpoint/$library"
+            ! ldd "build/nav_endpoint/$library" | grep -Eq 'libddsc|libpcl_|libvtk'
           done
 
-          test -z "$(find "$install_root" -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.a' -o -name 'libnav_far.*' \) -print -quit)"
+          test -z "$(find build/nav_endpoint -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.a' -o -name 'libnav_far.*' \) -print -quit)"
           diff -u \
             <(printf '%s\n' \
-              bin/navd \
-              bin/lingtu_traversability_dds \
-              bin/lingtu_explore_dds \
-              bin/lingtu_nav_control \
-              bin/octoplanner3d_pcd_to_octomap \
-              lib/liblingtu_nav_client.so \
-              lib/liblingtu_inspection_evidence_bridge.so \
-              lib/liblingtu_inspection.so | sort) \
-            <(find "$install_root" -type f -printf '%P\n' | sort)
+              navd \
+              lingtu_traversability_dds \
+              lingtu_explore_dds \
+              lingtu_nav_control \
+              lingtu_motion_mock_dds \
+              liblingtu_nav_client.so \
+              liblingtu_inspection_evidence_bridge.so \
+              inspection/liblingtu_inspection.so | sort) \
+            <(find build/nav_endpoint -type f -printf '%P\n' | sort)

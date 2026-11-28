@@ -1,0 +1,12 @@
+[package]
+name = "lingtu_explore_core_rs"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu zero-dependency Rust autonomous exploration core (frontier, keypose graph, TARE policy, semantic views)"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_explore_core_rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]

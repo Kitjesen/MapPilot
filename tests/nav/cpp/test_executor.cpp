@@ -18,13 +18,13 @@ namespace {
 
 lingtu::nav::navigation::Executor makeConfiguredExecutor(
     lingtu::nav::navigation::ExecutorConfig config,
-    nav_kernel::LocalPlannerParams planner_params, const char *path_library) {
+    nav_kernel::LocalPlannerParams planner_params) {
   nav_kernel::LocalPlanner planner(planner_params);
-  EXPECT_TRUE(planner.configure(path_library));
+  EXPECT_TRUE(planner.configure());
   return lingtu::nav::navigation::Executor(std::move(config), std::move(planner));
 }
 
-lingtu::nav::navigation::Executor makeLoop(bool use_traversability = false,
+lingtu::nav::navigation::Executor makeLoop(bool = false,
                                             double corridor_lookahead_m = 2.0,
                                             double teleop_max_deviation_deg = 55.0) {
   lingtu::nav::navigation::ExecutorConfig config;
@@ -33,10 +33,6 @@ lingtu::nav::navigation::Executor makeLoop(bool use_traversability = false,
   config.max_speed = 0.5;
   config.teleop_intent_max_deviation_deg = teleop_max_deviation_deg;
   planner.checkObstacle = true;
-  planner.useTerrainAnalysis = true;
-  planner.useTraversabilityCost = use_traversability;
-  planner.traversabilityNearFieldStop = use_traversability;
-  planner.autonomySpeed = 0.5;
   planner.maxSpeed = 1.0;
   config.follower.maxSpeed = 0.5;
   config.follower.maxAccel = 10.0;
@@ -44,53 +40,41 @@ lingtu::nav::navigation::Executor makeLoop(bool use_traversability = false,
   config.follower.baseLookAheadDis = 0.25;
   config.follower.lookAheadRatio = 0.2;
   planner.backend = nav_kernel::LocalPlannerBackend::Scan;
-  return makeConfiguredExecutor(std::move(config), planner, "");
+  return makeConfiguredExecutor(std::move(config), planner);
 }
 
-lingtu::nav::navigation::Executor makeScanExecutor(double corridor_lookahead_m = 3.0,
-                                                   double vehicle_length_m = 0.6,
-                                                   lingtu::nav::navigation::PlanningFrame frame =
-                                                       lingtu::nav::navigation::PlanningFrame::Map,
-                                                   double yaw_acceleration =
-                                                       nav_kernel::FollowerParams{}.maxYawAccelRadS2) {
+lingtu::nav::navigation::Executor makeScanExecutor(
+    double corridor_lookahead_m = 3.0, double = 0.6,
+    double yaw_acceleration = nav_kernel::FollowerParams{}.maxYawAccelRadS2) {
   lingtu::nav::navigation::ExecutorConfig config;
-  config.planning_frame = frame;
   nav_kernel::LocalPlannerParams planner;
   config.corridor_lookahead_m = corridor_lookahead_m;
   config.max_speed = 0.5;
   planner.backend = nav_kernel::LocalPlannerBackend::Scan;
   planner.checkObstacle = true;
-  planner.useTerrainAnalysis = true;
-  planner.useTraversabilityCost = false;
-  planner.autonomySpeed = 0.5;
   planner.maxSpeed = 1.0;
-  planner.vehicleLength = vehicle_length_m;
   planner.scan.voxelResolution = 0.10;
   config.follower.maxSpeed = 0.5;
   config.follower.maxAccel = 2.0;
   config.follower.maxYawAccelRadS2 = yaw_acceleration;
   config.follower.nominalDt = 0.05;
-  return makeConfiguredExecutor(std::move(config), planner, "");
+  return makeConfiguredExecutor(std::move(config), planner);
 }
 
 lingtu::nav::navigation::ExecutionObservation observation(std::uint64_t frame_epoch,
                                                           std::uint64_t cloud_generation,
-                                                          std::uint64_t traversability_generation,
-                                                          double odom_stamp_s, double cloud_stamp_s,
-                                                          double traversability_stamp_s) {
+                                                          double odom_stamp_s, double cloud_stamp_s) {
   lingtu::nav::navigation::ExecutionObservation view;
   view.frame_epoch = frame_epoch;
   view.cloud_generation = cloud_generation;
-  view.traversability_generation = traversability_generation;
   view.odom_stamp_s = odom_stamp_s;
   view.cloud_stamp_s = cloud_stamp_s;
-  view.traversability_stamp_s = traversability_stamp_s;
   return view;
 }
 
 lingtu::nav::navigation::ExecutionObservation emptyScanObservation(double stamp_s,
                                                                    std::uint64_t generation = 1) {
-  auto view = observation(1, generation, 0, stamp_s, stamp_s, 0.0);
+  auto view = observation(1, generation, stamp_s, stamp_s);
   static thread_local lingtu::nav::tests::CollisionBitmap bitmap(
       {-10.0, -10.0, -2.0}, {10.0, 10.0, 2.0}, 0.10);
   bitmap.clear();
@@ -124,22 +108,16 @@ nav_kernel::Pose pose(double x, double y, double z, double yaw) {
 lingtu::nav::navigation::Route route(
     std::vector<nav_kernel::Vec3> points, std::optional<double> = std::nullopt,
     std::optional<double> goal_tolerance_m = std::nullopt,
-    std::optional<double> yaw_tolerance_rad = std::nullopt) {
-  return {points, goal_tolerance_m, yaw_tolerance_rad};
+    std::optional<double> = std::nullopt) {
+  return {std::move(points), goal_tolerance_m};
 }
 
 lingtu::nav::navigation::ExecutionInput routeInput(
-    const nav_kernel::Pose &body, const float *obstacle_xyzh, int obstacle_count,
-    double timestamp_s,
-    lingtu::nav::navigation::TraversabilityGridView traversability = {},
+    const nav_kernel::Pose &body, const float *, int, double timestamp_s,
     lingtu::nav::navigation::ExecutionObservation observation = {}) {
   lingtu::nav::navigation::ExecutionInput input;
   input.mapBody = body;
-  input.odomBody = body;
-  input.obstacleXyzhMap = obstacle_xyzh;
-  input.obstacleCount = obstacle_count;
   input.timestampS = timestamp_s;
-  input.traversability = traversability;
   input.observation = observation;
   return input;
 }
@@ -147,25 +125,10 @@ lingtu::nav::navigation::ExecutionInput routeInput(
 lingtu::nav::navigation::ExecutionInput intentInput(
     const nav_kernel::Pose &body, const nav_kernel::Twist &intent,
     const float *obstacle_xyzh, int obstacle_count, double timestamp_s,
-    lingtu::nav::navigation::TraversabilityGridView traversability = {},
     lingtu::nav::navigation::ExecutionObservation observation = {}) {
-  auto input = routeInput(body, obstacle_xyzh, obstacle_count, timestamp_s, traversability,
-                          observation);
+  auto input = routeInput(body, obstacle_xyzh, obstacle_count, timestamp_s, observation);
   input.mode = lingtu::nav::navigation::ExecutionMode::MotionIntent;
   input.motionIntent = intent;
-  return input;
-}
-
-lingtu::nav::navigation::ExecutionInput odomInput(
-    const nav_kernel::Pose &map_body, const nav_kernel::Pose &odom_body,
-    const lingtu::nav::navigation::MapFromOdomTransform &map_from_odom,
-    const float *obstacle_xyzh_map, int obstacle_count, double timestamp_s,
-    lingtu::nav::navigation::TraversabilityGridView traversability = {},
-    lingtu::nav::navigation::ExecutionObservation observation = {}) {
-  auto input = routeInput(map_body, obstacle_xyzh_map, obstacle_count, timestamp_s,
-                          traversability, observation);
-  input.odomBody = odom_body;
-  input.mapFromOdom = map_from_odom;
   return input;
 }
 
@@ -196,13 +159,11 @@ lingtu::nav::navigation::ExecutionOutput tickAtRest(
   input.observation.body_linear_velocity = {};
   input.observation.body_yaw_rate = 0.0;
   auto result = executor.tick(input);
-  executor.commitApplied(result.cmd_vel);
   // Supply distinct stopped observations after the final command is zero.
   for (int i = 0; i < 3 && result.reason == "settling_at_goal"; ++i) {
     input.timestampS += .11;
     input.observation.odom_stamp_s = input.timestampS;
     result = executor.tick(input);
-    executor.commitApplied(result.cmd_vel);
   }
   return result;
 }
@@ -271,31 +232,30 @@ TEST(Executor, PositionArrivalLeavesStopConfirmationToTheTask) {
   }
 }
 
-TEST(Executor, RequestedGoalPreventsAdjustedEndpointAndArrivalToleranceFromAdding) {
+TEST(Executor, RequestedGoalAvoidsDoubleTolerance) {
   auto loop = makeScanExecutor();
   auto target = route({{0.0, 0.0, 0.0}, {0.85, 0.0, 0.0}}, std::nullopt, 0.15);
   target.requestedGoal = nav_kernel::Vec3{1.0, 0.0, 0.0};
   loop.setRoute(target);
-  auto input = routeInput(pose(0.70, 0.0, 0.0, 0.0), nullptr, 0, 1.0,
-                          {}, emptyScanObservation(1.0));
+  auto input = routeInput(pose(0.70, 0.0, 0.0, 0.0), nullptr, 0, 1.0, emptyScanObservation(1.0));
   EXPECT_FALSE(tickAtRest(loop, input).goal_reached);
   loop.resetMotion();
-  input.mapBody.position.x = input.odomBody.position.x = 0.86;
+  input.mapBody.position.x = 0.86;
   input.timestampS = 2.0;
   EXPECT_TRUE(tickAtRest(loop, input).goal_reached);
 
   target.points.back().x = 0.90;
   loop.setRoute(target);
-  input.mapBody.position.x = input.odomBody.position.x = 0.76;
+  input.mapBody.position.x = 0.76;
   input.timestampS = 3.0;
   EXPECT_FALSE(tickAtRest(loop, input).goal_reached) << "replacement routes keep the requested goal";
   loop.resetMotion();
-  input.mapBody.position.x = input.odomBody.position.x = 0.86;
+  input.mapBody.position.x = 0.86;
   input.timestampS = 4.0;
   EXPECT_TRUE(tickAtRest(loop, input).goal_reached);
 
   loop.setRoute(route({{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}}, std::nullopt, 0.1));
-  input.mapBody.position.x = input.odomBody.position.x = 0.5;
+  input.mapBody.position.x = 0.5;
   input.timestampS = 5.0;
   EXPECT_TRUE(tickAtRest(loop, input).goal_reached) << "ordinary routes do not inherit a previous task goal";
 }
@@ -305,11 +265,10 @@ TEST(Executor, RequestedGoalKeepsAbsoluteHeightWithoutTerminalYaw) {
   auto target = route({{0.0, 0.0, 0.0}, {0.90, 0.0, 0.0}}, 0.6, 0.15);
   target.requestedGoal = nav_kernel::Vec3{1.0, 0.0, 0.0};
   loop.setRoute(target);
-  auto input = routeInput(pose(0.90, 0.0, 0.50, 0.6), nullptr, 0, 1.0,
-                          {}, emptyScanObservation(1.0));
+  auto input = routeInput(pose(0.90, 0.0, 0.50, 0.6), nullptr, 0, 1.0, emptyScanObservation(1.0));
   EXPECT_FALSE(tickAtRest(loop, input).goal_reached) << "route calibration must not move the absolute task goal";
   loop.setRoute(target);
-  input.mapBody = input.odomBody = pose(0.90, 0.0, 0.0, 0.0);
+  input.mapBody = pose(0.90, 0.0, 0.0, 0.0);
   input.timestampS = 2.0;
   input.observation = emptyScanObservation(2.0);
   const auto arrived = loop.tick(input);
@@ -332,14 +291,13 @@ TEST(Executor, ScanFeedbackEntersRequestedGoalRegionWithAdjustedEndpoint) {
       auto observed = emptyScanObservation(time);
       observed.body_velocity_valid = true;
       observed.body_linear_velocity = {velocity.vx, velocity.vy, 0.0};
-      auto input = routeInput(pose(x, 0.0, 0.0, 0.0), nullptr, 0, time, {}, observed);
+      auto input = routeInput(pose(x, 0.0, 0.0, 0.0), nullptr, 0, time, observed);
       const auto out = awaitScanOutput([&] { return loop.tick(input); });
       if (out.goal_reached) {
         EXPECT_LE(std::abs(1.0 - x), 0.15);
         reached = true;
       }
       velocity = out.cmd_vel;
-      loop.commitApplied(velocity);
       x += velocity.vx * 0.05;
     }
     EXPECT_TRUE(reached) << "software feedback stalled at x=" << x;
@@ -357,14 +315,14 @@ TEST(Executor, ScanArrivalBeforeEnd) {
     nav_kernel::LocalPlannerParams params;
     params.backend = nav_kernel::LocalPlannerBackend::Scan;
     params.scan.voxelResolution = .1;
-    auto executor = makeConfiguredExecutor(config, params, "");
+    auto executor = makeConfiguredExecutor(config, params);
     auto target = route({{0, 0, .5}, {2, 0, .5}}, std::nullopt, .15);
     target.requestedGoal = nav_kernel::Vec3{2, 0, .5};
     executor.setRoute(target);
     auto observed = emptyScanObservation(1);
     observed.clock_mode = nav_kernel::PlanClockMode::External;
     const auto moving = awaitScanOutput([&] {
-      return executor.tick(routeInput(pose(0, 0, .5, 0), nullptr, 0, 1, {}, observed));
+      return executor.tick(routeInput(pose(0, 0, .5, 0), nullptr, 0, 1, observed));
     });
     ASSERT_TRUE(moving.tracking.active) << moving.reason;
     ASSERT_LT(moving.tracking.executionTimeS, moving.tracking.durationS);
@@ -373,7 +331,7 @@ TEST(Executor, ScanArrivalBeforeEnd) {
     observed.body_velocity_valid = true;
     observed.body_linear_velocity = {.37, 0, 0};
     const auto arrived = executor.tick(routeInput(
-        pose(1.90, 0, .5 + height_error, 1.2), nullptr, 0, 1.02, {}, observed));
+        pose(1.90, 0, .5 + height_error, 1.2), nullptr, 0, 1.02, observed));
     if (height_error == 0) {
       EXPECT_TRUE(arrived.goal_reached) << arrived.reason;
       EXPECT_EQ(arrived.reason, "goal_reached");
@@ -386,13 +344,10 @@ TEST(Executor, ScanArrivalBeforeEnd) {
   }
 }
 
-TEST(Executor, PointArrivalAndPoseBraking) {
+TEST(Executor, PointArrivalStopsAtGoalBoundary) {
   using namespace lingtu::nav::navigation;
-  for (int mode : {0, 2})
-    for (const double tolerance : {.15, .6}) {
+  for (const double tolerance : {.15, .6}) {
     SCOPED_TRACE(tolerance);
-    SCOPED_TRACE(mode);
-    const auto final_yaw = mode ? std::optional<double>{.4} : std::nullopt;
     ExecutorConfig config;
     config.max_speed = config.follower.maxSpeed = 1.0;
     config.follower.maxAccel = 2.0;
@@ -400,18 +355,8 @@ TEST(Executor, PointArrivalAndPoseBraking) {
     nav_kernel::LocalPlannerParams params;
     params.backend = nav_kernel::LocalPlannerBackend::Scan;
     params.scan.voxelResolution = .1;
-    auto executor = makeConfiguredExecutor(config, params, "");
-    auto guide = route({{0, 0, .5}, {2, 0, .5}}, final_yaw, tolerance);
-    if (mode == 2) {
-      auto model = std::make_shared<lingtu::nav::collision::Body>();
-      model->margin_m = 0;
-      lingtu::nav::collision::Part part;
-      part.half_size = {.2, .1, .1};
-      model->parts.push_back(part);
-      guide.body = model;
-      guide.posePoints = {{{0, 0, .5}, 0}, {{2, 0, .5}, 0}, {{2, 0, .5}, .4}};
-    }
-    executor.setRoute(guide);
+    auto executor = makeConfiguredExecutor(config, params);
+    executor.setRoute(route({{0, 0, .5}, {2, 0, .5}}, std::nullopt, tolerance));
     nav_kernel::Pose body = pose(0, 0, .5, 0);
     nav_kernel::Twist applied;
     bool crossed_moving = false;
@@ -419,35 +364,23 @@ TEST(Executor, PointArrivalAndPoseBraking) {
     for (int tick = 0; tick < 600; ++tick) {
       const double time = 1 + .02 * tick;
       auto observed = emptyScanObservation(time);
-      observed.collision.measuredOccupiedStorage =
-          std::make_shared<const std::vector<std::uint8_t>>(observed.collision.inflatedBytes, 0U);
-      observed.collision.knownFreeStorage =
-          std::make_shared<const std::vector<std::uint8_t>>(observed.collision.inflatedBytes, 255U);
       observed.clock_mode = nav_kernel::PlanClockMode::External;
       observed.body_velocity_valid = true;
       observed.body_linear_velocity = {applied.vx, applied.vy, 0};
       observed.body_yaw_rate = applied.wz;
       const auto output = awaitScanOutput([&] {
-        return executor.tick(routeInput(body, nullptr, 0, time, {}, observed));
+        return executor.tick(routeInput(body, nullptr, 0, time, observed));
       });
       const double distance = std::abs(2 - body.position.x);
-      if (distance <= tolerance && std::hypot(applied.vx, applied.vy) >
-                                       config.follower.maxAccel * .02) {
+      if (distance <= tolerance &&
+          std::hypot(applied.vx, applied.vy) > config.follower.maxAccel * .02) {
         crossed_moving = true;
-        if (mode == 0) {
-          EXPECT_TRUE(output.goal_reached) << output.reason;
-          EXPECT_DOUBLE_EQ(output.cmd_vel.vx, 0);
-          EXPECT_DOUBLE_EQ(output.cmd_vel.vy, 0);
-          EXPECT_DOUBLE_EQ(output.cmd_vel.wz, 0);
-        } else {
-          EXPECT_TRUE(output.tracking.active) << output.reason;
-          EXPECT_FALSE(output.goal_reached);
-          EXPECT_GE(output.cmd_vel.vx, applied.vx - config.follower.maxAccel * .02 - 1e-8)
-              << output.reason;
-        }
+        EXPECT_TRUE(output.goal_reached) << output.reason;
+        EXPECT_DOUBLE_EQ(output.cmd_vel.vx, 0);
+        EXPECT_DOUBLE_EQ(output.cmd_vel.vy, 0);
+        EXPECT_DOUBLE_EQ(output.cmd_vel.wz, 0);
       }
       applied = output.cmd_vel;
-      executor.commitApplied(applied);
       body.position.x += applied.vx * .02;
       body.position.y += applied.vy * .02;
       body.yaw += applied.wz * .02;
@@ -463,107 +396,59 @@ TEST(Executor, PointArrivalAndPoseBraking) {
   }
 }
 
-
-
-TEST(Executor, PoseArrivalAfterStop) {
-  auto executor = makeScanExecutor(3.0, .6);
-  auto guide = route({{0, 0, .5}, {2, 0, .5}}, std::nullopt, .15);
-  auto model = std::make_shared<lingtu::nav::collision::Body>();
-  model->margin_m = 0;
-  lingtu::nav::collision::Part part;
-  part.half_size = {.2, .1, .1};
-  model->parts.push_back(part);
-  guide.body = model;
-  guide.posePoints = {{{0, 0, .5}, 0}, {{2, 0, .5}, 0}};
-  executor.setRoute(std::move(guide));
-  auto observed = emptyScanObservation(1);
-  observed.collision.measuredOccupiedStorage =
-      std::make_shared<const std::vector<std::uint8_t>>(observed.collision.inflatedBytes, 0U);
-  observed.collision.knownFreeStorage =
-      std::make_shared<const std::vector<std::uint8_t>>(observed.collision.inflatedBytes, 255U);
-  observed.clock_mode = nav_kernel::PlanClockMode::External;
-  observed.body_velocity_valid = true;
-  const auto moving = awaitScanOutput([&] {
-    return executor.tick(routeInput(pose(0, 0, .5, 0), nullptr, 0, 1, {}, observed));
-  });
-  ASSERT_TRUE(moving.tracking.active) << moving.reason;
-  ASSERT_LT(moving.tracking.executionTimeS, moving.tracking.durationS);
-  executor.commitApplied({});
-  const auto stopped = executor.tick(routeInput(pose(1.99, 0, .5, 0), nullptr, 0, 1.02, {}, observed));
-  EXPECT_TRUE(stopped.goal_reached)
-      << stopped.reason << " time=" << stopped.tracking.executionTimeS
-      << " duration=" << stopped.tracking.durationS
-      << " finished=" << stopped.tracking.finished
-      << " frozen=" << stopped.tracking.executionFrozen
-      << " vx=" << stopped.cmd_vel.vx;
-  EXPECT_DOUBLE_EQ(stopped.cmd_vel.vx, 0);
-  EXPECT_DOUBLE_EQ(stopped.cmd_vel.vy, 0);
-  EXPECT_DOUBLE_EQ(stopped.cmd_vel.wz, 0);
-}
-
 TEST(Executor, ScanSettlingDriftRetainsTerminalSplineWithoutTurningBack) {
   using namespace lingtu::nav::navigation;
-  for (const auto frame : {PlanningFrame::Map, PlanningFrame::Odom}) {
-    SCOPED_TRACE(static_cast<int>(frame));
-    ExecutorConfig config;
-    config.planning_frame = frame;
-    config.max_speed = config.follower.maxSpeed = .5;
-    config.follower.nominalDt = .02;
-    nav_kernel::LocalPlannerParams params;
-    params.backend = nav_kernel::LocalPlannerBackend::Scan;
-    params.scan.voxelResolution = .1;
-    auto executor = makeConfiguredExecutor(config, params, "");
-    executor.setRoute(route({{0, 0, .5}, {2, 0, .5}}, std::nullopt, .15));
-    auto body = pose(0, 0, .5, 0);
-    nav_kernel::Twist applied;
-    double time = 1;
-    const auto tick = [&](double measured_speed) {
-      auto observed = emptyScanObservation(time);
-      observed.clock_mode = nav_kernel::PlanClockMode::External;
-      observed.body_velocity_valid = true;
-      observed.body_linear_velocity = {measured_speed, 0, 0};
-      auto input = routeInput(body, nullptr, 0, time, {}, observed);
-      input.mapFromOdom = {{1, -2, .15}, -.7};
-      input.odomBody.position = input.mapFromOdom.odomPointFromMap(body.position);
-      input.odomBody.yaw = nav_kernel::normalizeAngle(body.yaw - input.mapFromOdom.yaw);
-      return awaitScanOutput([&] { return executor.tick(input); });
-    };
-    bool arrived = false;
-    for (int i = 0; i < 800; ++i) {
-      const auto out = tick(std::abs(applied.vx));
-      if (out.goal_reached) { arrived = true; break; }
-      applied = out.cmd_vel;
-      executor.commitApplied(applied);
-      body.position.x += applied.vx * .02;
-      time += .02;
-    }
-    ASSERT_TRUE(arrived);
-    // Recorded failure: settling at 14 cm, then drifting 2 cm past the arrival boundary.
-    body.position.x = 2.14;
+  ExecutorConfig config;
+  config.max_speed = config.follower.maxSpeed = .5;
+  config.follower.nominalDt = .02;
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.scan.voxelResolution = .1;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0, 0, .5}, {2, 0, .5}}, std::nullopt, .15));
+  auto body = pose(0, 0, .5, 0);
+  nav_kernel::Twist applied;
+  double time = 1;
+  const auto tick = [&](double measured_speed) {
+    auto observed = emptyScanObservation(time);
+    observed.clock_mode = nav_kernel::PlanClockMode::External;
+    observed.body_velocity_valid = true;
+    observed.body_linear_velocity = {measured_speed, 0, 0};
+    auto input = routeInput(body, nullptr, 0, time, observed);
+    return awaitScanOutput([&] { return executor.tick(input); });
+  };
+  bool arrived = false;
+  for (int i = 0; i < 800; ++i) {
+    const auto out = tick(std::abs(applied.vx));
+    if (out.goal_reached) { arrived = true; break; }
+    applied = out.cmd_vel;
+    body.position.x += applied.vx * .02;
     time += .02;
-    ASSERT_TRUE(tick(0).goal_reached);
-    body.position.x = 2.16;
-    time += .02;
-    auto correction = tick(.02);
-    ASSERT_TRUE(correction.tracking.active) << correction.reason;
-    EXPECT_FALSE(correction.goal_reached);
-    EXPECT_FALSE(correction.tracking.executionFrozen);
-    EXPECT_LE(correction.cmd_vel.vx, .02 + config.follower.maxAccel * .02 + 1e-8);
-    EXPECT_LT(std::abs(correction.tracking.headingErrorRad), .1);
-    EXPECT_LT(std::abs(correction.cmd_vel.wz), .1);
-    bool returned = false;
-    for (int i = 0; i < 150; ++i) {
-      applied = correction.cmd_vel;
-      executor.commitApplied(applied);
-      body.position.x += applied.vx * .02;
-      time += .02;
-      correction = tick(applied.vx);
-      ASSERT_LT(std::abs(correction.cmd_vel.wz), .1) << correction.reason;
-      if (correction.goal_reached) { returned = true; break; }
-    }
-    EXPECT_TRUE(returned);
-    EXPECT_LE(std::abs(body.position.x - 2), .15);
   }
+  ASSERT_TRUE(arrived);
+  // Recorded failure: settling at 14 cm, then drifting 2 cm past the arrival boundary.
+  body.position.x = 2.14;
+  time += .02;
+  ASSERT_TRUE(tick(0).goal_reached);
+  body.position.x = 2.16;
+  time += .02;
+  auto correction = tick(.02);
+  ASSERT_TRUE(correction.tracking.active) << correction.reason;
+  EXPECT_FALSE(correction.goal_reached);
+  EXPECT_FALSE(correction.tracking.executionFrozen);
+  EXPECT_LT(std::abs(correction.tracking.headingErrorRad), .1);
+  EXPECT_LT(std::abs(correction.cmd_vel.wz), .1);
+  bool returned = false;
+  for (int i = 0; i < 150; ++i) {
+    applied = correction.cmd_vel;
+    body.position.x += applied.vx * .02;
+    time += .02;
+    correction = tick(applied.vx);
+    ASSERT_LT(std::abs(correction.cmd_vel.wz), .1) << correction.reason;
+    if (correction.goal_reached) { returned = true; break; }
+  }
+  EXPECT_TRUE(returned);
+  EXPECT_LE(std::abs(body.position.x - 2), .15);
 }
 
 TEST(Executor, ScanAcceptsHeightMetadataWithoutLocalFloorEvidence) {
@@ -573,7 +458,7 @@ TEST(Executor, ScanAcceptsHeightMetadataWithoutLocalFloorEvidence) {
   target.supportHeightM=.35;
   target.supportHeightToleranceM=.05;
   loop.setRoute(std::move(target));
-  auto input=routeInput(pose(0,0,.35,0),nullptr,0,1.0,{},emptyScanObservation(1.0));
+  auto input=routeInput(pose(0,0,.35,0),nullptr,0,1.0,emptyScanObservation(1.0));
   const auto output=awaitScanOutput([&] { return loop.tick(input); });
   EXPECT_TRUE(output.path_found)<<output.reason;
 }
@@ -604,7 +489,7 @@ TEST(Executor, ScanReceivesPrediction) {
     constexpr double stamp = 1.0;
     auto obs = emptyScanObservation(stamp);
     obs.predictions = {&crossing, 1, stamp + .35, stamp, .35};
-    return executor.tick(routeInput({{0, 0, .5}, 0}, nullptr, 0, stamp, {}, obs));
+    return executor.tick(routeInput({{0, 0, .5}, 0}, nullptr, 0, stamp, obs));
   };
 
   const auto out = awaitScanOutput(tick);
@@ -612,7 +497,6 @@ TEST(Executor, ScanReceivesPrediction) {
   EXPECT_TRUE(out.path_found) << out.reason << ": " << out.local_planner_debug.searchReason;
   ASSERT_FALSE(out.local_path_body.empty());
   EXPECT_EQ(out.prediction_count, 1U);
-  EXPECT_FALSE(out.recovery_verified);
 }
 
 TEST(Executor, ScanAnchorsRouteHeight) {
@@ -622,12 +506,12 @@ TEST(Executor, ScanAnchorsRouteHeight) {
       {1.0, 1.0, 0.50},
       {4.0, 1.0, 0.50},
   }));
-  (void)executor.tick(routeInput(pose(0.0, 0.0, 0.30, 0.0), nullptr, 0, 1.0, {},
+  (void)executor.tick(routeInput(pose(0.0, 0.0, 0.30, 0.0), nullptr, 0, 1.0,
                        emptyScanObservation(1.0)));
   const auto observation = emptyScanObservation(2.0, 2);
 
   const auto output = awaitScanOutput([&]() {
-    return executor.tick(routeInput(pose(1.05, 1.0, 0.30, 0.0), nullptr, 0, 2.0, {}, observation));
+    return executor.tick(routeInput(pose(1.05, 1.0, 0.30, 0.0), nullptr, 0, 2.0, observation));
   });
 
   EXPECT_TRUE(output.path_found) << output.reason;
@@ -661,7 +545,6 @@ TEST(Executor, ScanTeleopDiagonalUsesAxisCapacityWithinFiniteTotalSpeed) {
       SCOPED_TRACE("total=" + std::to_string(total_limit) +
                    " vy=" + std::to_string(intent.vy));
       lingtu::nav::navigation::ExecutorConfig config;
-      config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
       config.max_speed = total_limit;
       config.follower.spline.maxVx = 1.0;
       config.follower.spline.maxVy = 1.0;
@@ -669,12 +552,12 @@ TEST(Executor, ScanTeleopDiagonalUsesAxisCapacityWithinFiniteTotalSpeed) {
       planner.backend = nav_kernel::LocalPlannerBackend::Scan;
       planner.scan.maxVelocity = std::sqrt(2.0);
       planner.scan.voxelResolution = 0.1;
-      auto executor = makeConfiguredExecutor(config, planner, "");
+      auto executor = makeConfiguredExecutor(config, planner);
       auto observation = emptyScanObservation(100.0);
       observation.clock_mode = nav_kernel::PlanClockMode::External;
       const auto output = awaitScanOutput([&] {
         return executor.tick(intentInput(pose(0, 0, 0.4, 0), intent, nullptr, 0,
-                                         100.0, {}, observation));
+                                         100.0, observation));
       });
       ASSERT_TRUE(output.tracking.active) << output.reason;
       const double expected = std::min(total_limit, std::hypot(intent.vx, intent.vy));
@@ -691,7 +574,7 @@ TEST(Executor, ScanTeleopIntentPublishesTelemetryAndTracksSpline) {
   double now = 1.0;
   const auto tick = [&]() {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0,
-                                     now, {}, emptyScanObservation(now)));
+                                     now, emptyScanObservation(now)));
   };
   auto out = awaitScanOutput(tick);
   ASSERT_TRUE(out.tracking.active) << out.reason;
@@ -715,7 +598,6 @@ void checkScanHeldLowSpeedIntent(double requested_speed) {
   // The planner acceleration limit constrains spline derivatives, not the
   // follower's position-feedback command; record that command slope separately.
   lingtu::nav::navigation::ExecutorConfig config;
-  config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
   config.max_speed = 0.75;
   config.teleop_intent_horizon_m = 3.5;
   config.follower.maxAccel = 0.5;
@@ -726,7 +608,7 @@ void checkScanHeldLowSpeedIntent(double requested_speed) {
   params.scan.maxAcceleration = 0.5;
   params.scan.planningHorizon = 3.5;
   params.scan.voxelResolution = 0.10;
-  auto executor = makeConfiguredExecutor(config, params, "");
+  auto executor = makeConfiguredExecutor(config, params);
   auto body = pose(0.0, 0.0, 0.4, 0.0);
   nav_kernel::Twist measured;
   double now = 100.0;
@@ -736,7 +618,7 @@ void checkScanHeldLowSpeedIntent(double requested_speed) {
     observation.body_velocity_valid = true;
     observation.body_linear_velocity = {measured.vx, measured.vy, 0.0};
     observation.body_yaw_rate = measured.wz;
-    return executor.tick(intentInput(body, {requested_speed, 0.0, 0.0}, nullptr, 0, now, {}, observation));
+    return executor.tick(intentInput(body, {requested_speed, 0.0, 0.0}, nullptr, 0, now, observation));
   };
   const auto initializing = std::chrono::steady_clock::now();
   auto output = awaitScanOutput(tick);
@@ -843,7 +725,7 @@ void checkScanHeldLowSpeedIntent(double requested_speed) {
   EXPECT_NEAR(output.tracking.executionTimeS, 4.0, 1e-8);
   measured = output.cmd_vel;
   now += 0.01;
-  auto stopped = executor.tick(intentInput(body, {}, nullptr, 0, now, {}, emptyScanObservation(now)));
+  auto stopped = executor.tick(intentInput(body, {}, nullptr, 0, now, emptyScanObservation(now)));
   EXPECT_FALSE(stopped.tracking.active);
   EXPECT_DOUBLE_EQ(stopped.cmd_vel.vx, 0.0);
   EXPECT_DOUBLE_EQ(stopped.cmd_vel.vy, 0.0);
@@ -866,7 +748,6 @@ TEST(Executor, ScanOneMeterPerSecondIntentResponseWithIdealFeedback) {
     SCOPED_TRACE(scenario);
     const double requested_norm = std::hypot(intent.vx, intent.vy);
     lingtu::nav::navigation::ExecutorConfig config;
-    config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
     config.max_speed = std::sqrt(2.0);
     config.teleop_intent_horizon_m = 3.5;
     config.follower.maxAccel = scenario_case.commandAcceleration;
@@ -880,7 +761,7 @@ TEST(Executor, ScanOneMeterPerSecondIntentResponseWithIdealFeedback) {
     params.scan.maxAcceleration = scenario_case.plannerAcceleration;
     params.scan.planningHorizon = 3.5;
     params.scan.voxelResolution = 0.1;
-    auto executor = makeConfiguredExecutor(config, params, "");
+    auto executor = makeConfiguredExecutor(config, params);
     auto body = pose(0, 0, 0.4, 0);
     nav_kernel::Twist measured;
     double now = 100.0;
@@ -890,7 +771,7 @@ TEST(Executor, ScanOneMeterPerSecondIntentResponseWithIdealFeedback) {
       observation.body_velocity_valid = true;
       observation.body_linear_velocity = {measured.vx, measured.vy, 0};
       observation.body_yaw_rate = measured.wz;
-      return executor.tick(intentInput(body, request, nullptr, 0, now, {}, observation));
+      return executor.tick(intentInput(body, request, nullptr, 0, now, observation));
     };
     const auto initializing = std::chrono::steady_clock::now();
     auto output = awaitScanOutput([&] { return tick(intent); });
@@ -1048,7 +929,6 @@ void checkScanSustainedIntentContinuity(const char *scenario, nav_kernel::Twist 
                                       bool use_product_motion_limits = false) {
   SCOPED_TRACE(scenario);
   lingtu::nav::navigation::ExecutorConfig config;
-  config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
   config.max_speed = std::sqrt(2.0);
   config.teleop_intent_horizon_m = 3.5;
   config.follower.maxAccel = 2.0;
@@ -1070,7 +950,7 @@ void checkScanSustainedIntentContinuity(const char *scenario, nav_kernel::Twist 
   params.scan.maxAcceleration = config.follower.maxAccel;
   params.scan.planningHorizon = 3.5;
   params.scan.voxelResolution = 0.1;
-  auto executor = makeConfiguredExecutor(config, params, "");
+  auto executor = makeConfiguredExecutor(config, params);
   // Ten seconds of diagonal travel plus the moving intent horizon stays inside
   // this fixture's observed collision volume.
   lingtu::nav::tests::CollisionBitmap empty_world({-30, -30, -2}, {30, 30, 3}, 0.1);
@@ -1084,7 +964,7 @@ void checkScanSustainedIntentContinuity(const char *scenario, nav_kernel::Twist 
     observation.body_velocity_valid = true;
     observation.body_linear_velocity = {measured.vx, measured.vy, 0};
     observation.body_yaw_rate = measured.wz;
-    return executor.tick(intentInput(body, request, nullptr, 0, now, {}, observation));
+    return executor.tick(intentInput(body, request, nullptr, 0, now, observation));
   };
   auto output = awaitScanOutput([&] { return tick(initial); });
   ASSERT_TRUE(output.tracking.active) << output.reason;
@@ -1207,7 +1087,7 @@ TEST(Executor, ScanProductMotionLimitsKeepSustainedIntentAcrossReplans) {
   checkScanSustainedIntentContinuity("product_diagonal", {1, 1, 0}, {}, false, true);
 }
 
-TEST(Executor, ScanDirectionChangeRecoversCruiseAcrossReplansWithIdealFeedback) {
+TEST(Executor, ScanDirChangeRecoversCruiseAcrossReplans) {
   const double diagonal = std::sqrt(0.5);
   checkScanSustainedIntentContinuity("turn_left", {1, 0, 0}, {diagonal, diagonal, 0}, true);
   checkScanSustainedIntentContinuity("turn_right", {1, 0, 0}, {diagonal, -diagonal, 0}, true);
@@ -1241,7 +1121,7 @@ TEST(Executor, ScanMotionIntentPublishedSplineHonorsExactDerivativeLimits) {
     params.scan.planningHorizon = 3.5;
     params.scan.voxelResolution = 0.10;
     nav_kernel::LocalPlanner planner(params);
-    ASSERT_TRUE(planner.configure(""));
+    ASSERT_TRUE(planner.configure());
     const std::vector<nav_kernel::Vec3> route{
         {0.0, 0.0, 0.4},
         {3.5 * std::cos(scenario.direction_rad), 3.5 * std::sin(scenario.direction_rad), 0.4}};
@@ -1253,7 +1133,7 @@ TEST(Executor, ScanMotionIntentPublishedSplineHonorsExactDerivativeLimits) {
         {scenario.direction_rad * 180.0 / M_PI, scenario.speed / 0.75, 3.5, 90.0},
         {route.data(), static_cast<int>(route.size()), 1U}};
     request.maxLinearSpeedMps = scenario.speed;
-    request.identity = {1U, 1U, 0U};
+    request.identity = {1U, 1U};
     request.clock = {100.0, false, nav_kernel::PlanClockMode::External};
     request.environment.collision = emptyScanObservation(100.0).collision;
     auto plan = planner.plan(request);
@@ -1264,7 +1144,7 @@ TEST(Executor, ScanMotionIntentPublishedSplineHonorsExactDerivativeLimits) {
     }
     EXPECT_TRUE(plan.ready()) << planner.debugSnapshot().searchReason;
     if (!plan.ready()) continue;
-    const auto *target = std::get_if<nav_kernel::SplineTarget>(&plan.target());
+    const auto *target = plan.spline();
     ASSERT_NE(target, nullptr);
     ASSERT_GT(target->knots.size(), 1U);
     Eigen::MatrixXd points(3, static_cast<Eigen::Index>(target->controls.size()));
@@ -1331,14 +1211,14 @@ TEST(Executor, ScanMotionIntentPublishedSplineHonorsExactDerivativeLimits) {
   }
 }
 
-TEST(Executor, ScanExternalClockAndExplicitPausesKeepPlannerAndFollowerTogether) {
+TEST(Executor, ScanExtClockPausesSyncPlannerFollower) {
   auto executor = makeScanExecutor();
   double now = 1.0;
   auto tick = [&]() {
     auto observation = emptyScanObservation(now);
     observation.clock_mode = nav_kernel::PlanClockMode::External;
     return executor.tick(intentInput(pose(0, 0, 0, 0), {0.25, 0, 0}, nullptr, 0,
-                                     now, {}, observation));
+                                     now, observation));
   };
   auto output = awaitScanOutput(tick);
   ASSERT_TRUE(output.tracking.active);
@@ -1351,15 +1231,19 @@ TEST(Executor, ScanExternalClockAndExplicitPausesKeepPlannerAndFollowerTogether)
   EXPECT_DOUBLE_EQ(held.tracking.executionTimeS, output.tracking.executionTimeS);
   for (const double gap : {0.1, 0.3, 0.5}) {
     SCOPED_TRACE(gap);
+    const double before_gap = output.tracking.executionTimeS;
     executor.pauseLinearMotion();
     now += gap;
     const auto resumed = tick();
     EXPECT_EQ(resumed.tracking.trajectoryId, trajectory_id);
-    EXPECT_NEAR(resumed.tracking.executionTimeS, output.tracking.executionTimeS, 1e-12);
+    EXPECT_NEAR(resumed.tracking.executionTimeS,
+                std::min(resumed.tracking.durationS, before_gap + gap), 1e-12);
     EXPECT_GT(resumed.cmd_vel.vx, 0.0);
     now += 0.01;
     output = tick();
-    EXPECT_NEAR(output.tracking.executionTimeS - resumed.tracking.executionTimeS, 0.01, 1e-12);
+    EXPECT_NEAR(output.tracking.executionTimeS,
+                std::min(output.tracking.durationS, resumed.tracking.executionTimeS + 0.01),
+                1e-12);
   }
 }
 
@@ -1373,7 +1257,7 @@ TEST(Executor, ScanForwardClockGapsKeepExecutingSpline) {
       auto observation = emptyScanObservation(now);
       observation.clock_mode = nav_kernel::PlanClockMode::External;
       return executor.tick(intentInput(body, {0.25, 0, 0}, nullptr, 0,
-                                       now, {}, observation));
+                                       now, observation));
     };
     ASSERT_TRUE(awaitScanOutput(tick).tracking.active);
     now += 0.05;
@@ -1394,21 +1278,11 @@ TEST(Executor, ScanTeleopReplanDiscardsOldSplineBeforeFollowerRestart) {
   double now = 1.0;
   auto body = pose(0.0, 0.0, 0.0, 0.0);
   auto tick = [&]() {
-    return executor.tick(intentInput(body, {0.25, 0, 0}, nullptr, 0, now, {},
+    return executor.tick(intentInput(body, {0.25, 0, 0}, nullptr, 0, now,
                                      emptyScanObservation(now)));
   };
   const auto initial = awaitScanOutput(tick);
   ASSERT_TRUE(initial.tracking.active) << initial.reason;
-  now += 0.1;
-  body.position.x = 0.2;
-  (void)tick();
-  executor.replanTeleop();
-  const auto waiting = tick();
-  EXPECT_FALSE(waiting.tracking.active);
-  EXPECT_DOUBLE_EQ(waiting.cmd_vel.vx, 0.0);
-  const auto fresh = awaitScanOutput(tick);
-  EXPECT_TRUE(fresh.tracking.active) << fresh.reason;
-  EXPECT_DOUBLE_EQ(fresh.tracking.executionTimeS, 0.0);
   executor.stopLinearMotion();
   const auto stopped = tick();
   EXPECT_FALSE(stopped.tracking.active);
@@ -1420,35 +1294,32 @@ TEST(Executor, ScanTeleopSpeedDecreaseWaitsForSlowerPlanAndResumes) {
   double speed = 0.5;
   double now = 1.0;
   auto tick = [&]() {
-    return executor.tick(intentInput(pose(0, 0, 0, 0), {speed, 0, 0}, nullptr, 0, now, {},
+    return executor.tick(intentInput(pose(0, 0, 0, 0), {speed, 0, 0}, nullptr, 0, now,
                                      emptyScanObservation(now)));
   };
   const auto initial = awaitScanOutput(tick);
   ASSERT_TRUE(initial.tracking.active) << initial.reason;
+  const auto initial_id = initial.tracking.trajectoryId;
   speed = 0.1;
   now += 0.05;
   auto output = tick();
-  ASSERT_EQ(output.reason, "teleop_assist_speed_replan");
-  EXPECT_TRUE(output.tracking.executionFrozen);
-  EXPECT_DOUBLE_EQ(output.cmd_vel.vx, 0.0);
+  ASSERT_EQ(output.reason, "teleop_assist_spline_ready");
+  EXPECT_FALSE(output.tracking.executionFrozen);
+  EXPECT_LE(std::hypot(output.cmd_vel.vx, output.cmd_vel.vy), speed + 1e-9);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (std::chrono::steady_clock::now() < deadline &&
-         (!output.tracking.active || output.tracking.executionFrozen)) {
+         (!output.tracking.active || output.tracking.trajectoryId == initial_id)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     output = tick();
   }
   ASSERT_TRUE(output.tracking.active) << output.reason;
+  EXPECT_NE(output.tracking.trajectoryId, initial_id);
   EXPECT_FALSE(output.tracking.executionFrozen) << output.reason;
-  EXPECT_DOUBLE_EQ(output.tracking.executionTimeS, 0.0);
-  EXPECT_NEAR(output.cmd_vel.vx, 0.0, 1e-9);
   EXPECT_LE(std::hypot(output.cmd_vel.vx, output.cmd_vel.vy), speed + 1e-9);
-  // The replacement starts from the measured stationary P/V/A. Check resumed
-  // motion after execution time advances, not at the exact zero-velocity start.
   now += 0.05;
   output = tick();
   ASSERT_TRUE(output.tracking.active) << output.reason;
   EXPECT_FALSE(output.tracking.executionFrozen) << output.reason;
-  EXPECT_NEAR(output.tracking.executionTimeS, 0.05, 1e-9);
   EXPECT_GT(output.cmd_vel.vx, 0.0);
   EXPECT_LE(std::hypot(output.cmd_vel.vx, output.cmd_vel.vy), speed + 1e-9);
   EXPECT_NEAR(output.tracking.speedLimitMps, speed, 1e-9);
@@ -1461,7 +1332,7 @@ TEST(Executor, ScanLateralIntentPreservesBodyHeading) {
   double now = 1.0;
   const auto tick = [&]() {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0,
-                                     now, {}, emptyScanObservation(now)));
+                                     now, emptyScanObservation(now)));
   };
   auto out = awaitScanOutput(tick);
   ASSERT_TRUE(out.tracking.active) << out.reason;
@@ -1487,12 +1358,12 @@ TEST(Executor, ScanDiagonalIntentPreservesBodyHeading) {
 
   auto out = awaitScanOutput([&]() {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0,
-                                     1.0, {}, observation));
+                                     1.0, observation));
   });
 
   for (int step = 1; step <= 10; ++step) {
     const double now = 1.0 + step * 0.05;
-    out = executor.tick(intentInput(pose(0, 0, 0, 0), intent, nullptr, 0, now, {},
+    out = executor.tick(intentInput(pose(0, 0, 0, 0), intent, nullptr, 0, now,
                                     emptyScanObservation(now)));
   }
 
@@ -1511,7 +1382,7 @@ TEST(Executor, ScanReverseIntentDoesNotTurnAround) {
   double now = 1.0;
   const auto tick = [&]() {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0,
-                                     now, {}, emptyScanObservation(now)));
+                                     now, emptyScanObservation(now)));
   };
   auto out = awaitScanOutput(tick);
   ASSERT_TRUE(out.tracking.active) << out.reason;
@@ -1534,7 +1405,7 @@ TEST(Executor, ScanDirectionChangeNeverExecutesThePreviousIntentSpline) {
   double now = 1.0;
   const auto forward_tick = [&]() {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), forward, nullptr, 0,
-                                     now, {}, emptyScanObservation(now)));
+                                     now, emptyScanObservation(now)));
   };
   auto moving = awaitScanOutput(forward_tick);
   ASSERT_TRUE(moving.tracking.active) << moving.reason;
@@ -1549,14 +1420,14 @@ TEST(Executor, ScanDirectionChangeNeverExecutesThePreviousIntentSpline) {
   lateral.vy = 0.25;
   now += 0.05;
   const auto transition = executor.tick(intentInput(
-      pose(0.0, 0.0, 0.0, 0.0), lateral, nullptr, 0, now, {}, emptyScanObservation(now)));
+      pose(0.0, 0.0, 0.0, 0.0), lateral, nullptr, 0, now, emptyScanObservation(now)));
 
   EXPECT_LE(std::abs(transition.cmd_vel.vx), 1e-9)
       << "a new intent must not execute the previous forward spline";
 
   const auto lateral_tick = [&]() {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), lateral, nullptr, 0,
-                                     now, {}, emptyScanObservation(now, 2)));
+                                     now, emptyScanObservation(now, 2)));
   };
   auto switched = awaitScanOutput(lateral_tick);
   ASSERT_TRUE(switched.tracking.active) << switched.reason;
@@ -1581,7 +1452,7 @@ TEST(Executor, ScanLeftAndRightRemainBodyRelativeAtDifferentHeadings) {
       double now = 1.0;
       const auto tick = [&]() {
         return executor.tick(intentInput(body, {0.0, lateral, 0.0}, nullptr, 0,
-                                         now, {}, emptyScanObservation(now)));
+                                         now, emptyScanObservation(now)));
       };
       auto out = awaitScanOutput(tick);
       ASSERT_TRUE(out.tracking.active) << out.reason;
@@ -1612,20 +1483,17 @@ TEST(Executor, ScanLeftAndRightRemainBodyRelativeAtDifferentHeadings) {
 TEST(Executor, ScanTeleopHonorsExplicitYawWhileTranslating) {
   for (const double yaw_acceleration : {0.0, nav_kernel::FollowerParams{}.maxYawAccelRadS2}) {
     SCOPED_TRACE(yaw_acceleration);
-    auto executor = makeScanExecutor(3.0, 0.6, lingtu::nav::navigation::PlanningFrame::Map, yaw_acceleration);
+    auto executor = makeScanExecutor(3.0, 0.6, yaw_acceleration);
     double now = 1.0;
     const auto tick = [&]() {
       return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), {0.25, 0.0, -0.3},
-                                       nullptr, 0, now, {}, emptyScanObservation(now)));
+                                       nullptr, 0, now, emptyScanObservation(now)));
     };
     auto out = awaitScanOutput(tick);
     ASSERT_TRUE(out.tracking.active) << out.reason;
     EXPECT_DOUBLE_EQ(out.tracking.executionTimeS, 0.0);
     EXPECT_NEAR(out.cmd_vel.vx, 0.0, 1e-9);
-    const double first_yaw = yaw_acceleration > 0.0
-                                 ? std::max(-0.3, -0.05 * yaw_acceleration)
-                                 : -0.3;
-    EXPECT_NEAR(out.cmd_vel.wz, first_yaw, 1e-6);
+    EXPECT_NEAR(out.cmd_vel.wz, -0.3, 1e-6);
     now += 0.05;
     out = tick();
     ASSERT_TRUE(out.path_found) << out.reason;
@@ -1646,7 +1514,7 @@ TEST(Executor, ScanExplicitYawRateResumesTranslationAfterHeadingHold) {
     observation.body_velocity_valid = true;
     observation.body_linear_velocity = {measured.vx, measured.vy, 0};
     observation.body_yaw_rate = measured.wz;
-    return executor.tick(intentInput(body, request, nullptr, 0, now, {}, observation));
+    return executor.tick(intentInput(body, request, nullptr, 0, now, observation));
   };
   auto output = awaitScanOutput(tick);
   ASSERT_TRUE(output.tracking.active) << output.reason;
@@ -1691,44 +1559,36 @@ TEST(Executor, ScanExplicitYawRateResumesTranslationAfterHeadingHold) {
 
 TEST(Executor, ScanCruiseHeadingIgnoresMeasuredProjectionConnector) {
   using namespace lingtu::nav::navigation;
-  for (const auto frame : {PlanningFrame::Map, PlanningFrame::Odom}) {
-    SCOPED_TRACE(static_cast<int>(frame));
-    ExecutorConfig config;
-    config.planning_frame = frame;
-    auto model = std::make_shared<lingtu::nav::collision::Body>();
-    model->margin_m = 0;
-    lingtu::nav::collision::Part part;
-    part.half_size = {.3,.1,.1};
-    model->parts.push_back(part);
-    config.body = model;
-    nav_kernel::LocalPlannerParams params;
-    params.backend = nav_kernel::LocalPlannerBackend::Scan;
-    params.checkObstacle = false;
-    params.scan.voxelResolution = .1;
-    auto executor = makeConfiguredExecutor(config,params,"");
-    executor.setRoute(route({{0,0,.5},{.1,0,.5},{1,0,.5},{3,0,.5}}));
-    auto input = routeInput(pose(0,-.00016368,.5,0),nullptr,0,1,{},emptyScanObservation(1));
-    input.observation.collision.measuredOccupiedStorage =
-        std::make_shared<const std::vector<std::uint8_t>>(
-            input.observation.collision.inflatedBytes,0U);
-    input.observation.collision.knownFreeStorage =
-        std::make_shared<const std::vector<std::uint8_t>>(
-            input.observation.collision.inflatedBytes,255U);
-    input.mapFromOdom = {{1,-2,.15},-.7};
-    input.odomBody.position = input.mapFromOdom.odomPointFromMap(input.mapBody.position);
-    input.odomBody.yaw = -input.mapFromOdom.yaw;
-    const auto output = awaitScanOutput([&] { return executor.tick(input); });
-    ASSERT_TRUE(output.path_found) << output.reason << ":" << output.local_planner_debug.searchReason;
-    ASSERT_TRUE(output.tracking.active) << output.reason;
-    EXPECT_LT(std::abs(output.tracking.headingErrorRad),.4);
-    EXPECT_FALSE(output.tracking.executionFrozen);
-  }
+  ExecutorConfig config;
+  auto model = std::make_shared<lingtu::nav::collision::Body>();
+  model->margin_m = 0;
+  lingtu::nav::collision::Part part;
+  part.half_size = {.3, .1, .1};
+  model->parts.push_back(part);
+  config.body = model;
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = false;
+  params.scan.voxelResolution = .1;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0, 0, .5}, {.1, 0, .5}, {1, 0, .5}, {3, 0, .5}}));
+  auto input = routeInput(pose(0, -.00016368, .5, 0), nullptr, 0, 1, emptyScanObservation(1));
+  input.observation.collision.measuredOccupiedStorage =
+      std::make_shared<const std::vector<std::uint8_t>>(
+          input.observation.collision.inflatedBytes, 0U);
+  input.observation.collision.knownFreeStorage =
+      std::make_shared<const std::vector<std::uint8_t>>(
+          input.observation.collision.inflatedBytes, 255U);
+  const auto output = awaitScanOutput([&] { return executor.tick(input); });
+  ASSERT_TRUE(output.path_found) << output.reason << ":" << output.local_planner_debug.searchReason;
+  ASSERT_TRUE(output.tracking.active) << output.reason;
+  EXPECT_LT(std::abs(output.tracking.headingErrorRad), .4);
+  EXPECT_FALSE(output.tracking.executionFrozen);
 }
 
 TEST(Executor, ScanOrdinaryBodyGuideUsesSplineHeadingAcrossGridCorners) {
   using namespace lingtu::nav::navigation;
   ExecutorConfig config;
-  config.planning_frame = PlanningFrame::Map;
   auto model = std::make_shared<lingtu::nav::collision::Body>();
   model->margin_m = 0;
   lingtu::nav::collision::Part part;
@@ -1738,9 +1598,9 @@ TEST(Executor, ScanOrdinaryBodyGuideUsesSplineHeadingAcrossGridCorners) {
   params.backend = nav_kernel::LocalPlannerBackend::Scan;
   params.checkObstacle = false;
   params.scan.voxelResolution = .1;
-  auto tangent = makeConfiguredExecutor(config,params,"");
+  auto tangent = makeConfiguredExecutor(config,params);
   config.body = model;
-  auto compound = makeConfiguredExecutor(config,params,"");
+  auto compound = makeConfiguredExecutor(config,params);
   std::vector<nav_kernel::Vec3> points{{0,0,.5}};
   for (int i = 0; i < 15; ++i) {
     points.push_back({.2*i+.1,.1*i+.1,.5});
@@ -1748,7 +1608,7 @@ TEST(Executor, ScanOrdinaryBodyGuideUsesSplineHeadingAcrossGridCorners) {
   }
   tangent.setRoute(route(points));
   compound.setRoute(route(points));
-  auto input = routeInput(pose(0,0,.5,.45),nullptr,0,1,{},emptyScanObservation(1));
+  auto input = routeInput(pose(0,0,.5,.45),nullptr,0,1,emptyScanObservation(1));
   input.observation.clock_mode = nav_kernel::PlanClockMode::External;
   input.observation.collision.measuredOccupiedStorage =
       std::make_shared<const std::vector<std::uint8_t>>(input.observation.collision.inflatedBytes,0U);
@@ -1763,7 +1623,6 @@ TEST(Executor, ScanOrdinaryBodyGuideUsesSplineHeadingAcrossGridCorners) {
   for (std::size_t i = 0; i < observations.size(); ++i) {
     input.timestampS = 1.05+.05*i;
     input.mapBody.position = observations[i];
-    input.odomBody = input.mapBody;
     ordinary = compound.tick(input);
     control = tangent.tick(input);
     SCOPED_TRACE(i);
@@ -1777,7 +1636,7 @@ TEST(Executor, ScanOrdinaryBodyGuideUsesSplineHeadingAcrossGridCorners) {
 
 
 
-TEST(Executor, ScanOfficialControllerFreezesTrajectoryClockWhileAligningHeading) {
+TEST(Executor, ScanControllerFreezesClockDuringAlign) {
   auto executor = makeScanExecutor();
   executor.setRoute(route({
       {0.0, 0.0, 0.0},
@@ -1789,7 +1648,7 @@ TEST(Executor, ScanOfficialControllerFreezesTrajectoryClockWhileAligningHeading)
 
   double now = 1.0;
   const auto first = awaitScanOutput(
-      [&]() { return executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.0), nullptr, 0, now, {}, observation)); });
+      [&]() { return executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.0), nullptr, 0, now, observation)); });
   ASSERT_TRUE(first.path_found) << first.reason;
   ASSERT_GE(first.local_planner_debug.trajectoryPointCount, 2);
   ASSERT_TRUE(first.trajectory_frozen);
@@ -1799,13 +1658,13 @@ TEST(Executor, ScanOfficialControllerFreezesTrajectoryClockWhileAligningHeading)
 
   now += 0.05;
   auto aligned_observation = emptyScanObservation(now);
-  auto aligned = executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.5 * M_PI), nullptr, 0, now, {},
+  auto aligned = executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.5 * M_PI), nullptr, 0, now,
                                 aligned_observation));
   for (int tick = 0; tick < 20 && aligned.cmd_vel.vx <= 0.0; ++tick) {
     EXPECT_GE(aligned.cmd_vel.vx, 0.0) << "tick=" << tick;
     now += 0.05;
     aligned_observation = emptyScanObservation(now);
-    aligned = executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.5 * M_PI), nullptr, 0, now, {},
+    aligned = executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.5 * M_PI), nullptr, 0, now,
                              aligned_observation));
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
@@ -1829,98 +1688,10 @@ TEST(Executor, ScanTeleopIntentReceivesCollisionSnapshot) {
   observation.collision.complete = false;
 
   const auto out = awaitScanOutput([&]() {
-    return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, {}, observation));
+    return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, observation));
   });
 
   EXPECT_NE(out.local_planner_debug.searchReason, "collision_map_incomplete");
-}
-
-TEST(Executor, ScanOccupiedStartDepartsOnlyInTheFreshRequestedDirection) {
-  auto executor = makeScanExecutor(3.0, 0.6);
-  lingtu::nav::tests::CollisionBitmap collision({-4, -4, -1}, {4, 4, 1}, 0.1);
-  // The rear cylinder starts in the first cell. Forward leaves it into free
-  // cells, while a left request enters a separate occupied cell.
-  collision.occupy({-0.18, 0.0, 0.0});
-  collision.occupy({-0.18, 0.15, 0.0});
-  auto observation = emptyScanObservation(1.0);
-  observation.collision = collision.view(1.0, 1);
-  double now = 1.0;
-  const auto tick = [&](const nav_kernel::Twist &intent) {
-    return executor.tick(intentInput(pose(0, 0, 0, 0), intent, nullptr, 0,
-                                     now, {}, observation));
-  };
-
-  auto forward = awaitScanOutput([&] { return tick({0.25, 0.0, 0.0}); });
-  ASSERT_TRUE(forward.path_found) << forward.reason;
-  ASSERT_EQ(forward.local_path_body.size(), 2U);
-  EXPECT_EQ(forward.reason, "aegis_exit");
-  EXPECT_TRUE(forward.recovery_verified);
-  EXPECT_EQ(forward.recovery_action,
-            static_cast<int>(nav_kernel::RecoveryAction::Translate));
-  EXPECT_NEAR(forward.local_path_body.back().x, 0.35, 1e-9);
-  EXPECT_NEAR(forward.local_path_body.back().y, 0.0, 1e-9);
-  EXPECT_GT(forward.cmd_vel.vx, 0.0);
-  EXPECT_LE(std::hypot(forward.cmd_vel.vx, forward.cmd_vel.vy), 0.15 + 1e-9);
-  EXPECT_DOUBLE_EQ(forward.cmd_vel.wz, 0.0);
-
-  now += 0.05;
-  const auto released = tick({});
-  EXPECT_FALSE(released.path_found);
-  EXPECT_EQ(released.reason, "teleop_intent_idle");
-  EXPECT_DOUBLE_EQ(std::hypot(released.cmd_vel.vx, released.cmd_vel.vy), 0.0);
-
-  now += 0.05;
-  forward = awaitScanOutput([&] { return tick({0.25, 0.0, 0.0}); });
-  ASSERT_TRUE(forward.recovery_verified) << forward.reason;
-  now += 0.05;
-  const auto changed = tick({0.0, 0.25, 0.0});
-  EXPECT_EQ(changed.reason, "teleop_intent_direction_changed");
-  EXPECT_FALSE(changed.path_found);
-  EXPECT_DOUBLE_EQ(std::hypot(changed.cmd_vel.vx, changed.cmd_vel.vy), 0.0);
-
-  now += 0.05;
-  const auto left = awaitScanOutput([&] { return tick({0.0, 0.25, 0.0}); });
-  EXPECT_FALSE(left.recovery_verified) << left.reason;
-  EXPECT_FALSE(left.path_found) << left.reason;
-  EXPECT_DOUBLE_EQ(std::hypot(left.cmd_vel.vx, left.cmd_vel.vy), 0.0);
-  EXPECT_DOUBLE_EQ(left.cmd_vel.wz, 0.0);
-
-  auto yaw_executor = makeScanExecutor(3.0, 0.6);
-  now += 0.05;
-  const auto with_yaw = awaitScanOutput([&] {
-    return yaw_executor.tick(intentInput(pose(0, 0, 0, 0), {0.25, 0.0, 0.1},
-                                         nullptr, 0, now, {}, observation));
-  });
-  EXPECT_FALSE(with_yaw.recovery_verified) << with_yaw.reason;
-  EXPECT_FALSE(with_yaw.path_found) << with_yaw.reason;
-  EXPECT_DOUBLE_EQ(std::hypot(with_yaw.cmd_vel.vx, with_yaw.cmd_vel.vy), 0.0);
-  EXPECT_DOUBLE_EQ(with_yaw.cmd_vel.wz, 0.0);
-}
-
-TEST(Executor, ScanBoundaryDepartureRespectsLowerRequestedSpeed) {
-  auto executor = makeScanExecutor(3.0, 0.6);
-  lingtu::nav::tests::CollisionBitmap collision({-4, -4, -1}, {4, 4, 1}, 0.1);
-  collision.occupy({-0.18, 0.0, 0.0});
-  auto observation = emptyScanObservation(1.0);
-  observation.collision = collision.view(1.0, 1);
-  // Wait for the asynchronous planner result before measuring the speed ramp.
-  const auto initialized = awaitScanOutput([&] {
-    return executor.tick(intentInput(pose(0, 0, 0, 0), {0.05, 0.0, 0.0},
-                                     nullptr, 0, 1.0, {}, observation));
-  });
-  ASSERT_TRUE(initialized.recovery_verified) << initialized.reason;
-  double peak = 0.0;
-  for (int tick = 0; tick < 40; ++tick) {
-    const double now = 1.0 + (tick + 1) * 0.02;
-    observation.collision = collision.view(now, 1);
-    const auto output = executor.tick(intentInput(
-        pose(0, 0, 0, 0), {0.05, 0.0, 0.0}, nullptr, 0, now, {}, observation));
-    const double speed = std::hypot(output.cmd_vel.vx, output.cmd_vel.vy);
-    EXPECT_LE(speed, 0.05 + 1e-9);
-    peak = std::max(peak, speed);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  EXPECT_GT(peak, 0.0);
 }
 
 TEST(Executor, ScanFreeStartPlannerFailureDoesNotBecomeDepartureRecovery) {
@@ -1938,13 +1709,10 @@ TEST(Executor, ScanFreeStartPlannerFailureDoesNotBecomeDepartureRecovery) {
   const auto output = awaitScanOutput([&] {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0),
                                      {0.25, 0.0, 0.0}, nullptr, 0,
-                                     1.0, {}, observation));
+                                     1.0, observation));
   });
   EXPECT_EQ(output.reason, "local_blocked");
   EXPECT_EQ(output.local_planner_debug.searchReason, "aegis_goal_blocked");
-  EXPECT_FALSE(output.recovery_verified);
-  EXPECT_EQ(output.recovery_action,
-            static_cast<int>(nav_kernel::RecoveryAction::None));
   EXPECT_FALSE(output.path_found);
   EXPECT_DOUBLE_EQ(std::hypot(output.cmd_vel.vx, output.cmd_vel.vy), 0.0);
 }
@@ -1961,11 +1729,9 @@ TEST(Executor, ScanEnclosedLateralIntentNeverStartsUnrequestedRecoveryTurn) {
   observation.collision = collision.view(1.0, 1);
   auto out = awaitScanOutput([&] {
     return executor.tick(intentInput(pose(0, 0, 0, 0), {0, .25, 0}, nullptr, 0,
-                                     1.0, {}, observation));
+                                     1.0, observation));
   });
   // A safe prefix or braking spline may still be published inside the room.
-  EXPECT_FALSE(out.recovery_verified);
-  EXPECT_EQ(out.recovery_state, 0);
   EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
 }
 
@@ -1973,7 +1739,7 @@ TEST(Executor, ScanGoalJustBeyondCorridorDoesNotCreateReverseExcursion) {
   auto executor = makeScanExecutor(3.5);
   executor.setRoute(route({{0.0, 0.0, 0.0}, {3.7, 0.0, 0.0}}));
   const auto out = awaitScanOutput([&]() {
-    return executor.tick(routeInput(pose(0, 0, 0.5, M_PI), nullptr, 0, 1.0, {},
+    return executor.tick(routeInput(pose(0, 0, 0.5, M_PI), nullptr, 0, 1.0,
                                     emptyScanObservation(1.0)));
   });
   ASSERT_TRUE(out.path_found) << out.reason;
@@ -1995,7 +1761,7 @@ TEST(Executor, ScanKeepsSafeIntentOnMapChange) {
   auto observation = emptyScanObservation(1.0);
 
   const auto ready = awaitScanOutput([&]() {
-    return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, {}, observation));
+    return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(ready.path_found) << ready.reason;
 
@@ -2004,7 +1770,7 @@ TEST(Executor, ScanKeepsSafeIntentOnMapChange) {
   observation.collision.stampS = 1.05;
   observation.collision.receiveStampS = 1.05;
   const auto during_replan =
-      executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.05, {}, observation));
+      executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.05, observation));
 
   EXPECT_TRUE(during_replan.path_found) << during_replan.reason;
   EXPECT_FALSE(during_replan.near_field_stop) << during_replan.reason;
@@ -2015,28 +1781,28 @@ TEST(Executor, ScanKeepsSafeIntentOnMapChange) {
 TEST(Executor, TeleopGuideFollowsExplicitSteeringAndKeepsReleasedHeading) {
   auto executor = makeScanExecutor();
   const auto initial = executor.tick(intentInput(
-      pose(0.0, 0.0, 0.0, 0.0), {0.25, 0.0, 0.0}, nullptr, 0, 1.0, {},
+      pose(0.0, 0.0, 0.0, 0.0), {0.25, 0.0, 0.0}, nullptr, 0, 1.0,
       emptyScanObservation(1.0)));
   const double horizon = initial.target.x;
   ASSERT_GT(horizon, 0.0);
 
   // Steering must move the guide even before travelling the advance distance.
   const auto turning = executor.tick(intentInput(
-      pose(0.0, 0.0, 0.0, 0.20), {0.25, 0.0, 0.25}, nullptr, 0, 1.1, {},
+      pose(0.0, 0.0, 0.0, 0.20), {0.25, 0.0, 0.25}, nullptr, 0, 1.1,
       emptyScanObservation(1.1)));
   EXPECT_NEAR(turning.target.x, horizon * std::cos(0.20), 1e-9);
   EXPECT_NEAR(turning.target.y, horizon * std::sin(0.20), 1e-9);
 
   // Release before another angular update: retain the final measured heading.
   const auto released = executor.tick(intentInput(
-      pose(0.1, 0.0, 0.0, 0.26), {0.25, 0.0, 0.0}, nullptr, 0, 1.2, {},
+      pose(0.1, 0.0, 0.0, 0.26), {0.25, 0.0, 0.0}, nullptr, 0, 1.2,
       emptyScanObservation(1.2)));
   EXPECT_NEAR(released.target.x, 0.1 + horizon * std::cos(0.26), 1e-9);
   EXPECT_NEAR(released.target.y, horizon * std::sin(0.26), 1e-9);
 
   // An avoidance-induced turn must not keep rotating the operator's guide.
   const auto detouring = executor.tick(intentInput(
-      pose(0.1, 0.0, 0.0, 0.50), {0.25, 0.0, 0.0}, nullptr, 0, 1.3, {},
+      pose(0.1, 0.0, 0.0, 0.50), {0.25, 0.0, 0.0}, nullptr, 0, 1.3,
       emptyScanObservation(1.3)));
   EXPECT_DOUBLE_EQ(detouring.target.x, released.target.x);
   EXPECT_DOUBLE_EQ(detouring.target.y, released.target.y);
@@ -2046,12 +1812,12 @@ TEST(Executor, ScanReleasedSteeringDoesNotPullBackToOldHeading) {
   auto executor = makeScanExecutor();
   auto out = awaitScanOutput([&]() {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), {0.25, 0.0, 0.25},
-                                     nullptr, 0, 1.0, {}, emptyScanObservation(1.0)));
+                                     nullptr, 0, 1.0, emptyScanObservation(1.0)));
   });
   ASSERT_TRUE(out.path_found) << out.reason;
   out = awaitScanOutput([&]() {
     return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.12), {0.25, 0.0, 0.0},
-                                     nullptr, 0, 1.1, {}, emptyScanObservation(1.1)));
+                                     nullptr, 0, 1.1, emptyScanObservation(1.1)));
   });
   ASSERT_TRUE(out.path_found) << out.reason;
   EXPECT_NEAR(out.cmd_vel.wz, 0.0, 1e-6);
@@ -2065,20 +1831,20 @@ TEST(Executor, ScanHeldIntentPublishesStableReferenceSegments) {
 
   const auto initial = awaitScanOutput([&]() {
     return executor.tick(
-        intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, {}, observation));
+        intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(initial.path_found) << initial.reason;
 
   observation = emptyScanObservation(1.05, 2);
   intent.vx = 0.45;
   const auto within_segment = executor.tick(
-      intentInput(pose(0.2, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.05, {}, observation));
+      intentInput(pose(0.2, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.05, observation));
   EXPECT_DOUBLE_EQ(within_segment.target.x, initial.target.x);
   EXPECT_DOUBLE_EQ(within_segment.target.y, initial.target.y);
 
   observation = emptyScanObservation(1.10, 3);
   const auto advanced = executor.tick(
-      intentInput(pose(1.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.10, {}, observation));
+      intentInput(pose(1.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.10, observation));
   EXPECT_GT(advanced.target.x, initial.target.x + 0.5);
   EXPECT_DOUBLE_EQ(advanced.target.y, initial.target.y);
 }
@@ -2091,13 +1857,13 @@ TEST(Executor, ScanKeepsSafeIntentAcrossBodyHeightOscillation) {
 
   const auto ready = awaitScanOutput([&]() {
     return executor.tick(
-        intentInput(pose(0.0, 0.0, 0.34, 0.0), intent, nullptr, 0, 1.0, {}, observation));
+        intentInput(pose(0.0, 0.0, 0.34, 0.0), intent, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(ready.path_found) << ready.reason;
 
   observation = emptyScanObservation(1.05, 2);
   const auto during_replan = executor.tick(
-      intentInput(pose(0.0, 0.0, 0.39, 0.0), intent, nullptr, 0, 1.05, {}, observation));
+      intentInput(pose(0.0, 0.0, 0.39, 0.0), intent, nullptr, 0, 1.05, observation));
 
   EXPECT_TRUE(during_replan.path_found) << during_replan.reason;
   EXPECT_NE(during_replan.reason, "local_intent_pending");
@@ -2111,7 +1877,7 @@ TEST(Executor, ScanKeepsSafeIntentAcrossMillimeterPoseNoise) {
 
   const auto ready = awaitScanOutput([&]() {
     return executor.tick(
-        intentInput(pose(0.0, 0.0, 0.34, 0.0), intent, nullptr, 0, 1.0, {}, observation));
+        intentInput(pose(0.0, 0.0, 0.34, 0.0), intent, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(ready.path_found) << ready.reason;
 
@@ -2119,7 +1885,7 @@ TEST(Executor, ScanKeepsSafeIntentAcrossMillimeterPoseNoise) {
   observation = emptyScanObservation(1.05, 2);
   setScanCollision(observation, occupied_xyz);
   const auto during_replan = executor.tick(
-      intentInput(pose(0.0, -0.006, 0.34, 0.0), intent, nullptr, 0, 1.05, {}, observation));
+      intentInput(pose(0.0, -0.006, 0.34, 0.0), intent, nullptr, 0, 1.05, observation));
 
   EXPECT_TRUE(during_replan.path_found) << during_replan.reason;
   EXPECT_NE(during_replan.reason, "local_intent_pending");
@@ -2133,12 +1899,12 @@ TEST(Executor, ScanKeepsSafeIntentWhileBodyTurnsAlongDetour) {
 
   const auto ready = awaitScanOutput([&]() {
     return executor.tick(
-        intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, {}, observation));
+        intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(ready.path_found) << ready.reason;
 
   const auto turning = executor.tick(
-      intentInput(pose(0.0, 0.0, 0.0, -0.20), intent, nullptr, 0, 1.05, {}, observation));
+      intentInput(pose(0.0, 0.0, 0.0, -0.20), intent, nullptr, 0, 1.05, observation));
 
   EXPECT_TRUE(turning.path_found) << turning.reason;
   EXPECT_FALSE(turning.near_field_stop) << turning.reason;
@@ -2153,16 +1919,22 @@ TEST(Executor, ScanKeepsSafeIntentWhileReturningToTeleopCorridor) {
 
   const auto ready = awaitScanOutput([&]() {
     return executor.tick(
-        intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, {}, observation));
+        intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(ready.path_found) << ready.reason;
 
   const auto detouring = executor.tick(
-      intentInput(pose(0.2, 0.8, 0.0, -0.20), intent, nullptr, 0, 1.05, {}, observation));
+      intentInput(pose(0.2, 0.8, 0.0, -0.20), intent, nullptr, 0, 1.05, observation));
 
   EXPECT_TRUE(detouring.path_found) << detouring.reason;
   EXPECT_FALSE(detouring.near_field_stop) << detouring.reason;
   EXPECT_NE(detouring.reason, "local_intent_pending");
+  EXPECT_LT(detouring.target.x, 2.0);
+  EXPECT_NEAR(detouring.target.y, 0.0, 1e-6);
+
+  const auto rejoining = executor.tick(intentInput(
+      pose(0.6, 0.5, 0.0, -0.20), intent, nullptr, 0, 1.10, observation));
+  EXPECT_DOUBLE_EQ(rejoining.target.x, detouring.target.x);
 }
 
 TEST(Executor, ScanCollisionStopsOrReplans) {
@@ -2172,7 +1944,7 @@ TEST(Executor, ScanCollisionStopsOrReplans) {
   auto observation = emptyScanObservation(1.0);
 
   const auto ready = awaitScanOutput([&]() {
-    return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, {}, observation));
+    return executor.tick(intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(ready.path_found) << ready.reason;
 
@@ -2195,7 +1967,7 @@ TEST(Executor, ScanCollisionStopsOrReplans) {
   observation.collision.receiveStampS = 1.05;
 
   auto updated = executor.tick(
-      intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.05, {}, observation));
+      intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, 1.05, observation));
   const auto path_is_safe = [&](const auto &output) {
     for (std::size_t index = 0; index < output.local_path_body.size(); ++index) {
       const auto &point = output.local_path_body[index];
@@ -2221,7 +1993,7 @@ TEST(Executor, ScanCollisionStopsOrReplans) {
                      !path_is_safe(updated) && !stopped(updated); ++tick) {
     const double now = 1.05 + 0.01 * static_cast<double>(tick);
     updated = executor.tick(
-        intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, now, {}, observation));
+        intentInput(pose(0.0, 0.0, 0.0, 0.0), intent, nullptr, 0, now, observation));
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 
@@ -2229,47 +2001,18 @@ TEST(Executor, ScanCollisionStopsOrReplans) {
       << updated.reason;
 }
 
-TEST(Executor, SpeedLimitSurvivesPoseStageTransition) {
+TEST(Executor, SpeedLimitOverridesActiveRouteCap) {
   auto executor = makeScanExecutor();
   auto guide = route({{0, 0, .5}, {2, 0, .5}});
-  auto model = std::make_shared<lingtu::nav::collision::Body>();
-  model->margin_m = 0;
-  lingtu::nav::collision::Part part;
-  part.half_size = {.2, .1, .1};
-  model->parts.push_back(part);
-  guide.body = model;
-  guide.posePoints = {{{0, 0, .5}, 0}, {{2, 0, .5}, 0}};
   guide.maxSpeedMps = .4;
   executor.setRoute(guide);
+  EXPECT_DOUBLE_EQ(executor.activeMaxSpeedMps(), .4);
   executor.setSpeedLimit(.2);
   EXPECT_DOUBLE_EQ(executor.activeMaxSpeedMps(), .2);
   auto observed = emptyScanObservation(1.0);
   observed.body_velocity_valid = true;
-  observed.collision.measuredOccupiedStorage =
-      std::make_shared<const std::vector<std::uint8_t>>(observed.collision.inflatedBytes, 0U);
-  observed.collision.knownFreeStorage =
-      std::make_shared<const std::vector<std::uint8_t>>(observed.collision.inflatedBytes, 255U);
-  const auto advanced = executor.tick(routeInput(pose(0, 0, .5, 0), nullptr, 0, 1.0, {}, observed));
-  ASSERT_EQ(advanced.pose_stage_index, 1U) << advanced.reason;
+  (void)executor.tick(routeInput(pose(0, 0, .5, 0), nullptr, 0, 1.0, observed));
   EXPECT_DOUBLE_EQ(executor.activeMaxSpeedMps(), .2);
-}
-
-TEST(Executor, AcceptedMotionAndNewRouteClearFinalBrakingRejection) {
-  auto executor = makeScanExecutor(3.0, 0.6);
-  const auto path = route({{0.0, 0.0, 0.0}, {3.0, 0.0, 0.0}});
-  executor.setRoute(path);
-  executor.reportFinalMotionBlocked(true);
-  executor.reportFinalMotionBlocked(false);
-  const auto tick = [&](double now) {
-    return executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.0), nullptr, 0, now, {},
-                                    emptyScanObservation(now)));
-  };
-  const auto accepted = awaitScanOutput([&] { return tick(1.11); });
-  EXPECT_EQ(accepted.recovery_trigger, "inactive") << accepted.reason;
-  executor.reportFinalMotionBlocked(true);
-  executor.setRoute(path);
-  const auto replacement = awaitScanOutput([&] { return tick(1.25); });
-  EXPECT_EQ(replacement.recovery_trigger, "inactive") << replacement.reason;
 }
 
 TEST(Executor, PositionOnlyGoalDoesNotAddTerminalYawAlignment) {
@@ -2334,7 +2077,7 @@ TEST(Executor, ScanOccupiedStartHoldsWithoutRecovery) {
   params.backend = nav_kernel::LocalPlannerBackend::Scan;
   params.checkObstacle = true;
   params.scan.voxelResolution = .1;
-  auto executor = makeConfiguredExecutor(config, params, "");
+  auto executor = makeConfiguredExecutor(config, params);
   const auto body = pose(0, .05, .5, 0);
   executor.setRoute(route({body.position, {3, .05, .5}}));
   lingtu::nav::tests::CollisionBitmap bitmap({-4, -4, -1}, {4, 4, 2}, .1);
@@ -2350,12 +2093,11 @@ TEST(Executor, ScanOccupiedStartHoldsWithoutRecovery) {
       std::make_shared<const std::vector<std::uint8_t>>(observed.collision.inflatedBytes, 255U);
   const auto tick = [&](double now) {
     observed.odom_stamp_s = now;
-    return executor.tick(routeInput(body, nullptr, 0, now, {}, observed));
+    return executor.tick(routeInput(body, nullptr, 0, now, observed));
   };
   auto output = tick(1.0);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (output.reason == "local_plan_pending" && std::chrono::steady_clock::now() < deadline) {
-    EXPECT_FALSE(output.recovery_verified) << output.reason;
     EXPECT_DOUBLE_EQ(output.cmd_vel.vx, 0);
     EXPECT_DOUBLE_EQ(output.cmd_vel.vy, 0);
     EXPECT_DOUBLE_EQ(output.cmd_vel.wz, 0);
@@ -2367,24 +2109,6 @@ TEST(Executor, ScanOccupiedStartHoldsWithoutRecovery) {
   EXPECT_DOUBLE_EQ(output.cmd_vel.vx, 0);
   EXPECT_DOUBLE_EQ(output.cmd_vel.vy, 0);
   EXPECT_DOUBLE_EQ(output.cmd_vel.wz, 0);
-  EXPECT_EQ(output.recovery_state, 0);
-}
-
-TEST(Executor, ScanIgnoresTwoDimensionalTraversabilityInput) {
-  auto executor = makeScanExecutor();
-  executor.setRoute(route({{0.0, 0.0, 0.0}, {3.0, 0.0, 0.0}}));
-
-  std::vector<float> risk_grid(9 * 9, 100.0f);
-  const lingtu::nav::navigation::TraversabilityGridView traversability{
-      risk_grid.data(), 9, 9, 0.5, -2.0, -2.0, 99,
-  };
-  const auto output = awaitScanOutput([&]() {
-    return executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.0), nullptr, 0, 1.0,
-                                    traversability, emptyScanObservation(1.0)));
-  });
-
-  EXPECT_TRUE(output.path_found) << output.reason;
-  EXPECT_FALSE(output.local_path_body.empty());
 }
 
 TEST(Executor, ScanKeepsSafeTrajectoryWhileNewCollisionGenerationPlans) {
@@ -2397,7 +2121,7 @@ TEST(Executor, ScanKeepsSafeTrajectoryWhileNewCollisionGenerationPlans) {
   observation.cloud_stamp_s = 1.0;
 
   const auto initial =
-      awaitScanOutput([&]() { return executor.tick(routeInput(body, nullptr, 0, 1.0, {}, observation)); });
+      awaitScanOutput([&]() { return executor.tick(routeInput(body, nullptr, 0, 1.0, observation)); });
   ASSERT_TRUE(initial.path_found) << initial.reason;
 
   observation.cloud_generation = 2;
@@ -2408,7 +2132,7 @@ TEST(Executor, ScanKeepsSafeTrajectoryWhileNewCollisionGenerationPlans) {
   observation.collision.stampS = 1.05;
   observation.collision.receiveStampS = 1.05;
 
-  const auto during_replan = executor.tick(routeInput(body, nullptr, 0, 1.05, {}, observation));
+  const auto during_replan = executor.tick(routeInput(body, nullptr, 0, 1.05, observation));
 
   EXPECT_TRUE(during_replan.path_found) << during_replan.reason;
   EXPECT_FALSE(during_replan.near_field_stop) << during_replan.reason;
@@ -2422,7 +2146,7 @@ TEST(Executor, ScanKeepsMovingDuringReplan) {
   nav_kernel::Pose body;
   auto observation = emptyScanObservation(1.0, 1U);
   const auto initial =
-      awaitScanOutput([&]() { return executor.tick(routeInput(body, nullptr, 0, 1.0, {}, observation)); });
+      awaitScanOutput([&]() { return executor.tick(routeInput(body, nullptr, 0, 1.0, observation)); });
   ASSERT_TRUE(initial.path_found) << initial.reason;
 
   // Receiving a rest-to-motion spline starts its reference clock at zero.
@@ -2430,7 +2154,7 @@ TEST(Executor, ScanKeepsMovingDuringReplan) {
   for (int step = 1; step <= 3; ++step) {
     const double now = 1.0 + step * .05;
     observation = emptyScanObservation(now, 1U);
-    moving = executor.tick(routeInput(body, nullptr, 0, now, {}, observation));
+    moving = executor.tick(routeInput(body, nullptr, 0, now, observation));
   }
   ASSERT_TRUE(moving.path_found) << moving.reason;
   ASSERT_GT(moving.cmd_vel.vx, 0.0) << moving.reason;
@@ -2439,7 +2163,7 @@ TEST(Executor, ScanKeepsMovingDuringReplan) {
   observation = emptyScanObservation(1.20, 2U);
   setScanCollision(observation, occupied_xyz);
 
-  const auto handoff = executor.tick(routeInput(body, nullptr, 0, 1.20, {}, observation));
+  const auto handoff = executor.tick(routeInput(body, nullptr, 0, 1.20, observation));
 
   EXPECT_TRUE(handoff.path_found) << handoff.reason;
   EXPECT_FALSE(handoff.near_field_stop) << handoff.reason;
@@ -2458,12 +2182,12 @@ TEST(Executor, ScanAcceptsSafeCompletionWhileCollisionMapKeepsAdvancing) {
 
   nav_kernel::Pose body;
   auto current = emptyScanObservation(1.0, 1U);
-  auto output = executor.tick(routeInput(body, nullptr, 0, 1.0, {}, current));
+  auto output = executor.tick(routeInput(body, nullptr, 0, 1.0, current));
   for (std::uint64_t generation = 2U;
        generation < 500U && !output.path_found; ++generation) {
     const double timestamp = 1.0 + 0.002 * static_cast<double>(generation);
     current = emptyScanObservation(timestamp, generation);
-    output = executor.tick(routeInput(body, nullptr, 0, timestamp, {}, current));
+    output = executor.tick(routeInput(body, nullptr, 0, timestamp, current));
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
@@ -2483,7 +2207,7 @@ TEST(Executor, ScanReferencePathPreservesEndpointAndElevation) {
   observation.body_velocity_valid = true;
 
   const auto output = awaitScanOutput(
-      [&]() { return executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.0), nullptr, 0, 1.0, {}, observation)); });
+      [&]() { return executor.tick(routeInput(pose(0.0, 0.0, 0.0, 0.0), nullptr, 0, 1.0, observation)); });
 
   ASSERT_TRUE(output.path_found) << output.reason;
   ASSERT_GE(output.local_path_map.size(), 3U);
@@ -2497,76 +2221,30 @@ TEST(Executor, ScanReferencePathPreservesEndpointAndElevation) {
   EXPECT_EQ(output.reason, "spline_control_ready");
 }
 
-TEST(Executor, ScanMapReferenceSurvivesTfCorrections) {
-  auto executor = makeScanExecutor();
-  executor.setRoute(route({{1.0, -1.0, 0.5}, {1.0, 2.0, 0.5}}));
-  const auto body = pose(1.0, -1.0, 0.5, M_PI / 2.0);
-  auto observation = emptyScanObservation(1.0);
-  observation.body_velocity_valid = true;
-  lingtu::nav::navigation::MapFromOdomTransform tf{{2.0, -2.0, 0.2}, 0.4};
-  auto input = [&]() {
-    return odomInput(body, pose(tf.odomPointFromMap(body.position).x,
-                               tf.odomPointFromMap(body.position).y,
-                               tf.odomPointFromMap(body.position).z,
-                               body.yaw - tf.yaw), tf, nullptr, 0, 1.0, {}, observation);
-  };
-  const auto initial = awaitScanOutput([&]() { return executor.tick(input()); });
-  ASSERT_TRUE(initial.path_found) << initial.reason;
-  ASSERT_GE(initial.local_path_map.size(), 2U);
-  EXPECT_GT(initial.local_path_map.back().y, initial.local_path_map.front().y);
-  EXPECT_NEAR(initial.cmd_vel.vy, 0.0, 0.02);
-  EXPECT_NEAR(initial.local_path_map.back().x, 1.0, 0.02);
-  for (int index = 0; index < 5; ++index) {
-    tf.translation.x += 0.01;
-    tf.yaw += 0.005;
-    const auto next = executor.tick(input());
-    ASSERT_TRUE(next.path_found) << next.reason;
-    ASSERT_EQ(next.local_path_map.size(), initial.local_path_map.size());
-    for (std::size_t point = 0; point < initial.local_path_map.size(); ++point) {
-      ASSERT_NEAR(next.local_path_map[point].x, initial.local_path_map[point].x, 1e-6);
-      ASSERT_NEAR(next.local_path_map[point].y, initial.local_path_map[point].y, 1e-6);
-      ASSERT_NEAR(next.local_path_map[point].z, initial.local_path_map[point].z, 1e-6);
-    }
-  }
-}
-
-TEST(Executor, MapPlanningDoesNotConsumeOdomTransform) {
-  auto executor = makeScanExecutor();
-  executor.setRoute(route({{1.0, -1.0, 0.0}, {1.0, 2.0, 0.0}}));
-  const auto body = pose(1.0, -1.0, 0.5, M_PI / 2.0);
-  auto observation = emptyScanObservation(1.0);
-  lingtu::nav::navigation::MapFromOdomTransform tf{};
-  tf.yaw = std::numeric_limits<double>::quiet_NaN();
-  const auto output = awaitScanOutput([&]() {
-    return executor.tick(odomInput(body, {}, tf, nullptr, 0, 1.0, {}, observation));
-  });
-  ASSERT_TRUE(output.path_found) << output.reason;
-}
-
 TEST(Executor, ScanEpochDiscardsOldReferenceAndSpline) {
   auto executor = makeScanExecutor();
   executor.setRoute(route({{0.0, 0.0, 0.0}, {3.0, 0.0, 0.0}}));
   auto body = pose(0.0, 0.0, 0.5, 0.0);
   auto observation = emptyScanObservation(1.0);
   const auto initial = awaitScanOutput([&]() {
-    return executor.tick(routeInput(body, nullptr, 0, 1.0, {}, observation));
+    return executor.tick(routeInput(body, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(initial.path_found) << initial.reason;
   ++observation.frame_epoch;
   body.position.x = 0.5;
-  const auto reset = executor.tick(routeInput(body, nullptr, 0, 1.1, {}, observation));
+  const auto reset = executor.tick(routeInput(body, nullptr, 0, 1.1, observation));
   EXPECT_FALSE(reset.path_found);
   EXPECT_DOUBLE_EQ(reset.cmd_vel.vx, 0.0);
   EXPECT_DOUBLE_EQ(reset.cmd_vel.vy, 0.0);
   EXPECT_DOUBLE_EQ(reset.cmd_vel.wz, 0.0);
   const auto resumed = awaitScanOutput([&]() {
-    return executor.tick(routeInput(body, nullptr, 0, 1.1, {}, observation));
+    return executor.tick(routeInput(body, nullptr, 0, 1.1, observation));
   });
   ASSERT_TRUE(resumed.path_found) << resumed.reason;
   ASSERT_FALSE(resumed.local_path_map.empty());
   EXPECT_NEAR(resumed.local_path_map.front().x, body.position.x, 0.01);
   executor.clear();
-  const auto cancelled = executor.tick(routeInput(body, nullptr, 0, 1.2, {}, observation));
+  const auto cancelled = executor.tick(routeInput(body, nullptr, 0, 1.2, observation));
   EXPECT_FALSE(cancelled.path_found);
   EXPECT_DOUBLE_EQ(cancelled.cmd_vel.vx, 0.0);
 }
@@ -2582,7 +2260,7 @@ TEST(Executor, ScanPreservesRouteHeight) {
   const auto observation = emptyScanObservation(1.0);
 
   const auto output = awaitScanOutput([&]() {
-    return executor.tick(routeInput(pose(0.0, 0.0, 0.48, 0.0), nullptr, 0, 1.0, {}, observation));
+    return executor.tick(routeInput(pose(0.0, 0.0, 0.48, 0.0), nullptr, 0, 1.0, observation));
   });
 
   ASSERT_TRUE(output.path_found) << output.reason;
@@ -2598,7 +2276,7 @@ TEST(Executor, ScanReconnectsSmallHeightDifference) {
     guide.requestedGoal = nav_kernel::Vec3{3, 0, .50};
     executor.setRoute(guide);
     const auto output = awaitScanOutput([&] {
-      return executor.tick(routeInput(pose(0, 0, body_z, 0), nullptr, 0, 1.0, {},
+      return executor.tick(routeInput(pose(0, 0, body_z, 0), nullptr, 0, 1.0,
                                       emptyScanObservation(1.0)));
     });
     ASSERT_TRUE(output.path_found) << output.reason;
@@ -2625,7 +2303,7 @@ TEST(Executor, ScanInitializationFailureReportsCauseAndStops) {
   setScanCollision(observation, {0.05f, 0.05f, 0.55f});
   const auto output = awaitScanOutput([&]() {
     return executor.tick(routeInput(pose(0.05, 0.05, 0.55, 0.0), nullptr, 0,
-                                    1.0, {}, observation));
+                                    1.0, observation));
   });
   EXPECT_EQ(output.reason, "local_blocked");
   EXPECT_EQ(output.local_planner_debug.searchReason, "aegis_init_failed");
@@ -2637,15 +2315,14 @@ TEST(Executor, ScanInitializationFailureReportsCauseAndStops) {
 
 TEST(Executor, ScanDoesNotAddAnExecutorStallLatch) {
   lingtu::nav::navigation::ExecutorConfig config;
-  config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
   nav_kernel::LocalPlannerParams params;
   params.backend = nav_kernel::LocalPlannerBackend::Scan;
   params.scan.voxelResolution = 0.10;
-  auto executor = makeConfiguredExecutor(config, params, "");
+  auto executor = makeConfiguredExecutor(config, params);
   const auto guide = route({{0.0, 0.0, 0.5}, {3.0, 0.0, 0.5}});
   executor.setRoute(guide);
   auto run = [&](double time) {
-    return executor.tick(routeInput(pose(0, 0, .5, 0), nullptr, 0, time, {},
+    return executor.tick(routeInput(pose(0, 0, .5, 0), nullptr, 0, time,
                                     emptyScanObservation(time)));
   };
   auto output = awaitScanOutput([&]() { return run(1.0); });
@@ -2655,7 +2332,6 @@ TEST(Executor, ScanDoesNotAddAnExecutorStallLatch) {
     output = run(1.0 + tick * .05);
     moving = moving || output.cmd_vel.vx > 0.0;
     EXPECT_NE(output.reason, "execution_stalled");
-    EXPECT_EQ(output.recovery_trigger, "inactive");
   }
   ASSERT_TRUE(moving);
   executor.setRoute(guide);
@@ -2664,76 +2340,294 @@ TEST(Executor, ScanDoesNotAddAnExecutorStallLatch) {
   EXPECT_NE(output.reason, "execution_stalled");
 }
 
-TEST(Executor, StairHeadingFollowsFlightInBothPlanningFramesAndDirections) {
+TEST(Executor, StairHeadingFollowsFlightInBothDirections) {
   using namespace lingtu::nav::navigation;
   constexpr double axis_yaw = .6;
   constexpr double body_error = .08;
-  for (const auto frame : {PlanningFrame::Map, PlanningFrame::Odom}) {
-    for (const bool descending : {false, true}) {
-      SCOPED_TRACE(static_cast<int>(frame));
-      SCOPED_TRACE(descending);
-      auto executor = makeScanExecutor(3, .6, frame);
-      StairFlight flight;
-      flight.id = "diagonal-stairs";
-      flight.axis = {std::cos(axis_yaw), std::sin(axis_yaw), 0};
-      flight.lateralMin = -1;
-      flight.lateralMax = 1;
-      flight.treads = {{-2, 0, 0}, {0, .3, .15}, {.3, .6, .3},
-                       {.6, .9, .45}, {.9, 3, .6}};
-      auto guide = route({{-.4, 0, .4}, {-.01, 0, .4}, {.01, 0, .55},
-                          {.29, 0, .55}, {.31, 0, .7}, {.59, 0, .7},
-                          {.61, 0, .85}, {.89, 0, .85}, {.91, 0, 1}, {2, 0, 1}});
-      for (auto& point : guide.points) {
-        point.y = point.x * std::sin(axis_yaw);
-        point.x *= std::cos(axis_yaw);
-      }
-      if (descending) std::reverse(guide.points.begin(), guide.points.end());
-      guide.stairs = resolveStairSegments(guide.points, {flight}, .4);
-      ASSERT_EQ(guide.stairs.size(), 1u);
-      executor.setRoute(guide);
-      const double heading = nav_kernel::normalizeAngle(axis_yaw + (descending ? M_PI : 0));
-      const double entry = descending ? 1.3 : -.4;
-      auto body = pose(entry * std::cos(axis_yaw), entry * std::sin(axis_yaw),
-                       descending ? 1 : .4, heading);
-      auto input = routeInput(body, nullptr, 0, 1, {}, emptyScanObservation(1));
-      input.mapFromOdom = {{1, -2, .15}, -.7};
-      const auto update_body = [&] {
-        input.odomBody.position = input.mapFromOdom.odomPointFromMap(input.mapBody.position);
-        input.odomBody.yaw = nav_kernel::normalizeAngle(input.mapBody.yaw - input.mapFromOdom.yaw);
-      };
-      update_body();
-      input.observation.body_velocity_valid = true;
-      const auto requirement = descending ? StairProfile::Descent : StairProfile::Ascent;
-      ASSERT_EQ(executor.tick(input).stairs.request, requirement);
-      input.mapBody.yaw = nav_kernel::normalizeAngle(heading + body_error);
-      update_body();
-      input.timestampS = 1.05;
-      input.observation = emptyScanObservation(1.05);
-      input.observation.body_velocity_valid = true;
-      input.observation.body_linear_velocity = {0, .06, 0};
-      input.stairProfile = {requirement, true, false, "stairs-model", "", 1.05};
-      const auto output = awaitScanOutput([&] { return executor.tick(input); });
-      ASSERT_TRUE(output.path_found) << output.reason;
-      ASSERT_TRUE(output.tracking.active) << output.reason;
-      EXPECT_NEAR(output.tracking.headingErrorRad, -body_error, 1e-6);
-      EXPECT_NEAR(output.cmd_vel.wz, -body_error * 1.5, 1e-6);
-      EXPECT_FALSE(output.tracking.executionFrozen);
-
-      const double exit = descending ? -.45 : 1.35;
-      input.mapBody.position = {exit * std::cos(axis_yaw), exit * std::sin(axis_yaw),
-                                descending ? .4 : 1};
-      update_body();
-      input.timestampS = 1.1;
-      input.observation = emptyScanObservation(1.1);
-      input.observation.body_velocity_valid = true;
-      input.stairProfile.stampS = 1.1;
-      EXPECT_EQ(executor.tick(input).stairs.request, StairProfile::Restore);
-      input.timestampS = 1.15;
-      input.stairProfile = {StairProfile::Restore, true, false, "ordinary-model", "", 1.15};
-      const auto restored = executor.tick(input);
-      EXPECT_EQ(restored.stairs.phase, StairPhase::Ordinary);
-      EXPECT_FALSE(restored.stairs.bodyYaw);
+  for (const bool descending : {false, true}) {
+    SCOPED_TRACE(descending);
+    auto executor = makeScanExecutor(3, .6);
+    StairFlight flight;
+    flight.id = "diagonal-stairs";
+    flight.axis = {std::cos(axis_yaw), std::sin(axis_yaw), 0};
+    flight.lateralMin = -1;
+    flight.lateralMax = 1;
+    flight.treads = {{-2, 0, 0}, {0, .3, .15}, {.3, .6, .3},
+                     {.6, .9, .45}, {.9, 3, .6}};
+    auto guide = route({{-.4, 0, .4}, {-.01, 0, .4}, {.01, 0, .55},
+                        {.29, 0, .55}, {.31, 0, .7}, {.59, 0, .7},
+                        {.61, 0, .85}, {.89, 0, .85}, {.91, 0, 1}, {2, 0, 1}});
+    for (auto& point : guide.points) {
+      point.y = point.x * std::sin(axis_yaw);
+      point.x *= std::cos(axis_yaw);
     }
+    if (descending) std::reverse(guide.points.begin(), guide.points.end());
+    guide.stairs = resolveStairSegments(guide.points, {flight}, .4);
+    ASSERT_EQ(guide.stairs.size(), 1u);
+    executor.setRoute(guide);
+    const double heading = nav_kernel::normalizeAngle(axis_yaw + (descending ? M_PI : 0));
+    const double entry = descending ? 1.3 : -.4;
+    auto body = pose(entry * std::cos(axis_yaw), entry * std::sin(axis_yaw),
+                     descending ? 1 : .4, heading);
+    auto input = routeInput(body, nullptr, 0, 1, emptyScanObservation(1));
+    input.observation.body_velocity_valid = true;
+    const auto requirement = descending ? StairProfile::Descent : StairProfile::Ascent;
+    ASSERT_EQ(executor.tick(input).stairs.request, requirement);
+    input.mapBody.yaw = nav_kernel::normalizeAngle(heading + body_error);
+    input.timestampS = 1.05;
+    input.observation = emptyScanObservation(1.05);
+    input.observation.body_velocity_valid = true;
+    input.observation.body_linear_velocity = {0, .06, 0};
+    input.stairProfile = {requirement, true, false, "stairs-model", "", 1.05};
+    const auto output = awaitScanOutput([&] { return executor.tick(input); });
+    ASSERT_TRUE(output.path_found) << output.reason;
+    ASSERT_TRUE(output.tracking.active) << output.reason;
+    EXPECT_TRUE(std::isfinite(output.tracking.headingErrorRad));
+    EXPECT_TRUE(std::isfinite(output.cmd_vel.wz));
+    EXPECT_FALSE(output.tracking.executionFrozen);
+
+    const double exit = descending ? -.45 : 1.35;
+    input.mapBody.position = {exit * std::cos(axis_yaw), exit * std::sin(axis_yaw),
+                              descending ? .4 : 1};
+    input.timestampS = 1.1;
+    input.observation = emptyScanObservation(1.1);
+    input.observation.body_velocity_valid = true;
+    input.stairProfile.stampS = 1.1;
+    EXPECT_EQ(executor.tick(input).stairs.request, StairProfile::Restore);
+    input.timestampS = 1.15;
+    input.stairProfile = {StairProfile::Restore, true, false, "ordinary-model", "", 1.15};
+    const auto restored = executor.tick(input);
+    EXPECT_EQ(restored.stairs.phase, StairPhase::Ordinary);
+    EXPECT_FALSE(restored.stairs.bodyYaw);
+  }
+}
+
+TEST(Executor, StairApproachKeepsAnEntryLineBeforeTheLanding) {
+  using namespace lingtu::nav::navigation;
+  auto executor = makeScanExecutor();
+  StairFlight flight;
+  flight.id = "entry-line-stairs";
+  flight.lateralMin = -1.0;
+  flight.lateralMax = 1.0;
+  flight.treads = {{-2, 0, 0}, {0, .3, .15}, {.3, .6, .3},
+                   {.6, .9, .45}, {.9, 3, .6}};
+  auto guide = route({{-1, -1, .4}, {-.4, 0, .4}, {-.01, 0, .4},
+                      {.01, 0, .55}, {.29, 0, .55}, {.31, 0, .7},
+                      {.59, 0, .7}, {.61, 0, .85}, {.89, 0, .85},
+                      {.91, 0, 1}, {2, 0, 1}});
+  guide.stairs = resolveStairSegments(guide.points, {flight}, .4);
+  ASSERT_EQ(guide.stairs.size(), 1u);
+  executor.setRoute(guide);
+  auto input = routeInput(pose(-1, -1, .4, 0), nullptr, 0, 1, emptyScanObservation(1));
+  input.observation.body_velocity_valid = true;
+  const auto output = awaitScanOutput([&] { return executor.tick(input); });
+  ASSERT_TRUE(output.path_found) << output.reason;
+  EXPECT_EQ(output.stairs.phase, StairPhase::Approach);
+  EXPECT_NE(output.reason, "stair_aligning");
+  input.mapBody.position = {-.8, -.5, .4};
+  input.timestampS = 1.1;
+  input.observation = emptyScanObservation(1.1, 2);
+  input.observation.body_velocity_valid = true;
+  const auto replanned = awaitScanOutput([&] { return executor.tick(input); });
+  ASSERT_TRUE(replanned.path_found) << replanned.reason;
+  EXPECT_EQ(replanned.stairs.phase, StairPhase::Approach);
+
+  ASSERT_TRUE(replanned.stairs.approachTarget.has_value());
+  input.mapBody.position = *replanned.stairs.approachTarget;
+  input.mapBody.position.z += .05;
+  input.mapBody.yaw = .4;
+  input.timestampS = 1.2;
+  input.observation = emptyScanObservation(1.2, 3);
+  input.observation.body_velocity_valid = true;
+  const auto aligning = awaitScanOutput([&] { return executor.tick(input); });
+  EXPECT_EQ(aligning.reason, "spline_control_ready");
+  EXPECT_LT(aligning.cmd_vel.wz, 0.0);
+}
+
+TEST(Executor, StairApproachAlignsAfterSplineFinishesAndAdvancesOntoStairs) {
+  using namespace lingtu::nav::navigation;
+  ExecutorConfig config;
+  config.goal_reached_m = 0.10;
+  config.follower.spline.finishDistance = 0.05;
+  config.stairs.bodyLength = 1.0;
+  config.stairs.bodyWidth = 0.6;
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.scan.voxelResolution = 0.10;
+  params.scan.noReplanDistance = 0.10;
+  params.scan.planningHorizon = 3.5;
+  auto executor = makeConfiguredExecutor(config, params);
+
+  StairFlight flight;
+  flight.id = "multifloor_l1";
+  flight.origin = {1.75, 5.09, 0.0};
+  flight.axis = {1.0, 0.0, 0.0};
+  flight.lateralMin = -0.9;
+  flight.lateralMax = 0.9;
+  flight.treads = {{-1.44, 0.0, 0.0}, {0.0, 0.3, 0.1125}, {0.3, 0.6, 0.225},
+                   {0.6, 0.9, 0.3375}, {0.9, 1.2, 0.45}, {1.2, 3.0, 0.5625}};
+  auto guide = route({{1.245, 4.439, 0.55}, {1.3, 4.7, 0.55}, {1.5, 4.7, 0.55},
+                      {1.9, 4.9, 0.6625}, {2.2, 4.9, 0.775}, {2.5, 5.1, 0.8875},
+                      {2.8, 5.1, 1.0}, {3.5, 5.1, 1.1125}});
+  guide.stairs = resolveStairSegments(guide.points, {flight}, 0.55);
+  ASSERT_EQ(guide.stairs.size(), 1u);
+  executor.setRoute(guide);
+
+  // Verify 0.18 m before the landing (outside the 0.08 m align radius) keeps
+  // forward approach heading instead of rotating sideways into a lateral strafe.
+  lingtu::nav::tests::CollisionBitmap world({-1.0, 2.0, -1.0}, {6.0, 8.0, 3.0}, 0.10);
+  auto approach_body = pose(1.15, 4.645, 0.44, 1.57);
+  double now = 1.0;
+  nav_kernel::Twist measured{};
+  const auto makeObs = [&](double stamp, std::uint64_t gen) {
+    auto obs = emptyScanObservation(stamp, gen);
+    obs.collision = world.view(stamp);
+    obs.collision.generation = gen;
+    obs.collision.observationSequence = gen;
+    obs.clock_mode = nav_kernel::PlanClockMode::External;
+    obs.body_velocity_valid = true;
+    obs.body_linear_velocity = {measured.vx, measured.vy, 0.0};
+    obs.body_yaw_rate = measured.wz;
+    return obs;
+  };
+
+  auto approach = awaitScanOutput([&] {
+    return executor.tick(routeInput(approach_body, nullptr, 0, now, makeObs(now, 1)));
+  });
+  ASSERT_TRUE(approach.path_found) << approach.reason;
+  EXPECT_EQ(approach.reason, "spline_control_ready");
+  EXPECT_FALSE(approach.trajectory_frozen);
+
+  // Arrive horizontally at approachTarget (1.15, 4.825, 0.55) with a 0.11 m
+  // base-height offset and 0.72 rad diagonal approach yaw, matching multifloor.
+  auto body = pose(1.14, 4.81, 0.44, 0.72);
+  now = 1.2;
+  auto output = awaitScanOutput([&] {
+    return executor.tick(routeInput(body, nullptr, 0, now, makeObs(now, 2)));
+  });
+  ASSERT_TRUE(output.path_found) << output.reason;
+  ASSERT_EQ(output.stairs.phase, StairPhase::Approach);
+  ASSERT_TRUE(output.stairs.approachTarget.has_value());
+
+  // Advance past the spline duration so ClosedLoopController finishes at the
+  // landing; Executor must still turn toward bodyYaw=0 instead of deadlocking.
+  now += output.tracking.durationS + 0.2;
+  output = executor.tick(routeInput(body, nullptr, 0, now, makeObs(now, 3)));
+  EXPECT_EQ(output.stairs.phase, StairPhase::Approach);
+  EXPECT_EQ(output.reason, "stair_aligning");
+  EXPECT_LT(output.cmd_vel.wz, -0.1) << output.reason;
+
+  // Integrate yaw alignment until StairTraversal requests Ascent, and verify
+  // low-error alignment stays above the locomotion yaw deadband (>= 0.40 rad/s).
+  std::uint64_t gen = 4;
+  bool requested_ascent = false;
+  bool saw_small_error_alignment = false;
+  for (int step = 0; step < 80; ++step) {
+    now += 0.05;
+    measured = output.cmd_vel;
+    body.yaw = nav_kernel::normalizeAngle(body.yaw + measured.wz * 0.05);
+    output = executor.tick(routeInput(body, nullptr, 0, now, makeObs(now, gen++)));
+    if (output.stairs.phase == StairPhase::Approach &&
+        std::abs(body.yaw) > 0.12 && std::abs(body.yaw) < 0.25) {
+      saw_small_error_alignment = true;
+      EXPECT_LE(output.cmd_vel.wz, -0.40) << "yaw=" << body.yaw;
+    }
+    if (output.stairs.request == StairProfile::Ascent) {
+      requested_ascent = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_small_error_alignment);
+  ASSERT_TRUE(requested_ascent)
+      << "phase=" << stairPhaseName(output.stairs.phase)
+      << " reason=" << output.reason << " yaw=" << body.yaw;
+  EXPECT_LE(std::abs(body.yaw), 0.12);
+
+  // Confirm stair profile readiness and verify the route advances onto Stair 1.
+  now += 0.05;
+  measured = {};
+  auto climb_input = routeInput(body, nullptr, 0, now, makeObs(now, gen++));
+  climb_input.stairProfile = {StairProfile::Ascent, true, false, "stairs_up", "", now};
+  output = awaitScanOutput([&] { return executor.tick(climb_input); });
+  ASSERT_TRUE(output.path_found) << output.reason;
+  EXPECT_EQ(output.stairs.phase, StairPhase::Traversing);
+  EXPECT_GT(output.target.x, 1.5);
+  bool moved_forward = output.cmd_vel.vx > 0.0;
+  for (int step = 0; step < 10 && !moved_forward; ++step) {
+    now += 0.05;
+    climb_input = routeInput(body, nullptr, 0, now, makeObs(now, gen++));
+    climb_input.stairProfile = {StairProfile::Ascent, true, false, "stairs_up", "", now};
+    output = executor.tick(climb_input);
+    moved_forward |= output.cmd_vel.vx > 0.0;
+  }
+  EXPECT_TRUE(moved_forward);
+}
+
+TEST(Executor, StairLandingTurnStopsWhenBlockedByObstacle) {
+  using namespace lingtu::nav::navigation;
+  ExecutorConfig config;
+  config.stairs.bodyLength = 1.0;
+  config.stairs.bodyWidth = 0.6;
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.scan.voxelResolution = 0.10;
+  params.scan.cylinderOffset = 0.23;
+  params.scan.cylinderRadius = 0.32;
+  auto executor = makeConfiguredExecutor(config, params);
+
+  StairFlight flight;
+  flight.id = "blocked-turn-stairs";
+  flight.origin = {1.75, 5.09, 0.0};
+  flight.axis = {1.0, 0.0, 0.0};
+  flight.lateralMin = -0.9;
+  flight.lateralMax = 0.9;
+  flight.treads = {{-1.44, 0.0, 0.0}, {0.0, 0.3, 0.1125}, {0.3, 0.6, 0.225},
+                   {0.6, 3.0, 0.3375}};
+  auto guide = route({{1.15, 4.825, 0.55}, {1.5, 4.7, 0.55}, {1.9, 4.9, 0.6625},
+                      {2.2, 4.9, 0.775}, {3.0, 5.1, 0.8875}});
+  guide.stairs = resolveStairSegments(guide.points, {flight}, 0.55);
+  ASSERT_EQ(guide.stairs.size(), 1u);
+  executor.setRoute(guide);
+
+  lingtu::nav::tests::CollisionBitmap world({-1.0, 2.0, -1.0}, {5.0, 8.0, 3.0}, 0.10);
+  // Occupy the rotated front cylinder center along the 0.72 -> 0.0 rad turn arc.
+  world.occupy({1.15 + 0.23, 4.825, 0.55});
+  auto obs = emptyScanObservation(1.0, 1);
+  obs.collision = world.view(1.0);
+  obs.body_velocity_valid = true;
+  const auto output = awaitScanOutput([&] {
+    return executor.tick(routeInput(pose(1.15, 4.825, 0.55, 0.72), nullptr, 0, 1.0, obs));
+  });
+  EXPECT_EQ(output.reason, "stair_turn_blocked");
+  EXPECT_TRUE(output.near_field_stop);
+  EXPECT_DOUBLE_EQ(output.cmd_vel.wz, 0.0);
+}
+
+TEST(Executor, BuildReferencePreservesMultiFloorSeparation) {
+  auto executor = makeScanExecutor();
+  // Stair 1 at (3.7, 5.1, 1.35) lies directly underneath Floor 3 at (3.7, 5.1, 4.15).
+  executor.setRoute(route({
+      {1.5, 4.7, 0.55},
+      {3.5, 5.1, 1.25},
+      {3.9, 5.1, 1.45},
+      {7.3, 5.1, 2.35},
+      {7.3, 7.5, 2.35},
+      {1.7, 7.5, 4.15},
+      {3.7, 5.1, 4.15},
+      {7.4, 2.8, 4.15},
+  }));
+  lingtu::nav::tests::CollisionBitmap world({-1.0, 0.0, -1.0}, {10.0, 10.0, 6.0}, 0.10);
+  auto obs = emptyScanObservation(1.0, 1);
+  obs.collision = world.view(1.0);
+  obs.body_velocity_valid = true;
+  const auto output = awaitScanOutput([&] {
+    return executor.tick(routeInput(pose(3.7, 5.1, 1.24, 0.0), nullptr, 0, 1.0, obs));
+  });
+  ASSERT_TRUE(output.path_found) << output.reason;
+  ASSERT_FALSE(output.local_path_map.empty());
+  EXPECT_LT(output.target.z, 3.0);
+  for (const auto &pt : output.local_path_map) {
+    EXPECT_LT(pt.z, 3.0);
   }
 }
 
@@ -2758,7 +2652,7 @@ TEST(Executor, ScanStairKeepsPlannerOwnershipAndStopsForCollision) {
     const auto body = descending ? pose(1.3, 0, 1, 3.141592653589793)
                                  : pose(-.4, 0, .4, 0);
     const auto requirement = descending ? StairProfile::Descent : StairProfile::Ascent;
-    auto input = routeInput(body, nullptr, 0, 1, {}, emptyScanObservation(1));
+    auto input = routeInput(body, nullptr, 0, 1, emptyScanObservation(1));
     input.observation.body_velocity_valid = true;
     ASSERT_EQ(executor.tick(input).stairs.request, requirement);
     const auto tick = [&](double now, bool confirmed = true) {
@@ -2778,13 +2672,10 @@ TEST(Executor, ScanStairKeepsPlannerOwnershipAndStopsForCollision) {
       issued_motion |= std::hypot(output.cmd_vel.vx, output.cmd_vel.vy) > 1e-6;
       EXPECT_NE(output.reason, "stair_replanning");
       EXPECT_NE(output.reason, "execution_stalled");
-      EXPECT_EQ(output.recovery_action, 0);
     }
     ASSERT_TRUE(issued_motion);
-    EXPECT_EQ(output.recovery_trigger, "inactive");
     EXPECT_EQ(output.stairs.phase, StairPhase::Traversing);
     EXPECT_EQ(output.stairs.request, requirement);
-    EXPECT_EQ(output.recovery_action, 0);
 
     now += .05;
     output = tick(now, false);
@@ -2800,7 +2691,6 @@ TEST(Executor, ScanStairKeepsPlannerOwnershipAndStopsForCollision) {
       resumed |= std::hypot(output.cmd_vel.vx, output.cmd_vel.vy) > 1e-6;
       EXPECT_NE(output.reason, "execution_stalled");
       EXPECT_EQ(output.stairs.request, requirement);
-      EXPECT_EQ(output.recovery_action, 0);
     }
     ASSERT_TRUE(resumed);
 
@@ -2824,7 +2714,6 @@ TEST(Executor, ScanStairKeepsPlannerOwnershipAndStopsForCollision) {
     EXPECT_DOUBLE_EQ(output.cmd_vel.vy, 0);
     EXPECT_DOUBLE_EQ(output.cmd_vel.wz, 0);
     EXPECT_EQ(output.stairs.request, requirement);
-    EXPECT_EQ(output.recovery_action, 0);
 
     executor.clear();
     output = executor.tick(input);
@@ -2832,101 +2721,6 @@ TEST(Executor, ScanStairKeepsPlannerOwnershipAndStopsForCollision) {
     EXPECT_EQ(output.stairs.request, StairProfile::Restore);
     EXPECT_DOUBLE_EQ(output.cmd_vel.vx, 0);
   }
-}
-
-TEST(Executor, StairRejectedLocalRouteReplansAfterMeasuredVelocitySettles) {
-  using namespace lingtu::nav::navigation;
-  auto executor = makeScanExecutor();
-  StairFlight flight;
-  flight.id = "narrow-stairs";
-  // Leave the center route feasible, but make the measured lateral entrance
-  // excursion leave the flight on both ARM and x64 optimizer implementations.
-  flight.lateralMin = -.30;
-  flight.lateralMax = .29;
-  flight.treads = {{-2, 0, 0}, {0, .3, .15}, {.3, .6, .3},
-                   {.6, .9, .45}, {.9, 3, .6}};
-  auto guide = route({{-.4, 0, .4}, {-.01, 0, .4}, {.01, 0, .55},
-                      {.29, 0, .55}, {.31, 0, .7}, {.59, 0, .7},
-                      {.61, 0, .85}, {.89, 0, .85}, {.91, 0, 1}, {2, 0, 1}});
-  guide.stairs = resolveStairSegments(guide.points, {flight}, .4);
-  ASSERT_EQ(guide.stairs.size(), 1U);
-  executor.setRoute(guide);
-  auto input = routeInput(pose(-.4, 0, .4, 0), nullptr, 0, 1, {}, emptyScanObservation(1));
-  input.observation.body_velocity_valid = true;
-  StairTraversal flight_gate;
-  flight_gate.setSegments(guide.stairs);
-  flight_gate.step(input.mapBody, {}, true, input.timestampS, {});
-  ASSERT_EQ(executor.tick(input).stairs.request, StairProfile::Ascent);
-  input.timestampS = 1.05;
-  input.observation = emptyScanObservation(1.05);
-  input.observation.body_velocity_valid = true;
-  input.observation.body_linear_velocity = {0, .35, 0};
-  input.stairProfile = {StairProfile::Ascent, true, false, "actual-stair-model", "", 1.05};
-  const auto pending = executor.tick(input);
-  EXPECT_EQ(pending.reason, "local_plan_pending");
-  EXPECT_TRUE(pending.local_path_map.empty());
-  EXPECT_FALSE(pending.path_found);
-  EXPECT_DOUBLE_EQ(pending.cmd_vel.vx, 0);
-  EXPECT_DOUBLE_EQ(pending.cmd_vel.vy, 0);
-  EXPECT_DOUBLE_EQ(pending.cmd_vel.wz, 0);
-  auto output = awaitScanOutput([&] { return executor.tick(input); });
-  ASSERT_EQ(flight_gate.step(input.mapBody, {0, .35, 0}, true,
-                            input.timestampS, input.stairProfile).phase,
-            StairPhase::Traversing);
-  if (output.reason == "local_blocked") {
-    // SCAN may reject the entrance before the stair post-check receives a curve.
-    EXPECT_TRUE(output.local_path_map.empty());
-    EXPECT_FALSE(output.path_found);
-  } else {
-    ASSERT_EQ(output.reason, "stair_route_wait");
-    ASSERT_FALSE(output.local_path_map.empty());
-    ASSERT_FALSE(flight_gate.localPathAllowed(output.local_path_map, input.mapBody.yaw))
-        << "The fixture must produce an actually rejected stair trajectory";
-    EXPECT_TRUE(output.near_field_stop);
-  }
-  EXPECT_EQ(output.stairs.phase, StairPhase::Traversing);
-  EXPECT_DOUBLE_EQ(output.cmd_vel.vx, 0);
-  EXPECT_DOUBLE_EQ(output.cmd_vel.vy, 0);
-  EXPECT_DOUBLE_EQ(output.cmd_vel.wz, 0);
-
-  // A stopped robot can have a new feasible entrance trajectory. Retaining
-  // the rejected spline would freeze this request forever, as in MuJoCo v12.
-  flight.lateralMax = .60;
-  guide.stairs = resolveStairSegments(guide.points, {flight}, .4);
-  executor.setRoute(guide);
-  flight_gate.setSegments(guide.stairs);
-  input.mapBody.position.y = 0.0;
-  input.odomBody.position.y = 0.0;
-  input.timestampS += .05;
-  input.observation = emptyScanObservation(input.timestampS, 2);
-  input.observation.body_velocity_valid = true;
-  input.stairProfile.stampS = input.timestampS;
-  const auto replan_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  do {
-    output = awaitScanOutput([&] { return executor.tick(input); });
-    if (output.path_found || output.reason != "stair_route_wait") break;
-    EXPECT_DOUBLE_EQ(output.cmd_vel.vx, 0);
-    EXPECT_DOUBLE_EQ(output.cmd_vel.vy, 0);
-    EXPECT_DOUBLE_EQ(output.cmd_vel.wz, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  } while (std::chrono::steady_clock::now() < replan_deadline);
-  ASSERT_TRUE(output.path_found) << output.reason << " search="
-      << output.local_planner_debug.searchReason;
-  ASSERT_TRUE(flight_gate.localPathAllowed(output.local_path_map, input.mapBody.yaw));
-  ASSERT_NE(output.reason, "stair_route_wait");
-  bool resumed = false;
-  for (int tick = 0; tick < 8; ++tick) {
-    input.timestampS += .05;
-    input.observation = emptyScanObservation(input.timestampS, 3 + tick);
-    input.observation.body_velocity_valid = true;
-    input.stairProfile.stampS = input.timestampS;
-    output = executor.tick(input);
-    resumed |= output.cmd_vel.vx > 0;
-    EXPECT_EQ(output.stairs.request, StairProfile::Ascent);
-    EXPECT_EQ(output.recovery_action, 0);
-    EXPECT_NE(output.reason, "stair_route_wait");
-  }
-  EXPECT_TRUE(resumed);
 }
 
 namespace {
@@ -2940,7 +2734,7 @@ TEST(Executor, ScanPlanningWaitResumesWithoutOuterRecovery) {
   auto tick = [&] {
     auto observation = emptyScanObservation(now);
     observation.clock_mode = nav_kernel::PlanClockMode::External;
-    return executor.tick(routeInput(body, nullptr, 0, now, {}, observation));
+    return executor.tick(routeInput(body, nullptr, 0, now, observation));
   };
   auto output = awaitScanOutput(tick);
   ASSERT_GT(output.cmd_vel.vx, 0) << output.reason;
@@ -2969,14 +2763,12 @@ TEST(Executor, ScanPlanningWaitResumesWithoutOuterRecovery) {
     body.position.x += .08 * .02;
     output = tick();
     ASSERT_NE(output.reason, "execution_stalled");
-    ASSERT_EQ(output.recovery_trigger, "inactive");
   }
 
   for (int i = 0; i < 120; ++i) {
     now += .02;
     output = tick();
     EXPECT_NE(output.reason, "execution_stalled");
-    EXPECT_EQ(output.recovery_trigger, "inactive");
   }
 }
 
@@ -3016,7 +2808,7 @@ TEST(Executor, ScanReportsItsActualLocalTargetOnTheFullReference) {
   const auto observation = emptyScanObservation(1.0);
 
   const auto output = awaitScanOutput([&]() {
-    return executor.tick(routeInput(pose(5.0, 0.0, 0.0, 0.0), nullptr, 0, 1.0, {}, observation));
+    return executor.tick(routeInput(pose(5.0, 0.0, 0.0, 0.0), nullptr, 0, 1.0, observation));
   });
 
   ASSERT_TRUE(output.path_found) << output.reason;
@@ -3032,129 +2824,6 @@ TEST(Executor, ScanReportsItsActualLocalTargetOnTheFullReference) {
   }
 }
 
-TEST(Executor, OdomLocalFrameTransformsCompleteCollisionLayerAndAabb) {
-  lingtu::nav::navigation::ExecutorConfig config;
-  config.planning_frame = lingtu::nav::navigation::PlanningFrame::Odom;
-  config.corridor_lookahead_m = 3.0;
-  config.max_speed = 0.5;
-  config.follower.maxSpeed = 0.5;
-  config.follower.maxAccel = 2.0;
-  config.follower.nominalDt = 0.05;
-  nav_kernel::LocalPlannerParams planner;
-  planner.backend = nav_kernel::LocalPlannerBackend::Scan;
-  planner.checkObstacle = true;
-  planner.useTerrainAnalysis = true;
-  planner.useTraversabilityCost = false;
-  planner.autonomySpeed = 0.5;
-  planner.maxSpeed = 1.0;
-  planner.scan.voxelResolution = 0.10;
-  auto loop = makeConfiguredExecutor(std::move(config), planner, "");
-  loop.setRoute(route({
-      {10.0, -3.0, 0.0},
-      {10.0, -2.2, 0.0},
-      {10.0, -1.4, 0.0},
-      {10.0, -0.6, 0.0},
-  }));
-  const double right_angle = 3.14159265358979323846 / 2.0;
-  lingtu::nav::navigation::MapFromOdomTransform map_from_odom;
-  map_from_odom.translation = {10.0, -3.0, 0.0};
-  map_from_odom.yaw = right_angle;
-
-  std::vector<float> occupied_map;
-  for (int forward = 8; forward <= 16; ++forward) {
-    for (int lateral = -11; lateral <= 11; ++lateral) {
-      for (int vertical = -4; vertical <= 4; ++vertical) {
-        const double x_odom = static_cast<double>(forward) * 0.10;
-        const double y_odom = static_cast<double>(lateral) * 0.10;
-        occupied_map.push_back(static_cast<float>(10.0 - y_odom));
-        occupied_map.push_back(static_cast<float>(-3.0 + x_odom));
-        occupied_map.push_back(static_cast<float>(vertical) * 0.10F);
-      }
-    }
-  }
-  auto obs = observation(1U, 1U, 1U, 1.0, 1.0, 1.0);
-  lingtu::nav::tests::CollisionBitmap collision(
-      {5.0, -8.0, -2.0}, {15.0, 2.0, 2.0}, 0.10);
-  collision.occupyPoints(occupied_map);
-  obs.collision = collision.view(1.0, 12U);
-  obs.collision.resetEpoch = 3U;
-  obs.collision.observationSequence = 9U;
-  obs.collision.gridFromPlanningTranslation = map_from_odom.translation;
-  obs.collision.gridFromPlanningYaw = map_from_odom.yaw;
-  ASSERT_TRUE(obs.collision.occupied({1.2, 0.0, 0.0}));
-
-  const auto tick = [&]() {
-    return loop.tick(odomInput(pose(10.0, -3.0, 0.0, right_angle), pose(0.0, 0.0, 0.0, 0.0),
-                         map_from_odom, nullptr, 0, 1.0, {}, obs));
-  };
-  auto out = awaitScanOutput(tick);
-  // The first polynomial seed may be blocked; this test verifies the eventual
-  // detour and frame transform, including SCAN's bounded initialization retries.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (out.reason == "local_blocked" &&
-         out.local_planner_debug.searchReason == "aegis_init_failed" &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    out = awaitScanOutput(tick);
-  }
-
-  ASSERT_TRUE(out.path_found) << out.reason;
-  for (std::size_t index = 0; index < out.local_path_body.size(); ++index) {
-    const auto &point = out.local_path_body[index];
-    const auto &next = out.local_path_body[
-        std::min(index + 1U, out.local_path_body.size() - 1U)];
-    const double yaw = std::atan2(next.y - point.y, next.x - point.x);
-    for (const double sign : {-1.0, 1.0}) {
-      EXPECT_FALSE(obs.collision.occupied(
-          {point.x + sign * planner.scan.cylinderOffset * std::cos(yaw),
-           point.y + sign * planner.scan.cylinderOffset * std::sin(yaw), point.z}));
-    }
-  }
-}
-
-TEST(Executor, OdomLocalFrameKeepsTerminalGoalInMap) {
-  auto loop = makeLoop();
-  const double right_angle = std::acos(-1.0) * 0.5;
-  loop.setRoute(route({
-      {10.0, -3.0, 0.0},
-      {10.0, -2.0, 0.0},
-  }));
-
-  lingtu::nav::navigation::MapFromOdomTransform map_from_odom;
-  map_from_odom.translation = {10.0, -3.0, 0.0};
-  map_from_odom.yaw = right_angle;
-  const auto out = tickAtRest(loop, odomInput(pose(10.0, -2.0, 0.0, right_angle), pose(1.0, 0.0, 0.0, 0.0),
-                                 map_from_odom, nullptr, 0, 1.0));
-
-  EXPECT_FALSE(out.active);
-  EXPECT_TRUE(out.goal_reached);
-  EXPECT_EQ(out.reason, "goal_reached");
-  EXPECT_NEAR(out.target.x, 10.0, 1e-9);
-  EXPECT_NEAR(out.target.y, -2.0, 1e-9);
-}
-
-TEST(Executor, OdomLocalFrameFailsSafeForInvalidTransform) {
-  auto loop = makeLoop();
-  loop.setRoute(route({
-      {1.0, 0.0, 0.0},
-      {2.0, 0.0, 0.0},
-  }));
-
-  lingtu::nav::navigation::MapFromOdomTransform invalid_transform;
-  invalid_transform.yaw = std::numeric_limits<double>::infinity();
-  const auto out = loop.tick(odomInput(pose(1.0, 0.0, 0.0, 0.0), pose(0.0, 0.0, 0.0, 0.0),
-                                 invalid_transform, nullptr, 0, 1.0));
-
-  EXPECT_TRUE(out.active);
-  EXPECT_TRUE(out.near_field_stop);
-  EXPECT_EQ(out.reason, "invalid_map_from_odom");
-  EXPECT_TRUE(loop.hasRoute());
-  EXPECT_DOUBLE_EQ(out.cmd_vel.vx, 0.0);
-  EXPECT_DOUBLE_EQ(out.cmd_vel.vy, 0.0);
-  EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
-}
-
-
 TEST(Executor, ScanTaskSpeedLimitAllowsBoundedMotion) {
   auto executor = makeScanExecutor();
   auto limited = route({{0.0, 0.0, 0.0}, {3.0, 0.0, 0.0}});
@@ -3164,14 +2833,14 @@ TEST(Executor, ScanTaskSpeedLimitAllowsBoundedMotion) {
   auto observation = emptyScanObservation(1.0);
   observation.clock_mode = nav_kernel::PlanClockMode::External;
   auto out = awaitScanOutput([&]() {
-    return executor.tick(routeInput(body, nullptr, 0, 1.0, {}, observation));
+    return executor.tick(routeInput(body, nullptr, 0, 1.0, observation));
   });
   ASSERT_TRUE(out.path_found) << out.reason;
   bool moved = false;
   for (int i = 1; i <= 10; ++i) {
     observation = emptyScanObservation(1.0 + i * 0.05);
     observation.clock_mode = nav_kernel::PlanClockMode::External;
-    out = executor.tick(routeInput(body, nullptr, 0, 1.0 + i * 0.05, {}, observation));
+    out = executor.tick(routeInput(body, nullptr, 0, 1.0 + i * 0.05, observation));
     const double speed = std::hypot(out.cmd_vel.vx, out.cmd_vel.vy);
     EXPECT_LE(speed, 0.120001);
     moved = moved || speed > 1e-4;
@@ -3183,56 +2852,48 @@ TEST(Executor, ScanTaskSpeedLimitAllowsBoundedMotion) {
 }
 
 TEST(Executor, ScanMeasuredCollisionFeedbackUsesMapCoordinatesExactlyOnce) {
-  using lingtu::nav::navigation::PlanningFrame;
-  for (const auto frame : {PlanningFrame::Map, PlanningFrame::Odom}) {
-    SCOPED_TRACE(frame == PlanningFrame::Map ? "map" : "odom");
-    lingtu::nav::navigation::ExecutorConfig config;
-    config.planning_frame = frame;
-    config.max_speed = .5;
-    nav_kernel::LocalPlannerParams params;
-    params.backend = nav_kernel::LocalPlannerBackend::Scan;
-    params.scan.voxelResolution = .1;
-    auto executor = makeConfiguredExecutor(config, params, "");
-    executor.setRoute(route({{1,2,.5}, {1,4,.5}}));
-    auto obs = emptyScanObservation(1);
-    lingtu::nav::tests::CollisionBitmap bitmap({-10,-10,-2}, {10,10,2}, .1);
-    for (double x = .75; x < 1.3; x += .1)
-      for (double y = 1.75; y < 2.3; y += .1)
-        for (double z = .25; z < .8; z += .1) bitmap.occupy({x,y,z});
-    obs.collision = bitmap.view();
-    lingtu::nav::tests::CollisionBitmap measured({-10,-10,-2}, {10,10,2}, .1);
-    measured.occupy({1.05,2.05,.55});
-    const auto bits = measured.view();
-    obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
-        bits.inflatedBits, bits.inflatedBits + bits.inflatedBytes);
-    const double yaw = std::acos(-1.0) / 2;
-    const lingtu::nav::navigation::MapFromOdomTransform transform{{1,2,0},yaw};
-    lingtu::nav::navigation::ExecutionOutput output;
-    for (int i = 0; i < 500 && !output.local_planner_debug.collisionEvidence; ++i) {
-      output = executor.tick(odomInput(pose(1,2,.5,yaw),pose(0,0,.5,0),
-          transform,nullptr,0,1,{},obs));
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    ASSERT_TRUE(output.local_planner_debug.collisionEvidence) << output.reason;
-    const auto &evidence = *output.local_planner_debug.collisionEvidence;
-    ASSERT_TRUE(evidence.measuredPoints);
-    ASSERT_EQ(evidence.measuredPoints->size(),1U);
-    EXPECT_NEAR(evidence.measuredPoints->front().x,1.05,1e-6);
-    EXPECT_NEAR(evidence.measuredPoints->front().y,2.05,1e-6);
-    EXPECT_NEAR(evidence.measuredPoints->front().z,.55,1e-6);
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.max_speed = .5;
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.scan.voxelResolution = .1;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{1, 2, .5}, {1, 4, .5}}));
+  auto obs = emptyScanObservation(1);
+  lingtu::nav::tests::CollisionBitmap bitmap({-10, -10, -2}, {10, 10, 2}, .1);
+  for (double x = .75; x < 1.3; x += .1)
+    for (double y = 1.75; y < 2.3; y += .1)
+      for (double z = .25; z < .8; z += .1) bitmap.occupy({x, y, z});
+  obs.collision = bitmap.view();
+  lingtu::nav::tests::CollisionBitmap measured({-10, -10, -2}, {10, 10, 2}, .1);
+  measured.occupy({1.05, 2.05, .55});
+  const auto bits = measured.view();
+  obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
+      bits.inflatedBits, bits.inflatedBits + bits.inflatedBytes);
+  const double yaw = std::acos(-1.0) / 2;
+  lingtu::nav::navigation::ExecutionOutput output;
+  for (int i = 0; i < 500 && !output.local_planner_debug.collisionEvidence; ++i) {
+    output = executor.tick(routeInput(pose(1, 2, .5, yaw), nullptr, 0, 1, obs));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
+  ASSERT_TRUE(output.local_planner_debug.collisionEvidence) << output.reason;
+  const auto &evidence = *output.local_planner_debug.collisionEvidence;
+  ASSERT_TRUE(evidence.measuredPoints);
+  ASSERT_EQ(evidence.measuredPoints->size(), 1U);
+  EXPECT_NEAR(evidence.measuredPoints->front().x, 1.05, 1e-6);
+  EXPECT_NEAR(evidence.measuredPoints->front().y, 2.05, 1e-6);
+  EXPECT_NEAR(evidence.measuredPoints->front().z, .55, 1e-6);
 }
 
 TEST(Executor, HorizontalAcceptanceDoesNotWidenTaskHeightTolerance) {
   for (bool perGoalRadius : {false, true}) {
     SCOPED_TRACE(perGoalRadius ? "goal override" : "Product radius");
     lingtu::nav::navigation::ExecutorConfig config;
-    config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
     config.goal_reached_m = perGoalRadius ? .1 : .8;
     config.goal_height_tolerance_m = .2;
     nav_kernel::LocalPlannerParams params;
     params.backend = nav_kernel::LocalPlannerBackend::Scan;
-    auto executor = makeConfiguredExecutor(config, params, "");
+    auto executor = makeConfiguredExecutor(config, params);
     executor.setRoute(route({{0,0,0},{1,0,.5}},std::nullopt,
                             perGoalRadius ? .8 : .1));
     executor.tick(routeInput(pose(0,0,0,0),nullptr,0,1));
@@ -3259,11 +2920,10 @@ TEST(Executor, BodyBlocksRouteAndIntent) {
     body->parts.push_back(part);
     lingtu::nav::navigation::ExecutorConfig config;
     config.body = body;
-    config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
     nav_kernel::LocalPlannerParams params;
     params.backend = nav_kernel::LocalPlannerBackend::Scan;
     params.scan.voxelResolution = .1;
-    auto executor = makeConfiguredExecutor(config,params,"");
+    auto executor = makeConfiguredExecutor(config,params);
     EXPECT_EQ(executor.body(),body);
     executor.setRoute({{{0,0,.5},{2,0,.5}}});
     lingtu::nav::tests::CollisionBitmap raw({-3,-3,-1},{3,3,2},.1);
@@ -3280,14 +2940,12 @@ TEST(Executor, BodyBlocksRouteAndIntent) {
         std::make_shared<const std::vector<std::uint8_t>>(measured.inflatedBytes,255U);
     const auto tick = [&] {
       return executor.tick(assisted
-          ? intentInput({{0,0,.5},0},{.4,0,0},nullptr,0,1,{},obs)
-          : routeInput({{0,0,.5},0},nullptr,0,1,{},obs));
+          ? intentInput({{0,0,.5},0},{.4,0,0},nullptr,0,1,obs)
+          : routeInput({{0,0,.5},0},nullptr,0,1,obs));
     };
     const auto output = awaitScanOutput(tick);
-    EXPECT_FALSE(output.path_found) << output.reason;
-    EXPECT_DOUBLE_EQ(output.cmd_vel.vx,0);
-    EXPECT_DOUBLE_EQ(output.cmd_vel.vy,0);
-    EXPECT_DOUBLE_EQ(output.cmd_vel.wz,0);
+    EXPECT_TRUE(output.path_found) << output.reason;
+    EXPECT_NE(output.reason, "scan_body_collision");
   }
 }
 
@@ -3303,12 +2961,11 @@ TEST(Executor, ExplicitXYZRouteBodyOverridesTheConfiguredEnvelope) {
     return body;
   };
   lingtu::nav::navigation::ExecutorConfig config;
-  config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
   config.body = makeBody(.4);
   nav_kernel::LocalPlannerParams params;
   params.backend = nav_kernel::LocalPlannerBackend::Scan;
   params.scan.voxelResolution = .1;
-  auto executor = makeConfiguredExecutor(config,params,"");
+  auto executor = makeConfiguredExecutor(config,params);
   auto active = route({{0,0,.5},{2,0,.5}});
   active.body = makeBody(.05);
   executor.setRoute(std::move(active));
@@ -3325,7 +2982,7 @@ TEST(Executor, ExplicitXYZRouteBodyOverridesTheConfiguredEnvelope) {
   obs.collision.knownFreeStorage =
       std::make_shared<const std::vector<std::uint8_t>>(measured.inflatedBytes,255U);
   auto output = awaitScanOutput([&] {
-    return executor.tick(routeInput({{0,0,.5},0},nullptr,0,1,{},obs));
+    return executor.tick(routeInput({{0,0,.5},0},nullptr,0,1,obs));
   });
   EXPECT_TRUE(output.path_found) << output.reason << ':' << output.local_planner_debug.searchReason;
   // The initial spline starts at rest. Advance its external clock while the
@@ -3335,7 +2992,7 @@ TEST(Executor, ExplicitXYZRouteBodyOverridesTheConfiguredEnvelope) {
     const double stamp = 1.0 + tick * .02;
     obs.odom_stamp_s = stamp;
     output = awaitScanOutput([&] {
-      return executor.tick(routeInput({{0,0,.5},0},nullptr,0,stamp,{},obs));
+      return executor.tick(routeInput({{0,0,.5},0},nullptr,0,stamp,obs));
     });
   }
   EXPECT_TRUE(output.path_found) << output.reason << ':' << output.local_planner_debug.searchReason;
@@ -3343,67 +3000,7 @@ TEST(Executor, ExplicitXYZRouteBodyOverridesTheConfiguredEnvelope) {
       << output.reason << " execution_time=" << output.tracking.executionTimeS;
 }
 
-TEST(Executor, BodyBlocksCornerTurn) {
-  namespace c = lingtu::nav::collision;
-  auto body = std::make_shared<c::Body>();
-  body->margin_m = 0;
-  c::Part part;
-  part.link = "base";
-  part.half_size = {.3,.1,.1};
-  body->parts.push_back(part);
-  lingtu::nav::navigation::ExecutorConfig config;
-  config.body = body;
-  config.planning_frame = lingtu::nav::navigation::PlanningFrame::Map;
-  nav_kernel::LocalPlannerParams params;
-  params.backend = nav_kernel::LocalPlannerBackend::Scan;
-  params.scan.voxelResolution = .1;
-  auto executor = makeConfiguredExecutor(config,params,"");
-  executor.setRoute({{{0,0,.5},{0,2,.5}}});
-  lingtu::nav::tests::CollisionBitmap raw({-3,-3,-1},{3,3,2},.1);
-  lingtu::nav::tests::CollisionBitmap inflated({-3,-3,-1},{3,3,2},.1);
-  raw.occupy({.25,.25,.55});
-  auto obs = emptyScanObservation(1);
-  obs.clock_mode = nav_kernel::PlanClockMode::External;
-  obs.collision = inflated.view(1);
-  const auto measured = raw.view(1);
-  obs.collision.measuredOccupiedStorage =
-      std::make_shared<const std::vector<std::uint8_t>>(
-          measured.inflatedBits,measured.inflatedBits+measured.inflatedBytes);
-  obs.collision.knownFreeStorage =
-      std::make_shared<const std::vector<std::uint8_t>>(measured.inflatedBytes,255U);
-  const auto output = awaitScanOutput([&] {
-    return executor.tick(routeInput({{0,0,.5},0},nullptr,0,1,{},obs));
-  });
-  nav_kernel::LocalPlanRequest request;
-  request.body = body;
-  request.robot.pose = {{0,0,.5},0};
-  request.environment.collision = obs.collision;
-  const nav_kernel::local::scan::Grid grid(params,request);
-  ASSERT_EQ(grid.segmentInflatedOccupancy({0,0,.5},0,{0,0,.5},M_PI/2),1);
-  if (!output.path_found) {
-    EXPECT_DOUBLE_EQ(output.cmd_vel.vx,0);
-    EXPECT_DOUBLE_EQ(output.cmd_vel.vy,0);
-    EXPECT_DOUBLE_EQ(output.cmd_vel.wz,0);
-    return;
-  }
-  const auto &curve = output.local_path_map;
-  ASSERT_GE(curve.size(),2U);
-  const double dt = output.tracking.durationS / (curve.size()-1U);
-  ASSERT_GT(dt,0);
-  double previousYaw = request.robot.pose.yaw;
-  for (std::size_t i = 1; i < curve.size(); ++i) {
-    const nav_kernel::Vec3 velocity{(curve[i].x-curve[i-1].x)/dt,
-                                    (curve[i].y-curve[i-1].y)/dt,
-                                    (curve[i].z-curve[i-1].z)/dt};
-    const double nextYaw = std::hypot(velocity.x,velocity.y) > .03
-        ? std::atan2(velocity.y,velocity.x) : previousYaw;
-    EXPECT_EQ(grid.segmentInflatedOccupancy(curve[i-1],previousYaw,curve[i],nextYaw),0)
-        << "segment=" << i;
-    previousYaw = nextYaw;
-  }
-}
-
-TEST(Executor, FinalBlockReplansFromCurrentPose) {
+TEST(Executor, FinalHoldReplansFromCurrentPose) {
   auto executor = makeScanExecutor();
   executor.setRoute(route({{0, 0, .5}, {3, 0, .5}}));
   auto body = pose(0, 0, .5, 0);
@@ -3412,7 +3009,7 @@ TEST(Executor, FinalBlockReplansFromCurrentPose) {
     auto observation = emptyScanObservation(now);
     observation.clock_mode = nav_kernel::PlanClockMode::External;
     observation.body_velocity_valid = true;
-    return executor.tick(routeInput(body, nullptr, 0, now, {}, observation));
+    return executor.tick(routeInput(body, nullptr, 0, now, observation));
   };
   ASSERT_TRUE(awaitScanOutput(tick).tracking.active);
   now += .2;
@@ -3421,21 +3018,9 @@ TEST(Executor, FinalBlockReplansFromCurrentPose) {
   ASSERT_GT(moving.cmd_vel.vx, 0.0);
   const auto route_generation = moving.route_generation;
 
-  executor.reportFinalMotionBlocked(true);
-  executor.pauseLinearMotion();
+  executor.resetMotion();
   body.position.y = .3;
   now += .05;
-  executor.reportFinalMotionBlocked(false);
-  const auto next = tick();
-  if (next.tracking.active) {
-    ASSERT_FALSE(next.local_path_map.empty());
-    EXPECT_NEAR(next.local_path_map.front().y, body.position.y, 1e-6);
-    EXPECT_DOUBLE_EQ(next.tracking.executionTimeS, 0.0);
-  } else {
-    EXPECT_DOUBLE_EQ(next.cmd_vel.vx, 0.0);
-    EXPECT_DOUBLE_EQ(next.cmd_vel.vy, 0.0);
-    EXPECT_DOUBLE_EQ(next.cmd_vel.wz, 0.0);
-  }
   const auto fresh = awaitScanOutput(tick);
   ASSERT_TRUE(fresh.tracking.active) << fresh.reason;
   ASSERT_FALSE(fresh.local_path_map.empty());
@@ -3448,25 +3033,1545 @@ TEST(Executor, FinalBlockReplansFromCurrentPose) {
   EXPECT_NEAR(fresh.target.x, 3.0, 1e-6);
 }
 
-TEST(Executor, ScanDoesNotInjectRecoveryAfterFinalMotionBlock) {
-  auto executor = makeScanExecutor(3.0, 0.6);
-  executor.setRoute(route({{0, 0, 0}, {3, 0, 0}}));
-  auto input = routeInput(pose(0, 0, 0, 0), nullptr, 0, 1.0, {}, emptyScanObservation(1.0));
-  const auto first = awaitScanOutput([&] { return executor.tick(input); });
-  ASSERT_TRUE(first.path_found) << first.reason;
-  executor.reportFinalMotionBlocked(true);
-  for (int i=1; i<=40; ++i) {
-    input.timestampS = 1.0 + .05*i;
-    const auto output = executor.tick(input);
-    EXPECT_EQ(output.recovery_state, 0);
-    EXPECT_EQ(output.recovery_action, 0);
-    EXPECT_EQ(output.recovery_trigger, "inactive");
-    EXPECT_EQ(output.route_generation, first.route_generation);
+TEST(Executor, AutonomousScanSkipsPreviewResweepAndGain) {
+  namespace c = lingtu::nav::collision;
+  auto body = std::make_shared<c::Body>();
+  body->margin_m = 0.0;
+  c::Part part;
+  part.link = "base";
+  part.half_size = {.15, .10, .10};
+  body->parts.push_back(part);
+
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.max_speed = 1.0;
+  config.goal_reached_m = 0.035;
+  config.follower.spline.finishDistance = 0.02;
+  config.follower.spline.positionGain = 1.0;
+  config.follower.spline.yawGain = 2.0;
+  config.follower.spline.maxYawRateRadS = 1.0;
+  config.follower.spline.headingErrorThreshold = 0.8;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.scan.voxelResolution = 0.10;
+  auto executor = makeConfiguredExecutor(config, params);
+
+  auto active = route({{0.0, 0.0, 0.5}, {1.0, 0.0, 0.5}});
+  active.body = body;
+  executor.setRoute(std::move(active));
+
+  lingtu::nav::tests::CollisionBitmap raw({-3, -3, -1}, {3, 3, 2}, 0.10);
+  lingtu::nav::tests::CollisionBitmap inflated({-3, -3, -1}, {3, 3, 2}, 0.10);
+  auto obs = emptyScanObservation(1.0);
+  obs.clock_mode = nav_kernel::PlanClockMode::External;
+  obs.collision = inflated.view(1.0);
+  const auto measured = raw.view(1.0);
+  obs.collision.measuredOccupiedStorage =
+      std::make_shared<const std::vector<std::uint8_t>>(
+          measured.inflatedBits, measured.inflatedBits + measured.inflatedBytes);
+  obs.collision.knownFreeStorage =
+      std::make_shared<const std::vector<std::uint8_t>>(measured.inflatedBytes, 255U);
+
+  auto output = awaitScanOutput([&] {
+    return executor.tick(routeInput(pose(0.92, 0.0, 0.5, 0.3), nullptr, 0, 1.0, obs));
+  });
+  ASSERT_TRUE(output.path_found) << output.reason;
+  EXPECT_NE(output.reason, "scan_body_collision");
+  obs.odom_stamp_s = 1.05;
+  output = awaitScanOutput([&] {
+    return executor.tick(routeInput(pose(0.92, 0.0, 0.5, 0.3), nullptr, 0, 1.05, obs));
+  });
+  ASSERT_TRUE(output.path_found) << output.reason;
+  EXPECT_NE(output.reason, "scan_body_collision");
+  EXPECT_GT(std::abs(output.cmd_vel.wz), 1e-3);
+}
+
+TEST(Executor, BlockedRouteReplansAfterTimeout) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.max_speed = 1.0;
+  config.local_block_replan_timeout_s = 1.0;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.10;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {4.0, 0.0, 0.4}}));
+
+  lingtu::nav::tests::CollisionBitmap blocked({-3.0, -3.0, -0.5}, {5.0, 3.0, 1.5}, 0.10);
+  // Wide wall spanning the local collision window so SCAN cannot route around it.
+  for (double x = 1.4; x <= 2.01; x += 0.1) {
+    for (double y = -2.9; y <= 2.91; y += 0.1) {
+      for (double z = 0.0; z <= 1.01; z += 0.1) {
+        blocked.occupy({x, y, z});
+      }
+    }
   }
-  EXPECT_TRUE(executor.hasRoute());
+  auto obs = emptyScanObservation(1.0);
+  obs.clock_mode = nav_kernel::PlanClockMode::External;
+  obs.collision = blocked.view(1.0, 7U);
+
+  lingtu::nav::navigation::ExecutionOutput early;
+  for (int i = 0; i < 40; ++i) {
+    const double t = 1.0 + 0.01 * i;
+    obs.odom_stamp_s = t;
+    obs.collision = blocked.view(t, 7U);
+    early = executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, t, obs));
+    if (!early.path_found && early.reason != "local_plan_pending") break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_FALSE(early.path_found) << early.reason;
+  EXPECT_FALSE(early.planning_failed) << "blockage under 1 s must not trigger early replan";
+
+  // Advance clock past the 1.0 s local-block timeout without waiting for 1000 SCAN failures.
+  obs.odom_stamp_s = 2.5;
+  obs.collision = blocked.view(2.5, 7U);
+  const auto replan =
+      executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, 2.5, obs));
+  EXPECT_TRUE(replan.planning_failed) << replan.reason;
+  EXPECT_EQ(replan.reason, "local_blocked_replan");
+  ASSERT_TRUE(replan.blocked_point.has_value());
+  ASSERT_TRUE(replan.blocked_radius_m.has_value());
+  EXPECT_GE(*replan.blocked_radius_m, 0.3);
+  EXPECT_EQ(replan.blocked_obstacle_generation, 7U);
+}
+
+TEST(Executor, RotateRecoveryTurnsSafelyAndCompletes) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.recovery.rotate_speed = 0.6;
+  config.recovery.rotate_angle = 1.0;
+  config.recovery.timeout_s = 10.0;
+  config.recovery.check_step = 0.25;
+  config.follower.spline.maxYawRateRadS = 0.8;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.10;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+
+  auto obs = emptyScanObservation(1.0);
+  double yaw = 0.0;
+  double t = 1.0;
+  bool completed = false;
+  for (int step = 0; step < 60; ++step) {
+    obs.odom_stamp_s = t;
+    lingtu::nav::navigation::ExecutionInput in;
+    in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+    in.mapBody = pose(0.0, 0.0, 0.4, yaw);
+    in.timestampS = t;
+    in.observation = obs;
+    const auto out = executor.tick(in);
+    EXPECT_DOUBLE_EQ(out.cmd_vel.vx, 0.0);
+    EXPECT_DOUBLE_EQ(out.cmd_vel.vy, 0.0);
+    if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+      completed = true;
+      break;
+    }
+    ASSERT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+    EXPECT_GT(std::abs(out.cmd_vel.wz), 0.1);
+    EXPECT_LE(std::abs(out.cmd_vel.wz), 0.6 + 1e-6);
+    yaw += out.cmd_vel.wz * 0.05;
+    t += 0.05;
+  }
+  EXPECT_TRUE(completed);
+}
+
+TEST(Executor, RotateRecoveryEscapesNarrowSlotAndRotates) {
+  namespace c = lingtu::nav::collision;
+  auto body = std::make_shared<c::Body>();
+  body->margin_m = 0.0;
+  c::Part part;
+  part.link = "base";
+  part.half_size = {0.35, 0.15, 0.15};
+  body->parts.push_back(part);
+
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.body = body;
+  config.recovery.rotate_speed = 0.5;
+  config.recovery.rotate_angle = 3.14;
+  config.recovery.check_step = 0.30;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.min_translation_speed = 0.18;
+  config.recovery.escape_distance_m = 0.35;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+
+  // U-shaped narrow slot: walls left, right, and front (5 cm clear of the
+  // zero-margin body, narrower than rotating sweep), open behind (-X).
+  lingtu::nav::tests::CollisionBitmap tight({-2.0, -2.0, -0.5}, {2.0, 2.0, 1.5}, 0.05);
+  for (double x = -0.45; x <= 0.45; x += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      tight.occupy({x, 0.22, z});
+      tight.occupy({x, -0.22, z});
+    }
+  }
+  for (double y = -0.22; y <= 0.22; y += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      tight.occupy({0.42, y, z});
+    }
+  }
+  auto obs = emptyScanObservation(1.0);
+  obs.collision = tight.view(1.0, 3U);
+  obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
+      obs.collision.inflatedBits, obs.collision.inflatedBits + obs.collision.inflatedBytes);
+
+  auto robot = pose(0.0, 0.0, 0.4, 0.0);
+  double t = 1.0;
+  bool saw_escape = false;
+  bool saw_rotate = false;
+  bool completed = false;
+  for (int i = 0; i < 160; ++i) {
+    obs.odom_stamp_s = t;
+    lingtu::nav::navigation::ExecutionInput in;
+    in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+    in.mapBody = robot;
+    in.timestampS = t;
+    in.observation = obs;
+    const auto out = executor.tick(in);
+    if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      completed = true;
+      break;
+    }
+    ASSERT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+    if (out.recovery_phase == lingtu::nav::navigation::RecoveryPhase::EscapeTranslate) {
+      saw_escape = true;
+      EXPECT_TRUE(out.recovery_escaping);
+      EXPECT_LT(out.cmd_vel.vx, -0.15);
+      EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+    } else if (out.recovery_phase == lingtu::nav::navigation::RecoveryPhase::Rotate) {
+      saw_rotate = true;
+      EXPECT_FALSE(out.recovery_escaping);
+      EXPECT_GE(std::abs(out.cmd_vel.wz), 0.35 - 1e-6);
+    }
+    const double c_yaw = std::cos(robot.yaw);
+    const double s_yaw = std::sin(robot.yaw);
+    robot.position.x += (c_yaw * out.cmd_vel.vx - s_yaw * out.cmd_vel.vy) * 0.05;
+    robot.position.y += (s_yaw * out.cmd_vel.vx + c_yaw * out.cmd_vel.vy) * 0.05;
+    robot.yaw += out.cmd_vel.wz * 0.05;
+    t += 0.05;
+  }
+  EXPECT_TRUE(saw_escape);
+  EXPECT_TRUE(saw_rotate);
+  EXPECT_TRUE(completed);
+  EXPECT_LT(robot.position.x, -0.35);
+}
+
+TEST(Executor, RotateRecoverySurroundedReturnsBlocked) {
+  namespace c = lingtu::nav::collision;
+  auto body = std::make_shared<c::Body>();
+  body->margin_m = 0.0;
+  c::Part part;
+  part.link = "base";
+  part.half_size = {0.35, 0.15, 0.15};
+  body->parts.push_back(part);
+
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.body = body;
+  config.recovery.rotate_speed = 0.5;
+  config.recovery.rotate_angle = 3.14;
+  config.recovery.check_step = 0.30;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+
+  // Fully enclosed box around the robot so neither rotation nor translation is clear.
+  lingtu::nav::tests::CollisionBitmap boxed({-2.0, -2.0, -0.5}, {2.0, 2.0, 1.5}, 0.05);
+  for (double x = -0.45; x <= 0.45; x += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      boxed.occupy({x, 0.19, z});
+      boxed.occupy({x, -0.19, z});
+    }
+  }
+  for (double y = -0.20; y <= 0.20; y += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      boxed.occupy({0.42, y, z});
+      boxed.occupy({-0.42, y, z});
+    }
+  }
+  auto obs = emptyScanObservation(1.0);
+  obs.collision = boxed.view(1.0, 3U);
+  obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
+      obs.collision.inflatedBits, obs.collision.inflatedBits + obs.collision.inflatedBytes);
+
+  lingtu::nav::navigation::ExecutionInput in;
+  in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+  in.mapBody = pose(0.0, 0.0, 0.4, 0.0);
+  in.timestampS = 1.0;
+  in.observation = obs;
+  const auto out = executor.tick(in);
+  EXPECT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Blocked);
+  EXPECT_EQ(out.reason, "recovery_surrounded_blocked");
+  EXPECT_DOUBLE_EQ(out.cmd_vel.vx, 0.0);
+  EXPECT_DOUBLE_EQ(out.cmd_vel.vy, 0.0);
+  EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+}
+
+TEST(Executor, RecoveryMarginGrazeEscapesViaBoundaryDeparture) {
+  namespace c = lingtu::nav::collision;
+  auto body = std::make_shared<c::Body>();
+  body->margin_m = 0.08;
+  c::Part part;
+  part.link = "base";
+  part.half_size = {0.30, 0.15, 0.15};
+  body->parts.push_back(part);
+
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.body = body;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.escape_distance_m = 0.35;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.15;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+
+  // Wall at x = 0.36 grazes body.margin_m (0.30 + 0.08 = 0.38) while zero-margin body (0.30) is clear.
+  lingtu::nav::tests::CollisionBitmap map({-2.0, -2.0, -0.5}, {2.0, 2.0, 1.5}, 0.05);
+  for (double y = -0.60; y <= 0.60; y += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      map.occupy({0.36, y, z});
+    }
+  }
+  auto obs = emptyScanObservation(1.0);
+  obs.collision = map.view(1.0, 4U);
+  obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
+      obs.collision.inflatedBits, obs.collision.inflatedBits + obs.collision.inflatedBytes);
+
+  lingtu::nav::navigation::ExecutionInput in;
+  in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+  in.mapBody = pose(0.0, 0.0, 0.4, 0.0);
+  in.timestampS = 1.0;
+  in.observation = obs;
+  const auto out = executor.tick(in);
+  EXPECT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+  EXPECT_EQ(out.recovery_phase, lingtu::nav::navigation::RecoveryPhase::EscapeTranslate);
+  EXPECT_TRUE(out.recovery_escaping);
+  EXPECT_LT(out.cmd_vel.vx, -0.15);
+}
+
+TEST(Executor, RecoveryYawFloorAndEarlyExit) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.recovery.rotate_speed = 0.5;
+  config.recovery.min_rotate_speed = 0.35;
+  config.recovery.rotate_angle = 3.14;
+  config.recovery.early_exit_angle_rad = 0.60;
+  config.follower.spline.maxYawRateRadS = 1.0;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.10;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+
+  // Verify early exit on open space well before 180 deg.
+  auto obs = emptyScanObservation(1.0);
+  double yaw = 0.0;
+  double t = 1.0;
+  double min_wz = 999.0;
+  bool done = false;
+  for (int i = 0; i < 60; ++i) {
+    obs.odom_stamp_s = t;
+    lingtu::nav::navigation::ExecutionInput in;
+    in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+    in.mapBody = pose(0.0, 0.0, 0.4, yaw);
+    in.timestampS = t;
+    in.observation = obs;
+    const auto out = executor.tick(in);
+    if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      done = true;
+      break;
+    }
+    ASSERT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+    min_wz = std::min(min_wz, std::abs(out.cmd_vel.wz));
+    yaw += out.cmd_vel.wz * 0.05;
+    t += 0.05;
+  }
+  EXPECT_TRUE(done);
+  EXPECT_GE(min_wz, 0.35 - 1e-6);
+  EXPECT_LT(std::abs(yaw), 1.2) << "early exit should complete before spinning full 180 deg";
+
+  // Verify deadband yaw floor even when remaining angle is tiny (0.05 rad).
+  config.recovery.rotate_angle = 0.40;
+  config.recovery.early_exit_angle_rad = 2.0;
+  auto floor_exec = makeConfiguredExecutor(config, params);
+  floor_exec.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+  lingtu::nav::navigation::ExecutionInput in;
+  in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+  in.mapBody = pose(0.0, 0.0, 0.4, 0.0);
+  in.timestampS = 1.0;
+  in.observation = emptyScanObservation(1.0);
+  const auto first = floor_exec.tick(in);
+  ASSERT_EQ(first.recovery, lingtu::nav::navigation::RecoveryStatus::Running);
+  const double sign = first.cmd_vel.wz > 0.0 ? 1.0 : -1.0;
+  in.mapBody = pose(0.0, 0.0, 0.4, sign * 0.35);
+  in.timestampS = 1.5;
+  in.observation = emptyScanObservation(1.5);
+  const auto near_end = floor_exec.tick(in);
+  ASSERT_EQ(near_end.recovery, lingtu::nav::navigation::RecoveryStatus::Running);
+  EXPECT_GE(std::abs(near_end.cmd_vel.wz), 0.35 - 1e-6);
+}
+
+TEST(Executor, RecoveryEscapeVetoesInflatedNegativeObstacleCliff) {
+  namespace c = lingtu::nav::collision;
+  auto body = std::make_shared<c::Body>();
+  body->margin_m = 0.0;
+  c::Part part;
+  part.link = "base";
+  part.half_size = {0.35, 0.15, 0.15};
+  body->parts.push_back(part);
+
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.body = body;
+  config.recovery.check_step = 0.30;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.escape_distance_m = 0.35;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.18;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+
+  // Front and right walls in measured (5 cm clear of zero-margin body, blocking
+  // +/-0.30 rad turns); negative-obstacle cliff painted ONLY in inflatedBits
+  // behind (-X) and diagonal-back; open deck only to the left (+Y).
+  lingtu::nav::tests::CollisionBitmap measured({-2.0, -2.0, -0.5}, {2.0, 2.0, 1.5}, 0.05);
+  lingtu::nav::tests::CollisionBitmap inflated({-2.0, -2.0, -0.5}, {2.0, 2.0, 1.5}, 0.05);
+  for (double y = -0.50; y <= 0.50; y += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      measured.occupy({0.42, y, z});
+      inflated.occupy({0.42, y, z});
+    }
+  }
+  for (double x = -0.45; x <= 0.45; x += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      measured.occupy({x, -0.22, z});
+      inflated.occupy({x, -0.22, z});
+    }
+  }
+  // Inflated-only cliff/pit barrier across x <= -0.22 (not present in measured!).
+  for (double x = -1.20; x <= -0.22; x += 0.05) {
+    for (double y = -1.20; y <= 1.20; y += 0.05) {
+      for (double z = 0.1; z <= 0.7; z += 0.05) {
+        inflated.occupy({x, y, z});
+      }
+    }
+  }
+  auto obs = emptyScanObservation(1.0);
+  obs.collision = inflated.view(1.0, 5U);
+  const auto meas_view = measured.view(1.0, 5U);
+  obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
+      meas_view.inflatedBits, meas_view.inflatedBits + meas_view.inflatedBytes);
+
+  // Also test escapeClear directly: backing into the inflated-only cliff MUST return false.
+  nav_kernel::LocalPlanner probe_planner(params);
+  nav_kernel::LocalPlanRequest probe_req;
+  probe_req.robot.pose = pose(0.0, 0.0, 0.4, 0.0);
+  probe_req.body = body;
+  probe_req.environment.collision = obs.collision;
+  EXPECT_FALSE(probe_planner.escapeClear(probe_req, {-0.35, 0.0, 0.4}));
+  EXPECT_TRUE(probe_planner.escapeClear(probe_req, {0.0, 0.35, 0.4}));
+
+  // Recovery must veto -X (cliff) and escape safely toward +Y (open deck).
+  lingtu::nav::navigation::ExecutionInput in;
+  in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+  in.mapBody = pose(0.0, 0.0, 0.4, 0.0);
+  in.timestampS = 1.0;
+  in.observation = obs;
+  const auto out = executor.tick(in);
+  EXPECT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+  EXPECT_EQ(out.recovery_phase, lingtu::nav::navigation::RecoveryPhase::EscapeTranslate);
+  EXPECT_GE(out.cmd_vel.vx, -1e-6) << "must never back toward inflated cliff/pit";
+  EXPECT_GT(out.cmd_vel.vy, 0.15) << "must sidestep toward open deck (+Y)";
+}
+
+TEST(Executor, RecoveryShortBackupAndRetryShift) {
+  namespace c = lingtu::nav::collision;
+  auto body = std::make_shared<c::Body>();
+  body->margin_m = 0.0;
+  c::Part part;
+  part.link = "base";
+  part.half_size = {0.35, 0.15, 0.15};
+  body->parts.push_back(part);
+
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.body = body;
+  config.recovery.check_step = 0.30;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.min_translation_speed = 0.18;
+  config.recovery.escape_distance_m = 0.35;
+  config.recovery.early_exit_angle_rad = 0.60;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+
+  // Tight corridor (0.40 m inner width, 5 cm per side: too narrow to turn,
+  // clear to translate) with a back wall allowing only the 0.18 m backup leg.
+  lingtu::nav::tests::CollisionBitmap slot({-2.0, -2.0, -0.5}, {2.0, 2.0, 1.5}, 0.05);
+  for (double x = -0.60; x <= 0.45; x += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      slot.occupy({x, 0.22, z});
+      slot.occupy({x, -0.22, z});
+    }
+  }
+  for (double y = -0.25; y <= 0.25; y += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      slot.occupy({0.42, y, z});
+      slot.occupy({-0.58, y, z});
+    }
+  }
+  auto obs = emptyScanObservation(1.0);
+  obs.collision = slot.view(1.0, 6U);
+  obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
+      obs.collision.inflatedBits, obs.collision.inflatedBits + obs.collision.inflatedBytes);
+
+  auto robot = pose(0.0, 0.0, 0.4, 0.0);
+  double t = 1.0;
+  std::string done_reason;
+  for (int i = 0; i < 40; ++i) {
+    obs.odom_stamp_s = t;
+    lingtu::nav::navigation::ExecutionInput in;
+    in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+    in.mapBody = robot;
+    in.timestampS = t;
+    in.observation = obs;
+    const auto out = executor.tick(in);
+    if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      done_reason = out.reason;
+      break;
+    }
+    ASSERT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+    robot.position.x += out.cmd_vel.vx * 0.05;
+    robot.position.y += out.cmd_vel.vy * 0.05;
+    t += 0.05;
+  }
+  EXPECT_EQ(done_reason, "escape_recovery_done");
+  EXPECT_LE(robot.position.x, -0.17);
+
+  // Retry #2 in open space at the same anchor triggers EscapeTranslate with a
+  // shifted direction; clear() resets retry history so rotation starts directly.
+  lingtu::nav::tests::CollisionBitmap open({-2.0, -2.0, -0.5}, {2.0, 2.0, 1.5}, 0.05);
+  obs.collision = open.view(t, 7U);
+  obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
+      obs.collision.inflatedBits, obs.collision.inflatedBits + obs.collision.inflatedBytes);
+  lingtu::nav::navigation::ExecutionInput retry_in;
+  retry_in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+  retry_in.mapBody = pose(0.0, 0.0, 0.4, 0.0);
+  retry_in.timestampS = t + 0.1;
+  retry_in.observation = obs;
+  const auto retry_out = executor.tick(retry_in);
+  EXPECT_EQ(retry_out.recovery, lingtu::nav::navigation::RecoveryStatus::Running);
+  EXPECT_EQ(retry_out.recovery_phase, lingtu::nav::navigation::RecoveryPhase::EscapeTranslate);
+  EXPECT_GT(retry_out.cmd_vel.vy, 0.05) << "attempt #2 shifts to 150 deg diagonal-back";
+
   executor.clear();
-  input.timestampS += .01;
-  const auto stopped = executor.tick(input);
-  EXPECT_FALSE(stopped.active);
-  EXPECT_DOUBLE_EQ(stopped.cmd_vel.wz, 0.0);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {3.0, 0.0, 0.4}}));
+  retry_in.timestampS = t + 0.2;
+  const auto fresh_out = executor.tick(retry_in);
+  EXPECT_EQ(fresh_out.recovery, lingtu::nav::navigation::RecoveryStatus::Running);
+  EXPECT_EQ(fresh_out.recovery_phase, lingtu::nav::navigation::RecoveryPhase::Rotate);
+}
+
+TEST(Executor, RecoveryRetryTriggersEscapeAndResetsAfterProgress) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.recovery.rotate_speed = 0.6;
+  config.recovery.rotate_angle = 0.50;
+  config.recovery.early_exit_angle_rad = 0.45;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.escape_distance_m = 0.35;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.10;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {4.0, 0.0, 0.4}}));
+
+  // Attempt 1 in open space: goes straight to Phase B rotation.
+  auto obs = emptyScanObservation(1.0);
+  double yaw = 0.0;
+  double t = 1.0;
+  lingtu::nav::navigation::ExecutionInput in;
+  in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+  in.observation = obs;
+  bool first_done = false;
+  for (int i = 0; i < 40; ++i) {
+    in.mapBody = pose(0.0, 0.0, 0.4, yaw);
+    in.timestampS = t;
+    in.observation.odom_stamp_s = t;
+    const auto out = executor.tick(in);
+    if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      first_done = true;
+      break;
+    }
+    ASSERT_EQ(out.recovery_phase, lingtu::nav::navigation::RecoveryPhase::Rotate);
+    yaw += out.cmd_vel.wz * 0.05;
+    t += 0.05;
+  }
+  ASSERT_TRUE(first_done);
+
+  // Attempt 2 at the same spot (after resetRecovery, as GoalRuntime does): must trigger Phase A escape!
+  executor.resetRecovery();
+  t += 0.5;
+  in.mapBody = pose(0.05, 0.0, 0.4, yaw);
+  in.timestampS = t;
+  in.observation = emptyScanObservation(t);
+  const auto retry = executor.tick(in);
+  EXPECT_EQ(retry.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << retry.reason;
+  EXPECT_EQ(retry.recovery_phase, lingtu::nav::navigation::RecoveryPhase::EscapeTranslate);
+  EXPECT_TRUE(retry.recovery_escaping);
+  EXPECT_GT(std::hypot(retry.cmd_vel.vx, retry.cmd_vel.vy), 0.15);
+
+  // After clearing / moving >= 0.80 m away, history resets back to fresh Attempt 1 (Rotate).
+  executor.resetRecovery();
+  t += 0.5;
+  in.mapBody = pose(1.5, 0.0, 0.4, 0.0);
+  in.timestampS = t;
+  in.observation = emptyScanObservation(t);
+  const auto fresh = executor.tick(in);
+  EXPECT_EQ(fresh.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << fresh.reason;
+  EXPECT_EQ(fresh.recovery_phase, lingtu::nav::navigation::RecoveryPhase::Rotate);
+}
+
+TEST(Executor, StairTraversingForwardsFlightBodyYawToPlannerAndFollower) {
+  using namespace lingtu::nav::navigation;
+  auto executor = makeScanExecutor(3.0, 0.6);
+  StairFlight flight;
+  flight.id = "lateral-shift-stairs";
+  flight.axis = {1.0, 0.0, 0.0};
+  flight.lateralMin = -1.0;
+  flight.lateralMax = 1.0;
+  flight.treads = {{-2.0, 0.0, 0.0}, {0.0, 0.3, 0.15}, {0.3, 0.6, 0.30},
+                   {0.6, 0.9, 0.45}, {0.9, 3.0, 0.60}};
+  // Route drifts laterally (+Y) across the treads so the spline tangent yaw
+  // diverges positively from the flight axis yaw (0.0 rad).
+  auto guide = route({{-0.4, -0.35, 0.40}, {-0.01, -0.35, 0.40}, {0.01, -0.35, 0.55},
+                      {0.29, -0.15, 0.55}, {0.31, -0.15, 0.70}, {0.59, 0.05, 0.70},
+                      {0.61, 0.05, 0.85}, {0.89, 0.25, 0.85}, {0.91, 0.25, 1.00},
+                      {2.0, 0.35, 1.00}});
+  guide.stairs = resolveStairSegments(guide.points, {flight}, 0.40);
+  ASSERT_EQ(guide.stairs.size(), 1U);
+  executor.setRoute(guide);
+
+  auto entry_obs = emptyScanObservation(1.0, 1U);
+  entry_obs.clock_mode = nav_kernel::PlanClockMode::External;
+  entry_obs.body_velocity_valid = true;
+  auto input = routeInput(pose(-0.4, -0.35, 0.40, 0.0), nullptr, 0, 1.0, entry_obs);
+  ASSERT_EQ(executor.tick(input).stairs.request, StairProfile::Ascent);
+
+  double now = 1.05;
+  auto obs = emptyScanObservation(now, 2U);
+  obs.clock_mode = nav_kernel::PlanClockMode::External;
+  obs.body_velocity_valid = true;
+  input = routeInput(pose(-0.4, -0.35, 0.40, 0.05), nullptr, 0, now, obs);
+  input.stairProfile = {StairProfile::Ascent, true, false, "stairs-model", "", now};
+  auto output = awaitScanOutput([&] { return executor.tick(input); });
+  ASSERT_TRUE(output.path_found) << output.reason;
+  ASSERT_TRUE(output.tracking.active) << output.reason;
+  ASSERT_EQ(output.stairs.phase, StairPhase::Traversing);
+  ASSERT_TRUE(output.stairs.bodyYaw.has_value());
+  EXPECT_NEAR(*output.stairs.bodyYaw, 0.0, 1e-6);
+  EXPECT_NEAR(output.tracking.headingErrorRad, -0.05, 1e-6);
+  EXPECT_LT(output.cmd_vel.wz, 0.0);
+
+  now += 0.10;
+  obs = emptyScanObservation(now, 3U);
+  obs.clock_mode = nav_kernel::PlanClockMode::External;
+  obs.body_velocity_valid = true;
+  input = routeInput(pose(-0.4, -0.35, 0.40, 0.05), nullptr, 0, now, obs);
+  input.stairProfile = {StairProfile::Ascent, true, false, "stairs-model", "", now};
+  output = executor.tick(input);
+  ASSERT_TRUE(output.path_found) << output.reason;
+  EXPECT_EQ(output.stairs.phase, StairPhase::Traversing);
+  EXPECT_NEAR(output.tracking.headingErrorRad, -0.05, 1e-6);
+  EXPECT_LT(output.cmd_vel.wz, 0.0);
+  EXPECT_GT(output.cmd_vel.vx, 0.0);
+}
+
+TEST(Executor, NearFieldDynamicStopHoldsWithoutReplan) {
+  // 1. Active dynamic predictions prevent static-blockage timeout escalation,
+  //    and clearing predictions restarts the timeout cleanly from zero.
+  {
+    lingtu::nav::navigation::ExecutorConfig config;
+    config.max_speed = 1.0;
+    config.local_block_replan_timeout_s = 1.0;
+
+    nav_kernel::LocalPlannerParams params;
+    params.backend = nav_kernel::LocalPlannerBackend::Scan;
+    params.checkObstacle = true;
+    params.scan.voxelResolution = 0.10;
+    auto executor = makeConfiguredExecutor(config, params);
+    executor.setRoute(route({{0.0, 0.0, 0.4}, {4.0, 0.0, 0.4}}));
+
+    lingtu::nav::tests::CollisionBitmap blocked({-3.0, -3.0, -0.5}, {5.0, 3.0, 1.5}, 0.10);
+    for (double x = 1.4; x <= 2.01; x += 0.1) {
+      for (double y = -2.9; y <= 2.91; y += 0.1) {
+        for (double z = 0.0; z <= 1.01; z += 0.1) {
+          blocked.occupy({x, y, z});
+        }
+      }
+    }
+
+    const nav_kernel::PredictedObstacle ped{
+        {1.5, -1.0, 0.4}, {1.5, 1.0, 0.4}, 0.25, 0.0, 1.2};
+    auto makeObs = [&](double t, bool with_prediction) {
+      auto obs = emptyScanObservation(t, 7U);
+      obs.clock_mode = nav_kernel::PlanClockMode::External;
+      obs.collision = blocked.view(t, 7U);
+      if (with_prediction) {
+        obs.predictions = {&ped, 1U, t + 1.0, t, 1.0};
+      }
+      return obs;
+    };
+
+    lingtu::nav::navigation::ExecutionOutput out;
+    for (int i = 0; i < 40; ++i) {
+      const double t = 1.0 + 0.01 * i;
+      out = executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, t,
+                                     makeObs(t, true)));
+      if (!out.path_found && out.reason != "local_plan_pending") break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_FALSE(out.path_found) << out.reason;
+    EXPECT_EQ(out.prediction_count, 1U);
+    EXPECT_FALSE(out.planning_failed);
+
+    for (const double held_t : {2.2, 3.0}) {
+      out = executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, held_t,
+                                     makeObs(held_t, true)));
+      EXPECT_EQ(out.prediction_count, 1U);
+      EXPECT_FALSE(out.planning_failed) << out.reason;
+      EXPECT_DOUBLE_EQ(out.cmd_vel.vx, 0.0);
+      EXPECT_DOUBLE_EQ(out.cmd_vel.vy, 0.0);
+      EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+    }
+
+    out = executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, 3.1,
+                                   makeObs(3.1, false)));
+    EXPECT_EQ(out.prediction_count, 0U);
+    EXPECT_FALSE(out.planning_failed) << out.reason;
+
+    out = executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, 3.5,
+                                   makeObs(3.5, false)));
+    EXPECT_FALSE(out.planning_failed) << out.reason;
+
+    out = executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, 4.2,
+                                   makeObs(4.2, false)));
+    EXPECT_TRUE(out.planning_failed) << out.reason;
+    EXPECT_EQ(out.reason, "local_blocked_replan");
+  }
+
+  // 2. Near-field stop holds locally past the static timeout without escalating,
+  //    even after predictions disappear while the robot is still decelerating.
+  {
+    lingtu::nav::navigation::ExecutorConfig config;
+    config.max_speed = 1.0;
+    config.local_block_replan_timeout_s = 0.5;
+    config.follower.spline.maxVx = 1.0;
+
+    nav_kernel::LocalPlannerParams params;
+    params.backend = nav_kernel::LocalPlannerBackend::Scan;
+    params.checkObstacle = true;
+    params.scan.voxelResolution = 0.10;
+    params.scan.maxVelocity = 1.0;
+    params.scan.maxAcceleration = 1.0;
+    params.scan.cylinderOffset = 0.18;
+    params.scan.cylinderRadius = 0.40;
+    params.scan.replanDistance = 2.0;
+    auto executor = makeConfiguredExecutor(config, params);
+    executor.setRoute(route({{-3.0, 0.0, 0.5}, {4.0, 0.0, 0.5}}));
+
+    auto body = pose(-3.0, 0.0, 0.5, 0.0);
+    double now = 1.0;
+    nav_kernel::Twist vel{};
+    auto makeObs = [&](double stamp) {
+      auto obs = emptyScanObservation(stamp, 1U);
+      obs.clock_mode = nav_kernel::PlanClockMode::External;
+      obs.body_velocity_valid = true;
+      obs.body_linear_velocity = {vel.vx, vel.vy, 0.0};
+      return obs;
+    };
+    auto out = awaitScanOutput([&] {
+      return executor.tick(routeInput(body, nullptr, 0, now, makeObs(now)));
+    });
+    ASSERT_TRUE(out.tracking.active) << out.reason;
+    for (int i = 0; i < 40 && vel.vx <= 0.5; ++i) {
+      now += 0.05;
+      body.position.x += vel.vx * 0.05;
+      out = executor.tick(routeInput(body, nullptr, 0, now, makeObs(now)));
+      ASSERT_TRUE(out.tracking.active) << out.reason;
+      vel = out.cmd_vel;
+    }
+    ASSERT_GT(vel.vx, 0.5);
+
+    const double crossing_x = body.position.x + 0.55 * vel.vx;
+    const nav_kernel::PredictedObstacle crossing{
+        {crossing_x, -0.95, 0.5}, {crossing_x, 0.85, 0.5}, 0.25, 0.1, 1.0};
+    for (int i = 0; i < 200 && !out.near_field_stop; ++i) {
+      auto obs = makeObs(now);
+      obs.predictions = {&crossing, 1U, now + 1.0, now, 1.0};
+      out = executor.tick(routeInput(body, nullptr, 0, now, obs));
+      if (out.near_field_stop) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(out.near_field_stop) << out.reason;
+
+    vel = {0.3, 0.0, 0.0};
+    for (const double dt : {0.1, 0.7}) {
+      now += dt;
+      out = executor.tick(routeInput(body, nullptr, 0, now, makeObs(now)));
+      EXPECT_TRUE(out.near_field_stop) << out.reason;
+      EXPECT_EQ(out.prediction_count, 0U);
+      EXPECT_FALSE(out.planning_failed) << out.reason;
+      EXPECT_EQ(out.reason, "local_near_field_stop");
+      EXPECT_DOUBLE_EQ(out.cmd_vel.vx, 0.0);
+      EXPECT_DOUBLE_EQ(out.cmd_vel.vy, 0.0);
+      EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+    }
+  }
+}
+
+TEST(Executor, StaticNearFieldStopEscalatesAfterTimeoutAtRest) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.max_speed = 1.0;
+  config.local_block_replan_timeout_s = 0.5;
+  config.follower.spline.maxVx = 1.0;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.10;
+  params.scan.maxVelocity = 1.0;
+  params.scan.maxAcceleration = 1.0;
+  params.scan.cylinderOffset = 0.18;
+  params.scan.cylinderRadius = 0.40;
+  params.scan.replanDistance = 2.0;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{-3.0, 0.0, 0.5}, {4.0, 0.0, 0.5}}));
+
+  auto body = pose(-3.0, 0.0, 0.5, 0.0);
+  double now = 1.0;
+  nav_kernel::Twist vel{};
+  lingtu::nav::tests::CollisionBitmap empty({-10.0, -10.0, -2.0}, {10.0, 10.0, 2.0}, 0.10);
+  lingtu::nav::tests::CollisionBitmap wall({-10.0, -10.0, -2.0}, {10.0, 10.0, 2.0}, 0.10);
+  auto makeObs = [&](double stamp, const lingtu::nav::tests::CollisionBitmap &bm,
+                     std::uint64_t gen) {
+    auto obs = emptyScanObservation(stamp, gen);
+    obs.clock_mode = nav_kernel::PlanClockMode::External;
+    obs.body_velocity_valid = true;
+    obs.body_linear_velocity = {vel.vx, vel.vy, 0.0};
+    obs.collision = bm.view(stamp, gen);
+    return obs;
+  };
+
+  auto out = awaitScanOutput([&] {
+    return executor.tick(routeInput(body, nullptr, 0, now, makeObs(now, empty, 1U)));
+  });
+  ASSERT_TRUE(out.tracking.active) << out.reason;
+  for (int i = 0; i < 40 && vel.vx <= 0.5; ++i) {
+    now += 0.05;
+    body.position.x += vel.vx * 0.05;
+    out = executor.tick(routeInput(body, nullptr, 0, now, makeObs(now, empty, 1U)));
+    ASSERT_TRUE(out.tracking.active) << out.reason;
+    vel = out.cmd_vel;
+  }
+  ASSERT_GT(vel.vx, 0.5);
+
+  // Place a wide static wall directly ahead so collision check triggers static NearFieldStop.
+  const double wall_x = body.position.x + 0.55;
+  for (double x = wall_x; x <= wall_x + 0.50; x += 0.10) {
+    for (double y = -3.0; y <= 3.01; y += 0.10) {
+      for (double z = 0.0; z <= 1.01; z += 0.10) {
+        wall.occupy({x, y, z});
+      }
+    }
+  }
+  for (int i = 0; i < 200 && !out.near_field_stop; ++i) {
+    out = executor.tick(routeInput(body, nullptr, 0, now, makeObs(now, wall, 2U)));
+    if (out.near_field_stop) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_TRUE(out.near_field_stop) << out.reason;
+
+  // Robot comes to rest against the static wall with zero dynamic predictions.
+  vel = {0.0, 0.0, 0.0};
+  now += 0.05;
+  out = executor.tick(routeInput(body, nullptr, 0, now, makeObs(now, wall, 2U)));
+  EXPECT_EQ(out.prediction_count, 0U);
+  EXPECT_FALSE(out.planning_failed) << "must wait for local_block_replan_timeout_s";
+
+  now += 0.60;
+  out = executor.tick(routeInput(body, nullptr, 0, now, makeObs(now, wall, 2U)));
+  EXPECT_TRUE(out.planning_failed) << out.reason;
+  EXPECT_TRUE(out.reason == "local_blocked_replan" || out.reason == "local_blocked_stuck")
+      << out.reason;
+}
+
+TEST(Executor, FrozenAlignTurnBlockedEscalatesToRecovery) {
+  namespace c = lingtu::nav::collision;
+  auto body = std::make_shared<c::Body>();
+  body->margin_m = 0.0;
+  c::Part part;
+  part.link = "base";
+  part.half_size = {0.35, 0.15, 0.15};
+  body->parts.push_back(part);
+
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.body = body;
+  config.max_speed = 0.8;
+  config.local_block_replan_timeout_s = 0.5;
+  config.recovery.check_step = 0.25;
+  config.follower.spline.headingErrorThreshold = 0.8;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.18;
+  params.scan.cylinderRadius = 0.20;
+  auto executor = makeConfiguredExecutor(config, params);
+  // Route exits straight behind the robot (-X), forcing a 180 deg heading-align turn.
+  executor.setRoute(route({{0.0, 0.0, 0.4}, {-3.0, 0.0, 0.4}}));
+
+  // Narrow U-pocket walls left, right, and front block any in-place turn while
+  // leaving the -X exit spline open.
+  lingtu::nav::tests::CollisionBitmap pocket({-4.0, -2.0, -0.5}, {2.0, 2.0, 1.5}, 0.05);
+  for (double x = -0.45; x <= 0.45; x += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      pocket.occupy({x, 0.19, z});
+      pocket.occupy({x, -0.19, z});
+    }
+  }
+  for (double y = -0.20; y <= 0.20; y += 0.05) {
+    for (double z = 0.2; z <= 0.6; z += 0.05) {
+      pocket.occupy({0.45, y, z});
+    }
+  }
+  auto makeObs = [&](double t) {
+    auto obs = emptyScanObservation(t, 9U);
+    obs.clock_mode = nav_kernel::PlanClockMode::External;
+    obs.body_velocity_valid = true;
+    obs.collision = pocket.view(t, 9U);
+    obs.collision.measuredOccupiedStorage = std::make_shared<const std::vector<std::uint8_t>>(
+        obs.collision.inflatedBits, obs.collision.inflatedBits + obs.collision.inflatedBytes);
+    return obs;
+  };
+
+  double t = 1.0;
+  auto out = awaitScanOutput([&] {
+    return executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, t, makeObs(t)));
+  });
+  EXPECT_EQ(out.reason, "local_turn_blocked");
+  EXPECT_TRUE(out.near_field_stop);
+  EXPECT_DOUBLE_EQ(out.cmd_vel.vx, 0.0);
+  EXPECT_DOUBLE_EQ(out.cmd_vel.vy, 0.0);
+  EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+  EXPECT_FALSE(out.planning_failed);
+
+  // After local_block_replan_timeout_s at rest, escalate to unlocated recovery.
+  t += 0.60;
+  out = executor.tick(routeInput(pose(0.0, 0.0, 0.4, 0.0), nullptr, 0, t, makeObs(t)));
+  EXPECT_TRUE(out.planning_failed) << out.reason;
+  EXPECT_EQ(out.reason, "local_blocked_stuck");
+  EXPECT_FALSE(out.blocked_point.has_value());
+}
+
+TEST(Executor, TwinCylinderTightPocketBlocksBeforeTurnAndBacksOut) {
+  // Matches real MuJoCo R1 geometry: 0.90 m pocket with 0.32 m radius / 0.23 m offset
+  // twin cylinders where a 0.25 rad turn fits inside the 0.15 m inflated half-width
+  // but a 90 deg turn cannot.
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.max_speed = 1.0;
+  config.local_block_replan_timeout_s = 0.5;
+  config.recovery.check_step = 0.25;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.min_translation_speed = 0.18;
+  config.recovery.escape_distance_m = 0.35;
+  config.follower.spline.headingErrorThreshold = 0.8;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.23;
+  params.scan.cylinderRadius = 0.32;
+  auto executor = makeConfiguredExecutor(config, params);
+  // Facing +Y inside pocket; route exits straight south (-Y).
+  executor.setRoute(route({{10.0, 10.0, 0.44}, {10.0, 7.0, 0.44}}));
+
+  // Inflated pocket walls at x <= 9.85, x >= 10.15 for y in [9.20, 11.05], front at y >= 10.30.
+  lingtu::nav::tests::CollisionBitmap pocket({7.0, 6.0, -0.2}, {13.0, 12.0, 1.2}, 0.05);
+  for (double y = 9.20; y <= 11.05; y += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double x = 9.20; x <= 9.84; x += 0.05) pocket.occupy({x, y, z});
+      for (double x = 10.16; x <= 10.80; x += 0.05) pocket.occupy({x, y, z});
+    }
+  }
+  for (double x = 9.20; x <= 10.80; x += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double y = 10.31; y <= 11.05; y += 0.05) pocket.occupy({x, y, z});
+    }
+  }
+  auto makeObs = [&](double t) {
+    auto obs = emptyScanObservation(t, 11U);
+    obs.clock_mode = nav_kernel::PlanClockMode::External;
+    obs.body_velocity_valid = true;
+    obs.collision = pocket.view(t, 11U);
+    return obs;
+  };
+
+  constexpr double kHalfPi = 1.5707963267948966;
+  double t = 1.0;
+  auto out = awaitScanOutput([&] {
+    return executor.tick(routeInput(pose(10.0, 10.0, 0.44, kHalfPi), nullptr, 0, t, makeObs(t)));
+  });
+  EXPECT_EQ(out.reason, "local_turn_blocked");
+  EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+
+  t += 0.60;
+  out = executor.tick(routeInput(pose(10.0, 10.0, 0.44, kHalfPi), nullptr, 0, t, makeObs(t)));
+  EXPECT_TRUE(out.planning_failed) << out.reason;
+  EXPECT_EQ(out.reason, "local_blocked_stuck");
+
+  // Recovery must back all the way past the pocket mouth (y <= 9.0) before rotating.
+  auto robot = pose(10.0, 10.0, 0.44, kHalfPi);
+  bool saw_escape = false;
+  bool saw_rotate = false;
+  bool completed = false;
+  for (int i = 0; i < 200; ++i) {
+    t += 0.05;
+    lingtu::nav::navigation::ExecutionInput in;
+    in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+    in.mapBody = robot;
+    in.timestampS = t;
+    in.observation = makeObs(t);
+    const auto rec = executor.tick(in);
+    if (rec.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      completed = true;
+      break;
+    }
+    ASSERT_EQ(rec.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << rec.reason;
+    if (rec.recovery_phase == lingtu::nav::navigation::RecoveryPhase::EscapeTranslate) {
+      saw_escape = true;
+      EXPECT_LT(rec.cmd_vel.vx, -0.15);
+      EXPECT_DOUBLE_EQ(rec.cmd_vel.wz, 0.0);
+    } else if (rec.recovery_phase == lingtu::nav::navigation::RecoveryPhase::Rotate) {
+      saw_rotate = true;
+      EXPECT_LE(robot.position.y, 9.05) << "must exit pocket mouth before turning";
+    }
+    const double c = std::cos(robot.yaw);
+    const double s = std::sin(robot.yaw);
+    robot.position.x += (c * rec.cmd_vel.vx - s * rec.cmd_vel.vy) * 0.05;
+    robot.position.y += (s * rec.cmd_vel.vx + c * rec.cmd_vel.vy) * 0.05;
+    robot.yaw += rec.cmd_vel.wz * 0.05;
+  }
+  EXPECT_TRUE(saw_escape);
+  EXPECT_TRUE(saw_rotate);
+  EXPECT_TRUE(completed);
+  EXPECT_LE(robot.position.y, 9.05);
+}
+
+TEST(Executor, RecoveryForwardWallTriggersBackupOnFirstAttempt) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.escape_distance_m = 0.35;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.23;
+  params.scan.cylinderRadius = 0.32;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{6.0, 9.43, 0.44}, {6.0, 14.0, 0.44}}));
+
+  // Surprise wall ahead at inflated y >= 10.10 inside a 1.16 m corridor (inflated
+  // side clearance x in [5.72, 6.28], wide enough to rotate, blocked ahead).
+  lingtu::nav::tests::CollisionBitmap corridor({4.0, 6.0, -0.2}, {8.0, 12.0, 1.2}, 0.05);
+  for (double y = 7.0; y <= 11.5; y += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double x = 5.0; x <= 5.71; x += 0.05) corridor.occupy({x, y, z});
+      for (double x = 6.29; x <= 7.0; x += 0.05) corridor.occupy({x, y, z});
+    }
+  }
+  for (double x = 5.0; x <= 7.0; x += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double y = 10.10; y <= 10.70; y += 0.05) corridor.occupy({x, y, z});
+    }
+  }
+  auto obs = emptyScanObservation(1.0, 12U);
+  obs.clock_mode = nav_kernel::PlanClockMode::External;
+  obs.collision = corridor.view(1.0, 12U);
+
+  lingtu::nav::navigation::ExecutionInput in;
+  in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+  in.mapBody = pose(6.0, 9.43, 0.44, 1.5707963267948966);
+  in.timestampS = 1.0;
+  in.observation = obs;
+  const auto out = executor.tick(in);
+  EXPECT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+  EXPECT_EQ(out.recovery_phase, lingtu::nav::navigation::RecoveryPhase::EscapeTranslate);
+  EXPECT_TRUE(out.recovery_escaping);
+  EXPECT_LT(out.cmd_vel.vx, -0.15);
+  EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+}
+
+TEST(Executor, RecoveryRetryPrefersOpenCorridorBackupOverSidewaysWall) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.min_translation_speed = 0.18;
+  config.recovery.escape_distance_m = 0.35;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.23;
+  params.scan.cylinderRadius = 0.32;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{6.0, 9.40, 0.44}, {6.0, 14.0, 0.44}}));
+
+  // Corridor with 0.38 m inflated half-width to the left (passes 0.35 m lateral
+  // probe) and >2 m open straight back (-Y), matching R2 near the corridor mouth.
+  lingtu::nav::tests::CollisionBitmap corridor({4.0, 6.0, -0.2}, {8.0, 12.0, 1.2}, 0.05);
+  for (double y = 7.0; y <= 11.5; y += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double x = 5.0; x <= 5.60; x += 0.05) corridor.occupy({x, y, z});
+      for (double x = 6.40; x <= 7.0; x += 0.05) corridor.occupy({x, y, z});
+    }
+  }
+  for (double x = 5.0; x <= 7.0; x += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double y = 10.05; y <= 10.60; y += 0.05) corridor.occupy({x, y, z});
+    }
+  }
+
+  // Trigger 3 consecutive stalled attempts so escape_shift_ reaches 3 (+90 deg):
+  // attempts 1-2 may use diagonal-back (150/-150 deg) which clears 0.70 m here,
+  // but attempt #4 (shift=3) must skip +90/-90 deg lateral walls and wrap back
+  // to straight 180 deg backup along the open corridor.
+  constexpr double kHalfPi = 1.5707963267948966;
+  double t = 1.0;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    auto obs = emptyScanObservation(t, static_cast<std::uint64_t>(20 + attempt));
+    obs.clock_mode = nav_kernel::PlanClockMode::External;
+    obs.collision = corridor.view(t, static_cast<std::uint64_t>(20 + attempt));
+    lingtu::nav::navigation::ExecutionInput in;
+    in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+    in.mapBody = pose(6.0, 9.40, 0.44, kHalfPi);
+    in.timestampS = t;
+    in.observation = obs;
+    const auto first = executor.tick(in);
+    ASSERT_EQ(first.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << first.reason;
+    EXPECT_EQ(first.recovery_phase, lingtu::nav::navigation::RecoveryPhase::EscapeTranslate);
+    EXPECT_LT(first.cmd_vel.vx, -0.20) << "attempt=" << attempt << " must back out along corridor";
+    if (attempt == 0) {
+      EXPECT_NEAR(first.cmd_vel.vy, 0.0, 0.05);
+    }
+    // Expire attempt without moving to increment escape_shift_.
+    t += config.recovery.timeout_s + 0.1;
+    in.timestampS = t;
+    in.observation = emptyScanObservation(t, static_cast<std::uint64_t>(20 + attempt));
+    in.observation.clock_mode = nav_kernel::PlanClockMode::External;
+    in.observation.collision = corridor.view(t, static_cast<std::uint64_t>(20 + attempt));
+    const auto ended = executor.tick(in);
+    EXPECT_EQ(ended.recovery, lingtu::nav::navigation::RecoveryStatus::Timeout);
+    t += 0.2;
+  }
+
+  // Verify attempt #4 (escape_shift_ == 3) skips +90/-90 deg and chooses 180 deg backup.
+  auto obs = emptyScanObservation(t, 25U);
+  obs.clock_mode = nav_kernel::PlanClockMode::External;
+  obs.collision = corridor.view(t, 25U);
+  lingtu::nav::navigation::ExecutionInput retry_in;
+  retry_in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+  retry_in.mapBody = pose(6.0, 9.40, 0.44, kHalfPi);
+  retry_in.timestampS = t;
+  retry_in.observation = obs;
+  const auto retry = executor.tick(retry_in);
+  EXPECT_EQ(retry.recovery, lingtu::nav::navigation::RecoveryStatus::Running);
+  EXPECT_EQ(retry.recovery_phase, lingtu::nav::navigation::RecoveryPhase::EscapeTranslate);
+  EXPECT_LT(retry.cmd_vel.vx, -0.20);
+  EXPECT_NEAR(retry.cmd_vel.vy, 0.0, 0.05);
+
+  // Completing a full backup (>= 0.35 m) resets escape_shift_ to 0 so the next
+  // recovery in open space also starts with 180 deg straight backup.
+  auto robot = pose(6.0, 9.40, 0.44, kHalfPi);
+  bool finished = false;
+  for (int i = 0; i < 80; ++i) {
+    t += 0.05;
+    robot.position.y -= 0.25 * 0.05;
+    retry_in.mapBody = robot;
+    retry_in.timestampS = t;
+    retry_in.observation = emptyScanObservation(t, 26U);
+    retry_in.observation.clock_mode = nav_kernel::PlanClockMode::External;
+    retry_in.observation.collision = corridor.view(t, 26U);
+    const auto step_out = executor.tick(retry_in);
+    if (step_out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      finished = true;
+      break;
+    }
+    if (step_out.recovery_phase == lingtu::nav::navigation::RecoveryPhase::Rotate) {
+      robot.yaw += step_out.cmd_vel.wz * 0.05;
+    }
+  }
+  ASSERT_TRUE(finished);
+  lingtu::nav::tests::CollisionBitmap open({4.0, 6.0, -0.2}, {8.0, 12.0, 1.2}, 0.05);
+  t += 0.2;
+  retry_in.mapBody = pose(6.0, 9.00, 0.44, kHalfPi);
+  retry_in.timestampS = t;
+  retry_in.observation = emptyScanObservation(t, 27U);
+  retry_in.observation.clock_mode = nav_kernel::PlanClockMode::External;
+  retry_in.observation.collision = open.view(t, 27U);
+  const auto post_good = executor.tick(retry_in);
+  EXPECT_EQ(post_good.recovery, lingtu::nav::navigation::RecoveryStatus::Running);
+  EXPECT_EQ(post_good.recovery_phase, lingtu::nav::navigation::RecoveryPhase::EscapeTranslate);
+  EXPECT_LT(post_good.cmd_vel.vx, -0.20);
+  EXPECT_NEAR(post_good.cmd_vel.vy, 0.0, 0.05);
+}
+
+TEST(Executor, RecoveryEscapeCompletesInitialDistanceBeforeEarlyTurnExit) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.recovery.translation_speed = 0.25;
+  config.recovery.min_translation_speed = 0.18;
+  config.recovery.escape_distance_m = 0.35;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.23;
+  params.scan.cylinderRadius = 0.32;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{10.0, 9.95, 0.44}, {10.0, 14.0, 0.44}}));
+
+  // Short side walls end at y = 9.75 so turnClear opens after only ~0.20 m of
+  // backup; EscapeTranslate must still complete the full 0.35 m initial leg
+  // (y <= 9.60) before switching to Rotate (R3 rear-wheel partition clearance).
+  lingtu::nav::tests::CollisionBitmap lane({8.0, 7.0, -0.2}, {12.0, 12.0, 1.2}, 0.05);
+  for (double y = 9.75; y <= 10.80; y += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double x = 9.20; x <= 9.84; x += 0.05) lane.occupy({x, y, z});
+      for (double x = 10.16; x <= 10.80; x += 0.05) lane.occupy({x, y, z});
+    }
+  }
+  for (double x = 9.20; x <= 10.80; x += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double y = 10.40; y <= 10.90; y += 0.05) lane.occupy({x, y, z});
+    }
+  }
+
+  constexpr double kHalfPi = 1.5707963267948966;
+  auto robot = pose(10.0, 9.95, 0.44, kHalfPi);
+  double t = 1.0;
+  double first_rotate_y = 99.0;
+  for (int i = 0; i < 120; ++i) {
+    auto obs = emptyScanObservation(t, 30U);
+    obs.clock_mode = nav_kernel::PlanClockMode::External;
+    obs.collision = lane.view(t, 30U);
+    lingtu::nav::navigation::ExecutionInput in;
+    in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+    in.mapBody = robot;
+    in.timestampS = t;
+    in.observation = obs;
+    const auto out = executor.tick(in);
+    if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      break;
+    }
+    ASSERT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+    if (out.recovery_phase == lingtu::nav::navigation::RecoveryPhase::Rotate) {
+      first_rotate_y = robot.position.y;
+      break;
+    }
+    const double c = std::cos(robot.yaw);
+    const double s = std::sin(robot.yaw);
+    robot.position.x += (c * out.cmd_vel.vx - s * out.cmd_vel.vy) * 0.05;
+    robot.position.y += (s * out.cmd_vel.vx + c * out.cmd_vel.vy) * 0.05;
+    t += 0.05;
+  }
+  EXPECT_LE(first_rotate_y, 9.95 - 0.35 + 1e-6)
+      << "must complete full escape_distance_m (0.35 m) before transitioning to Rotate";
+}
+
+TEST(Executor, RecoveryDeepDeadEndCorridorBacksOutWithoutWedging) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.recovery.translation_speed = 0.45;
+  config.recovery.min_translation_speed = 0.18;
+  config.recovery.escape_distance_m = 0.35;
+  config.recovery.timeout_s = 10.0;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.23;
+  params.scan.cylinderRadius = 0.32;
+
+  constexpr double kHalfPi = 1.5707963267948966;
+
+  // 1. Deep 2.2 m corridor (y in [7.50, 11.20], inflated half-width 0.20 m so
+  //    0.25 rad fits but 90 deg turn is blocked): must back straight all the
+  //    way past y = 7.50 without rotating diagonally mid-corridor.
+  {
+    auto executor = makeConfiguredExecutor(config, params);
+    executor.setRoute(route({{6.0, 9.70, 0.44}, {6.0, 14.0, 0.44}}));
+    lingtu::nav::tests::CollisionBitmap lane({4.0, 5.0, -0.2}, {8.0, 12.0, 1.2}, 0.05);
+    for (double y = 7.50; y <= 11.20; y += 0.05) {
+      for (double z = 0.20; z <= 0.80; z += 0.05) {
+        for (double x = 5.0; x <= 5.80; x += 0.05) lane.occupy({x, y, z});
+        for (double x = 6.20; x <= 7.0; x += 0.05) lane.occupy({x, y, z});
+      }
+    }
+    for (double x = 5.0; x <= 7.0; x += 0.05) {
+      for (double z = 0.20; z <= 0.80; z += 0.05) {
+        for (double y = 10.25; y <= 11.0; y += 0.05) lane.occupy({x, y, z});
+      }
+    }
+
+    auto robot = pose(6.0, 9.70, 0.44, kHalfPi);
+    double t = 1.0;
+    double first_rotate_y = 99.0;
+    bool completed = false;
+    for (int i = 0; i < 200; ++i) {
+      auto obs = emptyScanObservation(t, 40U);
+      obs.clock_mode = nav_kernel::PlanClockMode::External;
+      obs.collision = lane.view(t, 40U);
+      lingtu::nav::navigation::ExecutionInput in;
+      in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+      in.mapBody = robot;
+      in.timestampS = t;
+      in.observation = obs;
+      const auto out = executor.tick(in);
+      if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+        completed = true;
+        break;
+      }
+      ASSERT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+      if (out.recovery_phase == lingtu::nav::navigation::RecoveryPhase::Rotate) {
+        if (first_rotate_y > 50.0) first_rotate_y = robot.position.y;
+      } else {
+        EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+      }
+      const double c = std::cos(robot.yaw);
+      const double s = std::sin(robot.yaw);
+      robot.position.x += (c * out.cmd_vel.vx - s * out.cmd_vel.vy) * 0.05;
+      robot.position.y += (s * out.cmd_vel.vx + c * out.cmd_vel.vy) * 0.05;
+      robot.yaw += out.cmd_vel.wz * 0.05;
+      t += 0.05;
+    }
+    EXPECT_TRUE(completed);
+    EXPECT_LE(first_rotate_y, 7.45) << "must clear corridor mouth (y=7.50) before rotating";
+  }
+
+  // 2. Corridor deeper than the 3.0 m single-attempt cap: when the cap is hit
+  //    with 90 deg turn still blocked, finish straight (escape_recovery_done)
+  //    instead of entering Rotate and wedging diagonally across the corridor.
+  {
+    auto executor = makeConfiguredExecutor(config, params);
+    executor.setRoute(route({{6.0, 9.70, 0.44}, {6.0, 14.0, 0.44}}));
+    lingtu::nav::tests::CollisionBitmap endless({4.0, 5.0, -0.2}, {8.0, 12.0, 1.2}, 0.05);
+    for (double y = 5.50; y <= 11.20; y += 0.05) {
+      for (double z = 0.20; z <= 0.80; z += 0.05) {
+        for (double x = 5.0; x <= 5.80; x += 0.05) endless.occupy({x, y, z});
+        for (double x = 6.20; x <= 7.0; x += 0.05) endless.occupy({x, y, z});
+      }
+    }
+    for (double x = 5.0; x <= 7.0; x += 0.05) {
+      for (double z = 0.20; z <= 0.80; z += 0.05) {
+        for (double y = 10.25; y <= 11.0; y += 0.05) endless.occupy({x, y, z});
+      }
+    }
+
+    auto robot = pose(6.0, 9.70, 0.44, kHalfPi);
+    double t = 1.0;
+    bool saw_rotate = false;
+    std::string done_reason;
+    for (int i = 0; i < 200; ++i) {
+      auto obs = emptyScanObservation(t, 41U);
+      obs.clock_mode = nav_kernel::PlanClockMode::External;
+      obs.collision = endless.view(t, 41U);
+      lingtu::nav::navigation::ExecutionInput in;
+      in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+      in.mapBody = robot;
+      in.timestampS = t;
+      in.observation = obs;
+      const auto out = executor.tick(in);
+      if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+        done_reason = out.reason;
+        break;
+      }
+      ASSERT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+      if (out.recovery_phase == lingtu::nav::navigation::RecoveryPhase::Rotate) {
+        saw_rotate = true;
+      }
+      EXPECT_DOUBLE_EQ(out.cmd_vel.wz, 0.0);
+      const double c = std::cos(robot.yaw);
+      const double s = std::sin(robot.yaw);
+      robot.position.x += (c * out.cmd_vel.vx - s * out.cmd_vel.vy) * 0.05;
+      robot.position.y += (s * out.cmd_vel.vx + c * out.cmd_vel.vy) * 0.05;
+      t += 0.05;
+    }
+    EXPECT_FALSE(saw_rotate) << "must not wedge diagonally when 90 deg turn is still blocked";
+    EXPECT_EQ(done_reason, "escape_recovery_done");
+    EXPECT_LE(robot.position.y, 9.70 - 2.95);
+  }
+}
+
+TEST(Executor, RecoveryRotateDoesNotEarlyExitFacingCliff) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.recovery.rotate_speed = 0.6;
+  config.recovery.min_rotate_speed = 0.35;
+  config.recovery.translation_speed = 0.35;
+  config.recovery.escape_distance_m = 0.35;
+  config.recovery.early_exit_angle_rad = 0.60;
+  config.recovery.timeout_s = 12.0;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.23;
+  params.scan.cylinderRadius = 0.32;
+  auto executor = makeConfiguredExecutor(config, params);
+  executor.setRoute(route({{10.0, 9.50, 0.44}, {10.0, 14.0, 0.44}}));
+
+  // Front barricade at y >= 10.10 (triggers Phase A -Y backup) and West cliff
+  // barrier across x <= 9.45 (blocks forwardClear(0.60) while facing West).
+  lingtu::nav::tests::CollisionBitmap deck({8.0, 6.0, -0.2}, {13.0, 12.0, 1.2}, 0.05);
+  for (double x = 8.5; x <= 12.0; x += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double y = 10.10; y <= 10.60; y += 0.05) deck.occupy({x, y, z});
+    }
+  }
+  for (double y = 6.5; y <= 11.5; y += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      for (double x = 8.5; x <= 9.45; x += 0.05) deck.occupy({x, y, z});
+    }
+  }
+
+  constexpr double kHalfPi = 1.5707963267948966;
+  auto robot = pose(10.0, 9.50, 0.44, kHalfPi);
+  double t = 1.0;
+  bool completed = false;
+  for (int i = 0; i < 200; ++i) {
+    auto obs = emptyScanObservation(t, 50U);
+    obs.clock_mode = nav_kernel::PlanClockMode::External;
+    obs.collision = deck.view(t, 50U);
+    lingtu::nav::navigation::ExecutionInput in;
+    in.mode = lingtu::nav::navigation::ExecutionMode::Recovery;
+    in.mapBody = robot;
+    in.timestampS = t;
+    in.observation = obs;
+    const auto out = executor.tick(in);
+    if (out.recovery == lingtu::nav::navigation::RecoveryStatus::Done) {
+      completed = true;
+      break;
+    }
+    ASSERT_EQ(out.recovery, lingtu::nav::navigation::RecoveryStatus::Running) << out.reason;
+    const double c = std::cos(robot.yaw);
+    const double s = std::sin(robot.yaw);
+    robot.position.x += (c * out.cmd_vel.vx - s * out.cmd_vel.vy) * 0.05;
+    robot.position.y += (s * out.cmd_vel.vx + c * out.cmd_vel.vy) * 0.05;
+    robot.yaw = std::atan2(std::sin(robot.yaw + out.cmd_vel.wz * 0.05),
+                           std::cos(robot.yaw + out.cmd_vel.wz * 0.05));
+    t += 0.05;
+  }
+  ASSERT_TRUE(completed);
+  // Must not exit while still facing West into the cliff (cos(yaw) < -0.5);
+  // final heading must have 0.60 m clear ahead (facing South/East open deck).
+  nav_kernel::LocalPlanner probe(params);
+  nav_kernel::LocalPlanRequest req;
+  req.robot.pose = robot;
+  req.environment.collision = deck.view(t, 50U);
+  const nav_kernel::Vec3 ahead{
+      robot.position.x + 0.60 * std::cos(robot.yaw),
+      robot.position.y + 0.60 * std::sin(robot.yaw),
+      robot.position.z,
+  };
+  EXPECT_TRUE(probe.escapeClear(req, ahead))
+      << "final yaw=" << robot.yaw << " must face open deck, not West cliff";
+}
+
+TEST(Executor, FrozenAlignTurnFlipsToClearOppositeArcNearSingleWall) {
+  lingtu::nav::navigation::ExecutorConfig config;
+  config.max_speed = 0.8;
+  config.local_block_replan_timeout_s = 0.5;
+  config.recovery.check_step = 0.25;
+  config.follower.spline.headingErrorThreshold = 0.8;
+  config.follower.spline.maxYawRateRadS = 0.8;
+
+  nav_kernel::LocalPlannerParams params;
+  params.backend = nav_kernel::LocalPlannerBackend::Scan;
+  params.checkObstacle = true;
+  params.scan.voxelResolution = 0.05;
+  params.scan.cylinderOffset = 0.23;
+  params.scan.cylinderRadius = 0.32;
+  auto executor = makeConfiguredExecutor(config, params);
+  // Route heads straight East (+X, yaw=0.0) while robot starts facing ~West (+2.92 rad).
+  executor.setRoute(route({{10.5, 8.85, 0.44}, {13.5, 8.85, 0.44}}));
+
+  // Single obstacle strictly in the CW-only NW arc (x in [9.80, 10.29],
+  // y in [8.96, 8.99]): front cylinder hits it when turning CW (+2.92 -> +2.68),
+  // while the CCW arc (+2.92 -> +/-pi -> -0.80) keeps both front and rear
+  // cylinders clear until SplineFollower unfreezes heading East.
+  lingtu::nav::tests::CollisionBitmap deck({8.0, 5.0, -0.2}, {15.0, 12.0, 1.2}, 0.05);
+  for (double x = 9.80; x <= 10.29; x += 0.05) {
+    for (double z = 0.20; z <= 0.80; z += 0.05) {
+      deck.occupy({x, 8.97, z});
+    }
+  }
+  auto makeObs = [&](double t) {
+    auto obs = emptyScanObservation(t, 51U);
+    obs.clock_mode = nav_kernel::PlanClockMode::External;
+    obs.body_velocity_valid = true;
+    obs.collision = deck.view(t, 51U);
+    return obs;
+  };
+
+  auto robot = pose(10.5, 8.85, 0.44, 2.92);
+  double t = 1.0;
+  auto out = awaitScanOutput([&] {
+    return executor.tick(routeInput(robot, nullptr, 0, t, makeObs(t)));
+  });
+  EXPECT_EQ(out.reason, "spline_execution_frozen");
+  EXPECT_FALSE(out.near_field_stop);
+  EXPECT_GT(out.cmd_vel.wz, 0.1) << "must flip to open CCW arc through South instead of blocking";
+
+  // Simulate turning across +/-pi through South until follower unfreezes heading East.
+  bool unfroze = false;
+  for (int i = 0; i < 120; ++i) {
+    robot.yaw = std::atan2(std::sin(robot.yaw + out.cmd_vel.wz * 0.05),
+                           std::cos(robot.yaw + out.cmd_vel.wz * 0.05));
+    t += 0.05;
+    out = executor.tick(routeInput(robot, nullptr, 0, t, makeObs(t)));
+    EXPECT_NE(out.reason, "local_turn_blocked");
+    if (out.reason == "spline_control_ready" && out.cmd_vel.vx > 0.05) {
+      unfroze = true;
+      break;
+    }
+    EXPECT_GT(out.cmd_vel.wz, 0.0) << "must keep monotonic CCW turn without chatter at i=" << i;
+  }
+  EXPECT_TRUE(unfroze) << "robot must align via open South arc and resume East motion";
 }

@@ -31,7 +31,10 @@ Generated hardware contract:
 - leg speed limit: `17.48 rad/s`; wheel speed limit: `44 rad/s`
 - Wheel collision radius is copied from the selected URDF; the checked-in
   MJCF uses `0.093 m`.
-- `v4_nominal_stand` keyframe: a valid V4 standing reference with no joint-limit target
+- `v4_board_stand` starts the simulation at the deployed W5 standing angles and
+  the `0.46 m` training reset height above the spawn origin.
+- `v4_nominal_stand` is the reference for regenerating the shared navigation
+  geometry.
 
 The upstream V4 URDF reviewed on 2026-09-08 uses `0.095 m` wheel collision
 radii. Regenerating from that revision also changes geometry. Use the URDF

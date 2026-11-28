@@ -15,41 +15,25 @@ class ExecutorHarness : public navigation::Executor {
   void setRoute(const std::vector<nav_kernel::Vec3> &points,
                 std::optional<double> = std::nullopt,
                 std::optional<double> goal_tolerance_m = std::nullopt,
-                std::optional<double> yaw_tolerance_rad = std::nullopt) {
-    navigation::Executor::setRoute(
-        navigation::Route{points, goal_tolerance_m, yaw_tolerance_rad});
+                std::optional<double> = std::nullopt) {
+    navigation::Executor::setRoute(navigation::Route{points, goal_tolerance_m});
   }
 
   void clearRoute() { clear(); }
 
   navigation::ExecutionOutput tick(
-      const nav_kernel::Pose &body, const float *obstacles, int obstacle_count,
-      double timestamp_s, navigation::TraversabilityGridView traversability = {},
+      const nav_kernel::Pose &body, const float *, int, double timestamp_s,
       navigation::ExecutionObservation observation = {}) {
     return navigation::Executor::tick(navigation::ExecutionInput{
-        navigation::ExecutionMode::Route, body, body, {}, obstacles, obstacle_count,
-        timestamp_s, traversability, observation, {}});
-  }
-
-  navigation::ExecutionOutput tickOdom(
-      const nav_kernel::Pose &map_body, const nav_kernel::Pose &odom_body,
-      const navigation::MapFromOdomTransform &map_from_odom,
-      const float *obstacles, int obstacle_count, double timestamp_s,
-      navigation::TraversabilityGridView traversability = {},
-      navigation::ExecutionObservation observation = {}) {
-    return navigation::Executor::tick(navigation::ExecutionInput{
-        navigation::ExecutionMode::Route, map_body, odom_body, map_from_odom,
-        obstacles, obstacle_count, timestamp_s, traversability, observation, {}});
+        navigation::ExecutionMode::Route, body, timestamp_s, observation, {}});
   }
 
   navigation::ExecutionOutput tickIntent(
       const nav_kernel::Pose &body, const nav_kernel::Twist &intent,
-      const float *obstacles, int obstacle_count, double timestamp_s,
-      navigation::TraversabilityGridView traversability = {},
+      const float *, int, double timestamp_s,
       navigation::ExecutionObservation observation = {}) {
     return navigation::Executor::tick(navigation::ExecutionInput{
-        navigation::ExecutionMode::MotionIntent, body, body, {}, obstacles,
-        obstacle_count, timestamp_s, traversability, observation, intent});
+        navigation::ExecutionMode::MotionIntent, body, timestamp_s, observation, intent});
   }
 };
 

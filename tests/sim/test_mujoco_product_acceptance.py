@@ -898,7 +898,7 @@ def test_scan_uses_actual_ltlio_localization(
     assert {
         plan.native_process_environment["LINGTU_SLAM_CONFIG"].replace("\\", "/")
         for plan in plans
-    } == {"src/localization/ltlio/config/sim_mid360_slam.yaml"}
+    } == {"config/system/settings/sim_mid360_slam.yaml"}
     assert not any(product_acceptance._uses_mujoco_truth_localization(plan) for plan in plans)
     assert {plan.process("slam").name for plan in plans} == {"slam_runtime"}
 
@@ -1344,7 +1344,7 @@ def test_rollback_probe_never_stops_an_unowned_replacement(
     assert report["ok"] is False
     assert report["probe_cleanup_verified"] is False
     assert "compare-and-stop identity" in report["cleanup_error"]
-    assert runner.calls == ["apply", "quiesce", "apply"]
+    assert runner.calls == ["apply", "stop", "apply"]
     assert (root / "current.json").is_file()
 
 
@@ -1554,7 +1554,7 @@ def test_exact_teleop_coordinator_never_stops_replacement_same_product_session(
     assert report["ok"] is False
     assert any("current Product session changed" in blocker for blocker in report["blockers"])
     assert any("compare-and-stop identity" in blocker for blocker in report["blockers"])
-    assert runner.calls == ["apply", "quiesce", "apply"]
+    assert runner.calls == ["apply", "stop", "apply"]
     current = json.loads((state_root / "current.json").read_text(encoding="utf-8"))
     assert current["product_session_id"] != report["lifecycle"]["ledger"]["product_session_id"]
 
@@ -1600,7 +1600,6 @@ def test_exact_teleop_rejects_session_replaced_before_switch_returns(
             sim_switch._commit_current(
                 exact_path,
                 plan,
-                {},
                 state_root,
                 product_session_id=replacement_session_id,
             )
@@ -1892,7 +1891,6 @@ def test_map_strict_runner_attaches_to_current_and_uses_gateway_save_api(
     sim_switch._commit_current(
         plan_path,
         plan,
-        {},
         tmp_path,
         product_session_id=product_session_id,
     )
@@ -2032,7 +2030,6 @@ def test_map_strict_runner_fails_when_saved_map_pcd_is_missing_or_empty(
     sim_switch._commit_current(
         plan_path,
         plan,
-        {},
         tmp_path,
         product_session_id=product_session_id,
     )
@@ -2125,7 +2122,6 @@ def test_map_strict_runner_rejects_current_session_change_during_gateway_save(
     sim_switch._commit_current(
         plan_path,
         plan,
-        {},
         tmp_path,
         product_session_id=original_session_id,
     )
@@ -2178,7 +2174,6 @@ def test_map_strict_runner_rejects_current_session_change_during_gateway_save(
             sim_switch._commit_current(
                 plan_path,
                 plan,
-                {},
                 tmp_path,
                 product_session_id=replacement_session_id,
             )
@@ -2210,7 +2205,7 @@ def test_map_strict_runner_rejects_current_session_change_during_gateway_save(
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["ok"] is False
     assert report["product_acceptance_passed"] is False
-    assert report["blockers"] == ["current RunPlan path must match its Product session"]
+    assert report["blockers"] == ["strict map acceptance current identity changed during Gateway save"]
 
 
 @pytest.mark.parametrize(
@@ -2381,7 +2376,6 @@ def test_tracking_gate_is_attach_only_and_preflight_does_not_call_gateway(
     sim_switch._commit_current(
         plan_path,
         plan,
-        {},
         tmp_path,
         product_session_id=product_session_id,
     )
@@ -2589,7 +2583,6 @@ def test_inspection_gate_is_attach_only_and_preflight_does_not_call_gateway(
     sim_switch._commit_current(
         plan_path,
         plan,
-        {},
         tmp_path,
         product_session_id=product_session_id,
     )
@@ -2822,7 +2815,7 @@ class _ThreePointInspectionGateway:
             {
                 "kind": 5,
                 "task_id": self.task_id,
-                "request_id": self.request_id,
+                "request_id": f"evidence-{loop_index * len(route_points) + index}",
                 "route_id": self.route["id"],
                 "route_revision": 1,
                 "map_id": "saved-map",
@@ -2840,6 +2833,8 @@ class _ThreePointInspectionGateway:
             return [events[0], events[2]]
         if self.timeline_failure == "reordered_middle":
             return [events[0], events[2], events[1]]
+        if self.timeline_failure == "foreign_action":
+            events[1]["request_id"] = events[0]["request_id"]
         return events
 
     def _get(self, path: str) -> dict[str, object]:
@@ -3140,7 +3135,7 @@ def test_inspection_current_map_identity_requires_map_name_and_runplan_binding(
         )
 
 
-@pytest.mark.parametrize("timeline_failure", ("missing_middle", "reordered_middle"))
+@pytest.mark.parametrize("timeline_failure", ("missing_middle", "reordered_middle", "foreign_action"))
 def test_inspection_attached_runner_rejects_missing_or_reordered_middle_native_evidence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3322,7 +3317,7 @@ def test_inspection_attached_runner_fails_closed_and_cancels_only_own_task(
                         {
                             "kind": 5,
                             "task_id": self.task_id,
-                            "request_id": request_id,
+                            "request_id": "evidence-own",
                             "route_id": route_id,
                             "route_revision": 1,
                             "map_id": "saved-map",
@@ -3475,9 +3470,9 @@ def test_inspection_attached_runner_fails_closed_and_cancels_only_own_task(
         )
     cancel_paths = [path for path, _body in gateway.posts if path.endswith("/cancel")]
     expected_cancel_paths = (
-        []
-        if failure in {"route_error", "native_recording_error", "native_failed", "native_failed_recording"}
-        else [f"/api/v1/inspection/tasks/{gateway.task_id}/cancel"]
+        [f"/api/v1/inspection/tasks/{gateway.task_id}/cancel"]
+        if failure in {"ack", "response_lost", "cleanup", "cleanup_recording"}
+        else []
     )
     assert cancel_paths == expected_cancel_paths
 

@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 import argparse
 import os
-from pathlib import Path
 import signal
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 from test_video_gst_cli import (
-    Fixture, events, free_port, has_whepserversink, matching_status,
-    publish_until_running, wait_for,
+    Fixture,
+    events,
+    free_port,
+    has_whepserversink,
+    matching_status,
+    publish_until_running,
+    wait_for,
 )
 
 

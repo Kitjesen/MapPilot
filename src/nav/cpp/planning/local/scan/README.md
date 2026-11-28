@@ -1,5 +1,25 @@
 # SCAN backend
 
+## Native spline command path (2026-11-20)
+
+The spline follower is a thin ROS-free adapter around the pinned SCAN
+`ClosedLoopController`. It forwards the controller's native speed, heading,
+body-axis and finish behavior without a second speed pipeline, pause clock,
+replacement hold, planar acceleration slew or yaw acceleration slew.
+
+Autonomous SCAN (`kAutonomyPath` / `ControlMode::Autonomy` without operator
+takeover) passes `ClosedLoopController` output directly through outer task
+speed and body-axis hard limits (`evaluateCommandSafety`) without `Executor`
+preview `sweepClear`, `terminal_correction` gain overrides, `VelocitySmoother`,
+or constant-height `FinalControl` `Grid` braking (`brakingOccupancy` /
+`brakingScale`). E-stop latch/confirmation, control-authority arbitration, map
+identity validation, `InputGate` sensor freshness, and teleop/takeover `Grid`
+braking remain intact outside the follower.
+
+Stair profile lifecycle, approach geometry and support metadata remain in the
+navigation and planner owners. Stair-only heading and speed values are not
+injected into ordinary spline tracking.
+
 ## Moving-boundary curve repair (2026-11-07)
 
 Time reallocation now refits the original rebound curve on every attempt;
@@ -109,18 +129,17 @@ the pinned source. Its components have separate responsibilities:
 
 | Component | Responsibility |
 | --- | --- |
-| [`PlannerFsm`](upstream/plan_manage/planner_fsm.h) | Accept targets and decide when to plan, replan, execute, hand off, finish or stop. |
+| [`Backend`](backend.cpp) | Accept reference routes, manage local target/replan/collision checks and drive `SCANPlannerManager` directly under the endpoint `NavFsm`. |
 | [`SCANPlannerManager`](upstream/plan_manage/planner_manager.h) | Run one planning attempt: initialize, optimize, check feasibility and adjust trajectory timing. |
 | [`seed.cpp`](upstream/plan_manage/seed.cpp) | Build velocity-ramp and reference-path seeds and allocate reference durations; owns no execution state. |
 | [`retiming.cpp`](upstream/plan_manage/retiming.cpp) | Implement manager timing, exact-boundary and feasibility operations; retains the manager's existing state and diagnostics. |
 | [`plan_container.hpp`](upstream/plan_manage/plan_container.hpp) | Store reference and local trajectory data. |
 | [`ClosedLoopController`](upstream/plan_manage/closed_loop_controller.h) | Compute velocity commands from the trajectory reference and measured state. |
 
-`planner_fsm.{h,cpp}` and `PlannerFsm` were renamed from the port's
-`scan_replan_fsm.{h,cpp}` and `SCANReplanFSM` on 2026-10-27. The name covers the
-whole local-trajectory lifecycle, not only replanning. This rename changes no
-states, thresholds, scheduling or external messages. The original filename and
-commit remain in the header and [upstream notes](upstream/UPSTREAM.md).
+The legacy six-state `PlannerFsm` (`planner_fsm.{h,cpp}`) was removed once
+outer goal/recovery lifecycle unified under the endpoint's single `NavFsm`.
+`Backend` now invokes `SCANPlannerManager` directly without the six-state FSM,
+dead manual/preset modes, or 1,000-failure counter.
 
 ## Port contract
 
@@ -191,8 +210,8 @@ LingTu's process and map adaptations live at the boundary:
   is scheduled separately at 20 Hz. The last published trajectory remains active
   until the FSM publishes a replacement or an emergency stop, matching the
   official controller/topic behavior.
-- `tracking/follower.*` adapts `SplineTarget` to the official closed-loop
-  controller. CMU `PathTarget` continues through its separate path follower.
+- `tracking/follower.*` adapts `SplineTarget` directly to SCAN's official
+  `ClosedLoopController`. CMU `PathTarget` and `PathAlgorithm` have been retired.
 
 The SCAN core contains no DDS, Product, freshness, final-control, Route cost,
 partial-path, virtual-boundary, custom slope, or fallback logic. Endpoint input
@@ -403,28 +422,10 @@ stopped completion instead of resurrecting its cached result.
 The controller uses the same effective speed limit. This does not introduce a
 separate speed-scaled trajectory clock.
 
-Spline tracking bounds ordinary XY command changes in world coordinates using
-`path_follower_max_accel_mps2`, and yaw changes using
-`path_follower_max_yaw_accel_rad_s2`. The physical input interval is independent
-of the spline execution clock. New trajectory IDs retain the previous command;
-repeated or invalid time intervals do not accrue acceleration budget. Initial
-valid measured body velocity may seed the command once; later measurements do
-not repeatedly reset the ramp. Heading alignment enters at SCAN's existing
-threshold and exits at the configured `path_follower_heading_align_exit_rad`.
-An operator angular-velocity request is passed as an explicit yaw-rate target,
-not converted to a continuously moving heading target. It leaves fixed-heading
-alignment and can turn while translating; existing yaw acceleration, speed and
-final collision limits still apply. Releasing the turn input uses the existing
-reference re-anchor at the current heading.
-
-Final control feeds its accepted command back into the follower, including
-nonzero braking reductions, so releasing a slowdown cannot restore an old
-high-speed candidate. This is software command feedback, not drive-response
-confirmation. Holds, cancellation, heading freezes and
-collision stops take precedence over smooth deceleration. Ordinary feedback
-changes are bounded; these hard-stop cases deliberately remain immediate.
-Merely lowering metadata on an already slow-enough spline does not create a
-new hold. There is no new hard jerk guarantee or joint XYZ/yaw trajectory optimizer.
+`Follower` wraps upstream SCAN `ClosedLoopController` directly and `LocalPlan`
+exposes the active `SplineTarget` via `LocalPlan::spline()`. An operator
+angular-velocity request is passed directly as a desired yaw-rate target to
+`ClosedLoopController`.
 
 Pure assisted SCAN teleop rotation has no translation spline. When the generic
 velocity smoother is disabled, FinalControl applies the same configured yaw
@@ -440,13 +441,12 @@ Ordinary input holds retain the trajectory. A requested replan invalidates the
 old planner result and follower target together. Resetting only Follower would
 replay a retained spline from its beginning.
 
-An autonomous final-motion collision refusal now calls
-`Executor::reportFinalMotionBlocked()`, which resets the SCAN task and follower
-target together. The next control update waits for a newly planned curve from
-the measured state. The rejected curve cannot resume after a one-cycle pause.
-The global route remains owned by Executor.
-Local reset retains Manager and its allocated A* node pool while clearing
-trajectory/reference state and recreating the small Optimizer and FSM objects.
+Endpoint final control reports autonomous linear holds through
+`Executor::pauseLinearMotion()`. Executor pauses both the planner's trajectory
+time and Follower's retained progress; `Backend` owns local collision
+replanning directly on `SCANPlannerManager` without an external CMU
+`reportFinalMotionBlocked()` reset loop. Local reset retains Manager and its
+allocated A* node pool while clearing trajectory/reference state.
 
 The stair-width check also discards a rejected local trajectory instead of
 freezing it indefinitely. The next local attempt uses measured motion while

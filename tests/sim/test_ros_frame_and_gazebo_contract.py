@@ -361,10 +361,11 @@ def test_lidar_module_uses_runtime_frame_contract():
 
 def test_native_motion_driver_uses_the_body_frame_contract():
     source = _read("src/drivers/real/motion/core.cpp")
+    core_rs = _read("src/kernels/drivers/motion_core/src/core.rs")
 
     assert not (REPO_ROOT / "src/drivers/real/thunder/han_dog_module.py").exists()
     assert not (REPO_ROOT / "src/drivers/real/thunder/connection.py").exists()
-    assert 'return frame == "body" || frame == "base_link";' in source
+    assert 'frame == "body" || frame == "base_link"' in core_rs
     assert "ActionReason::InvalidFrame" in source
 
 

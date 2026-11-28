@@ -307,7 +307,7 @@ def test_camera_module_keeps_static_info_while_dynamic_streams_stay_fresh(tmp_pa
 
 def test_camera_module_rejects_corrupt_shm_without_stopping_other_streams(tmp_path):
     paths = _write_rgbd_set(tmp_path)
-    write_committed_frame(paths["color"], payload_crc32=123)
+    write_committed_frame(paths["color"], stride=1)
     module = DdsCameraModule(
         color_shm_path=str(paths["color"]),
         depth_shm_path=str(paths["depth"]),
@@ -333,7 +333,7 @@ def test_camera_module_rejects_corrupt_shm_without_stopping_other_streams(tmp_pa
         assert health["frames"]["depth"] == 1
         assert health["frames"]["info"] == 1
         assert health["rejected_frames"]["color"] >= 1
-        assert "CRC mismatch" in str(health["error"])
+        assert "stride * height" in str(health["error"])
         rejected = health["rejected_frames"]["color"]
         time.sleep(0.02)
         assert module.health()["rejected_frames"]["color"] == rejected

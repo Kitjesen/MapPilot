@@ -1,217 +1,392 @@
 #include "posture.hpp"
 
-#include <algorithm>
+#include "lingtu_motion_core.h"
 
-#include "message/protocol/navigation.hpp"
+#include <chrono>
+#include <exception>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace lingtu::driver {
+namespace {
 
-PostureReply PostureControl::request(const message::PostureRequest &request, Body &body,
-                                    const std::string &zero_producer, bool fresh_zero,
-                                    bool profile_busy) {
-  using Kind = message::NavigationCommandKind;
-  for (const auto &ack : completed_) {
-    if (message::samePostureRequest(ack.request, request)) {
-      if (ack.request.action != request.action || ack.request.profile_name != request.profile_name ||
-          ack.request.external_session_id != request.external_session_id) {
-        return {{request, true, false, "request_id_conflict"}, std::nullopt};
-      }
-      if (request.phase == 2) {
-        const auto reason = ack.reason == "posture_action_ack_unknown"
-                                ? ack.reason
-                                : (ack.accepted ? "posture_already_accepted" : "posture_cancelled");
-        return {{request, true, false, reason}, std::nullopt};
-      }
-      auto replay = ack;
-      replay.request.phase = request.phase;
-      return {std::move(replay), std::nullopt};
-    }
-  }
-  PostureReply reply{{request, true, false, {}}, std::nullopt};
-  reply.new_request = request.phase == 0 &&
-      (!preparing_ || !message::samePostureRequest(*preparing_, request));
-  bool motion_changed = false;
-  auto finish = [&](const std::string &reason, bool accepted = false) {
-    reply.ack.accepted = accepted;
-    reply.ack.reason = reason;
-    if (motion_changed) {
-      hold_ = true;
-      resume_when_standing_ = accepted && (request.action == static_cast<int>(Kind::Stand) ||
-          request.action == static_cast<int>(Kind::EnableMotors));
-      accepted_at_ = Clock::now();
-    }
-    if (preparing_ && message::samePostureRequest(*preparing_, request)) preparing_.reset();
-    completed_.push_back(reply.ack);
-    if (completed_.size() > 32) completed_.pop_front();
-    return reply;
-  };
-  const bool enable = request.action == static_cast<int>(Kind::EnableMotors);
-  const bool disable = request.action == static_cast<int>(Kind::DisableMotors);
-  const bool profile = request.action == static_cast<int>(Kind::SwitchProfile);
-  const bool enter_external = request.action == static_cast<int>(Kind::EnterExternal);
-  const bool enable_external = request.action == static_cast<int>(Kind::EnableExternal);
-  const bool exit_external = request.action == static_cast<int>(Kind::ExitExternal);
-  if (request.action != static_cast<int>(Kind::Stand) &&
-      request.action != static_cast<int>(Kind::Sit) && !enable && !disable && !profile &&
-      !enter_external && !enable_external && !exit_external) return finish("unknown_body_action");
-  if (request.phase == 2) return finish("posture_cancelled");
-  if (request.phase != 0 && request.phase != 1) return finish("invalid_posture_phase");
-  if (profile_busy && !disable) return finish("profile_transition_active");
-  if (enter_external || enable_external || exit_external) {
-    if (!body.capabilities().external_control) return finish("external_control_unsupported");
-    if (request.phase != 0) return finish("posture_not_prepared");
-    if (enter_external) {
-      const auto previous = body.externalState();
-      const bool recovering = previous.fresh && previous.selected && !previous.active &&
-          !previous.motors_enabled && previous.motor_disable_confirmed;
-      if (!recovering) {
-        reply.result = body.inspectControl();
-        if (!reply.result->ok || !reply.result->transport_ok) return finish(reply.result->state.reason);
-        const auto &state = reply.result->state;
-        if (state.fsm != "grounded") return finish("external_requires_grounded");
-        if (state.motors_enabled) return finish("external_requires_disabled");
-        if (state.lease_valid || state.owner != "none") return finish("external_control_busy");
-        if (state.critical_fault) return finish("critical_motor_fault");
-      }
-      motion_changed = true;
-      reply.result = body.enterExternal(request.request_id);
-    } else {
-      if (request.external_session_id.empty() ||
-          request.external_session_id != body.externalState().session_id) {
-        return finish("external_session_mismatch");
-      }
-      motion_changed = true;
-      reply.result = enable_external ? body.enableExternal() : body.exitExternal();
-    }
-    if (!reply.result->transport_ok) return finish("posture_action_ack_unknown");
-    return finish(reply.result->state.reason, reply.result->ok && reply.result->accepted);
-  }
-  if (disable && !request.external_session_id.empty() &&
-      request.external_session_id != body.externalState().session_id) {
-    return finish("external_session_mismatch");
-  }
-  if (body.externalSelected() && !disable) return finish("external_control_selected");
-  if ((enable || disable) && !body.capabilities().motor_power) return finish("motor_power_unsupported");
-  if (disable && body.externalSelected()) {
-    motion_changed = true;
-    reply.result = body.motorPower(false);
-    if (!reply.result->transport_ok) return finish("posture_action_ack_unknown");
-    if (!reply.result->ok || !reply.result->accepted) return finish(reply.result->state.reason);
-    const auto observed = body.externalState();
-    if (!observed.fresh || observed.motors_enabled || !observed.motor_disable_confirmed) {
-      return finish("posture_action_ack_unknown");
-    }
-    return finish("motors_disabled", true);
-  }
-  if (disable) {
-    if (request.phase != 0) return finish("posture_not_prepared");
-    reply.result = body.inspectControl();
-    if (!reply.result->ok || !reply.result->transport_ok) return finish(reply.result->state.reason);
-    if (reply.result->state.owner != "none" &&
-        reply.result->state.owner_id != kDriverMotionPrincipal) return finish("control_busy");
-    const auto prerequisite_calls = reply.result->calls;
-    motion_changed = true;
-    reply.result = body.motorPower(false);
-    reply.result->calls += prerequisite_calls;
-    if (!reply.result->transport_ok) return finish("posture_action_ack_unknown");
-    if (!reply.result->ok || !reply.result->accepted) return finish(reply.result->state.reason);
-    const auto observed = body.inspectControl();
-    reply.result->calls += observed.calls;
-    if (!observed.ok || !observed.transport_ok || observed.state.motors_enabled || observed.state.lease_valid) {
-      return finish("posture_action_ack_unknown");
-    }
-    reply.result->state = observed.state;
-    return finish("motors_disabled", true);
-  }
-  if (profile) {
-    if (request.phase != 0) return finish("posture_not_prepared");
-    if (request.profile_name.empty()) return finish("empty_profile");
-    reply.result = body.inspectControl();
-    if (!reply.result->ok || !reply.result->transport_ok) return finish(reply.result->state.reason);
-    const auto &state = reply.result->state;
-    if (state.fsm != "grounded") return finish("profile_requires_grounded");
-    if (state.motors_enabled) return finish("profile_requires_disabled");
-    if (state.lease_valid || state.owner != "none") return finish("profile_control_busy");
-    if (state.critical_fault) return finish("critical_motor_fault");
-    const auto observed = body.readProfile();
-    if (!observed.supported) return finish("profile_unsupported");
-    if (!observed.fresh) return finish("profile_readback_missing");
-    if (observed.current == request.profile_name) return finish("profile_already_active", true);
-    if (std::find(observed.available.begin(), observed.available.end(), request.profile_name) == observed.available.end()) {
-      return finish("profile_not_installed");
-    }
-    const auto prerequisite_calls = reply.result->calls;
-    motion_changed = true;
-    reply.result = body.switchProfile(request.profile_name);
-    reply.result->calls += prerequisite_calls;
-    if (!reply.result->transport_ok) return finish("posture_action_ack_unknown");
-    if (!reply.result->ok || !reply.result->accepted) return finish(reply.result->state.reason);
-    const auto confirmed = body.readProfile();
-    if (!confirmed.fresh || confirmed.current != request.profile_name) return finish("posture_action_ack_unknown");
-    return finish("profile_switch_confirmed", true);
-  }
-  const auto action = request.action == static_cast<int>(Kind::Stand) ? BodyAction::Stand
-                                                                    : BodyAction::Sit;
-  if (!enable && !body.capabilities().supports(action)) return finish("body_action_unsupported");
-  bool grounded = false;
-  if (request.phase == 0) {
-    reply.result = body.inspectControl();
-    const auto &inspection = *reply.result;
-    if (inspection.state.reason != "control_inspection_unsupported") {
-      if (!inspection.ok || !inspection.transport_ok) return finish(inspection.state.reason);
-      if (!enable && !inspection.state.motors_enabled) return finish("motors_disabled");
-      if (inspection.state.critical_fault) return finish("critical_motor_fault");
-      if (inspection.state.owner != "none" &&
-          inspection.state.owner_id != kDriverMotionPrincipal) return finish("control_busy");
-      if (inspection.state.fsm == "transitioning") return finish("body_transition_active");
-      grounded = !inspection.state.lease_valid &&
-          (inspection.state.fsm == "grounded" || (enable && !inspection.state.motors_enabled));
-    }
-    if (!grounded) {
-      preparing_ = request;
-      reply.ack.final_result = false;
-      reply.ack.reason = "stop_required";
-      return reply;
-    }
-  } else {
-    if (!preparing_ || !message::samePostureRequest(*preparing_, request) ||
-        preparing_->action != request.action || preparing_->profile_name != request.profile_name ||
-        preparing_->external_session_id != request.external_session_id) return finish("posture_not_prepared");
-    if (!fresh_zero || zero_producer != request.producer_boot_id) {
-      return finish("posture_zero_not_confirmed");
-    }
-    motion_changed = true;
-    reply.result = body.stop();
-    if (!reply.result->confirmsStop()) return finish("posture_stop_unconfirmed");
-  }
-  // Grounded has no walking lease to stop. Brainstem checks the physical
-  // owner and motor gate again when it accepts the posture action.
-  const auto prerequisite_calls = reply.result ? reply.result->calls : 0;
-  motion_changed = true;
-  reply.result = enable ? body.motorPower(true) : body.act(action);
-  reply.result->calls += prerequisite_calls;
-  const auto &result = *reply.result;
-  if (!result.transport_ok) return finish("posture_action_ack_unknown");
-  if (enable && result.ok && result.accepted) {
-    const auto observed = body.inspectControl();
-    reply.result->calls += observed.calls;
-    if (!observed.ok || !observed.transport_ok || !observed.state.motors_enabled) {
-      return finish("posture_action_ack_unknown");
-    }
-    reply.result->state = observed.state;
-    return finish("motors_enabled", true);
-  }
-  return finish(result.ok && result.transport_ok && result.accepted ? "body_action_accepted"
-                                                                  : result.state.reason,
-                result.ok && result.transport_ok && result.accepted);
+LtMotionStr toStr(const std::string& value) noexcept {
+  return LtMotionStr{value.data(), value.size()};
 }
 
-void PostureControl::observeBody(const BodyState &state) noexcept {
-  if (resume_when_standing_ && state.fresh && state.observed_at > accepted_at_ &&
-      state.posture == Posture::Standing) {
-    hold_ = false;
-    resume_when_standing_ = false;
+std::string fromStr(LtMotionStr value) {
+  return value.ptr && value.len > 0 ? std::string(value.ptr, value.len) : std::string{};
+}
+
+std::int64_t toNs(Clock::time_point tp) noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+}
+
+Clock::time_point fromNs(std::int64_t ns) noexcept {
+  return Clock::time_point{
+      std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(ns))};
+}
+
+LtMotionPostureRequestView toReqView(const message::PostureRequest& req) noexcept {
+  return LtMotionPostureRequestView{
+      toStr(req.producer_boot_id),
+      toStr(req.client_id),
+      toStr(req.request_id),
+      toStr(req.profile_name),
+      toStr(req.external_session_id),
+      req.action,
+      req.phase,
+  };
+}
+
+message::PostureRequest fromReqView(const LtMotionPostureRequestView& view) {
+  return message::PostureRequest{
+      fromStr(view.producer_boot_id),
+      fromStr(view.client_id),
+      fromStr(view.request_id),
+      view.action,
+      view.phase,
+      fromStr(view.profile_name),
+      fromStr(view.external_session_id),
+  };
+}
+
+LtMotionPostureAckView toAckView(const message::PostureAck& ack) noexcept {
+  LtMotionPostureAckView view{};
+  view.request = toReqView(ack.request);
+  view.reason = toStr(ack.reason);
+  view.final_result = ack.final_result ? 1U : 0U;
+  view.accepted = ack.accepted ? 1U : 0U;
+  return view;
+}
+
+message::PostureAck fromAckView(const LtMotionPostureAckView& view) {
+  return message::PostureAck{
+      fromReqView(view.request),
+      view.final_result != 0U,
+      view.accepted != 0U,
+      fromStr(view.reason),
+  };
+}
+
+void pushBodyResult(const Result& result, LtMotionBodyResultSink* sink) {
+  LtMotionBodyResultView view{};
+  view.ok = result.ok ? 1U : 0U;
+  view.transport_ok = result.transport_ok ? 1U : 0U;
+  view.accepted = result.accepted ? 1U : 0U;
+  view.stop_confirmed = result.stop_confirmed ? 1U : 0U;
+  view.calls = result.calls;
+  view.error = toStr(result.error);
+  view.state.connected = result.state.connected ? 1U : 0U;
+  view.state.ready = result.state.ready ? 1U : 0U;
+  view.state.motors_enabled = result.state.motors_enabled ? 1U : 0U;
+  view.state.critical_fault = result.state.critical_fault ? 1U : 0U;
+  view.state.control_assured = result.state.control_assured ? 1U : 0U;
+  view.state.lease_valid = result.state.lease_valid ? 1U : 0U;
+  view.state.initial_zero_acknowledged = result.state.initial_zero_acknowledged ? 1U : 0U;
+  view.state.lease_remaining_ms = result.state.lease_remaining_ms;
+  view.state.accepted_sequence = result.state.accepted_sequence;
+  view.state.fsm = toStr(result.state.fsm);
+  view.state.reason = toStr(result.state.reason);
+  view.state.owner = toStr(result.state.owner);
+  view.state.owner_id = toStr(result.state.owner_id);
+  lt_motion_body_result_set(sink, &view);
+}
+
+Result fromBodyResultView(const LtMotionBodyResultView& view) {
+  Result result;
+  result.ok = view.ok != 0U;
+  result.transport_ok = view.transport_ok != 0U;
+  result.accepted = view.accepted != 0U;
+  result.stop_confirmed = view.stop_confirmed != 0U;
+  result.calls = view.calls;
+  result.error = fromStr(view.error);
+  result.state.connected = view.state.connected != 0U;
+  result.state.ready = view.state.ready != 0U;
+  result.state.motors_enabled = view.state.motors_enabled != 0U;
+  result.state.critical_fault = view.state.critical_fault != 0U;
+  result.state.control_assured = view.state.control_assured != 0U;
+  result.state.lease_valid = view.state.lease_valid != 0U;
+  result.state.initial_zero_acknowledged = view.state.initial_zero_acknowledged != 0U;
+  result.state.lease_remaining_ms = view.state.lease_remaining_ms;
+  result.state.accepted_sequence = view.state.accepted_sequence;
+  result.state.fsm = fromStr(view.state.fsm);
+  result.state.reason = fromStr(view.state.reason);
+  result.state.owner = fromStr(view.state.owner);
+  result.state.owner_id = fromStr(view.state.owner_id);
+  return result;
+}
+
+struct PostureTrampoline {
+  Body* body{nullptr};
+  std::exception_ptr exception;
+};
+
+std::uint8_t cbAborted(void* ctx) {
+  return static_cast<PostureTrampoline*>(ctx)->exception != nullptr ? 1U : 0U;
+}
+
+std::int64_t cbNowNs(void*) {
+  return toNs(Clock::now());
+}
+
+void cbCapabilities(void* ctx, LtMotionCapabilities* out) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  const auto caps = t->body->capabilities();
+  out->stand = caps.stand ? 1U : 0U;
+  out->sit = caps.sit ? 1U : 0U;
+  out->recover = caps.recover ? 1U : 0U;
+  out->damp = caps.damp ? 1U : 0U;
+  out->motor_power = caps.motor_power ? 1U : 0U;
+  out->external_control = caps.external_control ? 1U : 0U;
+}
+
+void cbExternalState(void* ctx, LtMotionExternalStateSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    const auto ext = t->body->externalState();
+    lt_motion_external_state_set(
+        sink,
+        toStr(ext.session_id),
+        ext.selected ? 1U : 0U,
+        ext.active ? 1U : 0U,
+        ext.motors_enabled ? 1U : 0U,
+        ext.last_sequence,
+        toStr(ext.reason),
+        ext.input_window,
+        ext.fresh ? 1U : 0U,
+        ext.joint_count,
+        ext.motor_disable_confirmed ? 1U : 0U);
+  } catch (...) {
+    t->exception = std::current_exception();
   }
+}
+
+std::uint8_t cbExternalSelected(void* ctx) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    return t->body->externalSelected() ? 1U : 0U;
+  } catch (...) {
+    t->exception = std::current_exception();
+    return 0U;
+  }
+}
+
+void cbInspectControl(void* ctx, LtMotionBodyResultSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    pushBodyResult(t->body->inspectControl(), sink);
+  } catch (...) {
+    t->exception = std::current_exception();
+  }
+}
+
+void cbStop(void* ctx, LtMotionBodyResultSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  pushBodyResult(t->body->stop(), sink);
+}
+
+void cbAct(void* ctx, std::uint32_t action, LtMotionBodyResultSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    pushBodyResult(t->body->act(static_cast<BodyAction>(action)), sink);
+  } catch (...) {
+    t->exception = std::current_exception();
+  }
+}
+
+void cbMotorPower(void* ctx, std::uint8_t enabled, LtMotionBodyResultSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    pushBodyResult(t->body->motorPower(enabled != 0U), sink);
+  } catch (...) {
+    t->exception = std::current_exception();
+  }
+}
+
+void cbReadProfile(void* ctx, LtMotionProfileReadSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    const auto observed = t->body->readProfile();
+    lt_motion_profile_read_set(
+        sink,
+        observed.supported ? 1U : 0U,
+        observed.fresh ? 1U : 0U,
+        observed.grounded ? 1U : 0U,
+        observed.requires_grounded ? 1U : 0U,
+        observed.requires_disabled ? 1U : 0U,
+        observed.motors_enabled.has_value() ? 1U : 0U,
+        observed.motors_enabled.value_or(false) ? 1U : 0U,
+        observed.control_free ? 1U : 0U,
+        observed.critical_fault ? 1U : 0U,
+        toStr(observed.current),
+        toStr(observed.reason));
+    for (const auto& name : observed.available) {
+      lt_motion_profile_read_push_avail(sink, toStr(name));
+    }
+  } catch (...) {
+    t->exception = std::current_exception();
+  }
+}
+
+void cbSwitchProfile(void* ctx, LtMotionStr name, LtMotionBodyResultSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    pushBodyResult(t->body->switchProfile(fromStr(name)), sink);
+  } catch (...) {
+    t->exception = std::current_exception();
+  }
+}
+
+void cbEnterExternal(void* ctx, LtMotionStr session, LtMotionBodyResultSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    pushBodyResult(t->body->enterExternal(fromStr(session)), sink);
+  } catch (...) {
+    t->exception = std::current_exception();
+  }
+}
+
+void cbEnableExternal(void* ctx, LtMotionBodyResultSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    pushBodyResult(t->body->enableExternal(), sink);
+  } catch (...) {
+    t->exception = std::current_exception();
+  }
+}
+
+void cbExitExternal(void* ctx, LtMotionBodyResultSink* sink) {
+  auto* t = static_cast<PostureTrampoline*>(ctx);
+  try {
+    pushBodyResult(t->body->exitExternal(), sink);
+  } catch (...) {
+    t->exception = std::current_exception();
+  }
+}
+
+}  // namespace
+
+PostureReply PostureControl::request(
+    const message::PostureRequest& request,
+    Body& body,
+    const std::string& zero_producer,
+    bool fresh_zero,
+    bool profile_busy) {
+  std::vector<LtMotionPostureAckView> completed_views;
+  completed_views.reserve(completed_.size());
+  for (const auto& ack : completed_) {
+    completed_views.push_back(toAckView(ack));
+  }
+
+  LtMotionPostureStateIn state_in{};
+  state_in.has_preparing = preparing_.has_value() ? 1U : 0U;
+  state_in.hold = hold_ ? 1U : 0U;
+  state_in.resume_when_standing = resume_when_standing_ ? 1U : 0U;
+  state_in.accepted_at_ns = toNs(accepted_at_);
+  if (preparing_.has_value()) {
+    state_in.preparing = toReqView(*preparing_);
+  }
+  state_in.completed = completed_views.empty() ? nullptr : completed_views.data();
+  state_in.completed_len = completed_views.size();
+
+  const LtMotionPostureRequestView req_view = toReqView(request);
+
+  PostureTrampoline trampoline{&body, nullptr};
+  LtMotionPostureBodyOps ops{};
+  ops.ctx = &trampoline;
+  ops.aborted = &cbAborted;
+  ops.now_ns = &cbNowNs;
+  ops.capabilities = &cbCapabilities;
+  ops.external_state = &cbExternalState;
+  ops.external_selected = &cbExternalSelected;
+  ops.inspect_control = &cbInspectControl;
+  ops.stop = &cbStop;
+  ops.act = &cbAct;
+  ops.motor_power = &cbMotorPower;
+  ops.read_profile = &cbReadProfile;
+  ops.switch_profile = &cbSwitchProfile;
+  ops.enter_external = &cbEnterExternal;
+  ops.enable_external = &cbEnableExternal;
+  ops.exit_external = &cbExitExternal;
+
+  std::unique_ptr<LtMotionPostureOutHandle, decltype(&lt_motion_posture_out_destroy)> out(
+      lt_motion_posture_request(
+          &state_in,
+          &req_view,
+          &ops,
+          toStr(zero_producer),
+          fresh_zero ? 1U : 0U,
+          profile_busy ? 1U : 0U),
+      &lt_motion_posture_out_destroy);
+  if (trampoline.exception) {
+    std::rethrow_exception(trampoline.exception);
+  }
+
+  PostureReply reply{{request, true, false, {}}, std::nullopt, false};
+  if (!out) {
+    return reply;
+  }
+
+  std::uint8_t hold_out = 0U;
+  std::uint8_t resume_out = 0U;
+  std::int64_t accepted_at_ns_out = 0;
+  std::uint8_t has_preparing_out = 0U;
+  LtMotionPostureRequestView preparing_out{};
+  std::size_t completed_len_out = 0U;
+  if (lt_motion_posture_out_state(
+          out.get(),
+          &hold_out,
+          &resume_out,
+          &accepted_at_ns_out,
+          &has_preparing_out,
+          &preparing_out,
+          &completed_len_out) == LT_MOTION_OK) {
+    hold_ = hold_out != 0U;
+    resume_when_standing_ = resume_out != 0U;
+    accepted_at_ = fromNs(accepted_at_ns_out);
+    if (has_preparing_out != 0U) {
+      preparing_ = fromReqView(preparing_out);
+    } else {
+      preparing_.reset();
+    }
+    completed_.clear();
+    for (std::size_t i = 0; i < completed_len_out; ++i) {
+      LtMotionPostureAckView ack_view{};
+      if (lt_motion_posture_out_completed(out.get(), i, &ack_view) == LT_MOTION_OK) {
+        completed_.push_back(fromAckView(ack_view));
+      }
+    }
+  }
+
+  LtMotionPostureAckView ack_view{};
+  std::uint8_t new_req = 0U;
+  std::uint8_t has_result = 0U;
+  LtMotionBodyResultView res_view{};
+  if (lt_motion_posture_out_reply(out.get(), &ack_view, &new_req, &has_result, &res_view) ==
+      LT_MOTION_OK) {
+    reply.ack = fromAckView(ack_view);
+    reply.new_request = new_req != 0U;
+    if (has_result != 0U) {
+      reply.result = fromBodyResultView(res_view);
+    }
+  }
+  return reply;
+}
+
+void PostureControl::observeBody(const BodyState& state) noexcept {
+  std::uint8_t hold = hold_ ? 1U : 0U;
+  std::uint8_t resume = resume_when_standing_ ? 1U : 0U;
+  (void)lt_motion_posture_observe_body(
+      &hold,
+      &resume,
+      toNs(accepted_at_),
+      state.fresh ? 1U : 0U,
+      toNs(state.observed_at),
+      static_cast<std::uint32_t>(state.posture));
+  hold_ = hold != 0U;
+  resume_when_standing_ = resume != 0U;
 }
 
 }  // namespace lingtu::driver

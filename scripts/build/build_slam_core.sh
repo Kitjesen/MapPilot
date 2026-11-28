@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Build the pure-Rust Zenoh SLAM runtime (slamd, slamctl) via Cargo.
+# Zero PCL / GTSAM / Eigen / yaml-cpp / CycloneDDS runtime dependencies.
+
 set -euo pipefail
 
 for deprecated_var in \
@@ -18,96 +21,87 @@ for deprecated_var in \
 done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BUILD_DIR="${LINGTU_SLAM_CORE_BUILD_DIR:-$ROOT/build/slam_core}"
+OUT_DIR="${LINGTU_SLAM_OUT_DIR:-${ROOT}/build/slam_core}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
-JOBS="${LINGTU_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-LTLIO_BACKEND="${LINGTU_SLAM_LTLIO:-ON}"
 BUILD_DDS_RUNTIME="${LINGTU_SLAM_BUILD_DDS_RUNTIME:-ON}"
-DEFAULT_BBS3D_ROOT="$ROOT/third_party/3d_bbs/install"
-CPU_BBS3D_ROOT="${CPU_BBS3D_ROOT:-${LINGTU_BBS3D_PREFIX:-$DEFAULT_BBS3D_ROOT}}"
-DEFAULT_SMALL_GICP_ROOT="$ROOT/third_party/research_localization/small_gicp"
-SMALL_GICP_ROOT="${SMALL_GICP_ROOT:-${LINGTU_SMALL_GICP_ROOT:-$DEFAULT_SMALL_GICP_ROOT}}"
-REQUIRE_BBS3D="${LINGTU_REQUIRE_BBS3D:-OFF}"
-
-if [ -n "${LINGTU_CYCLONEDDS_PREFIX:-}" ]; then
-  export CMAKE_PREFIX_PATH="${LINGTU_CYCLONEDDS_PREFIX}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
+SLAM_BUILD_TESTS="${LINGTU_SLAM_BUILD_TESTS:-ON}"
+if [[ "${LINGTU_SKIP_TESTS:-0}" == "1" ]]; then
+  SLAM_BUILD_TESTS="OFF"
 fi
 
-cmake_bool_on() {
+bool_on() {
   case "${1^^}" in
     1|ON|TRUE|YES) return 0 ;;
     *) return 1 ;;
   esac
 }
 
-check_ltlio_deps() {
-  local probe_dir="$BUILD_DIR/.ltlio_dep_probe"
-  mkdir -p "$probe_dir"
-  cat > "$probe_dir/CMakeLists.txt" <<'CMAKE'
-cmake_minimum_required(VERSION 3.20)
-project(lingtu_ltlio_dep_probe LANGUAGES C CXX)
-find_package(Eigen3 REQUIRED)
-find_package(PCL REQUIRED COMPONENTS common io filters kdtree registration)
-include("${LINGTU_ROOT}/scripts/build/cmake/gtsam.cmake")
-find_package(yaml-cpp REQUIRED)
-CMAKE
-
-  if ! cmake -S "$probe_dir" -B "$probe_dir/build" -DLINGTU_ROOT="$ROOT" >/tmp/lingtu_ltlio_dep_probe.log 2>&1; then
-    cat >&2 <<'EOF'
-LTLIO native backend is ROS-free, but these C++ libraries must be visible to CMake:
-  Eigen3, PCL(common/io/filters/kdtree/registration), locked GTSAM, yaml-cpp
-
-Ubuntu baseline:
-  sudo apt install -y libeigen3-dev libpcl-dev libyaml-cpp-dev
-
-GTSAM is required by the online LIO-SAM backend. Use scripts/build/prepare_gtsam.sh
-to build the locked SDK with system Eigen, then expose its prefix through
-CMAKE_PREFIX_PATH. Existing older SDKs must be rebuilt for this source version.
-
-Dependency probe output:
-EOF
-    cat /tmp/lingtu_ltlio_dep_probe.log >&2
-    exit 2
-  fi
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME:-}/.cargo/bin/cargo" ]]; then
+  PATH="${HOME}/.cargo/bin:${PATH}"
+  export PATH
+fi
+command -v cargo >/dev/null 2>&1 || {
+  echo "ERROR: cargo is required to build slamd and slamctl." >&2
+  exit 2
 }
 
-if cmake_bool_on "$LTLIO_BACKEND"; then
-  check_ltlio_deps
+PROFILE_ARGS=(--release)
+PROFILE_DIR="release"
+if [[ "${BUILD_TYPE}" == "Debug" || "${BUILD_TYPE}" == "debug" ]]; then
+  PROFILE_ARGS=()
+  PROFILE_DIR="debug"
 fi
 
-cmake -S "$ROOT/src/localization/slam/cpp" -B "$BUILD_DIR" \
-  -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-  -DLINGTU_SLAM_BUILD_TESTS="${LINGTU_SLAM_BUILD_TESTS:-ON}" \
-  -DLINGTU_SLAM_BUILD_DDS_RUNTIME="$BUILD_DDS_RUNTIME" \
-  -DLINGTU_SLAM_LTLIO_BACKEND="$LTLIO_BACKEND" \
-  -DCPU_BBS3D_ROOT="$CPU_BBS3D_ROOT" \
-  -DSMALL_GICP_ROOT="$SMALL_GICP_ROOT" \
-  -DLINGTU_ENABLE_SMALL_GICP="${LINGTU_ENABLE_SMALL_GICP:-ON}" \
-  -DLINGTU_REQUIRE_BBS3D="$REQUIRE_BBS3D"
+EXT=""
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) EXT=".exe" ;;
+esac
 
-cmake --build "$BUILD_DIR" --parallel "$JOBS"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
+mkdir -p "${OUT_DIR}"
 
-if [[ "${LINGTU_SLAM_BUILD_TESTS:-ON}" == "ON" && -x "$BUILD_DIR/test_slam_contract" ]]; then
-  "$BUILD_DIR/test_slam_contract"
+if bool_on "${BUILD_DDS_RUNTIME}"; then
   (
-    cd "$BUILD_DIR"
-    ctest --output-on-failure \
-      -R 'messages_(icp_diagnostics|relocalization_gate|ieskf_initialization|ikd_tree_concurrency)'
+    cd "${ROOT}"
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo build "${PROFILE_ARGS[@]}" -p lingtu_slam_rt --bin slamd --bin slamctl
   )
-fi
 
-if cmake_bool_on "$BUILD_DDS_RUNTIME"; then
-  BIN="$BUILD_DIR/slamd"
-  CONTROL_BIN="$BUILD_DIR/slamctl"
-  if [[ ! -x "$BIN" ]]; then
-    echo "ERROR: build finished but native SLAM DDS runtime is missing: $BIN" >&2
+  BIN="${OUT_DIR}/slamd${EXT}"
+  CONTROL_BIN="${OUT_DIR}/slamctl${EXT}"
+  install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/slamd${EXT}" "${BIN}"
+  install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/slamctl${EXT}" "${CONTROL_BIN}"
+
+  if [[ ! -x "${BIN}" ]]; then
+    echo "ERROR: build finished but native SLAM DDS runtime is missing: ${BIN}" >&2
     echo "Rebuild with: LINGTU_SLAM_BUILD_DDS_RUNTIME=ON bash scripts/build/build_slam_core.sh" >&2
     exit 1
   fi
-  if [[ ! -x "$CONTROL_BIN" ]]; then
-    echo "ERROR: build finished but native SLAM control tool is missing: $CONTROL_BIN" >&2
+  if [[ ! -x "${CONTROL_BIN}" ]]; then
+    echo "ERROR: build finished but native SLAM control tool is missing: ${CONTROL_BIN}" >&2
     exit 1
   fi
-  echo "$BIN"
-  echo "$CONTROL_BIN"
+
+  if [[ -z "${EXT}" ]] && command -v ldd >/dev/null 2>&1; then
+    for bin in "${BIN}" "${CONTROL_BIN}"; do
+      if ldd "${bin}" | grep -Eq 'libddsc|libpcl_|libgtsam|libstdc\+\+'; then
+        echo "ERROR: pure-Rust SLAM binary must not link CycloneDDS/PCL/GTSAM/libstdc++: ${bin}" >&2
+        ldd "${bin}" >&2
+        exit 1
+      fi
+    done
+  fi
+fi
+
+if bool_on "${SLAM_BUILD_TESTS}"; then
+  (
+    cd "${ROOT}"
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo test "${PROFILE_ARGS[@]}" -p lingtu_slam_rt
+  )
+fi
+
+if bool_on "${BUILD_DDS_RUNTIME}"; then
+  echo "${OUT_DIR}/slamd${EXT}"
+  echo "${OUT_DIR}/slamctl${EXT}"
 fi

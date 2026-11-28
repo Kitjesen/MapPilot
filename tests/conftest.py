@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sys
 import tempfile
 import uuid
@@ -41,6 +42,20 @@ class _CompatEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
 
 
 asyncio.set_event_loop_policy(_CompatEventLoopPolicy())
+
+
+@pytest.fixture(autouse=True)
+def _isolate_operator_model_connections(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep host ~/.lingtu/model_connections.json from leaking keys/defaults into tests."""
+    if "LINGTU_MODEL_CONNECTIONS_PATH" not in os.environ:
+        isolated = tmp_path_factory.mktemp("lingtu_creds") / "model_connections.json"
+        monkeypatch.setenv("LINGTU_MODEL_CONNECTIONS_PATH", str(isolated))
+    from decision.llm import provider_credentials
+
+    provider_credentials._ORIGINAL_ENV.clear()
 
 
 @pytest.fixture
@@ -82,7 +97,15 @@ def _should_assign_windows_basetemp(
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
-    """Set a Windows basetemp before pytest's tmpdir factory is configured."""
+    """Set a Windows basetemp and prefer Git Bash over WSL stub bash.exe."""
+    if sys.platform == "win32":
+        git_exe = shutil.which("git")
+        if git_exe:
+            git_bin = Path(git_exe).resolve().parents[1] / "bin"
+            if (git_bin / "bash.exe").exists():
+                path_entries = os.environ.get("PATH", "").split(os.pathsep)
+                if str(git_bin) not in path_entries[:2]:
+                    os.environ["PATH"] = f"{git_bin}{os.pathsep}{os.environ.get('PATH', '')}"
     if _should_assign_windows_basetemp(config):
         config.option.basetemp = _make_windows_basetemp()
 

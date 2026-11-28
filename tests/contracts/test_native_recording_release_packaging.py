@@ -15,19 +15,34 @@ RECORDING_EXECUTABLES = (
 )
 
 
+RUST_RECORDING_EXECUTABLES = (
+    "lingtu_recorder",
+    "lingtu_dds_recorder",
+    "lingtu_dds_player",
+    "ltplay",
+    "lingtu_dds_observer",
+    "lingtu_camera_recorder",
+    "lingtu_camera_player",
+)
+
+
 def _read(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
-def test_native_recording_cmake_installs_the_five_tools_as_siblings() -> None:
-    cmake = _read("src/native/recording/CMakeLists.txt")
+def test_native_recording_build_stages_pure_rust_recording_tools_as_siblings() -> None:
+    cargo = _read("src/kernels/recording/recording_cli/Cargo.toml")
+    build = _read("scripts/build/build_native_recording.sh")
 
-    for executable in RECORDING_EXECUTABLES:
-        assert executable in cmake
-    assert "include(GNUInstallDirs)" in cmake
-    assert "install(TARGETS ${LINGTU_RECORDING_EXECUTABLES}" in cmake
-    assert "RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}" in cmake
-    assert cmake.count("COMPONENT lingtu_runtime") == 1
+    for executable in RUST_RECORDING_EXECUTABLES:
+        assert f'name = "{executable}"' in cargo
+        assert executable in build
+
+    assert not (ROOT / "src" / "native" / "recording" / "CMakeLists.txt").exists()
+    assert not (ROOT / "src" / "native" / "recording" / "src").exists()
+    assert not (ROOT / "src" / "native" / "recording" / "vendor").exists()
+    assert "cmake -S" not in build
+    assert "ctest" not in build
 
 
 def test_native_release_packager_installs_and_verifies_recording_tools() -> None:
@@ -36,11 +51,16 @@ def test_native_release_packager_installs_and_verifies_recording_tools() -> None
     assert "LINGTU_NATIVE_RELEASE_INSTALL_SOURCE" in package
     assert "native-recording" in package
     assert 'install_cmake_tree "${ROOT}/build/${component}"' in package
+    assert (
+        'install_pure_rust_bin_list "${ROOT}/build/native-recording" '
+        '"${RECORDING_EXECUTABLES[@]}"'
+    ) in package
+    assert "build/native-recording/cmake_install.cmake" not in package
     for executable in RECORDING_EXECUTABLES:
         assert executable in package
     assert 'require_install_executable "${relative}"' in package
     assert "Standard install prefix is missing executable" in package
-    assert '"${INSTALL_PREFIX}/bin/${relative}"' in package
+    assert '"${INSTALL_PREFIX}/bin/${name}"' in package
     assert "build/native-recording/${relative}" in package
 
 

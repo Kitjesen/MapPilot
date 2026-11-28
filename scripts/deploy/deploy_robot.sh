@@ -115,6 +115,12 @@ fi
 
 echo "[3/5] Building native runtimes selected by the Product..."
 if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO}/build/cargo-target}"
+    export LINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-${CARGO_TARGET_DIR}}"
+    export LINGTU_PURE_RUST="${LINGTU_PURE_RUST:-1}"
+    export LINGTU_SKIP_TESTS="${LINGTU_SKIP_TESTS:-1}"
+    export LINGTU_ENABLE_IPO="${LINGTU_ENABLE_IPO:-OFF}"
+    echo "  mode: pure-rust=${LINGTU_PURE_RUST} (set LINGTU_PURE_RUST=0 for legacy CMake)"
     for build_script in "${NATIVE_BUILD_SCRIPTS[@]}"; do
         echo "  -> ${build_script}"
         if [ "${build_script}" = "scripts/build/build_driver.sh" ]; then
@@ -123,6 +129,10 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
             bash "${REPO}/${build_script}"
         fi
     done
+    if [ -f "${REPO}/scripts/build/build_python_kernels.sh" ]; then
+        echo "  -> scripts/build/build_python_kernels.sh"
+        bash "${REPO}/scripts/build/build_python_kernels.sh"
+    fi
 else
     echo "  skipped: set LINGTU_DEPLOY_BUILD_NATIVE=1 to enable native builds"
 fi

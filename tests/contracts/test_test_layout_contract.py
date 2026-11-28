@@ -24,6 +24,10 @@ def _is_allowed_exception(path: PurePosixPath) -> bool:
         or value.startswith("sdk/")
         or value.startswith("tools/simstudio/ui/tests/")
         or value.startswith("tools/calibration/")
+        # Rust Cargo integration tests live under each crate's tests/ directory.
+        or (value.startswith("src/kernels/") and "/tests/" in value and path.suffix == ".rs")
+        # Octoplanner CTest targets live under the octoplanner package tests/ directory.
+        or value.startswith("src/nav/cpp/planning/global/octoplanner/tests/")
         or (
             value.startswith("sim/runtime/visual/RobotSimUE/")
             and "/Source/" in value

@@ -1,0 +1,48 @@
+[package]
+name = "lingtu_sim_adapters"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Zenoh simulation adapters, authenticated local endpoints, and MuJoCo driver/sensor bridges"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_sim_adapters"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lingtu_mujoco_driver_bridge"
+path = "src/bin/lingtu_mujoco_driver_bridge.rs"
+
+[[bin]]
+name = "lingtu_mujoco_sensor_publisher"
+path = "src/bin/lingtu_mujoco_sensor_publisher.rs"
+
+[[bin]]
+name = "lingtu_truth_odom_publisher"
+path = "src/bin/lingtu_truth_odom_publisher.rs"
+
+[[bin]]
+name = "lingtu_imu_publisher"
+path = "src/bin/lingtu_imu_publisher.rs"
+
+[[bin]]
+name = "lingtu_gnss_publisher"
+path = "src/bin/lingtu_gnss_publisher.rs"
+
+[[bin]]
+name = "lingtu_mujoco_cmd_vel_tap"
+path = "src/bin/lingtu_mujoco_cmd_vel_tap.rs"
+
+[[bin]]
+name = "sensor_topic_rate_probe"
+path = "src/bin/sensor_topic_rate_probe.rs"
+
+[dependencies]
+lingtu_motion_core_rs = { path = "../../drivers/motion_core" }
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1.0"

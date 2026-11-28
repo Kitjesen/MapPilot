@@ -364,7 +364,7 @@ SOURCE_CHECKS: tuple[SourceCheck, ...] = (
     SourceCheck(
         "rust_camera_lidar_ct_icp_time_derivative_cache",
         RUST_KERNEL,
-        "derivative_cache",
+        "sample_cache",
         "Rust kernel caches continuous-time endpoint derivatives by normalized timestamp",
     ),
     SourceCheck(

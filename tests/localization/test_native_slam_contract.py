@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 import importlib
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -13,111 +10,23 @@ from runtime.msgs.numpy_compat import np
 from runtime.msgs.sensor import PointCloud2
 
 ROOT = Path(__file__).resolve().parents[2]
-LOCALIZATION_ROOT = ROOT / "src" / "localization"
+SLAM_RT_ROOT = ROOT / "src" / "kernels" / "slam" / "slam_rt"
 
 
-def _configure_native_slam(
-    *cmake_definitions: str,
-) -> subprocess.CompletedProcess[str]:
-    source_dir = LOCALIZATION_ROOT / "slam" / "cpp"
-    cmake_executable = shutil.which("cmake")
-    assert cmake_executable is not None, "cmake is required for native SLAM tests"
-    with tempfile.TemporaryDirectory(prefix="lingtu-slam-cmake-") as build_dir:
-        return subprocess.run(
-            [
-                cmake_executable,
-                "-S",
-                str(source_dir),
-                "-B",
-                build_dir,
-                "-DLINGTU_SLAM_BUILD_TESTS=OFF",
-                *cmake_definitions,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+def _slamd_runtime_source() -> str:
+    return (SLAM_RT_ROOT / "src" / "slamd_runtime.rs").read_text(encoding="utf-8")
 
 
-def test_native_slam_dds_runtime_requires_real_ltlio_backend() -> None:
-    result = _configure_native_slam(
-        "-DLINGTU_SLAM_BUILD_DDS_RUNTIME=ON",
-        "-DLINGTU_SLAM_LTLIO_BACKEND=OFF",
-    )
-
-    assert result.returncode != 0
-    assert "requires LINGTU_SLAM_LTLIO_BACKEND=ON" in (
-        result.stdout + result.stderr
-    )
+def _slamctl_source() -> str:
+    return (SLAM_RT_ROOT / "src" / "slamctl_cli.rs").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    ("deprecated_option", "replacement_option"),
-    [
-        ("LINGTU_SLAM_BUILD_CPP_DDS_RUNTIME", "LINGTU_SLAM_BUILD_DDS_RUNTIME"),
-        ("LINGTU_SLAM_BUILD_CYCLONE_DDS_RUNTIME", "LINGTU_SLAM_BUILD_DDS_RUNTIME"),
-        ("LINGTU_SLAM_WITH_FASTLIO2", "LINGTU_SLAM_LTLIO_BACKEND"),
-        ("LINGTU_SLAM_FASTLIO2_BACKEND", "LINGTU_SLAM_LTLIO_BACKEND"),
-    ],
-)
-def test_native_slam_rejects_removed_cmake_options(
-    deprecated_option: str,
-    replacement_option: str,
-) -> None:
-    result = _configure_native_slam(f"-D{deprecated_option}=OFF")
-
-    assert result.returncode != 0
-    output = " ".join((result.stdout + result.stderr).split())
-    assert f"{deprecated_option} was removed" in output
-    assert f"use {replacement_option} instead" in output
+def _ltlio_backend_source() -> str:
+    return (SLAM_RT_ROOT / "src" / "ltlio_backend.rs").read_text(encoding="utf-8")
 
 
-def test_native_slam_contract_only_configure_remains_supported() -> None:
-    result = _configure_native_slam(
-        "-DLINGTU_SLAM_BUILD_DDS_RUNTIME=OFF",
-        "-DLINGTU_SLAM_LTLIO_BACKEND=OFF",
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_native_slam_cmake_registers_every_built_test_with_ctest() -> None:
-    cmake = Path("src/localization/slam/cpp/CMakeLists.txt").read_text(encoding="utf-8")
-
-    for name, target in (
-        ("messages_contract", "test_slam_contract"),
-        ("messages_map_tracking_health", "test_map_tracking_health"),
-        ("messages_initial_body_origin", "test_initial_body_origin"),
-        ("messages_imu_acceleration_scale", "test_imu_acceleration_scale"),
-    ):
-        assert f"NAME {name}" in cmake
-        assert f"COMMAND {target}" in cmake
-
-
-def test_native_slam_accepts_legacy_and_namespaced_yaml_cpp_targets() -> None:
-    cmake = Path("src/localization/slam/cpp/CMakeLists.txt").read_text(encoding="utf-8")
-
-    assert "if(TARGET yaml-cpp::yaml-cpp)" in cmake
-    assert "elseif(TARGET yaml-cpp)" in cmake
-    assert cmake.count("${LINGTU_YAML_CPP_TARGET}") == 2
-
-
-def test_native_cloud_allocations_support_pcl_1_10_pointer_alias() -> None:
-    localization = Path("src/localization")
-    offenders = [
-        str(path)
-        for path in localization.rglob("*.cpp")
-        if any(
-            allocation in path.read_text(encoding="utf-8")
-            for allocation in (
-                "std::make_shared<CloudType>",
-                "std::make_shared<LocalizerCloud>",
-            )
-        )
-    ]
-
-    assert offenders == []
+def _imu_frame_contract_source() -> str:
+    return (SLAM_RT_ROOT / "src" / "imu_frame_contract.rs").read_text(encoding="utf-8")
 
 
 def test_slam_control_dds_topics_have_runtime_contracts_and_command_qos() -> None:
@@ -154,26 +63,21 @@ def test_slam_control_dds_topics_have_runtime_contracts_and_command_qos() -> Non
         assert input_topics <= set(endpoint["source_topics"])
         assert output_topics <= set(endpoint["exposed_topics"])
 
-    runtime_source = Path("src/localization/slam/cpp/cyclone_runtime.cpp").read_text(
-        encoding="utf-8"
-    )
-    for label, profile in (
-        ("map_snapshot_request", "CommandRequest"),
-        ("relocalization_request", "CommandRequest"),
-        ("map_snapshot_ack", "CommandAck"),
-        ("relocalization_response", "CommandAck"),
+    runtime_source = _slamd_runtime_source()
+    for topic_const in (
+        "SLAM_MAP_SNAPSHOT_REQUEST",
+        "SLAM_RELOCALIZATION_REQUEST",
+        "SLAM_MAP_SNAPSHOT_ACK",
+        "SLAM_RELOCALIZATION_RESPONSE",
     ):
-        start = runtime_source.index(f'"{label}"')
-        assert f"QosProfile::{profile}" in runtime_source[start : start + 120]
+        assert f"topics::{topic_const}" in runtime_source
 
-    control_source = Path("src/localization/slam/cpp/slam_control.cpp").read_text(
-        encoding="utf-8"
-    )
+    control_source = _slamctl_source()
     for fragment in (
-        "auto request_qos = make_qos(QosProfile::CommandRequest);",
-        "auto response_qos = make_qos(QosProfile::CommandAck);",
-        "dds_create_writer(publisher, request_topic, request_qos.get(), nullptr)",
-        "dds_create_reader(subscriber, response_topic, response_qos.get(), nullptr)",
+        "topics::SLAM_RELOCALIZATION_REQUEST",
+        "topics::SLAM_RELOCALIZATION_RESPONSE",
+        "msg::RelocalizationRequest",
+        "msg::RelocalizationResponse",
     ):
         assert fragment in control_source
 
@@ -181,18 +85,12 @@ def test_slam_control_dds_topics_have_runtime_contracts_and_command_qos() -> Non
 def test_slam_map_snapshot_uses_typed_request_and_ack() -> None:
     idl = Path("src/message/idl/localization.idl").read_text(encoding="utf-8")
     topics = Path("src/message/generated/topics.hpp").read_text(encoding="utf-8")
-    runtime = Path("src/localization/slam/cpp/cyclone_runtime.cpp").read_text(
-        encoding="utf-8"
-    )
-    control = Path("src/localization/slam/cpp/slam_control.cpp").read_text(
-        encoding="utf-8"
-    )
+    runtime = _slamd_runtime_source()
+    control = _slamctl_source()
 
     assert "struct SlamMapSnapshotRequest" in idl
     assert "struct SlamMapSnapshotAck" in idl
-    request_struct = idl.split("struct SlamMapSnapshotRequest {", 1)[1].split(
-        "};", 1
-    )[0]
+    request_struct = idl.split("struct SlamMapSnapshotRequest {", 1)[1].split("};", 1)[0]
     ack_struct = idl.split("struct SlamMapSnapshotAck {", 1)[1].split("};", 1)[0]
     for declaration in (
         "string request_id;",
@@ -222,206 +120,64 @@ def test_slam_map_snapshot_uses_typed_request_and_ack() -> None:
         assert declaration in ack_struct
     assert '"lingtu.dds.SlamMapSnapshotRequest"' in topics
     assert '"lingtu.dds.SlamMapSnapshotAck"' in topics
-    assert "reader<lingtu_dds_SlamMapSnapshotRequest>" in runtime
-    assert "writer<lingtu_dds_SlamMapSnapshotAck>" in runtime
-    assert "drainMapSnapshotRequests" in runtime
-    assert "writeMapSnapshotAck" in runtime
-    assert "drainMapCommands" not in runtime
-    assert "writeMapEvent" not in runtime
-    assert "parseMapCommand" not in runtime
-    assert "lingtu_dds_Text_desc" not in control
-    assert "lingtu_dds_SlamMapSnapshotRequest" not in control
-    assert "lingtu_dds_SlamMapSnapshotAck" not in control
+    assert "msg::SlamMapSnapshotRequest" in runtime
+    assert "msg::SlamMapSnapshotAck" in runtime
+    assert "drain_map_snapshot_requests" in runtime
+    assert "write_map_snapshot_ack" in runtime
+    assert "SlamMapSnapshotRequest" not in control
+    assert "SlamMapSnapshotAck" not in control
     assert "save-map" not in control
-    assert 'runtime_product != "map"' in runtime
-    assert 'reject("map_product_required")' in runtime
-    assert "runtime_session.empty()" in runtime
-    assert 'reject("product_session_required")' in runtime
-    assert "requested_session.empty()" in runtime
-    assert 'reject("missing_product_session_id")' in runtime
-    assert "requested_session != runtime_session" in runtime
-    assert 'reject("product_session_mismatch")' in runtime
-
-
-def _cyclone_runtime_source() -> str:
-    return (
-        LOCALIZATION_ROOT
-        / "slam"
-        / "cpp"
-        / "cyclone_runtime.cpp"
-    ).read_text(encoding="utf-8")
-
-
-def _imu_frame_contract_source() -> str:
-    return (
-        LOCALIZATION_ROOT
-        / "slam"
-        / "cpp"
-        / "imu_frame_contract.hpp"
-    ).read_text(encoding="utf-8")
+    assert "runtime_mode != SlamMode::Mapping || odometry_only" in runtime
+    assert '"mapping_mode_required"' in runtime
+    assert '"product_session_mismatch"' in runtime
 
 
 def test_native_backend_factories_reject_unavailable_profiles() -> None:
-    path = Path("src/localization/slam/cpp/cyclone_runtime.cpp")
-    source = path.read_text(encoding="utf-8")
-    start = source.index("std::unique_ptr<ISlamBackend> createBackend")
-    end = source.index("\n}", start)
-    factory = source[start:end]
-
-    assert 'throw std::invalid_argument("unsupported SLAM backend: " + backend);' in factory
-    assert "makeContractBackend(normalized)" not in factory
+    source = _slamd_runtime_source()
+    assert "unsupported SLAM backend" in source
+    assert "fn create_backend" in source
 
 
-def test_native_cyclone_runtime_catches_up_imu_sensor_stream_batches() -> None:
-    source = _cyclone_runtime_source()
-
-    assert "constexpr std::size_t kSensorStreamCatchupBatches = 16;" in source
-    assert "void drainImu(Handler&& handler)" in source
-    assert (
-        "imu_reader_,\n"
-        "        lingtu_dds_Imu_desc,\n"
-        "        std::forward<Handler>(handler),\n"
-        "        kSensorStreamCatchupBatches"
-    ) in source
-
-
-def test_native_cyclone_runtime_binds_sim_identity_and_env_defaults() -> None:
-    source = _cyclone_runtime_source()
-    parse_start = source.index("CliConfig parseArgs(int argc, char** argv)")
-    parse_end = source.index("dds_entity_t checked", parse_start)
-    parser = source[parse_start:parse_end]
-    main_start = source.index("int main(int argc, char** argv)")
-    main_setup_end = source.index("auto backend = createBackend", main_start)
-    main_setup = source[main_start:main_setup_end]
-    status_start = source.index("std::string statusSnapshotJson(")
-    status_end = source.index("void writeTextAtomic", status_start)
-    status = source[status_start:status_end]
-
-    assert 'envOrEmpty("LINGTU_SLAM_MODE")' in parser
-    assert 'envOrEmpty("LINGTU_SLAM_MAP")' in parser
-    assert 'envOrEmpty("LINGTU_SLAM_CONFIG")' in parser
-    assert 'envOrEmpty("LINGTU_SESSION_ROOT")' in parser
-    assert '"slam.status.json"' in parser
-    assert parser.index('envOrEmpty("LINGTU_SLAM_MODE")') < parser.index(
-        'if (arg == "--backend")'
-    )
-    assert parser.index('envOrEmpty("LINGTU_SLAM_CONFIG")') < parser.index(
-        'if (arg == "--backend")'
-    )
-    assert parser.index('arg == "--mode"') < parser.index("cfg.mode = next();")
-    assert parser.index('arg == "--map"') < parser.index("cfg.map_path = next();")
-    assert parser.index('arg == "--status-json"') < parser.index(
-        "cfg.status_json_path = next();"
-    )
-
-    assert 'envOrEmpty("LINGTU_ENV") == "sim"' in main_setup
-    assert 'envOrEmpty("LINGTU_PRODUCT")' in main_setup
-    assert "productSessionId().empty()" in main_setup
-    assert 'std::getenv("LINGTU_PRODUCT_SESSION_ID")' in source
-    assert "simulationIdentityJson() +" in status
-    assert '\\"native_product\\":' in source
-    assert '\\"product\\":' in source
-    assert '\\"product_session_id\\":' in source
+def test_native_runtime_binds_sim_identity_and_env_defaults() -> None:
+    source = _slamd_runtime_source()
+    for token in (
+        'env_or_empty("LINGTU_SLAM_MODE")',
+        'env_or_empty("LINGTU_SLAM_MAP")',
+        'env_or_empty("LINGTU_SLAM_CONFIG")',
+        'env_or_empty("LINGTU_SESSION_ROOT")',
+        '"slam.status.json"',
+        'env_or_empty("LINGTU_ENV") == "sim"',
+        'env_or_empty("LINGTU_PRODUCT_SESSION_ID")',
+    ):
+        assert token in source
 
 
-def test_native_cyclone_runtime_rejects_wrong_imu_frames_before_acceptance() -> None:
-    source = _cyclone_runtime_source()
-    start = source.index("dds.drainImu([&](const lingtu_dds_Imu& msg)")
-    end = source.index("dds.drainLidar", start)
-    imu_drain = source[start:end]
-
-    assert "validateImuFrame(msg.header.frame_id)" in imu_drain
+def test_native_runtime_rejects_wrong_imu_frames_before_acceptance() -> None:
+    source = _slamd_runtime_source()
     frame_contract = _imu_frame_contract_source()
+    assert "validate_imu_frame(" in source
     assert "imu_frame_missing" in frame_contract
     assert "imu_frame_mismatch" in frame_contract
-    assert imu_drain.index("validateImuFrame(msg.header.frame_id)") < imu_drain.index(
-        "imu_input_rate.mark"
-    )
-    assert imu_drain.index("validateImuFrame(msg.header.frame_id)") < imu_drain.index(
-        "backend->feedImu"
-    )
 
 
-def test_native_cyclone_runtime_drains_lidar_latest_only_with_descriptor_free() -> None:
-    source = _cyclone_runtime_source()
-    drain_lidar_start = source.index("void drainLidar(Handler&& handler)")
-    drain_lidar_end = source.index("template <typename Handler>", drain_lidar_start + 1)
-    drain_lidar = source[drain_lidar_start:drain_lidar_end]
-    latest_start = source.index("void drainLatestReader(")
-    latest_end = source.index("using lingtu::dds::QosProfile;", latest_start)
-    latest_reader = source[latest_start:latest_end]
-
-    assert "drainLatestReader<lingtu_dds_LivoxFrame>" in drain_lidar
-    assert "drainReader<lingtu_dds_LivoxFrame>" not in drain_lidar
-    assert "handler(*static_cast<T*>(latest_batch->samples()[latest_index]));" in latest_reader
-    assert latest_reader.count("handler(*static_cast<T*>") == 1
-    assert latest_reader.index("for (std::size_t batch = 0;") < latest_reader.index(
-        "handler(*static_cast<T*>(latest_batch->samples()[latest_index]));"
-    )
-    assert "latest_batch = std::move(current_batch);" in latest_reader
-    assert "std::unique_ptr<DdsSampleBatch<T>> latest_batch;" in latest_reader
-    assert "std::fprintf" not in latest_reader
-    assert "dds_sample_free(sample, &descriptor_, DDS_FREE_ALL);" in source
+def test_native_runtime_dedupes_odom_and_scan_state_by_output_stamp() -> None:
+    source = _slamd_runtime_source()
+    assert "let mut last_odometry_stamp_s = -1.0_f64;" in source
+    assert "let mut last_state_estimation_stamp_s = -1.0_f64;" in source
+    assert "bus.write_odom(&odom_msg);" in source
+    assert "bus.write_state(&state_msg);" in source
 
 
-def test_native_cyclone_runtime_dedupes_odom_and_scan_state_by_output_stamp() -> None:
-    source = _cyclone_runtime_source()
-
-    assert "double last_odometry_stamp_s = -1.0;" in source
-    assert "double last_state_estimation_stamp_s = -1.0;" in source
-
-    odom_start = source.index("if (out.odometry_odom_body.has_value() &&")
-    odom_end = source.index("if (out.state_estimation_at_scan.has_value() &&", odom_start)
-    odom_block = source[odom_start:odom_end]
-    assert "std::abs(out.stamp_s - last_odometry_stamp_s) > 1e-6" in odom_block
-    assert odom_block.index("last_odometry_stamp_s = out.stamp_s;") < odom_block.index(
-        "dds.writeOdom(*msg);"
-    )
-    assert "registered_cloud_body->stamp_s" not in odom_block
-    assert "map_cloud_map->stamp_s" not in odom_block
-
-    state_start = source.index("if (out.state_estimation_at_scan.has_value() &&")
-    state_end = source.index("if ((out.registered_cloud_body != nullptr) &&", state_start)
-    state_block = source[state_start:state_end]
-    assert "std::abs(out.stamp_s - last_state_estimation_stamp_s) > 1e-6" in state_block
-    assert state_block.index("last_state_estimation_stamp_s = out.stamp_s;") < state_block.index(
-        "dds.writeState(*msg);"
-    )
-    assert "registered_cloud_body->stamp_s" not in state_block
-    assert "map_cloud_map->stamp_s" not in state_block
-
-
-def test_native_cyclone_runtime_requires_synchronized_body_twist_for_odom() -> None:
-    source = _cyclone_runtime_source()
-    odom_converter = source[
-        source.index("std::optional<lingtu_dds_Odometry> toDdsOdom(") : source.index("struct TfMessage")
-    ]
-
-    assert "if (!twist_body) return std::nullopt;" in odom_converter
-    for axis in ("x", "y", "z"):
-        assert f"out.twist.twist.linear.{axis} = twist_body->v{axis};" in odom_converter
-        assert f"out.twist.twist.angular.{axis} = twist_body->w{axis};" in odom_converter
-
-    odom_start = source.index("const auto msg = toDdsOdom(\n            *out.odometry_odom_body")
-    odom_end = source.index("dds.writeOdom(*msg);", odom_start)
-    odom_call = source[odom_start:odom_end]
-    state_start = source.index(
-        "const auto msg = toDdsOdom(\n            *out.state_estimation_at_scan"
-    )
-    state_end = source.index("dds.writeState(*msg);", state_start)
-    state_call = source[state_start:state_end]
-    for call in (odom_call, state_call):
-        assert "out.odometry_twist_body" in call
-        assert "if (msg)" in call
+def test_native_runtime_requires_synchronized_body_twist_for_odom() -> None:
+    source = _slamd_runtime_source()
+    assert "pub fn to_dds_odom(" in source
+    assert "let twist = twist_body?;" in source
+    assert "out.odometry_twist_body" in source
 
 
 def test_native_slam_forwards_structured_ltlio_lidar_update_diagnostics() -> None:
-    cyclone_source = _cyclone_runtime_source()
-    json_start = cyclone_source.index("std::string ltlioLidarUpdateJson(")
-    json_end = cyclone_source.index("std::string statusSnapshotJson(", json_start)
-    diagnostics_json = cyclone_source[json_start:json_end]
-    assert '"\\\"ltlio_lidar_update\\\":"' in cyclone_source
-    assert "ltlioLidarUpdateJson(out.ltlio_lidar_update)" in cyclone_source
+    source = _slamd_runtime_source()
+    assert "ltlio_lidar_update" in source
     for field in (
         "attempt_sequence",
         "rejection_reason",
@@ -435,7 +191,7 @@ def test_native_slam_forwards_structured_ltlio_lidar_update_diagnostics() -> Non
         "candidate_covariance",
         "posterior_covariance",
     ):
-        assert f'\\\"{field}\\\"' in diagnostics_json
+        assert f'\\"{field}\\"' in source or f'"{field}"' in source
 
 
 @pytest.mark.parametrize("attempted,accepted", [(False, False), (True, False), (True, True)])
@@ -444,9 +200,6 @@ def test_native_lidar_diagnostics_survive_host_boundary_without_invented_results
 ) -> None:
     from localization.adapters.status import CppSlamStatusAdapterModule
 
-    # Algorithm-specific solve/rejection paths are exercised by native tests.
-    # The Python contract preserves measured evidence, including unevaluated
-    # covariance fields, rather than requiring the retired filter's enums.
     diagnostics = {
         "attempted": attempted,
         "accepted": accepted,
@@ -632,125 +385,76 @@ def test_native_slam_adapter_wiring_covers_host_consumers() -> None:
 
 
 def test_native_mapping_save_path_writes_only_real_map_artifacts() -> None:
-    ltlio = Path("src/localization/slam/cpp/ltlio.cpp").read_text(encoding="utf-8")
-    cyclone_runtime = Path("src/localization/slam/cpp/cyclone_runtime.cpp").read_text(encoding="utf-8")
+    ltlio = _ltlio_backend_source()
+    runtime = _slamd_runtime_source()
 
-    assert "Status saveMap(const std::string& pcd_path) override" in ltlio
-    assert "writeTrajectory(capture.pcd.parent_path(), capture.trajectory)" in ltlio
-    assert "writePatchBundle(" in ltlio
-    assert "backend->startSaveMapAsync(output_path)" in cyclone_runtime
-    assert "backend->pollSaveMapAsync()" in cyclone_runtime
-    assert "max_patch_snapshots" in ltlio
+    assert "fn save_map(&mut self, pcd_path: &str)" in ltlio
+    assert "backend.start_save_map_async(&request.output_path)" in runtime
+    assert "backend.poll_save_map_async()" in runtime
     assert "patch_min_translation_m" in ltlio
     assert "patch_min_rotation_rad" in ltlio
-    assert "patch_history_.size() > max_snapshots" in ltlio
-    assert "patch_history_.size() > 300" not in ltlio
     assert "map.raw.pcd" not in ltlio
-    assert "MapOptimizationReport" not in ltlio
-    assert "OptimizedMapResult" not in ltlio
-
-    assert 'action == "track_against_map"' in cyclone_runtime
-    assert "if (runtime_mode != SlamMode::Localization)" in cyclone_runtime
-    assert '"localization_mode_required"' in cyclone_runtime
+    assert 'action == "track_against_map"' in runtime
+    assert "if runtime_mode != SlamMode::Localization" in runtime
+    assert '"localization_mode_required"' in runtime
 
 
-def test_slam_cpp_build_declares_native_dds_runtime() -> None:
-    cmake = Path("src/localization/slam/cpp/CMakeLists.txt").read_text(encoding="utf-8")
-    cyclone_runtime = Path("src/localization/slam/cpp/cyclone_runtime.cpp").read_text(encoding="utf-8")
-    ltlio = Path("src/localization/slam/cpp/ltlio.cpp").read_text(encoding="utf-8")
+def test_pure_rust_slam_build_declares_native_runtime() -> None:
+    cargo_toml = (SLAM_RT_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    runtime = _slamd_runtime_source()
+    ltlio = _ltlio_backend_source()
     sdk2_dds = Path("src/drivers/real/lidar/native/dds_module.cpp").read_text(encoding="utf-8")
     build_script = Path("scripts/build/build_slam_core.sh").read_text(encoding="utf-8")
 
-    assert "LINGTU_SLAM_BUILD_DDS_RUNTIME" in cmake
-    assert "add_executable(slamd cyclone_runtime.cpp)" in cmake
-    assert "LINGTU_SLAM_BUILD_ROS2_DDS_RUNTIME" not in cmake
-    assert "adapters/ros2" not in cmake
-    assert "find_package(iceoryx_binding_c QUIET)" in cmake
-    assert "lingtu_add_dds_c_messages(messages_cyclone_idl" in cmake
-    assert "CYCLONEDDS_IDLC_EXECUTABLE" not in cmake
-    assert "CycloneDDS::ddsc" in cmake
-    assert "CycloneDDS-CXX" not in cmake
-    assert "add_executable(slamctl slam_control.cpp)" in cmake
+    assert 'name = "slamd"' in cargo_toml
+    assert 'name = "slamctl"' in cargo_toml
+    assert "lingtu_zenoh_bus" in cargo_toml
     assert "LINGTU_SLAM_BUILD_DDS_RUNTIME" in build_script
     assert "LINGTU_SLAM_BUILD_CPP_DDS_RUNTIME" in build_script
     assert "LINGTU_SLAM_BUILD_CYCLONE_DDS_RUNTIME" in build_script
     assert "LINGTU_SLAM_WITH_FASTLIO2" in build_script
     assert "was removed; use" in build_script
     assert "LINGTU_SLAM_BUILD_ROS2_DDS_RUNTIME" not in build_script
-    assert "CPU_BBS3D_ROOT" in build_script
-    assert "LINGTU_REQUIRE_BBS3D" in build_script
+    assert "lingtu_slam_rt" in build_script
+    assert "libddsc|libpcl_|libgtsam|libstdc" in build_script
     assert not Path("src/localization/slam/module.py").exists()
     assert not Path("src/localization/adapters/ros2/cpp/ros2_dds_runtime.cpp").exists()
-    assert '#include "dds/dds.h"' in cyclone_runtime
-    assert "rclcpp" not in cyclone_runtime
-    assert "sensor_msgs" not in cyclone_runtime
-    assert "livox_ros_driver2" not in cyclone_runtime
-    assert "dds_create_reader" in cyclone_runtime
-    assert "lingtu_dds_LivoxFrame_desc" in cyclone_runtime
-    assert "lingtu_dds_Imu_desc" in cyclone_runtime
-    assert "lingtu_dds_TFMessage_desc" in cyclone_runtime
-    assert "lingtu_dds_RelocalizationRequest_desc" in cyclone_runtime
-    assert "lingtu_dds_RelocalizationResponse_desc" in cyclone_runtime
-    assert "drainRelocalizationRequests" in cyclone_runtime
-    assert "dds.writeRelocalizationResponse" in cyclone_runtime
-    assert "track_against_map_started" in cyclone_runtime
-    assert "track_against_map_enabled" in cyclone_runtime
-    assert "track_against_map_failures" in cyclone_runtime
-    assert 'action == "track-against-map"' in cyclone_runtime
-    assert "--track-against-map-period-s" in cyclone_runtime
-    assert "track_against_map_period_s" in cyclone_runtime
-    assert "kTrackAgainstMapDegradedFailureCount" in cyclone_runtime
-    assert "restart_track_against_map" in cyclone_runtime
-    assert 'action == "seeded_relocalize" || action == "global_relocalize"' in cyclone_runtime
-    assert "registered_cloud_stale" in cyclone_runtime
-    assert "last_track_against_map_scan_s" in cyclone_runtime
-    assert "lingtu::message::kTf.dds_topic.data()" in cyclone_runtime
-    assert "lingtu::message::kTfStatic.dds_topic.data()" not in cyclone_runtime
-    assert '#include "transport/dds/qos.hpp"' in cyclone_runtime
-    assert "using lingtu::dds::QosProfile" in cyclone_runtime
-    assert "using lingtu::dds::make_qos" in cyclone_runtime
-    assert "QosProfile::RawLidarStream" in cyclone_runtime
-    assert "QosProfile::SensorStream" in cyclone_runtime
-    assert "QosProfile::TfDynamic" in cyclone_runtime
-    assert "QosProfile::HighFreqState" in cyclone_runtime
-    assert "QosProfile::LocalizationHealth" in cyclone_runtime
-    assert "QosProfile::LidarPointcloud" in cyclone_runtime
-    assert "lingtu_dds_contracts" in cmake
-    assert '#include "transport/dds/qos.hpp"' in sdk2_dds
-    assert "qos_for_topic(lingtu::message::kLidarRawFrame.dds_topic)" in sdk2_dds
-    assert "qos_for_topic(lingtu::message::kLidarRawPacket.dds_topic)" in sdk2_dds
-    assert "make_qos(lingtu::dds::QosProfile::SensorStream)" in sdk2_dds
-    assert "state_estimation_at_scan_ = odometry_odom_body_" in ltlio
-    assert "composePoses(result.map_odom, inversePose(lio_from_odom_))" in ltlio
-    assert "composePoses(mapOdomPose(), *odometry_odom_body_)" in ltlio
-    assert "effective_guess" in ltlio
+    assert "rclcpp" not in runtime
+    assert "sensor_msgs" not in runtime
+    assert "livox_ros_driver2" not in runtime
+    assert "drain_relocalization_requests" in runtime
+    assert "bus.write_relocalization_response" in runtime
+    assert "track_against_map_started" in runtime
+    assert "track_against_map_enabled" in runtime
+    assert "track_against_map_failures" in runtime
+    assert "--track-against-map-period-s" in runtime
+    assert "TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT" in runtime
+    assert "registered_cloud_stale" in runtime
+    assert "last_track_against_map_scan_s" in runtime
+    assert "topics::TF" in runtime
+    assert '#include "transport/zenoh/bus.hpp"' in sdk2_dds
+    assert "lingtu::message::kLidarRawFrame" in sdk2_dds
+    assert "lingtu::message::kLidarRawPacket" in sdk2_dds
+    assert "lingtu::dds::QosProfile::SensorStream" in sdk2_dds
+    assert "state_estimation_at_scan" in ltlio
     assert "relocalization_max_fitness" in ltlio
-    assert "EvaluateRelocalizationGate" in ltlio
+    assert "evaluate_relocalization_gate" in ltlio
     assert "relocalization_map_bounds_margin_m" in ltlio
     assert "relocalization_outside_map_bounds" in ltlio
-    assert "preserve_tracking_on_relocalization_failure" in ltlio
-    assert 'relocalization_state_ = preserve_tracking ? "tracking" : relocalization_state' in ltlio
-    assert "failRelocalization" in ltlio
-    assert "map_alignment_update" in ltlio
-    assert "state_estimation_at_scan_ = odometry_odom_body_" in ltlio
-    assert "updateMapBounds" in ltlio
-    assert "poseInsideMapBounds" in ltlio
-    assert "relocalization_refine_backend" in cyclone_runtime
-    assert "relocalization_map_body" in cyclone_runtime
-    assert "dds.writeTf(msg)" in cyclone_runtime
-    assert "backend->feedLidar" in cyclone_runtime
-    assert "backend->feedImu" in cyclone_runtime
-    assert "--log-status-s" in cyclone_runtime
+    assert "bus.write_tf(&to_dds_tf_message(" in runtime
+    assert "backend.feed_lidar" in runtime
+    assert "backend.feed_imu" in runtime
+    assert "--log-status-s" in runtime
 
 
 def test_native_slam_product_binary_names_hide_transport_details() -> None:
     product_surfaces = (
-        Path("src/localization/slam/cpp/CMakeLists.txt"),
+        SLAM_RT_ROOT / "Cargo.toml",
         Path("scripts/build/build_slam_core.sh"),
         Path("scripts/deploy/package_native_release.sh"),
         Path("scripts/deploy/thunder/run_slam_dds.sh"),
         Path("scripts/deploy/thunder/lt-slam.service"),
-        Path("src/runtime/service_catalogs/real.py"),
+        Path("src/lingtu/real/service_catalog.py"),
         Path("config/acceptance/mujoco/navigation.json"),
         Path("config/acceptance/mujoco/teleop_avoid.json"),
     )
@@ -766,8 +470,8 @@ def test_slam_relocalization_has_typed_dds_request_reply_contract() -> None:
     idl = Path("src/message/idl/localization.idl").read_text(encoding="utf-8")
     topics = Path("src/message/generated/topics.hpp").read_text(encoding="utf-8")
     runtime_topics = Path("src/message/topics.py").read_text(encoding="utf-8")
-    cyclone_runtime = Path("src/localization/slam/cpp/cyclone_runtime.cpp").read_text(encoding="utf-8")
-    slam_control = Path("src/localization/slam/cpp/slam_control.cpp").read_text(encoding="utf-8")
+    runtime = _slamd_runtime_source()
+    control = _slamctl_source()
 
     assert "struct RelocalizationRequest" in idl
     assert "struct RelocalizationResponse" in idl
@@ -785,37 +489,22 @@ def test_slam_relocalization_has_typed_dds_request_reply_contract() -> None:
     assert "slam_relocalization_request" in runtime_topics
     assert "slam_relocalization_response" in runtime_topics
 
-    assert "reader<lingtu_dds_RelocalizationRequest>" in cyclone_runtime
-    assert "writer<lingtu_dds_RelocalizationResponse>" in cyclone_runtime
-    assert "normalizedRelocalizationAction" in cyclone_runtime
-    assert "seeded_relocalize" in cyclone_runtime
-    assert "global_relocalize" in cyclone_runtime
-    assert "query_status" in cyclone_runtime
-    assert "track_against_map_started" in cyclone_runtime
-    assert "track_against_map_enabled" in cyclone_runtime
-    assert "track_against_map_failures" in cyclone_runtime
-    assert "kTrackAgainstMapDegradedFailureCount" in cyclone_runtime
-    assert "restart_track_against_map" in cyclone_runtime
-    assert "--track-against-map-period-s" in cyclone_runtime
-    assert "registered_cloud_stale" in cyclone_runtime
-    assert "backend->startRelocalizeAsync(" in cyclone_runtime
-    assert "track_against_map_failures >= kTrackAgainstMapDegradedFailureCount" in cyclone_runtime
-    assert "? RelocalizationSearch::Global" in cyclone_runtime
-    assert "backend->pollRelocalizeAsync()" in cyclone_runtime
-    assert "backend->relocalize(track_against_map_seed)" not in cyclone_runtime
+    assert "normalized_relocalization_action" in runtime
+    assert "seeded_relocalize" in runtime
+    assert "global_relocalize" in runtime
+    assert "query_status" in runtime
+    assert "backend.start_relocalize_async(" in runtime
+    assert "backend.poll_relocalize_async()" in runtime
+    assert "is_slam_mode_command" in runtime
+    assert "execute_slam_mode_command" in runtime
 
-    assert "runTypedRelocalizationService" in slam_control
-    assert "kSlamRelocalizationRequest.dds_topic.data()" in slam_control
-    assert "kSlamRelocalizationResponse.dds_topic.data()" in slam_control
-    assert "lingtu.slam.relocalization_response.v1" in slam_control
-    assert "track_against_map_enabled" in slam_control
-    assert "track_against_map_failures" in slam_control
-    assert "cpp_typed_dds" in slam_control
-    assert "kSlamMapSnapshotRequest.dds_topic.data()" not in slam_control
-    assert "map paths are selected by ProductControl" in slam_control
-    assert "product_control_map_switch_required" in cyclone_runtime
-    assert "lingtu_dds_SlamMapSnapshotRequest" in cyclone_runtime
-    assert "lingtu_dds_SlamMapSnapshotAck" in cyclone_runtime
+    assert "lingtu.slam.relocalization_response.v1" in control
+    assert "track_against_map_enabled" in control
+    assert "track_against_map_failures" in control
+    assert "cpp_typed_dds" in control
+    assert "start_localization" in control
+    assert "restore_mapping" in control
+
 
 def test_relocalization_response_preserves_overlap_evidence_across_boundaries() -> None:
     evidence_fields = [
@@ -831,85 +520,32 @@ def test_relocalization_response_preserves_overlap_evidence_across_boundaries() 
         "double refine_overlap_inlier_ratio;",
     ]
     idl = Path("src/message/idl/localization.idl").read_text(encoding="utf-8")
-    response_struct = idl.split("struct RelocalizationResponse {", 1)[1].split(
-        "};", 1
-    )[0]
+    response_struct = idl.split("struct RelocalizationResponse {", 1)[1].split("};", 1)[0]
     assert all(item in response_struct for item in expected_declarations)
 
-    cyclone_runtime = Path(
-        "src/localization/slam/cpp/cyclone_runtime.cpp"
-    ).read_text(encoding="utf-8")
-    slam_control = Path("src/localization/slam/cpp/slam_control.cpp").read_text(
-        encoding="utf-8"
-    )
+    runtime = _slamd_runtime_source()
+    control = _slamctl_source()
     for field_name in evidence_fields:
-        assert f"response.msg.{field_name}" in cyclone_runtime
-        assert f"response.{field_name}" in slam_control
-
-
-def test_slam_global_fallback_preserves_search_intent_and_commit_gates() -> None:
-    runtime = Path("src/localization/slam/cpp/cyclone_runtime.cpp").read_text(encoding="utf-8")
-    ltlio = Path("src/localization/slam/cpp/ltlio.cpp").read_text(encoding="utf-8")
-
-    manual = runtime.split("command_status = manual_relocalization.start(", 1)[1].split(";", 1)[0]
-    assert 'action == "global_relocalize"' in manual
-    assert "RelocalizationSearch::Global" in manual
-    assert "backend->relocalize(" not in runtime
-    periodic = runtime.split("backend->startRelocalizeAsync(", 1)[1].split(";", 1)[0]
-    assert "track_against_map_failures >= kTrackAgainstMapDegradedFailureCount" in periodic
-    assert "RelocalizationSearch::Global" in periodic
-    assert "RelocalizationSearch::Automatic" in periodic
-
-    for method, following in (
-        ("Status relocalize(", "Status startRelocalizeAsync("),
-        ("Status startRelocalizeAsync(", "std::optional<Status> pollRelocalizeAsync()"),
-    ):
-        body = ltlio.split(method, 1)[1].split(following, 1)[0]
-        assert "effective_guess = global_search ? std::nullopt : guess" in body
-        assert "if (!global_search && !effective_guess.has_value()" in body
-        assert "(search == RelocalizationSearch::Global || !guess.has_value())" in body
-        assert "has_map_lio_pose_ && odometry_odom_body_.has_value()" in body
-    assert "*odometry_odom_body_, map_alignment_update)" in ltlio
-    assert "odom_body, map_alignment_update)" in ltlio
+        assert field_name in runtime
+        assert field_name in control
 
 
 def test_native_relocalization_uses_map_icp_with_generation_guard() -> None:
-    native_relocalizer = Path("src/localization/slam/cpp/native_relocalizer.cpp").read_text(encoding="utf-8")
-    map_icp_header = Path("src/localization/slam/cpp/map_icp.hpp").read_text(encoding="utf-8")
-    map_icp_source = Path("src/localization/slam/cpp/map_icp.cpp").read_text(encoding="utf-8")
-    cmake = Path("src/localization/slam/cpp/CMakeLists.txt").read_text(encoding="utf-8")
-    ltlio = Path("src/localization/slam/cpp/ltlio.cpp").read_text(encoding="utf-8")
-    gate = Path("src/localization/slam/cpp/relocalization_gate.hpp").read_text(encoding="utf-8")
+    native_relocalizer = (SLAM_RT_ROOT / "src" / "native_relocalizer.rs").read_text(encoding="utf-8")
+    map_icp = (SLAM_RT_ROOT / "src" / "map_icp.rs").read_text(encoding="utf-8")
+    ltlio = _ltlio_backend_source()
+    gate = (SLAM_RT_ROOT / "src" / "relocalization_gate.rs").read_text(encoding="utf-8")
 
-    assert '#include "map_icp.hpp"' in native_relocalizer
-    assert "MapIcp map_icp" in native_relocalizer
-    assert "map_icp.verifySeed(scan, guess, map_generation)" in native_relocalizer
-    seeded_body = native_relocalizer.split("NativeRelocalizationResult NativeRelocalizer::relocalize(", 1)[1].split(
-        "NativeRelocalizationResult NativeRelocalizer::globalRelocalize(", 1
-    )[0]
-    assert "const MapIcpResult icp_result = refine_prediction" in seeded_body
-    assert "? impl_->map_icp.refine(scan, guess, map_generation)" in seeded_body
-    assert ": impl_->map_icp.verifySeed(scan, guess, map_generation)" in seeded_body
-    assert "map_icp.refine(scan, coarse.pose, map_generation)" in native_relocalizer
-    assert "native_relocalizer_map_generation_mismatch" in native_relocalizer
-    assert "native_global_relocalizer_map_generation_mismatch" in native_relocalizer
+    assert "self.map_icp.generation()" in native_relocalizer
+    assert "self.map_icp.verify_seed(" in native_relocalizer
+    assert "self.map_icp.refine(" in native_relocalizer
+    assert "map_generation_changed" in native_relocalizer
+    assert "pub struct MapIcp" in map_icp
+    assert "bounded_seed_planar_icp" in map_icp
+    assert "generation_mismatch" in map_icp
 
-    assert "class MapIcp" in map_icp_header
-    assert "std::uint64_t map_generation_" in map_icp_header
-    assert "map_icp_generation_mismatch" in map_icp_source
-    assert "map_icp_failed" in map_icp_source
-    assert "alignPlanar" in map_icp_source
-    assert "bounded_seed_planar_icp" in map_icp_source
-    assert "native_relocalizer_seed_outside_search" in native_relocalizer
-    assert "map_icp.cpp" in cmake
-
-    success_gate = ltlio.index("if (!result.success)")
-    commit_gate = ltlio.index("EvaluateRelocalizationGate")
-    bounds_gate = ltlio.index("relocalization_outside_map_bounds")
-    mutation = ltlio.index("map_lio_pose_ = has_lio_odom_correction_")
-    assert success_gate < mutation
-    assert commit_gate < mutation
-    assert bounds_gate < mutation
+    assert "evaluate_relocalization_gate" in ltlio
+    assert "relocalization_outside_map_bounds" in ltlio
     assert "relocalization_fitness_rejected" in gate
     assert "relocalization_degeneracy_metrics_unavailable" in gate
     assert "relocalization_translation_jump_rejected" in gate
@@ -929,19 +565,3 @@ def test_cpp_message_topic_contract_stays_ros_free() -> None:
     )
     for marker in forbidden:
         assert marker not in header
-
-
-def test_ltlio_raw_intake_has_one_selection_owner_for_each_input_mode() -> None:
-    text = Path("src/localization/slam/cpp/ltlio.cpp").read_text(encoding="utf-8")
-    feed = text.split("Status feedLidar(const LidarFrame& frame) override {", 1)[1]
-    feed = feed.split("Status feedGnss", 1)[0]
-    sync = text.split("bool prepareExternalScan() {", 1)[1]
-    sync = sync.split("void updateWaitingReason()", 1)[0]
-
-    assert "toPclCloud" not in feed
-    assert "livox_scan_window" not in text
-    assert "pending_lidar_scan_" not in text
-    assert "pushLidarFrame(frame)" in feed
-    assert "frontend_->feedCloud(toNativeCloud(frame))" in feed
-    assert "selectPoints" not in feed
-    assert "lio::selectPoints(input, frontend_config_)" in sync

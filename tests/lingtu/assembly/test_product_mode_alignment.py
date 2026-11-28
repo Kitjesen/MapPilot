@@ -158,33 +158,39 @@ def test_field_mapd_modes_do_not_mount_python_live_map_layers() -> None:
 def test_field_traversability_has_one_native_control_writer() -> None:
     topics = load_runtime_graph().topic_contracts
     nav_contract = topics[TOPICS.traversability]
-    mapd_dds = (ROOT / "src" / "maps" / "cpp" / "mapd" / "dds.cpp").read_text(encoding="utf-8")
-    traversability_main = (
-        ROOT / "src" / "nav" / "cpp" / "endpoint" / "traversability" / "main.cpp"
+    mapd_rs = (
+        ROOT / "src" / "kernels" / "maps" / "maps_rt" / "src" / "bin" / "mapd.rs"
+    ).read_text(encoding="utf-8")
+    traversability_rs = (
+        ROOT
+        / "src"
+        / "kernels"
+        / "nav"
+        / "nav_rt"
+        / "src"
+        / "bin"
+        / "lingtu_traversability_dds.rs"
     ).read_text(encoding="utf-8")
 
     assert nav_contract["field_producer"] == "native_traversability_endpoint"
     assert nav_contract["single_writer_per_product"] is True
     assert "/maps/traversability" not in topics
-    assert "kMapsTraversability" not in mapd_dds
-    assert "kNavTraversability" not in mapd_dds
-    assert "kNavTraversability" in traversability_main
-    assert "kMapsTraversability" not in traversability_main
+    assert "MAPS_TRAVERSABILITY" not in mapd_rs
+    assert "TRAVERSABILITY" not in mapd_rs
+    assert "topics::TRAVERSABILITY.wire_key" in traversability_rs
+    assert "MAPS_TRAVERSABILITY" not in traversability_rs
 
 
 def test_native_control_modes_match_the_cpp_endpoint_enum() -> None:
-    source = (
-        ROOT / "src" / "nav" / "cpp" / "endpoint" / "nav" / "app" / "config" / "build.cpp"
-    ).read_text(encoding="utf-8")
-    block = source.split("controlModeName(ControlMode mode)", 1)[1].split(
-        "globalPlannerBackendName",
-        1,
-    )[0]
-    cpp_modes = set(re.findall(r'return "([^"]+)";', block)) - {"unknown"}
+    source = (ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd.rs").read_text(
+        encoding="utf-8"
+    )
+    block = source.split("pub fn control_mode_name(mode: i32)", 1)[1].split("}", 1)[0]
+    rust_modes = set(re.findall(r'=>\s*"([^"]+)"', block)) - {"unknown"}
     products = load_runtime_graph().products
     contract_modes = {str(product["native_control_mode"]) for product in products.values()}
 
-    assert cpp_modes == contract_modes
+    assert rust_modes == contract_modes
 
 
 def test_product_native_nav_contract_matches_operator_mode() -> None:

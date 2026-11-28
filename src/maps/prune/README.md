@@ -1,6 +1,6 @@
 # 保存地图点云清理（DUFOMap）
 
-`prune` 是保存链路的 C++ 清理命令。默认实现已由旧的
+`prune` 是保存链路的纯 Rust（Cargo）清理命令（`src/kernels/maps/map_core/src/bin/prune.rs`）。默认实现已由旧的
 `visibility_surface_v4` 替换为 DUFOMap 的 UFOMap 空闲空间分类；没有旧算法回退。
 命令名继续保留，现有 mapd、保存状态、取消、超时与部署路径无需改名。
 
@@ -70,17 +70,14 @@ JSON 保留 `success`、`reason_code`、`applied`、输入/保留/分离点数�
 
 ## 构建与验证
 
-使用支持 C++20 的编译器、OpenMP、LZ4/LZF 开发包；TBB 为可选构建依赖。
-Ubuntu 可安装 `build-essential cmake liblz4-dev liblzf-dev libtbb-dev`。
-运行时需要对应架构的 `libgomp`；构建启用 TBB 时也需要对应的 TBB 运行库。
-mapd 启动前实际执行 `prune --help`，缺运行库时直接保留加载器错误并拒绝启动。
-固定上游源码由 CMake 获取，
-离线构建可用标准 `FETCHCONTENT_SOURCE_DIR_UFOMAP` 指定相同版本的源码目录。
+使用 Rust/Cargo 构建（`src/kernels/maps/map_core/Cargo.toml`），无外部 C++/PCL/LZ4/TBB 依赖；
+DUFOMap/UFOMap 的 BSD-3-Clause 许可证保留在 `src/kernels/maps/map_core/licenses/` 并随安装包交付到 `share/licenses/lingtu-prune/`。
+mapd 启动前实际执行 `prune --help`，缺运行库或二进制不可执行时直接拒绝启动。
 
 ```bash
-cmake -S src/maps/prune/cpp -B build/prune -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build/prune -j2
-ctest --test-dir build/prune --output-on-failure
+bash scripts/build/build_prune.sh
+bash tools/maps/prune_check.sh
+cargo test --release -p lingtu_map_core_rs --bin prune
 ```
 
 测试覆盖实际 DUFOMap 分类、标定原点与位姿、只读、首次备份、重复应用、空结果拒绝、

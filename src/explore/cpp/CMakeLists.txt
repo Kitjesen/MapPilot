@@ -3,15 +3,19 @@ project(lingtu_explore_cpp LANGUAGES C CXX)
 
 option(LINGTU_EXPLORE_CPP_BUILD_TESTS "Build LingTu explore C++ tests" OFF)
 include("${CMAKE_CURRENT_LIST_DIR}/../../../scripts/build/cmake/settings.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/ExploreCoreRust.cmake")
 
 add_library(lingtu_explore_core
   frontier.cpp
   semantic_views.cpp
   keypose_graph.cpp
   tare_policy.cpp)
+set_target_properties(lingtu_explore_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_compile_features(lingtu_explore_core PUBLIC cxx_std_17)
-target_link_libraries(lingtu_explore_core PUBLIC "$<BUILD_INTERFACE:lingtu_settings>")
+target_link_libraries(lingtu_explore_core PUBLIC
+  "$<BUILD_INTERFACE:lingtu_settings>"
+  "$<BUILD_INTERFACE:lingtu_explore_core_rs>")
 target_include_directories(lingtu_explore_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
   $<INSTALL_INTERFACE:include/explore/cpp>)
@@ -24,40 +28,21 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_compile_options(lingtu_explore_core PRIVATE -Wno-psabi)
 endif()
 
-# ── idlc-generated C type bindings (optional) ──────────────────────────
-# The build system generates the shared LingTu IDL into this directory.
-set(LINGTU_DDS_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/dds_generated"
-  CACHE PATH "Directory containing generated Explore DDS C bindings")
-
-if(EXISTS "${LINGTU_DDS_GEN_DIR}/messages.c")
-  message(STATUS "idlc generated source: messages.c")
-  target_sources(lingtu_explore_core PRIVATE "${LINGTU_DDS_GEN_DIR}/messages.c")
-  target_include_directories(lingtu_explore_core PUBLIC
-    $<BUILD_INTERFACE:${LINGTU_DDS_GEN_DIR}>)
-else()
-  message(STATUS "idlc generated messages.c not found in ${LINGTU_DDS_GEN_DIR} (DDS types unavailable)")
-endif()
-
-# ── Optional CycloneDDS transport ────────────────────────────────────────
-# When ON and CycloneDDS is found, defines LINGTU_EXPLORE_HAS_DDS which
-# enables TareDdsTransport in tare_dds.hpp and its nanobind bindings.
+# ── Optional Zenoh transport ─────────────────────────────────────────────
+# When ON, defines LINGTU_EXPLORE_HAS_DDS which enables TareDdsTransport
+# in tare_dds.hpp and its nanobind bindings over lingtu_zenoh_bus.
 option(LINGTU_EXPLORE_CPP_WITH_DDS
-  "Enable native CycloneDDS transport for TARE exploration" OFF)
+  "Enable native Zenoh transport for TARE exploration" OFF)
 
 if(LINGTU_EXPLORE_CPP_WITH_DDS)
-  find_package(CycloneDDS QUIET)
-  if(CycloneDDS_FOUND)
-    message(STATUS "CycloneDDS found: ${CycloneDDS_DIR}")
-    target_compile_definitions(lingtu_explore_core PUBLIC LINGTU_EXPLORE_HAS_DDS)
-    target_link_libraries(lingtu_explore_core PUBLIC CycloneDDS::ddsc)
-    # The repo root contains generated message contracts and DDS transport policy.
-    target_include_directories(lingtu_explore_core PUBLIC
-      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>)
-  else()
-    message(WARNING
-      "LINGTU_EXPLORE_CPP_WITH_DDS=ON but CycloneDDS not found; "
-      "DDS transport will not be compiled.")
+  set(_LINGTU_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")
+  if(NOT TARGET lingtu_zenoh_contracts)
+    include("${_LINGTU_ROOT}/cmake/LingTuZenoh.cmake")
   endif()
+  target_compile_definitions(lingtu_explore_core PUBLIC LINGTU_EXPLORE_HAS_DDS)
+  target_link_libraries(lingtu_explore_core PUBLIC lingtu_zenoh_contracts)
+  target_include_directories(lingtu_explore_core PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>)
 endif()
 
 if(LINGTU_EXPLORE_CPP_BUILD_TESTS)
@@ -89,9 +74,9 @@ if(LINGTU_EXPLORE_CPP_BUILD_PYTHON_BINDINGS AND Python_FOUND AND EXISTS "${Pytho
   nanobind_add_module(lingtu_explore_kernel ${LINGTU_EXPLORE_BINDING_SOURCES})
   target_include_directories(lingtu_explore_kernel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(lingtu_explore_kernel PRIVATE lingtu_explore_core)
-  # Propagate DDS availability to bindings so bind_tare.cpp can conditionally
-  # register methods or raise RuntimeError.
-  if(LINGTU_EXPLORE_CPP_WITH_DDS AND CycloneDDS_FOUND)
+  # Propagate transport availability to bindings so bind_tare.cpp can
+  # conditionally register methods or raise RuntimeError.
+  if(LINGTU_EXPLORE_CPP_WITH_DDS)
     target_compile_definitions(lingtu_explore_kernel PRIVATE LINGTU_EXPLORE_HAS_DDS)
   endif()
 elseif(LINGTU_EXPLORE_CPP_BUILD_PYTHON_BINDINGS)

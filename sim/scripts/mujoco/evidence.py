@@ -479,7 +479,7 @@ def _validate_gnss_sampling(value: Any) -> None:
         raise SimFeederStatusError("GNSS sampling fields are invalid")
     if (not _plain_text(value["sensor_id"]) or not _plain_text(value["frame_id"])
             or value["clock"] != "simulation"
-            or value["delivery"] != "queued_on_product_imu_endpoint_not_subscriber_ack"):
+            or value["delivery"] != "imu_endpoint_queued_no_ack"):
         raise SimFeederStatusError("GNSS sampling identity or clock is invalid")
     if _nonnegative_number(value["expected_hz"], "gnss.expected_hz", SimFeederStatusError) <= 0:
         raise SimFeederStatusError("GNSS rate must be positive")

@@ -35,11 +35,17 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 DEFAULT_SLAM_CONFIG = (
-    SRC / "localization/ltlio/config/sim_mid360_slam.yaml"
+    ROOT / "config/system/settings/sim_mid360_slam.yaml"
 )
 DEFAULT_SLAM_RUNTIME_BIN = ROOT / "build/slam_core/slamd"
 DEFAULT_SLAM_CONTROL_BIN = ROOT / "build/slam_core/slamctl"
 NATIVE_SENSOR_BRIDGE = ROOT / "sim/scripts/mujoco/native_dds_sensors.py"
+WINDOWS_SLAM_STAGE_RUNTIME_BIN = (
+    ROOT / "build/slam-core-windows-x64/stage/bin/slamd.exe"
+)
+WINDOWS_SLAM_STAGE_CONTROL_BIN = (
+    ROOT / "build/slam-core-windows-x64/stage/bin/slamctl.exe"
+)
 WINDOWS_SLAM_RUNTIME_BIN = ROOT / "build/slam-core-windows-x64/Release/slamd.exe"
 WINDOWS_SLAM_CONTROL_BIN = ROOT / "build/slam-core-windows-x64/Release/slamctl.exe"
 DEFAULT_SENSOR_PUBLISHER_BIN = (
@@ -127,12 +133,44 @@ def _metadata_path_matches_map(raw_path: str, map_pcd: Path) -> bool:
     if not raw_path:
         return False
     candidate = Path(raw_path).expanduser()
-    if not candidate.is_absolute():
-        candidate = ROOT / candidate
+    roots = (
+        (candidate,)
+        if candidate.is_absolute()
+        else (map_pcd.parent / candidate, ROOT / candidate)
+    )
     try:
-        return candidate.resolve() == map_pcd.resolve()
+        resolved_map = map_pcd.resolve()
     except OSError:
         return False
+    for path in roots:
+        try:
+            if path.resolve() == resolved_map:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _metadata_world(payload: Mapping[str, Any]) -> str:
+    explicit = str(payload.get("world") or "").strip()
+    if explicit:
+        return explicit
+    for key in ("source_profile", "mapping_source"):
+        raw = str(payload.get(key) or "").strip()
+        if not raw.startswith("mujoco_"):
+            continue
+        stem = raw.removeprefix("mujoco_")
+        for suffix in (
+            "_saved_map_plan_gate",
+            "_saved_map_gate",
+            "_lidar_scan_accumulation",
+        ):
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        if stem:
+            return stem
+    return ""
 
 
 def _map_metadata_contract(map_pcd: Path | None) -> dict[str, Any]:
@@ -166,17 +204,27 @@ def _map_metadata_contract(map_pcd: Path | None) -> dict[str, Any]:
         checks["metadata_json_object"] = False
 
     schema_version = str(payload.get("schema_version") or "")
-    pcd_path = str(payload.get("pcd") or "")
+    artifacts = payload.get("artifacts")
+    map_pcd_artifact = (
+        artifacts.get("map_pcd")
+        if isinstance(artifacts, Mapping) and isinstance(artifacts.get("map_pcd"), Mapping)
+        else {}
+    )
+    pcd_path = str(payload.get("pcd") or map_pcd_artifact.get("path") or "")
+    raw_point_count = payload.get("point_count")
+    if raw_point_count is None:
+        raw_point_count = map_pcd_artifact.get("point_count")
     try:
-        point_count = int(payload.get("point_count") or 0)
+        point_count = int(raw_point_count or 0)
     except (TypeError, ValueError):
         point_count = 0
+    world = _metadata_world(payload)
     checks.update(
         {
             "schema_version_known": schema_version.startswith(
                 KNOWN_SAVED_MAP_METADATA_SCHEMA_PREFIXES
             ),
-            "world_present": bool(str(payload.get("world") or "").strip()),
+            "world_present": bool(world),
             "map_pcd_path_present": bool(pcd_path),
             "map_pcd_path_matches": (
                 _metadata_path_matches_map(pcd_path, map_pcd) if pcd_path else False
@@ -197,7 +245,7 @@ def _map_metadata_contract(map_pcd: Path | None) -> dict[str, Any]:
         "ok": not blockers,
         "path": str(metadata_path),
         "schema_version": schema_version,
-        "world": str(payload.get("world") or ""),
+        "world": world,
         "scan_time_profile": scan_time_profile,
         "artifacts": {
             "map_pcd": {
@@ -214,7 +262,7 @@ def _resolve_live_world_arg(world: str, map_metadata: dict[str, Any]) -> str:
     value = str(world or "map_metadata").strip()
     if value.lower() not in {"", "map_metadata", "same_source"}:
         return value
-    metadata_world = str(map_metadata.get("world") or "").strip()
+    metadata_world = _metadata_world(map_metadata)
     return metadata_world or "industrial_park"
 
 
@@ -251,7 +299,13 @@ def _binary_candidates(
         return (Path(found),) if found else (_resolve_path(requested),)
     candidates = [default, *fallbacks]
     if os.name == "nt":
-        candidates.insert(0, default.with_suffix(".exe"))
+        ordered = [
+            default.with_suffix(".exe"),
+            *(path for path in fallbacks if path.suffix.lower() == ".exe"),
+            default,
+            *(path for path in fallbacks if path.suffix.lower() != ".exe"),
+        ]
+        candidates = list(dict.fromkeys(ordered))
     return tuple(candidates)
 
 
@@ -298,7 +352,7 @@ def _current_host_report() -> dict[str, Any]:
         "platform_system": platform.system(),
         "platform_machine": platform.machine(),
         "python_version": platform.python_version(),
-        "dds_implementation": "cyclonedds",
+        "dds_implementation": "zenoh",
     }
 
 
@@ -600,10 +654,16 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     args.slam_config = _resolve_path(args.slam_config)
     args.sensor_bridge = _resolve_path(args.sensor_bridge)
     args.slam_runtime_bin = _resolve_binary(
-        args.slam_runtime_bin, DEFAULT_SLAM_RUNTIME_BIN, WINDOWS_SLAM_RUNTIME_BIN
+        args.slam_runtime_bin,
+        DEFAULT_SLAM_RUNTIME_BIN,
+        WINDOWS_SLAM_STAGE_RUNTIME_BIN,
+        WINDOWS_SLAM_RUNTIME_BIN,
     )
     args.slam_control_bin = _resolve_binary(
-        args.slam_control_bin, DEFAULT_SLAM_CONTROL_BIN, WINDOWS_SLAM_CONTROL_BIN
+        args.slam_control_bin,
+        DEFAULT_SLAM_CONTROL_BIN,
+        WINDOWS_SLAM_STAGE_CONTROL_BIN,
+        WINDOWS_SLAM_CONTROL_BIN,
     )
     if not args.slam_config.is_file():
         blockers.append(f"LTLIO native config not found: {args.slam_config}")
@@ -642,7 +702,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         "map_pcd": str(map_pcd) if map_pcd else "",
         "map_metadata": str(_map_metadata_path(map_pcd)) if map_pcd else "",
         "map_metadata_contract": map_metadata_contract,
-        "map_metadata_world": str(map_metadata.get("world") or ""),
+        "map_metadata_world": _metadata_world(map_metadata),
         "run_dir": str(run_dir),
         "global_relocalization_requested": bool(args.check_global_relocalize),
         "world": live_world,

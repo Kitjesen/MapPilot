@@ -114,10 +114,10 @@ void bind_tare(nb::module_& m) {
 
   m.def("TareDdsTransport", [](int /*domain_id*/) -> nb::object {
     throw std::runtime_error(
-        "DDS not available: lingtu_explore_kernel was compiled without "
-        "LINGTU_EXPLORE_CPP_WITH_DDS. Install CycloneDDS and rebuild.");
+        "Zenoh transport not available: lingtu_explore_kernel was compiled without "
+        "LINGTU_EXPLORE_CPP_WITH_DDS. Rebuild with LINGTU_EXPLORE_CPP_WITH_DDS=ON.");
   }, nb::arg("domain_id"),
-     "Stub: raises RuntimeError (DDS transport not compiled).");
+     "Stub: raises RuntimeError (Zenoh transport not compiled).");
 #endif
 }
 

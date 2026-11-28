@@ -2,51 +2,80 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$ROOT/scripts/build/cmake_fast.sh"
 BUILD_DIR="${LINGTU_NATIVE_RECORDING_BUILD_DIR:-$ROOT/build/native-recording}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
-BUILD_DDS="${LINGTU_RECORDING_BUILD_DDS:-ON}"
-JOBS="${LINGTU_BUILD_JOBS:-$(nproc 2>/dev/null || echo 2)}"
-
-case "$BUILD_DDS" in
-  ON|OFF) ;;
-  *)
-    echo "ERROR: LINGTU_RECORDING_BUILD_DDS must be ON or OFF." >&2
-    exit 2
-    ;;
-esac
-
-if [ -n "${LINGTU_CYCLONEDDS_PREFIX:-}" ]; then
-  export PATH="${LINGTU_CYCLONEDDS_PREFIX}/bin:${PATH}"
-  export CMAKE_PREFIX_PATH="${LINGTU_CYCLONEDDS_PREFIX}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
-  export LD_LIBRARY_PATH="${LINGTU_CYCLONEDDS_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+BUILD_TESTS="${LINGTU_RECORDING_BUILD_TESTS:-ON}"
+if [[ "${LINGTU_SKIP_TESTS:-0}" == "1" ]]; then
+  BUILD_TESTS="OFF"
 fi
 
-command -v cmake >/dev/null 2>&1 || {
-  echo "ERROR: cmake is required." >&2
+command -v cargo >/dev/null 2>&1 || {
+  echo "ERROR: Rust cargo is required to build native recording tools." >&2
   exit 2
 }
-if [ "$BUILD_DDS" = ON ]; then
-  command -v idlc >/dev/null 2>&1 || {
-    echo "ERROR: CycloneDDS idlc is required when DDS tools are enabled; install cyclonedds-tools." >&2
-    exit 2
-  }
+
+PROFILE_ARGS=(--release)
+PROFILE_DIR="release"
+if [[ "$BUILD_TYPE" == "Debug" || "$BUILD_TYPE" == "debug" ]]; then
+  PROFILE_ARGS=()
+  PROFILE_DIR="debug"
 fi
 
-cmake -S "$ROOT/src/native/recording" -B "$BUILD_DIR" \
-  -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-  -DLINGTU_RECORDING_BUILD_DDS="$BUILD_DDS" \
-  -DLINGTU_RECORDING_BUILD_TESTS=ON
-cmake --build "$BUILD_DIR" --parallel "$JOBS"
-(cd "$BUILD_DIR" && ctest --output-on-failure)
+EXT=""
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) EXT=".exe" ;;
+esac
 
-printf '%s\n' \
-  "$BUILD_DIR/lingtu_recorder" \
-  "$BUILD_DIR/lingtu_camera_recorder" \
-  "$BUILD_DIR/lingtu_camera_player"
-if [ "$BUILD_DDS" = ON ]; then
-  printf '%s\n' \
-    "$BUILD_DIR/lingtu_dds_recorder" \
-    "$BUILD_DIR/lingtu_dds_player" \
-    "$BUILD_DIR/ltplay" \
-    "$BUILD_DIR/lingtu_dds_observer"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/build/cargo-target}"
+mkdir -p "$BUILD_DIR"
+if [[ -z "$EXT" ]]; then
+  (
+    cd "$ROOT"
+    CARGO_TARGET_DIR="$TARGET_DIR" \
+      cargo build "${PROFILE_ARGS[@]}" -p lingtu_recording_cli --bin lingtu_recorder
+  )
+else
+  (
+    cd "$ROOT"
+    CARGO_TARGET_DIR="$TARGET_DIR" \
+      cargo build "${PROFILE_ARGS[@]}" -p lingtu_recording_cli --bins
+  )
+fi
+
+if [[ "$BUILD_TESTS" == "ON" ]]; then
+  (
+    cd "$ROOT"
+    CARGO_TARGET_DIR="$TARGET_DIR" \
+      cargo test "${PROFILE_ARGS[@]}" \
+        -p lingtu_recording_core_rs \
+        -p lingtu_recording_cli
+  )
+fi
+
+if [[ -z "$EXT" ]]; then
+  install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/lingtu_recorder" "$BUILD_DIR/lingtu_recorder"
+  printf '%s\n' "$BUILD_DIR/lingtu_recorder"
+  for bin_name in \
+    lingtu_dds_recorder \
+    lingtu_dds_player \
+    ltplay \
+    lingtu_dds_observer \
+    lingtu_camera_recorder \
+    lingtu_camera_player; do
+    ln -f "$BUILD_DIR/lingtu_recorder" "$BUILD_DIR/${bin_name}"
+    printf '%s\n' "$BUILD_DIR/${bin_name}"
+  done
+else
+  for bin_name in \
+    lingtu_recorder \
+    lingtu_dds_recorder \
+    lingtu_dds_player \
+    ltplay \
+    lingtu_dds_observer \
+    lingtu_camera_recorder \
+    lingtu_camera_player; do
+    install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/${bin_name}${EXT}" "$BUILD_DIR/${bin_name}${EXT}"
+    printf '%s\n' "$BUILD_DIR/${bin_name}${EXT}"
+  done
 fi

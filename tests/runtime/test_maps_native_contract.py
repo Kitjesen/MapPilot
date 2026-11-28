@@ -23,12 +23,15 @@ def test_retired_python_live_map_layers_are_absent() -> None:
 
 
 def test_mapd_status_uses_product_session_identity() -> None:
-    source = (REPO / "src" / "maps" / "cpp" / "mapd" / "main.cpp").read_text(encoding="utf-8")
+    assert not (REPO / "src" / "maps" / "cpp" / "mapd" / "main.cpp").exists()
+    source = (REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "bin" / "mapd.rs").read_text(
+        encoding="utf-8"
+    )
 
-    assert source.count("options.product_session_id") >= 4
-    assert 'options.product = EnvOr("LINGTU_PRODUCT", "")' in source
-    assert 'options.product_session_id = EnvOr("LINGTU_PRODUCT_SESSION_ID", "")' in source
-    assert '\\"product_session_id\\":\\"' in source
+    assert source.count("product_session_id") >= 4
+    assert 'product: env_or("LINGTU_PRODUCT", "persistent")' in source
+    assert 'product_session_id: env_or("LINGTU_PRODUCT_SESSION_ID", "persistent")' in source
+    assert '"product_session_id": product_session_id' in source
 
 
 def test_runtime_maps_stack_does_not_expose_python_map_management() -> None:
@@ -53,40 +56,36 @@ def test_live_maps_modules_do_not_depend_on_scipy_fallbacks() -> None:
 
 
 def test_save_source_postprocess_uses_native_commit_contract() -> None:
-    native = (REPO / "src" / "maps" / "cpp" / "save.cpp").read_text(encoding="utf-8")
-    pipeline = (REPO / "src" / "maps" / "cpp" / "build" / "pipeline.cpp").read_text(encoding="utf-8")
-    commit_saved_source = pipeline.split("std::string MapPipelineCore::CommitSavedSourceJson", 1)[1].split(
-        "std::string MapPipelineCore::", 1
-    )[0]
-    assert "CommitSavedSourceJson(" in native
-    assert commit_saved_source.count("LoadPcdXyz(source_pcd_path)") == 1
-    assert "BuildNavigationPackageJson(" in native
-    assert "VerifyRequiredArtifacts(commit_stage" in native
-    assert "CommitStage(store_.RootDir()" in native
-    assert "CommitBackup(" in native
-    assert "current_version.txt" not in native
-    assert ".versions" not in native
+    assert not (REPO / "src" / "maps" / "cpp" / "save.cpp").exists()
+    assert not (REPO / "src" / "maps" / "cpp" / "build" / "pipeline.cpp").exists()
+    save_coord = (
+        REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "save_coord.rs"
+    ).read_text(encoding="utf-8")
+    assert "pub fn commit_captured_map(" in save_coord
+    assert "validate_pcd_file(src_pcd)" in save_coord
+    assert "write_map_pcd_with_preview(&staging_dir, &pts)" in save_coord
+    assert "build_2d_artifacts(&staging_dir, &pts)" in save_coord
+    assert "store.allocate_content_epoch()" in save_coord
+    assert "current_version.txt" not in save_coord
+    assert ".versions" not in save_coord
 
 
 def test_save_map_commits_one_locked_checked_canonical_directory() -> None:
-    save = (REPO / "src" / "maps" / "cpp" / "save.cpp").read_text(encoding="utf-8")
-    store = (REPO / "src" / "maps" / "cpp" / "storage" / "store.cpp").read_text(encoding="utf-8")
-    assert "MapLock::TryAcquire" in save
-    assert "VerifyRequiredArtifacts(commit_stage" in save
-    assert 'root / (".save-staging-" + job_id)' in save
-    assert 'root / (".save-backup-" + map_id + "-" + job_id)' in save
-    assert "std::filesystem::rename(commit_stage, map_dir)" in save
-    assert "std::filesystem::rename(commit_backup, map_dir" in save
-    assert "std::filesystem::remove_all(commit_backup)" in save
-    assert "LoadPcdXyz" not in save
-    assert "snapshot_receipt_point_count_mismatch" not in save
-    assert "validating snapshot" not in save
-    assert "verifying required artifacts" not in save
-    assert "return MapPath(map_id);" in store
-    assert "MapLock::TryAcquire" in store
-    assert 'content / "map.pcd"' in store
-    assert '{"octomap", "octomap.ot", ArtifactType::kOctomap3D' in store
-    assert 'content / "metadata.json"' in store
+    assert not (REPO / "src" / "maps" / "cpp" / "storage" / "store.cpp").exists()
+    save_coord = (
+        REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "save_coord.rs"
+    ).read_text(encoding="utf-8")
+    store = (REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "store.rs").read_text(
+        encoding="utf-8"
+    )
+    assert "MapLock::try_acquire" in save_coord
+    assert "validate_pcd_file" in save_coord
+    assert "write_text_atomic" in save_coord
+    assert "MapLock::try_acquire" in store
+    assert 'filename: "map.pcd"' in store
+    assert 'filename: "octomap.ot"' in store
+    assert '"metadata.json"' in store
+    assert '".content_epoch"' in store
     assert not (REPO / "src" / "maps" / "cpp" / "version.cpp").exists()
     assert not (REPO / "src" / "maps" / "include" / "lingtu" / "maps" / "version.hpp").exists()
     for retired in (
@@ -98,7 +97,7 @@ def test_save_map_commits_one_locked_checked_canonical_directory() -> None:
         "save_manifest.sha256",
         "command_sha256",
     ):
-        assert retired not in save.lower()
+        assert retired not in save_coord.lower()
 
 
 def test_python_map_sources_do_not_live_in_cmake_build_directory() -> None:
@@ -191,14 +190,13 @@ def test_gateway_does_not_construct_maps_service() -> None:
 
 
 def test_maps_service_does_not_expose_a_second_activation_owner() -> None:
-    files = (
-        REPO / "src" / "maps" / "include" / "lingtu" / "maps" / "service.hpp",
-        REPO / "src" / "maps" / "cpp" / "service_lifecycle.cpp",
+    assert not (REPO / "src" / "maps" / "include" / "lingtu" / "maps" / "service.hpp").exists()
+    assert not (REPO / "src" / "maps" / "cpp" / "service_lifecycle.cpp").exists()
+    service = (REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "service.rs").read_text(
+        encoding="utf-8"
     )
-    for path in files:
-        text = path.read_text(encoding="utf-8")
-        assert "SetActiveMapJson" not in text, path
-        assert "ClearActiveMapJson" not in text, path
+    assert '"set_active_map"' not in service
+    assert '"clear_active_map"' not in service
 
 
 def test_retired_abstract_map_api_is_absent() -> None:
@@ -215,13 +213,13 @@ def test_gateway_map_routes_use_typed_maps_boundary() -> None:
         node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "get_map_pcd"
     )
     pcd_source = ast.unparse(pcd_handler)
-    assert "stream_map_artifact(name, 'source_pointcloud', 'map.pcd')" in pcd_source
+    assert "stream_map_artifact(name, 'source_pointcloud', 'map.pcd', lod=lod, requested_epoch=epoch)" in pcd_source
     stream_handler = next(
         node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "stream_map_artifact"
     )
     stream_source = ast.unparse(stream_handler)
     assert "open_artifact" in stream_source
-    assert "_artifact_response(artifact, filename)" in stream_source
+    assert "_artifact_response(artifact, filename, cache_control=cache_control)" in stream_source
     response_handler = next(
         node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_artifact_response"
     )
@@ -230,23 +228,31 @@ def test_gateway_map_routes_use_typed_maps_boundary() -> None:
     assert "artifact_path" not in pcd_source
     assert "resolve_exchange_path(" in route
     assert "map_import_root(" in route
-    assert ".read_bytes()" not in route
+    assert ".read_bytes()" not in pcd_source and ".read_bytes()" not in stream_source
 
 
 def test_map_package_exchange_paths_are_confined() -> None:
-    native = (REPO / "src" / "maps" / "cpp" / "service_jobs.cpp").read_text(encoding="utf-8")
+    assert not (REPO / "src" / "maps" / "cpp" / "service_jobs.cpp").exists()
     paths = (REPO / "src" / "runtime" / "endpoints" / "map_paths.py").read_text(encoding="utf-8")
-    assert "unsafe_exchange_path" in native
+    routes = (REPO / "src" / "gateway" / "maps" / "routes.py").read_text(encoding="utf-8")
+    store = (REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "store.rs").read_text(
+        encoding="utf-8"
+    )
     assert "LINGTU_MAP_IMPORT_DIR" in paths
+    assert "resolve_exchange_path" in paths
+    assert "resolve_exchange_path(" in routes
+    assert "normalize_map_id" in store
 
 
 def test_maps_core_declares_optional_native_octomap_builder() -> None:
     cmake = (REPO / "src" / "maps" / "CMakeLists.txt").read_text(encoding="utf-8")
-    pipeline = (REPO / "src" / "maps" / "cpp" / "build" / "pipeline.cpp").read_text(encoding="utf-8")
-    assert "LINGTU_MAPS_ENABLE_NATIVE_OCTOMAP" in cmake
-    assert "find_package(octomap QUIET)" in cmake
-    assert "native_octomap" in pipeline
-    assert "native_octomap_unavailable" in pipeline
+    service = (REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "service.rs").read_text(
+        encoding="utf-8"
+    )
+    assert "LINGTU_MAPS_ENABLE_NATIVE_OCTOMAP" not in cmake
+    assert "find_package(octomap" not in cmake
+    assert "build_octomap_artifact_json" in service
+    assert '"build_mode": "pcd_native"' in service
 
 
 def test_gateway_map_routes_delegate_remaining_persistent_mutations() -> None:

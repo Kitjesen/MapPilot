@@ -937,7 +937,7 @@ def test_sim_process_resolution_requires_an_explicit_supported_backend(
     windows_map = next(process for process in map_selected if process.name == "map_runtime")
     assert "--disable-query" not in windows_map.command.argv
     assert slam.command.artifact.path == ("build/slam-core-windows-x64/stage/bin/slamd.exe")
-    assert len(slam.command.dependencies) == 19
+    assert slam.command.dependencies == ()
 
     map_platforms = load_runtime_graph().envs["sim"]["backends"]["mujoco"]["processes"]["map_runtime"]["platforms"]
     assert "--disable-query" not in map_platforms["windows"]["argv"]
@@ -1568,15 +1568,15 @@ def test_operator_motion_observability_consumers_are_truthful() -> None:
     graph = load_runtime_graph()
     ack = graph.topic_contracts[TOPICS.operator_motion_ack]
     status = graph.topic_contracts[TOPICS.operator_motion_status]
-    client_cpp = (REPO_ROOT / "src/nav/cpp/client/client.cpp").read_text(encoding="utf-8")
+    client_rs = (REPO_ROOT / "src/kernels/nav/nav_rt/src/nav_client_c_api.rs").read_text(encoding="utf-8")
 
     assert ack["consumers"] == ["operator_motion_adapter"]
     assert {(binding["owner"], binding["direction"], binding["port"]) for binding in ack["port_bindings"]} == {
         ("native_nav_runtime", "out", "operator_motion_ack"),
         ("operator_motion_adapter", "in", "operator_motion_ack"),
     }
-    assert "operator_motion_ack_reader = createReader" in client_cpp
-    assert "lingtu::message::kOperatorMotionAck" in client_cpp
+    assert "op_ack_sub: session.declare_typed_subscriber(" in client_rs
+    assert "topics::OPERATOR_MOTION_ACK.wire_key" in client_rs
 
     assert status["consumers"] == []
     assert status["external_diagnostics_subscribable"] is True

@@ -95,7 +95,7 @@ def _contract_evidence(manifest: Mapping[str, Any]) -> dict[str, Any]:
     if manifest.get("goal") or manifest.get("map_dir") or manifest.get("map_files"):
         blockers.append("teleop_navigation_asset_forbidden")
     if manifest.get("slam_runtime") or manifest.get("traversability_runtime"):
-        blockers.append("teleop_localization_or_traversability_runtime_forbidden")
+        blockers.append("teleop_forbidden_nav_runtime")
     return {
         "ok": not blockers,
         "expected": expected,
@@ -108,23 +108,13 @@ def _native_library_evidence(binaries: Mapping[str, Path]) -> dict[str, Any]:
     if os.name != "nt":
         return {"ok": True, "required": False, "directories": [], "blockers": []}
     directories = list(dict.fromkeys(str(Path(path).resolve().parent) for path in binaries.values()))
-    runtime_dlls: dict[str, str] = {}
-    blockers: list[str] = []
-    for name, binary in binaries.items():
-        resolved = Path(binary).resolve()
-        if resolved.suffix.lower() != ".exe":
-            continue
-        runtime = resolved.parent / "ddsc.dll"
-        if not runtime.is_file():
-            blockers.append(f"native_runtime_library_missing:{name}:ddsc.dll")
-            continue
-        runtime_dlls[str(name)] = str(runtime)
+    # lingtu_zenoh_bus is statically linked on Windows; no ddsc.dll is required beside executables.
     return {
-        "ok": not blockers,
-        "required": True,
+        "ok": True,
+        "required": False,
         "directories": directories,
-        "runtime_dlls": runtime_dlls,
-        "blockers": blockers,
+        "runtime_dlls": {},
+        "blockers": [],
     }
 
 

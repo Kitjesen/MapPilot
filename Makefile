@@ -1,6 +1,6 @@
 # LingTu native Product build shortcuts
 
-.PHONY: help build build-web package-web build-debug test test-python test-native clean install health format lint py-lint py-format py-fix mapping navigation sync-version docker-build docker-run docker-stop docs check
+.PHONY: help build build-rust build-fast build-web package-web build-debug test test-python test-native clean install health format lint py-lint py-format py-fix mapping navigation sync-version docker-build docker-run docker-stop docs check
 
 .DEFAULT_GOAL := help
 
@@ -14,6 +14,7 @@ help:
 	@echo ""
 	@echo "  Build:"
 	@echo "    make build       - build the native field Product ($(BUILD_TYPE))"
+	@echo "    make build-fast  - build binaries without C++ tests/LTO (fast deploy)"
 	@echo "    make build-debug - build the native field Product in Debug mode"
 	@echo "    make build-web   - build the independent operator UI"
 	@echo "    make package-web - build and archive the operator UI under dist/"
@@ -35,8 +36,27 @@ help:
 	@echo "    make lint        - run Python lint checks"
 	@echo ""
 
+build-rust:
+	@if command -v cargo >/dev/null 2>&1 && [ -f Cargo.toml ]; then \
+	  echo "Pre-building unified Rust workspace into $${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}..."; \
+	  CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
+	    -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
+	    -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
+	    -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds --lib && \
+	  CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
+	    -p lingtu_zenoh_bus --bin lingtu_dds_probe \
+	    -p lingtu_slam_rt --bin slamd --bin slamctl \
+	    -p lingtu_map_opt_core --bin lt_pgo --bin lt_loop_verify \
+	    -p lingtu_nav_rt --bin navd \
+	    -p lingtu_maps_rt --bin mapd \
+	    -p lingtu_map_core_rs --bin prune \
+	    -p lingtu_recording_cli --bin lingtu_recorder \
+	    -p lingtu_gnss_dds --bin lingtu_gnss_dds; \
+	fi
+
 build:
 	@echo "Building native field Product ($(BUILD_TYPE))..."
+	@$(MAKE) build-rust BUILD_TYPE="$(BUILD_TYPE)"
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS=ON bash scripts/build/build_livox_sdk2_stream.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SLAM_BUILD_DDS_RUNTIME=ON bash scripts/build/build_slam_core.sh
 	@if [ -f scripts/build/build_mapd.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_mapd.sh; fi
@@ -55,6 +75,7 @@ build:
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_nav_endpoint.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_driver.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_RECORDING_BUILD_DDS=ON bash scripts/build/build_native_recording.sh
+	@bash scripts/build/build_python_kernels.sh
 	@echo "Native field Product build complete."
 
 build-web:
@@ -64,6 +85,9 @@ build-web:
 package-web: build-web
 	@mkdir -p dist
 	@tar -czf "dist/lingtu-$$(cat VERSION)-web.tar.gz" -C web/dist .
+
+build-fast:
+	@CARGO_PROFILE_RELEASE_LTO="$${CARGO_PROFILE_RELEASE_LTO:-false}" LINGTU_SKIP_TESTS=1 LINGTU_ENABLE_IPO=OFF $(MAKE) build
 
 build-debug:
 	@$(MAKE) build BUILD_TYPE=Debug

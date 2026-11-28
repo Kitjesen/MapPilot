@@ -11,10 +11,10 @@
 #include <gtest/gtest.h>
 #include "tracking/follower.hpp"
 #include "planning/local/planner.hpp"
+#include "planning/local/scan/upstream/bspline_opt/uniform_bspline.h"
 #include "planner_fixture.hpp"
 
 #include "nav_kernel/terrain_core.hpp"
-#include "nav_kernel/waypoint_helpers_core.hpp"
 #include "nav_kernel/simd_accel.hpp"
 #include <chrono>
 #include <cmath>
@@ -41,28 +41,27 @@ static constexpr int kMaxElapsedMs = 100;
 //  PathFollower Throughput
 // 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?
 
-TEST(Benchmark, PathFollowerThroughput) {
+TEST(Benchmark, SplineFollowerThroughput) {
   FollowerParams p;
   p.maxSpeed = 1.0;
-  p.maxAccel = 1.0;
-  p.headingAlignEnterRad = 0.1;
-  p.headingAlignExitRad = 0.05;
-  p.baseLookAheadDis = 0.3;
-  p.lookAheadRatio = 0.5;
-  p.stopDisThre = 0.2;
-  p.omniDirGoalThre = 1.0;
-  p.omniDirDiffThre = 1.5;
 
-  // 100-point path
-  std::vector<Vec3> path;
-  path.reserve(100);
-  for (int i = 0; i < 100; i++) {
-    Vec3 pt;
-    pt.x = 0.1 * i;
-    pt.y = 0.0;
-    pt.z = 0.0;
-    path.push_back(pt);
+  Eigen::MatrixXd matrix(3, 6);
+  for (int i = 0; i < 6; ++i) {
+    matrix(0, i) = 0.5 * i;
+    matrix(1, i) = 0.0;
+    matrix(2, i) = 0.0;
   }
+  const local::scan::upstream::UniformBspline bspline(matrix, 3, 0.5);
+  const Eigen::VectorXd knots = bspline.getKnot();
+  SplineTarget spline;
+  spline.controls.reserve(6);
+  for (int i = 0; i < 6; ++i) {
+    spline.controls.push_back({matrix(0, i), matrix(1, i), matrix(2, i)});
+  }
+  spline.order = 3;
+  spline.knots.assign(knots.data(), knots.data() + knots.size());
+  spline.trajectoryId = 1;
+  const LocalPlan plan = LocalPlan::spline(std::move(spline));
 
   Follower follower;
   Vec3 robot{0.0, 0.0, 0.0};
@@ -74,7 +73,7 @@ TEST(Benchmark, PathFollowerThroughput) {
     state.vehicleRelative = robot;
     state.currentTime = static_cast<double>(i) * 0.01;
     state.params = p;
-    follower.follow(LocalPlan::path(path), state);
+    follower.follow(plan, state);
   }
   auto end = std::chrono::high_resolution_clock::now();
 
@@ -82,12 +81,12 @@ TEST(Benchmark, PathFollowerThroughput) {
   auto elapsed_ms = elapsed_us / 1000.0;
   double avg_us = static_cast<double>(elapsed_us) / kIterations;
 
-  std::printf("[BENCHMARK] Follower::follow: %d calls in %.1f ms "
+  std::printf("[BENCHMARK] Follower::follow (spline): %d calls in %.1f ms "
               "(avg %.1f us/call)\n",
               kIterations, elapsed_ms, avg_us);
 
   EXPECT_LT(elapsed_ms, kMaxElapsedMs)
-      << "PathFollower throughput: " << kIterations << " calls should complete within "
+      << "SplineFollower throughput: " << kIterations << " calls should complete within "
       << kMaxElapsedMs << " ms";
 }
 
@@ -95,48 +94,7 @@ TEST(Benchmark, PathFollowerThroughput) {
 //  LocalPlanner Scoring Throughput
 // 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?
 
-TEST(Benchmark, WaypointTrackerUpdate) {
-  WaypointTrackerParams p;
-  p.waypointDistance = 0.5;
-  p.arrivalThreshold = 0.3;
-  p.stuckTimeoutSec = 1000.0;  // Won't trigger during benchmark
-  p.searchWindow = 5;
-  p.maxReplanCount = 2;
-  p.replanCooldownSec = 5.0;
-
-  WaypointTracker tracker(p);
-
-  // 200-point path
-  Path raw;
-  raw.reserve(200);
-  for (int i = 0; i < 200; i++) {
-    raw.push_back(makePose(0.1 * i, 0.0, 0.0));
-  }
-  tracker.setPath(raw, 0.0);
-
-  auto start = std::chrono::high_resolution_clock::now();
-  for (int i = 0; i < kIterations; i++) {
-    Vec3 robot;
-    robot.x = 0.01 * (i % 100);
-    robot.y = 0.0;
-    robot.z = 0.0;
-    double t = static_cast<double>(i) * 0.01;
-    tracker.update(robot, {}, t);
-  }
-  auto end = std::chrono::high_resolution_clock::now();
-
-  auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-  auto elapsed_ms = elapsed_us / 1000.0;
-  double avg_us = static_cast<double>(elapsed_us) / kIterations;
-
-  std::printf("[BENCHMARK] WaypointTracker::update: %d calls in %.1f ms "
-              "(avg %.1f us/call)\n",
-              kIterations, elapsed_ms, avg_us);
-
-  EXPECT_LT(elapsed_ms, kMaxElapsedMs)
-      << "WaypointTracker update throughput: " << kIterations << " calls should complete within "
-      << kMaxElapsedMs << " ms";
-}
+// WaypointTracker benchmark retired along with legacy CMU path tracking.
 
 // 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?
 //  scorePathFast vs scorePath (LUT acceleration)
@@ -144,10 +102,7 @@ TEST(Benchmark, WaypointTrackerUpdate) {
 
 TEST(Benchmark, FullPlanCycle) {
   LocalPlannerParams lpp;
-  lpp.adjacentRange = 3.5;
   lpp.checkObstacle = true;
-  lpp.useTerrainAnalysis = true;
-  lpp.twoWayDrive = true;
 
   PlannerFixture planner(lpp);
 
@@ -344,10 +299,7 @@ TEST(Benchmark, SimdDistSq) {
 TEST(Benchmark, ScoreAndSelectEndToEnd) {
   // Create a planner with synthetic path data
   LocalPlannerParams lpp;
-  lpp.adjacentRange = 3.5;
   lpp.checkObstacle = true;
-  lpp.useTerrainAnalysis = true;
-  lpp.twoWayDrive = true;
 
   PlannerFixture planner(lpp);
   planner.setVehicle(0, 0, 0, 0);
@@ -435,8 +387,6 @@ TEST(Benchmark, TerrainParallelEstimateGround) {
 
 TEST(Benchmark, BuildPlannerCloudSIMD) {
   LocalPlannerParams lpp;
-  lpp.adjacentRange = 3.5;
-  lpp.useTerrainAnalysis = true;
 
   PlannerFixture planner(lpp);
   planner.setVehicle(0, 0, 0, 0);

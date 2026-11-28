@@ -6,13 +6,13 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from sim.runtime.qualification.thunderv4 import build_thunderv4_navigation_stream_summary
 from sim.runtime.sensors import (
     SensorEvidenceError,
     SensorRuntime,
     build_sensor_stream_summary,
     sensor_stream_binding_identity,
 )
-from sim.runtime.qualification.thunderv4 import build_thunderv4_navigation_stream_summary
 
 from tests.sim.fixtures.sensor_plans import (
     thunderv4_unreal_sensor_plan,

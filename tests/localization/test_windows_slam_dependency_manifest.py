@@ -171,105 +171,13 @@ def test_windows_runtime_stage_uses_only_resolved_real_install_evidence(
 ) -> None:
     assert CMAKE is not None
     dependency_prefix = tmp_path / "installed" / "x64-windows"
-    cyclone_prefix = tmp_path / "cyclone"
     fixture_executable, fixture_dll, dumpbin = _compile_native_fixture(tmp_path)
     for port in ("eigen3", "pcl", "yaml-cpp"):
         copyright_file = dependency_prefix / "share" / port / "copyright"
         copyright_file.parent.mkdir(parents=True, exist_ok=True)
         copyright_file.write_text(f"real {port} fixture\n", encoding="utf-8")
-    cyclone_license = cyclone_prefix / "licenses" / "LICENSE"
-    cyclone_license.parent.mkdir(parents=True)
-    cyclone_license.write_text("real CycloneDDS fixture\n", encoding="utf-8")
-    (cyclone_prefix / "licenses" / "NOTICE.md").write_text("fixture notice\n", encoding="utf-8")
-    (cyclone_prefix / "bin").mkdir()
-    shutil.copy2(fixture_executable, cyclone_prefix / "bin" / "idlc.exe")
-    shutil.copy2(fixture_dll, cyclone_prefix / "bin" / "ddsc.dll")
-    (cyclone_prefix / "lib" / "cmake" / "CycloneDDS").mkdir(parents=True)
-    (cyclone_prefix / "lib" / "cmake" / "CycloneDDS" / "CycloneDDSConfig.cmake").write_text(
-        "# fixture\n", encoding="utf-8"
-    )
-    (cyclone_prefix / "lib" / "ddsc.lib").write_text("fixture\n", encoding="utf-8")
-    evidence_dir = cyclone_prefix / "evidence"
-    evidence_dir.mkdir()
-    for name in ("source.json", "toolchain.json", "build.json"):
-        (evidence_dir / name).write_text("{}\n", encoding="utf-8")
-    source_lock = evidence_dir / "source-lock.json"
-    shutil.copy2(
-        ROOT / "scripts" / "build" / "locks" / "cyclonedds-windows-x64.json",
-        source_lock,
-    )
-    sbom_path = evidence_dir / "sbom.spdx.json"
-    license_sha1 = hashlib.sha1(cyclone_license.read_bytes(), usedforsecurity=False).hexdigest()
-    sbom_path.write_text(
-        json.dumps(
-            {
-                "spdxVersion": "SPDX-2.3",
-                "packages": [{"name": "Eclipse Cyclone DDS"}],
-                "files": [{"SPDXID": "SPDXRef-File-1", "fileName": "./licenses/LICENSE"}],
-                "relationships": [
-                    {
-                        "spdxElementId": "SPDXRef-DOCUMENT",
-                        "relationshipType": "DESCRIBES",
-                        "relatedSpdxElement": "SPDXRef-Package-CycloneDDS",
-                    },
-                    {
-                        "spdxElementId": "SPDXRef-Package-CycloneDDS",
-                        "relationshipType": "CONTAINS",
-                        "relatedSpdxElement": "SPDXRef-File-1",
-                    },
-                ],
-                "fixtureSha1": license_sha1,
-            }
-        ),
-        encoding="utf-8",
-    )
-    manifest_path = evidence_dir / "files.sha256"
-    manifest_lines = []
-    for path in sorted(path for path in cyclone_prefix.rglob("*") if path.is_file()):
-        relative = path.relative_to(cyclone_prefix).as_posix()
-        if relative in {"evidence/files.sha256", "evidence/sdk-receipt.json"}:
-            continue
-        manifest_lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {relative}\n")
-    manifest_path.write_text("".join(manifest_lines), encoding="utf-8")
-    cyclone_receipt = evidence_dir / "sdk-receipt.json"
-    cyclone_receipt.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "sdk": {"name": "CycloneDDS", "version": "11.0.1"},
-                "source": {
-                    "repository": "https://github.com/eclipse-cyclonedds/cyclonedds.git",
-                    "tag": "11.0.1",
-                    "commit": "e54e991f75a3e67f8e628da3171122e36ea5b872",
-                    "tree": "56508d35826c362782fc8a388cad351a3d491f51",
-                },
-                "toolchain": {
-                    "generator": "Visual Studio 17 2022",
-                    "toolset": "v143",
-                    "architecture": "x64",
-                    "configuration": "Release",
-                    "msvc_runtime": "/MD",
-                },
-                "paths": {
-                    "license": "licenses/LICENSE",
-                    "notice": "licenses/NOTICE.md",
-                    "cmake_config": "lib/cmake/CycloneDDS/CycloneDDSConfig.cmake",
-                    "idlc": "bin/idlc.exe",
-                    "ddsc_dll": "bin/ddsc.dll",
-                    "ddsc_import_library": "lib/ddsc.lib",
-                },
-                "verification": {
-                    "result": "passed",
-                    "pe_x64": True,
-                    "dll_closure": "passed",
-                    "idl_smoke": "passed",
-                    "consumer_compile_link": "passed",
-                    "sanitized_dll_search": True,
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    zenoh_manifest = tmp_path / "Cargo.toml"
+    zenoh_manifest.write_text('[package]\nname = "lingtu_zenoh_bus"\nversion = "0.1.0"\n', encoding="utf-8")
     (dependency_prefix / "bin").mkdir(parents=True)
     shutil.copy2(fixture_dll, dependency_prefix / "bin" / "fixture.dll")
     info_dir = dependency_prefix.parent / "vcpkg" / "info"
@@ -293,7 +201,7 @@ def test_windows_runtime_stage_uses_only_resolved_real_install_evidence(
     build_dir.mkdir()
     (build_dir / "CMakeCache.txt").write_text("# fixture\n", encoding="utf-8")
     stage_root = build_dir / "stage"
-    system_executable = build_dir / "idlc.exe"
+    system_executable = build_dir / "slamd_fixture.exe"
     shutil.copy2(fixture_executable, system_executable)
     if app_local_runtime:
         shutil.copy2(fixture_dll, build_dir / "fixture.dll")
@@ -304,10 +212,7 @@ def test_windows_runtime_stage_uses_only_resolved_real_install_evidence(
             f"-DSLAMD_EXECUTABLE={system_executable}",
             f"-DSLAMCTL_EXECUTABLE={system_executable}",
             f"-DDEPENDENCY_PREFIX={dependency_prefix}",
-            f"-DCYCLONEDDS_PREFIX={cyclone_prefix}",
-            f"-DCYCLONEDDS_SDK_RECEIPT={cyclone_receipt}",
-            f"-DCYCLONEDDS_CANONICAL_LOCK={ROOT / 'scripts/build/locks/cyclonedds-windows-x64.json'}",
-            "-DCYCLONEDDS_VERSION=11.0.1",
+            f"-DZENOH_CARGO_MANIFEST={zenoh_manifest}",
             f"-DDEPENDENCY_TOOL={dumpbin}",
             f"-DWINDOWS_SYSTEM_DIRECTORY={Path('C:/Windows/System32')}",
             f"-DALLOWED_STAGE_PARENT={build_dir}",
@@ -355,11 +260,12 @@ def test_windows_runtime_stage_uses_only_resolved_real_install_evidence(
     assert sbom["creationInfo"]["creators"] == ["Tool: LingTu stage_windows_runtime.cmake"]
     assert sbom["files"]
     assert {package["name"] for package in sbom["packages"]} >= {
+        "LingTu",
         "eigen3",
         "pcl",
         "yaml-cpp",
-        "CycloneDDS",
     }
+    assert "CycloneDDS" not in {package["name"] for package in sbom["packages"]}
     packages = {package["name"]: package for package in sbom["packages"]}
     assert packages[runtime_owner]["filesAnalyzed"] is True
     assert packages[runtime_owner]["packageVerificationCode"]
@@ -390,21 +296,11 @@ def test_windows_runtime_stage_uses_only_resolved_real_install_evidence(
     ) in relationships
     assert (stage_root / "licenses" / "vcpkg" / f"{runtime_owner}.txt").is_file()
     assert (lingtu_id, "DEPENDS_ON", packages["eigen3"]["SPDXID"]) in relationships
-    assert (lingtu_id, "DYNAMIC_LINK", packages["CycloneDDS"]["SPDXID"]) in relationships
-    assert sum(
-        relationship["spdxElementId"] == lingtu_id
-        and relationship["relationshipType"] == "DYNAMIC_LINK"
-        and relationship["relatedSpdxElement"] == packages["CycloneDDS"]["SPDXID"]
-        for relationship in sbom["relationships"]
-    ) == 1
     for package_name in ("pcl", "yaml-cpp"):
         expected_link = "DYNAMIC_LINK" if package_name == runtime_owner else "STATIC_LINK"
         assert (lingtu_id, expected_link, packages[package_name]["SPDXID"]) in relationships
-    assert (stage_root / "licenses" / "cyclonedds" / "LICENSE").is_file()
-    assert (stage_root / "licenses" / "cyclonedds" / "NOTICE.md").is_file()
     evidence = (stage_root / "evidence" / "runtime-dependencies.tsv").read_text(encoding="utf-8")
     assert "source_path" in evidence
-    assert str(cyclone_license).replace("\\", "/") in evidence.replace("\\", "/")
     expected_version = "1.0" if runtime_owner == "pcl" else "0.8.0"
     assert f"\t{runtime_owner}\t{expected_version}\tn/a\n" in evidence
     expected_runtime_source = dependency_prefix / "bin" / "fixture.dll"
@@ -459,8 +355,8 @@ def test_windows_runtime_stage_uses_only_resolved_real_install_evidence(
         assert "found 2" in ambiguous_output
         second_owner_list.write_text(pristine_second_owner, encoding="utf-8")
 
-    staged_notice = stage_root / "licenses" / "cyclonedds" / "NOTICE.md"
-    staged_notice.unlink()
+    staged_license = stage_root / "licenses" / "vcpkg" / f"{runtime_owner}.txt"
+    staged_license.unlink()
     missing = subprocess.run(
         completed.args,
         cwd=ROOT,
@@ -470,7 +366,7 @@ def test_windows_runtime_stage_uses_only_resolved_real_install_evidence(
     )
     assert missing.returncode != 0
     assert "is missing" in (missing.stdout + missing.stderr)
-    shutil.copy2(cyclone_prefix / "licenses" / "NOTICE.md", staged_notice)
+    shutil.copy2(dependency_prefix / "share" / runtime_owner / "copyright", staged_license)
 
     injected_file = stage_root / "injected.txt"
     injected_file.write_text("not covered\n", encoding="utf-8")
@@ -485,30 +381,26 @@ def test_windows_runtime_stage_uses_only_resolved_real_install_evidence(
     assert "not covered" in (injected.stdout + injected.stderr)
     injected_file.unlink()
 
-    mutated_lock = tmp_path / "mutated-cyclonedds-lock.json"
-    mutated_lock.write_text(
-        (ROOT / "scripts/build/locks/cyclonedds-windows-x64.json")
-        .read_text(encoding="utf-8")
-        .replace('"tag": "11.0.1"', '"tag": "tampered"'),
+    mutated_manifest = tmp_path / "mutated-Cargo.toml"
+    mutated_manifest.write_text(
+        '[package]\nname = "lingtu_zenoh_bus"\nversion = "9.9.9"\n',
         encoding="utf-8",
     )
-    mutated_lock_args = [
-        f"-DCYCLONEDDS_CANONICAL_LOCK={mutated_lock}"
-        if argument.startswith("-DCYCLONEDDS_CANONICAL_LOCK=")
+    mutated_manifest_args = [
+        f"-DZENOH_CARGO_MANIFEST={mutated_manifest}"
+        if argument.startswith("-DZENOH_CARGO_MANIFEST=")
         else argument
         for argument in completed.args
     ]
-    bad_lock = subprocess.run(
-        mutated_lock_args,
+    bad_manifest = subprocess.run(
+        mutated_manifest_args,
         cwd=ROOT,
         check=False,
         capture_output=True,
         text=True,
     )
-    assert bad_lock.returncode != 0
-    assert "CycloneDDS SDK receipt identity or verification result is invalid" in (
-        bad_lock.stdout + bad_lock.stderr
-    )
+    assert bad_manifest.returncode != 0
+    assert "does not match current inputs" in (bad_manifest.stdout + bad_manifest.stderr)
 
     staged_slamd = stage_root / "bin" / "slamd.exe"
     staged_slamd.write_bytes(staged_slamd.read_bytes() + b"tamper")

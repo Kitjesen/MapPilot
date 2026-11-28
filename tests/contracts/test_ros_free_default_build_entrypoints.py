@@ -117,8 +117,8 @@ def test_active_ci_and_tag_release_use_native_aarch64_artifacts() -> None:
     installer_script = ROOT / "scripts/deploy/install_native_release.sh"
 
     assert "runs-on: ubuntu-22.04-arm" in slam_workflow
-    assert "src/maps/include/**" in slam_workflow
-    assert "third_party/research_localization/small_gicp/include/**" in slam_workflow
+    assert "src/kernels/slam/**" in slam_workflow
+    assert "src/kernels/maps/map_core/**" in slam_workflow
     assert "bash scripts/build/build_slam_core.sh" in slam_workflow
     assert "runs-on: ubuntu-22.04-arm" in release_workflow
     assert "actions/setup-node" not in release_workflow
@@ -151,7 +151,7 @@ def test_active_ci_and_tag_release_use_native_aarch64_artifacts() -> None:
     assert "systemctl" not in installer_script_text
     assert 'git -C "${source_root}" ls-files --cached -z' in package_script_text
     assert "--others --exclude-standard -z" in package_script_text
-    assert "src/localization/ltlio/config/self-test.yaml" in package_script_text
+    assert "config/system/settings/self-test.yaml" in package_script_text
     assert '"install_script": "install_nav.sh"' in package_script_text
 
 

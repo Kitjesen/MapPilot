@@ -140,7 +140,7 @@ POSES
 
 cd "${REPO_ROOT}" || exit 1
 
-for cmd in cmake c++; do
+for cmd in cargo; do
   if have "${cmd}"; then
     add_item "cmd:${cmd}" "pass" "$("${cmd}" --version 2>/dev/null | head -1)"
   else

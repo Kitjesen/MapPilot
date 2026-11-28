@@ -11,6 +11,10 @@
 
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
 
+extern "C" {
+struct LtScanAStarHandle;
+}
+
 namespace nav_kernel::local::scan::upstream {
 
 constexpr double kInfinity = 1 << 20;
@@ -54,7 +58,7 @@ class NodeComparator {
 class AStar {
  public:
   AStar() = default;
-  ~AStar() = default;
+  ~AStar();
 
   AStar(const AStar &) = delete;
   AStar &operator=(const AStar &) = delete;
@@ -67,6 +71,10 @@ class AStar {
 
   [[nodiscard]] std::vector<Eigen::Vector3d> path() const;
   [[nodiscard]] int expandedNodes() const noexcept;
+  [[nodiscard]] LtScanAStarHandle *rustHandle() noexcept { return rustHandle_; }
+  [[nodiscard]] bool hasCustomTimeSource() const noexcept {
+    return static_cast<bool>(timeSource_);
+  }
 
  private:
   [[nodiscard]] GridNodePtr nodeAt(int x, int y) noexcept;
@@ -93,6 +101,7 @@ class AStar {
   std::vector<OpenSetEntry> openSet_{};
   int rounds_{0};
   int expandedNodes_{0};
+  LtScanAStarHandle *rustHandle_{nullptr};
   std::function<double()> timeSource_{};
 };
 

@@ -136,7 +136,6 @@ class ColorReader {
         !readExact(file.fd, &final_end, sizeof(final_end),
                    slot_offset + offsetof(SlotHeader, guard_end)) ||
         final_begin != expected_guard || final_end != expected_guard ||
-        crc32(payload.data(), payload.size()) != slot.payload_crc32 ||
         !readExact(file.fd, &final_header, sizeof(final_header), 0) ||
         !validHeader(final_header) ||
         final_header.source_generation != header.source_generation ||

@@ -1,128 +1,106 @@
 #include "status.hpp"
 
+#include "lingtu_motion_core.h"
 #include "message/generated/topics.hpp"
 
-#include <algorithm>
-#include <cmath>
+#include <chrono>
 #include <cstdio>
-#include <filesystem>
-#include <fstream>
-#include <iomanip>
-#include <system_error>
 
 namespace lingtu::driver {
 namespace {
 
-std::string jsonEscape(const std::string& value) {
-  std::string out;
-  out.reserve(value.size());
-  for (const char ch : value) {
-    switch (ch) {
-      case '\\':
-        out += "\\\\";
-        break;
-      case '"':
-        out += "\\\"";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (static_cast<unsigned char>(ch) >= 0x20) {
-          out += ch;
-        }
-        break;
-    }
-  }
+LtMotionStr toStr(std::string_view value) noexcept {
+  return LtMotionStr{value.data(), value.size()};
+}
+
+LtMotionVelocity toVel(const Velocity& v) noexcept {
+  return LtMotionVelocity{v.vx_mps, v.vy_mps, v.yaw_rps};
+}
+
+Velocity fromVel(const LtMotionVelocity& v) noexcept {
+  return Velocity{v.vx_mps, v.vy_mps, v.yaw_rps};
+}
+
+LtMotionBodyState toBodyState(const BodyState& b) noexcept {
+  LtMotionBodyState out{};
+  out.fresh = b.fresh ? 1U : 0U;
+  out.velocity_available = b.velocity_available ? 1U : 0U;
+  out.odometry_position_available = b.odometry_position_available ? 1U : 0U;
+  out.height_available = b.height_available ? 1U : 0U;
+  out.posture = static_cast<std::uint32_t>(b.posture);
+  out.observed_at_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(b.observed_at.time_since_epoch())
+          .count();
+  out.velocity = toVel(b.velocity);
+  out.odometry_position_m[0] = b.odometry_position_m[0];
+  out.odometry_position_m[1] = b.odometry_position_m[1];
+  out.odometry_position_m[2] = b.odometry_position_m[2];
+  out.height_m = b.height_m;
   return out;
 }
 
-void writeControlStatus(
-    std::ostream& out,
-    const char* label,
-    const RuntimeStats& stats) {
-  out << "  \"" << label << "\": {\"fsm\": \"" << jsonEscape(stats.control.fsm)
-      << "\", \"motors_enabled\": "
-      << (stats.control.motors_enabled ? "true" : "false")
-      << ", \"critical_fault\": "
-      << (stats.control.critical_fault ? "true" : "false")
-      << ", \"control_assured\": "
-      << (stats.control.control_assured ? "true" : "false")
-      << ", \"lease_valid\": "
-      << (stats.control.lease_valid ? "true" : "false")
-      << ", \"initial_zero_acknowledged\": "
-      << (stats.control.initial_zero_acknowledged ? "true" : "false")
-      << ", \"lease_remaining_ms\": " << stats.control.lease_remaining_ms
-      << ", \"decision\": \"" << jsonEscape(stats.control.reason)
-      << "\"},\n";
+LtMotionRunPod packRun(const MotionRunEvidence& r) noexcept {
+  LtMotionRunPod p{};
+  p.available = r.available ? 1U : 0U;
+  p.active = r.active ? 1U : 0U;
+  p.start_position_available = r.start_position_available ? 1U : 0U;
+  p.end_position_available = r.end_position_available ? 1U : 0U;
+  p.last_observed_velocity_available = r.last_observed_velocity_available ? 1U : 0U;
+  p.id = r.id;
+  p.start_s = r.start_s;
+  p.end_s = r.end_s;
+  for (int i = 0; i < 3; ++i) {
+    p.start_position_m[i] = r.start_position_m[i];
+    p.end_position_m[i] = r.end_position_m[i];
+  }
+  p.command_samples = r.command_samples;
+  p.observed_samples = r.observed_samples;
+  p.commanded_distance_m = r.commanded_distance_m;
+  p.observed_velocity_distance_m = r.observed_velocity_distance_m;
+  p.last_commanded_linear_mps = r.last_commanded_linear_mps;
+  p.last_observed_linear_mps = r.last_observed_linear_mps;
+  return p;
 }
 
-double planarDisplacement(const MotionRunEvidence& run) noexcept {
-  if (!run.start_position_available || !run.end_position_available) {
-    return 0.0;
+void unpackRun(const LtMotionRunPod& p, MotionRunEvidence& r) noexcept {
+  r.available = p.available != 0U;
+  r.active = p.active != 0U;
+  r.start_position_available = p.start_position_available != 0U;
+  r.end_position_available = p.end_position_available != 0U;
+  r.last_observed_velocity_available = p.last_observed_velocity_available != 0U;
+  r.id = p.id;
+  r.start_s = p.start_s;
+  r.end_s = p.end_s;
+  for (int i = 0; i < 3; ++i) {
+    r.start_position_m[i] = p.start_position_m[i];
+    r.end_position_m[i] = p.end_position_m[i];
   }
-  return std::hypot(
-      run.end_position_m[0] - run.start_position_m[0],
-      run.end_position_m[1] - run.start_position_m[1]);
+  r.command_samples = p.command_samples;
+  r.observed_samples = p.observed_samples;
+  r.commanded_distance_m = p.commanded_distance_m;
+  r.observed_velocity_distance_m = p.observed_velocity_distance_m;
+  r.last_commanded_linear_mps = p.last_commanded_linear_mps;
+  r.last_observed_linear_mps = p.last_observed_linear_mps;
 }
 
-void writeMotionRun(
-    std::ostream& out,
-    const char* label,
-    const MotionRunEvidence& run) {
-  const double duration_s =
-      run.available ? std::max(0.0, run.end_s - run.start_s) : 0.0;
-  const bool odometry_available =
-      run.start_position_available && run.end_position_available;
-  const double odometry_displacement_m = planarDisplacement(run);
-  out << "  \"" << label << "\": {\"available\": "
-      << (run.available ? "true" : "false")
-      << ", \"active\": " << (run.active ? "true" : "false")
-      << ", \"id\": " << run.id
-      << ", \"start_s\": " << run.start_s
-      << ", \"end_s\": " << run.end_s
-      << ", \"duration_s\": " << duration_s
-      << ", \"command_samples\": " << run.command_samples
-      << ", \"observed_samples\": " << run.observed_samples
-      << ", \"commanded_distance_m\": " << run.commanded_distance_m
-      << ", \"observed_velocity_distance_m\": "
-      << run.observed_velocity_distance_m
-      << ", \"odometry_available\": "
-      << (odometry_available ? "true" : "false")
-      << ", \"start_position_m\": {\"x_m\": " << run.start_position_m[0]
-      << ", \"y_m\": " << run.start_position_m[1]
-      << ", \"z_m\": " << run.start_position_m[2]
-      << "}, \"end_position_m\": {\"x_m\": " << run.end_position_m[0]
-      << ", \"y_m\": " << run.end_position_m[1]
-      << ", \"z_m\": " << run.end_position_m[2]
-      << "}, \"odometry_displacement_m\": " << odometry_displacement_m
-      << ", \"odometry_to_command_ratio\": ";
-  if (!odometry_available || run.commanded_distance_m <= 1e-9) {
-    out << "null";
-  } else {
-    out << odometry_displacement_m / run.commanded_distance_m;
-  }
-  out << ", \"end_output_kind\": \"" << jsonEscape(run.end_output_kind)
-      << "\"}";
+LtMotionVelocityTracking packTracking(const RuntimeStats& s) noexcept {
+  LtMotionVelocityTracking t{};
+  t.last_motion_command = toVel(s.last_motion_command);
+  t.last_observed_velocity = toVel(s.last_observed_velocity);
+  t.last_observed_velocity_available = s.last_observed_velocity_available ? 1U : 0U;
+  t.velocity_tracking_samples = s.velocity_tracking_samples;
+  t.commanded_linear_speed_sum = s.commanded_linear_speed_sum;
+  t.observed_linear_speed_sum = s.observed_linear_speed_sum;
+  return t;
 }
 
-void advanceMotionRun(MotionRunEvidence& run, double stamp_s) noexcept {
-  if (!run.active || !std::isfinite(stamp_s) || stamp_s <= run.end_s) {
-    return;
-  }
-  const double elapsed_s = stamp_s - run.end_s;
-  run.commanded_distance_m += run.last_commanded_linear_mps * elapsed_s;
-  if (run.last_observed_velocity_available) {
-    run.observed_velocity_distance_m +=
-        run.last_observed_linear_mps * elapsed_s;
-  }
-  run.end_s = stamp_s;
+void unpackTracking(const LtMotionVelocityTracking& t, RuntimeStats& s) noexcept {
+  s.last_motion_command = fromVel(t.last_motion_command);
+  s.last_observed_velocity = fromVel(t.last_observed_velocity);
+  s.last_observed_velocity_available = t.last_observed_velocity_available != 0U;
+  s.velocity_tracking_samples = t.velocity_tracking_samples;
+  s.commanded_linear_speed_sum = t.commanded_linear_speed_sum;
+  s.observed_linear_speed_sum = t.observed_linear_speed_sum;
 }
 
 }  // namespace
@@ -130,27 +108,25 @@ void advanceMotionRun(MotionRunEvidence& run, double stamp_s) noexcept {
 void recordFreshnessDecision(
     RuntimeStats& stats,
     const CommandFreshnessDecision& decision) noexcept {
-  stats.last_freshness_reason = freshnessReasonName(decision.reason);
-  if (decision.accepted) {
-    ++stats.freshness_accepted;
-    return;
-  }
-  ++stats.freshness_rejected;
-  switch (decision.reason) {
-    case CommandFreshnessReason::Accepted:
-      break;
-    case CommandFreshnessReason::BootMismatch:
-      ++stats.freshness_boot_mismatch;
-      break;
-    case CommandFreshnessReason::ProducerBootMissing:
-      ++stats.freshness_producer_boot_missing;
-      break;
-    case CommandFreshnessReason::Future:
-      ++stats.freshness_future;
-      break;
-    case CommandFreshnessReason::Expired:
-      ++stats.freshness_expired;
-      break;
+  LtMotionFreshnessStats raw{
+      stats.freshness_accepted,
+      stats.freshness_rejected,
+      stats.freshness_boot_mismatch,
+      stats.freshness_producer_boot_missing,
+      stats.freshness_future,
+      stats.freshness_expired,
+  };
+  const char* reason_name = nullptr;
+  (void)lt_motion_record_freshness(
+      &raw, decision.accepted ? 1U : 0U, static_cast<std::uint32_t>(decision.reason), &reason_name);
+  stats.freshness_accepted = raw.accepted;
+  stats.freshness_rejected = raw.rejected;
+  stats.freshness_boot_mismatch = raw.boot_mismatch;
+  stats.freshness_producer_boot_missing = raw.producer_boot_missing;
+  stats.freshness_future = raw.future;
+  stats.freshness_expired = raw.expired;
+  if (reason_name != nullptr) {
+    stats.last_freshness_reason = reason_name;
   }
 }
 
@@ -158,20 +134,12 @@ void recordVelocityTracking(
     RuntimeStats& stats,
     const Velocity& command,
     const BodyState& body) noexcept {
-  const double commanded_linear = std::hypot(command.vx_mps, command.vy_mps);
-  if (commanded_linear <= 1e-9 && std::abs(command.yaw_rps) <= 1e-9) {
-    return;
-  }
-  stats.last_motion_command = command;
-  if (!body.velocity_available) {
-    stats.last_observed_velocity_available = false;
-    return;
-  }
-  stats.last_observed_velocity = body.velocity;
-  stats.last_observed_velocity_available = true;
-  ++stats.velocity_tracking_samples;
-  stats.commanded_linear_speed_sum += commanded_linear;
-  stats.observed_linear_speed_sum += std::hypot(body.velocity.vx_mps, body.velocity.vy_mps);
+  LtMotionVelocityTracking tracking = packTracking(stats);
+  const LtMotionVelocity cmd = toVel(command);
+  const LtMotionVelocity bvel = toVel(body.velocity);
+  (void)lt_motion_record_velocity_tracking(
+      &tracking, &cmd, &bvel, body.velocity_available ? 1U : 0U);
+  unpackTracking(tracking, stats);
 }
 
 void recordMotionOutput(
@@ -180,51 +148,27 @@ void recordMotionOutput(
     const BodyState& body,
     std::string_view output_kind,
     double stamp_s) noexcept {
-  const double commanded_linear = std::hypot(command.vx_mps, command.vy_mps);
-  const bool moving = commanded_linear > 1e-9 || std::abs(command.yaw_rps) > 1e-9;
-  auto& run = stats.current_motion_run;
-  if (moving) {
-    recordVelocityTracking(stats, command, body);
-    if (!run.active) {
-      run = {};
-      run.available = true;
-      run.active = true;
-      run.id = ++stats.motion_run_count;
-      run.start_s = stamp_s;
-      run.end_s = stamp_s;
-    } else {
-      advanceMotionRun(run, stamp_s);
-    }
-    if (!run.start_position_available && body.odometry_position_available) {
-      run.start_position_m = body.odometry_position_m;
-      run.start_position_available = true;
-    }
-    if (body.odometry_position_available) {
-      run.end_position_m = body.odometry_position_m;
-      run.end_position_available = true;
-    }
-    ++run.command_samples;
-    run.last_commanded_linear_mps = commanded_linear;
-    run.last_observed_velocity_available = body.velocity_available;
-    if (body.velocity_available) {
-      ++run.observed_samples;
-      run.last_observed_linear_mps =
-          std::hypot(body.velocity.vx_mps, body.velocity.vy_mps);
-    }
-    return;
+  LtMotionOutputState st{};
+  st.tracking = packTracking(stats);
+  st.motion_run_count = stats.motion_run_count;
+  st.current_run = packRun(stats.current_motion_run);
+  st.last_completed_run = packRun(stats.last_completed_motion_run);
+
+  const LtMotionVelocity cmd = toVel(command);
+  const LtMotionBodyState bstate = toBodyState(body);
+  (void)lt_motion_record_motion_output(&st, &cmd, &bstate, stamp_s);
+
+  unpackTracking(st.tracking, stats);
+  stats.motion_run_count = st.motion_run_count;
+  unpackRun(st.current_run, stats.current_motion_run);
+  unpackRun(st.last_completed_run, stats.last_completed_motion_run);
+  if (st.run_started != 0U) {
+    stats.current_motion_run.end_output_kind = "none";
   }
-  if (!run.active) {
-    return;
+  if (st.run_completed != 0U) {
+    stats.last_completed_motion_run.end_output_kind = std::string(output_kind);
+    stats.current_motion_run.end_output_kind = "none";
   }
-  advanceMotionRun(run, stamp_s);
-  if (body.odometry_position_available) {
-    run.end_position_m = body.odometry_position_m;
-    run.end_position_available = true;
-  }
-  run.active = false;
-  run.end_output_kind = std::string(output_kind);
-  stats.last_completed_motion_run = run;
-  stats.current_motion_run = {};
 }
 
 void writeStatus(
@@ -236,178 +180,99 @@ void writeStatus(
   if (config.status_file.empty()) {
     return;
   }
-  const std::filesystem::path path(config.status_file);
-  if (!path.parent_path().empty()) {
-    std::error_code mkdir_error;
-    std::filesystem::create_directories(path.parent_path(), mkdir_error);
-    if (mkdir_error) {
-      std::fprintf(
-          stderr,
-          "lingtu_driver: cannot create status directory %s: %s\n",
-          path.parent_path().string().c_str(),
-          mkdir_error.message().c_str());
-      return;
-    }
-  }
-  const std::filesystem::path temporary = path.string() + ".tmp";
-  std::ofstream out(temporary, std::ios::trunc);
-  if (!out) {
-    std::fprintf(
-        stderr,
-        "lingtu_driver: cannot open status file %s\n",
-        temporary.string().c_str());
-    return;
-  }
-  out << std::fixed << std::setprecision(6);
+
   const auto& counts = core.counters();
   const auto& velocity = core.lastVelocity();
-  const double mean_commanded_linear =
-      stats.velocity_tracking_samples == 0
-          ? 0.0
-          : stats.commanded_linear_speed_sum /
-                static_cast<double>(stats.velocity_tracking_samples);
-  const double mean_observed_linear =
-      stats.velocity_tracking_samples == 0
-          ? 0.0
-          : stats.observed_linear_speed_sum /
-                static_cast<double>(stats.velocity_tracking_samples);
-  out << "{\n"
-      << "  \"schema_version\": \"lingtu.driver.status.v2\",\n"
-      << "  \"role\": \"driver\",\n"
-      << "  \"backend\": \"" << jsonEscape(adapter.name) << "\",\n"
-      << "  \"ready\": " << (stats.ready ? "true" : "false") << ",\n"
-      << "  \"connected\": " << (stats.connected ? "true" : "false") << ",\n"
-      << "  \"active\": " << (core.active() ? "true" : "false") << ",\n"
-      << "  \"stamp_s\": " << stamp_s << ",\n"
-      << "  \"dds\": {\"topic\": \"" << lingtu::message::kNavCmdVel.topic
-      << "\", \"wire_topic\": \"" << lingtu::message::kNavCmdVel.dds_topic
-      << "\", \"domain_id\": " << config.domain_id
-      << ", \"matched_cmd_vel_writers\": "
-      << stats.matched_cmd_vel_writers
-      << ", \"cmd_vel_writer_ready\": "
-      << (stats.cmd_vel_writer_ready ? "true" : "false")
-      << ", \"cmd_vel_writer_reason\": \""
-      << jsonEscape(stats.cmd_vel_writer_reason) << "\"},\n";
-  out << "  \"adapter\": {\"protocol\": \"" << jsonEscape(adapter.protocol)
-      << "\", \"target\": \"" << jsonEscape(adapter.target)
-      << "\", \"control_owner\": \"" << jsonEscape(adapter.control_owner)
-      << "\", \"control_owner_id\": \"" << jsonEscape(adapter.control_owner_id)
-      << "\", \"state_code\": ";
-  if (adapter.state_code_available) {
-    out << adapter.state_code;
-  } else {
-    out << "null";
-  }
-  out << ", \"timeout_ms\": " << config.rpc_timeout.count() << "},\n";
-  writeControlStatus(out, "control", stats);
-  out
-      << "  \"capabilities\": {\"stand\": "
-      << (stats.capabilities.stand ? "true" : "false")
-      << ", \"sit\": " << (stats.capabilities.sit ? "true" : "false")
-      << ", \"recover\": " << (stats.capabilities.recover ? "true" : "false")
-      << ", \"damp\": " << (stats.capabilities.damp ? "true" : "false") << "},\n"
-      << "  \"body\": {\"fresh\": " << (stats.body.fresh ? "true" : "false")
-      << ", \"posture\": \"" << postureName(stats.body.posture)
-      << "\", \"velocity_available\": "
-      << (stats.body.velocity_available ? "true" : "false")
-      << ", \"velocity\": {\"vx_mps\": " << stats.body.velocity.vx_mps
-      << ", \"vy_mps\": " << stats.body.velocity.vy_mps
-      << ", \"yaw_rps\": " << stats.body.velocity.yaw_rps
-      << "}, \"odometry_position_available\": "
-      << (stats.body.odometry_position_available ? "true" : "false")
-      << ", \"odometry_position_m\": {\"x_m\": "
-      << stats.body.odometry_position_m[0]
-      << ", \"y_m\": " << stats.body.odometry_position_m[1]
-      << ", \"z_m\": " << stats.body.odometry_position_m[2]
-      << "}, \"height_available\": "
-      << (stats.body.height_available ? "true" : "false")
-      << ", \"height_m\": " << stats.body.height_m << "},\n"
-      << "  \"health\": {\"fresh\": " << (stats.health.fresh ? "true" : "false")
-      << ", \"healthy\": " << (stats.health.healthy ? "true" : "false")
-      << ", \"fault_code\": " << stats.health.fault_code
-      << ", \"reason\": \"" << jsonEscape(stats.health.reason) << "\"},\n"
-      << "  \"watchdog\": {\"timeout_ms\": "
-      << config.limits.command_timeout.count() << "},\n"
-      << "  \"limits\": {\"linear_mps\": " << config.limits.max_linear_mps
-      << ", \"angular_rps\": " << config.limits.max_angular_rps << "},\n"
-      << "  \"last_velocity\": {\"vx_mps\": " << velocity.vx_mps
-      << ", \"vy_mps\": " << velocity.vy_mps
-      << ", \"yaw_rps\": " << velocity.yaw_rps << "},\n"
-      << "  \"velocity_tracking\": {\"last_commanded\": {\"vx_mps\": "
-      << stats.last_motion_command.vx_mps
-      << ", \"vy_mps\": " << stats.last_motion_command.vy_mps
-      << ", \"yaw_rps\": " << stats.last_motion_command.yaw_rps
-      << "}, \"last_observed_available\": "
-      << (stats.last_observed_velocity_available ? "true" : "false")
-      << ", \"last_observed\": {\"vx_mps\": "
-      << stats.last_observed_velocity.vx_mps
-      << ", \"vy_mps\": " << stats.last_observed_velocity.vy_mps
-      << ", \"yaw_rps\": " << stats.last_observed_velocity.yaw_rps
-      << "}, \"tracking_samples\": " << stats.velocity_tracking_samples
-      << ", \"mean_commanded_linear_mps\": " << mean_commanded_linear
-      << ", \"mean_observed_linear_mps\": " << mean_observed_linear
-      << ", \"observed_to_command_ratio\": ";
-  if (stats.velocity_tracking_samples == 0 || mean_commanded_linear <= 1e-9) {
-    out << "null";
-  } else {
-    out << mean_observed_linear / mean_commanded_linear;
-  }
-  out << "},\n";
-  writeMotionRun(out, "active_motion_run", stats.current_motion_run);
-  out << ",\n";
-  writeMotionRun(out, "last_completed_motion_run", stats.last_completed_motion_run);
-  out << ",\n"
-      << "  \"last_reason\": \"" << jsonEscape(stats.last_reason) << "\",\n"
-      << "  \"last_output_kind\": \"" << jsonEscape(stats.last_output_kind)
-      << "\",\n"
-      << "  \"last_freshness_reason\": \""
-      << jsonEscape(stats.last_freshness_reason) << "\",\n"
-      << "  \"last_error\": \"" << jsonEscape(stats.last_error) << "\",\n"
-      << "  \"last_receive_s\": " << stats.last_receive_s << ",\n"
-      << "  \"last_send_s\": " << stats.last_send_s << ",\n"
-      << "  \"zero_output\": " << (stats.zero_output ? "true" : "false") << ",\n"
-      << "  \"counters\": {\n"
-      << "    \"dds_samples\": " << stats.dds_samples << ",\n"
-      << "    \"received\": " << counts.received << ",\n"
-      << "    \"accepted\": " << counts.accepted << ",\n"
-      << "    \"rejected_frame\": " << counts.rejected_frame << ",\n"
-      << "    \"rejected_nonfinite\": " << counts.rejected_nonfinite << ",\n"
-      << "    \"watchdog_stops\": " << counts.watchdog_stops << ",\n"
-      << "    \"invalid_stops\": " << counts.invalid_stops << ",\n"
-      << "    \"backend_calls\": " << stats.backend_calls << ",\n"
-      << "    \"backend_errors\": " << stats.backend_errors << ",\n"
-      << "    \"commands_sent\": " << stats.commands_sent << ",\n"
-      << "    \"zeros_sent\": " << stats.zeros_sent << ",\n"
-      << "    \"command_rejections\": " << stats.command_rejections << ",\n"
-      << "    \"lease_refreshes\": " << stats.lease_refreshes << ",\n"
-      << "    \"lease_rejections\": " << stats.lease_rejections << ",\n"
-      << "    \"cmd_vel_writer_faults\": "
-      << stats.cmd_vel_writer_faults << ",\n"
-      << "    \"freshness_accepted\": " << stats.freshness_accepted << ",\n"
-      << "    \"freshness_rejected\": " << stats.freshness_rejected << ",\n"
-      << "    \"freshness_boot_mismatch\": "
-      << stats.freshness_boot_mismatch << ",\n"
-      << "    \"freshness_producer_boot_missing\": "
-      << stats.freshness_producer_boot_missing << ",\n"
-      << "    \"freshness_future\": " << stats.freshness_future << ",\n"
-      << "    \"freshness_expired\": " << stats.freshness_expired << "\n"
-      << "  }\n"
-      << "}\n";
-  out.close();
-  std::error_code rename_error;
-  std::filesystem::rename(temporary, path, rename_error);
-  if (rename_error) {
-    std::error_code remove_error;
-    std::filesystem::remove(path, remove_error);
-    rename_error.clear();
-    std::filesystem::rename(temporary, path, rename_error);
-  }
-  if (rename_error) {
-    std::fprintf(
-        stderr,
-        "lingtu_driver: cannot publish status file %s: %s\n",
-        path.string().c_str(),
-        rename_error.message().c_str());
+
+  LtMotionStatusInput inp{};
+  inp.dds_topic = toStr(lingtu::message::kNavCmdVel.topic);
+  inp.dds_wire_topic = toStr(lingtu::message::kNavCmdVel.dds_topic);
+  inp.domain_id = config.domain_id;
+  inp.matched_cmd_vel_writers = stats.matched_cmd_vel_writers;
+  inp.rpc_timeout_ms = config.rpc_timeout.count();
+  inp.limits = {
+      config.limits.max_linear_mps,
+      config.limits.max_angular_rps,
+      std::chrono::duration_cast<std::chrono::nanoseconds>(config.limits.command_timeout).count(),
+  };
+  inp.core_active = core.active() ? 1U : 0U;
+  inp.connected = stats.connected ? 1U : 0U;
+  inp.ready = stats.ready ? 1U : 0U;
+  inp.cmd_vel_writer_ready = stats.cmd_vel_writer_ready ? 1U : 0U;
+  inp.zero_output = stats.zero_output ? 1U : 0U;
+  inp.stamp_s = stamp_s;
+  inp.core_counters = {
+      counts.received,
+      counts.accepted,
+      counts.rejected_frame,
+      counts.rejected_nonfinite,
+      counts.watchdog_stops,
+      counts.invalid_stops,
+  };
+  inp.core_last_velocity = toVel(velocity);
+  inp.capabilities.stand = stats.capabilities.stand ? 1U : 0U;
+  inp.capabilities.sit = stats.capabilities.sit ? 1U : 0U;
+  inp.capabilities.recover = stats.capabilities.recover ? 1U : 0U;
+  inp.capabilities.damp = stats.capabilities.damp ? 1U : 0U;
+  inp.capabilities.motor_power = stats.capabilities.motor_power ? 1U : 0U;
+  inp.capabilities.external_control = stats.capabilities.external_control ? 1U : 0U;
+  inp.control.connected = stats.control.connected ? 1U : 0U;
+  inp.control.ready = stats.control.ready ? 1U : 0U;
+  inp.control.motors_enabled = stats.control.motors_enabled ? 1U : 0U;
+  inp.control.critical_fault = stats.control.critical_fault ? 1U : 0U;
+  inp.control.control_assured = stats.control.control_assured ? 1U : 0U;
+  inp.control.lease_valid = stats.control.lease_valid ? 1U : 0U;
+  inp.control.initial_zero_acknowledged = stats.control.initial_zero_acknowledged ? 1U : 0U;
+  inp.control.lease_remaining_ms = stats.control.lease_remaining_ms;
+  inp.control.accepted_sequence = stats.control.accepted_sequence;
+  inp.control.fsm = toStr(stats.control.fsm);
+  inp.control.reason = toStr(stats.control.reason);
+  inp.control.owner = toStr(stats.control.owner);
+  inp.control.owner_id = toStr(stats.control.owner_id);
+  inp.body = toBodyState(stats.body);
+  inp.health.fresh = stats.health.fresh ? 1U : 0U;
+  inp.health.healthy = stats.health.healthy ? 1U : 0U;
+  inp.health.fault_code = stats.health.fault_code;
+  inp.health.reason = toStr(stats.health.reason);
+  inp.adapter.name = toStr(adapter.name);
+  inp.adapter.protocol = toStr(adapter.protocol);
+  inp.adapter.target = toStr(adapter.target);
+  inp.adapter.control_owner = toStr(adapter.control_owner);
+  inp.adapter.control_owner_id = toStr(adapter.control_owner_id);
+  inp.adapter.state_code_available = adapter.state_code_available ? 1U : 0U;
+  inp.adapter.state_code = adapter.state_code;
+  inp.dds_samples = stats.dds_samples;
+  inp.backend_calls = stats.backend_calls;
+  inp.backend_errors = stats.backend_errors;
+  inp.commands_sent = stats.commands_sent;
+  inp.zeros_sent = stats.zeros_sent;
+  inp.command_rejections = stats.command_rejections;
+  inp.lease_refreshes = stats.lease_refreshes;
+  inp.lease_rejections = stats.lease_rejections;
+  inp.cmd_vel_writer_faults = stats.cmd_vel_writer_faults;
+  inp.freshness_stats = {
+      stats.freshness_accepted,
+      stats.freshness_rejected,
+      stats.freshness_boot_mismatch,
+      stats.freshness_producer_boot_missing,
+      stats.freshness_future,
+      stats.freshness_expired,
+  };
+  inp.last_receive_s = stats.last_receive_s;
+  inp.last_send_s = stats.last_send_s;
+  inp.last_reason = toStr(stats.last_reason);
+  inp.last_output_kind = toStr(stats.last_output_kind);
+  inp.cmd_vel_writer_reason = toStr(stats.cmd_vel_writer_reason);
+  inp.last_freshness_reason = toStr(stats.last_freshness_reason);
+  inp.last_error = toStr(stats.last_error);
+  inp.velocity_tracking = packTracking(stats);
+  inp.current_run = packRun(stats.current_motion_run);
+  inp.current_run_end_output_kind = toStr(stats.current_motion_run.end_output_kind);
+  inp.last_completed_run = packRun(stats.last_completed_motion_run);
+  inp.last_completed_run_end_output_kind = toStr(stats.last_completed_motion_run.end_output_kind);
+
+  if (lt_motion_write_status_file(toStr(config.status_file), &inp) != LT_MOTION_OK) {
+    std::fprintf(stderr, "%s\n", lt_motion_last_error());
   }
 }
 

@@ -39,7 +39,7 @@
     "apply_timeout_ms": 500
   },
   "paths": {
-    "slam_config": "src/localization/ltlio/config/sim_mid360_slam.yaml",
+    "slam_config": "config/system/settings/sim_mid360_slam.yaml",
     "sensor_runner": "sim/scripts/mujoco/native_dds_sensors.py"
   },
   "binaries": {

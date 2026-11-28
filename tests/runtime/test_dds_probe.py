@@ -29,32 +29,36 @@ def test_dds_probe_stats_extracts_frame_and_point_count() -> None:
 
 def test_dds_probe_uses_native_helper_not_cyclonedds_python() -> None:
     source = Path("src/diagnostics/field/dds_readiness.py").read_text(encoding="utf-8")
-    native = Path("tools/diagnostics/dds_probe.cpp").read_text(encoding="utf-8")
+    native = Path("src/kernels/transport/zenoh_bus/src/bin/lingtu_dds_probe.rs").read_text(
+        encoding="utf-8"
+    )
+    cargo_toml = Path("src/kernels/transport/zenoh_bus/Cargo.toml").read_text(encoding="utf-8")
     build = Path("scripts/build/build_dds_probe.sh").read_text(encoding="utf-8")
 
+    assert not Path("tools/diagnostics/dds_probe.cpp").exists()
     assert "runtime.adapters.dds.reader" not in source
     assert "DDSReader" not in source
     assert "cyclonedds-python" in source
-    assert "dds_create_reader" in native
-    assert "lingtu_dds_FinalVelocityCommand_desc" in native
-    assert "lingtu_dds_MapObservation_desc" in native
-    assert "lingtu_dds_MapCollisionLayer_desc" in native
-    assert "lingtu::message::kMapsLocalCollision.topic" in native
-    assert "lingtu_dds_ExplorationExecutionGrid_desc" in native
-    assert "lingtu::message::kNavExplorationExecutionSnapshot.topic" in native
-    assert "lingtu_dds_SlamMapSnapshotRequest_desc" in native
-    assert "lingtu::message::kSlamMapSnapshotRequest.topic" in native
-    assert "lingtu_dds_SlamMapSnapshotAck_desc" in native
-    assert "lingtu::message::kSlamMapSnapshotAck.topic" in native
+    assert 'name = "lingtu_dds_probe"' in cargo_toml
+    assert "declare_typed_subscriber" in native
+    assert "FinalVelocityCommand" in native
+    assert "MapObservation" in native
+    assert "MapCollisionLayer" in native
+    assert "MAPS_LOCAL_COLLISION" in native
+    assert "ExplorationExecutionGrid" in native
+    assert "EXPLORATION_EXECUTION_SNAPSHOT" in native
+    assert "SlamMapSnapshotRequest" in native
+    assert "SLAM_MAP_SNAPSHOT_REQUEST" in native
+    assert "SlamMapSnapshotAck" in native
+    assert "SLAM_MAP_SNAPSHOT_ACK" in native
     assert "kSlamMapCommand" not in native
     assert "kSlamMapEvent" not in native
     assert r'\"reset_epoch\"' in native
     assert r'\"max_gap_s\"' in native
-    assert "messages.idl" in build
-    assert '${LINGTU_CYCLONEDDS_PREFIX}/bin/idlc' in build
-    assert 'env LD_LIBRARY_PATH="${IDLC_LIBRARY_PATH}"' in build
-    assert '-L"${LINGTU_CYCLONEDDS_PREFIX}/lib"' in build
-    assert '-Wl,-rpath,"${LINGTU_CYCLONEDDS_PREFIX}/lib"' in build
+    assert "zenoh_bus" in build
+    assert "--bin lingtu_dds_probe" in build
+    assert "liblingtu_zenoh_bus.a" not in build
+    assert "dds_probe.cpp" not in build
 
 
 def test_dds_probe_parses_native_json(monkeypatch, tmp_path) -> None:

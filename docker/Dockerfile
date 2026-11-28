@@ -28,11 +28,8 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
-    cargo \
     cmake \
     curl \
-    cyclonedds-dev \
-    cyclonedds-tools \
     libeigen3-dev \
     libgrpc++-dev \
     libgtest-dev \
@@ -49,8 +46,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-dev \
     python3-pip \
-    rustc \
     && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+ENV PATH=/usr/local/cargo/bin:${PATH}
 
 WORKDIR /app
 COPY . .
@@ -88,7 +90,6 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    cyclonedds-dev \
     libgrpc++-dev \
     liboctomap-dev \
     libpcl-dev \

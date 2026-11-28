@@ -11,6 +11,8 @@
 
 #include "lingtu/maps/cloud.hpp"
 
+struct LtMapSemOccHandle;
+
 namespace lingtu::maps::layers {
 
 inline constexpr std::uint64_t kAnySemanticMapGeneration =
@@ -186,8 +188,8 @@ class SemanticOccupancyLayerCore final {
   SemanticOccupancyUpdateStats LastStats() const;
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  LtMapSemOccHandle *handle_{nullptr};
+  float occupied_probability_{0.50F};
 };
 
 }  // namespace lingtu::maps::layers

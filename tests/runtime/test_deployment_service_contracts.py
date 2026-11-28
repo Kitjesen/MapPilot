@@ -73,15 +73,15 @@ def test_s100p_ros2_systemd_service_templates_stay_removed(filename: str):
 
 
 def test_slamd_publishes_native_localization_health_on_every_runtime_tick():
-    runtime = _read("src/localization/slam/cpp/cyclone_runtime.cpp")
-    health = _read("src/localization/slam/cpp/map_tracking_health.hpp")
+    runtime = _read("src/kernels/slam/slam_rt/src/slamd_runtime.rs")
+    health = _read("src/kernels/slam/slam_rt/src/map_tracking_health.rs")
 
-    write_health = "dds.writeHealth(healthJson(out, tracking_status, imu_frame_input));"
-    status_timer = "if (!cli.status_json_path.empty() && status_json_period_s > 0.0)"
+    write_health = "bus.write_health(health_json(&out, &tracking_status, &imu_frame_input));"
+    status_timer = "if !cli.status_json_path.is_empty() && status_json_period_s > 0.0"
     assert write_health in runtime
     assert runtime.index(write_health) < runtime.index(status_timer)
-    assert "backend_state == SlamState::Lost" in health
-    assert 'out.reason = "map_tracking_repeated_failures";' in health
+    assert "matches!(backend_state, SlamState::Lost | SlamState::Failed)" in health
+    assert '"map_tracking_repeated_failures"' in health
 
 
 def test_field_doctor_uses_current_camera_and_runtime_contracts():

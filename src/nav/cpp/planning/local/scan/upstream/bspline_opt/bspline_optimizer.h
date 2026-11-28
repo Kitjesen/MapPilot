@@ -2,6 +2,7 @@
 #define _BSPLINE_OPTIMIZER_H_
 
 #include <Eigen/Eigen>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -11,12 +12,12 @@
 #include "planning/local/scan/upstream/path_searching/dyn_a_star.h"
 #include "planning/local/scan/upstream/plan_env/grid_map.h"
 
-namespace lbfgs {
-struct lbfgs_workspace_t;
+extern "C" {
+struct LtScanOptWorkspaceHandle;
 }
 
 // Gradient and elastic band optimization
-
+//
 // Input: occupancy queries and a sequence of control points
 // Output: the optimized sequence of points
 // The format of points: 3 x N matrix, each column is a point
@@ -30,6 +31,7 @@ struct BsplineOptimizerParams {
   double dist0{-1.0};
   double max_vel{-1.0};
   double max_acc{-1.0};
+  double heading_preview_time_s{0.8};
   int order{3};
 };
 
@@ -47,15 +49,12 @@ struct OptimizationDebug {
 
 class ControlPoints {
  public:
-  double clearance;
-  int size;
+  double clearance{0.0};
+  int size{0};
   Eigen::MatrixXd points;
-  std::vector<std::vector<Eigen::Vector3d>>
-      base_point;  // The point at the start of the direction vector (collision point)
-  std::vector<std::vector<Eigen::Vector3d>> direction;  // Direction vector, must be normalized.
-  std::vector<bool>
-      flag_temp;  // A flag that used in many places. Initialize it every time before using it.
-  // std::vector<bool> occupancy;
+  std::vector<std::vector<Eigen::Vector3d>> base_point;
+  std::vector<std::vector<Eigen::Vector3d>> direction;
+  std::vector<bool> flag_temp;
 
   void resize(const int size_set) {
     size = size_set;
@@ -63,13 +62,11 @@ class ControlPoints {
     base_point.clear();
     direction.clear();
     flag_temp.clear();
-    // occupancy.clear();
 
     points.resize(3, size_set);
     base_point.resize(size);
     direction.resize(size);
     flag_temp.resize(size);
-    // occupancy.resize(size);
   }
 };
 
@@ -77,14 +74,14 @@ class BsplineOptimizer {
  public:
   BsplineOptimizer();
   ~BsplineOptimizer();
+  BsplineOptimizer(const BsplineOptimizer &) = delete;
+  BsplineOptimizer &operator=(const BsplineOptimizer &) = delete;
 
   /* main API */
   void setEnvironment(const GridMap::Ptr &env);
   void setParam(const BsplineOptimizerParams &params);
 
   /* helper function */
-
-  // required inputs
   void setControlPoints(const Eigen::MatrixXd &points);
   void setBsplineInterval(const double &ts);
 
@@ -101,7 +98,7 @@ class BsplineOptimizer {
   bool refineConstrained(const Eigen::MatrixXd &init_points, double ts,
                          Eigen::MatrixXd &optimal_points, double maxBodyVx,
                          double maxBodyVy, std::optional<double> bodyYaw);
-  // Upstream refinement checks the closest two thirds; random retries check full span.
+  // Upstream refinement checks the closest two thirds; the FSM checks execution.
   bool checkTrajectoryCollisionFree(const UniformBspline &trajectory,
                                     bool check_full_span = false);
 
@@ -114,74 +111,26 @@ class BsplineOptimizer {
   OptimizationDebug debug_;
   GridMap::Ptr grid_map_;
 
-  enum FORCE_STOP_OPTIMIZE_TYPE { DONT_STOP, STOP_FOR_REBOUND, STOP_FOR_ERROR } force_stop_type_;
-
-  // main input
-  // Eigen::MatrixXd control_points_;     // B-spline control points, N x dim
-  double bspline_interval_;  // B-spline knot span
-  Eigen::Vector3d end_pt_;   // end of the trajectory
-  // int             dim_;                // dimension of the B-spline
-  //
-  std::vector<Eigen::Vector3d> guide_pts_;  // geometric guiding path points, N-6
-  std::vector<Eigen::Vector3d> waypoints_;  // waypts constraints
-  std::vector<int> waypt_idx_;              // waypts constraints index
-                                            //
-  int max_num_id_, max_time_id_;            // stopping criteria
-  int cost_function_;                       // used to determine objective function
-  double start_time_;                       // global time for moving obstacles
-
-  /* optimization parameters */
-  int order_;                     // bspline degree
-  double lambda1_;                // jerk smoothness weight
-  double lambda2_, new_lambda2_;  // distance weight
-  double lambda3_;                // feasibility weight
-  double lambda4_;                // curve fitting
-  int a;
-  //
-  double dist0_;              // safe distance
-  double max_vel_, max_acc_;  // dynamic limits
-
-  int variable_num_;               // optimization variables
-  int iter_num_;                   // iteration of the solver
-  Eigen::VectorXd best_variable_;  //
-  double min_cost_;                //
+  double bspline_interval_{0.0};
+  int order_{3};
+  double lambda1_{0.0};
+  double lambda2_{0.0};
+  double lambda3_{0.0};
+  double lambda4_{0.0};
+  double dist0_{0.0};
+  double max_vel_{0.0};
+  double max_acc_{0.0};
+  double heading_preview_time_s_{0.8};
 
   ControlPoints cps_;
-  // Reusable solver scratch (single-threaded per optimizer instance).
-  Eigen::MatrixXd g_smoothness_;
-  Eigen::MatrixXd g_distance_;
-  Eigen::MatrixXd g_feasibility_;
-  Eigen::MatrixXd g_fitness_;
-  Eigen::MatrixXd grad_3d_;
-  std::vector<double> opt_vars_;
-  std::unique_ptr<lbfgs::lbfgs_workspace_t> lbfgs_workspace_;
+  std::vector<std::int32_t> flat_pair_offsets_;
+  std::vector<double> flat_base_dirs_;
+  LtScanOptWorkspaceHandle *rust_workspace_{nullptr};
 
-  /* cost function */
-  /* calculate each part of cost function with control points q as input */
-
-  // q contains all control points
-  void calcSmoothnessCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient,
-                          bool falg_use_jerk = true);
-  void calcFeasibilityCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
-  void calcDistanceCostRebound(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient,
-                               int iter_num, double smoothness_cost);
-  void calcFitnessCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
-  bool check_collision_and_rebound(void);
-  double estimateSegmentYaw(const Eigen::Vector3d &from, const Eigen::Vector3d &to) const;
-  double estimateControlPointYaw(const Eigen::MatrixXd &q, int id) const;
-
-  static int earlyExit(void *func_data, const double *x, const double *g, const double fx,
-                       const double xnorm, const double gnorm, const double step, int n, int k,
-                       int ls);
-  static double costFunctionRebound(void *func_data, const double *x, double *grad, const int n);
-  static double costFunctionRefine(void *func_data, const double *x, double *grad, const int n);
-
+  void syncReboundGuides();
   bool rebound_optimize();
   bool refine_optimize();
-  void combineCostRebound(const double *x, double *grad, double &f_combine, const int n);
-  void combineCostRefine(const double *x, double *grad, double &f_combine, const int n);
 
-  /* for benchmark evaluation only */
  public:
   typedef std::unique_ptr<BsplineOptimizer> Ptr;
 

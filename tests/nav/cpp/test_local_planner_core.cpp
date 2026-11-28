@@ -116,7 +116,7 @@ TEST(LocalCollisionMapView, ObservedFreeBoxIncludesAllCellsWithPositiveVolume) {
   EXPECT_FALSE(view.observedFreeBox({0, .01, .01}, {.100001, .09, .09}));
 }
 
-TEST(LocalCollisionMapView, ObservedFreeBoxMatchesPublishedCellsInShiftedFiveCentimeterGrid) {
+TEST(LocalCollisionMapView, ObservedFreeBoxShifted5cmGrid) {
   LocalCollisionMapView view;
   view.sizeX=view.sizeY=200;
   view.sizeZ=100;
@@ -139,7 +139,7 @@ TEST(LocalCollisionMapView, ObservedFreeBoxMatchesPublishedCellsInShiftedFiveCen
   EXPECT_FALSE(view.observedFreeBox({1.8,.1,.4},{1.900001,.2,.5}));
 }
 
-TEST(LocalCollisionMapView, ObservedFreeBoxPreservesFractionalOriginAndRealBoundaryCrossing) {
+TEST(LocalCollisionMapView, ObservedFreeBoxFractionalOriginCrossing) {
   for (double origin : {-.025,.025}) {
     auto view=observedFreeFixture();
     view.sizeX=4;

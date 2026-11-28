@@ -15,7 +15,6 @@
 #include <vector>
 
 #include "planning/local/scan/backend.hpp"
-#include "planning/local/scan/upstream/plan_manage/plan_container.hpp"
 
 namespace nav_kernel::local::scan {
 namespace {
@@ -33,6 +32,7 @@ bool sameIntent(const std::optional<LocalMotionIntent> &left,
   const bool leftMoving = left->speedNormalized > 1e-6;
   const bool rightMoving = right->speedNormalized > 1e-6;
   return leftMoving == rightMoving &&
+         left->operatorTurning == right->operatorTurning &&
          std::abs(left->directionBodyDeg - right->directionBodyDeg) <= 1e-6 &&
          std::abs(left->horizonM - right->horizonM) <= 1e-6 &&
          std::abs(left->maxDirectionDeviationDeg - right->maxDirectionDeviationDeg) <= 1e-6;
@@ -55,8 +55,6 @@ struct Input {
       next.objective = request.objective;
       next.reference = request.reference;
     }
-    next.environment.obstacles = {};
-    next.environment.traversability = {};
     const auto &predicted = source.environment.predictions;
     predictions.clear();
     if (predicted.count > 0 && predicted.fresh(source.clock.timestampS))
@@ -120,7 +118,6 @@ struct Completion {
   Guide guide;
   LocalPlan plan{};
   LocalPlannerDebugSnapshot debug{};
-  std::shared_ptr<upstream::TrajectoryHandoff> handoff;
 };
 
 struct Publication {
@@ -129,7 +126,6 @@ struct Publication {
   std::int64_t trajectoryId{0};
   int slowdownLevel{0};
   bool retainRouteGuide{false};
-  std::shared_ptr<upstream::TrajectoryHandoff> handoff;
 };
 
 struct WorkerDebug {
@@ -148,15 +144,14 @@ Publication publicationOf(const Completion &completion) {
   result.status = completion.plan.status();
   result.slowdownLevel = completion.plan.hints().slowdownLevel;
   result.retainRouteGuide = completion.plan.hints().retainRouteGuide;
-  result.handoff = completion.handoff;
-  if (const auto *spline = std::get_if<SplineTarget>(&completion.plan.target()))
+  if (const auto *spline = completion.plan.spline())
     result.trajectoryId = spline->trajectoryId;
   return result;
 }
 
 bool samePublication(const Publication &left, const Publication &right) {
   return sameFrameAndBody(left.guide, right.guide) &&
-         left.handoff == right.handoff && left.status == right.status &&
+         left.status == right.status &&
          left.trajectoryId == right.trajectoryId &&
          left.slowdownLevel == right.slowdownLevel &&
          left.retainRouteGuide == right.retainRouteGuide &&
@@ -201,13 +196,7 @@ class Task::Impl {
     return true;
   }
 
-  std::shared_ptr<const ScanFailureSnapshot> lastScanFailure() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return lastScanFailure_;
-  }
-
   Update update(const LocalPlanRequest &request) {
-    const auto receivedAt = Clock::now();
     Update output;
     output.debug.backend = LocalPlannerBackend::Scan;
     if (!worker_.joinable()) {
@@ -236,58 +225,28 @@ class Task::Impl {
           : sameGuide(accepted_->guide, guide);
       if (!matches) accepted_.reset();
     }
-    if (waiting_ && effectiveSpeedLimit(request.maxLinearSpeedMps) <
-                        std::get<SplineTarget>(waiting_->plan.target()).maxLinearSpeedMps) {
-      waiting_->handoff->withdraw();
-      waiting_.reset();
-    }
-    // Publish before polling so a lower cap can discard a queued old offer
-    // before that offer is acknowledged by this physical control tick.
+    // Publish before polling so a lower cap discards superseded queued work.
     publish(request, guide);
     const PollResult polled = poll();
     const auto accept = [&](const Completion &completion) {
       accepted_ = completion;
       if (!completion.plan.ready()) return;
-      const auto id = std::get<SplineTarget>(accepted_->plan.target()).trajectoryId;
-      if (!completion.handoff &&
-          (executingTrajectoryId_ == 0 ||
-           (request.clock.executionFrozen && id != executingTrajectoryId_))) {
-        auto spline = std::get<SplineTarget>(accepted_->plan.target());
+      const auto id = accepted_->plan.spline()->trajectoryId;
+      if (executingTrajectoryId_ == 0 ||
+          (request.clock.executionFrozen && id != executingTrajectoryId_)) {
+        auto spline = *accepted_->plan.spline();
         spline.startTimeS = request.clock.timestampS;
         accepted_->plan = LocalPlan::spline(std::move(spline), accepted_->plan.hints());
       }
-      const auto &spline = std::get<SplineTarget>(accepted_->plan.target());
+      const auto &spline = *accepted_->plan.spline();
       executingTrajectoryId_ = spline.trajectoryId;
       executionStartTimeS_ = spline.startTimeS;
     };
-    if (polled.completion &&
-        sameGuide(polled.completion->guide, guide)) {
-      const auto *spline = std::get_if<SplineTarget>(&polled.completion->plan.target());
-      if (polled.completion->handoff) {
-        // Receiving a future offer does not acknowledge execution. The next
-        // physical control tick at its start time owns that acknowledgement.
-        if (spline && spline->trajectoryId > executingTrajectoryId_)
-          waiting_ = *polled.completion;
-      } else if (!spline || spline->trajectoryId >= executingTrajectoryId_) {
-        // Returning to the old publication explicitly withdraws a pending
-        // offer; samePublication sees its different trajectory ID.
-        waiting_.reset();
+    if (polled.completion && sameGuide(polled.completion->guide, guide)) {
+      const auto *spline = polled.completion->plan.spline();
+      if (!spline || spline->trajectoryId >= executingTrajectoryId_) {
         std::lock_guard<std::mutex> lock(mutex_);
         accept(*polled.completion);
-      }
-    }
-    if (waiting_) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      const double nowS = request.clock.afterElapsed(
-          std::chrono::duration<double>(Clock::now() - receivedAt).count());
-      const auto &spline = std::get<SplineTarget>(waiting_->plan.target());
-      if (!sameGuide(waiting_->guide, guide) ||
-          request.clock.executionFrozen || nowS > waiting_->handoff->deadlineS) {
-        waiting_->handoff->withdraw();
-        waiting_.reset();
-      } else if (nowS >= spline.startTimeS) {
-        if (waiting_->handoff->receive()) accept(*waiting_);
-        waiting_.reset();
       }
     }
     const LocalPlannerDebugSnapshot *workerDebug =
@@ -312,7 +271,6 @@ class Task::Impl {
 
   void reset() {
     accepted_.reset();
-    waiting_.reset();
     collisionSnapshot_.reset();
     collisionGeneration_ = 0;
     collisionResetEpoch_ = 0;
@@ -385,13 +343,12 @@ class Task::Impl {
       if (guideChanged || (speedReduced && !inputEventPending_))
         cancelGeneration_.fetch_add(1U, std::memory_order_relaxed);
       if (speedReduced) {
-        if (completed_ && completed_->handoff) completed_->handoff->withdraw();
         completed_.reset();
         publication_.reset();
       }
       input_.assign(request, collision, guideChanged);
       if (accepted_ && accepted_->plan.ready()) {
-        const auto &spline = std::get<SplineTarget>(accepted_->plan.target());
+        const auto &spline = *accepted_->plan.spline();
         executingTrajectoryId_ = spline.trajectoryId;
         executionStartTimeS_ = spline.startTimeS;
       } else {
@@ -500,7 +457,6 @@ class Task::Impl {
                               ? backend_.checkCollision(request, isCancelled)
                               : backend_.tick(request, isCancelled);
         completion.debug = backend_.debugSnapshot();
-        completion.handoff = backend_.handoff();
       } catch (const std::exception &error) {
         completion.plan = LocalPlan::stopped(LocalPlanStatus::InvalidInput);
         completion.debug.searchReason = std::string("planner_exception:") + error.what();
@@ -512,8 +468,6 @@ class Task::Impl {
       std::lock_guard<std::mutex> lock(mutex_);
       if (cancelGeneration_.load(std::memory_order_relaxed) == cancelGeneration &&
           !resetRequested_ && !stopping_ && hasInput_) {
-        if (completion.debug.lastScanFailure)
-          lastScanFailure_ = completion.debug.lastScanFailure;
         workerDebug_ = WorkerDebug{completion.guide, completion.debug};
         const Publication publication = publicationOf(completion);
         if (!publication_ || !samePublication(*publication_, publication)) {
@@ -535,7 +489,6 @@ class Task::Impl {
   std::atomic<std::uint64_t> cancelGeneration_{1U};
   std::optional<Completion> completed_;
   std::optional<WorkerDebug> workerDebug_;
-  std::shared_ptr<const ScanFailureSnapshot> lastScanFailure_;
   std::optional<Publication> publication_;
   bool resetRequested_{false};
   bool stopping_{false};
@@ -546,7 +499,6 @@ class Task::Impl {
 
   // Control-thread state; the worker reads the locked execution feedback above.
   std::optional<Completion> accepted_;
-  std::optional<Completion> waiting_;
   std::shared_ptr<const std::vector<std::uint8_t>> collisionSnapshot_;
   std::uint64_t collisionGeneration_{0};
   std::uint64_t collisionResetEpoch_{0};
@@ -565,10 +517,6 @@ bool Task::configure() {
 
 Update Task::update(const LocalPlanRequest &request) {
   return impl_->update(request);
-}
-
-std::shared_ptr<const ScanFailureSnapshot> Task::lastScanFailure() const {
-  return impl_->lastScanFailure();
 }
 
 void Task::reset() {

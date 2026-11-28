@@ -49,7 +49,7 @@ SCHEMA_VERSION = "lingtu.mujoco_continuous_mapping_quality_gate.v1"
 # CycloneDDS on sunrise rejects high domain ids (multicast port out of range).
 # Keep isolated MuJoCo gates on 200-232; production robot uses domain 0.
 MAX_CYCLONEDDS_DOMAIN_ID = 232
-DEFAULT_SLAM_CONFIG = SRC / "localization" / "ltlio" / "config" / "sim_mid360_slam.yaml"
+DEFAULT_SLAM_CONFIG = ROOT / "config" / "system" / "settings" / "sim_mid360_slam.yaml"
 DEFAULT_SLAM_RUNTIME_BIN = ROOT / "build" / "slam_core" / "slamd"
 BRIDGE_SCRIPT = ROOT / "sim" / "scripts" / "mujoco" / "native_dds_sensors.py"
 

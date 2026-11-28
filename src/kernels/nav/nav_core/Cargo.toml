@@ -1,0 +1,11 @@
+[package]
+name = "lingtu_nav_core"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu unified navigation core: in-process 3D rolling obstacle map and pure-Rust navigation kernels"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]

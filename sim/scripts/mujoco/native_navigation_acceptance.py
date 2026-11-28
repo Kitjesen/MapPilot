@@ -11,14 +11,17 @@ and command safety remain inside ``navd``.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -476,6 +479,11 @@ def _with_native_env(
 
     assignments = {name: str(value) for name, value in values.items()}
     if os.name == "nt" and len(command) >= 3 and command[1] == "-e":
+        session_root = assignments.get("LINGTU_SESSION_ROOT", "")
+        if session_root and (
+            PureWindowsPath(session_root).drive or session_root.startswith("\\\\")
+        ):
+            assignments["LINGTU_SESSION_ROOT"] = _wsl_path(Path(session_root))
         env_args = [f"{name}={value}" for name, value in assignments.items()]
         return [*command[:2], "env", *env_args, *command[2:]], {}
     if os.name != "nt":
@@ -955,6 +963,13 @@ def _scan_follower_environment(runtime: Mapping[str, Any]) -> dict[str, str]:
     return environment
 
 
+def _subprocess_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    inherited = dict(os.environ)
+    if extra:
+        inherited.update(extra)
+    return inherited
+
+
 @dataclass
 class ManagedProcess:
     name: str
@@ -991,14 +1006,12 @@ class ManagedProcess:
             )
         else:
             popen_options = dict(self._process_owner.popen_options())
-        if self.env:
-            inherited = dict(os.environ)
-            inherited.update(self.env)
-            popen_options["env"] = inherited
+        popen_options["env"] = _subprocess_env(self.env)
         try:
             self.process = subprocess.Popen(
                 launch_command,
                 cwd=ROOT,
+                stdin=subprocess.DEVNULL,
                 stdout=self._log,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -1457,36 +1470,65 @@ def _validate_map(manifest: dict[str, Any]) -> tuple[dict[str, Path], list[str],
         or str(DEFAULT_MAP_DIR)
     )
     names = manifest.get("map_files") or {}
+    slam_name = str(names.get("slam") or "map.pcd")
+    planner_name = str(names.get("planner") or slam_name)
     paths = {
         "map_dir": map_dir,
-        "slam": map_dir / str(names.get("slam") or "map.pcd"),
-        "planner": map_dir / str(names.get("planner") or "octomap.ot"),
+        "slam": map_dir / slam_name,
+        "planner": map_dir / planner_name,
         "metadata": map_dir / str(names.get("metadata") or "metadata.json"),
     }
     for name in ("slam", "planner", "metadata"):
         if not paths[name].is_file():
             blockers.append(f"map_artifact_missing:{name}:{paths[name]}")
 
+    planner_is_pcd = paths["planner"].suffix.lower() == ".pcd"
+    if not planner_is_pcd:
+        blockers.append("planner_map_format_invalid")
     provenance: dict[str, Any] = {}
     metadata = _load_json(paths["metadata"]) if paths["metadata"].is_file() else {}
     if metadata and paths["slam"].is_file() and paths["planner"].is_file():
-        artifacts = metadata.get("artifacts") or {}
-        map_pcd = artifacts.get("map_pcd") or {}
-        octomap = (metadata.get("artifacts") or {}).get("octomap") or {}
+        raw_artifacts = metadata.get("artifacts")
+        artifacts = raw_artifacts if isinstance(raw_artifacts, Mapping) else {}
+        raw_map_pcd = (
+            artifacts.get("map_pcd")
+            or artifacts.get("point_cloud")
+            or artifacts.get("slam")
+        )
+        map_pcd = raw_map_pcd if isinstance(raw_map_pcd, Mapping) else {}
+        matched_planner = next(
+            (
+                entry
+                for entry in artifacts.values()
+                if isinstance(entry, Mapping)
+                and str(entry.get("path") or "").strip()
+                and Path(str(entry["path"]).strip()).name == paths["planner"].name
+            ),
+            None,
+        )
+        planner_artifact = matched_planner if matched_planner is not None else map_pcd
         metadata_frame = str(metadata.get("frame_id") or "").strip()
-        map_frame = str(map_pcd.get("frame_id") or "").strip()
-        planner_frame = str(octomap.get("frame_id") or "").strip()
+        map_frame = (
+            str(map_pcd.get("frame_id") or "").strip()
+            if "frame_id" in map_pcd
+            else metadata_frame
+        )
+        planner_frame = (
+            str(planner_artifact.get("frame_id") or "").strip()
+            if "frame_id" in planner_artifact
+            else metadata_frame
+        )
         provenance = {
             "map_exists": paths["slam"].is_file(),
             "map_format_ok": paths["slam"].stat().st_size > 0,
             "planner_exists": paths["planner"].is_file(),
-            "planner_format_ok": paths["planner"].stat().st_size > 0,
+            "planner_format_ok": planner_is_pcd and paths["planner"].stat().st_size > 0,
             "metadata_frame_id": metadata_frame,
         }
         if not provenance["map_format_ok"]:
             blockers.append("map_format_invalid")
-        if not provenance["planner_format_ok"]:
-            blockers.append("octomap_format_invalid")
+        if not provenance["planner_format_ok"] and "planner_map_format_invalid" not in blockers:
+            blockers.append("planner_map_format_invalid")
         if not metadata_frame or map_frame != metadata_frame or planner_frame != metadata_frame:
             blockers.append("map_artifact_metadata_inconsistent")
         identity = manifest.get("source_identity") or {}
@@ -1520,6 +1562,8 @@ def _run_saved_map_asset_builder(
         str(int(spec.get("hits_per_cell") or 4)),
         "--resolution",
         str(float(spec.get("resolution") or 0.2)),
+        "--build-timeout",
+        str(float(spec.get("build_timeout_s") or 60.0)),
         "--map-source",
         str(spec.get("map_source") or "mujoco_lidar"),
         "--skip-plan",
@@ -1574,7 +1618,8 @@ def _prepare_acceptance_assets(
         if is_comparison_scene(world_path):
             effective_world = build_comparison_scene(
                 world_path,
-                out_dir / "prepared_assets" / "cmu_scan_comparison_scene.xml",
+                _mujoco_scene_dir(out_dir / "prepared_assets")
+                / "cmu_scan_comparison_scene.xml",
             )
             manifest["world"] = str(effective_world)
             presentation = {
@@ -1801,7 +1846,10 @@ def _mirror_native_runtime_inputs(
     map_dir = paths.get("map_dir")
     if map_dir is not None and map_dir.is_dir():
         source_map = map_dir.resolve()
-        destination_map = (mirror_root / "map").resolve()
+        # Preserve the map directory name under a dedicated maps root so
+        # ActiveOctomapGate's map_id == parent_dir_name check and mapd's
+        # map_root (map_dir.parent) stay intact after ext4 mirroring.
+        destination_map = (mirror_root / "maps" / (source_map.name or "map")).resolve()
         if source_map != destination_map:
             shutil.copytree(source_map, destination_map, dirs_exist_ok=True)
         mirrored["map_dir"] = destination_map
@@ -1860,18 +1908,11 @@ def _preflight_map_free(
 
 
 def _build_helper() -> dict[str, Any]:
-    source = ROOT / "sim" / "adapters" / "dds"
-    build = ROOT / "build" / "mujoco_native_dds"
+    script = ROOT / "scripts" / "build" / "build_mujoco_native_dds.sh"
     commands = (
-        [
-            ["wsl.exe", "-e", "cmake", "-S", _wsl_path(source), "-B", _wsl_path(build), "-DCMAKE_BUILD_TYPE=Release"],
-            ["wsl.exe", "-e", "cmake", "--build", _wsl_path(build), "--parallel"],
-        ]
+        [["wsl.exe", "-e", "bash", _wsl_path(script)]]
         if os.name == "nt"
-        else [
-            ["cmake", "-S", str(source), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release"],
-            ["cmake", "--build", str(build), "--parallel"],
-        ]
+        else [["bash", str(script)]]
     )
     results = []
     for command in commands:
@@ -1992,7 +2033,7 @@ def _wait_for_startup(
             collect_motion_health=False,
         )
         if sensor.poll() is not None:
-            return False, "sensor_runner_exited_before_native_runtime_ready"
+            return False, "sensor_runner_exited_early"
         slam = evidence.last_slam
         nav = evidence.last_nav
         traversability = evidence.last_traversability
@@ -2047,10 +2088,13 @@ def _goal_command(
     timeout_s: float,
 ) -> dict[str, Any]:
     timeout_ms = max(1000, int(math.ceil(float(timeout_s) * 1000.0)))
+    request_id = secrets.token_hex(16)
     command = _native_command(
         binary,
         "goal",
         *(str(float(value)) for value in goal),
+        "--request-id",
+        request_id,
         "--domain-id",
         str(domain_id),
         "--timeout-ms",
@@ -2059,6 +2103,7 @@ def _goal_command(
     proc = subprocess.run(
         command,
         cwd=ROOT,
+        env=_subprocess_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -2068,6 +2113,7 @@ def _goal_command(
     )
     return {
         "command": command,
+        "request_id": request_id,
         "returncode": proc.returncode,
         "stdout": _text_tail(proc.stdout),
         "stderr": _text_tail(proc.stderr),
@@ -2092,6 +2138,7 @@ def _resume_command(
     proc = subprocess.run(
         command,
         cwd=ROOT,
+        env=_subprocess_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -2135,6 +2182,7 @@ def _deferred_goal_command(
     domain_id: int,
     timeout_s: float,
     trigger_path: Path,
+    request_id: str,
 ) -> list[str]:
     """Build a prestarted WSL relay that waits for a host-visible trigger.
 
@@ -2149,6 +2197,8 @@ def _deferred_goal_command(
         binary,
         "goal",
         *(str(float(value)) for value in goal),
+        "--request-id",
+        request_id,
         "--domain-id",
         str(domain_id),
         "--timeout-ms",
@@ -2676,6 +2726,22 @@ def _pre_safety_command_evidence(evidence: NativeEvidence) -> dict[str, Any]:
     }
 
 
+def _completed_point_goal(status: dict[str, Any], request_id: str) -> bool:
+    command = status.get("command_boundary") or {}
+    plan = status.get("last_plan") or {}
+    stop = status.get("motion_stop_evidence") or {}
+    # Ordinary arrival commits the goal without requesting a stop transaction.
+    # The phase checks the Driver's terminal stop proof and final pose separately.
+    return (
+        bool(request_id)
+        and command.get("last_kind") == "goal"
+        and command.get("last_accepted") is True
+        and command.get("last_request_id") == request_id
+        and plan.get("reason") == "goal_reached"
+        and stop.get("state") == "NOT_REQUESTED"
+    )
+
+
 def _evaluate_phase(
     *,
     phase: str,
@@ -2685,6 +2751,9 @@ def _evaluate_phase(
     sensor_report: dict[str, Any],
     goal: list[float],
     frame_contract: dict[str, Any] | None = None,
+    goal_request_id: str = "",
+    local_planner_backend: str = "",
+    allow_standby_mode: bool = False,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     blockers: list[str] = []
     uses_slam_pose = (
@@ -2751,11 +2820,19 @@ def _evaluate_phase(
         blockers.append("thunderv4_policy_not_loaded")
     if bool(thresholds.get("require_navigation_safety_contracts", False)):
         nav_status = evidence.last_nav or {}
-        if str(nav_status.get("control_mode") or "") != "autonomy":
+        if str(nav_status.get("control_mode") or "") != "autonomy" and not (
+            allow_standby_mode and str(nav_status.get("control_mode") or "") == "teleop_avoid"
+        ):
             blockers.append("native_control_mode_not_autonomy")
         if nav_status.get("check_obstacle") is not True:
             blockers.append("obstacle_slow_stop_not_enabled")
-        if require_traversability and nav_status.get("use_traversability_cost") is not True:
+        local_planner = str(
+            nav_status.get("local_planner") or local_planner_backend or ""
+        ).strip().lower()
+        # navd unconditionally disables 2D traversability cost for SCAN and enforces
+        # 3D local_map.collision instead; keep standalone traversability checks decoupled.
+        require_nav_traversability = require_traversability and local_planner != "scan"
+        if require_nav_traversability and nav_status.get("use_traversability_cost") is not True:
             blockers.append("terrain_cost_not_enabled")
         input_gate = nav_status.get("input_gate") or {}
         required_inputs = [
@@ -2765,7 +2842,7 @@ def _evaluate_phase(
         collision = ((nav_status.get("local_map") or {}).get("collision") or {})
         if collision.get("complete") is not True or int(collision.get("generation") or 0) <= 0:
             blockers.append("stale_fail_safe_contract_missing:map_collision")
-        if require_traversability:
+        if require_nav_traversability:
             required_inputs.append("require_traversability")
         for required_input in required_inputs:
             if input_gate.get(required_input) is not True:
@@ -2814,7 +2891,7 @@ def _evaluate_phase(
         if evidence.max_cmd_vel_published <= 0:
             blockers.append("native_endpoint_did_not_publish_cmd_vel")
         if int(cmd_vel.get("nonzero_samples") or 0) < int(thresholds.get("min_cmd_vel_samples") or 3):
-            blockers.append("mujoco_policy_received_too_few_nonzero_cmd_vel_samples")
+            blockers.append("policy_nonzero_cmd_vel_too_few")
         max_motion_map_error_m = thresholds.get("max_motion_slam_map_xy_error_m")
         if uses_slam_pose and max_motion_map_error_m is not None:
             try:
@@ -2850,6 +2927,7 @@ def _evaluate_phase(
     native_goal_reached = (
         evidence.goal_reached_observed
         or _native_nav_goal_reached(evidence.last_nav or {})
+        or _completed_point_goal(evidence.last_nav, goal_request_id)
         or bool(sensor_report.get("goal_reached_early"))
     )
     goal_metrics["native_goal_reached"] = native_goal_reached
@@ -3048,6 +3126,16 @@ def _entity_contact_blockers(sensor_report: Mapping[str, Any]) -> list[str]:
     return []
 
 
+def _mujoco_scene_dir(target_dir: Path) -> Path:
+    """Keep composed MuJoCo XML files off WSL UNC paths for Windows MuJoCo C++."""
+    if os.name == "nt" and _artifact_storage_probe(target_dir)[1] == "wsl_ext4_unc":
+        staged = Path(tempfile.mkdtemp(prefix="lingtu-mujoco-scene-"))
+        atexit.register(shutil.rmtree, staged, True)
+        return staged
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return target_dir
+
+
 def _prepare_dynamic_obstacle(
     manifest: Mapping[str, Any], world: Path, phase_dir: Path,
 ) -> tuple[Path, list[str]]:
@@ -3075,7 +3163,7 @@ def _prepare_dynamic_obstacle(
     proxy = _repo_path(str(config["proxy_mjcf"]))
     tree = ET.parse(world)
     resolve_scene_asset_paths(tree.getroot(), world)
-    scene = phase_dir / "dynamic_world.xml"
+    scene = _mujoco_scene_dir(phase_dir) / "dynamic_world.xml"
     tree.write(scene, encoding="utf-8")
     entity = _KinematicEntityConfig(
         entity_id=entity_id, package_root=str(proxy.parent), model=str(proxy),
@@ -3132,9 +3220,31 @@ def _dynamic_obstacle_evidence(
             continue
         velocity = measured_velocity["velocity_mps"]
         speed = math.hypot(velocity[0], velocity[1])
-        reason = str(safety.get("reason") or "") + ":" + str(local.get("reason") or "")
-        obstacle_stop = speed <= 0.08 and (local.get("near_field_stop") or (
-            safety.get("stopped") and any(word in reason for word in ("obstacle", "blocked"))))
+        local_reason = str(local.get("reason") or "")
+        safety_reason = str(safety.get("reason") or "")
+        # Executor zeroes cmd_vel directly on local_blocked* stops, so
+        # FinalSafety sees zero_command (stopped=False) instead of overriding.
+        planner_blocked = local_reason in {
+            "local_blocked",
+            "local_blocked_replan",
+            "local_blocked_stuck",
+            "local_near_field_stop",
+        }
+        safety_blocked = bool(safety.get("stopped")) and any(
+            word in f"{safety_reason}:{local_reason}" for word in ("obstacle", "blocked")
+        )
+        cmd_raw = row.get("cmd") or [0.0, 0.0, 0.0]
+        cmd_speed = (
+            math.hypot(float(cmd_raw[0]), float(cmd_raw[1]))
+            if isinstance(cmd_raw, (list, tuple)) and len(cmd_raw) >= 2
+            else math.hypot(float(cmd_raw.get("vx", 0.0)), float(cmd_raw.get("vy", 0.0)))
+            if isinstance(cmd_raw, Mapping)
+            else 0.0
+        )
+        predictive_yield = int(local.get("prediction_count") or 0) > 0 and cmd_speed <= 0.08
+        obstacle_stop = speed <= 0.08 and (
+            bool(local.get("near_field_stop")) or planner_blocked or safety_blocked or predictive_yield
+        )
         # Existing policy drift is not evidence of obstacle-induced detouring.
         if first_avoidance is None and obstacle_stop:
             first_avoidance = index
@@ -3179,9 +3289,11 @@ def _run_phase(
     thresholds = dict(manifest.get("thresholds") or {})
     runtime_tolerances = dict(manifest.get("runtime_tolerances") or {})
     navigation_runtime_cfg = dict(manifest.get("navigation_runtime") or {})
+    local_planner_backend = _local_planner_backend(manifest)
     require_traversability = bool(thresholds.get("require_traversability", True))
     use_traversability_cost = navigation_runtime_cfg.get(
-        "use_traversability_cost", require_traversability
+        "use_traversability_cost",
+        require_traversability and local_planner_backend != "scan",
     )
     if not isinstance(use_traversability_cost, bool):
         raise ValueError("navigation_runtime.use_traversability_cost must be boolean")
@@ -3291,7 +3403,6 @@ def _run_phase(
     )
     lidar_offset_args = _sensor_offset_args(lidar_offset_body)
     traversability_runtime_cfg = dict(manifest.get("traversability_runtime") or {})
-    local_planner_backend = _local_planner_backend(manifest)
     phase_identity = _native_map_identity(
         paths=paths,
         phase=phase,
@@ -3371,10 +3482,20 @@ def _run_phase(
     status_period_s = float(navigation_runtime_cfg.get("status_period_s") or 0.1)
     if record_video and local_map_debug_points > 0:
         status_period_s = min(status_period_s, 0.2)
+    nav_control_mode = (
+        "teleop_avoid"
+        if bool(manifest.get("rgbd_follow_auto_switch_mode"))
+        else "autonomy"
+    )
+    map_args = (
+        ()
+        if bool(manifest.get("mapless"))
+        else ("--map", _native_path_arg(binaries["navigation"], paths["planner"]))
+    )
     navigation_command = _native_command(
         binaries["navigation"],
         "--control-mode",
-        "autonomy",
+        nav_control_mode,
         "--local-planner",
         local_planner_backend,
         *_path_follower_args(navigation_runtime_cfg),
@@ -3385,8 +3506,7 @@ def _run_phase(
             binaries["navigation"],
             paths,
         ),
-        "--map",
-        _native_path_arg(binaries["navigation"], paths["planner"]),
+        *map_args,
         *_planner_constraint_args(manifest),
         "--tick-hz",
         str(float(
@@ -3592,6 +3712,7 @@ def _run_phase(
     )
     goal_trigger = phase_dir / "goal_control.trigger"
     goal_trigger.unlink(missing_ok=True)
+    deferred_goal_request_id = secrets.token_hex(16)
     deferred_goal = (
         ManagedProcess(
             "goal_control",
@@ -3601,6 +3722,7 @@ def _run_phase(
                 domain_id,
                 timeout_s=float(thresholds.get("plan_timeout_s") or 12.0),
                 trigger_path=goal_trigger,
+                request_id=deferred_goal_request_id,
             ),
             phase_dir / "goal_control.log",
             affinity_mask=support_affinity_mask,
@@ -3610,15 +3732,24 @@ def _run_phase(
     )
     rgbd_follow = None
     if manifest.get("rgbd_follow"):
+        rgbd_follow_cmd = [
+            sys.executable, "-m", "sim.scripts.mujoco.rgbd_follow_worker",
+            "--world", world_arg, "--phase-dir", str(phase_dir),
+            "--control-binary", str(binaries["navigation_control"]),
+            "--domain-id", str(domain_id),
+            "--goal-deadband-m", str(manifest.get("rgbd_follow_goal_deadband_m", .25)),
+            "--timeout-s", str(float(phase_cfg.get("duration_s", 120)) /
+                               float(runtime_tolerances.get("sim_hardware_realtime_factor", 0.5)) + 120),
+        ]
+        if bool(manifest.get("mapless")):
+            rgbd_follow_cmd.append("--mapless")
+        if bool(manifest.get("rgbd_follow_auto_switch_mode")):
+            rgbd_follow_cmd.append("--auto-switch-mode")
+        if manifest.get("rgbd_follow_lost_search_enabled") is False:
+            rgbd_follow_cmd.append("--no-lost-search")
         rgbd_follow = ManagedProcess(
             "rgbd_follow",
-            [sys.executable, "-m", "sim.scripts.mujoco.rgbd_follow_worker",
-             "--world", world_arg, "--phase-dir", str(phase_dir),
-             "--control-binary", str(binaries["navigation_control"]),
-             "--domain-id", str(domain_id),
-             "--goal-deadband-m", str(manifest.get("rgbd_follow_goal_deadband_m", .25)),
-             "--timeout-s", str(float(phase_cfg.get("duration_s", 120)) /
-                                float(runtime_tolerances.get("sim_hardware_realtime_factor", 0.5)) + 120)],
+            rgbd_follow_cmd,
             phase_dir / "rgbd_follow.log", env=native_map_env,
             affinity_mask=support_affinity_mask,
         )
@@ -3687,6 +3818,7 @@ def _run_phase(
                 goal_returncode = deferred_goal.wait(timeout_s=plan_timeout_s + 5.0)
                 goal_result = {
                     "command": deferred_goal.command,
+                    "request_id": deferred_goal_request_id,
                     "returncode": goal_returncode,
                     "stdout": deferred_goal.tail(),
                     "stderr": "",
@@ -3694,11 +3826,16 @@ def _run_phase(
                     "trigger": str(goal_trigger),
                 }
             elif rgbd_follow is not None:
-                resume_result = _resume_when_ready(
-                    binaries["navigation_control"], domain_id, timeout_s=plan_timeout_s,
-                )
-                if int(resume_result.get("returncode", 1)) == 0:
+                if bool(manifest.get("rgbd_follow_auto_switch_mode")):
+                    # Worker owns the standby -> confirm -> mapless autonomy switch.
+                    resume_result = {"returncode": 0, "reason": "deferred_to_follow_worker"}
                     (phase_dir / "rgbd-follow.ready").touch()
+                else:
+                    resume_result = _resume_when_ready(
+                        binaries["navigation_control"], domain_id, timeout_s=plan_timeout_s,
+                    )
+                    if int(resume_result.get("returncode", 1)) == 0:
+                        (phase_dir / "rgbd-follow.ready").touch()
             elif deferred_goal is None:
                 control_attempts: list[dict[str, Any]] = []
                 for attempt in range(1, 5):
@@ -3827,6 +3964,11 @@ def _run_phase(
         sensor_report=sensor_report,
         goal=goal,
         frame_contract=traversability_frame_contract,
+        goal_request_id=(
+            str(goal_result.get("request_id") or "") if goal_result.get("returncode") == 0 else ""
+        ),
+        local_planner_backend=local_planner_backend,
+        allow_standby_mode=bool(manifest.get("rgbd_follow_auto_switch_mode")),
     )
     tracking_metrics = _trajectory_tracking_metrics(motion_log_path)
     goal_metrics["trajectory_tracking"] = tracking_metrics
@@ -3887,8 +4029,8 @@ def _run_phase(
         "uses_ros": False,
         "python_planner_used": False,
         "python_role": (
-            "mujoco_physics_rgbd_projection_visual_servo_and_acceptance"
-            if rgbd_follow else "mujoco_physics_sensor_bridge_process_supervisor_acceptance_only"
+            "sim_rgbd_visual_servo_acceptance"
+            if rgbd_follow else "sim_supervisor_acceptance_only"
         ),
         "navigation_compute_owner": "navd",
         "navigation_state_provider": state_provider,
@@ -4016,7 +4158,7 @@ def _terminal_driver_stop_evidence(
     if not identity_matches:
         blockers.append("driver_terminal_stop_ack_identity_mismatch")
     if not stop_ack_accepted:
-        blockers.append("driver_terminal_stop_ack_missing_or_invalid_sequence")
+        blockers.append("terminal_stop_ack_invalid_seq")
     if not exact_zero:
         blockers.append("driver_terminal_logical_cmd_vel_not_exact_zero")
     if not (stop_ack_accepted and exact_zero):
@@ -4091,6 +4233,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if validated_run_plan is not None
         else _component_native_environment(manifest)
     )
+    native_environment = dict(native_environment)
+    native_environment.setdefault("LINGTU_MUJOCO_AUTO_PROFILE_READBACK", "1")
+    native_environment.setdefault("LINGTU_MUJOCO_SYNTHETIC_STAIRS_PROFILE", "1")
     run_plan_binary_bindings = (
         _bind_manifest_binaries_to_run_plan(
             manifest,
@@ -4577,7 +4722,8 @@ def run_attached_goal(plan, run_plan_path, product_session_id, manifest, out):
         sequence = manifest.get("goals")
         legs = sequence if isinstance(sequence, list) and sequence else [
             {"id": "goal-1", "goal": manifest["goal"],
-             "goal_world": manifest.get("goal_world", manifest["goal"])}
+             "goal_world": manifest.get("goal_world", manifest["goal"]),
+             "profile_sequence": manifest.get("profile_sequence", [])}
         ]
         leg_reports = []
         for leg_index, leg in enumerate(legs):

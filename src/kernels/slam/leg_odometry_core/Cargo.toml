@@ -1,0 +1,12 @@
+[package]
+name = "lingtu_leg_odometry_core_rs"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu zero-dependency Rust quadruped leg forward kinematics, Jacobian, and contact velocity kernel"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_leg_odometry_core_rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]

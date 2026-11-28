@@ -131,8 +131,8 @@ DEFAULT_ASSET_REVIEW_SPEC: Mapping[str, Any] = {
                 _evidence(
                     "package_manifest",
                     "sim/packages/robots/doso/thunder_v4/robot.package.yaml",
-                    2787,
-                    "82855b0bf4c82ad50304ef708926637abd85b72922f4d8495d90a4c1df516a04",
+                    2785,
+                    "d56cfe468feb3e93b737129f91afbc5aa1805ad42d3dbcec020bc05d34f88c54",
                 ),
                 _evidence(
                     "visual_projection",

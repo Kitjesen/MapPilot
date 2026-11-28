@@ -1,0 +1,710 @@
+//! Pure-Rust `LiveMapEngine` driving `lingtu_map_core_rs` spatial layers directly
+//! (zero C++ FFI):
+//! - `VoxelLayer`           -> `rt/maps/voxel_cloud`
+//! - `RollingOccupancyGrid` -> `rt/maps/local_collision`, `rt/maps/occupancy`, `rt/maps/elevation`
+//! - `PersistentBlockGrid`  -> `rt/maps/accumulated_cloud`
+//! - `grids::compute_esdf_2d` -> `rt/maps/esdf`
+//! - Coherent `MapScene`    -> `rt/maps/scene`
+
+use lingtu_map_core_rs::block_grid::{
+    LtMapBlockGridConfig, LtMapBlockGridRoi, PersistentBlockGrid,
+};
+use lingtu_map_core_rs::common::{CloudSlice, LT_MAP_CLOUD_XYZ_F32_SOA};
+use lingtu_map_core_rs::grids::compute_esdf_2d;
+use lingtu_map_core_rs::rolling_occupancy::{
+    LtMapRollingOccConfig, LtMapRollingOccFrameParams, RollingOccupancyGrid,
+};
+use lingtu_map_core_rs::voxel::{
+    LtMapVoxelConfig, LtMapVoxelFrameParams, LtMapVoxelSnapshotRequest, VoxelLayer,
+};
+use lingtu_zenoh_bus::generated::messages as msg;
+
+const POINT_FIELD_FLOAT32: u8 = 7;
+const COLLISION_TERRAIN_RADIUS_M: f64 = 12.0;
+
+#[derive(Clone, Debug)]
+pub struct LiveEngineConfig {
+    pub voxel_size_m: f32,
+    pub max_voxels: usize,
+    pub voxel_snapshot_radius_m: f32,
+    pub max_voxel_snapshot_points: usize,
+    pub occ_resolution_m: f64,
+    pub occ_size_x: i32,
+    pub occ_size_y: i32,
+    pub occ_size_z: i32,
+    pub occ_max_ray_range_m: f64,
+    pub occ_inflation_radius_m: f64,
+    pub max_accumulated_cells: u64,
+    pub accumulated_snapshot_radius_m: f32,
+    pub max_accumulated_snapshot_cells: usize,
+}
+
+impl Default for LiveEngineConfig {
+    fn default() -> Self {
+        Self {
+            voxel_size_m: 0.10,
+            max_voxels: 500_000,
+            voxel_snapshot_radius_m: 15.0,
+            max_voxel_snapshot_points: 120_000,
+            occ_resolution_m: 0.15,
+            occ_size_x: 128,
+            occ_size_y: 128,
+            occ_size_z: 32,
+            occ_max_ray_range_m: 12.0,
+            occ_inflation_radius_m: 0.30,
+            max_accumulated_cells: 600_000,
+            accumulated_snapshot_radius_m: 30.0,
+            max_accumulated_snapshot_cells: 200_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LiveEngineStats {
+    pub live: bool,
+    pub reset_epoch: u64,
+    pub observation_sequence: u64,
+    pub generation: u64,
+    pub accepted_observations: u64,
+    pub processed_observations: u64,
+    pub epoch_resets: u64,
+    pub live_points: u64,
+    pub voxel_cells: u64,
+    pub accumulated_cells: u64,
+    pub pose_quality: f32,
+    pub pose_state: String,
+    pub pose_reason: String,
+    pub last_error: String,
+}
+
+pub struct LiveMapEngine {
+    cfg: LiveEngineConfig,
+    voxel: VoxelLayer,
+    occupancy: RollingOccupancyGrid,
+    accumulated: PersistentBlockGrid,
+    stats: LiveEngineStats,
+    frame_id: String,
+    last_stamp_ns: i64,
+    last_sensor_origin: [f64; 3],
+    last_pose: msg::Pose,
+    last_x: Vec<f32>,
+    last_y: Vec<f32>,
+    last_z: Vec<f32>,
+}
+
+impl LiveMapEngine {
+    pub fn new(cfg: LiveEngineConfig) -> Result<Self, String> {
+        let voxel = VoxelLayer::new(LtMapVoxelConfig {
+            voxel_size_m: cfg.voxel_size_m,
+            max_range_m: 0.0,
+            min_z_m: -10_000.0,
+            max_z_m: 10_000.0,
+            decay_rate: 0.0,
+            prune_below_count: 0.0,
+            max_voxels: cfg.max_voxels,
+            column_carving: 0,
+            _pad: [0; 7],
+        })
+        .map_err(|e| e.message)?;
+
+        let p_hit = 0.70_f64;
+        let p_miss = 0.40_f64;
+        let p_min = 0.12_f64;
+        let p_max = 0.97_f64;
+        let log_odds = |p: f64| (p / (1.0 - p)).ln();
+        let roll_margin = |size: i32| ((size / 4).max(1)).min((size - 1) / 2);
+
+        let occupancy = RollingOccupancyGrid::new(LtMapRollingOccConfig {
+            size_x: cfg.occ_size_x,
+            size_y: cfg.occ_size_y,
+            size_z: cfg.occ_size_z,
+            roll_margin_x: roll_margin(cfg.occ_size_x),
+            roll_margin_y: roll_margin(cfg.occ_size_y),
+            roll_margin_z: roll_margin(cfg.occ_size_z),
+            resolution_m: cfg.occ_resolution_m,
+            max_ray_range_m: cfg.occ_max_ray_range_m,
+            hit_log_odds: log_odds(p_hit),
+            miss_log_odds: -log_odds(p_miss),
+            min_log_odds: log_odds(p_min),
+            max_log_odds: log_odds(p_max),
+            occupied_probability: 0.65,
+            inflation_radius_m: cfg.occ_inflation_radius_m,
+            inflation_z_up_m: 0.35,
+            inflation_z_down_m: 0.15,
+            ground_height_m: 0.0,
+            local_update_range_x_m: 0.5 * (cfg.occ_size_x as f64) * cfg.occ_resolution_m,
+            local_update_range_y_m: 0.5 * (cfg.occ_size_y as f64) * cfg.occ_resolution_m,
+            local_update_range_z_m: 0.5 * (cfg.occ_size_z as f64) * cfg.occ_resolution_m,
+            decay_after_ns: 0,
+            decay_factor: 1.0,
+            auto_roll: 1,
+            reject_out_of_order: 0,
+            _pad: [0; 6],
+        })
+        .map_err(|e| e.message)?;
+
+        let accumulated = PersistentBlockGrid::new(LtMapBlockGridConfig {
+            cell_size_m: cfg.voxel_size_m.max(0.10),
+            block_size: 16,
+            hit_log_odds: 0.85,
+            miss_log_odds: 0.40,
+            min_log_odds: -2.0,
+            max_log_odds: 3.5,
+            occupied_threshold: 0.55,
+            prune_abs_log_odds_below: 0.05,
+            max_runtime_cells: cfg.max_accumulated_cells,
+            max_runtime_blocks: (cfg.max_accumulated_cells / 16).max(256),
+            max_persisted_cells: cfg.max_accumulated_cells,
+        })
+        .map_err(|e| e.message)?;
+
+        Ok(Self {
+            cfg,
+            voxel,
+            occupancy,
+            accumulated,
+            stats: LiveEngineStats::default(),
+            frame_id: "map".into(),
+            last_stamp_ns: 0,
+            last_sensor_origin: [0.0, 0.0, 0.0],
+            last_pose: msg::Pose::default(),
+            last_x: Vec::new(),
+            last_y: Vec::new(),
+            last_z: Vec::new(),
+        })
+    }
+
+    pub fn stats(&self) -> &LiveEngineStats {
+        &self.stats
+    }
+
+    pub fn ingest_observation(&mut self, obs: &msg::MapObservation) {
+        self.stats.accepted_observations += 1;
+        let frame = if obs.header.frame_id.is_empty() {
+            "map"
+        } else {
+            obs.header.frame_id.as_str()
+        };
+        let stamp_ns = (obs.header.stamp.sec as i64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(obs.header.stamp.nanosec as i64);
+
+        // Reset spatial layers when SLAM starts a new reset epoch.
+        if self.stats.live && obs.reset_epoch != self.stats.reset_epoch {
+            self.voxel.reset();
+            let _ = self.occupancy.reset(
+                frame,
+                obs.sensor_origin.x,
+                obs.sensor_origin.y,
+                obs.sensor_origin.z,
+                stamp_ns.max(0),
+            );
+            self.accumulated.reset();
+            self.stats.epoch_resets += 1;
+        }
+
+        self.frame_id = frame.to_owned();
+        self.last_stamp_ns = stamp_ns.max(0);
+        self.last_sensor_origin = [
+            obs.sensor_origin.x,
+            obs.sensor_origin.y,
+            obs.sensor_origin.z,
+        ];
+        self.last_pose = msg::Pose {
+            position: msg::Point {
+                x: obs.map_sensor.translation.x,
+                y: obs.map_sensor.translation.y,
+                z: obs.map_sensor.translation.z,
+            },
+            orientation: obs.map_sensor.rotation.clone(),
+        };
+
+        decode_xyz_soa(&obs.scan, &mut self.last_x, &mut self.last_y, &mut self.last_z);
+        let point_count = self.last_x.len();
+
+        let slice = CloudSlice {
+            point_count,
+            layout: LT_MAP_CLOUD_XYZ_F32_SOA,
+            interleaved: &[],
+            x: &self.last_x,
+            y: &self.last_y,
+            z: &self.last_z,
+            precise_xyz: None,
+        };
+
+        let vox_params = LtMapVoxelFrameParams {
+            stamp_ns: self.last_stamp_ns,
+            sensor_origin_x_m: self.last_sensor_origin[0],
+            sensor_origin_y_m: self.last_sensor_origin[1],
+            sensor_origin_z_m: self.last_sensor_origin[2],
+            column_carving_min_z_m: -0.7,
+            column_carving_max_z_m: 1.8,
+            column_carving_z_range_enabled: 0,
+            _pad: [0; 7],
+        };
+        match self.voxel.update(&slice, frame, &vox_params, None) {
+            Ok(vstats) => self.stats.voxel_cells = vstats.total_voxels as u64,
+            Err(e) => self.stats.last_error = e.message,
+        }
+
+        let occ_params = LtMapRollingOccFrameParams {
+            stamp_ns: self.last_stamp_ns,
+            decay_stamp_ns: self.last_stamp_ns,
+            sensor_origin_x_m: self.last_sensor_origin[0],
+            sensor_origin_y_m: self.last_sensor_origin[1],
+            sensor_origin_z_m: self.last_sensor_origin[2],
+        };
+        if let Err(e) = self.occupancy.update(&slice, frame, &occ_params) {
+            self.stats.last_error = e.message;
+        }
+
+        // Feed accumulated persistent block grid with sparse ray updates.
+        if point_count > 0 {
+            let mut hits = Vec::with_capacity(point_count * 3);
+            for i in 0..point_count {
+                hits.push(self.last_x[i]);
+                hits.push(self.last_y[i]);
+                hits.push(self.last_z[i]);
+            }
+            self.accumulated.set_frame(frame);
+            self.accumulated.set_stamp_ns(self.last_stamp_ns);
+            let origin = [
+                self.last_sensor_origin[0] as f32,
+                self.last_sensor_origin[1] as f32,
+                self.last_sensor_origin[2] as f32,
+            ];
+            let _ = self.accumulated.insert_rays(
+                None,
+                Some(origin),
+                &hits,
+                point_count,
+                self.cfg.occ_max_ray_range_m as f32,
+            );
+            self.stats.accumulated_cells = self.accumulated.cell_count() as u64;
+        }
+
+        self.stats.live = true;
+        self.stats.reset_epoch = obs.reset_epoch;
+        self.stats.observation_sequence = obs.observation_sequence;
+        self.stats.generation += 1;
+        self.stats.processed_observations += 1;
+        self.stats.live_points = point_count as u64;
+        self.stats.pose_quality = obs.pose_confidence.min(obs.localization_quality);
+        self.stats.pose_state = obs.pose_state.clone();
+        self.stats.pose_reason = obs.pose_reason.clone();
+    }
+
+    fn header(&self) -> msg::Header {
+        let secs = (self.last_stamp_ns / 1_000_000_000) as i32;
+        let nanos = (self.last_stamp_ns % 1_000_000_000).max(0) as u32;
+        msg::Header {
+            stamp: msg::Time {
+                sec: secs,
+                nanosec: nanos,
+            },
+            frame_id: self.frame_id.clone(),
+        }
+    }
+
+    pub fn build_live_cloud(&self) -> msg::MapCloudLayer {
+        build_xyz_cloud_layer(
+            "live",
+            self.header(),
+            self.stats.reset_epoch,
+            self.stats.observation_sequence,
+            self.stats.generation,
+            self.stats.live,
+            &self.last_x,
+            &self.last_y,
+            &self.last_z,
+        )
+    }
+
+    pub fn build_voxel_cloud(&self) -> msg::MapCloudLayer {
+        let req = LtMapVoxelSnapshotRequest {
+            center_x_m: self.last_sensor_origin[0] as f32,
+            center_y_m: self.last_sensor_origin[1] as f32,
+            radius_m: self.cfg.voxel_snapshot_radius_m,
+            min_z_m: self.last_sensor_origin[2] as f32 - 3.0,
+            max_z_m: self.last_sensor_origin[2] as f32 + 5.0,
+            _pad: 0,
+            max_points: self.cfg.max_voxel_snapshot_points,
+        };
+        let snap = self
+            .voxel
+            .snapshot_cloud_roi(&req)
+            .unwrap_or_else(|_| self.voxel.snapshot_cloud_all());
+        build_xyz_cloud_layer(
+            "voxel",
+            self.header(),
+            self.stats.reset_epoch,
+            self.stats.observation_sequence,
+            self.stats.generation,
+            self.stats.live,
+            &snap.x,
+            &snap.y,
+            &snap.z,
+        )
+    }
+
+    pub fn build_local_collision(&self) -> msg::MapCollisionLayer {
+        let snap = self.occupancy.inflated_snapshot();
+        let max_x = snap.origin_x_m + (snap.size_x as f64) * snap.resolution_m;
+        let max_y = snap.origin_y_m + (snap.size_y as f64) * snap.resolution_m;
+        let max_z = snap.origin_z_m + (snap.size_z as f64) * snap.resolution_m;
+        let radius_sq = COLLISION_TERRAIN_RADIUS_M * COLLISION_TERRAIN_RADIUS_M;
+        let mut hit_bounds = Vec::with_capacity(snap.hit_bounds.len());
+        for hb in &snap.hit_bounds {
+            let dx = 0.5 * (hb.min_x + hb.max_x) - self.last_pose.position.x;
+            let dy = 0.5 * (hb.min_y + hb.max_y) - self.last_pose.position.y;
+            if dx * dx + dy * dy <= radius_sq {
+                hit_bounds.push(msg::MapCollisionHitBounds {
+                    cell_index: hb.cell_index,
+                    minimum: msg::Point {
+                        x: hb.min_x,
+                        y: hb.min_y,
+                        z: hb.min_z,
+                    },
+                    maximum: msg::Point {
+                        x: hb.max_x,
+                        y: hb.max_y,
+                        z: hb.max_z,
+                    },
+                });
+            }
+        }
+        msg::MapCollisionLayer {
+            header: self.header(),
+            reset_epoch: self.stats.reset_epoch,
+            observation_sequence: self.stats.observation_sequence,
+            generation: snap.generation,
+            live: self.stats.live,
+            resolution: snap.resolution_m,
+            size_x: snap.size_x.max(0) as u32,
+            size_y: snap.size_y.max(0) as u32,
+            size_z: snap.size_z.max(0) as u32,
+            aabb_min: msg::Point {
+                x: snap.origin_x_m,
+                y: snap.origin_y_m,
+                z: snap.origin_z_m,
+            },
+            aabb_max: msg::Point {
+                x: max_x,
+                y: max_y,
+                z: max_z,
+            },
+            complete: true,
+            inflated_occupied_bits: snap.occupied_bits,
+            measured_occupied_bits: snap.measured_occupied_bits,
+            known_free_bits: snap.known_free_bits,
+            hit_bounds,
+        }
+    }
+
+    pub fn build_accumulated_cloud(&self) -> msg::MapCloudLayer {
+        let r = self.cfg.accumulated_snapshot_radius_m;
+        let roi = LtMapBlockGridRoi {
+            min_x_m: self.last_sensor_origin[0] as f32 - r,
+            min_y_m: self.last_sensor_origin[1] as f32 - r,
+            min_z_m: self.last_sensor_origin[2] as f32 - 3.0,
+            max_x_m: self.last_sensor_origin[0] as f32 + r,
+            max_y_m: self.last_sensor_origin[1] as f32 + r,
+            max_z_m: self.last_sensor_origin[2] as f32 + 5.0,
+            max_cells: self.cfg.max_accumulated_snapshot_cells,
+            enabled: 1,
+            _pad: [0; 7],
+        };
+        let Ok(snap) = self.accumulated.snapshot(&roi) else {
+            return build_xyz_cloud_layer(
+                "accumulated",
+                self.header(),
+                self.stats.reset_epoch,
+                self.stats.observation_sequence,
+                self.stats.generation,
+                self.stats.live,
+                &[],
+                &[],
+                &[],
+            );
+        };
+        let mut data = Vec::with_capacity(snap.center_x_m.len() * 16);
+        let mut count = 0u32;
+        for i in 0..snap.center_x_m.len() {
+            let prob = snap.occupancy_probability[i];
+            if prob < 0.55 {
+                continue;
+            }
+            let (x, y, z) = (snap.center_x_m[i], snap.center_y_m[i], snap.center_z_m[i]);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                continue;
+            }
+            data.extend_from_slice(&x.to_le_bytes());
+            data.extend_from_slice(&y.to_le_bytes());
+            data.extend_from_slice(&z.to_le_bytes());
+            data.extend_from_slice(&prob.to_le_bytes());
+            count += 1;
+        }
+        let header = self.header();
+        msg::MapCloudLayer {
+            header: header.clone(),
+            layer: "accumulated".into(),
+            reset_epoch: self.stats.reset_epoch,
+            observation_sequence: self.stats.observation_sequence,
+            generation: self.stats.generation,
+            live: self.stats.live,
+            cloud: msg::PointCloud2 {
+                header,
+                height: 1,
+                width: count,
+                fields: vec![
+                    point_field("x", 0),
+                    point_field("y", 4),
+                    point_field("z", 8),
+                    point_field("intensity", 12),
+                ],
+                is_bigendian: false,
+                point_step: 16,
+                row_step: count * 16,
+                data,
+                is_dense: false,
+            },
+        }
+    }
+
+    pub fn build_map_grids(&self) -> (msg::MapGrid, msg::MapGrid, msg::MapGrid) {
+        let min_z = self.last_sensor_origin[2] - 1.0;
+        let max_z = self.last_sensor_origin[2] + 2.0;
+        let proj = match self.occupancy.project_2d(min_z, max_z) {
+            Ok(p) => p,
+            Err(_) => {
+                let empty = self.empty_grid("occupancy");
+                return (
+                    empty.clone(),
+                    self.empty_grid("elevation"),
+                    self.empty_grid("esdf"),
+                );
+            }
+        };
+        let occ_msg = self.make_grid(
+            "occupancy",
+            proj.resolution,
+            proj.cols,
+            proj.rows,
+            proj.origin_x,
+            proj.origin_y,
+            proj.data.clone(),
+        );
+        let elev_msg = self.make_grid(
+            "elevation",
+            proj.resolution,
+            proj.cols,
+            proj.rows,
+            proj.origin_x,
+            proj.origin_y,
+            vec![f32::NAN; proj.data.len()],
+        );
+        let esdf_data = compute_esdf_2d(&proj.data, proj.rows, proj.cols, proj.resolution, 50.0)
+            .map(|(dist, _, _)| dist)
+            .unwrap_or_else(|_| vec![0.0; proj.data.len()]);
+        let esdf_msg = self.make_grid(
+            "esdf",
+            proj.resolution,
+            proj.cols,
+            proj.rows,
+            proj.origin_x,
+            proj.origin_y,
+            esdf_data,
+        );
+        (occ_msg, elev_msg, esdf_msg)
+    }
+
+    pub fn build_scene(&self, boot_id: &str) -> msg::MapScene {
+        let (occupancy, elevation, esdf) = self.build_map_grids();
+        msg::MapScene {
+            header: self.header(),
+            producer_boot_id: boot_id.to_owned(),
+            reset_epoch: self.stats.reset_epoch,
+            observation_sequence: self.stats.observation_sequence,
+            generation: self.stats.generation,
+            live: self.stats.live,
+            map_sensor: self.last_pose.clone(),
+            live_cloud: self.build_live_cloud(),
+            voxel_cloud: self.build_voxel_cloud(),
+            accumulated_cloud: self.build_accumulated_cloud(),
+            occupancy,
+            elevation,
+            esdf,
+            surface_projection: self.empty_grid("surface_projection"),
+            ground_height: self.empty_grid("ground_height"),
+            ground_roughness: self.empty_grid("ground_roughness"),
+            ground_support: self.empty_grid("ground_support"),
+        }
+    }
+
+    fn empty_grid(&self, layer: &str) -> msg::MapGrid {
+        self.make_grid(layer, self.cfg.occ_resolution_m, 0, 0, 0.0, 0.0, Vec::new())
+    }
+
+    fn make_grid(
+        &self,
+        layer: &str,
+        resolution: f64,
+        cols: i32,
+        rows: i32,
+        origin_x: f64,
+        origin_y: f64,
+        data: Vec<f32>,
+    ) -> msg::MapGrid {
+        let header = self.header();
+        msg::MapGrid {
+            header: header.clone(),
+            layer: layer.to_owned(),
+            info: msg::MapMetaData {
+                map_load_time: header.stamp,
+                resolution: resolution as f32,
+                width: cols.max(0) as u32,
+                height: rows.max(0) as u32,
+                origin: msg::Pose {
+                    position: msg::Point {
+                        x: origin_x,
+                        y: origin_y,
+                        z: 0.0,
+                    },
+                    orientation: msg::Quaternion {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 1.0,
+                    },
+                },
+            },
+            data,
+            reset_epoch: self.stats.reset_epoch,
+            observation_sequence: self.stats.observation_sequence,
+            generation: self.stats.generation,
+            live: self.stats.live,
+        }
+    }
+}
+
+fn point_field(name: &str, offset: u32) -> msg::PointField {
+    msg::PointField {
+        name: name.to_owned(),
+        offset,
+        datatype: POINT_FIELD_FLOAT32,
+        count: 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_xyz_cloud_layer(
+    layer: &str,
+    header: msg::Header,
+    reset_epoch: u64,
+    observation_sequence: u64,
+    generation: u64,
+    live: bool,
+    xs: &[f32],
+    ys: &[f32],
+    zs: &[f32],
+) -> msg::MapCloudLayer {
+    let n = xs.len().min(ys.len()).min(zs.len());
+    let mut data = Vec::with_capacity(n * 12);
+    let mut count = 0u32;
+    for i in 0..n {
+        let (x, y, z) = (xs[i], ys[i], zs[i]);
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            continue;
+        }
+        data.extend_from_slice(&x.to_le_bytes());
+        data.extend_from_slice(&y.to_le_bytes());
+        data.extend_from_slice(&z.to_le_bytes());
+        count += 1;
+    }
+    msg::MapCloudLayer {
+        header: header.clone(),
+        layer: layer.to_owned(),
+        reset_epoch,
+        observation_sequence,
+        generation,
+        live,
+        cloud: msg::PointCloud2 {
+            header,
+            height: 1,
+            width: count,
+            fields: vec![
+                point_field("x", 0),
+                point_field("y", 4),
+                point_field("z", 8),
+            ],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: count * 12,
+            data,
+            is_dense: false,
+        },
+    }
+}
+
+fn decode_xyz_soa(
+    cloud: &msg::PointCloud2,
+    out_x: &mut Vec<f32>,
+    out_y: &mut Vec<f32>,
+    out_z: &mut Vec<f32>,
+) {
+    out_x.clear();
+    out_y.clear();
+    out_z.clear();
+    let step = cloud.point_step as usize;
+    if step < 12 || cloud.data.is_empty() {
+        return;
+    }
+    let mut ox = 0usize;
+    let mut oy = 4usize;
+    let mut oz = 8usize;
+    if !cloud.fields.is_empty() {
+        let mut found = 0u8;
+        for f in &cloud.fields {
+            if f.datatype != POINT_FIELD_FLOAT32 {
+                continue;
+            }
+            match f.name.as_str() {
+                "x" => {
+                    ox = f.offset as usize;
+                    found |= 1;
+                }
+                "y" => {
+                    oy = f.offset as usize;
+                    found |= 2;
+                }
+                "z" => {
+                    oz = f.offset as usize;
+                    found |= 4;
+                }
+                _ => {}
+            }
+        }
+        if found != 7 {
+            return;
+        }
+    }
+    if ox + 4 > step || oy + 4 > step || oz + 4 > step {
+        return;
+    }
+    let total_points = ((cloud.width as usize) * (cloud.height as usize))
+        .min(cloud.data.len() / step);
+    out_x.reserve(total_points);
+    out_y.reserve(total_points);
+    out_z.reserve(total_points);
+    for i in 0..total_points {
+        let base = i * step;
+        let x = f32::from_le_bytes(cloud.data[base + ox..base + ox + 4].try_into().unwrap());
+        let y = f32::from_le_bytes(cloud.data[base + oy..base + oy + 4].try_into().unwrap());
+        let z = f32::from_le_bytes(cloud.data[base + oz..base + oz + 4].try_into().unwrap());
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            out_x.push(x);
+            out_y.push(y);
+            out_z.push(z);
+        }
+    }
+}

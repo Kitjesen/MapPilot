@@ -68,11 +68,13 @@ def test_native_inspection_store_fails_when_abi_version_mismatches(monkeypatch, 
 
 
 def test_native_inspection_c_api_exports_store_abi_version() -> None:
-    header = Path("src/nav/inspection/c_api.h").read_text(encoding="utf-8")
-    source = Path("src/nav/inspection/c_api.cpp").read_text(encoding="utf-8")
+    source = Path("src/kernels/nav/inspection_core/src/store_c_api.rs").read_text(encoding="utf-8")
 
-    assert "lingtu_inspection_store_abi_version" in header
-    assert "lingtu_inspection_store_abi_version" in source
+    assert (
+        f"const INSPECTION_STORE_ABI_VERSION: u32 = {native_inspection.NATIVE_INSPECTION_STORE_ABI_VERSION};"
+        in source
+    )
+    assert 'pub extern "C" fn lingtu_inspection_store_abi_version() -> u32' in source
 
 
 def test_native_inspection_put_marshals_loop_interval(monkeypatch, tmp_path) -> None:
@@ -113,8 +115,8 @@ def test_route_schema_defaults_old_routes_to_no_wait() -> None:
     assert InspectionRouteRecord(id="route-a").loop_interval_s == 0.0
 
 
-def _c_function_body(source: str, function_name: str) -> str:
-    signature = source.index(f"{function_name}(")
+def _rust_function_body(source: str, function_name: str) -> str:
+    signature = source.index(f"fn {function_name}(")
     opening_brace = source.index("{", signature)
     depth = 0
     for offset, character in enumerate(source[opening_brace:], start=opening_brace):
@@ -124,16 +126,37 @@ def _c_function_body(source: str, function_name: str) -> str:
             depth -= 1
             if depth == 0:
                 return source[opening_brace + 1 : offset]
-    raise AssertionError(f"unterminated C function body: {function_name}")
+    raise AssertionError(f"unterminated Rust function body: {function_name}")
 
 
 def test_every_native_inspection_c_export_has_a_catch_all_exception_boundary() -> None:
-    header = Path("src/nav/inspection/c_api.h").read_text(encoding="utf-8")
-    source = Path("src/nav/inspection/c_api.cpp").read_text(encoding="utf-8")
-    exports = set(re.findall(r"\b(lingtu_inspection_[a-z0-9_]+)\s*\(", header))
+    source = Path("src/kernels/nav/inspection_core/src/store_c_api.rs").read_text(encoding="utf-8")
+    core_ffi = Path("src/kernels/nav/inspection_core/src/ffi.rs").read_text(encoding="utf-8")
+    exports = set(
+        re.findall(r'extern\s+"C"\s+fn\s+(lingtu_inspection_[a-z0-9_]+)\s*\(', source)
+    )
+    infallible_getters = {
+        "lingtu_inspection_store_abi_version",
+        "lingtu_inspection_store_last_error",
+    }
 
-    assert exports
+    assert exports >= {
+        "lingtu_inspection_store_abi_version",
+        "lingtu_inspection_store_create",
+        "lingtu_inspection_store_destroy",
+        "lingtu_inspection_store_put",
+        "lingtu_inspection_store_delete",
+        "lingtu_inspection_store_get_json",
+        "lingtu_inspection_store_list_json",
+        "lingtu_inspection_store_status_json",
+        "lingtu_inspection_store_last_error",
+        "lingtu_inspection_string_free",
+    }
     for export in sorted(exports):
-        body = _c_function_body(source, export)
-        assert "try" in body, f"{export} is missing its C ABI exception boundary"
-        assert "catch (...)" in body, f"{export} can leak a non-standard C++ exception"
+        body = _rust_function_body(source, export)
+        if export in infallible_getters:
+            for forbidden in ("unwrap", "expect", "panic!", "assert"):
+                assert forbidden not in body, f"{export} can panic across the C ABI"
+        else:
+            assert "catch_unwind(" in body, f"{export} is missing its Rust C ABI panic boundary"
+    assert "catch_unwind(AssertUnwindSafe(f))" in core_ffi

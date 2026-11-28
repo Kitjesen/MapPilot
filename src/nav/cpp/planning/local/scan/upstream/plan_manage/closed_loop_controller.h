@@ -6,7 +6,6 @@
 // commit 348e8a590a50a5a6bbab8d8c6dcfd171f009be26.
 // ROS messages, timers and publishers are replaced by value inputs/outputs;
 // Teleoperation may supply body heading independently of travel direction.
-// Follower bounds command changes.
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
@@ -16,6 +15,10 @@
 
 #include "nav_kernel/types.hpp"
 #include "planning/local/scan/upstream/bspline_opt/uniform_bspline.h"
+
+extern "C" {
+struct LtScanControllerHandle;
+}
 
 namespace nav_kernel::local::scan::upstream {
 
@@ -60,6 +63,13 @@ struct ClosedLoopControllerOutput {
 
 class ClosedLoopController {
  public:
+  ClosedLoopController();
+  ~ClosedLoopController();
+  ClosedLoopController(const ClosedLoopController &other);
+  ClosedLoopController &operator=(const ClosedLoopController &other);
+  ClosedLoopController(ClosedLoopController &&other) noexcept;
+  ClosedLoopController &operator=(ClosedLoopController &&other) noexcept;
+
   bool setTrajectory(const BsplineTrajectory &trajectory, double nowS);
   ClosedLoopControllerOutput step(const ClosedLoopControllerState &state,
                                   const ClosedLoopControllerParams &params);
@@ -69,19 +79,7 @@ class ClosedLoopController {
   [[nodiscard]] std::int64_t trajectoryId() const noexcept;
 
  private:
-  [[nodiscard]] double desiredYaw(double time,
-                                  double currentYaw,
-                                  double timeForward) const;
-
-  bool receiveTrajectory_{false};
-  std::int64_t trajectoryId_{0};
-  UniformBspline positionTrajectory_{};
-  UniformBspline velocityTrajectory_{};
-  UniformBspline accelerationTrajectory_{};
-  bool hasAcceleration_{false};
-  double durationS_{0.0};
-  double executionTimeS_{0.0};
-  double lastUpdateTimeS_{0.0};
+  LtScanControllerHandle *handle_{nullptr};
 };
 
 }  // namespace nav_kernel::local::scan::upstream

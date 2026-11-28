@@ -1,9 +1,12 @@
 # Inspection
 
-`src/nav/inspection` is the ROS-free C++ owner of inspection routes and route
-execution state. It does not publish velocity commands and it does not contain a
-second planner. The native navigation endpoint feeds each pending route point to
-the existing global planner, local planner, path follower, and safety chain.
+`src/nav/inspection` hosts the Python Host module (`service.py`) for inspection
+routes and route execution state, backed by the zero-dependency pure-Rust kernel
+and C ABI cdylib [`src/kernels/nav/inspection_core`](../../kernels/nav/inspection_core/)
+(`lingtu_inspection_core_rs` -> `liblingtu_inspection.so` / `lingtu_inspection.dll`). It does not publish velocity commands and it does
+not contain a second planner. The native navigation endpoint feeds each pending
+route point to the existing global planner, local planner, path follower, and
+safety chain.
 
 Routes are pinned to `map_id + content_epoch`, persisted below
 `<inspection-dir>/routes/<map-id>`, and published with an atomic rename. Runtime
@@ -21,7 +24,8 @@ native navigation endpoint -> inspection status -> Gateway/Web
 ```
 
 Python may wrap the C ABI for HTTP integration. Route validation, persistence,
-state transitions, retries, looping, and point advancement remain in C++.
+state transitions, retries, looping, and point advancement remain in the native
+Rust core.
 
 ## Ownership
 
@@ -141,15 +145,12 @@ and must not be reused for inspection tasks.
 
 ## Three-point capture regression
 
-`tests/nav/cpp/inspection/test_three_point_capture.cpp` exercises this real C++
-Executor over three observation points and three clean restarts. It checks that
+Rust unit tests in `src/kernels/nav/inspection_core/src/tests.rs` exercise the
+native Executor over multi-point captures and clean restarts. They check that
 arrival alone cannot capture, operation admission cannot advance a point, delayed
 results cannot advance another operation, and a middle-point capture failure
 leaves the third point unvisited. Navigation arrivals, stable samples and evidence
 results are controlled test inputs, not a physics trajectory or persisted images.
 
-The target is `lingtu_inspection_three_point_capture_test`; Release tests explicitly
-undefine NDEBUG so their assertions remain active. The 2026-10-21 focused native
-run passed all four inspection test targets. Current Python/evidence/sensor results
-and the unimplemented sensor types are recorded in the
-[sensor status README](../../../sim/runtime/sensors/README.md).
+Current Python/evidence/sensor results and the unimplemented sensor types are
+recorded in the [sensor status README](../../../sim/runtime/sensors/README.md).

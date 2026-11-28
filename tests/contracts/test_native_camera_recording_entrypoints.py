@@ -8,6 +8,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 RECORDING = ROOT / "src" / "native" / "recording"
+RECORDING_CLI_RS = ROOT / "src" / "kernels" / "recording" / "recording_cli"
+RECORDING_CORE_RS = ROOT / "src" / "kernels" / "recording" / "recording_core" / "src"
 
 
 def _read(path: Path) -> str:
@@ -15,46 +17,57 @@ def _read(path: Path) -> str:
 
 
 def test_camera_tools_are_separate_ros_free_native_entrypoints() -> None:
-    cmake = _read(RECORDING / "CMakeLists.txt")
-    assert "lingtu_camera_recorder" in cmake
-    assert "lingtu_camera_player" in cmake
+    cargo = _read(RECORDING_CLI_RS / "Cargo.toml")
+    assert 'name = "lingtu_camera_recorder"' in cargo
+    assert 'name = "lingtu_camera_player"' in cargo
+    assert not (RECORDING / "CMakeLists.txt").exists()
+    assert not (RECORDING / "src").exists()
 
     camera_sources = "\n".join(
         _read(path).lower()
-        for path in (RECORDING / "src").glob("camera_*.cpp")
+        for path in (
+            RECORDING_CLI_RS / "src" / "camera_linux.rs",
+            RECORDING_CLI_RS / "src" / "bin" / "lingtu_camera_recorder.rs",
+            RECORDING_CLI_RS / "src" / "bin" / "lingtu_camera_player.rs",
+        )
     )
     for forbidden in ("rclcpp", "rosbag", "sensor_msgs", "ros2 ", "ament"):
         assert forbidden not in camera_sources
 
 
-def test_camera_only_build_can_skip_cyclonedds_and_idlc() -> None:
+def test_recording_build_requires_no_cyclonedds_or_idlc() -> None:
     script = _read(ROOT / "scripts" / "build" / "build_native_recording.sh")
-    assert 'BUILD_DDS="${LINGTU_RECORDING_BUILD_DDS:-ON}"' in script
-    assert 'if [ "$BUILD_DDS" = ON ]; then' in script
-    assert '-DLINGTU_RECORDING_BUILD_DDS="$BUILD_DDS"' in script
+    assert "cargo build" in script
+    assert "-p lingtu_recording_cli" in script
+    assert "lingtu_camera_recorder" in script
+    assert "lingtu_camera_player" in script
+    assert "cmake -S" not in script
+    assert "LINGTU_RECORDING_BUILD_DDS" not in script
+    assert "LINGTU_RECORDING_PURE_RUST" not in script
+    assert "cyclonedds" not in script.lower()
+    assert "idlc" not in script.lower()
 
 
-def test_linux_camera_shm_propagates_posix_realtime_library() -> None:
-    cmake = _read(RECORDING / "CMakeLists.txt")
-    camera_library = cmake.split(
-        "add_library(lingtu_recording_camera_linux",
-        1,
-    )[1].split("add_executable(lingtu_camera_recorder", 1)[0]
+def test_linux_camera_shm_uses_unix_libc_posix_shm_primitives() -> None:
+    cargo = _read(RECORDING_CLI_RS / "Cargo.toml")
+    camera_linux = _read(RECORDING_CLI_RS / "src" / "camera_linux.rs")
 
-    assert "target_link_libraries(lingtu_recording_camera_linux PUBLIC" in camera_library
-    assert "\n    rt)" in camera_library
+    assert "[target.'cfg(unix)'.dependencies]" in cargo
+    assert 'libc = "' in cargo
+    assert "libc::shm_open" in camera_linux
+    assert "libc::mmap" in camera_linux
+    assert "libc::munmap" in camera_linux
 
 
 def test_camera_recorder_taps_shm_and_keeps_media_encoder_optional() -> None:
-    recorder = _read(RECORDING / "src" / "camera_recorder_main.cpp")
+    recorder = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_camera_recorder.rs")
     assert "/lingtu_camera_color" in recorder
     assert "ffmpeg" in recorder.lower()
-    assert ".tmp" in _read(RECORDING / "src" / "camera_recording.cpp")
+    assert ".tmp" in _read(RECORDING_CORE_RS / "camera_recording.rs")
 
-    cmake = _read(RECORDING / "CMakeLists.txt")
-    camera_block = cmake.split("lingtu_camera_recorder", 1)[1]
-    assert "find_package(FFmpeg" not in camera_block
-    assert "find_package(GStreamer" not in camera_block
+    cargo = _read(RECORDING_CLI_RS / "Cargo.toml").lower()
+    assert "ffmpeg" not in cargo
+    assert "gstreamer" not in cargo
 
 
 def test_field_camera_shm_ring_absorbs_segment_rotation_backlog() -> None:
@@ -65,7 +78,7 @@ def test_field_camera_shm_ring_absorbs_segment_rotation_backlog() -> None:
     assert settings["shm"]["slots"] == 16
     assert '--shm-slot-count "${LINGTU_CAMERA_SHM_SLOT_COUNT}"' in runner
     assert '--shm-slot-capacity-bytes "${LINGTU_CAMERA_SHM_SLOT_CAPACITY_BYTES}"' in runner
-    assert "EnvironmentFile=/run/lingtu/session.env" in service
+    assert "EnvironmentFile=-/run/lingtu/session.env" in service
 
 
 def test_camera_image_shm_inherits_the_latest_camera_info_calibration() -> None:
@@ -76,22 +89,24 @@ def test_camera_image_shm_inherits_the_latest_camera_info_calibration() -> None:
 
 
 def test_default_camera_encoder_is_generic_software_not_a_platform_sdk() -> None:
-    header = _read(RECORDING / "include" / "lingtu" / "recording" / "camera_linux.hpp")
-    recorder = _read(RECORDING / "src" / "camera_recorder_main.cpp")
-    cmake = _read(RECORDING / "CMakeLists.txt")
+    camera_linux = _read(RECORDING_CLI_RS / "src" / "camera_linux.rs")
+    recorder = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_camera_recorder.rs")
+    tests = _read(RECORDING_CLI_RS / "tests" / "camera_recording_e2e.rs")
+    cargo = _read(RECORDING_CLI_RS / "Cargo.toml")
 
-    assert 'std::string codec{"libx264"}' in header
+    assert 'DEFAULT_CODEC: &str = "libx264"' in camera_linux
     assert "generic software" in recorder.lower()
-    assert "encoder.verify();" in recorder
-    assert recorder.index("encoder.verify();") < recorder.index("PosixShmCameraFrameSource source")
+    assert "encoder.verify()" in recorder
+    assert recorder.index("encoder.verify()") < recorder.index("PosixShmCameraFrameSource::open")
     assert "dropped source frame(s); refusing a clean session result" in recorder
-    assert "native_camera_software_ffmpeg" in cmake
+    assert "software_ffmpeg_writes_a_decodable_mkv_if_available" in tests
     for platform_encoder in ("HB_VENC", "SP_ENCODER", "RDK X5"):
-        assert platform_encoder not in cmake
+        assert platform_encoder not in cargo
+        assert platform_encoder not in camera_linux
 
 
 def test_camera_player_is_offline_only_and_has_no_live_publish_escape_hatch() -> None:
-    player = _read(RECORDING / "src" / "camera_player_main.cpp").lower()
+    player = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_camera_player.rs").lower()
     for expected in ("--list", "--verify", "--extract-window"):
         assert expected in player
     for forbidden in (
@@ -99,18 +114,20 @@ def test_camera_player_is_offline_only_and_has_no_live_publish_escape_hatch() ->
         "shm_open",
         "--allow-live",
         "/lingtu_camera_color",
+        "bussession",
     ):
         assert forbidden not in player
 
 
 def test_camera_index_is_lightweight_json_in_mcap_not_raw_image_payloads() -> None:
-    implementation = _read(RECORDING / "src" / "camera_recording.cpp")
+    implementation = _read(RECORDING_CORE_RS / "camera_recording.rs")
     assert "lingtu.camera.v1" in implementation
     assert '"jsonschema"' in implementation
     assert '"json"' in implementation
-    schema = implementation.split("kCameraSchema =", 1)[1].split(')json";', 1)[0]
+    schema = implementation.split('CAMERA_SCHEMA: &str = r#"', 1)[1].split('"#;', 1)[0]
     assert '"payload"' not in schema
-    assert '"lingtu.payload_location", "external-segment"' in implementation
+    assert '"lingtu.payload_location"' in implementation
+    assert '"external-segment"' in implementation
 
 
 def test_camera_depth_is_not_misrepresented_as_lossy_video() -> None:

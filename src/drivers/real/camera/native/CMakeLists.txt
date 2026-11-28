@@ -6,16 +6,12 @@ if(NOT UNIX)
   message(FATAL_ERROR "lingtu_camera_dds is a Linux robot-side runtime")
 endif()
 
-find_package(CycloneDDS REQUIRED)
-
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(_LINGTU_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../..")
-set(_LINGTU_IDL "${_LINGTU_ROOT}/src/message/idl/messages.idl")
-include("${_LINGTU_ROOT}/cmake/LingTuDDS.cmake")
+include("${_LINGTU_ROOT}/cmake/LingTuZenoh.cmake")
 include("${_LINGTU_ROOT}/scripts/build/cmake/settings.cmake")
-lingtu_add_dds_c_messages(lingtu_camera_dds_messages "${_LINGTU_IDL}")
 
 add_executable(lingtu_camera_dds
   camera_dds.cpp)
@@ -27,9 +23,7 @@ target_include_directories(lingtu_camera_dds PRIVATE
 
 target_link_libraries(lingtu_camera_dds PRIVATE
   lingtu_settings
-  CycloneDDS::ddsc
-  lingtu_dds_contracts
-  lingtu_camera_dds_messages
+  lingtu_zenoh_contracts
   pthread)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(lingtu_camera_dds PRIVATE rt)
@@ -39,6 +33,9 @@ target_compile_options(lingtu_camera_dds PRIVATE
   -Wall
   -Wextra
   -Wpedantic)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64)$")
+  target_compile_options(lingtu_camera_dds PRIVATE -march=armv8-a+crc)
+endif()
 
 install(TARGETS lingtu_camera_dds
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

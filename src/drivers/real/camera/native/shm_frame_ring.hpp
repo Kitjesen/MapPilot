@@ -121,19 +121,6 @@ inline std::uint64_t unixTimeNs() {
       std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
 
-inline std::uint32_t crc32(const void* data, std::size_t size) {
-  auto crc = std::uint32_t{0xFFFFFFFFu};
-  const auto* bytes = static_cast<const std::uint8_t*>(data);
-  for (std::size_t i = 0; i < size; ++i) {
-    crc ^= bytes[i];
-    for (int bit = 0; bit < 8; ++bit) {
-      const std::uint32_t mask = 0u - (crc & 1u);
-      crc = (crc >> 1u) ^ (0xEDB88320u & mask);
-    }
-  }
-  return crc ^ 0xFFFFFFFFu;
-}
-
 class FrameWriter {
  public:
   explicit FrameWriter(WriterConfig config) : config_(std::move(config)) {
@@ -173,7 +160,7 @@ class FrameWriter {
     slot->stride = metadata.stride;
     slot->payload_size = static_cast<std::uint32_t>(payload_size);
     slot->payload_capacity = config_.slot_capacity;
-    slot->payload_crc32 = payload_size == 0 ? 0u : crc32(payload, payload_size);
+    slot->payload_crc32 = 0u;
     slot->flags = 0;
     slot->reserved0 = 0;
     slot->stream_kind = static_cast<std::uint16_t>(metadata.stream_kind);

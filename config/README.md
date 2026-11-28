@@ -29,7 +29,6 @@ config/
 │   ├── settings/             # Component tuning; also generates native defaults
 │   └── envs/                 # real/sim implementation bindings
 ├── architecture_layers.yaml  # Machine-enforced source/import ownership
-├── cyclonedds.xml            # Native DDS participant defaults
 ├── devices.yaml              # Hardware inventory and compatibility-device selection
 ├── go2rtc.yaml               # Browser camera-stream sidecar template
 └── semantics/
@@ -86,8 +85,7 @@ Do not commit private TLS material.
 - Keep public identifiers stable: Product names, `real`/`sim`, schema versions,
   DDS topics, vendor/model identifiers, and systemd units are contracts rather
   than cosmetic file names.
-- Preserve tool-defined conventional names such as `README.md` and
-  `cyclonedds.xml`.
+- Preserve tool-defined conventional names such as `README.md`.
 - A path rename must update every active consumer in the same change. Historical
   evidence may retain the command or path that produced it.
 

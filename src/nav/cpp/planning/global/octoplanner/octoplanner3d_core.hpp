@@ -14,6 +14,20 @@ using PlanRequest = lingtu::nav::plan::GlobalPlanRequest;
 using PlanResult = lingtu::nav::plan::GlobalPlanResult;
 using CancelCheck = lingtu::nav::plan::GlobalPlanCancelCheck;
 
+struct ObservedClearColumn {
+  double x{0.0};
+  double y{0.0};
+  double floor_z{0.0};
+  double clear_min_z{0.0};
+  double clear_max_z{0.0};
+};
+
+struct LiveClearResult {
+  bool applied{false};
+  std::uint64_t cleared_cells{0U};
+  double resolution_m{0.0};
+};
+
 struct PlanningMapProjection {
   bool available{false};
   std::string reason;
@@ -26,10 +40,9 @@ struct PlanningMapProjection {
   std::vector<std::uint8_t> cells;
 };
 
-bool pcdConversionEnabled();
-
-// Serial planning session that reuses the immutable in-memory OcTree while the
-// validated map identity remains unchanged. OctoMap types stay private here.
+// Thread-safe planning session backed by Rust lingtu_mls_core that reuses the
+// prepared multi-level surface graph while the map identity and effective
+// preparation profile remain unchanged.
 class PlannerSession {
 public:
   explicit PlannerSession(std::filesystem::path cache_directory = {});
@@ -59,6 +72,12 @@ public:
     const lingtu::nav::plan::MapIdentity & map_identity,
     const PlannerOptions & options, double reference_z,
     const CancelCheck & cancel_check = {});
+
+  // Non-blocking in-memory clearing of static obstacle voxels confirmed absent
+  // by live rays with ground support. Never touches disk map.pcd or .nav cache.
+  LiveClearResult clearObservedObstacles(
+    const lingtu::nav::plan::MapIdentity & map_identity,
+    const std::vector<ObservedClearColumn> & columns);
 
 private:
   struct Impl;
