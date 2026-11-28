@@ -67,7 +67,7 @@ owner thread 可通过 `SessionSensorRuntime.set_noise_enabled(sensor_id, bool)`
 状态证据明确标 `EXPERIMENTAL`；流 ACTIVE 只表示端点输出，不等于 `NO_FIX` 可以导航。
 模型不模拟卫星、遮挡、多径、RTK 或硬件标定。GNSS 的模拟时钟不能当成现实 UTC。
 对照 MATRiX 的发现、可复算原始证据和剩余接线见
-[`SENSORS_20261021.md`](../../../research/matrix/SENSORS_20261021.md)。
+已归档的 `research/matrix/SENSORS_20261021.md`。
 
 ## 正式 Product feeder 的 GNSS 可选接线
 

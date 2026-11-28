@@ -163,7 +163,7 @@ warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false  # gradual adoption
 ignore_missing_imports = true   # many deps lack stubs
-exclude = ["third_party/", "research/"]
+exclude = ["third_party/", "paper/"]
 
 [tool.pytest.ini_options]
 addopts = "-p no:anyio"
@@ -173,7 +173,7 @@ testpaths = [
 ]
 norecursedirs = [
     "third_party",
-    "research",
+    "paper",
     ".venv",
     "venv",
     ".omc",

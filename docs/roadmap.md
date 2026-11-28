@@ -630,8 +630,8 @@ do not establish physical target search or verification.
 
 | Remaining work | Owning reference |
 | --- | --- |
-| Visibility-aware viewpoints, frontier input, native/field acceptance; model qualification is tracked below | [Navigation review](../research/semantic/navigation_review.md) |
-| Detector/ReID assembly, time-aligned target coordinates, shared observations, offline speech | [Edge integration](../research/semantic/edge_follow_patrol_integration.md) |
+| Visibility-aware viewpoints, frontier input, native/field acceptance; model qualification is tracked below | [Navigation review](research/navigation_review.md) |
+| Detector/ReID assembly, time-aligned target coordinates, shared observations, offline speech | [Edge integration](research/edge_follow_patrol_integration.md) |
 
 Inspection route/actions and findings have one qualification list in the next
 section. These optional capabilities use the existing camera, lifecycle, and
@@ -645,7 +645,7 @@ Automatic docking, battery-triggered return and unattended 24-hour service
 remain unqualified. Native route/restart semantics are documented in the
 [inspection owner](../src/nav/inspection/README.md); findings and review are
 documented in the [observation package](../src/perception/inspection/README.md).
-The [inspection motion plan](../research/semantic/inspection_motion_plan.md)
+The [inspection motion plan](research/inspection_motion_plan.md)
 provides the route, recovery and observation-viewpoint scenarios.
 
 Remaining delivery work:

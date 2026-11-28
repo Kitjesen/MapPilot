@@ -228,14 +228,6 @@ sim/evaluation/data/legkilo_all/
 /sim/.imports/external_robots/
 /.codex_audit.txt
 
-# Optional unregistered semantic-map reference clone.
-/research/semantic/dimos/
-
-# Local outputs from the vehicle parking research package. Keep the package
-# source, configuration, and tests; regenerate these result bundles locally.
-/research/parking/sample_results/
-/research/parking/validation/
-
 # 鈹€鈹€ MuJoCo temp XML 鈹€鈹€
 sim/packages/robots/**/tmp*.xml
 

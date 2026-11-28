@@ -21,7 +21,7 @@ inspection, and toolchain helpers.
 - [`livox_stream_sim.py`](livox_stream_sim.py): provide synthetic Livox LTU1 data
   for driver process integration tests.
 - [`matrix_reference.py`](matrix_reference.py): offline staging of external
-  MATRiX releases for [reference research](../../research/matrix/README.md).
+  MATRiX releases for external reference research (archived out of main).
   It is not a simulation runtime dependency.
 
 ## Entry points
