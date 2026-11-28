@@ -32,17 +32,22 @@ const sceneSource = readFileSync(
   new URL('../src/components/SceneView.tsx', import.meta.url),
   'utf8',
 )
+const drawerSource = readFileSync(
+  new URL('../src/components/scene/SceneToolsDrawer.tsx', import.meta.url),
+  'utf8',
+)
+const formatSource = readFileSync(
+  new URL('../src/components/scene/sceneFormat.ts', import.meta.url),
+  'utf8',
+)
 
 test('map status separates viewable geometry, loadable data and an already-loaded navigation map', () => {
-  const ready = { name: 'demo', has_pcd: true, has_octomap: true, can_activate: true, is_active: false }
-  const preview = { ...ready, has_octomap: false, can_activate: false, map_evidence: 'preview' as const }
+  const ready = { name: 'demo', has_pcd: true, has_octomap: false, can_activate: true, is_active: false }
+  const blocked = { ...ready, can_activate: false, activation_blockers: ['保存尚未完成'] }
   assert.equal(mapUseStatus(undefined).label, '读取中')
-  assert.equal(mapUseStatus(preview).label, '仅可查看')
-  assert.match(mapUseStatus(preview).detail, /缺少规划地图/)
   assert.equal(mapUseStatus({ ...ready, has_pcd: false, can_activate: false }).label, '数据不完整')
   assert.equal(mapUseStatus(ready).label, '导航数据齐全')
   assert.match(mapUseStatus(ready).detail, /仍需完成定位与路线预览/)
-  const blocked = { ...ready, can_activate: false, activation_blockers: ['保存尚未完成'] }
   assert.deepEqual(mapUseStatus(blocked), { label: '仅可查看', detail: '保存尚未完成' })
   assert.match(mapUseStatus({ ...blocked, activation_blockers: [] }).detail, /尚未允许/)
   assert.equal(mapUseStatus(ready, true).label, '已加载到导航')
@@ -52,9 +57,11 @@ test('map status separates viewable geometry, loadable data and an already-loade
   assert.doesNotMatch(source, /点云预览·仅定位/)
 })
 
-test('map saving is offered only for the active mapping Product', () => {
+test('map saving is offered only for the active mapping or live-explore mode', () => {
   const mapping = { product: 'map', map_save_supported: true } as Parameters<typeof mapSaveBlockedReason>[0]
   assert.equal(mapSaveBlockedReason(mapping), '')
+  assert.equal(mapSaveBlockedReason({ ...mapping, product: 'explore', explore_route: 'live' } as never), '')
+  assert.equal(mapSaveBlockedReason({ ...mapping, product: 'explore', explore_route: 'map' } as never), '请先启动建图模式')
   assert.equal(mapSaveBlockedReason(null), '等待连接')
   assert.equal(mapSaveBlockedReason({ ...mapping, product: 'teleop_avoid' } as never), '请先启动建图模式')
   assert.equal(mapSaveBlockedReason({ ...mapping, product: 'nav' } as never), '请先启动建图模式')
@@ -65,15 +72,14 @@ test('scene map-list failures retain prior maps and never claim an empty library
   const loaderEnd = sceneSource.indexOf('}, [])', loaderStart)
   const loader = sceneSource.slice(loaderStart, loaderEnd)
   assert.match(loader, /setMapListStatus\('loading'\)/)
-  assert.match(loader, /setMaps\(data\)\s+setMapListStatus\('ready'\)/)
+  assert.match(loader, /setMaps\(await api\.fetchMaps\(\)\);\s*setMapListStatus\('ready'\)/)
   const failedRead = loader.slice(loader.indexOf('catch'), loader.indexOf('finally'))
   assert.match(failedRead, /setMapListStatus\('error'\)/)
   assert.doesNotMatch(failedRead, /setMaps|setRelocMap|setSavedMapCloud/)
-  assert.match(sceneSource, /mapListStatus === 'ready' && maps.length === 0/)
-  assert.match(sceneSource, /mapListStatus === 'ready' && !mapSaves.loading && !mapSaves.error && mapEntries.length === 0/)
-  assert.doesNotMatch(sceneSource, /\{maps.length === 0 &&/)
-  assert.equal((sceneSource.match(/地图列表读取失败，以下为上次读取的地图/g) ?? []).length, 2)
-  assert.match(sceneSource, /onClick=\{\(\) => void loadMaps\(\)\}[^>]*><RefreshCw size=\{13\} \/> 重试/)
+  assert.match(drawerSource, /mapListStatus === 'ready' && maps\.length === 0/)
+  assert.match(drawerSource, /mapListStatus === 'ready' && !mapSaves\.loading && !mapSaves\.error && mapEntries\.length === 0/)
+  assert.doesNotMatch(drawerSource, /\{maps\.length === 0 &&/)
+  assert.match(drawerSource, /onClick=\{\(\) => void onLoadMaps\(\)\}[^>]*><RefreshCw size=\{13\} \/> 重试/)
 })
 
 test('map library opens the active navigation map in Scene without another readiness transaction', () => {
@@ -94,26 +100,27 @@ test('saved-map previews cannot pick or submit navigation goals outside Scene', 
   assert.doesNotMatch(source, /onPick|pickedPoint|confirmPickedGoal|goalPickingMap|发送目标/)
   const apiCalls = [...source.matchAll(/api\.(\w+)\(/g)].map(match => match[1])
   assert.deepEqual([...new Set(apiCalls)].sort(), [
-    'buildMapOctomap', 'deleteMap', 'fetchAppCapabilities', 'fetchMaps', 'renameMap', 'saveEditedMap', 'saveMap', 'waitForMapSaveOperation',
+    'deleteMap', 'fetchAppCapabilities', 'fetchMaps', 'renameMap', 'saveMap', 'waitForMapSaveOperation',
   ])
 })
 
-test('map page uses the map-list can_activate gate and requires both artifacts', () => {
+test('map page uses the map-list can_activate gate and requires saved PCD', () => {
   const listedMap = {
     name: 'go2_ground_check_20260915_160301',
     has_pcd: true,
-    has_octomap: true,
+    has_octomap: false,
     can_activate: true,
     state: 'READY',
     is_active: false,
   }
   assert.equal(mapIsActivationReady(listedMap), true)
   assert.equal(mapIsActivationReady({ ...listedMap, has_pcd: false }), false)
-  assert.equal(mapIsActivationReady({ ...listedMap, has_octomap: false }), false)
   assert.equal(mapIsActivationReady({ ...listedMap, can_activate: false }), false)
   assert.match(source, /!observe && !editing && selectedMap && selectedInfo && mapIsActivationReady\(selectedInfo\) && !selectedNavigationMap/)
   assert.match(source, /disabled=\{!productSwitchAllowed\}/)
-  assert.match(source, /if \(name\) onUseMap\(name, pose\)/)
+  assert.match(source, /if \(target\.action === 'map'\) onResumeMap\?\.\(target\.name, pose\)/)
+  assert.match(source, /else if \(target\.action === 'explore'\) onExploreMap\?\.\(target\.name, pose\)/)
+  assert.match(source, /else onUseMap\(target\.name, pose\)/)
   assert.match(source, /随后在导航页选择目标并预览路线/)
 })
 
@@ -125,7 +132,7 @@ test('navigation session must match the map and have live localization', () => {
     active_map: 'demo',
     saved_active_map: 'demo',
     map_has_pcd: true,
-    map_has_octomap: true,
+    map_has_octomap: false,
     since: 1,
     icp_quality: 0.1,
     localizer_ready: true,
@@ -137,7 +144,7 @@ test('navigation session must match the map and have live localization', () => {
   assert.equal(navigationSessionReady({ ...base, active_map: 'other' }, 'demo'), false)
   assert.equal(navigationSessionReady({ ...base, active_map: null, saved_active_map: 'demo' }, 'demo'), false)
   assert.equal(navigationSessionReady({ ...base, localizer_ready: false }, 'demo'), false)
-  assert.equal(navigationSessionReady({ ...base, map_has_octomap: false }, 'demo'), false)
+  assert.equal(navigationSessionReady({ ...base, map_has_pcd: false }, 'demo'), false)
   assert.equal(navigationSessionReady({ ...base, product: null }, 'demo'), false)
   assert.equal(navigationSessionReady({ ...base, pose_fresh: undefined }, 'demo'), false)
   assert.equal(navigationSessionReady({ ...base, pose_fresh: null }, 'demo'), false)
@@ -162,7 +169,7 @@ test('goal queue readiness does not require the next pose sample', () => {
     active_map: 'demo',
     saved_active_map: 'demo',
     map_has_pcd: true,
-    map_has_octomap: true,
+    map_has_octomap: false,
     since: 1,
     icp_quality: 0.1,
     localizer_ready: false,
@@ -172,14 +179,14 @@ test('goal queue readiness does not require the next pose sample', () => {
 
   assert.equal(navigationGoalQueueReady(base, 'demo'), true)
   assert.equal(navigationGoalQueueReady({ ...base, active_map: 'other' }, 'demo'), false)
-  assert.equal(navigationGoalQueueReady({ ...base, map_has_octomap: false }, 'demo'), false)
+  assert.equal(navigationGoalQueueReady({ ...base, map_has_pcd: false }, 'demo'), false)
   assert.equal(navigationGoalQueueReady({ ...base, product: null }, 'demo'), false)
 })
 
 test('scene saved-map preview opens the independent viewer without switching Product', () => {
   const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
   const viewerSource = readFileSync(new URL('../src/components/PointCloudViewer.tsx', import.meta.url), 'utf8')
-  assert.match(sceneSource, /onPreview=\{onOpenSavedMap\}/)
+  assert.match(drawerSource, /onPreview=\{onOpenSavedMap\}/)
   assert.match(appSource, /initialSelectedMap=\{selectedSavedMap\}/)
   assert.match(viewerSource, /fetchMapPreview\(name, contentEpoch, controller.signal\)/)
   assert.match(viewerSource, /\[mapName, contentEpoch, productSessionId, refreshToken,/)
@@ -197,7 +204,7 @@ test('navigation target map helper prefers an explicit selection', () => {
 })
 
 test('map-backed Explore renders its active saved map while live Explore stays unbound', () => {
-  const helper = sceneSource.match(
+  const helper = formatSource.match(
     /function shouldShowSavedMapForProduct[\s\S]*?\n\}/,
   )?.[0] ?? ''
 

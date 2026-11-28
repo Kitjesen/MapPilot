@@ -181,6 +181,15 @@ function harness(options: { storage?: Map<string, string>; snapshot?: Conversati
     },
     mergeConversationMessages: merge,
     parseConversationMessageEvent: serviceExports.parseConversationMessageEvent,
+    parseConversationTurnEvent: serviceExports.parseConversationTurnEvent,
+    parseConversationApprovalEvent: serviceExports.parseConversationApprovalEvent,
+    cancelConversationTurn: async (id: string, turnId: string) => {
+      const snapshot = snapshots.get(id)!
+      const turn = snapshot.turns.find(item => item.turn_id === turnId) ?? { turn_id: turnId, state: 'cancelled' as const }
+      const cancelled = { ...turn, state: 'cancelled' as const }
+      setSnapshot({ ...snapshot, turns: snapshot.turns.map(item => item.turn_id === turnId ? cancelled : item) })
+      return cancelled
+    },
     searchConversations: async (query: string, archived: boolean) => {
       searches.push({ query, archived })
       return searchHandler(query, archived)
@@ -1255,11 +1264,11 @@ test('composer menus show the selected model and reasoning without changing the 
   const html = render(null)
   assert.match(html, /<summary[^>]*aria-label="模型"[^>]*aria-haspopup="menu"/)
   assert.match(html, /role="menuitemradio" aria-checked="true"[^>]*><span>Model A<\/span>/)
-  assert.match(html, /思考深度/)
-  assert.doesNotMatch(html, /aria-label="思考深度"/)
+  assert.match(html, /<summary[^>]*aria-label="思考深度"[^>]*aria-haspopup="menu"/)
   assert.match(html, /<span>深入<\/span>/)
   assert.doesNotMatch(html, /<select/)
   const pending = render({ message_id: 'original', text: '去门口' })
+  assert.match(pending, /aria-label="思考深度"[^>]*aria-disabled="true"/)
   assert.match(pending, /aria-label="模型"[^>]*aria-disabled="true"/)
   assert.match(pending, /aria-label="重试原消息"/)
 })

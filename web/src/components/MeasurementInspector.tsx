@@ -10,6 +10,19 @@ import {
 } from '../services/measurements.ts'
 import styles from './MeasurementInspector.module.css'
 
+function isDebugMode(): boolean {
+  if (typeof window === 'undefined') return false
+  const search = window.location?.search ?? ''
+  if (!search) return false
+  try {
+    return typeof URLSearchParams === 'function'
+      ? new URLSearchParams(search).get('debug') === '1'
+      : /(?:^\?|&)debug=1(?:&|$)/.test(search)
+  } catch {
+    return false
+  }
+}
+
 function ImagePreview({ display, locale }: { display: ThermalDisplay | SemanticDisplay; locale: Locale }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const [unit, setUnit] = useState<'K' | 'C'>('C')
@@ -50,23 +63,23 @@ function ImagePreview({ display, locale }: { display: ThermalDisplay | SemanticD
   const temperature = display.kind === 'thermal' ? thermalValue(display, r, c, unit) : null
   const semantic = display.kind === 'semantic' ? semanticValue(display, r, c) : null
   return <figure className={styles.visual}>
-    <figcaption>{display.kind === 'thermal' ? text(locale, 'Temperature distribution', '温度分布') : text(locale, 'Semantic ground truth', '语义真值')}
+    <figcaption>{display.kind === 'thermal' ? text(locale, 'Temperature', '温度分布') : text(locale, 'Semantic map', '语义标注')}
       <span>{display.kind === 'thermal' ? `${values.length ? low.toFixed(1) + ' – ' + high.toFixed(1) : '—'} ${unit === 'C' ? '°C' : 'K'}` : text(locale, 'Classes / instances', '类别 / 实例')}</span></figcaption>
     <canvas ref={canvas} width={display.width} height={display.height}
-      aria-label={text(locale, 'Sampled measurement image; inspect pixel numbers below', '采样测量图；下方可检查像素数值')} />
-    <details><summary>{text(locale, 'Inspect pixels', '查看像素读数')}</summary><div className={styles.fields}>
+      aria-label={text(locale, 'Measurement image', '测量图')} />
+    <details><summary>{text(locale, 'Inspect pixels', '像素读数')}</summary><div className={styles.fields}>
       {display.kind === 'thermal' && <label>{text(locale, 'Scale', '温标')}<select value={unit} onChange={e => setUnit(e.target.value as 'K' | 'C')}>
         <option value="C">°C</option><option value="K">K</option>
       </select></label>}
-      <label>{text(locale, 'Preview row', '预览行')}<input type="number" min={0} max={display.height - 1} value={r}
+      <label>{text(locale, 'Row', '行')}<input type="number" min={0} max={display.height - 1} value={r}
         onChange={e => setRow(Math.max(0, Math.floor(Number(e.target.value))))} /></label>
-      <label>{text(locale, 'Preview column', '预览列')}<input type="number" min={0} max={display.width - 1} value={c}
+      <label>{text(locale, 'Column', '列')}<input type="number" min={0} max={display.width - 1} value={c}
         onChange={e => setColumn(Math.max(0, Math.floor(Number(e.target.value))))} /></label>
     </div>
-    <p className={styles.note}>{text(locale, 'Source pixel (row, column)', '原始像素（行，列）')}: ({display.row_indices[r]}, {display.column_indices[c]}) · {display.kind === 'thermal'
+    <p className={styles.note}>({display.row_indices[r]}, {display.column_indices[c]}) · {display.kind === 'thermal'
       ? temperature === null ? text(locale, 'Invalid', '无效') : `${temperature.toFixed(3)} ${unit === 'C' ? '°C' : 'K'}`
-      : semantic ? `class_id: ${semantic.classId}, instance_id: ${semantic.instanceId}` : text(locale, 'Invalid', '无效')}
-      {display.kind === 'thermal' && ` · ${text(locale, 'Display range', '显示范围')}: ${values.length ? `${low.toFixed(2)} – ${high.toFixed(2)} ${unit === 'C' ? '°C' : 'K'}` : '—'}`}</p><p className={styles.note}>{display.width} × {display.height} / {display.source_width} × {display.source_height} · {text(locale, 'Nearest sampled display; checkerboard = invalid', '最近邻采样展示；棋盘格 = 无效')}</p></details>
+      : semantic ? `${semantic.classId} / ${semantic.instanceId}` : text(locale, 'Invalid', '无效')}
+      {display.kind === 'thermal' && ` · ${values.length ? `${low.toFixed(2)} – ${high.toFixed(2)} ${unit === 'C' ? '°C' : 'K'}` : '—'}`}</p></details>
   </figure>
 }
 
@@ -114,47 +127,47 @@ function SensorControls({ status, online, locale, onConfirmed }: {
       if (result.applied) {
         onConfirmed(result)
       }
-      setMessage(`${result.applied ? text(locale, 'Source ACK confirmed', '来源 ACK 已确认') : text(locale, 'Not applied', '未应用')}: ${result.reason} (${result.request_id})`)
-    } catch (error) {
-      if (!controller.signal.aborted) setMessage(`${text(locale, 'Unconfirmed; no automatic retry. Query settings before resending.', '结果未确认；不会自动重试。重新发送前请查询设置。')} ${error instanceof Error ? error.message : String(error)}`)
+      setMessage(result.applied ? text(locale, 'Settings updated', '设置已生效') : text(locale, 'Not applied', '未应用'))
+    } catch {
+      if (!controller.signal.aborted) setMessage(text(locale, 'Request failed', '请求未确认'))
     } finally {
       command.current = null
       if (!controller.signal.aborted) setBusy(false)
     }
   }
+  const debugMode = isDebugMode()
   const noise = measurementNoise(settings)
   const noiseEnabled = settings?.noise_enabled ?? noise?.enabled
   const gimbal = settings?.measurement_settings?.camera?.gimbal
+  const toggleOperations = debugMode ? (['enabled', 'noise_enabled', 'recording'] as const) : (['enabled', 'recording'] as const)
   return <section>
     {reason && <p className={styles.note}>{reason}</p>}
     <fieldset disabled={!!reason || busy}>
-      <legend>{text(locale, 'Sensor controls · source-confirmed settings only', '传感器控制 · 仅显示来源确认设置')}</legend>
+      <legend>{text(locale, 'Sensor controls', '传感器控制')}</legend>
       <div className={styles.controls}>
-        <button type="button" onClick={() => void send('query', {})}>{busy ? text(locale, 'Waiting for ACK…', '等待 ACK…') : text(locale, 'Query settings', '查询设置')}</button>
-        {(['enabled', 'noise_enabled', 'recording'] as const).map(operation => {
+        <button type="button" onClick={() => void send('query', {})}>{busy ? text(locale, 'Syncing…', '同步中…') : text(locale, 'Read settings', '读取设置')}</button>
+        {toggleOperations.map(operation => {
           const enabled = operation === 'noise_enabled' ? noiseEnabled : settings?.[operation]
           return typeof enabled === 'boolean' && <label key={operation}>
           <input type="checkbox" checked={enabled} onChange={e => void send(operation, { enabled: e.target.checked })} />
-          {operation === 'enabled' ? text(locale, 'Enabled', '启用') : operation === 'recording' ? text(locale, 'Recording', '录制') : text(locale, 'Noise enabled', '噪声开关')}
+          {operation === 'enabled' ? text(locale, 'Enabled', '启用') : operation === 'recording' ? text(locale, 'Recording', '录制') : text(locale, 'Noise', '噪声开关')}
         </label>})}
       </div>
       {typeof settings?.rate_hz === 'number' && <form className={styles.fields} key={`rate:${settings.rate_hz}`} onSubmit={e => {
         e.preventDefault(); const data = new FormData(e.currentTarget); void send('rate', { rate_hz: Number(data.get('rate')) })
-      }}><label>{text(locale, 'Rate (Hz)', '频率（Hz）')}<input name="rate" type="number" required min="0.000001" step="any" defaultValue={settings.rate_hz} /></label><button>{text(locale, 'Set rate', '设置频率')}</button></form>}
-      {noise && <form className={styles.fields} key={`noise:${JSON.stringify(noise)}`} onSubmit={e => {
+      }}><label>{text(locale, 'Rate Hz', '频率 Hz')}<input name="rate" type="number" required min="0.000001" step="any" defaultValue={settings.rate_hz} /></label><button>{text(locale, 'Apply', '应用')}</button></form>}
+      {debugMode && noise && <form className={styles.fields} key={`noise:${JSON.stringify(noise)}`} onSubmit={e => {
         e.preventDefault(); const data = new FormData(e.currentTarget)
         void send('noise', { enabled: noise.enabled, unit: noise.unit, stddev: Number(data.get('stddev')), seed: Number(data.get('seed')) })
-      }}><label>{text(locale, 'Noise σ', '噪声 σ')} ({noise.unit})<input name="stddev" type="number" required min="0" step="any" defaultValue={noise.stddev} /></label>
+      }}><label>{text(locale, 'Noise σ', '噪声 σ')} {noise.unit}<input name="stddev" type="number" required min="0" step="any" defaultValue={noise.stddev} /></label>
         <label>{text(locale, 'Seed', '种子')}<input name="seed" type="number" required min="0" max={Number.MAX_SAFE_INTEGER} step="1" defaultValue={Number.isSafeInteger(noise.seed) ? noise.seed : ''} /></label>
-        <button>{text(locale, 'Configure noise', '配置噪声')}</button></form>}
+        <button>{text(locale, 'Apply', '应用')}</button></form>}
       {gimbal && <form className={styles.fields} key={`gimbal:${JSON.stringify(gimbal)}`} onSubmit={e => {
         e.preventDefault(); const data = new FormData(e.currentTarget); void send('gimbal', { pan_deg: Number(data.get('pan')), tilt_deg: Number(data.get('tilt')) })
-      }}>{(['pan', 'tilt'] as const).map(axis => <label key={axis}>{axis} (°)<input name={axis} type="number" step="any" required defaultValue={gimbal[`${axis}_deg`]} /></label>)}<button>{text(locale, 'Set gimbal', '设置云台')}</button></form>}
+      }}>{(['pan', 'tilt'] as const).map(axis => <label key={axis}>{axis === 'pan' ? text(locale, 'Pan °', '水平 °') : text(locale, 'Tilt °', '俯仰 °')}<input name={axis} type="number" step="any" required defaultValue={gimbal[`${axis}_deg`]} /></label>)}<button>{text(locale, 'Set gimbal', '设置云台')}</button></form>}
     </fieldset>
-    <p className={styles.note}>{text(locale, 'Query only reads sensor settings; it does not start motion.', '查询仅用于读取传感器设置，不触发运动。')}</p>
-    {!settings && <p className={styles.note}>{text(locale, 'Query supported settings before editing.', '请先查询支持的设置，再进行编辑。')}</p>}
-    <p role="status" className={styles.note}>{message}</p>
-    {settings && <details><summary>{text(locale, 'Actual confirmed settings', '实际确认设置')}</summary><pre className={styles.confirmed}>{JSON.stringify(settings, null, 2)}</pre></details>}
+    {message && <p role="status" className={styles.note}>{message}</p>}
+    {debugMode && settings && <details><summary>{text(locale, 'Confirmed settings', '当前设置')}</summary><pre className={styles.confirmed}>{JSON.stringify(settings, null, 2)}</pre></details>}
   </section>
 }
 
@@ -199,17 +212,16 @@ function OpenInspector({ locale, modality }: { locale: Locale; modality?: string
       {sensors.map(item => <option key={item.sensor_id} value={item.sensor_id}>{item.sensor_id}</option>)}
     </select></label>{sensor && <span>{online ? sensor.status === 'live' ? text(locale, 'Receiving', '已收到观测') : sensor.status : text(locale, 'Offline', '离线')} · {sensor.receipt_age_s?.toFixed(1) ?? '—'} s</span>}</div>
     {error && <p role="status" className={styles.error}>{text(locale, 'Measurement unavailable', '测量不可用')}: {error}</p>}
-    {online && sensors.length === 0 && <p className={styles.note}>{modality ? text(locale, 'No observations of this type yet. Declared sources appear after their first sample.', '暂无该类观测；已声明来源收到首帧后可在此选择。') : text(locale, 'No declared measurement sensors', '未声明测量传感器')}</p>}
+    {online && sensors.length === 0 && <p className={styles.note}>{text(locale, 'No sensors available', '暂无可用传感器')}</p>}
     {preview ? <>
       {preview.display.kind === 'acoustic' ? <Waveform display={preview.display} locale={locale} /> : <ImagePreview display={preview.display} locale={locale} />}
-      <a href={preview.measurement.raw_url}>{text(locale, 'Download raw NPZ', '下载原始数据 · NPZ')}</a>
-    </> : sensor && <p className={styles.note}>{text(locale, 'No fresh display. Stale, disabled or unavailable measurements are cleared.', '暂无新鲜显示；过期、禁用或不可用时清空预览。')}</p>}
+      <a href={preview.measurement.raw_url}>{text(locale, 'Download data', '下载原始数据')}</a>
+    </> : sensor && <p className={styles.note}>{text(locale, 'No live data', '暂无实时数据')}</p>}
     {sensor && <details><summary>{text(locale, 'Device settings', '设备设置')}</summary><SensorControls key={bindingKey(sensor)} status={sensor} online={online} locale={locale} onConfirmed={ack => {
       controlRevision.current++
       updateControls({ type: 'ack', ack })
       if (ack.settings.enabled === false) setPreview(null)
     }} /></details>}
-    <details><summary>{text(locale, 'Measurement details', '测量说明')}</summary><p className={styles.note}>{text(locale, 'Display preview only; full arrays remain in raw NPZ. Receipt freshness does not prove clock alignment or inspection validity.', '显示为预览，完整数组保留在原始 NPZ 中。接收新鲜度不证明时钟对齐或巡检有效性。')}</p></details>
   </div>
 }
 
@@ -217,7 +229,7 @@ export default function MeasurementInspector({ locale, embedded = false, modalit
   const [open, setOpen] = useState(false)
   if (embedded) return <OpenInspector locale={locale} modality={modality} />
   return <details className={styles.panel} onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>{text(locale, 'Measurement inspector · thermal / acoustic / semantic', '测量检查器 · 热成像 / 声学 / 语义真值')}</summary>
+    <summary>{text(locale, 'Sensors', '测量监测')}</summary>
     {open && <OpenInspector locale={locale} />}
   </details>
 }

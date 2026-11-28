@@ -16,6 +16,14 @@ const sceneViewSource = readFileSync(
   new URL('../src/components/SceneView.tsx', import.meta.url),
   'utf8',
 )
+const inspectorSource = readFileSync(
+  new URL('../src/components/scene/SceneInspector.tsx', import.meta.url),
+  'utf8',
+)
+const settingsMenuSource = readFileSync(
+  new URL('../src/components/SettingsMenu.tsx', import.meta.url),
+  'utf8',
+)
 const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
 const topbarSource = readFileSync(new URL('../src/components/Topbar.tsx', import.meta.url), 'utf8')
 const recordingPanelSource = readFileSync(
@@ -27,38 +35,25 @@ const recordingApiSource = readFileSync(
   'utf8',
 )
 
-test('recording is discoverable in scene tools and unavailable in observation mode', () => {
-  assert.match(sceneViewSource, /<CircleDot size=\{12\} \/>/)
-  assert.match(sceneViewSource, /setRecordingView\(view => view === 'record' \? null : 'record'\)/)
-  assert.match(sceneViewSource, /setRecordingView\(view => view === 'history' \? null : 'history'\)/)
-  assert.match(sceneViewSource, /view=\{recordingView \?\? 'record'\} onViewChange=\{setRecordingView\}/)
-  assert.match(sceneViewSource, /<div id="scene-recording">/)
-  assert.doesNotMatch(sceneViewSource, /<FloatingWidget/)
-  assert.match(sceneViewSource, /<RecordingPanel[\s\S]*embedded/)
-  assert.match(sceneViewSource, /!observe && <div[\s\S]*id="scene-panel-tools"[\s\S]*recordingPanelOpen/)
-  assert.doesNotMatch(sceneViewSource, /sceneDebugTools && !observe && recordingPanelOpen/)
-  assert.doesNotMatch(sceneViewSource, /运行概览|taskOverview|robotOverview/)
+test('recording lives inside System settings with on-demand status polling, not in SceneInspector', () => {
+  assert.match(settingsMenuSource, /<RecordingPanel[\s\S]*embedded[\s\S]*showDiagnostics=\{debug\}/)
+  assert.match(settingsMenuSource, /recordingOpen && <SystemRecordingSection/)
+  assert.doesNotMatch(inspectorSource, /<RecordingPanel/)
   assert.doesNotMatch(appSource, /RecordingPanel/)
   assert.doesNotMatch(topbarSource, /key: 'recording'/)
 })
 
-test('Scene owns one lightweight recording poll in the operating workspace', () => {
-  const statusFetches = [sceneViewSource, recordingPanelSource]
+test('status polling is single-owner inside SystemRecordingSection and bounded by RECORDING_STATUS_POLL_MS', () => {
+  const statusFetches = [sceneViewSource, inspectorSource, recordingPanelSource, settingsMenuSource]
     .flatMap(source => source.match(/api\.fetchRecordingStatus\(\)/g) ?? [])
 
   assert.equal(statusFetches.length, 1)
   assert.ok(RECORDING_STATUS_POLL_MS >= 2000)
-  assert.match(sceneViewSource, /RECORDING_STATUS_POLL_MS/)
-  assert.match(sceneViewSource, /if \(observe\) return\s+void refreshRecordingStatus\(\)/)
-  assert.match(sceneViewSource, /window\.setInterval\([\s\S]*?refreshRecordingStatus\(\)/)
-  assert.match(sceneViewSource, /status=\{recordingStatus\}/)
+  assert.match(settingsMenuSource, /RECORDING_STATUS_POLL_MS/)
   assert.doesNotMatch(recordingPanelSource, /fetchRecordingStatus/)
 })
 
 test('a stale last-good status cannot leave recording start enabled', () => {
-  assert.ok(sceneViewSource.includes('const recordingToolbarState = recordingStatusError'))
-  assert.ok(sceneViewSource.includes('recordingStatus === null'))
-  assert.ok(sceneViewSource.includes("? '状态未知'"))
   assert.ok(recordingPanelSource.includes('const recorderReady = statusError === null'))
   assert.ok(recordingPanelSource.includes('const visibleState = statusError'))
   assert.ok(recordingPanelSource.includes('disabled={busy !== null || !active}'))
@@ -76,8 +71,6 @@ test('an unhealthy active native state is recovery-required, not idle', () => {
   }
 
   assert.equal(recordingNeedsRecovery({ state: 'idle', recording: false, healthy: false }), false)
-  assert.match(sceneViewSource, /recordingNeedsRecovery\(recordingStatus\)/)
-  assert.match(sceneViewSource, /\? '需恢复'/)
   assert.match(recordingPanelSource, /const active = recordingStatusIsActive\(status\)/)
   assert.match(recordingPanelSource, /disabled=\{busy !== null \|\| !active\}/)
   assert.match(recordingPanelSource, /Recovery required/)
@@ -126,10 +119,14 @@ test('session detail races cannot redirect deletion to a different selection', (
   assert.match(recordingPanelSource, /value === undefined \|\| !Number\.isFinite\(value\)/)
 })
 
-test('scene recorder sends only bounded product-level configuration', () => {
+test('recording panel sends bounded configuration and hides Gateway/DDS/ltplay jargon from operators', () => {
   assert.match(recordingPanelSource, /minimumFreeGiB/)
   assert.match(recordingPanelSource, /camera/)
-  assert.match(recordingPanelSource, /Native recorder is not ready/)
+  assert.match(recordingPanelSource, /Recorder is not ready/)
+  assert.doesNotMatch(recordingPanelSource, /Gateway is unavailable|启动 Gateway|原生录制器|DDS 样本/)
+  assert.match(recordingPanelSource, /native_recorder_unavailable/)
+  assert.match(recordingPanelSource, /未接入录制服务/)
+  assert.match(recordingPanelSource, /debugMode && \(\s*<div className=\{styles\.playCommand\}>/)
   assert.doesNotMatch(recordingPanelSource, /dds-topic|dds-domain|camera-color-shm/)
   assert.doesNotMatch(recordingPanelSource, /captureProfile|value="evidence"/)
   assert.match(recordingPanelSource, /capture_profile: 'sensors'/)

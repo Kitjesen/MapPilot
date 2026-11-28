@@ -20,8 +20,8 @@ test('operator dock opens explicitly from a draggable capsule and retains an ind
   assert.match(source, /handle\.setPointerCapture\?\.\(event\.pointerId\)/)
   assert.doesNotMatch(source, /event\.currentTarget\.setPointerCapture/)
   assert.match(source, /id="scene-actions-slot"/)
-  assert.match(css, /\.collapsed \{[^}]*border-radius: var\(--r-full\)/)
-  assert.match(css, /background: var\(--bg-layer-1\)/)
+  assert.match(css, /\.collapsed \{[^}]*border-radius: var\(--hud-radius\)/)
+  assert.match(css, /background: var\(--hud-surface\)/)
 })
 
 test('operator dock keeps the mark and collapses without switching the business workspace', () => {
@@ -50,8 +50,10 @@ test('dock hover waits, cancels a pass, closes on exit and releases timers', t =
   }
   const exports: { cleanup?: () => void } = {}
   runInNewContext(ts.transpileModule(`exports.cleanup = (${effect})();`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText,
-    { exports, dockRef: { current: dock }, dragRef: { current: null }, document: { activeElement: null }, setTimeout, clearTimeout,
-      setCollapsed: (value: boolean) => { collapsed = value } })
+    {
+      exports, dockRef: { current: dock }, dragRef: { current: null }, document: { activeElement: null }, setTimeout, clearTimeout,
+      setCollapsed: (value: boolean) => { collapsed = value }
+    })
   handlers.get('pointerenter')!({ pointerType: 'mouse' })
   t.mock.timers.tick(100)
   assert.equal(collapsed, true)

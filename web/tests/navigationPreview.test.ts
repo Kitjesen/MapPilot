@@ -67,6 +67,8 @@ test('a preview cannot authorize a path from a robot pose that has since moved',
   const preview = { feasible: true, frame_id: 'map', start: { x: 1, y: 2, z: .2 } } as PlanPreviewResponse
   assert.equal(navigationPreviewIsCurrent(preview, { x: 1.1, y: 2, z: .2 }), true)
   assert.equal(navigationPreviewIsCurrent(preview, { x: 2, y: 2, z: .2 }), false)
+  assert.equal(navigationPreviewIsCurrent(preview, { x: 2, y: 2, z: .2 }, 2.0), true)
+  assert.equal(navigationPreviewIsCurrent(preview, { x: 3.5, y: 2, z: .2 }, 2.0), false)
   assert.equal(navigationPreviewIsCurrent(preview, { x: 1, y: 2, z: 1.2 }), false)
   assert.equal(navigationPreviewIsCurrent(preview, null), false)
   assert.equal(navigationPreviewIsCurrent(preview, { x: 1, y: 2, z: null }), false)

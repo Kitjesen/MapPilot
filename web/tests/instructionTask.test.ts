@@ -514,27 +514,24 @@ test('the active task card retains an enabled dialogue composer when motion is b
   assert.deepEqual(requests, ['现在做什么'])
 })
 
-test('chat shows the current idle feedback once and drops it when dismissed or a run is installed', async () => {
+test('instruction bar shows the current idle feedback once and drops it when dismissed or a run is installed', async () => {
   const h = harness({ sendInstruction: async () => ({ ok: true, accepted: true, operation: 'query', state: 'idle', run_id: '' }) })
   await h.render().submit('现在在做什么')
   const require = createRequire(import.meta.url)
   const react = require('react')
   const { renderToStaticMarkup } = require('react-dom/server')
   const exports: Record<string, unknown> = {}
-  const code = ts.transpileModule(readFileSync(new URL('../src/components/ChatPanel.tsx', import.meta.url), 'utf8'), {
+  const code = ts.transpileModule(readFileSync(new URL('../src/components/InstructionTaskBar.tsx', import.meta.url), 'utf8'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
   }).outputText
   runInNewContext(code, { exports, require: (name: string) => {
     if (name.endsWith('/instructionTask')) return instructionTask
-    if (name.endsWith('/agentTask')) return agentTask
-    if (name.endsWith('/navigationStatus')) return { liveNavigationStatus: () => null }
-    if (name.endsWith('/slashCommands')) return { isSlashCommand: () => false, matchSlashCommands: () => [] }
-    if (name.endsWith('/ThinkingBubble')) return { ThinkingBubble: () => null }
+    if (name.endsWith('/navigationStatus')) return navigationStatus
     if (name.endsWith('.css')) return { default: {} }
     return require(name)
-  }, Date })
-  const render = (controller: InstructionTaskController) => renderToStaticMarkup(react.createElement(exports.ChatPanel, {
-    controller, sseState: { connected: false }, motionStartAllowed: false, motionStartBlockedReason: 'Telemetry stale',
+  } })
+  const render = (controller: InstructionTaskController) => renderToStaticMarkup(react.createElement(exports.InstructionTaskBar, {
+    controller, locale: 'zh', hasNativeTask: false, motionStartAllowed: false, motionStartBlockedReason: 'Telemetry stale',
   })) as string
   const controller = h.render()
   for (let i = 0; i < 2; i++) assert.equal(render(controller).split('当前没有正在执行的任务。').length - 1, 1)

@@ -120,6 +120,7 @@ export function ToolActivity({ message, active = true, awaiting = [], now, onSel
   const [expanded, setExpanded] = useState(false)
   const [enlarged, setEnlarged] = useState(false)
   const [copyState, setCopyState] = useState('')
+  const [liveTick, setLiveTick] = useState<{ key: string; ms: number }>({ key: '', ms: 0 })
   const toggle = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     if (copyState !== 'done') return
@@ -136,9 +137,22 @@ export function ToolActivity({ message, active = true, awaiting = [], now, onSel
   const failed = activity === 'failed' || Boolean(result.error) || result.success === false || result.ok === false || result.accepted === false || (exitCode != null && exitCode !== 0)
   const reason = result.error ?? result.reason
   const waiting = active && (activity === 'awaiting' || (started && awaiting.includes(name)))
-  const elapsed = message.metadata?.duration_ms ?? (started && active && now != null && message.metadata?.started_at != null ? Math.max(0, (now - message.metadata.started_at) * 1000) : undefined)
   const state = activity === 'cancelled' ? 'cancelled' : failed ? 'failed' : waiting ? 'awaiting'
     : started ? (active ? 'running' : 'started') : 'completed'
+  const tickKey = `${state}:${now ?? ''}`
+  useEffect(() => {
+    if (state !== 'running') return
+    const mountedAt = Date.now()
+    const timer = setInterval(() => setLiveTick({ key: tickKey, ms: Math.max(0, Date.now() - mountedAt) }), 250)
+    return () => clearInterval(timer)
+  }, [state, tickKey])
+  const liveTickMs = state === 'running' && liveTick.key === tickKey ? liveTick.ms : 0
+  const baseElapsed = message.metadata?.duration_ms ?? (started && active && now != null && message.metadata?.started_at != null ? Math.max(0, (now - message.metadata.started_at) * 1000) : undefined)
+  const elapsed = baseElapsed != null ? baseElapsed + (state === 'running' ? liveTickMs : 0) : (state === 'running' && liveTickMs > 0 ? liveTickMs : undefined)
+  const rawArgs = message.metadata?.arguments
+  const argsHint = rawArgs && typeof rawArgs === 'object'
+    ? Object.entries(rawArgs).slice(0, 3).map(([k, v]) => `${k}: ${typeof v === 'number' ? Number(v.toFixed(2)) : String(v)}`).join(' · ')
+    : ''
   const status = { cancelled: '已中断', failed: '未完成', awaiting: '待确认', running: '调用中', started: '已发起', completed: '已返回' }[state]
   const recipe = Boolean(result.preview_request)
   const codexMethod = (message.metadata as (ConversationMessage['metadata'] & { method?: string }) | undefined)?.method
@@ -197,7 +211,7 @@ export function ToolActivity({ message, active = true, awaiting = [], now, onSel
       <span className={styles.stepMark} aria-hidden="true">
         <IconGlyph name={failed ? 'warning' : state === 'completed' ? 'success' : 'pending'} size={16} className={state === 'running' ? styles.toolSpinner : undefined} />
       </span>
-      <strong>{displayName}</strong><Roll align="start">{status}</Roll>{exitCode != null && <small className={styles.toolDuration}>退出 {exitCode}</small>}{elapsed != null && <small className={styles.toolDuration} title="单次工具调用时间，不含模型生成；包含等待确认">{elapsed < 1000 ? `${Math.round(elapsed)} ms` : `${(elapsed / 1000).toFixed(1)} 秒`}</small>}<ChevronDown size={12} className={styles.toolChevron} />
+      <strong>{displayName}</strong>{argsHint && <code className={styles.toolArgsHint} title={argsHint}>{argsHint}</code>}<Roll align="start">{status}</Roll>{exitCode != null && <small className={styles.toolDuration}>退出 {exitCode}</small>}{elapsed != null && <small className={styles.toolDuration} title="单次工具调用时间，不含模型生成；包含等待确认">{elapsed < 1000 ? `${Math.round(elapsed)} ms` : `${(elapsed / 1000).toFixed(1)} 秒`}</small>}<ChevronDown size={12} className={styles.toolChevron} />
     </button>
     {name === 'specialist_review' && <div className={styles.specialistResult}>
       {typeof result.task === 'string' && <details><summary>检查任务</summary><p>{result.task}</p></details>}

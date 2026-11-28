@@ -46,7 +46,7 @@ export function ImuPanel({ onAnalyze }: { onAnalyze?: (id: string, start: number
           || (pending?.action === 'stop' && next.recording?.id === pending.id && next.recording?.state === 'completed'))) {
           pendingRecord.current = null
           setError('')
-          setNotice(pending.action === 'start' ? '已确认记录正在 Host 进行。' : `已确认保存 ${next.recording!.sample_count} 条测量。`)
+          setNotice(pending.action === 'start' ? '记录已开始' : `已保存 ${next.recording!.sample_count} 条`)
         }
         setRows(previous => api.mergeImu(previous, next.samples, reset))
         timer = setTimeout(() => void poll(), 200)
@@ -77,7 +77,7 @@ export function ImuPanel({ onAnalyze }: { onAnalyze?: (id: string, start: number
       pendingRecord.current = null
       setLive(value => value ? { ...value, recording: result } : value)
       setHistory(previous => previous?.record.id === result.id ? { ...previous, record: result } : previous)
-      setNotice(result.state === 'completed' ? `已保存 ${result.sample_count.toLocaleString()} 条测量` : '记录已在 Host 开始；关闭此卡片会继续记录。')
+      setNotice(result.state === 'completed' ? `已保存 ${result.sample_count.toLocaleString()} 条` : '记录已开始')
       if (records) setRecords((await api.listImuRecords()).records)
     } catch (cause) { if (pendingRecord.current) pendingRecord.current.uncertain = true; setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
@@ -102,21 +102,19 @@ export function ImuPanel({ onAnalyze }: { onAnalyze?: (id: string, start: number
   const state = history ? '回看记录' : paused ? '画面已暂停' : streamError ? '连接异常' : live?.state === 'live' ? '实时' : live?.state === 'disconnected' ? '已断开' : '连接中'
   return <div className={styles.embedded}>
     <div className={styles.body}>
-      <div className={styles.source}><Radio size={12} /><span>{history?.record.source?.provider ?? live?.provider ?? '等待适配器'}{live?.robot ? ` · ${live.robot}` : ''}</span><span className={styles.liveState} data-live={state === '实时'}>{state}</span></div>
+      <div className={styles.source}><Radio size={12} /><span>{history?.record.source?.provider ?? live?.provider ?? '等待设备'}{live?.robot ? ` · ${live.robot}` : ''}</span><span className={styles.liveState} data-live={state === '实时'}>{state}</span></div>
       <TraceChart rows={chartRows} channels={imuChannels} selected={selected} onSelect={setSelected} seconds={windowS} onSeconds={setWindow}
         end={history ? cursor : liveEnd} defaultLayout="stack" live={!history} onSeek={value => {
           if (history) { setCursor(value ?? history.samples.at(-1)?.t ?? 0); setPlaying(false) } else setLiveEnd(value)
         }} actions={<button type="button" onClick={() => history ? (() => { if (!playing && cursor >= (history.samples.at(-1)?.t ?? 0)) setCursor(0); setPlaying(!playing) })() : setPaused(paused ? null : [...rows])} aria-label={history ? playing ? '暂停回放' : '播放记录' : paused ? '继续实时显示' : '暂停画面'}>{(history ? playing : !paused) ? <Pause size={14} /> : <Play size={14} />}</button>} />
       {history && <div className={styles.playback}><input aria-label="记录回放位置" type="range" min={0} max={Math.max(.001, history.samples.at(-1)?.t ?? 0)} step="0.1" value={cursor} onChange={event => { setCursor(Number(event.target.value)); setPlaying(false) }} /><button type="button" onClick={() => { setHistory(null); setPlaying(false); setPaused(null); setLiveEnd(null) }}>返回实时</button></div>}
-      <div className={styles.record}>{(!history || recording) && <button type="button" className={recording ? styles.stop : styles.start} disabled={busy || (!live && !recording)} onClick={() => void record()}>{recording ? <Square size={12} /> : <Circle size={12} />}{recording ? '停止并保存' : 'Record · 开始记录'}</button>}<button type="button" onClick={() => records ? setRecords(null) : void library()}><History size={14} />记录</button></div>
-      {recording && <p className={styles.recording}><i /><span>记录中 · {time(live!.recording!.duration_s ?? 0)} · {live!.recording!.sample_count.toLocaleString()} 条</span><small>画面暂停不影响记录</small></p>}
+      <div className={styles.record}>{(!history || recording) && <button type="button" className={recording ? styles.stop : styles.start} disabled={busy || (!live && !recording)} onClick={() => void record()}>{recording ? <Square size={12} /> : <Circle size={12} />}{recording ? '停止保存' : '开始记录'}</button>}<button type="button" onClick={() => records ? setRecords(null) : void library()}><History size={14} />记录</button></div>
+      {recording && <p className={styles.recording}><i /><span>记录中 · {time(live!.recording!.duration_s ?? 0)} · {live!.recording!.sample_count.toLocaleString()} 条</span></p>}
       {notice && <p role="status" className={styles.note}>{notice}</p>}
       {currentRecord && currentRecord.state !== 'recording' && <div className={styles.downloads}><span>{states[currentRecord.state] ?? currentRecord.state} · {currentRecord.sample_count ?? '—'} 条</span><a href={api.imuDownload(currentRecord.id, 'csv')} download><Download size={13} />CSV</a><a href={api.imuDownload(currentRecord.id, 'jsonl')} download>JSONL</a></div>}
-      {history && <p className={styles.note}>回看曲线保留各轴极值；CSV／JSONL 导出完整观测。区间统计使用所有测量。</p>}
-      {history && onAnalyze && <button type="button" className={styles.analyze} onClick={() => { onAnalyze(history.record.id, start, end); setNotice('已将这段分析请求加入聊天草稿。') }}>让 Agent 分析这段 · {time(start)}–{time(end)}</button>}
-      {records && <section className={styles.library} aria-label="IMU 记录列表"><h3>最近记录</h3>{!records.length && <p>还没有保存的 IMU 记录</p>}{records.map(item => <button type="button" key={item.id} disabled={busy} onClick={() => void review(item.id)}><span>{new Date(item.started_at_s * 1000).toLocaleString()}<small>{states[item.state] ?? item.state} · {item.sample_count ?? '—'} 条</small></span><Play size={13} /></button>)}</section>}
+      {history && onAnalyze && <button type="button" className={styles.analyze} onClick={() => { onAnalyze(history.record.id, start, end); setNotice('已填入对话草稿') }}>分析区间 · {time(start)}–{time(end)}</button>}
+      {records && <section className={styles.library} aria-label="惯导记录列表"><h3>最近记录</h3>{!records.length && <p>暂无记录</p>}{records.map(item => <button type="button" key={item.id} disabled={busy} onClick={() => void review(item.id)}><span>{new Date(item.started_at_s * 1000).toLocaleString()}<small>{states[item.state] ?? item.state} · {item.sample_count ?? '—'} 条</small></span><Play size={13} /></button>)}</section>}
       {(error || streamError || currentRecord?.error) && <p className={styles.error} role="alert">{error || streamError || currentRecord?.error}</p>}
-      <details className={styles.info}><summary>来源与记录说明</summary><p className={styles.note}>实时显示最多五分钟／3 万条；Record 保存完整收到的观测。原始数据保留来源时钟与时间，曲线使用接收后的相对时间。关闭卡片后，Host 记录仍继续。</p></details>
     </div>
   </div>
 }

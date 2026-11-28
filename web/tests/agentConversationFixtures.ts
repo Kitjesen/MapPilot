@@ -6,6 +6,7 @@ import * as botShapes from '../src/services/botShapes.ts'
 import * as botPresentation from '../src/components/agentConversation/botPresentation.ts'
 import * as modelMentions from '../src/components/agentConversation/modelMentions.ts'
 import * as markdownBlocks from '../src/components/agentConversation/markdownStreamBlocks.ts'
+import * as sensorLabels from '../src/components/agentConversation/sensorLabels.ts'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -125,6 +126,9 @@ export function conversationDependency(name: string) {
   if (name.endsWith('/agentConversation/botPresentation.ts')) return botPresentation
   if (name.endsWith('/agentConversation/BotStudio')) return { BotStudio: () => null }
   if (name.endsWith('/agentConversation/ModelConnections')) return { ModelConnections: () => null }
+  if (name.endsWith('/agentConversation/WorkspaceDrawer')) return { WorkspaceDrawer: () => null }
+  if (name.endsWith('/services/agentWorkspace.ts')) return { listAgentWorkspaces: async () => ({ available: false, workspaces: [] }) }
+  if (name.endsWith('/services/observationMode.ts')) return { dashboardFetch: globalThis.fetch }
   if (name.endsWith('/agentConversation/Bot.tsx')) {
     const exports: Record<string, unknown> = {}
     runInNewContext(botSource, { exports, require: (dependency: string) => {
@@ -166,7 +170,7 @@ export function conversationDependency(name: string) {
       }
       if (dependency.endsWith('/SensorResult')) {
         const result: Record<string, unknown> = {}
-        runInNewContext(sensorSource, { exports: result, require: (dep: string) => dep.endsWith('/LiveCameraCard') ? conversationDependency(dep) : dep.endsWith('/services/sensors.ts') ? sensors : dep.endsWith('/hooks/useSensorMonitor.ts') ? { useSensorMonitor: () => null } : dep.endsWith('/hooks/useImuMonitor.ts') ? { useImuMonitor: () => null } : dep.endsWith('.css')
+        runInNewContext(sensorSource, { exports: result, require: (dep: string) => dep.endsWith('/LiveCameraCard') ? conversationDependency(dep) : dep.endsWith('/sensorLabels.ts') ? sensorLabels : dep.endsWith('/services/sensors.ts') ? sensors : dep.endsWith('/hooks/useSensorMonitor.ts') ? { useSensorMonitor: () => null } : dep.endsWith('/hooks/useImuMonitor.ts') ? { useImuMonitor: () => null } : dep.endsWith('.css')
           ? { default: new Proxy({}, { get: (_target, key) => key }) } : require(dep) })
         return result
       }

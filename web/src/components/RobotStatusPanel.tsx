@@ -229,7 +229,7 @@ export function RobotStatusPanel({
           : text(locale, 'Relocalize', '重新定位')}
       </button>
 
-      {(session?.product === 'inspection' || session?.product === 'tracking') && (
+      {(Boolean(visualServo) || session?.product === 'inspection' || session?.product === 'tracking') && (
         <div className={styles.visualServo}>
           <div className={styles.visualHeader}>
             <strong>{text(locale, 'Visual task', '视觉任务')}</strong>

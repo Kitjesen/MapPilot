@@ -192,6 +192,11 @@ test('an unavailable Agent has one stable notice without empty history panels', 
   assert.doesNotMatch(markup, /signal timed out|读取中|class="history"/)
   assert.match(markup, /title="Agent 未启用"/)
   assert.match(markup, /aria-label="刷新模型连接"/)
+  // Model dropdown remains clickable when disconnected so users can open 管理模型连接.
+  const modelSummary = markup.match(/<summary[^>]*aria-label="模型"[^>]*>/)?.[0] ?? ''
+  assert.ok(modelSummary)
+  assert.doesNotMatch(modelSummary, /aria-disabled="true"/)
+  assert.match(markup, /管理模型连接/)
 })
 
 test('the bot distinguishes processing, failed and terminal conversation states', () => {
@@ -409,17 +414,16 @@ test('the permission menu shows three modes and locks with an unconfirmed messag
   assert.match(markup, /aria-label="权限"/)
   assert.match(markup, /<span>只读<\/span>/)
   assert.match(markup, /<span>执行前确认<\/span>/)
-  assert.match(markup, /<span>Full access<\/span>/)
+  assert.match(markup, /<span>自动执行<\/span>/)
   assert.match(html({ editable: false, pending: { message_id: 'original' } }),
     /aria-label="权限"[^>]*aria-disabled="true"/)
 })
 
-test('permission stays to the left of model settings', () => {
+test('permission stays to the left of thinking and model settings', () => {
   const markup = html()
   assert.ok(markup.indexOf('aria-label="添加内容"') < markup.indexOf('aria-label="权限"'))
-  assert.ok(markup.indexOf('aria-label="权限"') < markup.indexOf('aria-label="模型"'))
-  assert.ok(markup.indexOf('思考深度') > markup.indexOf('aria-label="模型"'))
-  assert.doesNotMatch(markup, /aria-label="思考深度"/)
+  assert.ok(markup.indexOf('aria-label="权限"') < markup.indexOf('aria-label="思考深度"'))
+  assert.ok(markup.indexOf('aria-label="思考深度"') < markup.indexOf('aria-label="模型"'))
 })
 
 test('composer offers an add menu and keeps history in the header', () => {
@@ -427,26 +431,28 @@ test('composer offers an add menu and keeps history in the header', () => {
     { id: 'reply', seq: 1, role: 'assistant', turn_id: 'turn', text: '回复' },
   ] } })
   assert.match(markup, /aria-label="添加内容"[^>]*aria-haspopup="menu"/)
-  assert.match(markup, /role="menu" aria-label="机器人功能与插件"/)
+  assert.match(markup, /role="menu" aria-label="快捷操作"/)
   assert.match(markup, /role="menuitem"[^>]*>[\s\S]*?文件与图片/)
+  assert.match(markup, /实时画面/)
   assert.match(markup, /机器人状态/)
-  assert.match(markup, /前往目标/)
+  assert.match(markup, /制定方案/)
+  assert.match(markup, /巡检计划/)
   assert.match(markup, /安全状态/)
-  assert.match(markup, /插件与组件/)
-  const addMenu = markup.match(/<div[^>]*role="menu" aria-label="机器人功能与插件"[\s\S]*?<\/div><\/details>/)?.[0] ?? ''
+  const addMenu = markup.match(/<div[^>]*role="menu" aria-label="快捷操作"[\s\S]*?<\/div><\/details>/)?.[0] ?? ''
   assert.ok(addMenu)
-  assert.doesNotMatch(addMenu, /Bot 形象与角色|更多机器人设置/)
+  const itemCount = (addMenu.match(/role="menuitem"/g) ?? []).length
+  assert.ok(itemCount >= 6 && itemCount <= 8, `expected 6-8 menu items, got ${itemCount}`)
+  assert.doesNotMatch(addMenu, /Grok-style workspace|MCP|原生导航诊断|LiDAR|IMU|Bot 形象与角色|更多机器人设置/)
   const header = markup.match(/<header[^>]*>([\s\S]*?)<\/header>/)![1]
   assert.match(header, /aria-label="会话历史"/)
   assert.match(header, /aria-label="切换 Bot"/)
   assert.doesNotMatch(markup, /aria-label="会话记录"/)
 })
 
-test('model menu contains thinking settings and permissions keep their selected mode', () => {
+test('thinking selector stays visible beside model menu and permissions keep their selected mode', () => {
   const markup = html()
-  assert.match(markup, /思考深度/)
+  assert.match(markup, /aria-label="思考深度"/)
   assert.match(markup, /管理模型连接/)
-  assert.doesNotMatch(markup, /aria-label="思考深度"/)
   assert.match(markup, /data-mode="default"/)
   assert.match(markup, /执行前确认/)
   assert.match(markup, /role="menuitemradio"[^>]*aria-checked="true"/)
@@ -727,17 +733,32 @@ test('only pending approvals show actions and decisions retain the approval iden
 })
 
 
-test('unconfigured providers are visible but cannot be selected', () => {
-  const markup = html({ options: { models: [
+test('unconfigured providers open configuration on click without being selected', () => {
+  const models = [
     { id: 'test', label: 'Test model', reasoning: [{ id: 'default', label: '默认' }] },
-    { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', provider: 'openai', configured: false,
+    { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', provider: 'openai', configured: false,
       key_env: 'OPENAI_API_KEY', reasoning: [{ id: 'default', label: '默认' }] },
-  ], attachments: { accept: '.txt', max_files: 4, max_file_bytes: 1000 } } })
-  assert.match(markup, /GPT-6.1 Sol/)
+  ]
+  const markup = html({ options: { models, attachments: { accept: '.txt', max_files: 4, max_file_bytes: 1000 } } })
+  assert.match(markup, /GPT-6\.2 Astra/)
   assert.match(markup, /alt="openai"/)
-  assert.match(markup, /未配置/)
+  assert.match(markup, /去配置/)
   assert.doesNotMatch(markup, /openai · 未配置/)
-  assert.match(markup, /disabled="" title="服务端需配置 OPENAI_API_KEY"/)
+  assert.match(markup, /data-unconfigured="true"[^>]*title="点击配置 OPENAI_API_KEY"/)
+  let selected = ''
+  const render = component({ useRef: () => ({ current: null }), useEffect() {}, useLayoutEffect() {},
+    useState: (initial: unknown) => [typeof initial === 'function' ? initial() : initial, () => {}] })
+  type Node = { type?: unknown; props?: Record<string, unknown> }
+  const walk = (node: unknown): Node[] => Array.isArray(node) ? node.flatMap(walk) : !node || typeof node !== 'object' ? [] : [node as Node, ...walk((node as Node).props?.children)]
+  const tree = render({ locale: 'zh', controller: controller({
+    options: { models, attachments: { accept: '.txt', max_files: 4, max_file_bytes: 1000 } },
+    setModel: (id: string) => { selected = id },
+  }) })
+  const menu = walk(tree).find(node => typeof node.type === 'function' && (node.type as { name?: string }).name === 'ComposerMenu' && node.props?.label === '模型')!
+  const menuTree = (menu.type as (props: unknown) => unknown)(menu.props)
+  const unconfiguredBtn = walk(menuTree).find(node => node.props?.['data-unconfigured'] === true)!
+  ;(unconfiguredBtn.props!.onClick as () => void)()
+  assert.equal(selected, '')
 })
 
 
@@ -911,5 +932,170 @@ test('new sensor monitor tool results open once without replaying history or fai
   update([old, message('new', 'joints')]); assert.deepEqual(opened, ['joints'])
   update([old, message('new', 'joints'), message('bad', 'camera', false), message('unknown', 'missing')]); assert.deepEqual(opened, ['joints'])
   update([old, message('new', 'joints'), message('imu', 'imu'), message('all', 'catalog')]); assert.deepEqual(opened, ['joints','imu','catalog'])
+})
+
+test('stop current turn button appears while running, invokes cancelTurn, and disables while cancelling', () => {
+  const cancels: number[] = []
+  let sends = 0
+  const runningSnapshot = { messages: [], turns: [{ turn_id: 'turn-1', state: 'running' }], approvals: [] }
+  const idleMarkup = html({ active: false, cancelTurn: async () => { cancels.push(1) } })
+  assert.doesNotMatch(idleMarkup, /aria-label="停止当前轮"/)
+  const activeMarkup = html({
+    active: true,
+    draft: '下一条消息',
+    cancelTurn: async () => { cancels.push(1) },
+    cancelling: false,
+    snapshot: runningSnapshot,
+  })
+  assert.match(activeMarkup, /aria-label="停止当前轮"/)
+  assert.match(activeMarkup, /title="停止当前轮"/)
+  assert.match(activeMarkup, /aria-label="加入待执行"/)
+  assert.ok(activeMarkup.indexOf('aria-label="停止当前轮"') < activeMarkup.indexOf('aria-label="加入待执行"'))
+  const cancellingMarkup = html({
+    active: true,
+    cancelTurn: async () => { cancels.push(1) },
+    cancelling: true,
+    snapshot: runningSnapshot,
+  })
+  assert.match(cancellingMarkup, /disabled=""[^>]*aria-label="停止当前轮"/)
+  const cssProxy = new Proxy({}, { get: (_target, key) => key })
+  const render = component({
+    useRef: () => ({ current: null }),
+    useState: (initial: unknown) => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useEffect() {},
+    useLayoutEffect() {},
+  }, { './AgentConversation.module.css': { default: cssProxy, stopButton: 'stopButton' } })
+  type Node = { type?: unknown; props?: Record<string, unknown> }
+  const walk = (node: unknown): Node[] => Array.isArray(node) ? node.flatMap(walk)
+    : node && typeof node === 'object' ? [node as Node, ...walk((node as Node).props?.children)] : []
+  const tree = render({ locale: 'zh', controller: controller({
+    active: true,
+    snapshot: runningSnapshot,
+    cancelTurn: async () => { cancels.push(1) },
+    send: () => { sends++ },
+  }) })
+  const stopButton = walk(tree).find(node => node.type === 'button' && node.props?.['aria-label'] === '停止当前轮')
+  assert.ok(stopButton)
+  assert.equal(stopButton.props?.className, 'stopButton')
+  ;(stopButton.props!.onClick as () => void)()
+  assert.equal(cancels.length, 1)
+  assert.equal(sends, 0)
+})
+
+test('pending approvals render once without duplicate DecisionInbox and show Chinese labels and summaries', () => {
+  const markup = html({
+    active: true,
+    snapshot: {
+      messages: [],
+      turns: [{ turn_id: 't', state: 'running' }],
+      approvals: [
+        { approval_id: 'mode-1', turn_id: 't', tool_name: 'switch_runtime_mode', arguments: { mode: 'nav', map_name: 'office_floor_1' }, state: 'pending' },
+        { approval_id: 'nav-1', turn_id: 't', tool_name: 'start_navigation', arguments: { x: 1.5, y: -2.25, z: 0.2, yaw: 1.57, max_speed_mps: 0.8 }, state: 'pending' },
+        { approval_id: 'route-1', turn_id: 't', tool_name: 'start_inspection_route', arguments: { route_id: 'r1' }, state: 'pending' },
+      ],
+    },
+  })
+  assert.doesNotMatch(markup, /aria-label="决策收件箱"|决策收件箱/)
+  assert.equal((markup.match(/data-approval-id="/g) ?? []).length, 3)
+  assert.equal((markup.match(/>允许执行<\/button>/g) ?? []).length, 3)
+  assert.match(markup, /切换运行模式/)
+  assert.match(markup, /目标模式/)
+  assert.match(markup, /导航 \(nav\)/)
+  assert.match(markup, /office_floor_1/)
+  assert.match(markup, /发起导航|开始导航/)
+  assert.match(markup, /目标坐标/)
+  assert.match(markup, /x 1\.5 · y -2\.25 · z 0\.2/)
+  assert.match(markup, /1\.57 rad/)
+  assert.match(markup, /0\.8 m\/s/)
+  assert.match(markup, /启动巡检路线|开始巡检路线/)
+  assert.doesNotMatch(markup, />switch_runtime_mode<|>start_navigation<|>start_inspection_route</)
+})
+
+test('AgentConversation hydrates bot roster from server and syncs saves without throwing on offline errors', async () => {
+  const remoteBot = { id: 'inspection', name: '云端巡检', shape: 'grok-blob', color: 'blue', size: 48, role: '远程巡检', instructions: '保持简短汇报', capabilities: ['巡检'] }
+  let fetched = 0
+  const synced: unknown[] = []
+  const savedLocal: unknown[] = []
+  const stateValues: unknown[] = []
+  let stateCursor = 0
+  const effects: Array<() => void> = []
+  const BotStudioStub = () => null
+  const render = component({
+    useRef: () => ({ current: null }),
+    useLayoutEffect() {},
+    useEffect: (effect: () => void) => effects.push(effect),
+    useState(initial: unknown) {
+      const slot = stateCursor++
+      if (!(slot in stateValues)) stateValues[slot] = typeof initial === 'function' ? initial() : initial
+      return [stateValues[slot], (value: unknown) => {
+        stateValues[slot] = typeof value === 'function' ? (value as (prev: unknown) => unknown)(stateValues[slot]) : value
+      }]
+    },
+  }, {
+    '../services/botProfile.ts': {
+      readBotRoster: () => [{ id: 'inspection', name: '现场巡检', shape: 'grok-blob', color: 'blue', size: 48, role: '巡检', instructions: '', capabilities: [] }],
+      readBotProfile: () => ({ id: 'inspection', name: '现场巡检', shape: 'grok-blob', color: 'blue', size: 48, role: '巡检', instructions: '', capabilities: [] }),
+      saveBotProfile: (profile: unknown) => { savedLocal.push(profile); return profile },
+      saveBotRoster: (roster: unknown) => roster,
+      fetchBotRosterFromServer: async () => { fetched++; return [remoteBot] },
+      saveBotProfileToServer: async (profile: unknown) => { synced.push(profile); throw new Error('offline 503') },
+    },
+    './agentConversation/BotStudio': {
+      BotStudio: BotStudioStub,
+    },
+  })
+  // Open BotStudio (slot index 2 is botStudioOpen: 0=botRoster, 1=botProfile, 2=botStudioOpen)
+  stateValues[2] = true
+  const tree = render({ locale: 'zh', controller: controller({ botId: 'inspection' }) })
+  effects.forEach(effect => effect())
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(fetched, 1)
+  assert.equal((stateValues[1] as { name: string }).name, '云端巡检')
+  type Node = { type?: unknown; props?: Record<string, unknown> }
+  const walk = (node: unknown): Node[] => Array.isArray(node) ? node.flatMap(walk)
+    : node && typeof node === 'object' ? [node as Node, ...walk((node as Node).props?.children)] : []
+  const studio = walk(tree).find(node => node.type === BotStudioStub)
+  assert.ok(studio)
+  const onSave = studio.props!.onSave as (profile: unknown, permission: string) => boolean
+  assert.equal(onSave(remoteBot, 'default'), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(savedLocal.length, 1)
+  assert.equal(synced.length, 1)
+})
+
+test('live thinking trace, persisted reasoning disclosure, tool args hint and follow-up chips render cleanly', () => {
+  const running = html({
+    active: true,
+    liveThoughts: { t1: { text: '正在核对地图与当前位姿。', stage: '深度思考中', done: false } },
+    snapshot: {
+      conversation_id: 'c-thought',
+      server_time: 1005,
+      turns: [{ turn_id: 't1', state: 'running', started_at: 1000 }],
+      messages: [
+        { id: 'u1', seq: 1, role: 'user', turn_id: 't1', text: '现在位置在哪' },
+        { id: 'tool1', seq: 2, role: 'tool', turn_id: 't1', kind: 'preview_navigation', text: '执行中', metadata: { status: 'running', started_at: 1002, arguments: { x: 2.1, y: -0.8 } } },
+      ],
+    },
+  })
+  assert.match(running, /实时思考过程/)
+  assert.match(running, /正在核对地图与当前位姿。/)
+  assert.match(running, /x: 2\.1/)
+  assert.match(running, /已用时 5 秒/)
+
+  const completed = html({
+    active: false,
+    snapshot: {
+      conversation_id: 'c-thought',
+      turns: [{ turn_id: 't1', state: 'completed', started_at: 1000, finished_at: 1006.4 }],
+      messages: [
+        { id: 'u1', seq: 1, role: 'user', turn_id: 't1', text: '你能帮我做什么' },
+        { id: 'a1', seq: 2, role: 'assistant', turn_id: 't1', kind: 'reply', text: '## 能力总览\n\n- 地图导航', metadata: { thought: '梳理当前机器人支持的能力清单。', thought_ms: 4200 } },
+      ],
+    },
+  })
+  assert.match(completed, /思考过程/)
+  assert.match(completed, /4\.2 秒/)
+  assert.match(completed, /梳理当前机器人支持的能力清单。/)
+  assert.match(completed, /快捷追问/)
 })
 

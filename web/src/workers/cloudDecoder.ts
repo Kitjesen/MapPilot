@@ -22,8 +22,7 @@ self.onmessage = (event: MessageEvent<DecodeRequest>) => {
   const { buffer, connectionGeneration, httpRequestGeneration, globalMapping } = event.data
   try {
     const decoded = decodePointCloudFrame(buffer)
-    const positions = new Float32Array(decoded.positions)
-    const colors = new Float32Array(decoded.colors)
+    const { positions, colors } = decoded
     ;(self as unknown as Worker).postMessage(
       {
         type: 'cloud',
@@ -37,6 +36,8 @@ self.onmessage = (event: MessageEvent<DecodeRequest>) => {
         stampS: decoded.stampS,
         sequence: decoded.sequence,
         streamKind: decoded.streamKind,
+        isProgressivePreview: decoded.isProgressivePreview,
+        isStaticCloud: decoded.isStaticCloud,
         connectionGeneration,
         httpRequestGeneration,
         globalMapping,

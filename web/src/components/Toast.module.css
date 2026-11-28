@@ -1,121 +1,206 @@
-/* Toast component styles */
+/* Toast notifications — borderless carbon frosted micro-capsules with 3-layer Sonner stack. */
 
 .container {
   position: fixed;
-  right: 18px;
-  bottom: calc(var(--statusbar-h) + 18px);
-  width: min(390px, calc(100vw - 36px));
-  max-height: calc(100vh - var(--topbar-h) - var(--statusbar-h) - 32px);
+  left: 50%;
+  top: 78px;
+  transform: translateX(-50%);
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 140px);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
   z-index: 9999;
   pointer-events: none;
+  transition: top 180ms var(--ease-out);
+}
+
+:global(body:has([data-system-alerts='true'])) .container {
+  top: 122px;
+}
+
+@media (max-width: 1200px) {
+  :global(body:has([data-gallery-open='true'] [aria-label='左侧地图库'][open])) .container {
+    top: 138px;
+    left: calc(50% + clamp(436px, 34vw, 500px) / 2);
+  }
+  :global(body:has([data-gallery-open='true'] [aria-label='左侧地图库'][open]):has([data-system-alerts='true'])) .container {
+    top: 182px;
+  }
+}
+
+@media (max-width: 1120px) {
+  :global(body:has([data-gallery-open='true'])) .container {
+    top: 138px;
+  }
+  :global(body:has([data-gallery-open='true']):has([data-system-alerts='true'])) .container {
+    top: 182px;
+  }
+}
+
+.container[data-stacked='true'] {
+  gap: 0;
 }
 
 .toast {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  min-height: 54px;
-  padding: 11px 10px 11px 13px;
-  border-radius: var(--r-md);
+  --swipe-x: 0px;
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  max-width: 100%;
+  padding: 7px 10px 7px 12px;
+  border-radius: 999px;
   font-family: var(--font-ui);
-  font-size: var(--type-secondary);
+  font-size: 13px;
   font-weight: 500;
-  line-height: var(--leading-caption);
+  line-height: 1.35;
   letter-spacing: 0;
-  width: 100%;
   box-sizing: border-box;
   pointer-events: all;
-  animation: toast-in var(--duration-ui, 160ms) var(--ease-out);
-  border: 1px solid var(--border-hi);
-  background: color-mix(in srgb, var(--bg-layer-2) 94%, transparent);
-  backdrop-filter: blur(18px) saturate(120%);
-  -webkit-backdrop-filter: blur(16px);
-  box-shadow: var(--shadow-md);
-  color: var(--text);
+  touch-action: pan-y;
+  user-select: none;
+  animation: toast-in 210ms cubic-bezier(0.22, 1, 0.36, 1);
+  border: 0;
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(26px) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-fg);
+  transform-origin: top center;
+  transform: translate3d(var(--swipe-x), 0, 0) scale(1);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 170ms ease, margin 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.toast[data-swiping='true'] {
+  transition: none;
+}
+
+.toast[data-exiting='true'] {
+  opacity: 0;
+  transform: translate3d(var(--swipe-x), -6px, 0) scale(0.94);
+  pointer-events: none;
+}
+
+.container[data-stacked='true'] .toast[data-depth='0'] {
+  z-index: 3;
+}
+
+.container[data-stacked='true'] .toast[data-depth='1'] {
+  z-index: 2;
+  margin-top: -36px;
+  transform: translate3d(var(--swipe-x), 9px, 0) scale(0.94);
+  opacity: 0.76;
+}
+
+.container[data-stacked='true'] .toast[data-depth='2'] {
+  z-index: 1;
+  margin-top: -36px;
+  transform: translate3d(var(--swipe-x), 18px, 0) scale(0.88);
+  opacity: 0.48;
+}
+
+.container[data-stacked='true'] .toast[data-depth='3'] {
+  z-index: 0;
+  margin-top: -38px;
+  transform: translate3d(var(--swipe-x), 22px, 0) scale(0.84);
+  opacity: 0;
+  pointer-events: none;
 }
 
 @keyframes toast-in {
-  from { opacity: 0; transform: translateY(8px); }
-  to   { opacity: 1; transform: translateY(0); }
+  from {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.94);
+  }
+
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
 }
 
 .toastSuccess {
   composes: toast;
-  border-left: 3px solid #198660;
-}
-
-:global(html[data-theme="dark"]) .toastSuccess {
-  border-left-color: #72d6b0;
 }
 
 .toastError {
   composes: toast;
-  border-left: 3px solid var(--red);
 }
 
 .toastInfo {
   composes: toast;
-  border-left: 3px solid var(--blue);
 }
 
 .icon {
   display: grid;
   flex: 0 0 auto;
   place-items: center;
-  margin-top: 1px;
-  color: var(--text-dim);
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--hud-field);
+  color: var(--hud-muted);
 }
 
-.toastSuccess .icon { color: #198660; }
-.toastError .icon { color: var(--red); }
-.toastInfo .icon { color: var(--blue); }
-
-.content {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
+.toastSuccess .icon {
+  background: color-mix(in srgb, var(--hud-ok) 18%, transparent);
+  color: var(--hud-ok);
 }
 
-.title {
-  color: var(--text);
-  font-size: var(--type-caption);
-  font-weight: 700;
-  line-height: var(--leading-heading);
+.toastError .icon {
+  background: color-mix(in srgb, var(--hud-danger) 18%, transparent);
+  color: var(--hud-danger);
+}
+
+.toastInfo .icon {
+  background: var(--hud-field);
+  color: var(--hud-fg);
 }
 
 .msg {
-  flex: 1;
   min-width: 0;
-  color: var(--text-dim);
-  line-height: var(--leading-caption);
+  color: var(--hud-fg);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.38;
   overflow-wrap: anywhere;
+}
+
+.count {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--hud-field);
+  color: var(--hud-muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .close {
   background: transparent;
-  border: none;
+  border: 0;
   cursor: pointer;
-  color: inherit;
-  opacity: 0.5;
+  color: var(--hud-muted);
+  opacity: 0.68;
   display: flex;
   align-items: center;
   justify-content: center;
   width: 22px;
   height: 22px;
   padding: 0;
-  border-radius: var(--r-sm);
+  border-radius: 999px;
   flex-shrink: 0;
-  transition: opacity var(--duration-ui, 160ms) ease, background var(--duration-ui, 160ms) ease;
+  transition: opacity var(--duration-ui, 160ms) ease, background var(--duration-ui, 160ms) ease, color var(--duration-ui, 160ms) ease;
 }
 
 .close:hover {
   opacity: 1;
-  background: var(--bg-layer-2);
+  color: var(--hud-fg);
+  background: var(--hud-hover);
 }
 
 .close:focus-visible {
@@ -123,15 +208,70 @@
   outline-offset: 2px;
 }
 
+.progress {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+  height: 1.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hud-fg) 22%, transparent);
+  transform-origin: left center;
+  animation: toast-countdown var(--toast-duration, 3200ms) linear forwards;
+  pointer-events: none;
+}
+
+.toastSuccess .progress {
+  background: color-mix(in srgb, var(--hud-ok) 58%, transparent);
+}
+
+.toastError .progress {
+  background: color-mix(in srgb, var(--hud-danger) 64%, transparent);
+}
+
+.progress[data-paused='true'] {
+  animation-play-state: paused;
+}
+
+@keyframes toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+
+  to {
+    transform: scaleX(0);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .toast { animation: none; }
-  .close { transition: none; }
+  .toast {
+    animation: none;
+    transition: none;
+  }
+
+  .progress {
+    animation: none;
+    display: none;
+  }
+
+  .close {
+    transition: none;
+  }
+}
+
+@media (max-width: 760px) {
+  :global(body:has([data-gallery-open='true'] [aria-label='左侧地图库'][open])) .container {
+    left: 50%;
+  }
 }
 
 @media (max-width: 640px) {
   .container {
-    right: 10px;
-    bottom: calc(var(--statusbar-h) + 10px);
-    width: calc(100vw - 20px);
+    top: 108px;
+    width: calc(100vw - 24px);
+  }
+
+  :global(body:has([data-system-alerts='true'])) .container {
+    top: 148px;
   }
 }

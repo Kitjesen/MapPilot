@@ -5,6 +5,10 @@ import {
   cloudFramesShareCoordinateEpoch,
   cloudFrameSharesSavedMapFrame,
   decodePointCloudFrame,
+  LTQ1_FLAG_PREVIEW,
+  LTQ1_FLAG_STATIC,
+  LTQ1_HEADER_SIZE,
+  LTQ1_MAGIC,
   parseHttpCloudMetadata,
   PointCloudDecodeError,
   savedMapNeedsSceneRebind,
@@ -412,5 +416,113 @@ test('HTTP fallback metadata preserves the PCLD v2 alignment contract', () => {
       { epoch: null, sequence: null },
     ),
     /missing required alignment metadata/,
+  )
+})
+
+function ltq1Frame(
+  points: Array<[number, number, number]>,
+  options: { flags?: number; epoch?: number; version?: number } = {},
+): ArrayBuffer {
+  const count = points.length
+  const buf = new ArrayBuffer(LTQ1_HEADER_SIZE + count * 6)
+  const view = new DataView(buf)
+  const minX = count ? Math.min(...points.map(p => p[0])) : 0
+  const minY = count ? Math.min(...points.map(p => p[1])) : 0
+  const minZ = count ? Math.min(...points.map(p => p[2])) : 0
+  const maxX = count ? Math.max(...points.map(p => p[0])) : 0
+  const maxY = count ? Math.max(...points.map(p => p[1])) : 0
+  const maxZ = count ? Math.max(...points.map(p => p[2])) : 0
+  const scaleX = (maxX - minX) / 65535
+  const scaleY = (maxY - minY) / 65535
+  const scaleZ = (maxZ - minZ) / 65535
+  const flags = (options.flags ?? 0) | (((options.epoch ?? 0) & 0xffff) << 16)
+
+  view.setUint32(0, LTQ1_MAGIC, true)
+  view.setUint32(4, options.version ?? 1, true)
+  view.setUint32(8, count, true)
+  view.setUint32(12, flags, true)
+  view.setFloat32(16, minX, true)
+  view.setFloat32(20, minY, true)
+  view.setFloat32(24, minZ, true)
+  view.setFloat32(28, scaleX, true)
+  view.setFloat32(32, scaleY, true)
+  view.setFloat32(36, scaleZ, true)
+
+  const out = new Uint16Array(buf, LTQ1_HEADER_SIZE, count * 3)
+  points.forEach(([x, y, z], index) => {
+    const off = index * 3
+    out[off] = scaleX > 0 ? Math.round((x - minX) / scaleX) : 0
+    out[off + 1] = scaleY > 0 ? Math.round((y - minY) / scaleY) : 0
+    out[off + 2] = scaleZ > 0 ? Math.round((z - minZ) / scaleZ) : 0
+  })
+  return buf
+}
+
+// Verify Uint16 LTQ1 dequantization precision, Three.js axis swizzle, flags, and epoch metadata.
+test('decodes LTQ1 Uint16 quantized cloud with sub-millimeter accuracy and flags', () => {
+  const input: Array<[number, number, number]> = [
+    [-4.25, 1.5, 0.0],
+    [10.75, -6.5, 2.1],
+    [3.125, 0.0, 0.85],
+  ]
+  const preview = decodePointCloudFrame(
+    ltq1Frame(input, { flags: LTQ1_FLAG_PREVIEW | LTQ1_FLAG_STATIC, epoch: 3 }),
+  )
+  assert.equal(preview.count, 3)
+  assert.equal(preview.protocolVersion, 1)
+  assert.equal(preview.frameId, 'map')
+  assert.equal(preview.epoch, 3)
+  assert.equal(preview.isProgressivePreview, true)
+  assert.equal(preview.isStaticCloud, true)
+  input.forEach(([x, y, z], idx) => {
+    const off = idx * 3
+    assert.ok(Math.abs(preview.positions[off] - x) < 1e-3)
+    assert.ok(Math.abs(preview.positions[off + 1] - z) < 1e-3)
+    assert.ok(Math.abs(preview.positions[off + 2] - (-y)) < 1e-3)
+  })
+
+  // Zero-span single-point and empty clouds decode cleanly without NaN.
+  const single = decodePointCloudFrame(ltq1Frame([[2.5, -1.25, 0.5]], { flags: LTQ1_FLAG_STATIC }))
+  assert.equal(single.count, 1)
+  assert.equal(single.epoch, null)
+  assert.equal(single.isProgressivePreview, false)
+  assert.equal(single.isStaticCloud, true)
+  assert.deepEqual(Array.from(single.positions), [2.5, 0.5, 1.25])
+
+  const empty = decodePointCloudFrame(ltq1Frame([]))
+  assert.equal(empty.count, 0)
+  assert.equal(empty.positions.length, 0)
+})
+
+// Verify LTQ1 strict validation rejects malformed headers, scales, flags, and payload lengths.
+test('rejects malformed LTQ1 headers and payload lengths', () => {
+  const truncated = new ArrayBuffer(16)
+  new DataView(truncated).setUint32(0, LTQ1_MAGIC, true)
+  assert.throws(
+    () => decodePointCloudFrame(truncated),
+    (error: unknown) => error instanceof PointCloudDecodeError && /truncated/.test(error.message),
+  )
+
+  assert.throws(
+    () => decodePointCloudFrame(ltq1Frame([[0, 0, 0]], { version: 2 })),
+    (error: unknown) => error instanceof PointCloudDecodeError && /version/.test(error.message),
+  )
+
+  assert.throws(
+    () => decodePointCloudFrame(ltq1Frame([[0, 0, 0]], { flags: 0x80 })),
+    (error: unknown) => error instanceof PointCloudDecodeError && /flags/.test(error.message),
+  )
+
+  const valid = ltq1Frame([[0, 0, 0], [1, 1, 1]])
+  assert.throws(
+    () => decodePointCloudFrame(valid.slice(0, valid.byteLength - 2)),
+    (error: unknown) => error instanceof PointCloudDecodeError && /length mismatch/.test(error.message),
+  )
+
+  const badScale = ltq1Frame([[0, 0, 0]])
+  new DataView(badScale).setFloat32(28, -0.01, true)
+  assert.throws(
+    () => decodePointCloudFrame(badScale),
+    (error: unknown) => error instanceof PointCloudDecodeError && /scale/.test(error.message),
   )
 })

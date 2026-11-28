@@ -11,11 +11,11 @@
 @keyframes queueSpin { to { transform: rotate(360deg); } }
 .queue button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: 0; border-radius: 6px; padding: 5px; background: transparent; color: inherit; font: inherit; cursor: pointer; transition: background 120ms, color 120ms; }
 .queue button:hover { background: var(--bg-layer-2); color: var(--chat-link); }
-.queue button:focus-visible { outline: 2px solid #6a9ee8; outline-offset: 2px; }
+.queue button:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
 .queue button:disabled { opacity: .45; cursor: default; }
 .more { margin-top: 2px; }
 .editor { padding-top: 6px; }
-.editor textarea { box-sizing: border-box; width: 100%; resize: vertical; border: 1px solid var(--border); border-radius: 8px; padding: 7px; font: inherit; font-size: 14px; color: var(--text); background: var(--bg-layer-1); }
+.editor textarea { box-sizing: border-box; width: 100%; resize: vertical; border: 0; border-radius: 8px; padding: 7px; font: inherit; font-size: 14px; color: var(--text); background: var(--hud-field); }
 .editor > div { display: flex; justify-content: flex-end; gap: 8px; }
 .queue p { color: #b64a4a; margin: 4px 0 0; }
 @media (prefers-reduced-motion: reduce) { .queue button { transition: none; } .spinner { animation: none; } }

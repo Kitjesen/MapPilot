@@ -5,6 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LingTu</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preload" as="font" type="font/woff2" href="/assets/fonts/InterVariable-latin.woff2" crossorigin />
+    <script>
+(function(){var b=window.__lingtuEarlyBoot={bootstrapPromise:null,cloudWs:null,cloudPath:'/ws/cloud',cloudState:'connecting',frames:[],adopted:false,timer:0};try{var r=fetch('/api/v1/app/bootstrap',{credentials:'same-origin'});r.catch(function(){});b.bootstrapPromise=r}catch(_){}try{if(typeof WebSocket==='function'){var ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+b.cloudPath);ws.binaryType='arraybuffer';b.cloudWs=ws;ws.onopen=function(){if(!b.adopted)b.cloudState='open'};ws.onmessage=function(e){if(!b.adopted&&e.data instanceof ArrayBuffer){if(b.frames.length>=2)b.frames.shift();b.frames.push(e.data)}};ws.onerror=function(){if(!b.adopted){b.cloudState='error';try{ws.close()}catch(_){}}};ws.onclose=function(){if(!b.adopted){b.cloudState='closed';b.cloudWs=null}};b.timer=setTimeout(function(){if(!b.adopted&&b.cloudWs){try{b.cloudWs.close()}catch(_){}b.cloudWs=null;b.frames.length=0}},15000)}}catch(_){b.cloudState='error';b.cloudWs=null}})();
+    </script>
   </head>
   <body>
     <div id="root"></div>

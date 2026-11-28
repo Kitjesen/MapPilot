@@ -1,20 +1,20 @@
-.chart { min-width: 0; font-size: 11px; }
-.controls { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; padding: 5px 0 9px; }
+.chart { min-width: 0; font-size: 12px; }
+.controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 4px 0 8px; }
 .controls > button:last-child { margin-left: auto; }
 .controls button, .channelMenu > button { min-height: 28px; }
-.channelMenu > button { display: flex; align-items: center; gap: 5px; background: var(--bg-layer-2) !important; color: var(--text) !important; border-radius: 8px; padding: 5px 8px; }
-.channelMenu b { font-size: 10px; font-weight: 500; opacity: .7; }
-.mode { display: flex; gap: 1px; padding: 2px; border-radius: 8px; background: var(--bg-layer-2); }
-.mode button { padding: 3px 6px; min-height: 24px; border-radius: 6px; font-size: 10px; }
-.mode button[aria-pressed='true'] { background: var(--bg-layer-1); color: var(--text); box-shadow: 0 1px 3px #0000000a; }
+.channelMenu > button { display: flex; align-items: center; gap: 5px; background: var(--hud-field) !important; color: var(--hud-fg) !important; border: 0 !important; border-radius: 8px; padding: 5px 9px; font-size: 12px; }
+.channelMenu b { font-size: 11px; font-weight: 600; opacity: .85; }
+.mode { display: flex; gap: 1px; padding: 2px; border: 0; border-radius: 8px; background: var(--hud-field); }
+.mode button { padding: 3px 7px; min-height: 24px; border-radius: 6px; font-size: 11.5px; }
+.mode button[aria-pressed='true'] { background: rgba(255, 255, 255, 0.14); color: var(--hud-fg); box-shadow: none; }
 .stackGlyph { font-size: 13px; line-height: 1; }
-.timeControls { display: flex; align-items: center; gap: 5px; margin-bottom: 10px; }
+.timeControls { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
 .timeControls label { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; }
-.timeControls input { min-width: 25px; width: 100%; height: 3px; accent-color: var(--sensor-color, #6285b5); cursor: ew-resize; }
-.timeControls output { min-width: 38px; color: var(--text-dim); font-size: 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.timeControls button { padding: 3px 4px; }
-.timeControls .follow { font-size: 10px; white-space: nowrap; color: var(--sensor-color); }
-.channelPanel { position: fixed; z-index: 130; width: min(320px, calc(100vw - 24px)); max-height: min(380px, calc(100dvh - 160px)); display: flex; flex-direction: column; box-sizing: border-box; padding: 10px; background: var(--bg-layer-1); color: var(--text); border: 1px solid var(--border); border-radius: 13px; box-shadow: var(--shadow-lg); font: 11px var(--font-ui); animation: appear 130ms ease-out; }
+.timeControls input { min-width: 25px; width: 100%; height: 4px; accent-color: var(--sensor-color, var(--hud-accent)); cursor: ew-resize; }
+.timeControls output { min-width: 42px; color: var(--hud-fg); font-size: 11.5px; font-weight: 550; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.timeControls button { padding: 3px 5px; }
+.timeControls .follow { font-size: 11px; white-space: nowrap; color: var(--sensor-color); }
+.channelPanel { position: fixed; z-index: 130; width: min(332px, calc(100vw - 24px)); max-height: min(380px, calc(100dvh - 160px)); display: flex; flex-direction: column; box-sizing: border-box; padding: 10px; background: var(--hud-surface-elevated); backdrop-filter: blur(26px) brightness(0.68) saturate(135%); -webkit-backdrop-filter: blur(26px) brightness(0.68) saturate(135%); color: var(--hud-fg); border: 0; border-radius: 14px; box-shadow: var(--shadow-lg); font: 12px var(--font-ui); animation: appear 130ms ease-out; }
 .channelPanel button { font: inherit; border: 0; color: var(--text-dim); background: transparent; border-radius: 6px; padding: 4px 6px; cursor: pointer; }
 .channelPanel button:hover { background: var(--bg-layer-2); color: var(--text); }
 .channelPanel :is(button,input):focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
@@ -37,36 +37,37 @@
 .groups { max-height: max(110px, calc(100cqh - 260px)); overflow: auto; scrollbar-width: thin; }
 .group { min-width: 0; }
 .group + .group { margin-top: 10px; }
-.groupToggle { display: flex !important; align-items: center; gap: 5px !important; padding: 5px 0 !important; width: 100%; text-align: left; }
-.groupToggle strong { font-size: 11px; font-weight: 550; color: var(--text); }
-.groupToggle > span { font-size: 10px; color: var(--text-dim); margin-left: auto; }
-.groupToggle small { color: var(--text-dim); font-size: 9px; margin-left: 5px; }
+.groupToggle { display: flex !important; align-items: center; gap: 6px !important; padding: 5px 0 !important; width: 100%; text-align: left; }
+.groupToggle strong { font-size: 12.5px; font-weight: 600; color: var(--hud-fg); }
+.groupToggle > span { font-size: 11.5px; color: var(--hud-muted); margin-left: auto; }
+.groupToggle small { color: var(--hud-muted); font-size: 11px; margin-left: 5px; }
 .groupToggle svg { transition: transform 150ms ease; }
 .group[data-folded='true'] .groupToggle svg { transform: rotate(-90deg); }
-.legend { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 5px 0; font-size: 10px; font-variant-numeric: tabular-nums; }
-.legend > span { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
-.legend i { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; }
-.legend > span > span { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
-.legend b { font-size: 11px; color: var(--text); font-weight: 500; }
-.plotRow { display: grid; grid-template-columns: 32px minmax(0,1fr); min-width: 0; align-items: stretch; }
-.yAxis { display: flex; flex-direction: column; justify-content: space-between; padding: 7px 4px 8px 0; font-size: 9px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
-.plotRow svg { width: 100%; height: 116px; display: block; overflow: hidden; cursor: crosshair; touch-action: pan-y; user-select: none; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 5px 0 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.legend > span { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.legend i { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; }
+.legend > span > span { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--hud-muted); font-weight: 500; }
+.legend b { font-size: 12.5px; color: var(--hud-fg); font-weight: 600; }
+.plotRow { display: grid; grid-template-columns: 40px minmax(0,1fr); min-width: 0; align-items: stretch; }
+.yAxis { display: flex; flex-direction: column; justify-content: space-between; padding: 6px 6px 6px 0; font-size: 11px; color: var(--hud-muted); font-variant-numeric: tabular-nums; text-align: right; }
+.plotRow svg { width: 100%; height: 116px; display: block; overflow: hidden; border: 0; border-radius: 10px; background: rgba(0, 0, 0, 0.28); cursor: crosshair; touch-action: pan-y; user-select: none; }
+:global(html[data-theme='light']) .plotRow svg { background: rgba(0, 0, 0, 0.05); }
 .plotRow path { fill: none; vector-effect: non-scaling-stroke; stroke-linecap: round; stroke-linejoin: round; }
 .traceGroup { isolation: isolate; }
-.traceGlow { stroke-width: 6; opacity: .1; filter: blur(2px); }
-.traceLine { stroke-width: 1.85; }
-.traceFlow { stroke-width: 1.15; stroke-dasharray: 1 12; opacity: .8; animation: trace-flow 2.4s linear infinite; }
-.traceEndpointPulse { fill: none; stroke-width: 1; opacity: .55; animation: trace-pulse 2s ease-out infinite; transform-box: fill-box; transform-origin: center; }
-.traceEndpoint { stroke: var(--bg-layer-1); stroke-width: 1; }
-.plotRow text { fill: var(--text-dim); font: 11px var(--font-ui); }
-.grid { stroke: var(--border); stroke-width: .65; stroke-dasharray: 2 5; opacity: .72; }
-.cursor { stroke: var(--text); stroke-width: .8; stroke-dasharray: 3 3; }
-.chart[data-layout='stack'] .plotRow svg { height: 54px; }
-.strip { margin-bottom: 4px; }
+.traceGlow { stroke-width: 6; opacity: .14; filter: blur(2px); }
+.traceLine { stroke-width: 2.2; }
+.traceFlow { stroke-width: 1.25; stroke-dasharray: 1 12; opacity: .85; animation: trace-flow 2.4s linear infinite; }
+.traceEndpointPulse { fill: none; stroke-width: 1.2; opacity: .65; animation: trace-pulse 2s ease-out infinite; transform-box: fill-box; transform-origin: center; }
+.traceEndpoint { stroke: var(--bg-layer-1); stroke-width: 1.2; }
+.plotRow text { fill: var(--hud-muted); font: 12px var(--font-ui); }
+.grid { stroke: var(--hud-sep); stroke-width: .8; stroke-dasharray: 2 5; opacity: .9; }
+.cursor { stroke: var(--hud-fg); stroke-width: 1; stroke-dasharray: 3 3; }
+.chart[data-layout='stack'] .plotRow svg { height: 58px; }
+.strip { margin-bottom: 5px; }
 .strip .legend { padding-bottom: 0; }
-.xAxis { display: flex; justify-content: space-between; gap: 2px; margin: 4px 0 8px 32px; color: var(--text-dim); font-size: 10px; font-variant-numeric: tabular-nums; }
-.inspect { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 6px; margin-top: 4px; color: var(--text-dim); font-size: 9px; }
-.inspect button { padding: 0 3px; font-size: 9px; }
+.xAxis { display: flex; justify-content: space-between; gap: 2px; margin: 5px 0 8px 40px; color: var(--hud-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.inspect { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; margin-top: 4px; color: var(--hud-muted); font-size: 11px; }
+.inspect button { padding: 1px 5px; font-size: 11px; }
 .gesture { opacity: .8; }
 .compactHint { display: none; font-size: 9px; color: var(--text-dim); margin: 5px 0; }
 .empty { color: var(--text-dim); text-align: center; padding: 24px 6px; }
@@ -112,8 +113,8 @@
 @media (prefers-reduced-motion: reduce) { .groupClip { transition: none; } }
 
 .timeControls input { appearance: none; border-radius: 3px; background: var(--bg-layer-3); }
-.timeControls input::-webkit-slider-thumb { appearance: none; width: 11px; height: 11px; border: 2px solid var(--bg-layer-1); border-radius: 50%; background: var(--sensor-color, #6285b5); box-shadow: 0 0 0 1px var(--sensor-color, #6285b5); }
-.timeControls input::-moz-range-thumb { width: 8px; height: 8px; border: 2px solid var(--bg-layer-1); border-radius: 50%; background: var(--sensor-color, #6285b5); }
+.timeControls input::-webkit-slider-thumb { appearance: none; width: 11px; height: 11px; border: 2px solid var(--bg-layer-1); border-radius: 50%; background: var(--sensor-color, var(--hud-accent)); box-shadow: 0 0 0 1px var(--sensor-color, var(--hud-accent)); }
+.timeControls input::-moz-range-thumb { width: 8px; height: 8px; border: 2px solid var(--bg-layer-1); border-radius: 50%; background: var(--sensor-color, var(--hud-accent)); }
 
 .compactReadings { display: none; }
 @container sensor-card (max-height: 250px) {

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import type { Octomap } from '../services/octomap.ts'
 import type { PcdCloud } from '../services/pcdPreview.ts'
 import type { NoGoRegion } from '../services/noGo.ts'
 import type { Bounds, XYZ } from '../types/stairs.ts'
@@ -11,7 +10,6 @@ import type { MapEditOperation, MapEditPreview, MapEditScene, MapEditView } from
 import { applyMapEditOperations, isLocalMapEdit, mapEditCloudBounds, mapEditKeepsPoint, planePoints, pointInMapEditBounds } from '../services/mapEdit.ts'
 import { lingtuToThree } from '../services/coordinateFrame.ts'
 import { createSavedMapLayer, SAVED_MAP_Z_CEIL, SAVED_MAP_Z_FLOOR } from './scene3d/layers/savedMapLayer.ts'
-import { createOctomapLayer } from './scene3d/layers/octomapLayer.ts'
 import { createPcdLayer } from './scene3d/layers/pcdLayer.ts'
 import { createNoGoLayer } from './scene3d/layers/noGoLayer.ts'
 import { selectSavedMapBounds, type ScreenRectangle } from './scene3d/stairAnnotations.ts'
@@ -22,8 +20,7 @@ interface Props {
   name: string
   points?: number[]
   cloud?: PcdCloud
-  octomap?: Octomap
-  voxelScale: number
+  voxelScale?: number
   pointSize: number
   opacity: number
   ceiling: number | null
@@ -102,7 +99,7 @@ function editedCloud(cloud: PcdCloud | undefined, editView?: string, operations?
   return { ...cloud, positions: new Float32Array(positions), bounds }
 }
 
-export function MapGalleryScene({ name, points, cloud, octomap, voxelScale, pointSize, opacity, ceiling, grid, gridStep,
+export function MapGalleryScene({ name, points, cloud, pointSize, opacity, ceiling, grid, gridStep,
   noGoRegions, mapEdit = null, onMapEditBounds, onMapEditAnchor, onReady, pointPicking, onPointPick, inspectionPoints }: Props) {
   const mount = useRef<HTMLDivElement>(null)
   const axes = useRef<HTMLCanvasElement>(null)
@@ -241,29 +238,31 @@ export function MapGalleryScene({ name, points, cloud, octomap, voxelScale, poin
   }, [name])
 
   useEffect(() => {
-    onReady?.({ resetView: fit, snapshot() {
-      const v = view.current
-      if (!v) return
-      v.controls.update()
-      v.renderer.render(v.scene, v.camera)
-      return v.renderer.domElement.toDataURL('image/png')
-    }, focusPoint(point) {
-      const v = view.current
-      if (!v) return
-      const target = new THREE.Vector3(...lingtuToThree([point.x, point.y, point.z]))
-      v.camera.position.add(target.clone().sub(v.controls.target))
-      v.controls.target.copy(target); v.controls.update(); v.render()
-    }, mapEditView(nextView) {
-      const v = view.current
-      const bounds = editRef.current?.selection ?? (cloud && mapEditCloudBounds(cloud.positions))
-      if (!v || !bounds) return
-      v.controls.enableDamping = false
-      v.controls.update()
-      frameMapEditView(v.camera, v.controls.target, bounds, nextView)
-      v.controls.update()
-      v.controls.enableDamping = !editRef.current?.selecting && !matchMedia('(prefers-reduced-motion: reduce)').matches
-      v.render()
-    } })
+    onReady?.({
+      resetView: fit, snapshot() {
+        const v = view.current
+        if (!v) return
+        v.controls.update()
+        v.renderer.render(v.scene, v.camera)
+        return v.renderer.domElement.toDataURL('image/png')
+      }, focusPoint(point) {
+        const v = view.current
+        if (!v) return
+        const target = new THREE.Vector3(...lingtuToThree([point.x, point.y, point.z]))
+        v.camera.position.add(target.clone().sub(v.controls.target))
+        v.controls.target.copy(target); v.controls.update(); v.render()
+      }, mapEditView(nextView) {
+        const v = view.current
+        const bounds = editRef.current?.selection ?? (cloud && mapEditCloudBounds(cloud.positions))
+        if (!v || !bounds) return
+        v.controls.enableDamping = false
+        v.controls.update()
+        frameMapEditView(v.camera, v.controls.target, bounds, nextView)
+        v.controls.update()
+        v.controls.enableDamping = !editRef.current?.selecting && !matchMedia('(prefers-reduced-motion: reduce)').matches
+        v.render()
+      }
+    })
     return () => onReady?.(null)
   }, [cloud, onReady, fit])
 
@@ -284,11 +283,8 @@ export function MapGalleryScene({ name, points, cloud, octomap, voxelScale, poin
   useEffect(() => {
     const v = view.current
     if (!v) return
-    let geometry: THREE.Object3D | null
-    if (displayCloud && !octomap) {
-      geometry = createPcdLayer(displayCloud)
-    } else geometry = octomap
-      ? createOctomapLayer(octomap, 0, 0, 'height', voxelScale, Infinity)
+    const geometry = displayCloud
+      ? createPcdLayer(displayCloud)
       : createSavedMapLayer(points, SAVED_MAP_Z_FLOOR, SAVED_MAP_Z_CEIL)
     if (!geometry) { v.render(); return }
     const object = geometry as MapLayer
@@ -304,7 +300,7 @@ export function MapGalleryScene({ name, points, cloud, octomap, voxelScale, poin
       if (object instanceof THREE.InstancedMesh) object.dispose()
       layer.current = null
     }
-  }, [points, displayCloud, octomap, voxelScale, fit])
+  }, [points, displayCloud, fit])
 
   useEffect(() => {
     const object = layer.current
@@ -321,7 +317,7 @@ export function MapGalleryScene({ name, points, cloud, octomap, voxelScale, poin
     material.clippingPlanes = ceiling == null ? [] : [new THREE.Plane(new THREE.Vector3(0, -1, 0), ceiling)]
     material.needsUpdate = true
     view.current?.render()
-  }, [points, displayCloud, octomap, voxelScale, pointSize, opacity, ceiling])
+  }, [points, displayCloud, pointSize, opacity, ceiling])
 
   useEffect(() => {
     const v = view.current
@@ -336,7 +332,7 @@ export function MapGalleryScene({ name, points, cloud, octomap, voxelScale, poin
     v.scene.add(guide)
     v.render()
     return () => { v.scene.remove(guide); guide.dispose(); if (view.current === v) v.render() }
-  }, [points, displayCloud, octomap, voxelScale, grid, gridStep])
+  }, [points, displayCloud, grid, gridStep])
 
   useEffect(() => {
     const v = view.current
@@ -468,8 +464,10 @@ export function MapGalleryScene({ name, points, cloud, octomap, voxelScale, poin
     if (view.current) view.current.controls.enabled = true
   }
 
-  return <div ref={mount} className={styles.canvas} style={{ cursor: mapEdit?.selecting ? 'crosshair' : undefined,
-    touchAction: mapEdit?.selecting ? 'none' : undefined }}
+  return <div ref={mount} className={styles.canvas} style={{
+    cursor: mapEdit?.selecting ? 'crosshair' : undefined,
+    touchAction: mapEdit?.selecting ? 'none' : undefined
+  }}
     onPointerDownCapture={event => {
       if (pointPicking && event.button === 0) pointPointer.current = { x: event.clientX, y: event.clientY }
       if (!mapEdit?.selecting || !displayCloud || event.button !== 0 || pointer.current) return
@@ -510,11 +508,13 @@ export function MapGalleryScene({ name, points, cloud, octomap, voxelScale, poin
     }}
     onPointerCancel={clearPointer}
     onKeyDown={event => {
-    if (event.key === '+' || event.key === '=') { event.preventDefault(); zoom(.8) }
-    if (event.key === '-') { event.preventDefault(); zoom(1.25) }
-    if (event.key === 'Home') { event.preventDefault(); fit() }
-  }}><div ref={selectionRectangle} hidden aria-hidden="true" style={{ position: 'absolute', pointerEvents: 'none',
-    zIndex: 2, border: '1px solid #cf9a43', background: 'rgb(230 185 109 / 12%)' }} />
+      if (event.key === '+' || event.key === '=') { event.preventDefault(); zoom(.8) }
+      if (event.key === '-') { event.preventDefault(); zoom(1.25) }
+      if (event.key === 'Home') { event.preventDefault(); fit() }
+    }}><div ref={selectionRectangle} hidden aria-hidden="true" style={{
+      position: 'absolute', pointerEvents: 'none',
+      zIndex: 2, border: '1px solid #cf9a43', background: 'rgb(230 185 109 / 12%)'
+    }} />
     <canvas ref={axes} className={styles.axes} role="img" aria-label="地图 XYZ 方向：红 X，绿 Y，蓝 Z" />
     {error && <p role="alert" className={styles.placeholder}>{error}</p>}</div>
 }

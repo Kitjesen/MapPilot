@@ -23,8 +23,8 @@
 .iconButton { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; color: var(--text-dim); border: 0; border-radius: 8px; background: transparent; cursor: pointer; }
 .iconButton:hover { color: var(--text); background: var(--bg-layer-2); }
 .card { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.secondary, .deleteButton, .validateButton { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; color: var(--text); background: var(--bg-layer-1); font: inherit; font-size: var(--type-caption); cursor: pointer; white-space: nowrap; }
-.secondary:hover, .deleteButton:hover, .validateButton:hover { background: var(--bg-layer-2); }
+.secondary, .deleteButton, .validateButton { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; border: 0; border-radius: 8px; padding: 6px 10px; color: var(--hud-fg); background: var(--hud-field); font: inherit; font-size: var(--type-caption); cursor: pointer; white-space: nowrap; }
+.secondary:hover, .deleteButton:hover, .validateButton:hover { background: var(--hud-hover); }
 .statusRow { justify-content: flex-start; font-size: var(--type-caption); }
 .statusRow strong { font-weight: 500; }
 .statusRow code { margin-left: auto; color: var(--text-dim); font-family: var(--font-mono); font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
@@ -35,10 +35,10 @@
 .formRow { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; }
 .captureActions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .formRow label { display: flex; flex: 1; flex-direction: column; gap: 6px; min-width: 85px; color: var(--text-dim); font-size: 13px; }
-.formRow input, .configGrid input:not([type='checkbox']) { width: 100%; min-width: 0; min-height: 35px; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; color: var(--text); background: var(--bg-layer-1); font: inherit; font-size: var(--type-secondary); }
+.formRow input, .configGrid input:not([type='checkbox']) { width: 100%; min-width: 0; min-height: 35px; border: 0; border-radius: 8px; padding: 6px 10px; color: var(--hud-fg); background: var(--hud-field); font: inherit; font-size: var(--type-secondary); }
 .primary, .danger { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 35px; padding: 7px 12px; border: 0; border-radius: 8px; font: inherit; font-size: var(--type-caption); font-weight: 500; cursor: pointer; white-space: nowrap; }
-.primary { background: var(--accent); color: var(--on-accent); }
-.primary:hover { background: var(--accent-dim); }
+.primary { background: var(--hud-accent-fill); color: var(--hud-accent); font-weight: 600; }
+.primary:hover { background: var(--hud-accent-hover); color: var(--hud-fg); }
 .danger { background: var(--red-glow); color: var(--red-dim); }
 .primary:disabled, .danger:disabled, .iconButton:disabled, .deleteButton:disabled, .validateButton:disabled { opacity: .4; cursor: not-allowed; }
 .headerActions .danger { min-height: 30px; padding: 4px 7px; }
@@ -93,8 +93,8 @@
 .detailHeader > div { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .detailHeader strong { overflow: hidden; text-overflow: ellipsis; font: 13px var(--font-mono); }
 .detailHeader small { color: var(--text-dim); font-size: 13px; }
-.archiveButton { display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 14px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--bg-layer-1); font-size: var(--type-caption); text-decoration: none; }
-.archiveButton:hover { background: var(--bg-layer-2); }
+.archiveButton { display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 14px; padding: 9px 12px; border: 0; border-radius: 8px; color: var(--hud-fg); background: var(--hud-field); font-size: var(--type-caption); text-decoration: none; }
+.archiveButton:hover { background: var(--hud-hover); }
 .recordedTopics { margin-top: 12px; color: var(--text-dim); font-size: 13px; }
 .recordedTopics summary { padding: 6px 0; cursor: pointer; }
 .recordedTopics code { display: block; padding: 3px 0; font: 13px var(--font-mono); overflow-wrap: anywhere; }
@@ -134,3 +134,12 @@
   .metrics > div:last-child { grid-column: 1 / -1; flex-direction: row; justify-content: space-between; align-items: baseline; }
 }
 @media (prefers-reduced-motion: reduce) { .topicGroup > summary svg, .configChevron { transition: none; } }
+.blackbox { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px; font-size: var(--type-caption); }
+.blackbox strong { font-weight: 500; }
+.blackboxMeta { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.blackbox .primary { margin-left: auto; }
+.blackboxEvents { display: flex; flex-basis: 100%; flex-wrap: wrap; gap: 6px; }
+.blackboxEvents span { padding: 3px 8px; border-radius: 6px; color: var(--warn); background: var(--warn-glow); font-size: 12px; font-variant-numeric: tabular-nums; }
+.blackboxEvents span[data-level='incident'] { color: var(--red-dim); background: var(--red-glow); }
+.session small.incidentTag, .sessionActive small.incidentTag { color: var(--red-dim); }
+.incidentNote { display: flex; align-items: center; gap: 6px; margin: 10px 0 0; color: var(--red-dim); font-size: 13px; overflow-wrap: anywhere; }

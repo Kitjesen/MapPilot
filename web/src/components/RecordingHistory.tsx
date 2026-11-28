@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlignStartVertical, ChevronLeft, ChevronRight, Pause, Play, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react'
 import { text, type Locale } from '../i18n'
-import { fetchRecordingSeries } from '../services/api'
+import { fetchRecordingEvents, fetchRecordingSeries } from '../services/api'
 import { advancePlayhead, canPlayRecordingWindow, formatSeriesValue, sampleAt, shiftSamples } from '../services/recordingSeries'
-import type { RecordingSessionSummary, RecordingSummaryResponse, RecordingTopic } from '../types'
+import { eventLabel, eventTimeline } from '../services/recordingEvents'
+import type { RecordingEvent, RecordingSessionSummary, RecordingSummaryResponse, RecordingTopic } from '../types'
 import type { RecordingSeries } from '../types/recordingSeries'
 import { RecordingPlot } from './RecordingPlot'
 import { RecordingVisualSource } from './RecordingVisuals'
@@ -48,6 +49,14 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
     return () => observer.disconnect()
   }, [])
   const discoveredFields = useRef<Record<string, string>>({})
+  const [events, setEvents] = useState<RecordingEvent[]>([])
+  useEffect(() => {
+    const controller = new AbortController()
+    fetchRecordingEvents(sessionId, controller.signal).then(next => setEvents(next.events)).catch(() => setEvents([]))
+    return () => controller.abort()
+  }, [sessionId])
+  const marks = useMemo(() => eventTimeline(events, summary?.start_time_ns), [events, summary?.start_time_ns])
+  const notable = marks.filter(mark => mark.level !== 'info')
   const queryKey = JSON.stringify([sessionId, topic, field, compareId, offsetS, windowRange])
   const loading = !!topic && result.key !== queryKey
 
@@ -145,6 +154,12 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
           return <div key={label} data-secondary={label === 'B'}><span>{label}</span>{rightTime >= leftTime && <i style={{ left: `${Math.max(0, (leftTime - start) / (end - start) * 100)}%`, width: `${Math.max(0, (rightTime - leftTime) / (end - start) * 100)}%` }} />}</div>
         })}
       </div>
+      {!!marks.length && <div className={styles.markers} aria-label={text(locale, 'Events', '事件')}>
+        {marks.filter(mark => mark.t >= start && mark.t <= end).map(mark => (
+          <button key={`${mark.t_ns}-${mark.kind}`} type="button" data-level={mark.level} style={{ left: `${(mark.t - start) / (end - start) * 100}%` }}
+            title={`${eventLabel(mark.kind, locale)}${mark.detail ? ` · ${mark.detail}` : ''}`} aria-label={eventLabel(mark.kind, locale)} onClick={() => seek(mark.t)} />
+        ))}
+      </div>}
       <input className={styles.scrubber} aria-label={text(locale, 'Historical playhead in seconds', '历史播放位置秒数')} type="range" min={start} max={end} step={Math.max(.001, (end - start) / 10000)} value={playhead} onChange={event => seek(Number(event.target.value))} />
       <div className={styles.transport}>
         <div className={styles.playControls}>
@@ -156,6 +171,13 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
         <span className={styles.time}><input aria-label={text(locale, 'Seek to second', '跳转到秒')} type="number" min={start} max={end} step="0.1" value={Number(playhead.toFixed(2))} onChange={event => seek(Number(event.target.value))} /> / {end.toFixed(2)} s</span>
         <div className={styles.zoom}><button onClick={() => zoom(.5)} aria-label={text(locale, 'Zoom into timeline', '放大时间窗')} title={text(locale, 'Zoom in around playhead', '以播放位置放大')}><ZoomIn size={15} /></button><button onClick={() => zoom(2)} aria-label={text(locale, 'Zoom out of timeline', '缩小时间窗')}><ZoomOut size={15} /></button><button onClick={resetView} title={text(locale, 'Show full recording', '显示完整时间')} aria-label={text(locale, 'Show full recording', '显示完整时间')}><RotateCcw size={13} /></button></div>
       </div>
+      {!!notable.length && <div className={styles.eventList}>
+        {notable.slice(0, 12).map(mark => (
+          <button key={`${mark.t_ns}-${mark.kind}`} type="button" data-level={mark.level} title={mark.detail || undefined} onClick={() => seek(mark.t)}>
+            <time>{mark.t.toFixed(1)} s</time>{eventLabel(mark.kind, locale)}
+          </button>
+        ))}
+      </div>}
     </div>
     {(hasVisualA || hasVisualB) && <>
       {compareId && narrow && <div className={styles.visualSourceTabs} role="group" aria-label={text(locale, 'Visible comparison source', '当前比较画面来源')}><button aria-pressed={visualSource === 'A'} onClick={() => setVisualSource('A')}>A</button><button aria-pressed={visualSource === 'B'} onClick={() => setVisualSource('B')}>B</button><span>{text(locale, 'Same shared playhead', '共用同一播放位置')}</span></div>}

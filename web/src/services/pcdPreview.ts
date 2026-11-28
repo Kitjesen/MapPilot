@@ -32,7 +32,7 @@ export function parsePcd(buffer: ArrayBuffer): Float32Array | null {
   }
   if (he < 0) return null
 
-  const hdr  = new TextDecoder().decode(bytes.slice(0, he))
+  const hdr  = new TextDecoder().decode(bytes.subarray(0, he))
   const flds = hdr.match(/^FIELDS\s+(.+)$/m)?.[1].split(/\s+/) ?? []
   const szs  = hdr.match(/^SIZE\s+(.+)$/m)?.[1].split(/\s+/).map(Number) ?? flds.map(() => 4)
   const nPts = parseInt(hdr.match(/^POINTS\s+(\d+)$/m)?.[1] ?? '0')
@@ -40,7 +40,7 @@ export function parsePcd(buffer: ArrayBuffer): Float32Array | null {
   if (xi < 0 || yi < 0) return null
 
   if (fmt.trim() === 'ascii') {
-    const lines = new TextDecoder().decode(bytes.slice(he)).trim().split('\n')
+    const lines = new TextDecoder().decode(bytes.subarray(he)).trim().split('\n')
     const cap = lines.length, out = new Float32Array(cap * 3)
     let n = 0
     for (let i = 0; i < cap; i++) {
@@ -48,7 +48,7 @@ export function parsePcd(buffer: ArrayBuffer): Float32Array | null {
       const x = +p[xi], y = +p[yi], z = zi >= 0 ? +p[zi] : 0
       if (isFinite(x) && isFinite(y) && isFinite(z)) { out[n++]=x; out[n++]=y; out[n++]=z }
     }
-    return out.slice(0, n)
+    return n === out.length ? out : out.subarray(0, n)
   }
   if (fmt.trim() === 'binary') {
     const stride = szs.reduce((a, b) => a + b, 0)
@@ -67,7 +67,9 @@ export function parsePcd(buffer: ArrayBuffer): Float32Array | null {
       const z = zi >= 0 ? dv.getFloat32(b + offsets[zi], true) : 0
       if (isFinite(x) && isFinite(y) && isFinite(z)) { out[n++]=x; out[n++]=y; out[n++]=z }
     }
-    return out.slice(0, n)
+    // `out` owns a dedicated ArrayBuffer distinct from `buffer`, so subarray
+    // avoids duplicating the full point cloud while remaining transferable.
+    return n === out.length ? out : out.subarray(0, n)
   }
   return null
 }

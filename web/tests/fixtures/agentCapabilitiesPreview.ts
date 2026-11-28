@@ -28,7 +28,7 @@ export function createAgentPreviewFetch(): typeof fetch {
         default_permission_mode: 'read_only', permission_modes: ['read_only', 'default', 'full_access'],
         models: [
           { id: 'kimi-demo', label: 'Kimi · 演示', provider: 'moonshot', reasoning, image_input: false, configured: true },
-          { id: 'codex:gpt-6.1-sol', label: 'GPT-6.1 Sol · Codex', provider: 'codex', reasoning, image_input: true, configured: connected },
+          { id: 'codex:gpt-6.2-astra', label: 'GPT-6.2 Astra · Codex', provider: 'codex', reasoning, image_input: true, configured: connected },
           { id: 'claude-demo', label: 'Claude', provider: 'claude', reasoning, image_input: true, configured: false, key_env: 'ANTHROPIC_API_KEY' },
           { id: 'openai-demo', label: 'OpenAI API', provider: 'openai', reasoning, image_input: true, configured: false, key_env: 'OPENAI_API_KEY' },
           { id: 'qwen-demo', label: 'Qwen', provider: 'qwen', reasoning, image_input: false, configured: false, key_env: 'DASHSCOPE_API_KEY' },

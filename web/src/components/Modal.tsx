@@ -10,6 +10,7 @@ interface ModalProps {
   title: React.ReactNode
   icon?: React.ReactNode
   danger?: boolean
+  nonBlocking?: boolean
   onClose: () => void
   children: React.ReactNode
   footer?: React.ReactNode
@@ -21,7 +22,7 @@ interface ModalProps {
 }
 
 export function ModalShell({
-  open, title, icon, danger, onClose, children, footer, initialFocus,
+  open, title, icon, danger, nonBlocking = false, onClose, children, footer, initialFocus,
   className, headerAction, onPointerMove, onPointerLeave,
 }: ModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -31,29 +32,39 @@ export function ModalShell({
     const dialog = dialogRef.current
     if (!dialog) return
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    dialog.showModal()
+    if (nonBlocking) {
+      if (!dialog.open) dialog.show?.()
+    } else {
+      dialog.showModal()
+    }
     const focusTarget = initialFocus?.current ?? dialog.querySelector<HTMLButtonElement>('[data-modal-cancel]')
     focusTarget?.focus()
     return () => {
       dialog.close()
       if (previousFocus?.isConnected) previousFocus.focus()
     }
-  }, [open, initialFocus])
+  }, [open, initialFocus, nonBlocking])
 
   if (!open) return null
 
   const content = (
     <dialog
       ref={dialogRef}
-      className={`${styles.dialog} ${className ?? ''}`}
+      className={`${styles.dialog} ${nonBlocking ? styles.nonBlocking : ''} ${className ?? ''}`}
       data-has-icon={Boolean(icon)}
+      data-non-blocking={nonBlocking || undefined}
       aria-labelledby={titleId}
       onPointerMove={onPointerMove}
       onPointerLeave={onPointerLeave}
       onCancel={event => { event.preventDefault(); event.stopPropagation(); onClose() }}
-      onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation() }}
+      onKeyDown={event => {
+        if (event.key === 'Escape') {
+          event.stopPropagation()
+          if (nonBlocking) { event.preventDefault(); onClose() }
+        }
+      }}
       onClick={event => {
-        if (event.target !== event.currentTarget) return
+        if (nonBlocking || event.target !== event.currentTarget) return
         const bounds = event.currentTarget.getBoundingClientRect()
         if (event.clientX < bounds.left || event.clientX > bounds.right
           || event.clientY < bounds.top || event.clientY > bounds.bottom) onClose()
@@ -85,6 +96,7 @@ interface PromptModalProps {
   initialValue?: string
   confirmLabel?: string
   icon?: React.ReactNode
+  nonBlocking?: boolean
   validate?: (value: string) => string | null
   onConfirm: (value: string) => void
   onCancel: () => void
@@ -99,6 +111,7 @@ export function PromptModal({
   initialValue = '',
   confirmLabel = '确认',
   icon = <Save size={18} />,
+  nonBlocking = false,
   validate,
   onConfirm,
   onCancel,
@@ -141,6 +154,7 @@ export function PromptModal({
       open={open}
       title={title}
       icon={icon}
+      nonBlocking={nonBlocking}
       onClose={onCancel}
       initialFocus={inputRef}
       footer={

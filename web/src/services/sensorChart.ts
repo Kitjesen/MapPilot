@@ -1,6 +1,6 @@
 export interface TraceSample { t: number; receivedAt?: number; gap_before?: boolean; values: Record<string, number | undefined> }
 export interface TraceChannel { id: string; label: string; group: string; unit: string; color: string }
-export const traceColors = ['#5b83cc','#bd814c','#8b72bc','#459b8b','#c36777','#6e9a49','#b59535','#4a9cb7','#ab74a2','#85775e','#6477ad','#b27765','#5a9380','#9d81bc','#849555','#bd688f']
+export const traceColors = ['#3b82f6','#f59e0b','#a855f7','#10b981','#ec4899','#22c55e','#eab308','#06b6d4','#d946ef','#f97316','#6366f1','#ef4444','#14b8a6','#8b5cf6','#84cc16','#f43f5e']
 export const traceSpan = (seconds: number) => Math.max(5, Math.min(300, Math.round(seconds)))
 export function traceEnd(rows: readonly TraceSample[], end: number | null): number {
   const latest = rows.at(-1)?.t ?? 0

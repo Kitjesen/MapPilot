@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Download, Globe2, LocateFixed, MapPin, Plus, Trash2, Upload, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Calendar, Download, Globe2, LocateFixed, MapPin, Plus, Trash2, Upload, X } from 'lucide-react'
 import { ModalShell } from './Modal'
 import { InspectionCalendar } from './InspectionCalendar'
 import * as api from '../services/api'
@@ -50,7 +50,7 @@ function InspectionPlans({ locale }: { locale: Locale }) {
       </details>} onOpenTask={id => { setTask(null); setError(''); setTaskId(id) }} />
     {taskId && <section className={styles.taskSnapshot} aria-label="计划任务回执"><strong>任务回执</strong>
       <span>{taskId}</span><span>{task ? task.current_state : error ? `回执读取失败：${error}` : '正在读取…'}</span>
-      {task && <span>{task.execution_confirmed ? '执行状态已确认' : '尚未确认实际执行'}{task.reason ? ` · ${task.reason}` : ''}</span>}
+      {task && <span>{task.execution_confirmed ? '执行已确认' : '执行待确认'}{task.reason ? ` · ${task.reason}` : ''}</span>}
       <button onClick={() => { setTaskId(''); setTask(null) }}>收起</button></section>}
   </>
 }
@@ -96,21 +96,20 @@ function CityMap({ points, onPick }: { points: GeographicPoint[]; onPick: (longi
   return <div className={styles.mapPanel}>
     <div ref={container} className={styles.mapCanvas} />
     {['missing', 'incomplete', 'invalid'].includes(mapState) && <div className={styles.mapPlaceholder}>
-      <Globe2 size={36} strokeWidth={1.2} /><strong>{mapState === 'invalid' ? '地图配置格式有误' : '城市底图未配置'}</strong><span>可先导入 GPS 点位或输入经纬度</span>
+      <Globe2 size={36} strokeWidth={1.2} /><strong>{mapState === 'invalid' ? '地图配置有误' : '底图未配置'}</strong><span>可导入点位或手动输入经纬度</span>
     </div>}
-    {['loading', 'configured'].includes(mapState) && !instance && !error && <span className={styles.mapMessage}>正在加载高德地图…</span>}
+    {['loading', 'configured'].includes(mapState) && !instance && !error && <span className={styles.mapMessage}>正在加载地图…</span>}
     {error && <span className={styles.mapMessage} role="status">{error}</span>}
-    {instance && !error && <span className={styles.mapMessage}>点击地图选点 · GCJ-02</span>}
+    {instance && !error && <span className={styles.mapMessage}>点击地图选点</span>}
   </div>
 }
 
 function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () => void }) {
-  const [tab, setTab] = useState<'points' | 'plans'>('points')
   const [initial] = useState(() => {
     try {
       const stored = localStorage.getItem(GEOGRAPHIC_DRAFT_KEY)
       return { points: stored ? parseGeographicPoints(stored) : [], error: '' }
-    } catch { return { points: [], error: '本机草稿读取失败；原记录未覆盖，请先检查浏览器存储' } }
+    } catch { return { points: [], error: '草稿读取失败' } }
   })
   const [points, setPoints] = useState<GeographicPoint[]>(initial.points)
   const [error, setError] = useState(initial.error)
@@ -126,22 +125,21 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
 
   function update(next: GeographicPoint[]) {
     if (next.length > MAX_GEOGRAPHIC_POINTS) throw new Error('最多保存 500 个点位')
-    // Save before replacing the visible draft so quota failures cannot look successful.
     localStorage.setItem(GEOGRAPHIC_DRAFT_KEY, serializeGeographicPoints(next))
     setPoints(next)
     setError('')
-    setNotice('已保存到此浏览器')
+    setNotice('已保存')
   }
   function change(next: GeographicPoint[]) {
-    try { update(next) } catch (reason) { setError(reason instanceof Error ? reason.message : '草稿保存失败') }
+    try { update(next) } catch (reason) { setError(reason instanceof Error ? reason.message : '保存失败') }
   }
   async function importFile(file: File) {
     try {
-      if (file.size > 1_000_000) throw new Error('点位文件不能超过 1 MB')
+      if (file.size > 1_000_000) throw new Error('文件不能超过 1 MB')
       const imported = parseGeographicPoints(await file.text())
       if (!imported.length) throw new Error('文件中没有点位')
       update([...points, ...imported])
-      setNotice(`已导入 ${imported.length} 个点位 · 仅保存草稿`)
+      setNotice(`已导入 ${imported.length} 个点位`)
     } catch (reason) { setError(reason instanceof Error ? reason.message : '导入失败') }
   }
   async function locate() {
@@ -152,16 +150,16 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
     const timeout = window.setTimeout(() => controller.abort(), 6000)
     try {
       const response = await dashboardFetch('/api/v1/geography/location', { signal: controller.signal, cache: 'no-store' })
-      if (!response.ok) throw new Error('机器人定位接口不可用')
+      if (!response.ok) throw new Error('定位服务未连接')
       const result = await response.json()
       if (result.state !== 'ready' || !result.location) {
-        const reasons: Record<string, string> = { unavailable: '未接入机器人 GNSS', no_fix: '机器人 GNSS 尚未定位',
-          stale: '机器人 GNSS 数据已过期', invalid: '机器人 GNSS 数据异常' }
-        throw new Error(reasons[result.state] ?? '无法读取机器人定位')
+        const reasons: Record<string, string> = { unavailable: '未接入卫星定位', no_fix: '卫星定位未就绪',
+          stale: '卫星定位已过期', invalid: '卫星定位异常' }
+        throw new Error(reasons[result.state] ?? '无法读取机器人位置')
       }
       const point = geographicPoint({ ...result.location, name: '机器人位置', datum: 'WGS84' })
       setLongitude(String(point.longitude)); setLatitude(String(point.latitude)); setDatum(point.datum)
-      setName(point.name); setNotice('已填入机器人位置，添加后保存')
+      setName(point.name); setNotice('已填入机器人位置')
     } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '定位读取失败')
       else setError('定位读取超时') }
     finally { window.clearTimeout(timeout); setLocating(false) }
@@ -171,13 +169,8 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
     const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'lingtu-geographic-points.json'; anchor.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
-  return <ModalShell open title={text(locale, 'Campus map', '城市地图')} onClose={onClose} className={styles.dialog}
+  return <ModalShell open title={text(locale, 'City map', '城市地图')} onClose={onClose} className={styles.dialog}
     headerAction={<button className={styles.close} data-modal-cancel onClick={onClose} aria-label="关闭城市地图"><X size={18} /></button>}>
-    <div className={styles.tabs} role="tablist" aria-label="城市巡检视图">
-      <button role="tab" aria-selected={tab === 'points'} onClick={() => setTab('points')}>地理点位</button>
-      <button role="tab" aria-selected={tab === 'plans'} onClick={() => setTab('plans')}>巡检计划</button>
-    </div>
-    {tab === 'plans' ? <InspectionPlans locale={locale} /> : <>
     <div className={styles.toolbar}>
       <span>园区／街区 <b>{points.length} 个点位</b></span>
       <div><button onClick={() => fileInput.current?.click()}><Upload size={15} />导入点位</button>
@@ -187,12 +180,12 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
       }} />
     </div>
     <div className={styles.layout}>
-      <CityMap points={points} onPick={(lng, lat) => { setLongitude(lng.toFixed(7)); setLatitude(lat.toFixed(7)); setDatum('GCJ02'); setNotice('地图选点已填入，添加后保存') }} />
+      <CityMap points={points} onPick={(lng, lat) => { setLongitude(lng.toFixed(7)); setLatitude(lat.toFixed(7)); setDatum('GCJ02'); setNotice('已填入地图选点') }} />
       <section className={styles.points} aria-label="巡检地理点草稿">
-        <header><strong>巡检点位</strong><span>草稿</span></header>
+        <header><strong>巡检点位</strong><span>{points.length}</span></header>
         <ol>{points.map((point, index) => <li key={index}>
           <span className={styles.number}>{index + 1}</span><div className={styles.pointText}><strong>{point.name}</strong>
-            <span>{point.longitude.toFixed(6)}, {point.latitude.toFixed(6)}</span><small>{point.datum === 'GCJ02' ? 'GCJ-02' : 'WGS84'}</small></div>
+            <span>{point.longitude.toFixed(6)}, {point.latitude.toFixed(6)}</span></div>
           <div className={styles.pointActions}>
             <button aria-label={`上移 ${point.name}`} disabled={index === 0} onClick={() => { const next = [...points]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; change(next) }}><ArrowUp size={13} /></button>
             <button aria-label={`下移 ${point.name}`} disabled={index === points.length - 1} onClick={() => { const next = [...points]; [next[index + 1], next[index]] = [next[index], next[index + 1]]; change(next) }}><ArrowDown size={13} /></button>
@@ -213,14 +206,12 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
       <label><span>名称</span><input aria-label="点位名称" maxLength={80} placeholder="巡检点" value={name} onChange={e => setName(e.target.value)} /></label>
       <label><span>经度</span><input aria-label="经度" inputMode="decimal" required value={longitude} onChange={e => setLongitude(e.target.value)} /></label>
       <label><span>纬度</span><input aria-label="纬度" inputMode="decimal" required value={latitude} onChange={e => setLatitude(e.target.value)} /></label>
-      <label><span>坐标系</span><select aria-label="坐标系" value={datum} onChange={e => setDatum(e.target.value as GeographicDatum)}><option value="WGS84">GPS · WGS84</option><option value="GCJ02">高德 · GCJ-02</option></select></label>
+      <label><span>坐标来源</span><select aria-label="坐标来源" value={datum} onChange={e => setDatum(e.target.value as GeographicDatum)}><option value="WGS84">卫星定位</option><option value="GCJ02">地图选点</option></select></label>
       <button type="submit" className={styles.add}><Plus size={15} />添加</button>
-      <button type="button" disabled={locating} onClick={() => void locate()} aria-label="读取机器人 GPS 位置"><LocateFixed size={16} />{locating ? '读取中' : '机器人位置'}</button>
+      <button type="button" disabled={locating} onClick={() => void locate()} aria-label="读取机器人当前位置"><LocateFixed size={16} />{locating ? '读取中' : '机器人位置'}</button>
     </form>
     {error && <div className={styles.error} role="alert">{error}</div>}
     {!error && notice && <div className={styles.notice} role="status">{notice}</div>}
-    <footer className={styles.footer}><span>尚未对齐本地地图</span><button disabled title="需完成地理坐标与当前本地地图标定，并通过机器人路径检查">生成可执行路线</button></footer>
-    </>}
   </ModalShell>
 }
 
@@ -228,4 +219,19 @@ export function GeographicPlannerButton({ locale, className }: { locale: Locale;
   const [open, setOpen] = useState(false)
   return <><button type="button" className={className} onClick={() => setOpen(true)}><Globe2 size={15} />{text(locale, 'City map', '城市地图')}</button>
     {open && <GeographicPlanner locale={locale} onClose={() => setOpen(false)} />}</>
+}
+
+export function InspectionPlansButton({ locale, className }: { locale: Locale; className?: string }) {
+  const [open, setOpen] = useState(false)
+  return <>
+    <button type="button" className={className} onClick={() => setOpen(true)}>
+      <Calendar size={15} />{text(locale, 'Plans', '巡检计划')}
+    </button>
+    {open && (
+      <ModalShell open title={text(locale, 'Inspection plans', '巡检计划')} onClose={() => setOpen(false)} className={styles.dialog}
+        headerAction={<button className={styles.close} data-modal-cancel onClick={() => setOpen(false)} aria-label="关闭巡检计划"><X size={18} /></button>}>
+        <InspectionPlans locale={locale} />
+      </ModalShell>
+    )}
+  </>
 }

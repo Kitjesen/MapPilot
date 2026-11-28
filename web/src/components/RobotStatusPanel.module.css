@@ -6,10 +6,10 @@
   min-height: 0;
   overflow-y: auto;
   padding: 20px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--bg-layer-1);
-  box-shadow: var(--shadow-sm);
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface);
+  box-shadow: none;
 }
 
 .header,

@@ -6,6 +6,7 @@ import ts from 'typescript'
 import * as truth from '../src/services/authoritativeTruth.ts'
 import * as mapScene from '../src/services/mapSceneState.ts'
 import * as telemetry from '../src/services/jointTelemetryStream.ts'
+import * as motionTelemetry from '../src/services/motionTelemetryStream.ts'
 import * as navigation from '../src/services/navigationStatus.ts'
 import { mapLocalizationState } from '../src/services/mapLabel.ts'
 import type { StateResponse } from '../src/types/index.ts'
@@ -130,6 +131,7 @@ function mount(fetchState: () => Promise<StateResponse>, fetchPath = async () =>
       if (name.endsWith('/navigationStatus')) return navigation
       if (name.endsWith('/mapSceneState.ts')) return mapScene
       if (name.endsWith('/jointTelemetryStream.ts')) return telemetry
+      if (name.endsWith('/motionTelemetryStream.ts')) return motionTelemetry
       throw new Error(name)
     },
     EventSource: FakeSource,
@@ -276,5 +278,40 @@ test('refresh failure keeps prior evidence and reports the failure to the refres
     h.socket.snapshot(snapshot('stream-recovered'))
     assert.equal(h.state().truthError, null)
     assert.equal(mapLocalizationState(h.state(), 1008), 'tracking')
+  } finally { h.cleanup() }
+})
+
+test('subscribeAgentEvents delivers every agent message, turn and approval in order without dropping multi-event batches', () => {
+  const h = mount(async () => snapshot('office'))
+  try {
+    h.socket.onopen?.()
+    const received: Array<{ type: string; id?: string }> = []
+    const unsubscribeBroken = h.state().subscribeAgentEvents(() => {
+      throw new Error('subscriber crash')
+    })
+    const unsubscribe = h.state().subscribeAgentEvents(event => {
+      if (event.type === 'agent_message') received.push({ type: event.type, id: event.id })
+      else if (event.type === 'agent_turn') received.push({ type: event.type, id: event.turn.turn_id })
+      else if (event.type === 'agent_approval') received.push({ type: event.type, id: event.approval.approval_id })
+    })
+    const batch = [
+      { type: 'agent_message', conversation_id: 'c1', id: 'm1', turn_id: 't1', seq: 1, revision: 1, role: 'assistant', text: 'A', ts: 1 },
+      { type: 'agent_message', conversation_id: 'c1', id: 'm1', turn_id: 't1', seq: 1, revision: 2, role: 'assistant', text: 'AB', ts: 2 },
+      { type: 'agent_approval', conversation_id: 'c1', approval: { approval_id: 'ap1', turn_id: 't1', tool_name: 'switch_runtime_mode', arguments: { mode: 'nav' }, state: 'pending' }, ts: 3 },
+      { type: 'agent_turn', conversation_id: 'c1', turn: { turn_id: 't1', state: 'completed' }, ts: 4 },
+    ]
+    h.socket.onmessage?.({ data: batch.map(item => JSON.stringify(item)).join('\n') })
+    h.socket.onmessage?.({ data: JSON.stringify({ type: 'agent_message', conversation_id: 'c1', id: 'm2', turn_id: 't2', seq: 2, revision: 1, role: 'assistant', text: 'next', ts: 5 }) })
+    assert.deepEqual(received, [
+      { type: 'agent_message', id: 'm1' },
+      { type: 'agent_message', id: 'm1' },
+      { type: 'agent_approval', id: 'ap1' },
+      { type: 'agent_turn', id: 't1' },
+      { type: 'agent_message', id: 'm2' },
+    ])
+    unsubscribe()
+    unsubscribeBroken()
+    h.socket.onmessage?.({ data: JSON.stringify({ type: 'agent_turn', conversation_id: 'c1', turn: { turn_id: 't3', state: 'cancelled' }, ts: 6 }) })
+    assert.equal(received.length, 5)
   } finally { h.cleanup() }
 })

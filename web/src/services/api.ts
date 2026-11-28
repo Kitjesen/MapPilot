@@ -4,8 +4,7 @@ import type { RecordingCameraFrame, RecordingSceneInfoResponse, RecordingSceneQu
 import type { StairAnnotation, StairListResponse } from '../types/stairs.ts'
 import type { MapEditOperation, MapEditPreview, MapEditSource } from '../types/mapEdit.ts'
 import { MapEditSaveUnconfirmed, mapEditWireOperations } from './mapEdit.ts'
-import { fetchMapPreview } from './mapPreview.ts'
-import { parsePcd } from './pcdPreview.ts'
+import { decodePcdBuffer, fetchMapChunks, fetchMapPreview, type MapChunkFocus, type MapPcdLod } from './mapPreview.ts'
 // Centralized API service layer for LingTu web dashboard
 // All fetch() calls in one place.
 
@@ -25,6 +24,8 @@ import type {
   RecordingStreamsResponse,
   RecordingSummaryResponse,
   RecordingValidationResponse,
+  RecordingEventsResponse,
+  BlackboxStatusResponse,
   ClientLinks,
   CommandReceipt,
   ControlCommandResponse,
@@ -62,7 +63,6 @@ import type {
   MapInfo,
   MapLifecycleResponse,
   MapListResponse,
-  MapPointsResponse,
   NavigationStatusResponse,
   NavigationDdsSnapshotResponse,
   NavigationTaskStatusQueryResponse,
@@ -96,29 +96,126 @@ export function fetchMapStairs(map: string): Promise<StairListResponse> {
 export async function saveMapStair(map: string, stair: StairAnnotation): Promise<StairListResponse> {
   const { id, name, content_epoch, frame_id, bounds, lower, upper } = stair
   const body = { name, content_epoch, frame_id, bounds, lower, upper }
-  return readJsonResponse(await dashboardFetch(`/api/v1/maps/${encodeURIComponent(map)}/stairs/${encodeURIComponent(id)}`, {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  }))
+  invalidateCoalesced('mapList')
+  try {
+    return await readJsonResponse(await dashboardFetch(`/api/v1/maps/${encodeURIComponent(map)}/stairs/${encodeURIComponent(id)}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }))
+  } finally {
+    invalidateCoalesced('mapList')
+  }
 }
 
 export async function deleteMapStair(map: string, id: string, epoch: number): Promise<StairListResponse> {
-  return readJsonResponse(await dashboardFetch(
-    `/api/v1/maps/${encodeURIComponent(map)}/stairs/${encodeURIComponent(id)}?content_epoch=${epoch}`, { method: 'DELETE' },
-  ))
+  invalidateCoalesced('mapList')
+  try {
+    return await readJsonResponse(await dashboardFetch(
+      `/api/v1/maps/${encodeURIComponent(map)}/stairs/${encodeURIComponent(id)}?content_epoch=${epoch}`, { method: 'DELETE' },
+    ))
+  } finally {
+    invalidateCoalesced('mapList')
+  }
 }
 
 type CommandResponse = ControlCommandResponse | LeaseResponse
 
 export interface SavedMapPointCloud {
-  points: number[]
+  points: Float32Array
   frameId: string
   epoch: number | null
   mapName: string
   contentEpoch: number | null
   timestamp: number
+  lod?: MapPcdLod
+  colorRange?: { min: number; max: number } | null
+  bounds?: { min: [number, number, number]; max: [number, number, number] } | null
+  chunked?: boolean
+  chunkCenter?: MapChunkFocus | null
+  chunkSizeM?: number | null
+}
+
+export interface FetchSavedMapPointCloudOptions {
+  lod?: MapPcdLod
+  contentEpoch?: number | null
+  signal?: AbortSignal
+  focus?: MapChunkFocus | null
+  streamChunks?: boolean
+  chunkRadius?: number
+  maxPoints?: number
 }
 
 let clientLinks: ClientLinks = {}
+
+interface EarlyBootHandle {
+  bootstrapPromise?: Promise<Response> | null
+}
+
+const STARTUP_COALESCE_MS = 2_000
+type CoalescedKey = 'bootstrap' | 'mapList' | 'mapOperations'
+interface CoalescedEntry {
+  url: string
+  fetchFn: typeof fetch | undefined
+  expiresAt: number
+  promise: Promise<unknown>
+}
+const coalescedReads = new Map<CoalescedKey, CoalescedEntry>()
+
+function invalidateCoalesced(...keys: CoalescedKey[]): void {
+  for (const key of keys) coalescedReads.delete(key)
+}
+
+function coalescedRead<T>(key: CoalescedKey, url: string, loader: () => Promise<T>): Promise<T> {
+  const currentFetch = globalThis.fetch
+  const existing = coalescedReads.get(key)
+  if (
+    existing
+    && existing.url === url
+    && existing.fetchFn === currentFetch
+    && (existing.expiresAt === Infinity || Date.now() < existing.expiresAt)
+  ) {
+    return existing.promise as Promise<T>
+  }
+  const promise = loader()
+  const entry: CoalescedEntry = {
+    url,
+    fetchFn: currentFetch,
+    expiresAt: Infinity,
+    promise,
+  }
+  coalescedReads.set(key, entry)
+  promise.then(
+    () => {
+      if (coalescedReads.get(key) === entry) {
+        entry.expiresAt = Date.now() + STARTUP_COALESCE_MS
+      }
+    },
+    (error) => {
+      if (coalescedReads.get(key) === entry) {
+        if (error instanceof GatewayApiError && error.statusCode === 503) {
+          entry.expiresAt = Date.now() + STARTUP_COALESCE_MS
+        } else {
+          coalescedReads.delete(key)
+        }
+      }
+    },
+  )
+  return promise
+}
+
+function withAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -224,21 +321,6 @@ function apiPath(linkName: keyof ClientLinks, fallback: string): string {
     return link
   }
   return link
-}
-
-function mapPointsPath(name: string): string {
-  const encoded = encodeURIComponent(name)
-  const template =
-    clientLinks.saved_map_points ??
-    clientLinks.map_points ??
-    '/api/v1/maps/{name}/points?max_points=30000'
-  const withName = template.includes('{name}')
-    ? template.replace('{name}', encoded)
-    : `/api/v1/maps/${encoded}/points?max_points=30000`
-  const url = new URL(withName, window.location.origin)
-  // Only scene identity comes from JSON; geometry is loaded from the full PCD.
-  url.searchParams.set('max_points', '1')
-  return `${url.pathname}${url.search}`
 }
 
 function locationDetailPath(name: string): string {
@@ -356,7 +438,22 @@ async function readMapLifecycle(res: Response): Promise<MapLifecycleResponse> {
 // --- App bootstrap / read APIs ---
 
 export async function fetchAppBootstrap(): Promise<AppBootstrapResponse> {
-  const data = await fetchJson<AppBootstrapResponse>(apiPath('bootstrap', '/api/v1/app/bootstrap'))
+  const url = apiPath('bootstrap', '/api/v1/app/bootstrap')
+  const data = await coalescedRead('bootstrap', url, async () => {
+    const boot = typeof window !== 'undefined'
+      ? (window as Window & { __lingtuEarlyBoot?: EarlyBootHandle }).__lingtuEarlyBoot
+      : undefined
+    const earlyPromise = url === '/api/v1/app/bootstrap' ? boot?.bootstrapPromise ?? null : null
+    if (earlyPromise && boot) {
+      boot.bootstrapPromise = null
+      try {
+        return await readJsonResponse<AppBootstrapResponse>(await earlyPromise)
+      } catch {
+        // Retry via standard fetch if the early head pre-connect failed.
+      }
+    }
+    return fetchJson<AppBootstrapResponse>(url)
+  })
   setClientLinks(data.links)
   return data
 }
@@ -888,10 +985,15 @@ export async function resumeNavigationTask(
 }
 
 export async function sendMode(mode: 'manual' | 'autonomous' | 'estop'): Promise<ControlCommandResponse> {
-  return postJson<ControlCommandResponse>(
-    apiPath('mode', '/api/v1/mode'),
-    commandBody('mode', { mode }),
-  )
+  invalidateCoalesced('bootstrap')
+  try {
+    return await postJson<ControlCommandResponse>(
+      apiPath('mode', '/api/v1/mode'),
+      commandBody('mode', { mode }),
+    )
+  } finally {
+    invalidateCoalesced('bootstrap')
+  }
 }
 
 export async function sendVisualServo(
@@ -899,11 +1001,13 @@ export async function sendVisualServo(
   target?: string | null,
   targetId?: string | null,
   followTask?: FollowTaskRef | null,
+  requireConfirmation?: boolean,
 ): Promise<ControlCommandResponse | FollowTaskCommandResponse> {
   const body: VisualServoRequest = {
     mode,
     target: mode === 'stop' ? null : target,
     target_id: mode === 'follow' ? targetId : null,
+    ...(mode === 'follow' && requireConfirmation ? { require_confirmation: true } : {}),
     ...(mode === 'stop' && followTask
       ? {
           follow_task_id: followTask.follow_task_id,
@@ -974,10 +1078,15 @@ export function confirmFollowTarget(task: FollowTaskRef, targetId: string, obser
 }
 
 export async function updateLease(action: LeaseAction, ttl = 30): Promise<LeaseResponse> {
-  return postJson<LeaseResponse>(
-    apiPath('lease', '/api/v1/lease'),
-    commandBody('lease', { action, ttl }),
-  )
+  invalidateCoalesced('bootstrap')
+  try {
+    return await postJson<LeaseResponse>(
+      apiPath('lease', '/api/v1/lease'),
+      commandBody('lease', { action, ttl }),
+    )
+  } finally {
+    invalidateCoalesced('bootstrap')
+  }
 }
 
 // --- SLAM ---
@@ -989,9 +1098,10 @@ export async function fetchSlamStatus(): Promise<SlamStatusResponse> {
 // --- Maps ---
 
 export async function fetchMapList(): Promise<MapListResponse> {
-  return readJsonResponse<MapListResponse>(await dashboardFetch(apiPath('maps', '/api/v1/slam/maps'), {
-    cache: 'no-store',
-  }))
+  const url = apiPath('maps', '/api/v1/slam/maps')
+  return coalescedRead('mapList', url, async () =>
+    readJsonResponse<MapListResponse>(await dashboardFetch(url, { cache: 'no-store' })),
+  )
 }
 
 export async function fetchMaps(): Promise<MapInfo[]> {
@@ -1000,19 +1110,29 @@ export async function fetchMaps(): Promise<MapInfo[]> {
 }
 
 export async function deleteMap(name: string): Promise<MapLifecycleResponse> {
-  const res = await dashboardFetch(mapNamedPath('map_delete', '/api/v1/maps/{name}', name), {
-    method: 'DELETE',
-  })
-  return readMapLifecycle(res)
+  invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  try {
+    const res = await dashboardFetch(mapNamedPath('map_delete', '/api/v1/maps/{name}', name), {
+      method: 'DELETE',
+    })
+    return await readMapLifecycle(res)
+  } finally {
+    invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  }
 }
 
 export async function renameMap(oldName: string, newName: string): Promise<MapLifecycleResponse> {
-  const res = await dashboardFetch(apiPath('map_rename', '/api/v1/map/rename'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ old_name: oldName, new_name: newName }),
-  })
-  return readMapLifecycle(res)
+  invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  try {
+    const res = await dashboardFetch(apiPath('map_rename', '/api/v1/map/rename'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ old_name: oldName, new_name: newName }),
+    })
+    return await readMapLifecycle(res)
+  } finally {
+    invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  }
 }
 
 export interface SaveMapResult extends MapLifecycleResponse {
@@ -1173,12 +1293,17 @@ function waitDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
 }
 
 export async function saveMap(name: string, autoProcess = true): Promise<SaveMapResult> {
-  const res = await dashboardFetch(apiPath('map_save', '/api/v1/map/save'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, auto_process: autoProcess }),
-  })
-  return readMapSaveResponse(res)
+  invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  try {
+    const res = await dashboardFetch(apiPath('map_save', '/api/v1/map/save'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, auto_process: autoProcess }),
+    })
+    return await readMapSaveResponse(res)
+  } finally {
+    invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  }
 }
 
 export async function fetchMapSaveOperation(operationId: string, signal?: AbortSignal): Promise<SaveMapResult> {
@@ -1191,38 +1316,65 @@ export interface MapSaveOperationList {
 }
 
 export async function fetchMapSaveOperations(signal?: AbortSignal): Promise<MapSaveOperationList> {
-  return readJsonResponse<MapSaveOperationList>(
-    await dashboardFetch(apiPath('map_operations', '/api/v1/maps/operations'), { signal }),
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+  }
+  const url = apiPath('map_operations', '/api/v1/maps/operations')
+  return withAbortSignal(
+    coalescedRead('mapOperations', url, async () =>
+      readJsonResponse<MapSaveOperationList>(await dashboardFetch(url)),
+    ),
+    signal,
   )
 }
 
 export async function retryMapSaveOperation(operationId: string): Promise<SaveMapResult> {
-  return readMapSaveResponse(await dashboardFetch(mapSaveOperationPath(operationId, 'retry'), {
-    method: 'POST',
-  }))
+  invalidateCoalesced('mapList', 'mapOperations')
+  try {
+    return await readMapSaveResponse(await dashboardFetch(mapSaveOperationPath(operationId, 'retry'), {
+      method: 'POST',
+    }))
+  } finally {
+    invalidateCoalesced('mapList', 'mapOperations')
+  }
 }
 
 export async function cancelMapSaveOperation(operationId: string): Promise<SaveMapResult> {
-  return readMapSaveResponse(await dashboardFetch(mapSaveOperationPath(operationId, 'cancel'), {
-    method: 'POST',
-  }))
+  invalidateCoalesced('mapList', 'mapOperations')
+  try {
+    return await readMapSaveResponse(await dashboardFetch(mapSaveOperationPath(operationId, 'cancel'), {
+      method: 'POST',
+    }))
+  } finally {
+    invalidateCoalesced('mapList', 'mapOperations')
+  }
 }
 
 export async function processMapSaveOperation(operationId: string): Promise<SaveMapResult> {
-  return readMapSaveResponse(await dashboardFetch(mapSaveOperationPath(operationId, 'process'), {
-    method: 'POST',
-  }))
+  invalidateCoalesced('mapList', 'mapOperations')
+  try {
+    return await readMapSaveResponse(await dashboardFetch(mapSaveOperationPath(operationId, 'process'), {
+      method: 'POST',
+    }))
+  } finally {
+    invalidateCoalesced('mapList', 'mapOperations')
+  }
 }
 
 export async function reoptimizeMapSaveOperation(
   operationId: string,
   requestId = makeRequestId('map-reoptimize'),
 ): Promise<SaveMapResult> {
-  return readMapSaveResponse(await dashboardFetch(mapSaveOperationPath(operationId, 'reoptimize'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ request_id: requestId }),
-  }))
+  invalidateCoalesced('mapList', 'mapOperations')
+  try {
+    return await readMapSaveResponse(await dashboardFetch(mapSaveOperationPath(operationId, 'reoptimize'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: requestId }),
+    }))
+  } finally {
+    invalidateCoalesced('mapList', 'mapOperations')
+  }
 }
 
 export function mapSaveSourceUrl(operationId: string): string {
@@ -1270,6 +1422,7 @@ export async function waitForMapSaveOperation(
     options.onProgress?.(last)
     const state = mapSaveState(last)
     if (state === 'SUCCEEDED') {
+      invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
       return { state: 'saved', result: {
         ...admission,
         ...last,
@@ -1299,36 +1452,51 @@ export async function importPcdMap(
   sourcePath: string,
   voxelSize = 0,
 ): Promise<MapLifecycleResponse> {
-  const res = await dashboardFetch(apiPath('map_import_pcd', '/api/v1/maps/import_pcd'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, source_path: sourcePath, voxel_size: voxelSize }),
-  })
-  return readMapLifecycle(res)
+  invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  try {
+    const res = await dashboardFetch(apiPath('map_import_pcd', '/api/v1/maps/import_pcd'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, source_path: sourcePath, voxel_size: voxelSize }),
+    })
+    return await readMapLifecycle(res)
+  } finally {
+    invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  }
 }
 
 export async function cropMap(
   name: string,
   bounds: Record<string, unknown>,
 ): Promise<MapLifecycleResponse> {
-  const res = await dashboardFetch(mapNamedPath('map_crop', '/api/v1/maps/{name}/crop', name), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bounds }),
-  })
-  return readMapLifecycle(res)
+  invalidateCoalesced('mapList')
+  try {
+    const res = await dashboardFetch(mapNamedPath('map_crop', '/api/v1/maps/{name}/crop', name), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bounds }),
+    })
+    return await readMapLifecycle(res)
+  } finally {
+    invalidateCoalesced('mapList')
+  }
 }
 
 export async function markMapZone(
   name: string,
   body: Record<string, unknown>,
 ): Promise<MapLifecycleResponse> {
-  const res = await dashboardFetch(mapNamedPath('map_mark_zone', '/api/v1/maps/{name}/mark_zone', name), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  return readMapLifecycle(res)
+  invalidateCoalesced('mapList')
+  try {
+    const res = await dashboardFetch(mapNamedPath('map_mark_zone', '/api/v1/maps/{name}/mark_zone', name), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    return await readMapLifecycle(res)
+  } finally {
+    invalidateCoalesced('mapList')
+  }
 }
 
 export interface EditedMapResponse extends MapLifecycleResponse {
@@ -1358,6 +1526,7 @@ export async function previewEditedMap(source: MapEditSource, operations: readon
 }
 
 export async function saveEditedMap(source: Pick<MapEditSource, 'name' | 'contentEpoch'>, name: string, operations: readonly MapEditOperation[]): Promise<EditedMapResponse> {
+  invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
   let res: Response
   try {
     res = await dashboardFetch(mapNamedPath('map_save_as', '/api/v1/maps/{name}/save_as', source.name), {
@@ -1368,14 +1537,20 @@ export async function saveEditedMap(source: Pick<MapEditSource, 'name' | 'conten
   } catch { throw new MapEditSaveUnconfirmed() }
   try { return await readMapLifecycle(res) as EditedMapResponse }
   catch (reason) { if (res.ok) throw new MapEditSaveUnconfirmed(); throw reason }
+  finally { invalidateCoalesced('bootstrap', 'mapList', 'mapOperations') }
 }
 
 export async function buildMapOctomap(name: string, options?: Record<string, unknown>): Promise<MapLifecycleResponse> {
-  const res = await dashboardFetch(mapNamedPath('map_build_octomap', '/api/v1/maps/{name}/build_octomap', name), {
-    method: 'POST',
-    ...(options ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options) } : {}),
-  })
-  return readMapLifecycle(res)
+  invalidateCoalesced('mapList')
+  try {
+    const res = await dashboardFetch(mapNamedPath('map_build_octomap', '/api/v1/maps/{name}/build_octomap', name), {
+      method: 'POST',
+      ...(options ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options) } : {}),
+    })
+    return await readMapLifecycle(res)
+  } finally {
+    invalidateCoalesced('mapList')
+  }
 }
 
 export async function validateMapPlan(
@@ -1447,64 +1622,73 @@ export async function fetchSession(): Promise<SessionState> {
 }
 
 export async function resetMapCloud(): Promise<MapLifecycleResponse> {
-  const res = await dashboardFetch(apiPath('map_cloud_reset', '/api/v1/map_cloud/reset'), { method: 'POST' })
-  const data = await readMapLifecycle(res)
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('lingtu:cloud-reset'))
+  invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
+  try {
+    const res = await dashboardFetch(apiPath('map_cloud_reset', '/api/v1/map_cloud/reset'), { method: 'POST' })
+    const data = await readMapLifecycle(res)
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('lingtu:cloud-reset'))
+    }
+    return data
+  } finally {
+    invalidateCoalesced('bootstrap', 'mapList', 'mapOperations')
   }
-  return data
-}
-
-export async function fetchSavedMapPointsResponse(name: string): Promise<MapPointsResponse> {
-  return fetchJson<MapPointsResponse>(mapPointsPath(name))
 }
 
 export async function fetchMapEditCloud(name: string, contentEpoch: number, signal?: AbortSignal) {
-  const preview = await fetchMapPreview(name, contentEpoch, signal)
-  const points = parsePcd(preview.buffer)
-  if (!points || points.length < 3) throw new Error('地图点云为空或格式不支持')
-  return { points: Array.from(points), frameId: preview.frameId, contentEpoch: preview.contentEpoch }
+  const preview = await fetchMapPreview(name, contentEpoch, signal, 'full')
+  const cloud = await decodePcdBuffer(preview.buffer, signal)
+  return { points: cloud.positions, frameId: preview.frameId, contentEpoch: preview.contentEpoch }
 }
 
-export async function fetchSavedMapPointCloud(name: string): Promise<SavedMapPointCloud> {
-  const data = await fetchSavedMapPointsResponse(name)
-  const frameId = String(data.frame_id || '').trim().replace(/^\/+/, '')
+export async function fetchSavedMapPointCloud(
+  name: string,
+  options: FetchSavedMapPointCloudOptions = {},
+): Promise<SavedMapPointCloud> {
+  const lod = options.lod ?? 'preview'
+  if (options.streamChunks && lod !== 'full') {
+    const chunked = await fetchMapChunks(name, {
+      focus: options.focus,
+      radius: options.chunkRadius,
+      maxPoints: options.maxPoints,
+      signal: options.signal,
+    })
+    if (chunked) {
+      return {
+        points: chunked.cloud.positions,
+        frameId: chunked.frameId,
+        epoch: null,
+        mapName: chunked.meta.name || name,
+        contentEpoch: options.contentEpoch ?? null,
+        timestamp: Date.now() / 1000,
+        lod,
+        colorRange: chunked.cloud.colorRange,
+        bounds: chunked.cloud.bounds,
+        chunked: true,
+        chunkCenter: chunked.meta.center,
+        chunkSizeM: chunked.meta.chunk_size_m,
+      }
+    }
+  }
+  const preview = await fetchMapPreview(name, options.contentEpoch, options.signal, lod)
+  const frameId = preview.frameId.replace(/^\/+/, '')
   if (!frameId) throw new Error('Saved map response is missing frame_id')
-  let epoch: number | null = null
-  if (data.epoch != null) {
-    epoch = Number(data.epoch)
-    if (!Number.isInteger(epoch) || epoch < 1 || epoch > 0xffffffff) {
-      throw new Error('Saved map response is missing a valid scene epoch')
-    }
-  }
-  const mapName = String(data.name || name).trim()
-  if (mapName !== name) {
-    throw new Error(`Saved map response name mismatch: expected ${name}, got ${mapName}`)
-  }
-  let contentEpoch: number | null = null
-  if (data.content_epoch != null) {
-    contentEpoch = Number(data.content_epoch)
-    if (!Number.isSafeInteger(contentEpoch) || contentEpoch < 1) {
-      throw new Error('Saved map response is missing a valid content_epoch')
-    }
-  }
-  const preview = await fetchMapPreview(name, contentEpoch)
-  if (preview.frameId.replace(/^\/+/, '') !== frameId) {
-    throw new Error('Saved map frame changed while loading; retry')
-  }
-  const points = parsePcd(preview.buffer)
-  if (!points || points.length < 3) throw new Error('地图点云为空或格式不支持')
+  const cloud = await decodePcdBuffer(preview.buffer, options.signal)
   return {
-    points: Array.from(points),
+    points: cloud.positions,
     frameId,
-    epoch,
-    mapName,
+    epoch: null,
+    mapName: preview.mapId,
     contentEpoch: preview.contentEpoch,
-    timestamp: Number(data.ts) || 0,
+    timestamp: Date.now() / 1000,
+    lod,
+    colorRange: cloud.colorRange,
+    bounds: cloud.bounds,
+    chunked: false,
   }
 }
 
-export async function fetchSavedMapPoints(name: string): Promise<number[]> {
+export async function fetchSavedMapPoints(name: string): Promise<Float32Array> {
   return (await fetchSavedMapPointCloud(name)).points
 }
 
@@ -1515,25 +1699,35 @@ export async function relocalize(
   yaw: number,
   z: number = 0,
 ): Promise<LocalizationOperationResponse> {
-  const res = await dashboardFetch(apiPath('localization_relocalize', '/api/v1/localization/relocalizations'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      map_name: mapName,
-      mode: 'seeded',
-      initial_pose: { x, y, z, yaw },
-    }),
-  })
-  return readLocalizationOperation(res)
+  invalidateCoalesced('bootstrap')
+  try {
+    const res = await dashboardFetch(apiPath('localization_relocalize', '/api/v1/localization/relocalizations'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        map_name: mapName,
+        mode: 'seeded',
+        initial_pose: { x, y, z, yaw },
+      }),
+    })
+    return await readLocalizationOperation(res)
+  } finally {
+    invalidateCoalesced('bootstrap')
+  }
 }
 
 export async function globalRelocalize(mapName: string): Promise<LocalizationOperationResponse> {
-  const res = await dashboardFetch(apiPath('localization_relocalize', '/api/v1/localization/relocalizations'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ map_name: mapName, mode: 'global' }),
-  })
-  return readLocalizationOperation(res)
+  invalidateCoalesced('bootstrap')
+  try {
+    const res = await dashboardFetch(apiPath('localization_relocalize', '/api/v1/localization/relocalizations'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ map_name: mapName, mode: 'global' }),
+    })
+    return await readLocalizationOperation(res)
+  } finally {
+    invalidateCoalesced('bootstrap')
+  }
 }
 
 // --- Diagnostics / bag recording ---
@@ -1603,6 +1797,22 @@ export async function validateRecording(sessionId: string): Promise<RecordingVal
   return postJson<RecordingValidationResponse>(`/api/v1/recordings/${encodeURIComponent(sessionId)}/validate`)
 }
 
+export async function fetchRecordingEvents(sessionId: string, signal?: AbortSignal): Promise<RecordingEventsResponse> {
+  return readJsonResponse<RecordingEventsResponse>(await dashboardFetch(`/api/v1/recordings/${encodeURIComponent(sessionId)}/events`, { signal }))
+}
+
+export async function fetchBlackboxStatus(): Promise<BlackboxStatusResponse> {
+  return fetchJson<BlackboxStatusResponse>('/api/v1/recordings/blackbox')
+}
+
+export async function startBlackbox(): Promise<BlackboxStatusResponse> {
+  return postJson<BlackboxStatusResponse>('/api/v1/recordings/blackbox/start')
+}
+
+export async function saveBlackbox(window: { before_s?: number; after_s?: number; note?: string } = {}): Promise<{ ok: boolean; t_ns: number; kind: string }> {
+  return postJson('/api/v1/recordings/blackbox/save', window)
+}
+
 export function recordingArtifactUrl(sessionId: string, artifactPath: string): string {
   const encodedPath = artifactPath.split('/').map(part => encodeURIComponent(part)).join('/')
   return `/api/v1/recordings/${encodeURIComponent(sessionId)}/files/${encodedPath}`
@@ -1638,4 +1848,45 @@ export async function startRecording(
 
 export async function stopRecording(): Promise<RecordingOperationResponse> {
   return postJson<RecordingOperationResponse>(apiPath('recording_stop', '/api/v1/recordings/stop'))
+}
+
+export type RuntimeLogLevel = 'info' | 'ok' | 'warn' | 'error'
+export type RuntimeLogCategory = 'nav' | 'mode' | 'task' | 'safety' | 'asset' | 'system'
+
+export interface RuntimeLogEntry {
+  id: string
+  ts: number
+  level: RuntimeLogLevel
+  category: RuntimeLogCategory
+  message: string
+  detail?: string
+  source?: string
+}
+
+export interface RuntimeLogListResponse {
+  ok: boolean
+  count: number
+  entries: RuntimeLogEntry[]
+  ts: number
+}
+
+export async function fetchRuntimeLogs(options: {
+  level?: RuntimeLogLevel
+  category?: RuntimeLogCategory
+  limit?: number
+} = {}): Promise<RuntimeLogListResponse> {
+  const params = new URLSearchParams()
+  if (options.level) params.set('level', options.level)
+  if (options.category) params.set('category', options.category)
+  if (options.limit !== undefined) params.set('limit', String(Math.max(1, Math.min(500, Math.trunc(options.limit)))))
+  const qs = params.toString()
+  return fetchJson<RuntimeLogListResponse>(qs ? `/api/v1/logs?${qs}` : '/api/v1/logs')
+}
+
+export async function clearRuntimeLogs(): Promise<{ ok: boolean; ts: number }> {
+  return readJsonResponse<{ ok: boolean; ts: number }>(await dashboardFetch('/api/v1/logs', { method: 'DELETE' }))
+}
+
+export function runtimeLogsExportUrl(): string {
+  return '/api/v1/logs/export'
 }

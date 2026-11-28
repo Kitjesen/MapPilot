@@ -9,6 +9,8 @@ import * as presentation from '../src/services/mapSavePresentation.ts'
 
 test('save data polls independently of details and only actions retry or cancel', async () => {
   const originalFetch = globalThis.fetch
+  const originalDateNow = Date.now
+  let now = originalDateNow()
   const requests: string[] = []
   const continued: api.SaveMapResult[] = []
   const completed: api.SaveMapResult[] = []
@@ -29,6 +31,7 @@ test('save data polls independently of details and only actions retry or cancel'
       ok: true, accepted: true, operation: { state: 'RUNNING', cancel_requested: true }, ts: 30,
     } : { operations, ts: 30 }), { status: 200 })
   }
+  globalThis.Date.now = () => now
   try {
     const slots: unknown[] = []
     const effects: (() => (() => void) | void)[] = []
@@ -119,6 +122,7 @@ test('save data polls independently of details and only actions retry or cancel'
     const stopPolling = effects.at(-2)!()
     assert.equal(timers.length, 1)
     operations[1].state = 'SUCCEEDED'
+    now += 2500
     timers[0]()
     await new Promise(setImmediate)
     render()
@@ -134,6 +138,7 @@ test('save data polls independently of details and only actions retry or cancel'
     assert.equal(tree.find(element => element.type === 'button' && element.props.children === '开始处理')!.props.disabled, true)
     cleanup?.()
   } finally {
+    globalThis.Date.now = originalDateNow
     globalThis.fetch = originalFetch
   }
 })

@@ -1,5 +1,5 @@
-.source { min-width: 0; border: 1px solid var(--border); border-radius: var(--r-sm); overflow: hidden; background: var(--bg-layer-1); }
-.sourceHeading { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 11px; }
+.source { min-width: 0; border: 0; border-radius: var(--hud-radius); overflow: hidden; background: var(--hud-field); }
+.sourceHeading { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--hud-sep); font-size: 11px; }
 .sourceHeading strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 500; }
 .sourceHeading > span { flex-shrink: 0; color: var(--text-dim); font: 11px var(--font-mono); }
 .media { min-width: 0; }
@@ -7,12 +7,12 @@
 .mediaHeading { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 36px; padding: 5px 12px; color: var(--text-dim); font-size: 11px; }
 .mediaHeading > span { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .mediaHeading code { min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; font: 10px var(--font-mono); }
-.mediaHeading select, .topicControls select { min-width: 0; min-height: 28px; max-width: 100%; padding: 4px 6px; background: var(--bg-layer-1); border: 1px solid var(--border); border-radius: 5px; color: var(--text); font: 10px var(--font-mono); }
+.mediaHeading select, .topicControls select { min-width: 0; min-height: 28px; max-width: 100%; padding: 4px 6px; background: var(--hud-surface); border: 0; border-radius: 6px; color: var(--hud-fg); font: 10px var(--font-mono); }
 .cameraViewport { position: relative; aspect-ratio: 16 / 9; max-height: 280px; background: var(--bg-layer-2); overflow: hidden; }
 .cameraViewport > img { display: block; width: 100%; height: 100%; object-fit: contain; }
-.cameraStatus { position: absolute; bottom: 8px; left: 8px; max-width: calc(100% - 16px); display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-dim); background: var(--bg-layer-1); font-size: 10px; }
-.media .cameraRetry { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-layer-1); color: var(--text); font: inherit; font-size: 11px; cursor: pointer; }
-.media .cameraRetry:hover { background: var(--bg-layer-2); }
+.cameraStatus { position: absolute; bottom: 8px; left: 8px; max-width: calc(100% - 16px); display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 0; border-radius: 7px; color: var(--hud-muted); background: var(--hud-surface); backdrop-filter: blur(var(--hud-blur)); font-size: 10px; }
+.media .cameraRetry { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 5px 9px; border: 0; border-radius: 6px; background: var(--hud-field); color: var(--hud-fg); font: inherit; font-size: 11px; cursor: pointer; }
+.media .cameraRetry:hover { background: var(--hud-hover); }
 .media .cameraRetry:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
 .sceneViewport { height: 250px; position: relative; background: var(--bg-layer-2); }
 .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 15px; color: var(--text-dim); font-size: 11px; text-align: center; }

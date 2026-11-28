@@ -104,3 +104,16 @@ for (const [format, budget] of [['ascii', 300_000], ['binary', 500_000]] as cons
     assert.deepEqual(Array.from(parsePcd(pcdFixture(format, 1))!), [0, -1000, 3])
   })
 }
+
+test('parsePcd returns a dedicated transferable buffer and uses subarray when filtering non-finite points', () => {
+  const fixture = pcdFixture('binary', 3)
+  const headerLen = fixture.byteLength - 3 * 16
+  new DataView(fixture, headerLen).setFloat32(16, Number.NaN, true)
+  const filtered = parsePcd(fixture)!
+  assert.ok(filtered instanceof Float32Array)
+  assert.equal(filtered.byteOffset, 0)
+  assert.equal(filtered.length, 6)
+  assert.notEqual(filtered.buffer, fixture)
+  assert.equal(filtered.buffer.byteLength, 9 * Float32Array.BYTES_PER_ELEMENT)
+  assert.deepEqual(Array.from(filtered), [0, -1000, 3, 2, 1000, 3])
+})

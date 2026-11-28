@@ -58,12 +58,6 @@ function mappingSummary(raw: unknown): BinaryCloud['mappingSummary'] {
 }
 
 
-function finitePoint(x: unknown, y: unknown, z: unknown): [number, number, number] | null {
-  if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number') return null
-  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null
-  return [x, y, z]
-}
-
 function httpCloud(
   positions: Float32Array,
   colors: Float32Array,
@@ -90,43 +84,82 @@ function decodeHttpPoints(
   metadata: CloudFrameMetadata,
 ): BinaryCloud | null {
   if (!Array.isArray(raw)) return null
-
-  const points: Array<[number, number, number]> = []
-  const first = raw[0]
-  if (Array.isArray(first)) {
-    for (const row of raw) {
-      if (!Array.isArray(row)) continue
-      const point = finitePoint(row[0], row[1], row[2])
-      if (point) points.push(point)
-    }
-  } else {
-    for (let i = 0; i + 2 < raw.length; i += 3) {
-      const point = finitePoint(raw[i], raw[i + 1], raw[i + 2])
-      if (point) points.push(point)
-    }
-  }
-
-  if (points.length === 0) {
+  if (raw.length === 0) {
     return httpCloud(new Float32Array(0), new Float32Array(0), 0, seq, metadata)
   }
 
-  const positions = new Float32Array(points.length * 3)
-  const colors = new Float32Array(points.length * 3)
-  for (let i = 0; i < points.length; i++) {
-    const [x, y, z] = points[i]
-    const off = i * 3
-    positions[off] = x
-    positions[off + 1] = z
-    positions[off + 2] = -y
-    writeCloudHeightColor(z, colors, off)
+  const first = raw[0]
+  const isRowArray = Array.isArray(first)
+  const capacity = isRowArray ? raw.length : Math.floor(raw.length / 3)
+  if (capacity === 0) {
+    return httpCloud(new Float32Array(0), new Float32Array(0), 0, seq, metadata)
   }
-  return httpCloud(positions, colors, points.length, seq, metadata)
+
+  // Write directly into typed arrays in one pass to avoid 60k temporary tuple allocations.
+  const positions = new Float32Array(capacity * 3)
+  const colors = new Float32Array(capacity * 3)
+  let count = 0
+  if (isRowArray) {
+    for (let i = 0; i < raw.length; i++) {
+      const row = raw[i]
+      if (!Array.isArray(row)) continue
+      const x = row[0], y = row[1], z = row[2]
+      if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number') continue
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue
+      const off = count * 3
+      positions[off] = x
+      positions[off + 1] = z
+      positions[off + 2] = 0 - y
+      writeCloudHeightColor(z, colors, off)
+      count++
+    }
+  } else {
+    for (let i = 0; i + 2 < raw.length; i += 3) {
+      const x = raw[i], y = raw[i + 1], z = raw[i + 2]
+      if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number') continue
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue
+      const off = count * 3
+      positions[off] = x
+      positions[off + 1] = z
+      positions[off + 2] = 0 - y
+      writeCloudHeightColor(z, colors, off)
+      count++
+    }
+  }
+
+  if (count === 0) {
+    return httpCloud(new Float32Array(0), new Float32Array(0), 0, seq, metadata)
+  }
+  const finalPositions = count === capacity ? positions : positions.subarray(0, count * 3)
+  const finalColors = count === capacity ? colors : colors.subarray(0, count * 3)
+  return httpCloud(finalPositions, finalColors, count, seq, metadata)
+}
+
+export interface BinaryCloudOptions {
+  /** Direct callback for every decoded frame, allowing high-rate WebGL updates without React re-renders. */
+  onFrame?: (cloud: BinaryCloud) => void
+  /** Minimum interval (ms) between React setState syncs when onFrame is supplied. */
+  stateSyncMs?: number
+}
+
+interface EarlyBootCloudHandle {
+  cloudWs?: WebSocket | null
+  cloudPath?: string
+  cloudState?: string
+  frames?: ArrayBuffer[]
+  adopted?: boolean
+  timer?: ReturnType<typeof setTimeout> | number
+}
+
+function isQuotedEtag(value: string | null): value is string {
+  return value !== null && /^(?:W\/)?"[^"]+"$/.test(value.trim())
 }
 
 export function useBinaryCloud(
   path: string | null = '/ws/cloud',
   fallbackUrl: string | null = '/api/v1/map/points?max_points=60000',
   maxHz?: number,
+  options?: BinaryCloudOptions,
 ): BinaryCloud {
   const [cloud, setCloud] = useState<BinaryCloud>(EMPTY)
   const wsRef = useRef<WebSocket | null>(null)
@@ -134,14 +167,18 @@ export function useBinaryCloud(
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const fallbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const noFrameTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const onFrameRef = useRef(options?.onFrame)
+  onFrameRef.current = options?.onFrame
+  const stateSyncMs = options?.stateSyncMs ?? 0
 
   useEffect(() => {
     let cancelled = false
     if (path == null && fallbackUrl == null) {
-      setCloud(prev => ({
-        ...EMPTY,
-        seq: prev.seq + 1,
-      }))
+      setCloud(prev => {
+        const next = { ...EMPTY, seq: prev.seq + 1 }
+        onFrameRef.current?.(next)
+        return next
+      })
       return () => {
         cancelled = true
       }
@@ -165,10 +202,80 @@ export function useBinaryCloud(
     } | null = null
     let decodeTimer: ReturnType<typeof setTimeout> | null = null
     let lastDecodeStartedAt = 0
+    let bypassNextRateLimit = false
     let connectionGeneration = 0
     let activeConnectionGeneration = 0
     let acceptedCursor: CloudSequenceCursor = { epoch: null, sequence: null }
     let sawDecodedFrame = false
+    let lastRevision: {
+      frameId: string | null
+      epoch: number | null
+      sequence: number | null
+      count: number
+      mappingJson: string
+    } | null = null
+    let lastEtag: string | null = null
+    let unchangedHttpPolls = 0
+    let lastStateSyncAt = 0
+    let lastSyncedMeta: { connected: boolean; count: number; frameId: string | null; epoch: number | null; error: string | null } = {
+      connected: false,
+      count: 0,
+      frameId: null,
+      epoch: null,
+      error: null,
+    }
+
+    const publishCloud = (next: BinaryCloud, forceState = false) => {
+      onFrameRef.current?.(next)
+      if (!forceState && onFrameRef.current && stateSyncMs > 0) {
+        const now = Date.now()
+        const transitioned = next.connected !== lastSyncedMeta.connected
+          || (next.count > 0) !== (lastSyncedMeta.count > 0)
+          || next.frameId !== lastSyncedMeta.frameId
+          || next.epoch !== lastSyncedMeta.epoch
+          || next.error !== lastSyncedMeta.error
+        if (!transitioned && now - lastStateSyncAt < stateSyncMs) return
+        lastStateSyncAt = now
+      }
+      lastSyncedMeta = {
+        connected: next.connected,
+        count: next.count,
+        frameId: next.frameId,
+        epoch: next.epoch,
+        error: next.error,
+      }
+      setCloud(next)
+    }
+
+    const matchesLastRevision = (
+      frameId: string | null,
+      epoch: number | null,
+      sequence: number | null,
+      count: number,
+      mappingJson: string,
+      allowHigherExistingCount = false,
+    ): boolean => (
+      lastRevision !== null
+      && epoch !== null
+      && sequence !== null
+      && lastRevision.frameId === frameId
+      && lastRevision.epoch === epoch
+      && lastRevision.sequence === sequence
+      && (allowHigherExistingCount
+        ? (count > 0 && lastRevision.count >= count)
+        : lastRevision.count === count)
+      && lastRevision.mappingJson === mappingJson
+    )
+
+    const markHttpConnectedUnchanged = () => {
+      unchangedHttpPolls++
+      setCloud(prev => {
+        if (prev.connected && prev.transport === 'http' && prev.error === null) return prev
+        const next: BinaryCloud = { ...prev, connected: true, transport: 'http', lastFrameAt: Date.now(), error: null }
+        onFrameRef.current?.(next)
+        return next
+      })
+    }
 
     const resetCloudState = (overrides: {
       connected?: boolean
@@ -176,13 +283,27 @@ export function useBinaryCloud(
       error?: string | null
     } = {}) => {
       if (cancelled) return
-      setCloud(prev => ({
-        ...EMPTY,
-        connected: overrides.connected ?? prev.connected,
-        transport: overrides.transport ?? prev.transport,
-        seq: prev.seq + 1,
-        error: overrides.error ?? null,
-      }))
+      lastRevision = null
+      lastEtag = null
+      unchangedHttpPolls = 0
+      setCloud(prev => {
+        const next: BinaryCloud = {
+          ...EMPTY,
+          connected: overrides.connected ?? prev.connected,
+          transport: overrides.transport ?? prev.transport,
+          seq: prev.seq + 1,
+          error: overrides.error ?? null,
+        }
+        onFrameRef.current?.(next)
+        lastSyncedMeta = {
+          connected: next.connected,
+          count: 0,
+          frameId: null,
+          epoch: null,
+          error: next.error,
+        }
+        return next
+      })
     }
 
     const isActiveGeneration = (generation: number): boolean => (
@@ -200,11 +321,12 @@ export function useBinaryCloud(
       decodeTimer = null
       if (cancelled || decodeBusy || !pendingWsFrame) return
       const now = Date.now()
-      const waitMs = Math.max(0, minFrameMs - (now - lastDecodeStartedAt))
+      const waitMs = bypassNextRateLimit ? 0 : Math.max(0, minFrameMs - (now - lastDecodeStartedAt))
       if (waitMs > 1) {
         decodeTimer = setTimeout(flushPendingWsFrame, waitMs)
         return
       }
+      bypassNextRateLimit = false
       const pending = pendingWsFrame
       pendingWsFrame = null
       decodeBusy = true
@@ -227,6 +349,7 @@ export function useBinaryCloud(
 
     const stopHttpFallback = () => {
       httpFallbackActive = false
+      unchangedHttpPolls = 0
       httpRequestGeneration++
       httpAbortController?.abort()
       httpAbortController = null
@@ -244,8 +367,24 @@ export function useBinaryCloud(
       httpAbortController = controller
       const requestTimeout = setTimeout(() => controller.abort(), 10000)
       try {
-        const res = await fetch(fallbackUrl, { cache: 'no-store', signal: controller.signal })
+        const init: RequestInit = lastEtag
+          ? { cache: 'no-store', signal: controller.signal, headers: { 'If-None-Match': lastEtag } }
+          : { cache: 'no-store', signal: controller.signal }
+        const res = await fetch(fallbackUrl, init)
+        if (res.status === 304) {
+          if (
+            !cancelled
+            && httpFallbackActive
+            && pollGeneration === activeConnectionGeneration
+            && requestGeneration === httpRequestGeneration
+          ) {
+            markHttpConnectedUnchanged()
+          }
+          return
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const responseEtag = res.headers.get('etag')
+        if (isQuotedEtag(responseEtag)) lastEtag = responseEtag
         if (res.headers.get('content-type')?.startsWith('application/octet-stream')) {
           const frame = await res.arrayBuffer()
           if (
@@ -264,10 +403,44 @@ export function useBinaryCloud(
           return
         }
         const payload = await res.json() as Record<string, unknown>
+        if (
+          cancelled
+          || !httpFallbackActive
+          || pollGeneration !== activeConnectionGeneration
+          || requestGeneration !== httpRequestGeneration
+        ) return
+        const metadata = parseHttpCloudMetadata(payload)
+        const declaredCount = typeof payload.count === 'number'
+          && Number.isInteger(payload.count)
+          && payload.count >= 0
+          ? payload.count
+          : null
+        const mappingJson = payload.global_mapping ? JSON.stringify(payload.global_mapping) : ''
+        // Skip expensive 60k-point array decode & GPU re-upload when HTTP returns the identical revision
+        // (or a downsampled HTTP fallback of a denser WS binary frame with the same epoch & sequence).
+        if (
+          declaredCount !== null
+          && matchesLastRevision(
+            metadata.frameId,
+            metadata.epoch,
+            metadata.sequence,
+            declaredCount,
+            mappingJson,
+            path != null,
+          )
+        ) {
+          validateCloudFrameContract(
+            { ...metadata, count: declaredCount },
+            'cloud',
+            { epoch: null, sequence: null },
+          )
+          markHttpConnectedUnchanged()
+          return
+        }
         const decoded = decodeHttpPoints(
           payload.points,
           ++fallbackSeq,
-          parseHttpCloudMetadata(payload),
+          metadata,
         )
         if (
           decoded
@@ -276,23 +449,27 @@ export function useBinaryCloud(
           && pollGeneration === activeConnectionGeneration
           && requestGeneration === httpRequestGeneration
         ) {
-          const declaredCount = typeof payload.count === 'number'
-            && Number.isInteger(payload.count)
-            && payload.count >= 0
-            ? payload.count
-            : decoded.count
+          const checkedCount = declaredCount ?? decoded.count
           validateCloudFrameContract(
             decoded,
             'cloud',
             { epoch: null, sequence: null },
           )
           validateCloudFrameContract(
-            { ...decoded, count: declaredCount },
+            { ...decoded, count: checkedCount },
             'cloud',
             { epoch: null, sequence: null },
           )
           decoded.mappingSummary = mappingSummary(payload.global_mapping)
-          setCloud(decoded)
+          lastRevision = {
+            frameId: decoded.frameId,
+            epoch: decoded.epoch,
+            sequence: decoded.sequence,
+            count: decoded.count,
+            mappingJson,
+          }
+          unchangedHttpPolls = 0
+          publishCloud(decoded, true)
         }
       } catch (error) {
         if (
@@ -301,6 +478,7 @@ export function useBinaryCloud(
           && pollGeneration === activeConnectionGeneration
           && requestGeneration === httpRequestGeneration
         ) {
+          unchangedHttpPolls = 0
           resetCloudState({
             connected: false,
             transport: 'http',
@@ -313,7 +491,11 @@ export function useBinaryCloud(
         clearTimeout(requestTimeout)
         if (httpAbortController === controller) httpAbortController = null
         if (!cancelled && httpFallbackActive && requestGeneration === httpRequestGeneration) {
-          fallbackTimer.current = setTimeout(pollHttpPoints, 1000)
+          // Back off unchanged WS-recovery polls (1s -> 6s); keep 1s cadence for HTTP-only global preview.
+          const nextDelayMs = path != null && unchangedHttpPolls > 0
+            ? Math.min(6000, 1000 * (1 << Math.min(3, unchangedHttpPolls)))
+            : 1000
+          fallbackTimer.current = setTimeout(pollHttpPoints, nextDelayMs)
         }
       }
     }
@@ -334,6 +516,7 @@ export function useBinaryCloud(
         return
       }
       httpFallbackActive = true
+      unchangedHttpPolls = 0
       httpRequestGeneration++
       setCloud(prev => ({
         ...prev,
@@ -385,6 +568,8 @@ export function useBinaryCloud(
         stampS: number | null
         sequence: number | null
         streamKind: CloudStreamKind | null
+        isProgressivePreview?: boolean
+        isStaticCloud?: boolean
         connectionGeneration: number
       } | {
         type: 'error'
@@ -414,12 +599,41 @@ export function useBinaryCloud(
         flushPendingWsFrame()
         return
       }
+      const mappingJson = m.globalMapping ? JSON.stringify(m.globalMapping) : ''
+      if (fromHttp && matchesLastRevision(m.frameId, m.epoch, m.sequence, m.count, mappingJson)) {
+        markHttpConnectedUnchanged()
+        flushPendingWsFrame()
+        return
+      }
       if (!fromHttp) {
         sawDecodedFrame = true
-        armFrameTimeout(m.connectionGeneration)
         stopHttpFallback()
+        // Suppress HTTP JSON fallback once WS has delivered a complete static map cloud.
+        const completeStaticMap = endpoint === 'cloud'
+          && m.count > 0
+          && Boolean(m.isStaticCloud)
+          && !m.isProgressivePreview
+        if (completeStaticMap) {
+          if (noFrameTimer.current) {
+            clearTimeout(noFrameTimer.current)
+            noFrameTimer.current = null
+          }
+        } else {
+          armFrameTimeout(m.connectionGeneration)
+        }
+        if (m.isProgressivePreview) {
+          bypassNextRateLimit = true
+        }
       }
-      setCloud({
+      lastRevision = {
+        frameId: m.frameId,
+        epoch: m.epoch,
+        sequence: m.sequence,
+        count: m.count,
+        mappingJson,
+      }
+      unchangedHttpPolls = 0
+      publishCloud({
         positions: m.positions,
         colors: m.colors,
         count: m.count,
@@ -460,13 +674,14 @@ export function useBinaryCloud(
     }
     window.addEventListener('lingtu:cloud-reset', clearCloud)
 
-    function connect() {
+    function connect(allowEarlyAdopt = false) {
       if (cancelled) return
       reconnectTimer.current = null
       const generation = ++connectionGeneration
       activeConnectionGeneration = generation
       acceptedCursor = { epoch: null, sequence: null }
       sawDecodedFrame = false
+      bypassNextRateLimit = false
       pendingWsFrame = null
       resetCloudState({ connected: false, transport: 'none' })
       if (path == null) {
@@ -477,9 +692,31 @@ export function useBinaryCloud(
         startHttpFallback('websocket_unavailable')
         return
       }
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const ws = new WebSocket(`${proto}//${window.location.host}${path}`)
-      ws.binaryType = 'arraybuffer'
+
+      let ws: WebSocket | null = null
+      let bufferedFrames: ArrayBuffer[] = []
+      if (allowEarlyAdopt && typeof window !== 'undefined') {
+        const early = (window as Window & { __lingtuEarlyBoot?: EarlyBootCloudHandle }).__lingtuEarlyBoot
+        if (early && !early.adopted && early.cloudPath === path) {
+          early.adopted = true
+          if (early.timer) {
+            clearTimeout(early.timer as ReturnType<typeof setTimeout>)
+            early.timer = 0
+          }
+          const candidate = early.cloudWs
+          early.cloudWs = null
+          const queued = Array.isArray(early.frames) ? early.frames.splice(0) : []
+          if (candidate && candidate.readyState < WebSocket.CLOSING) {
+            ws = candidate
+            bufferedFrames = queued
+          }
+        }
+      }
+      if (!ws) {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+        ws = new WebSocket(`${proto}//${window.location.host}${path}`)
+        ws.binaryType = 'arraybuffer'
+      }
       wsRef.current = ws
 
       ws.onopen = () => {
@@ -506,12 +743,20 @@ export function useBinaryCloud(
         }
         resetCloudState({ connected: false, transport: 'none', error: 'cloud_ws_closed' })
         startHttpFallback(sawDecodedFrame ? 'cloud_ws_closed' : 'cloud_ws_unavailable')
-        reconnectTimer.current = setTimeout(connect, 3000)
+        reconnectTimer.current = setTimeout(() => connect(false), 3000)
       }
       ws.onclose = reopen
       ws.onerror = () => ws.close()
+
+      if (ws.readyState === WebSocket.OPEN) {
+        resetCloudState({ connected: true, transport: 'ws' })
+        armFrameTimeout(generation)
+      }
+      for (const frame of bufferedFrames) {
+        enqueueWsFrame(frame, generation)
+      }
     }
-    connect()
+    connect(true)
 
     return () => {
       cancelled = true
@@ -528,7 +773,7 @@ export function useBinaryCloud(
       worker.terminate()
       workerRef.current = null
     }
-  }, [path, fallbackUrl, maxHz])
+  }, [path, fallbackUrl, maxHz, stateSyncMs])
 
   return cloud
 }

@@ -10,16 +10,21 @@ test('decode rate clears on disconnect or stream replacement', () => {
   let frame: (now: number) => void
   const exports: Record<string, unknown> = {}
   const source = readFileSync(new URL('../src/hooks/useVideoDecodeRate.ts', import.meta.url), 'utf8')
-  runInNewContext(ts.transpileModule(source, { compilerOptions: {
-    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
-  } }).outputText, { exports, performance: { now: () => 0 }, require: () => ({
-    useState: () => [sample, (value: unknown) => { sample = value }],
-    useEffect: (value: typeof effect) => { effect = value },
-  }) })
+  runInNewContext(ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+    }
+  }).outputText, {
+    exports, performance: { now: () => 0 }, require: () => ({
+      useState: () => [sample, (value: unknown) => { sample = value }],
+      useEffect: (value: typeof effect) => { effect = value },
+    })
+  })
   const stream = {}
-  const video = { srcObject: null as object | null,
+  const video = {
+    srcObject: null as object | null,
     requestVideoFrameCallback(next: typeof frame) { frame = next; return 1 },
-    cancelVideoFrameCallback() {},
+    cancelVideoFrameCallback() { },
   }
   const ref = { current: video }
   const rate = exports.useVideoDecodeRate as (ref: object, stream: object | null, enabled?: boolean) => number | null
@@ -35,11 +40,11 @@ test('decode rate clears on disconnect or stream replacement', () => {
 })
 
 test('video decode rate is displayed only for WebRTC playback', async () => {
-  const feed = await import('node:fs/promises').then(fs => fs.readFile('src/components/CameraFeed.tsx', 'utf8'))
-  const scene = await import('node:fs/promises').then(fs => fs.readFile('src/components/SceneView.tsx', 'utf8'))
+  const feed = readFileSync(new URL('../src/components/CameraFeed.tsx', import.meta.url), 'utf8')
+  const pip = readFileSync(new URL('../src/components/scene/CameraPip.tsx', import.meta.url), 'utf8')
   assert.match(feed, /useVideoDecodeRate\(videoRef, whepStream, whepConnected\)/)
   assert.match(feed, /videoFps=\{videoFps\}/)
-  assert.match(scene, /cameraDecodeFps/)
+  assert.match(pip, /cameraDecodeFps/)
 })
 
 test('decode sampling clears at stream cleanup and disabled playback hides the rate', () => {
@@ -49,14 +54,18 @@ test('decode sampling clears at stream cleanup and disabled playback hides the r
   const exports: Record<string, unknown> = {}
   let sample: unknown = null
   let effect: () => (() => void) | undefined = () => undefined
-  let observe: (now: number) => void = () => {}
+  let observe: (now: number) => void = () => { }
   let cancelled = 0
-  runInNewContext(source, { exports, performance: { now: () => 0 }, require: () => ({
-    useState: () => [sample, (next: unknown) => { sample = next }],
-    useEffect: (setup: typeof effect) => { effect = setup },
-  }) })
-  const video = { srcObject: null, requestVideoFrameCallback: (callback: typeof observe) => { observe = callback; return 1 },
-    cancelVideoFrameCallback: () => { cancelled++ } }
+  runInNewContext(source, {
+    exports, performance: { now: () => 0 }, require: () => ({
+      useState: () => [sample, (next: unknown) => { sample = next }],
+      useEffect: (setup: typeof effect) => { effect = setup },
+    })
+  })
+  const video = {
+    srcObject: null, requestVideoFrameCallback: (callback: typeof observe) => { observe = callback; return 1 },
+    cancelVideoFrameCallback: () => { cancelled++ }
+  }
   const stream = {}
   const rate = exports.useVideoDecodeRate as (ref: object, stream: object, enabled: boolean) => number | null
   assert.equal(rate({ current: video }, stream, true), null)

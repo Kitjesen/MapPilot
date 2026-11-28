@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowRight, BoxSelect, BrushCleaning, ChevronDown, GripVertical, MoreHorizontal, Redo2, SlidersHorizontal, Trash2, Undo2, X } from 'lucide-react'
+import { ArrowRight, Ban, BoxSelect, BrushCleaning, ChevronDown, GripVertical, MoreHorizontal, Redo2, SlidersHorizontal, Trash2, Undo2, X } from 'lucide-react'
 import type { Bounds } from '../types/stairs.ts'
 import type { MapEditOperation, MapCropKind, MapFilterOperation, MapPlaneOperation, MapEditPreview, MapEditScene, MapEditSource, MapEditView } from '../types/mapEdit.ts'
 import { MapEditSaveUnconfirmed, applyMapEditOperations, isLocalMapEdit, mapEditLabel, validMapEditOperation, mapEditCloudBounds, mapEditNameError, mapEditSelectionImpact, suggestedEditedMapName, validMapEditBounds } from '../services/mapEdit.ts'
@@ -9,6 +9,7 @@ import type { MapDraftResult, MapEditDraft } from '../services/mapDraft.ts'
 import * as api from '../services/api.ts'
 import { useMapSettings } from '../hooks/useMapSettings.ts'
 import { MapProgress } from './MapProgress.tsx'
+import { NoGoSettings } from './NoGoSettings.tsx'
 import { putNoGo } from '../services/noGo.ts'
 import styles from './MapEditor.module.css'
 
@@ -87,6 +88,8 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
   const [selectionPosition, setSelectionPosition] = useState<{ left: number; top: number } | null>(null)
   const [draggingSelection, setDraggingSelection] = useState(false)
   const [recordOpen, setRecordOpen] = useState(false)
+  const [cleanOpen, setCleanOpen] = useState(initialTool === 'clean')
+  const [noGoOpen, setNoGoOpen] = useState(initialTool === 'region')
   const mapSettings = useMapSettings()
   const [filter, setFilter] = useState<MapFilterOperation>(filters[0])
   const [previewState, setPreviewState] = useState<{
@@ -146,11 +149,9 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
     )
     return () => { active = false; controller.abort() }
   }, [sourceName, contentEpoch, frameId, operations, nativePreview, recovery, pendingSave, saved, previewRetry])
-  const openSettings = mapSettings?.open
   useEffect(() => {
     selectRef.current?.focus()
-    if (initialTool === 'clean') openSettings?.('cloud')
-  }, [initialTool, openSettings])
+  }, [])
   useEffect(() => {
     if (recovery || pendingSave || saved || history.edits.length === 0) return
     writeMapDraft({ source: { name: sourceName, contentEpoch, frameId }, name, history, status: 'editing' })
@@ -380,10 +381,10 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
     <button type="button" disabled={locked || history.cursor >= history.edits.length} onClick={redo}><Redo2 size={16} />重做</button>
     <button type="button" onClick={() => setRecordOpen(value => !value)}>修改记录<ChevronDown size={15} /></button>
     {recordOpen && <ol>{operations.length ? operations.map((op, index) => <li key={index}>
-      <button type="button" onClick={() => { if (isLocalMapEdit(op)) { setSelection(copyBounds(op.bounds)); setSelecting(false); onView('three') } else { setFilter(op); mapSettings?.open() } }}>
+      <button type="button" onClick={() => { if (isLocalMapEdit(op)) { setSelection(copyBounds(op.bounds)); setSelecting(false); onView('three') } else { setFilter(op); setCleanOpen(true) } }}>
         {index + 1}. {mapEditLabel(op)}</button>
     </li>) : <li>尚无修改</li>}</ol>}
-    <p>{source.name}<br />{source.frameId}<br />已加载完整点云，修改另存为新地图。</p>
+    <p>{source.name}<br />修改另存为新地图</p>
   </>
   const footer = footerVisible && <div ref={footerRef} className={styles.footerStack}>
     {error && dialog !== 'save' && <p role="alert" className={styles.error}>{error}</p>}
@@ -421,12 +422,17 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
     </div>
   </div>
 
+  const editorModeLabel = initialTool === 'region' ? '禁区标注'
+    : initialTool === 'surface' ? '人工补面'
+      : initialTool === 'clean' ? '点云清洗' : '点云整理'
+
   return <div className={styles.editor} ref={rootRef} data-map-editor>
     <div className={styles.toolbar} role="group" aria-label="点云整理工具">
-      <strong className={styles.mode}>点云整理</strong>
+      <strong className={styles.mode}>{editorModeLabel}</strong>
       <button type="button" ref={selectRef} aria-label="框选范围" aria-pressed={selecting} title="框选三维范围" disabled={locked} onClick={startSelection}><BoxSelect size={20} /><span className={styles.toolLabel}>框选</span></button>
       <button type="button" className={styles.numeric} aria-label="输入选区范围" title="输入选区范围" disabled={locked} onClick={numericSelection}><SlidersHorizontal size={18} /></button>
-      {initialTool !== 'region' && <button type="button" aria-label="清洗点云" title="配置点云清洗并预览" onClick={() => mapSettings?.open('cloud')}><BrushCleaning size={18} /><span className={styles.toolLabel}>清洗</span></button>}
+      {initialTool !== 'region' && <button type="button" aria-label="清洗点云" aria-pressed={cleanOpen} title="点云清洗" onClick={() => setCleanOpen(value => !value)}><BrushCleaning size={18} /><span className={styles.toolLabel}>清洗</span></button>}
+      {initialTool === 'region' && <button type="button" aria-label="禁行区列表" aria-pressed={noGoOpen} title="管理禁行区" onClick={() => setNoGoOpen(value => !value)}><Ban size={18} /><span className={styles.toolLabel}>禁区</span></button>}
       <div className={styles.compare} role="group" aria-label="原图与草稿对比">
         {(['original', 'draft'] as const).map(value => <button type="button" key={value} aria-pressed={view === value}
           onClick={() => { setView(value); if (value === 'original') { setSelecting(false); setSelection(null) } }}>{value === 'original' ? '原图' : '草稿'}</button>)}
@@ -437,24 +443,41 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
       </div></details>
       <button type="button" ref={closeRef} aria-label="退出地图编辑" title="退出编辑" disabled={busy} onClick={requestClose}><X size={19} /></button>
     </div>
-    {initialTool !== 'region' && mapSettings?.target && createPortal(<section className={styles.filters} aria-label="点云清洗参数">
-      <div className={styles.filterChoices} role="group" aria-label="清洗方式">{filters.map(item => <button key={item.operation} type="button"
-        aria-pressed={filter.operation === item.operation} onClick={() => setFilter({ ...item })}>{mapEditLabel(item)}</button>)}</div>
-      <form onSubmit={event => { event.preventDefault(); applyFilter() }}>
-        <div className={styles.filterFields}>{Object.entries(filter).filter(([key]) => key !== 'operation').map(([key, value]) => {
-          const field = filterFields[key]
-          return <label key={`${filter.operation}-${key}`}><span>{field.label}</span><input type="number" value={Number.isFinite(value) ? value : ''}
-            min={field.min} step={field.step} required onChange={event => setFilter({ ...filter, [key]: event.currentTarget.valueAsNumber })} /></label>
-        })}</div>
-        <p>{filter.operation === 'plane_crop' ? '平面范围裁剪（不补地面）。保留拟合平面附近包围盒中的原有点。' : '查看预览后再另存。稀疏玻璃、细杆和地面也可能被筛除。'}</p>
-        <button className={styles.filterApply} type="submit" disabled={locked || previewPending}>应用并预览</button>
-      </form>
-      {(busy || previewPending) && <MapProgress key={phase === 'editing' ? 'preview' : phase}
-        stage={phase === 'saving' ? '保存点云 · 第 1 / 2 步' : phase === 'building' ? '重建导航地图 · 第 2 / 2 步' : '计算完整点云清洗预览'}
-        completed={phase === 'building' ? '点云已保存' : undefined} />}
-      {preview && <p role="status">完整点云保留 {pointCount.format(preview.point_count)} 点，删除 {pointCount.format(preview.removed_points)} 点。</p>}
-      {previewError && <p role="alert">{previewError}</p>}
-    </section>, mapSettings.target)}
+    {initialTool !== 'region' && cleanOpen && <aside className={styles.sidePanel} aria-label="点云清洗" onPointerDown={event => event.stopPropagation()}>
+      <header className={styles.sideHeader}>
+        <strong>点云清洗</strong>
+        <button type="button" aria-label="关闭清洗面板" onClick={() => setCleanOpen(false)}><X size={16} /></button>
+      </header>
+      <section className={styles.filters} aria-label="点云清洗参数">
+        <div className={styles.filterChoices} role="group" aria-label="清洗方式">{filters.map(item => <button key={item.operation} type="button"
+          aria-pressed={filter.operation === item.operation} onClick={() => setFilter({ ...item })}>{mapEditLabel(item)}</button>)}</div>
+        <form onSubmit={event => { event.preventDefault(); applyFilter() }}>
+          <div className={styles.filterFields}>{Object.entries(filter).filter(([key]) => key !== 'operation').map(([key, value]) => {
+            const field = filterFields[key]
+            return <label key={`${filter.operation}-${key}`}><span>{field.label}</span><input type="number" value={Number.isFinite(value) ? value : ''}
+              min={field.min} step={field.step} required onChange={event => setFilter({ ...filter, [key]: event.currentTarget.valueAsNumber })} /></label>
+          })}</div>
+          <p>{filter.operation === 'plane_crop' ? '保留拟合平面附近包围盒内的原有点' : '预览确认后再另存'}</p>
+          <button className={styles.filterApply} type="submit" disabled={locked || previewPending}>应用并预览</button>
+        </form>
+        {(busy || previewPending) && <MapProgress key={phase === 'editing' ? 'preview' : phase}
+          stage={phase === 'saving' ? '保存点云 · 第 1 / 2 步' : phase === 'building' ? '重建导航地图 · 第 2 / 2 步' : '计算清洗预览'}
+          completed={phase === 'building' ? '点云已保存' : undefined} />}
+        {preview && <p role="status">保留 {pointCount.format(preview.point_count)} 点 · 删除 {pointCount.format(preview.removed_points)} 点</p>}
+        {previewError && <p role="alert">{previewError}</p>}
+      </section>
+    </aside>}
+    {initialTool === 'region' && noGoOpen && <aside className={styles.sidePanel} aria-label="禁行区管理" onPointerDown={event => event.stopPropagation()}>
+      <header className={styles.sideHeader}>
+        <strong>禁行区</strong>
+        <button type="button" aria-label="关闭禁行区面板" onClick={() => setNoGoOpen(false)}><X size={16} /></button>
+      </header>
+      <NoGoSettings
+        map={{ name: sourceName, contentEpoch, active: mapSettings?.map?.active === true, readOnly: false, onChanged: onMapsChanged }}
+        editing={false}
+        defaultOpen
+      />
+    </aside>}
     {(busy || previewPending) && <div className={styles.processing}><MapProgress key={phase === 'editing' ? 'preview' : phase}
       stage={initialTool === 'region' ? '保存区域标注' : phase === 'saving' ? '保存点云 · 第 1 / 2 步' : phase === 'building' ? '重建导航地图 · 第 2 / 2 步' : '计算完整点云清洗预览'}
       completed={phase === 'building' ? '点云已保存' : undefined} /></div>}
@@ -484,7 +507,7 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
           onChange={event => setRegionName(event.target.value)} /></label>
         <label>区域类型<select aria-label="区域类型" value={regionKind} onChange={event => setRegionKind(event.target.value as 'no_go' | 'glass')}>
           <option value="no_go">禁行区域</option><option value="glass">玻璃障碍</option></select></label>
-        <p>两类标注都禁止机器人进入此三维范围。保存后重新加载导航地图生效；不会删除实测点云。</p>
+        <p>保存后重新加载地图生效</p>
       </div>}
       {initialTool === 'surface' && <div className={styles.filters}>
         <label>补面方向<select aria-label="补面方向" value={planeAxis} onChange={event => {
@@ -496,7 +519,7 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
           <label><span>点间距 m</span><input type="number" aria-label="补面点间距" min="0.01" step="0.01" value={planeSpacing}
             onChange={event => setPlaneSpacing(event.currentTarget.valueAsNumber)} /></label>
         </div>
-        <p>橙色为人工补面预览。记录人工来源，原图保留；不会推断周围空间已被扫描。</p>
+        <p>橙色为人工补面预览，原图不变</p>
         {!surfaceValid && <p role="alert">补面坐标须在选区内，间距须大于零，单次最多 100 万点。</p>}
       </div>}
       <div className={styles.coordinates}>{coordinates('z')}</div>

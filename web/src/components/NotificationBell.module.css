@@ -1,0 +1,379 @@
+/* Flowith-inspired integrated bell & independent translucent liquid-glass notification cards. */
+
+.anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.triggerInline {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--hud-fg);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), transform 120ms var(--ease-out);
+}
+
+.triggerInline:hover,
+.triggerInline[data-open='true'] {
+  background: var(--hud-hover);
+}
+
+.triggerInline:active {
+  transform: scale(0.95);
+}
+
+.triggerInline:focus-visible,
+.triggerStandalone:focus-visible {
+  outline: 2px solid var(--hud-fg);
+  outline-offset: -3px;
+}
+
+.triggerStandalone {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface);
+  backdrop-filter: blur(var(--hud-blur)) saturate(160%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-fg);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), transform 120ms var(--ease-out);
+}
+
+.triggerStandalone:hover,
+.triggerStandalone[data-open='true'] {
+  background: var(--hud-surface-elevated);
+}
+
+.dot {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--hud-danger);
+  box-shadow: 0 0 0 2px var(--hud-surface-elevated);
+  pointer-events: none;
+}
+
+/* Independent floating glass stack — NO heavy outer modal box! */
+.stack {
+  position: fixed;
+  top: 76px;
+  right: 20px;
+  z-index: 48;
+  width: min(344px, calc(100vw - 24px));
+  max-height: calc(100dvh - 104px);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  pointer-events: none;
+  animation: glass-stack-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform-origin: top right;
+}
+
+.stack > * {
+  pointer-events: auto;
+}
+
+@keyframes glass-stack-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.stackBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.stackTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(var(--hud-blur)) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-fg);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.unreadCount {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--hud-fg);
+  color: var(--bg);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.stackActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.barPill {
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(var(--hud-blur)) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-muted);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.barPill:hover {
+  background: var(--hud-surface-hover);
+  color: var(--hud-fg);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin: 0;
+  padding: 2px 0;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+
+/* Each notification is its own luminous floating liquid-glass card */
+.card {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 13px 14px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(26px) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-fg);
+  cursor: default;
+  transition: background-color 150ms var(--ease-out), transform 150ms var(--ease-out);
+}
+
+.card[data-unread='true'] {
+  cursor: pointer;
+}
+
+.card:hover {
+  background: var(--hud-surface-hover);
+  transform: translateY(-1px);
+}
+
+.cardIcon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  background: var(--hud-field);
+  color: var(--hud-fg);
+}
+
+.cardIcon[data-kind='success'] {
+  background: color-mix(in srgb, var(--hud-ok) 15%, transparent);
+  color: var(--hud-ok);
+}
+
+.cardIcon[data-kind='error'] {
+  background: color-mix(in srgb, var(--hud-danger) 15%, transparent);
+  color: var(--hud-danger);
+}
+
+.cardIcon[data-kind='warn'] {
+  background: color-mix(in srgb, var(--hud-warn) 16%, transparent);
+  color: var(--hud-warn);
+}
+
+.cardMain {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cardBody {
+  margin: 0;
+  padding-right: 18px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.42;
+  color: var(--hud-fg);
+  overflow-wrap: anywhere;
+}
+
+.cardMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.cardTime {
+  font-size: 12px;
+  color: var(--hud-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cardCount {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--hud-field);
+  color: var(--hud-muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.unreadDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hud-fg);
+  flex-shrink: 0;
+}
+
+.unreadDot[data-kind='error'] {
+  background: var(--hud-danger);
+}
+
+.unreadDot[data-kind='warn'] {
+  background: var(--hud-warn);
+}
+
+.unreadDot[data-kind='success'] {
+  background: var(--hud-ok);
+}
+
+.cardDismiss {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--hud-dim);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 130ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.card:hover .cardDismiss,
+.card:focus-within .cardDismiss {
+  opacity: 1;
+}
+
+.cardDismiss:hover {
+  background: var(--hud-field);
+  color: var(--hud-fg);
+}
+
+.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 26px 16px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(26px) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-muted);
+  font-size: 14px;
+}
+
+.logPill {
+  align-self: flex-end;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(var(--hud-blur)) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-muted);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.logPill:hover {
+  background: var(--hud-surface-hover);
+  color: var(--hud-fg);
+}
+
+@media (max-width: 760px) {
+  .stack {
+    top: 68px;
+    right: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stack,
+  .card,
+  .triggerInline,
+  .triggerStandalone {
+    animation: none;
+    transition: none;
+  }
+}

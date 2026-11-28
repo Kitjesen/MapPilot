@@ -2,10 +2,10 @@
 .heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 18px; }
 .heading h3 { margin: 0 0 5px; font-size: var(--type-heading-sm); font-weight: 550; color: var(--text); }
 .heading > div > span, .readOnly { color: var(--text-dim); font-size: 11px; }
-.readOnly { border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; white-space: nowrap; }
+.readOnly { border: 0; border-radius: 6px; padding: 4px 7px; background: var(--hud-field); white-space: nowrap; }
 .selectors { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
-.selectors label { display: flex; flex-direction: column; gap: 7px; color: var(--text-dim); font-size: 11px; min-width: 0; }
-.history select, .history input[type='number'] { min-width: 0; min-height: 34px; padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); color: var(--text); background: var(--bg-layer-1); font: 11px var(--font-mono); }
+.selectors label { display: flex; flex-direction: column; gap: 7px; color: var(--hud-muted); font-size: 11px; min-width: 0; }
+.history select, .history input[type='number'] { min-width: 0; min-height: 34px; padding: 6px 9px; border: 0; border-radius: 8px; color: var(--hud-fg); background: var(--hud-field); font: 11px var(--font-mono); }
 .selectors select { width: 100%; text-overflow: ellipsis; }
 .comparison { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 0; margin-top: 4px; }
 .comparison > label { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--text-dim); min-width: 0; }
@@ -53,3 +53,12 @@
 .history :is(button, select, input, summary):focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
 @container (max-width: 500px) { .selectors { grid-template-columns: minmax(0, 1fr); gap: 10px; } .comparison > label:first-child { flex-basis: 100%; } .readOnly { font-size: 10px; } .transport { justify-content: flex-start; } .zoom { margin-left: auto; } }
 @media (prefers-reduced-motion: reduce) { .history button { transition: none; } }
+.markers { position: relative; height: 12px; margin: 3px 7px 0 20px; }
+.markers button { position: absolute; top: 0; width: 6px; height: 12px; margin-left: -3px; padding: 0; border: 0; border-radius: 2px; background: var(--text-dim); cursor: pointer; }
+.markers button[data-level='warn'] { background: var(--warn); }
+.markers button[data-level='incident'] { background: var(--red-dim); }
+.eventList { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.eventList button { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 3px 8px; border: 0; border-radius: 6px; color: var(--text); background: var(--hud-field); font-size: 11px; cursor: pointer; }
+.eventList button[data-level='warn'] { color: var(--warn); background: var(--warn-glow); }
+.eventList button[data-level='incident'] { color: var(--red-dim); background: var(--red-glow); }
+.eventList time { color: var(--text-dim); font: 10px var(--font-mono); font-variant-numeric: tabular-nums; }

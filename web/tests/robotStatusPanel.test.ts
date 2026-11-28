@@ -46,7 +46,7 @@ test('navigation status has one public contract', () => {
 
 test('initial state snapshot restores visual follow availability', () => {
   assert.match(types, /visual_servo\?: VisualServoStatus/)
-  assert.match(sse, /if \(d\.visual_servo\) next\.visualServoStatus = d\.visual_servo/)
+  assert.match(sse, /if \(d\.visual_servo\) patch\.visualServoStatus = d\.visual_servo/)
 })
 
 test('tracking task shows the selected person state', () => {

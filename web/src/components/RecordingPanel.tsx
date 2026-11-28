@@ -4,15 +4,16 @@ import {
   Camera,
   ChevronDown,
   Download,
-  HardDrive,
   Play,
   RefreshCw,
+  Save,
   Settings2,
   Square,
   Trash2,
   X,
 } from 'lucide-react'
 import type {
+  BlackboxStatusResponse,
   RecordingDetailResponse,
   RecordingCatalogResponse,
   RecordingListResponse,
@@ -36,6 +37,7 @@ import {
 import styles from './RecordingPanel.module.css'
 import { RecordingStreams } from './RecordingStreams'
 import { readRecordingPreferences, writeRecordingPreferences } from '../services/recordingPreferences'
+import { eventLabel, formatRetained, incidentKind } from '../services/recordingEvents'
 
 interface RecordingPanelProps {
   showToast: (message: string, kind?: ToastKind) => void
@@ -44,9 +46,14 @@ interface RecordingPanelProps {
   statusError: string | null
   refreshStatus: () => Promise<void>
   embedded?: boolean
+  showDiagnostics?: boolean
   onClose?: () => void
   view: 'record' | 'history'
   onViewChange: (view: 'record' | 'history') => void
+}
+
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
 }
 
 function formatBytes(value: number | undefined): string {
@@ -74,13 +81,12 @@ function stateLabel(state: string | undefined, locale: Locale): string {
   return label ? text(locale, label[0], label[1]) : state || text(locale, 'Unknown', '未知')
 }
 
-function recordingErrorMessage(message: string, locale: Locale): string {
-  if (/HTTP 502|HTTP 503|Failed to fetch|NetworkError/i.test(message)) {
-    return text(
-      locale,
-      'Gateway is unavailable. Start the Gateway and native recorder before managing sessions.',
-      '网关当前不可用。请先启动 Gateway 和原生录制器，再管理录制会话。',
-    )
+function recordingErrorMessage(message: string, locale: Locale, debug = false): string {
+  if (/native_recorder_unavailable|recorder_unavailable|HTTP 404|HTTP 502|HTTP 503|Failed to fetch|NetworkError/i.test(message)) {
+    return text(locale, 'Recording not available', '未接入录制服务')
+  }
+  if (!debug && /^[a-z0-9_.:-]+$/i.test(message.trim())) {
+    return text(locale, 'Recording not available', '未接入录制服务')
   }
   return message
 }
@@ -100,6 +106,7 @@ export function RecordingTopicPicker({ topics, selected, disabled, locale, onCha
   locale: Locale
   onChange: (topics: string[]) => void
 }) {
+  const debugMode = isDebugMode()
   const groups = [...new Set(topics.map(topic => topic.group))]
   const toggle = (names: string[], enable: boolean) => {
     const next = new Set(selected)
@@ -114,9 +121,9 @@ export function RecordingTopicPicker({ topics, selected, disabled, locale, onCha
       <div className={styles.selectionHeader}>
         <span>{text(locale, 'Data streams', '录制内容')} <small>{selected.length} / {topics.length}</small></span>
         <div>
-          <button disabled={disabled} onClick={() => onChange(topics.filter(topic => topic.default_selected).map(topic => topic.topic))}>{text(locale, 'Default', '默认')}</button>
-          <button disabled={disabled} onClick={() => onChange(topics.map(topic => topic.topic))}>{text(locale, 'All', '全选')}</button>
-          <button disabled={disabled} onClick={() => onChange([])}>{text(locale, 'Clear', '清空')}</button>
+          <button type="button" disabled={disabled} onClick={() => onChange(topics.filter(topic => topic.default_selected).map(topic => topic.topic))}>{text(locale, 'Default', '默认')}</button>
+          <button type="button" disabled={disabled} onClick={() => onChange(topics.map(topic => topic.topic))}>{text(locale, 'All', '全选')}</button>
+          <button type="button" disabled={disabled} onClick={() => onChange([])}>{text(locale, 'Clear', '清空')}</button>
         </div>
       </div>
       {groups.map(group => {
@@ -127,12 +134,12 @@ export function RecordingTopicPicker({ topics, selected, disabled, locale, onCha
           <details key={group} className={styles.topicGroup} open={group === 'sensors' || group === 'robot'}>
             <summary><span>{label ? text(locale, label[0], label[1]) : group}</span><small>{count} / {items.length}</small><ChevronDown size={14} /></summary>
             <div className={styles.topicGroupAction}>
-              <button disabled={disabled} onClick={() => toggle(items.map(topic => topic.topic), count !== items.length)}>{count === items.length ? text(locale, 'Deselect group', '取消本组') : text(locale, 'Select group', '选择本组')}</button>
+              <button type="button" disabled={disabled} onClick={() => toggle(items.map(topic => topic.topic), count !== items.length)}>{count === items.length ? text(locale, 'Deselect group', '取消本组') : text(locale, 'Select group', '选择本组')}</button>
             </div>
             {items.map(topic => (
               <label key={topic.topic} className={styles.topicOption}>
                 <input type="checkbox" checked={selected.includes(topic.topic)} disabled={disabled} onChange={event => toggle([topic.topic], event.target.checked)} />
-                <span><strong>{topic.label}</strong><code>{topic.topic}</code></span>
+                <span><strong>{topic.label}</strong>{debugMode && <code>{topic.topic}</code>}</span>
                 {!topic.replayable && <small>{text(locale, 'Analysis only', '仅分析')}</small>}
               </label>
             ))}
@@ -164,10 +171,12 @@ export function RecordingPanel({
   statusError,
   refreshStatus,
   embedded = false,
+  showDiagnostics = true,
   onClose,
   view,
   onViewChange,
 }: RecordingPanelProps) {
+  const debugMode = isDebugMode()
   const headingRef = useRef<HTMLHeadingElement>(null)
   useEffect(() => { headingRef.current?.focus() }, [view])
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
@@ -259,6 +268,40 @@ export function RecordingPanel({
     return () => window.clearInterval(timer)
   }, [refreshCatalog])
 
+  const [blackbox, setBlackbox] = useState<BlackboxStatusResponse | null>(null)
+  const refreshBlackbox = useCallback(async () => {
+    try { setBlackbox(await api.fetchBlackboxStatus()) } catch { setBlackbox(null) }
+  }, [])
+  useEffect(() => {
+    void refreshBlackbox()
+    const timer = window.setInterval(() => void refreshBlackbox(), 5000)
+    return () => window.clearInterval(timer)
+  }, [refreshBlackbox])
+  const blackboxRecording = blackbox?.state === 'recording'
+
+  const saveRecent = async () => {
+    setBusy('blackbox')
+    try {
+      await api.saveBlackbox()
+      showToast(text(locale, 'Saving', '正在保存'), 'success')
+    } catch (cause: unknown) {
+      showToast(api.formatCommandError(cause, text(locale, 'Save failed', '保存失败')), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const startBlackbox = async () => {
+    setBusy('blackbox')
+    try {
+      setBlackbox(await api.startBlackbox())
+    } catch (cause: unknown) {
+      showToast(api.formatCommandError(cause, text(locale, 'Start failed', '启动失败')), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const active = recordingStatusIsActive(status)
   const recoveryRequired = recordingNeedsRecovery(status)
   const recorderReady = statusError === null
@@ -270,13 +313,13 @@ export function RecordingPanel({
     ? `${formatBytes(status.disk_free)} / ${formatBytes(status.disk_total)}`
     : formatBytes(status?.disk_free)
   const visibleState = statusError
-    ? text(locale, 'Status refresh failed', '状态刷新失败')
+    ? text(locale, 'Status unavailable', '状态读取失败')
     : recoveryRequired
       ? text(locale, 'Recovery required', '需要恢复')
       : status?.state === 'failed'
         ? stateLabel(status.state, locale)
         : status?.healthy === false
-          ? text(locale, 'Recorder unhealthy', '录制器异常')
+          ? text(locale, 'Recorder unhealthy', '录制异常')
           : stateLabel(status?.state, locale)
   const visibleError = statusError ?? catalogError
   const detailDownloadsBlocked = recordingArtifactDownloadBlocked(detail?.session.state)
@@ -286,7 +329,7 @@ export function RecordingPanel({
   const artifactDownloadExplanation = text(
     locale,
     'Downloads are enabled only after the session stops.',
-    '仅在录制会话停止后才能下载文件。',
+    '录制停止后可下载文件。',
   )
 
   useEffect(() => {
@@ -310,28 +353,21 @@ export function RecordingPanel({
 
   const start = async () => {
     if (!recorderReady) {
-      showToast(
-        text(
-          locale,
-          'Native recorder is not ready. Start it before recording.',
-          '原生录制器尚未就绪，请先启动它再录制。',
-        ),
-        'error',
-      )
+      showToast(text(locale, 'Recorder is not ready.', '录制服务未就绪'), 'error')
       return
     }
     if (!topicCatalog || (!selectedTopics?.length && !includeCamera)) {
-      showToast(text(locale, 'Select data streams or camera video', '请选择数据流或相机视频'), 'error')
+      showToast(text(locale, 'Select streams or video', '请选择数据流或视频'), 'error')
       return
     }
     const seconds = Number(duration)
     if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400) {
-      showToast(text(locale, 'Duration must be 1–86400 seconds', '时长必须为 1–86400 秒'), 'error')
+      showToast(text(locale, 'Duration must be 1–86400 seconds', '时长需为 1–86400 秒'), 'error')
       return
     }
     const minimumFree = Number(minimumFreeGiB)
     if (!Number.isInteger(minimumFree) || minimumFree < 1 || minimumFree > 100) {
-      showToast(text(locale, 'Minimum free space must be 1–100 GiB', '最小可用空间必须为 1–100 GiB'), 'error')
+      showToast(text(locale, 'Minimum free space must be 1–100 GiB', '最小空间需为 1–100 GiB'), 'error')
       return
     }
     setBusy('start')
@@ -344,14 +380,7 @@ export function RecordingPanel({
         minimum_free_gib: minimumFree,
         topics: selectedTopics ?? [],
       })
-      showToast(
-        text(
-          locale,
-          'Recording started. Live state comes from the native recorder.',
-          '录制已开始，实时状态以原生录制器为准。',
-        ),
-        'success',
-      )
+      showToast(text(locale, 'Recording started', '录制已开始'), 'success')
       await refreshAll()
     } catch (cause: unknown) {
       showToast(api.formatCommandError(cause, text(locale, 'Start recording failed', '开始录制失败')), 'error')
@@ -368,7 +397,7 @@ export function RecordingPanel({
       await refreshAll()
     } catch (cause: unknown) {
       if (api.isGatewayApiError(cause) && recordingStopHasIncompleteData(cause.errorCode, cause.detail)) {
-        showToast(text(locale, 'Recording stopped, but data is incomplete. Check missing streams and logs.', '录制已停止，但数据不完整；请查看缺失数据与日志。'), 'info')
+        showToast(text(locale, 'Recording stopped with incomplete data', '录制已停止，部分数据缺失'), 'info')
       } else {
         showToast(api.formatCommandError(cause, text(locale, 'Stop recording failed', '停止录制失败')), 'error')
       }
@@ -396,7 +425,7 @@ export function RecordingPanel({
 
   const remove = async () => {
     const sessionId = detail?.session.session_id
-    if (!sessionId || !window.confirm(text(locale, 'Delete this completed recording session?', '删除这条已完成的录制会话？'))) return
+    if (!sessionId || !window.confirm(text(locale, 'Delete this recording session?', '删除此条录制记录？'))) return
     setBusy('delete')
     try {
       await api.deleteRecording(sessionId)
@@ -420,13 +449,16 @@ export function RecordingPanel({
     try {
       const result = await api.validateRecording(sessionId)
       if (selectedIdRef.current === sessionId) setValidation(result)
-      showToast(text(locale, 'Offline file and message-envelope validation completed; no data was published.', '离线文件与消息封装校验完成，未向机器人发布数据。'), 'success')
+      showToast(text(locale, 'Validation completed', '数据校验完成'), 'success')
     } catch (cause: unknown) {
-      showToast(api.formatCommandError(cause, text(locale, 'Recording validation failed', '录制数据校验失败')), 'error')
+      showToast(api.formatCommandError(cause, text(locale, 'Validation failed', '数据校验失败')), 'error')
     } finally {
       setBusy(null)
     }
   }
+
+  const labelForTopic = (topicName: string) =>
+    topicCatalog?.topics.find(item => item.topic === topicName)?.label ?? topicName
 
   return (
     <div
@@ -440,20 +472,36 @@ export function RecordingPanel({
           <h1 ref={headingRef} tabIndex={-1}>{view === 'record' ? text(locale, 'Recording', '录制') : text(locale, 'History', '历史回看')}</h1>
         </div>
         <div className={styles.headerActions}>
-          {view === 'history' && <button className={styles.headerLink} onClick={() => onViewChange('record')}>{text(locale, 'Record', '录制')}</button>}
-          {view === 'record' && <button className={styles.headerLink} onClick={() => onViewChange('history')}>{text(locale, 'History', '回看')}</button>}
+          {view === 'history' && <button type="button" className={styles.headerLink} onClick={() => onViewChange('record')}>{text(locale, 'Record', '录制')}</button>}
+          {view === 'record' && <button type="button" className={styles.headerLink} onClick={() => onViewChange('history')}>{text(locale, 'History', '回看')}</button>}
           {(active || recoveryRequired) && <span className={styles.headerState}><i className={recoveryRequired ? styles.dotRecovery : styles.dotActive} />{visibleState}</span>}
-          {active && view === 'history' && <button className={styles.danger} onClick={() => void stop()} disabled={busy !== null || !active}><Square size={12} />{text(locale, 'Stop recording', '停止录制')}</button>}
-          <button className={styles.iconButton} onClick={() => void refreshAll()} disabled={busy !== null} title={text(locale, 'Refresh', '刷新')}>
+          {active && view === 'history' && <button type="button" className={styles.danger} onClick={() => void stop()} disabled={busy !== null || !active}><Square size={12} />{text(locale, 'Stop recording', '停止录制')}</button>}
+          <button type="button" className={styles.iconButton} onClick={() => void refreshAll()} disabled={busy !== null} title={text(locale, 'Refresh', '刷新')}>
             <RefreshCw size={16} />
           </button>
           {onClose && (
-            <button className={styles.iconButton} onClick={onClose} title={text(locale, 'Close recording controls', '关闭录制控制')}>
+            <button type="button" className={styles.iconButton} onClick={onClose} title={text(locale, 'Close', '关闭')}>
               <X size={16} />
             </button>
           )}
         </div>
       </header>
+
+      {view === 'record' && blackbox?.available && <section className={[styles.card, styles.blackbox].join(' ')} aria-label={text(locale, 'Blackbox', '黑匣子')}>
+        <span className={blackboxRecording ? styles.dotActive : styles.dot} />
+        <strong>{text(locale, 'Blackbox', '黑匣子')}</strong>
+        <span className={styles.blackboxMeta}>{blackboxRecording ? `${formatRetained(blackbox.retained_s, locale)} · ${formatBytes(blackbox.bytes)}` : text(locale, 'Off', '未运行')}</span>
+        {blackboxRecording
+          ? <button type="button" className={styles.primary} onClick={() => void saveRecent()} disabled={busy !== null}><Save size={14} />{text(locale, 'Save last 2 min', '保存刚才')}</button>
+          : <button type="button" className={styles.primary} onClick={() => void startBlackbox()} disabled={busy !== null}><Play size={14} />{text(locale, 'Start', '启动')}</button>}
+        {blackboxRecording && blackbox.events.some(event => event.level !== 'info') && <div className={styles.blackboxEvents}>
+          {blackbox.events.filter(event => event.level !== 'info').slice(-4).reverse().map(event => (
+            <span key={`${event.t_ns}-${event.kind}`} data-level={event.level} title={event.detail || undefined}>
+              {eventLabel(event.kind, locale)} · {new Date(event.t_ns / 1e6).toLocaleTimeString()}
+            </span>
+          ))}
+        </div>}
+      </section>}
 
       {view === 'record' && <section id="data-panel-capture" className={styles.card} aria-label={text(locale, 'Recorder controls', '录制控制')}>
         <div className={styles.statusRow}>
@@ -465,22 +513,18 @@ export function RecordingPanel({
           <div className={styles.recoveryNotice} role="alert">
             <AlertTriangle size={15} />
             <span>
-              {text(
-                locale,
-                'The active session is unhealthy. Stop it to recover before starting another recording.',
-                '当前活动会话异常。请先停止并恢复，再开始新的录制。',
-              )}
+              {text(locale, 'Session unhealthy. Stop to recover.', '当前录制异常，请先停止以恢复。')}
               {status?.error && <small>{status.error}</small>}
             </span>
           </div>
         )}
         <div className={styles.metrics}>
           <div><span>{text(locale, 'Duration', '时长')}</span><strong>{formatDuration(status?.duration_s)}</strong></div>
-          <div><span>{text(locale, 'Session size', '会话大小')}</span><strong>{formatBytes(status?.size_bytes)}</strong></div>
-          <div><span>{text(locale, 'Disk free / total', '磁盘可用 / 总量')}</span><strong>{diskLabel}</strong></div>
+          <div><span>{text(locale, 'Size', '大小')}</span><strong>{formatBytes(status?.size_bytes)}</strong></div>
+          <div><span>{text(locale, 'Storage', '可用空间')}</span><strong>{diskLabel}</strong></div>
         </div>
         <div className={styles.formRow}>
-          <label>{text(locale, 'Duration (seconds)', '时长（秒）')}<input value={duration} onChange={event => setDuration(event.target.value)} inputMode="numeric" disabled={controlsDisabled} /></label>
+          <label>{text(locale, 'Duration (s)', '时长（秒）')}<input value={duration} onChange={event => setDuration(event.target.value)} inputMode="numeric" disabled={controlsDisabled} /></label>
           <label>{text(locale, 'Name', '名称')}<input value={prefix} onChange={event => setPrefix(event.target.value)} maxLength={40} disabled={controlsDisabled} /></label>
         </div>
         <div className={styles.captureActions}>
@@ -489,14 +533,13 @@ export function RecordingPanel({
             <Camera size={14} />
             <span>{text(locale, 'Include video', '包含视频')}</span>
           </label>
-          <button className={styles.primary} onClick={() => void start()} disabled={startDisabled}><Play size={15} /> {text(locale, 'Start', '开始录制')}</button>
-          <button className={styles.danger} onClick={() => void stop()} disabled={busy !== null || !active}><Square size={14} /> {text(locale, 'Stop', '停止')}</button>
+          <button type="button" className={styles.primary} onClick={() => void start()} disabled={startDisabled}><Play size={15} /> {text(locale, 'Start', '开始录制')}</button>
+          <button type="button" className={styles.danger} onClick={() => void stop()} disabled={busy !== null || !active}><Square size={14} /> {text(locale, 'Stop', '停止')}</button>
         </div>
         {topicCatalog ? (
           <RecordingTopicPicker topics={topicCatalog.topics} selected={selectedTopics ?? []} disabled={controlsDisabled} locale={locale} onChange={updateSelectedTopics} />
-        ) : <div className={styles.empty}>{text(locale, 'Loading available recording streams…', '正在读取可录制的数据…')}</div>}
-        {topicCatalogError && <div className={styles.error} role="alert">{recordingErrorMessage(topicCatalogError, locale)}</div>}
-        <p className={styles.streamNote}>{text(locale, 'The catalog lists supported streams. A selected stream may have no publisher in this mode; verify received samples after recording.', '目录表示支持录制的数据；当前模式未发布的数据可能为零，录后请核对实际样本。')}</p>
+        ) : <div className={styles.empty}>{text(locale, 'Loading streams…', '正在加载录制项…')}</div>}
+        {topicCatalogError && <div className={styles.error} role="alert">{recordingErrorMessage(topicCatalogError, locale, debugMode)}</div>}
         <details className={styles.config}>
           <summary>
             <Settings2 size={14} />
@@ -510,80 +553,87 @@ export function RecordingPanel({
               <small>GiB</small>
             </label>
           </div>
-          <div className={styles.note}>
-            <HardDrive size={14} /> {text(locale, 'Replay can provide recorded sensor inputs. Commands are retained for analysis and never replayed to the robot. Inspection evidence sessions remain task-owned.', '回放可重新提供传感器输入；控制指令仅供分析，不向机器人重放。巡检证据会话仍由任务管理。')}
-          </div>
         </details>
-        <details className={styles.disclosure} aria-label={text(locale, 'Data diagnostics', '数据诊断')} open={diagnosticsOpen} onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
-          <summary>{text(locale, 'Diagnostics', '诊断')}<ChevronDown size={15} /></summary>
-          {diagnosticsOpen && <RecordingStreams topics={topicCatalog?.topics ?? []} selected={selectedTopics ?? []} disabled={controlsDisabled} locale={locale} onChange={updateSelectedTopics} />}
-        </details>
+        {showDiagnostics && (
+          <details className={styles.disclosure} aria-label={text(locale, 'Data diagnostics', '数据诊断')} open={diagnosticsOpen} onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
+            <summary>{text(locale, 'Stream monitor', '数据监测')}<ChevronDown size={15} /></summary>
+            {diagnosticsOpen && <RecordingStreams topics={topicCatalog?.topics ?? []} selected={selectedTopics ?? []} disabled={controlsDisabled} locale={locale} onChange={updateSelectedTopics} />}
+          </details>
+        )}
       </section>}
 
       {view === 'history' && <section id="data-panel-sessions" className={styles.card} aria-label={text(locale, 'Recording files', '录制文件')}>
         <div className={styles.sectionHeader}>
-          <h2>{text(locale, 'Saved sessions', '已保存会话')}</h2>
-          <span>{catalog?.truncated ? text(locale, 'More sessions exist', '还有更多会话') : `${catalog?.sessions.length ?? 0}`}</span>
+          <h2>{text(locale, 'Saved sessions', '已保存记录')}</h2>
+          <span>{catalog?.truncated ? text(locale, 'More exist', '更多') : `${catalog?.sessions.length ?? 0}`}</span>
         </div>
-        {visibleError && <div className={styles.error} role="alert">{recordingErrorMessage(visibleError, locale)}</div>}
+        {visibleError && <div className={styles.error} role="alert">{recordingErrorMessage(visibleError, locale, debugMode)}</div>}
         <div className={styles.sessionGrid}>
           <div className={styles.sessionList}>
-            {!catalog?.sessions.length && <div className={styles.empty}>{text(locale, 'No recording sessions', '暂无录制会话')}</div>}
-            {catalog?.sessions.map(item => (
-              <button key={item.session_id} className={item.session_id === selectedId ? styles.sessionActive : styles.session} onClick={() => void selectSession(item.session_id)}>
-                <span>{item.session_id}</span><small>{stateLabel(item.state, locale)}</small>
-              </button>
-            ))}
+            {!catalog?.sessions.length && <div className={styles.empty}>{text(locale, 'No recordings', '暂无录制记录')}</div>}
+            {catalog?.sessions.map(item => {
+              const kind = incidentKind(item.session_id)
+              return (
+                <button type="button" key={item.session_id} className={item.session_id === selectedId ? styles.sessionActive : styles.session} onClick={() => void selectSession(item.session_id)}>
+                  <span>{item.session_id}</span>
+                  {kind ? <small className={styles.incidentTag}>{eventLabel(kind, locale)}</small> : <small>{stateLabel(item.state, locale)}</small>}
+                </button>
+              )
+            })}
           </div>
           <div className={styles.detail}>
             {detail?.session ? (
               <>
-                <div className={styles.detailHeader}><div><strong>{detail.session.session_id}</strong><small>{stateLabel(detail.session.state, locale)}</small></div><button className={styles.deleteButton} onClick={() => void remove()} disabled={busy !== null || detailDownloadsBlocked}><Trash2 size={14} /> {text(locale, 'Delete', '删除')}</button></div>
+                <div className={styles.detailHeader}><div><strong>{detail.session.session_id}</strong><small>{stateLabel(detail.session.state, locale)}</small></div><button type="button" className={styles.deleteButton} onClick={() => void remove()} disabled={busy !== null || detailDownloadsBlocked}><Trash2 size={14} /> {text(locale, 'Delete', '删除')}</button></div>
+                {detail.session.incident && <p className={styles.incidentNote}><AlertTriangle size={14} />{eventLabel(detail.session.incident.kind, locale)}{detail.session.incident.detail ? ` · ${detail.session.incident.detail}` : ''}</p>}
                 <a className={[styles.archiveButton, detailDownloadsBlocked ? styles.artifactDisabled : ''].filter(Boolean).join(' ')} href={detailDownloadsBlocked ? undefined : api.recordingArchiveUrl(detail.session.session_id)} aria-disabled={detailDownloadsBlocked} title={detailDownloadsBlocked ? artifactDownloadExplanation : undefined}>
-                  <Download size={15} /> {text(locale, 'Download complete session', '下载完整会话')}
+                  <Download size={15} /> {text(locale, 'Download session', '下载完整记录')}
                 </a>
                 <details className={styles.sessionDetails}>
-                  <summary>{text(locale, 'Recording details', '记录详情')}</summary>
-                <details className={styles.recordedTopics}>
-                  <summary>{text(locale, 'Requested streams', '本次选择的数据流')} · {detail.session.children.reduce((count, child) => count + child.selected_topics.length, 0)}</summary>
-                  {detail.session.children.flatMap(child => child.selected_topics).map(topic => <code key={topic}>{topic}</code>)}
-                </details>
-                {!detailHasDds && <p className={styles.streamNote}>{text(locale, 'This session enabled camera recording only. DDS sample statistics and message validation do not apply.', '此会话仅启用相机录制；DDS 样本统计与消息校验不适用。')}</p>}
-                {summary && <div className={styles.streamSummary}>
-                  <div className={styles.sectionHeader}><h3>{text(locale, 'Received data', '实际收到的数据')}</h3><span>{summary.summary.message_count.toLocaleString()} {text(locale, 'messages', '条')}</span></div>
-                  <div className={styles.streamSummaryDuration}>{text(locale, 'Time span', '时间覆盖')} · {formatDuration(summary.summary.duration_ns / 1e9)}</div>
-                  <RecordingReceivedStreams summary={summary.summary} topics={topicCatalog?.topics ?? []} locale={locale} />
-                  <button className={styles.validateButton} onClick={() => void validate()} disabled={busy !== null || detailDownloadsBlocked}><Play size={13} /> {busy === 'validate' ? text(locale, 'Validating…', '正在校验…') : text(locale, 'Validate replay data', '校验回放数据')}</button>
-                  <p className={styles.streamNote}>{text(locale, 'Checks files, types and message envelopes without publishing data. Message field semantics are not verified.', '检查文件、类型与消息封装，不发布数据；不验证消息字段含义。')}</p>
-                  <div className={styles.playCommand}><code>ltplay {detail.session.state === 'completed' ? detail.session.session_id : `${detail.session.session_id}/${detail.session.children.find(child => child.name === 'dds')?.artifacts.find(path => path.endsWith('.mcap') || path.endsWith('.mcap.tmp')) ?? 'dds/sensors.mcap.tmp'}`}</code><span>{detail.session.state === 'completed' ? text(locale, 'Run on the host containing this recording', '在保留这份录制的主机上运行') : text(locale, 'Partial data: use the file path under the recording root', '部分数据：在录制根目录下使用文件路径')}</span></div>
-                  {validation && <p className={styles.validationResult}>{text(locale, 'Validated', '已校验')} {validation.validation.validated_messages.toLocaleString()} · {text(locale, 'Record-only messages', '仅记录消息')} {validation.validation.skipped_record_only.toLocaleString()}</p>}
-                </div>}
-                {summaryError && <p className={styles.streamNote}>{text(locale, 'Data summary unavailable', '暂时无法读取样本统计')} · {summaryError}</p>}
-                <div className={styles.artifacts}>
-                  {detail.session.artifacts.map(artifact => detailDownloadsBlocked ? (
-                    <span
-                      key={artifact.path}
-                      className={[styles.artifact, styles.artifactDisabled].join(' ')}
-                      aria-disabled="true"
-                      title={artifactDownloadExplanation}
-                    >
-                      <span>{artifact.path}</span><Download size={14} />
-                    </span>
-                  ) : (
-                    <a key={artifact.path} href={api.recordingArtifactUrl(detail.session.session_id, artifact.path)} target="_blank" rel="noreferrer" className={styles.artifact}>
-                      <span>{artifact.path}</span><Download size={14} />
-                    </a>
-                  ))}
-                  {detailDownloadsBlocked && (
-                    <div className={styles.artifactNotice} role="note">
-                      <AlertTriangle size={14} /> {artifactDownloadExplanation}
-                    </div>
-                  )}
-                  {!detail.session.artifacts.length && <div className={styles.empty}>{text(locale, 'No verified artifacts', '没有已验证的文件')}</div>}
-                </div>
+                  <summary>{text(locale, 'Details', '记录详情')}</summary>
+                  <details className={styles.recordedTopics}>
+                    <summary>{text(locale, 'Selected streams', '已选数据项')} · {detail.session.children.reduce((count, child) => count + child.selected_topics.length, 0)}</summary>
+                    {detail.session.children.flatMap(child => child.selected_topics).map(topic => <code key={topic}>{debugMode ? topic : labelForTopic(topic)}</code>)}
+                  </details>
+                  {!detailHasDds && <p className={styles.streamNote}>{text(locale, 'Video-only session.', '仅包含视频录制。')}</p>}
+                  {summary && <div className={styles.streamSummary}>
+                    <div className={styles.sectionHeader}><h3>{text(locale, 'Received data', '已记录数据')}</h3><span>{summary.summary.message_count.toLocaleString()} {text(locale, 'messages', '条')}</span></div>
+                    <div className={styles.streamSummaryDuration}>{text(locale, 'Time span', '时长')} · {formatDuration(summary.summary.duration_ns / 1e9)}</div>
+                    <RecordingReceivedStreams summary={summary.summary} topics={topicCatalog?.topics ?? []} locale={locale} />
+                    <button type="button" className={styles.validateButton} onClick={() => void validate()} disabled={busy !== null || detailDownloadsBlocked}><Play size={13} /> {busy === 'validate' ? text(locale, 'Validating…', '校验中…') : text(locale, 'Validate data', '校验数据')}</button>
+                    {debugMode && (
+                      <div className={styles.playCommand}>
+                        <code>ltplay {detail.session.state === 'completed' ? detail.session.session_id : `${detail.session.session_id}/${detail.session.children.find(child => child.name === 'dds')?.artifacts.find(path => path.endsWith('.mcap') || path.endsWith('.mcap.tmp')) ?? 'dds/sensors.mcap.tmp'}`}</code>
+                      </div>
+                    )}
+                    {validation && <p className={styles.validationResult}>{text(locale, 'Validated', '已校验')} {validation.validation.validated_messages.toLocaleString()}</p>}
+                  </div>}
+                  {summaryError && <p className={styles.streamNote}>{text(locale, 'Summary unavailable', '样本统计暂不可用')} · {recordingErrorMessage(summaryError, locale, debugMode)}</p>}
+                  <div className={styles.artifacts}>
+                    {detail.session.artifacts.map(artifact => detailDownloadsBlocked ? (
+                      <span
+                        key={artifact.path}
+                        className={[styles.artifact, styles.artifactDisabled].join(' ')}
+                        aria-disabled="true"
+                        title={artifactDownloadExplanation}
+                      >
+                        <span>{artifact.path}</span><Download size={14} />
+                      </span>
+                    ) : (
+                      <a key={artifact.path} href={api.recordingArtifactUrl(detail.session.session_id, artifact.path)} target="_blank" rel="noreferrer" className={styles.artifact}>
+                        <span>{artifact.path}</span><Download size={14} />
+                      </a>
+                    ))}
+                    {detailDownloadsBlocked && (
+                      <div className={styles.artifactNotice} role="note">
+                        <AlertTriangle size={14} /> {artifactDownloadExplanation}
+                      </div>
+                    )}
+                    {!detail.session.artifacts.length && <div className={styles.empty}>{text(locale, 'No files', '暂无文件')}</div>}
+                  </div>
                 </details>
               </>
-            ) : <div className={styles.empty}>{text(locale, 'Select a session to inspect files', '选择一个会话查看文件')}</div>}
+            ) : <div className={styles.empty}>{text(locale, 'Select a session', '选择记录查看文件')}</div>}
           </div>
         </div>
         {detail?.session && !detailDownloadsBlocked && <RecordingHistory key={detail.session.session_id} sessionId={detail.session.session_id} sessions={catalog?.sessions ?? []} summary={summary?.summary} topics={topicCatalog?.topics ?? []} locale={locale} />}

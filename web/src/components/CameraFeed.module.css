@@ -73,7 +73,6 @@
   padding: 5px 10px;
   border-radius: var(--r-md);
   backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
   box-shadow: var(--shadow-sm), var(--inner-hi);
 }
 
@@ -81,28 +80,28 @@
   composes: camBadge;
   background: var(--glass);
   color: var(--text);
-  border: 1px solid var(--border);
+  border: 0;
 }
 
 .camBadgeOff {
   composes: camBadge;
-  background: rgba(239, 68, 68, 0.08);
+  background: rgba(239, 68, 68, 0.12);
   color: var(--red);
-  border: 1px solid rgba(239, 68, 68, 0.22);
+  border: 0;
 }
 
 .camBadgeDegraded {
   composes: camBadge;
-  background: rgba(245, 158, 11, 0.1);
+  background: rgba(245, 158, 11, 0.14);
   color: var(--warn);
-  border: 1px solid rgba(245, 158, 11, 0.26);
+  border: 0;
 }
 
 .camBadgeConnecting {
   composes: camBadge;
-  background: rgba(148, 163, 184, 0.1);
+  background: var(--hud-surface);
   color: var(--text-dim);
-  border: 1px solid rgba(148, 163, 184, 0.24);
+  border: 0;
 }
 
 .camBadgeDot {
@@ -153,7 +152,6 @@
   padding: var(--s-2) var(--s-3);
   background: var(--glass);
   backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -193,20 +191,20 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--hud-field);
   color: var(--text-dim);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--r-md);
   cursor: pointer;
   padding: 5px 11px;
   font-size: 12px;
   font-weight: 500;
-  transition: color 150ms ease, background 150ms ease, border-color 150ms ease;
+  transition: color 150ms ease, background 150ms ease;
 }
 
 .btnGhost:hover {
   color: var(--text);
-  border-color: var(--accent-dim);
+  background: var(--hud-hover);
 }
 
 .reconnectBtn {

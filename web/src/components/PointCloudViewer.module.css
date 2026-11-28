@@ -36,9 +36,10 @@
   position: absolute;
   z-index: 3;
   border: 0;
-  background: var(--bg-layer-1);
-  color: var(--text);
-  box-shadow: var(--shadow-lg);
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(var(--hud-blur)) saturate(120%);
+  color: var(--hud-fg);
+  box-shadow: var(--hud-shadow);
 }
 
 .controls {
@@ -191,7 +192,7 @@
 }
 
 .settingsPanel {
-  --parameter-accent: #2863ef;
+  --parameter-accent: var(--hud-accent);
   z-index: 31;
   top: 64px;
   right: 12px;
@@ -201,15 +202,15 @@
   overflow-y: auto;
   padding: 5px;
   border-radius: 23px;
-  background: color-mix(in srgb, var(--bg-layer-1) 94%, var(--text));
-  box-shadow: var(--shadow-md);
+  background: var(--hud-surface-elevated);
+  box-shadow: var(--hud-shadow);
   box-sizing: border-box;
   font-size: 14px;
   line-height: 1.5;
 }
 .settingsPanel[hidden] { display: none; }
-:global(html[data-theme="dark"]) .settingsPanel { --parameter-accent: #8cabff; }
-.settingsSurface { padding: 10px 12px 6px; border-radius: 18px; background: var(--bg-layer-1); box-shadow: 0 1px 3px rgb(0 0 0 / 4%); }
+:global(html[data-theme="dark"]) .settingsPanel { --parameter-accent: var(--hud-accent); }
+.settingsSurface { padding: 10px 12px 6px; border-radius: 18px; background: transparent; box-shadow: none; }
 .settingsFooter { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px 0; }
 .settingsFooter .settingRow { gap: 10px; padding: 0; font-size: 13px; }
 .settingsFooter .settingRow:has(input[type="checkbox"]):is(:hover, :has(:checked)) { background: transparent; }
@@ -228,7 +229,7 @@
   margin: -4px -2px 0;
   padding: 4px 2px;
   border-bottom: 0;
-  background: var(--bg-layer-1);
+  background: transparent;
 }
 .settingsPanel header > div { display: flex; align-items: center; gap: 4px; }
 .settingsPanel strong { font-size: 17px; font-weight: 600; letter-spacing: -.02em; }

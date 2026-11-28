@@ -1,4 +1,4 @@
-"""Regression checks for LingTu's maintained handbook and static Web guide."""
+"""Regression checks for LingTu's maintained handbook."""
 
 from __future__ import annotations
 
@@ -26,31 +26,6 @@ DOCUMENT_NAMES = (
 )
 CURATED_PAGES = tuple(DOCS_ROOT / name for name in DOCUMENT_NAMES)
 SUPPORT_DOCUMENT_NAMES = ("customer-deployment.md", "error-codes.md")
-DOCUMENT_IDS = {
-    "home",
-    "product",
-    "getting-started",
-    "architecture",
-    "runtime",
-    "simulation",
-    "development",
-    "operations",
-    "api",
-    "testing",
-    "roadmap",
-}
-
-WEB_GUIDE_ENTRY = REPOSITORY_ROOT / "web" / "guide" / "index.html"
-WEB_GUIDE_APP = REPOSITORY_ROOT / "web" / "src" / "guide" / "DocsApp.tsx"
-WEB_GUIDE_REGISTRY = REPOSITORY_ROOT / "web" / "src" / "guide" / "docsRegistry.ts"
-WEB_GUIDE_SOURCES = re.compile(r"sourcePath:\s*'([^']+)'")
-WEB_GUIDE_RAW_DOC_IMPORT = re.compile(r"from '([^']*docs/[^']+)\?raw'")
-WEB_GUIDE_DOCUMENT_ID = re.compile(r"^\s+id:\s*'([^']+)',", re.MULTILINE)
-WEB_GUIDE_GROUP_IDS = re.compile(r"ids:\s*\[([^\]]*)\]")
-WEB_GUIDE_QUOTED_ID = re.compile(r"'([^']+)'")
-WEB_GUIDE_STATIC_HASH = re.compile(r'href="#([a-z][a-z0-9-]*)"')
-WEB_GUIDE_NAVIGATE_ID = re.compile(r"onNavigate\('([^']+)'\)")
-WEB_GUIDE_HOME_PATH_ID = re.compile(r"\{ id: '([^']+)', title:")
 
 MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")
 FIELD_ENDPOINT = re.compile(
@@ -176,80 +151,3 @@ def test_curated_documentation_has_no_replacement_characters() -> None:
     ]
 
     assert not corrupted, "replacement characters in curated documentation:\n" + "\n".join(corrupted)
-
-
-def test_web_guide_is_static_and_catalogs_the_handbook() -> None:
-    """Keep the public Web guide separate from robot-control runtime surfaces."""
-
-    assert WEB_GUIDE_ENTRY.is_file(), "the /guide Vite entry is missing"
-    assert WEB_GUIDE_REGISTRY.is_file(), "the Web guide source registry is missing"
-
-    registry = WEB_GUIDE_REGISTRY.read_text(encoding="utf-8")
-    expected_sources = {f"docs/{name}" for name in DOCUMENT_NAMES}
-    registered_sources = set(WEB_GUIDE_SOURCES.findall(registry))
-    assert registered_sources == expected_sources
-
-    guide_source = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in (REPOSITORY_ROOT / "web" / "src" / "guide").glob("*.ts*")
-    )
-    forbidden_runtime_access = (
-        "fetch(",
-        "WebSocket",
-        "'/api/",
-        '"/api/',
-        "'/ws/",
-        '"/ws/',
-        "'/mcp/",
-        '"/mcp/',
-    )
-    leaked_access = [token for token in forbidden_runtime_access if token in guide_source]
-    assert not leaked_access, (
-        "the public Web guide must not make robot-control runtime calls: " + ", ".join(leaked_access)
-    )
-
-
-def test_web_guide_navigation_uses_only_canonical_document_ids() -> None:
-    registry = WEB_GUIDE_REGISTRY.read_text(encoding="utf-8")
-    app = WEB_GUIDE_APP.read_text(encoding="utf-8")
-
-    registry_ids = WEB_GUIDE_DOCUMENT_ID.findall(registry)
-    assert len(registry_ids) == len(DOCUMENT_IDS)
-    assert set(registry_ids) == DOCUMENT_IDS
-
-    group_ids = [
-        document_id
-        for group in WEB_GUIDE_GROUP_IDS.findall(registry)
-        for document_id in WEB_GUIDE_QUOTED_ID.findall(group)
-    ]
-    assert len(group_ids) == len(DOCUMENT_IDS) - 1
-    assert set(group_ids) == DOCUMENT_IDS - {"home"}
-
-    app_targets = (
-        (set(WEB_GUIDE_STATIC_HASH.findall(app)) - {"main-content"})
-        | set(WEB_GUIDE_NAVIGATE_ID.findall(app))
-        | set(WEB_GUIDE_HOME_PATH_ID.findall(app))
-    )
-    assert app_targets <= DOCUMENT_IDS
-
-
-def test_web_guide_bundles_only_the_handbook_without_field_endpoints() -> None:
-    """The static guide may bundle only source material safe for public reading."""
-
-    registry = WEB_GUIDE_REGISTRY.read_text(encoding="utf-8")
-    imported_sources = {
-        (WEB_GUIDE_REGISTRY.parent / relative_path).resolve()
-        for relative_path in WEB_GUIDE_RAW_DOC_IMPORT.findall(registry)
-    }
-    assert imported_sources == set(CURATED_PAGES)
-
-    leaked: list[str] = []
-    for source in imported_sources:
-        match = FIELD_ENDPOINT.search(source.read_text(encoding="utf-8"))
-        if match:
-            leaked.append(f"{source.relative_to(REPOSITORY_ROOT).as_posix()}: {match.group(0)}")
-
-    assert not leaked, (
-        "the static Web guide must not bundle field endpoints or tunnel names:\n"
-        + "\n".join(leaked)
-    )

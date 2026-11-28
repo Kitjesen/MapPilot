@@ -1,25 +1,554 @@
-.card { margin: 5px 0 8px 22px; min-width: 0; font-size: 12px; }
-.card header { display: flex; align-items: center; gap: 6px; min-height: 25px; }
-.card header > svg { color: var(--chat-link); }
-.card header strong { font-size: 12px; font-weight: 500; }
-.card header > span { margin-left: auto; color: var(--text-dim); font-size: 11px; }
-.card p { display: flex; align-items: center; gap: 5px; margin: 5px 0; color: var(--text-dim); font-size: 11px; overflow-wrap: anywhere; }
-.capabilities, .volts { display: flex; flex-wrap: wrap; gap: 5px 10px; }
-.capabilities > span { color: var(--text-dim); }
-.capabilities > span[data-configured='true'] { color: var(--text); }
-.capabilities p { flex-basis: 100%; }
-.vectors { margin: 3px 0; }
-.vectors > div { display: flex; flex-wrap: wrap; gap: 3px 12px; padding: 4px 0; }
-.vectors dt { width: 108px; color: var(--text-dim); }
-.vectors dd { display: flex; gap: 10px; margin: 0; font-variant-numeric: tabular-nums; }
-.vectors b { font-weight: 500; }
-.scroll { overflow: auto; max-height: 210px; }
-.card table { width: 100%; border-collapse: collapse; white-space: nowrap; font-size: 11px; }
-.card th, .card td { padding: 4px 7px; text-align: right; font-variant-numeric: tabular-nums; }
-.card th { color: var(--text-dim); font-weight: 400; }
-.card th:first-child { text-align: left; }
-.card tbody tr + tr { border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent); }
-.image { display: block; width: 100%; max-height: 280px; object-fit: contain; border-radius: 10px; background: var(--bg-layer-2); }
-.viewer { position: relative; height: 232px; margin-top: 6px; overflow: hidden; border-radius: 10px; background: var(--bg-layer-2); }
-.viewer canvas[role='img'] { left: 0; bottom: 0; width: 64px; height: 64px; }
-.card .stale { color: var(--warn); }
+.card {
+  margin: 6px 0 10px 22px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--hud-field);
+  color: var(--hud-fg);
+  font-size: 13px;
+}
+
+.embedded {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  margin-bottom: 8px;
+}
+
+.header > svg {
+  flex-shrink: 0;
+  color: #34d399;
+}
+
+.header strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--hud-fg);
+}
+
+.metaBadge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--hud-hover);
+  color: var(--hud-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.stamp {
+  color: var(--hud-dim);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.headerActions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.actionBtn {
+  padding: 4px 10px !important;
+  border: 0 !important;
+  border-radius: 999px !important;
+  background: var(--hud-hover) !important;
+  color: var(--hud-fg) !important;
+  font-size: 12px !important;
+  font-weight: 550 !important;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.actionBtn:hover {
+  background: var(--hud-accent-fill) !important;
+}
+
+/* ── Quadruped 2x2 Limb Dashboard ── */
+.limbDashboard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.metricTabs {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+:global(html[data-theme='light']) .metricTabs {
+  background: rgba(0, 0, 0, 0.055);
+}
+
+.metricTab {
+  min-height: 26px;
+  padding: 3px 10px !important;
+  border: 0 !important;
+  border-radius: 7px !important;
+  background: transparent !important;
+  color: var(--hud-muted) !important;
+  font-size: 12px !important;
+  font-weight: 550 !important;
+  cursor: pointer;
+}
+
+.metricTab[data-active='true'] {
+  background: rgba(255, 255, 255, 0.14) !important;
+  color: var(--hud-fg) !important;
+}
+
+:global(html[data-theme='light']) .metricTab[data-active='true'] {
+  background: #ffffff !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+.limbGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.limbCard {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border: 0;
+  border-radius: 11px;
+  background: rgba(0, 0, 0, 0.24);
+}
+
+:global(html[data-theme='light']) .limbCard {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+.limbHeader {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.limbHeader strong {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--hud-fg);
+}
+
+.limbCode {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hud-dim);
+}
+
+.limbLoad {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--hud-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.limbLoad[data-high='true'] {
+  color: #fbbf24;
+}
+
+.limbRows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.jointRow,
+.jointRowBtn {
+  display: grid;
+  grid-template-columns: 42px minmax(36px, 1fr) 52px;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 4px !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: var(--hud-fg) !important;
+  text-align: left;
+}
+
+.jointRowBtn {
+  cursor: pointer;
+  grid-template-columns: 52px minmax(32px, 1fr) 52px;
+}
+
+.jointRowBtn:hover {
+  background: rgba(255, 255, 255, 0.07) !important;
+}
+
+:global(html[data-theme='light']) .jointRowBtn:hover {
+  background: rgba(0, 0, 0, 0.05) !important;
+}
+
+.jointRowBtn[aria-pressed='true'] {
+  background: rgba(255, 255, 255, 0.09) !important;
+}
+
+:global(html[data-theme='light']) .jointRowBtn[aria-pressed='true'] {
+  background: rgba(0, 0, 0, 0.065) !important;
+}
+
+.partLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--hud-muted);
+  white-space: nowrap;
+}
+
+.jointRowBtn[aria-pressed='true'] .partLabel {
+  color: var(--hud-fg);
+}
+
+.traceDot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+:global(html[data-theme='light']) .traceDot {
+  background: rgba(0, 0, 0, 0.20);
+}
+
+.barTrack {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+}
+
+:global(html[data-theme='light']) .barTrack {
+  background: rgba(0, 0, 0, 0.09);
+}
+
+.barCenter {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+:global(html[data-theme='light']) .barCenter {
+  background: rgba(0, 0, 0, 0.18);
+}
+
+.barFill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: #38bdf8;
+  transition: left 140ms ease, width 140ms ease;
+}
+
+.barFill[data-tone='neg'] {
+  background: #818cf8;
+}
+
+.barFill[data-tone='ok'] {
+  background: #34d399;
+}
+
+.barFill[data-tone='warm'] {
+  background: #fbbf24;
+}
+
+.barFill[data-tone='hot'] {
+  background: #f87171;
+}
+
+.partValue {
+  text-align: right;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--hud-fg);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+/* ── Generic Joint Cards (non-quadruped fallback) ── */
+.genericJointGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.genericJointTile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+:global(html[data-theme='light']) .genericJointTile {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+.genericJointName {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hud-fg);
+}
+
+.genericMetrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.genericMetrics > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.genericMetrics small {
+  font-size: 10.5px;
+  color: var(--hud-dim);
+}
+
+.genericMetrics b {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--hud-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── IMU / Motor / Voltage / Capability / Nav Pills ── */
+.imuGrid {
+  display: grid;
+  gap: 7px;
+}
+
+.imuTile {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+:global(html[data-theme='light']) .imuTile {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+.imuTile > header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.imuTile > header strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.imuTile > header small {
+  font-size: 11px;
+  color: var(--hud-dim);
+}
+
+.imuAxes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+  gap: 8px;
+}
+
+.imuAxes > span {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:global(html[data-theme='light']) .imuAxes > span {
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.imuAxes em {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hud-dim);
+}
+
+.imuAxes b {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--hud-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.motorGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.motorTile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+:global(html[data-theme='light']) .motorTile {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+.motorTile[data-warn='true'] {
+  background: rgba(248, 113, 113, 0.14);
+}
+
+.motorTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--hud-muted);
+}
+
+.motorTop i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f87171;
+}
+
+.motorTop i[data-online='true'] {
+  background: #34d399;
+}
+
+.motorTile > b {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--hud-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.motorTile > b small {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--hud-muted);
+}
+
+.capabilities,
+.inlinePills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.inlinePills {
+  margin: 4px 0 6px 22px;
+}
+
+.capabilities > span,
+.inlinePills > span {
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--hud-field);
+  color: var(--hud-muted);
+  font-size: 12px;
+}
+
+.capabilities > span[data-configured='true'],
+.inlinePills > span[data-ok='true'] {
+  color: var(--hud-fg);
+  font-weight: 550;
+}
+
+.inlinePills > span[data-warn='true'] {
+  color: #fbbf24;
+}
+
+.inlinePills > small {
+  font-size: 11.5px;
+  color: var(--hud-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.card p {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 0;
+  color: var(--hud-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.summaryLine {
+  margin-bottom: 6px !important;
+  color: var(--hud-fg) !important;
+}
+
+.image {
+  display: block;
+  width: 100%;
+  max-height: 280px;
+  object-fit: contain;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.viewer {
+  position: relative;
+  height: 232px;
+  margin-top: 8px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.viewer canvas[role='img'] {
+  left: 0;
+  bottom: 0;
+  width: 64px;
+  height: 64px;
+}
+
+.card .stale {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+@media (max-width: 420px) {
+  .limbGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

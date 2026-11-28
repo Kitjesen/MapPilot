@@ -25,13 +25,9 @@ for (const resolution of [.06, .1]) {
   })
 }
 
-test('scene links display aggregation to actual map rebuilding and activation stays explicit', () => {
+test('scene and map views use saved PCD directly without OctoMap rebuild controls', () => {
   const scene = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
   const maps = readFileSync(new URL('../src/components/MapView.tsx', import.meta.url), 'utf8')
-  assert.match(scene, /onOpenSavedMap\(activeMapName \?\? null\).*重建实际导航分辨率/)
-  assert.match(maps, /<option value=\{0\.06\}>6 cm<\/option>/)
-  assert.match(maps, /另存为此分辨率导航地图/)
-  assert.match(maps, /api\.saveEditedMap\(.+, name, \[\]\)/)
-  assert.match(maps, /api\.buildMapOctomap\(target\.name, target\.options\)/)
-  assert.match(maps, /使用此地图导航后生效/)
+  assert.doesNotMatch(scene, /重建实际导航分辨率|构建 OctoMap|导航体素/)
+  assert.doesNotMatch(maps, /另存为此分辨率导航地图|buildMapOctomap/)
 })

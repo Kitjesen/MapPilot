@@ -1,103 +1,766 @@
-.topbar { position: fixed; z-index: 20; display: flex; align-items: center; gap: 6px; min-width: 0; max-width: calc(100vw - 16px); min-height: 48px; padding: 6px; border: 1px solid var(--border); border-radius: var(--r-full); background: var(--bg-layer-1); box-shadow: var(--shadow-md); transition: border-radius var(--duration-ui) var(--ease-out), box-shadow var(--duration-ui) var(--ease-out), background-color var(--duration-ui) var(--ease-out); }
-.topbar:not(.collapsed) { width: max-content; }
-.dockContent { position: relative; z-index: 2; display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; transition: opacity 140ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s; }
-.sceneActionsSlot { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; padding: 0 4px; flex: 1 1 auto; overflow: visible; transition: opacity 140ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s; }
-.sceneActionsSlot::-webkit-scrollbar { display: none; }
-.sceneActionsSlot:empty { display: none; }
-.sceneActionsSlot:not(:empty) { border-left: 1px solid var(--border); margin-left: 2px; padding-left: 10px; }
-.sceneActionsSlot > * { flex: 0 0 auto; animation: dock-item-in var(--duration-ui) var(--ease-out) both; }
-.topbar:not(.collapsed) .dockContent { animation: dock-open var(--duration-ui) var(--ease-out) both; }
-.topbar:not(.collapsed) .sceneActionsSlot { animation: dock-actions-in var(--duration-ui) var(--ease-out) both; }
-.topbar.collapsed .dockContent { position: absolute; visibility: hidden; opacity: 0; pointer-events: none; transform: scale(.9); transition-delay: 0s, 0s, 140ms; }
-.topbar.collapsed .sceneActionsSlot { position: absolute; visibility: hidden; opacity: 0; pointer-events: none; transform: translateX(-8px); transition-delay: 0s, 0s, 140ms; }
-.topbar.collapsed .collapseButton { display: flex; }
-.topbar:not(.collapsed) .collapseButton { display: none; }
-.dragging { user-select: none; cursor: grabbing; }
-.dragHandle { display: grid; place-items: center; width: 16px; height: 34px; color: var(--text-faint); cursor: grab; touch-action: none; }
-.dragHandle:active { cursor: grabbing; }
-.logo { display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 11px; background: color-mix(in srgb, var(--text) 7%, transparent); color: var(--text); cursor: pointer; transition: background 140ms var(--ease-out), transform 140ms var(--ease-out); }
-.logo:hover { color: var(--text); background: var(--accent-glow); }
-.logo:active { transform: scale(.94); }
-.pageButton { text-decoration: none; }
-.workspace { display: flex; align-items: center; min-width: 0; flex: 0 0 auto; }
-.pageButton { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 8px 12px; border: 0; border-radius: 9px; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--type-body); cursor: pointer; white-space: nowrap; }
-.pageButton:hover { color: var(--text); background: var(--accent-glow); }
-.pageButton[aria-current="page"] { color: var(--text); background: var(--control-bg); border-radius: var(--r-full); font-weight: 500; }
-.workspaceMenu { position: relative; }
-.workspaceTrigger, .viewLabel { list-style: none; display: flex; align-items: center; gap: 8px; padding: 8px 14px; min-height: 40px; font-size: var(--type-body); color: var(--text); background: var(--control-bg); font-weight: 450; border-radius: var(--r-full); white-space: nowrap; flex: 0 0 auto; }
-.workspaceTrigger { cursor: pointer; }
-.workspaceTrigger::-webkit-details-marker { display: none; }
-.workspaceTrigger > svg { color: inherit; transition: transform var(--duration-ui) var(--ease-out); }
-.workspaceMenu[open] .workspaceTrigger > svg { transform: rotate(180deg); }
-.workspaceTrigger:hover, .workspaceMenu[open] .workspaceTrigger { background: var(--control-hover); }
-.workspacePanel { position: absolute; top: calc(100% + 12px); left: 0; width: 226px; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--bg-layer-1); box-shadow: var(--shadow-lg); animation: menu-reveal var(--duration-ui) var(--ease-out); transform-origin: top left; }
-.workspacePanel button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 8px 11px; border: 0; border-radius: 8px; background: transparent; color: var(--text-dim); text-align: left; font-size: var(--type-body); cursor: pointer; }
-.workspacePanel button > span { flex: 1; }
-.workspacePanel button:hover { color: var(--text); background: var(--accent-glow); }
-.workspacePanel button[aria-current] { color: var(--text); background: var(--control-bg); border-radius: var(--r-full); }
-.groupLabel { margin: 6px 4px 4px; padding: 11px 7px 5px; border-top: 1px solid var(--border); font-size: var(--type-secondary); color: var(--text-faint); }
-.right { display: flex; align-items: center; margin-left: 4px; gap: 8px; flex-shrink: 0; }
-.online, .offline { display: flex; align-items: center; gap: 7px; font-size: var(--type-secondary); color: var(--text-dim); white-space: nowrap; }
-.online::before, .offline::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.offline::before { background: var(--text-mute); }
-.readOnly { font-size: var(--type-secondary); color: var(--text-dim); padding-left: 12px; border-left: 1px solid var(--border); }
-.iconButton { display: grid; place-items: center; width: 40px; height: 40px; border: 0; border-radius: var(--r-full); background: transparent; color: var(--text-dim); cursor: pointer; }
-.iconButton:hover, .iconButton[aria-expanded="true"] { background: var(--accent-glow); color: var(--text); }
-.estop { font-size: var(--type-secondary); color: var(--red); }
-.collapsed { width: max-content; max-width: min(380px, calc(100vw - 16px)); height: 56px; padding: 4px; border-color: var(--border); border-radius: var(--r-full); background: var(--bg-layer-1); box-shadow: var(--shadow-md); overflow: visible; }
-.collapseButton { display: none; align-items: center; width: 100%; height: 46px; min-width: 0; gap: 12px; padding: 0 15px; border: 0; border-radius: var(--r-full); background: transparent; color: var(--text); font: inherit; cursor: grab; touch-action: none; }
-.compactMark { flex: 0 0 auto; }
-.compactIdentity { display: flex; flex-direction: column; min-width: 0; text-align: left; }
-.compactConnection { color: var(--text-dim); font-size: 12px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.compactMapName { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 17px; line-height: 1.4; font-weight: 550; letter-spacing: -.015em; text-align: left; }
-.compactChevron { flex: 0 0 auto; color: var(--text); }
-.mapContext { position: absolute; top: calc(100% + 10px); left: 0; width: min(320px, calc(100vw - 16px)); max-height: min(420px, calc(100vh - 132px)); overflow-y: auto; padding: 20px; border: 1px solid var(--border); border-radius: 20px; background: var(--bg-layer-1); color: var(--text); box-shadow: var(--shadow-lg); animation: dock-open var(--duration-ui) var(--ease-out) both; }
-.mapInfoMenu > summary::-webkit-details-marker { display: none; }
-.connectionTrigger { display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 40px; min-height: 40px; border-radius: var(--r-full); list-style: none; cursor: pointer; color: var(--text-dim); }
-.connectionTrigger:hover, .mapInfoMenu[open] > .connectionTrigger { background: var(--accent-glow); color: var(--text); }
-.connectionTrigger:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
-.contextHeading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.contextHeading .contextLabel { margin-left: auto; }
-.contextHeading .iconButton { width: 32px; height: 32px; color: var(--text-dim); }
-.contextBrand { display: inline-flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 550; }
-.contextLabel { color: var(--text-dim); font-size: 13px; }
-.mapName { display: block; margin-top: 7px; overflow-wrap: anywhere; font-size: 19px; line-height: 1.4; font-weight: 550; }
-.mapFacts { display: grid; gap: 12px; margin: 18px 0; padding-top: 17px; border-top: 1px solid var(--border); font-size: 14px; }
-.mapFacts > div { display: flex; align-items: baseline; gap: 18px; }
-.mapFacts dt { min-width: 72px; color: var(--text-dim); }
-.mapFacts dd { margin: 0; }
-.mapFacts dd[data-attention] { color: var(--warn); }
-.mapIdentity { margin: 0 0 14px; font-size: 13px; color: var(--text-dim); }
-.mapIdentity summary { min-height: 32px; cursor: pointer; }
-.mapIdentity code { display: block; padding: 4px 0 8px; color: var(--text); overflow-wrap: anywhere; font-family: var(--font-mono); }
-.mapAction { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 10px 0 0; border: 0; border-top: 1px solid var(--border); background: transparent; color: inherit; font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
-.mapAction > svg:last-child { margin-left: auto; transform: rotate(-90deg); }
-.mapAction:hover { color: var(--text-dim); }
-.mapAction:focus-visible, .mapIdentity summary:focus-visible, .collapseButton:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
-.collapseButton:hover { background: var(--bg-layer-2); }
-.collapseButton:active { cursor: grabbing; }
-.emergencyStop { position: fixed; left: 20px; bottom: max(20px, env(safe-area-inset-bottom)); z-index: 40; display: flex; align-items: center; justify-content: center; gap: 10px; min-width: 104px; min-height: 48px; padding: 10px 17px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-layer-1); color: var(--text); font: 650 15px/1.4 var(--font-ui); box-shadow: var(--shadow-md); cursor: pointer; }
-.emergencyStop svg { width: 14px; height: 14px; color: #ef4545; }
-.emergencyStop:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
-.emergencyStop:hover { background: var(--bg-layer-2); }
-@keyframes dock-open { from { opacity: .7; transform: translateY(-3px) scale(.98); } to { opacity: 1; transform: none; } }
-@keyframes dock-actions-in { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: none; } }
-@keyframes dock-item-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
-@media (prefers-reduced-motion: reduce) { .topbar, .dockContent, .mapContext, .sceneActionsSlot, .sceneActionsSlot > * { animation: none; transition: none; } }
-@media (max-width: 700px) {
-  .topbar { gap: 5px; }
-  .topbar:not(.collapsed) { flex-wrap: wrap; border-radius: var(--r-lg); }
-  .dockContent { flex: 1 0 100%; gap: 4px; }
-  .sceneActionsSlot { flex: 1 1 100%; max-width: 100%; padding: 0 4px; }
-  .sceneActionsSlot:not(:empty) { padding-block: 4px; }
-  .dragHandle { width: 12px; }
-  .logo { width: 32px; }
-  .workspaceTrigger { padding-inline: 10px; }
-  .workspacePanel { left: 0; right: auto; }
-  .right { margin-left: auto; gap: 2px; }
-  .iconButton { width: 36px; }
-  .online, .offline { font-size: 0; gap: 4px; }
-  .online::before, .offline::before { width: 8px; height: 8px; }
-  .emergencyStop { left: 12px; bottom: max(14px, env(safe-area-inset-bottom)); min-width: 92px; min-height: 44px; padding: 8px 14px; }
+.topbar {
+  position: fixed;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: calc(100vw - 16px);
+  min-height: 44px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface);
+  backdrop-filter: blur(26px) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-fg);
+  transition: border-radius var(--duration-ui) var(--ease-out), box-shadow var(--duration-ui) var(--ease-out), background-color var(--duration-ui) var(--ease-out);
 }
-@media (max-width: 360px) { .estop { position: absolute; right: 48px; top: 46px; background: var(--glass-hi); padding: 4px 8px; border-radius: 6px; } }
+
+.topbar:not(.collapsed) {
+  width: max-content;
+}
+
+@media (max-width: 1480px) and (min-width: 701px) {
+  .topbar:not(.collapsed) {
+    flex-wrap: wrap;
+    max-width: min(410px, calc(50vw - 196px));
+    border-radius: var(--hud-radius);
+  }
+
+  .topbar:not(.collapsed) .dockContent {
+    width: 100%;
+  }
+
+  .topbar:not(.collapsed) .right {
+    margin-left: auto;
+    gap: 4px;
+  }
+
+  .topbar:not(.collapsed) .sceneActionsSlot:not(:empty) {
+    flex: 1 0 100%;
+    border-left: 0;
+    border-top: 1px solid var(--hud-sep);
+    margin-left: 0;
+    padding: 6px 4px 2px;
+  }
+}
+
+.dockContent {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+  transition: opacity 140ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s;
+}
+
+.sceneActionsSlot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 0 4px;
+  flex: 1 1 auto;
+  overflow: visible;
+  transition: opacity 140ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s;
+}
+
+.sceneActionsSlot::-webkit-scrollbar {
+  display: none;
+}
+
+.sceneActionsSlot:empty {
+  display: none;
+}
+
+.sceneActionsSlot:not(:empty) {
+  border-left: 1px solid var(--hud-sep);
+  margin-left: 2px;
+  padding-left: 10px;
+}
+
+.sceneActionsSlot>* {
+  flex: 0 0 auto;
+  animation: dock-item-in var(--duration-ui) var(--ease-out) both;
+}
+
+.topbar:not(.collapsed) .dockContent {
+  animation: dock-open var(--duration-ui) var(--ease-out) both;
+}
+
+.topbar:not(.collapsed) .sceneActionsSlot {
+  animation: dock-actions-in var(--duration-ui) var(--ease-out) both;
+}
+
+.topbar.collapsed .dockContent {
+  position: absolute;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(.9);
+  transition-delay: 0s, 0s, 140ms;
+}
+
+.topbar.collapsed .sceneActionsSlot {
+  position: absolute;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-8px);
+  transition-delay: 0s, 0s, 140ms;
+}
+
+.topbar.collapsed .collapseButton {
+  display: flex;
+}
+
+.topbar:not(.collapsed) .collapseButton {
+  display: none;
+}
+
+.dragging {
+  user-select: none;
+  cursor: grabbing;
+}
+
+.dragHandle {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 34px;
+  color: var(--hud-dim);
+  cursor: grab;
+  touch-action: none;
+}
+
+.dragHandle:active {
+  cursor: grabbing;
+}
+
+.logo {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--hud-field);
+  color: var(--hud-fg);
+  cursor: pointer;
+  transition: background 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.logo:hover {
+  color: var(--hud-fg);
+  background: var(--hud-hover);
+}
+
+.logo:active {
+  transform: scale(.94);
+}
+
+.pageButton {
+  text-decoration: none;
+}
+
+.workspace {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.pageButton {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hud-muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pageButton:hover {
+  color: var(--hud-fg);
+  background: var(--hud-hover);
+}
+
+.pageButton[aria-current="page"] {
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  border-radius: 8px;
+  font-weight: 550;
+}
+
+.workspaceMenu {
+  position: relative;
+}
+
+.workspaceTrigger,
+.viewLabel {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  min-height: 36px;
+  font-size: 14px;
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  font-weight: 500;
+  border-radius: 8px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.workspaceTrigger {
+  cursor: pointer;
+}
+
+.workspaceTrigger::-webkit-details-marker {
+  display: none;
+}
+
+.workspaceTrigger>svg {
+  color: inherit;
+  transition: transform var(--duration-ui) var(--ease-out);
+}
+
+.workspaceMenu[open] .workspaceTrigger>svg {
+  transform: rotate(180deg);
+}
+
+.workspaceTrigger:hover,
+.workspaceMenu[open] .workspaceTrigger {
+  background: var(--hud-hover);
+}
+
+.workspacePanel {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 0;
+  width: 220px;
+  padding: 8px;
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(26px) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  animation: menu-reveal var(--duration-ui) var(--ease-out);
+  transform-origin: top left;
+}
+
+.workspacePanel button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hud-muted);
+  text-align: left;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.workspacePanel button>span {
+  flex: 1;
+}
+
+.workspacePanel button:hover {
+  color: var(--hud-fg);
+  background: var(--hud-hover);
+}
+
+.workspacePanel button[aria-current] {
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  border-radius: 8px;
+  font-weight: 550;
+}
+
+.groupLabel {
+  margin: 6px 4px 4px;
+  padding: 10px 7px 4px;
+  border-top: 1px solid var(--hud-sep);
+  font-size: 13px;
+  color: var(--hud-dim);
+}
+
+.right {
+  display: flex;
+  align-items: center;
+  margin-left: 4px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.online,
+.offline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  color: var(--hud-muted);
+  white-space: nowrap;
+}
+
+.online::before,
+.offline::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hud-ok);
+}
+
+.offline::before {
+  background: var(--hud-dim);
+}
+
+.readOnly {
+  font-size: 13.5px;
+  color: var(--hud-muted);
+  padding-left: 12px;
+  border-left: 1px solid var(--hud-sep);
+}
+
+.iconButton {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hud-muted);
+  cursor: pointer;
+}
+
+.iconButton:hover,
+.iconButton[aria-expanded="true"] {
+  background: var(--hud-hover);
+  color: var(--hud-fg);
+}
+
+.estop {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--hud-danger);
+}
+
+.collapsed {
+  width: max-content;
+  max-width: min(360px, calc(100vw - 16px));
+  height: 46px;
+  padding: 3px;
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface);
+  backdrop-filter: blur(26px) saturate(165%);
+  box-shadow: var(--hud-shadow);
+  overflow: visible;
+}
+
+.collapseButton {
+  display: none;
+  align-items: center;
+  width: 100%;
+  height: 40px;
+  min-width: 0;
+  gap: 10px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hud-fg);
+  font: inherit;
+  cursor: grab;
+  touch-action: none;
+}
+
+.compactMark {
+  flex: 0 0 auto;
+}
+
+.compactIdentity {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  text-align: left;
+}
+
+.compactConnection {
+  color: var(--hud-warn);
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.compactTitleRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.compactLocDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--hud-ok);
+}
+
+.compactLocDot[data-state='stale'],
+.compactLocDot[data-state='degraded'] {
+  background: var(--hud-warn);
+}
+
+.compactLocDot[data-state='lost'],
+.compactLocDot[data-state='offline'] {
+  background: var(--hud-danger);
+}
+
+.compactLocDot[data-state='waiting'],
+.compactLocDot[data-state='odometry'] {
+  background: var(--hud-dim);
+}
+
+.compactLocMeta {
+  flex: 0 0 auto;
+  color: var(--hud-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.compactMapName {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--hud-fg);
+  font-size: 15px;
+  line-height: 1.35;
+  font-weight: 550;
+  letter-spacing: -.01em;
+  text-align: left;
+}
+
+.compactChevron {
+  flex: 0 0 auto;
+  color: var(--hud-muted);
+}
+
+.mapContext {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 0;
+  width: min(320px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 132px));
+  overflow-y: auto;
+  padding: 18px;
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(26px) saturate(165%);
+  color: var(--hud-fg);
+  box-shadow: var(--hud-shadow);
+  animation: dock-open var(--duration-ui) var(--ease-out) both;
+}
+
+.mapInfoMenu>summary::-webkit-details-marker {
+  display: none;
+}
+
+.connectionTrigger {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: 8px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--hud-muted);
+}
+
+.connectionTrigger:hover,
+.mapInfoMenu[open]>.connectionTrigger {
+  background: var(--hud-hover);
+  color: var(--hud-fg);
+}
+
+.connectionTrigger:focus-visible {
+  outline: 2px solid var(--hud-fg);
+  outline-offset: 2px;
+}
+
+.contextHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.contextHeading .contextLabel {
+  margin-left: auto;
+}
+
+.contextHeading .iconButton {
+  width: 32px;
+  height: 32px;
+  color: var(--hud-muted);
+}
+
+.contextBrand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.contextLabel {
+  color: var(--hud-muted);
+  font-size: 13px;
+}
+
+.mapName {
+  display: block;
+  margin-top: 7px;
+  overflow-wrap: anywhere;
+  font-size: 18px;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.mapAction {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 42px;
+  margin-top: 14px;
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--hud-sep);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mapAction>svg:last-child {
+  margin-left: auto;
+  transform: rotate(-90deg);
+}
+
+.mapAction:hover {
+  color: var(--hud-accent);
+}
+
+.mapAction:focus-visible,
+.collapseButton:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+
+.collapseButton:hover {
+  background: var(--hud-hover);
+}
+
+.collapseButton:active {
+  cursor: grabbing;
+}
+
+.emergencyStop {
+  position: fixed;
+  left: 20px;
+  bottom: max(20px, env(safe-area-inset-bottom));
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-width: 98px;
+  height: 52px;
+  min-height: 52px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface);
+  backdrop-filter: blur(26px) saturate(165%);
+  color: var(--hud-fg);
+  font: 600 15px/1 var(--font-ui);
+  box-shadow: var(--hud-shadow);
+  cursor: pointer;
+}
+
+.emergencyStop svg {
+  width: 14px;
+  height: 14px;
+  color: #ef4545;
+}
+
+.emergencyStop:focus-visible {
+  outline: 2px solid var(--hud-fg);
+  outline-offset: 3px;
+}
+
+.emergencyStop:hover {
+  background: color-mix(in oklch, var(--hud-danger) 20%, var(--hud-surface));
+}
+
+@keyframes dock-open {
+  from {
+    opacity: .7;
+    transform: translateY(-3px) scale(.98);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes dock-actions-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes dock-item-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+
+  .topbar,
+  .dockContent,
+  .mapContext,
+  .sceneActionsSlot,
+  .sceneActionsSlot>* {
+    animation: none;
+    transition: none;
+  }
+}
+
+@media (max-width: 700px) {
+  .topbar {
+    gap: 5px;
+  }
+
+  .topbar:not(.collapsed) {
+    flex-wrap: wrap;
+    border-radius: var(--hud-radius);
+  }
+
+  .dockContent {
+    flex: 1 0 100%;
+    gap: 4px;
+  }
+
+  .sceneActionsSlot {
+    flex: 1 1 100%;
+    max-width: 100%;
+    padding: 0 4px;
+  }
+
+  .sceneActionsSlot:not(:empty) {
+    padding-block: 4px;
+  }
+
+  .dragHandle {
+    width: 12px;
+  }
+
+  .logo {
+    width: 32px;
+  }
+
+  .workspaceTrigger {
+    padding-inline: 10px;
+  }
+
+  .workspacePanel {
+    left: 0;
+    right: auto;
+  }
+
+  .right {
+    margin-left: auto;
+    gap: 2px;
+  }
+
+  .iconButton {
+    width: 34px;
+  }
+
+  .online,
+  .offline {
+    font-size: 0;
+    gap: 4px;
+  }
+
+  .online::before,
+  .offline::before {
+    width: 8px;
+    height: 8px;
+  }
+
+  .emergencyStop {
+    left: 12px;
+    bottom: max(14px, env(safe-area-inset-bottom));
+    min-width: 88px;
+    height: 48px;
+    min-height: 48px;
+    padding: 0 14px;
+  }
+}
+
+@media (max-width: 360px) {
+  .estop {
+    position: absolute;
+    right: 48px;
+    top: 46px;
+    background: var(--hud-surface-elevated);
+    padding: 4px 8px;
+    border-radius: 6px;
+  }
+}

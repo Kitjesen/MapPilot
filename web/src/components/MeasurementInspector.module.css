@@ -1,8 +1,8 @@
 .panel {
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--bg-layer-1);
-  color: var(--text);
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface);
+  color: var(--hud-fg);
 }
 .panel > summary { padding: 14px 18px; cursor: pointer; font-weight: 600; }
 .body { padding: 0 18px 18px; display: grid; gap: 14px; min-width: 0; }
@@ -10,10 +10,10 @@
 .body label { display: inline-flex; align-items: center; gap: 7px; }
 .body input, .body select, .body button {
   font: inherit;
-  color: var(--text);
-  background: var(--glass-hi);
-  border: 1px solid var(--border-hi);
-  border-radius: var(--r-xs);
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  border: 0;
+  border-radius: 7px;
   min-height: 36px;
   padding: 4px 9px;
 }

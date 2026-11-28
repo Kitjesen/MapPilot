@@ -64,14 +64,23 @@ export function routeDraftFromSaved(route: InspectionRoute): RouteDraft {
   }
 }
 
-export function routeDraftSignature(draft: RouteDraft, tolerance: number, name = ''): string {
+export function routeDraftDistanceM(points: readonly RouteDraftPoint[]): number {
+  let total = 0
+  for (let i = 1; i < points.length; i += 1) {
+    const a = points[i - 1], b = points[i]
+    total += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z)
+  }
+  return total
+}
+
+export function routeDraftSignature(draft: RouteDraft, tolerance: number, name = '', loopCount?: number): string {
   return JSON.stringify({
     identity: draft.identity,
     points: draft.points,
     tolerance,
     name,
     sourceId: draft.source?.id,
-    loopCount: draft.source?.loop_count,
+    loopCount: loopCount ?? draft.source?.loop_count,
     failurePolicy: draft.source?.failure_policy,
     maxRetries: draft.source?.max_retries,
   })
@@ -131,20 +140,21 @@ export function moveRouteDraftPoint(
 
 export function buildInspectionRouteRequest(
   draft: RouteDraft,
-  options: { id: string; name: string; tolerance: number },
+  options: { id: string; name: string; tolerance: number; loopCount?: number },
 ): InspectionRouteRequest {
   if (!draft.identity || draft.points.length < 2) {
     throw new Error('A route draft requires a map identity and at least two points')
   }
   const usedIds = new Set(draft.points.map(point => point.id))
   let nextPointNumber = 1
+  const resolvedLoopCount = Math.max(1, Math.floor(options.loopCount ?? draft.source?.loop_count ?? 1))
   return {
     id: draft.source?.id ?? options.id,
     name: options.name,
     map_id: draft.identity.mapId,
     map_content_epoch: draft.identity.contentEpoch,
     revision: (draft.source?.revision ?? 0) + 1,
-    loop_count: draft.source?.loop_count ?? 1,
+    loop_count: resolvedLoopCount,
     failure_policy: (draft.source?.failure_policy ?? 'stop') as InspectionFailurePolicy,
     max_retries: draft.source?.max_retries ?? 0,
     points: draft.points.map(point => {
