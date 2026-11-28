@@ -37,7 +37,7 @@ Field qualification is in progress. [Product scope](docs/product.md) and the
 capabilities from verified results.
 
 Factory inspection is **not yet accepted end to end**. The current
-[sensor delivery ledger](docs/design/sensor-delivery-status.md) separates
+[testing and qualification scope](docs/testing.md) separates
 implemented measurement/recording code, real-engine checks, unimplemented sensor
 types, and the remaining same-Product Factory/navigation acceptance gates.
 

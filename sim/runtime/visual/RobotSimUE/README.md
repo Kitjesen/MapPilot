@@ -17,7 +17,7 @@ The product home already uses its real UE render. Migration into a drivable
 world, matched MuJoCo collision, and inspection qualification remain unfinished.
 The [factory integration README](../../../tools/worlds/factory_environment_collection/README.md)
 records completed items, loading evidence, the three-point route, ownership,
-and the remaining gates. The [product checklist](../../../../docs/design/product-progress.md)
+and the remaining gates. The [roadmap](../../../../docs/roadmap.md#current-delivery-cycle)
 tracks the wider delivery.
 
 The current UI-only flow passed home → robot → category → 3D inspection → map

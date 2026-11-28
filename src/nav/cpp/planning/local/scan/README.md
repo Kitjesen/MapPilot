@@ -257,7 +257,7 @@ capability is not a qualification of a locomotion controller or gait.
 Collision/sweep margins enlarge collision geometry, not load-bearing area.
 The former whole-body and per-foot ground proofs have been removed.
 
-See the [traversability and foot-placement research note](../../../../../../docs/research/traversability-and-footholds-20261025.md)
+See [architecture](../../../../../../docs/architecture.md) and [runtime](../../../../../../docs/runtime.md)
 for the distinction between body collision, terrain assessment and locomotion.
 
 ## Reference geometry and solver results

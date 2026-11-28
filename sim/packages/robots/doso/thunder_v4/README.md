@@ -47,7 +47,7 @@ The documented multi-shape representation is the **组合碰撞模型（Compound
 Model）**: several collision primitives linked by body-relative transforms.
 URDF is a geometry source; `Body` is the C++ container and `BODY2` is a legacy
 internal serialization magic. See the
-[maintained model design](../../../../../docs/design/navigation-body-model-and-motion-posture.md).
+[architecture](../../../../../docs/architecture.md).
 
 `robot.package.yaml:navigation_geometry` describes distances from `base_link`,
 not half the robot's standing height. The fixed torso collision boxes span

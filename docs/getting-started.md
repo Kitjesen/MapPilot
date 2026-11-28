@@ -114,12 +114,9 @@ in [Deployment](../scripts/deploy/README.md).
 
 ## First robot installation
 
-For the customer-facing installation sequence and the locked Python runtime
-preparation command, use [Customer deployment](customer-deployment.md).
-
 Build or obtain a release for the selected Linux target, then follow the
 [deployment instructions](../scripts/deploy/README.md) to install its versioned
-files, Python runtime, machine configuration, and service catalog. Production
+files, locked Python runtime, machine configuration, and service catalog. Production
 services run from `/opt/lingtu/current`, not from a developer `build/` tree.
 Installing or replacing a release can restart an existing Product; save any
 needed mapping session and keep the robot stationary before installation.

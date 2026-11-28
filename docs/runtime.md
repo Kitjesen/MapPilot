@@ -73,7 +73,7 @@ current run.
 | Owner | Canonical source | Owns |
 | --- | --- | --- |
 | LiDAR/IMU | `src/drivers/real/lidar/sdk2_stream/` | MID-360 ingestion and typed DDS publication |
-| SLAM | `src/localization/slam/cpp/` | Mapping/localization, status, snapshot, and relocalization |
+| SLAM | `src/kernels/slam/slam_rt/` | Mapping/localization, status, snapshot, and relocalization |
 | Maps | `src/maps/cpp/mapd/` | Live layers, scene, SaveMap, artifacts, and saved-map lifecycle |
 | Traversability | `src/nav/cpp/endpoint/` | Unique `/nav/traversability` control-risk writer |
 | Navigation | `src/nav/cpp/endpoint/` and `src/nav/cpp/navigation/` | Goal lifecycle, planning, tracking, and final command arbitration |
@@ -183,13 +183,30 @@ reimplementing them.
 | Local trajectory | Measured state, reference, fresh collision data, feasible collision-free trajectory | Restore inputs or allow local recovery before requesting a replacement route |
 | Nonzero command | Active route, recovered InputGate, authority, executable result, final safety and driver gates | Remain stopped while any condition fails |
 
-Recovery is local wait/retry, checked local recovery, then a replacement route
-when local recovery is exhausted. An accepted goal has no lifetime replan-count
-limit. An ordinary replacement search with no path retains the destination and
-task/request identity, keeps output zero, and retries after the existing 0.5 s
-backoff. Only one search may be in flight. Success returns to local tracking;
-another obstruction can start this cycle again. Stop confirmation that has not
-arrived yet keeps the task waiting rather than consuming a retry.
+Recovery follows a three-layer closed loop:
+1. **Blockage escalation and memory (`Executor` + `NavFsm`)**: static local
+   obstruction (including decelerated static `NearFieldStop` and tight-pocket
+   `local_turn_blocked`, while dynamic obstacle predictions hold without
+   timing out) records temporary `blocked_regions_` and triggers up to 3
+   stopped replans before entering `Recovering`. Discovered dead-end regions
+   are retained across retries `1..max-1` (with progress re-anchored after
+   escape backup) and cleared only on goal/map change or the final retry.
+2. **Two-phase 3D recovery (`RotateRecovery`)**: safe 3D escape translation
+   (`EscapeTranslate`, prioritizing backup/sidestep along clear 3D/cliff-safe
+   runways and extending out of deep narrow corridors) followed by
+   deadband-safe in-place rotation (`Rotate`, `>= 0.35 rad/s`, early exit only
+   when `0.60 m` forward is clear).
+3. **Final 3D safety gate (`FinalControl`)**: `FinalMode::kAutonomyRecovery`
+   enforces 3D braking and strict margin-departure checks (preserving
+   zero-margin physical, cliff/pit negative-obstacle, no-go, and dynamic
+   prediction constraints) before a stopped replacement search.
+
+An accepted goal has no lifetime replan-count limit. An ordinary replacement
+search with no path retains the destination and task/request identity, keeps
+output zero, and retries after the existing 0.5 s backoff (`>= 1.0 s` when
+surrounded). Only one search may be in flight. Success returns to local
+tracking; another obstruction can start this cycle again. Stop confirmation
+that has not arrived yet keeps the task waiting rather than consuming a retry.
 
 The UI shows this ordinary no-path wait as `replan_waiting` (waiting for a route,
 continue automatically), not `FAILED` or `PAUSED`. Deliberate operator takeover
@@ -199,9 +216,11 @@ the current measured pose. A source Claim alone does not pause or cancel it.
 Explicit cancel, stop, identity changes, planner exceptions, and command-delivery
 faults keep their own interruption/terminal handling. Initial goal admission and preview
 failures retain their existing behavior. Measured obstacle evidence stays in
-local planning/recovery and does not rewrite the saved map. Detailed native
-behavior and tuning belong in the
-[navigation implementation guide](../src/nav/cpp/README.md).
+in-memory local planning, temporary blockage overlays (`blocked_regions_`), and
+in-memory `LiveClearTracker` obstacle clearing without rewriting saved `map.pcd`
+or `.nav/` artifacts. Detailed native behavior and tuning belong in the
+[navigation implementation guide](../src/nav/cpp/README.md) and
+[`src/nav/cpp/navigation/README.md`](../src/nav/cpp/navigation/README.md).
 
 ### Go2 navigation parameter reference
 
@@ -242,9 +261,8 @@ new map ID, or switch maps through ProductControl before modifying the old one.
 Semantic artifacts are bound to the same `map_id` and `content_epoch` as the
 geometric package. They can answer object/place queries, but they do not alter
 the native collision, support, traversability, global-route, or motion
-contracts. See [Persistent semantic mapping](research/semantic-map.md)
-for the proposed `object_memory` structure and the current implementation
-gaps.
+contracts. See [Memory](../src/memory/README.md) for current semantic store
+implementations and gaps.
 
 SaveMap follows one transaction:
 

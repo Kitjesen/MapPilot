@@ -16,29 +16,25 @@ documentation; architecture and evidence levels belong in
 
 ## Current delivery cycle
 
-2026-11-12 客户 Agent 交付子项记录在 [客户交付与响应清单](design/customer-agent-delivery.md)：
+2026-11-12 客户 Agent 交付子项（客户交付与响应清单）：
 Python 环境准备、普通建图／导航的基础对话、模型配置、响应测量及待验收功能。
-客户步骤见 [部署与首次使用](customer-deployment.md)。这些本地改进不替代下述原生／实机资格。
+部署步骤见 [Deployment](../scripts/deploy/README.md)。这些本地改进不替代下述原生／实机资格。
 
-2026-10-31 地图构建、恢复与导航验证按
-[地图交付计划](design/map-delivery-20261031.md)推进，优先处理 10 cm 路网与补面尺度，
-再对照真实地图、优化保存性能并验证恢复续建。计划记录了当前测试失败与实机资格边界。
+2026-10-31 地图构建、恢复与导航验证按地图交付计划推进，优先处理 10 cm 路网与补面尺度，
+再对照真实地图、优化保存性能并验证恢复续建。该记录保留了当前测试失败与实机资格边界。
 
 2026-10-26 决定：**组合碰撞模型作为已适配平台的正式规划默认**。本地 Go2 real、
 Thunder real/sim 已绑定平台模型；余量统一取平台配置、只扩水平面一次。2026-11-01
 已删除 endpoint 的实时 roll/pitch 机体快照；当前碰撞使用固定名义姿态与查询 yaw，
 尚无在线关节 FK。当前全局使用简化圆柱通道，所选组合模型用于局部与执行碰撞检查。
 Go2 附件实测和 NX 部署分别记录，不能混称全部验收。
-代码、模型来源、验证与后续范围见
-[导航碰撞模型与运动姿态](design/navigation-body-model-and-motion-posture.md)。
+后续模型接入与验证边界统一按本节交付门禁追踪。
 本轮正式 Thunder 名义模型 DDS＋MuJoCo 短程仍起步阻塞：全局成功、局部零命令，
-本地模型接入不等于已通过执行验收。先关闭该固定失败，再安排新包实机运动；
-证据见 [错误记录](operations/error_record.md#2026-10-26正式名义组合模型-dds-物理起步仍阻塞)。
+本地模型接入不等于已通过执行验收。先关闭该固定失败，再安排新包实机运动。
 
 此前同日命名记录：“URDF 分部碰撞模型”统一称**组合碰撞模型（Compound Collision Model）**。
 这是已有的多形状组合表示；灵途实现的是本地几何与导航接线，不以内部 `BODY2` 格式名
-宣称新算法。上游依据、术语映射和当前缺口统一见
-[导航碰撞模型与运动姿态](design/navigation-body-model-and-motion-posture.md#名称行业来源与实现边界)。
+宣称新算法（统一命名与行业边界）。
 该命名步骤当时只更新名称；随后模型接入以上述最新决定和对应验证记录为准。
 
 2026-10-23 历史推进：在已通过的单OBB＋SCAN＋Thunder MuJoCo直线闭环上，
@@ -59,8 +55,7 @@ Go2 附件实测和 NX 部署分别记录，不能混称全部验收。
 重建恢复 226 个检查区地面体素，但原两条路线仍失败；更密 GEODE 地图已构建并复测，
 同一区域占据表面 150→356，原长路线仍失败、短路线仍通过。
 下方当前任务卡维护下一步；对话现场准备、玻璃人工约束和 SLAM 退化修复保留未完成。
-首批**真实退化方向诊断和状态输出（D1/D4）**已完成本地检查；真实 AIST/BikeTunnel2 回放暴露持续漂移和失败前漏提示，因此 D1 重新保持未完成，D4 保留完整链路时延验收。2026-10-20 森哥调整本轮目标为**团队协作完成对话控制的首轮修复，并准备实机验证**；D1 场景覆盖与 D2 退化恢复保留未完成，后续按
-[实施计划书](design/slam-scene-adaptation.md#执行清单) 继续推进。轮式平台、目标现场录制数据、
+首批**真实退化方向诊断和状态输出（D1/D4）**已完成本地检查；真实 AIST/BikeTunnel2 回放暴露持续漂移和失败前漏提示，因此 D1 重新保持未完成，D4 保留完整链路时延验收。2026-10-20 森哥调整本轮目标为**团队协作完成对话控制的首轮修复，并准备实机验证**；D1 场景覆盖与 D2 退化恢复保留未完成，后续继续按 SLAM 场景适配清单推进。轮式平台、目标现场录制数据、
 相机与标定暂未提供；本地实现与现场验收分别记录。此前语义任务的未完成项保留在下方。
 
 此前先完成环境与代码基础，再接入真实机器人。视频的固定版本环境、
@@ -179,8 +174,7 @@ OBB占据命中、无效查询及最终几何制动触发均为零，取消下�
 首次全朝向搜索超过300 s的问题，已用三维候选加同一OBB整段核验和朝向回退处理；
 最新双墙全局冷请求2.380 s，原总展开预算不变。该结果仅证明固定合成场景的理想平面组件执行，
 既有实测地图连通性失败、NX时延及物理执行仍未据此关闭。
-证据保存在 `build/obb-unification-20261023/`；几何合同、后端边界和历史 URDF 实验入口见
-[机体碰撞设计](design/navigation-body-model-and-motion-posture.md)。旧物理或双圆柱结果不移作新 OBB 的验收证据。
+证据保存在 `build/obb-unification-20261023/`。旧物理或双圆柱结果不移作新 OBB 的验收证据。
 
 **10-23 后续轨迹修复：** 已定位并修正稀疏参考引起的直线提前摆动、移动重规划的
 停到停时长假设、单独截断轴速引起的方向偏差，以及规划与执行轴速能力未接通。
@@ -199,8 +193,7 @@ OBB占据命中、无效查询及最终几何制动触发均为零，取消下�
 并对固定高度 XY+yaw 搜索输出对比图、原始数据与动画（`build/body-envelope-20261022/index.html`）。
 0.60 m门洞从外接圆拒绝变为朝向双圆柱/URDF姿态路径可达；0.45 m仅标称 URDF + 实验余量可达，
 髋关节外展探针则再次碰墙。Garage原体素与base仍交叠约13 mm，未删除原图证据。
-这不是正式规划器或步态验证；生产 yaw 接入、安装附件、运动包络与共享模型查询仍待完成，
-顺序和边界见[机体碰撞设计](design/navigation-body-model-and-motion-posture.md)。
+这不是正式规划器或步态验证；生产 yaw 接入、安装附件、运动包络与共享模型查询仍待完成。
 当时森哥确定实验方向为URDF分部模型+朝向；首个原生交付为模型导入、共同C++姿态/扫掠查询与固定场景探针，
 随后贯通XYZ+yaw搜索、路线转换和局部执行。接入入口已核实，实施计划已更新。
 
@@ -259,7 +252,7 @@ Slippage上的排序不同，不能以单场景替换整套系统。内部GenZ�
 当前Corridor完整官方外部定位基线、GEODE/Garage同地图同几何的独立外部规划基线仍未测，
 这些缺口必须出现在结果表；历史不同默认参数的返回率不能作为当前算法优劣结论。
 
-论文材料按 [统一材料入口](research/paper-materials.md) 收集到仓库外的日期快照。
+论文材料收集到仓库外的日期快照。
 程序、结果与失败记录一起保留；收集完成不改变以上验收状态。
 
 ### 保留未完成：对话跟随与搜寻的首轮控制及实机准备
@@ -267,11 +260,11 @@ Slippage上的排序不同，不能以单场景替换整套系统。内部GenZ�
 | 项目 | 当前约定 |
 | --- | --- |
 | 当前状态 | 本轮对话控制的本地收尾已验收，独立代码/架构审阅通过；10-20 开机后曾连接 Go2/NX，最后成功状态为 `.93` stopped；10-20 20:37 及 10-21 原地址 SSH/HTTP 均不可达，当前在线状态未确认。当前修复未部署，本轮静止采集待正式启动，监督运动未验收 |
-| 产品与团队 | 固定现有 `nav/semantic`；产品经理、控制架构、前后端实现、现场验收和独立审阅分工，主代理集成。各角色与首演范围见 [团队决议](research/plan.md#团队首轮决议与实机顺序2026-10-20) |
+| 产品与团队 | 固定现有 `nav/semantic`；产品经理、控制架构、前后端实现、现场验收和独立审阅分工，主代理集成（2026-10-20 团队首轮决议） |
 | 本轮改动 | Agent owner 全句识别查询/保持/取消并保持 run；空闲和终态查询如实显示；HTTP/MCP 的 control_only 约束阻止盲态/本地仍活动时启动新任务；停止未确认不能新建，真实受理的新 run 不因旧轮询隐藏；成功任务取消不改写结果；Web 保留输入、草稿和 HTTP 409 具体拒绝原因；未绑定我/他拒绝选人；修复缺省标定校验与旧测试夹具 |
 | 完成证据 | 本轮验收（`build/dialogue-control-20261020/README.md`）：最终 owner/HTTP/MCP/Agent 组件/标定合并 158 项及 59 subtests、网页 46 项通过，类型/lint/API 生成一致性及网页生产构建通过；首轮 Follow/语义/Agent 组合 121 项保留。记录跨层问题发现和修复，候选源码另留选定文件快照 |
-| 测试入口 | [10-21 启动说明](operations/dialogue-test-20261021.md) 区分 Windows 本地回归、旧 `.93 map/camera` 静止检查与新版本 `nav/semantic`。当前工作树定向回归 68 项、网页控制 46 项通过；它们与既有测试重叠，不累计为新场景验收。结果保存在 `build/dialogue-start-20261021/`。纠正旧 doctor 示例不支持的 `--robot` 参数及视频 Rust/Cargo 构建说明 |
-| 方案讨论 | 10-21 森哥确认“一个执行中运动任务，明确目标直接切换，有歧义先停止旧运动再询问”。[已确认交互](research/plan.md#已确认的任务切换交互2026-10-21待实现) 由同一后端 Agent owner 管理交接，网页请求函数与 Python SDK 封装同一 HTTP API；等待澄清不自动恢复旧运动，自动切换尚未实现 |
+| 测试入口 | 2026-10-21 启动说明区分 Windows 本地回归、旧 `.93 map/camera` 静止检查与新版本 `nav/semantic`。当前工作树定向回归 68 项、网页控制 46 项通过；它们与既有测试重叠，不累计为新场景验收。结果保存在 `build/dialogue-start-20261021/`。纠正旧 doctor 示例不支持的 `--robot` 参数及视频 Rust/Cargo 构建说明 |
+| 方案讨论 | 10-21 森哥确认“一个执行中运动任务，明确目标直接切换，有歧义先停止旧运动再询问”。已确认的 2026-10-21 任务切换交互由同一后端 Agent owner 管理交接，网页请求函数与 Python SDK 封装同一 HTTP API；等待澄清不自动恢复旧运动，自动切换尚未实现 |
 | 实机缺口 | 森哥已明确授权代理执行正式 `map/camera` 启动，但实际 `sudo -n ... switch` 返回 `a password is required`，部署密钥的 root SSH 也被拒绝；需终端交互提权。控制 HTTP 不接收 variant，无法确认守护进程固定相机变体。相机使用宇树 EDU 架子，实测外参仍未验证。旧 DINO/人物 YOLO TensorRT 引擎有既往数值失败，fixed-conv 人物 ONNX 待 NX 新对照。NX 缺精确 GTSAM 4.3 与锁定 ARM 视频 runtime，本地 x86 产物不能替代；此前完整 calibration 39 项及 18 subtests 通过仅证明配置校验，未改物理外参 |
 | 下一动作 | 开机后现场记录（`build/dialogue-field-20261020/README.md`）：恢复目标连接和交互提权后正式启动 `.93 map/camera`，另存静止 RGB-D/SLAM/authority/停止证据；7,990 文件源码候选已冻结且两份正式 real RunPlan 纯解析通过，fixed-conv 人物诊断候选及同输入 CPU 参考已备齐、待上传确认与 NX 对照。`lt_pgo` 漏包已修且打包自测通过。ARM 构建与新版本沿正式候选/安装流程验收，其他身份算法/多轮功能保留缺口 |
 | 仍未交付 | 语音、Follow pause/resume、原地观察对话任务、多轮目标纠正/后继任务、长期身份算法补齐及整机资格；不因本轮控制回归通过勾掉 |
@@ -326,11 +319,11 @@ Slippage上的排序不同，不能以单场景替换整套系统。内部GenZ�
 | 当前动作 | AIST、BikeTunnel2 和完整 Corridor02 原方法基准已跑；按 RELEAD/X-ICP/VoxelMap 机制继续处理平面不确定性、方向更新与地图反馈。已修全共线点生成伪平面的数值错误，真实 Slippage/隧道轨迹与基线相同；硬性抬高平面跨度候选使精度回归，未采用。保留 6 cm 修正负例和全部失败结果。L2 修复单次错匹配立即入图，L1/L3 及玻璃有限面/射线闭环仍待完成；不改速度门槛冒充修复 |
 | 公开数据准备 | [本地数据索引](../datasets/README.md)：AIST Flat-wall 8 段 + GT、TRaIL-Odom BikeTunnel2 的 LiDAR/IMU/位置 GT/静态外参、SuperLoc Corridor02 的原始 ZIP/GT/地图/标定全部已下载。后续转换和离线回放记录已进入各数据集 README 与实施计划；回放失败、GT 参考点和现场资格分别记录，不将下载或条件轨迹指标记作场景验收 |
 | 待条件 | 双轮式底盘/编码器接口、走廊车库玻璃真值录制、相机及同步外参；森哥确认目前均未提供 |
-| 实施记录 | [SLAM 场景适配实施计划书](design/slam-scene-adaptation.md)；旧语义/仿真失败记录及后续工作保持原状态 |
+| 实施记录 | SLAM 场景适配实施记录；旧语义/仿真失败记录及后续工作保持原状态 |
 
 ### 保留未完成：自然语言任务到语义执行的本地收口
 
-2026-10-20 对齐的对话控制目标与用户功能矩阵见 [任务与架构计划](research/plan.md)：
+2026-10-20 对齐的对话控制目标与用户功能矩阵：
 跟随/搜寻的算法改进服务于目标确认、执行、停止和结果反馈；语音、多轮纠正、领域暂停/继续、
 原地跟踪及巡检对话接线分别记录缺口，不因解析规则或动作枚举存在而视为已交付。
 
@@ -369,7 +362,7 @@ Slippage上的排序不同，不能以单场景替换整套系统。内部GenZ�
 | 当前状态 | 已验收（本地）；真实目标板、完整机器人 Product、硬件编码与公网尚未验收 |
 | 已完成 | GStreamer 1.28.8 / gst-plugins-rs 0.15.4 固定环境；map/camera、nav/camera 显式 video；RunPlan v11；视频降级、原生新帧状态、断流恢复、标准构建和带架构检查的运行库安装/打包 |
 | 实际服务证据 | 安装并迁移后的程序与运行库启动临时 systemd 服务；601 代来源就绪、断流超过 6 秒、同进程恢复 602 代来源，NRestarts=0；停止后端口、临时单元与 SHM 清理 |
-| 结果入口 | 验收报告（`build/camera_video_foundation_tests/RESULTS.md`）；[实现与研究记录](research/video.md#正式启停接入2026-10-17本地基础已实现)；[目标配置模板](../config/video.env.example) |
+| 结果入口 | 验收报告（`build/camera_video_foundation_tests/RESULTS.md`）；[目标配置模板](../config/video.env.example) |
 
 ### 已有结果：语义代码职责整理
 
@@ -378,9 +371,9 @@ Slippage上的排序不同，不能以单场景替换整套系统。内部GenZ�
 | 当前状态 | 已完成（文档与代码核对）；运行时职责调整尚未实施 |
 | 本轮目标 | 说清普通指令、Agent、TaskPlan、找物/Follow、技能发现、模型调用与记忆各自负责什么，区分现有实现和计划 |
 | 已核实的问题 | `TaskPlan` 与 AgentLoop 仍是并行机制；语义规划器持有多类状态；MCP/Agent 的 `find_object` 含义仍不同；任务经历尚未统一。技能重复 owner、Agent 模型配置和普通语言受理入口已在后续代码中收拢 |
-| 本轮产出 | [Decision 代码导航](../src/decision/README.md)；[任务设计第 8 节](research/tasks.md) 的职责、差异与整理顺序；架构索引已连接这两处 |
+| 本轮产出 | [Decision 代码导航](../src/decision/README.md) 的职责、差异与整理顺序；架构索引已连接该文档 |
 | 验证范围 | 代码静态核对、修改文档的源路径和差异检查；没有新增运行测试、真实模型、仿真或实机证据 |
-| 下一动作 | 当前按 [任务设计第 8 节](research/tasks.md#8-现有代码分工与整理顺序) 完成找物搜索与原生反馈验证；之后再连接最小任务经历。仍不为此新增另一套 Mission 或通用工作流框架 |
+| 下一动作 | 完成找物搜索与原生反馈验证；之后再连接最小任务经历。仍不为此新增另一套 Mission 或通用工作流框架 |
 
 ### 已有结果：语义找物与共同观测
 
@@ -405,7 +398,7 @@ Slippage上的排序不同，不能以单场景替换整套系统。内部GenZ�
 | 修复及复测 | 连续机身姿态模式在写入 A* 候选前检查边 sweep；顶点/26 邻接、地图、端点与所有参数保持原约定。同请求重新规划后两条 Building 的 328/140 段、Plaza 原路 99 段全部 sweep 通过；原始旧路径仍如实检出 8/3 段碰撞；三个负例继续拒绝。原生回归 4/4、Python 5/5、定向 lint 通过 |
 | 保留边界 | 格边坡度诊断仍失败 134/67/2 次，`motion_diagnostic_valid=false`、聚合 `valid=false`，门限未放宽。图路线与连续几何通过不能替代地形坡度/SCAN 轨迹和 raw-to-snapped 接入验证；旧支撑层模式行为未变 |
 | 路线图复核 | 已补源 PCD 和等比例展示：Building 跨楼 89.78 m，经 Z=13.9 m 高处连接后返回；上楼 38.37 m；Plaza 20.36 m，Z 仅 0.4–0.6 m。原图坐标自动缩放会夸大起伏，已标记为仅作失败对照；复核与修正版见 `artifacts/route-audit-20261016/README.md`。算法和既有结果未改；基准摘要新增几何验收范围/执行未验收标记，完整复跑 6/6、Python 5/5、lint 通过，仍未验收执行能力 |
-| 结果展示 | 根 README 已在本地加入三组、六张等比例路线图和 PCD→OctoMap→A*→路径诊断流程图，文件集中于 [planning](assets/planning/README.md)；补充 [903 实采点云、导航操作台及历史测试记录](assets/demo/README.md)，首屏明确原生 C++ / ROS-free。已移除指定的首页长说明和 Contributing，详细验证边界保留在结果文档；完整预览和改前对照在 `build/readme-planning-review-20261016/`，等待确认后发布 |
+| 结果展示 | 根 README 已在本地加入三组、六张等比例路线图和 PCD→OctoMap→A*→路径诊断流程图；补充 903 实采点云、导航操作台及历史测试记录，首屏明确原生 C++ / ROS-free。已移除指定的首页长说明和 Contributing，详细验证边界保留在结果文档；完整预览和改前对照在 `build/readme-planning-review-20261016/`，等待确认后发布 |
 | 完成条件 | 拒绝原因精确到段与判据；修正有证据支持的代码缺陷，固定路线同条件复测；墙、未知空间、缺支撑与运动限制拒绝用例保持有效。图路径与可执行运动分别汇报，不通过降低门限或移动端点换通过 |
 | 结果存放 | `artifacts/segment-motion-20261016/`：修复前后、实际命令、源码与结果；本地 Linux/WSL，不代表实机 |
 | 下一动作 | 将通过全段几何检查的路线接到本地 SCAN 轨迹/地形检查，验证可执行运动与起点吸附接入；903 原始 OctoMap 仍待设备可连接后读取，不替换原图 |
@@ -456,7 +449,7 @@ Slippage上的排序不同，不能以单场景替换整套系统。内部GenZ�
 
 | 顺序 | 任务 | 进入与完成依据 |
 | --- | --- | --- |
-| 当前，2026-10-19 森哥安排 | SC-02/03/04 走廊、车库与玻璃建图适配 | [勾选计划](design/slam-scene-adaptation.md#执行清单)；D1 本地几何检查通过，但真实隧道失败前漏提示；D4 时延待验收，D2 候选未通过。真实漂移、原生重复柱误回环及玻璃射线反例已记录，未计为现场验收 |
+| 当前，2026-10-19 森哥安排 | SC-02/03/04 走廊、车库与玻璃建图适配 | SC-02/03/04 勾选计划；D1 本地几何检查通过，但真实隧道失败前漏提示；D4 时延待验收，D2 候选未通过。真实漂移、原生重复柱误回环及玻璃射线反例已记录，未计为现场验收 |
 | 1，本地准备已完成 | 相机到 Follow 的产品验收准备 | 上方保留装配、SHM、SDK 和并行负载结果；完整产品与实机部分进入第 4/6 项，不重复媒体基础验证 |
 | 2，保留未完成 | 收口真实语言任务到语义执行 | 技能 owner、模型配置、Agent-first 受理和运行查询/取消已接代码；继续验证 Agent 子任务引用、原生语义观察搜索和领域反馈。保存实际模型响应，覆盖“跟随我”“帮我找一瓶水”和顺序/关系指令，规则或 mock 不计作模型验收 |
 | 3，本地运动验证 | 全局路径接 SCAN 与原生仿真 | 固定地图、端点和参数；验收连续几何、起点接入、地形与 SCAN 可执行轨迹，再做现有原生仿真的到达/取消；不把路线图、回放或运动替身记为仿真成功 |
@@ -503,7 +496,7 @@ research do not become prerequisites for the shared map/navigation delivery.
 | P1 | Dynamic-obstacle clearing and resource bounds | Labelled replay and long MID-360 runs meet residual, thin-obstacle, reset, CPU, memory, and DDS-volume limits |
 | P1 | Motion and collision-aware path smoothing | Ramp, reversal, rotation, emergency zero, and safety ordering pass with an explicit path-smoother failure policy |
 | P1 | Typed native map control/query | Persistent field operations no longer require a competing Python map-management path |
-| P1 | Online global mapping backend | Resolve rejected-keyframe coverage, verify corrected save/reload, measure paced ARM performance, then complete supervised mapping/navigation; retain the dated [September mapping handoff](operations/localization-opt-handoff-20260917.md) as context |
+| P1 | Online global mapping backend | Resolve rejected-keyframe coverage, verify corrected save/reload, measure paced ARM performance, then complete supervised mapping/navigation; retain the dated September mapping handoff as context |
 | P2 | Route, following, and docking Products | Each has an explicit Product, typed lifecycle, safety boundary, simulation evidence, and physical evidence where applicable |
 | P2 | Cross-language schema stability | DDS and shared-memory payloads carry explicit version, frame, timestamp, bounds, and compatibility tests |
 
@@ -527,7 +520,7 @@ remains open. Commands and migration order live in
   entrypoints are implemented. WSL Ubuntu 24.04 x86_64 passed the native
   SLAM/optimizer regressions and installed CLI/library-loading checks on
   2026-10-15; see the [dependency guide](../scripts/build/README.md#gtsam-cpu-dependency-package)
-  and [SAM qualification](../src/localization/online_mapping/README.md). Actual ARM
+  and [localization status](../src/localization/README.md). Actual ARM
   SDK/image builds, Windows SDK builds and the selected robot SDK remain open.
   A locked Python dependency plan does not close them.
 - [ ] Build a complete real release, extract it outside the source checkout,
@@ -608,9 +601,8 @@ localization, supervised navigation and terminal stop on Go2/NX. Repeat it on
 each other claimed robot/platform rather than copying Go2 evidence.
 
 Existing offline production-pipeline checks and field stationary checks are
-documented in [navigation preflight](operations/navigation-preflight-20260927.md),
-[Go2 deployment](operations/go2-deploy-20260929.md) and
-[the navigation incident](operations/go2-navigation-incident-20260929.md).
+documented in the September navigation preflight, Go2 deployment, and
+navigation incident records.
 They do not close the full field workflow: the recorded incident start still
 failed global planning and a separate local collision failure remained under
 investigation. The October UI fixture checks add frontend evidence only.
@@ -678,7 +670,7 @@ Remaining delivery work:
 
 ## Following and semantic-task qualification
 
-The [Spot comparison](research/spot.md) and [task interface design](research/tasks.md)
+The Spot comparison and task interface notes
 provide references, not proof of LingTu capability. Local Follow ownership/API
 tests cover stable task/session references, scoped cancellation, state queries,
 typed native feedback and visual-waiting versus navigation-failure reporting.
@@ -692,7 +684,7 @@ motion confirmation stays with native navigation.
 | Visual-target motion inputs | Verify YOLO/DINO output, D435i calibration, time-aligned target coordinates and rejection of occluding depth surfaces before admitting motion. |
 
 Schedule these through the [current delivery cycle](#current-delivery-cycle).
-The [person-follow record](research/person-follow.md) separates CPU/model-export,
+The person-follow record separates CPU/model-export,
 Host-contract, recorded-camera and physical-motion evidence; a failed DINO
 engine does not block non-semantic map/navigation qualification. Shared
 map/restart/goal/cancel work is tracked in the domain table, inspection in its

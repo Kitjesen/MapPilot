@@ -199,11 +199,11 @@ after a Host restart. Camera restart or map change invalidates stale visual
 decisions and cancels owned navigation goals. Reacquisition requires existing
 identity checks, multiple views, and three consecutive observations. A native
 child arrival is not automatically the domain-level completion of Follow; the
-Follow task has its own state and status. See [person-follow replay notes](../../docs/research/person-follow.md)
+Follow task has its own state and status. See [testing](../../docs/testing.md)
 for evidence and limits.
 
 For the recent-paper comparison, current failure cases and proposed changes,
-use the [person tracking development reference](../../docs/research/person-tracking-development-reference.md).
+review the person-tracking development notes in [the roadmap](../../docs/roadmap.md#current-delivery-cycle).
 Its paper mechanisms and external timings do not establish implemented or
 field-qualified behaviour.
 
@@ -270,8 +270,7 @@ real saved production map, verified camera calibration, simulation, or a field r
 
 `FrontierScorer`, `SGNavReasoner`, and `verify_and_reselect` are not proof of a
 live exploration planner merely because unit tests pass. The native semantic
-view bridge is a LingTu product adaptation, not a complete VL-Nav reproduction. See
-the [VL-Nav notes](../../docs/research/vlnav.md) and current [research index](../../docs/research/tasks.md).
+view bridge is a LingTu product adaptation, not a complete VL-Nav reproduction. See [Architecture](../../docs/architecture.md) and [Roadmap](../../docs/roadmap.md#current-delivery-cycle).
 
 ## Memory boundary
 
@@ -286,9 +285,7 @@ Keep scene memory separate from task memory:
 - Scene memory answers what was observed and where.
 - Task memory answers what this task tried, completed, rejected, or should try next.
 
-Current memory boundaries are in [memory README](../memory/README.md). Research
-and code-audit ordering is tracked in [research tasks](../../docs/research/tasks.md);
-autonomy design notes are in [autonomy design](../../docs/design/autonomy.md).
+Current memory boundaries are in [memory README](../memory/README.md), and architecture/roadmap boundaries live in [Architecture](../../docs/architecture.md) and [Roadmap](../../docs/roadmap.md#current-delivery-cycle).
 
 ## Read the code in this order
 

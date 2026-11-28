@@ -10,21 +10,15 @@ for Products and environments; typed schemas are authoritative for wire data;
 [`config/architecture_layers.yaml`](../config/architecture_layers.yaml)
 enforces package direction.
 
-The [Spot architecture comparison](research/spot.md) records public upstream
-contracts and a staged LingTu task-interface proposal. It does not replace the
-current ownership rules on this page or claim new deployed capabilities.
-The [task interface proposal](research/tasks.md) defines the proposed shared
-semantics above existing domain executors. The first Follow lifecycle is now
-implemented and locally tested; native simulation and field qualification remain
-open. It does not change this page's dependency rules.
-The [camera-to-motion design](design/autonomy.md) traces observation ownership,
-semantic reasoning, domain tasks, and native execution through current code. It
-records the implemented shared observation input to Follow and the remaining
-Agent/memory migration plan; local contract tests are not evidence of field readiness.
-For the current instruction/Agent split, skill ownership, model call paths and
-code-reading order, use the [Decision code guide](../src/decision/README.md).
-The task proposal's final section records the verified gaps and incremental
-cleanup order; it does not describe an already completed runtime refactor.
+The staged task-interface proposal defines shared semantics above existing domain
+executors without replacing the ownership rules on this page or claiming new
+deployed capabilities. The first Follow lifecycle is implemented and locally
+tested; native simulation and field qualification remain open. Shared
+observation input to Follow is implemented while the remaining Agent/memory
+migration stays scoped to follow-up work; local contract tests are not evidence
+of field readiness. For the current instruction/Agent split, skill ownership,
+model call paths and code-reading order, use the
+[Decision code guide](../src/decision/README.md).
 
 ## Fixed vocabulary
 
@@ -126,10 +120,9 @@ treated as a live camera until the browser decodes a frame. Source changes and
 view closure release the old peer; missing initial frames or frozen video trigger
 reconnection. Display rotation comes from RobotConfig.
 The native media executable is a foreground development path until its actual
-board encoder and readiness are qualified for ProductControl ownership. The
-[remote-video research](research/video.md) compares shared-source direct WebRTC,
-TURN fallback and optional SFU distribution. Public-network traversal, SFU
-distribution and board performance remain separate qualification work.
+board encoder and readiness are qualified for ProductControl ownership. Direct
+shared-source WebRTC, TURN fallback, and optional SFU distribution require
+separate public-network, SFU, and board-performance qualification.
 
 ## Dependency direction
 
@@ -165,8 +158,7 @@ concrete backend across an owner boundary.
 Semantic memory is a read/query layer around native map identity. It may keep
 objects, places, relations, and observation history, but it does not duplicate
 occupancy, collision geometry, elevation, traversability, or saved-map
-lifecycle. The design and current implementation audit are in
-[Persistent semantic mapping](research/semantic-map.md).
+lifecycle. Store details and current gaps live in [Memory](../src/memory/README.md).
 
 Hot-path native code stays with the functional owner under its `cpp/` tree.
 The package structure is described in [`src/README.md`](../src/README.md).
@@ -179,23 +171,15 @@ they are not competing estimators:
 
 | Path | Boundary | Lifetime | Responsibility |
 | --- | --- | --- | --- |
-| `src/localization/ltlio/` | library | per `slamd` process | LTLIO scan/IMU estimation and transport-mode state |
-| `src/localization/slam/cpp/` | native service | resident field process | DDS, lifecycle, status, map/odom, save/load and relocalization wiring |
-| `src/localization/online_mapping/` | library/worker | bounded online mapping worker | keyframe graph, loop factors and corrected map snapshots |
-| `src/localization/map_optimization/` | executable/library | save-time job | PGO, loop verification, map-bundle optimization and shared point-cloud/pose file I/O |
-| `src/localization/relocalization/` | library/CLI | request-scoped | global/seeded registration and ICP refinement |
+| `src/kernels/slam/lidar_frontend/` | Rust crate (`lingtu_slam_core`) | per `slamd` process | LTLIO ESKF, deskew, ikd-tree, localizability, 3D-BBS, planar ICP |
+| `src/kernels/slam/slam_rt/` | Rust runtime (`slamd`, `slamctl`) | resident field process | Zenoh transport, lifecycle, status, map/odom, save/load, relocalization |
+| `src/kernels/slam/map_opt_core/` | Rust crate + tools (`lt_pgo`, `lt_loop_verify`) | online worker / save-time job | keyframe graph, loop verification, PGO, map-bundle optimization and PCD/pose I/O |
+| `src/localization/adapters/` | Python adapter | Host process | normalized localization status and native `slamctl` calls |
 
-The `online_mapping` directory owns both the online scheduler and its backend;
-the file reader used by replay and offline optimization is built separately.
-`relocalization` is the **relocalization library**.
-The upstream `sam` spelling remains only where it identifies the pinned
-LIO-SAM-derived implementation or its evidence format.
-
-The production call path is `drivers -> slam/cpp -> ltlio`; `online_mapping` may consume
-LTLIO snapshots for online map correction, while `relocalization` and `map_optimization` are
-explicit map workflows. Neither `online_mapping` nor `map_optimization` replaces the LTLIO frontend,
-and neither owns DDS or Product lifecycle. `ContractBackend` in
-`slam/cpp/slam.cpp` is a test seam; it is not a field estimator.
+The production call path is `drivers -> slam_rt (slamd) -> lidar_frontend / map_opt_core`;
+`slam_rt` owns Zenoh I/O, relocalization, and Product lifecycle while `lidar_frontend`
+and `map_opt_core` own the pure-Rust numerical kernels. `ContractBackend` in
+`slam_rt/src/slam_session.rs` is a test seam; it is not a field estimator.
 
 Use [`src/localization/README.md`](../src/localization/README.md) for the
 directory-level contract and reading order. Do not add a second `slam2`,

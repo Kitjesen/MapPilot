@@ -137,7 +137,7 @@ Use **保存记录** to find previous saves after refreshing the page, inspect t
 stage/reason, download the archived PCD, or explicitly process/retry/cancel a task.
 Processing failure preserves the archive. Successful tasks also retain it;
 archives are separate from loadable maps. File names, pre-cleaning
-backups and retry retention are defined in [Map files and save tasks](operations/map-files.md).
+backups and retry retention belong to [Maps](../src/maps/README.md).
 
 Use **查看完整地图** or **已存地图** to inspect the result. Cropping or editing a
 saved map is a separate maintenance operation and can invalidate derived
@@ -418,6 +418,15 @@ missing required sensor, no received samples, or an invalid inspection evidence
 chain must remain visible as a failure. Retain failed recordings for diagnosis;
 starting another recording does not require deleting the previous evidence.
 
+A ProductControl-managed Gateway also keeps an always-on **黑匣子** (blackbox)
+with the `nav-debug-v1` stream set in a separate root. The **录制** tab shows its
+retained span; **保存刚才** saves the last two minutes. Navigation failure, goal
+failure, recovery failure, E-stop, driver fault/loss and SLAM drift save their
+own window automatically. Saved windows appear in **历史回看** as
+`incident_<UTC>_<kind>` sessions; detected events are marked on the timeline and
+can be clicked to jump there. `LINGTU_BLACKBOX_ENABLED=0` disables it. Details:
+[native recording](../src/native/recording/README.md#always-on-blackbox).
+
 For historical inspection, open a saved session under **历史回看** and use its
 shared timeline. Select the data stream and numeric field, click the chart or drag
 the playhead, then play/pause or change the viewing speed. The time-window
@@ -476,8 +485,7 @@ estimated torque), sensor inputs, localization/TF/GNSS, navigation paths and
 states, control requests/acknowledgments, and inspection events. A platform
 must actually publish the selected contracts. Motor current/temperature,
 battery and foot-contact telemetry are not captured merely because the SDK
-could expose them. See the [native catalog](../src/native/recording/README.md)
-and [source-backed design/gaps](research/recording.md).
+could expose them. See the [native catalog](../src/native/recording/README.md).
 
 For terminal operation, record native DDS without a camera, then inspect or
 dry-run the result:

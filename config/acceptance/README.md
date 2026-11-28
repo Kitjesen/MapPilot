@@ -15,7 +15,7 @@ transport-off control changes only `elevator_mode` to `off`. The former
 `elevator_ltlio.yaml` belongs to the retired 24-state implementation and is
 archived in `build/ltlio-unified-20261017/retired-elevator-ltlio.yaml`, not offered
 as a second supported core. See the
-[LTLIO replay instructions](../../src/localization/ltlio/README.md#verification-and-public-replay).
+[localization documentation](../../src/localization/README.md).
 
 MuJoCo manifests live in [`mujoco/`](mujoco/). Their filenames omit
 `mujoco`, `native`, and `acceptance` because those meanings are already expressed

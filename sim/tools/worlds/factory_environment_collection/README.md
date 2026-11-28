@@ -485,4 +485,4 @@ cl／link／MSBuild／MuJoCo）。没有继续留下编辑器或仿真进程。
 视觉 AABB 超出选区会标为 `crosses_bay_boundary=true`，需要人工决定裁剪或替代。
 
 运行后的结果与下一步持续记在本 README 和
-[`产品推进计划`](../../../../docs/design/product-progress.md)，不能仅靠脚本存在标记完成。
+[`开发路线图`](../../../../docs/roadmap.md#current-delivery-cycle)，不能仅靠脚本存在标记完成。

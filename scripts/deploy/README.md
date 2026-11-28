@@ -5,7 +5,7 @@ assets. Product startup remains owned by ProductControl.
 
 ## Main commands
 
-Customer instructions are in [`docs/customer-deployment.md`](../../docs/customer-deployment.md),
+Operation and rollout procedures are in [`docs/operations.md`](../../docs/operations.md),
 also included in new native archives. Prepare the locked Python runtime with:
 
 ```bash
@@ -104,10 +104,10 @@ sudo tar -xzf lingtu-2.3.0-web.tar.gz -C /opt/lingtu/web/2.3.0
 
 Set `LINGTU_WEB_DIST=/opt/lingtu/web/2.3.0` in the existing
 `/etc/lingtu/gateway.env` before activating the new robot release. The persistent
-`lt-control` entry reads the directory at service startup. A robot release upgrade leaves this
+`lt-host.service` Gateway (port `5050`) reads the directory at service startup. A robot release upgrade leaves this
 independent Web directory intact. For a Web-only update, prepare a new directory,
 change that setting, wait for any lifecycle operation to finish and restart
-`lt-control.service` while stationary. Existing browser connections reconnect.
+`lt-host.service` while stationary. Existing browser connections reconnect.
 The Product keeps running and native input expiry handles disconnected manual
 control. Restore the previous directory setting and restart the entry to roll
 back the Web build.
@@ -303,7 +303,7 @@ LINGTU_DEPLOY_PLAN_ONLY=1 bash scripts/deploy/deploy_robot.sh teleop_avoid
 - `install_catalog_service.sh`: shared unit installer;
 - `install_driver_service.sh`: driver installer with RobotConfig validation;
 - `run_*.sh`: process wrappers used by those units;
-- `runtime-env.sh` and `require_product_session.sh`: shared runtime setup.
+- `runtime-env.sh` and `lt-stack.target`: shared runtime setup and persistent stack target.
 
 The native field units are `lt-lidar`, `lt-slam`, `lt-maps`, `lt-terrain`,
 `lt-nav`, `lt-driver`, `lt-camera`, `lt-explore`, `lt-gnss`, and `lt-host`.
