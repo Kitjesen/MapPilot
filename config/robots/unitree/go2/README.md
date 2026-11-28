@@ -826,7 +826,7 @@ accumulated 层仍使用既有更新策略，不能把这项修改说成所有�
 > 报告中遗留的计数与第 4 项的静态阶段表也已删除。研究地面分割和 ERASOR2
 > 已归入 `research/maps/`。当前行为及未解决的玻璃反例见
 > [prune 说明](../../../../src/maps/prune/README.md) 和
-> [清理边界与对比](../../../../docs/research/map-cleaning-boundaries-20261105.md)。
+> 清理边界与对比详见保存前修剪契约。
 
 1. **雷达质量信息没有充分使用。** `src/localization/slam/cpp/fastlio.cpp::toPclCloud`
    只检查 `tag & 0x30`，接受该字段为 0/1；SDK 流原样传递完整 tag。
@@ -3837,8 +3837,8 @@ exploration 的 Release 测试缺少启用断言选项也已补上，启用后�
 非零输出、`control_loop_hold=false`，也不能将告警直接当作停车原因。
 
 已确认的输入错误位于
-[`ltlio.cpp`](../../../../src/localization/slam/cpp/ltlio.cpp)（原 `fastlio.cpp`）与
-[`cyclone_runtime.cpp`](../../../../src/localization/slam/cpp/cyclone_runtime.cpp)：
+`ltlio.cpp`（原 `fastlio.cpp`）与
+`cyclone_runtime.cpp`（现已迁移至 [`slam_rt`](../../../../src/kernels/slam/slam_rt/src/slamd_runtime.rs)）：
 滤波器的世界系速度原先被直接填入 `/slam/odometry`、`/slam/state_at_scan` 的
 `child_frame_id=body` twist。导航按机身系消费后再旋转，机器人转向时会得到错误的
 运动方向。例如朝向 90° 时，世界系 `[0, 0.5, 0]` 应发布为机身前进
@@ -4393,7 +4393,7 @@ URDF supplies geometry; `Body` is the C++ container and `BODY2` is a legacy
 internal serialization magic. The checked Go2 real configuration selects the
 nominal compound asset below.
 The `parts` physics benchmark uses Thunder and does not qualify a Go2 sim preset. See the
-[maintained model design](../../../../docs/design/navigation-body-model-and-motion-posture.md).
+[architecture](../../../../docs/architecture.md).
 
 The real RobotConfig selects [`body/go2_raised_nominal.body2`](body/go2_raised_nominal.body2)
 for OctoPlanner3D, SCAN and final body/braking queries. It contains 16 upper-body collision

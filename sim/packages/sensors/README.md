@@ -8,7 +8,7 @@ test evidence are recorded in the [sensor runtime status](../../runtime/sensors/
 The original `1.0.0` navigation rig binds five navigation streams. Explicit
 Thunder `1.1.0` navigation suites also declare GNSS, thermal, semantic/instance
 and acoustic choices; source Sessions disable these four by default, preserving
-the original five outputs. See [selection and availability](../../../docs/design/sensor-selection.md).
+the original five outputs. See [sensor runtime status](../../runtime/sensors/README.md).
 An explicit experimental [GNSS package](gnss/sensor.package.yaml) and
 [Thunder GNSS-only example](../../sessions/examples/thunderv4_gnss/session.yaml)
 now resolve to a native DDS endpoint. The example has a synthetic georeference,

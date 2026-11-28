@@ -20,7 +20,7 @@
   [SceneView.tsx](../../../../web/src/components/SceneView.tsx:764)。
 - 触发：同一 Product、同一 SLAM 进程内重置建图核心，`source_epoch` 改变。
 - 原因：`scenePoseEpoch` 只包含 session、runtime、map_frame_jump_sequence，遗漏 `source_epoch`。
-  原生 [ltlio.cpp](../../../../src/localization/slam/cpp/ltlio.cpp:2052)（原 `fastlio.cpp`）的 resetCore 会增加 source_epoch。
+  原生 `ltlio.cpp:2052`（原 `fastlio.cpp`）的 resetCore 会增加 source_epoch。
 - 复现：source_epoch 从 10 改成 11，网页 poseEpoch 和 sessionStorage 轨迹键均不变。
 - 影响：旧坐标时代的已走轨迹与新位置继续串联；旧建图查询点也可能继续被视为当前查询。
   这不是点云转换矩阵整体错误的证据。
@@ -39,10 +39,10 @@
 ## 4. [P2] 原生角速度在 Host 状态转接中丢失
 
 - 位置：[status.py](../../../../src/localization/adapters/status.py:889)，
-  [cyclone_runtime.cpp](../../../../src/localization/slam/cpp/cyclone_runtime.cpp:752)。
+  `cyclone_runtime.cpp:752`。
 - 触发：网页经 native SLAM 状态快照获取里程计，机器人发生旋转。
 - 原因：快照没有转发已有 `odometry_twist_body`；Python 只生成线速度，Twist 的 angular 默认为零。
-  原生 [ltlio.cpp](../../../../src/localization/slam/cpp/ltlio.cpp:2229)（原 `fastlio.cpp`）已计算同步、去偏置后的机身角速度。
+  原生 `ltlio.cpp:2229`（原 `fastlio.cpp`）已计算同步、去偏置后的机身角速度。
 - 复现：真实状态适配函数在角速度缺失时返回数值 0；Gateway 随后把该值发布为 `wz`。
 - 影响：实测旋转遥测失真，无法据此判断 Q/E 的实际响应。不是“控制指令因此不能旋转”。
 - 修正：转发原生完整机身 Twist；缺失时明确表示不可用，不补成有效零。

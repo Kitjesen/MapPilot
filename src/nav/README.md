@@ -88,7 +88,7 @@ Finding a collision-free path does not prove that the selected locomotion
 policy can execute it. Record the robot, policy, body part set and measured
 motion for each MuJoCo trial; do not apply historical 4998-controller results
 to the current Thunder v39 model61128. Current failures and validation levels
-are in [the navigation error record](../../docs/operations/error_record.md).
+are tracked in [the testing guide](../../docs/testing.md).
 
 For an active route, intermittent `Ready` / `Pending` / `Blocked` local plans
 must not erase the observation that a commanded robot has made no progress.
@@ -109,7 +109,7 @@ discarding the route. Explicit pause, takeover and E-stop remain independent.
 
 - [Short file index](FILES.md)
 - [Native navigation](cpp/README.md)
-- [Native endpoint](cpp/endpoint/README.md)
+- [Native runtime (`nav_rt`)](../kernels/nav/nav_rt/Cargo.toml)
 - [Architecture and ownership](../../docs/architecture.md)
 - [Product runtime and native dataflow](../../docs/runtime.md)
 

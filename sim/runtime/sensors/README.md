@@ -4,7 +4,7 @@
 最新选择器增量：Thunder `navigation/headless_navigation@1.1.0` 已显式声明九类条目，
 新增投影／软件云台、GNSS 模拟定位启动配置；四个新增流默认关闭，原五流不变。
 World 没有 `measurements` 时，热像／语义／声学显示缺失原因且不能启用，不伪造数据。
-详细边界与验证见[传感器选择](../../../docs/design/sensor-selection.md)。
+详细边界与验证见[仿真文档](../../../docs/simulation.md)。
 最新增量：UE 原生“传感器”页已通过实际 HUD＋HTTP＋原生控制 DDS＋MuJoCo 的
 有界诊断。30 项原生界面测试、97 项启动／工厂绑定测试通过；实际控件联测得到
 9 条匹配回执、23 份原始 NPZ 并自然关闭。详见本节末尾证据入口；不是工厂巡检验收。
@@ -293,7 +293,7 @@ LiDAR、IMU 与定位支撑导航；Depth 的存在不代表已经保存为巡�
 
 ### 多模态交付目标（进行中，不再以点温度代替热成像）
 
-完整计划：[multimodal-sensors.md](../../../docs/design/multimodal-sensors.md)。
+完整计划见[仿真文档](../../../docs/simulation.md)。
 
 - [x] 整幅 Kelvin 图、相机标定／安装姿态、近表面遮挡、未知／无效像素。
 - [x] 灰体辐射 apparent/corrected 区分、显式温度／发射率、K 域噪声／seed。
@@ -324,7 +324,7 @@ APPROVE/CLEAR；全导入类型检查仍有 15 项既存范围外错误，未宣
 → 实际 native DDS 三种消息的受控数组互通，3 条实际接收，发布器／观察器均 exit 0。
 `measurement-native-tests-green.xml` 为 4/4 原生测试；首次失败报告保留。初始 IDL
 `sequence` 保留字已改为 `sample_sequence`；测试中重复 sensor_id 也已纠正，不放松生产
-身份校验。协议：[measurement-wire.md](../../../docs/design/measurement-wire.md)。
+身份校验。协议见[运行时文档](../../../docs/runtime.md)。
 
 2026-10-22 接线增量：Catalog/schema 110 passed；正式 feeder／巡检／Gateway／装配
 215 passed；编译后 inspection Host 重建及 API 合同 23 passed。报告分别为
@@ -408,4 +408,4 @@ class／instance 真值，不冒充算法识别；声学页显示 Pa 包络、�
 工厂切片 `factory-device-measurements-01/` 另保存了真实 Fab 候选几何上的 64×48
 热／语义图及双通道 Pa 块。设备热属性、声源和 rig 标定是显式人工仿真声明；实际墙体
 遮挡保留无效结果。尚未发布该 WorldPackage 或冻结真实机器人巡检路线。
-完整勾选计划与限制见 [`multimodal-sensors.md`](../../../docs/design/multimodal-sensors.md)。
+完整勾选计划与限制见[仿真文档](../../../docs/simulation.md)。

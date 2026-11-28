@@ -7,7 +7,7 @@ serialization magic. The existing format, commands and identifiers are unchanged
 Formal Go2 real and Thunder real/sim navigation select their platform compound
 models. The `parts` selection below is a component benchmark with measured joint
 updates; formal navd currently uses nominal joints plus measured body attitude. See the
-[maintained model design](../../docs/design/navigation-body-model-and-motion-posture.md).
+[architecture guide](../../docs/architecture.md).
 
 ## Native body-and-heading route demos
 
@@ -70,7 +70,7 @@ resolving a robot Product. Its `legacy` and `body` branches use historical versu
 native-default control settings, respectively. They are not a model-only A/B.
 Older physics records also retain their original settings: the 2026-10-26
 1.16×0.76×0.60 m OBB and 38-part runs used different controls and are not a fair
-model comparison. See the [actual runs and configuration correction](../../docs/operations/mujoco-navigation-20261026.md).
+model comparison. See the [simulation guide](../../docs/simulation.md).
 
 ## Camera and Follow parallel load
 
@@ -315,7 +315,7 @@ narrow-door positives, too-narrow negatives, a colliding rotation between free
 endpoint headings, an articulated posture probe, and the original Garage
 occupied-leaf witness. Nominal joints, missing external D435i geometry, and
 experimental margins preclude treating these as field acceptance. See the
-[production integration steps](../../docs/design/navigation-body-model-and-motion-posture.md).
+[architecture guide](../../docs/architecture.md).
 
 ## Camera-LiDAR optimizer
 

@@ -6,7 +6,7 @@ The current Product dataflow, control commands, complete DDS topic inventory,
 relocalization/loop-closure status, and SaveMap boundary are documented in
 [`docs/runtime.md`](../../docs/runtime.md).
 The current mapping/localization data owners and their remaining limits are
-explained in [mapping responsibilities](../../docs/research/mapping-responsibilities-20261102.md).
+explained in [Runtime](../../docs/runtime.md).
 
 ## Responsibilities
 
@@ -87,7 +87,7 @@ For changes, first decide which question the code answers:
 3. How are keyframes and loops optimized while mapping? `online_mapping/`.
 4. How is a saved bundle optimized or audited after capture? `map_optimization/`.
 5. How is an existing map aligned during relocalization? `relocalization/`.
-6. Does a supplied leg model and aligned contact sample imply a consistent body velocity? `leg_odometry/`, currently local validation only; implementation and remaining sensor prerequisites are recorded in [D3](../../docs/design/slam-scene-adaptation.md#d3-分阶段接入与-d2-的依赖).
+6. Does a supplied leg model and aligned contact sample imply a consistent body velocity? `leg_odometry/`, currently local validation only; implementation and remaining sensor prerequisites are recorded in [Roadmap](../../docs/roadmap.md#current-delivery-cycle).
 
 If a change answers more than one of these questions, keep the algorithm in
 its owner and connect it through the existing contract instead of moving files
@@ -155,8 +155,7 @@ their frontend diagnostic fields and reason codes now use the `ltlio_` prefix.
 
 When reusing a CMake build directory, remove the retired cached option with
 `-U LINGTU_SLAM_FASTLIO2_BACKEND` and set `-DLINGTU_SLAM_LTLIO_BACKEND=ON`.
-The core implementation and Elevator-LIO comparison are documented in
-[`ltlio/README.md`](ltlio/README.md).
+The core implementation lives under [`src/kernels/slam/lidar_frontend`](../kernels/slam/lidar_frontend/Cargo.toml).
 
 ## Semantic Occupancy Localization
 

@@ -7,7 +7,7 @@ The latest mountain geometry review is in
 `build/mountain-outpost-hf-20261018/` preview remains preserved. The new review
 fixes grounded trail/asset geometry but is **not visually qualified**: terrain
 detail, understory, lighting and real-time tree LODs remain unfinished. See
-[the scene expansion plan](../../docs/design/scene-experience-expansion.md)
+[the simulation guide](../../docs/simulation.md)
 for actual results and [SOURCES.md](SOURCES.md) for source records.
 The barrier, service door and new CC0 barrel include standalone MuJoCo proxies;
 all entries still need live UE visual/physics integration acceptance.

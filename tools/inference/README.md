@@ -32,5 +32,5 @@ python -m tools.inference.export_follow --model PATH_TO_MODEL --output build/fol
 ```
 
 Model deployment and hardware evidence are recorded in the
-[person-follow research record](../../docs/research/person-follow.md). Local
+[testing guide](../../docs/testing.md). Local
 HTTP contract tests do not demonstrate model accuracy or robot following.

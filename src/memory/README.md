@@ -13,7 +13,7 @@ and the local planner.
 
 The product design for a future map-bound `object_memory`, including stable
 object identity, relations, map epochs, and the LLM boundary, is documented in
-[`docs/research/semantic-map.md`](../../docs/research/semantic-map.md).
+[`docs/architecture.md`](../../docs/architecture.md).
 That design does not mean the persistent object artifact is implemented yet.
 
 ## What is active today

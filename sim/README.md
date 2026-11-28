@@ -41,7 +41,7 @@ increments, linear velocities use m/s, and yaw rate uses rad/s.
 The robot-selection step now includes a sensor-configuration drawer, without a
 third wizard step. It presents the selected rig's actual declarations, mount
 frames, enable state and sample rate. See
-[sensor selection](../docs/design/sensor-selection.md) for authoring boundaries,
+[sensor packages](packages/sensors/README.md) for authoring boundaries,
 original illustrations, verification and the remaining navigation gates.
 
 ## Local visual asset library

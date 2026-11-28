@@ -56,8 +56,8 @@ Joint/motor/voltage CSV exports contain browser polling samples; durable IMU
 records and native DDS/MCAP capture retain their separate owners.
 Conversation tools also expose camera snapshots, bounded LiDAR previews, native
 navigation diagnostics and operator-approved Host Python analysis. Python is not
-a security sandbox and is forbidden in read-only mode. See the
-[conversation design](design/conversation-workbench.md) for adapter and execution semantics.
+a security sandbox and is forbidden in read-only mode. See
+[Decision README](../src/decision/README.md) and [Runtime](runtime.md) for adapter and execution semantics.
 
 Live IMU monitoring uses `GET /api/v1/robot/imu/live?after=sequence`.
 `/api/v1/robot/imu/records` starts or lists durable monitoring records;
@@ -134,7 +134,7 @@ otherwise Gateway uses `LINGTU_GO2RTC_URL` (default `http://127.0.0.1:1984`).
 It configures browser traversal; the selected media server also needs its own
 reachable ICE candidates and TURN configuration. A signalling HTTP URL alone
 does not make the video transport reachable. Gateway does not start the media
-process, and never forwards encoded video. See [video implementation](research/video.md).
+process, and never forwards encoded video. See [Runtime](runtime.md) and [Operations](operations.md).
 
 Product lifecycle uses `lingtu` / `python -m lingtu.control`, not REST
 service orchestration assembled by a client.
@@ -587,8 +587,7 @@ if result.ok and result.task_id:
 `GET /api/v1/health` includes an `issues` array for motion-affecting navigation
 facts and an `advisories` array for diagnostic-only observations. Each item has
 a numeric `code`, a stable `name`, `source`, `reason`, `impact`, `severity`,
-`message`, and `operator_action`. The complete numeric registry is in
-[docs/error-codes.md](error-codes.md). `motion_blocking` and `motion_hold`
+`message`, and `operator_action`. See [Operations](operations.md). `motion_blocking` and `motion_hold`
 describe a command-path effect, `motion_degrading` describes a degraded timing
 condition, and `diagnostic_only` is observable without changing motion
 permission. Code `21001` is returned in `advisories` and does not by itself
@@ -787,6 +786,7 @@ Each source file has one complete table; the rows are the route contract.
 | `DELETE /api/v1/maps/{name}` | Delete a saved map | `MapLifecycleResponse` | `delete_saved_map` |
 | `POST /api/v1/maps/{name}/build_occupancy` | Build a 2D occupancy artifact from a saved map | `MapLifecycleResponse` | `build_saved_map_occupancy` |
 | `POST /api/v1/maps/{name}/build_octomap` | Build OctoPlanner3D octomap.ot from saved map.pcd | `MapLifecycleResponse` | `build_saved_map_octomap` |
+| `GET /api/v1/maps/{name}/chunks` | Stream robot-centered spatial point-cloud chunks for large saved maps | `—` | `get_map_chunks` |
 | `POST /api/v1/maps/{name}/crop` | Crop a saved map point cloud and invalidate derived artifacts | `MapLifecycleResponse` | `crop_saved_map` |
 | `POST /api/v1/maps/{name}/edit_preview` | Preview edits on the complete saved point cloud | `—` | `preview_map_edits` |
 | `POST /api/v1/maps/{name}/mark_zone` | Mark occupied/free/preblocked/traversable zones in the saved OctoMap | `MapLifecycleResponse` | `mark_saved_map_zone` |
@@ -798,6 +798,10 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/maps/{name}/points` | Saved map point cloud as JSON | `MapPointsResponse` | `get_saved_map_points` |
 | `GET /api/v1/maps/{name}/preview` | Saved map thumbnail point sample | `MapPreviewResponse` | `get_saved_map_preview` |
 | `POST /api/v1/maps/{name}/save_as` | Copy a saved source, optionally applying point-cloud subset edits | `—` | `save_edited_map_as` |
+| `GET /api/v1/maps/{name}/scene-assets` | Describe optional 3D visual scene assets (structural GLB / 3DGS splat) for a saved map | `—` | `get_map_scene_assets` |
+| `GET /api/v1/maps/{name}/scene.glb` | Stream saved structural or textured glTF 2.0 scene mesh | `—` | `get_map_scene_glb` |
+| `GET /api/v1/maps/{name}/scene.splat` | Stream saved 3D Gaussian Splatting scene | `—` | `get_map_scene_splat` |
+| `POST /api/v1/maps/{name}/scene/build-structure` | Build CPU structural scene.glb directly from saved map.pcd | `—` | `build_map_scene_structure` |
 | `GET /api/v1/maps/{name}/surface` | Preview native observed and inferred support surfaces | `—` | `get_surface_map` |
 | `POST /api/v1/maps/{name}/validate_plan` | Preview a route on the active saved map without publishing a goal | `—` | `validate_saved_map_plan` |
 | `POST /api/v1/maps/{name}/voxels/edit` | Edit saved OctoMap voxels for OctoPlanner3D | `MapLifecycleResponse` | `edit_saved_map_voxels` |
@@ -905,11 +909,19 @@ Each source file has one complete table; the rows are the route contract.
 
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
+| `GET /api/v1/agent/bots` | — | `—` | `list_bots` |
+| `DELETE /api/v1/agent/bots/{bot_id}` | — | `—` | `delete_bot` |
+| `PUT /api/v1/agent/bots/{bot_id}` | — | `—` | `save_bot` |
 | `DELETE /api/v1/agent/connections/codex` | — | `—` | `disconnect_codex` |
 | `GET /api/v1/agent/connections/codex` | — | `—` | `codex_connection_status` |
 | `POST /api/v1/agent/connections/codex/login` | — | `—` | `codex_login` |
 | `DELETE /api/v1/agent/connections/codex/login/{login_id}` | — | `—` | `cancel_codex_login` |
 | `POST /api/v1/agent/connections/codex/login/{login_id}/poll` | — | `—` | `codex_login_status` |
+| `PUT /api/v1/agent/connections/default-model` | — | `—` | `set_default_model` |
+| `GET /api/v1/agent/connections/keys` | — | `—` | `get_provider_credentials` |
+| `PUT /api/v1/agent/connections/provider` | — | `—` | `save_provider_key` |
+| `DELETE /api/v1/agent/connections/provider/{provider}` | — | `—` | `delete_provider_key` |
+| `POST /api/v1/agent/connections/test` | — | `—` | `test_model_connection` |
 | `GET /api/v1/agent/conversations` | — | `—` | `list_conversations` |
 | `POST /api/v1/agent/conversations` | — | `—` | `create_conversation` |
 | `GET /api/v1/agent/conversations/search` | — | `—` | `search_conversations` |
@@ -926,6 +938,7 @@ Each source file has one complete table; the rows are the route contract.
 | `DELETE /api/v1/agent/conversations/{conversation_id}/share` | — | `—` | `revoke_conversation_share` |
 | `POST /api/v1/agent/conversations/{conversation_id}/share` | — | `—` | `share_conversation` |
 | `GET /api/v1/agent/conversations/{conversation_id}/turns/{turn_id}` | — | `—` | `get_conversation_turn` |
+| `POST /api/v1/agent/conversations/{conversation_id}/turns/{turn_id}/cancel` | — | `—` | `cancel_conversation_turn` |
 | `GET /api/v1/agent/options` | — | `—` | `get_conversation_options` |
 | `GET /api/v1/agent/providers` | — | `—` | `get_agent_providers` |
 | `GET /api/v1/agent/runs/{run_id}` | Read the current Agent run by identity | `—` | `get_agent_run` |
@@ -953,6 +966,10 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/diagnostics/routecheck/latest` | Read latest non-motion routecheck summary | `RoutecheckLatestResponse` | `routecheck_latest` |
 | `GET /api/v1/diagnostics/runtime-contract` | Read canonical runtime interface contract | `RuntimeContractResponse` | `runtime_contract` |
 | `POST /api/v1/inspection/acceptance` | Run read-only inspection acceptance without publishing motion commands | `InspectionAcceptanceResponse` | `inspection_acceptance` |
+| `DELETE /api/v1/logs` | Clear runtime logs | `—` | `clear_runtime_logs` |
+| `GET /api/v1/logs` | Query structured backend runtime logs | `—` | `get_runtime_logs` |
+| `POST /api/v1/logs` | Append one structured runtime log entry | `—` | `post_runtime_log` |
+| `GET /api/v1/logs/export` | Download runtime logs as JSONL | `—` | `export_runtime_logs` |
 | `GET /api/v1/runtime/dataflow` | Read-only Product motion and Gateway observability | `RuntimeDataflowResponse` | `get_runtime_dataflow` |
 | `POST /api/v1/runtime/dataflow/subscribe` | Create a read-only Gateway SSE subscription plan | `RuntimeDataflowSubscribeResponse` | `post_runtime_dataflow_subscribe` |
 | `GET /api/v1/runtime/dataflow/topic` | Inspect one Gateway-observable Product topic | `RuntimeDataflowTopicDetailResponse` | `get_runtime_dataflow_topic` |
@@ -1008,6 +1025,14 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/measurements/{sensor_id}/preview` | — | `—` | `get_measurement_preview` |
 | `GET /api/v1/measurements/{sensor_id}/raw` | — | `—` | `get_raw_measurement` |
 
+### src/gateway/routes/mode.py
+
+| Route | Summary | Response model | Handler |
+| --- | --- | --- | --- |
+| `GET /api/v1/mode` | Current runtime mode and capabilities | `—` | `mode_status` |
+| `POST /api/v1/mode/stop` | Stop active task and return to safe teleop_avoid standby | `—` | `mode_stop` |
+| `POST /api/v1/mode/switch` | Switch active runtime mode online | `—` | `mode_switch` |
+
 ### src/gateway/routes/observations.py
 
 | Route | Summary | Response model | Handler |
@@ -1042,15 +1067,6 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/services/status` | Product service status | `ServiceStatusResponse` | `service_status` |
 | `GET /api/v1/slam/status` | SLAM service status | `SlamStatusResponse` | `slam_status` |
 
-### src/gateway/routes/product_control.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/product-control` | — | `—` | `control_status` |
-| `GET /api/v1/product-control/operations/{request_id}` | — | `—` | `control_operation` |
-| `POST /api/v1/product-control/stop` | — | `—` | `control_mutation` |
-| `POST /api/v1/product-control/switch` | — | `—` | `control_mutation` |
-
 ### src/gateway/routes/realtime.py
 
 | Route | Summary | Response model | Handler |
@@ -1062,12 +1078,16 @@ Each source file has one complete table; the rows are the route contract.
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
 | `GET /api/v1/recordings` | — | `—` | `recording_list` |
+| `GET /api/v1/recordings/blackbox` | — | `—` | `blackbox_status` |
+| `POST /api/v1/recordings/blackbox/save` | — | `—` | `blackbox_save` |
+| `POST /api/v1/recordings/blackbox/start` | — | `—` | `blackbox_start` |
 | `GET /api/v1/recordings/catalog` | — | `—` | `recording_topic_catalog` |
 | `GET /api/v1/recordings/streams` | — | `—` | `recording_streams` |
 | `DELETE /api/v1/recordings/{session_id}` | — | `—` | `recording_remove` |
 | `GET /api/v1/recordings/{session_id}` | — | `—` | `recording_detail` |
 | `GET /api/v1/recordings/{session_id}/archive` | — | `—` | `recording_archive` |
 | `GET /api/v1/recordings/{session_id}/camera-frame` | — | `—` | `camera_frame` |
+| `GET /api/v1/recordings/{session_id}/events` | — | `—` | `recording_events` |
 | `GET /api/v1/recordings/{session_id}/files/{artifact_path:path}` | — | `—` | `recording_artifact` |
 | `GET /api/v1/recordings/{session_id}/scene` | — | `—` | `scene_window` |
 | `GET /api/v1/recordings/{session_id}/scene-info` | — | `—` | `scene_info` |

@@ -61,7 +61,7 @@ Fixed sensor extrinsics do not change merely because the robot stands taller.
 
 `Body` is the C++ navigation geometry container and `BODY2` is its internal
 serialization format. See the
-[maintained model design](../../../../docs/design/navigation-body-model-and-motion-posture.md).
+[architecture](../../../../docs/architecture.md).
 
 The real RobotConfig and formal simulation package select an eight-part compound
 navigation model. It has four chassis boxes, preserving the narrow nose, tail
@@ -93,4 +93,4 @@ python tools/robot/export_navigation_bodies.py
 Native field navigation does not load MuJoCo. The articulated `body_physics`
 benchmark can update joint geometry separately; that is a distinct evidence
 level from the default nominal model. See the
-[model/configuration audit and correction](../../../../docs/operations/mujoco-navigation-20261026.md#模型来源与配置混用的修正).
+[simulation guide](../../../../docs/simulation.md).

@@ -219,7 +219,7 @@ On 2026-10-25 a Go2/NVIDIA NX deployment used a real D435i, an explicitly
 selected `x264enc` software encoder and native WHEP; Edge displayed the actual
 WebRTC image. The record also reports 42 consecutive ready/fresh reads and
 approximately 30.2 fps **camera capture**, not measured end-to-end display rate
-or latency. See the [Go2/NX field record](../../../../../../docs/operations/go2-camera-20261025.md).
+or latency. See the [operations guide](../../../../../../docs/operations.md).
 This bounded observation does not establish Thunder hardware compatibility,
 G20 decoding, sustained performance, or a network recovery SLA.
 
@@ -374,4 +374,4 @@ SFU only if the actual number of viewers warrants one.
 
 JPEG remains the browser fallback. The go2rtc template consumes the same SHM
 source through the native encoder and does not start another camera owner.
-See [remote video design](../../../../../../docs/research/video.md).
+See [Architecture](../../../../../../docs/architecture.md) and [Runtime](../../../../../../docs/runtime.md).
