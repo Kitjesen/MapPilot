@@ -18,7 +18,7 @@ import {
   type MapSaveOperationStatus,
   type SaveMapResult,
 } from '../src/services/api.ts'
-import { formatMapSaveProgress, pendingMapSaveStatus, savedMapStatus, archivedMapStatus, failedMapSaveStatus, mapSavePhaseLabel, mapSaveStateLabel, mapSaveReason, mapSaveElapsedMs, mapSaveProgressValue, formatMapSaveElapsed, mappingCapacityNotice, mappingFailureNotice, type MapSaveStatus } from '../src/services/mapSavePresentation.ts'
+import { formatMapSaveProgress, pendingMapSaveStatus, savedMapStatus, archivedMapStatus, failedMapSaveStatus, mapSavePhaseLabel, mapSavePipelineSteps, mapSaveStateLabel, mapSaveReason, mapSaveElapsedMs, mapSaveProgressValue, formatMapSaveElapsed, mappingCapacityNotice, mappingFailureNotice, type MapSaveStatus } from '../src/services/mapSavePresentation.ts'
 
 test('online failure notice distinguishes retained geometry from an empty preview', () => {
   const notice = (product: string, state: string, points: number) =>
@@ -636,4 +636,27 @@ test('expired snapshot retry keeps the operation reason for the history recovery
     assert.match(mapSaveReason(error.result.operation!), /原建图会话已结束，请重新保存地图。.*snapshot_session_expired/)
     return true
   })
+})
+
+test('map save pipeline maps live phases, failures, and completion processing notes', () => {
+  const cleaning = mapSavePipelineSteps({ name: 'go2', state: 'saving', phase: 'PROCESS_SOURCE', detail: '' })
+  assert.deepEqual(cleaning.map(s => s.status), ['done', 'done', 'active', 'pending', 'pending'])
+
+  const failed = mapSavePipelineSteps({ name: 'go2', state: 'failed', phase: 'BUILD_ARTIFACTS', detail: '' })
+  assert.deepEqual(failed.map(s => s.status), ['done', 'done', 'done', 'failed', 'pending'])
+
+  const saved = mapSavePipelineSteps(savedMapStatus({
+    ...admission(),
+    success: true,
+    operation: {
+      state: 'SUCCEEDED',
+      processing: {
+        optimization: { performed: true, success: true, reason_code: 'optimized' },
+        cleanup: { performed: true, success: true },
+      },
+    },
+  }))
+  assert.deepEqual(saved.map(s => s.status), ['done', 'done', 'done', 'done', 'done'])
+  assert.equal(saved[1].note, '已优化')
+  assert.equal(saved[2].note, '已清理')
 })

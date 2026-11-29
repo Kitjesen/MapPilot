@@ -24,7 +24,9 @@ use lingtu_maps_rt::activation::{
     ActivationResult,
 };
 use lingtu_maps_rt::live_engine::{LiveEngineConfig, LiveEngineStats, LiveMapEngine};
-use lingtu_maps_rt::save_coord::{run_commit_work, SaveCoordinator, SaveCoordinatorConfig};
+use lingtu_maps_rt::save_coord::{
+    run_commit_work_with_progress, SaveCoordinator, SaveCoordinatorConfig,
+};
 use lingtu_maps_rt::service::{dispatch_query_json, MapsService};
 use lingtu_maps_rt::store::{write_text_atomic, MapStore};
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
@@ -576,7 +578,11 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         for work in pending_commits {
             let sc_clone = Arc::clone(&save_coord);
             commit_handles.push(thread::spawn(move || {
-                let res = run_commit_work(&work);
+                let job_id = work.job_id.clone();
+                let res = run_commit_work_with_progress(&work, |phase, progress, msg| {
+                    let mut sc = sc_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    sc.update_job_phase(&job_id, phase, progress, msg);
+                });
                 let mut sc = sc_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = sc.finish_commit_job(&work.job_id, res);
             }));

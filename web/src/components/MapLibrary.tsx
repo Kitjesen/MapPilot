@@ -33,6 +33,11 @@ function MapRow({ entry, saves, selected, readOnly, onPreview, onRename, onDelet
       <button className={styles.mapChoice} onClick={() => map?.has_pcd ? onPreview(name) : setDetailsOpen(true)}
         aria-pressed={selected} title={name}>
         <span className={styles.mapName}>{name}</span>
+        {status.kind === 'busy'
+          ? <span className={styles.mapBadgeBusy}>{status.label}</span>
+          : map && typeof map.size_mb === 'number' && map.size_mb > 0
+            ? <span className={styles.mapSize}>{map.size_mb.toFixed(1)} MB</span>
+            : null}
       </button>
       <button type="button" className={styles.iconButton} data-status={status.kind}
         aria-label={`${name}：${status.label}，查看详情`} title={status.label}
