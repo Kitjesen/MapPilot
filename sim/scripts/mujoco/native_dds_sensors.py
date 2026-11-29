@@ -950,7 +950,7 @@ class OdomPriorVelocityEstimator:
 
     def __init__(self, *, window_s: float = DEFAULT_ODOM_PRIOR_VELOCITY_WINDOW_S) -> None:
         self.window_s = max(0.02, float(window_s))
-        self._samples: list[tuple[float, np.ndarray]] = []
+        self._samples: list[tuple[float, float, float, float]] = []
         self._last_velocity = np.zeros(3, dtype=np.float64)
         self._last_valid = False
         self._max_speed_mps = 0.0
@@ -960,29 +960,40 @@ class OdomPriorVelocityEstimator:
         self._max_xy_velocity = np.zeros(3, dtype=np.float64)
         self._max_xy_velocity_stamp_s = 0.0
 
+    @staticmethod
+    def _median_sorted(values: list[float]) -> float:
+        ordered = sorted(values)
+        mid = len(ordered) // 2
+        if len(ordered) & 1:
+            return ordered[mid]
+        return 0.5 * (ordered[mid - 1] + ordered[mid])
+
     def update(self, position: Any, timestamp_s: float) -> tuple[np.ndarray, bool]:
         stamp = float(timestamp_s)
         pose = np.asarray(position, dtype=np.float64).reshape(-1)
-        if pose.size < 3 or not math.isfinite(stamp) or not np.all(np.isfinite(pose[:3])):
+        if pose.size < 3 or not math.isfinite(stamp) or not (
+            math.isfinite(float(pose[0])) and math.isfinite(float(pose[1])) and math.isfinite(float(pose[2]))
+        ):
             self._samples.clear()
             self._last_velocity.fill(0.0)
             self._last_valid = False
             return np.zeros(3, dtype=np.float64), False
 
+        px, py, pz = float(pose[0]), float(pose[1]), float(pose[2])
         if self._samples and stamp <= self._samples[-1][0]:
             self._samples.clear()
-        self._samples.append((stamp, pose[:3].copy()))
+        self._samples.append((stamp, px, py, pz))
 
         cutoff = stamp - self.window_s
         first_inside = next(
-            (index for index, (sample_stamp, _) in enumerate(self._samples) if sample_stamp >= cutoff),
+            (index for index, sample in enumerate(self._samples) if sample[0] >= cutoff),
             len(self._samples) - 1,
         )
         keep_from = max(0, first_inside - 1)
         if keep_from:
-            self._samples = self._samples[keep_from:]
+            del self._samples[:keep_from]
 
-        first_stamp, first_pose = self._samples[0]
+        first_stamp = self._samples[0][0]
         span_s = stamp - first_stamp
         min_span_s = max(0.02, 0.5 * self.window_s)
         if span_s + 1e-12 < min_span_s:
@@ -1002,24 +1013,27 @@ class OdomPriorVelocityEstimator:
             self._last_velocity.fill(0.0)
             self._last_valid = False
             return np.zeros(3, dtype=np.float64), False
-        older_stamp = float(np.median([sample_stamp for sample_stamp, _ in older]))
-        newer_stamp = float(np.median([sample_stamp for sample_stamp, _ in newer]))
+        median_fn = self._median_sorted
+        older_stamp = median_fn([s[0] for s in older])
+        newer_stamp = median_fn([s[0] for s in newer])
         robust_span_s = newer_stamp - older_stamp
         if robust_span_s <= 1e-12:
             self._last_velocity.fill(0.0)
             self._last_valid = False
             return np.zeros(3, dtype=np.float64), False
-        older_pose = np.median(np.stack([sample_pose for _, sample_pose in older]), axis=0)
-        newer_pose = np.median(np.stack([sample_pose for _, sample_pose in newer]), axis=0)
-        velocity = (newer_pose - older_pose) / robust_span_s
-        self._last_velocity = velocity.astype(np.float64, copy=True)
+        vx = (median_fn([s[1] for s in newer]) - median_fn([s[1] for s in older])) / robust_span_s
+        vy = (median_fn([s[2] for s in newer]) - median_fn([s[2] for s in older])) / robust_span_s
+        vz = (median_fn([s[3] for s in newer]) - median_fn([s[3] for s in older])) / robust_span_s
+        self._last_velocity[0] = vx
+        self._last_velocity[1] = vy
+        self._last_velocity[2] = vz
         self._last_valid = True
-        speed_mps = float(np.linalg.norm(velocity))
+        xy_speed_mps = math.hypot(vx, vy)
+        speed_mps = math.hypot(xy_speed_mps, vz)
         if speed_mps > self._max_speed_mps:
             self._max_speed_mps = speed_mps
             self._max_velocity = self._last_velocity.copy()
             self._max_velocity_stamp_s = stamp
-        xy_speed_mps = float(np.linalg.norm(velocity[:2]))
         if xy_speed_mps > self._max_xy_speed_mps:
             self._max_xy_speed_mps = xy_speed_mps
             self._max_xy_velocity = self._last_velocity.copy()
@@ -1571,6 +1585,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.35,
         help="Maximum map-frame localization XY error when map tracking is active.",
+    )
+    parser.add_argument(
+        "--slam-map-origin-pose",
+        default="",
+        help="Optional SLAM map origin in MuJoCo world frame as x,y[,z[,yaw_deg]].",
     )
     parser.add_argument(
         "--min-sim-yaw-for-odom-check-rad",
@@ -3995,6 +4014,20 @@ def _slam_map_pose(status: dict[str, Any]) -> dict[str, float]:
     }
 
 
+def _parse_slam_map_origin_pose(raw: str) -> tuple[float, float, float, float] | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    parts = [float(item.strip()) for item in text.split(",") if item.strip()]
+    if len(parts) not in {2, 3, 4} or not all(math.isfinite(val) for val in parts):
+        raise ValueError(f"invalid --slam-map-origin-pose: {raw!r}")
+    ox = parts[0]
+    oy = parts[1]
+    oz = parts[2] if len(parts) >= 3 else 0.0
+    oyaw_rad = math.radians(parts[3]) if len(parts) >= 4 else 0.0
+    return (ox, oy, oz, oyaw_rad)
+
+
 def _motion_report(
     *,
     sim_start_position: Any,
@@ -4009,6 +4042,7 @@ def _motion_report(
     max_slam_motion_ratio: float,
     min_sim_yaw_for_odom_check_rad: float,
     max_slam_yaw_error_rad: float,
+    slam_map_origin_pose: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
     if sim_start_position is None or sim_end_position is None:
         return {
@@ -4025,12 +4059,20 @@ def _motion_report(
     slam_map_xy_error_m = None
     slam_map_yaw_error_rad = None
     if slam_map_pose:
-        slam_map_xy_error_m = float(
-            math.hypot(
-                float(slam_map_pose["x"]) - float(end[0]),
-                float(slam_map_pose["y"]) - float(end[1]),
-            )
-        )
+        map_x = float(slam_map_pose["x"])
+        map_y = float(slam_map_pose["y"])
+        map_yaw_offset_rad = 0.0
+        if slam_map_origin_pose is not None:
+            ox, oy, _oz, oyaw_rad = slam_map_origin_pose
+            cos_y = math.cos(oyaw_rad)
+            sin_y = math.sin(oyaw_rad)
+            world_x = ox + map_x * cos_y - map_y * sin_y
+            world_y = oy + map_x * sin_y + map_y * cos_y
+            map_yaw_offset_rad = oyaw_rad
+        else:
+            world_x = map_x
+            world_y = map_y
+        slam_map_xy_error_m = float(math.hypot(world_x - float(end[0]), world_y - float(end[1])))
         if sim_end_yaw is not None:
             map_yaw = yaw_from_quat_xyzw(
                 np.array(
@@ -4043,7 +4085,7 @@ def _motion_report(
                     dtype=np.float64,
                 )
             )
-            slam_map_yaw_error_rad = float(angle_delta_rad(map_yaw, float(sim_end_yaw)))
+            slam_map_yaw_error_rad = float(angle_delta_rad(map_yaw + map_yaw_offset_rad, float(sim_end_yaw)))
     ratio = (slam_xy_m / sim_xy_m) if sim_xy_m > 1e-9 and math.isfinite(slam_xy_m) else None
     yaw_delta = None
     yaw_error = None
@@ -5514,7 +5556,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             policy_settled=policy_settled_before_anchor,
         )
         anchor_orientation = np.asarray(initial_state.orientation, dtype=np.float64)
-        if start_orientation_wxyz is not None:
+        if start_orientation_wxyz is not None and not policy_settled_before_anchor:
             anchor_orientation = np.roll(start_orientation_wxyz, -1)
 
         def apply_start_anchor() -> Any:
@@ -6276,7 +6318,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         "z": float(position[2]),
                         "yaw": float(yaw),
                         "driving": bool(driving),
-                        "start_xyz": [float(value) for value in parse_start(str(args.start or ""))],
+                        "start_xyz": (
+                            [float(value) for value in requested_start]
+                            if requested_start is not None
+                            else None
+                        ),
                         "start_yaw_deg": (
                             float(requested_start_yaw_deg)
                             if requested_start_yaw_deg is not None
@@ -6474,6 +6520,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         max_slam_motion_ratio=float(args.max_slam_motion_ratio),
         min_sim_yaw_for_odom_check_rad=float(args.min_sim_yaw_for_odom_check_rad),
         max_slam_yaw_error_rad=float(args.max_slam_yaw_error_rad),
+        slam_map_origin_pose=_parse_slam_map_origin_pose(getattr(args, "slam_map_origin_pose", "")),
     )
     gaps = _remaining_gaps(
         sensor_counts=sensor_counts,

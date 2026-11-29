@@ -1403,14 +1403,20 @@ impl LtlioBackend {
             let _ = speed;
             match self.mode {
                 SlamMode::Mapping => {
-                    self.outputs.state = SlamState::Mapping;
-                    self.outputs.confidence = if loc.detected != 0 { 0.5 } else { 1.0 };
+                    let quality = scan_out.effective_ratio.clamp(0.0, 1.0);
+                    self.outputs.state = SlamState::Tracking;
+                    self.outputs.localization_quality = quality;
+                    self.outputs.confidence = if loc.detected != 0 {
+                        quality.min(0.5)
+                    } else {
+                        quality
+                    };
                     self.outputs.reason = if self.odometry_only {
                         "odometry_only".to_owned()
                     } else if self.mapping_paused {
                         "mapping_paused".to_owned()
                     } else {
-                        "mapping".to_owned()
+                        "tracking".to_owned()
                     };
                 }
                 SlamMode::Localization => {
@@ -1508,11 +1514,15 @@ impl SlamBackend for LtlioBackend {
             SlamMode::Mapping => {
                 self.mapping_paused = false;
                 self.outputs.state = if self.frontend.is_map_ready() {
-                    SlamState::Mapping
+                    SlamState::Tracking
                 } else {
                     SlamState::Initializing
                 };
-                self.outputs.reason = "mapping".to_owned();
+                self.outputs.reason = if self.frontend.is_map_ready() {
+                    "tracking".to_owned()
+                } else {
+                    "mapping".to_owned()
+                };
                 if self.outputs.map_odom_tf.is_none() {
                     self.outputs.map_odom_tf = Some(Transform3d {
                         frame_id: self.slam_config.map_frame.clone(),

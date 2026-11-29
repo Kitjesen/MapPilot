@@ -24,7 +24,7 @@ use lingtu_maps_rt::activation::{
     ActivationResult,
 };
 use lingtu_maps_rt::live_engine::{LiveEngineConfig, LiveEngineStats, LiveMapEngine};
-use lingtu_maps_rt::save_coord::{SaveCoordinator, SaveCoordinatorConfig};
+use lingtu_maps_rt::save_coord::{run_commit_work, SaveCoordinator, SaveCoordinatorConfig};
 use lingtu_maps_rt::service::{dispatch_query_json, MapsService};
 use lingtu_maps_rt::store::{write_text_atomic, MapStore};
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
@@ -546,6 +546,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     let mut next_cloud = Instant::now();
     let mut next_map = Instant::now();
     let mut next_scene = Instant::now();
+    let mut commit_handles: Vec<thread::JoinHandle<()>> = Vec::new();
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         if let Some(ref stop_path) = opts.stop_file {
@@ -554,7 +555,10 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             }
         }
 
+        commit_handles.retain(|h| !h.is_finished());
+
         // 1. Drain outbound SaveMap SLAM snapshot requests & inbound SLAM snapshot ACKs.
+        let mut pending_commits = Vec::new();
         {
             let mut sc = save_coord.lock().unwrap_or_else(|e| e.into_inner());
             for req in sc.drain_outbound_requests() {
@@ -564,8 +568,18 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 }
             }
             while let Ok(Some((ack, _))) = snap_ack_sub.take() {
-                sc.handle_snapshot_ack(&ack);
+                if let Some(work) = sc.handle_snapshot_ack_async(&ack) {
+                    pending_commits.push(work);
+                }
             }
+        }
+        for work in pending_commits {
+            let sc_clone = Arc::clone(&save_coord);
+            commit_handles.push(thread::spawn(move || {
+                let res = run_commit_work(&work);
+                let mut sc = sc_clone.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = sc.finish_commit_job(&work.job_id, res);
+            }));
         }
 
         // 2. Drain Zenoh activation requests with 128-entry idempotency cache.
@@ -812,6 +826,10 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         }
 
         thread::sleep(Duration::from_millis(5));
+    }
+
+    for handle in commit_handles {
+        let _ = handle.join();
     }
 
     if let Some(ref status_path) = opts.status_file {

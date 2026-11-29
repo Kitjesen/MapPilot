@@ -637,6 +637,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--drive-wz", type=float, default=0.04)
     parser.add_argument("--publish-hz", type=float, default=10.0)
     parser.add_argument("--imu-hz", type=float, default=200.0)
+    parser.add_argument("--mid360-samples-per-frame", type=int, default=4000)
+    parser.add_argument("--lidar-body-name", default="lidar1_link")
+    parser.add_argument("--lidar-site-name", default="lidar1_link_site")
+    parser.add_argument(
+        "--physics-integrator",
+        choices=["model", "euler", "rk4", "implicit", "implicitfast"],
+        default="euler",
+    )
     parser.add_argument("--realtime-factor", type=float, default=1.0)
     parser.add_argument("--publisher-bin", default=os.environ.get("LINGTU_MUJOCO_NATIVE_DDS_PUBLISHER_BIN", ""))
     parser.add_argument("--slam-runtime-bin", default=str(DEFAULT_SLAM_RUNTIME_BIN))
@@ -772,6 +780,14 @@ def _bridge_command(
         str(float(args.publish_hz)),
         "--imu-hz",
         str(float(args.imu_hz)),
+        "--mid360-samples-per-frame",
+        str(int(args.mid360_samples_per_frame)),
+        "--lidar-body-name",
+        str(args.lidar_body_name),
+        "--lidar-site-name",
+        str(args.lidar_site_name),
+        "--physics-integrator",
+        str(args.physics_integrator),
         "--drive-mode",
         "policy",
         "--drive-profile",

@@ -4789,3 +4789,62 @@ def test_click_window_idle_render_does_not_block_physics_or_pose_sampling(monkey
         release.set()
         producer.join(2)
         viewer.close()
+
+
+def test_motion_report_applies_slam_map_origin_pose():
+    from sim.scripts.mujoco import native_dds_sensors as bridge
+
+    origin = bridge._parse_slam_map_origin_pose("3.0,4.0,0.45,-90.0")
+    assert origin is not None
+    # Map pose (1.0, -2.0) rotated by -90 deg around +Z is (-2.0, -1.0) in world delta -> (1.0, 3.0)
+    slam_status = {
+        "has_odom": True,
+        "has_map_odom_tf": True,
+        "map_odom_tf": {"valid": True, "tx": 1.0, "ty": -2.0, "tz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0},
+        "odometry": {"pose": {"x": 0.0, "y": 0.0, "z": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0}},
+        "track_against_map": {"enabled": True, "successes": 2, "consecutive_failures": 0},
+    }
+    report = bridge._motion_report(
+        sim_start_position=[3.0, 4.0, 0.45],
+        sim_end_position=[1.0, 3.0, 0.45],
+        sim_start_yaw=0.0,
+        sim_end_yaw=-math.pi / 2.0,
+        slam_status=slam_status,
+        min_sim_motion_for_odom_check_m=0.5,
+        min_slam_motion_ratio=0.5,
+        max_slam_motion_ratio=1.6,
+        min_sim_yaw_for_odom_check_rad=0.2,
+        max_slam_yaw_error_rad=0.15,
+        slam_map_origin_pose=origin,
+    )
+    assert report["slam_map_xy_error_m"] == pytest.approx(0.0, abs=1e-6)
+    assert report["slam_map_yaw_error_rad"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_feeder_observe_contacts_fallback_box_support():
+    mujoco = pytest.importorskip("mujoco")
+    from sim.scripts.mujoco.formal_feeder import _PhysicalMotionEvidence
+
+    model = mujoco.MjModel.from_xml_string('''<mujoco><worldbody>
+      <geom name="floor" type="box" pos="0 0 -0.05" size="2 2 .05"/>
+      <body name="base_link" pos="0 0 .3"><freejoint/><geom name="robot_body" size=".1"/>
+        <body name="FR_foot" pos="0 0 -.2"><geom name="foot" size=".1"/></body>
+      </body></worldbody></mujoco>''')
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    assert int(data.ncon) >= 1
+
+    wrapped = types.SimpleNamespace(
+        ncon=int(data.ncon),
+        geom_xpos=data.geom_xpos,
+        geom_xmat=data.geom_xmat,
+        xpos=data.xpos,
+        qpos=data.qpos,
+        time=float(data.time),
+        contact=[data.contact[i] for i in range(int(data.ncon))],
+    )
+    evidence = _PhysicalMotionEvidence()
+    evidence.observe_contacts(model, wrapped)
+    assert evidence.entity_contact_steps == 0
+
+
