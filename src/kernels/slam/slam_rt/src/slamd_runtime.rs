@@ -754,6 +754,10 @@ fn map_tracking_search(
     explicit_seed: bool,
     consecutive_failures: i32,
 ) -> Option<RelocalizationSearch> {
+    // Active map tracking uses bounded local drift alignment only; never run unbounded Global jumps mid-motion.
+    if out.map_odom_tf.is_some() && out.state != SlamState::Lost {
+        return Some(RelocalizationSearch::Automatic);
+    }
     let seed_limit = if explicit_seed && has_seed {
         TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT * 3
     } else {
@@ -1418,25 +1422,130 @@ pub fn load_track_seed(path: &str, map_path: &str) -> Option<Pose3d> {
     })
 }
 
-fn track_seed_for_request(
-    explicit_pose: Option<Pose3d>,
-    pending_seed: Option<Pose3d>,
-    current_map_path: &str,
-    requested_map_path: &str,
-    seed_file: &str,
-) -> Option<Pose3d> {
-    if explicit_pose.is_some() {
-        return explicit_pose;
+#[derive(Clone, Debug)]
+struct MapTrackingState {
+    enabled: bool,
+    path: String,
+    seed: Option<Pose3d>,
+    seed_explicit: bool,
+    failures: i32,
+    attempts: u64,
+    successes: u64,
+    rejections: u64,
+    waits: u64,
+    last_success_s: f64,
+    last_attempt_s: f64,
+    last_scan_s: f64,
+}
+
+impl MapTrackingState {
+    fn new(
+        enabled: bool,
+        map_path: String,
+        explicit_pose: Option<Pose3d>,
+        seed_file: &str,
+    ) -> Self {
+        let seed = explicit_pose.or_else(|| load_track_seed(seed_file, &map_path));
+        Self {
+            enabled,
+            path: map_path,
+            seed,
+            seed_explicit: explicit_pose.is_some(),
+            failures: 0,
+            attempts: 0,
+            successes: 0,
+            rejections: 0,
+            waits: 0,
+            last_success_s: -1.0,
+            last_attempt_s: 0.0,
+            last_scan_s: -1.0,
+        }
     }
-    let target_map = if requested_map_path.is_empty() {
-        current_map_path
-    } else {
-        requested_map_path
-    };
-    if !target_map.is_empty() && target_map == current_map_path && pending_seed.is_some() {
-        return pending_seed;
+
+    fn reset_counters(&mut self) {
+        self.failures = 0;
+        self.successes = 0;
+        self.last_success_s = -1.0;
+        self.last_attempt_s = 0.0;
+        self.last_scan_s = -1.0;
     }
-    load_track_seed(seed_file, target_map)
+
+    fn reset_for_mode(
+        &mut self,
+        enabled: bool,
+        map_path: &str,
+        explicit_pose: Option<Pose3d>,
+        seed_file: &str,
+    ) {
+        self.enabled = enabled;
+        self.path = if enabled {
+            map_path.to_owned()
+        } else {
+            String::new()
+        };
+        self.seed = if enabled {
+            explicit_pose.or_else(|| {
+                (!self.path.is_empty())
+                    .then(|| load_track_seed(seed_file, &self.path))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        self.seed_explicit = enabled && explicit_pose.is_some();
+        self.reset_counters();
+    }
+
+    fn reset_for_track_request(
+        &mut self,
+        requested_map_path: &str,
+        explicit_pose: Option<Pose3d>,
+        seed_file: &str,
+    ) {
+        let target_map = if requested_map_path.is_empty() {
+            self.path.as_str()
+        } else {
+            requested_map_path
+        };
+        let (seed, seed_explicit) = if explicit_pose.is_some() {
+            (explicit_pose, true)
+        } else if !target_map.is_empty() && target_map == self.path && self.seed.is_some() {
+            (self.seed, self.seed_explicit)
+        } else {
+            (load_track_seed(seed_file, target_map), false)
+        };
+        self.enabled = true;
+        self.seed = seed;
+        self.seed_explicit = seed_explicit;
+        if !requested_map_path.is_empty() {
+            self.path = requested_map_path.to_owned();
+        }
+        self.reset_counters();
+    }
+
+    fn set_loaded_map(&mut self, map_path: &str, seed_file: &str) {
+        self.path = map_path.to_owned();
+        self.seed = load_track_seed(seed_file, map_path);
+        self.seed_explicit = false;
+    }
+
+    fn status(&self, now_s: f64, period_s: f64, async_in_flight: bool) -> RuntimeMapTrackingStatus {
+        RuntimeMapTrackingStatus {
+            enabled: self.enabled,
+            period_s,
+            consecutive_failures: self.failures,
+            attempts: self.attempts,
+            successes: self.successes,
+            rejections: self.rejections,
+            waits: self.waits,
+            last_success_age_s: if self.last_success_s > 0.0 {
+                (now_s - self.last_success_s).max(0.0)
+            } else {
+                -1.0
+            },
+            async_in_flight,
+        }
+    }
 }
 
 pub fn save_track_seed(path: &str, map_path: &str, pose: Option<Pose3d>) {
@@ -2185,24 +2294,14 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let mut slam_tick_rate = RateCounter::default();
     let mut processed_scan_rate = RateCounter::default();
 
-    let startup_track_seed = cli
-        .track_against_map_initial_pose
-        .or_else(|| load_track_seed(&cli.track_against_map_seed_file, &cli.map_path));
-    let mut track_against_map_enabled =
-        runtime_mode == SlamMode::Localization && !cli.map_path.is_empty();
     let repeat_track_against_map = cli.track_against_map_period_s > 0.0;
-    let mut track_against_map_path = cli.map_path.clone();
-    let mut track_against_map_seed = startup_track_seed;
-    let mut track_against_map_seed_explicit = cli.track_against_map_initial_pose.is_some();
-    let mut track_against_map_failures = 0_i32;
-    let mut track_against_map_attempts = 0_u64;
-    let mut track_against_map_successes = 0_u64;
-    let mut track_against_map_rejections = 0_u64;
-    let mut track_against_map_waits = 0_u64;
-    let mut last_track_against_map_success_s = -1.0_f64;
-    let mut last_track_against_map_s = 0.0_f64;
-    let mut last_track_against_map_scan_s = -1.0_f64;
     let track_against_map_period_s = cli.track_against_map_period_s;
+    let mut tracking = MapTrackingState::new(
+        runtime_mode == SlamMode::Localization && !cli.map_path.is_empty(),
+        cli.map_path.clone(),
+        cli.track_against_map_initial_pose,
+        &cli.track_against_map_seed_file,
+    );
 
     let mut manual_relocalization = ManualRelocalization::new();
     let mut travel_distance = TravelDistance::new();
@@ -2375,8 +2474,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     "status",
                     &out,
                     runtime_mode == SlamMode::Localization,
-                    track_against_map_enabled,
-                    track_against_map_failures,
+                    tracking.enabled,
+                    tracking.failures,
                 );
                 bus.write_relocalization_response(&resp);
                 return;
@@ -2400,8 +2499,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     "map_load_in_progress",
                     &out,
                     runtime_mode == SlamMode::Localization,
-                    track_against_map_enabled,
-                    track_against_map_failures,
+                    tracking.enabled,
+                    tracking.failures,
                 );
                 recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
@@ -2417,8 +2516,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             "map_snapshot_in_progress",
                             &out,
                             runtime_mode == SlamMode::Localization,
-                            track_against_map_enabled,
-                            track_against_map_failures,
+                            tracking.enabled,
+                            tracking.failures,
                         );
                         recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
@@ -2432,8 +2531,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             "missing_map_path",
                             &out,
                             runtime_mode == SlamMode::Localization,
-                            track_against_map_enabled,
-                            track_against_map_failures,
+                            tracking.enabled,
+                            tracking.failures,
                         );
                         recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
@@ -2449,8 +2548,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                                 c,
                                 &out,
                                 runtime_mode,
-                                track_against_map_enabled,
-                                track_against_map_failures,
+                                tracking.enabled,
+                                tracking.failures,
                             );
                         }
                     }
@@ -2463,8 +2562,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             &load_st.message,
                             &out,
                             runtime_mode == SlamMode::Localization,
-                            track_against_map_enabled,
-                            track_against_map_failures,
+                            tracking.enabled,
+                            tracking.failures,
                         );
                         recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
@@ -2483,20 +2582,14 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         runtime_mode = SlamMode::Localization;
                         resume_after_alignment = action == "restore_mapping";
                         odometry_only = false;
-                        track_against_map_path = request.map_path.clone();
-                        track_against_map_seed = if request.has_initial_pose {
-                            Some(pose_from_dds(&request.initial_pose))
-                        } else {
-                            load_track_seed(
-                                &cli.track_against_map_seed_file,
-                                &track_against_map_path,
-                            )
-                        };
-                        track_against_map_seed_explicit = request.has_initial_pose;
-                        track_against_map_enabled = true;
-                        last_track_against_map_s = 0.0;
-                        last_track_against_map_scan_s = -1.0;
-                        track_against_map_failures = 0;
+                        tracking.reset_for_mode(
+                            true,
+                            &request.map_path,
+                            request
+                                .has_initial_pose
+                                .then(|| pose_from_dds(&request.initial_pose)),
+                            &cli.track_against_map_seed_file,
+                        );
                     }
                     let out = backend.outputs();
                     let resp = relocalization_response(
@@ -2505,8 +2598,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         &mode_st.message,
                         &out,
                         runtime_mode == SlamMode::Localization,
-                        track_against_map_enabled,
-                        track_against_map_failures,
+                        tracking.enabled,
+                        tracking.failures,
                     );
                     recent_reloc_responses.record(&resp);
                     bus.write_relocalization_response(&resp);
@@ -2524,30 +2617,26 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     &action,
                     &request.map_path,
                     pending_map_snapshot.is_some(),
-                    !track_against_map_path.is_empty(),
+                    !tracking.path.is_empty(),
                 );
                 runtime_mode = mode_state.runtime_mode;
                 resume_after_alignment = mode_state.resume_after_alignment;
                 odometry_only = mode_state.odometry_only;
                 if mode_result.reset_map_tracking {
-                    track_against_map_path =
+                    let target_path =
                         if action == "start_localization" || action == "restore_mapping" {
-                            request.map_path.clone()
+                            request.map_path.as_str()
                         } else {
-                            String::new()
+                            ""
                         };
-                    track_against_map_seed = if request.has_initial_pose {
-                        Some(pose_from_dds(&request.initial_pose))
-                    } else if !track_against_map_path.is_empty() {
-                        load_track_seed(&cli.track_against_map_seed_file, &track_against_map_path)
-                    } else {
-                        None
-                    };
-                    track_against_map_seed_explicit = request.has_initial_pose;
-                    track_against_map_enabled = runtime_mode == SlamMode::Localization;
-                    last_track_against_map_s = 0.0;
-                    last_track_against_map_scan_s = -1.0;
-                    track_against_map_failures = 0;
+                    tracking.reset_for_mode(
+                        runtime_mode == SlamMode::Localization,
+                        target_path,
+                        request
+                            .has_initial_pose
+                            .then(|| pose_from_dds(&request.initial_pose)),
+                        &cli.track_against_map_seed_file,
+                    );
                 }
                 let out = backend.outputs();
                 if let Some(cancelled) = mode_result.cancelled_relocalization.as_ref() {
@@ -2557,8 +2646,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         cancelled,
                         &out,
                         runtime_mode,
-                        track_against_map_enabled,
-                        track_against_map_failures,
+                        tracking.enabled,
+                        tracking.failures,
                     );
                 }
                 let resp = relocalization_response(
@@ -2567,8 +2656,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     &mode_result.status.message,
                     &out,
                     runtime_mode == SlamMode::Localization,
-                    track_against_map_enabled,
-                    track_against_map_failures,
+                    tracking.enabled,
+                    tracking.failures,
                 );
                 recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
@@ -2582,8 +2671,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     "async_relocalization_in_progress",
                     &out,
                     runtime_mode == SlamMode::Localization,
-                    track_against_map_enabled,
-                    track_against_map_failures,
+                    tracking.enabled,
+                    tracking.failures,
                 );
                 recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
@@ -2627,24 +2716,13 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         return;
                     }
                 }
-                track_against_map_enabled = true;
-                track_against_map_failures = 0;
-                track_against_map_successes = 0;
-                last_track_against_map_success_s = -1.0;
-                last_track_against_map_s = 0.0;
-                last_track_against_map_scan_s = -1.0;
-                track_against_map_seed = track_seed_for_request(
+                tracking.reset_for_track_request(
+                    &request.map_path,
                     request
                         .has_initial_pose
                         .then(|| pose_from_dds(&request.initial_pose)),
-                    track_against_map_seed,
-                    &track_against_map_path,
-                    &request.map_path,
                     &cli.track_against_map_seed_file,
                 );
-                if !request.map_path.is_empty() {
-                    track_against_map_path = request.map_path.clone();
-                }
                 let out = backend.outputs();
                 let resp = relocalization_response(
                     &request,
@@ -2653,7 +2731,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     &out,
                     true,
                     true,
-                    track_against_map_failures,
+                    tracking.failures,
                 );
                 recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
@@ -2732,9 +2810,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     return;
                 }
                 if st.ok {
-                    track_against_map_path = request.map_path.clone();
-                    track_against_map_seed =
-                        load_track_seed(&cli.track_against_map_seed_file, &request.map_path);
+                    tracking.set_loaded_map(&request.map_path, &cli.track_against_map_seed_file);
                 }
                 st
             } else {
@@ -2759,9 +2835,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         pending_map_load = Some(PendingMapLoad { request, action });
                         return;
                     }
-                    track_against_map_path = request.map_path.clone();
-                    track_against_map_seed =
-                        load_track_seed(&cli.track_against_map_seed_file, &request.map_path);
+                    tracking.set_loaded_map(&request.map_path, &cli.track_against_map_seed_file);
                 }
                 let guess = if action == "global_relocalize" {
                     None
@@ -2796,8 +2870,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 &command_status.message,
                 &out,
                 runtime_mode == SlamMode::Localization,
-                track_against_map_enabled,
-                track_against_map_failures,
+                tracking.enabled,
+                tracking.failures,
             );
             recent_reloc_responses.record(&resp);
             bus.write_relocalization_response(&resp);
@@ -2822,8 +2896,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             &load_st.message,
                             &out,
                             runtime_mode == SlamMode::Localization,
-                            track_against_map_enabled,
-                            track_against_map_failures,
+                            tracking.enabled,
+                            tracking.failures,
                         );
                         recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
@@ -2837,19 +2911,13 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             runtime_mode = SlamMode::Localization;
                             resume_after_alignment = action == "restore_mapping";
                             odometry_only = false;
-                            track_against_map_path = req.map_path.clone();
-                            track_against_map_seed = if req.has_initial_pose {
-                                Some(pose_from_dds(&req.initial_pose))
-                            } else {
-                                load_track_seed(
-                                    &cli.track_against_map_seed_file,
-                                    &track_against_map_path,
-                                )
-                            };
-                            track_against_map_enabled = true;
-                            last_track_against_map_s = 0.0;
-                            last_track_against_map_scan_s = -1.0;
-                            track_against_map_failures = 0;
+                            tracking.reset_for_mode(
+                                true,
+                                &req.map_path,
+                                req.has_initial_pose
+                                    .then(|| pose_from_dds(&req.initial_pose)),
+                                &cli.track_against_map_seed_file,
+                            );
                         }
                         let out = backend.outputs();
                         let resp = relocalization_response(
@@ -2858,15 +2926,13 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             &mode_st.message,
                             &out,
                             runtime_mode == SlamMode::Localization,
-                            track_against_map_enabled,
-                            track_against_map_failures,
+                            tracking.enabled,
+                            tracking.failures,
                         );
                         recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
                     } else if action == "load_map" {
-                        track_against_map_path = req.map_path.clone();
-                        track_against_map_seed =
-                            load_track_seed(&cli.track_against_map_seed_file, &req.map_path);
+                        tracking.set_loaded_map(&req.map_path, &cli.track_against_map_seed_file);
                         let out = backend.outputs();
                         let resp = relocalization_response(
                             &req,
@@ -2874,29 +2940,18 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             &load_st.message,
                             &out,
                             runtime_mode == SlamMode::Localization,
-                            track_against_map_enabled,
-                            track_against_map_failures,
+                            tracking.enabled,
+                            tracking.failures,
                         );
                         recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
                     } else if action == "track_against_map" {
-                        track_against_map_enabled = true;
-                        track_against_map_failures = 0;
-                        track_against_map_successes = 0;
-                        last_track_against_map_success_s = -1.0;
-                        last_track_against_map_s = 0.0;
-                        last_track_against_map_scan_s = -1.0;
-                        track_against_map_seed = track_seed_for_request(
+                        tracking.reset_for_track_request(
+                            &req.map_path,
                             req.has_initial_pose
                                 .then(|| pose_from_dds(&req.initial_pose)),
-                            track_against_map_seed,
-                            &track_against_map_path,
-                            &req.map_path,
                             &cli.track_against_map_seed_file,
                         );
-                        if !req.map_path.is_empty() {
-                            track_against_map_path = req.map_path.clone();
-                        }
                         let out = backend.outputs();
                         let resp = relocalization_response(
                             &req,
@@ -2905,14 +2960,12 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             &out,
                             true,
                             true,
-                            track_against_map_failures,
+                            tracking.failures,
                         );
                         recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
                     } else {
-                        track_against_map_path = req.map_path.clone();
-                        track_against_map_seed =
-                            load_track_seed(&cli.track_against_map_seed_file, &req.map_path);
+                        tracking.set_loaded_map(&req.map_path, &cli.track_against_map_seed_file);
                         let guess = if action == "global_relocalize" {
                             None
                         } else {
@@ -2941,8 +2994,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                                 &st.message,
                                 &out,
                                 runtime_mode == SlamMode::Localization,
-                                track_against_map_enabled,
-                                track_against_map_failures,
+                                tracking.enabled,
+                                tracking.failures,
                             );
                             recent_reloc_responses.record(&resp);
                             bus.write_relocalization_response(&resp);
@@ -2974,18 +3027,18 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         if let Some(completed) = manual_relocalization.poll(backend.as_mut()) {
             out = backend.outputs();
             if completed.status.ok {
-                track_against_map_enabled = repeat_track_against_map;
-                track_against_map_failures = 0;
-                track_against_map_successes += 1;
-                last_track_against_map_success_s = now_seconds();
-                last_track_against_map_s = last_track_against_map_success_s;
-                last_track_against_map_scan_s = -1.0;
-                track_against_map_seed = None;
-                track_against_map_seed_explicit = false;
-                if !track_against_map_path.is_empty() {
+                tracking.enabled = repeat_track_against_map;
+                tracking.failures = 0;
+                tracking.successes += 1;
+                tracking.last_success_s = now_seconds();
+                tracking.last_attempt_s = tracking.last_success_s;
+                tracking.last_scan_s = -1.0;
+                tracking.seed = None;
+                tracking.seed_explicit = false;
+                if !tracking.path.is_empty() {
                     save_track_seed(
                         &cli.track_against_map_seed_file,
-                        &track_against_map_path,
+                        &tracking.path,
                         out.relocalization_map_body,
                     );
                 }
@@ -2996,96 +3049,92 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 &completed,
                 &out,
                 runtime_mode,
-                track_against_map_enabled,
-                track_against_map_failures,
+                tracking.enabled,
+                tracking.failures,
             );
         }
 
         // 7. Periodic / startup track-against-map scheduler.
-        if track_against_map_enabled
-            && !manual_relocalization.pending()
-            && pending_map_load.is_none()
-        {
+        if tracking.enabled && !manual_relocalization.pending() && pending_map_load.is_none() {
             let t = now_seconds();
             if let Some(completed) = backend.poll_relocalize_async() {
                 if completed.ok {
-                    track_against_map_seed = None;
-                    track_against_map_seed_explicit = false;
-                    track_against_map_failures = 0;
-                    track_against_map_successes += 1;
-                    last_track_against_map_success_s = t;
+                    tracking.seed = None;
+                    tracking.seed_explicit = false;
+                    tracking.failures = 0;
+                    tracking.successes += 1;
+                    tracking.last_success_s = t;
                     if !repeat_track_against_map {
-                        track_against_map_enabled = false;
+                        tracking.enabled = false;
                     }
                 } else if is_track_against_map_input_wait(&completed.message) {
-                    track_against_map_waits += 1;
+                    tracking.waits += 1;
                     eprintln!("track_against_map waiting: {}", completed.message);
                 } else {
-                    track_against_map_failures += 1;
-                    track_against_map_rejections += 1;
+                    tracking.failures += 1;
+                    tracking.rejections += 1;
                     eprintln!("track_against_map: {}", completed.message);
                     if should_discard_track_seed(
-                        track_against_map_seed_explicit,
-                        track_against_map_successes,
-                        track_against_map_failures,
+                        tracking.seed_explicit,
+                        tracking.successes,
+                        tracking.failures,
                     ) {
-                        track_against_map_seed = None;
-                        eprintln!(
-                            "track_against_map degraded after repeated localization failures; discarded saved seed"
-                        );
-                    } else if track_against_map_failures > TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
-                        && track_against_map_failures % 10 == 0
+                        if tracking.seed.take().is_some() {
+                            eprintln!(
+                                "track_against_map degraded after repeated localization failures; discarded saved seed"
+                            );
+                        }
+                    } else if tracking.failures > TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
+                        && tracking.failures % 10 == 0
                     {
                         eprintln!(
-                            "track_against_map still degraded after {track_against_map_failures} consecutive failures; retrying"
+                            "track_against_map still degraded after {} consecutive failures; retrying",
+                            tracking.failures
                         );
                     }
                 }
                 out = backend.outputs();
-                if completed.ok && !track_against_map_path.is_empty() {
+                if completed.ok && !tracking.path.is_empty() {
                     save_track_seed(
                         &cli.track_against_map_seed_file,
-                        &track_against_map_path,
+                        &tracking.path,
                         out.relocalization_map_body,
                     );
                 }
             }
-            if track_against_map_enabled
-                && t - last_track_against_map_s >= track_against_map_period_s
-            {
-                last_track_against_map_s = t;
+            if tracking.enabled && t - tracking.last_attempt_s >= track_against_map_period_s {
+                tracking.last_attempt_s = t;
                 if backend.relocalize_async_in_flight() {
-                    track_against_map_waits += 1;
+                    tracking.waits += 1;
                     eprintln!("track_against_map waiting: async_relocalization_in_progress");
                 } else if out.observation_sequence == 0 {
-                    track_against_map_waits += 1;
+                    tracking.waits += 1;
                     eprintln!("track_against_map waiting: registered_cloud_unavailable");
-                } else if (out.stamp_s - last_track_against_map_scan_s).abs() <= 1.0e-6 {
-                    track_against_map_waits += 1;
+                } else if (out.stamp_s - tracking.last_scan_s).abs() <= 1.0e-6 {
+                    tracking.waits += 1;
                     eprintln!("track_against_map waiting: registered_cloud_stale");
                 } else if let Some(search) = map_tracking_search(
                     &out,
-                    track_against_map_seed.is_some(),
-                    track_against_map_seed_explicit,
-                    track_against_map_failures,
+                    tracking.seed.is_some(),
+                    tracking.seed_explicit,
+                    tracking.failures,
                 ) {
-                    last_track_against_map_scan_s = out.stamp_s;
-                    track_against_map_attempts += 1;
-                    let start_st =
-                        backend.start_relocalize_async(track_against_map_seed.as_ref(), search);
+                    tracking.last_scan_s = out.stamp_s;
+                    tracking.attempts += 1;
+                    let start_st = backend.start_relocalize_async(tracking.seed.as_ref(), search);
                     if !start_st.ok && is_track_against_map_input_wait(&start_st.message) {
-                        track_against_map_waits += 1;
+                        tracking.waits += 1;
                         eprintln!("track_against_map waiting: {}", start_st.message);
                     } else if !start_st.ok {
-                        track_against_map_failures += 1;
-                        track_against_map_rejections += 1;
+                        tracking.failures += 1;
+                        tracking.rejections += 1;
                         eprintln!("track_against_map: {}", start_st.message);
                         if should_discard_track_seed(
-                            track_against_map_seed_explicit,
-                            track_against_map_successes,
-                            track_against_map_failures,
+                            tracking.seed_explicit,
+                            tracking.successes,
+                            tracking.failures,
                         ) {
-                            track_against_map_seed = None;
+                            tracking.seed = None;
                         }
                     } else {
                         eprintln!(
@@ -3094,8 +3143,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         );
                     }
                 } else {
-                    last_track_against_map_scan_s = out.stamp_s;
-                    track_against_map_waits += 1;
+                    tracking.last_scan_s = out.stamp_s;
+                    tracking.waits += 1;
                     eprintln!("track_against_map waiting: initial_pose_required");
                 }
             }
@@ -3112,7 +3161,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 let _ = backend.pause_mapping(false);
                 runtime_mode = SlamMode::Mapping;
                 resume_after_alignment = false;
-                track_against_map_enabled = false;
+                tracking.enabled = false;
                 out = backend.outputs();
             }
         }
@@ -3132,21 +3181,11 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
 
         // 9. Publish outputs over Zenoh.
         let tracking_status_t = now_seconds();
-        let tracking_status = RuntimeMapTrackingStatus {
-            enabled: track_against_map_enabled,
-            period_s: track_against_map_period_s,
-            consecutive_failures: track_against_map_failures,
-            attempts: track_against_map_attempts,
-            successes: track_against_map_successes,
-            rejections: track_against_map_rejections,
-            waits: track_against_map_waits,
-            last_success_age_s: if last_track_against_map_success_s > 0.0 {
-                (tracking_status_t - last_track_against_map_success_s).max(0.0)
-            } else {
-                -1.0
-            },
-            async_in_flight: backend.relocalize_async_in_flight(),
-        };
+        let tracking_status = tracking.status(
+            tracking_status_t,
+            track_against_map_period_s,
+            backend.relocalize_async_in_flight(),
+        );
         let health = projected_health(&out, &tracking_status);
 
         if let Some(tf) = out.map_odom_tf.as_ref() {
@@ -3207,9 +3246,9 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 &health,
                 packed_registered_cloud,
             ) {
-                if track_against_map_path != observation_reference_path {
-                    observation_reference_path = track_against_map_path.clone();
-                    let (ref_id, ref_epoch) = read_reference_map_epoch(&track_against_map_path);
+                if tracking.path != observation_reference_path {
+                    observation_reference_path = tracking.path.clone();
+                    let (ref_id, ref_epoch) = read_reference_map_epoch(&tracking.path);
                     observation_reference_id = ref_id;
                     observation_reference_epoch = ref_epoch;
                 }
@@ -3637,5 +3676,88 @@ mod tests {
             map_tracking_search(&out, true, false, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT),
             Some(RelocalizationSearch::Global)
         );
+
+        let tracking_out = SlamOutputs {
+            state: SlamState::Tracking,
+            map_odom_tf: Some(Transform3d::default()),
+            global_relocalization_supported: true,
+            ..SlamOutputs::default()
+        };
+        assert_eq!(
+            map_tracking_search(&tracking_out, false, false, 10),
+            Some(RelocalizationSearch::Automatic)
+        );
+
+        let lost_out = SlamOutputs {
+            state: SlamState::Lost,
+            map_odom_tf: Some(Transform3d::default()),
+            global_relocalization_supported: true,
+            ..SlamOutputs::default()
+        };
+        assert_eq!(
+            map_tracking_search(&lost_out, false, false, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT),
+            Some(RelocalizationSearch::Global)
+        );
+    }
+
+    // Mode switch out of nav and back must reset successes/last_success_s and propagate explicit seeds.
+    #[test]
+    fn mode_switch_resets_tracking_health() {
+        let mut tracking = MapTrackingState::new(true, "/maps/a/map.pcd".into(), None, "");
+        tracking.successes = 2;
+        tracking.last_success_s = 10.0;
+        tracking.failures = 1;
+
+        // Leave nav (start_mapping / start_odometry) then re-enter nav 60s later with explicit seed.
+        tracking.reset_for_mode(false, "", None, "");
+        assert!(!tracking.enabled);
+        assert_eq!(tracking.successes, 0);
+        assert_eq!(tracking.last_success_s, -1.0);
+        assert!(!tracking.seed_explicit);
+
+        let seed = Pose3d::translation(2.0, -1.0, 0.0);
+        tracking.reset_for_mode(true, "/maps/a/map.pcd", Some(seed), "");
+        assert!(tracking.enabled);
+        assert_eq!(tracking.successes, 0);
+        assert_eq!(tracking.last_success_s, -1.0);
+        assert_eq!(tracking.failures, 0);
+        assert!(tracking.seed_explicit);
+        assert_eq!(tracking.seed, Some(seed));
+
+        let out = SlamOutputs {
+            state: SlamState::Tracking,
+            confidence: 0.9,
+            reason: "tracking".into(),
+            global_relocalization_supported: true,
+            ..SlamOutputs::default()
+        };
+        let health = projected_health(&out, &tracking.status(70.0, 5.0, false));
+        assert_eq!(health.state, SlamState::Localizing);
+        assert_eq!(health.reason, "map_tracking_initial_alignment_pending");
+        assert!(!health.degraded);
+        assert!(!should_discard_track_seed(
+            tracking.seed_explicit,
+            tracking.successes,
+            TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
+        ));
+
+        // Explicit seed on track_against_map sets seed_explicit; switching maps without pose clears it.
+        tracking.successes = 3;
+        tracking.last_success_s = 75.0;
+        tracking.reset_for_track_request("", None, "");
+        assert_eq!(tracking.successes, 0);
+        assert_eq!(tracking.last_success_s, -1.0);
+        assert!(tracking.seed_explicit);
+
+        let seed2 = Pose3d::translation(4.0, 1.0, 0.0);
+        tracking.reset_for_track_request("/maps/b/map.pcd", Some(seed2), "");
+        assert_eq!(tracking.path, "/maps/b/map.pcd");
+        assert!(tracking.seed_explicit);
+        assert_eq!(tracking.seed, Some(seed2));
+
+        tracking.reset_for_track_request("/maps/c/map.pcd", None, "");
+        assert_eq!(tracking.path, "/maps/c/map.pcd");
+        assert!(!tracking.seed_explicit);
+        assert!(tracking.seed.is_none());
     }
 }
