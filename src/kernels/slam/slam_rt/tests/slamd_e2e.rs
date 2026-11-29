@@ -489,7 +489,8 @@ online_mapping:
 
     // 4. Verify live Zenoh outputs & slam.status.json.
     let map_status = wait_for_status(&status_path, Duration::from_secs(5), |v| {
-        v.get("state").and_then(Value::as_str) == Some("MAPPING")
+        v.get("state").and_then(Value::as_str) == Some("TRACKING")
+            && v.get("localization_quality").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
             && v.get("registered_points").and_then(Value::as_u64).unwrap_or(0) > 50
             && v["global_mapping"]["keyframes"].as_u64().unwrap_or(0) >= 1
     });
@@ -535,6 +536,7 @@ online_mapping:
         .expect("received /slam/map_observation");
     assert!(obs_msg.observation_sequence > 0);
     assert!(obs_msg.scan.width > 50);
+    assert_eq!(obs_msg.pose_state, "MAPPING");
 
     let mut latest_health = None;
     while let Ok(Some((h, _))) = health_sub.take() {
@@ -549,14 +551,14 @@ online_mapping:
     });
     let health_json: Value = serde_json::from_str(&health_msg.data).expect("valid health json");
     assert_eq!(health_json["backend"], "cpp_cyclone_slam");
-    assert_eq!(health_json["state"], "MAPPING");
+    assert_eq!(health_json["state"], "TRACKING");
 
     // 5. Live slamctl status RPC.
     let (code, status_rpc, _) = run_slamctl(&["status", "--domain-id", &domain_str, "--timeout-s", "5"]);
     assert_eq!(code, 0);
     assert_eq!(status_rpc["success"], true);
     assert_eq!(status_rpc["action"], "query_status");
-    assert_eq!(status_rpc["relocalization_state"], "MAPPING");
+    assert_eq!(status_rpc["relocalization_state"], "TRACKING");
 
     // 6. Live async SlamMapSnapshotRequest -> SlamMapSnapshotAck.
     let snap_req = msg::SlamMapSnapshotRequest {

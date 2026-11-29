@@ -107,6 +107,28 @@ impl SaveJob {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SaveCommitWork {
+    pub job_id: String,
+    pub store: MapStore,
+    pub map_id: String,
+    pub capture_dir: PathBuf,
+    pub src_pcd: PathBuf,
+    pub frame_id: String,
+    pub force_reoptimize: bool,
+}
+
+pub fn run_commit_work(work: &SaveCommitWork) -> Result<(i64, u64), String> {
+    commit_captured_map_inner(
+        &work.store,
+        &work.map_id,
+        &work.capture_dir,
+        &work.src_pcd,
+        &work.frame_id,
+        work.force_reoptimize,
+    )
+}
+
 struct PendingCapture {
     job_id: String,
     map_id: String,
@@ -254,16 +276,12 @@ impl SaveCoordinator {
         self.outbound_requests.push(req);
     }
 
-    pub fn handle_snapshot_ack(&mut self, ack: &msg::SlamMapSnapshotAck) {
-        let Some(pending) = self.pending_captures.remove(&ack.request_id) else {
-            return;
-        };
+    fn apply_snapshot_ack(&mut self, ack: &msg::SlamMapSnapshotAck) -> Option<String> {
+        let pending = self.pending_captures.remove(&ack.request_id)?;
         let now = now_unix_ms();
-        let Some(job) = self.jobs.get_mut(&pending.job_id) else {
-            return;
-        };
+        let job = self.jobs.get_mut(&pending.job_id)?;
         if job.state != "WAITING_SNAPSHOT" {
-            return;
+            return None;
         }
         if !ack.success {
             let reason = if !ack.message.is_empty() {
@@ -277,7 +295,7 @@ impl SaveCoordinator {
             job.reason_code = "slam_snapshot_failed".into();
             job.message = reason;
             job.updated_at_ms = now;
-            return;
+            return None;
         }
         let ack_path = PathBuf::from(&ack.output_path);
         if ack.map_id != pending.map_id
@@ -290,7 +308,7 @@ impl SaveCoordinator {
                 "SLAM snapshot acknowledgement does not match the requested map, path, or session"
                     .into();
             job.updated_at_ms = now;
-            return;
+            return None;
         }
 
         job.frame_id = if ack.frame_id.is_empty() {
@@ -311,10 +329,21 @@ impl SaveCoordinator {
             "source saved; ready for processing".into()
         };
         job.updated_at_ms = now;
-        let job_id = job.job_id.clone();
-        if should_process {
+        should_process.then(|| job.job_id.clone())
+    }
+
+    pub fn handle_snapshot_ack(&mut self, ack: &msg::SlamMapSnapshotAck) {
+        if let Some(job_id) = self.apply_snapshot_ack(ack) {
             let _ = self.process_job_internal(&job_id);
         }
+    }
+
+    pub fn handle_snapshot_ack_async(
+        &mut self,
+        ack: &msg::SlamMapSnapshotAck,
+    ) -> Option<SaveCommitWork> {
+        let job_id = self.apply_snapshot_ack(ack)?;
+        self.begin_commit_job(&job_id).ok().flatten()
     }
 
     pub fn process_save_map_json(&mut self, job_id: &str) -> String {
@@ -446,43 +475,49 @@ impl SaveCoordinator {
         }
     }
 
-    fn process_job_internal(&mut self, job_id: &str) -> Result<Value, (String, String)> {
-        let (map_id, capture_dir, src_pcd, frame_id, force_reoptimize) = {
-            let job = self
-                .jobs
-                .get_mut(job_id)
-                .ok_or_else(|| ("job_not_found".into(), format!("save job not found: {job_id}")))?;
-            if job.state == "SUCCEEDED" {
-                return Ok(job.to_status_json());
-            }
-            if !matches!(job.state.as_str(), "QUEUED" | "CAPTURED" | "FAILED") {
-                return Err((
-                    "invalid_job_state".into(),
-                    format!("save job {job_id} is in state {}", job.state),
-                ));
-            }
-            job.state = "RUNNING".into();
-            job.message = "committing saved map artifacts".into();
-            job.updated_at_ms = now_unix_ms();
-            (
-                job.map_id.clone(),
-                job.capture_dir.clone(),
-                job.output_path.clone(),
-                job.frame_id.clone(),
-                !job.source_job_id.is_empty(),
-            )
-        };
+    pub fn begin_commit_job(
+        &mut self,
+        job_id: &str,
+    ) -> Result<Option<SaveCommitWork>, (String, String)> {
+        let job = self
+            .jobs
+            .get_mut(job_id)
+            .ok_or_else(|| ("job_not_found".into(), format!("save job not found: {job_id}")))?;
+        if job.state == "SUCCEEDED" {
+            return Ok(None);
+        }
+        if !matches!(job.state.as_str(), "QUEUED" | "CAPTURED" | "FAILED") {
+            return Err((
+                "invalid_job_state".into(),
+                format!("save job {job_id} is in state {}", job.state),
+            ));
+        }
+        job.state = "RUNNING".into();
+        job.message = "committing saved map artifacts".into();
+        job.updated_at_ms = now_unix_ms();
+        Ok(Some(SaveCommitWork {
+            job_id: job_id.to_owned(),
+            store: self.store.clone(),
+            map_id: job.map_id.clone(),
+            capture_dir: job.capture_dir.clone(),
+            src_pcd: job.output_path.clone(),
+            frame_id: job.frame_id.clone(),
+            force_reoptimize: !job.source_job_id.is_empty(),
+        }))
+    }
 
-        let commit_res = commit_captured_map_inner(
-            &self.store,
-            &map_id,
-            &capture_dir,
-            &src_pcd,
-            &frame_id,
-            force_reoptimize,
-        );
+    pub fn finish_commit_job(
+        &mut self,
+        job_id: &str,
+        commit_res: Result<(i64, u64), String>,
+    ) -> Result<Value, (String, String)> {
         let now = now_unix_ms();
-        let job = self.jobs.get_mut(job_id).unwrap();
+        let Some(job) = self.jobs.get_mut(job_id) else {
+            return Err(("job_not_found".into(), format!("save job not found: {job_id}")));
+        };
+        if job.state == "CANCELLED" {
+            return Err(("cancelled".into(), "cancelled".into()));
+        }
         match commit_res {
             Ok((epoch, pts)) => {
                 job.state = "SUCCEEDED".into();
@@ -501,6 +536,14 @@ impl SaveCoordinator {
                 Err(("save_commit_failed".into(), err))
             }
         }
+    }
+
+    fn process_job_internal(&mut self, job_id: &str) -> Result<Value, (String, String)> {
+        let Some(work) = self.begin_commit_job(job_id)? else {
+            return Ok(self.jobs[job_id].to_status_json());
+        };
+        let commit_res = run_commit_work(&work);
+        self.finish_commit_job(job_id, commit_res)
     }
 
     pub fn cancel_save_map_json(&mut self, job_id: &str) -> String {
@@ -976,6 +1019,45 @@ fn copy_saved_aux_artifacts(
             fs::copy(&traj, staging_dir.join("trajectory.txt"))
                 .map_err(|e| format!("failed to stage trajectory.txt: {e}"))?;
         }
+    } else {
+        write_trajectory_from_poses(staging_dir)?;
+    }
+    Ok(())
+}
+
+fn write_trajectory_from_poses(dir: &Path) -> Result<(), String> {
+    let poses_path = dir.join("poses.txt");
+    let ts_path = dir.join("keyframes.timestamps.txt");
+    if !poses_path.is_file() || !ts_path.is_file() {
+        return Ok(());
+    }
+    let ts_raw = fs::read_to_string(&ts_path)
+        .map_err(|e| format!("failed to read keyframes.timestamps.txt: {e}"))?;
+    let mut stamps = HashMap::new();
+    for line in ts_raw.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(name), Some(stamp_tok)) = (parts.next(), parts.next()) {
+            if let Ok(ts) = stamp_tok.parse::<f64>() {
+                if ts.is_finite() {
+                    stamps.insert(name.to_owned(), ts);
+                }
+            }
+        }
+    }
+    let keyframes = read_poses(&poses_path).map_err(|e| format!("invalid poses.txt: {e}"))?;
+    let mut out = String::new();
+    for kf in keyframes {
+        let Some(&ts) = stamps.get(&kf.patch_name) else {
+            continue;
+        };
+        let p = kf.pose;
+        out.push_str(&format!(
+            "{ts:.9} {:.9} {:.9} {:.9} {:.9} {:.9} {:.9} {:.9}\n",
+            p.x, p.y, p.z, p.qx, p.qy, p.qz, p.qw
+        ));
+    }
+    if !out.is_empty() {
+        write_text_atomic(&dir.join("trajectory.txt"), &out)?;
     }
     Ok(())
 }
@@ -1576,14 +1658,17 @@ mod tests {
             positions.push(x as f64);
         }
         let mut poses_txt = String::new();
+        let mut ts_txt = String::new();
         for (idx, &pos) in positions.iter().enumerate() {
             let name = format!("{idx}.pcd");
             let est_x = pos + 0.005 * (idx as f64);
             poses_txt.push_str(&format!("{name} {est_x} 0 0 1 0 0 0\n"));
+            ts_txt.push_str(&format!("{name} {:.9}\n", 1000.0 + idx as f64));
             let patch = dense_scene_patch(pos, 0.006, (idx as f32) * 0.37, idx == 0);
             write_pcd_binary(&patches_dir.join(&name), &patch).unwrap();
         }
         fs::write(capture_dir.join("poses.txt"), &poses_txt).unwrap();
+        fs::write(capture_dir.join("keyframes.timestamps.txt"), &ts_txt).unwrap();
         fs::write(capture_dir.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
         write_pcd_binary(
             &capture_dir.join("map.pcd"),
@@ -1660,6 +1745,7 @@ mod tests {
             "map.yaml",
             "esdf.npz",
             "traversability.npz",
+            "trajectory.txt",
             "metadata.json",
             ".content_epoch",
         ] {
@@ -1793,6 +1879,39 @@ mod tests {
         assert_eq!(trunc_rep["code"], "patch_bundle_incomplete");
         assert_no_temp_dirs(store.root_dir());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Ensures async SaveMap snapshot handling unlocks SaveCoordinator during map commit.
+    #[test]
+    fn async_ack_commit_round_trip() {
+        let tmp = temp_root("async_ack_commit");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let mut sc = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
+        let saved: Value =
+            serde_json::from_str(&sc.save_map_json("req-async-1", "park", true)).unwrap();
+        assert_eq!(saved["accepted"], true);
+        let job_id = saved["status"]["job_id"].as_str().unwrap().to_owned();
+        let req = sc.drain_outbound_requests().pop().unwrap();
+        let cap = PathBuf::from(&req.output_path);
+        fs::create_dir_all(cap.parent().unwrap()).unwrap();
+        write_pcd_binary(&cap, &small_scene_patch(0.0, 0.0)).unwrap();
+        let ack = msg::SlamMapSnapshotAck {
+            request_id: req.request_id,
+            map_id: req.map_id,
+            success: true,
+            output_path: req.output_path,
+            product_session_id: req.product_session_id,
+            point_count: 1,
+            ..Default::default()
+        };
+        let work = sc.handle_snapshot_ack_async(&ack).expect("commit work");
+        let st_running: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
+        assert_eq!(st_running["status"]["state"], "RUNNING");
+        let res = run_commit_work(&work);
+        sc.finish_commit_job(&job_id, res).expect("finish commit");
+        let st_done: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
+        assert_eq!(st_done["status"]["state"], "SUCCEEDED");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

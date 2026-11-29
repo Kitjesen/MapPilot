@@ -95,6 +95,12 @@ class MuJoCoLidar:
         self._self_shadowed_points = 0
         self._ray_pool: ThreadPoolExecutor | None = None
         self._ray_pool_finalizer: weakref.finalize | None = None
+        self._cached_opt_geom_group: np.ndarray | None = None
+        self._cached_opt_mask: np.ndarray | None = None
+        self._cached_opt_ids: np.ndarray | None = None
+        self._cached_opt_centers: np.ndarray | None = None
+        self._cached_opt_halfs: np.ndarray | None = None
+        self._cached_opt_aabb_ok: bool = False
 
         self._geomgroup = self._geomgroup_from_config(config)
         requested = self._normalize_backend(config.backend)
@@ -481,13 +487,15 @@ class MuJoCoLidar:
                 )
                 pts = origin + plugin_vectors
         ray_vectors = pts - origin
-        ranges = np.linalg.norm(ray_vectors, axis=1).astype(np.float32)
+        ranges = np.sqrt((ray_vectors * ray_vectors).sum(axis=1)).astype(np.float32, copy=False)
+        origin_finite = bool(np.isfinite(origin).all())
         valid = (
-            np.isfinite(pts).all(axis=1)
-            & np.isfinite(ranges)
+            np.isfinite(ranges)
             & (ranges >= float(self._config.range_min))
             & (ranges <= float(self._config.range_max))
         )
+        if not origin_finite:
+            valid &= np.isfinite(pts).all(axis=1)
         dropout = float(getattr(self._config, "pixel_dropout_prob", 0.0) or 0.0)
         if dropout > 0.0:
             valid &= self._rng.random(len(pts)) >= min(max(dropout, 0.0), 1.0)
@@ -545,8 +553,11 @@ class MuJoCoLidar:
             intensity,
             float(getattr(self._config, "intensity_min", 1.0) or 1.0),
             float(getattr(self._config, "intensity_max", 255.0) or 255.0),
-        ).astype(np.float32)
-        return np.column_stack([pts, intensity]).astype(np.float32, copy=False)
+        ).astype(np.float32, copy=False)
+        out = np.empty((len(pts), 4), dtype=np.float32)
+        out[:, :3] = pts
+        out[:, 3] = intensity
+        return out
 
     def scan_xyz(
         self, sample_count: int | None = None, *, scan_duration_s: float | None = None,
@@ -620,21 +631,63 @@ class MuJoCoLidar:
             self._ray_pool = None
             pool.shutdown(wait=True)
 
+    def _resolve_optical_aabb_cache(self) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+        """Cache optical self-occlusion geom indices and box parameters until masks change."""
+
+        geom_group = self._model.geom_group
+        opt_mask = self._optical_robot_geoms
+        cached_group = getattr(self, "_cached_opt_geom_group", None)
+        cached_mask = getattr(self, "_cached_opt_mask", None)
+        cached_ids = getattr(self, "_cached_opt_ids", None)
+        if (
+            cached_ids is not None
+            and cached_group is not None
+            and cached_mask is not None
+            and np.array_equal(geom_group, cached_group)
+            and np.array_equal(opt_mask, cached_mask)
+        ):
+            return (
+                cached_ids,
+                self._cached_opt_centers if self._cached_opt_aabb_ok else None,
+                self._cached_opt_halfs if self._cached_opt_aabb_ok else None,
+            )
+
+        clamped_groups = np.clip(geom_group, 0, 5)
+        opt_ids = np.flatnonzero(opt_mask & (clamped_groups == ROBOT_VISUAL_GEOM_GROUP))
+        aabb = self._model.geom_aabb[opt_ids]
+        centers = np.ascontiguousarray(aabb[:, :3], dtype=np.float64)
+        halfs = np.ascontiguousarray(aabb[:, 3:], dtype=np.float64)
+        aabb_ok = bool(len(opt_ids) > 0 and np.all(np.isfinite(aabb)) and not np.any(halfs < 0.0))
+        self._cached_opt_geom_group = geom_group.copy()
+        self._cached_opt_mask = opt_mask.copy()
+        self._cached_opt_ids = opt_ids
+        self._cached_opt_centers = centers if aabb_ok else None
+        self._cached_opt_halfs = halfs if aabb_ok else None
+        self._cached_opt_aabb_ok = aabb_ok
+        return opt_ids, self._cached_opt_centers, self._cached_opt_halfs
+
     def _optical_union_aabb(
         self, opt_ids: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Return world-space union AABB enclosing all eligible optical robot geoms."""
 
-        aabb = self._model.geom_aabb[opt_ids]
-        centers = aabb[:, :3]
-        halfs = aabb[:, 3:]
-        if not np.all(np.isfinite(aabb)) or np.any(halfs < 0.0):
-            return None
+        if opt_ids is getattr(self, "_cached_opt_ids", None):
+            if not getattr(self, "_cached_opt_aabb_ok", False):
+                return None
+            centers = self._cached_opt_centers
+            halfs = self._cached_opt_halfs
+            assert centers is not None and halfs is not None
+        else:
+            aabb = self._model.geom_aabb[opt_ids]
+            centers = aabb[:, :3]
+            halfs = aabb[:, 3:]
+            if not np.all(np.isfinite(aabb)) or np.any(halfs < 0.0):
+                return None
         xpos = self._data.geom_xpos[opt_ids]
         xmat = self._data.geom_xmat[opt_ids].reshape(-1, 3, 3)
-        world_centers = xpos + np.einsum("gij,gj->gi", xmat, centers)
+        world_centers = xpos + np.matmul(xmat, centers[:, :, None])[:, :, 0]
         world_halfs = (
-            np.einsum("gij,gj->gi", np.abs(xmat), halfs) + _SELF_OCCLUSION_AABB_MARGIN_M
+            np.matmul(np.abs(xmat), halfs[:, :, None])[:, :, 0] + _SELF_OCCLUSION_AABB_MARGIN_M
         )
         union_min = (world_centers - world_halfs).min(axis=0)
         union_max = (world_centers + world_halfs).max(axis=0)
@@ -678,20 +731,19 @@ class MuJoCoLidar:
 
         origin = self._sensor_origin().astype(np.float64)
         vectors = np.asarray(points, dtype=np.float64) - origin
-        ranges = np.linalg.norm(vectors, axis=1)
+        ranges = np.sqrt((vectors * vectors).sum(axis=1))
         valid = np.isfinite(ranges) & (ranges > 1e-9)
         if not np.any(valid):
             return points[:0]
-        points = points[valid]
-        ranges = ranges[valid]
-        vectors = np.ascontiguousarray(vectors[valid] / ranges[:, None])
+        if not np.all(valid):
+            points = points[valid]
+            ranges = ranges[valid]
+            vectors = vectors[valid]
+        vectors = np.ascontiguousarray(vectors / ranges[:, None])
 
         # Only geoms mapped into ROBOT_VISUAL_GEOM_GROUP (after MuJoCo's [0, 5] clamp)
         # and marked in _optical_robot_geoms can shadow a return.
-        clamped_groups = np.clip(self._model.geom_group, 0, 5)
-        opt_ids = np.flatnonzero(
-            self._optical_robot_geoms & (clamped_groups == ROBOT_VISUAL_GEOM_GROUP)
-        )
+        opt_ids, _, _ = self._resolve_optical_aabb_cache()
         if len(opt_ids) == 0:
             return points
 
@@ -701,14 +753,17 @@ class MuJoCoLidar:
         bounds = self._optical_union_aabb(opt_ids)
         if bounds is not None:
             union_min, union_max = bounds
-            max_corner_dist = float(
-                np.linalg.norm(
-                    np.maximum(np.abs(union_min - origin), np.abs(union_max - origin))
-                )
-            )
+            dx = max(abs(float(union_min[0] - origin[0])), abs(float(union_max[0] - origin[0])))
+            dy = max(abs(float(union_min[1] - origin[1])), abs(float(union_max[1] - origin[1])))
+            dz = max(abs(float(union_min[2] - origin[2])), abs(float(union_max[2] - origin[2])))
+            max_corner_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
             if math.isfinite(max_corner_dist):
                 cutoff = min(range_max, max_corner_dist + _SELF_OCCLUSION_CUTOFF_MARGIN_M)
-            if not np.all((origin >= union_min) & (origin <= union_max)):
+            if not (
+                float(union_min[0]) <= float(origin[0]) <= float(union_max[0])
+                and float(union_min[1]) <= float(origin[1]) <= float(union_max[1])
+                and float(union_min[2]) <= float(origin[2]) <= float(union_max[2])
+            ):
                 cand_idx = np.flatnonzero(
                     self._ray_aabb_candidates(
                         origin, vectors, ranges, union_min, union_max, cutoff
@@ -728,8 +783,23 @@ class MuJoCoLidar:
 
         geom_ids = np.full(n_cand, -1, dtype=np.int32)
         distances = np.full(n_cand, -1.0, dtype=np.float64)
-        optical_groups = np.zeros(6, dtype=np.uint8)
-        optical_groups[ROBOT_VISUAL_GEOM_GROUP] = 1
+        optical_groups = getattr(self, "_cached_optical_groups", None)
+        if optical_groups is None:
+            optical_groups = np.zeros(6, dtype=np.uint8)
+            optical_groups[ROBOT_VISUAL_GEOM_GROUP] = 1
+            self._cached_optical_groups = optical_groups
+        static_key = (id(self._model), id(opt_ids))
+        if getattr(self, "_optical_static_key", None) != static_key:
+            body_ids = getattr(self._model, "geom_bodyid", None)
+            weld_ids = getattr(self._model, "body_weldid", None)
+            # MuJoCo classifies any body welded to worldbody (no ancestor joint) as static in mj_multiRay.
+            self._optical_static_flag = (
+                True
+                if (body_ids is None or weld_ids is None)
+                else bool(np.any(weld_ids[body_ids[opt_ids]] == 0))
+            )
+            self._optical_static_key = static_key
+        flg_static = self._optical_static_flag
 
         pool = self._get_ray_pool() if n_cand >= _SELF_OCCLUSION_THREAD_THRESHOLD else None
         if pool is not None:
@@ -744,7 +814,7 @@ class MuJoCoLidar:
             def _cast_slice(start: int, end: int) -> None:
                 mujoco.mj_multiRay(
                     model, data, origin, cand_dirs[start:end].ravel(), optical_groups,
-                    True, -1, geom_ids[start:end], distances[start:end], None, end - start, cutoff,
+                    flg_static, -1, geom_ids[start:end], distances[start:end], None, end - start, cutoff,
                 )
 
             futures = [
@@ -759,12 +829,14 @@ class MuJoCoLidar:
         else:
             mujoco.mj_multiRay(
                 self._model, self._data, origin, cand_dirs.ravel(), optical_groups,
-                True, -1, geom_ids, distances, None, n_cand, cutoff,
+                flg_static, -1, geom_ids, distances, None, n_cand, cutoff,
             )
 
         # Hits nearer than range_min still occlude; they must not expose the
         # environment behind a leg or a nearby mounting bracket.
         hits = geom_ids >= 0
+        if not np.any(hits):
+            return points
         robot_hits = np.zeros(n_cand, dtype=bool)
         robot_hits[hits] = self._optical_robot_geoms[geom_ids[hits]]
         cand_shadowed = robot_hits & (distances >= 0.0) & (distances <= cand_ranges + 1e-6)

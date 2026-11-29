@@ -1552,12 +1552,35 @@ fn snapshot_ack(
 struct PendingMapSnapshot {
     request_id: String,
     map_id: String,
+    product_session_id: String,
     output_path: String,
     source_epoch: u64,
     observation_sequence: u64,
     stamp_s: f64,
     state: SlamState,
     reason: String,
+}
+
+fn finish_pending_snapshot(
+    pending: PendingMapSnapshot,
+    ok: bool,
+    message: &str,
+    out: &SlamOutputs,
+) -> msg::SlamMapSnapshotAck {
+    let mut captured = out.clone();
+    captured.source_epoch = pending.source_epoch;
+    captured.observation_sequence = pending.observation_sequence;
+    captured.stamp_s = pending.stamp_s;
+    captured.state = pending.state;
+    captured.reason = pending.reason;
+    let req = msg::SlamMapSnapshotRequest {
+        request_id: pending.request_id,
+        map_id: pending.map_id,
+        product_session_id: pending.product_session_id,
+        output_path: pending.output_path,
+        ..msg::SlamMapSnapshotRequest::default()
+    };
+    snapshot_ack(&req, ok, message, &captured)
 }
 
 fn relocalization_response(
@@ -2257,6 +2280,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 pending_map_snapshot = Some(PendingMapSnapshot {
                     request_id: request.request_id,
                     map_id: request.map_id,
+                    product_session_id: request.product_session_id,
                     output_path: request.output_path,
                     source_epoch: captured.source_epoch,
                     observation_sequence: captured.observation_sequence,
@@ -2572,24 +2596,14 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         if pending_map_snapshot.is_some() {
             if let Some(completed) = backend.poll_save_map_async() {
                 if let Some(pending) = pending_map_snapshot.take() {
-                    let mut captured = backend.outputs();
-                    captured.source_epoch = pending.source_epoch;
-                    captured.observation_sequence = pending.observation_sequence;
-                    captured.stamp_s = pending.stamp_s;
-                    captured.state = pending.state;
-                    captured.reason = pending.reason;
-                    let req = msg::SlamMapSnapshotRequest {
-                        request_id: pending.request_id,
-                        map_id: pending.map_id,
-                        output_path: pending.output_path,
-                        ..msg::SlamMapSnapshotRequest::default()
-                    };
+                    let out = backend.outputs();
                     if completed.ok && bus.has_saved_map_subscribers() {
-                        if let Some(cloud) = captured.saved_map_cloud_map.as_ref() {
+                        if let Some(cloud) = out.saved_map_cloud_map.as_ref() {
                             bus.write_saved_map(&to_dds_cloud(cloud));
                         }
                     }
-                    let ack = snapshot_ack(&req, completed.ok, &completed.message, &captured);
+                    let ack =
+                        finish_pending_snapshot(pending, completed.ok, &completed.message, &out);
                     bus.write_map_snapshot_ack(&ack);
                 }
             }
@@ -3170,5 +3184,25 @@ mod tests {
         ] {
             assert_eq!(normalized_relocalization_action(raw), expected);
         }
+    }
+
+    // Async map snapshot ack must preserve request product_session_id for mapd validation.
+    #[test]
+    fn async_ack_keeps_session_id() {
+        let pending = PendingMapSnapshot {
+            request_id: "req-1".into(),
+            map_id: "plant".into(),
+            product_session_id: "persistent".into(),
+            output_path: "/maps/.save_jobs/j1/capture/map.pcd".into(),
+            source_epoch: 12,
+            observation_sequence: 34,
+            stamp_s: 56.0,
+            state: SlamState::Tracking,
+            reason: "tracking".into(),
+        };
+        let ack = finish_pending_snapshot(pending, true, "ok", &SlamOutputs::default());
+        assert_eq!(ack.product_session_id, "persistent");
+        assert_eq!(ack.map_id, "plant");
+        assert_eq!(ack.observation_sequence, 34);
     }
 }

@@ -472,3 +472,40 @@ def test_windows_prefers_exe_binaries(tmp_path: Path, monkeypatch: pytest.Monkey
     candidates = gate._binary_candidates("", linux_bin, win_exe)
     assert candidates.index(win_exe) < candidates.index(linux_bin)
 
+
+def test_mapd_save_map_metadata_accepted_with_explicit_world(tmp_path: Path):
+    from sim.scripts.mujoco.saved_map_relocalization import _map_metadata_contract
+
+    map_pcd = tmp_path / "industrial_park_sim/map.pcd"
+    map_pcd.parent.mkdir()
+    map_pcd.write_text("VERSION 0.7\nDATA ascii\n", encoding="ascii")
+    metadata = {
+        "schema_version": "lingtu.saved_map_artifacts.v1",
+        "map_name": "industrial_park_sim",
+        "frame_id": "map",
+        "data_source": "mapd_rust",
+        "source_profile": "save_map",
+        "point_count": 57774,
+        "artifacts": {"map_pcd": {"path": "map.pcd", "point_count": 57774}},
+    }
+    (map_pcd.parent / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+    assert _map_metadata_contract(map_pcd)["ok"] is False
+    contract = _map_metadata_contract(map_pcd, world_override="industrial_park")
+    assert contract["ok"] is True
+    assert contract["checks"]["world_present"] is False
+
+
+def test_global_relocalize_sensor_feed_yaw_passthrough(tmp_path: Path):
+    import sim.scripts.mujoco.saved_map_relocalization as gate
+
+    status_path = tmp_path / "run/slamd.status.json"
+    args = _saved_map_runtime_args(tmp_path)
+    args.check_global_relocalize = True
+    cmd_default = gate._sensor_feed_command(args, tmp_path / "run", status_path)
+    assert "--start-yaw-deg" not in cmd_default
+
+    args.kidnap_start_yaw_deg = 90.0
+    cmd_yaw = gate._sensor_feed_command(args, tmp_path / "run", status_path)
+    assert cmd_yaw[cmd_yaw.index("--start-yaw-deg") + 1] == "90.0"
+

@@ -3302,7 +3302,9 @@ def _run_phase(
             "navigation_runtime.use_traversability_cost requires thresholds.require_traversability"
         )
     start = [float(value) for value in manifest.get("start") or [0.0, 0.0, 0.48, 0.0]]
+    slam_initial_pose = [float(value) for value in manifest.get("slam_initial_pose") or start]
     goal = [float(value) for value in manifest.get("goal") or [1.0, 0.0, 0.3, 0.0]]
+    goal_world = [float(value) for value in manifest.get("goal_world") or goal]
     world_value = str(manifest.get("world") or "building")
     world_candidate = _repo_path(world_value)
     world_arg = str(world_candidate) if world_candidate.is_file() else world_value
@@ -3379,7 +3381,7 @@ def _run_phase(
                 "--track-against-map-period-s",
                 str(float(runtime_tolerances.get("track_against_map_period_s") or 1.0)),
                 "--track-against-map-initial-pose",
-                *(str(value) for value in start),
+                *(str(value) for value in slam_initial_pose),
             ]
         )
 
@@ -3668,6 +3670,9 @@ def _run_phase(
         ]
     )
     sensor_args.extend(dynamic_args)
+    if manifest.get("slam_map_origin_pose"):
+        origin_parts = [str(float(value)) for value in manifest["slam_map_origin_pose"]]
+        sensor_args.extend(["--slam-map-origin-pose", ",".join(origin_parts)])
     sensor_overrides = dict(manifest.get("diagnostic_sensor_overrides") or {})
     if sensor_overrides.get("imu_acc_mode"):
         sensor_args.extend(["--imu-acc-mode", str(sensor_overrides["imu_acc_mode"])])
@@ -3934,7 +3939,7 @@ def _run_phase(
                 policy_path=paths["policy"],
                 motion_log=motion_log_path,
                 output=phase_dir / "native_navigation.mp4",
-                goal=goal,
+                goal=goal_world,
                 width=int(video_cfg.get("width") or 1920),
                 height=int(video_cfg.get("height") or 1080),
                 fps=float(video_cfg.get("fps") or 24.0),
@@ -3962,7 +3967,7 @@ def _run_phase(
         thresholds=thresholds,
         evidence=evidence,
         sensor_report=sensor_report,
-        goal=goal,
+        goal=goal_world,
         frame_contract=traversability_frame_contract,
         goal_request_id=(
             str(goal_result.get("request_id") or "") if goal_result.get("returncode") == 0 else ""

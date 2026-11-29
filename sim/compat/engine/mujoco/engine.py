@@ -159,6 +159,18 @@ class MuJoCoEngine(SimEngine):
         # Joint ID lists (populated after load())
         self._leg_joint_ids: list[int] = []
         self._leg_actuator_ids: list[int] = []
+        self._leg_qpos_adrs: np.ndarray | None = None
+        self._leg_dof_adrs: np.ndarray | None = None
+        self._leg_joint_slots: np.ndarray | None = None
+        self._leg_all_valid_joints: bool = False
+        self._leg_actuator_slots: np.ndarray | None = None
+        self._leg_actuator_adrs: np.ndarray | None = None
+        self._torque_cache_key: tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]] | None = None
+        self._torque_kp_mj: np.ndarray | None = None
+        self._torque_kd_mj: np.ndarray | None = None
+        self._torque_limit_mj: np.ndarray | None = None
+        self._torque_pos_mask: np.ndarray | None = None
+        self._torque_vel_mask: np.ndarray | None = None
         self._base_body_id: int = 0
         self._lidar_body_id: int = 0
         self._leg_actuator_offset: int = 0
@@ -473,6 +485,7 @@ class MuJoCoEngine(SimEngine):
         leg_joint_names = self._robot_cfg.leg_joint_names or DEFAULT_LEG_JOINT_NAMES
         self._leg_joint_ids = [self._resolve_joint_id(name) for name in leg_joint_names]
         self._leg_actuator_ids = self._resolve_leg_actuator_ids(self._leg_joint_ids)
+        self._refresh_leg_index_cache()
         missing = [n for n, jid in zip(leg_joint_names, self._leg_joint_ids) if jid < 0]
         if missing:
             print(f"[MuJoCoEngine] Warning: joints not found: {missing}")
@@ -823,11 +836,15 @@ class MuJoCoEngine(SimEngine):
 
         with self._data_lock:
             self._data.qvel[:] = 0.0
-            if hasattr(self._data, "qacc"):
-                self._data.qacc[:] = 0.0
             self._sim_time += actual_dt
             self._data.time = self._sim_time
             mujoco.mj_forward(self._model, self._data)
+            if hasattr(self._data, "qacc"):
+                # Keep static-hold kinematics consistent (qvel=0, qacc=0) so residual
+                # joint/contact torques never inject phantom lateral gravity into the IMU.
+                self._data.qacc[:] = 0.0
+                mujoco.mj_rnePostConstraint(self._model, self._data)
+                mujoco.mj_sensorAcc(self._model, self._data)
 
         return self.get_robot_state()
 
@@ -872,6 +889,55 @@ class MuJoCoEngine(SimEngine):
             if self._cmd_vel_time > 0 and time.time() - self._cmd_vel_time > self._robot_cfg.cmd_vel_watchdog_sec:
                 self._cmd_vel[:] = 0.0
 
+    def _refresh_leg_index_cache(self) -> None:
+        if self._model is None:
+            self._leg_qpos_adrs = None
+            self._leg_dof_adrs = None
+            self._leg_joint_slots = None
+            self._leg_all_valid_joints = False
+            self._leg_actuator_slots = None
+            self._leg_actuator_adrs = None
+            return
+        qpos_adrs = [int(self._model.jnt_qposadr[j]) if j >= 0 else -1 for j in self._leg_joint_ids]
+        dof_adrs = [int(self._model.jnt_dofadr[j]) if j >= 0 else -1 for j in self._leg_joint_ids]
+        qpos_arr = np.asarray(qpos_adrs, dtype=np.intp)
+        dof_arr = np.asarray(dof_adrs, dtype=np.intp)
+        valid_slots = np.flatnonzero(qpos_arr >= 0)
+        self._leg_joint_slots = valid_slots
+        self._leg_all_valid_joints = bool(len(self._leg_joint_ids) == 16 and len(valid_slots) == 16)
+        self._leg_qpos_adrs = qpos_arr if self._leg_all_valid_joints else qpos_arr[valid_slots]
+        self._leg_dof_adrs = dof_arr if self._leg_all_valid_joints else dof_arr[valid_slots]
+        act_arr = np.asarray(self._leg_actuator_ids, dtype=np.intp)
+        act_slots = np.flatnonzero(act_arr >= 0)
+        self._leg_actuator_slots = act_slots
+        self._leg_actuator_adrs = act_arr[act_slots]
+
+    def _torque_params_mj(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cfg = self._robot_cfg
+        key = (
+            tuple(float(v) for v in cfg.torque_kp),
+            tuple(float(v) for v in cfg.torque_kd),
+            tuple(float(v) for v in cfg.torque_limit),
+        )
+        if getattr(self, "_torque_cache_key", None) != key:
+            kp_mj = np.asarray(key[0], dtype=np.float64)[DART_TO_MJ]
+            kd_mj = np.asarray(key[1], dtype=np.float64)[DART_TO_MJ]
+            limit_mj = np.asarray(key[2], dtype=np.float64)[DART_TO_MJ]
+            pos_mask = kp_mj > 0.0
+            self._torque_kp_mj = kp_mj
+            self._torque_kd_mj = kd_mj
+            self._torque_limit_mj = limit_mj
+            self._torque_pos_mask = pos_mask
+            self._torque_vel_mask = ~pos_mask
+            self._torque_cache_key = key
+        return (
+            self._torque_kp_mj,
+            self._torque_kd_mj,
+            self._torque_limit_mj,
+            self._torque_pos_mask,
+            self._torque_vel_mask,
+        )
+
     def _step_policy(self) -> None:
         """Run one policy inference step, write action to MuJoCo ctrl.
         # Extracted from src/drivers/sim/nova_nav_bridge.py NavBridge.step_policy
@@ -882,6 +948,12 @@ class MuJoCoEngine(SimEngine):
         gyro, pg = self._get_imu()
         jp, jv = self._get_joint_state()
 
+        def write_ctrl(targets_mj: np.ndarray) -> None:
+            if getattr(self._write_leg_ctrl, "__func__", None) is MuJoCoEngine._write_leg_ctrl:
+                self._write_leg_ctrl_cached(targets_mj, joint_state=(jp, jv))
+            else:
+                self._write_leg_ctrl(targets_mj)
+
         if self._policy is not None:
             idle_command = self._is_idle_policy_command(direction)
             if idle_command and self._velocity_feedback is not None:
@@ -889,7 +961,7 @@ class MuJoCoEngine(SimEngine):
             if idle_command and not bool(getattr(self._policy, "run_at_idle", False)):
                 self._policy_idle_hold = True
                 standing_dart = self._robot_cfg.standing_pose_array
-                self._write_leg_ctrl(standing_dart[DART_TO_MJ])
+                write_ctrl(standing_dart[DART_TO_MJ])
                 return
             if self._policy_idle_hold:
                 # Refresh temporal observations without rearming the policy's
@@ -908,12 +980,12 @@ class MuJoCoEngine(SimEngine):
                 action_dart[12:] = 0.0
             # Dart -> MuJoCo order
             action_mj = action_dart[DART_TO_MJ]
-            self._write_leg_ctrl(action_mj)
+            write_ctrl(action_mj)
         else:
             # No policy: hold standing pose
             standing_dart = self._robot_cfg.standing_pose_array
             action_mj = standing_dart[DART_TO_MJ]
-            self._write_leg_ctrl(action_mj)
+            write_ctrl(action_mj)
 
     def _is_idle_policy_command(self, direction: np.ndarray) -> bool:
         return bool(np.linalg.norm(direction) <= self._policy_idle_cmd_eps)
@@ -973,10 +1045,30 @@ class MuJoCoEngine(SimEngine):
 
     def _write_leg_ctrl(self, targets_mj: np.ndarray) -> None:
         """Write joint command in MuJoCo joint order, independent of XML actuator order."""
+        self._write_leg_ctrl_cached(targets_mj, joint_state=None)
+
+    def _write_leg_ctrl_cached(
+        self,
+        targets_mj: np.ndarray,
+        *,
+        joint_state: tuple[np.ndarray, np.ndarray] | None,
+    ) -> None:
         ctrl_values = np.asarray(targets_mj, dtype=np.float64)
         if self._leg_control_mode == "torque":
             self._last_leg_targets_mj = ctrl_values.copy()
-            ctrl_values = self._compute_leg_torques(ctrl_values)
+            if (
+                joint_state is not None
+                and getattr(self._compute_leg_torques, "__func__", None) is MuJoCoEngine._compute_leg_torques
+            ):
+                ctrl_values = self._compute_leg_torques(ctrl_values, joint_state=joint_state)
+            else:
+                ctrl_values = self._compute_leg_torques(ctrl_values)
+
+        act_adrs = getattr(self, "_leg_actuator_adrs", None)
+        act_slots = getattr(self, "_leg_actuator_slots", None)
+        if act_adrs is not None and act_slots is not None and len(act_adrs) > 0:
+            self._data.ctrl[act_adrs] = ctrl_values[act_slots]
+            return
 
         wrote_by_actuator = False
         for i, actuator_id in enumerate(self._leg_actuator_ids):
@@ -997,6 +1089,11 @@ class MuJoCoEngine(SimEngine):
         if self._leg_control_mode != "torque" or self._last_leg_targets_mj is None:
             return
         ctrl_values = self._compute_leg_torques(self._last_leg_targets_mj)
+        act_adrs = getattr(self, "_leg_actuator_adrs", None)
+        act_slots = getattr(self, "_leg_actuator_slots", None)
+        if act_adrs is not None and act_slots is not None and len(act_adrs) > 0:
+            self._data.ctrl[act_adrs] = ctrl_values[act_slots]
+            return
         wrote_by_actuator = False
         for i, actuator_id in enumerate(self._leg_actuator_ids):
             if actuator_id < 0 or i >= len(ctrl_values):
@@ -1010,15 +1107,16 @@ class MuJoCoEngine(SimEngine):
         ctrl_span = min(len(ctrl_values), max(0, len(self._data.ctrl) - offset))
         self._data.ctrl[offset : offset + ctrl_span] = ctrl_values[:ctrl_span]
 
-    def _compute_leg_torques(self, targets_mj: np.ndarray) -> np.ndarray:
-        joint_pos_mj, joint_vel_mj = self._get_joint_state()
-        kp_mj = self._robot_cfg.torque_kp_array[DART_TO_MJ]
-        kd_mj = self._robot_cfg.torque_kd_array[DART_TO_MJ]
-        limit_mj = self._robot_cfg.torque_limit_array[DART_TO_MJ]
+    def _compute_leg_torques(
+        self,
+        targets_mj: np.ndarray,
+        *,
+        joint_state: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        joint_pos_mj, joint_vel_mj = self._get_joint_state() if joint_state is None else joint_state
+        kp_mj, kd_mj, limit_mj, position_mask, velocity_mask = self._torque_params_mj()
 
         torques = np.zeros(16, dtype=np.float64)
-        position_mask = kp_mj > 0.0
-        velocity_mask = ~position_mask
         torques[position_mask] = (
             kp_mj[position_mask] * (targets_mj[position_mask] - joint_pos_mj[position_mask])
             - kd_mj[position_mask] * joint_vel_mj[position_mask]
@@ -1232,6 +1330,23 @@ class MuJoCoEngine(SimEngine):
         """Read position and velocity of 16 leg joints.
         # Extracted from src/drivers/sim/nova_nav_bridge.py get_joint_state()
         """
+        if getattr(self, "_leg_all_valid_joints", False):
+            return (
+                self._data.qpos[self._leg_qpos_adrs].astype(np.float64, copy=True),
+                self._data.qvel[self._leg_dof_adrs].astype(np.float64, copy=True),
+            )
+        qpos_adrs = getattr(self, "_leg_qpos_adrs", None)
+        dof_adrs = getattr(self, "_leg_dof_adrs", None)
+        slots = getattr(self, "_leg_joint_slots", None)
+        if qpos_adrs is not None and dof_adrs is not None and slots is not None:
+            n_out = max(16, len(self._leg_joint_ids))
+            pos = np.zeros(n_out, dtype=np.float64)
+            vel = np.zeros(n_out, dtype=np.float64)
+            if len(slots) > 0:
+                pos[slots] = self._data.qpos[qpos_adrs]
+                vel[slots] = self._data.qvel[dof_adrs]
+            return pos, vel
+
         valid_ids = [j for j in self._leg_joint_ids if j >= 0]
         if not valid_ids:
             return np.zeros(16), np.zeros(16)
@@ -1321,7 +1436,7 @@ class MuJoCoEngine(SimEngine):
                 np.asarray(snapshot, dtype=np.float64),
                 mujoco.mjtState.mjSTATE_INTEGRATION,
             )
-            mujoco.mj_forward(self._model, self._lidar_data)
+            mujoco.mj_kinematics(self._model, self._lidar_data)
             return self._lidar.scan(sample_count=sample_count, scan_duration_s=scan_duration_s)
 
     def get_lidar_backend_report(self) -> dict:

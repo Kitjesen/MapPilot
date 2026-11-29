@@ -413,7 +413,8 @@ fn synthetic_room_tracking() {
     }
 
     let out = backend.outputs();
-    assert_eq!(out.state, SlamState::Mapping);
+    assert_eq!(out.state, SlamState::Tracking);
+    assert!(out.localization_quality > 0.0);
     assert!(out.registered_cloud_body.is_some());
     assert!(!out.registered_cloud_body.as_ref().unwrap().points.is_empty());
     assert!(out.map_cloud_map.is_some());

@@ -173,7 +173,11 @@ def _metadata_world(payload: Mapping[str, Any]) -> str:
     return ""
 
 
-def _map_metadata_contract(map_pcd: Path | None) -> dict[str, Any]:
+def _map_metadata_contract(
+    map_pcd: Path | None,
+    *,
+    world_override: str = "",
+) -> dict[str, Any]:
     blockers: list[str] = []
     if map_pcd is None:
         return {
@@ -238,8 +242,12 @@ def _map_metadata_contract(map_pcd: Path | None) -> dict[str, Any]:
         or scan_time_profile
         in {"instantaneous", "synthetic_rolling", "physical_rolling"}
     )
+    explicit_world = str(world_override or "").strip()
+    has_world_override = explicit_world.lower() not in {"", "map_metadata", "same_source"}
     for name, ok in checks.items():
         if ok is not True:
+            if name == "world_present" and has_world_override:
+                continue
             blockers.append(f"map_metadata.{name} is not true")
     return {
         "ok": not blockers,
@@ -426,7 +434,7 @@ def _sensor_feed_command(
     run_dir: Path,
     status_path: Path,
 ) -> list[str]:
-    python = shutil.which("python3") or sys.executable
+    python = sys.executable or shutil.which("python3") or "python3"
     cmd = [
         python,
         str(args.sensor_bridge),
@@ -445,6 +453,12 @@ def _sensor_feed_command(
         str(args.drive_wz),
         "--mid360-samples-per-frame",
         str(args.mid360_samples_per_frame),
+        "--lidar-body-name",
+        str(args.lidar_body_name),
+        "--lidar-site-name",
+        str(args.lidar_site_name),
+        "--physics-integrator",
+        str(args.physics_integrator),
         "--scan-time-profile",
         args.scan_time_profile,
         "--imu-acc-mode",
@@ -468,8 +482,13 @@ def _sensor_feed_command(
                 "warmup",
             ]
         )
+        kidnap_yaw = getattr(args, "kidnap_start_yaw_deg", None)
+        if kidnap_yaw is not None:
+            cmd.extend(["--start-yaw-deg", str(kidnap_yaw)])
     if args.publisher_bin:
         cmd.extend(["--publisher-bin", str(args.publisher_bin)])
+    if str(getattr(args, "slam_map_origin_pose", "") or "").strip():
+        cmd.extend(["--slam-map-origin-pose", str(args.slam_map_origin_pose).strip()])
     return cmd
 
 
@@ -644,7 +663,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     elif not map_pcd.is_file():
         blockers.append(f"map_pcd not found: {map_pcd}")
     map_metadata = _load_map_metadata(map_pcd)
-    map_metadata_contract = _map_metadata_contract(map_pcd)
+    map_metadata_contract = _map_metadata_contract(map_pcd, world_override=args.world)
     blockers.extend(map_metadata_contract.get("blockers") or [])
     live_world = _resolve_live_world_arg(args.world, map_metadata)
     scan_time_profile = _resolve_scan_time_profile_arg(
@@ -897,6 +916,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             "slam_counts": sensor_report.get("slam_counts") or {},
             "scan_time_profile": sensor_report.get("scan_time_profile") or "",
             "start_anchor_xyz": sensor_report.get("start_anchor_xyz"),
+            "start_anchor_yaw_deg": sensor_report.get("start_anchor_yaw_deg"),
         },
         "localization": {
             "process_returncode": slamd_proc.returncode if slamd_proc is not None else None,
@@ -932,6 +952,11 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                 "y": float(args.kidnap_start_y),
                 "z": float(args.kidnap_start_z),
             } if args.check_global_relocalize else None,
+            "kidnap_start_yaw_deg": (
+                float(args.kidnap_start_yaw_deg)
+                if getattr(args, "kidnap_start_yaw_deg", None) is not None
+                else None
+            ) if args.check_global_relocalize else None,
         },
         "thresholds": {
             "min_saved_map_points": int(args.min_saved_map_points),
@@ -987,6 +1012,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--drive-vy", type=float, default=0.0)
     parser.add_argument("--drive-wz", type=float, default=0.06)
     parser.add_argument("--mid360-samples-per-frame", type=int, default=24000)
+    parser.add_argument("--lidar-body-name", default="lidar1_link")
+    parser.add_argument("--lidar-site-name", default="lidar1_link_site")
+    parser.add_argument(
+        "--physics-integrator",
+        choices=["model", "euler", "rk4", "implicit", "implicitfast"],
+        default="euler",
+    )
     parser.add_argument(
         "--slam-runtime-bin", default="",
         help="Native slamd executable; empty auto-resolves current Linux/Windows builds.",
@@ -1037,6 +1069,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kidnap-start-y", type=float, default=2.0)
     parser.add_argument("--kidnap-start-z", type=float, default=0.0)
     parser.add_argument(
+        "--kidnap-start-yaw-deg",
+        type=float,
+        default=None,
+        help="Optional kidnapped start heading in degrees passed via --start-yaw-deg.",
+    )
+    parser.add_argument(
         "--min-global-map-odom-xy-m",
         type=float,
         default=1.0,
@@ -1052,6 +1090,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-tracking-health-samples", type=int, default=3)
     parser.add_argument("--max-map-odom-xy-m", type=float, default=5.0)
     parser.add_argument("--max-map-odom-z-abs-m", type=float, default=2.0)
+    parser.add_argument(
+        "--slam-map-origin-pose",
+        default="",
+        help="Optional SLAM map origin in MuJoCo world frame as x,y[,z[,yaw_deg]].",
+    )
     parser.add_argument("--strict", action="store_true")
     parser.add_argument(
         "--preflight-only",

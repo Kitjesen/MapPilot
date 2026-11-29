@@ -43,7 +43,6 @@ _prepare_direct_script_import_path()
 from sim.compat.engine.core.engine import VelocityCommand
 from sim.compat.engine.core.sensor import CameraConfig
 from sim.compat.engine.mujoco.engine import resolve_scene_asset_paths
-from sim.runtime.coordinator.atomic_file import replace_file_with_retry
 from sim.runtime.scenario.runtime import ScenarioClock, ScenarioRuntime
 from sim.runtime.sensors.contracts import SensorStreamPlan
 from sim.runtime.windows_timing import deadline_waiter
@@ -186,6 +185,8 @@ def _publish_session_bytes(session_root: Path, filename: str, payload: bytes) ->
         os.chmod(temporary, 0o600)
         # Snapshot readers may briefly deny replacement on Windows. Request at
         # most 5 ms of retry delays, not the utility's 2 s default.
+        from sim.runtime.coordinator.atomic_file import replace_file_with_retry
+
         replace_file_with_retry(temporary, destination, attempts=6, delay_s=.001, replace=os.replace)
     finally:
         temporary.unlink(missing_ok=True)
@@ -977,28 +978,90 @@ class _PhysicalMotionEvidence:
     )
 
     @staticmethod
+    def _box_support_from_cached(
+        r: Sequence[float],
+        ep: Sequence[float],
+        sz: tuple[float, float, float],
+        rp: Sequence[float],
+        point: Sequence[float],
+        distance: float,
+    ) -> bool | None:
+        r0 = float(r[0]); r1 = float(r[1]); r2 = float(r[2])
+        r3 = float(r[3]); r4 = float(r[4]); r5 = float(r[5])
+        r6 = float(r[6]); r7 = float(r[7]); r8 = float(r[8])
+        ex = float(ep[0]); ey = float(ep[1]); ez = float(ep[2])
+        dx = float(point[0]) - ex
+        dy = float(point[1]) - ey
+        dz = float(point[2]) - ez
+        l0 = r0 * dx + r3 * dy + r6 * dz
+        l1 = r1 * dx + r4 * dy + r7 * dz
+        l2 = r2 * dx + r5 * dy + r8 * dz
+        s0, s1, s2 = sz
+
+        # Locate the closest and second-closest faces without building lists or sorting tuples.
+        min1_d = abs(l0 + s0)
+        min1_axis = 0
+        min1_sign = -1
+        min2_d = math.inf
+        for d, axis, sign in (
+            (abs(l0 - s0), 0, 1),
+            (abs(l1 + s1), 1, -1),
+            (abs(l1 - s1), 1, 1),
+            (abs(l2 + s2), 2, -1),
+            (abs(l2 - s2), 2, 1),
+        ):
+            if d < min1_d:
+                min2_d = min1_d
+                min1_d = d
+                min1_axis = axis
+                min1_sign = sign
+            elif d < min2_d:
+                min2_d = d
+
+        rounding = 8 * math.ulp(max(1.0, abs(l0), abs(l1), abs(l2), s0, s1, s2))
+        # Penetrating contact positions lie between surfaces; an edge within
+        # that depth does not identify a unique box face.
+        if min2_d - min1_d <= max(rounding, abs(distance)):
+            return None
+        if min1_axis != 0 and abs(l0) > s0 + rounding:
+            return None
+        if min1_axis != 1 and abs(l1) > s1 + rounding:
+            return None
+        if min1_axis != 2 and abs(l2) > s2 + rounding:
+            return None
+        rdx = float(rp[0]) - ex
+        rdy = float(rp[1]) - ey
+        rdz = float(rp[2]) - ez
+        if min1_axis == 0:
+            normal_z = min1_sign * r6
+            robot_axis = r0 * rdx + r3 * rdy + r6 * rdz
+            size_axis = s0
+        elif min1_axis == 1:
+            normal_z = min1_sign * r7
+            robot_axis = r1 * rdx + r4 * rdy + r7 * rdz
+            size_axis = s1
+        else:
+            normal_z = min1_sign * r8
+            robot_axis = r2 * rdx + r5 * rdy + r8 * rdz
+            size_axis = s2
+        return normal_z > .5 and min1_sign * robot_axis > size_axis
+
+    @staticmethod
     def _box_support_contact(model: Any, data: Any, environment: int,
                              robot: int, point: Any, distance: float) -> bool | None:
         import mujoco
 
         if model.geom_type[environment] != mujoco.mjtGeom.mjGEOM_BOX:
             return None
-        rotation = data.geom_xmat[environment].reshape(3, 3)
-        local = rotation.T @ (point - data.geom_xpos[environment])
-        size = model.geom_size[environment]
-        faces = sorted((abs(float(local[axis]) - sign * float(size[axis])), axis, sign)
-                       for axis in range(3) for sign in (-1, 1))
-        rounding = 8 * math.ulp(max(1.0, *map(abs, local), *size))
-        # Penetrating contact positions lie between surfaces; an edge within
-        # that depth does not identify a unique box face.
-        if faces[1][0] - faces[0][0] <= max(rounding, abs(distance)):
-            return None
-        _, axis, sign = faces[0]
-        if any(abs(local[other]) > size[other] + rounding for other in range(3) if other != axis):
-            return None
-        normal_z = sign * float(rotation[2, axis])
-        robot_local = rotation.T @ (data.geom_xpos[robot] - data.geom_xpos[environment])
-        return normal_z > .5 and sign * float(robot_local[axis]) > float(size[axis])
+        sz = model.geom_size[environment]
+        return _PhysicalMotionEvidence._box_support_from_cached(
+            data.geom_xmat[environment],
+            data.geom_xpos[environment],
+            (float(sz[0]), float(sz[1]), float(sz[2])),
+            data.geom_xpos[robot],
+            point,
+            distance,
+        )
 
     @staticmethod
     def _step_edge_support_contact(
@@ -1076,11 +1139,15 @@ class _PhysicalMotionEvidence:
         """Count non-support contacts and retain geometry/solver disagreements."""
         import mujoco
 
-        if not data.ncon:
+        ncon = int(data.ncon)
+        if not ncon:
             return
         if self._contact_model is not model or self._contact_base_body != base_body:
             base_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, base_body)
             robot_root = int(model.body_rootid[base_id])
+            geom_types = getattr(model, "geom_type", None)
+            geom_sizes = getattr(model, "geom_size", None)
+            box_type = int(mujoco.mjtGeom.mjGEOM_BOX)
             geoms = []
             for geom_id in range(model.ngeom):
                 body_id = int(model.geom_bodyid[geom_id])
@@ -1096,53 +1163,132 @@ class _PhysicalMotionEvidence:
                     or "_ramp_" in name
                     or name in {"road_spine", "road_cross", "fw_r2_ground_floor", "fw_r2_site_ground"}
                 )
+                is_box = geom_types is not None and int(geom_types[geom_id]) == box_type
+                box_size = (
+                    (float(geom_sizes[geom_id][0]), float(geom_sizes[geom_id][1]), float(geom_sizes[geom_id][2]))
+                    if (is_box and geom_sizes is not None)
+                    else None
+                )
                 geoms.append((
                     int(model.body_rootid[body_id]) == robot_root,
-                    name, body_name, support_part, support_surface,
+                    name, body_name, support_part, support_surface, is_box, box_size,
                 ))
             self._contact_model = model
             self._contact_base_body = base_body
             self._contact_base_id = base_id
             self._contact_geoms = geoms
+        contact_geoms = self._contact_geoms
+        contacts = data.contact
+        geom1_arr = getattr(contacts, "geom1", None)
         collision = False
-        for index, contact in enumerate(data.contact[:data.ncon]):
-            a, b = int(contact.geom1), int(contact.geom2)
-            geom_a, geom_b = self._contact_geoms[a], self._contact_geoms[b]
-            if geom_a[0] == geom_b[0]:
-                continue
-            robot_geom = a if geom_a[0] else b
-            _, name, _, _, support_surface = geom_b if geom_a[0] else geom_a
-            _, _, _, support_part, _ = geom_a if geom_a[0] else geom_b
-            # MuJoCo's contact normal points from geom1 to geom2. Orient it toward
-            # the robot so tread support is distinct from striking a stair riser.
-            support_normal_z = float(contact.frame[2]) * (-1 if robot_geom == a else 1)
-            if support_part and support_surface:
-                env_geom = b if robot_geom == a else a
-                normal_support = support_normal_z > 0.5
-                geometric_support = self._box_support_contact(
-                    model, data, env_geom, robot_geom,
-                    contact.pos, float(contact.dist))
-                if geometric_support is not None and geometric_support != normal_support:
-                    self.support_normal_disagreements += 1
-                    if self.first_support_normal_disagreement is None:
-                        self.first_support_normal_disagreement = self._contact_snapshot(model, data, index)
-                if geometric_support is not None:
-                    support = geometric_support
-                elif normal_support:
-                    support = True
-                elif name.startswith("step_"):
-                    support = self._step_edge_support_contact(
-                        model, data, env_geom, robot_geom,
-                        contact.pos, float(contact.dist), support_normal_z)
-                else:
-                    support = False
-                if support:
+        if geom1_arr is not None:
+            geom1_list = geom1_arr[:ncon].tolist()
+            geom2_list = contacts.geom2[:ncon].tolist()
+            dist_list = contacts.dist[:ncon].tolist()
+            frame_z_list = contacts.frame[:ncon, 2].tolist()
+            pos_list: list[list[float]] | None = None
+            geom_xmat = None
+            geom_xpos = None
+            env_box_cache: dict[int, tuple[list[float], list[float], tuple[float, float, float]]] = {}
+            rpos_cache: dict[int, list[float]] = {}
+            for index in range(ncon):
+                a = geom1_list[index]
+                b = geom2_list[index]
+                geom_a = contact_geoms[a]
+                geom_b = contact_geoms[b]
+                if geom_a[0] == geom_b[0]:
                     continue
-            if contact.dist <= 0:
-                collision = True
-                if self.first_contact is None:
-                    self.first_contact_geom = name
-                    self.first_contact = self._contact_snapshot(model, data, index)
+                robot_geom = a if geom_a[0] else b
+                _, name, _, _, support_surface, env_is_box, box_size = geom_b if geom_a[0] else geom_a
+                _, _, _, support_part, _, _, _ = geom_a if geom_a[0] else geom_b
+                dist = dist_list[index]
+                support_normal_z = float(frame_z_list[index]) * (-1 if robot_geom == a else 1)
+                if support_part and support_surface:
+                    env_geom = b if robot_geom == a else a
+                    normal_support = support_normal_z > 0.5
+                    geometric_support = None
+                    if env_is_box and box_size is not None:
+                        if pos_list is None:
+                            pos_list = contacts.pos[:ncon].tolist()
+                            geom_xmat = data.geom_xmat
+                            geom_xpos = data.geom_xpos
+                        env_entry = env_box_cache.get(env_geom)
+                        if env_entry is None:
+                            env_entry = (
+                                geom_xmat[env_geom].tolist(),
+                                geom_xpos[env_geom].tolist(),
+                                box_size,
+                            )
+                            env_box_cache[env_geom] = env_entry
+                        rpos = rpos_cache.get(robot_geom)
+                        if rpos is None:
+                            rpos = geom_xpos[robot_geom].tolist()
+                            rpos_cache[robot_geom] = rpos
+                        geometric_support = self._box_support_from_cached(
+                            env_entry[0], env_entry[1], env_entry[2], rpos, pos_list[index], dist,
+                        )
+                        if geometric_support is not None and geometric_support != normal_support:
+                            self.support_normal_disagreements += 1
+                            if self.first_support_normal_disagreement is None:
+                                self.first_support_normal_disagreement = self._contact_snapshot(model, data, index)
+                    if geometric_support is not None:
+                        support = geometric_support
+                    elif normal_support:
+                        support = True
+                    elif name.startswith("step_"):
+                        if pos_list is None:
+                            pos_list = contacts.pos[:ncon].tolist()
+                        support = self._step_edge_support_contact(
+                            model, data, env_geom, robot_geom,
+                            pos_list[index], dist, support_normal_z)
+                    else:
+                        support = False
+                    if support:
+                        continue
+                if dist <= 0:
+                    collision = True
+                    if self.first_contact is None:
+                        self.first_contact_geom = name
+                        self.first_contact = self._contact_snapshot(model, data, index)
+        else:
+            for index, contact in enumerate(contacts[:ncon]):
+                a, b = int(contact.geom1), int(contact.geom2)
+                geom_a, geom_b = contact_geoms[a], contact_geoms[b]
+                if geom_a[0] == geom_b[0]:
+                    continue
+                robot_geom = a if geom_a[0] else b
+                _, name, _, _, support_surface, _, _ = geom_b if geom_a[0] else geom_a
+                _, _, _, support_part, _, _, _ = geom_a if geom_a[0] else geom_b
+                # MuJoCo's contact normal points from geom1 to geom2. Orient it toward
+                # the robot so tread support is distinct from striking a stair riser.
+                support_normal_z = float(contact.frame[2]) * (-1 if robot_geom == a else 1)
+                if support_part and support_surface:
+                    env_geom = b if robot_geom == a else a
+                    normal_support = support_normal_z > 0.5
+                    geometric_support = self._box_support_contact(
+                        model, data, env_geom, robot_geom,
+                        contact.pos, float(contact.dist))
+                    if geometric_support is not None and geometric_support != normal_support:
+                        self.support_normal_disagreements += 1
+                        if self.first_support_normal_disagreement is None:
+                            self.first_support_normal_disagreement = self._contact_snapshot(model, data, index)
+                    if geometric_support is not None:
+                        support = geometric_support
+                    elif normal_support:
+                        support = True
+                    elif name.startswith("step_"):
+                        support = self._step_edge_support_contact(
+                            model, data, env_geom, robot_geom,
+                            contact.pos, float(contact.dist), support_normal_z)
+                    else:
+                        support = False
+                    if support:
+                        continue
+                if contact.dist <= 0:
+                    collision = True
+                    if self.first_contact is None:
+                        self.first_contact_geom = name
+                        self.first_contact = self._contact_snapshot(model, data, index)
         if collision:
             self.entity_contact_steps += 1
 
