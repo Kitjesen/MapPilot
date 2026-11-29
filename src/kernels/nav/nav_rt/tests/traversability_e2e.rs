@@ -3,7 +3,6 @@
 //! (ground plane + obstacle wall), then verifies receipt of:
 //! - `/nav/traversability` (`map` frame)
 //! - `/nav/local_traversability` (`odom` frame)
-//! - `/nav/terrain_map` (PointCloud2 XYZI via SHM)
 //! - `/nav/exploration_snapshot` (validated through `lingtu_nav_rt::explore::parse_exploration_snapshot`!)
 //! - `/nav/exploration_execution_snapshot`
 //! - Atomic `--status-file` JSON (`runtime == "rust"`).
@@ -111,7 +110,6 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
 
     let trav_sub = sess.declare_typed_subscriber::<msg::OccupancyGrid>(topics::TRAVERSABILITY.wire_key, topics::TRAVERSABILITY.qos).unwrap();
     let local_sub = sess.declare_typed_subscriber::<msg::OccupancyGrid>(topics::LOCAL_TRAVERSABILITY.wire_key, topics::LOCAL_TRAVERSABILITY.qos).unwrap();
-    let terrain_sub = sess.declare_typed_subscriber::<msg::PointCloud2>(topics::TERRAIN_MAP.wire_key, topics::TERRAIN_MAP.qos).unwrap();
     let exp_sub = sess.declare_typed_subscriber::<msg::ExplorationGrid>(topics::EXPLORATION_SNAPSHOT.wire_key, topics::EXPLORATION_SNAPSHOT.qos).unwrap();
     let exec_sub = sess.declare_typed_subscriber::<msg::ExplorationExecutionGrid>(topics::EXPLORATION_EXECUTION_SNAPSHOT.wire_key, topics::EXPLORATION_EXECUTION_SNAPSHOT.qos).unwrap();
 
@@ -129,12 +127,11 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
 
     let mut got_trav = false;
     let mut got_local = false;
-    let mut got_terrain = false;
     let mut got_exp = false;
     let mut got_exec = false;
 
     let dl = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < dl && !(got_trav && got_local && got_terrain && got_exp && got_exec) {
+    while Instant::now() < dl && !(got_trav && got_local && got_exp && got_exec) {
         let h_map = now_header("map");
         let h_odom = msg::Header { stamp: h_map.stamp.clone(), frame_id: "odom".into() };
         let _ = tf_pub.publish(&msg::TFMessage {
@@ -175,13 +172,6 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
                 got_local = true;
             }
         }
-        if !got_terrain {
-            if let Ok(Some((c, _))) = terrain_sub.take() {
-                assert_eq!(c.header.frame_id, "map");
-                assert!(c.width > 0 && c.point_step == 16);
-                got_terrain = true;
-            }
-        }
         if !got_exp {
             if let Ok(Some((snap, _))) = exp_sub.take() {
                 // Verify emitted snapshot satisfies lingtu_explore_dds strict InputGate contract!
@@ -197,7 +187,9 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
                 assert_eq!(exec.session_id, "sess-trav");
                 assert_eq!(exec.occupancy.len(), exec.terrain_cost.len());
                 assert!(!exec.occupancy.is_empty());
-                got_exec = true;
+                if exec.terrain_risk_ready {
+                    got_exec = true;
+                }
             }
         }
         if got_trav {
@@ -206,8 +198,8 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
     }
 
     assert!(
-        got_trav && got_local && got_terrain && got_exp && got_exec,
-        "missing topics: trav={got_trav} local={got_local} terrain={got_terrain} exp={got_exp} exec={got_exec}"
+        got_trav && got_local && got_exp && got_exec,
+        "missing topics: trav={got_trav} local={got_local} exp={got_exp} exec={got_exec}"
     );
 
     fs::write(&stop_file, b"stop\n").unwrap();
@@ -216,5 +208,6 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
     let st: Value = serde_json::from_str(&fs::read_to_string(&status_file).unwrap()).unwrap();
     assert_eq!(st["runtime"], "rust");
     assert!(st["counters"]["published"].as_u64().unwrap() > 0);
+    assert!(st["counters"]["slow_published"].as_u64().unwrap() > 0);
     let _ = fs::remove_dir_all(&tmp);
 }

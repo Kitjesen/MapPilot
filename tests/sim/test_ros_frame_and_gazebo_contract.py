@@ -411,8 +411,6 @@ def test_gazebo_bridge_config_exposes_lingtu_runtime_topics():
         "gazebo_cmd_vel_ros_input": "/lingtu/gazebo/cmd_vel",
         "odometry": "/slam/odometry",
         "map_cloud": "/slam/map_cloud",
-        "terrain_map": "/nav/terrain_map",
-        "terrain_map_ext": "/nav/terrain_map_ext",
         "cumulative_map_cloud": "/slam/cumulative_map_cloud",
         "registered_cloud": "/slam/registered_cloud",
         "color_image": "/camera/color/image_raw",
@@ -576,8 +574,6 @@ def test_gazebo_runtime_adapter_normalizes_frames_and_avoids_control_publication
     assert '"/nav/odometry"' not in adapter
     assert "lingtu_odometry" in adapter
     assert "lingtu_map_cloud" in adapter
-    assert "lingtu_terrain_map" in adapter
-    assert "lingtu_terrain_map_ext" in adapter
     assert "lingtu_cumulative_map_cloud" in adapter
     assert "lingtu_registered_cloud" in adapter
     assert "out.header.frame_id = FRAMES.odom" in adapter
@@ -608,19 +604,9 @@ def test_gazebo_runtime_adapter_normalizes_frames_and_avoids_control_publication
     assert "cloud_max_body_z" in adapter
     assert "cloud_self_filter_forward" in adapter
     assert "cloud_self_filter_lateral" in adapter
-    assert "terrain_height_reference_z" in adapter
-    assert "terrain_min_height" in adapter
-    assert "terrain_max_height" in adapter
-    assert "terrain_max_body_range" in adapter
-    assert "terrain_map_ext_max_body_range" in adapter
-    assert "terrain_self_filter_forward" in adapter
     assert "_odom_xyz_to_body" in adapter
-    assert "_is_self_filter_point" in adapter
     assert "_is_body_self_filter_point" in adapter
     assert "_body_cloud_point_allowed" in adapter
-    assert "_terrain_cloud_from_xyz" in adapter
-    assert "_create_xyzi_cloud" in adapter
-    assert 'PointField(name="intensity"' in adapter
     assert "_matched_stamp_msg" in adapter
     assert "_last_point_cloud_wall_time" in adapter
     assert "_pose_for_stamp(_stamp_sec(msg.header.stamp))" in adapter
@@ -633,10 +619,6 @@ def test_gazebo_runtime_adapter_normalizes_frames_and_avoids_control_publication
     assert 'declare_parameter("cumulative_max_range", 6.0)' in adapter
     assert "px - pose.x" in adapter
     assert "_publish_cumulative_map(map_cloud)" in adapter
-    assert "max_body_range=self._terrain_max_body_range" in adapter
-    assert "max_body_range=self._terrain_map_ext_max_body_range" in adapter
-    assert "height = max(0.0, pz - self._terrain_height_reference_z)" in adapter
-    assert "points.append((px, py, pz, height))" in adapter
     assert "_point_count(registered_cloud) <= 0" in adapter
     assert "_point_count(map_cloud) <= 0" in adapter
     assert "does not do geometric point transforms" not in adapter

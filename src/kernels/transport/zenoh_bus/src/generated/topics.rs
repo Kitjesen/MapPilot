@@ -599,18 +599,6 @@ pub const STATE_ESTIMATION_AT_SCAN: TopicContract = TopicContract {
     idl_type: "lingtu.dds.Odometry",
     qos: QosProfile::HighFreqState,
 };
-pub const TERRAIN_MAP: TopicContract = TopicContract {
-    topic: "/nav/terrain_map",
-    wire_key: "rt/nav/terrain_map",
-    idl_type: "lingtu.dds.PointCloud2",
-    qos: QosProfile::LidarPointcloud,
-};
-pub const TERRAIN_MAP_EXT: TopicContract = TopicContract {
-    topic: "/nav/terrain_map_ext",
-    wire_key: "rt/nav/terrain_map_ext",
-    idl_type: "lingtu.dds.PointCloud2",
-    qos: QosProfile::LidarPointcloud,
-};
 pub const TF: TopicContract = TopicContract {
     topic: "/tf",
     wire_key: "rt/tf",
@@ -729,8 +717,6 @@ pub const ALL_TOPICS: &[TopicContract] = &[
     SLAM_RELOCALIZATION_REQUEST,
     SLAM_RELOCALIZATION_RESPONSE,
     STATE_ESTIMATION_AT_SCAN,
-    TERRAIN_MAP,
-    TERRAIN_MAP_EXT,
     TF,
     TF_STATIC,
     TRAVERSABILITY,

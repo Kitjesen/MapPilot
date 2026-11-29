@@ -31,8 +31,6 @@ class GazeboBridgeConfig:
     lingtu_cmd_vel: str = TOPICS.cmd_vel
     lingtu_odometry: str = TOPICS.odometry
     lingtu_map_cloud: str = TOPICS.map_cloud
-    lingtu_terrain_map: str = TOPICS.terrain_map
-    lingtu_terrain_map_ext: str = TOPICS.terrain_map_ext
     lingtu_cumulative_map_cloud: str = TOPICS.cumulative_map_cloud
     lingtu_registered_cloud: str = TOPICS.registered_cloud
     lingtu_color_image: str = TOPICS.camera_color
@@ -138,8 +136,6 @@ class GazeboBridgeConfig:
             "gazebo_cmd_vel_ros_input": self.gazebo_cmd_vel_ros_input,
             "odometry": self.lingtu_odometry,
             "map_cloud": self.lingtu_map_cloud,
-            "terrain_map": self.lingtu_terrain_map,
-            "terrain_map_ext": self.lingtu_terrain_map_ext,
             "cumulative_map_cloud": self.lingtu_cumulative_map_cloud,
             "registered_cloud": self.lingtu_registered_cloud,
             "color_image": self.lingtu_color_image,

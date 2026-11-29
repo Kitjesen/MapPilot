@@ -71,16 +71,6 @@ ADAPTER_TOPIC_ALIASES = {
             note="TARE/CMU registered scan is a world/map cloud, not body scan.",
         ),
         AdapterTopicAlias(
-            source="/terrain_map",
-            target=TOPICS.terrain_map,
-            msg_format="map_cloud",
-        ),
-        AdapterTopicAlias(
-            source="/terrain_map_ext",
-            target=TOPICS.terrain_map_ext,
-            msg_format="map_cloud",
-        ),
-        AdapterTopicAlias(
             source="/state_estimation",
             target=TOPICS.odometry,
             msg_format="odometry",
@@ -100,20 +90,15 @@ ADAPTER_TOPIC_ALIASES = {
         AdapterTopicAlias(source="/Odometry", target=TOPICS.odometry, msg_format="odometry"),
         AdapterTopicAlias(source="/cloud_map", target=TOPICS.map_cloud, msg_format="map_cloud"),
         AdapterTopicAlias(source="/map_clearing", target=TOPICS.map_clearing, msg_format="std_msgs/msg/Bool"),
-        AdapterTopicAlias(source="/terrain_map", target=TOPICS.terrain_map, msg_format="map_cloud"),
     ),
     "terrain_analysis_ext": (
         AdapterTopicAlias(source="/Odometry", target=TOPICS.odometry, msg_format="odometry"),
         AdapterTopicAlias(source="/cloud_map", target=TOPICS.map_cloud, msg_format="map_cloud"),
         AdapterTopicAlias(source="/cloud_clearing", target=TOPICS.cloud_clearing, msg_format="std_msgs/msg/Bool"),
-        AdapterTopicAlias(source="/terrain_map", target=TOPICS.terrain_map, msg_format="map_cloud"),
-        AdapterTopicAlias(source="/terrain_map_ext", target=TOPICS.terrain_map_ext, msg_format="map_cloud"),
     ),
     "local_planner": (
         AdapterTopicAlias(source="/Odometry", target=TOPICS.odometry, msg_format="odometry"),
         AdapterTopicAlias(source="/cloud_map", target=TOPICS.map_cloud, msg_format="map_cloud"),
-        AdapterTopicAlias(source="/terrain_map", target=TOPICS.terrain_map, msg_format="map_cloud"),
-        AdapterTopicAlias(source="/terrain_map_ext", target=TOPICS.terrain_map_ext, msg_format="map_cloud"),
         AdapterTopicAlias(
             source="/way_point",
             target=TOPICS.nav_way_point,

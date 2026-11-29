@@ -3,7 +3,7 @@
 //!
 //! Directly runs `lingtu_nav_core::{TerrainAnalysisCore, DynamicClearCore}` and
 //! `lingtu_map_core_rs::{RollingOccupancyGrid, project_exploration_grid_into}`
-//! over `lingtu_zenoh_bus` with explicit SHM zero-copy publishing on heavy clouds.
+//! over `lingtu_zenoh_bus`.
 
 use std::env;
 use std::fs;
@@ -19,11 +19,11 @@ use lingtu_nav_core::terrain::{TerrainAnalysisCore, TerrainParams};
 use lingtu_nav_rt::traversability::{
     build_fast_occupancy_grid, build_height_risk_grid, build_surface_risk_grid, cloud_to_map_xyz,
     encode_trinary_exploration, make_header, project_risk_to_odom, to_occupancy_msg,
-    to_terrain_cloud_msg, ObservedFreeCache, Pose6D, RigidTransform, RollingExplorationMap,
-    SafetyGrid2D, TransformBuffer,
+    ObservedFreeCache, Pose6D, RigidTransform, RollingExplorationMap, SafetyGrid2D,
+    TransformBuffer,
 };
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
-use lingtu_zenoh_bus::{BusPublisher, BusSession, CdrEncode};
+use lingtu_zenoh_bus::BusSession;
 use serde_json::json;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -299,8 +299,7 @@ struct SlowInput {
 struct SlowOutput {
     generation: u64,
     stamp_s: f64,
-    terrain_xyzi: Vec<f32>,
-    terrain_ext_xyzi: Vec<f32>,
+    terrain_points: usize,
     terrain_risk_grid: SafetyGrid2D,
     connected_cells: usize,
     ceiling_cells: usize,
@@ -402,8 +401,6 @@ fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thre
             let tres = terrain.process(&xyzi, inp.stamp_s);
             let cres = dyn_clear.filter(&tres.terrain_points, &inp.xyz, Some(inp.sensor_origin), inp.stamp_s);
 
-            let mut terrain_ext = cres.kept_xyzi.clone();
-            terrain_ext.extend_from_slice(&cres.dynamic_xyzi);
             let mut risk = build_height_risk_grid(
                 &cres.kept_xyzi,
                 inp.pose,
@@ -429,8 +426,7 @@ fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thre
             let out = SlowOutput {
                 generation: inp.generation,
                 stamp_s: inp.stamp_s,
-                terrain_xyzi: cres.kept_xyzi,
-                terrain_ext_xyzi: terrain_ext,
+                terrain_points: cres.kept_xyzi.len() / 4,
                 terrain_risk_grid: risk,
                 connected_cells: tres.connected_cells,
                 ceiling_cells: tres.ceiling_cells,
@@ -444,13 +440,6 @@ fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thre
         }
     });
     (slot, handle)
-}
-
-fn publish_cdr_shm<T: CdrEncode>(pub_: &BusPublisher, value: &T) {
-    let encoded = value.encode_cdr();
-    let _ = pub_.publish_in_place(encoded.len(), 0, |buf: &mut [u8]| {
-        buf.copy_from_slice(&encoded);
-    });
 }
 
 fn write_status_atomic(path: &Path, body: &serde_json::Value) {
@@ -478,8 +467,6 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     let exp_grid_pub = session.declare_typed_publisher::<msg::OccupancyGrid>(topics::EXPLORATION_GRID.wire_key, topics::EXPLORATION_GRID.qos)?;
     let exp_snap_pub = session.declare_typed_publisher::<msg::ExplorationGrid>(topics::EXPLORATION_SNAPSHOT.wire_key, topics::EXPLORATION_SNAPSHOT.qos)?;
     let exp_exec_pub = session.declare_typed_publisher::<msg::ExplorationExecutionGrid>(topics::EXPLORATION_EXECUTION_SNAPSHOT.wire_key, topics::EXPLORATION_EXECUTION_SNAPSHOT.qos)?;
-    let terrain_pub = session.declare_publisher(topics::TERRAIN_MAP.wire_key, topics::TERRAIN_MAP.qos)?;
-    let terrain_ext_pub = session.declare_publisher(topics::TERRAIN_MAP_EXT.wire_key, topics::TERRAIN_MAP_EXT.qos)?;
 
     let (worker_slot, worker_handle) = spawn_slow_worker(cfg.clone());
     let mut observed_free = ObservedFreeCache::new(cfg.resolution);
@@ -657,19 +644,13 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             if out.generation > last_slow_applied.max(slow_reset_gen) {
                 last_slow_applied = out.generation;
                 last_terrain_stamp_s = out.stamp_s;
-                last_terrain_points = out.terrain_xyzi.len() / 4;
+                last_terrain_points = out.terrain_points;
                 last_dynamic_points = out.dynamic_points;
                 last_ray_cleared = out.ray_cleared_points;
                 last_connected = out.connected_cells;
                 last_ceiling = out.ceiling_cells;
                 last_cache_points = out.cache_points;
                 terrain_risk = Some(out.terrain_risk_grid);
-                if !out.terrain_xyzi.is_empty() {
-                    publish_cdr_shm(&terrain_pub, &to_terrain_cloud_msg(&out.terrain_xyzi, out.stamp_s));
-                }
-                if !out.terrain_ext_xyzi.is_empty() {
-                    publish_cdr_shm(&terrain_ext_pub, &to_terrain_cloud_msg(&out.terrain_ext_xyzi, out.stamp_s));
-                }
                 slow_publish_count += 1;
             }
         }

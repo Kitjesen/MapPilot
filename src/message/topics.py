@@ -117,8 +117,6 @@ class RuntimeTopics:
     slam_relocalization_request: str = "/slam/relocalization/request"
     slam_relocalization_response: str = "/slam/relocalization/response"
     state_estimation_at_scan: str = "/slam/state_at_scan"
-    terrain_map: str = "/nav/terrain_map"
-    terrain_map_ext: str = "/nav/terrain_map_ext"
     tf: str = "/tf"
     tf_static: str = "/tf_static"
     traversability: str = "/nav/traversability"
@@ -732,18 +730,6 @@ TOPIC_SPECS = {
         "rt/slam/state_at_scan",
         "lingtu.dds.Odometry",
         "HighFreqState",
-    ),
-    "/nav/terrain_map": TopicSpec(
-        "/nav/terrain_map",
-        "rt/nav/terrain_map",
-        "lingtu.dds.PointCloud2",
-        "LidarPointcloud",
-    ),
-    "/nav/terrain_map_ext": TopicSpec(
-        "/nav/terrain_map_ext",
-        "rt/nav/terrain_map_ext",
-        "lingtu.dds.PointCloud2",
-        "LidarPointcloud",
     ),
     "/tf": TopicSpec(
         "/tf",

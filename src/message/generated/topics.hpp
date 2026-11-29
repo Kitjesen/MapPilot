@@ -308,12 +308,6 @@ inline constexpr TopicContract kSlamRelocalizationResponse{
 inline constexpr TopicContract kSlamStateAtScan{
     "/slam/state_at_scan", "rt/slam/state_at_scan", "lingtu.dds.Odometry",
     dds::QosProfile::HighFreqState};
-inline constexpr TopicContract kNavTerrainMap{
-    "/nav/terrain_map", "rt/nav/terrain_map", "lingtu.dds.PointCloud2",
-    dds::QosProfile::LidarPointcloud};
-inline constexpr TopicContract kNavTerrainMapExt{
-    "/nav/terrain_map_ext", "rt/nav/terrain_map_ext", "lingtu.dds.PointCloud2",
-    dds::QosProfile::LidarPointcloud};
 inline constexpr TopicContract kTf{
     "/tf", "rt/tf", "lingtu.dds.TFMessage",
     dds::QosProfile::TfDynamic};
@@ -423,8 +417,6 @@ inline constexpr TopicContract kTopicContracts[] = {
     kSlamRelocalizationRequest,
     kSlamRelocalizationResponse,
     kSlamStateAtScan,
-    kNavTerrainMap,
-    kNavTerrainMapExt,
     kTf,
     kTfStatic,
     kNavTraversability,
