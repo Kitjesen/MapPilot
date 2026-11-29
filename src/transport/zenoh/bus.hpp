@@ -94,6 +94,67 @@ class Session {
   LtZbusSession* raw_{nullptr};
 };
 
+struct PubStats {
+  std::uint64_t published{0U};
+  std::uint64_t shm_published{0U};
+  std::uint64_t heap_fallback{0U};
+  std::uint64_t shm_alloc_failed{0U};
+};
+
+struct SubStats {
+  std::uint64_t received{0U};
+  std::uint64_t dropped{0U};
+  std::uint64_t shm_received{0U};
+  std::uint64_t net_received{0U};
+  std::uint64_t last_latency_ns{0U};
+};
+
+/// Zero-copy RAII view pinning a received Zenoh SHM / ZBytes sample until destruction.
+class SampleView {
+ public:
+  SampleView() = default;
+  explicit SampleView(LtZbusSample* raw) noexcept : raw_(raw) {}
+  ~SampleView() { reset(); }
+
+  SampleView(const SampleView&) = delete;
+  SampleView& operator=(const SampleView&) = delete;
+  SampleView(SampleView&& other) noexcept : raw_(std::exchange(other.raw_, nullptr)) {}
+  SampleView& operator=(SampleView&& other) noexcept {
+    if (this != &other) {
+      reset();
+      raw_ = std::exchange(other.raw_, nullptr);
+    }
+    return *this;
+  }
+
+  void reset() noexcept {
+    if (raw_ != nullptr) {
+      lt_zbus_sample_free(raw_);
+      raw_ = nullptr;
+    }
+  }
+
+  const std::uint8_t* data() const noexcept {
+    return raw_ ? lt_zbus_sample_data(raw_) : nullptr;
+  }
+  std::size_t size() const noexcept {
+    return raw_ ? lt_zbus_sample_len(raw_) : 0U;
+  }
+  std::uint64_t recv_ns() const noexcept {
+    return raw_ ? lt_zbus_sample_recv_ns(raw_) : 0U;
+  }
+  std::uint64_t source_ns() const noexcept {
+    return raw_ ? lt_zbus_sample_source_ns(raw_) : 0U;
+  }
+  bool is_shm() const noexcept {
+    return raw_ && lt_zbus_sample_is_shm(raw_) != 0U;
+  }
+  explicit operator bool() const noexcept { return raw_ != nullptr; }
+
+ private:
+  LtZbusSample* raw_{nullptr};
+};
+
 template <typename Msg>
 class Publisher {
  public:
@@ -133,12 +194,19 @@ class Publisher {
     }
   }
 
-  bool publish(const Msg& msg) const {
-    const auto bytes = msg.encode_cdr();
-    return lt_zbus_publisher_publish(raw_, bytes.data(), bytes.size()) == LT_ZBUS_OK;
-  }
+  bool publish(const Msg& msg) const { return publish_ts(msg, 0U); }
 
   bool publish_ts(const Msg& msg, std::uint64_t source_ts_ns) const {
+    const std::size_t size = msg.cdr_encoded_size();
+    if (LtZbusShmBuf* shm = lt_zbus_publisher_alloc_shm(raw_, size)) {
+      try {
+        msg.encode_cdr_to(lt_zbus_shm_buf_data(shm), size);
+      } catch (...) {
+        lt_zbus_shm_buf_free(shm);
+        throw;
+      }
+      return lt_zbus_publisher_publish_shm(raw_, shm, source_ts_ns) == LT_ZBUS_OK;
+    }
     const auto bytes = msg.encode_cdr();
     return lt_zbus_publisher_publish_ts(raw_, bytes.data(), bytes.size(), source_ts_ns) ==
            LT_ZBUS_OK;
@@ -153,8 +221,43 @@ class Publisher {
     return lt_zbus_publisher_publish_ts(raw_, data, size, source_ts_ns) == LT_ZBUS_OK;
   }
 
+  template <typename Fn>
+  bool publish_in_place(std::size_t size, std::uint64_t source_ts_ns, Fn&& writer) const {
+    if (LtZbusShmBuf* shm = lt_zbus_publisher_alloc_shm(raw_, size)) {
+      try {
+        writer(lt_zbus_shm_buf_data(shm), size);
+      } catch (...) {
+        lt_zbus_shm_buf_free(shm);
+        throw;
+      }
+      return lt_zbus_publisher_publish_shm(raw_, shm, source_ts_ns) == LT_ZBUS_OK;
+    }
+    std::vector<std::uint8_t> heap(size);
+    writer(heap.data(), size);
+    return lt_zbus_publisher_publish_ts(raw_, heap.data(), heap.size(), source_ts_ns) ==
+           LT_ZBUS_OK;
+  }
+
+  bool has_matching_subscribers() const noexcept {
+    return matched_subscribers() > 0U;
+  }
+
   std::uint32_t matched_subscribers() const noexcept {
     return raw_ ? lt_zbus_publisher_matched_subscribers(raw_) : 0U;
+  }
+
+  PubStats stats() const noexcept {
+    PubStats out{};
+    if (raw_ != nullptr) {
+      LtZbusPubStats raw_stats{};
+      if (lt_zbus_publisher_stats(raw_, &raw_stats) == LT_ZBUS_OK) {
+        out.published = raw_stats.published;
+        out.shm_published = raw_stats.shm_published;
+        out.heap_fallback = raw_stats.heap_fallback;
+        out.shm_alloc_failed = raw_stats.shm_alloc_failed;
+      }
+    }
+    return out;
   }
 
   LtZbusPublisher* raw() const noexcept { return raw_; }
@@ -212,40 +315,24 @@ class Subscriber {
   }
 
   std::optional<Received<Msg>> take() const {
-    LtZbusOwnedBytes buf{};
-    std::uint64_t recv_ns = 0U;
-    std::uint64_t source_ns = 0U;
-    const std::int32_t rc = lt_zbus_subscriber_take_meta(raw_, &buf, &recv_ns, &source_ns);
-    if (rc != LT_ZBUS_OK) {
+    LtZbusSample* sample = nullptr;
+    if (lt_zbus_subscriber_take_sample(raw_, &sample) != LT_ZBUS_OK || sample == nullptr) {
       return std::nullopt;
     }
-    try {
-      Msg msg = Msg::decode_cdr(buf.data, buf.len);
-      lt_zbus_bytes_free(buf);
-      return Received<Msg>{std::move(msg), recv_ns, source_ns};
-    } catch (...) {
-      lt_zbus_bytes_free(buf);
-      throw;
-    }
+    SampleView view(sample);
+    Msg msg = Msg::decode_cdr(view.data(), view.size());
+    return Received<Msg>{std::move(msg), view.recv_ns(), view.source_ns()};
   }
 
   std::optional<Received<Msg>> wait_take(std::uint64_t timeout_ms) const {
-    LtZbusOwnedBytes buf{};
-    std::uint64_t recv_ns = 0U;
-    std::uint64_t source_ns = 0U;
-    const std::int32_t rc =
-        lt_zbus_subscriber_wait_take_meta(raw_, timeout_ms, &buf, &recv_ns, &source_ns);
-    if (rc != LT_ZBUS_OK) {
+    LtZbusSample* sample = nullptr;
+    if (lt_zbus_subscriber_wait_take_sample(raw_, timeout_ms, &sample) != LT_ZBUS_OK ||
+        sample == nullptr) {
       return std::nullopt;
     }
-    try {
-      Msg msg = Msg::decode_cdr(buf.data, buf.len);
-      lt_zbus_bytes_free(buf);
-      return Received<Msg>{std::move(msg), recv_ns, source_ns};
-    } catch (...) {
-      lt_zbus_bytes_free(buf);
-      throw;
-    }
+    SampleView view(sample);
+    Msg msg = Msg::decode_cdr(view.data(), view.size());
+    return Received<Msg>{std::move(msg), view.recv_ns(), view.source_ns()};
   }
 
   std::vector<Received<Msg>> take_all(std::size_t max_count = 0U) const {
@@ -264,6 +351,21 @@ class Subscriber {
 
   std::uint32_t matched_publishers() const noexcept {
     return raw_ ? lt_zbus_subscriber_matched_publishers(raw_) : 0U;
+  }
+
+  SubStats stats() const noexcept {
+    SubStats out{};
+    if (raw_ != nullptr) {
+      LtZbusSubStats raw_stats{};
+      if (lt_zbus_subscriber_stats(raw_, &raw_stats) == LT_ZBUS_OK) {
+        out.received = raw_stats.received;
+        out.dropped = raw_stats.dropped;
+        out.shm_received = raw_stats.shm_received;
+        out.net_received = raw_stats.net_received;
+        out.last_latency_ns = raw_stats.last_latency_ns;
+      }
+    }
+    return out;
   }
 
   LtZbusSubscriber* raw() const noexcept { return raw_; }
@@ -322,8 +424,42 @@ class RawPublisher {
                raw_, reinterpret_cast<const std::uint8_t*>(data), size, source_ts_ns) == LT_ZBUS_OK;
   }
 
+  template <typename Fn>
+  bool publish_in_place(std::size_t size, std::uint64_t source_ts_ns, Fn&& writer) const {
+    if (LtZbusShmBuf* shm = lt_zbus_publisher_alloc_shm(raw_, size)) {
+      try {
+        writer(lt_zbus_shm_buf_data(shm), size);
+      } catch (...) {
+        lt_zbus_shm_buf_free(shm);
+        throw;
+      }
+      return lt_zbus_publisher_publish_shm(raw_, shm, source_ts_ns) == LT_ZBUS_OK;
+    }
+    std::vector<std::uint8_t> heap(size);
+    writer(heap.data(), size);
+    return lt_zbus_publisher_publish_ts(raw_, heap.data(), heap.size(), source_ts_ns) == LT_ZBUS_OK;
+  }
+
+  bool has_matching_subscribers() const noexcept {
+    return matched_subscribers() > 0U;
+  }
+
   std::uint32_t matched_subscribers() const noexcept {
     return raw_ ? lt_zbus_publisher_matched_subscribers(raw_) : 0U;
+  }
+
+  PubStats stats() const noexcept {
+    PubStats out{};
+    if (raw_ != nullptr) {
+      LtZbusPubStats raw_stats{};
+      if (lt_zbus_publisher_stats(raw_, &raw_stats) == LT_ZBUS_OK) {
+        out.published = raw_stats.published;
+        out.shm_published = raw_stats.shm_published;
+        out.heap_fallback = raw_stats.heap_fallback;
+        out.shm_alloc_failed = raw_stats.shm_alloc_failed;
+      }
+    }
+    return out;
   }
 
   LtZbusPublisher* raw() const noexcept { return raw_; }
@@ -390,12 +526,44 @@ class RawSubscriber {
     return out;
   }
 
+  std::optional<SampleView> take_view() const {
+    LtZbusSample* sample = nullptr;
+    if (lt_zbus_subscriber_take_sample(raw_, &sample) != LT_ZBUS_OK || sample == nullptr) {
+      return std::nullopt;
+    }
+    return SampleView(sample);
+  }
+
+  std::optional<SampleView> wait_take_view(std::uint64_t timeout_ms) const {
+    LtZbusSample* sample = nullptr;
+    if (lt_zbus_subscriber_wait_take_sample(raw_, timeout_ms, &sample) != LT_ZBUS_OK ||
+        sample == nullptr) {
+      return std::nullopt;
+    }
+    return SampleView(sample);
+  }
+
   std::size_t pending() const noexcept {
     return raw_ ? lt_zbus_subscriber_pending(raw_) : 0U;
   }
 
   std::uint32_t matched_publishers() const noexcept {
     return raw_ ? lt_zbus_subscriber_matched_publishers(raw_) : 0U;
+  }
+
+  SubStats stats() const noexcept {
+    SubStats out{};
+    if (raw_ != nullptr) {
+      LtZbusSubStats raw_stats{};
+      if (lt_zbus_subscriber_stats(raw_, &raw_stats) == LT_ZBUS_OK) {
+        out.received = raw_stats.received;
+        out.dropped = raw_stats.dropped;
+        out.shm_received = raw_stats.shm_received;
+        out.net_received = raw_stats.net_received;
+        out.last_latency_ns = raw_stats.last_latency_ns;
+      }
+    }
+    return out;
   }
 
   LtZbusSubscriber* raw() const noexcept { return raw_; }
@@ -450,6 +618,73 @@ class Queryable {
 
   std::unique_ptr<Handler> handler_;
   LtZbusQueryable* raw_{nullptr};
+};
+
+class Querier {
+ public:
+  Querier() = default;
+
+  Querier(const Session& session, std::string_view key_expr, std::uint64_t timeout_ms = 5000U)
+      : key_(key_expr),
+        raw_(lt_zbus_querier_create(session.raw(), key_.c_str(), timeout_ms)) {
+    if (raw_ == nullptr) {
+      throw std::runtime_error("zenoh querier(" + key_ + ") failed: " + last_error());
+    }
+  }
+
+  ~Querier() { reset(); }
+
+  Querier(const Querier&) = delete;
+  Querier& operator=(const Querier&) = delete;
+  Querier(Querier&& other) noexcept
+      : key_(std::move(other.key_)), raw_(std::exchange(other.raw_, nullptr)) {}
+  Querier& operator=(Querier&& other) noexcept {
+    if (this != &other) {
+      reset();
+      key_ = std::move(other.key_);
+      raw_ = std::exchange(other.raw_, nullptr);
+    }
+    return *this;
+  }
+
+  void reset() noexcept {
+    if (raw_ != nullptr) {
+      lt_zbus_querier_destroy(raw_);
+      raw_ = nullptr;
+    }
+  }
+
+  bool has_matching_queryables() const noexcept {
+    return raw_ != nullptr && lt_zbus_querier_matching(raw_) != 0U;
+  }
+
+  std::optional<std::vector<std::uint8_t>> get_bytes(
+      const std::uint8_t* payload, std::size_t payload_len) const {
+    if (raw_ == nullptr) {
+      throw std::runtime_error("zenoh querier(" + key_ + ") is closed");
+    }
+    LtZbusOwnedBytes reply{};
+    const std::int32_t rc = lt_zbus_querier_get(raw_, payload, payload_len, &reply);
+    if (rc == LT_ZBUS_ERR_TIMEOUT || rc == LT_ZBUS_ERR_NO_DATA) {
+      return std::nullopt;
+    }
+    if (rc != LT_ZBUS_OK) {
+      throw std::runtime_error("zenoh querier(" + key_ + ") failed: " + last_error());
+    }
+    std::vector<std::uint8_t> out;
+    if (reply.data != nullptr && reply.len > 0U) {
+      out.assign(reply.data, reply.data + reply.len);
+    }
+    lt_zbus_bytes_free(reply);
+    return out;
+  }
+
+  LtZbusQuerier* raw() const noexcept { return raw_; }
+  explicit operator bool() const noexcept { return raw_ != nullptr; }
+
+ private:
+  std::string key_;
+  LtZbusQuerier* raw_{nullptr};
 };
 
 }  // namespace lingtu::zenoh_bus

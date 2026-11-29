@@ -163,7 +163,25 @@ struct ActiveGoal {
     spline_dirty: bool,
     from_inspection: bool,
     reference_path: Vec<[f64; 3]>,
+    reference_path_flat: Vec<f64>,
     cancel_flag: Arc<AtomicBool>,
+}
+
+fn flatten_path_xyz(pts: &[[f64; 3]]) -> Vec<f64> {
+    let mut flat = Vec::with_capacity(pts.len() * 3);
+    for p in pts {
+        flat.push(p[0]);
+        flat.push(p[1]);
+        flat.push(p[2]);
+    }
+    flat
+}
+
+impl ActiveGoal {
+    fn set_reference_path(&mut self, pts: Vec<[f64; 3]>) {
+        self.reference_path_flat = flatten_path_xyz(&pts);
+        self.reference_path = pts;
+    }
 }
 
 struct ActiveSegment {
@@ -732,7 +750,7 @@ impl NavdRuntime {
             if let Some(pts) = replanned {
                 let _ = local_path_pub.publish(&build_path_msg(&pts, &self.map_frame));
                 if let Some(g) = self.active_goal.as_mut() {
-                    g.reference_path = pts.clone();
+                    g.set_reference_path(pts.clone());
                     g.spline_dirty = true;
                 }
                 self.tracker.set_path_with_yaw(
@@ -940,6 +958,7 @@ impl NavdRuntime {
                 spline_dirty: true,
                 from_inspection,
                 reference_path: Vec::new(),
+                reference_path_flat: Vec::new(),
                 cancel_flag,
             };
             if keep_running {
@@ -1027,6 +1046,7 @@ impl NavdRuntime {
                 replan_in_flight: false,
                 spline_dirty: true,
                 from_inspection,
+                reference_path_flat: flatten_path_xyz(&waypoints),
                 reference_path: waypoints,
                 cancel_flag,
             };
@@ -1684,7 +1704,7 @@ impl NavdRuntime {
                                 );
                                 pending.planning = false;
                                 pending.spline_dirty = true;
-                                pending.reference_path = pts;
+                                pending.set_reference_path(pts);
                                 let fsm_goal = self.fsm_goal_for(&pending);
                                 let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
                                 self.active_goal = Some(pending);
@@ -1772,7 +1792,7 @@ impl NavdRuntime {
                                     }
                                     pts.push(append_pt);
                                 }
-                                g.reference_path = pts.clone();
+                                g.set_reference_path(pts.clone());
                                 (
                                     g.acceptance_radius_m,
                                     g.goal_yaw,
@@ -2676,20 +2696,18 @@ impl NavdRuntime {
                 if blocked_linear && !self.cfg.scan_local_enabled {
                     let _ = self.try_local_3d_detour(pos, yaw, mono_s, local_path_pub);
                 }
-                let ref_flat = self
+                let fallback_flat;
+                let ref_flat: &[f64] = match self
                     .active_goal
                     .as_ref()
-                    .filter(|g| !g.reference_path.is_empty())
-                    .map(|g| {
-                        let mut v = Vec::with_capacity(g.reference_path.len() * 3);
-                        for p in &g.reference_path {
-                            v.push(p[0]);
-                            v.push(p[1]);
-                            v.push(p[2]);
-                        }
-                        v
-                    })
-                    .unwrap_or_else(|| self.tracker.waypoints_flat_xyz());
+                    .filter(|g| !g.reference_path_flat.is_empty())
+                {
+                    Some(g) => g.reference_path_flat.as_slice(),
+                    None => {
+                        fallback_flat = self.tracker.waypoints_flat_xyz();
+                        fallback_flat.as_slice()
+                    }
+                };
 
                 let gate_in = LtNavBlockageGateInput {
                     timestamp_s: mono_s,
@@ -2727,7 +2745,7 @@ impl NavdRuntime {
                     self.scene
                         .with_grid_view(pos, yaw, &self.geofence, false, |view| {
                             self.blockage_gate
-                                .step(&gate_in, view.as_ref(), view.as_ref(), &ref_flat)
+                                .step(&gate_in, view.as_ref(), view.as_ref(), ref_flat)
                         });
                 if gate_out.action == LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP {
                     decision.cmd = LtNavTwist::default();
@@ -3258,6 +3276,11 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
     let status_period = Duration::from_secs_f64(rt.cfg.status_s);
     let mut last_status = Instant::now();
     let mut last_nav_state = Instant::now() - Duration::from_secs(1);
+    let mut cmd_vel_msg = msg::FinalVelocityCommand {
+        host_boot_id: rt.host_boot_id.clone(),
+        producer_boot_id: rt.boot_id.clone(),
+        ..Default::default()
+    };
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         if let Some(ref stop_path) = rt.cfg.stop_file {
@@ -3335,12 +3358,8 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             }
         }
 
-        let mut latest_cloud = None;
-        while let Ok(Some((cloud, _))) = cloud_sub.take() {
-            latest_cloud = Some(cloud);
-            rt.counters.cloud_rx += 1;
-        }
-        if let Some(cloud) = latest_cloud {
+        if let Ok(Some((cloud, _, drained))) = cloud_sub.take_latest() {
+            rt.counters.cloud_rx += drained as u64;
             let c_stamp = (cloud.header.stamp.sec as f64)
                 + (cloud.header.stamp.nanosec as f64) * 1e-9;
             let map_body = if c_stamp.is_finite() && c_stamp > 0.0 {
@@ -3428,7 +3447,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             }
         }
 
-        while let Ok(Some((grid, _))) = exec_grid_sub.take() {
+        if let Ok(Some((grid, _, _))) = exec_grid_sub.take_latest() {
             rt.exec_grid = Some((grid, now_s));
         }
 
@@ -3559,14 +3578,11 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         if rt.cfg.publish_cmd_vel {
             rt.output_seq += 1;
             rt.counters.cmd_vel_tx += 1;
-            let _ = cmd_vel_pub.publish(&msg::FinalVelocityCommand {
-                host_boot_id: rt.host_boot_id.clone(),
-                producer_boot_id: rt.boot_id.clone(),
-                output_seq: rt.output_seq,
-                source_boottime_ns: now_boottime_ns(),
-                source_wall_ns: now_unix_ns(),
-                twist: twist_to_msg(final_cmd),
-            });
+            cmd_vel_msg.output_seq = rt.output_seq;
+            cmd_vel_msg.source_boottime_ns = now_boottime_ns();
+            cmd_vel_msg.source_wall_ns = now_unix_ns();
+            cmd_vel_msg.twist = twist_to_msg(final_cmd);
+            let _ = cmd_vel_pub.publish(&cmd_vel_msg);
         }
 
         // 5. Publish periodic NavigationState & OperatorMotionStatus (10 Hz or immediately on control change).
@@ -3607,14 +3623,11 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
     if rt.cfg.publish_cmd_vel {
         rt.output_seq += 1;
         rt.last_final_cmd = LtNavTwist::default();
-        let _ = cmd_vel_pub.publish(&msg::FinalVelocityCommand {
-            host_boot_id: rt.host_boot_id.clone(),
-            producer_boot_id: rt.boot_id.clone(),
-            output_seq: rt.output_seq,
-            source_boottime_ns: now_boottime_ns(),
-            source_wall_ns: now_unix_ns(),
-            twist: twist_to_msg(LtNavTwist::default()),
-        });
+        cmd_vel_msg.output_seq = rt.output_seq;
+        cmd_vel_msg.source_boottime_ns = now_boottime_ns();
+        cmd_vel_msg.source_wall_ns = now_unix_ns();
+        cmd_vel_msg.twist = twist_to_msg(LtNavTwist::default());
+        let _ = cmd_vel_pub.publish(&cmd_vel_msg);
     }
     if let Some(ref p) = rt.cfg.status_file {
         rt.write_status_file(p);

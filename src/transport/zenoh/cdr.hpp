@@ -19,21 +19,43 @@ inline constexpr std::array<std::uint8_t, 4> kCdrLeHeader = {0x00U, 0x01U, 0x00U
 
 class Writer {
  public:
-  explicit Writer(std::size_t reserve_bytes = 256U) {
+  explicit Writer(std::size_t reserve_bytes = 256U) : mode_(Mode::kVec) {
     buf_.reserve(reserve_bytes);
     buf_.insert(buf_.end(), kCdrLeHeader.begin(), kCdrLeHeader.end());
   }
 
+  static Writer counter() noexcept {
+    Writer w(Mode::kCounter);
+    w.pos_ = kCdrLeHeader.size();
+    return w;
+  }
+
+  static Writer in_place(std::uint8_t* dst, std::size_t cap) {
+    if (dst == nullptr || cap < kCdrLeHeader.size()) {
+      throw std::runtime_error("cdr in-place buffer too small");
+    }
+    Writer w(Mode::kInPlace);
+    w.dst_ = dst;
+    w.cap_ = cap;
+    std::memcpy(dst, kCdrLeHeader.data(), kCdrLeHeader.size());
+    w.pos_ = kCdrLeHeader.size();
+    return w;
+  }
+
+  std::size_t size() const noexcept {
+    return mode_ == Mode::kVec ? buf_.size() : pos_;
+  }
+
   void align(std::size_t n) {
-    const std::size_t payload = buf_.size() - 4U;
+    const std::size_t payload = size() - kCdrLeHeader.size();
     const std::size_t rem = payload % n;
     if (rem != 0U) {
-      buf_.resize(buf_.size() + (n - rem), 0U);
+      append_zeros(n - rem);
     }
   }
 
-  void write_bool(bool v) { buf_.push_back(v ? 1U : 0U); }
-  void write_u8(std::uint8_t v) { buf_.push_back(v); }
+  void write_bool(bool v) { write_u8(v ? 1U : 0U); }
+  void write_u8(std::uint8_t v) { append_bytes(&v, 1U); }
 
   template <typename T>
   void write_scalar(T v) {
@@ -41,28 +63,22 @@ class Writer {
     if constexpr (sizeof(T) > 1U) {
       align(sizeof(T));
     }
-    const std::size_t pos = buf_.size();
-    buf_.resize(pos + sizeof(T));
-    std::memcpy(buf_.data() + pos, &v, sizeof(T));
+    append_bytes(&v, sizeof(T));
   }
 
   void write_string(const std::string& s) {
     const auto len_with_nul = static_cast<std::uint32_t>(s.size() + 1U);
     write_scalar<std::uint32_t>(len_with_nul);
     if (!s.empty()) {
-      const std::size_t pos = buf_.size();
-      buf_.resize(pos + s.size());
-      std::memcpy(buf_.data() + pos, s.data(), s.size());
+      append_bytes(s.data(), s.size());
     }
-    buf_.push_back(0U);
+    write_u8(0U);
   }
 
   void write_bytes(const std::vector<std::uint8_t>& v) {
     write_scalar<std::uint32_t>(static_cast<std::uint32_t>(v.size()));
     if (!v.empty()) {
-      const std::size_t pos = buf_.size();
-      buf_.resize(pos + v.size());
-      std::memcpy(buf_.data() + pos, v.data(), v.size());
+      append_bytes(v.data(), v.size());
     }
   }
 
@@ -74,10 +90,7 @@ class Writer {
       if constexpr (sizeof(T) > 1U) {
         align(sizeof(T));
       }
-      const std::size_t bytes = v.size() * sizeof(T);
-      const std::size_t pos = buf_.size();
-      buf_.resize(pos + bytes);
-      std::memcpy(buf_.data() + pos, v.data(), bytes);
+      append_bytes(v.data(), v.size() * sizeof(T));
     }
   }
 
@@ -85,7 +98,47 @@ class Writer {
   const std::vector<std::uint8_t>& bytes() const noexcept { return buf_; }
 
  private:
+  enum class Mode { kVec, kInPlace, kCounter };
+
+  explicit Writer(Mode mode) noexcept : mode_(mode) {}
+
+  void append_bytes(const void* src, std::size_t n) {
+    if (n == 0U) return;
+    if (mode_ == Mode::kVec) {
+      const std::size_t cur = buf_.size();
+      buf_.resize(cur + n);
+      std::memcpy(buf_.data() + cur, src, n);
+    } else if (mode_ == Mode::kInPlace) {
+      if (pos_ + n > cap_) {
+        throw std::runtime_error("cdr in-place buffer overflow");
+      }
+      std::memcpy(dst_ + pos_, src, n);
+      pos_ += n;
+    } else {
+      pos_ += n;
+    }
+  }
+
+  void append_zeros(std::size_t n) {
+    if (n == 0U) return;
+    if (mode_ == Mode::kVec) {
+      buf_.resize(buf_.size() + n, 0U);
+    } else if (mode_ == Mode::kInPlace) {
+      if (pos_ + n > cap_) {
+        throw std::runtime_error("cdr in-place buffer overflow");
+      }
+      std::memset(dst_ + pos_, 0, n);
+      pos_ += n;
+    } else {
+      pos_ += n;
+    }
+  }
+
+  Mode mode_{Mode::kVec};
   std::vector<std::uint8_t> buf_;
+  std::uint8_t* dst_{nullptr};
+  std::size_t cap_{0U};
+  std::size_t pos_{0U};
 };
 
 class Reader {

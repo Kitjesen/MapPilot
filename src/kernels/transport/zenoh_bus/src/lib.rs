@@ -14,6 +14,7 @@ pub mod session;
 pub use cdr::{CdrDecode, CdrEncode, CdrError, CdrReader, CdrResult, CdrWriter};
 pub use qos::{QosProfile, QosSpec};
 pub use session::{
-    BusLivelinessToken, BusPublisher, BusQueryable, BusSession, BusSubscriber, ReceivedSample,
-    TypedPublisher, TypedSubscriber,
+    BusLivelinessToken, BusPublisher, BusQuerier, BusQueryable, BusSession, BusSubscriber,
+    ConnectivityInfo, LinkInfo, PublisherStats, ReceivedSample, SubscriberStats, TypedPublisher,
+    TypedSubscriber,
 };

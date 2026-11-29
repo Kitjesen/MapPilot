@@ -447,7 +447,7 @@ pub fn record_session(
                                     log_time_ns: sample.recv_ns,
                                     publish_time_ns: sample.source_ns,
                                     sequence: st.seq,
-                                    payload: sample.payload,
+                                    payload: sample.into_vec(),
                                 });
                             }
                         }

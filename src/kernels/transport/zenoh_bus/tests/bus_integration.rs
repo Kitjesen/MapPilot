@@ -189,8 +189,10 @@ fn pub_sub_liveliness_and_domain_isolation() {
             .unwrap();
 
         assert!(
-            wait_until(Duration::from_secs(3), || sub.matched_publishers() >= 1),
-            "subscriber did not detect publisher liveliness"
+            wait_until(Duration::from_secs(3), || {
+                sub.matched_publishers() >= 1 && pub_vel.matched_subscribers() >= 1
+            }),
+            "subscriber and publisher did not detect mutual liveliness"
         );
         assert_eq!(sub_other.matched_publishers(), 0);
 
@@ -397,6 +399,161 @@ fn shm_large_pointcloud_and_transient_local_and_queryable() {
         .wait_take(Duration::from_secs(3))
         .expect("expected in-place SHM sample");
     assert_eq!(rx.source_ns, 4242);
-    assert_eq!(rx.payload.len(), payload_len);
-    assert_eq!(rx.payload[12345], ((12345 * 7) % 251) as u8);
+    let payload = rx.as_bytes();
+    assert_eq!(payload.len(), payload_len);
+    assert_eq!(payload[12345], ((12345 * 7) % 251) as u8);
+}
+
+#[test]
+fn subscriber_drop_counter_tracks_overflow() {
+    let s1 = BusSession::open(174, None).expect("open pub session");
+    let s2 = BusSession::open(174, None).expect("open sub session");
+
+    let sub = s2
+        .declare_subscriber("rt/test/drop_counter", QosProfile::ControlCommand)
+        .expect("drop subscriber");
+    let pub_ = s1
+        .declare_publisher("rt/test/drop_counter", QosProfile::ControlCommand)
+        .expect("drop publisher");
+    assert!(wait_until(Duration::from_secs(3), || {
+        pub_.matched_subscribers() >= 1 && sub.matched_publishers() >= 1
+    }));
+    thread::sleep(Duration::from_millis(40));
+
+    for idx in 0..10u8 {
+        pub_.publish_bytes(&[idx; 64]).expect("publish burst frame");
+    }
+    assert!(
+        wait_until(Duration::from_secs(3), || sub.stats().received >= 10),
+        "expected subscriber to receive 10 frames, got {:?}",
+        sub.stats()
+    );
+    let stats = sub.stats();
+    assert_eq!(sub.pending(), 1);
+    assert!(
+        stats.dropped >= 9,
+        "expected >= 9 ring-buffer drops for history=1, got {:?}",
+        stats
+    );
+}
+
+#[test]
+fn publisher_matching_status_tracks_plain_and_transient_local_subs() {
+    let s1 = BusSession::open(175, None).expect("open pub session");
+    let s2 = BusSession::open(175, None).expect("open sub session");
+
+    let plain_pub = s1
+        .declare_typed_publisher::<FinalVelocityCommand>(
+            "rt/test/match_plain",
+            QosProfile::FinalVelocityCommand,
+        )
+        .unwrap();
+    assert!(!plain_pub.has_matching_subscribers());
+    let plain_sub = s2
+        .declare_typed_subscriber::<FinalVelocityCommand>(
+            "rt/test/match_plain",
+            QosProfile::FinalVelocityCommand,
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        plain_pub.has_matching_subscribers() && plain_pub.matched_subscribers() == 1
+    }));
+    drop(plain_sub);
+    assert!(wait_until(Duration::from_secs(3), || {
+        !plain_pub.has_matching_subscribers() && plain_pub.matched_subscribers() == 0
+    }));
+
+    let tl_pub = s1
+        .declare_typed_publisher::<DriverControlState>(
+            "rt/test/match_tl",
+            QosProfile::SystemStatus,
+        )
+        .unwrap();
+    assert!(!tl_pub.has_matching_subscribers());
+    let tl_sub = s2
+        .declare_typed_subscriber::<DriverControlState>(
+            "rt/test/match_tl",
+            QosProfile::SystemStatus,
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        tl_pub.has_matching_subscribers()
+    }));
+    drop(tl_sub);
+    assert!(wait_until(Duration::from_secs(3), || {
+        !tl_pub.has_matching_subscribers()
+    }));
+}
+
+#[test]
+fn querier_rpc_matching_and_connectivity_info() {
+    let s1 = BusSession::open(176, None).expect("open server session");
+    let s2 = BusSession::open(176, None).expect("open client session");
+
+    let querier = s2.declare_querier("rpc/test/q_ping", 3000).unwrap();
+    assert!(!querier.has_matching_queryables());
+
+    let _q = s1
+        .declare_queryable("rpc/test/q_ping", |_key, req| {
+            let mut resp = b"pong:".to_vec();
+            resp.extend_from_slice(req);
+            Ok(resp)
+        })
+        .unwrap();
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        querier.has_matching_queryables()
+    }));
+    assert_eq!(
+        querier.get(b"abc").unwrap().as_deref(),
+        Some(b"pong:abc".as_slice())
+    );
+
+    let info = s2.connectivity();
+    assert!(!info.zid.is_empty());
+    assert!(info.transport_count >= 1);
+    assert!(!info.links.is_empty());
+}
+
+#[test]
+fn typed_subscriber_take_latest_skips_stale_samples() {
+    let s1 = BusSession::open(177, None).expect("open pub session");
+    let s2 = BusSession::open(177, None).expect("open sub session");
+
+    let pub_vel = s1
+        .declare_typed_publisher::<FinalVelocityCommand>(
+            "rt/test/take_latest_vel",
+            QosProfile::CommandRequest,
+        )
+        .unwrap();
+    let sub_vel = s2
+        .declare_typed_subscriber::<FinalVelocityCommand>(
+            "rt/test/take_latest_vel",
+            QosProfile::CommandRequest,
+        )
+        .unwrap();
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        pub_vel.has_matching_subscribers() && sub_vel.matched_publishers() >= 1
+    }));
+
+    for seq in 1..=5u64 {
+        let cmd = FinalVelocityCommand {
+            output_seq: seq,
+            ..Default::default()
+        };
+        pub_vel.publish(&cmd).unwrap();
+    }
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        sub_vel.stats().received >= 5
+    }));
+
+    let (latest, _, drained) = sub_vel
+        .take_latest()
+        .expect("decode newest")
+        .expect("five samples queued");
+    assert_eq!(latest.output_seq, 5);
+    assert_eq!(drained, 5);
+    assert!(sub_vel.take_latest().expect("empty take_latest").is_none());
 }

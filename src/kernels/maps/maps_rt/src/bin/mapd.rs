@@ -265,10 +265,10 @@ fn publish_cdr_shm<T: CdrEncode>(
     attempts: &mut u64,
     failures: &mut u64,
 ) -> bool {
-    let encoded = value.encode_cdr();
+    let encoded_len = value.encoded_cdr_len();
     *attempts += 1;
-    let res = pub_.publish_in_place(encoded.len(), 0, |buf: &mut [u8]| {
-        buf.copy_from_slice(&encoded);
+    let res = pub_.publish_in_place(encoded_len, 0, |buf: &mut [u8]| {
+        let _ = value.encode_cdr_into_slice(buf);
     });
     if res.is_err() {
         *failures += 1;
@@ -526,6 +526,14 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     let mut last_cloud_gen = 0u64;
     let mut last_map_gen = 0u64;
     let mut last_scene_gen = 0u64;
+    let mut live_sent_gen = 0u64;
+    let mut voxel_sent_gen = 0u64;
+    let mut col_sent_gen = 0u64;
+    let mut accum_sent_gen = 0u64;
+    let mut occ_sent_gen = 0u64;
+    let mut elev_sent_gen = 0u64;
+    let mut esdf_sent_gen = 0u64;
+    let mut scene_sent_gen = 0u64;
 
     let mut act_cache: HashMap<String, (ActivationRequest, ActivationResult)> = HashMap::new();
     let mut act_order: VecDeque<String> = VecDeque::new();
@@ -603,55 +611,138 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             }
         }
 
-        // 3. Ingest latest MapObservation into LiveMapEngine.
-        let mut latest_obs: Option<msg::MapObservation> = None;
-        while let Ok(Some((obs, _))) = obs_sub.take() {
-            dds_received += 1;
+        // 3. Ingest latest MapObservation into LiveMapEngine (decoding newest only).
+        if let Ok(Some((obs, _, drained))) = obs_sub.take_latest() {
+            dds_received += drained as u64;
             dds_decoded += 1;
-            latest_obs = Some(obs);
-        }
-        if let Some(obs) = latest_obs {
             engine.ingest_observation(&obs);
         }
 
         let now = Instant::now();
         let gen = engine.stats().generation;
 
-        // 4. Publish realtime clouds + local collision at cloud_hz via SHM zero-copy.
-        if gen > 0 && gen != last_cloud_gen && now >= next_cloud {
-            let live_cloud = engine.build_live_cloud();
-            let voxel_cloud = engine.build_voxel_cloud();
-            let collision = engine.build_local_collision();
-            let ok1 = publish_cdr_shm(&live_cloud_pub, &live_cloud, &mut write_attempts, &mut write_failures);
-            let ok2 = publish_cdr_shm(&voxel_cloud_pub, &voxel_cloud, &mut write_attempts, &mut write_failures);
-            let ok3 = publish_cdr_shm(&collision_pub, &collision, &mut write_attempts, &mut write_failures);
-            if ok1 && ok2 && ok3 {
-                last_cloud_gen = gen;
+        // 4. Publish realtime clouds + local collision at cloud_hz when matched (plus late-joiner catch-up).
+        if gen > 0 {
+            let due_cloud = gen != last_cloud_gen && now >= next_cloud;
+            if due_cloud || gen == last_cloud_gen {
+                let want_live = live_sent_gen != gen && live_cloud_pub.has_matching_subscribers();
+                let want_voxel = voxel_sent_gen != gen && voxel_cloud_pub.has_matching_subscribers();
+                let want_col = col_sent_gen != gen && collision_pub.has_matching_subscribers();
+                let ok1 = if want_live {
+                    let live_cloud = engine.build_live_cloud();
+                    let ok = publish_cdr_shm(&live_cloud_pub, &live_cloud, &mut write_attempts, &mut write_failures);
+                    if ok {
+                        live_sent_gen = gen;
+                    }
+                    ok
+                } else {
+                    true
+                };
+                let ok2 = if want_voxel {
+                    let voxel_cloud = engine.build_voxel_cloud();
+                    let ok = publish_cdr_shm(&voxel_cloud_pub, &voxel_cloud, &mut write_attempts, &mut write_failures);
+                    if ok {
+                        voxel_sent_gen = gen;
+                    }
+                    ok
+                } else {
+                    true
+                };
+                let ok3 = if want_col {
+                    let collision = engine.build_local_collision();
+                    let ok = publish_cdr_shm(&collision_pub, &collision, &mut write_attempts, &mut write_failures);
+                    if ok {
+                        col_sent_gen = gen;
+                    }
+                    ok
+                } else {
+                    true
+                };
+                if due_cloud {
+                    if ok1 && ok2 && ok3 {
+                        last_cloud_gen = gen;
+                    }
+                    next_cloud = now + cloud_period;
+                }
             }
-            next_cloud = now + cloud_period;
         }
 
-        // 5. Publish accumulated cloud + 2D occupancy/elevation/ESDF at map_hz.
-        if gen > 0 && gen != last_map_gen && now >= next_map {
-            let accum = engine.build_accumulated_cloud();
-            let (occ, elev, esdf) = engine.build_map_grids();
-            let ok1 = publish_cdr_shm(&accum_cloud_pub, &accum, &mut write_attempts, &mut write_failures);
-            let ok2 = publish_cdr_shm(&occupancy_pub, &occ, &mut write_attempts, &mut write_failures);
-            let ok3 = publish_cdr_shm(&elevation_pub, &elev, &mut write_attempts, &mut write_failures);
-            let ok4 = publish_cdr_shm(&esdf_pub, &esdf, &mut write_attempts, &mut write_failures);
-            if ok1 && ok2 && ok3 && ok4 {
-                last_map_gen = gen;
+        // 5. Publish accumulated cloud + selective 2D occupancy/elevation/ESDF at map_hz when matched.
+        if gen > 0 {
+            let due_map = gen != last_map_gen && now >= next_map;
+            if due_map || gen == last_map_gen {
+                let want_accum = accum_sent_gen != gen && accum_cloud_pub.has_matching_subscribers();
+                let want_occ = occ_sent_gen != gen && occupancy_pub.has_matching_subscribers();
+                let want_elev = elev_sent_gen != gen && elevation_pub.has_matching_subscribers();
+                let want_esdf = esdf_sent_gen != gen && esdf_pub.has_matching_subscribers();
+                let ok1 = if want_accum {
+                    let accum = engine.build_accumulated_cloud();
+                    let ok = publish_cdr_shm(&accum_cloud_pub, &accum, &mut write_attempts, &mut write_failures);
+                    if ok {
+                        accum_sent_gen = gen;
+                    }
+                    ok
+                } else {
+                    true
+                };
+                let (occ, elev, esdf) = engine.build_map_grids_selective(want_occ, want_elev, want_esdf);
+                let ok2 = if let Some(ref grid) = occ {
+                    let ok = publish_cdr_shm(&occupancy_pub, grid, &mut write_attempts, &mut write_failures);
+                    if ok {
+                        occ_sent_gen = gen;
+                    }
+                    ok
+                } else {
+                    true
+                };
+                let ok3 = if let Some(ref grid) = elev {
+                    let ok = publish_cdr_shm(&elevation_pub, grid, &mut write_attempts, &mut write_failures);
+                    if ok {
+                        elev_sent_gen = gen;
+                    }
+                    ok
+                } else {
+                    true
+                };
+                let ok4 = if let Some(ref grid) = esdf {
+                    let ok = publish_cdr_shm(&esdf_pub, grid, &mut write_attempts, &mut write_failures);
+                    if ok {
+                        esdf_sent_gen = gen;
+                    }
+                    ok
+                } else {
+                    true
+                };
+                if due_map {
+                    if ok1 && ok2 && ok3 && ok4 {
+                        last_map_gen = gen;
+                    }
+                    next_map = now + map_period;
+                }
             }
-            next_map = now + map_period;
         }
 
-        // 6. Publish coherent MapScene at scene_hz.
-        if gen > 0 && gen != last_scene_gen && now >= next_scene {
-            let scene = engine.build_scene(&boot_id);
-            if publish_cdr_shm(&scene_pub, &scene, &mut write_attempts, &mut write_failures) {
-                last_scene_gen = gen;
+        // 6. Publish coherent MapScene at scene_hz when matched.
+        if gen > 0 {
+            let due_scene = gen != last_scene_gen && now >= next_scene;
+            if due_scene || gen == last_scene_gen {
+                let ok = if scene_sent_gen != gen && scene_pub.has_matching_subscribers() {
+                    let scene = engine.build_scene(&boot_id);
+                    let ok = publish_cdr_shm(&scene_pub, &scene, &mut write_attempts, &mut write_failures);
+                    if ok {
+                        scene_sent_gen = gen;
+                    }
+                    ok
+                } else {
+                    true
+                };
+                if due_scene {
+                    if ok {
+                        last_scene_gen = gen;
+                    }
+                    next_scene = now + scene_period;
+                }
             }
-            next_scene = now + scene_period;
         }
 
         // 7. Publish /maps/state + atomic status file at state_hz.

@@ -1,5 +1,6 @@
 //! C ABI surface matching `include/lingtu_zenoh_bus.h`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -7,14 +8,71 @@ use std::ptr;
 use std::slice;
 use std::time::Duration;
 
+use zenoh::shm::ZShmMut;
+
 use crate::qos::QosProfile;
-use crate::session::{BusLivelinessToken, BusPublisher, BusQueryable, BusSession, BusSubscriber};
+use crate::session::{
+    BusLivelinessToken, BusPublisher, BusQuerier, BusQueryable, BusSession, BusSubscriber,
+    ReceivedSample,
+};
 
 pub const LT_ZBUS_OK: i32 = 0;
 pub const LT_ZBUS_ERR_INVALID_ARG: i32 = -1;
 pub const LT_ZBUS_ERR_TRANSPORT: i32 = -2;
 pub const LT_ZBUS_ERR_TIMEOUT: i32 = -3;
 pub const LT_ZBUS_ERR_NO_DATA: i32 = -4;
+
+#[repr(C)]
+pub struct LtZbusPubStats {
+    pub published: u64,
+    pub shm_published: u64,
+    pub heap_fallback: u64,
+    pub shm_alloc_failed: u64,
+}
+
+#[repr(C)]
+pub struct LtZbusSubStats {
+    pub received: u64,
+    pub dropped: u64,
+    pub shm_received: u64,
+    pub net_received: u64,
+    pub last_latency_ns: u64,
+}
+
+pub struct BusSampleHandle {
+    sample: ReceivedSample,
+    owned: Option<Vec<u8>>,
+    data_ptr: *const u8,
+    data_len: usize,
+}
+
+impl BusSampleHandle {
+    fn from_sample(sample: ReceivedSample) -> Box<Self> {
+        let mut boxed = Box::new(Self {
+            sample,
+            owned: None,
+            data_ptr: ptr::null(),
+            data_len: 0,
+        });
+        let (ptr, len, owned) = match boxed.sample.as_bytes() {
+            Cow::Borrowed(s) => (s.as_ptr(), s.len(), None),
+            Cow::Owned(v) => (ptr::null(), v.len(), Some(v)),
+        };
+        boxed.owned = owned;
+        if let Some(ref v) = boxed.owned {
+            boxed.data_ptr = v.as_ptr();
+            boxed.data_len = v.len();
+        } else {
+            boxed.data_ptr = ptr;
+            boxed.data_len = len;
+        }
+        boxed
+    }
+}
+
+pub struct BusShmBufHandle {
+    buf: ZShmMut,
+}
 
 #[repr(C)]
 pub struct LtZbusOwnedBytes {
@@ -244,6 +302,99 @@ pub unsafe extern "C" fn lt_zbus_publisher_matched_subscribers(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn lt_zbus_publisher_stats(
+    publisher: *const BusPublisher,
+    out_stats: *mut LtZbusPubStats,
+) -> i32 {
+    if publisher.is_null() || out_stats.is_null() {
+        return LT_ZBUS_ERR_INVALID_ARG;
+    }
+    let stats = unsafe { &*publisher }.stats();
+    unsafe {
+        *out_stats = LtZbusPubStats {
+            published: stats.published,
+            shm_published: stats.shm_published,
+            heap_fallback: stats.heap_fallback,
+            shm_alloc_failed: stats.shm_alloc_failed,
+        };
+    }
+    LT_ZBUS_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_publisher_alloc_shm(
+    publisher: *mut BusPublisher,
+    len: usize,
+) -> *mut BusShmBufHandle {
+    if publisher.is_null() || len == 0 {
+        return ptr::null_mut();
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &*publisher }.alloc_shm(len)
+    }));
+    match res {
+        Ok(Some(buf)) => Box::into_raw(Box::new(BusShmBufHandle { buf })),
+        _ => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_shm_buf_data(buf: *mut BusShmBufHandle) -> *mut u8 {
+    if buf.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { &mut *buf }.buf.as_mut().as_mut_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_shm_buf_len(buf: *const BusShmBufHandle) -> usize {
+    if buf.is_null() {
+        return 0;
+    }
+    unsafe { &*buf }.buf.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_publisher_publish_shm(
+    publisher: *mut BusPublisher,
+    buf: *mut BusShmBufHandle,
+    source_ts_ns: u64,
+) -> i32 {
+    if buf.is_null() {
+        set_last_error("null SHM buffer handle");
+        return LT_ZBUS_ERR_INVALID_ARG;
+    }
+    let owned = unsafe { Box::from_raw(buf) };
+    if publisher.is_null() {
+        set_last_error("invalid publisher pointer");
+        return LT_ZBUS_ERR_INVALID_ARG;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &*publisher }.publish_shm(owned.buf, source_ts_ns)
+    }));
+    match res {
+        Ok(Ok(())) => LT_ZBUS_OK,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            LT_ZBUS_ERR_TRANSPORT
+        }
+        Err(_) => {
+            set_last_error("panic in lt_zbus_publisher_publish_shm");
+            LT_ZBUS_ERR_TRANSPORT
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_shm_buf_free(buf: *mut BusShmBufHandle) {
+    if !buf.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(buf) });
+        }));
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn lt_zbus_publisher_destroy(publisher: *mut BusPublisher) {
     if !publisher.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -303,13 +454,15 @@ pub unsafe extern "C" fn lt_zbus_subscriber_take_meta(
     let sub_ref = unsafe { &*subscriber };
     match sub_ref.take() {
         Some(sample) => {
+            let recv_ns = sample.recv_ns;
+            let source_ns = sample.source_ns;
             unsafe {
-                *out_payload = LtZbusOwnedBytes::from_vec(sample.payload);
+                *out_payload = LtZbusOwnedBytes::from_vec(sample.into_vec());
                 if !out_recv_ns.is_null() {
-                    *out_recv_ns = sample.recv_ns;
+                    *out_recv_ns = recv_ns;
                 }
                 if !out_source_ns.is_null() {
-                    *out_source_ns = sample.source_ns;
+                    *out_source_ns = source_ns;
                 }
             }
             LT_ZBUS_OK
@@ -353,13 +506,15 @@ pub unsafe extern "C" fn lt_zbus_subscriber_wait_take_meta(
     let sub_ref = unsafe { &*subscriber };
     match sub_ref.wait_take(Duration::from_millis(timeout_ms)) {
         Some(sample) => {
+            let recv_ns = sample.recv_ns;
+            let source_ns = sample.source_ns;
             unsafe {
-                *out_payload = LtZbusOwnedBytes::from_vec(sample.payload);
+                *out_payload = LtZbusOwnedBytes::from_vec(sample.into_vec());
                 if !out_recv_ns.is_null() {
-                    *out_recv_ns = sample.recv_ns;
+                    *out_recv_ns = recv_ns;
                 }
                 if !out_source_ns.is_null() {
-                    *out_source_ns = sample.source_ns;
+                    *out_source_ns = source_ns;
                 }
             }
             LT_ZBUS_OK
@@ -369,6 +524,119 @@ pub unsafe extern "C" fn lt_zbus_subscriber_wait_take_meta(
             LT_ZBUS_ERR_TIMEOUT
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_subscriber_take_sample(
+    subscriber: *mut BusSubscriber,
+    out_sample: *mut *mut BusSampleHandle,
+) -> i32 {
+    if subscriber.is_null() || out_sample.is_null() {
+        return LT_ZBUS_ERR_INVALID_ARG;
+    }
+    let sub_ref = unsafe { &*subscriber };
+    match sub_ref.take() {
+        Some(sample) => {
+            unsafe { *out_sample = Box::into_raw(BusSampleHandle::from_sample(sample)) };
+            LT_ZBUS_OK
+        }
+        None => {
+            unsafe { *out_sample = ptr::null_mut() };
+            LT_ZBUS_ERR_NO_DATA
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_subscriber_wait_take_sample(
+    subscriber: *mut BusSubscriber,
+    timeout_ms: u64,
+    out_sample: *mut *mut BusSampleHandle,
+) -> i32 {
+    if subscriber.is_null() || out_sample.is_null() {
+        return LT_ZBUS_ERR_INVALID_ARG;
+    }
+    let sub_ref = unsafe { &*subscriber };
+    match sub_ref.wait_take(Duration::from_millis(timeout_ms)) {
+        Some(sample) => {
+            unsafe { *out_sample = Box::into_raw(BusSampleHandle::from_sample(sample)) };
+            LT_ZBUS_OK
+        }
+        None => {
+            unsafe { *out_sample = ptr::null_mut() };
+            LT_ZBUS_ERR_TIMEOUT
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_sample_data(sample: *const BusSampleHandle) -> *const u8 {
+    if sample.is_null() {
+        return ptr::null();
+    }
+    unsafe { &*sample }.data_ptr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_sample_len(sample: *const BusSampleHandle) -> usize {
+    if sample.is_null() {
+        return 0;
+    }
+    unsafe { &*sample }.data_len
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_sample_recv_ns(sample: *const BusSampleHandle) -> u64 {
+    if sample.is_null() {
+        return 0;
+    }
+    unsafe { &*sample }.sample.recv_ns
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_sample_source_ns(sample: *const BusSampleHandle) -> u64 {
+    if sample.is_null() {
+        return 0;
+    }
+    unsafe { &*sample }.sample.source_ns
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_sample_is_shm(sample: *const BusSampleHandle) -> u8 {
+    if sample.is_null() {
+        return 0;
+    }
+    u8::from(unsafe { &*sample }.sample.is_shm)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_sample_free(sample: *mut BusSampleHandle) {
+    if !sample.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(sample) });
+        }));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_subscriber_stats(
+    subscriber: *const BusSubscriber,
+    out_stats: *mut LtZbusSubStats,
+) -> i32 {
+    if subscriber.is_null() || out_stats.is_null() {
+        return LT_ZBUS_ERR_INVALID_ARG;
+    }
+    let stats = unsafe { &*subscriber }.stats();
+    unsafe {
+        *out_stats = LtZbusSubStats {
+            received: stats.received,
+            dropped: stats.dropped,
+            shm_received: stats.shm_received,
+            net_received: stats.net_received,
+            last_latency_ns: stats.last_latency_ns,
+        };
+    }
+    LT_ZBUS_OK
 }
 
 #[no_mangle]
@@ -515,6 +783,95 @@ pub unsafe extern "C" fn lt_zbus_get(
             unsafe { *out_reply = LtZbusOwnedBytes::empty() };
             LT_ZBUS_ERR_TRANSPORT
         }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_querier_create(
+    session: *mut BusSession,
+    key_expr: *const c_char,
+    timeout_ms: u64,
+) -> *mut BusQuerier {
+    clear_last_error();
+    if session.is_null() {
+        set_last_error("null session");
+        return ptr::null_mut();
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let key = unsafe { cstr_to_str(key_expr) }?;
+        let sess = unsafe { &*session };
+        sess.declare_querier(key, timeout_ms)
+    }));
+    match res {
+        Ok(Ok(q)) => Box::into_raw(Box::new(q)),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in lt_zbus_querier_create");
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_querier_get(
+    querier: *mut BusQuerier,
+    payload: *const u8,
+    payload_len: usize,
+    out_reply: *mut LtZbusOwnedBytes,
+) -> i32 {
+    clear_last_error();
+    if querier.is_null() || out_reply.is_null() || (payload_len > 0 && payload.is_null()) {
+        set_last_error("invalid argument to lt_zbus_querier_get");
+        return LT_ZBUS_ERR_INVALID_ARG;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let q = unsafe { &*querier };
+        let req = if payload_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(payload, payload_len) }
+        };
+        q.get(req)
+    }));
+    match res {
+        Ok(Ok(Some(bytes))) => {
+            unsafe { *out_reply = LtZbusOwnedBytes::from_vec(bytes) };
+            LT_ZBUS_OK
+        }
+        Ok(Ok(None)) => {
+            unsafe { *out_reply = LtZbusOwnedBytes::empty() };
+            LT_ZBUS_ERR_TIMEOUT
+        }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            unsafe { *out_reply = LtZbusOwnedBytes::empty() };
+            LT_ZBUS_ERR_TRANSPORT
+        }
+        Err(_) => {
+            set_last_error("panic in lt_zbus_querier_get");
+            unsafe { *out_reply = LtZbusOwnedBytes::empty() };
+            LT_ZBUS_ERR_TRANSPORT
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_querier_matching(querier: *const BusQuerier) -> u8 {
+    if querier.is_null() {
+        return 0;
+    }
+    u8::from(unsafe { &*querier }.has_matching_queryables())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_zbus_querier_destroy(querier: *mut BusQuerier) {
+    if !querier.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(querier) });
+        }));
     }
 }
 

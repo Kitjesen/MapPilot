@@ -353,28 +353,18 @@ struct CaptureProcess {
 };
 
 struct DdsRuntime {
-  explicit DdsRuntime(const CliConfig& cfg)
-      : session_(cfg.domain_id),
-        info_writer_(session_, cfg.info_topic, lingtu::dds::QosProfile::CameraInfo) {
-    if (cfg.publish_image_dds) {
-      color_writer_ = lingtu::zenoh_bus::Publisher<lingtu::msg::Image>(
-          session_, cfg.color_topic, lingtu::dds::QosProfile::CameraStream);
-      depth_writer_ = lingtu::zenoh_bus::Publisher<lingtu::msg::Image>(
-          session_, cfg.depth_topic, lingtu::dds::QosProfile::CameraStream);
-    }
-  }
+  explicit DdsRuntime(const CliConfig& cfg);
 
-  void writeColor(const lingtu::msg::Image& msg) const {
-    if (color_writer_) {
-      logPublishError(color_writer_.publish(msg), "zenoh_publish(camera_color)");
-    }
-  }
-
-  void writeDepth(const lingtu::msg::Image& msg) const {
-    if (depth_writer_) {
-      logPublishError(depth_writer_.publish(msg), "zenoh_publish(camera_depth)");
-    }
-  }
+  void writeColor(
+      const RecordHeader& header,
+      const std::string& encoding,
+      const std::string& frame_id,
+      const std::vector<std::uint8_t>& payload) const;
+  void writeDepth(
+      const RecordHeader& header,
+      const std::string& encoding,
+      const std::string& frame_id,
+      const std::vector<std::uint8_t>& payload) const;
 
   bool imageDdsEnabled() const noexcept {
     return static_cast<bool>(color_writer_) && static_cast<bool>(depth_writer_);
@@ -501,19 +491,78 @@ RecordHeader withCalibrationFrom(
   return merged;
 }
 
-lingtu::msg::Image toImageMsg(
+void encodeImageCdr(
+    lingtu::cdr::Writer& w,
     const RecordHeader& header,
-    const std::vector<std::uint8_t>& payload,
-    const std::string& frame_id) {
-  lingtu::msg::Image msg{};
-  fillHeader(msg.header, header.timestamp_s, frame_id);
-  msg.height = header.height;
-  msg.width = header.width;
-  msg.encoding = encodingFor(header.format);
-  msg.is_bigendian = false;
-  msg.step = stepFor(header);
-  msg.data = payload;
-  return msg;
+    const std::string& encoding,
+    const std::string& frame_id,
+    const std::vector<std::uint8_t>& payload) {
+  if (!camera_record::isValidTimestampSeconds(header.timestamp_s)) {
+    throw std::runtime_error("camera_record_timestamp_invalid");
+  }
+  const auto sec = static_cast<std::int32_t>(header.timestamp_s);
+  const auto nanosec =
+      static_cast<std::uint32_t>((header.timestamp_s - static_cast<double>(sec)) * 1e9);
+  w.write_scalar<std::int32_t>(sec);
+  w.write_scalar<std::uint32_t>(nanosec);
+  w.write_string(frame_id);
+  w.write_scalar<std::uint32_t>(header.height);
+  w.write_scalar<std::uint32_t>(header.width);
+  w.write_string(encoding);
+  w.write_bool(false);
+  w.write_scalar<std::uint32_t>(stepFor(header));
+  w.write_bytes(payload);
+}
+
+void writeImageZeroCopy(
+    const lingtu::zenoh_bus::Publisher<lingtu::msg::Image>& writer,
+    const char* what,
+    const RecordHeader& header,
+    const std::string& encoding,
+    const std::string& frame_id,
+    const std::vector<std::uint8_t>& payload) {
+  if (!writer || !writer.has_matching_subscribers()) {
+    return;
+  }
+  auto counter = lingtu::cdr::Writer::counter();
+  encodeImageCdr(counter, header, encoding, frame_id, payload);
+  const std::size_t encoded_len = counter.size();
+  const std::uint64_t ts_ns = timestampNs(header.timestamp_s);
+  const bool ok = writer.publish_in_place(
+      encoded_len, ts_ns, [&](std::uint8_t* dst, std::size_t cap) {
+        auto w = lingtu::cdr::Writer::in_place(dst, cap);
+        encodeImageCdr(w, header, encoding, frame_id, payload);
+      });
+  logPublishError(ok, what);
+}
+
+DdsRuntime::DdsRuntime(const CliConfig& cfg)
+    : session_(cfg.domain_id),
+      info_writer_(session_, cfg.info_topic, lingtu::dds::QosProfile::CameraInfo) {
+  if (cfg.publish_image_dds) {
+    color_writer_ = lingtu::zenoh_bus::Publisher<lingtu::msg::Image>(
+        session_, cfg.color_topic, lingtu::dds::QosProfile::CameraStream);
+    depth_writer_ = lingtu::zenoh_bus::Publisher<lingtu::msg::Image>(
+        session_, cfg.depth_topic, lingtu::dds::QosProfile::CameraStream);
+  }
+}
+
+void DdsRuntime::writeColor(
+    const RecordHeader& header,
+    const std::string& encoding,
+    const std::string& frame_id,
+    const std::vector<std::uint8_t>& payload) const {
+  writeImageZeroCopy(
+      color_writer_, "zenoh_publish(camera_color)", header, encoding, frame_id, payload);
+}
+
+void DdsRuntime::writeDepth(
+    const RecordHeader& header,
+    const std::string& encoding,
+    const std::string& frame_id,
+    const std::vector<std::uint8_t>& payload) const {
+  writeImageZeroCopy(
+      depth_writer_, "zenoh_publish(camera_depth)", header, encoding, frame_id, payload);
 }
 
 lingtu::msg::CameraInfo toCameraInfoMsg(
@@ -669,8 +718,7 @@ int main(int argc, char** argv) {
         status.color_shm_sequence =
             color_shm.publish(metadata, payload.data(), payload.size());
         if (dds.imageDdsEnabled()) {
-          auto msg = toImageMsg(header, payload, cfg.frame_id);
-          dds.writeColor(msg);
+          dds.writeColor(header, encoding, cfg.frame_id, payload);
         }
         status.color_frames += 1;
       } else if (header.kind == kKindDepth) {
@@ -686,8 +734,7 @@ int main(int argc, char** argv) {
         status.depth_shm_sequence =
             depth_shm.publish(metadata, payload.data(), payload.size());
         if (dds.imageDdsEnabled()) {
-          auto msg = toImageMsg(header, payload, cfg.frame_id);
-          dds.writeDepth(msg);
+          dds.writeDepth(header, encoding, cfg.frame_id, payload);
         }
         status.depth_frames += 1;
       }

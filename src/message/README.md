@@ -10,7 +10,8 @@ This package describes LingTu's native DDS wire contract:
   `generated/enums.hpp` expose the same values in Python and C++.
 - `generated/schema.py` describes IDL fields for diagnostics; it is not a
   second payload implementation. `protocol/*.hpp` contains C++ semantic helpers.
-- `transport/dds/qos.hpp` implements the named DDS QoS profiles.
+- `transport/dds/profile.hpp` and `src/kernels/transport/zenoh_bus/src/qos.rs`
+  define the named QoS profiles used on the Zenoh wire bus.
 
 The IDL covers sensors, localization, maps, navigation, teleop, inspection,
 and driver status.
@@ -76,8 +77,10 @@ rules remain in the separate frame projection. Legacy ROS formats appear only
 on explicitly declared adapter aliases.
 
 In-process Python messages belong in `runtime.msgs`. Native robot and
-simulation processes use `idlc`-generated C types with the CycloneDDS C API.
-There is no CycloneDDS-Python message mirror or generic Python DDS transport.
+simulation processes exchange generated OMG XCDR1 payloads over
+`lingtu_zenoh_bus` (`transport/zenoh/bus.hpp` for C++, native Rust codecs in
+`src/kernels/transport/zenoh_bus/`). Python diagnostics/control helpers use
+`transport.zenoh_client`.
 
 ## Python boundary
 

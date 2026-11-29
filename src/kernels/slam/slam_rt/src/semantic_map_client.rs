@@ -557,14 +557,19 @@ impl SemanticMapClient {
             "capability": "semantic",
         })
         .to_string();
+        let querier = session
+            .declare_querier(MAPS_QUERY_WIRE_KEY, timeout_ms.max(1))
+            .map_err(|e| format!("semantic_map_query_failed: {e}"))?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+        while !querier.has_matching_queryables() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
         let reply = loop {
-            let remaining_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .max(1) as u64;
-            match session
-                .get(MAPS_QUERY_WIRE_KEY, req.as_bytes(), remaining_ms)
+            if Instant::now() >= deadline && !querier.has_matching_queryables() {
+                return Err("semantic_map_query_timeout".to_owned());
+            }
+            match querier
+                .get(req.as_bytes())
                 .map_err(|e| format!("semantic_map_query_failed: {e}"))?
             {
                 Some(bytes) => break bytes,

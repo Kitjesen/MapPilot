@@ -66,6 +66,28 @@ class ZenohSample:
     payload: bytes
     recv_ns: int
     source_ns: int = 0
+    is_shm: bool = False
+
+
+@dataclass(frozen=True)
+class ZenohPubStats:
+    """Publish and explicit SHM counters for a ``ZenohPublisher``."""
+
+    published: int
+    shm_published: int
+    heap_fallback: int
+    shm_alloc_failed: int
+
+
+@dataclass(frozen=True)
+class ZenohSubStats:
+    """Receive, drop, SHM/network delivery, and latency counters for a ``ZenohSubscriber``."""
+
+    received: int
+    dropped: int
+    shm_received: int
+    net_received: int
+    last_latency_ns: int
 
 
 class ZenohBusUnavailableError(RuntimeError):
@@ -84,6 +106,25 @@ class _OwnedBytes(ctypes.Structure):
     ]
 
 
+class _LtZbusPubStats(ctypes.Structure):
+    _fields_ = [
+        ("published", ctypes.c_uint64),
+        ("shm_published", ctypes.c_uint64),
+        ("heap_fallback", ctypes.c_uint64),
+        ("shm_alloc_failed", ctypes.c_uint64),
+    ]
+
+
+class _LtZbusSubStats(ctypes.Structure):
+    _fields_ = [
+        ("received", ctypes.c_uint64),
+        ("dropped", ctypes.c_uint64),
+        ("shm_received", ctypes.c_uint64),
+        ("net_received", ctypes.c_uint64),
+        ("last_latency_ns", ctypes.c_uint64),
+    ]
+
+
 _QUERY_HANDLER_CB = ctypes.CFUNCTYPE(
     ctypes.c_int32,
     ctypes.c_char_p,
@@ -98,6 +139,8 @@ _LIB_LOCK = threading.Lock()
 _CACHED_LIB: ctypes.CDLL | None = None
 _SESSIONS_LOCK = threading.Lock()
 _SHARED_SESSIONS: dict[int, ZenohSession] = {}
+_SHARED_QUERIERS: dict[tuple[int, str, int], ZenohQuerier] = {}
+_MAX_SHARED_QUERIERS = 16
 
 
 def _candidate_library_paths() -> list[Path]:
@@ -247,16 +290,95 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.lt_zbus_liveliness_get.restype = ctypes.c_int32
 
+    if hasattr(lib, "lt_zbus_subscriber_take_sample"):
+        lib.lt_zbus_subscriber_take_sample.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.lt_zbus_subscriber_take_sample.restype = ctypes.c_int32
+        lib.lt_zbus_subscriber_wait_take_sample.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.lt_zbus_subscriber_wait_take_sample.restype = ctypes.c_int32
+        lib.lt_zbus_sample_data.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_sample_data.restype = ctypes.c_void_p
+        lib.lt_zbus_sample_len.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_sample_len.restype = ctypes.c_size_t
+        lib.lt_zbus_sample_recv_ns.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_sample_recv_ns.restype = ctypes.c_uint64
+        lib.lt_zbus_sample_source_ns.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_sample_source_ns.restype = ctypes.c_uint64
+        lib.lt_zbus_sample_is_shm.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_sample_is_shm.restype = ctypes.c_uint8
+        lib.lt_zbus_sample_free.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_sample_free.restype = None
+
+    if hasattr(lib, "lt_zbus_publisher_alloc_shm"):
+        lib.lt_zbus_publisher_alloc_shm.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.lt_zbus_publisher_alloc_shm.restype = ctypes.c_void_p
+        lib.lt_zbus_shm_buf_data.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_shm_buf_data.restype = ctypes.c_void_p
+        lib.lt_zbus_shm_buf_len.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_shm_buf_len.restype = ctypes.c_size_t
+        lib.lt_zbus_publisher_publish_shm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+        ]
+        lib.lt_zbus_publisher_publish_shm.restype = ctypes.c_int32
+        lib.lt_zbus_shm_buf_free.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_shm_buf_free.restype = None
+
+    if hasattr(lib, "lt_zbus_publisher_stats"):
+        lib.lt_zbus_publisher_stats.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_LtZbusPubStats),
+        ]
+        lib.lt_zbus_publisher_stats.restype = ctypes.c_int32
+        lib.lt_zbus_subscriber_stats.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_LtZbusSubStats),
+        ]
+        lib.lt_zbus_subscriber_stats.restype = ctypes.c_int32
+
+    if hasattr(lib, "lt_zbus_querier_create"):
+        lib.lt_zbus_querier_create.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint64,
+        ]
+        lib.lt_zbus_querier_create.restype = ctypes.c_void_p
+        lib.lt_zbus_querier_get.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.POINTER(_OwnedBytes),
+        ]
+        lib.lt_zbus_querier_get.restype = ctypes.c_int32
+        lib.lt_zbus_querier_matching.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_querier_matching.restype = ctypes.c_uint8
+        lib.lt_zbus_querier_destroy.argtypes = [ctypes.c_void_p]
+        lib.lt_zbus_querier_destroy.restype = None
+
 
 def _last_error(lib: ctypes.CDLL) -> str:
     raw = lib.lt_zbus_last_error()
     return raw.decode("utf-8", errors="replace") if raw else "unknown zenoh_bus error"
 
 
-def _bytes_buf(data: bytes) -> tuple[Any, Any, int]:
+def _bytes_buf(data: bytes | bytearray | memoryview) -> tuple[Any, Any, int]:
     """Return ``(keepalive_buf, uint8_ptr, length)``; caller must hold ``keepalive_buf`` across FFI."""
     if not data:
         return None, None, 0
+    if isinstance(data, bytearray):
+        buf = (ctypes.c_uint8 * len(data)).from_buffer(data)
+        return buf, ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)), len(data)
+    if isinstance(data, memoryview) and not data.readonly and data.c_contiguous:
+        raw_mv = data.cast("B")
+        buf = (ctypes.c_uint8 * len(raw_mv)).from_buffer(raw_mv)
+        return buf, ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)), len(raw_mv)
     buf = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
     return buf, ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)), len(data)
 
@@ -270,6 +392,69 @@ def _consume_owned_bytes(lib: ctypes.CDLL, buf: _OwnedBytes) -> bytes:
         lib.lt_zbus_bytes_free(buf)
 
 
+class ZenohSampleView:
+    """Context-managed zero-copy view pinning a native Zenoh SHM / ZBytes sample."""
+
+    def __init__(self, lib: ctypes.CDLL, raw: int, subscriber: ZenohSubscriber) -> None:
+        self._lib = lib
+        self._raw = raw
+        self._subscriber: ZenohSubscriber | None = subscriber
+        self._nbytes = int(lib.lt_zbus_sample_len(ctypes.c_void_p(raw)))
+        self._recv_ns = int(lib.lt_zbus_sample_recv_ns(ctypes.c_void_p(raw)))
+        self._source_ns = int(lib.lt_zbus_sample_source_ns(ctypes.c_void_p(raw)))
+        self._is_shm = bool(lib.lt_zbus_sample_is_shm(ctypes.c_void_p(raw)))
+        ptr = lib.lt_zbus_sample_data(ctypes.c_void_p(raw)) if self._nbytes > 0 else None
+        if self._nbytes > 0 and ptr:
+            arr = (ctypes.c_uint8 * self._nbytes).from_address(ptr)
+            self._view: memoryview | None = memoryview(arr).cast("B").toreadonly()
+        else:
+            self._view = memoryview(b"")
+
+    @property
+    def view(self) -> memoryview:
+        if self._view is None or not self._raw:
+            raise ValueError("ZenohSampleView has been closed")
+        return self._view
+
+    @property
+    def nbytes(self) -> int:
+        return self._nbytes
+
+    @property
+    def recv_ns(self) -> int:
+        return self._recv_ns
+
+    @property
+    def source_ns(self) -> int:
+        return self._source_ns
+
+    @property
+    def is_shm(self) -> bool:
+        return self._is_shm
+
+    def close(self) -> None:
+        if self._view is not None:
+            try:
+                self._view.release()
+            except BufferError:
+                pass
+            self._view = None
+        raw = self._raw
+        self._raw = 0
+        if raw:
+            self._lib.lt_zbus_sample_free(ctypes.c_void_p(raw))
+        self._subscriber = None
+
+    def __enter__(self) -> ZenohSampleView:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class ZenohPublisher:
     """Active Zenoh Publisher backed by ``lingtu_zenoh_bus`` (auto SHM >= 4KB)."""
 
@@ -278,18 +463,105 @@ class ZenohPublisher:
         self._raw = raw
         self._session = session
 
-    def publish_bytes(self, data: bytes, *, source_ts_ns: int = 0) -> None:
+    def publish_bytes(
+        self, data: bytes | bytearray | memoryview, *, source_ts_ns: int = 0
+    ) -> None:
         if not self._raw:
             raise ZenohBusError("zenoh publisher is closed")
+        ts = max(0, int(source_ts_ns))
+        raw_mv = memoryview(data).cast("B")
+        try:
+            length = len(raw_mv)
+            if length >= 4096 and hasattr(self._lib, "lt_zbus_publisher_alloc_shm"):
+                shm_ptr = self._lib.lt_zbus_publisher_alloc_shm(ctypes.c_void_p(self._raw), length)
+                if shm_ptr:
+                    data_addr = self._lib.lt_zbus_shm_buf_data(ctypes.c_void_p(shm_ptr))
+                    dst_mv: memoryview | None = memoryview(
+                        (ctypes.c_uint8 * length).from_address(data_addr)
+                    ).cast("B")
+                    consumed = False
+                    try:
+                        dst_mv[:] = raw_mv
+                        dst_mv.release()
+                        dst_mv = None
+                        consumed = True
+                        rc = self._lib.lt_zbus_publisher_publish_shm(
+                            ctypes.c_void_p(self._raw), ctypes.c_void_p(shm_ptr), ts
+                        )
+                        if rc != LT_ZBUS_OK:
+                            raise ZenohBusError(
+                                f"zenoh publish_shm failed: {_last_error(self._lib)}"
+                            )
+                        return
+                    finally:
+                        if dst_mv is not None:
+                            try:
+                                dst_mv.release()
+                            except BufferError:
+                                pass
+                        if not consumed:
+                            self._lib.lt_zbus_shm_buf_free(ctypes.c_void_p(shm_ptr))
+        finally:
+            raw_mv.release()
         _keep, ptr, length = _bytes_buf(data)
-        if source_ts_ns > 0:
+        if ts > 0:
             rc = self._lib.lt_zbus_publisher_publish_ts(
-                ctypes.c_void_p(self._raw), ptr, length, int(source_ts_ns)
+                ctypes.c_void_p(self._raw), ptr, length, ts
             )
         else:
             rc = self._lib.lt_zbus_publisher_publish(ctypes.c_void_p(self._raw), ptr, length)
         if rc != LT_ZBUS_OK:
             raise ZenohBusError(f"zenoh publish failed: {_last_error(self._lib)}")
+
+    def publish_in_place(
+        self,
+        size: int,
+        writer: Callable[[memoryview], Any],
+        *,
+        source_ts_ns: int = 0,
+    ) -> bool:
+        """Allocate SHM (when >= 4 KiB) or heap buffer, pass writable memoryview to ``writer``, and publish."""
+        if not self._raw:
+            raise ZenohBusError("zenoh publisher is closed")
+        n = int(size)
+        if n < 0:
+            raise ValueError("size must be non-negative")
+        ts = max(0, int(source_ts_ns))
+        if n >= 4096 and hasattr(self._lib, "lt_zbus_publisher_alloc_shm"):
+            shm_ptr = self._lib.lt_zbus_publisher_alloc_shm(ctypes.c_void_p(self._raw), n)
+            if shm_ptr:
+                data_addr = self._lib.lt_zbus_shm_buf_data(ctypes.c_void_p(shm_ptr))
+                mv: memoryview | None = memoryview(
+                    (ctypes.c_uint8 * n).from_address(data_addr)
+                ).cast("B")
+                consumed = False
+                try:
+                    writer(mv)
+                    mv.release()
+                    mv = None
+                    consumed = True
+                    rc = self._lib.lt_zbus_publisher_publish_shm(
+                        ctypes.c_void_p(self._raw), ctypes.c_void_p(shm_ptr), ts
+                    )
+                    if rc != LT_ZBUS_OK:
+                        raise ZenohBusError(f"zenoh publish_shm failed: {_last_error(self._lib)}")
+                    return True
+                finally:
+                    if mv is not None:
+                        try:
+                            mv.release()
+                        except BufferError:
+                            pass
+                    if not consumed:
+                        self._lib.lt_zbus_shm_buf_free(ctypes.c_void_p(shm_ptr))
+        buf = bytearray(n)
+        mv = memoryview(buf)
+        try:
+            writer(mv)
+        finally:
+            mv.release()
+        self.publish_bytes(buf, source_ts_ns=ts)
+        return False
 
     def publish_json(self, payload: Any, *, source_ts_ns: int = 0) -> None:
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -300,6 +572,20 @@ class ZenohPublisher:
         if not self._raw:
             return 0
         return int(self._lib.lt_zbus_publisher_matched_subscribers(ctypes.c_void_p(self._raw)))
+
+    def stats(self) -> ZenohPubStats:
+        if not self._raw or not hasattr(self._lib, "lt_zbus_publisher_stats"):
+            return ZenohPubStats(0, 0, 0, 0)
+        raw_stats = _LtZbusPubStats()
+        rc = self._lib.lt_zbus_publisher_stats(ctypes.c_void_p(self._raw), ctypes.byref(raw_stats))
+        if rc != LT_ZBUS_OK:
+            return ZenohPubStats(0, 0, 0, 0)
+        return ZenohPubStats(
+            published=int(raw_stats.published),
+            shm_published=int(raw_stats.shm_published),
+            heap_fallback=int(raw_stats.heap_fallback),
+            shm_alloc_failed=int(raw_stats.shm_alloc_failed),
+        )
 
     def close(self) -> None:
         raw = self._raw
@@ -379,6 +665,40 @@ class ZenohSubscriber:
             source_ns=int(source_ns.value),
         )
 
+    def take_view(self) -> ZenohSampleView | None:
+        """Pop oldest sample without copying bytes into Python; close via ``with``."""
+        if not self._raw or not hasattr(self._lib, "lt_zbus_subscriber_take_sample"):
+            return None
+        sample_ptr = ctypes.c_void_p(0)
+        rc = self._lib.lt_zbus_subscriber_take_sample(
+            ctypes.c_void_p(self._raw), ctypes.byref(sample_ptr)
+        )
+        if rc == LT_ZBUS_ERR_NO_DATA:
+            return None
+        if rc != LT_ZBUS_OK or not sample_ptr.value:
+            if sample_ptr.value:
+                self._lib.lt_zbus_sample_free(sample_ptr)
+            raise ZenohBusError(f"zenoh take_view failed: {_last_error(self._lib)}")
+        return ZenohSampleView(self._lib, int(sample_ptr.value), self)
+
+    def wait_take_view(self, timeout_ms: int = 1000) -> ZenohSampleView | None:
+        """Wait for one sample and return a zero-copy ``ZenohSampleView``."""
+        if not self._raw or not hasattr(self._lib, "lt_zbus_subscriber_wait_take_sample"):
+            return None
+        sample_ptr = ctypes.c_void_p(0)
+        rc = self._lib.lt_zbus_subscriber_wait_take_sample(
+            ctypes.c_void_p(self._raw),
+            max(1, int(timeout_ms)),
+            ctypes.byref(sample_ptr),
+        )
+        if rc in (LT_ZBUS_ERR_TIMEOUT, LT_ZBUS_ERR_NO_DATA):
+            return None
+        if rc != LT_ZBUS_OK or not sample_ptr.value:
+            if sample_ptr.value:
+                self._lib.lt_zbus_sample_free(sample_ptr)
+            raise ZenohBusError(f"zenoh wait_take_view failed: {_last_error(self._lib)}")
+        return ZenohSampleView(self._lib, int(sample_ptr.value), self)
+
     def wait_take_json(self, timeout_ms: int = 1000) -> Any | None:
         sample = self.wait_take(timeout_ms=timeout_ms)
         if sample is None:
@@ -396,6 +716,23 @@ class ZenohSubscriber:
         if not self._raw:
             return 0
         return int(self._lib.lt_zbus_subscriber_matched_publishers(ctypes.c_void_p(self._raw)))
+
+    def stats(self) -> ZenohSubStats:
+        if not self._raw or not hasattr(self._lib, "lt_zbus_subscriber_stats"):
+            return ZenohSubStats(0, 0, 0, 0, 0)
+        raw_stats = _LtZbusSubStats()
+        rc = self._lib.lt_zbus_subscriber_stats(
+            ctypes.c_void_p(self._raw), ctypes.byref(raw_stats)
+        )
+        if rc != LT_ZBUS_OK:
+            return ZenohSubStats(0, 0, 0, 0, 0)
+        return ZenohSubStats(
+            received=int(raw_stats.received),
+            dropped=int(raw_stats.dropped),
+            shm_received=int(raw_stats.shm_received),
+            net_received=int(raw_stats.net_received),
+            last_latency_ns=int(raw_stats.last_latency_ns),
+        )
 
     def close(self) -> None:
         raw = self._raw
@@ -457,6 +794,68 @@ class ZenohQueryable:
         self._session = None  # type: ignore[assignment]
 
     def __enter__(self) -> ZenohQueryable:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class ZenohQuerier:
+    """Persistent Zenoh Querier with pre-established routing and matching status."""
+
+    def __init__(self, lib: ctypes.CDLL, raw: int, session: ZenohSession) -> None:
+        self._lib = lib
+        self._raw = raw
+        self._session = session
+
+    @property
+    def has_matching_queryables(self) -> bool:
+        if not self._raw:
+            return False
+        return bool(self._lib.lt_zbus_querier_matching(ctypes.c_void_p(self._raw)))
+
+    def get_bytes(self, payload: bytes = b"") -> bytes | None:
+        if not self._raw:
+            raise ZenohBusError("zenoh querier is closed")
+        _keep, ptr, length = _bytes_buf(payload)
+        reply = _OwnedBytes()
+        rc = self._lib.lt_zbus_querier_get(
+            ctypes.c_void_p(self._raw),
+            ptr,
+            length,
+            ctypes.byref(reply),
+        )
+        if rc in (LT_ZBUS_ERR_TIMEOUT, LT_ZBUS_ERR_NO_DATA):
+            return None
+        if rc != LT_ZBUS_OK:
+            raise ZenohBusError(f"zenoh querier get failed: {_last_error(self._lib)}")
+        return _consume_owned_bytes(self._lib, reply)
+
+    def get_json(self, request: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        raw_req = (
+            json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if request is not None
+            else b""
+        )
+        reply = self.get_bytes(raw_req)
+        if reply is None:
+            return None
+        decoded = json.loads(reply.decode("utf-8"))
+        if not isinstance(decoded, dict):
+            raise ZenohBusError("zenoh querier get_json returned non-object JSON")
+        return decoded
+
+    def close(self) -> None:
+        raw = self._raw
+        self._raw = 0
+        if raw:
+            self._lib.lt_zbus_querier_destroy(ctypes.c_void_p(raw))
+        self._session = None  # type: ignore[assignment]
+
+    def __enter__(self) -> ZenohQuerier:
         return self
 
     def __exit__(self, *_exc: Any) -> None:
@@ -552,6 +951,20 @@ class ZenohSession:
             return []
         decoded = json.loads(raw.decode("utf-8"))
         return [str(k) for k in decoded] if isinstance(decoded, list) else []
+
+    def declare_querier(self, key_expr: str, *, timeout_ms: int = 5000) -> ZenohQuerier:
+        if not self._raw:
+            raise ZenohBusError("zenoh session is closed")
+        if not hasattr(self._lib, "lt_zbus_querier_create"):
+            raise ZenohBusError("lingtu_zenoh_bus build does not export querier symbols; rebuild cdylib")
+        raw_q = self._lib.lt_zbus_querier_create(
+            ctypes.c_void_p(self._raw),
+            key_expr.encode("utf-8"),
+            max(1, int(timeout_ms)),
+        )
+        if not raw_q:
+            raise ZenohBusError(f"zenoh querier({key_expr}) failed: {_last_error(self._lib)}")
+        return ZenohQuerier(self._lib, raw_q, self)
 
     def get_bytes(self, key_expr: str, payload: bytes = b"", *, timeout_ms: int = 5000) -> bytes | None:
         if not self._raw:
@@ -653,18 +1066,43 @@ class ZenohSession:
         self.close()
 
 
+def _get_shared_session_locked(domain_id: int) -> ZenohSession:
+    session = _SHARED_SESSIONS.get(domain_id)
+    if session is None or not session._raw:
+        session = ZenohSession(domain_id=domain_id)
+        _SHARED_SESSIONS[domain_id] = session
+    return session
+
+
 def shared_session(domain_id: int = 0) -> ZenohSession:
     """Return a cached process-wide ZenohSession for ``domain_id``."""
     with _SESSIONS_LOCK:
-        session = _SHARED_SESSIONS.get(domain_id)
-        if session is None or not session._raw:
-            session = ZenohSession(domain_id=domain_id)
-            _SHARED_SESSIONS[domain_id] = session
-        return session
+        return _get_shared_session_locked(domain_id)
+
+
+def shared_querier(domain_id: int, key_expr: str, *, timeout_ms: int = 5000) -> ZenohQuerier:
+    """Return a cached process-wide ZenohQuerier scoped to ``(domain_id, key_expr, timeout_ms)``."""
+    ttl = max(1, int(timeout_ms))
+    cache_key = (int(domain_id), str(key_expr), ttl)
+    with _SESSIONS_LOCK:
+        session = _get_shared_session_locked(cache_key[0])
+        querier = _SHARED_QUERIERS.get(cache_key)
+        if querier is not None and querier._raw and querier._session is session:
+            return querier
+        if len(_SHARED_QUERIERS) >= _MAX_SHARED_QUERIERS:
+            oldest_key = next(iter(_SHARED_QUERIERS))
+            oldest = _SHARED_QUERIERS.pop(oldest_key)
+            oldest.close()
+        querier = session.declare_querier(cache_key[1], timeout_ms=ttl)
+        _SHARED_QUERIERS[cache_key] = querier
+        return querier
 
 
 def _close_shared_sessions() -> None:
     with _SESSIONS_LOCK:
+        for querier in _SHARED_QUERIERS.values():
+            querier.close()
+        _SHARED_QUERIERS.clear()
         for session in _SHARED_SESSIONS.values():
             session.close()
         _SHARED_SESSIONS.clear()

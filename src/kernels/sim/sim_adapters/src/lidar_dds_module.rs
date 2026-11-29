@@ -3,10 +3,11 @@
 //! Pure-Rust Zenoh LiDAR/IMU/Navigation-Fixture publisher (`src/drivers/real/lidar/native/dds_module.cpp`).
 
 use std::env;
+use std::sync::Arc;
 use std::time::Instant;
 
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
-use lingtu_zenoh_bus::{BusSession, QosProfile, TypedPublisher};
+use lingtu_zenoh_bus::{BusSession, CdrWriter, QosProfile, TypedPublisher};
 
 use crate::lidar_types::{ImuSample, LidarPoint, OdomPrior};
 use crate::navigation_fixture_observation::NavigationFixtureObservationState;
@@ -37,7 +38,7 @@ pub struct LidarDdsModule {
     odom_frame: String,
     body_frame: String,
     observation_state: NavigationFixtureObservationState,
-    session: BusSession,
+    session: Arc<BusSession>,
     lidar_writer: Option<TypedPublisher<msg::LivoxFrame>>,
     raw_packet_writer: Option<TypedPublisher<msg::LivoxFrame>>,
     imu_writer: Option<TypedPublisher<msg::Imu>>,
@@ -59,6 +60,27 @@ impl LidarDdsModule {
         publish_raw_packets: bool,
         navigation_fixture_map_identity: Option<NavigationFixtureMapIdentity>,
     ) -> Result<Self, String> {
+        let session = Arc::new(BusSession::open(domain_id, None)?);
+        Self::with_session(
+            session,
+            lidar_frame,
+            imu_frame,
+            navigation_fixture,
+            output,
+            publish_raw_packets,
+            navigation_fixture_map_identity,
+        )
+    }
+
+    pub fn with_session(
+        session: Arc<BusSession>,
+        lidar_frame: String,
+        imu_frame: String,
+        navigation_fixture: bool,
+        output: DdsOutput,
+        publish_raw_packets: bool,
+        navigation_fixture_map_identity: Option<NavigationFixtureMapIdentity>,
+    ) -> Result<Self, String> {
         if navigation_fixture && output == DdsOutput::Imu {
             return Err("navigation fixture requires lidar DDS output".to_owned());
         }
@@ -70,7 +92,6 @@ impl LidarDdsModule {
             .map(|id| id.frame_id.clone())
             .unwrap_or_else(|| "map".to_owned());
 
-        let session = BusSession::open(domain_id, None)?;
         let mut lidar_writer = None;
         let mut raw_packet_writer = None;
         let mut odom_prior_writer = None;
@@ -426,35 +447,33 @@ impl LidarDdsModule {
         timestamp_ns: u64,
         points: &[LidarPoint],
     ) -> Result<(), String> {
-        let mut frame = msg::LivoxFrame {
-            header: make_header(timestamp_ns, &self.lidar_frame),
-            timebase: timestamp_ns,
-            point_num: points.len() as u32,
-            lidar_id,
-            rsvd: [0u8; 3],
-            points: Vec::with_capacity(points.len()),
+        let mut counter = CdrWriter::new_counter();
+        encode_livox_frame_into(&mut counter, timestamp_ns, &self.lidar_frame, lidar_id, points);
+        let encoded_len = counter.len();
+        let publish_fn = || {
+            writer
+                .raw()
+                .publish_in_place(encoded_len, timestamp_ns, |slot| {
+                    let mut w = CdrWriter::from_slice(&mut slot[..encoded_len]);
+                    encode_livox_frame_into(
+                        &mut w,
+                        timestamp_ns,
+                        &self.lidar_frame,
+                        lidar_id,
+                        points,
+                    );
+                })
+                .map(|_| ())
         };
-        for pt in points {
-            frame.points.push(msg::LivoxPoint {
-                offset_time: pt.offset_time_ns,
-                x: pt.x,
-                y: pt.y,
-                z: pt.z,
-                reflectivity: pt.intensity as u8,
-                tag: pt.tag,
-                line: pt.line,
-            });
-        }
         if !self.diagnostics_enabled {
-            return writer
-                .publish(&frame)
-                .map_err(|e| format!("zenoh_publish(livox): {e}"));
+            return publish_fn().map_err(|e| format!("zenoh_publish(livox): {e}"));
         }
         let started = Instant::now();
-        let res = writer.publish(&frame);
+        let res = publish_fn();
         let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
         let matched = writer.matched_subscribers();
-        let payload_bytes = (frame.points.len() as u64) * 24;
+        let point_count = points.len();
+        let payload_bytes = (point_count as u64) * 24;
         let (rc, err_name) = match &res {
             Ok(()) => (0, "OK".to_owned()),
             Err(e) => (-1, e.clone()),
@@ -462,12 +481,39 @@ impl LidarDdsModule {
         eprintln!(
             "{{\"event\":\"livox_dds_write\",\"stream\":\"{stream}\",\
 \"rc\":{rc},\"rc_name\":\"{err_name}\",\"duration_ms\":{duration_ms:.6},\
-\"point_count\":{},\"payload_bytes\":{payload_bytes},\
+\"point_count\":{point_count},\"payload_bytes\":{payload_bytes},\
 \"publication_matched_query_rc\":0,\"publication_matched_query_rc_name\":\"OK\",\
-\"publication_matched_current_count\":{matched}}}",
-            frame.point_num
+\"publication_matched_current_count\":{matched}}}"
         );
         res.map_err(|e| format!("zenoh_publish(livox): {e}"))
+    }
+}
+
+pub fn encode_livox_frame_into(
+    w: &mut CdrWriter<'_>,
+    timestamp_ns: u64,
+    frame_id: &str,
+    lidar_id: u8,
+    points: &[LidarPoint],
+) {
+    w.write_i32((timestamp_ns / 1_000_000_000) as i32);
+    w.write_u32((timestamp_ns % 1_000_000_000) as u32);
+    w.write_str(frame_id);
+    w.write_u64(timestamp_ns);
+    w.write_u32(points.len() as u32);
+    w.write_u8(lidar_id);
+    w.write_u8(0);
+    w.write_u8(0);
+    w.write_u8(0);
+    w.write_u32(points.len() as u32);
+    for pt in points {
+        w.write_u32(pt.offset_time_ns);
+        w.write_f32(pt.x);
+        w.write_f32(pt.y);
+        w.write_f32(pt.z);
+        w.write_u8(pt.intensity as u8);
+        w.write_u8(pt.tag);
+        w.write_u8(pt.line);
     }
 }
 
@@ -491,4 +537,71 @@ fn log_writer_qos(stream: &str, shm_enabled: bool) {
 \"resource_limits\":{{\"present\":false,\"max_samples\":-1,\
 \"max_instances\":-1,\"max_samples_per_instance\":-1}}}}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtu_zenoh_bus::{CdrDecode, CdrEncode};
+
+    #[test]
+    fn direct_livox_cdr_matches_generated_codec() {
+        let points = vec![
+            LidarPoint {
+                x: 1.25,
+                y: -2.5,
+                z: 0.75,
+                intensity: 120.0,
+                offset_time_ns: 1_000,
+                tag: 16,
+                line: 3,
+                flags: 0,
+            },
+            LidarPoint {
+                x: -0.5,
+                y: 4.0,
+                z: 1.5,
+                intensity: 42.0,
+                offset_time_ns: 2_500,
+                tag: 0,
+                line: 7,
+                flags: 0,
+            },
+        ];
+        let ts = 1_700_000_000_123_456_789_u64;
+        let lidar_id = 17_u8;
+        let expected_struct = msg::LivoxFrame {
+            header: make_header(ts, "livox_frame"),
+            timebase: ts,
+            point_num: points.len() as u32,
+            lidar_id,
+            rsvd: [0u8; 3],
+            points: points
+                .iter()
+                .map(|pt| msg::LivoxPoint {
+                    offset_time: pt.offset_time_ns,
+                    x: pt.x,
+                    y: pt.y,
+                    z: pt.z,
+                    reflectivity: pt.intensity as u8,
+                    tag: pt.tag,
+                    line: pt.line,
+                })
+                .collect(),
+        };
+        let expected_bytes = expected_struct.encode_cdr();
+
+        let mut counter = CdrWriter::new_counter();
+        encode_livox_frame_into(&mut counter, ts, "livox_frame", lidar_id, &points);
+        assert_eq!(counter.len(), expected_bytes.len());
+
+        let mut direct_bytes = vec![0u8; counter.len()];
+        let mut w = CdrWriter::from_slice(&mut direct_bytes);
+        encode_livox_frame_into(&mut w, ts, "livox_frame", lidar_id, &points);
+        assert_eq!(w.len(), expected_bytes.len());
+        assert_eq!(direct_bytes, expected_bytes);
+
+        let decoded = msg::LivoxFrame::decode_cdr(&direct_bytes).unwrap();
+        assert_eq!(decoded, expected_struct);
+    }
 }

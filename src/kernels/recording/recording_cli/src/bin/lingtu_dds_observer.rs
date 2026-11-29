@@ -114,10 +114,11 @@ pub fn run_cli() -> ExitCode {
         thread::sleep(Duration::from_millis(10));
         for st in &mut streams {
             while let Some(s) = st.sub.take() {
+                let bytes_len = s.len() as u64;
                 st.total_samples += 1;
-                st.total_bytes += s.payload.len() as u64;
+                st.total_bytes += bytes_len;
                 st.window_samples += 1;
-                st.window_bytes += s.payload.len() as u64;
+                st.window_bytes += bytes_len;
             }
         }
         let now = Instant::now();

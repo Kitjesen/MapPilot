@@ -936,6 +936,19 @@ pub fn make_header(stamp_s: f64, frame_id: &str) -> msg::Header {
     }
 }
 
+pub fn to_map_meta(grid: &SafetyGrid2D, stamp: msg::Time) -> msg::MapMetaData {
+    msg::MapMetaData {
+        map_load_time: stamp,
+        resolution: grid.resolution as f32,
+        width: grid.cols as u32,
+        height: grid.rows as u32,
+        origin: msg::Pose {
+            position: msg::Point { x: grid.origin_x, y: grid.origin_y, z: 0.0 },
+            orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+}
+
 pub fn to_occupancy_msg(grid: &SafetyGrid2D, stamp_s: f64, frame_id: &str) -> msg::OccupancyGrid {
     let header = make_header(stamp_s, frame_id);
     let data: Vec<u8> = grid
@@ -947,16 +960,7 @@ pub fn to_occupancy_msg(grid: &SafetyGrid2D, stamp_s: f64, frame_id: &str) -> ms
         })
         .collect();
     msg::OccupancyGrid {
-        info: msg::MapMetaData {
-            map_load_time: header.stamp.clone(),
-            resolution: grid.resolution as f32,
-            width: grid.cols as u32,
-            height: grid.rows as u32,
-            origin: msg::Pose {
-                position: msg::Point { x: grid.origin_x, y: grid.origin_y, z: 0.0 },
-                orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
-            },
-        },
+        info: to_map_meta(grid, header.stamp.clone()),
         header,
         data,
     }

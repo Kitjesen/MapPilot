@@ -2,20 +2,25 @@
 
 //! Zenoh publisher for canonical `GnssFix` and `GnssStatus` messages (`gnss_dds_writer.cpp`).
 
+use std::sync::Arc;
+
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::{BusSession, TypedPublisher};
 
 use crate::gnss_protocol::GnssRecord;
 
 pub struct GnssDdsWriter {
-    _session: BusSession,
+    _session: Arc<BusSession>,
     fix_writer: TypedPublisher<msg::GnssFix>,
     status_writer: TypedPublisher<msg::GnssStatus>,
 }
 
 impl GnssDdsWriter {
     pub fn new(domain_id: i32) -> Result<Self, String> {
-        let session = BusSession::open(domain_id, None)?;
+        Self::with_session(Arc::new(BusSession::open(domain_id, None)?))
+    }
+
+    pub fn with_session(session: Arc<BusSession>) -> Result<Self, String> {
         let fix_writer = session
             .declare_typed_publisher::<msg::GnssFix>(topics::GNSS_FIX.wire_key, topics::GNSS_FIX.qos)?;
         let status_writer = session.declare_typed_publisher::<msg::GnssStatus>(

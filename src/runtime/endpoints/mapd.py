@@ -416,12 +416,22 @@ class MapClient:
         arguments: Mapping[str, Any],
         deadline_ms: int,
     ) -> dict[str, Any]:
-        from transport.zenoh_client import ZenohBusError, ZenohBusUnavailableError, shared_session
+        from transport.zenoh_client import (
+            ZenohBusError,
+            ZenohBusUnavailableError,
+            shared_querier,
+            shared_session,
+        )
 
         payload: dict[str, Any] = {"action": "ping"} if opcode == _PING else dict(arguments)
         try:
             session = shared_session(self.domain_id)
-            decoded = session.get_json(MAPD_QUERY_ZENOH_KEY, payload, timeout_ms=deadline_ms)
+            if hasattr(session._lib, "lt_zbus_querier_create"):
+                decoded = shared_querier(
+                    self.domain_id, MAPD_QUERY_ZENOH_KEY, timeout_ms=deadline_ms
+                ).get_json(payload)
+            else:
+                decoded = session.get_json(MAPD_QUERY_ZENOH_KEY, payload, timeout_ms=deadline_ms)
         except (ZenohBusUnavailableError, ZenohBusError, json.JSONDecodeError) as exc:
             raise MapClientError(
                 "mapd_unavailable",
