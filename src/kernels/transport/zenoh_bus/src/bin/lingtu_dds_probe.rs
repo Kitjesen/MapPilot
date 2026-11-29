@@ -400,8 +400,6 @@ const SPECS: &[TopicSpec] = &[
     TopicSpec { contract: &topics::NAV_WAY_POINT, factory: make_typed_reader::<PoseStamped> },
     TopicSpec { contract: &topics::SEMANTIC_INSTRUCTION, factory: make_typed_reader::<Text> },
     TopicSpec { contract: &topics::TRAVERSABILITY, factory: make_typed_reader::<OccupancyGrid> },
-    TopicSpec { contract: &topics::TERRAIN_MAP, factory: make_typed_reader::<PointCloud2> },
-    TopicSpec { contract: &topics::TERRAIN_MAP_EXT, factory: make_typed_reader::<PointCloud2> },
     TopicSpec { contract: &topics::MAP_CLEARING, factory: make_typed_reader::<Bool> },
     TopicSpec { contract: &topics::CLOUD_CLEARING, factory: make_typed_reader::<Bool> },
     TopicSpec { contract: &topics::CMD_VEL, factory: make_typed_reader::<FinalVelocityCommand> },
@@ -714,7 +712,7 @@ mod tests {
 
     #[test]
     fn spec_lookup_matches_canonical_wire_and_bare_names() {
-        assert_eq!(SPECS.len(), 48);
+        assert_eq!(SPECS.len(), 46);
         assert_eq!(
             find_spec("/lidar/raw_frame").unwrap().contract.wire_key,
             "rt/lidar/raw_frame"

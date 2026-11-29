@@ -196,8 +196,6 @@ TOPIC_ALLOWED_FRAME_IDS = {
     TOPICS.exploration_grid: (FRAMES.map, FRAMES.odom),
     TOPICS.exploration_snapshot: (FRAMES.map,),
     TOPICS.exploration_execution_snapshot: (FRAMES.map,),
-    TOPICS.terrain_map: (FRAMES.map, FRAMES.odom),
-    TOPICS.terrain_map_ext: (FRAMES.map, FRAMES.odom),
     TOPICS.traversability: (FRAMES.map,),
     TOPICS.local_traversability: (FRAMES.odom,),
     TOPICS.height_rays: (FRAMES.body,),

@@ -465,20 +465,6 @@ topics:
       port: navigation_state
       direction: in
       boundary: native
-  terrain_map:
-    topic: /nav/terrain_map
-    transport: dds
-    dds_topic: rt/nav/terrain_map
-    message_type: lingtu.dds.PointCloud2
-    qos_profile: LidarPointcloud
-    cpp_name: kNavTerrainMap
-  terrain_map_ext:
-    topic: /nav/terrain_map_ext
-    transport: dds
-    dds_topic: rt/nav/terrain_map_ext
-    message_type: lingtu.dds.PointCloud2
-    qos_profile: LidarPointcloud
-    cpp_name: kNavTerrainMapExt
   traversability:
     topic: /nav/traversability
     transport: dds

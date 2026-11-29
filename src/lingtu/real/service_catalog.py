@@ -274,11 +274,7 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             ),
             product_default=True,
             checks=("systemd", "native_binary", "dds", "status_file"),
-            topics=(
-                TOPICS.traversability,
-                TOPICS.terrain_map,
-                TOPICS.terrain_map_ext,
-            ),
+            topics=(TOPICS.traversability,),
             files=("/dev/shm/lingtu/traversability_status.json",),
             binaries=(
                 (

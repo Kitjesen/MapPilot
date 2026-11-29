@@ -978,33 +978,6 @@ pub fn encode_trinary_exploration(grid: &SafetyGrid2D, observed: &[u8]) -> Vec<u
         .collect()
 }
 
-pub fn to_terrain_cloud_msg(xyzi: &[f32], stamp_s: f64) -> msg::PointCloud2 {
-    let count = (xyzi.len() / 4) as u32;
-    let mut data = Vec::with_capacity((count as usize) * 16);
-    for c in xyzi.chunks_exact(4) {
-        data.extend_from_slice(&c[0].to_le_bytes());
-        data.extend_from_slice(&c[1].to_le_bytes());
-        data.extend_from_slice(&c[2].to_le_bytes());
-        data.extend_from_slice(&c[3].to_le_bytes());
-    }
-    msg::PointCloud2 {
-        header: make_header(stamp_s, "map"),
-        height: 1,
-        width: count,
-        fields: vec![
-            msg::PointField { name: "x".into(), offset: 0, datatype: POINT_FIELD_FLOAT32, count: 1 },
-            msg::PointField { name: "y".into(), offset: 4, datatype: POINT_FIELD_FLOAT32, count: 1 },
-            msg::PointField { name: "z".into(), offset: 8, datatype: POINT_FIELD_FLOAT32, count: 1 },
-            msg::PointField { name: "intensity".into(), offset: 12, datatype: POINT_FIELD_FLOAT32, count: 1 },
-        ],
-        is_bigendian: false,
-        point_step: 16,
-        row_step: count * 16,
-        data,
-        is_dense: false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -584,11 +584,11 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "lingtu_nav_core" in cargo
     assert "lingtu_map_core_rs" in cargo
     assert "lingtu_zenoh_bus" in cargo
-    assert "topics::TERRAIN_MAP.wire_key" in source
-    assert "topics::TERRAIN_MAP_EXT.wire_key" in source
+    assert "topics::TRAVERSABILITY.wire_key" in source
+    assert "topics::LOCAL_TRAVERSABILITY.wire_key" in source
     assert "topics::MAP_CLEARING.wire_key" in source
     assert "topics::CLOUD_CLEARING.wire_key" in source
-    assert "use lingtu_zenoh_bus::{BusPublisher, BusSession, CdrEncode};" in source
+    assert "use lingtu_zenoh_bus::BusSession;" in source
     assert "dds_qset_reliability" not in source
     assert "TerrainAnalysisCore::new(" in source
     assert "DynamicClearCore::new(" in source
@@ -1005,12 +1005,9 @@ def test_native_endpoint_accepts_only_typed_command_and_operator_motion_inputs()
 def test_nav_endpoint_uses_relative_height_when_cloud_has_no_height_field() -> None:
     navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
     navd_lib = _read("src/kernels/nav/nav_rt/src/navd.rs")
-    trav_bin = _read("src/kernels/nav/nav_rt/src/bin/lingtu_traversability_dds.rs")
 
     assert "let ground_z = (sensor_origin[2] - self.sensor_offset_z_m) as f32;" in navd_lib
     assert "(wz - ground_z).max(0.0)" in navd_lib
-    assert "topics::TERRAIN_MAP.wire_key" in trav_bin
-    assert "topics::TERRAIN_MAP_EXT.wire_key" in trav_bin
     assert "topics::MAP_CLEARING.wire_key" in navd_bin
     assert "topics::CLOUD_CLEARING.wire_key" in navd_bin
     assert "rt.scene.clear();" in navd_bin

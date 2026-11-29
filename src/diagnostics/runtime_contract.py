@@ -131,8 +131,6 @@ CANONICAL_NAV_TOPICS = (
     TOPICS.exploration_execution_snapshot,
     TOPICS.global_path,
     TOPICS.local_path,
-    TOPICS.terrain_map,
-    TOPICS.terrain_map_ext,
     TOPICS.traversability,
     TOPICS.cmd_vel,
 )
@@ -181,7 +179,6 @@ RUNTIME_DATA_FLOW = (
             TOPICS.registered_cloud,
             TOPICS.map_cloud,
             TOPICS.exploration_grid,
-            TOPICS.terrain_map_ext,
         ),
         outputs=(TOPICS.exploration_way_point,),
         owner="maps_or_tare_adapter",
@@ -261,8 +258,6 @@ RUNTIME_DATA_FLOW = (
         name="local_planning_and_following",
         inputs=(
             TOPICS.odometry,
-            TOPICS.terrain_map,
-            TOPICS.terrain_map_ext,
             TOPICS.traversability,
             TOPICS.global_path,
             TOPICS.nav_way_point,
@@ -270,7 +265,7 @@ RUNTIME_DATA_FLOW = (
         outputs=(TOPICS.local_path, TOPICS.local_planner_control_hint, TOPICS.cmd_vel),
         owner="lingtu_autonomy",
         frame_role="map_odom_body_local_terrain",
-        map_dependency="live_terrain_maps_traversability_and_global_path",
+        map_dependency="live_traversability_and_global_path",
         producer="LocalPlanner_and_PathFollower",
         consumers=("PathFollower", "SafetyRing", "VelocityMux", "GatewayModule"),
         frequency="local_plan_5_20hz_cmd_vel_20_50hz",
@@ -457,15 +452,13 @@ ALGORITHM_INTERFACES = {
         name="local_planning_and_following",
         inputs=(
             TOPICS.odometry,
-            TOPICS.terrain_map,
-            TOPICS.terrain_map_ext,
             TOPICS.traversability,
             TOPICS.global_path,
             TOPICS.nav_way_point,
         ),
         outputs=(TOPICS.local_path, TOPICS.local_planner_control_hint, TOPICS.cmd_vel),
         owner="lingtu_autonomy",
-        map_dependency="live_terrain_maps_traversability_and_global_path",
+        map_dependency="live_traversability_and_global_path",
     ),
 }
 
@@ -625,10 +618,7 @@ def _resolved_runtime_data_flow(
             inputs = _dedupe_runtime_tokens(
                 source.algorithm_entry_outputs
                 + source.algorithm_context_outputs
-                + (
-                    TOPICS.exploration_grid,
-                    TOPICS.terrain_map_ext,
-                )
+                + (TOPICS.exploration_grid,)
             )
         elif stage.name == "command_boundary":
             outputs = (source.command_sink,)

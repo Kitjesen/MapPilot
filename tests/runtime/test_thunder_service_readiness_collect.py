@@ -942,8 +942,6 @@ def test_thunder_service_readiness_collector_lists_catalog_dds_topics() -> None:
     ]
     assert report["services"]["traversability"]["dds_topics"] == [
         "rt/nav/traversability",
-        "rt/nav/terrain_map",
-        "rt/nav/terrain_map_ext",
     ]
     assert report["services"]["driver"]["dds_topics"] == [
         "rt/nav/cmd_vel",

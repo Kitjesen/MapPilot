@@ -213,16 +213,8 @@ def test_real_catalog_declares_product_readiness_contracts():
         "dds",
         "status_file",
     ]
-    assert metadata["traversability"]["topics"] == [
-        TOPICS.traversability,
-        TOPICS.terrain_map,
-        TOPICS.terrain_map_ext,
-    ]
-    assert metadata["traversability"]["dds_topics"] == [
-        "rt/nav/traversability",
-        "rt/nav/terrain_map",
-        "rt/nav/terrain_map_ext",
-    ]
+    assert metadata["traversability"]["topics"] == [TOPICS.traversability]
+    assert metadata["traversability"]["dds_topics"] == ["rt/nav/traversability"]
     assert metadata["traversability"]["binaries"] == [
         {
             "name": "traversability_dds",
@@ -406,8 +398,6 @@ def test_install_services_and_runtime_order():
     )
     assert runtime_dds_topics()["traversability"]["dds_topics"] == (
         "rt/nav/traversability",
-        "rt/nav/terrain_map",
-        "rt/nav/terrain_map_ext",
     )
     assert "nav" not in runtime_dds_topics()
     assert runtime_dds_topics()["driver"]["dds_topics"] == (

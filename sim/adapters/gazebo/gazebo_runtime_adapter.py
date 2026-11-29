@@ -12,9 +12,8 @@ The point-cloud path treats raw Gazebo lidar points as sensor-frame points,
 projects them through the configured body->lidar mounting extrinsic, and then projects
 the live cloud through the timestamp-matched odom->body pose. This keeps
 `/slam/map_cloud` live and odom-fixed, `/slam/registered_cloud` body-relative,
-`/nav/terrain_map` as the CMU-style local-planner input, and
-`/slam/cumulative_map_cloud` plus `/nav/terrain_map_ext` as simulation-only
-accumulated maps for Gazebo deliverable gates.
+and `/slam/cumulative_map_cloud` as a simulation-only accumulated map for
+Gazebo deliverable gates.
 """
 
 from __future__ import annotations
@@ -97,7 +96,7 @@ def main() -> int:
         from geometry_msgs.msg import TransformStamped
         from nav_msgs.msg import Odometry
         from rclpy.node import Node
-        from sensor_msgs.msg import CameraInfo, Image, LaserScan, PointCloud2, PointField
+        from sensor_msgs.msg import CameraInfo, Image, LaserScan, PointCloud2
         from sensor_msgs_py import point_cloud2
         from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
     except ImportError as exc:
@@ -138,19 +137,6 @@ def main() -> int:
             self.declare_parameter("cloud_self_filter_min_z", -0.30)
             self.declare_parameter("cloud_self_filter_max_z", 0.48)
             self.declare_parameter("max_cloud_odom_stamp_lag_sec", 0.25)
-            self.declare_parameter("terrain_height_reference_z", 0.0)
-            self.declare_parameter("terrain_min_height", 0.05)
-            self.declare_parameter("terrain_max_height", 1.60)
-            self.declare_parameter("terrain_max_body_range", 4.0)
-            self.declare_parameter("terrain_map_ext_max_body_range", 8.0)
-            self.declare_parameter("terrain_self_filter_forward", 0.62)
-            self.declare_parameter("terrain_self_filter_backward", 0.40)
-            self.declare_parameter("terrain_self_filter_lateral", 0.34)
-            self.declare_parameter("terrain_self_filter_min_z", -0.30)
-            self.declare_parameter("terrain_self_filter_max_z", 0.36)
-            self.declare_parameter("terrain_ext_exclude_near_field", True)
-            self.declare_parameter("terrain_ext_near_field_forward", 0.60)
-            self.declare_parameter("terrain_ext_near_field_lateral", 0.25)
             self.declare_parameter("publish_cumulative_map", True)
             self.declare_parameter("cumulative_voxel_size", 0.08)
             self.declare_parameter("cumulative_max_points", 80000)
@@ -208,54 +194,6 @@ def main() -> int:
                 0.0,
                 float(self.get_parameter("max_cloud_odom_stamp_lag_sec").value),
             )
-            self._terrain_height_reference_z = float(
-                self.get_parameter("terrain_height_reference_z").value
-            )
-            self._terrain_min_height = max(
-                0.0,
-                float(self.get_parameter("terrain_min_height").value),
-            )
-            self._terrain_max_height = max(
-                self._terrain_min_height,
-                float(self.get_parameter("terrain_max_height").value),
-            )
-            self._terrain_max_body_range = max(
-                0.1,
-                float(self.get_parameter("terrain_max_body_range").value),
-            )
-            self._terrain_map_ext_max_body_range = max(
-                self._terrain_max_body_range,
-                float(self.get_parameter("terrain_map_ext_max_body_range").value),
-            )
-            self._terrain_self_filter_forward = max(
-                0.0,
-                float(self.get_parameter("terrain_self_filter_forward").value),
-            )
-            self._terrain_self_filter_backward = max(
-                0.0,
-                float(self.get_parameter("terrain_self_filter_backward").value),
-            )
-            self._terrain_self_filter_lateral = max(
-                0.0,
-                float(self.get_parameter("terrain_self_filter_lateral").value),
-            )
-            self._terrain_self_filter_min_z = float(
-                self.get_parameter("terrain_self_filter_min_z").value
-            )
-            self._terrain_self_filter_max_z = float(
-                self.get_parameter("terrain_self_filter_max_z").value
-            )
-            self._terrain_ext_exclude_near_field = bool(
-                self.get_parameter("terrain_ext_exclude_near_field").value
-            )
-            self._terrain_ext_near_field_forward = max(
-                0.0,
-                float(self.get_parameter("terrain_ext_near_field_forward").value),
-            )
-            self._terrain_ext_near_field_lateral = max(
-                0.0,
-                float(self.get_parameter("terrain_ext_near_field_lateral").value),
-            )
             self._publish_cumulative_map_enabled = bool(
                 self.get_parameter("publish_cumulative_map").value
             )
@@ -284,12 +222,6 @@ def main() -> int:
 
             self._odom_pub = self.create_publisher(Odometry, self._cfg.lingtu_odometry, 10)
             self._map_cloud_pub = self.create_publisher(PointCloud2, self._cfg.lingtu_map_cloud, 2)
-            self._terrain_map_pub = self.create_publisher(PointCloud2, self._cfg.lingtu_terrain_map, 2)
-            self._terrain_map_ext_pub = self.create_publisher(
-                PointCloud2,
-                self._cfg.lingtu_terrain_map_ext,
-                2,
-            )
             self._cumulative_map_cloud_pub = self.create_publisher(
                 PointCloud2,
                 self._cfg.lingtu_cumulative_map_cloud,
@@ -409,12 +341,6 @@ def main() -> int:
             if self._point_count(map_cloud) <= 0:
                 return
             self._map_cloud_pub.publish(map_cloud)
-            self._terrain_map_pub.publish(
-                self._terrain_cloud_from_xyz(
-                    map_cloud,
-                    max_body_range=self._terrain_max_body_range,
-                )
-            )
             self._publish_cumulative_map(map_cloud)
 
         def _on_scan(self, msg: LaserScan) -> None:
@@ -454,12 +380,6 @@ def main() -> int:
             map_cloud = self._body_cloud_to_odom(registered_cloud)
             map_cloud.header.frame_id = FRAMES.odom
             self._map_cloud_pub.publish(map_cloud)
-            self._terrain_map_pub.publish(
-                self._terrain_cloud_from_xyz(
-                    map_cloud,
-                    max_body_range=self._terrain_max_body_range,
-                )
-            )
             self._publish_cumulative_map(map_cloud)
 
         def _transform_cloud(self, msg: PointCloud2, *, target_frame: str) -> PointCloud2:
@@ -560,50 +480,6 @@ def main() -> int:
             out.header.frame_id = frame_id
             return out
 
-        def _terrain_cloud_from_xyz(
-            self,
-            msg: PointCloud2,
-            *,
-            max_body_range: float,
-            exclude_near_field: bool = False,
-        ) -> PointCloud2:
-            names = {field.name for field in msg.fields}
-            header = copy.deepcopy(msg.header)
-            header.frame_id = FRAMES.odom
-            if not {"x", "y", "z"} <= names:
-                return self._create_xyzi_cloud(header, [])
-            points = []
-            pose = self._pose_for_stamp(_stamp_sec(msg.header.stamp))
-            max_body_range_sq = max_body_range * max_body_range
-            for x, y, z in point_cloud2.read_points(
-                msg,
-                field_names=("x", "y", "z"),
-                skip_nans=True,
-            ):
-                px, py, pz = float(x), float(y), float(z)
-                if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
-                    continue
-                height = max(0.0, pz - self._terrain_height_reference_z)
-                if height < self._terrain_min_height or height > self._terrain_max_height:
-                    continue
-                bx, by, bz = _odom_xyz_to_body((px, py, pz), pose)
-                if bx * bx + by * by + bz * bz > max_body_range_sq:
-                    continue
-                if self._is_self_filter_point((bx, by, bz)):
-                    continue
-                if exclude_near_field and self._is_terrain_ext_near_field_point((bx, by, bz)):
-                    continue
-                points.append((px, py, pz, height))
-            return self._create_xyzi_cloud(header, points)
-
-        def _is_self_filter_point(self, point: tuple[float, float, float]) -> bool:
-            bx, by, bz = point
-            return (
-                -self._terrain_self_filter_backward <= bx <= self._terrain_self_filter_forward
-                and abs(by) <= self._terrain_self_filter_lateral
-                and self._terrain_self_filter_min_z <= bz <= self._terrain_self_filter_max_z
-            )
-
         def _is_body_self_filter_point(self, point: tuple[float, float, float]) -> bool:
             bx, by, bz = point
             return (
@@ -611,23 +487,6 @@ def main() -> int:
                 and abs(by) <= self._cloud_self_filter_lateral
                 and self._cloud_self_filter_min_z <= bz <= self._cloud_self_filter_max_z
             )
-
-        def _is_terrain_ext_near_field_point(self, point: tuple[float, float, float]) -> bool:
-            bx, by, _ = point
-            return (
-                0.0 < bx < self._terrain_ext_near_field_forward
-                and abs(by) < self._terrain_ext_near_field_lateral
-            )
-
-        @staticmethod
-        def _create_xyzi_cloud(header, points: list[tuple[float, float, float, float]]) -> PointCloud2:
-            fields = [
-                PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
-                PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
-                PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
-                PointField(name="intensity", offset=12, datatype=PointField.FLOAT32, count=1),
-            ]
-            return point_cloud2.create_cloud(header, fields, points)
 
         def _publish_cumulative_map(self, map_cloud: PointCloud2) -> None:
             if not self._publish_cumulative_map_enabled:
@@ -673,13 +532,6 @@ def main() -> int:
                 points,
             )
             self._cumulative_map_cloud_pub.publish(out)
-            self._terrain_map_ext_pub.publish(
-                self._terrain_cloud_from_xyz(
-                    out,
-                    max_body_range=self._terrain_map_ext_max_body_range,
-                    exclude_near_field=self._terrain_ext_exclude_near_field,
-                )
-            )
 
         @staticmethod
         def _point_count(msg: PointCloud2) -> int:

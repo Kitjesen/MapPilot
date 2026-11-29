@@ -728,8 +728,6 @@ class TestTareTopicContract(unittest.TestCase):
         self.assertEqual(remaps.get("/state_estimation"), TOPICS.odometry)
         self.assertEqual(remaps.get("/state_estimation_at_scan"), TOPICS.odometry)
         self.assertEqual(remaps.get("/registered_scan"), TOPICS.map_cloud)
-        self.assertEqual(remaps.get("/terrain_map"), "/nav/terrain_map")
-        self.assertEqual(remaps.get("/terrain_map_ext"), "/nav/terrain_map_ext")
         self.assertEqual(remaps.get("/way_point"), "/exploration/way_point")
         self.assertEqual(remaps.get("/global_path"), "/exploration/global_path")
         self.assertEqual(remaps.get("/local_path"), "/exploration/local_path")
