@@ -91,10 +91,10 @@ driver:
   tls_key_file: ""
   tls_server_name: ""
 
-# LiDAR sensor
+# LiDAR sensor (Livox MID-360 / MID-360S share identical 65x65x60 mm housing, optical origin, and ICM40609 IMU frame)
 lidar:
-  network_interface: "eth0"   # Interface that owns the MID-360 host address.
-  lidar_ip: "192.168.123.20"  # Unitree expansion-dock MID-360 default.
+  network_interface: "eth0"   # Interface that owns the MID-360/MID-360S host address.
+  lidar_ip: "192.168.123.20"  # Unitree expansion-dock MID-360/MID-360S static IP (reconfigure factory 192.168.1.1xx to .123.20).
   host_ip: "192.168.123.18"   # Go2 expansion-board NIC on the Livox subnet.
   # Installed six-piece printed mount, nominal body/base->lidar TF (m/rad).
   # Optical origin: +80 mm height and +78.57 mm forward from the 13 deg mount.

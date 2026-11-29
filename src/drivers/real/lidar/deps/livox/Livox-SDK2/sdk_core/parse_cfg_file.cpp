@@ -32,7 +32,9 @@ namespace lidar {
 
 const std::map<std::string, LivoxLidarDeviceType> dev_type_map = {
   {"HAP",     kLivoxLidarTypeIndustrialHAP},
-  {"MID360",  kLivoxLidarTypeMid360}
+  {"MID360",  kLivoxLidarTypeMid360},
+  {"Mid360s", kLivoxLidarTypeMid360s},
+  {"MID360S", kLivoxLidarTypeMid360s}
 };
 
 
@@ -127,27 +129,17 @@ bool ParseCfgFile::Parse(std::shared_ptr<std::vector<LivoxLidarCfg>>& lidars_cfg
   }
 
 
-  if (doc.HasMember("HAP") && doc["HAP"].IsObject()) {
-    uint8_t device_type = dev_type_map.at("HAP");
-    const rapidjson::Value &object = doc["HAP"];
+  for (const char* section : {"HAP", "MID360", "Mid360s", "MID360S"}) {
+    if (doc.HasMember(section) && doc[section].IsObject()) {
+      uint8_t device_type = dev_type_map.at(section);
+      const rapidjson::Value &object = doc[section];
 
-    if (!ParseLidarCfg(object, device_type, lidars_cfg_ptr, custom_lidars_cfg_ptr)) {
-      if (raw_file) {
-        std::fclose(raw_file);
+      if (!ParseLidarCfg(object, device_type, lidars_cfg_ptr, custom_lidars_cfg_ptr)) {
+        if (raw_file) {
+          std::fclose(raw_file);
+        }
+        return false;
       }
-      return false;
-    }
-  }
-
-  if (doc.HasMember("MID360") && doc["MID360"].IsObject()) {
-    uint8_t device_type = dev_type_map.at("MID360");
-    const rapidjson::Value &object = doc["MID360"];
-
-    if (!ParseLidarCfg(object, device_type, lidars_cfg_ptr, custom_lidars_cfg_ptr)) {
-      if (raw_file) {
-        std::fclose(raw_file);
-      }
-      return false;
     }
   }
 

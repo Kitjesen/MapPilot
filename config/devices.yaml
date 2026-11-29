@@ -30,7 +30,7 @@ devices:
     type: lidar
     enabled: true
     driver: livox_sdk2
-    description: "Livox MID-360 360-degree 3D LiDAR"
+    description: "Livox MID-360 / MID-360S 360-degree 3D LiDAR"
     network:
       ip: "192.168.123.20"
       port: 56100

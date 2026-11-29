@@ -17,6 +17,7 @@ from pathlib import Path
 SOURCE_EXCLUDE_PREFIXES = (
     "sim/",
     "result/",
+    "paper/",
     "web/",
     "designs/",
     "research/",
@@ -25,6 +26,9 @@ SOURCE_EXCLUDE_PREFIXES = (
     "third_party/",
     "tools/robot/",
     "tools/calibration/",
+    "tools/simstudio/",
+    "tools/bench/",
+    "tools/datasets/",
     "build/",
     "artifacts/",
     ".git/",
@@ -34,8 +38,28 @@ SOURCE_KEEP_PREFIXES = (
     "sim/__init__.py",
     "sim/runtime/qualification/",
 )
-SOURCE_EXCLUDE_EXACT = {".git", "build", "artifacts", "result", "web", "tests", "third_party"}
-REMOTE_SKIP_DIRS = {".git", "build", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+SOURCE_EXCLUDE_EXACT = {".git", "build", "artifacts", "result", "paper", "web", "tests", "third_party"}
+REMOTE_SKIP_DIRS = {
+    ".git",
+    "build",
+    "install",
+    "dist",
+    "target",
+    "artifacts",
+    "paper",
+    "result",
+    "designs",
+    "research",
+    "datasets",
+    "tests",
+    "third_party",
+    "web",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+}
 
 
 def _sha1_file(path: Path) -> str:
@@ -117,10 +141,21 @@ def _query_remote_manifest(ssh_base: list[str], remote_dir: str, skip_repo_dirs:
         "import hashlib, json, os, pathlib, sys; "
         "root = pathlib.Path(sys.argv[1]); "
         "skip = set(json.loads(sys.argv[2])); "
+        "skip_repo = bool(int(sys.argv[3])); "
         "out = {}; "
         "\nif root.is_dir():\n"
         "  for dp, dns, fns in os.walk(root):\n"
-        "    dns[:] = [d for d in dns if d not in skip]\n"
+        "    rel_dir = pathlib.Path(dp).relative_to(root).as_posix()\n"
+        "    if skip_repo and rel_dir == '.':\n"
+        "      dns[:] = [d for d in dns if d not in skip]\n"
+        "    elif skip_repo and rel_dir == 'sim':\n"
+        "      dns[:] = [d for d in dns if d == 'runtime']\n"
+        "    elif skip_repo and rel_dir == 'sim/runtime':\n"
+        "      dns[:] = [d for d in dns if d == 'qualification']\n"
+        "    elif skip_repo and rel_dir == 'tools':\n"
+        "      dns[:] = [d for d in dns if d not in {'robot', 'calibration', 'simstudio', 'bench', 'datasets'}]\n"
+        "    else:\n"
+        "      dns[:] = [d for d in dns if d not in {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'node_modules', 'target'}]\n"
         "    for fn in fns:\n"
         "      p = pathlib.Path(dp) / fn\n"
         "      if not p.is_file(): continue\n"
@@ -131,7 +166,7 @@ def _query_remote_manifest(ssh_base: list[str], remote_dir: str, skip_repo_dirs:
         "print(json.dumps(out))"
     )
     skip = sorted(REMOTE_SKIP_DIRS) if skip_repo_dirs else []
-    remote_cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(remote_dir)} {shlex.quote(json.dumps(skip))}"
+    remote_cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(remote_dir)} {shlex.quote(json.dumps(skip))} {1 if skip_repo_dirs else 0}"
     res = subprocess.run([*ssh_base, remote_cmd], capture_output=True, text=True, check=True)
     return json.loads(res.stdout or "{}")
 
@@ -177,6 +212,7 @@ def _sync_tree(
     mode_fn,
     skip_repo_dirs: bool,
     label: str,
+    prune_prefixes: tuple[str, ...] = (),
 ) -> tuple[int, float]:
     t0 = time.monotonic()
     remote_manifest = _query_remote_manifest(ssh_base, remote_dir, skip_repo_dirs)
@@ -186,11 +222,15 @@ def _sync_tree(
         if meta is None or meta[0] != full.stat().st_size or meta[1] != _sha1_file(full):
             changed.append((rel, full))
 
-    to_delete = sorted(
-        (set(remote_manifest.keys()) - set(local_files.keys()))
-        if delete_extraneous
-        else (candidate_deletes & set(remote_manifest.keys()))
-    )
+    if delete_extraneous:
+        to_delete = sorted(set(remote_manifest.keys()) - set(local_files.keys()))
+    else:
+        stale_in_prefixes = {
+            rel
+            for rel in remote_manifest
+            if rel not in local_files and any(rel.startswith(prefix) for prefix in prune_prefixes)
+        }
+        to_delete = sorted((candidate_deletes & set(remote_manifest.keys())) | stale_in_prefixes)
 
     delta_kb = 0.0
     if changed:
@@ -231,6 +271,11 @@ def main() -> int:
     parser.add_argument("--source", type=Path, help="Local repository path")
     parser.add_argument("--remote-dir", default="/home/unitree/lingtu-work", help="Remote repo dir")
     parser.add_argument("--robot", default="", help="Target robot <vendor>/<model> for mesh filter")
+    parser.add_argument(
+        "--prune-prefixes",
+        default="src/,config/,scripts/",
+        help="Comma-separated remote prefixes under --remote-dir to prune stale files not in local source (empty disables)",
+    )
     parser.add_argument("--web-dist", type=Path, help="Local web/dist path")
     parser.add_argument("--remote-web-dir", default="/home/unitree/lingtu-deploy-web/dist", help="Remote Web staging dir")
     parser.add_argument("--remote-web-tar", default="", help="Optional remote tarball rebuilt with pigz/gzip")
@@ -241,6 +286,7 @@ def main() -> int:
 
     ssh_base = _build_ssh_base(args)
     target_vendor = args.robot.split("/", 1)[0] if args.robot else None
+    prune_prefixes = tuple(p.strip() for p in args.prune_prefixes.split(",") if p.strip())
 
     if args.source:
         src_files, deleted = _collect_source_files(args.source.resolve(), target_vendor)
@@ -250,6 +296,7 @@ def main() -> int:
             args.remote_dir,
             deleted,
             delete_extraneous=False,
+            prune_prefixes=prune_prefixes,
             mode_fn=lambda r: 0o755 if (r.endswith(".sh") or r.endswith(".py") or r.startswith("scripts/")) else 0o644,
             skip_repo_dirs=True,
             label="source",
@@ -263,6 +310,7 @@ def main() -> int:
             args.remote_web_dir,
             set(),
             delete_extraneous=True,
+            prune_prefixes=(),
             mode_fn=lambda _r: 0o644,
             skip_repo_dirs=False,
             label="web",
