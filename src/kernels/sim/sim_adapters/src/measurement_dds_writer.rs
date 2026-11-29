@@ -2,13 +2,15 @@
 
 //! Zenoh publisher for typed Thermal, Acoustic, and Semantic measurements (`measurement_dds_writer.cpp`).
 
+use std::sync::Arc;
+
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::{BusSession, TypedPublisher};
 
 use crate::measurement_protocol::{MeasurementModality, MeasurementRecord};
 
 pub struct MeasurementDdsWriter {
-    _session: BusSession,
+    _session: Arc<BusSession>,
     thermal: TypedPublisher<msg::ThermalImage>,
     acoustic: TypedPublisher<msg::AcousticBlock>,
     semantic: TypedPublisher<msg::SemanticImage>,
@@ -16,7 +18,10 @@ pub struct MeasurementDdsWriter {
 
 impl MeasurementDdsWriter {
     pub fn new(domain_id: i32) -> Result<Self, String> {
-        let session = BusSession::open(domain_id, None)?;
+        Self::with_session(Arc::new(BusSession::open(domain_id, None)?))
+    }
+
+    pub fn with_session(session: Arc<BusSession>) -> Result<Self, String> {
         let thermal = session.declare_typed_publisher::<msg::ThermalImage>(
             topics::SENSOR_THERMAL.wire_key,
             topics::SENSOR_THERMAL.qos,

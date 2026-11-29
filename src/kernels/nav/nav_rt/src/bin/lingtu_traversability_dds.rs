@@ -18,7 +18,7 @@ use lingtu_nav_core::dynamic_clear::{DynamicClearCore, DynamicClearParams};
 use lingtu_nav_core::terrain::{TerrainAnalysisCore, TerrainParams};
 use lingtu_nav_rt::traversability::{
     build_fast_occupancy_grid, build_height_risk_grid, build_surface_risk_grid, cloud_to_map_xyz,
-    encode_trinary_exploration, make_header, project_risk_to_odom, to_occupancy_msg,
+    encode_trinary_exploration, make_header, project_risk_to_odom, to_map_meta, to_occupancy_msg,
     ObservedFreeCache, Pose6D, RigidTransform, RollingExplorationMap, SafetyGrid2D,
     TransformBuffer,
 };
@@ -655,13 +655,9 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             }
         }
 
-        // Process latest registered cloud.
-        let mut latest_cloud: Option<msg::PointCloud2> = None;
-        while let Ok(Some((c, _))) = cloud_sub.take() {
-            cloud_count += 1;
-            latest_cloud = Some(c);
-        }
-        if let Some(cloud_msg) = latest_cloud {
+        // Process latest registered cloud (skip decoding intermediate queued frames).
+        if let Ok(Some((cloud_msg, _, drained))) = cloud_sub.take_latest() {
+            cloud_count += drained as u64;
             cloud_input_frame = match cloud_msg.header.frame_id.as_str() {
                 "body" | "base_link" | "base" => "body".to_owned(),
                 other => other.to_owned(),
@@ -732,74 +728,102 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                             let terrain_fresh = last_terrain_stamp_s > 0.0
                                 && (c_stamp - last_terrain_stamp_s).abs() <= terrain_max_age_s;
 
-                            // Fuse fresh terrain risk into fast occupancy for /nav/traversability.
-                            if terrain_fresh {
-                                if let Some(ref tr) = terrain_risk {
-                                    let _ = occ_grid.merge_max(tr);
+                            // Fuse fresh terrain risk and publish /nav/traversability + /nav/local_traversability when matched.
+                            let want_trav = trav_pub.has_matching_subscribers();
+                            let want_local = odom_frame == "odom"
+                                && local_trav_pub.has_matching_subscribers();
+                            if want_trav || want_local {
+                                if terrain_fresh {
+                                    if let Some(ref tr) = terrain_risk {
+                                        let _ = occ_grid.merge_max(tr);
+                                    }
+                                }
+                                if want_trav {
+                                    let _ = trav_pub
+                                        .publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"));
+                                }
+                                if want_local {
+                                    if let (Some(ref ob), Some(ref mo)) = (&odom_body, &mo) {
+                                        let local = project_risk_to_odom(
+                                            &occ_grid,
+                                            mo,
+                                            [ob.tx, ob.ty, ob.tz],
+                                            if cfg.terrain_no_data_obstacle { 100.0 } else { 0.0 },
+                                        );
+                                        let _ = local_trav_pub
+                                            .publish(&to_occupancy_msg(&local, c_stamp, "odom"));
+                                    }
                                 }
                             }
-                            let _ = trav_pub.publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"));
 
-                            if odom_frame == "odom" {
-                                if let (Some(ref ob), Some(ref mo)) = (&odom_body, &mo) {
-                                    let local = project_risk_to_odom(
-                                        &occ_grid,
-                                        mo,
-                                        [ob.tx, ob.ty, ob.tz],
-                                        if cfg.terrain_no_data_obstacle { 100.0 } else { 0.0 },
-                                    );
-                                    let _ = local_trav_pub.publish(&to_occupancy_msg(&local, c_stamp, "odom"));
-                                }
-                            }
-
-                            // Update rolling 3D occupancy & publish ExplorationGrid + ExplorationExecutionGrid.
+                            // Update rolling 3D occupancy & publish ExplorationGrid + ExplorationExecutionGrid when matched.
                             if let Some(ref mut re) = rolling_exp {
                                 let stamp_ns = (c_stamp.max(0.0) * 1e9).round() as i64;
                                 if let Ok(mut snap) = re.update(&xyz, sensor_origin, pose.z, stamp_ns) {
-                                    if terrain_fresh {
-                                        if let Some(ref tr) = terrain_risk {
-                                            let _ = snap.grid.merge_max_masked(tr, &snap.observed);
+                                    let want_grid = exp_grid_pub.has_matching_subscribers();
+                                    let want_snap = exp_snap_pub.has_matching_subscribers();
+                                    let want_exec = exp_exec_pub.has_matching_subscribers();
+                                    if want_grid || want_snap || want_exec {
+                                        if terrain_fresh {
+                                            if let Some(ref tr) = terrain_risk {
+                                                let _ = snap.grid.merge_max_masked(tr, &snap.observed);
+                                            }
+                                        }
+                                        let mut trinary = Some(encode_trinary_exploration(
+                                            &snap.grid,
+                                            &snap.observed,
+                                        ));
+                                        let mut header = Some(make_header(c_stamp, "map"));
+                                        let mut info = Some(to_map_meta(
+                                            &snap.grid,
+                                            header.as_ref().unwrap().stamp.clone(),
+                                        ));
+                                        if want_grid {
+                                            let rem = want_snap || want_exec;
+                                            let _ = exp_grid_pub.publish(&msg::OccupancyGrid {
+                                                header: if rem { header.clone().unwrap() } else { header.take().unwrap() },
+                                                info: if rem { info.clone().unwrap() } else { info.take().unwrap() },
+                                                data: if rem { trinary.clone().unwrap() } else { trinary.take().unwrap() },
+                                            });
+                                        }
+                                        if want_snap {
+                                            let _ = exp_snap_pub.publish(&msg::ExplorationGrid {
+                                                header: if want_exec { header.clone().unwrap() } else { header.take().unwrap() },
+                                                info: if want_exec { info.clone().unwrap() } else { info.take().unwrap() },
+                                                data: if want_exec { trinary.clone().unwrap() } else { trinary.take().unwrap() },
+                                                session_id: cfg.product_session_id.clone(),
+                                                map_id: exp_map_id.clone(),
+                                                map_content_epoch: exp_map_epoch,
+                                                reset_epoch: exp_reset_epoch,
+                                                generation: snap.generation,
+                                                live: exp_live,
+                                            });
+                                        }
+                                        if want_exec {
+                                            let trinary_vec = trinary.take().unwrap();
+                                            let (terrain_cost, tr_ready) = if terrain_fresh {
+                                                if let Some(ref tr) = terrain_risk {
+                                                    tr.project_u8(&snap.grid, 100)
+                                                } else {
+                                                    (vec![100u8; trinary_vec.len()], false)
+                                                }
+                                            } else {
+                                                (vec![100u8; trinary_vec.len()], false)
+                                            };
+                                            let _ = exp_exec_pub.publish(&msg::ExplorationExecutionGrid {
+                                                header: header.take().unwrap(),
+                                                info: info.take().unwrap(),
+                                                occupancy: trinary_vec,
+                                                terrain_cost,
+                                                session_id: cfg.product_session_id.clone(),
+                                                reset_epoch: exp_reset_epoch,
+                                                generation: snap.generation,
+                                                live: true,
+                                                terrain_risk_stamp: make_header(last_terrain_stamp_s, "map").stamp,
+                                                terrain_risk_ready: tr_ready,
+                                            });
                                         }
                                     }
-                                    let trinary = encode_trinary_exploration(&snap.grid, &snap.observed);
-                                    let base_occ = to_occupancy_msg(&snap.grid, c_stamp, "map");
-                                    let _ = exp_grid_pub.publish(&msg::OccupancyGrid {
-                                        header: base_occ.header.clone(),
-                                        info: base_occ.info.clone(),
-                                        data: trinary.clone(),
-                                    });
-                                    let _ = exp_snap_pub.publish(&msg::ExplorationGrid {
-                                        header: base_occ.header.clone(),
-                                        info: base_occ.info.clone(),
-                                        data: trinary.clone(),
-                                        session_id: cfg.product_session_id.clone(),
-                                        map_id: exp_map_id.clone(),
-                                        map_content_epoch: exp_map_epoch,
-                                        reset_epoch: exp_reset_epoch,
-                                        generation: snap.generation,
-                                        live: exp_live,
-                                    });
-                                    let (terrain_cost, tr_ready) = if terrain_fresh {
-                                        if let Some(ref tr) = terrain_risk {
-                                            tr.project_u8(&snap.grid, 100)
-                                        } else {
-                                            (vec![100u8; trinary.len()], false)
-                                        }
-                                    } else {
-                                        (vec![100u8; trinary.len()], false)
-                                    };
-                                    let _ = exp_exec_pub.publish(&msg::ExplorationExecutionGrid {
-                                        header: base_occ.header,
-                                        info: base_occ.info,
-                                        occupancy: trinary,
-                                        terrain_cost,
-                                        session_id: cfg.product_session_id.clone(),
-                                        reset_epoch: exp_reset_epoch,
-                                        generation: snap.generation,
-                                        live: true,
-                                        terrain_risk_stamp: make_header(last_terrain_stamp_s, "map").stamp,
-                                        terrain_risk_ready: tr_ready,
-                                    });
                                     last_exp_free = snap.free_cells;
                                     last_exp_occ = snap.occupied_cells;
                                     last_exp_unk = snap.unknown_cells;

@@ -1,6 +1,6 @@
 //! Polygon geofence (no-go zone) management, persistence, and geometric queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -60,6 +60,7 @@ pub struct GeofenceStore {
     zones: BTreeMap<String, GeofenceZone>,
     revision: u64,
     persist_path: Option<PathBuf>,
+    recent_acks: VecDeque<(String, msg::GeofenceCommandAck)>,
 }
 
 impl GeofenceStore {
@@ -68,6 +69,7 @@ impl GeofenceStore {
             zones: BTreeMap::new(),
             revision: 0,
             persist_path,
+            recent_acks: VecDeque::new(),
         };
         store.load_if_exists();
         store
@@ -153,6 +155,16 @@ impl GeofenceStore {
     }
 
     pub fn handle_command(&mut self, req: &msg::GeofenceCommandRequest) -> msg::GeofenceCommandAck {
+        if !req.request_id.is_empty() {
+            if let Some((_, cached)) = self
+                .recent_acks
+                .iter()
+                .rev()
+                .find(|(id, _)| id == &req.request_id)
+            {
+                return cached.clone();
+            }
+        }
         let name = req.name.trim();
         let (accepted, reason) = match req.action {
             enums::GeofenceAction::ADD => {
@@ -225,7 +237,7 @@ impl GeofenceStore {
             _ => (false, "unknown_geofence_action".to_owned()),
         };
 
-        msg::GeofenceCommandAck {
+        let ack = msg::GeofenceCommandAck {
             header: now_header("map"),
             request_id: req.request_id.clone(),
             action: req.action,
@@ -233,7 +245,15 @@ impl GeofenceStore {
             reason,
             revision: self.revision,
             zones: self.summaries(),
+        };
+        if !req.request_id.is_empty() {
+            self.recent_acks
+                .push_back((req.request_id.clone(), ack.clone()));
+            if self.recent_acks.len() > 32 {
+                self.recent_acks.pop_front();
+            }
         }
+        ack
     }
 
     fn load_if_exists(&mut self) {
@@ -386,5 +406,40 @@ mod tests {
         });
         assert!(rm.accepted);
         assert!(rm.zones.is_empty());
+    }
+
+    #[test]
+    fn duplicate_request_id_is_idempotent() {
+        let mut store = GeofenceStore::new(None);
+        let square = vec![
+            msg::Point { x: 8.0, y: 8.0, z: 0.0 },
+            msg::Point { x: 9.0, y: 8.0, z: 0.0 },
+            msg::Point { x: 9.0, y: 9.0, z: 0.0 },
+            msg::Point { x: 8.0, y: 9.0, z: 0.0 },
+        ];
+        let add = store.handle_command(&msg::GeofenceCommandRequest {
+            request_id: "add-1".into(),
+            action: enums::GeofenceAction::ADD,
+            name: "zone_a".into(),
+            polygon: square,
+            ..Default::default()
+        });
+        assert!(add.accepted);
+        assert_eq!(add.revision, 1);
+
+        let rm_req = msg::GeofenceCommandRequest {
+            request_id: "rm-1".into(),
+            action: enums::GeofenceAction::REMOVE,
+            name: "zone_a".into(),
+            ..Default::default()
+        };
+        let first = store.handle_command(&rm_req);
+        let retry = store.handle_command(&rm_req);
+        for ack in [first, retry] {
+            assert!(ack.accepted);
+            assert_eq!(ack.reason, "removed");
+            assert_eq!(ack.revision, 2);
+            assert!(ack.zones.is_empty());
+        }
     }
 }

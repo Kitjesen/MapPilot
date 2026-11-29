@@ -22,10 +22,22 @@ impl std::error::Error for CdrError {}
 pub type CdrResult<T> = Result<T, CdrError>;
 
 pub trait CdrEncode {
-    fn encode_cdr_into(&self, w: &mut CdrWriter);
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>);
+
+    fn encoded_cdr_len(&self) -> usize {
+        let mut w = CdrWriter::new_counter();
+        self.encode_cdr_into(&mut w);
+        w.len()
+    }
+
+    fn encode_cdr_into_slice(&self, dst: &mut [u8]) -> usize {
+        let mut w = CdrWriter::from_slice(dst);
+        self.encode_cdr_into(&mut w);
+        w.len()
+    }
 
     fn encode_cdr(&self) -> Vec<u8> {
-        let mut w = CdrWriter::with_capacity(256);
+        let mut w = CdrWriter::with_capacity(self.encoded_cdr_len());
         self.encode_cdr_into(&mut w);
         w.finish()
     }
@@ -40,91 +52,209 @@ pub trait CdrDecode: Sized {
     }
 }
 
-pub struct CdrWriter {
-    buf: Vec<u8>,
+enum WriterTarget<'a> {
+    Vec(Vec<u8>),
+    Slice { buf: &'a mut [u8], pos: usize },
+    Count(usize),
 }
 
-impl CdrWriter {
+pub struct CdrWriter<'a> {
+    target: WriterTarget<'a>,
+}
+
+impl CdrWriter<'static> {
     pub fn with_capacity(cap: usize) -> Self {
         let mut buf = Vec::with_capacity(cap.max(4));
         buf.extend_from_slice(&CDR_LE_HEADER);
-        Self { buf }
+        Self {
+            target: WriterTarget::Vec(buf),
+        }
+    }
+
+    pub fn new_counter() -> Self {
+        Self {
+            target: WriterTarget::Count(CDR_LE_HEADER.len()),
+        }
+    }
+}
+
+impl<'a> CdrWriter<'a> {
+    pub fn from_slice(buf: &'a mut [u8]) -> Self {
+        assert!(
+            buf.len() >= CDR_LE_HEADER.len(),
+            "cdr slice writer requires at least 4 bytes"
+        );
+        buf[..CDR_LE_HEADER.len()].copy_from_slice(&CDR_LE_HEADER);
+        Self {
+            target: WriterTarget::Slice {
+                buf,
+                pos: CDR_LE_HEADER.len(),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.target {
+            WriterTarget::Vec(v) => v.len(),
+            WriterTarget::Slice { pos, .. } => *pos,
+            WriterTarget::Count(n) => *n,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn write_slice(&mut self, bytes: &[u8]) {
+        match &mut self.target {
+            WriterTarget::Vec(v) => v.extend_from_slice(bytes),
+            WriterTarget::Slice { buf, pos } => {
+                let end = *pos + bytes.len();
+                assert!(
+                    end <= buf.len(),
+                    "cdr slice writer overflow (needed {end}, cap {})",
+                    buf.len()
+                );
+                buf[*pos..end].copy_from_slice(bytes);
+                *pos = end;
+            }
+            WriterTarget::Count(n) => *n += bytes.len(),
+        }
+    }
+
+    #[inline]
+    fn write_zeros(&mut self, pad: usize) {
+        if pad == 0 {
+            return;
+        }
+        match &mut self.target {
+            WriterTarget::Vec(v) => v.resize(v.len() + pad, 0),
+            WriterTarget::Slice { buf, pos } => {
+                let end = *pos + pad;
+                assert!(
+                    end <= buf.len(),
+                    "cdr slice writer alignment overflow (needed {end}, cap {})",
+                    buf.len()
+                );
+                buf[*pos..end].fill(0);
+                *pos = end;
+            }
+            WriterTarget::Count(n) => *n += pad,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    fn reserve_vec(&mut self, extra: usize) {
+        if let WriterTarget::Vec(v) = &mut self.target {
+            v.reserve(extra);
+        }
     }
 
     #[inline]
     pub fn align(&mut self, n: usize) {
-        let payload = self.buf.len() - 4;
+        let payload = self.len() - CDR_LE_HEADER.len();
         let rem = payload % n;
         if rem != 0 {
-            self.buf.resize(self.buf.len() + (n - rem), 0);
+            self.write_zeros(n - rem);
         }
     }
 
     #[inline]
     pub fn write_bool(&mut self, v: bool) {
-        self.buf.push(u8::from(v));
+        self.write_u8(u8::from(v));
     }
 
     #[inline]
     pub fn write_u8(&mut self, v: u8) {
-        self.buf.push(v);
+        match &mut self.target {
+            WriterTarget::Vec(vec) => vec.push(v),
+            WriterTarget::Slice { buf, pos } => {
+                let end = *pos + 1;
+                assert!(
+                    end <= buf.len(),
+                    "cdr slice writer overflow (needed {end}, cap {})",
+                    buf.len()
+                );
+                buf[*pos] = v;
+                *pos = end;
+            }
+            WriterTarget::Count(n) => *n += 1,
+        }
     }
 
     #[inline]
     pub fn write_i32(&mut self, v: i32) {
         self.align(4);
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_slice(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_u32(&mut self, v: u32) {
         self.align(4);
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_slice(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_i64(&mut self, v: i64) {
         self.align(8);
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_slice(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_u64(&mut self, v: u64) {
         self.align(8);
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_slice(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_f32(&mut self, v: f32) {
         self.align(4);
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_slice(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_f64(&mut self, v: f64) {
         self.align(8);
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_slice(&v.to_le_bytes());
     }
 
     pub fn write_str(&mut self, s: &str) {
         let bytes = s.as_bytes();
         self.write_u32((bytes.len() + 1) as u32);
-        self.buf.extend_from_slice(bytes);
-        self.buf.push(0);
+        self.write_slice(bytes);
+        self.write_u8(0);
     }
 
     pub fn write_bytes(&mut self, data: &[u8]) {
         self.write_u32(data.len() as u32);
-        self.buf.extend_from_slice(data);
+        self.write_slice(data);
     }
 
     pub fn write_f32_slice(&mut self, data: &[f32]) {
         self.write_u32(data.len() as u32);
         if !data.is_empty() {
             self.align(4);
-            self.buf.reserve(data.len() * 4);
-            for &v in data {
-                self.buf.extend_from_slice(&v.to_le_bytes());
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `f32` contains no padding bytes and LE target layout matches XCDR1 LE.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        data.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(data),
+                    )
+                };
+                self.write_slice(raw);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                self.reserve_vec(data.len() * 4);
+                for &v in data {
+                    self.write_slice(&v.to_le_bytes());
+                }
             }
         }
     }
@@ -133,9 +263,23 @@ impl CdrWriter {
         self.write_u32(data.len() as u32);
         if !data.is_empty() {
             self.align(8);
-            self.buf.reserve(data.len() * 8);
-            for &v in data {
-                self.buf.extend_from_slice(&v.to_le_bytes());
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `f64` contains no padding bytes and LE target layout matches XCDR1 LE.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        data.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(data),
+                    )
+                };
+                self.write_slice(raw);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                self.reserve_vec(data.len() * 8);
+                for &v in data {
+                    self.write_slice(&v.to_le_bytes());
+                }
             }
         }
     }
@@ -144,15 +288,33 @@ impl CdrWriter {
         self.write_u32(data.len() as u32);
         if !data.is_empty() {
             self.align(4);
-            self.buf.reserve(data.len() * 4);
-            for &v in data {
-                self.buf.extend_from_slice(&v.to_le_bytes());
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `u32` contains no padding bytes and LE target layout matches XCDR1 LE.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        data.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(data),
+                    )
+                };
+                self.write_slice(raw);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                self.reserve_vec(data.len() * 4);
+                for &v in data {
+                    self.write_slice(&v.to_le_bytes());
+                }
             }
         }
     }
 
     pub fn finish(self) -> Vec<u8> {
-        self.buf
+        match self.target {
+            WriterTarget::Vec(v) => v,
+            WriterTarget::Slice { buf, pos } => buf[..pos].to_vec(),
+            WriterTarget::Count(_) => Vec::new(),
+        }
     }
 }
 
@@ -277,9 +439,21 @@ impl<'a> CdrReader<'a> {
             .checked_mul(4)
             .ok_or_else(|| CdrError("cdr f32 length overflow".into()))?;
         let raw = self.take(bytes)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(4) {
-            out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+        let mut out = Vec::<f32>::with_capacity(count);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `count * 4 == bytes` validated by `take(bytes)`, non-overlapping with `out`,
+            // and all `bytes` are written before `set_len(count)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes);
+                out.set_len(count);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for chunk in raw.chunks_exact(4) {
+                out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+            }
         }
         Ok(out)
     }
@@ -297,9 +471,21 @@ impl<'a> CdrReader<'a> {
             .checked_mul(8)
             .ok_or_else(|| CdrError("cdr f64 length overflow".into()))?;
         let raw = self.take(bytes)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(8) {
-            out.push(f64::from_le_bytes(chunk.try_into().unwrap()));
+        let mut out = Vec::<f64>::with_capacity(count);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `count * 8 == bytes` validated by `take(bytes)`, non-overlapping with `out`,
+            // and all `bytes` are written before `set_len(count)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes);
+                out.set_len(count);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for chunk in raw.chunks_exact(8) {
+                out.push(f64::from_le_bytes(chunk.try_into().unwrap()));
+            }
         }
         Ok(out)
     }
@@ -317,9 +503,21 @@ impl<'a> CdrReader<'a> {
             .checked_mul(4)
             .ok_or_else(|| CdrError("cdr u32 length overflow".into()))?;
         let raw = self.take(bytes)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(4) {
-            out.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+        let mut out = Vec::<u32>::with_capacity(count);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `count * 4 == bytes` validated by `take(bytes)`, non-overlapping with `out`,
+            // and all `bytes` are written before `set_len(count)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes);
+                out.set_len(count);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for chunk in raw.chunks_exact(4) {
+                out.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+            }
         }
         Ok(out)
     }

@@ -137,8 +137,20 @@ def render_cpp_cdr(enums: list[IdlEnum], structs: list[IdlStruct]) -> str:
             lines.extend(_cpp_encode_field(f, enum_names))
         lines.append("  }")
         lines.append("")
+        lines.append("  std::size_t cdr_encoded_size() const {")
+        lines.append("    auto _w = lingtu::cdr::Writer::counter();")
+        lines.append("    encode_cdr_into(_w);")
+        lines.append("    return _w.size();")
+        lines.append("  }")
+        lines.append("")
+        lines.append("  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {")
+        lines.append("    auto _w = lingtu::cdr::Writer::in_place(dst, cap);")
+        lines.append("    encode_cdr_into(_w);")
+        lines.append("    return _w.size();")
+        lines.append("  }")
+        lines.append("")
         lines.append("  std::vector<std::uint8_t> encode_cdr() const {")
-        lines.append("    lingtu::cdr::Writer _w;")
+        lines.append("    lingtu::cdr::Writer _w(cdr_encoded_size());")
         lines.append("    encode_cdr_into(_w);")
         lines.append("    return std::move(_w).finish();")
         lines.append("  }")
@@ -232,7 +244,7 @@ def _cpp_decode_field(f: IdlField, enum_names: set[str]) -> list[str]:
             return [f"    _out.{f.name} = _r.read_bytes({f.seq_max}U);"]
         if f.seq_elem == "string":
             return [
-                f"    {{ const auto _n = _r.read_scalar<std::uint32_t>();",
+                "    { const auto _n = _r.read_scalar<std::uint32_t>();",
                 f"      if (({f.seq_max}U > 0U && _n > {f.seq_max}U) || _n > _r.remaining()) throw std::runtime_error(\"cdr sequence out of bounds\");",
                 f"      _out.{f.name}.reserve(_n);",
                 f"      for (std::uint32_t _i = 0; _i < _n; ++_i) _out.{f.name}.push_back(_r.read_string()); }}",
@@ -241,7 +253,7 @@ def _cpp_decode_field(f: IdlField, enum_names: set[str]) -> list[str]:
             ct = PRIMITIVES[f.seq_elem][0]
             return [f"    _out.{f.name} = _r.read_scalar_vec<{ct}>({f.seq_max}U);"]
         return [
-            f"    {{ const auto _n = _r.read_scalar<std::uint32_t>();",
+            "    { const auto _n = _r.read_scalar<std::uint32_t>();",
             f"      if (({f.seq_max}U > 0U && _n > {f.seq_max}U) || _n > _r.remaining()) throw std::runtime_error(\"cdr sequence out of bounds\");",
             f"      _out.{f.name}.reserve(_n);",
             f"      for (std::uint32_t _i = 0; _i < _n; ++_i) _out.{f.name}.push_back({f.seq_elem}::decode_cdr_from(_r)); }}",
@@ -281,7 +293,7 @@ def render_rust_cdr(enums: list[IdlEnum], structs: list[IdlStruct]) -> str:
         lines.append("}")
         lines.append("")
         lines.append(f"impl CdrEncode for {e.name} {{")
-        lines.append("    fn encode_cdr_into(&self, w: &mut CdrWriter) {")
+        lines.append("    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {")
         lines.append("        w.write_u32(*self as u32);")
         lines.append("    }")
         lines.append("}")
@@ -325,7 +337,7 @@ def render_rust_cdr(enums: list[IdlEnum], structs: list[IdlStruct]) -> str:
             lines.append("")
 
         lines.append(f"impl CdrEncode for {s.name} {{")
-        lines.append("    fn encode_cdr_into(&self, w: &mut CdrWriter) {")
+        lines.append("    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {")
         for f in s.fields:
             lines.extend(_rust_encode_field(f, enum_names))
         lines.append("    }")

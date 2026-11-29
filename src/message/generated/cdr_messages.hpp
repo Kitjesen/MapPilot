@@ -27,8 +27,20 @@ struct Time {
     _w.write_scalar<std::uint32_t>(this->nanosec);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -55,8 +67,20 @@ struct Header {
     _w.write_string(this->frame_id);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -85,8 +109,20 @@ struct Vector3 {
     _w.write_scalar<double>(this->z);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -118,8 +154,20 @@ struct Quaternion {
     _w.write_scalar<double>(this->w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -150,8 +198,20 @@ struct Point {
     _w.write_scalar<double>(this->z);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -179,8 +239,20 @@ struct PointStamped {
     this->point.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -207,8 +279,20 @@ struct Pose {
     this->orientation.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -235,8 +319,20 @@ struct PoseStamped {
     this->pose.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -263,8 +359,20 @@ struct PoseWithCovariance {
     for (const auto _v : this->covariance) _w.write_scalar<double>(_v);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -291,8 +399,20 @@ struct Twist {
     this->angular.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -319,8 +439,20 @@ struct TwistStamped {
     this->twist.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -347,8 +479,20 @@ struct Transform {
     this->rotation.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -377,8 +521,20 @@ struct TransformStamped {
     this->transform.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -405,8 +561,20 @@ struct TFMessage {
     for (const auto& _item : this->transforms) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -435,8 +603,20 @@ struct TwistWithCovariance {
     for (const auto _v : this->covariance) _w.write_scalar<double>(_v);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -467,8 +647,20 @@ struct Odometry {
     this->twist.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -501,8 +693,20 @@ struct PointField {
     _w.write_scalar<std::uint32_t>(this->count);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -546,8 +750,20 @@ struct PointCloud2 {
     _w.write_bool(this->is_dense);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -582,8 +798,20 @@ struct Float32 {
     _w.write_scalar<float>(this->data);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -607,8 +835,20 @@ struct Bool {
     _w.write_bool(this->data);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -632,8 +872,20 @@ struct Text {
     _w.write_string(this->data);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -660,8 +912,20 @@ struct Path {
     for (const auto& _item : this->poses) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -697,8 +961,20 @@ struct MapMetaData {
     this->origin.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -730,8 +1006,20 @@ struct OccupancyGrid {
     _w.write_bytes(this->data);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -769,8 +1057,20 @@ struct Imu {
     for (const auto _v : this->linear_acceleration_covariance) _w.write_scalar<double>(_v);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -812,8 +1112,20 @@ struct LivoxPoint {
     _w.write_u8(this->line);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -854,8 +1166,20 @@ struct LivoxFrame {
     for (const auto& _item : this->points) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -899,8 +1223,20 @@ struct Image {
     _w.write_bytes(this->data);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -946,8 +1282,20 @@ struct CameraInfo {
     for (const auto _v : this->p) _w.write_scalar<double>(_v);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -991,8 +1339,20 @@ struct MeasurementIdentity {
     _w.write_scalar<std::uint64_t>(this->sim_time_ns);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1050,8 +1410,20 @@ struct SensorControlRequest {
     _w.write_scalar<double>(this->tilt_deg);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1107,8 +1479,20 @@ struct SensorControlResult {
     _w.write_string(this->settings_json);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1155,8 +1539,20 @@ struct ThermalImage {
     _w.write_string(this->metadata_json);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1205,8 +1601,20 @@ struct AcousticBlock {
     _w.write_string(this->metadata_json);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1255,8 +1663,20 @@ struct SemanticImage {
     _w.write_string(this->metadata_json);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1306,8 +1726,20 @@ struct GnssFix {
     _w.write_scalar<double>(this->rtcm_age_s);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1358,8 +1790,20 @@ struct GnssStatus {
     _w.write_string(this->error);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1403,8 +1847,20 @@ struct JointState {
     _w.write_scalar_vec<double>(this->effort);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1462,8 +1918,20 @@ struct DriverControlState {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1504,8 +1972,20 @@ struct MotionProfileRequest {
     _w.write_string(this->requirement);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1543,8 +2023,20 @@ struct MotionProfileState {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1592,8 +2084,20 @@ struct MotionPostureRequest {
     _w.write_string(this->external_session_id);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1646,8 +2150,20 @@ struct MotionPostureAck {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1689,8 +2205,20 @@ struct ExternalJointCommand {
     _w.write_scalar<double>(this->tau);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1730,8 +2258,20 @@ struct ExternalCommand {
     for (const auto& _item : this->joints) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1781,8 +2321,20 @@ struct ExternalControlState {
     _w.write_bool(this->motor_disable_confirmed);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1832,8 +2384,20 @@ struct SlamMapGeometrySnapshot {
     _w.write_scalar<double>(this->sensor_origin_z_m);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1871,8 +2435,20 @@ struct SlamMapGeometryApplied {
     _w.write_string(this->message);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1923,8 +2499,20 @@ struct MapObservation {
     _w.write_string(this->pose_reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -1972,8 +2560,20 @@ struct RelocalizationRequest {
     _w.write_scalar<double>(this->timeout_s);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2049,8 +2649,20 @@ struct RelocalizationResponse {
     _w.write_scalar<std::int32_t>(this->track_against_map_failures);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2105,8 +2717,20 @@ struct SlamMapSnapshotRequest {
     _w.write_bool(this->save_patches);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2162,8 +2786,20 @@ struct SlamMapSnapshotAck {
     _w.write_string(this->health_message);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2203,8 +2839,20 @@ struct MapArtifactIdentity {
     _w.write_string(this->uri);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2238,8 +2886,20 @@ struct MapIdentity {
     for (const auto& _item : this->artifacts) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2280,8 +2940,20 @@ struct MapActivationRequest {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2326,8 +2998,20 @@ struct MapActivationAck {
     _w.write_string(this->producer_boot_id);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2371,8 +3055,20 @@ struct MapCloudLayer {
     this->cloud.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2406,8 +3102,20 @@ struct MapCollisionHitBounds {
     this->maximum.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2464,8 +3172,20 @@ struct MapCollisionLayer {
     for (const auto& _item : this->hit_bounds) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2521,8 +3241,20 @@ struct MapGrid {
     _w.write_bool(this->live);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2639,8 +3371,20 @@ struct MapRuntimeState {
     _w.write_string(this->output_error);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2739,8 +3483,20 @@ struct MapScene {
     this->ground_support.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2790,8 +3546,20 @@ struct FinalVelocityCommand {
     this->twist.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2856,8 +3624,20 @@ struct NavigationCommandRequest {
     _w.write_string(this->map_frame);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2911,8 +3691,20 @@ struct NavigationCommandAck {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2948,8 +3740,20 @@ struct PlanRequest {
     _w.write_scalar<double>(this->acceptance_radius_m);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -2995,8 +3799,20 @@ struct PlanResult {
     for (const auto& _item : this->path) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3040,8 +3856,20 @@ struct SemanticCameraView {
     _w.write_scalar<double>(this->horizontal_fov_rad);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3088,8 +3916,20 @@ struct SemanticViewRequest {
     for (const auto& _item : this->views) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3133,8 +3973,20 @@ struct SemanticViewCandidate {
     _w.write_scalar<std::uint32_t>(this->visible_cells);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3183,8 +4035,20 @@ struct SemanticViewResult {
     for (const auto& _item : this->candidates) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3230,8 +4094,20 @@ struct GeofenceCommandRequest {
     for (const auto& _item : this->polygon) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3266,8 +4142,20 @@ struct GeofenceZoneSummary {
     _w.write_scalar<std::uint32_t>(this->vertex_count);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3306,8 +4194,20 @@ struct GeofenceCommandAck {
     for (const auto& _item : this->zones) _item.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3350,8 +4250,20 @@ struct GeofenceAlert {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3394,8 +4306,20 @@ struct OperatorMotionControl {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3444,8 +4368,20 @@ struct OperatorMotionSample {
     _w.write_scalar<std::uint64_t>(this->source_stamp_ns);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3496,8 +4432,20 @@ struct OperatorMotionAck {
     _w.write_scalar<std::uint64_t>(this->final_output_sequence);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3554,8 +4502,20 @@ struct OperatorMotionStatus {
     this->final_cmd_vel.encode_cdr_into(_w);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3605,8 +4565,20 @@ struct NavigationGoalStatus {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3671,8 +4643,20 @@ struct NavigationState {
     _w.write_string(this->failure_code);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3741,8 +4725,20 @@ struct ExplorationCommandRequest {
     _w.write_string(this->occupancy_path);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3796,8 +4792,20 @@ struct ExplorationCommandAck {
     _w.write_scalar<std::uint64_t>(this->intent_revision);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3859,8 +4867,20 @@ struct ExplorationRunEvent {
     _w.write_string(this->motion_stop_reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3913,8 +4933,20 @@ struct ExplorationSegmentRequest {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -3961,8 +4993,20 @@ struct ExplorationSegmentAck {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4008,8 +5052,20 @@ struct ExplorationSegmentStatus {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4058,8 +5114,20 @@ struct ExplorationExecutionGrid {
     _w.write_bool(this->terrain_risk_ready);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4108,8 +5176,20 @@ struct ExplorationGrid {
     _w.write_bool(this->live);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4153,8 +5233,20 @@ struct InspectionTaskRequest {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4194,8 +5286,20 @@ struct InspectionTaskAck {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4242,8 +5346,20 @@ struct InspectionEvidenceRequest {
     _w.write_scalar<double>(this->deadline_s);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4286,8 +5402,20 @@ struct InspectionEvidenceResult {
     _w.write_string(this->analysis_verdict);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4346,8 +5474,20 @@ struct InspectionStatus {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }
@@ -4422,8 +5562,20 @@ struct InspectionTaskEvent {
     _w.write_string(this->reason);
   }
 
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
   std::vector<std::uint8_t> encode_cdr() const {
-    lingtu::cdr::Writer _w;
+    lingtu::cdr::Writer _w(cdr_encoded_size());
     encode_cdr_into(_w);
     return std::move(_w).finish();
   }

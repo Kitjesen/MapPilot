@@ -90,6 +90,7 @@ pub struct LiveMapEngine {
     last_x: Vec<f32>,
     last_y: Vec<f32>,
     last_z: Vec<f32>,
+    scratch_hits: Vec<f32>,
 }
 
 impl LiveMapEngine {
@@ -171,6 +172,7 @@ impl LiveMapEngine {
             last_x: Vec::new(),
             last_y: Vec::new(),
             last_z: Vec::new(),
+            scratch_hits: Vec::new(),
         })
     }
 
@@ -260,11 +262,12 @@ impl LiveMapEngine {
 
         // Feed accumulated persistent block grid with sparse ray updates.
         if point_count > 0 {
-            let mut hits = Vec::with_capacity(point_count * 3);
+            self.scratch_hits.clear();
+            self.scratch_hits.reserve(point_count * 3);
             for i in 0..point_count {
-                hits.push(self.last_x[i]);
-                hits.push(self.last_y[i]);
-                hits.push(self.last_z[i]);
+                self.scratch_hits.push(self.last_x[i]);
+                self.scratch_hits.push(self.last_y[i]);
+                self.scratch_hits.push(self.last_z[i]);
             }
             self.accumulated.set_frame(frame);
             self.accumulated.set_stamp_ns(self.last_stamp_ns);
@@ -276,7 +279,7 @@ impl LiveMapEngine {
             let _ = self.accumulated.insert_rays(
                 None,
                 Some(origin),
-                &hits,
+                &self.scratch_hits,
                 point_count,
                 self.cfg.occ_max_ray_range_m as f32,
             );
@@ -471,51 +474,70 @@ impl LiveMapEngine {
         }
     }
 
-    pub fn build_map_grids(&self) -> (msg::MapGrid, msg::MapGrid, msg::MapGrid) {
+    pub fn build_map_grids_selective(
+        &self,
+        need_occ: bool,
+        need_elev: bool,
+        need_esdf: bool,
+    ) -> (Option<msg::MapGrid>, Option<msg::MapGrid>, Option<msg::MapGrid>) {
+        if !(need_occ || need_elev || need_esdf) {
+            return (None, None, None);
+        }
         let min_z = self.last_sensor_origin[2] - 1.0;
         let max_z = self.last_sensor_origin[2] + 2.0;
         let proj = match self.occupancy.project_2d(min_z, max_z) {
             Ok(p) => p,
             Err(_) => {
-                let empty = self.empty_grid("occupancy");
                 return (
-                    empty.clone(),
-                    self.empty_grid("elevation"),
-                    self.empty_grid("esdf"),
+                    need_occ.then(|| self.empty_grid("occupancy")),
+                    need_elev.then(|| self.empty_grid("elevation")),
+                    need_esdf.then(|| self.empty_grid("esdf")),
                 );
             }
         };
-        let occ_msg = self.make_grid(
-            "occupancy",
-            proj.resolution,
-            proj.cols,
-            proj.rows,
-            proj.origin_x,
-            proj.origin_y,
-            proj.data.clone(),
-        );
-        let elev_msg = self.make_grid(
-            "elevation",
-            proj.resolution,
-            proj.cols,
-            proj.rows,
-            proj.origin_x,
-            proj.origin_y,
-            vec![f32::NAN; proj.data.len()],
-        );
-        let esdf_data = compute_esdf_2d(&proj.data, proj.rows, proj.cols, proj.resolution, 50.0)
-            .map(|(dist, _, _)| dist)
-            .unwrap_or_else(|_| vec![0.0; proj.data.len()]);
-        let esdf_msg = self.make_grid(
-            "esdf",
-            proj.resolution,
-            proj.cols,
-            proj.rows,
-            proj.origin_x,
-            proj.origin_y,
-            esdf_data,
-        );
+        let elev_msg = need_elev.then(|| {
+            self.make_grid(
+                "elevation",
+                proj.resolution,
+                proj.cols,
+                proj.rows,
+                proj.origin_x,
+                proj.origin_y,
+                vec![f32::NAN; proj.data.len()],
+            )
+        });
+        let esdf_msg = need_esdf.then(|| {
+            let esdf_data =
+                compute_esdf_2d(&proj.data, proj.rows, proj.cols, proj.resolution, 50.0)
+                    .map(|(dist, _, _)| dist)
+                    .unwrap_or_else(|_| vec![0.0; proj.data.len()]);
+            self.make_grid(
+                "esdf",
+                proj.resolution,
+                proj.cols,
+                proj.rows,
+                proj.origin_x,
+                proj.origin_y,
+                esdf_data,
+            )
+        });
+        let occ_msg = need_occ.then(|| {
+            self.make_grid(
+                "occupancy",
+                proj.resolution,
+                proj.cols,
+                proj.rows,
+                proj.origin_x,
+                proj.origin_y,
+                proj.data,
+            )
+        });
         (occ_msg, elev_msg, esdf_msg)
+    }
+
+    pub fn build_map_grids(&self) -> (msg::MapGrid, msg::MapGrid, msg::MapGrid) {
+        let (occ, elev, esdf) = self.build_map_grids_selective(true, true, true);
+        (occ.unwrap(), elev.unwrap(), esdf.unwrap())
     }
 
     pub fn build_scene(&self, boot_id: &str) -> msg::MapScene {

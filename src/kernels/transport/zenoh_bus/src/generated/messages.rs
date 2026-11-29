@@ -14,7 +14,7 @@ pub enum MapActivationOperation {
 }
 
 impl CdrEncode for MapActivationOperation {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_u32(*self as u32);
     }
 }
@@ -38,7 +38,7 @@ pub struct Time {
 }
 
 impl CdrEncode for Time {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_i32(self.sec);
         w.write_u32(self.nanosec);
     }
@@ -60,7 +60,7 @@ pub struct Header {
 }
 
 impl CdrEncode for Header {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.stamp.encode_cdr_into(w);
         w.write_str(&self.frame_id);
     }
@@ -83,7 +83,7 @@ pub struct Vector3 {
 }
 
 impl CdrEncode for Vector3 {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_f64(self.x);
         w.write_f64(self.y);
         w.write_f64(self.z);
@@ -109,7 +109,7 @@ pub struct Quaternion {
 }
 
 impl CdrEncode for Quaternion {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_f64(self.x);
         w.write_f64(self.y);
         w.write_f64(self.z);
@@ -136,7 +136,7 @@ pub struct Point {
 }
 
 impl CdrEncode for Point {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_f64(self.x);
         w.write_f64(self.y);
         w.write_f64(self.z);
@@ -160,7 +160,7 @@ pub struct PointStamped {
 }
 
 impl CdrEncode for PointStamped {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         self.point.encode_cdr_into(w);
     }
@@ -182,7 +182,7 @@ pub struct Pose {
 }
 
 impl CdrEncode for Pose {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.position.encode_cdr_into(w);
         self.orientation.encode_cdr_into(w);
     }
@@ -204,7 +204,7 @@ pub struct PoseStamped {
 }
 
 impl CdrEncode for PoseStamped {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         self.pose.encode_cdr_into(w);
     }
@@ -235,7 +235,7 @@ impl Default for PoseWithCovariance {
 }
 
 impl CdrEncode for PoseWithCovariance {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.pose.encode_cdr_into(w);
         for &v in &self.covariance { w.write_f64(v); }
     }
@@ -261,7 +261,7 @@ pub struct Twist {
 }
 
 impl CdrEncode for Twist {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.linear.encode_cdr_into(w);
         self.angular.encode_cdr_into(w);
     }
@@ -283,7 +283,7 @@ pub struct TwistStamped {
 }
 
 impl CdrEncode for TwistStamped {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         self.twist.encode_cdr_into(w);
     }
@@ -305,7 +305,7 @@ pub struct Transform {
 }
 
 impl CdrEncode for Transform {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.translation.encode_cdr_into(w);
         self.rotation.encode_cdr_into(w);
     }
@@ -328,7 +328,7 @@ pub struct TransformStamped {
 }
 
 impl CdrEncode for TransformStamped {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.child_frame_id);
         self.transform.encode_cdr_into(w);
@@ -351,7 +351,7 @@ pub struct TFMessage {
 }
 
 impl CdrEncode for TFMessage {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_u32(self.transforms.len() as u32);
         for item in &self.transforms { item.encode_cdr_into(w); }
     }
@@ -389,7 +389,7 @@ impl Default for TwistWithCovariance {
 }
 
 impl CdrEncode for TwistWithCovariance {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.twist.encode_cdr_into(w);
         for &v in &self.covariance { w.write_f64(v); }
     }
@@ -417,7 +417,7 @@ pub struct Odometry {
 }
 
 impl CdrEncode for Odometry {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.child_frame_id);
         self.pose.encode_cdr_into(w);
@@ -445,7 +445,7 @@ pub struct PointField {
 }
 
 impl CdrEncode for PointField {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.name);
         w.write_u32(self.offset);
         w.write_u8(self.datatype);
@@ -478,7 +478,7 @@ pub struct PointCloud2 {
 }
 
 impl CdrEncode for PointCloud2 {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_u32(self.height);
         w.write_u32(self.width);
@@ -522,7 +522,7 @@ pub struct Float32 {
 }
 
 impl CdrEncode for Float32 {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_f32(self.data);
     }
 }
@@ -541,7 +541,7 @@ pub struct Bool {
 }
 
 impl CdrEncode for Bool {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_bool(self.data);
     }
 }
@@ -560,7 +560,7 @@ pub struct Text {
 }
 
 impl CdrEncode for Text {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.data);
     }
 }
@@ -580,7 +580,7 @@ pub struct Path {
 }
 
 impl CdrEncode for Path {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_u32(self.poses.len() as u32);
         for item in &self.poses { item.encode_cdr_into(w); }
@@ -614,7 +614,7 @@ pub struct MapMetaData {
 }
 
 impl CdrEncode for MapMetaData {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.map_load_time.encode_cdr_into(w);
         w.write_f32(self.resolution);
         w.write_u32(self.width);
@@ -643,7 +643,7 @@ pub struct OccupancyGrid {
 }
 
 impl CdrEncode for OccupancyGrid {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         self.info.encode_cdr_into(w);
         w.write_bytes(&self.data);
@@ -672,7 +672,7 @@ pub struct Imu {
 }
 
 impl CdrEncode for Imu {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         self.orientation.encode_cdr_into(w);
         for &v in &self.orientation_covariance { w.write_f64(v); }
@@ -721,7 +721,7 @@ pub struct LivoxPoint {
 }
 
 impl CdrEncode for LivoxPoint {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_u32(self.offset_time);
         w.write_f32(self.x);
         w.write_f32(self.y);
@@ -757,7 +757,7 @@ pub struct LivoxFrame {
 }
 
 impl CdrEncode for LivoxFrame {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_u64(self.timebase);
         w.write_u32(self.point_num);
@@ -805,7 +805,7 @@ pub struct Image {
 }
 
 impl CdrEncode for Image {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_u32(self.height);
         w.write_u32(self.width);
@@ -844,7 +844,7 @@ pub struct CameraInfo {
 }
 
 impl CdrEncode for CameraInfo {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_u32(self.height);
         w.write_u32(self.width);
@@ -897,7 +897,7 @@ pub struct MeasurementIdentity {
 }
 
 impl CdrEncode for MeasurementIdentity {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.product_session_id);
         w.write_str(&self.session_id);
         w.write_str(&self.instance_id);
@@ -942,7 +942,7 @@ pub struct SensorControlRequest {
 }
 
 impl CdrEncode for SensorControlRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.request_id);
         w.write_str(&self.product_session_id);
         w.write_str(&self.session_id);
@@ -998,7 +998,7 @@ pub struct SensorControlResult {
 }
 
 impl CdrEncode for SensorControlResult {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.request_id);
         w.write_str(&self.product_session_id);
         w.write_str(&self.session_id);
@@ -1042,7 +1042,7 @@ pub struct ThermalImage {
 }
 
 impl CdrEncode for ThermalImage {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.sensor_id);
         self.header.encode_cdr_into(w);
         self.identity.encode_cdr_into(w);
@@ -1084,7 +1084,7 @@ pub struct AcousticBlock {
 }
 
 impl CdrEncode for AcousticBlock {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.sensor_id);
         self.header.encode_cdr_into(w);
         self.identity.encode_cdr_into(w);
@@ -1129,7 +1129,7 @@ pub struct SemanticImage {
 }
 
 impl CdrEncode for SemanticImage {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.sensor_id);
         self.header.encode_cdr_into(w);
         self.identity.encode_cdr_into(w);
@@ -1173,7 +1173,7 @@ pub struct GnssFix {
 }
 
 impl CdrEncode for GnssFix {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_f64(self.latitude);
         w.write_f64(self.longitude);
@@ -1223,7 +1223,7 @@ pub struct GnssStatus {
 }
 
 impl CdrEncode for GnssStatus {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.device);
         w.write_i32(self.fix_type);
@@ -1265,7 +1265,7 @@ pub struct JointState {
 }
 
 impl CdrEncode for JointState {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.robot_model);
         w.write_u32(self.names.len() as u32);
@@ -1316,7 +1316,7 @@ pub struct DriverControlState {
 }
 
 impl CdrEncode for DriverControlState {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_bool(self.connected);
         w.write_bool(self.ready);
@@ -1363,7 +1363,7 @@ pub struct MotionProfileRequest {
 }
 
 impl CdrEncode for MotionProfileRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.task_id);
         w.write_str(&self.requirement);
@@ -1392,7 +1392,7 @@ pub struct MotionProfileState {
 }
 
 impl CdrEncode for MotionProfileState {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.task_id);
         w.write_str(&self.requirement);
@@ -1432,7 +1432,7 @@ pub struct MotionPostureRequest {
 }
 
 impl CdrEncode for MotionPostureRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.host_boot_id);
         w.write_str(&self.producer_boot_id);
@@ -1479,7 +1479,7 @@ pub struct MotionPostureAck {
 }
 
 impl CdrEncode for MotionPostureAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.producer_boot_id);
         w.write_str(&self.client_id);
@@ -1522,7 +1522,7 @@ pub struct ExternalJointCommand {
 }
 
 impl CdrEncode for ExternalJointCommand {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_f64(self.q);
         w.write_f64(self.dq);
         w.write_f64(self.kp);
@@ -1555,7 +1555,7 @@ pub struct ExternalCommand {
 }
 
 impl CdrEncode for ExternalCommand {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.host_boot_id);
         w.write_str(&self.session_id);
         w.write_u64(self.frame_sequence);
@@ -1600,7 +1600,7 @@ pub struct ExternalControlState {
 }
 
 impl CdrEncode for ExternalControlState {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.session_id);
         w.write_bool(self.selected);
@@ -1647,7 +1647,7 @@ pub struct SlamMapGeometrySnapshot {
 }
 
 impl CdrEncode for SlamMapGeometrySnapshot {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_u64(self.reset_epoch);
         w.write_u64(self.graph_revision);
         w.write_u64(self.captured_sequence);
@@ -1685,7 +1685,7 @@ pub struct SlamMapGeometryApplied {
 }
 
 impl CdrEncode for SlamMapGeometryApplied {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_u64(self.reset_epoch);
         w.write_u64(self.graph_revision);
         w.write_bool(self.success);
@@ -1722,7 +1722,7 @@ pub struct MapObservation {
 }
 
 impl CdrEncode for MapObservation {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_u64(self.observation_sequence);
         w.write_u64(self.reset_epoch);
@@ -1771,7 +1771,7 @@ pub struct RelocalizationRequest {
 }
 
 impl CdrEncode for RelocalizationRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.request_id);
         w.write_str(&self.action);
         w.write_str(&self.engine);
@@ -1825,7 +1825,7 @@ pub struct RelocalizationResponse {
 }
 
 impl CdrEncode for RelocalizationResponse {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.request_id);
         w.write_str(&self.action);
         w.write_str(&self.engine);
@@ -1894,7 +1894,7 @@ pub struct SlamMapSnapshotRequest {
 }
 
 impl CdrEncode for SlamMapSnapshotRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.request_id);
         w.write_str(&self.map_id);
         w.write_str(&self.product_session_id);
@@ -1935,7 +1935,7 @@ pub struct SlamMapSnapshotAck {
 }
 
 impl CdrEncode for SlamMapSnapshotAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.request_id);
         w.write_str(&self.map_id);
         w.write_bool(self.success);
@@ -1983,7 +1983,7 @@ pub struct MapArtifactIdentity {
 }
 
 impl CdrEncode for MapArtifactIdentity {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.r#type);
         w.write_str(&self.uri);
     }
@@ -2008,7 +2008,7 @@ pub struct MapIdentity {
 }
 
 impl CdrEncode for MapIdentity {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_bool(self.present);
         w.write_str(&self.map_id);
         w.write_i64(self.content_epoch);
@@ -2049,7 +2049,7 @@ pub struct MapActivationRequest {
 }
 
 impl CdrEncode for MapActivationRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.request_id);
         self.operation.encode_cdr_into(w);
         self.target.encode_cdr_into(w);
@@ -2086,7 +2086,7 @@ pub struct MapActivationAck {
 }
 
 impl CdrEncode for MapActivationAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.request_id);
         self.operation.encode_cdr_into(w);
         w.write_bool(self.accepted);
@@ -2127,7 +2127,7 @@ pub struct MapCloudLayer {
 }
 
 impl CdrEncode for MapCloudLayer {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.layer);
         w.write_u64(self.reset_epoch);
@@ -2160,7 +2160,7 @@ pub struct MapCollisionHitBounds {
 }
 
 impl CdrEncode for MapCollisionHitBounds {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_u32(self.cell_index);
         self.minimum.encode_cdr_into(w);
         self.maximum.encode_cdr_into(w);
@@ -2198,7 +2198,7 @@ pub struct MapCollisionLayer {
 }
 
 impl CdrEncode for MapCollisionLayer {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_u64(self.reset_epoch);
         w.write_u64(self.observation_sequence);
@@ -2263,7 +2263,7 @@ pub struct MapGrid {
 }
 
 impl CdrEncode for MapGrid {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.layer);
         self.info.encode_cdr_into(w);
@@ -2339,7 +2339,7 @@ pub struct MapRuntimeState {
 }
 
 impl CdrEncode for MapRuntimeState {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.producer_boot_id);
         self.active_map.encode_cdr_into(w);
@@ -2460,7 +2460,7 @@ pub struct MapScene {
 }
 
 impl CdrEncode for MapScene {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.producer_boot_id);
         w.write_u64(self.reset_epoch);
@@ -2516,7 +2516,7 @@ pub struct FinalVelocityCommand {
 }
 
 impl CdrEncode for FinalVelocityCommand {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.host_boot_id);
         w.write_str(&self.producer_boot_id);
         w.write_u64(self.output_seq);
@@ -2563,7 +2563,7 @@ pub struct NavigationCommandRequest {
 }
 
 impl CdrEncode for NavigationCommandRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.client_id);
         w.write_str(&self.task_id);
@@ -2624,7 +2624,7 @@ pub struct NavigationCommandAck {
 }
 
 impl CdrEncode for NavigationCommandAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.task_id);
         w.write_str(&self.request_id);
@@ -2658,7 +2658,7 @@ pub struct PlanRequest {
 }
 
 impl CdrEncode for PlanRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         self.goal.encode_cdr_into(w);
@@ -2692,7 +2692,7 @@ pub struct PlanResult {
 }
 
 impl CdrEncode for PlanResult {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_bool(self.feasible);
@@ -2742,7 +2742,7 @@ pub struct SemanticCameraView {
 }
 
 impl CdrEncode for SemanticCameraView {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_f64(self.x);
         w.write_f64(self.y);
         w.write_f64(self.yaw);
@@ -2778,7 +2778,7 @@ pub struct SemanticViewRequest {
 }
 
 impl CdrEncode for SemanticViewRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_str(&self.boot_id);
@@ -2828,7 +2828,7 @@ pub struct SemanticViewCandidate {
 }
 
 impl CdrEncode for SemanticViewCandidate {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.position.encode_cdr_into(w);
         w.write_f64(self.yaw);
         w.write_f64(self.score);
@@ -2865,7 +2865,7 @@ pub struct SemanticViewResult {
 }
 
 impl CdrEncode for SemanticViewResult {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_str(&self.boot_id);
@@ -2917,7 +2917,7 @@ pub struct GeofenceCommandRequest {
 }
 
 impl CdrEncode for GeofenceCommandRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_i32(self.action);
@@ -2955,7 +2955,7 @@ pub struct GeofenceZoneSummary {
 }
 
 impl CdrEncode for GeofenceZoneSummary {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_str(&self.name);
         w.write_bool(self.enabled);
         w.write_u32(self.vertex_count);
@@ -2984,7 +2984,7 @@ pub struct GeofenceCommandAck {
 }
 
 impl CdrEncode for GeofenceCommandAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_i32(self.action);
@@ -3029,7 +3029,7 @@ pub struct GeofenceAlert {
 }
 
 impl CdrEncode for GeofenceAlert {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_bool(self.active);
         w.write_str(&self.name);
@@ -3065,7 +3065,7 @@ pub struct OperatorMotionControl {
 }
 
 impl CdrEncode for OperatorMotionControl {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.source_id);
         w.write_u64(self.source_epoch);
@@ -3107,7 +3107,7 @@ pub struct OperatorMotionSample {
 }
 
 impl CdrEncode for OperatorMotionSample {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.source_id);
         w.write_u64(self.source_epoch);
@@ -3153,7 +3153,7 @@ pub struct OperatorMotionAck {
 }
 
 impl CdrEncode for OperatorMotionAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.source_id);
         w.write_u64(self.source_epoch);
@@ -3202,7 +3202,7 @@ pub struct OperatorMotionStatus {
 }
 
 impl CdrEncode for OperatorMotionStatus {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.active_source_id);
         w.write_u64(self.active_source_epoch);
@@ -3252,7 +3252,7 @@ pub struct NavigationGoalStatus {
 }
 
 impl CdrEncode for NavigationGoalStatus {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.boot_id);
         w.write_u64(self.event_sequence);
@@ -3302,7 +3302,7 @@ pub struct NavigationState {
 }
 
 impl CdrEncode for NavigationState {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.boot_id);
         w.write_u64(self.state_sequence);
@@ -3369,7 +3369,7 @@ pub struct ExplorationCommandRequest {
 }
 
 impl CdrEncode for ExplorationCommandRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_str(&self.exploration_run_id);
@@ -3424,7 +3424,7 @@ pub struct ExplorationCommandAck {
 }
 
 impl CdrEncode for ExplorationCommandAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_str(&self.exploration_run_id);
@@ -3474,7 +3474,7 @@ pub struct ExplorationRunEvent {
 }
 
 impl CdrEncode for ExplorationRunEvent {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         w.write_f64(self.timestamp_s);
         w.write_str(&self.frame_id);
         w.write_str(&self.boot_id);
@@ -3530,7 +3530,7 @@ pub struct ExplorationSegmentRequest {
 }
 
 impl CdrEncode for ExplorationSegmentRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_i32(self.kind);
@@ -3571,7 +3571,7 @@ pub struct ExplorationSegmentAck {
 }
 
 impl CdrEncode for ExplorationSegmentAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_i32(self.kind);
@@ -3613,7 +3613,7 @@ pub struct ExplorationSegmentStatus {
 }
 
 impl CdrEncode for ExplorationSegmentStatus {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_i32(self.state);
@@ -3655,7 +3655,7 @@ pub struct ExplorationExecutionGrid {
 }
 
 impl CdrEncode for ExplorationExecutionGrid {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         self.info.encode_cdr_into(w);
         w.write_bytes(&self.occupancy);
@@ -3700,7 +3700,7 @@ pub struct ExplorationGrid {
 }
 
 impl CdrEncode for ExplorationGrid {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         self.info.encode_cdr_into(w);
         w.write_bytes(&self.data);
@@ -3741,7 +3741,7 @@ pub struct InspectionTaskRequest {
 }
 
 impl CdrEncode for InspectionTaskRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.task_id);
         w.write_str(&self.request_id);
@@ -3777,7 +3777,7 @@ pub struct InspectionTaskAck {
 }
 
 impl CdrEncode for InspectionTaskAck {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.task_id);
         w.write_str(&self.request_id);
@@ -3815,7 +3815,7 @@ pub struct InspectionEvidenceRequest {
 }
 
 impl CdrEncode for InspectionEvidenceRequest {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_str(&self.task_id);
@@ -3857,7 +3857,7 @@ pub struct InspectionEvidenceResult {
 }
 
 impl CdrEncode for InspectionEvidenceResult {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.request_id);
         w.write_str(&self.evidence_id);
@@ -3901,7 +3901,7 @@ pub struct InspectionStatus {
 }
 
 impl CdrEncode for InspectionStatus {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.task_id);
         w.write_str(&self.route_id);
@@ -3968,7 +3968,7 @@ pub struct InspectionTaskEvent {
 }
 
 impl CdrEncode for InspectionTaskEvent {
-    fn encode_cdr_into(&self, w: &mut CdrWriter) {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
         self.header.encode_cdr_into(w);
         w.write_str(&self.boot_id);
         w.write_u64(self.event_sequence);

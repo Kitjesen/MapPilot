@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use lingtu_sim_adapters::dds_domain::parse_supported_dds_domain_id;
 use lingtu_sim_adapters::gnss_dds_writer::GnssDdsWriter;
 use lingtu_sim_adapters::gnss_protocol::GnssStreamValidator;
 use lingtu_sim_adapters::lidar_dds_module::{
-    DdsOutput, LidarDdsModule, NavigationFixtureMapIdentity,
+    encode_livox_frame_into, DdsOutput, LidarDdsModule, NavigationFixtureMapIdentity,
 };
 use lingtu_sim_adapters::lidar_types::LidarPoint;
 use lingtu_sim_adapters::local_endpoint_server::{
@@ -37,7 +38,7 @@ use lingtu_sim_adapters::sensor_record_protocol::{
 use lingtu_sim_adapters::snapshot_file::replace_snapshot_file;
 use lingtu_sim_adapters::truth_status_snapshot::truth_status_snapshot;
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
-use lingtu_zenoh_bus::{BusSession, TypedPublisher};
+use lingtu_zenoh_bus::{BusSession, CdrWriter, TypedPublisher};
 
 const SENSOR_ENDPOINT_PROTOCOL: &str = "ltu1-v1";
 
@@ -407,13 +408,12 @@ impl ReadyFile {
 
 struct SimLidarRawFramePublisher {
     lidar_frame: String,
-    _session: BusSession,
+    _session: Arc<BusSession>,
     writer: TypedPublisher<msg::LivoxFrame>,
 }
 
 impl SimLidarRawFramePublisher {
-    fn new(domain_id: i32, lidar_frame: String) -> Result<Self, String> {
-        let session = BusSession::open(domain_id, None)?;
+    fn new(session: Arc<BusSession>, lidar_frame: String) -> Result<Self, String> {
         let writer = session.declare_typed_publisher::<msg::LivoxFrame>(
             topics::SIM_LIDAR_RAW_FRAME.wire_key,
             topics::SIM_LIDAR_RAW_FRAME.qos,
@@ -434,49 +434,32 @@ impl SimLidarRawFramePublisher {
         if points.is_empty() {
             return Err("sim MID-360 publisher refuses empty frames".to_owned());
         }
-        let mut out_points = Vec::with_capacity(points.len());
         for p in points {
             if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
                 return Err("sim MID-360 publisher refuses non-finite points".to_owned());
             }
-            out_points.push(msg::LivoxPoint {
-                offset_time: p.offset_time_ns,
-                x: p.x,
-                y: p.y,
-                z: p.z,
-                reflectivity: p.intensity as u8,
-                tag: p.tag,
-                line: p.line,
-            });
         }
-        let frame = msg::LivoxFrame {
-            header: msg::Header {
-                stamp: msg::Time {
-                    sec: (timestamp_ns / 1_000_000_000) as i32,
-                    nanosec: (timestamp_ns % 1_000_000_000) as u32,
-                },
-                frame_id: self.lidar_frame.clone(),
-            },
-            timebase: timestamp_ns,
-            point_num: points.len() as u32,
-            lidar_id,
-            rsvd: [0u8; 3],
-            points: out_points,
-        };
+        let mut counter = CdrWriter::new_counter();
+        encode_livox_frame_into(&mut counter, timestamp_ns, &self.lidar_frame, lidar_id, points);
+        let encoded_len = counter.len();
         self.writer
-            .publish(&frame)
+            .raw()
+            .publish_in_place(encoded_len, timestamp_ns, |slot| {
+                let mut w = CdrWriter::from_slice(&mut slot[..encoded_len]);
+                encode_livox_frame_into(&mut w, timestamp_ns, &self.lidar_frame, lidar_id, points);
+            })
+            .map(|_| ())
             .map_err(|e| format!("zenoh publish(sim_lidar_raw_frame): {e}"))
     }
 }
 
 struct SimulationClockDdsPublisher {
-    _session: BusSession,
+    _session: Arc<BusSession>,
     writer: TypedPublisher<msg::Time>,
 }
 
 impl SimulationClockDdsPublisher {
-    fn new(domain_id: i32) -> Result<Self, String> {
-        let session = BusSession::open(domain_id, None)?;
+    fn new(session: Arc<BusSession>) -> Result<Self, String> {
         let writer = session.declare_typed_publisher::<msg::Time>(
             topics::SIM_CLOCK.wire_key,
             topics::SIM_CLOCK.qos,
@@ -504,15 +487,14 @@ impl SimulationClockDdsPublisher {
 
 struct CameraDdsPublisher {
     frame_id: String,
-    _session: BusSession,
+    _session: Arc<BusSession>,
     color_writer: TypedPublisher<msg::Image>,
     depth_writer: TypedPublisher<msg::Image>,
     info_writer: TypedPublisher<msg::CameraInfo>,
 }
 
 impl CameraDdsPublisher {
-    fn new(domain_id: i32, frame_id: String) -> Result<Self, String> {
-        let session = BusSession::open(domain_id, None)?;
+    fn new(session: Arc<BusSession>, frame_id: String) -> Result<Self, String> {
         let color_writer = session.declare_typed_publisher::<msg::Image>(
             topics::CAMERA_COLOR.wire_key,
             topics::CAMERA_COLOR.qos,
@@ -582,25 +564,24 @@ impl CameraDdsPublisher {
                 .map_err(|e| format!("zenoh publish(camera_info): {e}"));
         }
 
-        let (encoding, step, writer, label) = if camera.header.kind == camera_record::KIND_COLOR {
+        let is_color = camera.header.kind == camera_record::KIND_COLOR;
+        let (writer, label) = if is_color {
+            (&self.color_writer, "zenoh publish(camera_color)")
+        } else {
+            (&self.depth_writer, "zenoh publish(camera_depth)")
+        };
+        if !writer.has_matching_subscribers() {
+            return Ok(());
+        }
+        let (encoding, step) = if is_color {
             let enc = if camera.header.format == camera_record::FORMAT_RGB8 {
                 "rgb8"
             } else {
                 "bgr8"
             };
-            (
-                enc.to_owned(),
-                camera.header.width * 3,
-                &self.color_writer,
-                "zenoh publish(camera_color)",
-            )
+            (enc.to_owned(), camera.header.width * 3)
         } else {
-            (
-                "16UC1".to_owned(),
-                camera.header.width * 2,
-                &self.depth_writer,
-                "zenoh publish(camera_depth)",
-            )
+            ("16UC1".to_owned(), camera.header.width * 2)
         };
         let image = msg::Image {
             header,
@@ -769,6 +750,7 @@ fn finish_records(
 #[allow(clippy::too_many_arguments)]
 fn run_records<R: Read>(
     config: &CliConfig,
+    shared_session: Option<&Arc<BusSession>>,
     dds: &mut Option<LidarDdsModule>,
     sim_lidar: Option<&SimLidarRawFramePublisher>,
     camera_dds: Option<&CameraDdsPublisher>,
@@ -853,7 +835,11 @@ fn run_records<R: Read>(
             }
             if !config.validate_records {
                 if gnss_dds.is_none() {
-                    gnss_dds = Some(GnssDdsWriter::new(config.domain_id)?);
+                    let sess = match shared_session {
+                        Some(s) => Arc::clone(s),
+                        None => Arc::new(BusSession::open(config.domain_id, None)?),
+                    };
+                    gnss_dds = Some(GnssDdsWriter::with_session(sess)?);
                 }
                 gnss_dds.as_ref().unwrap().write(&gnss)?;
             }
@@ -872,7 +858,11 @@ fn run_records<R: Read>(
             }
             if !config.validate_records {
                 if measurement_dds.is_none() {
-                    measurement_dds = Some(MeasurementDdsWriter::new(config.domain_id)?);
+                    let sess = match shared_session {
+                        Some(s) => Arc::clone(s),
+                        None => Arc::new(BusSession::open(config.domain_id, None)?),
+                    };
+                    measurement_dds = Some(MeasurementDdsWriter::with_session(sess)?);
                 }
                 measurement_dds.as_ref().unwrap().write(&measurement)?;
             }
@@ -1034,8 +1024,12 @@ fn run_records<R: Read>(
                     return finish_records(config, dds, &mut scans, &stats, 2);
                 }
                 if camera_dds.is_none() && all_camera_dds.is_none() {
+                    let sess = match shared_session {
+                        Some(s) => Arc::clone(s),
+                        None => Arc::new(BusSession::open(config.domain_id, None)?),
+                    };
                     all_camera_dds = Some(CameraDdsPublisher::new(
-                        config.domain_id,
+                        sess,
                         config.camera_frame.clone(),
                     )?);
                 }
@@ -1063,45 +1057,52 @@ fn run(config: &CliConfig) -> Result<u8, String> {
     }
 
     let ready_file = ReadyFile::new(config.ready_file.clone());
+    let shared_session = if config.dds {
+        Some(Arc::new(BusSession::open(config.domain_id, None)?))
+    } else {
+        None
+    };
     let mut dds: Option<LidarDdsModule> = None;
     let mut sim_lidar: Option<SimLidarRawFramePublisher> = None;
     let mut camera_dds: Option<CameraDdsPublisher> = None;
     let mut simulation_clock: Option<SimulationClockDdsPublisher> = None;
 
-    if config.dds && config.sim_lidar_raw_frame {
-        sim_lidar = Some(SimLidarRawFramePublisher::new(
-            config.domain_id,
-            config.lidar_frame.clone(),
-        )?);
-    } else if config.dds && config.stream != Stream::Camera {
-        let output = match config.stream {
-            Stream::Lidar => DdsOutput::Lidar,
-            Stream::Imu => DdsOutput::Imu,
-            Stream::All | Stream::Camera => DdsOutput::All,
-        };
-        let map_identity = if config.navigation_fixture {
-            Some(navigation_fixture_map_identity()?)
+    if let Some(ref session) = shared_session {
+        if config.sim_lidar_raw_frame {
+            sim_lidar = Some(SimLidarRawFramePublisher::new(
+                Arc::clone(session),
+                config.lidar_frame.clone(),
+            )?);
+        } else if config.stream != Stream::Camera {
+            let output = match config.stream {
+                Stream::Lidar => DdsOutput::Lidar,
+                Stream::Imu => DdsOutput::Imu,
+                Stream::All | Stream::Camera => DdsOutput::All,
+            };
+            let map_identity = if config.navigation_fixture {
+                Some(navigation_fixture_map_identity()?)
+            } else {
+                None
+            };
+            dds = Some(LidarDdsModule::with_session(
+                Arc::clone(session),
+                config.lidar_frame.clone(),
+                config.imu_frame.clone(),
+                config.navigation_fixture,
+                output,
+                !config.local_endpoint_records,
+                map_identity,
+            )?);
         } else {
-            None
-        };
-        dds = Some(LidarDdsModule::new(
-            config.domain_id,
-            config.lidar_frame.clone(),
-            config.imu_frame.clone(),
-            config.navigation_fixture,
-            output,
-            !config.local_endpoint_records,
-            map_identity,
-        )?);
-    } else if config.dds {
-        camera_dds = Some(CameraDdsPublisher::new(
-            config.domain_id,
-            config.camera_frame.clone(),
-        )?);
-    }
+            camera_dds = Some(CameraDdsPublisher::new(
+                Arc::clone(session),
+                config.camera_frame.clone(),
+            )?);
+        }
 
-    if config.dds && matches!(config.stream, Stream::Imu | Stream::All) {
-        simulation_clock = Some(SimulationClockDdsPublisher::new(config.domain_id)?);
+        if matches!(config.stream, Stream::Imu | Stream::All) {
+            simulation_clock = Some(SimulationClockDdsPublisher::new(Arc::clone(session))?);
+        }
     }
 
     ready_file.mark_ready(if config.sim_lidar_raw_frame {
@@ -1134,6 +1135,7 @@ fn run(config: &CliConfig) -> Result<u8, String> {
         let mut reader = EndpointReader::new(client);
         return run_records(
             config,
+            shared_session.as_ref(),
             &mut dds,
             sim_lidar.as_ref(),
             camera_dds.as_ref(),
@@ -1148,6 +1150,7 @@ fn run(config: &CliConfig) -> Result<u8, String> {
     let mut reader = stdin.lock();
     run_records(
         config,
+        shared_session.as_ref(),
         &mut dds,
         sim_lidar.as_ref(),
         camera_dds.as_ref(),

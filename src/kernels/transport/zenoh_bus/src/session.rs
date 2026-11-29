@@ -1,22 +1,28 @@
 //! Core Zenoh 1.x session, SHM zero-copy publisher, ring-buffered subscriber,
 //! TRANSIENT_LOCAL late-joiner cache, liveliness peer tracking, and Queryable/Get RPC.
 
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::marker::PhantomData;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zenoh::bytes::{Encoding, ZBytes};
 use zenoh::liveliness::LivelinessToken;
 use zenoh::pubsub::{Publisher, Subscriber};
-use zenoh::query::Queryable;
+use zenoh::query::{Querier, Queryable};
 use zenoh::sample::SampleKind;
 use zenoh::shm::{
-    GarbageCollect, PosixShmProviderBackend, ShmProvider, ShmProviderBuilder, ShmProviderState,
+    Defragment, GarbageCollect, PosixShmProviderBackend, ShmProvider, ShmProviderBuilder,
+    ShmProviderState, ZShmMut,
 };
 use zenoh::{Config, Session, Wait};
 use zenoh_ext::{
@@ -24,14 +30,15 @@ use zenoh_ext::{
     AdvancedSubscriberBuilderExt, CacheConfig, HistoryConfig, MissDetectionConfig, RecoveryConfig,
 };
 
-use crate::cdr::{CdrDecode, CdrEncode};
+use crate::cdr::{CdrDecode, CdrEncode, CdrWriter};
 use crate::qos::{QosProfile, QosSpec};
 
 // Zenoh 1.10's POSIX SHM backend mlocks every created and attached segment on Unix
-// (~pool + 1.25 MiB metadata per SHM-producing peer). A 4 MiB pool keeps up to 12
-// concurrent local peers under Linux's default 64 MiB RLIMIT_MEMLOCK while covering
-// LiDAR, PointCloud2, occupancy grids, and 720p images; larger frames fall back to TCP.
+// (~pool + 1.25 MiB metadata per SHM-producing peer). Keep 4 MiB under Linux's default
+// 64 MiB RLIMIT_MEMLOCK so up to 12 local peers coexist cleanly, and scale up to
+// Zenoh 1.10's 16 MiB default when memlock is ample (>= 256 MiB / unlimited / non-Linux).
 const SHM_DEFAULT_POOL_BYTES: usize = 4 * 1024 * 1024;
+const SHM_LARGE_POOL_BYTES: usize = 16 * 1024 * 1024;
 const SHM_MIN_MEMLOCK_BYTES: u64 = 8 * 1024 * 1024;
 const SHM_MIN_PAYLOAD_BYTES: usize = 4096;
 
@@ -55,7 +62,8 @@ fn shm_pool_for_memlock(memlock_bytes: Option<u64>) -> Option<usize> {
         Some(limit) if limit < SHM_MIN_MEMLOCK_BYTES => None,
         Some(limit) if limit < 32 * 1024 * 1024 => Some(1024 * 1024),
         Some(limit) if limit < 64 * 1024 * 1024 => Some(2 * 1024 * 1024),
-        _ => Some(SHM_DEFAULT_POOL_BYTES),
+        Some(limit) if limit < 256 * 1024 * 1024 => Some(SHM_DEFAULT_POOL_BYTES),
+        _ => Some(SHM_LARGE_POOL_BYTES),
     }
 }
 
@@ -68,7 +76,22 @@ fn resolve_shm_pool_bytes(shm_disabled: bool) -> Option<usize> {
         .ok()
         .and_then(|s| parse_linux_memlock_limit(&s));
     #[cfg(not(target_os = "linux"))]
-    let memlock = None;
+    let memlock: Option<u64> = None;
+
+    if let Ok(raw) = std::env::var("LINGTU_ZENOH_SHM_POOL_MB") {
+        if let Ok(mb) = raw.trim().parse::<usize>() {
+            let mut bytes = mb.clamp(1, 512) * 1024 * 1024;
+            if let Some(limit) = memlock {
+                if limit < SHM_MIN_MEMLOCK_BYTES {
+                    return None;
+                }
+                if limit < u64::MAX {
+                    bytes = bytes.min((limit / 4) as usize).max(SHM_MIN_PAYLOAD_BYTES);
+                }
+            }
+            return Some(bytes);
+        }
+    }
     shm_pool_for_memlock(memlock)
 }
 
@@ -102,21 +125,101 @@ fn liveliness_pub_pattern(domain_id: i32, wire_key: &str) -> String {
     format!("lt/{domain_id}/_alive/pub/{trimmed}/*")
 }
 
-fn liveliness_sub_key(domain_id: i32, wire_key: &str, uid: u64) -> String {
-    let trimmed = wire_key.trim_matches('/');
-    format!("lt/{domain_id}/_alive/sub/{trimmed}/{uid:016x}")
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublisherStats {
+    pub published: u64,
+    pub shm_published: u64,
+    pub heap_fallback: u64,
+    pub shm_alloc_failed: u64,
 }
 
-fn liveliness_sub_pattern(domain_id: i32, wire_key: &str) -> String {
-    let trimmed = wire_key.trim_matches('/');
-    format!("lt/{domain_id}/_alive/sub/{trimmed}/*")
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubscriberStats {
+    pub received: u64,
+    pub dropped: u64,
+    pub shm_received: u64,
+    pub net_received: u64,
+    pub last_latency_ns: u64,
+}
+
+#[derive(Default)]
+struct PubCounters {
+    published: AtomicU64,
+    shm_published: AtomicU64,
+    heap_fallback: AtomicU64,
+    shm_alloc_failed: AtomicU64,
+}
+
+impl PubCounters {
+    fn snapshot(&self) -> PublisherStats {
+        PublisherStats {
+            published: self.published.load(Ordering::Relaxed),
+            shm_published: self.shm_published.load(Ordering::Relaxed),
+            heap_fallback: self.heap_fallback.load(Ordering::Relaxed),
+            shm_alloc_failed: self.shm_alloc_failed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SubCounters {
+    received: AtomicU64,
+    dropped: AtomicU64,
+    shm_received: AtomicU64,
+    net_received: AtomicU64,
+    last_latency_ns: AtomicU64,
+}
+
+impl SubCounters {
+    fn snapshot(&self) -> SubscriberStats {
+        SubscriberStats {
+            received: self.received.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            shm_received: self.shm_received.load(Ordering::Relaxed),
+            net_received: self.net_received.load(Ordering::Relaxed),
+            last_latency_ns: self.last_latency_ns.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ReceivedSample {
-    pub payload: Vec<u8>,
+    zbytes: ZBytes,
     pub recv_ns: u64,
     pub source_ns: u64,
+    pub is_shm: bool,
+}
+
+impl ReceivedSample {
+    #[inline]
+    pub fn as_bytes(&self) -> Cow<'_, [u8]> {
+        self.zbytes.to_bytes()
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.zbytes.to_bytes().into_owned()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.zbytes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.zbytes.is_empty()
+    }
+
+    #[inline]
+    pub fn is_shm(&self) -> bool {
+        self.is_shm
+    }
+
+    #[inline]
+    pub fn zbytes(&self) -> &ZBytes {
+        &self.zbytes
+    }
 }
 
 fn dec_saturating(counter: &AtomicU32) {
@@ -138,14 +241,48 @@ fn local_claimed_slots() -> &'static Mutex<HashSet<(i32, u16)>> {
     LOCAL_CLAIMED_SLOTS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalTransport {
+    #[cfg(unix)]
+    UnixSock,
+    Tcp,
+}
+
+fn resolve_local_transport() -> LocalTransport {
+    if let Ok(raw) = std::env::var("LINGTU_ZENOH_LOCAL_TRANSPORT") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("tcp") {
+            return LocalTransport::Tcp;
+        }
+        if trimmed.eq_ignore_ascii_case("unix") || trimmed.eq_ignore_ascii_case("unixsock") {
+            #[cfg(unix)]
+            return LocalTransport::UnixSock;
+        }
+    }
+    #[cfg(unix)]
+    {
+        LocalTransport::UnixSock
+    }
+    #[cfg(not(unix))]
+    {
+        LocalTransport::Tcp
+    }
+}
+
 struct LocalSeedLease {
     domain_id: i32,
     slot: u16,
+    #[cfg(unix)]
+    sock_path: Option<PathBuf>,
     _lock_file: File,
 }
 
 impl Drop for LocalSeedLease {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(ref sock_path) = self.sock_path {
+            let _ = std::fs::remove_file(sock_path);
+        }
         if let Ok(mut guard) = local_claimed_slots().lock() {
             guard.remove(&(self.domain_id, self.slot));
         }
@@ -170,15 +307,106 @@ fn local_seed_lock_dir() -> PathBuf {
     dir
 }
 
+#[cfg(unix)]
+fn unix_seed_sock_path(lock_dir: &Path, domain_id: i32, slot: u16) -> PathBuf {
+    lock_dir.join(format!("d{domain_id}_s{slot}.sock"))
+}
+
+#[cfg(unix)]
+fn unix_socket_accepting(path: &Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
+// Claims one exclusive Unix domain socket seed slot via `d{domain}_s{slot}.seed.lock`,
+// kept distinct from `{sock_path}.lock` used internally by `zenoh-link-unixsock_stream`.
+#[cfg(unix)]
+fn claim_local_unix_seed_ring(
+    domain_id: i32,
+    start_slot: u16,
+) -> (Option<(PathBuf, LocalSeedLease)>, Vec<PathBuf>, usize) {
+    let lock_dir = local_seed_lock_dir();
+    let mut claimed: Option<(PathBuf, LocalSeedLease)> = None;
+    let mut claimed_slot: Option<u16> = None;
+    let mut bound_peers = Vec::new();
+
+    for offset in 0..LOCAL_SEED_SLOTS {
+        let slot = (start_slot + offset) % LOCAL_SEED_SLOTS;
+        let sock_path = unix_seed_sock_path(&lock_dir, domain_id, slot);
+
+        let already_in_proc = local_claimed_slots()
+            .lock()
+            .map(|g| g.contains(&(domain_id, slot)))
+            .unwrap_or(false);
+        if already_in_proc {
+            bound_peers.push(sock_path);
+            continue;
+        }
+
+        let lock_path = lock_dir.join(format!("d{domain_id}_s{slot}.seed.lock"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path);
+        match file {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => {
+                    if claimed.is_none() {
+                        let _ = std::fs::remove_file(&sock_path);
+                        if let Ok(mut g) = local_claimed_slots().lock() {
+                            g.insert((domain_id, slot));
+                        }
+                        claimed_slot = Some(slot);
+                        claimed = Some((
+                            sock_path.clone(),
+                            LocalSeedLease {
+                                domain_id,
+                                slot,
+                                sock_path: Some(sock_path),
+                                _lock_file: f,
+                            },
+                        ));
+                    }
+                }
+                Err(TryLockError::WouldBlock) => bound_peers.push(sock_path),
+                Err(TryLockError::Error(_)) => {
+                    if unix_socket_accepting(&sock_path) {
+                        bound_peers.push(sock_path);
+                    }
+                }
+            },
+            Err(_) => {
+                if unix_socket_accepting(&sock_path) {
+                    bound_peers.push(sock_path);
+                }
+            }
+        }
+    }
+
+    let listen_path = claimed.as_ref().map(|(p, _)| p.clone());
+    let expected_peers = bound_peers.len();
+    let lower_end = claimed_slot.unwrap_or(LOCAL_SEED_SLOTS);
+    let mut connect_peers: Vec<PathBuf> = (0..lower_end)
+        .map(|s| unix_seed_sock_path(&lock_dir, domain_id, s))
+        .collect();
+    for path in bound_peers {
+        if listen_path.as_ref() != Some(&path) && !connect_peers.contains(&path) {
+            connect_peers.push(path);
+        }
+    }
+    (claimed, connect_peers, expected_peers)
+}
+
 fn port_accepting_tcp(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(5)).is_ok()
 }
 
-// Claims one exclusive local seed slot via an OS file lock held for the lifetime of
+// Claims one exclusive local TCP seed slot via an OS file lock held for the lifetime of
 // BusSession. On Windows, Zenoh binds TCP listeners with SO_REUSEADDR, which otherwise
 // lets concurrently starting processes bind the same loopback port and isolate publishers.
-fn claim_local_seed_ring(
+fn claim_local_tcp_seed_ring(
     domain_id: i32,
     start_slot: u16,
 ) -> (Option<(u16, LocalSeedLease)>, Vec<u16>, usize) {
@@ -222,6 +450,8 @@ fn claim_local_seed_ring(
                                 LocalSeedLease {
                                     domain_id,
                                     slot,
+                                    #[cfg(unix)]
+                                    sock_path: None,
                                     _lock_file: f,
                                 },
                             ));
@@ -338,33 +568,66 @@ impl BusSession {
             });
         }
 
-        // Default local peer mesh over 127.0.0.1 per-domain seed ports so multi-process
-        // services discover each other deterministically without UDP multicast or active NICs.
+        // Default local peer mesh over unixsock-stream (Unix) or 127.0.0.1 TCP (Windows)
+        // per-domain seed slots so services discover deterministically without UDP multicast.
+        let transport = resolve_local_transport();
         let _guard = LOCAL_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut last_err = String::new();
         for attempt in 0..LOCAL_SEED_SLOTS {
             let mut config = Self::default_config(shm_pool)?;
-            let (claimed, connect_peers, expected_peers) =
-                claim_local_seed_ring(domain_id, attempt);
-            let (listen_port, seed_lease) = match claimed {
-                Some((port, lease)) => (Some(port), Some(lease)),
-                None => (None, None),
+            let (seed_lease, expected_peers) = match transport {
+                #[cfg(unix)]
+                LocalTransport::UnixSock => {
+                    let (claimed, connect_peers, expected) =
+                        claim_local_unix_seed_ring(domain_id, attempt);
+                    let (listen_path, seed_lease) = match claimed {
+                        Some((path, lease)) => (Some(path), Some(lease)),
+                        None => (None, None),
+                    };
+                    if let Some(ref path) = listen_path {
+                        let listen_arr = format!("[\"unixsock-stream/{}\"]", path.display());
+                        config
+                            .insert_json5("listen/endpoints", &listen_arr)
+                            .map_err(|e| format!("invalid local unix listen endpoint: {e}"))?;
+                    }
+                    if !connect_peers.is_empty() {
+                        let peers_csv = connect_peers
+                            .iter()
+                            .map(|p| format!("\"unixsock-stream/{}\"", p.display()))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let connect_arr = format!("[{peers_csv}]");
+                        config
+                            .insert_json5("connect/endpoints", &connect_arr)
+                            .map_err(|e| format!("invalid local unix connect endpoints: {e}"))?;
+                    }
+                    (seed_lease, expected)
+                }
+                _ => {
+                    let (claimed, connect_peers, expected) =
+                        claim_local_tcp_seed_ring(domain_id, attempt);
+                    let (listen_port, seed_lease) = match claimed {
+                        Some((port, lease)) => (Some(port), Some(lease)),
+                        None => (None, None),
+                    };
+                    let listen_arr = format!("[\"tcp/127.0.0.1:{}\"]", listen_port.unwrap_or(0));
+                    config
+                        .insert_json5("listen/endpoints", &listen_arr)
+                        .map_err(|e| format!("invalid local listen endpoint: {e}"))?;
+                    if !connect_peers.is_empty() {
+                        let peers_csv = connect_peers
+                            .iter()
+                            .map(|p| format!("\"tcp/127.0.0.1:{p}\""))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let connect_arr = format!("[{peers_csv}]");
+                        config
+                            .insert_json5("connect/endpoints", &connect_arr)
+                            .map_err(|e| format!("invalid local connect endpoints: {e}"))?;
+                    }
+                    (seed_lease, expected)
+                }
             };
-            let listen_arr = format!("[\"tcp/127.0.0.1:{}\"]", listen_port.unwrap_or(0));
-            config
-                .insert_json5("listen/endpoints", &listen_arr)
-                .map_err(|e| format!("invalid local listen endpoint: {e}"))?;
-            if !connect_peers.is_empty() {
-                let peers_csv = connect_peers
-                    .iter()
-                    .map(|p| format!("\"tcp/127.0.0.1:{p}\""))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let connect_arr = format!("[{peers_csv}]");
-                config
-                    .insert_json5("connect/endpoints", &connect_arr)
-                    .map_err(|e| format!("invalid local connect endpoints: {e}"))?;
-            }
 
             match zenoh::open(config).wait() {
                 Ok(session) => {
@@ -455,6 +718,10 @@ impl BusSession {
                 "transport/shared_memory/transport_optimization/message_size_threshold",
                 &SHM_MIN_PAYLOAD_BYTES.to_string(),
             );
+            let _ = cfg.insert_json5(
+                "transport/shared_memory/transport_optimization/messages",
+                "[\"put\",\"reply\"]",
+            );
         }
         Ok(cfg)
     }
@@ -479,6 +746,10 @@ impl BusSession {
         let spec = qos.spec();
         let key = scoped_key(self.domain_id, wire_key);
         let uid = next_uid();
+        let express = matches!(
+            spec.priority,
+            zenoh::qos::Priority::RealTime | zenoh::qos::Priority::InteractiveHigh
+        ) || spec.prefer_shm;
 
         let inner = if spec.transient_local {
             let adv = self
@@ -487,6 +758,7 @@ impl BusSession {
                 .encoding(Encoding::APPLICATION_CDR)
                 .congestion_control(spec.congestion)
                 .priority(spec.priority)
+                .express(express)
                 .cache(CacheConfig::default().max_samples(spec.history))
                 .sample_miss_detection(
                     MissDetectionConfig::default().heartbeat(Duration::from_millis(20)),
@@ -502,6 +774,7 @@ impl BusSession {
                 .encoding(Encoding::APPLICATION_CDR)
                 .congestion_control(spec.congestion)
                 .priority(spec.priority)
+                .express(express)
                 .wait()
                 .map_err(|e| format!("declare_publisher({key}) failed: {e}"))?;
             PublisherKind::Plain(plain)
@@ -515,31 +788,26 @@ impl BusSession {
             .wait()
             .map_err(|e| format!("liveliness token({alive_key}) failed: {e}"))?;
 
-        let matched_subs = Arc::new(AtomicU32::new(0));
-        let counter = Arc::clone(&matched_subs);
-        let sub_pat = liveliness_sub_pattern(self.domain_id, wire_key);
-        let liveliness_sub = self
-            .session
-            .liveliness()
-            .declare_subscriber(sub_pat.as_str())
-            .history(true)
-            .callback(move |sample| match sample.kind() {
-                SampleKind::Put => {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                }
-                SampleKind::Delete => {
-                    dec_saturating(&counter);
-                }
+        let has_matched_sub = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&has_matched_sub);
+        let listener = match &inner {
+            PublisherKind::Plain(p) => p.matching_listener(),
+            PublisherKind::Advanced(p) => p.matching_listener(),
+        };
+        listener
+            .callback(move |status| {
+                flag.store(status.matching(), Ordering::Relaxed);
             })
+            .background()
             .wait()
-            .map_err(|e| format!("liveliness sub({sub_pat}) failed: {e}"))?;
+            .map_err(|e| format!("matching_listener({key}) failed: {e}"))?;
 
         Ok(BusPublisher {
             inner: Some(inner),
             _spec: spec,
             liveliness_token: Some(liveliness_token),
-            liveliness_sub: Some(liveliness_sub),
-            matched_subs,
+            has_matched_sub,
+            counters: PubCounters::default(),
             session: self.session.clone(),
             shm_enabled: self.shm_enabled,
             shm_pool_bytes: self.shm_pool_bytes,
@@ -554,38 +822,54 @@ impl BusSession {
     ) -> Result<BusSubscriber, String> {
         let spec = qos.spec();
         let key = scoped_key(self.domain_id, wire_key);
-        let uid = next_uid();
         let queue = Arc::new((
             Mutex::new(VecDeque::<ReceivedSample>::with_capacity(spec.history.min(64))),
             Condvar::new(),
         ));
+        let counters = Arc::new(SubCounters::default());
         let max_len = spec.history;
 
         let q_cb = Arc::clone(&queue);
+        let c_cb = Arc::clone(&counters);
         let push_sample = move |sample: zenoh::sample::Sample| {
-            let bytes = sample.payload().to_bytes().into_owned();
+            let zbytes = sample.payload().clone();
+            let is_shm = zbytes.as_shm().is_some();
             let recv_ns = now_unix_ns();
-            let source_ns = sample
-                .attachment()
-                .and_then(|att| {
-                    let raw = att.to_bytes();
-                    if raw.len() == 8 {
-                        Some(u64::from_le_bytes(raw[..8].try_into().ok()?))
-                    } else {
-                        None
+            let mut explicit_source_ns = 0u64;
+            if let Some(att) = sample.attachment() {
+                let raw = att.to_bytes();
+                if raw.len() == 8 {
+                    if let Ok(arr) = raw[..8].try_into() {
+                        explicit_source_ns = u64::from_le_bytes(arr);
                     }
-                })
-                .filter(|&ts| ts > 0)
-                .unwrap_or(recv_ns);
+                }
+            }
+            let source_ns = if explicit_source_ns > 0 {
+                explicit_source_ns
+            } else {
+                recv_ns
+            };
+            c_cb.received.fetch_add(1, Ordering::Relaxed);
+            if is_shm {
+                c_cb.shm_received.fetch_add(1, Ordering::Relaxed);
+            } else {
+                c_cb.net_received.fetch_add(1, Ordering::Relaxed);
+            }
+            if explicit_source_ns > 0 && recv_ns >= explicit_source_ns {
+                c_cb.last_latency_ns
+                    .store(recv_ns - explicit_source_ns, Ordering::Relaxed);
+            }
             let (lock, cvar) = &*q_cb;
             if let Ok(mut guard) = lock.lock() {
                 while guard.len() >= max_len {
                     guard.pop_front();
+                    c_cb.dropped.fetch_add(1, Ordering::Relaxed);
                 }
                 guard.push_back(ReceivedSample {
-                    payload: bytes,
+                    zbytes,
                     recv_ns,
                     source_ns,
+                    is_shm,
                 });
                 cvar.notify_one();
             }
@@ -596,7 +880,11 @@ impl BusSession {
                 .session
                 .declare_subscriber(key.as_str())
                 .history(HistoryConfig::default().detect_late_publishers())
-                .recovery(RecoveryConfig::default().heartbeat())
+                .recovery(
+                    RecoveryConfig::default()
+                        .heartbeat()
+                        .retention_period(Duration::from_secs(300)),
+                )
                 .subscriber_detection()
                 .callback(push_sample)
                 .wait()
@@ -611,14 +899,6 @@ impl BusSession {
                 .map_err(|e| format!("declare_subscriber({key}) failed: {e}"))?;
             SubscriberKind::Plain(plain)
         };
-
-        let alive_key = liveliness_sub_key(self.domain_id, wire_key, uid);
-        let liveliness_token = self
-            .session
-            .liveliness()
-            .declare_token(alive_key.as_str())
-            .wait()
-            .map_err(|e| format!("liveliness sub token({alive_key}) failed: {e}"))?;
 
         let matched_pubs = Arc::new(AtomicU32::new(0));
         let counter = Arc::clone(&matched_pubs);
@@ -642,9 +922,9 @@ impl BusSession {
         Ok(BusSubscriber {
             inner: Some(inner),
             queue,
-            liveliness_token: Some(liveliness_token),
             liveliness_sub: Some(liveliness_sub),
             matched_pubs,
+            counters,
         })
     }
 
@@ -776,12 +1056,97 @@ impl BusSession {
         out.sort();
         Ok(out)
     }
+
+    pub fn declare_querier(&self, wire_key: &str, timeout_ms: u64) -> Result<BusQuerier, String> {
+        let key = scoped_key(self.domain_id, wire_key);
+        let timeout = Duration::from_millis(timeout_ms.max(1));
+        let querier = self
+            .session
+            .declare_querier(key.clone())
+            .priority(zenoh::qos::Priority::InteractiveHigh)
+            .congestion_control(zenoh::qos::CongestionControl::Block)
+            .express(true)
+            .timeout(timeout)
+            .wait()
+            .map_err(|e| format!("declare_querier({key}) failed: {e}"))?;
+        let has_matched_queryable = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&has_matched_queryable);
+        querier
+            .matching_listener()
+            .callback(move |status| {
+                flag.store(status.matching(), Ordering::Relaxed);
+            })
+            .background()
+            .wait()
+            .map_err(|e| format!("querier matching_listener({key}) failed: {e}"))?;
+        Ok(BusQuerier {
+            inner: Some(querier),
+            key,
+            timeout,
+            has_matched_queryable,
+        })
+    }
+
+    pub fn connectivity(&self) -> ConnectivityInfo {
+        let info = self.session.info();
+        let zid = info.zid().wait().to_string();
+        let mut transport_count = 0usize;
+        let mut shm_zids = HashSet::new();
+        for transport in info.transports().wait() {
+            transport_count += 1;
+            if transport.is_shm() {
+                shm_zids.insert(transport.zid().to_string());
+            }
+        }
+        let links = info
+            .links()
+            .wait()
+            .map(|link| {
+                let peer_zid = link.zid().to_string();
+                let is_shm = shm_zids.contains(&peer_zid);
+                LinkInfo {
+                    peer_zid,
+                    src: link.src().to_string(),
+                    dst: link.dst().to_string(),
+                    mtu: link.mtu(),
+                    is_shm,
+                }
+            })
+            .collect();
+        ConnectivityInfo {
+            zid,
+            shm_enabled: self.shm_enabled,
+            shm_pool_bytes: self.shm_pool_bytes,
+            transport_count,
+            shm_transport_count: shm_zids.len(),
+            links,
+        }
+    }
 }
 
 impl Drop for BusSession {
     fn drop(&mut self) {
         let _ = self.session.close().wait();
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkInfo {
+    pub peer_zid: String,
+    pub src: String,
+    pub dst: String,
+    pub mtu: u16,
+    pub is_shm: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectivityInfo {
+    pub zid: String,
+    pub shm_enabled: bool,
+    pub shm_pool_bytes: usize,
+    pub transport_count: usize,
+    pub shm_transport_count: usize,
+    pub links: Vec<LinkInfo>,
 }
 
 enum PublisherKind {
@@ -793,8 +1158,8 @@ pub struct BusPublisher {
     inner: Option<PublisherKind>,
     _spec: QosSpec,
     liveliness_token: Option<LivelinessToken>,
-    liveliness_sub: Option<Subscriber<()>>,
-    matched_subs: Arc<AtomicU32>,
+    has_matched_sub: Arc<AtomicBool>,
+    counters: PubCounters,
     session: Session,
     shm_enabled: bool,
     shm_pool_bytes: usize,
@@ -805,9 +1170,6 @@ impl Drop for BusPublisher {
     fn drop(&mut self) {
         if let Some(token) = self.liveliness_token.take() {
             let _ = token.undeclare().wait();
-        }
-        if let Some(sub) = self.liveliness_sub.take() {
-            let _ = sub.undeclare().wait();
         }
         if let Some(kind) = self.inner.take() {
             match kind {
@@ -830,7 +1192,17 @@ impl BusPublisher {
     pub fn publish_bytes_with_timestamp(&self, data: &[u8], source_ts_ns: u64) -> Result<(), String> {
         // Zenoh 1.10+ transparent transport_optimization automatically promotes
         // payloads >= SHM_MIN_PAYLOAD_BYTES into shared memory for local peers.
-        self.put_zbytes(ZBytes::from(data), source_ts_ns)
+        self.put_zbytes(ZBytes::from(data), source_ts_ns)?;
+        self.counters.published.fetch_add(1, Ordering::Relaxed);
+        self.counters.heap_fallback.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn publish_owned(&self, data: Vec<u8>, source_ts_ns: u64) -> Result<(), String> {
+        self.put_zbytes(ZBytes::from(data), source_ts_ns)?;
+        self.counters.published.fetch_add(1, Ordering::Relaxed);
+        self.counters.heap_fallback.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Reuse the session's built-in `transport_optimization` SHM provider so explicit
@@ -865,8 +1237,36 @@ impl BusPublisher {
             .as_ref()
     }
 
+    pub fn alloc_shm(&self, len: usize) -> Option<ZShmMut> {
+        if !self.shm_enabled || len < SHM_MIN_PAYLOAD_BYTES {
+            return None;
+        }
+        let Some(prov) = self.shared_shm_provider() else {
+            self.counters.shm_alloc_failed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        match prov
+            .alloc(len)
+            .with_policy::<Defragment<GarbageCollect>>()
+            .wait()
+        {
+            Ok(buf) => Some(buf),
+            Err(_) => {
+                self.counters.shm_alloc_failed.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    pub fn publish_shm(&self, buf: ZShmMut, source_ts_ns: u64) -> Result<(), String> {
+        self.put_zbytes(ZBytes::from(buf), source_ts_ns)?;
+        self.counters.published.fetch_add(1, Ordering::Relaxed);
+        self.counters.shm_published.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Allocate a Zenoh SHM buffer via the session's shared `ShmProvider` so producers
-    /// (LiDAR/camera) can write payload bytes directly into shared memory with zero extra `memcpy`.
+    /// (LiDAR/camera/XCDR1) can write payload bytes directly into shared memory with zero extra `memcpy`.
     /// Returns `Ok(true)` when published via explicit SHM, or `Ok(false)` on heap fallback.
     pub fn publish_in_place<F>(
         &self,
@@ -877,18 +1277,14 @@ impl BusPublisher {
     where
         F: FnOnce(&mut [u8]),
     {
-        if self.shm_enabled && len >= SHM_MIN_PAYLOAD_BYTES {
-            if let Some(prov) = self.shared_shm_provider() {
-                if let Ok(mut buf) = prov.alloc(len).with_policy::<GarbageCollect>().wait() {
-                    writer(buf.as_mut());
-                    self.put_zbytes(ZBytes::from(buf), source_ts_ns)?;
-                    return Ok(true);
-                }
-            }
+        if let Some(mut buf) = self.alloc_shm(len) {
+            writer(&mut buf);
+            self.publish_shm(buf, source_ts_ns)?;
+            return Ok(true);
         }
         let mut heap = vec![0u8; len];
         writer(&mut heap);
-        self.put_zbytes(ZBytes::from(heap), source_ts_ns)?;
+        self.publish_owned(heap, source_ts_ns)?;
         Ok(false)
     }
 
@@ -916,8 +1312,16 @@ impl BusPublisher {
         }
     }
 
+    pub fn has_matching_subscribers(&self) -> bool {
+        self.has_matched_sub.load(Ordering::Relaxed)
+    }
+
     pub fn matched_subscribers(&self) -> u32 {
-        self.matched_subs.load(Ordering::Relaxed)
+        u32::from(self.has_matching_subscribers())
+    }
+
+    pub fn stats(&self) -> PublisherStats {
+        self.counters.snapshot()
     }
 }
 
@@ -930,16 +1334,13 @@ enum SubscriberKind {
 pub struct BusSubscriber {
     inner: Option<SubscriberKind>,
     queue: Arc<(Mutex<VecDeque<ReceivedSample>>, Condvar)>,
-    liveliness_token: Option<LivelinessToken>,
     liveliness_sub: Option<Subscriber<()>>,
     matched_pubs: Arc<AtomicU32>,
+    counters: Arc<SubCounters>,
 }
 
 impl Drop for BusSubscriber {
     fn drop(&mut self) {
-        if let Some(token) = self.liveliness_token.take() {
-            let _ = token.undeclare().wait();
-        }
         if let Some(sub) = self.liveliness_sub.take() {
             let _ = sub.undeclare().wait();
         }
@@ -962,6 +1363,20 @@ impl BusSubscriber {
         lock.lock().ok()?.pop_front()
     }
 
+    /// Drain queued samples under one lock and return `(newest, drained_count)`,
+    /// discarding stale intermediates without cloning or decoding them.
+    pub fn take_latest(&self) -> Option<(ReceivedSample, usize)> {
+        let (lock, _) = &*self.queue;
+        let mut guard = lock.lock().ok()?;
+        let count = guard.len();
+        if count == 0 {
+            return None;
+        }
+        let newest = guard.pop_back()?;
+        guard.clear();
+        Some((newest, count))
+    }
+
     pub fn wait_take(&self, timeout: Duration) -> Option<ReceivedSample> {
         let (lock, cvar) = &*self.queue;
         let guard = lock.lock().ok()?;
@@ -979,10 +1394,70 @@ impl BusSubscriber {
     pub fn matched_publishers(&self) -> u32 {
         self.matched_pubs.load(Ordering::Relaxed)
     }
+
+    pub fn stats(&self) -> SubscriberStats {
+        self.counters.snapshot()
+    }
 }
 
 pub struct BusQueryable {
     _inner: Queryable<()>,
+}
+
+pub struct BusQuerier {
+    inner: Option<Querier<'static>>,
+    key: String,
+    timeout: Duration,
+    has_matched_queryable: Arc<AtomicBool>,
+}
+
+impl Drop for BusQuerier {
+    fn drop(&mut self) {
+        if let Some(q) = self.inner.take() {
+            let _ = q.undeclare().wait();
+        }
+    }
+}
+
+impl BusQuerier {
+    pub fn has_matching_queryables(&self) -> bool {
+        self.has_matched_queryable.load(Ordering::Relaxed)
+    }
+
+    pub fn get(&self, payload: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let Some(querier) = &self.inner else {
+            return Err("querier closed".into());
+        };
+        let retry_until =
+            std::time::Instant::now() + self.timeout.min(Duration::from_millis(1500));
+        loop {
+            let attempt_start = std::time::Instant::now();
+            let mut builder = querier.get();
+            if !payload.is_empty() {
+                builder = builder.payload(payload);
+            }
+            let replies = builder
+                .wait()
+                .map_err(|e| format!("zenoh querier get({}) failed: {e}", self.key))?;
+
+            if let Ok(reply) = replies.recv() {
+                match reply.result() {
+                    Ok(sample) => return Ok(Some(sample.payload().to_bytes().into_owned())),
+                    Err(err) => {
+                        let text = err.payload().try_to_string().unwrap_or_default();
+                        return Err(format!("queryable error on {}: {text}", self.key));
+                    }
+                }
+            }
+            if attempt_start.elapsed() < Duration::from_millis(80)
+                && std::time::Instant::now() < retry_until
+            {
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            return Ok(None);
+        }
+    }
 }
 
 pub struct BusLivelinessToken {
@@ -1004,11 +1479,38 @@ pub struct TypedPublisher<T: CdrEncode> {
 
 impl<T: CdrEncode> TypedPublisher<T> {
     pub fn publish(&self, msg: &T) -> Result<(), String> {
-        self.inner.publish_bytes(&msg.encode_cdr())
+        self.publish_with_timestamp(msg, 0)
+    }
+
+    pub fn publish_with_timestamp(&self, msg: &T, source_ts_ns: u64) -> Result<(), String> {
+        let len = msg.encoded_cdr_len();
+        if self.inner.shm_enabled && len >= SHM_MIN_PAYLOAD_BYTES {
+            self.inner
+                .publish_in_place(len, source_ts_ns, |slot| {
+                    let _ = msg.encode_cdr_into_slice(slot);
+                })
+                .map(|_| ())
+        } else {
+            let mut w = CdrWriter::with_capacity(len);
+            msg.encode_cdr_into(&mut w);
+            self.inner.publish_owned(w.finish(), source_ts_ns)
+        }
+    }
+
+    pub fn has_matching_subscribers(&self) -> bool {
+        self.inner.has_matching_subscribers()
     }
 
     pub fn matched_subscribers(&self) -> u32 {
         self.inner.matched_subscribers()
+    }
+
+    pub fn raw(&self) -> &BusPublisher {
+        &self.inner
+    }
+
+    pub fn stats(&self) -> PublisherStats {
+        self.inner.stats()
     }
 }
 
@@ -1022,20 +1524,37 @@ impl<T: CdrDecode> TypedSubscriber<T> {
         let Some(sample) = self.inner.take() else {
             return Ok(None);
         };
-        let msg = T::decode_cdr(&sample.payload).map_err(|e| e.0)?;
+        let bytes = sample.as_bytes();
+        let msg = T::decode_cdr(&bytes).map_err(|e| e.0)?;
         Ok(Some((msg, sample.recv_ns)))
+    }
+
+    /// Drain all queued samples, decoding only the newest sample once, and
+    /// returning `(msg, recv_ns, drained_count)`.
+    pub fn take_latest(&self) -> Result<Option<(T, u64, usize)>, String> {
+        let Some((sample, drained)) = self.inner.take_latest() else {
+            return Ok(None);
+        };
+        let bytes = sample.as_bytes();
+        let msg = T::decode_cdr(&bytes).map_err(|e| e.0)?;
+        Ok(Some((msg, sample.recv_ns, drained)))
     }
 
     pub fn wait_take(&self, timeout: Duration) -> Result<Option<(T, u64)>, String> {
         let Some(sample) = self.inner.wait_take(timeout) else {
             return Ok(None);
         };
-        let msg = T::decode_cdr(&sample.payload).map_err(|e| e.0)?;
+        let bytes = sample.as_bytes();
+        let msg = T::decode_cdr(&bytes).map_err(|e| e.0)?;
         Ok(Some((msg, sample.recv_ns)))
     }
 
     pub fn matched_publishers(&self) -> u32 {
         self.inner.matched_publishers()
+    }
+
+    pub fn stats(&self) -> SubscriberStats {
+        self.inner.stats()
     }
 }
 
@@ -1054,10 +1573,14 @@ mod tests {
             Some(SHM_DEFAULT_POOL_BYTES)
         );
         assert_eq!(
-            shm_pool_for_memlock(Some(u64::MAX)),
-            Some(SHM_DEFAULT_POOL_BYTES)
+            shm_pool_for_memlock(Some(256 * 1024 * 1024)),
+            Some(SHM_LARGE_POOL_BYTES)
         );
-        assert_eq!(shm_pool_for_memlock(None), Some(SHM_DEFAULT_POOL_BYTES));
+        assert_eq!(
+            shm_pool_for_memlock(Some(u64::MAX)),
+            Some(SHM_LARGE_POOL_BYTES)
+        );
+        assert_eq!(shm_pool_for_memlock(None), Some(SHM_LARGE_POOL_BYTES));
     }
 
     #[cfg(target_os = "linux")]

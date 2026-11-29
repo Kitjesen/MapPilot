@@ -834,7 +834,17 @@ where
     }
 }
 
-fn extract_cloud_xyzi(cloud: &msg::PointCloud2) -> Vec<CMapScenePoint> {
+struct CloudXyziLayout {
+    ox: usize,
+    oy: usize,
+    oz: usize,
+    oi: Option<usize>,
+    step: usize,
+    count: usize,
+    packed_le_xyzi: bool,
+}
+
+fn cloud_xyzi_layout(cloud: &msg::PointCloud2) -> Option<CloudXyziLayout> {
     let mut ox = None;
     let mut oy = None;
     let mut oz = None;
@@ -848,15 +858,51 @@ fn extract_cloud_xyzi(cloud: &msg::PointCloud2) -> Vec<CMapScenePoint> {
             _ => {}
         }
     }
-    let (Some(ox), Some(oy), Some(oz)) = (ox, oy, oz) else {
-        return Vec::new();
-    };
+    let (ox, oy, oz) = (ox?, oy?, oz?);
     let step = cloud.point_step as usize;
     if step < 12 || cloud.data.is_empty() {
-        return Vec::new();
+        return None;
     }
     let count = (cloud.data.len() / step).min(MAP_SCENE_MAX_POINTS_PER_LAYER);
-    let mut out = Vec::with_capacity(count);
+    if count == 0 {
+        return None;
+    }
+    let packed_le_xyzi = cfg!(target_endian = "little")
+        && !cloud.is_bigendian
+        && step == 16
+        && ox == 0
+        && oy == 4
+        && oz == 8
+        && oi == Some(12);
+    Some(CloudXyziLayout {
+        ox,
+        oy,
+        oz,
+        oi,
+        step,
+        count,
+        packed_le_xyzi,
+    })
+}
+
+/// # Safety
+/// Caller must ensure `dst` points to a writable buffer of at least `layout.count` elements.
+unsafe fn write_cloud_xyzi(
+    cloud: &msg::PointCloud2,
+    layout: &CloudXyziLayout,
+    dst: *mut CMapScenePoint,
+) {
+    if layout.count == 0 || dst.is_null() {
+        return;
+    }
+    if layout.packed_le_xyzi {
+        ptr::copy_nonoverlapping(
+            cloud.data.as_ptr(),
+            dst.cast::<u8>(),
+            layout.count * std::mem::size_of::<CMapScenePoint>(),
+        );
+        return;
+    }
     let rf = |off: usize| -> f32 {
         if off + 4 <= cloud.data.len() {
             f32::from_le_bytes([
@@ -869,16 +915,16 @@ fn extract_cloud_xyzi(cloud: &msg::PointCloud2) -> Vec<CMapScenePoint> {
             0.0
         }
     };
-    for i in 0..count {
-        let base = i * step;
-        out.push(CMapScenePoint {
-            x: rf(base + ox),
-            y: rf(base + oy),
-            z: rf(base + oz),
-            intensity: oi.map(|o| rf(base + o)).unwrap_or(0.0),
-        });
+    let out = slice::from_raw_parts_mut(dst, layout.count);
+    for (i, slot) in out.iter_mut().enumerate() {
+        let base = i * layout.step;
+        *slot = CMapScenePoint {
+            x: rf(base + layout.ox),
+            y: rf(base + layout.oy),
+            z: rf(base + layout.oz),
+            intensity: layout.oi.map(|o| rf(base + o)).unwrap_or(0.0),
+        };
     }
-    out
 }
 
 fn grid_header_from_msg(g: &msg::MapGrid) -> CMapSceneGridHeader {
@@ -2229,7 +2275,7 @@ pub unsafe extern "C" fn lingtu_nav_client_read_navigation_state(
             return Err("state pointer is null".to_owned());
         }
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        while let Ok(Some((ns, _))) = c.nav_state_sub.take() {
+        if let Some((ns, _, _)) = c.nav_state_sub.take_latest()? {
             st.latest_nav_state = Some(ns);
         }
         let Some(ref ns) = st.latest_nav_state else {
@@ -2270,7 +2316,7 @@ pub unsafe extern "C" fn lingtu_nav_client_read_operator_motion_status(
             return Err("state pointer is null".to_owned());
         }
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        while let Ok(Some((os, _))) = c.op_status_sub.take() {
+        if let Some((os, _, _)) = c.op_status_sub.take_latest()? {
             st.latest_op_status = Some((os, Instant::now()));
         }
         let Some((ref os, recv_at)) = st.latest_op_status else {
@@ -2442,8 +2488,8 @@ unsafe fn take_path_impl(
     } else {
         &c.local_path_sub
     };
-    while let Ok(Some((p, _))) = sub.take() {
-        st.seq += 1;
+    if let Some((p, _, drained)) = sub.take_latest()? {
+        st.seq += drained as u64;
         let seq = st.seq;
         if is_global {
             st.pending_global_path = Some((seq, p));
@@ -2520,9 +2566,9 @@ pub unsafe extern "C" fn lingtu_nav_client_take_traversability_grid(
             return Err("header pointer is null".to_owned());
         }
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        while let Ok(Some((g, _))) = c.trav_sub.take() {
+        if let Some((g, _, drained)) = c.trav_sub.take_latest()? {
             if g.data.len() <= TRAVERSABILITY_MAX_CELLS {
-                st.seq += 1;
+                st.seq += drained as u64;
                 st.pending_trav = Some((st.seq, g));
             }
         }
@@ -2547,9 +2593,8 @@ pub unsafe extern "C" fn lingtu_nav_client_take_traversability_grid(
         if cells.is_null() || (cell_capacity as usize) < count {
             return Ok(2);
         }
-        let out = slice::from_raw_parts_mut(cells, count);
-        for (dst_c, &src_c) in out.iter_mut().zip(g.data.iter()) {
-            *dst_c = src_c as u8;
+        if count > 0 {
+            ptr::copy_nonoverlapping(g.data.as_ptr().cast::<u8>(), cells, count);
         }
         st.pending_trav = None;
         Ok(1)
@@ -2565,11 +2610,7 @@ pub unsafe extern "C" fn lingtu_nav_client_take_joint_state(
         if state.is_null() {
             return Err("state pointer is null".to_owned());
         }
-        let mut latest = None;
-        while let Ok(Some((js, _))) = c.joint_sub.take() {
-            latest = Some(js);
-        }
-        let Some(js) = latest else {
+        let Some((js, _, _)) = c.joint_sub.take_latest()? else {
             return Ok(0);
         };
         let n = js
@@ -2605,13 +2646,13 @@ pub unsafe extern "C" fn lingtu_nav_client_take_map_scene(
             return Err("header pointer is null".to_owned());
         }
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        while let Ok(Some((sc, _))) = c.map_scene_sub.take() {
-            st.scene_health.received_samples += 1;
-            st.scene_health.valid_samples += 1;
-            if st.pending_scene.is_some() {
-                st.scene_health.replaced_samples += 1;
-            }
-            st.seq += 1;
+        if let Some((sc, _, drained)) = c.map_scene_sub.take_latest()? {
+            let drained_u64 = drained as u64;
+            st.scene_health.received_samples += drained_u64;
+            st.scene_health.valid_samples += drained_u64;
+            let prior_pending = u64::from(st.pending_scene.is_some());
+            st.scene_health.replaced_samples += prior_pending + drained_u64.saturating_sub(1);
+            st.seq += drained_u64;
             st.scene_health.last_receive_sequence = st.seq;
             st.scene_health.last_generation = sc.generation;
             st.scene_health.last_sample_timestamp_s = stamp_to_s(&sc.header.stamp);
@@ -2622,9 +2663,12 @@ pub unsafe extern "C" fn lingtu_nav_client_take_map_scene(
             return Ok(0);
         };
 
-        let live_pts = extract_cloud_xyzi(&sc.live_cloud.cloud);
-        let voxel_pts = extract_cloud_xyzi(&sc.voxel_cloud.cloud);
-        let accum_pts = extract_cloud_xyzi(&sc.accumulated_cloud.cloud);
+        let live_layout = cloud_xyzi_layout(&sc.live_cloud.cloud);
+        let voxel_layout = cloud_xyzi_layout(&sc.voxel_cloud.cloud);
+        let accum_layout = cloud_xyzi_layout(&sc.accumulated_cloud.cloud);
+        let live_count = live_layout.as_ref().map_or(0, |l| l.count);
+        let voxel_count = voxel_layout.as_ref().map_or(0, |l| l.count);
+        let accum_count = accum_layout.as_ref().map_or(0, |l| l.count);
 
         let dst = &mut *header;
         dst.timestamp_s = stamp_to_s(&sc.header.stamp);
@@ -2642,9 +2686,9 @@ pub unsafe extern "C" fn lingtu_nav_client_take_map_scene(
         dst.sensor_qy = sc.map_sensor.orientation.y;
         dst.sensor_qz = sc.map_sensor.orientation.z;
         dst.sensor_qw = sc.map_sensor.orientation.w;
-        dst.live_point_count = live_pts.len() as u64;
-        dst.voxel_point_count = voxel_pts.len() as u64;
-        dst.accumulated_point_count = accum_pts.len() as u64;
+        dst.live_point_count = live_count as u64;
+        dst.voxel_point_count = voxel_count as u64;
+        dst.accumulated_point_count = accum_count as u64;
         dst.occupancy = grid_header_from_msg(&sc.occupancy);
         dst.elevation = grid_header_from_msg(&sc.elevation);
         dst.esdf = grid_header_from_msg(&sc.esdf);
@@ -2652,7 +2696,7 @@ pub unsafe extern "C" fn lingtu_nav_client_take_map_scene(
         dst.ground_height = grid_header_from_msg(&sc.ground_height);
         dst.ground_roughness = grid_header_from_msg(&sc.ground_roughness);
         dst.ground_support = grid_header_from_msg(&sc.ground_support);
-        dst.payload_bytes = ((live_pts.len() + voxel_pts.len() + accum_pts.len()) * 16
+        dst.payload_bytes = ((live_count + voxel_count + accum_count) * 16
             + (dst.occupancy.cell_count
                 + dst.elevation.cell_count
                 + dst.esdf.cell_count
@@ -2672,14 +2716,14 @@ pub unsafe extern "C" fn lingtu_nav_client_take_map_scene(
             return Ok(2);
         }
         let b = &*buffers;
-        let fits = (live_pts.is_empty()
-            || (!b.live_points.is_null() && b.live_point_capacity as usize >= live_pts.len()))
-            && (voxel_pts.is_empty()
+        let fits = (live_count == 0
+            || (!b.live_points.is_null() && b.live_point_capacity as usize >= live_count))
+            && (voxel_count == 0
                 || (!b.voxel_points.is_null()
-                    && b.voxel_point_capacity as usize >= voxel_pts.len()))
-            && (accum_pts.is_empty()
+                    && b.voxel_point_capacity as usize >= voxel_count))
+            && (accum_count == 0
                 || (!b.accumulated_points.is_null()
-                    && b.accumulated_point_capacity as usize >= accum_pts.len()))
+                    && b.accumulated_point_capacity as usize >= accum_count))
             && (dst.occupancy.cell_count == 0
                 || (!b.occupancy_cells.is_null()
                     && b.occupancy_cell_capacity >= dst.occupancy.cell_count))
@@ -2705,14 +2749,14 @@ pub unsafe extern "C" fn lingtu_nav_client_take_map_scene(
             return Ok(2);
         }
 
-        if !live_pts.is_empty() {
-            ptr::copy_nonoverlapping(live_pts.as_ptr(), b.live_points, live_pts.len());
+        if let Some(ref layout) = live_layout {
+            write_cloud_xyzi(&sc.live_cloud.cloud, layout, b.live_points);
         }
-        if !voxel_pts.is_empty() {
-            ptr::copy_nonoverlapping(voxel_pts.as_ptr(), b.voxel_points, voxel_pts.len());
+        if let Some(ref layout) = voxel_layout {
+            write_cloud_xyzi(&sc.voxel_cloud.cloud, layout, b.voxel_points);
         }
-        if !accum_pts.is_empty() {
-            ptr::copy_nonoverlapping(accum_pts.as_ptr(), b.accumulated_points, accum_pts.len());
+        if let Some(ref layout) = accum_layout {
+            write_cloud_xyzi(&sc.accumulated_cloud.cloud, layout, b.accumulated_points);
         }
         let copy_grid = |src: &[f32], dst_ptr: *mut f32, cnt: u64| {
             let n = (cnt as usize).min(src.len());
@@ -2760,9 +2804,10 @@ pub unsafe extern "C" fn lingtu_nav_client_read_map_scene_health(
             return Err("health pointer is null".to_owned());
         }
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        while let Ok(Some((ms, _))) = c.map_state_sub.take() {
-            st.scene_health.state_received_samples += 1;
-            st.scene_health.state_valid_samples += 1;
+        if let Some((ms, _, drained)) = c.map_state_sub.take_latest()? {
+            let drained_u64 = drained as u64;
+            st.scene_health.state_received_samples += drained_u64;
+            st.scene_health.state_valid_samples += drained_u64;
             st.scene_health.state_timestamp_s = stamp_to_s(&ms.header.stamp);
             write_fixed(&mut st.scene_health.state_producer_boot_id, &ms.producer_boot_id);
             st.scene_health.state_received = 1;

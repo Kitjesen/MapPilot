@@ -286,38 +286,61 @@ class DdsModule::Impl {
     return fields;
   }
 
+  static void encode_livox_frame_cdr(
+      lingtu::cdr::Writer& w,
+      std::uint64_t timestamp_ns,
+      const std::string& frame_id,
+      std::uint8_t lidar_id,
+      const std::vector<Point>& points) {
+    w.write_scalar<std::int32_t>(static_cast<std::int32_t>(timestamp_ns / 1000000000ULL));
+    w.write_scalar<std::uint32_t>(static_cast<std::uint32_t>(timestamp_ns % 1000000000ULL));
+    w.write_string(frame_id);
+    w.write_scalar<std::uint64_t>(timestamp_ns);
+    w.write_scalar<std::uint32_t>(static_cast<std::uint32_t>(points.size()));
+    w.write_u8(lidar_id);
+    w.write_u8(0U);
+    w.write_u8(0U);
+    w.write_u8(0U);
+    w.write_scalar<std::uint32_t>(static_cast<std::uint32_t>(points.size()));
+    for (const auto& point : points) {
+      w.write_scalar<std::uint32_t>(point.offset_time_ns);
+      w.write_scalar<float>(point.x);
+      w.write_scalar<float>(point.y);
+      w.write_scalar<float>(point.z);
+      w.write_u8(static_cast<std::uint8_t>(point.intensity));
+      w.write_u8(point.tag);
+      w.write_u8(point.line);
+    }
+  }
+
   void publish_cloud_to(
       const lingtu::zenoh_bus::Publisher<lingtu::msg::LivoxFrame>& writer,
       const char* stream,
       std::uint8_t lidar_id,
       std::uint64_t timestamp_ns,
       const std::vector<Point>& points) {
-    lingtu::msg::LivoxFrame msg{};
-    fill_header(msg.header, timestamp_ns, lidar_frame_);
-    msg.timebase = timestamp_ns;
-    msg.point_num = static_cast<std::uint32_t>(points.size());
-    msg.lidar_id = lidar_id;
-    msg.points.reserve(points.size());
-    for (const auto& point : points) {
-      lingtu::msg::LivoxPoint out{};
-      out.offset_time = point.offset_time_ns;
-      out.x = point.x;
-      out.y = point.y;
-      out.z = point.z;
-      out.reflectivity = static_cast<std::uint8_t>(point.intensity);
-      out.tag = point.tag;
-      out.line = point.line;
-      msg.points.push_back(out);
-    }
+    auto counter = lingtu::cdr::Writer::counter();
+    encode_livox_frame_cdr(counter, timestamp_ns, lidar_frame_, lidar_id, points);
+    const std::size_t encoded_len = counter.size();
 
     std::lock_guard<std::mutex> lock(write_mutex_);
+    auto send = [&]() {
+      return writer.publish_in_place(
+          encoded_len, timestamp_ns, [&](std::uint8_t* dst, std::size_t cap) {
+            auto w = lingtu::cdr::Writer::in_place(dst, cap);
+            encode_livox_frame_cdr(w, timestamp_ns, lidar_frame_, lidar_id, points);
+          });
+    };
     if (!diagnostics_enabled_) {
-      publish_checked(writer, msg, "zenoh_publish(livox)");
+      if (!send()) {
+        throw std::runtime_error(
+            "zenoh_publish(livox): " + lingtu::zenoh_bus::last_error());
+      }
       return;
     }
 
     const auto write_started = std::chrono::steady_clock::now();
-    const bool ok = writer.publish(msg);
+    const bool ok = send();
     const auto write_finished = std::chrono::steady_clock::now();
     const double write_duration_ms =
         std::chrono::duration<double, std::milli>(
@@ -327,7 +350,7 @@ class DdsModule::Impl {
     const std::uint32_t matched = writer.matched_subscribers();
     constexpr std::uint64_t kLivoxPointPayloadBytes = 24;
     const std::uint64_t payload_bytes =
-        static_cast<std::uint64_t>(msg.points.size()) *
+        static_cast<std::uint64_t>(points.size()) *
         kLivoxPointPayloadBytes;
     const int rc = ok ? 0 : -1;
     const std::string err = ok ? "OK" : lingtu::zenoh_bus::last_error();
@@ -343,7 +366,7 @@ class DdsModule::Impl {
         rc,
         err.c_str(),
         write_duration_ms,
-        msg.point_num,
+        static_cast<unsigned>(points.size()),
         static_cast<unsigned long long>(payload_bytes),
         matched);
     if (!ok) {

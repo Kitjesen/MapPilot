@@ -17,7 +17,7 @@ use lingtu_zenoh_bus::generated::messages::{
     SlamMapSnapshotRequest, TFMessage, Text,
 };
 use lingtu_zenoh_bus::generated::topics::{self, TopicContract};
-use lingtu_zenoh_bus::{BusSession, CdrDecode, TypedSubscriber};
+use lingtu_zenoh_bus::{BusSession, CdrDecode, ConnectivityInfo, TypedSubscriber};
 
 #[derive(Debug, Clone, Default)]
 struct TopicStats {
@@ -38,6 +38,9 @@ struct TopicStats {
     generation: u64,
     has_live: bool,
     live: bool,
+    dropped: u64,
+    shm_received: u64,
+    net_received: u64,
 }
 
 impl TopicStats {
@@ -332,6 +335,10 @@ impl<T: ObserveMsg> ProbeReader for TypedProbeReader<T> {
                 .record_sample_timing(wall_seconds(), start.elapsed().as_secs_f64());
             msg.observe(&mut self.stats);
         }
+        let sub_stats = self.sub.stats();
+        self.stats.dropped = sub_stats.dropped;
+        self.stats.shm_received = sub_stats.shm_received;
+        self.stats.net_received = sub_stats.net_received;
         Ok(())
     }
 
@@ -515,9 +522,65 @@ fn format_json(stats_list: &[&TopicStats]) -> String {
         if item.has_live {
             let _ = write!(out, ",\"live\":{}", if item.live { "true" } else { "false" });
         }
+        let _ = write!(
+            out,
+            ",\"dropped\":{},\"shm_received\":{},\"net_received\":{}",
+            item.dropped, item.shm_received, item.net_received
+        );
         out.push('}');
     }
     out.push_str("]\n");
+    out
+}
+
+fn format_connectivity_table(info: &ConnectivityInfo) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "zid={} shm_enabled={} shm_pool_bytes={} transports={} shm_transports={} links={}",
+        info.zid,
+        info.shm_enabled,
+        info.shm_pool_bytes,
+        info.transport_count,
+        info.shm_transport_count,
+        info.links.len()
+    );
+    for link in &info.links {
+        let _ = writeln!(
+            out,
+            "  peer={} src={} dst={} mtu={} shm={}",
+            link.peer_zid, link.src, link.dst, link.mtu, link.is_shm
+        );
+    }
+    out
+}
+
+fn format_connectivity_json(info: &ConnectivityInfo) -> String {
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "{{\"zid\":\"{}\",\"shm_enabled\":{},\"shm_pool_bytes\":{},\"transport_count\":{},\"shm_transport_count\":{},\"links\":[",
+        json_escape(&info.zid),
+        if info.shm_enabled { "true" } else { "false" },
+        info.shm_pool_bytes,
+        info.transport_count,
+        info.shm_transport_count
+    );
+    for (idx, link) in info.links.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"peer_zid\":\"{}\",\"src\":\"{}\",\"dst\":\"{}\",\"mtu\":{},\"is_shm\":{}}}",
+            json_escape(&link.peer_zid),
+            json_escape(&link.src),
+            json_escape(&link.dst),
+            link.mtu,
+            if link.is_shm { "true" } else { "false" }
+        );
+    }
+    out.push_str("]}\n");
     out
 }
 
@@ -532,6 +595,7 @@ struct CliConfig {
     seconds: f64,
     domain_id: i32,
     json: bool,
+    connectivity: bool,
     requested: Vec<String>,
 }
 
@@ -553,6 +617,7 @@ where
     let mut seconds = 10.0_f64;
     let mut domain_id = 0_i32;
     let mut json = false;
+    let mut connectivity = false;
     let mut requested = Vec::new();
     let mut iter = args.into_iter();
 
@@ -581,6 +646,9 @@ where
             "--json" => {
                 json = true;
             }
+            "--connectivity" => {
+                connectivity = true;
+            }
             "-h" | "--help" => {
                 return Ok(CliAction::Help);
             }
@@ -588,7 +656,7 @@ where
         }
     }
 
-    if requested.is_empty() {
+    if requested.is_empty() && !connectivity {
         requested = default_topics();
     }
 
@@ -596,6 +664,7 @@ where
         seconds,
         domain_id,
         json,
+        connectivity,
         requested,
     }))
 }
@@ -612,6 +681,21 @@ fn run_probe(cfg: &CliConfig) -> Result<u8, (u8, String)> {
     // Session is declared before readers so every subscriber drops before session close.
     let session = BusSession::open(cfg.domain_id, None)
         .map_err(|e| (3, format!("lingtu_dds_probe failed: {e}")))?;
+
+    if cfg.connectivity && specs.is_empty() {
+        let wait_s = cfg.seconds.min(0.25).max(0.0);
+        if wait_s > 0.0 {
+            thread::sleep(Duration::from_secs_f64(wait_s));
+        }
+        let info = session.connectivity();
+        if cfg.json {
+            print!("{}", format_connectivity_json(&info));
+        } else {
+            print!("{}", format_connectivity_table(&info));
+        }
+        return Ok(0);
+    }
+
     let mut readers = Vec::with_capacity(specs.len());
     for (label, spec) in specs {
         let reader = (spec.factory)(&session, spec.contract, label)
@@ -640,6 +724,9 @@ fn run_probe(cfg: &CliConfig) -> Result<u8, (u8, String)> {
         print!("{}", format_json(&stats_refs));
     } else {
         print!("{}", format_table(&stats_refs, wall_seconds()));
+        if cfg.connectivity {
+            print!("\n{}", format_connectivity_table(&session.connectivity()));
+        }
     }
 
     let ok = stats_refs.iter().all(|s| s.samples > 0);
@@ -649,7 +736,7 @@ fn run_probe(cfg: &CliConfig) -> Result<u8, (u8, String)> {
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1)) {
         Ok(CliAction::Help) => {
-            println!("usage: lingtu_dds_probe [--seconds N] [--domain N] [--json] [topics...]");
+            println!("usage: lingtu_dds_probe [--seconds N] [--domain N] [--json] [--connectivity] [topics...]");
             ExitCode::SUCCESS
         }
         Ok(CliAction::Run(cfg)) => match run_probe(&cfg) {
@@ -670,6 +757,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use lingtu_zenoh_bus::generated::messages::Header;
+    use lingtu_zenoh_bus::LinkInfo;
 
     #[test]
     fn parse_cli_defaults_and_flags() {
@@ -680,6 +768,7 @@ mod tests {
         assert_eq!(cfg.seconds, 10.0);
         assert_eq!(cfg.domain_id, 0);
         assert!(!cfg.json);
+        assert!(!cfg.connectivity);
         assert_eq!(cfg.requested.len(), 6);
         assert_eq!(cfg.requested[0], "/lidar/raw_frame");
         assert_eq!(cfg.requested[5], "/slam/localization_health");
@@ -702,12 +791,50 @@ mod tests {
                 seconds: 0.5,
                 domain_id: 7,
                 json: true,
+                connectivity: false,
                 requested: vec!["rt/nav/cmd_vel".to_owned()],
+            })
+        );
+
+        let conn_only = parse_args(["--connectivity".to_owned(), "--json".to_owned()]).unwrap();
+        assert_eq!(
+            conn_only,
+            CliAction::Run(CliConfig {
+                seconds: 10.0,
+                domain_id: 0,
+                json: true,
+                connectivity: true,
+                requested: Vec::new(),
             })
         );
 
         assert!(parse_args(["--seconds".to_owned()]).is_err());
         assert!(parse_args(["--domain".to_owned(), "abc".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn formats_connectivity_json_contract() {
+        let info = ConnectivityInfo {
+            zid: "abc123".to_owned(),
+            shm_enabled: true,
+            shm_pool_bytes: 4 * 1024 * 1024,
+            transport_count: 1,
+            shm_transport_count: 1,
+            links: vec![LinkInfo {
+                peer_zid: "peer1".to_owned(),
+                src: "unixsock-stream//tmp/a.sock".to_owned(),
+                dst: "unixsock-stream//tmp/b.sock".to_owned(),
+                mtu: 65535,
+                is_shm: true,
+            }],
+        };
+        let json = format_connectivity_json(&info);
+        assert!(json.contains("\"zid\":\"abc123\""));
+        assert!(json.contains("\"shm_enabled\":true"));
+        assert!(json.contains("\"transport_count\":1"));
+        assert!(json.contains("\"shm_transport_count\":1"));
+        assert!(json.contains("\"peer_zid\":\"peer1\""));
+        assert!(json.contains("\"is_shm\":true"));
     }
 
     #[test]
