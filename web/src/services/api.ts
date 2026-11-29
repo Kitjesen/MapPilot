@@ -1692,6 +1692,8 @@ export async function fetchSavedMapPoints(name: string): Promise<Float32Array> {
   return (await fetchSavedMapPointCloud(name)).points
 }
 
+const RELOCALIZE_TIMEOUT_MS = 30_000
+
 export async function relocalize(
   mapName: string,
   x: number,
@@ -1709,6 +1711,7 @@ export async function relocalize(
         mode: 'seeded',
         initial_pose: { x, y, z, yaw },
       }),
+      signal: AbortSignal.timeout(RELOCALIZE_TIMEOUT_MS),
     })
     return await readLocalizationOperation(res)
   } finally {
@@ -1723,6 +1726,7 @@ export async function globalRelocalize(mapName: string): Promise<LocalizationOpe
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ map_name: mapName, mode: 'global' }),
+      signal: AbortSignal.timeout(RELOCALIZE_TIMEOUT_MS),
     })
     return await readLocalizationOperation(res)
   } finally {

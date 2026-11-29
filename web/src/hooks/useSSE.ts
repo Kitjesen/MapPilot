@@ -276,6 +276,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
   const lastSlamStatusModeRef = useRef<string | null>(null)
   const lastSlamDiagKeyRef = useRef<string>('')
   const lastNavStatusRef = useRef<SSEState['navigationStatus']>(null)
+  const lastModeRef = useRef<{ mode: string; activeMap: string | null } | null>(null)
   const esRef = useRef<EventSource | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -714,6 +715,26 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           if (event.type === 'global_path') {
             motionTelemetry.ingestGlobalPath(event as GlobalPathEvent)
           }
+          if (event.type === 'mode') {
+            const raw = (event.data ?? event) as unknown as { mode?: unknown; active_map?: unknown }
+            const nextMode = typeof raw.mode === 'string' ? raw.mode : null
+            const nextMap = typeof raw.active_map === 'string' && raw.active_map ? raw.active_map : null
+            const prevMode = lastModeRef.current
+            if (nextMode !== null) {
+              const changed = prevMode !== null && (prevMode.mode !== nextMode || prevMode.activeMap !== nextMap)
+              lastModeRef.current = { mode: nextMode, activeMap: nextMap }
+              if (changed) {
+                if (pendingPeriodicRef.current) {
+                  pendingPeriodicRef.current.hasOdometry = false
+                  pendingPeriodicRef.current.odometry = null
+                  pendingPeriodicRef.current.odometryEvent = undefined
+                }
+                emitPose(null, receivedAtMs)
+                motionTelemetry.ingestGlobalPath(null)
+                motionTelemetry.ingestLocalPath(null)
+              }
+            }
+          }
           if (event.type === 'slam_status') {
             const mode = typeof (event as { mode?: unknown }).mode === 'string' ? (event as { mode: string }).mode : null
             const changed = mode !== lastSlamStatusModeRef.current
@@ -956,9 +977,22 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             case 'session':
               patch.session = (evt.data ?? evt) as never
               break
-            case 'mode':
-              patch.mode = (evt.data ?? evt) as never
+            case 'mode': {
+              const nextMode = (evt.data ?? evt) as unknown as SSEState['mode']
+              const prevMode = curState.mode
+              if (
+                prevMode
+                && nextMode
+                && (prevMode.mode !== nextMode.mode || (prevMode.active_map ?? null) !== (nextMode.active_map ?? null))
+              ) {
+                patch.odometry = null
+                lastSyncedOdomRef.current = null
+                patch.globalPath = null
+                patch.localPath = null
+              }
+              patch.mode = nextMode
               break
+            }
             case 'native_traversability':
               patch.nativeTraversability = event as NativeTraversabilityEvent
               break
@@ -1035,6 +1069,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       lastSlamStatusModeRef.current = null
       lastSlamDiagKeyRef.current = ''
       lastNavStatusRef.current = null
+      lastModeRef.current = null
       jointTelemetry.setConnected(false)
       motionTelemetry.setConnected(false)
       if (refreshTimer.current) clearTimeout(refreshTimer.current)

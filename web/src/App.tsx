@@ -489,7 +489,7 @@ function Dashboard() {
         return
       }
       const digit = Number(event.key)
-      if (digit >= 1 && digit <= 5 && modeControl.allowed) {
+      if (sceneWorkspace && digit >= 1 && digit <= 5 && modeControl.allowed) {
         if (target && ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return
         event.preventDefault()
         triggerRuntimeMode(modes[digit - 1])
@@ -497,7 +497,7 @@ function Dashboard() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [handleStop, modeControl.allowed, triggerRuntimeMode])
+  }, [handleStop, modeControl.allowed, sceneWorkspace, triggerRuntimeMode])
 
   const handleAlertsActivated = useCallback((alerts: SystemAlert[]) => {
     for (const alert of alerts) {

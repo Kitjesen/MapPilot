@@ -315,3 +315,40 @@ test('subscribeAgentEvents delivers every agent message, turn and approval in or
     assert.equal(received.length, 5)
   } finally { h.cleanup() }
 })
+
+// Switching runtime mode or active map clears stale pose and paths immediately.
+test('mode switch clears stale pose', () => {
+  const h = mount(async () => snapshot('office'))
+  try {
+    h.socket.onopen?.()
+    const emit = (payload: object) => h.socket.onmessage?.({ data: JSON.stringify(payload) })
+    emit({ type: 'mode', data: { mode: 'map', active_map: null, teleop_avoid: true, updated_at: 1 } })
+    emit({ type: 'odometry', data: { x: 2, y: 3, z: 0.3, yaw: 0.5, frame_id: 'map', ts: 100 } })
+    emit({ type: 'global_path', points: [{ x: 0, y: 0 }, { x: 2, y: 3 }], frame_id: 'map', stamp_s: 100 })
+    emit({ type: 'local_path', points: [{ x: 1, y: 1 }], frame_id: 'map', stamp_s: 100 })
+    assert.equal(h.state().odometry?.x, 2)
+    assert.equal(h.state().globalPath?.points.length, 2)
+    assert.equal(h.state().motionTelemetry.getSnapshot().odometry?.x, 2)
+
+    // Toggling teleop_avoid within map keeps current pose and paths intact.
+    emit({ type: 'mode', data: { mode: 'map', active_map: null, teleop_avoid: false, updated_at: 2 } })
+    assert.equal(h.state().odometry?.x, 2)
+    assert.equal(h.state().globalPath?.points.length, 2)
+
+    // Switching from map into nav clears stale pose and paths in both React state and motion stream.
+    emit({ type: 'mode', data: { mode: 'nav', active_map: 'go2_1129', teleop_avoid: false, updated_at: 3 } })
+    assert.equal(h.state().odometry, null)
+    assert.equal(h.state().globalPath, null)
+    assert.equal(h.state().localPath, null)
+    assert.equal(h.state().motionTelemetry.getSnapshot().odometry, null)
+    assert.equal(h.state().motionTelemetry.getSnapshot().globalPath, null)
+    assert.equal(h.state().motionTelemetry.getSnapshot().localPath, null)
+
+    // Receiving fresh nav odometry and then changing active map clears again.
+    emit({ type: 'odometry', data: { x: 5, y: 1, z: 0.3, yaw: 0, frame_id: 'map', ts: 110 } })
+    assert.equal(h.state().odometry?.x, 5)
+    emit({ type: 'mode', data: { mode: 'nav', active_map: 'map_b', teleop_avoid: false, updated_at: 4 } })
+    assert.equal(h.state().odometry, null)
+    assert.equal(h.state().motionTelemetry.getSnapshot().odometry, null)
+  } finally { h.cleanup() }
+})

@@ -233,6 +233,38 @@ test('useModeControl supports stopToStandby, same-mode map switches, and ignores
       appSource,
       /onResumeMap=\{\(name, pose\) => \{\s*setActiveTab\('mapping'\)\s*void modeControl\.switchMode\('map', \{ mapName: name, initialPose: pose \}\)\s*\}\}/,
     )
+    assert.match(appSource, /if \(sceneWorkspace && digit >= 1 && digit <= 5 && modeControl\.allowed\)/)
+
+    const sceneSource = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
+    assert.match(sceneSource, /activeMapRelocalizationTarget\(session, sseState\.mode\)/)
+    assert.match(sceneSource, /setMappingView\(v => v === 'coverage' \? 'global' : 'coverage'\)/)
+
+    const inspectorSource = readFileSync(new URL('../src/components/scene/SceneInspector.tsx', import.meta.url), 'utf8')
+    assert.match(inspectorSource, /active=\{mappingView !== 'coverage'\}/)
+  } finally {
+    h.close()
+  }
+})
+
+// Client-side rejection errors must survive same-mode SSE snapshots until dismissed or mode changes.
+test('keeps local error across SSE', async () => {
+  const h = mount(
+    async () => makeSnapshot({ mode: 'teleop_avoid', updated_at: 10 }),
+    async () => { throw new ModeControlError('SaveMap in progress', 409, 'map_save_in_progress') },
+  )
+  try {
+    await settle()
+    const res = await h.read().switchMode('nav', { mapName: 'hall' })
+    assert.equal(res, null)
+    assert.equal(h.read().error, '正在保存地图')
+
+    // Same-mode SSE snapshot with last_error=null must not wipe the client rejection banner.
+    h.pushSse(makeSnapshot({ mode: 'teleop_avoid', last_error: null, updated_at: 11 }))
+    assert.equal(h.read().error, '正在保存地图')
+
+    // Genuine transition to another mode clears the stale rejection banner.
+    h.pushSse(makeSnapshot({ mode: 'map', last_error: null, updated_at: 12 }))
+    assert.equal(h.read().error, '')
   } finally {
     h.close()
   }

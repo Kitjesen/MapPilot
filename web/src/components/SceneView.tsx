@@ -485,12 +485,11 @@ function SceneViewComponent(props: SceneViewProps) {
   const hasGoal = ['PLANNING', 'EXECUTING', 'RECOVERING', 'PAUSED'].includes(missionState)
 
   const slamDiag = sseState.slamDiag?.data ?? {}
-  const capacityNotice = mappingCapacityNotice(sseState.session?.product, slamDiag)
-  const mappingNotice = (sseState.connected ? mappingFailureNotice(sseState.session?.product, slamDiag) : null) ?? capacityNotice
-
   const session = sseState.session
   const saveBlockedReason = mapSaveBlockedReason(session)
   const currentProduct = sseState.mode?.mode ?? session?.runtime_mode ?? session?.product
+  const capacityNotice = mappingCapacityNotice(currentProduct, slamDiag)
+  const mappingNotice = (sseState.connected ? mappingFailureNotice(currentProduct, slamDiag) : null) ?? capacityNotice
   const activeMap = currentProduct === 'map'
     ? session?.active_map
     : (sseState.mode ? sseState.mode.active_map : session?.active_map)
@@ -962,8 +961,9 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [routeActionPending, routeTaskId, showToast, sseState.connected])
 
   const handleSceneRelocalize = useCallback(async (x: number, y: number) => {
+    if (quickRelocPending) return
     if (!savedMapRelocalizeSupported) { showToast(relocalizeUnavailableMessage, 'error'); return }
-    const mapName = activeMapRelocalizationTarget(session)
+    const mapName = activeMapRelocalizationTarget(session, sseState.mode)
     if (!mapName) { showToast('请先加载地图', 'error'); return }
     const seed = sceneRelocalizationSeed(x, y, mapOdom)
     if (!seed) {
@@ -974,18 +974,20 @@ function SceneViewComponent(props: SceneViewProps) {
       showToast('请确认航向', 'info')
       return
     }
+    setQuickRelocPending(true)
     showToast(`重定位中… (${x.toFixed(2)}, ${y.toFixed(2)})`, 'info')
     try {
-      await api.relocalize(mapName, seed.x, seed.y, seed.yaw, seed.z)
+      const res = await api.relocalize(mapName, seed.x, seed.y, seed.yaw, seed.z)
       setQuickRelocPick(false)
-      showToast('重定位成功', 'success')
+      showToast(res.message || '重定位已受理', 'success')
     } catch (e: unknown) { showToast(`重定位: ${e instanceof Error ? e.message : String(e)}`, 'error') }
-  }, [savedMapRelocalizeSupported, relocalizeUnavailableMessage, session, mapOdom, showToast])
+    finally { setQuickRelocPending(false) }
+  }, [quickRelocPending, savedMapRelocalizeSupported, relocalizeUnavailableMessage, session, sseState.mode, mapOdom, showToast])
 
   const handleQuickGlobalRelocalize = useCallback(async () => {
     if (quickRelocPending) return
     if (!savedMapRelocalizeSupported) { showToast(relocalizeUnavailableMessage, 'error'); return }
-    const mapName = activeMapRelocalizationTarget(session)
+    const mapName = activeMapRelocalizationTarget(session, sseState.mode)
     if (!mapName) { showToast('请先加载地图', 'error'); return }
     setQuickRelocPending(true)
     try {
@@ -994,7 +996,7 @@ function SceneViewComponent(props: SceneViewProps) {
     } catch (e: unknown) {
       showToast(`重定位失败：${e instanceof Error ? e.message : String(e)}`, 'error')
     } finally { setQuickRelocPending(false) }
-  }, [quickRelocPending, savedMapRelocalizeSupported, relocalizeUnavailableMessage, session, showToast])
+  }, [quickRelocPending, savedMapRelocalizeSupported, relocalizeUnavailableMessage, session, sseState.mode, showToast])
 
   const handleToggleRouteMode = useCallback(() => {
     setNavigationSelectionMode(current => {
@@ -1696,7 +1698,7 @@ function SceneViewComponent(props: SceneViewProps) {
             onLeaveLayers={leaveLayers}
             onClose={() => setInspectorOpen(false)}
             onToggleLayer={toggleLayer}
-            onToggleMappingView={() => { setMappingView(v => v === 'points' ? 'coverage' : 'points'); setLayers(v => ({ ...v, cloud: true })) }}
+            onToggleMappingView={() => { setMappingView(v => v === 'coverage' ? 'global' : 'coverage'); setLayers(v => ({ ...v, cloud: true })) }}
             onToggleLiveScan={() => setLiveScanPreference(!liveScanVisible)}
             onCloudColorModeChange={setCloudColorMode}
             onPointSizeChange={setPointSize}

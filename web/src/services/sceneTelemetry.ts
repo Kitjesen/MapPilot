@@ -54,9 +54,13 @@ export function sceneRelocalizationSeed(x: number, y: number, mapPose: OdometryE
   return { x, y, z: mapPose.z, yaw: mapPose.yaw }
 }
 
-/** Automatic matching targets the running session, not a manual-panel selection. */
-export function activeMapRelocalizationTarget(session: { active_map?: unknown } | null | undefined): string | null {
-  return typeof session?.active_map === 'string' && session.active_map ? session.active_map : null
+/** Automatic matching targets the active runtime mode or session, not a manual selection. */
+export function activeMapRelocalizationTarget(
+  session: { active_map?: unknown } | null | undefined,
+  mode?: { active_map?: unknown } | null,
+): string | null {
+  const source = mode !== undefined && mode !== null ? mode : session
+  return typeof source?.active_map === 'string' && source.active_map ? source.active_map : null
 }
 
 export function projectScenePath(points: PathPoint[], frameId: unknown): PathPoint[] {

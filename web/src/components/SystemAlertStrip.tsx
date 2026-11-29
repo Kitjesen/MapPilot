@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { text, type Locale } from '../i18n'
 import type { NavigationStatusResponse, SSEState } from '../types'
-import { deriveSystemAlerts, type SystemAlert } from '../services/systemAlerts.ts'
+import { deriveSystemAlerts, pruneDismissedAlerts, type SystemAlert } from '../services/systemAlerts.ts'
 import styles from './SystemAlertStrip.module.css'
 
 export interface SystemAlertStripProps {
@@ -32,6 +32,12 @@ export const SystemAlertStrip = memo(function SystemAlertStrip({
     () => deriveSystemAlerts(sseState, liveNavigation, localNowS, locale),
     [sseState, liveNavigation, localNowS, locale],
   )
+  const activeAlertKey = alerts.map(alert => alert.id).join('\0')
+  const [prevAlertKey, setPrevAlertKey] = useState(activeAlertKey)
+  if (prevAlertKey !== activeAlertKey) {
+    setPrevAlertKey(activeAlertKey)
+    setDismissed(prev => pruneDismissedAlerts(prev, alerts.map(alert => alert.id)))
+  }
   useEffect(() => {
     const currentIds = new Set(alerts.map(alert => alert.id))
     const newlyActive = alerts.filter(alert => !seenAlertIdsRef.current.has(alert.id))

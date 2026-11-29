@@ -87,6 +87,9 @@ test('automatic matching follows active map A to B and does not use the unchange
   assert.notEqual(nextTarget, manualSelection)
   assert.equal(activeMapRelocalizationTarget({ active_map: null }), null)
   assert.equal(activeMapRelocalizationTarget({}), null)
+  // Mode snapshot overrides lagging session active_map, including clearing to null.
+  assert.equal(activeMapRelocalizationTarget({ active_map: 'map-A' }, { active_map: 'map-B' }), 'map-B')
+  assert.equal(activeMapRelocalizationTarget({ active_map: 'map-A' }, { active_map: null }), null)
 })
 
 test('local trajectory disappears on stop, empty path, expired native timestamp or disconnect', () => {
