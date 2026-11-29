@@ -352,3 +352,35 @@ test('mode switch clears stale pose', () => {
     assert.equal(h.state().motionTelemetry.getSnapshot().odometry, null)
   } finally { h.cleanup() }
 })
+
+// Backend safety snapshots report stop_active/level=2 without an estop key, and navigation_status carries ESTOPPED.
+test('derives estop from safety and nav', () => {
+  const h = mount(async () => snapshot('office'))
+  try {
+    h.socket.onopen?.()
+    h.socket.snapshot({
+      ...snapshot('office'),
+      safety: { level: 2, ok: false, stop_active: true, motion_allowed: false },
+    } as unknown as StateResponse)
+    assert.equal(h.state().safetyState?.estop, true)
+
+    h.socket.onmessage?.({
+      data: JSON.stringify({
+        type: 'navigation_status',
+        data: { ...navigationSnapshot(105, 'CLEAR').navigation },
+      }),
+    })
+    assert.equal(h.state().safetyState?.estop, false)
+
+    h.socket.onmessage?.({
+      data: JSON.stringify({
+        type: 'navigation_status',
+        data: {
+          ...navigationSnapshot(106, 'HELD').navigation,
+          motion: { permission: 'ESTOPPED', observation: 'QUIET', stop_confirmation: 'CONFIRMED', reason: 'estop' },
+        },
+      }),
+    })
+    assert.equal(h.state().safetyState?.estop, true)
+  } finally { h.cleanup() }
+})

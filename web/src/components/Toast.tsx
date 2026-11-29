@@ -131,7 +131,10 @@ function ToastItem({
 
 export function ToastContainer({ toasts, dismiss, onPause, onResume }: ToastContainerProps) {
   const [expanded, setExpanded] = useState(false)
-  if (toasts.length === 0) return null
+  if (toasts.length === 0) {
+    if (expanded) setExpanded(false)
+    return null
+  }
 
   // Newest toast renders at the front of the 3-layer stack.
   const ordered = [...toasts].reverse()

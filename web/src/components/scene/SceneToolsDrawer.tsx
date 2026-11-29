@@ -59,6 +59,7 @@ export interface SceneToolsDrawerProps {
   savedMapRelocalizeSupported: boolean
   relocalizeUnavailableMessage: string
   pickedRelocPoint?: { x: number; y: number; nonce: number } | null
+  onPickedRelocPointConsumed?: () => void
   requiredSavedMapLod: 'preview' | 'full'
   savedMapChunkFocus: { x: number; y: number } | null
   locale: Locale
@@ -84,7 +85,7 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
     savedMapLoaded, saveBlockedReason, saveStatus, saveActive, saveTiming, saveClock,
     saveProgress, savedLocations, pendingGoal, poseAvailable, odom, robotX, robotY, robotZ,
     yaw, poseLabel, canSendGoal, goalDisabledReason, goalAcceptanceRadius, goalMaxSpeed,
-    savedMapRelocalizeSupported, relocalizeUnavailableMessage, pickedRelocPoint, requiredSavedMapLod,
+    savedMapRelocalizeSupported, relocalizeUnavailableMessage, pickedRelocPoint, onPickedRelocPointConsumed, requiredSavedMapLod,
     savedMapChunkFocus, locale, showToast, onClose, onClearSavedMap, onSelectTool,
     onLoadMaps, onContinueSave, onDismissSaveStatus, onOpenSavedMap, onRenameMap, onDeleteMap,
     onLocationsOverride, onRequestDeleteLocation, onSavedMapLoaded,
@@ -130,10 +131,11 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
     if (!pickedRelocPoint) return
     setRelocX(pickedRelocPoint.x.toFixed(2))
     setRelocY(pickedRelocPoint.y.toFixed(2))
-    if (activeMapName) setRelocMap(activeMapName)
+    if (prevActiveMapRef.current) setRelocMap(prevActiveMapRef.current)
     setRelocDirty(true)
     if (manualRelocDetailsRef.current) manualRelocDetailsRef.current.open = true
-  }, [pickedRelocPoint, activeMapName])
+    onPickedRelocPointConsumed?.()
+  }, [pickedRelocPoint, onPickedRelocPointConsumed])
 
   useEffect(() => {
     if (relocDirty || !odom || !poseAvailable) return
@@ -410,7 +412,7 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
                       <span className={styles.savePercent}>{savePercent}%</span>
                     )}
                     <span>{formatMapSaveElapsed(saveElapsedMs)}</span>
-                    {(saveStatus.state === 'saved' || saveStatus.state === 'failed') && onDismissSaveStatus && (
+                    {(saveStatus.state === 'saved' || saveStatus.state === 'failed' || saveStatus.state === 'pending') && onDismissSaveStatus && (
                       <button
                         type="button"
                         className={styles.saveDismissBtn}

@@ -128,6 +128,8 @@ export class TeleopWsClient {
   private sequence = 0
   private reconnectEnabled = false
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private occupiedRetries = 0
+  private lastCloseError: string | null = null
   private pendingRequest: string | null = null
   private inputWindow: string | null = null
   private inputWindowDeadlineMs = 0
@@ -145,11 +147,17 @@ export class TeleopWsClient {
 
   connect(): void {
     this.reconnectEnabled = true
+    this.occupiedRetries = 0
+    this.openSocket()
+  }
+
+  private openSocket(): void {
     if (this.socket && [WS_CONNECTING, WS_OPEN].includes(this.socket.readyState)) return
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
+    this.lastCloseError = null
     this.onState?.('connecting')
     const socket = this.socketFactory(this.url)
     this.socket = socket
@@ -167,6 +175,11 @@ export class TeleopWsClient {
     socket.onmessage = event => {
       if (this.socket !== socket) return
       const ack = parseAck(event.data)
+      if (ack.type === 'control_rejected' && ack.error === 'control_in_use') {
+        this.lastCloseError = 'control_in_use'
+      } else if (ack.type === 'input_ack' || ack.type === 'ingress_ack' || ack.type === 'control_ack') {
+        this.occupiedRetries = 0
+      }
       if (ack.request_id && ack.request_id === this.pendingRequest) {
         this.clearPendingInput()
         this.inputWindow = ack.input_window ?? null
@@ -183,10 +196,10 @@ export class TeleopWsClient {
       }))
       if (this.socket === socket) socket.close()
     }
-    socket.onclose = () => this.finishConnection(socket)
+    socket.onclose = event => this.finishConnection(socket, event?.code)
   }
 
-  private finishConnection(socket: WebSocketLike): void {
+  private finishConnection(socket: WebSocketLike, closeCode?: number): void {
     if (this.socket !== socket) return
     if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer)
     this.heartbeatTimer = null
@@ -194,11 +207,21 @@ export class TeleopWsClient {
     this.inputWindow = null
     this.socket = null
     this.onState?.('closed')
+    const occupied = closeCode === 4409 || this.lastCloseError === 'control_in_use'
+    if (occupied) {
+      this.occupiedRetries += 1
+      if (this.occupiedRetries > 2) {
+        this.reconnectEnabled = false
+      }
+    } else {
+      this.occupiedRetries = 0
+    }
     if (this.reconnectEnabled) {
+      const delay = occupied ? this.reconnectDelayMs * this.occupiedRetries : this.reconnectDelayMs
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null
-        this.connect()
-      }, this.reconnectDelayMs)
+        this.openSocket()
+      }, delay)
     }
   }
 

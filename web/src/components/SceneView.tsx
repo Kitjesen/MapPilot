@@ -211,6 +211,10 @@ function SceneViewComponent(props: SceneViewProps) {
   const cameraToggleRef = useRef<HTMLButtonElement>(null)
   const mapListRequestInFlight = useRef(false)
   const saveStartedAt = useRef(0)
+  const saveWaitAbortRef = useRef<AbortController | null>(null)
+  const activeSaveOpRef = useRef<string | null>(null)
+  const handledSaveOpsRef = useRef<Set<string>>(new Set())
+  const saveSubmittingRef = useRef(false)
   const trailSaveThrottleRef = useRef(0)
   const trailBufferRef = useRef<{ key: string | null; points: Array<[number, number, number]> }>({ key: null, points: [] })
   const initialMappingView = useRef<string | null>(null)
@@ -299,7 +303,10 @@ function SceneViewComponent(props: SceneViewProps) {
 
   useEffect(() => {
     savePreviewSession.current = sseState.session?.product_session_id ?? ''
-    return () => { savePreviewSession.current = null }
+    return () => {
+      savePreviewSession.current = null
+      saveWaitAbortRef.current?.abort()
+    }
   }, [sseState.session?.product_session_id])
 
   useEffect(() => { setSceneDockTarget(document.getElementById('scene-actions-slot')) }, [])
@@ -319,10 +326,12 @@ function SceneViewComponent(props: SceneViewProps) {
 
   const leaveLayers = useCallback((event: ReactPointerEvent) => {
     if (event.pointerType !== 'mouse' || !inspectorOpen) return
+    if (event.buttons !== 0) return
+    if (inspectorPanelRef.current?.contains(document.activeElement)) return
     cancelLayerDismiss()
     const next = event.relatedTarget instanceof Node ? event.relatedTarget : null
     if (next && (layerTriggerRef.current?.contains(next) || inspectorPanelRef.current?.contains(next))) return
-    layerDismissTimer.current = setTimeout(() => setInspectorOpen(false), 220)
+    layerDismissTimer.current = setTimeout(() => setInspectorOpen(false), 380)
   }, [cancelLayerDismiss, inspectorOpen])
 
   const openWorkspaceTool = useCallback((tool: 'maps' | 'locations' | 'localization') => {
@@ -597,6 +606,7 @@ function SceneViewComponent(props: SceneViewProps) {
     lastSyncedModeRef.current = currentProduct
     setTeleopMode(modeCaps.autoOpenTeleop)
     setDrawerOpen(false)
+    setCameraExpanded(false)
   }, [currentProduct, modeCaps.autoOpenTeleop, observe])
 
   useEffect(() => {
@@ -735,12 +745,24 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [agentGoalPreview, observe, isMappingWorkspace, isMappingSession, poseAvailable, sseState.connected, robotZ, goal.goalAcceptanceRadius])
 
   useEffect(() => {
+    setRouteTaskId(null)
+    setRouteTaskStatus(null)
+    setRouteTaskError(null)
+    setPickedRelocPoint(null)
+  }, [activeMapName, session?.product_session_id])
+
+  useEffect(() => {
     if (!routeTaskId || !sseState.connected) return
     let cancelled = false
     const refresh = async () => {
       try {
         const status = await api.fetchInspectionTask(routeTaskId)
-        if (!cancelled) { setRouteTaskStatus(status); setRouteTaskError(null) }
+        if (cancelled) return
+        if (status.found === false) {
+          setRouteTaskId(null); setRouteTaskStatus(null); setRouteTaskError(null)
+          return
+        }
+        setRouteTaskStatus(status); setRouteTaskError(null)
       } catch (error: unknown) {
         if (!cancelled) setRouteTaskError(error instanceof Error ? error.message : String(error))
       }
@@ -752,7 +774,7 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [routeTaskId, routeTaskStatus?.terminal, sseState.connected])
 
   useEffect(() => {
-    if (navigationSelectionMode !== 'route' || !sseState.connected || !activeMapName || routeTaskId) return
+    if (navigationSelectionMode !== 'route' || !sseState.connected || !activeMapName || routeTaskOpen) return
     let cancelled = false
     api.fetchInspectionTasks({ mapId: activeMapName, includeTerminal: false, limit: 2 })
       .then(result => {
@@ -766,7 +788,7 @@ function SceneViewComponent(props: SceneViewProps) {
       })
       .catch(error => { if (!cancelled) setRouteTaskError(error instanceof Error ? error.message : String(error)) })
     return () => { cancelled = true }
-  }, [activeMapName, navigationSelectionMode, routeTaskId, sseState.connected, sseState.inspectionTaskEvent?.event_id])
+  }, [activeMapName, navigationSelectionMode, routeTaskOpen, sseState.connected, sseState.inspectionTaskEvent?.event_id])
 
   // Trail history: accumulate in a ref while layers.trail is off to avoid re-rendering SceneView/Scene3D on every step.
   useEffect(() => {
@@ -1073,11 +1095,17 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [trailKey])
 
   const confirmSaveMap = async (name: string, existing?: api.SaveMapResult & { operation_id: string }) => {
+    if (!existing && saveSubmittingRef.current) return
     const initiatingSession = savePreviewSession.current
     setSaveModalOpen(false)
     if (!existing && saveBlockedReason) { showToast(saveBlockedReason, 'error'); return }
+    saveWaitAbortRef.current?.abort()
+    const waitAbort = new AbortController()
+    saveWaitAbortRef.current = waitAbort
+    if (!existing) saveSubmittingRef.current = true
     openWorkspaceTool('maps')
-    if (!existing) saveStartedAt.current = Date.now()
+    const createdMs = existing?.operation?.created_at_ns ? existing.operation.created_at_ns / 1e6 : 0
+    saveStartedAt.current = createdMs > 0 ? createdMs : Date.now()
     const updateProgress = (result?: api.SaveMapResult) => {
       const now = Date.now()
       setSaveTiming({ elapsedMs: mapSaveElapsedMs(result, now - saveStartedAt.current), observedAt: now })
@@ -1092,9 +1120,13 @@ function SceneViewComponent(props: SceneViewProps) {
     })
     try {
       const admission = existing ?? await api.saveMap(name, autoProcess)
+      saveSubmittingRef.current = false
+      const opId = admission.operation_id ?? admission.operation?.operation_id ?? null
+      activeSaveOpRef.current = opId
       const outcome = await api.waitForMapSaveOperation(admission, {
         until: !existing && !autoProcess ? 'source' : 'ready',
         pollIntervalMs: 400,
+        signal: waitAbort.signal,
         onProgress: progress => {
           updateProgress(progress)
           setSaveStatus({
@@ -1105,7 +1137,9 @@ function SceneViewComponent(props: SceneViewProps) {
           })
         },
       })
+      if (waitAbort.signal.aborted) return
       if (outcome.state === 'pending') { setSaveStatus(pendingMapSaveStatus(outcome.result, outcome.reason)); return }
+      if (opId) handledSaveOpsRef.current.add(opId)
       if (outcome.state === 'source_saved') {
         updateProgress(outcome.result); setSaveStatus(archivedMapStatus(outcome.result))
         showToast(`点云已保存 ${outcome.result.name}`, 'success'); return
@@ -1115,8 +1149,16 @@ function SceneViewComponent(props: SceneViewProps) {
       if (outcome.result.warnings?.length) showToast(outcome.result.warnings.join('；'), 'info')
       if (initiatingSession !== null && savePreviewSession.current === initiatingSession) void loadMaps()
     } catch (e: unknown) {
-      updateProgress(); setSaveStatus(failedMapSaveStatus(name, e))
+      if (waitAbort.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      updateProgress(e instanceof api.MapSaveError ? e.result : undefined)
+      setSaveStatus(failedMapSaveStatus(name, e))
       showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+    } finally {
+      saveSubmittingRef.current = false
+      if (saveWaitAbortRef.current === waitAbort) {
+        saveWaitAbortRef.current = null
+        activeSaveOpRef.current = null
+      }
     }
   }
 
@@ -1124,7 +1166,13 @@ function SceneViewComponent(props: SceneViewProps) {
     refreshKey: `${session?.product_session_id ?? ''}:${saveStatus?.state ?? ''}`,
     currentOperationId: saveStatus && 'operation' in saveStatus ? saveStatus.operation?.operation_id : undefined,
     onContinue: result => void confirmSaveMap(result.name, result),
-    onComplete: result => void confirmSaveMap(result.name, result),
+    onComplete: result => {
+      if (handledSaveOpsRef.current.has(result.operation_id) || activeSaveOpRef.current === result.operation_id) return
+      handledSaveOpsRef.current.add(result.operation_id)
+      setSaveStatus(savedMapStatus(result))
+      showToast(`已保存: ${result.name}`, 'success')
+      void loadMaps()
+    },
   })
 
   const handleDeleteMap = async () => {
@@ -1132,7 +1180,9 @@ function SceneViewComponent(props: SceneViewProps) {
     const name = deleteTarget; setDeleteTarget(null)
     try {
       await api.deleteMap(name); showToast(`已删除: ${name}`, 'success'); void loadMaps()
-      if (savedMapFlat !== undefined) setSavedMapCloud(undefined)
+      if (savedMapFlat !== undefined && (name === activeMapName || name === savedMapCloud?.mapName)) {
+        setSavedMapCloud(undefined)
+      }
     } catch (e: unknown) { showToast(`删除失败: ${e instanceof Error ? e.message : String(e)}`, 'error') }
   }
 
@@ -1177,7 +1227,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const handleToggleCamera = useCallback(() => { setCameraExpanded(false); setCameraPreference(v => !v) }, [])
   const handleToggleLayers = useCallback(() => {
     if (inspectorOpen && !drawerOpen) setInspectorOpen(false)
-    else { setInspectorOpen(true); setDrawerOpen(false) }
+    else { setInspectorOpen(true); setDrawerOpen(false); setCameraExpanded(false) }
   }, [drawerOpen, inspectorOpen])
   const handleToggleCameraExpand = useCallback(() => {
     setCameraExpanded(prev => { if (!prev) setInspectorOpen(false); return !prev })
@@ -1212,12 +1262,17 @@ function SceneViewComponent(props: SceneViewProps) {
   useEffect(() => {
     if (!contextMenu) return
     const close = () => setContextMenu(null)
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') close() }
-    window.addEventListener('pointerdown', close)
-    window.addEventListener('keydown', onKey)
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+    }
+    window.addEventListener('pointerdown', close, true)
+    window.addEventListener('keydown', onKey, true)
     return () => {
-      window.removeEventListener('pointerdown', close)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('pointerdown', close, true)
+      window.removeEventListener('keydown', onKey, true)
     }
   }, [contextMenu])
 
@@ -1228,7 +1283,12 @@ function SceneViewComponent(props: SceneViewProps) {
     setSaveModalOpen(true)
   }, [])
   const handleHudGlobalRelocalize = useCallback(() => { void handleQuickGlobalRelocalize() }, [handleQuickGlobalRelocalize])
-  const handleHudToggleQuickReloc = useCallback(() => setQuickRelocPick(value => !value), [])
+  const handleHudToggleQuickReloc = useCallback(() => {
+    setQuickRelocPick(value => {
+      if (!value) setNavigationSelectionMode('single')
+      return !value
+    })
+  }, [])
   const handleHudOpenLocalizationDrawer = useCallback(() => openWorkspaceTool('localization'), [openWorkspaceTool])
 
   const egoCausalStatus = useMemo<EgoCausalStatus | null>(() => {
@@ -1245,8 +1305,8 @@ function SceneViewComponent(props: SceneViewProps) {
     return null
   }, [sseState.safetyState?.estop, missionState, waitingForRoute, hasGoal, mapOdom, odom?.wz])
 
-  const canScenePick = modeCaps.canPickSingleGoal || modeCaps.canDirectExplore
-  const canContextNavigate = canScenePick && !observe && !goal.goalSendPending
+  const canScenePick = (modeCaps.canPickSingleGoal || modeCaps.canDirectExplore) && !quickRelocPick && !goal.directedExplorationBusy
+  const canContextNavigate = (modeCaps.canPickSingleGoal || modeCaps.canDirectExplore) && !observe && !goal.goalSendPending && !goal.directedExplorationBusy
   const canContextAddRoute = modeCaps.canUseRoutes && !observe && !routeDraftLocked && Boolean(routeDraftIdentity)
   const canContextRelocalize = modeCaps.canRelocalize && !observe
 
@@ -1296,6 +1356,7 @@ function SceneViewComponent(props: SceneViewProps) {
               savedMapRelocalizeSupported={savedMapRelocalizeSupported}
               relocalizeUnavailableMessage={relocalizeUnavailableMessage}
               pickedRelocPoint={pickedRelocPoint}
+              onPickedRelocPointConsumed={() => setPickedRelocPoint(null)}
               requiredSavedMapLod={requiredSavedMapLod}
               savedMapChunkFocus={savedMapChunkFocus}
               locale={locale}
@@ -1319,11 +1380,16 @@ function SceneViewComponent(props: SceneViewProps) {
         <div className={`${styles.canvasArea} ${isMappingWorkspace ? styles.mappingCanvasArea : ''}`}>
           <div className={styles.canvasWrap}
             onPointerDownCapture={event => {
+              const target = event.target as Node
               const openMenus = [...document.querySelectorAll<HTMLDetailsElement>('details[name="lingtu-menu"][open]')]
-                .filter(menu => !menu.contains(event.target as Node))
-              dismissOnlyCanvasClick.current = openMenus.length > 0
+                .filter(menu => !menu.contains(target))
+              const overlay = typeof document.querySelector === 'function'
+                ? document.querySelector('[data-loc-popover="true"], [role="menu"][aria-label="场景快捷操作"]')
+                : null
+              const dismissOverlay = openMenus.length > 0 || Boolean(overlay && !overlay.contains(target))
+              dismissOnlyCanvasClick.current = dismissOverlay
               openMenus.forEach(menu => { menu.open = false })
-              if (openMenus.length > 0) { event.preventDefault(); event.stopPropagation() }
+              if (dismissOverlay) { event.preventDefault(); event.stopPropagation() }
             }}
             onMouseUpCapture={event => {
               if (!dismissOnlyCanvasClick.current) return
@@ -1478,9 +1544,9 @@ function SceneViewComponent(props: SceneViewProps) {
               cloudColorMode={cloudColorMode}
               onPendingGoal={isMappingWorkspace
                 ? canProbeMapping ? (x, y) => setMappingProbe({ x, y, epoch: poseEpoch }) : undefined
-                : observe || goal.goalSendPending || routeDraftLocked || navigationSelectionMode === 'browse' ? undefined
+                : observe || goal.goalSendPending || navigationSelectionMode === 'browse' ? undefined
                   : navigationSelectionMode === 'route'
-                    ? (modeCaps.canUseRoutes ? handleRouteDraftPoint : undefined)
+                    ? (modeCaps.canUseRoutes && !routeDraftLocked ? handleRouteDraftPoint : undefined)
                     : (canScenePick ? goal.selectPendingGoal : undefined)}
               goalPickMode={goalPickMode}
               onRelocalize={modeCaps.canRelocalize && !observe && ((workspaceTool === 'localization' && drawerOpen) || quickRelocPick) ? handleSceneRelocalize : undefined}
@@ -1528,6 +1594,8 @@ function SceneViewComponent(props: SceneViewProps) {
                 )}
                 {canContextAddRoute && (
                   <button type="button" role="menuitem" onClick={() => {
+                    goal.clearPendingGoal()
+                    setQuickRelocPick(false)
                     setNavigationSelectionMode('route')
                     handleRouteDraftPoint(contextMenu.worldX, contextMenu.worldY, contextMenu.worldZ, goalPickMode)
                     setContextMenu(null)
@@ -1556,7 +1624,7 @@ function SceneViewComponent(props: SceneViewProps) {
               <div className={styles.canvasOverlayTop}>
                 {quickRelocPick ? (
                   <div className={styles.quickRelocBanner} onPointerDown={event => event.stopPropagation()}>
-                    <span>Shift + 点击地图设位姿</span>
+                    <span>点击地图设位姿</span>
                     <button type="button" onClick={() => setQuickRelocPick(false)}>退出</button>
                   </div>
                 ) : (

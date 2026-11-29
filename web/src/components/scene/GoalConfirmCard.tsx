@@ -67,19 +67,30 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || goalSendPending || document.fullscreenElement) return
+      if (directedExplorationBusy) return
+      if (document.querySelector('dialog[open]:not([data-non-blocking]), [role="dialog"][aria-modal="true"]')) return
       const target = event.target as HTMLElement | null
       if (target?.closest('input, select, textarea, [contenteditable="true"]')) return
       if (event.key === 'Escape') {
         event.preventDefault()
         onDismiss()
-      } else if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && canConfirm) {
+      } else if (
+        event.key === 'Enter'
+        && !event.repeat
+        && !event.shiftKey
+        && !event.ctrlKey
+        && !event.metaKey
+        && !event.altKey
+        && canConfirm
+        && !target?.closest('button, a, summary, [role="button"], [role="menuitem"]')
+      ) {
         event.preventDefault()
         onConfirm()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [canConfirm, goalSendPending, onConfirm, onDismiss])
+  }, [canConfirm, directedExplorationBusy, goalSendPending, onConfirm, onDismiss])
 
   return (
     <section
@@ -183,7 +194,12 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
                   onHeadingEditingChange(false)
                 }} /><span>°</span></label>
               <button type="button" aria-pressed={goalHeadingEditing} disabled={goalSendPending || typeof pendingGoal.z !== 'number'}
-                onClick={() => { onInvalidatePreview(); onHeadingEditingChange(true) }}>
+                onClick={event => {
+                  const details = event?.currentTarget?.closest?.('details')
+                  if (details) details.open = false
+                  onInvalidatePreview()
+                  onHeadingEditingChange(true)
+                }}>
                 <Navigation size={15} />图上设置</button>
               <button type="button" disabled={goalSendPending}
                 onClick={() => { onHeadingChange(undefined); onHeadingEditingChange(false) }}>不限朝向</button>

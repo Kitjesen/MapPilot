@@ -101,6 +101,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const [gridStep, setGridStep] = useState(1)
   const [height, setHeight] = useState<{ key: string; value: number } | null>(null)
   const [lockedMap, setLockedMap] = useState<string | null>(null)
+  const effectiveLockedMap = lockedMap && entries.some(entry => entry.name === lockedMap) ? lockedMap : null
   const [libraryPinned, setLibraryPinned] = useState(() => {
     if (typeof localStorage === 'undefined') return false
     try { return localStorage.getItem('lingtu.maps.libraryPinned') !== 'false' } catch { return false }
@@ -178,17 +179,17 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
         {visible.map(entry => {
           const isSelected = current?.name === entry.name
           return <div key={`${entry.name}:${entry.map?.content_epoch ?? ''}`} className={styles.mapRow}
-            data-active={isSelected} data-locked={lockedMap === entry.name || undefined}>
+            data-active={isSelected} data-locked={effectiveLockedMap === entry.name || undefined}>
             <div className={styles.mapRowMain}>
               <MapChoice entry={entry}
                 thumbnail={thumbnails[`${entry.name}:${entry.map?.content_epoch ?? ''}`]} active={isSelected}
                 unavailable={Boolean(saves.error)} disabled={Boolean(editing)}
-                onHoverSelect={() => { if (!lockedMap) onSelect(entry.name) }}
+                onHoverSelect={() => { if (!effectiveLockedMap) onSelect(entry.name) }}
                 onSelect={() => { setLockedMap(entry.name); onSelect(entry.name) }} load={load} />
               {!readOnly && entry.map && <button type="button" className={styles.rowRename}
                 aria-label={`重命名 ${entry.name}`} disabled={entry.map.is_active || Boolean(editing)}
                 title={entry.map.is_active ? '使用中' : '重命名'} onClick={event => {
-                  event.currentTarget.closest('details')!.querySelector('summary')!.focus()
+                  event.currentTarget.closest('details')?.querySelector('summary')?.focus()
                   onRename(entry.name)
                 }}><Pencil size={15} /></button>}
             </div>
@@ -208,7 +209,8 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
           {current.map?.activation_blockers?.map(reason => <p key={reason}>{reason}</p>)}
           <MapSaveHistory operations={current.operations} saves={saves} readOnly={readOnly} />
           {!readOnly && current.map && <div className={styles.actions}>
-            <button type="button" className={styles.textButton} onClick={() => onDelete(current.name)}><Trash2 size={14} />删除</button>
+            <button type="button" className={styles.textButton} disabled={current.map.is_active || Boolean(editing)}
+              title={current.map.is_active ? '使用中' : '删除'} onClick={() => onDelete(current.name)}><Trash2 size={14} />删除</button>
           </div>}
         </details>
       </div>}
@@ -274,7 +276,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
     </figure>
     {editing?.tool === 'point' && current?.map?.content_epoch && <MapInspectionPoints key={key}
       mapName={current.name} epoch={current.map.content_epoch} picked={pickedPoint?.key === key ? pickedPoint.point : null} onMarkers={updateInspectionPoints}
-      onFocus={point => scene.current?.focusPoint(point)} onClose={editing.onClose} onExitGuardChange={editing.onExitGuardChange} />}
+      onFocus={point => scene.current?.focusPoint(point)} onClose={() => { setPickedPoint(null); editing.onClose() }} onExitGuardChange={editing.onExitGuardChange} />}
     {editing && editing.tool !== 'point' && current?.map?.content_epoch && fullCloud.status === 'ready' && <MapEditor
       key={`${key}:${editing.tool}`} ref={editor}
       source={{ name: current.name, contentEpoch: current.map.content_epoch, frameId: fullCloud.frameId }}

@@ -118,7 +118,7 @@ test('one plane-default picking mode reaches the shared single and route scene',
   assert.match(scene.getText(file), /goalPickMode=\{goalPickMode\}/)
   assert.match(
     scene.getText(file),
-    /navigationSelectionMode === 'route'\s*\?\s*\(modeCaps\.canUseRoutes \? handleRouteDraftPoint : undefined\)\s*:\s*\(canScenePick \? goal\.selectPendingGoal : undefined\)/,
+    /navigationSelectionMode === 'route'\s*\?\s*\(modeCaps\.canUseRoutes && !routeDraftLocked \? handleRouteDraftPoint : undefined\)\s*:\s*\(canScenePick \? goal\.selectPendingGoal : undefined\)/,
   )
 })
 

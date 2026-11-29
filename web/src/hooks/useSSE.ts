@@ -235,13 +235,31 @@ function snapshotOdometry(snapshot: StateResponse): OdometryEvent | null {
 
 function snapshotSafety(snapshot: StateResponse): SafetyStateEvent | null {
   const raw = snapshot.safety
-  if (!isRecord(raw)) return null
+  const navEstop = snapshot.navigation?.motion?.permission === 'ESTOPPED'
+  if (!isRecord(raw)) {
+    return navEstop ? { type: 'safety_state', estop: true, level: '2' } : null
+  }
   const level = raw.level
+  const estop = Boolean(raw.estop || raw.stop_active || level === 2 || level === '2' || navEstop)
   return {
     type: 'safety_state',
-    estop: Boolean(raw.estop),
+    estop,
     level: typeof level === 'string' ? level : String(level ?? 'unknown'),
   }
+}
+
+function syncSafetyFromNavigation(
+  current: SafetyStateEvent | null,
+  nav: SSEState['navigationStatus'],
+): SafetyStateEvent | null {
+  const permission = nav?.motion?.permission
+  if (permission === 'ESTOPPED') {
+    return current?.estop ? current : { type: 'safety_state', estop: true, level: '2' }
+  }
+  if ((permission === 'CLEAR' || permission === 'HELD') && current?.estop) {
+    return { type: 'safety_state', estop: false, level: '0' }
+  }
+  return current
 }
 
 function snapshotSceneGraph(scene: Awaited<ReturnType<typeof api.fetchSceneGraph>>): SceneGraphEvent {
@@ -363,6 +381,8 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     if (pending.navigationStatus) {
       const nextNav = latestNavigationStatus(base.navigationStatus, pending.navigationStatus)
       patch.navigationStatus = nextNav
+      const nextSafety = syncSafetyFromNavigation(base.safetyState, nextNav)
+      if (nextSafety !== base.safetyState) patch.safetyState = nextSafety
       lastNavStatusRef.current = nextNav
       if (pending.navigationStatusEvent) events.push(pending.navigationStatusEvent)
     }
@@ -903,6 +923,8 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             case 'navigation_status': {
               const nextNav = latestNavigationStatus(curState.navigationStatus, (evt.data ?? evt) as never)
               patch.navigationStatus = nextNav
+              const nextSafety = syncSafetyFromNavigation(curState.safetyState, nextNav)
+              if (nextSafety !== curState.safetyState) patch.safetyState = nextSafety
               lastNavStatusRef.current = nextNav
               break
             }

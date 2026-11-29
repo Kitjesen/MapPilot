@@ -11,6 +11,7 @@ export interface SystemAlertStripProps {
   localNowS: number
   locale: Locale
   observe: boolean
+  hidden?: boolean
   canResetEstop: boolean
   onResetEstop: () => void
   onAlertsActivated?: (alerts: SystemAlert[]) => void
@@ -22,6 +23,7 @@ export const SystemAlertStrip = memo(function SystemAlertStrip({
   localNowS,
   locale,
   observe,
+  hidden = false,
   canResetEstop,
   onResetEstop,
   onAlertsActivated,
@@ -45,7 +47,7 @@ export const SystemAlertStrip = memo(function SystemAlertStrip({
     if (newlyActive.length > 0) onAlertsActivated?.(newlyActive)
   }, [alerts, onAlertsActivated])
   const visible = alerts.filter(alert => !alert.dismissible || !dismissed[alert.id])
-  if (visible.length === 0) return null
+  if (hidden || visible.length === 0) return null
 
   return (
     <div

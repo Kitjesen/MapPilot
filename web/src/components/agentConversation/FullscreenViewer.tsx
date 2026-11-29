@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { Maximize2, X } from 'lucide-react'
 import styles from './FullscreenViewer.module.css'
 
@@ -23,22 +24,27 @@ export function FullscreenViewer({ open, title, kind, src, alt = '', table, chil
 
   useEffect(() => {
     if (!open) return
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     closeButton.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      onClose()
     }
-    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('keydown', onKeyDown, true)
     return () => {
       document.body.style.overflow = previousOverflow
-      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+      if (previousFocus?.isConnected) previousFocus.focus()
     }
   }, [open, onClose])
 
   if (!open) return null
 
-  return <div className={styles.backdrop} role="dialog" aria-modal="true" aria-label={title}
+  const overlay = <div className={styles.backdrop} role="dialog" aria-modal="true" aria-label={title}
     onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <section className={styles.viewer}>
       <header className={styles.header}>
@@ -55,6 +61,8 @@ export function FullscreenViewer({ open, title, kind, src, alt = '', table, chil
       </div>
     </section>
   </div>
+
+  return typeof document !== 'undefined' && document.body ? createPortal(overlay, document.body) : overlay
 }
 
 function Table({ table, title }: { table?: FullscreenTable; title: string }) {

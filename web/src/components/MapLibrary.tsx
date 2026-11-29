@@ -66,8 +66,8 @@ function MapRow({ entry, saves, selected, readOnly, onPreview, onRename, onDelet
       </div>}
       <MapSaveHistory operations={operations} saves={saves} readOnly={readOnly} />
       {!readOnly && map && <div className={styles.rowActions}>
-        <button className={styles.quietButton} onClick={() => onRename(name)}><Pencil size={15} />重命名</button>
-        <button className={styles.dangerButton} onClick={() => onDelete(name)}><Trash2 size={15} />删除</button>
+        <button className={styles.quietButton} disabled={map.is_active} title={map.is_active ? '使用中' : '重命名'} onClick={() => onRename(name)}><Pencil size={15} />重命名</button>
+        <button className={styles.dangerButton} disabled={map.is_active} title={map.is_active ? '使用中' : '删除'} onClick={() => onDelete(name)}><Trash2 size={15} />删除</button>
       </div>}
     </div>
   </li>

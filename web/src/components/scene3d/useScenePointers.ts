@@ -368,12 +368,14 @@ export function useScenePointers(options: UseScenePointersOptions) {
     if (!down) return
     if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) return
     const shiftDown = down.shift || e.shiftKey
+    const relocClick = Boolean(onRelocalize) && (shiftDown || !onPendingGoal)
     const mode = mappingObservationVisible ? 'plane'
       : shiftDown || down.alt || e.altKey ? 'surface' : goalPickMode
     const p = navigationPointAt(e.clientX, e.clientY, mode)
+      ?? (relocClick && mode === 'surface' ? navigationPointAt(e.clientX, e.clientY, 'plane') : null)
     if (!p) return
     const [wx, wy, wz] = threeToLingtu([p.x, p.y, p.z])
-    if (shiftDown && onRelocalize) onRelocalize(wx, wy)
+    if (relocClick && onRelocalize) onRelocalize(wx, wy)
     else onPendingGoal?.(wx, wy, wz, mode)
   }
 

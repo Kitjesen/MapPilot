@@ -132,7 +132,7 @@ function Dashboard() {
   }, [activeTab, leaveMapEditor])
   const handleTabChange = useCallback((tab: Tab) => {
     const proceed = () => {
-      if (tab === 'map') setMapReturnTab(activeTab === 'mapping' ? 'mapping' : 'scene')
+      if (tab === 'map' && activeTab !== 'map') setMapReturnTab(activeTab === 'mapping' ? 'mapping' : 'scene')
       setSelectedSavedMap(null)
       setActiveTab(tab)
     }
@@ -142,6 +142,11 @@ function Dashboard() {
   const [estopResetIssuedAt, setEstopResetIssuedAt] = useState<number | null>(null)
   const [estopReleaseDialogOpen, setEstopReleaseDialogOpen] = useState(false)
   const estop = sseState.safetyState?.estop ?? false
+  const [prevEstop, setPrevEstop] = useState(estop)
+  if (estop !== prevEstop) {
+    setPrevEstop(estop)
+    if (!estop && estopReleaseDialogOpen) setEstopReleaseDialogOpen(false)
+  }
   const motionTruth = {
     connected: sseState.connected,
     refreshError: sseState.truthError,
@@ -193,9 +198,11 @@ function Dashboard() {
   }, [])
   const [sceneFocusRequest, setSceneFocusRequest] = useState<{ x: number; y: number; z: number; nonce: number } | null>(null)
   const handleFocusScenePoint = useCallback((x: number, y: number, z: number) => {
-    setActiveTab('scene')
-    setSceneFocusRequest({ x, y, z, nonce: Date.now() })
-  }, [])
+    leaveMapEditor(() => {
+      setActiveTab('scene')
+      setSceneFocusRequest({ x, y, z, nonce: Date.now() })
+    })
+  }, [leaveMapEditor])
   const agentGoalPreview = useMemo(
     () => extractAgentGoalPreview(agentConversation.snapshot),
     [agentConversation.snapshot],
@@ -391,6 +398,11 @@ function Dashboard() {
   }, [])
 
   const handleStop = useCallback(async () => {
+    setEstopReleaseDialogOpen(false)
+    setEstopResetIssuedAt(null)
+    if (agentConversation.active) {
+      void agentConversation.cancelTurn()
+    }
     try {
       const response = await api.sendStop()
       showToast(
@@ -407,7 +419,7 @@ function Dashboard() {
         'error',
       )
     }
-  }, [locale, showToast])
+  }, [agentConversation, locale, showToast])
 
   const executeResetEstop = useCallback(async () => {
     setEstopReleaseDialogOpen(false)
@@ -473,21 +485,32 @@ function Dashboard() {
   }, [estop, estopResetIssuedAt, locale, motionStartGate.allowed, showToast])
 
   useEffect(() => {
+    if (estopResetIssuedAt === null || !estop) return undefined
+    const timeoutTimer = window.setTimeout(() => {
+      setEstopResetIssuedAt(null)
+      showToast(text(locale, 'E-stop still active', '急停仍生效'), 'error')
+    }, 8_000)
+    return () => window.clearTimeout(timeoutTimer)
+  }, [estop, estopResetIssuedAt, locale, showToast])
+
+  useEffect(() => {
     if (isObservationMode()) return
     const modes: readonly RuntimeMode[] = ['teleop', 'teleop_avoid', 'map', 'nav', 'explore']
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
       const target = event.target as HTMLElement | null
       if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
-      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return
       if (event.code === 'Space') {
         if (target && ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return
-        // Yield Space to active teleop soft-hold so driving does not latch a hard stop.
-        if (document.querySelector('[aria-label="遥控模式"] [data-connected="true"]')) return
+        // Never intercept Space inside the E-stop release dialog or during active teleop soft-hold.
+        if (document.querySelector('dialog[data-slide-release="true"][open]')) return
+        if (document.querySelector('[aria-label="遥控模式"] [data-soft-hold="true"]')) return
         event.preventDefault()
         void handleStop()
         return
       }
+      if (document.querySelector('dialog[open]:not([data-non-blocking]), [role="dialog"][aria-modal="true"]')) return
+      if (document.querySelector('[aria-label="遥控模式"]')) return
       const digit = Number(event.key)
       if (sceneWorkspace && digit >= 1 && digit <= 5 && modeControl.allowed) {
         if (target && ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return
@@ -540,7 +563,21 @@ function Dashboard() {
           onStop={handleStop}
           showToast={showToast}
           agentOptions={agentConversation.options}
-          onAgentOptionsChanged={() => { void agentConversation.reconnect() }}
+          onAgentOptionsChanged={() => {
+            setActiveBotId(readCurrentBotId())
+            void agentConversation.reconnect()
+          }}
+        />
+        <SystemAlertStrip
+          sseState={sseState}
+          liveNavigation={liveNavigation}
+          localNowS={nowMs / 1000}
+          locale={locale}
+          observe={isObservationMode()}
+          hidden={!sceneWorkspace}
+          canResetEstop={estopResetGate.allowed && !estopResetBusy}
+          onResetEstop={() => void handleResetEstop()}
+          onAlertsActivated={handleAlertsActivated}
         />
 
         <main className="main-content" data-scene={sceneWorkspace} key={sceneWorkspace ? 'scene-workspace' : activeTab}>
@@ -599,18 +636,6 @@ function Dashboard() {
             <span>{modeControl.message}</span>
             {!modeControl.busy && <button onClick={modeControl.dismiss} aria-label="关闭模式切换提示">关闭</button>}
           </div>}
-          {sceneWorkspace && (
-            <SystemAlertStrip
-              sseState={sseState}
-              liveNavigation={liveNavigation}
-              localNowS={nowMs / 1000}
-              locale={locale}
-              observe={isObservationMode()}
-              canResetEstop={estopResetGate.allowed && !estopResetBusy}
-              onResetEstop={() => void handleResetEstop()}
-              onAlertsActivated={handleAlertsActivated}
-            />
-          )}
           {!sceneWorkspace && activeTab !== 'map' && (
             <div className="global-notification-slot">{renderNotificationBell('standalone')}</div>
           )}
@@ -653,6 +678,8 @@ function Dashboard() {
                     locale={locale}
                     approvalBusyId={agentConversation.approvalBusy}
                     cancelling={agentConversation.cancelling}
+                    sessionBusy={Boolean(agentConversation.sessionBusy)}
+                    motionBlocked={estop || !motionStartGate.allowed || modeControl.busy}
                     canExecutePlan={!agentConversation.active && !agentConversation.sending && Boolean(agentConversation.options)}
                     onApprove={(approvalId, approved) => { void agentConversation.decideApproval(approvalId, approved) }}
                     onFocusPoint={handleFocusScenePoint}
@@ -712,6 +739,7 @@ function Dashboard() {
               onFocusScenePoint={handleFocusScenePoint}
               recipeOverlayActive={Boolean(sceneWorkspace && visibleAgentRecipe)}
               activeFollowSelection={quickFollowTask}
+              motionBlocked={estop || !motionStartGate.allowed || modeControl.busy}
             />
           </>,
           currentTaskPanelTarget,

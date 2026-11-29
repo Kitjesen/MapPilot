@@ -769,11 +769,43 @@
 
 .canvasOverlayTop {
   position: absolute;
-  top: 14px;
-  right: 14px;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
   display: flex;
   align-items: center;
   pointer-events: none;
+}
+
+.quickRelocBanner {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 14px;
+  border-radius: 999px;
+  background: var(--hud-surface-elevated);
+  backdrop-filter: blur(20px) saturate(160%);
+  box-shadow: var(--hud-shadow);
+  color: var(--hud-fg);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.quickRelocBanner button {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--hud-field);
+  color: var(--hud-fg);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.quickRelocBanner button:hover {
+  background: var(--hud-hover);
 }
 
 .mapTools {

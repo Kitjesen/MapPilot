@@ -215,10 +215,11 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
         max_speed_mps: goalMaxSpeed ?? undefined,
       })
       if (!res.ok) throw new Error(api.formatCommandAck(res, '导航请求'))
-      setPendingGoal(null)
+      setPendingGoal(current => (current && current.x === x && current.y === y ? null : current))
       setPendingGoalPreview(null)
       showToast(api.formatCommandAck(res, `目标 (${x.toFixed(2)}, ${y.toFixed(2)})`), 'info')
     } catch (e: unknown) {
+      setPendingGoalPreview(null)
       setGoalPreviewError(navigationGoalErrorMessage(e, locale))
     } finally {
       setGoalSendPending(false)
@@ -250,7 +251,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
         ttl_s: api.DIRECTED_EXPLORATION_TTL_S,
         reason: 'web_scene_selected_point',
       })
-      setPendingGoal(null)
+      setPendingGoal(current => (current && current.x === x && current.y === y ? null : current))
       setPendingGoalPreview(null)
       showToast(`已引导探索至 (${x.toFixed(2)}, ${y.toFixed(2)})`, 'success')
     } catch (e: unknown) {

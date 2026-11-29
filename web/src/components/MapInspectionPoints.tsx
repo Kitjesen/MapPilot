@@ -76,8 +76,10 @@ export function MapInspectionPoints({ mapName, epoch, picked, onMarkers, onFocus
     setDwell(settings.dwell); setAction(settings.action); setError(''); setMessage(''); setDirty(false)
     onFocus(point)
   }
+  const positionValid = Boolean(position && [position.x, position.y, position.z].every(Number.isFinite))
+  const supportValid = !fromSurface || (typeof supportHeight === 'number' && Number.isFinite(supportHeight) && supportHeight >= 0)
   const save = async () => {
-    if (!position || !name.trim() || fromSurface && supportHeight == null) return
+    if (!positionValid || !position || !name.trim() || !supportValid) return
     if (!existing && points.some(point => point.name === name.trim())) { setError('名称已存在，请从列表选择该点进行编辑。'); return }
     setBusy(true); setError(''); setMessage('')
     try {
@@ -123,17 +125,22 @@ export function MapInspectionPoints({ mapName, epoch, picked, onMarkers, onFocus
         onChange={event => setRegion(event.target.value)} /></label>
       <datalist id="inspection-region-names">{[...new Set(points.map(point => String(point.metadata?.region ?? '')).filter(Boolean))].map(value => <option key={value} value={value} />)}</datalist>
       <div className={styles.coordinates}>{(['x', 'y', 'z'] as const).map(axis => <label key={axis}>
-        {axis.toUpperCase()} {axis === 'z' && fromSurface ? '表面' : ''} m<input type="number" required step="0.01" value={position?.[axis] ?? ''}
+        {axis.toUpperCase()} {axis === 'z' && fromSurface ? '表面' : ''} m<input type="number" required step="0.01"
+          value={position && Number.isFinite(position[axis]) ? position[axis] : ''}
           onChange={event => setPosition({ ...(position ?? { x: 0, y: 0, z: 0 }), [axis]: event.currentTarget.valueAsNumber })} />
       </label>)}</div>
-      {fromSurface && <label>机身离地高度 m<input type="number" required min="0" step="0.01" value={supportHeight ?? ''}
-        placeholder="读取机器人配置或填写实测高度" onChange={event => setSupportHeight(event.currentTarget.valueAsNumber)} /></label>}
-      <div className={styles.coordinates}><label>朝向 °<input type="number" required step="1" value={yaw} onChange={event => setYaw(event.currentTarget.valueAsNumber)} /></label>
-        <label>停留 秒<input type="number" required min="0" max="3600" step="0.5" value={dwell} onChange={event => setDwell(event.currentTarget.valueAsNumber)} /></label></div>
+      {fromSurface && <label>机身离地高度 m<input type="number" required min="0" step="0.01"
+        value={typeof supportHeight === 'number' && Number.isFinite(supportHeight) ? supportHeight : ''}
+        placeholder="读取机器人配置或填写实测高度"
+        onChange={event => setSupportHeight(Number.isFinite(event.currentTarget.valueAsNumber) ? event.currentTarget.valueAsNumber : null)} /></label>}
+      <div className={styles.coordinates}><label>朝向 °<input type="number" required step="1"
+          value={Number.isFinite(yaw) ? yaw : ''} onChange={event => setYaw(event.currentTarget.valueAsNumber)} /></label>
+        <label>停留 秒<input type="number" required min="0" max="3600" step="0.5"
+          value={Number.isFinite(dwell) ? dwell : ''} onChange={event => setDwell(event.currentTarget.valueAsNumber)} /></label></div>
       <label>到点动作<select value={action} onChange={event => setAction(event.target.value)}>{inspectionActions.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
       <p>采集动作执行时需要相机与对应检测服务就绪。</p>
       {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
-      <button type="submit" className={styles.save} disabled={busy || !position || fromSurface && supportHeight == null}>{busy ? '保存中…' : '保存巡检点'}</button>
+      <button type="submit" className={styles.save} disabled={busy || !positionValid || !supportValid}>{busy ? '保存中…' : '保存巡检点'}</button>
       {existing && <button type="button" disabled={busy} onClick={() => setDeleteOpen(true)}>删除此巡检点</button>}
     </form>
     <ConfirmModal open={deleteOpen} title="删除巡检点" message={`删除“${name}”？已保存的路线不会自动修改。`}

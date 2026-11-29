@@ -1409,15 +1409,23 @@ export async function waitForMapSaveOperation(
   })
   options.onProgress?.(last)
 
+  let transientErrors = 0
   while (Date.now() <= deadline) {
     if (options.signal?.aborted) {
       throw new DOMException('Map save wait aborted', 'AbortError')
     }
     try {
       last = { ...admission, ...await fetchMapSaveOperation(operationId, options.signal) }
+      transientErrors = 0
     } catch (error) {
       if (options.signal?.aborted) throw error
-      return pending('status_unavailable')
+      if (error instanceof GatewayApiError && error.statusCode >= 400 && error.statusCode < 500 && error.statusCode !== 408 && error.statusCode !== 429) {
+        throw error
+      }
+      transientErrors += 1
+      if (transientErrors >= 3) return pending('status_unavailable')
+      await waitDelay(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())), options.signal)
+      continue
     }
     options.onProgress?.(last)
     const state = mapSaveState(last)

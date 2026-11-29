@@ -299,6 +299,7 @@ test('both save callbacks continue the pending operation without resubmitting or
     const noOp = () => {}
     const context = {
       api: {
+        MapSaveError,
         saveMap: async () => { posts += 1; return admission() },
         waitForMapSaveOperation: async (value: SaveMapResult) => {
           queried.push(value)
@@ -309,11 +310,14 @@ test('both save callbacks continue the pending operation without resubmitting or
       },
       setSaveOpen: noOp, setSaveModalOpen: noOp, showToast: noOp,
       openWorkspaceTool: noOp,
-      mapSaveBlockedReason: () => '', saveBlockedReason: '', session: {}, autoProcess: true,
+      mapSaveBlockedReason: () => '', saveBlockedReason: '', session: {}, autoProcess: true, editTool: null,
       setSaveStatus: (value: MapSaveStatus) => saved.push(value),
       formatMapSaveProgress, pendingMapSaveStatus, savedMapStatus, archivedMapStatus, failedMapSaveStatus,
       mapSaveElapsedMs, mapSaveProgressValue,
-      saveStartedAt: { current: 0 }, setSaveTiming: noOp, setSaveClock: noOp, setSaveProgress: noOp,
+      saveStartedAt: { current: 0 }, saveWaitAbortRef: { current: null }, activeSaveOpRef: { current: null },
+      handledSaveOpsRef: { current: new Set<string>() }, saveSubmittingRef: { current: false },
+      AbortController, DOMException,
+      setSaveTiming: noOp, setSaveClock: noOp, setSaveProgress: noOp,
       savePreviewSession: { current: 'mapping-session' }, hasAutoSelected: { current: false },
       setSelectedMap: noOp, setLibraryOpen: noOp, setPreviewRefresh: noOp, setGoalPickingMap: noOp,
       loadMaps: () => { mapLoads += 1 },

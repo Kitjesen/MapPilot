@@ -26,6 +26,7 @@ export function ModalShell({
   className, headerAction, onPointerMove, onPointerLeave,
 }: ModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const backdropDownRef = useRef<boolean | null>(null)
   const titleId = useId()
   useEffect(() => {
     if (!open) return
@@ -39,13 +40,31 @@ export function ModalShell({
     }
     const focusTarget = initialFocus?.current ?? dialog.querySelector<HTMLButtonElement>('[data-modal-cancel]')
     focusTarget?.focus()
+    let removeNonBlockingEsc: (() => void) | undefined
+    if (nonBlocking && typeof window !== 'undefined') {
+      const onWindowKeyDown = (event: KeyboardEvent) => {
+        if (event.key !== 'Escape' || event.defaultPrevented) return
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }
+      window.addEventListener('keydown', onWindowKeyDown)
+      removeNonBlockingEsc = () => window.removeEventListener('keydown', onWindowKeyDown)
+    }
     return () => {
+      removeNonBlockingEsc?.()
       dialog.close()
       if (previousFocus?.isConnected) previousFocus.focus()
     }
-  }, [open, initialFocus, nonBlocking])
+  }, [open, initialFocus, nonBlocking, onClose])
 
   if (!open) return null
+
+  const isOutsideDialog = (dialog: HTMLDialogElement, clientX: number, clientY: number) => {
+    const bounds = dialog.getBoundingClientRect()
+    return clientX < bounds.left || clientX > bounds.right
+      || clientY < bounds.top || clientY > bounds.bottom
+  }
 
   const content = (
     <dialog
@@ -53,7 +72,13 @@ export function ModalShell({
       className={`${styles.dialog} ${nonBlocking ? styles.nonBlocking : ''} ${className ?? ''}`}
       data-has-icon={Boolean(icon)}
       data-non-blocking={nonBlocking || undefined}
+      aria-modal={!nonBlocking || undefined}
       aria-labelledby={titleId}
+      onPointerDown={event => {
+        backdropDownRef.current = !nonBlocking
+          && event.target === event.currentTarget
+          && isOutsideDialog(event.currentTarget, event.clientX, event.clientY)
+      }}
       onPointerMove={onPointerMove}
       onPointerLeave={onPointerLeave}
       onCancel={event => { event.preventDefault(); event.stopPropagation(); onClose() }}
@@ -64,10 +89,10 @@ export function ModalShell({
         }
       }}
       onClick={event => {
-        if (nonBlocking || event.target !== event.currentTarget) return
-        const bounds = event.currentTarget.getBoundingClientRect()
-        if (event.clientX < bounds.left || event.clientX > bounds.right
-          || event.clientY < bounds.top || event.clientY > bounds.bottom) onClose()
+        const startedOnBackdrop = backdropDownRef.current
+        backdropDownRef.current = null
+        if (nonBlocking || startedOnBackdrop === false || event.target !== event.currentTarget) return
+        if (isOutsideDialog(event.currentTarget, event.clientX, event.clientY)) onClose()
       }}
     >
       <div className={styles.header}>
@@ -143,6 +168,7 @@ export function PromptModal({
   }
 
   const handleKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent?.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter') {
       e.preventDefault()
       handleConfirm()

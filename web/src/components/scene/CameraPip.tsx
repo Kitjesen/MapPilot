@@ -90,16 +90,20 @@ export const CameraPip = memo(function CameraPip({
   }, [hasFrame, lastFrameAt, onStateChange])
 
   useEffect(() => {
-    if (!expanded) return
+    if (!expanded || !hasFrame) return
     const close = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (document.querySelector('dialog[open]:not([data-non-blocking]), [role="dialog"][aria-modal="true"]')) return
+      const target = event.target as HTMLElement | null
+      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
       event.preventDefault()
+      event.stopPropagation()
       onCollapseExpand()
       toggleRef.current?.focus()
     }
-    document.addEventListener('keydown', close, true)
-    return () => document.removeEventListener('keydown', close, true)
-  }, [expanded, onCollapseExpand, toggleRef])
+    document.addEventListener('keydown', close)
+    return () => document.removeEventListener('keydown', close)
+  }, [expanded, hasFrame, onCollapseExpand, toggleRef])
 
   if (!visible) return null
 

@@ -20,11 +20,11 @@ export function teleopInputBlocked(
   navigation: NavigationStatusResponse | null,
 ): boolean {
   if (!navigation || navigation.control.authority === 'UNKNOWN') return true
-  if (product !== 'nav') return navigation.control.resume_required
+  if (navigation.motion.permission === 'ESTOPPED' || navigation.motion.permission === 'UNKNOWN') return true
+  if (product !== 'nav' && product !== 'explore') return navigation.control.resume_required
 
   const takeover = navigation.control.authority === 'OPERATOR'
     && navigation.control.reason === 'operator_takeover'
-  if (navigation.motion.permission === 'ESTOPPED' || navigation.motion.permission === 'UNKNOWN') return true
   if (navigation.motion.permission === 'HELD'
     && !(takeover && navigation.motion.reason === 'operator_takeover')) return true
   return navigation.control.resume_required && !takeover

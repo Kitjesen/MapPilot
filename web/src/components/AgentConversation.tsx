@@ -56,7 +56,16 @@ interface AgentConversationProps {
   onFocusScenePoint?: (x: number, y: number, z: number) => void
   recipeOverlayActive?: boolean
   activeFollowSelection?: FollowTaskRef | null
+  motionBlocked?: boolean
 }
+
+const MOTION_APPROVAL_TOOLS = new Set([
+  'start_navigation',
+  'navigate_to',
+  'start_inspection_route',
+  'follow_person',
+  'switch_runtime_mode',
+])
 
 function InlineBusinessCard({ card }: { card: NonNullable<NonNullable<ConversationMessage['metadata']>['card']> }) {
   const actions = card.actions?.filter(action => action && typeof action.label === 'string' && typeof action.href === 'string') ?? []
@@ -500,7 +509,13 @@ function ConversationSessions({ locale, controller: conversation, onShare }: Age
           }}>
             <input autoFocus aria-label={text('Conversation title', '会话名称')} maxLength={120} value={editing.title}
               onChange={event => setEditing({ ...editing, title: event.target.value })}
-              onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setEditing(null) } }} />
+              onKeyDown={event => {
+                if ((event.nativeEvent.isComposing || event.keyCode === 229) && event.key === 'Enter') {
+                  event.preventDefault()
+                  return
+                }
+                if (event.key === 'Escape') { event.preventDefault(); setEditing(null) }
+              }} />
             <button type="submit" className={styles.iconButton} disabled={busy || !editing.title.trim()}
               aria-label={text('Save title', '保存名称')}><Check size={16} /></button>
             <button type="button" className={styles.iconButton} onClick={() => setEditing(null)}
@@ -540,7 +555,7 @@ function ConversationSessions({ locale, controller: conversation, onShare }: Age
   </section>
 }
 
-export function AgentConversation({ locale, controller: conversation, onBotChange, robotPose, onFocusScenePoint, recipeOverlayActive = false, activeFollowSelection = null }: AgentConversationProps) {
+export function AgentConversation({ locale, controller: conversation, onBotChange, robotPose, onFocusScenePoint, recipeOverlayActive = false, activeFollowSelection = null, motionBlocked = false }: AgentConversationProps) {
   const openImu = useImuMonitor()
   const openSensor = useSensorMonitor()
   const monitorSeen = useRef<Set<string> | null>(null)
@@ -751,7 +766,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
       catch { /* A legacy start can omit a parseable tool name. */ }
     } else if (currentTool?.kind) workingLabel = `${text('Working', '工作中')} · ${toolNames[currentTool.kind] ?? currentTool.kind}`
   } else if (writingReply) workingLabel = text('Replying', '回复中')
-  else if (currentTool) workingLabel = text('整理结果', '整理结果')
+  else if (currentTool) workingLabel = text('Summarizing', '整理结果')
   const latestTurn = turns.at(-1)
   const workStatus = approvals.length ? text('Waiting for confirmation', '等待确认')
     : conversation.optionsLoading ? text('Connecting', '连接中')
@@ -877,11 +892,11 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     ...toolNames,
   } as Record<string, string>)[name] ?? name
   const runtimeModeLabels: Record<string, string> = {
-    teleop: text('Teleop (teleop)', '遥控 (teleop)'),
-    teleop_avoid: text('Avoidance teleop (teleop_avoid)', '避障遥控 (teleop_avoid)'),
-    map: text('Mapping (map)', '建图 (map)'),
-    nav: text('Navigation (nav)', '导航 (nav)'),
-    explore: text('Explore (explore)', '自主探索 (explore)'),
+    teleop: text('Teleop', '纯遥控'),
+    teleop_avoid: text('Avoidance teleop', '避障遥控'),
+    map: text('Mapping', '建图'),
+    nav: text('Navigation', '导航'),
+    explore: text('Explore', '自主探索'),
   }
   const formatCoord = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
     ? Number(value.toFixed(2)).toString() : String(value ?? '—')
@@ -997,7 +1012,13 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
             }}>
               <input autoFocus aria-label={text('Conversation title', '会话名称')} maxLength={120} value={editingTitle}
                 onChange={event => setEditingTitle(event.target.value)}
-                onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setEditingTitle(null) } }} />
+                onKeyDown={event => {
+                  if ((event.nativeEvent.isComposing || event.keyCode === 229) && event.key === 'Enter') {
+                    event.preventDefault()
+                    return
+                  }
+                  if (event.key === 'Escape') { event.preventDefault(); setEditingTitle(null) }
+                }} />
               <button type="submit" className={styles.iconButton} disabled={!editingTitle.trim() || Boolean(conversation.sessionBusy)}
                 aria-label={text('Save title', '保存名称')}><Check size={16} /></button>
               <button type="button" className={styles.iconButton} onClick={() => setEditingTitle(null)}
@@ -1195,9 +1216,10 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                       )
                     }}>{text('View on map', '在地图查看')}</button>
                   )}
-                  <button type="button" disabled={conversation.approvalBusy === approval.approval_id || Boolean(conversation.sessionBusy)}
+                  <button type="button" disabled={Boolean(conversation.approvalBusy) || conversation.cancelling || Boolean(conversation.sessionBusy)}
                     onClick={() => { void conversation.decideApproval(approval.approval_id, false) }}>{text('Reject', '拒绝')}</button>
-                  <button type="button" className={styles.approveButton} aria-busy={conversation.approvalBusy === approval.approval_id} disabled={conversation.approvalBusy === approval.approval_id || Boolean(conversation.sessionBusy)}
+                  <button type="button" className={styles.approveButton} aria-busy={conversation.approvalBusy === approval.approval_id}
+                    disabled={Boolean(conversation.approvalBusy) || conversation.cancelling || Boolean(conversation.sessionBusy) || (motionBlocked && MOTION_APPROVAL_TOOLS.has(approval.tool_name))}
                     onClick={() => { void conversation.decideApproval(approval.approval_id, true) }}>{text('Allow action', '允许执行')}</button>
                 </div>}
               </section>)}

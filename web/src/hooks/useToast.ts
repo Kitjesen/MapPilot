@@ -101,6 +101,7 @@ export function useToast() {
     setToasts(prev => {
       const next = prev.filter(t => t.id !== id)
       toastsRef.current = next
+      if (next.length === 0) pausedRef.current = false
       return next
     })
   }, [])

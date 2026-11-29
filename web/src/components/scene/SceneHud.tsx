@@ -252,19 +252,22 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
 
   useEffect(() => {
     if (!locPopoverOpen) return
-    const handlePointerDown = (event: MouseEvent) => {
+    const handlePointerDown = (event: PointerEvent) => {
       if (locPopoverRef.current && !locPopoverRef.current.contains(event.target as Node)) {
         setLocPopoverOpen(false)
       }
     }
     const handleKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setLocPopoverOpen(false)
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setLocPopoverOpen(false)
     }
-    document.addEventListener('mousedown', handlePointerDown)
-    document.addEventListener('keydown', handleKey)
+    window.addEventListener('pointerdown', handlePointerDown, true)
+    document.addEventListener('keydown', handleKey, true)
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown)
-      document.removeEventListener('keydown', handleKey)
+      window.removeEventListener('pointerdown', handlePointerDown, true)
+      document.removeEventListener('keydown', handleKey, true)
     }
   }, [locPopoverOpen])
 
@@ -364,7 +367,7 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
             </div>
           )}
           {canOpenLocPopover && locPopoverOpen && (
-            <div className={styles.locPopover} role="dialog" aria-label="快捷重定位">
+            <div className={styles.locPopover} data-loc-popover="true" role="dialog" aria-label="快捷重定位">
               <div className={styles.locPopoverHead}>
                 <span className={styles.locPopoverMap}>{mapShort || '未加载地图'}</span>
                 {onOpenSavedMap && (

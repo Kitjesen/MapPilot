@@ -202,11 +202,15 @@ export function useAgentConversation(
         setOptions(next)
         setOptionsError('')
         const current = storedRef.current
+        const persisted = readStoredConversation(conversationStorageKey(botId))
+        const permissionMode = next.permission_modes.includes(persisted.permissionMode)
+          ? persisted.permissionMode
+          : current.permissionMode
         const model = next.models.find(item => item.id === current.model && item.configured !== false)
           ?? next.models.find(item => item.id === next.default_model)!
         const reasoning = model.reasoning.find(item => item.id === current.reasoning)?.id
           ?? model.reasoning.find(item => item.id === next.default_reasoning)?.id ?? model.reasoning[0].id
-        save({ ...current, model: model.id, reasoning })
+        save({ ...current, permissionMode, model: model.id, reasoning })
       } catch (failure) {
         optionsRef.current = null
         if (mounted.current) {
@@ -217,7 +221,7 @@ export function useAgentConversation(
     }
     optionsRequest.current = operation()
     try { await optionsRequest.current } finally { optionsRequest.current = null }
-  }, [save])
+  }, [botId, save])
 
   // Defer /api/v1/agent/options off first paint in browsers until chat opens, composer is focused, or idle.
   const deferOptionsOnBoot = typeof window !== 'undefined' && typeof document !== 'undefined'
@@ -769,16 +773,32 @@ export function useAgentConversation(
 
   const decideApproval = useCallback(async (approvalId: string, approved: boolean) => {
     const id = storedRef.current.conversation_id
-    if (!id || approvalBusyRef.current || sessionBusyRef.current
+    if (!id || approvalBusyRef.current || cancellingRef.current || sessionBusyRef.current
       || !snapshotRef.current?.approvals?.some(item => item.approval_id === approvalId && item.state === 'pending')) return
+    const epoch = sessionEpoch.current
     approvalBusyRef.current = approvalId
     setApprovalBusy(approvalId)
     setError('')
     try {
-      await resolveConversationApproval(id, approvalId, approved)
+      const resolved = await resolveConversationApproval(id, approvalId, approved)
       mutationEpoch.current++
+      if (mounted.current && epoch === sessionEpoch.current) {
+        const latest = snapshotRef.current
+        if (latest && latest.conversation_id === id && latest.approvals) {
+          const nextApprovals = latest.approvals.map(item =>
+            item.approval_id === approvalId
+              ? { ...item, ...resolved, state: resolved?.state ?? (approved ? 'approved' : 'rejected') }
+              : item,
+          )
+          const nextSnapshot: ConversationSnapshot = { ...latest, approvals: nextApprovals }
+          snapshotRef.current = nextSnapshot
+          setSnapshot(nextSnapshot)
+        }
+      }
     } catch (failure) {
-      if (mounted.current) setError(failure instanceof Error ? failure.message : String(failure))
+      if (mounted.current && epoch === sessionEpoch.current) {
+        setError(failure instanceof Error ? failure.message : String(failure))
+      }
     } finally {
       if (refreshRef.current) await refreshRef.current
       await refresh()
@@ -901,7 +921,7 @@ export function useAgentConversation(
     const id = storedRef.current.conversation_id
     const current = snapshotRef.current
     const runningTurn = current?.turns.find(turn => turn.state === 'running')
-    if (!id || !runningTurn || cancellingRef.current) return
+    if (!id || !runningTurn || cancellingRef.current || approvalBusyRef.current) return
     const epoch = sessionEpoch.current
     cancellingRef.current = true
     setCancelling(true)
