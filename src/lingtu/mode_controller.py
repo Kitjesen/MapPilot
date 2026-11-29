@@ -247,6 +247,7 @@ class RuntimeModeController:
         profile: str = DEFAULT_PROFILE,
         session_id: str = "persistent",
         initial_mode: str = DEFAULT_MODE,
+        initial_map_name: str | None = None,
         nav_commands: Any | None = None,
         nav_commands_provider: Callable[[], Any | None] | None = None,
         map_activator: Callable[[str, str | None, float], Mapping[str, Any]] | None = None,
@@ -283,12 +284,14 @@ class RuntimeModeController:
         self._visual_servo_stop = visual_servo_stop
         self._on_mode_changed = on_mode_changed
         self._binary_cache: dict[tuple[str, str | None], Path | None] = {}
+        clean_map = (str(initial_map_name).strip() or None) if initial_map_name is not None else None
         self._state = ModeState(
             mode=clean_initial,
             profile=clean_profile,
             env=clean_env,
+            map_name=clean_map if clean_initial in {"nav", "explore", "map"} else None,
             teleop_avoid=(clean_initial != "teleop"),
-            explore_route=("live" if clean_initial == "explore" else None),
+            explore_route=(("map" if clean_map else "live") if clean_initial == "explore" else None),
             session_id=str(session_id or "persistent").strip() or "persistent",
             updated_at=self._wall_clock(),
         )
@@ -404,7 +407,7 @@ class RuntimeModeController:
                     assert target_map is not None
                     map_identity = self._stage_map(target_map)
                     pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
-                    self._slamctl("restore-mapping", pcd_path, initial_pose=parsed_pose, nav=nav)
+                    self._slamctl("restore-mapping", pcd_path, initial_pose=parsed_pose, timeout_s=30.0, nav=nav)
                 elif target_mode == "nav" and target_map is None:
                     self._mapctl("clear")
                     self._slamctl("start-odometry", nav=nav)
@@ -412,7 +415,7 @@ class RuntimeModeController:
                     assert target_map is not None
                     map_identity = self._stage_map(target_map)
                     pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
-                    self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, nav=nav)
+                    self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, timeout_s=30.0, nav=nav)
                 elif target_mode == "explore" and target_map is None:
                     self._mapctl("clear")
                     self._slamctl("start-mapping", nav=nav)
@@ -421,7 +424,7 @@ class RuntimeModeController:
                     map_identity = self._stage_map(target_map)
                     pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
                     occupancy_path = self._artifact_path(occupancy_artifact(map_identity), map_identity.map_id)
-                    self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, nav=nav)
+                    self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, timeout_s=30.0, nav=nav)
 
             # Step 4: Reconfigure navd (and explore endpoint when entering explore).
             use_nav_map = target_mode in {"nav", "explore"} and map_identity is not None and bool(pcd_path)
@@ -604,7 +607,7 @@ class RuntimeModeController:
                 if (
                     slam.get("mode") == "localization"
                     and slam.get("map_loaded") is True
-                    and reloc_state in {"completed", "failed", "idle"}
+                    and reloc_state in {"completed", "localized", "failed", "idle"}
                 ):
                     reloc_done = True
             except (OSError, ValueError, json.JSONDecodeError):

@@ -21,14 +21,15 @@ export function mapLocalizationState(
   const snapshot = state.stateSnapshot
   if (!snapshot?.localization) return 'waiting'
   const nowS = estimateSceneTime(localNowS, snapshot.ts, state.stateSnapshotReceivedAt)
-  if (!freshSource(snapshot.ts, nowS, 7) || snapshot.localization.pose_fresh === false) return 'stale'
+  if (!freshSource(snapshot.ts, nowS, 7)) return 'stale'
   const localization = snapshot.localization.state
+  if (localization === 'relocalizing') return 'relocalizing'
+  if (snapshot.localization.pose_fresh === false) return 'stale'
   if (localization === 'ready' || localization === 'tracking') {
     return snapshot.localization.pose_fresh === true ? 'tracking' : 'unknown'
   }
   switch (localization) {
     case 'initializing':
-    case 'relocalizing':
     case 'degraded':
     case 'lost':
     case 'no_odometry': return localization

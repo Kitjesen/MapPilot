@@ -35,6 +35,9 @@ test('localization problems are preserved instead of becoming a normal status', 
   for (const state of ['initializing', 'relocalizing', 'degraded', 'lost', 'no_odometry'] as const) {
     assert.equal(mapLocalizationState(stream({ state, pose_fresh: true }), 1003), state)
   }
+  // Awaiting initial relocalization has no map pose yet; keep relocalizing while snapshot is fresh.
+  assert.equal(mapLocalizationState(stream({ state: 'relocalizing', pose_fresh: false }), 1003), 'relocalizing')
+  assert.equal(mapLocalizationState(stream({ state: 'relocalizing', pose_fresh: false }), 1008), 'stale')
   assert.equal(mapLocalizationState(stream({ state: 'unexpected' }), 1003), 'unknown')
 })
 

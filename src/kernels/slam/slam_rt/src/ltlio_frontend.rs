@@ -779,7 +779,13 @@ impl LtlioFrontend {
         }
 
         let ext = self.extrinsic();
-        if self.cfg.use_deskew && prior.in_elevator == 0 {
+        let velocity_sane = self.cfg.max_update_velocity_mps <= 0.0
+            || norm3(prior.v) <= self.cfg.max_update_velocity_mps;
+        if self.cfg.use_deskew
+            && prior.in_elevator == 0
+            && self.consecutive_rejections == 0
+            && velocity_sane
+        {
             if let Some(imu_poses) = self.imu.get_imu_poses_for_scan(scan_start_s, scan_end_s) {
                 let end_state = LtSlamEndState {
                     q_wxyz: prior.q_wxyz,

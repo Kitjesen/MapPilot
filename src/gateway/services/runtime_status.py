@@ -229,13 +229,13 @@ def _localization_state(
     algorithm_healthy = localizer_algorithm_healthy(diagnostics, icp_quality)
     pose_fresh, _ = classify_pose_freshness(diagnostics)
 
+    if reported in {"LOCALIZING", "RELOCALIZING"} or "RELOCAL" in reported:
+        reasons.append("relocalization_pending")
+        return "relocalizing", reasons
+
     if odometry is None:
         reasons.append("odometry_missing")
         return "no_odometry", reasons
-
-    if "RELOCAL" in reported:
-        reasons.append("relocalization_pending")
-        return "relocalizing", reasons
 
     if reported in LOST_STATES:
         reasons.append(f"reported_state:{reported.lower()}")

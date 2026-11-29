@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
@@ -85,6 +88,34 @@ def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
         logger.debug("Failed to broadcast mode change event", exc_info=True)
 
 
+def _recover_live_mode(gw: Any, default_mode: str) -> tuple[str, str | None]:
+    """Recover live mode and map from resident slamd/mapd after a Gateway-only restart."""
+
+    slam_path = Path(str(os.environ.get("LINGTU_SLAM_STATUS_JSON") or "/tmp/lingtu_slam_status.json"))
+    try:
+        stat = slam_path.stat()
+        if time.time() - stat.st_mtime > 15.0:
+            return default_mode, None
+        slam = json.loads(slam_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return default_mode, None
+    if not isinstance(slam, Mapping) or slam.get("alive") is not True:
+        return default_mode, None
+    slam_mode = str(slam.get("mode") or "").strip().lower()
+    if slam_mode == "localization":
+        from gateway.maps.transport import active_map as read_active_map
+
+        active = read_active_map(gw)
+        if active:
+            return "nav", active
+    elif slam_mode == "mapping":
+        gm = slam.get("global_mapping")
+        gm_state = str(gm.get("state") or "").strip().lower() if isinstance(gm, Mapping) else ""
+        if gm_state != "odometry_only":
+            return "map", None
+    return default_mode, None
+
+
 def ensure_mode_controller(gw: Any) -> RuntimeModeController:
     """Return or lazily construct the Gateway-owned RuntimeModeController."""
 
@@ -108,6 +139,9 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
 
     compiled_product = str(getattr(gw, "_compiled_product", "") or "").strip().lower()
     initial_mode = compiled_product if compiled_product in MODES else DEFAULT_MODE
+    initial_map_name: str | None = None
+    if compiled_product in {"", DEFAULT_MODE} and navigation_commands(gw) is not None:
+        initial_mode, initial_map_name = _recover_live_mode(gw, initial_mode)
     session_id = str(getattr(gw, "_compiled_product_session_id", "") or "persistent").strip() or "persistent"
 
     controller = RuntimeModeController(
@@ -115,6 +149,7 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
         profile=profile,
         session_id=session_id,
         initial_mode=initial_mode,
+        initial_map_name=initial_map_name,
         nav_commands_provider=lambda: navigation_commands(gw),
         map_save_check=lambda: _assert_gateway_map_save_idle(gw),
         explore_stop=lambda reason: _stop_gateway_exploration(gw, reason),

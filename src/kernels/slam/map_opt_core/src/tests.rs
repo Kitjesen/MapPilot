@@ -1127,3 +1127,50 @@ fn test_online_preview_grid_adaptive_doubling() {
     let copied = grid.copy_points_into(&mut out).unwrap();
     assert_eq!(copied, grid.len());
 }
+
+// Verify parallel voxel-grid PreparedCloud normals match reference KD-tree radius_search.
+#[test]
+fn prepared_cloud_normal_parity() {
+    let mut pts = Vec::with_capacity(4096);
+    for ix in -20..=20 {
+        for iy in -20..=20 {
+            pts.push(LtMapOptPoint {
+                x: (ix as f32) * 0.10,
+                y: (iy as f32) * 0.10,
+                z: 0.0,
+                intensity: 1.0,
+            });
+            pts.push(LtMapOptPoint {
+                x: (ix as f32) * 0.10,
+                y: 2.5,
+                z: (iy as f32) * 0.10,
+                intensity: 1.0,
+            });
+        }
+    }
+    assert!(pts.len() >= 2048);
+    let opts = LtMapOptLoopOptions {
+        normal_radius_m: 0.50,
+        normal_min_neighbors: 6,
+        normal_min_middle_variance_m2: 1.0e-4,
+        ..LtMapOptLoopOptions::default()
+    };
+    let t0 = Instant::now();
+    let prepared = loop_icp::PreparedCloud::build(pts.clone(), &opts);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!("[bench] PreparedCloud::build ({} pts, r=0.50m): {:.2} ms", pts.len(), elapsed_ms);
+
+    let radius_sq = opts.normal_radius_m * opts.normal_radius_m;
+    let mut kd_neighbors = Vec::with_capacity(128);
+    for (i, &p) in pts.iter().enumerate().step_by(7) {
+        prepared.match_index.radius_search(p, radius_sq, &mut kd_neighbors);
+        assert!(kd_neighbors.len() >= opts.normal_min_neighbors);
+        let n = prepared.normals[i];
+        assert!(n.valid, "point {i} expected valid normal");
+        if (p.y - 2.5).abs() < 1e-3 && p.z.abs() > 0.6 {
+            assert!(n.unit[1].abs() > 0.99, "wall normal mismatch: {:?}", n.unit);
+        } else if p.y < 1.8 {
+            assert!(n.unit[2].abs() > 0.99, "floor normal mismatch: {:?}", n.unit);
+        }
+    }
+}

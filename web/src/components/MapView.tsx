@@ -178,15 +178,22 @@ export function MapView({
     setSaveStatus({
       name,
       state: 'saving',
+      phase: existing?.operation?.phase ?? undefined,
       detail: existing ? formatMapSaveProgress(existing) : '正在提交保存请求',
     })
     try {
       const admission = existing ?? await api.saveMap(name, autoProcess)
       const outcome = await api.waitForMapSaveOperation(admission, {
-        until: 'source',
+        until: !existing && !autoProcess ? 'source' : 'ready',
+        pollIntervalMs: 400,
         onProgress: progress => {
           updateProgress(progress)
-          setSaveStatus({ name, state: 'saving', detail: formatMapSaveProgress(progress) })
+          setSaveStatus({
+            name,
+            state: 'saving',
+            phase: progress.operation?.phase ?? undefined,
+            detail: formatMapSaveProgress(progress),
+          })
         },
       })
       if (outcome.state === 'pending') {
@@ -318,11 +325,11 @@ export function MapView({
             指定初始位姿
           </label>
           {useInitialPose ? <>
-            <p>填写机身在所选地图中的位置。Z 是地图坐标中的机身高度，航向单位为弧度。</p>
+            <p>填写机身在所选地图中的位置与航向。</p>
             <div className={styles.poseFields}>
               {(['x', 'y', 'z', 'yaw'] as const).map(key => <label key={key}>
-                {key === 'yaw' ? '航向（rad）' : `${key.toUpperCase()}（m）`}
-                <input type="number" step="0.1" value={initialPose[key]}
+                {key === 'yaw' ? '航向（°）' : `${key.toUpperCase()}（m）`}
+                <input type="number" step={key === 'yaw' ? '5' : '0.1'} value={initialPose[key]}
                   onChange={event => setInitialPose(value => ({ ...value, [key]: event.target.value }))} />
               </label>)}
             </div>
@@ -332,7 +339,11 @@ export function MapView({
         onCancel={() => setUseMapTarget(null)}
         onConfirm={() => {
           try {
-            const pose = useInitialPose ? parseInitialPose(initialPose) : undefined
+            const yawDeg = Number(initialPose.yaw)
+            const yawRad = initialPose.yaw.trim() && Number.isFinite(yawDeg)
+              ? String((yawDeg * Math.PI) / 180)
+              : initialPose.yaw
+            const pose = useInitialPose ? parseInitialPose({ ...initialPose, yaw: yawRad }) : undefined
             const target = useMapTarget
             if (target) {
               if (target.action === 'map') onResumeMap?.(target.name, pose)

@@ -267,6 +267,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const [savedRoutes, setSavedRoutes] = useState<InspectionRoute[]>([])
   const [quickRelocPick, setQuickRelocPick] = useState(false)
   const [quickRelocPending, setQuickRelocPending] = useState(false)
+  const [pickedRelocPoint, setPickedRelocPoint] = useState<{ x: number; y: number; nonce: number } | null>(null)
   const [isTopView, setIsTopView] = useState(false)
   const [contextMenu, setContextMenu] = useState<SceneContextMenuHit | null>(null)
   const [agentPreviewPath, setAgentPreviewPath] = useState<PathPoint[] | undefined>(undefined)
@@ -965,7 +966,14 @@ function SceneViewComponent(props: SceneViewProps) {
     const mapName = activeMapRelocalizationTarget(session)
     if (!mapName) { showToast('请先加载地图', 'error'); return }
     const seed = sceneRelocalizationSeed(x, y, mapOdom)
-    if (!seed) { showToast('无有效地图定位', 'error'); return }
+    if (!seed) {
+      setPickedRelocPoint({ x, y, nonce: Date.now() })
+      setWorkspaceTool('localization')
+      setDrawerOpen(true)
+      setQuickRelocPick(false)
+      showToast('请确认航向', 'info')
+      return
+    }
     showToast(`重定位中… (${x.toFixed(2)}, ${y.toFixed(2)})`, 'info')
     try {
       await api.relocalize(mapName, seed.x, seed.y, seed.yaw, seed.z)
@@ -1074,12 +1082,26 @@ function SceneViewComponent(props: SceneViewProps) {
       setSaveClock(now); setSaveProgress(mapSaveProgressValue(result))
     }
     updateProgress(existing)
-    setSaveStatus({ name, state: 'saving', detail: existing ? formatMapSaveProgress(existing) : '提交保存…' })
+    setSaveStatus({
+      name,
+      state: 'saving',
+      phase: existing?.operation?.phase ?? undefined,
+      detail: existing ? formatMapSaveProgress(existing) : '提交保存…',
+    })
     try {
       const admission = existing ?? await api.saveMap(name, autoProcess)
       const outcome = await api.waitForMapSaveOperation(admission, {
-        until: 'source',
-        onProgress: progress => { updateProgress(progress); setSaveStatus({ name, state: 'saving', detail: formatMapSaveProgress(progress) }) },
+        until: !existing && !autoProcess ? 'source' : 'ready',
+        pollIntervalMs: 400,
+        onProgress: progress => {
+          updateProgress(progress)
+          setSaveStatus({
+            name,
+            state: 'saving',
+            phase: progress.operation?.phase ?? undefined,
+            detail: formatMapSaveProgress(progress),
+          })
+        },
       })
       if (outcome.state === 'pending') { setSaveStatus(pendingMapSaveStatus(outcome.result, outcome.reason)); return }
       if (outcome.state === 'source_saved') {
@@ -1271,6 +1293,7 @@ function SceneViewComponent(props: SceneViewProps) {
               goalMaxSpeed={goal.goalMaxSpeed}
               savedMapRelocalizeSupported={savedMapRelocalizeSupported}
               relocalizeUnavailableMessage={relocalizeUnavailableMessage}
+              pickedRelocPoint={pickedRelocPoint}
               requiredSavedMapLod={requiredSavedMapLod}
               savedMapChunkFocus={savedMapChunkFocus}
               locale={locale}
@@ -1280,6 +1303,7 @@ function SceneViewComponent(props: SceneViewProps) {
               onSelectTool={tool => setWorkspaceTool(tool)}
               onLoadMaps={loadMaps}
               onContinueSave={(name, existing) => void confirmSaveMap(name, existing)}
+              onDismissSaveStatus={() => setSaveStatus(null)}
               onOpenSavedMap={onOpenSavedMap}
               onRenameMap={setRenameTarget}
               onDeleteMap={setDeleteTarget}

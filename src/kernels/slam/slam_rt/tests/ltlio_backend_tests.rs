@@ -1211,3 +1211,44 @@ fn chunked_map_global_relocalize() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// Verify background map loading completes without blocking and refreshes map outputs.
+#[test]
+fn load_map_async_completes() {
+    use lingtu_map_core_rs::common::LtMapPointXyz;
+    use lingtu_map_core_rs::pcd::encode_binary_xyz_pcd;
+
+    let dir = temp_dir("ltlio-async-load");
+    let map_pcd = dir.join("map.pcd");
+    let pts: Vec<LtMapPointXyz> = build_synthetic_room_world()
+        .into_iter()
+        .map(|p| LtMapPointXyz {
+            x: p[0] as f32,
+            y: p[1] as f32,
+            z: p[2] as f32,
+        })
+        .collect();
+    fs::write(&map_pcd, encode_binary_xyz_pcd(&pts)).unwrap();
+
+    let mut backend = LtlioBackend::new();
+    let st = backend.start_load_map_async(map_pcd.to_str().unwrap());
+    assert!(st.ok, "start_load_map_async failed: {}", st.message);
+    assert!(backend.load_map_async_in_flight());
+
+    let mut result = None;
+    for _ in 0..400 {
+        if let Some(done) = backend.poll_load_map_async() {
+            result = Some(done);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let done = result.expect("async map load timed out");
+    assert!(done.ok, "poll_load_map_async failed: {}", done.message);
+    assert!(!backend.load_map_async_in_flight());
+    let out = backend.outputs();
+    assert!(out.map_loaded);
+    assert_eq!(out.saved_map_points as usize, pts.len());
+
+    let _ = fs::remove_dir_all(&dir);
+}

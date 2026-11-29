@@ -17,7 +17,6 @@ use lingtu_map_opt_core::loop_icp::{
     PreparedCloud,
 };
 use lingtu_map_opt_core::se3::{LtMapOptPoint, LtMapOptPose};
-use lingtu_slam_core::chunk_store::{compute_cloud_bounds, LtSlamChunkPoint};
 use lingtu_slam_core::icp_core::{
     align_planar, evaluate_fixed_transform, verify_seed_planar, FlatKdTree, LtSlamIcpPlanarConfig,
     LtSlamIcpSeedConfig, LT_SLAM_SEED_CANCELLED, LT_SLAM_SEED_OK, LT_SLAM_SEED_OUTSIDE_SEARCH,
@@ -282,45 +281,59 @@ impl MapIcp {
         }
         let cfg = self.config();
 
-        let lt_pts: Vec<LtSlamChunkPoint> = points
-            .iter()
-            .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-            .map(|&p| LtSlamChunkPoint::from(p))
-            .collect();
-        let meta_lt = compute_cloud_bounds(&lt_pts);
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut min_z = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        for p in &opt_all {
+            let (x, y, z) = (p.x as f64, p.y as f64, p.z as f64);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            min_z = min_z.min(z);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            max_z = max_z.max(z);
+        }
         let metadata = LoadedMapMetadata {
-            bounds_valid: meta_lt.bounds_valid != 0,
-            min_x: meta_lt.min_x,
-            min_y: meta_lt.min_y,
-            min_z: meta_lt.min_z,
-            max_x: meta_lt.max_x,
-            max_y: meta_lt.max_y,
-            max_z: meta_lt.max_z,
-            point_count: meta_lt.point_count as usize,
+            bounds_valid: true,
+            min_x,
+            min_y,
+            min_z,
+            max_x,
+            max_y,
+            max_z,
+            point_count: opt_all.len(),
         };
 
-        let rough_pts = if cfg.rough_map_resolution > 0.0 {
-            voxel_downsample(&opt_all, cfg.rough_map_resolution, cfg.max_map_points)
-        } else {
-            opt_all.clone()
-        };
-        let refine_pts = if cfg.refine_map_resolution > 0.0 {
-            voxel_downsample(&opt_all, cfg.refine_map_resolution, cfg.max_map_points)
-        } else {
-            opt_all
-        };
+        let (rough_pts, refine_pts) = std::thread::scope(|s| {
+            let rough_h = s.spawn(|| {
+                if cfg.rough_map_resolution > 0.0 {
+                    voxel_downsample(&opt_all, cfg.rough_map_resolution, cfg.max_map_points)
+                } else {
+                    opt_all.clone()
+                }
+            });
+            let refine = if cfg.refine_map_resolution > 0.0 {
+                voxel_downsample(&opt_all, cfg.refine_map_resolution, cfg.max_map_points)
+            } else {
+                opt_all.clone()
+            };
+            (rough_h.join().expect("rough downsample panicked"), refine)
+        });
+        drop(opt_all);
 
         let refine_xyz = opt_to_flat_xyz(&refine_pts);
         let refine_count = refine_pts.len();
-        let refine_kd = FlatKdTree::build(&refine_xyz, refine_count);
-        let rough_prepared = PreparedCloud::build(
-            rough_pts,
-            &loop_options_for_normals(cfg.rough_map_resolution * 3.5),
-        );
-        let refine_prepared = PreparedCloud::build(
-            refine_pts,
-            &loop_options_for_normals(cfg.refine_map_resolution * 5.0),
-        );
+        let rough_opts = loop_options_for_normals(cfg.rough_map_resolution * 3.5);
+        let refine_opts = loop_options_for_normals(cfg.refine_map_resolution * 5.0);
+        let (refine_kd, rough_prepared) = std::thread::scope(|s| {
+            let kd_h = s.spawn(|| FlatKdTree::build(&refine_xyz, refine_count));
+            let rough = PreparedCloud::build(rough_pts, &rough_opts);
+            (kd_h.join().expect("refine kd build panicked"), rough)
+        });
+        let refine_prepared = PreparedCloud::build(refine_pts, &refine_opts);
 
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let target = Arc::new(TargetIndex {

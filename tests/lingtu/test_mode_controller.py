@@ -192,7 +192,7 @@ def test_full_five_mode_cycle_and_map_avoid_toggle_preserves_slam():
         "action": "restore-mapping",
         "map_path": "/var/lib/lingtu/maps/office/map.pcd",
         "initial_pose": (1.0, 2.0, 0.5),
-        "timeout_ms": 20000,
+        "timeout_ms": 30000,
     }
 
     # 4. Switch to nav on saved map

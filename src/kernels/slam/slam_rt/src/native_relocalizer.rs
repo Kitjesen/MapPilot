@@ -362,6 +362,10 @@ impl NativeRelocalizer {
         self.map_icp.set_config(cfg.map_icp);
     }
 
+    pub fn config(&self) -> NativeRelocalizerConfig {
+        self.cfg
+    }
+
     pub fn map_icp(&self) -> &Arc<MapIcp> {
         &self.map_icp
     }
@@ -473,10 +477,24 @@ impl NativeRelocalizer {
         self.map_path = Some(pcd_path.clone());
 
         if !opened.chunked {
-            self.map_icp.set_map_points(&opened.direct_cloud)?;
-            if self.global_localizer.available() {
-                let _ = self.global_localizer.set_map(&opened.direct_cloud);
-            }
+            let map_icp = &self.map_icp;
+            let global_localizer = &mut self.global_localizer;
+            let direct_cloud = &opened.direct_cloud;
+            let icp_res = std::thread::scope(|s| {
+                let bbs_handle = if global_localizer.available() {
+                    Some(s.spawn(|| {
+                        let _ = global_localizer.set_map(direct_cloud);
+                    }))
+                } else {
+                    None
+                };
+                let res = map_icp.set_map_points(direct_cloud);
+                if let Some(h) = bbs_handle {
+                    let _ = h.join();
+                }
+                res
+            });
+            icp_res?;
             self.direct_cloud = opened.direct_cloud;
         } else {
             let seed_xy = self
@@ -491,17 +509,32 @@ impl NativeRelocalizer {
             if local_pts.is_empty() {
                 return Err("chunked_map_empty_window".to_owned());
             }
-            self.map_icp.set_map_points(&local_pts)?;
-            if self.global_localizer.available() {
-                // Feed the full map to the global localizer so 3D-BBS covers the
-                // whole building instead of only the initial chunk window.
-                // Bbs3dLocalizer builds its own 0.10 m / 0.20 m pyramid and drops the input.
-                if let Some(full_pts) = load_finite_chunk_points(&pcd_path) {
-                    let _ = self.global_localizer.set_map(&full_pts);
+            let covers_full_map = self.metadata.point_count > 0
+                && local_pts.len() >= self.metadata.point_count;
+            let map_icp = &self.map_icp;
+            let global_localizer = &mut self.global_localizer;
+            let icp_res = std::thread::scope(|s| {
+                let bbs_handle = if global_localizer.available() {
+                    Some(s.spawn(|| {
+                        // Skip re-reading map.pcd when the initial chunk window already holds the entire map.
+                        if covers_full_map {
+                            let _ = global_localizer.set_map(&local_pts);
+                        } else if let Some(full_pts) = load_finite_chunk_points(&pcd_path) {
+                            let _ = global_localizer.set_map(&full_pts);
+                        } else {
+                            let _ = global_localizer.set_map(&local_pts);
+                        }
+                    }))
                 } else {
-                    let _ = self.global_localizer.set_map(&local_pts);
+                    None
+                };
+                let res = map_icp.set_map_points(&local_pts);
+                if let Some(h) = bbs_handle {
+                    let _ = h.join();
                 }
-            }
+                res
+            });
+            icp_res?;
             self.active_center = Some(seed_xy);
             self.direct_cloud = local_pts;
         }

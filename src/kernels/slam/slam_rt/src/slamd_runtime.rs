@@ -1561,6 +1561,56 @@ struct PendingMapSnapshot {
     reason: String,
 }
 
+struct PendingMapLoad {
+    request: msg::RelocalizationRequest,
+    action: String,
+}
+
+impl PendingMapLoad {
+    fn owns(&self, request_id: &str) -> bool {
+        !request_id.is_empty() && self.request.request_id == request_id
+    }
+}
+
+/// Bounded reply cache so 200 ms client retries on Zenoh never re-execute a completed command.
+#[derive(Default)]
+struct RecentRelocResponses {
+    entries: std::collections::VecDeque<(String, msg::RelocalizationResponse)>,
+}
+
+impl RecentRelocResponses {
+    const CAPACITY: usize = 32;
+
+    fn get(&self, request_id: &str) -> Option<&msg::RelocalizationResponse> {
+        if request_id.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find(|(id, _)| id == request_id)
+            .map(|(_, resp)| resp)
+    }
+
+    fn record(&mut self, resp: &msg::RelocalizationResponse) {
+        if resp.request_id.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = self
+            .entries
+            .iter_mut()
+            .find(|(id, _)| id == &resp.request_id)
+        {
+            *existing = resp.clone();
+            return;
+        }
+        if self.entries.len() >= Self::CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((resp.request_id.clone(), resp.clone()));
+    }
+}
+
 fn finish_pending_snapshot(
     pending: PendingMapSnapshot,
     ok: bool,
@@ -2100,6 +2150,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let mut observation_reference_id = String::new();
     let mut observation_reference_epoch = 0_i64;
     let mut pending_map_snapshot: Option<PendingMapSnapshot> = None;
+    let mut pending_map_load: Option<PendingMapLoad> = None;
+    let mut recent_reloc_responses = RecentRelocResponses::default();
     let mut last_lidar_scan_snapshot_stamp_s = -1.0_f64;
 
     let status_json_period_s = if cli.status_json_hz > 0.0 {
@@ -2147,6 +2199,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let stop_file_path = (!cli.stop_file.is_empty()).then(|| PathBuf::from(&cli.stop_file));
 
     let write_manual_reply = |bus: &ZenohSlamBus,
+                              cache: &mut RecentRelocResponses,
                               completion: &ManualRelocalizationCompletion,
                               outputs: &SlamOutputs,
                               mode: SlamMode,
@@ -2167,6 +2220,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             track_enabled,
             track_failures,
         );
+        cache.record(&resp);
         bus.write_relocalization_response(&resp);
     };
 
@@ -2317,7 +2371,136 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 bus.write_relocalization_response(&resp);
                 return;
             }
+            if pending_map_load
+                .as_ref()
+                .is_some_and(|pending| pending.owns(&request.request_id))
+                || manual_relocalization.owns(&request.request_id)
+            {
+                return;
+            }
+            if let Some(cached) = recent_reloc_responses.get(&request.request_id) {
+                bus.write_relocalization_response(cached);
+                return;
+            }
+            if pending_map_load.is_some() || backend.load_map_async_in_flight() {
+                let out = backend.outputs();
+                let resp = relocalization_response(
+                    &request,
+                    false,
+                    "map_load_in_progress",
+                    &out,
+                    runtime_mode == SlamMode::Localization,
+                    track_against_map_enabled,
+                    track_against_map_failures,
+                );
+                recent_reloc_responses.record(&resp);
+                bus.write_relocalization_response(&resp);
+                return;
+            }
             if is_slam_mode_command(&action) {
+                if action == "start_localization" || action == "restore_mapping" {
+                    if pending_map_snapshot.is_some() || backend.save_map_async_in_flight() {
+                        let out = backend.outputs();
+                        let resp = relocalization_response(
+                            &request,
+                            false,
+                            "map_snapshot_in_progress",
+                            &out,
+                            runtime_mode == SlamMode::Localization,
+                            track_against_map_enabled,
+                            track_against_map_failures,
+                        );
+                        recent_reloc_responses.record(&resp);
+                        bus.write_relocalization_response(&resp);
+                        return;
+                    }
+                    if request.map_path.is_empty() {
+                        let out = backend.outputs();
+                        let resp = relocalization_response(
+                            &request,
+                            false,
+                            "missing_map_path",
+                            &out,
+                            runtime_mode == SlamMode::Localization,
+                            track_against_map_enabled,
+                            track_against_map_failures,
+                        );
+                        recent_reloc_responses.record(&resp);
+                        bus.write_relocalization_response(&resp);
+                        return;
+                    }
+                    if manual_relocalization.pending() || backend.relocalize_async_in_flight() {
+                        let cancelled = manual_relocalization.cancel(backend.as_mut());
+                        let out = backend.outputs();
+                        if let Some(c) = cancelled.as_ref() {
+                            write_manual_reply(
+                                &bus,
+                                &mut recent_reloc_responses,
+                                c,
+                                &out,
+                                runtime_mode,
+                                track_against_map_enabled,
+                                track_against_map_failures,
+                            );
+                        }
+                    }
+                    let load_st = backend.start_load_map_async(&request.map_path);
+                    if !load_st.ok {
+                        let out = backend.outputs();
+                        let resp = relocalization_response(
+                            &request,
+                            false,
+                            &load_st.message,
+                            &out,
+                            runtime_mode == SlamMode::Localization,
+                            track_against_map_enabled,
+                            track_against_map_failures,
+                        );
+                        recent_reloc_responses.record(&resp);
+                        bus.write_relocalization_response(&resp);
+                        return;
+                    }
+                    if backend.load_map_async_in_flight() {
+                        pending_map_load = Some(PendingMapLoad { request, action });
+                        return;
+                    }
+                    let mode_st = if action == "restore_mapping" {
+                        backend.restore_mapping_loaded(&request.map_path)
+                    } else {
+                        backend.set_mode(SlamMode::Localization, "")
+                    };
+                    if mode_st.ok {
+                        runtime_mode = SlamMode::Localization;
+                        resume_after_alignment = action == "restore_mapping";
+                        odometry_only = false;
+                        track_against_map_path = request.map_path.clone();
+                        track_against_map_seed = if request.has_initial_pose {
+                            Some(pose_from_dds(&request.initial_pose))
+                        } else {
+                            load_track_seed(
+                                &cli.track_against_map_seed_file,
+                                &track_against_map_path,
+                            )
+                        };
+                        track_against_map_enabled = true;
+                        last_track_against_map_s = 0.0;
+                        last_track_against_map_scan_s = -1.0;
+                        track_against_map_failures = 0;
+                    }
+                    let out = backend.outputs();
+                    let resp = relocalization_response(
+                        &request,
+                        mode_st.ok,
+                        &mode_st.message,
+                        &out,
+                        runtime_mode == SlamMode::Localization,
+                        track_against_map_enabled,
+                        track_against_map_failures,
+                    );
+                    recent_reloc_responses.record(&resp);
+                    bus.write_relocalization_response(&resp);
+                    return;
+                }
                 let mut mode_state = SlamModeRuntimeState {
                     runtime_mode,
                     resume_after_alignment,
@@ -2358,6 +2541,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 if let Some(cancelled) = mode_result.cancelled_relocalization.as_ref() {
                     write_manual_reply(
                         &bus,
+                        &mut recent_reloc_responses,
                         cancelled,
                         &out,
                         runtime_mode,
@@ -2374,10 +2558,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     track_against_map_enabled,
                     track_against_map_failures,
                 );
+                recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
-                return;
-            }
-            if manual_relocalization.owns(&request.request_id) {
                 return;
             }
             if manual_relocalization.pending() || backend.relocalize_async_in_flight() {
@@ -2391,6 +2573,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     track_against_map_enabled,
                     track_against_map_failures,
                 );
+                recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
                 return;
             }
@@ -2406,11 +2589,12 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         false,
                         0,
                     );
+                    recent_reloc_responses.record(&resp);
                     bus.write_relocalization_response(&resp);
                     return;
                 }
                 if !request.map_path.is_empty() {
-                    let load_st = backend.load_map(&request.map_path);
+                    let load_st = backend.start_load_map_async(&request.map_path);
                     if !load_st.ok {
                         let out = backend.outputs();
                         let resp = relocalization_response(
@@ -2422,7 +2606,12 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             false,
                             0,
                         );
+                        recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
+                        return;
+                    }
+                    if backend.load_map_async_in_flight() {
+                        pending_map_load = Some(PendingMapLoad { request, action });
                         return;
                     }
                 }
@@ -2454,6 +2643,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     true,
                     track_against_map_failures,
                 );
+                recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
                 return;
             }
@@ -2471,6 +2661,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     false,
                     0,
                 );
+                recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
                 return;
             }
@@ -2485,6 +2676,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     false,
                     0,
                 );
+                recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
                 return;
             }
@@ -2501,6 +2693,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     false,
                     0,
                 );
+                recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
                 return;
             }
@@ -2515,12 +2708,17 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     false,
                     0,
                 );
+                recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
                 return;
             }
 
             let command_status: Status = if action == "load_map" {
-                let st = backend.load_map(&request.map_path);
+                let st = backend.start_load_map_async(&request.map_path);
+                if st.ok && backend.load_map_async_in_flight() {
+                    pending_map_load = Some(PendingMapLoad { request, action });
+                    return;
+                }
                 if st.ok {
                     track_against_map_path = request.map_path.clone();
                     track_against_map_seed =
@@ -2529,7 +2727,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 st
             } else {
                 if !request.map_path.is_empty() {
-                    let load_st = backend.load_map(&request.map_path);
+                    let load_st = backend.start_load_map_async(&request.map_path);
                     if !load_st.ok {
                         let out = backend.outputs();
                         let resp = relocalization_response(
@@ -2541,7 +2739,12 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             false,
                             0,
                         );
+                        recent_reloc_responses.record(&resp);
                         bus.write_relocalization_response(&resp);
+                        return;
+                    }
+                    if backend.load_map_async_in_flight() {
+                        pending_map_load = Some(PendingMapLoad { request, action });
                         return;
                     }
                     track_against_map_path = request.map_path.clone();
@@ -2584,6 +2787,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 track_against_map_enabled,
                 track_against_map_failures,
             );
+            recent_reloc_responses.record(&resp);
             bus.write_relocalization_response(&resp);
         });
 
@@ -2591,6 +2795,149 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         let tick_st = backend.tick();
         if !tick_st.ok {
             eprintln!("tick: {}", tick_st.message);
+        }
+
+        if pending_map_load.is_some() {
+            if let Some(load_st) = backend.poll_load_map_async() {
+                if let Some(pending) = pending_map_load.take() {
+                    let req = pending.request;
+                    let action = pending.action;
+                    if !load_st.ok {
+                        let out = backend.outputs();
+                        let resp = relocalization_response(
+                            &req,
+                            false,
+                            &load_st.message,
+                            &out,
+                            runtime_mode == SlamMode::Localization,
+                            track_against_map_enabled,
+                            track_against_map_failures,
+                        );
+                        recent_reloc_responses.record(&resp);
+                        bus.write_relocalization_response(&resp);
+                    } else if action == "start_localization" || action == "restore_mapping" {
+                        let mode_st = if action == "restore_mapping" {
+                            backend.restore_mapping_loaded(&req.map_path)
+                        } else {
+                            backend.set_mode(SlamMode::Localization, "")
+                        };
+                        if mode_st.ok {
+                            runtime_mode = SlamMode::Localization;
+                            resume_after_alignment = action == "restore_mapping";
+                            odometry_only = false;
+                            track_against_map_path = req.map_path.clone();
+                            track_against_map_seed = if req.has_initial_pose {
+                                Some(pose_from_dds(&req.initial_pose))
+                            } else {
+                                load_track_seed(
+                                    &cli.track_against_map_seed_file,
+                                    &track_against_map_path,
+                                )
+                            };
+                            track_against_map_enabled = true;
+                            last_track_against_map_s = 0.0;
+                            last_track_against_map_scan_s = -1.0;
+                            track_against_map_failures = 0;
+                        }
+                        let out = backend.outputs();
+                        let resp = relocalization_response(
+                            &req,
+                            mode_st.ok,
+                            &mode_st.message,
+                            &out,
+                            runtime_mode == SlamMode::Localization,
+                            track_against_map_enabled,
+                            track_against_map_failures,
+                        );
+                        recent_reloc_responses.record(&resp);
+                        bus.write_relocalization_response(&resp);
+                    } else if action == "load_map" {
+                        track_against_map_path = req.map_path.clone();
+                        track_against_map_seed =
+                            load_track_seed(&cli.track_against_map_seed_file, &req.map_path);
+                        let out = backend.outputs();
+                        let resp = relocalization_response(
+                            &req,
+                            true,
+                            &load_st.message,
+                            &out,
+                            runtime_mode == SlamMode::Localization,
+                            track_against_map_enabled,
+                            track_against_map_failures,
+                        );
+                        recent_reloc_responses.record(&resp);
+                        bus.write_relocalization_response(&resp);
+                    } else if action == "track_against_map" {
+                        track_against_map_enabled = true;
+                        track_against_map_failures = 0;
+                        track_against_map_successes = 0;
+                        last_track_against_map_success_s = -1.0;
+                        last_track_against_map_s = 0.0;
+                        last_track_against_map_scan_s = -1.0;
+                        track_against_map_seed = track_seed_for_request(
+                            req.has_initial_pose
+                                .then(|| pose_from_dds(&req.initial_pose)),
+                            track_against_map_seed,
+                            &track_against_map_path,
+                            &req.map_path,
+                            &cli.track_against_map_seed_file,
+                        );
+                        if !req.map_path.is_empty() {
+                            track_against_map_path = req.map_path.clone();
+                        }
+                        let out = backend.outputs();
+                        let resp = relocalization_response(
+                            &req,
+                            true,
+                            "track_against_map_started",
+                            &out,
+                            true,
+                            true,
+                            track_against_map_failures,
+                        );
+                        recent_reloc_responses.record(&resp);
+                        bus.write_relocalization_response(&resp);
+                    } else {
+                        track_against_map_path = req.map_path.clone();
+                        track_against_map_seed =
+                            load_track_seed(&cli.track_against_map_seed_file, &req.map_path);
+                        let guess = if action == "global_relocalize" {
+                            None
+                        } else {
+                            Some(pose_from_dds(&req.initial_pose))
+                        };
+                        let search = if action == "global_relocalize" {
+                            RelocalizationSearch::Global
+                        } else {
+                            RelocalizationSearch::Automatic
+                        };
+                        let st = manual_relocalization.start(
+                            backend.as_mut(),
+                            RelocalizationRequestIdentity {
+                                request_id: req.request_id.clone(),
+                                action: action.clone(),
+                                engine: req.engine.clone(),
+                            },
+                            guess.as_ref(),
+                            search,
+                        );
+                        if !st.ok {
+                            let out = backend.outputs();
+                            let resp = relocalization_response(
+                                &req,
+                                false,
+                                &st.message,
+                                &out,
+                                runtime_mode == SlamMode::Localization,
+                                track_against_map_enabled,
+                                track_against_map_failures,
+                            );
+                            recent_reloc_responses.record(&resp);
+                            bus.write_relocalization_response(&resp);
+                        }
+                    }
+                }
+            }
         }
 
         if pending_map_snapshot.is_some() {
@@ -2622,16 +2969,17 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 last_track_against_map_s = last_track_against_map_success_s;
                 last_track_against_map_scan_s = -1.0;
                 track_against_map_seed = None;
-                if track_against_map_path == cli.map_path {
+                if !track_against_map_path.is_empty() {
                     save_track_seed(
                         &cli.track_against_map_seed_file,
-                        &cli.map_path,
+                        &track_against_map_path,
                         out.relocalization_map_body,
                     );
                 }
             }
             write_manual_reply(
                 &bus,
+                &mut recent_reloc_responses,
                 &completed,
                 &out,
                 runtime_mode,
@@ -2641,7 +2989,10 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         }
 
         // 7. Periodic / startup track-against-map scheduler.
-        if track_against_map_enabled && !manual_relocalization.pending() {
+        if track_against_map_enabled
+            && !manual_relocalization.pending()
+            && pending_map_load.is_none()
+        {
             let t = now_seconds();
             if let Some(completed) = backend.poll_relocalize_async() {
                 if completed.ok {
@@ -2673,10 +3024,10 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     }
                 }
                 out = backend.outputs();
-                if completed.ok && track_against_map_path == cli.map_path {
+                if completed.ok && !track_against_map_path.is_empty() {
                     save_track_seed(
                         &cli.track_against_map_seed_file,
-                        &cli.map_path,
+                        &track_against_map_path,
                         out.relocalization_map_body,
                     );
                 }
@@ -3204,5 +3555,43 @@ mod tests {
         assert_eq!(ack.product_session_id, "persistent");
         assert_eq!(ack.map_id, "plant");
         assert_eq!(ack.observation_sequence, 34);
+    }
+
+    // Client retries every 200 ms with the same request_id must match in-flight ownership and cached replies.
+    #[test]
+    fn reloc_request_dedup_cache() {
+        let pending = PendingMapLoad {
+            request: msg::RelocalizationRequest {
+                request_id: "slam-42".into(),
+                action: "start_localization".into(),
+                ..msg::RelocalizationRequest::default()
+            },
+            action: "start_localization".into(),
+        };
+        assert!(pending.owns("slam-42"));
+        assert!(!pending.owns("slam-43"));
+        assert!(!pending.owns(""));
+
+        let mut cache = RecentRelocResponses::default();
+        let resp = msg::RelocalizationResponse {
+            request_id: "slam-42".into(),
+            action: "start_localization".into(),
+            success: true,
+            message: "mode_localization".into(),
+            ..msg::RelocalizationResponse::default()
+        };
+        cache.record(&resp);
+        assert_eq!(cache.get("slam-42").map(|r| r.message.as_str()), Some("mode_localization"));
+        assert!(cache.get("").is_none());
+
+        for i in 0..40 {
+            cache.record(&msg::RelocalizationResponse {
+                request_id: format!("req-{i}"),
+                success: true,
+                ..msg::RelocalizationResponse::default()
+            });
+        }
+        assert!(cache.get("slam-42").is_none());
+        assert!(cache.get("req-39").is_some());
     }
 }
