@@ -301,6 +301,7 @@ impl ScanLocalPlanner {
         self.last_yaw_error_rad = 0.0;
         self.execution_frozen = false;
         self.last_finished = false;
+        self.replan_failures = 0;
     }
 
     #[inline]
@@ -408,6 +409,7 @@ impl ScanLocalPlanner {
         self.height_tolerance_m = planned.height_tolerance_m;
         self.total_length_m = planned.total_length_m;
         self.last_finished = false;
+        self.replan_failures = 0;
         self.splines_planned += 1;
         Ok(planned.local_path)
     }
@@ -2120,6 +2122,17 @@ mod tests {
             });
         assert!(pose_ok, "robot pose should remain clear of under-chassis self-hit");
         assert!(!ext_ok, "external obstacle near robot must still block");
+    }
+
+    // Replan failure counter must clear on reset so prior blocked cycles do not trigger immediate resets later.
+    #[test]
+    fn reset_clears_replan_failures() {
+        let mut planner = ScanLocalPlanner::new();
+        planner.record_replan_failure();
+        planner.record_replan_failure();
+        assert_eq!(planner.replan_failures(), 2);
+        planner.reset();
+        assert_eq!(planner.replan_failures(), 0);
     }
 }
 

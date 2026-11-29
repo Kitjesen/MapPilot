@@ -72,7 +72,7 @@ impl Default for MapIcpConfig {
             seed_max_xy_m: 0.75,
             seed_max_z_m: 0.15,
             seed_max_yaw_rad: 15.0_f64.to_radians(),
-            seed_min_overlap_ratio: 0.80,
+            seed_min_overlap_ratio: 0.45,
             max_map_points: 200_000,
             max_scan_points: 20_000,
             num_threads: 4,

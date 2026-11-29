@@ -932,6 +932,48 @@ fn map_icp_cancel_and_gate_reject() {
     assert!(stale.generation_mismatch && !stale.ok);
 }
 
+// Default bounded seed verification accepts ~50% close-range unmapped occlusion around the true pose.
+#[test]
+fn occluded_seed_passes_verification() {
+    let world_pts = build_synthetic_room_world();
+    let map_chunks: Vec<ChunkPoint> = world_pts
+        .iter()
+        .map(|p| ChunkPoint {
+            x: p[0] as f32,
+            y: p[1] as f32,
+            z: p[2] as f32,
+            intensity: 1.0,
+        })
+        .collect();
+    let icp = MapIcp::new(MapIcpConfig::default());
+    let gen = icp.set_map_points(&map_chunks).expect("set map points");
+
+    let mut occluded_scan = map_chunks.clone();
+    // Inject an unmapped close pocket baffle (~45% extra unmatched obstacle points at x = 0.65).
+    for iy in -25..=25 {
+        for iz in 0..16 {
+            occluded_scan.push(ChunkPoint {
+                x: 0.65,
+                y: (iy as f32) * 0.05,
+                z: (iz as f32) * 0.05,
+                intensity: 1.0,
+            });
+        }
+    }
+    let identity = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let res = icp.verify_seed(&occluded_scan, &identity, Some(gen));
+    assert!(
+        res.ok,
+        "explicit/bounded seed should verify despite close unmapped pocket occlusion: msg={} overlap={}",
+        res.message, res.overlap_inlier_ratio
+    );
+}
+
 #[test]
 fn semantic_map_icp_and_profiles() {
     // 1) SemanticMapClient -> MapIcp loading & generation tracking.

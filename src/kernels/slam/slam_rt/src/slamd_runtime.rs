@@ -751,17 +751,26 @@ impl RateCounter {
 fn map_tracking_search(
     out: &SlamOutputs,
     has_seed: bool,
+    explicit_seed: bool,
     consecutive_failures: i32,
 ) -> Option<RelocalizationSearch> {
-    if consecutive_failures < TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
-        && (has_seed || out.map_odom_tf.is_some())
-    {
+    let seed_limit = if explicit_seed && has_seed {
+        TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT * 3
+    } else {
+        TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
+    };
+    if consecutive_failures < seed_limit && (has_seed || out.map_odom_tf.is_some()) {
         return Some(RelocalizationSearch::Automatic);
     }
     if out.global_relocalization_supported {
         return Some(RelocalizationSearch::Global);
     }
     None
+}
+
+fn should_discard_track_seed(explicit_seed: bool, successes: u64, consecutive_failures: i32) -> bool {
+    consecutive_failures == TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
+        && !(explicit_seed && successes == 0)
 }
 
 fn projected_health(
@@ -2184,6 +2193,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let repeat_track_against_map = cli.track_against_map_period_s > 0.0;
     let mut track_against_map_path = cli.map_path.clone();
     let mut track_against_map_seed = startup_track_seed;
+    let mut track_against_map_seed_explicit = cli.track_against_map_initial_pose.is_some();
     let mut track_against_map_failures = 0_i32;
     let mut track_against_map_attempts = 0_u64;
     let mut track_against_map_successes = 0_u64;
@@ -2482,6 +2492,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                                 &track_against_map_path,
                             )
                         };
+                        track_against_map_seed_explicit = request.has_initial_pose;
                         track_against_map_enabled = true;
                         last_track_against_map_s = 0.0;
                         last_track_against_map_scan_s = -1.0;
@@ -2532,6 +2543,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     } else {
                         None
                     };
+                    track_against_map_seed_explicit = request.has_initial_pose;
                     track_against_map_enabled = runtime_mode == SlamMode::Localization;
                     last_track_against_map_s = 0.0;
                     last_track_against_map_scan_s = -1.0;
@@ -2969,6 +2981,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 last_track_against_map_s = last_track_against_map_success_s;
                 last_track_against_map_scan_s = -1.0;
                 track_against_map_seed = None;
+                track_against_map_seed_explicit = false;
                 if !track_against_map_path.is_empty() {
                     save_track_seed(
                         &cli.track_against_map_seed_file,
@@ -2997,6 +3010,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             if let Some(completed) = backend.poll_relocalize_async() {
                 if completed.ok {
                     track_against_map_seed = None;
+                    track_against_map_seed_explicit = false;
                     track_against_map_failures = 0;
                     track_against_map_successes += 1;
                     last_track_against_map_success_s = t;
@@ -3010,7 +3024,11 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     track_against_map_failures += 1;
                     track_against_map_rejections += 1;
                     eprintln!("track_against_map: {}", completed.message);
-                    if track_against_map_failures == TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT {
+                    if should_discard_track_seed(
+                        track_against_map_seed_explicit,
+                        track_against_map_successes,
+                        track_against_map_failures,
+                    ) {
                         track_against_map_seed = None;
                         eprintln!(
                             "track_against_map degraded after repeated localization failures; discarded saved seed"
@@ -3048,6 +3066,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 } else if let Some(search) = map_tracking_search(
                     &out,
                     track_against_map_seed.is_some(),
+                    track_against_map_seed_explicit,
                     track_against_map_failures,
                 ) {
                     last_track_against_map_scan_s = out.stamp_s;
@@ -3061,7 +3080,11 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         track_against_map_failures += 1;
                         track_against_map_rejections += 1;
                         eprintln!("track_against_map: {}", start_st.message);
-                        if track_against_map_failures == TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT {
+                        if should_discard_track_seed(
+                            track_against_map_seed_explicit,
+                            track_against_map_successes,
+                            track_against_map_failures,
+                        ) {
                             track_against_map_seed = None;
                         }
                     } else {
@@ -3593,5 +3616,26 @@ mod tests {
         }
         assert!(cache.get("slam-42").is_none());
         assert!(cache.get("req-39").is_some());
+    }
+
+    // Explicit startup initial pose must survive initial close-occlusion seed rejections.
+    #[test]
+    fn explicit_seed_survives_occlusion() {
+        assert!(!should_discard_track_seed(true, 0, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT));
+        assert!(should_discard_track_seed(false, 0, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT));
+        assert!(should_discard_track_seed(true, 1, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT));
+
+        let out = SlamOutputs {
+            global_relocalization_supported: true,
+            ..SlamOutputs::default()
+        };
+        assert_eq!(
+            map_tracking_search(&out, true, true, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT),
+            Some(RelocalizationSearch::Automatic)
+        );
+        assert_eq!(
+            map_tracking_search(&out, true, false, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT),
+            Some(RelocalizationSearch::Global)
+        );
     }
 }

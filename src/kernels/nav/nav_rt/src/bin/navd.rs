@@ -1976,7 +1976,11 @@ impl NavdRuntime {
                     let imminent_hit = reply.collision_hit.is_some_and(|t| {
                         t < EMERGENCY_COLLISION_TIME_S || self.scan_local.execution_frozen()
                     });
-                    if self.scan_local.is_finished() || imminent_hit {
+                    let deadend_or_repeated = matches!(
+                        reason,
+                        "collision_no_free_exit" | "reference_deadend_retreat"
+                    ) || self.scan_local.replan_failures() >= 3;
+                    if self.scan_local.is_finished() || imminent_hit || deadend_or_repeated {
                         self.scan_local.reset();
                     }
                 }
@@ -2656,8 +2660,10 @@ impl NavdRuntime {
             self.task_speed_limit,
             recovery_escaping,
         );
-        let enforce_autonomy_braking =
-            is_autonomy_path && (!using_scan_spline || self.scene.predicted_volume_count() > 0);
+        let enforce_autonomy_braking = is_autonomy_path
+            && (!using_scan_spline
+                || self.scan_local.replan_failures() > 0
+                || self.scene.predicted_volume_count() > 0);
         let mut decision = self.scene.evaluate_safety(
             &eval_in,
             &self.geofence,
