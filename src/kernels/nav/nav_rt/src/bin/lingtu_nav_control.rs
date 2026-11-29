@@ -2,11 +2,15 @@
 //! (1,417 lines). Speaks native Zenoh CDR messages directly via `lingtu_nav_rt::client`.
 
 use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use lingtu_nav_rt::client::NavClient;
-use lingtu_zenoh_bus::generated::{enums, messages as msg};
+use lingtu_nav_rt::client::{make_request_id, now_header, now_unix_ns, NavClient};
+use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
+use lingtu_zenoh_bus::BusSession;
 use serde_json::json;
 
 fn print_usage() {
@@ -28,7 +32,7 @@ commands:
   geofence add NAME X1 Y1 X2 Y2 X3 Y3 [X Y ...]
   geofence <remove|enable|disable> NAME
   geofence <clear|list>
-  operator-motion VX VY WZ [--duration-s S] [--rate-hz HZ]
+  operator-motion VX VY WZ [--duration-s S] [--rate-hz HZ] [--ready-file PATH]
   clear <map|cloud|all>            Trigger map/cloud clearing
   instruction TEXT                 Publish semantic instruction
   state                            Read live /nav/state snapshot
@@ -37,6 +41,7 @@ common options:
   --domain-id N     Zenoh/DDS domain id (default: LINGTU_DDS_DOMAIN_ID or 0)
   --request-id ID   Explicit idempotency request id
   --task-id ID      Explicit task id (for goal)
+  --ready-file PATH Write admission marker after operator-motion CLAIM ACK
   --timeout-ms N    ACK deadline in ms (default: 3000)"
     );
 }
@@ -54,6 +59,7 @@ struct CommonFlags {
     continue_motion: bool,
     acceptance_radius_m: f64,
     max_speed_mps: f64,
+    ready_file: Option<PathBuf>,
 }
 
 fn parse_common(args: &[String]) -> Result<(Vec<String>, CommonFlags), String> {
@@ -77,6 +83,7 @@ fn parse_common(args: &[String]) -> Result<(Vec<String>, CommonFlags), String> {
         continue_motion: false,
         acceptance_radius_m: 0.0,
         max_speed_mps: 0.0,
+        ready_file: None,
     };
     let mut pos = Vec::new();
     let mut i = 0usize;
@@ -131,11 +138,158 @@ fn parse_common(args: &[String]) -> Result<(Vec<String>, CommonFlags), String> {
             "--max-speed-mps" => {
                 flags.max_speed_mps = parse_f64(&next(&mut i)?, a)?;
             }
+            "--ready-file" => {
+                let raw_path = next(&mut i)?;
+                if raw_path.trim().is_empty() {
+                    return Err("--ready-file requires a non-empty path".to_owned());
+                }
+                flags.ready_file = Some(PathBuf::from(raw_path));
+            }
             _ => pos.push(args[i].clone()),
         }
         i += 1;
     }
     Ok((pos, flags))
+}
+
+fn write_ready_marker(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create ready-file directory: {e}"))?;
+        }
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, "ready\n").map_err(|e| format!("failed to write ready-file: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to commit ready-file: {e}")
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_operator_motion(
+    domain_id: u32,
+    vx: f64,
+    vy: f64,
+    wz: f64,
+    duration_s: f64,
+    rate_hz: f64,
+    source_id: &str,
+    lease_ttl_ms: u32,
+    freshness_budget_ms: u32,
+    ready_file: Option<&Path>,
+    timeout: Duration,
+) -> Result<u64, String> {
+    let session = BusSession::open(domain_id as i32, None)?;
+    let ctrl_pub = session.declare_typed_publisher::<msg::OperatorMotionControl>(
+        topics::OPERATOR_MOTION_CONTROL.wire_key,
+        topics::OPERATOR_MOTION_CONTROL.qos,
+    )?;
+    let sample_pub = session.declare_typed_publisher::<msg::OperatorMotionSample>(
+        topics::OPERATOR_MOTION_SAMPLE.wire_key,
+        topics::OPERATOR_MOTION_SAMPLE.qos,
+    )?;
+    let ack_sub = session.declare_typed_subscriber::<msg::OperatorMotionAck>(
+        topics::OPERATOR_MOTION_ACK.wire_key,
+        topics::OPERATOR_MOTION_ACK.qos,
+    )?;
+
+    let epoch = now_unix_ns().max(1);
+    let claim_id = make_request_id("op-claim");
+    let claim = msg::OperatorMotionControl {
+        header: now_header("base_link"),
+        source_id: source_id.to_owned(),
+        source_epoch: epoch,
+        source_sequence: 1,
+        request_id: claim_id.clone(),
+        action: enums::OperatorMotionAction::CLAIM,
+        lease_ttl_ms,
+        reason: "lingtu_nav_control operator-motion".into(),
+    };
+    let dl = Instant::now() + timeout;
+    let mut claimed = false;
+    let mut next_pub = Instant::now();
+    while Instant::now() < dl {
+        if Instant::now() >= next_pub {
+            ctrl_pub.publish(&claim)?;
+            next_pub = Instant::now() + Duration::from_millis(100);
+        }
+        if let Some((ack, _)) = ack_sub.wait_take(Duration::from_millis(20))? {
+            if ack.request_id == claim_id {
+                if !ack.accepted {
+                    return Err(format!("operator-motion claim rejected: {}", ack.reason));
+                }
+                claimed = true;
+                break;
+            }
+        }
+    }
+    if !claimed {
+        return Err("operator-motion claim timed out".into());
+    }
+
+    let publish_release = |seq: u64| {
+        let rel_id = make_request_id("op-rel");
+        let _ = ctrl_pub.publish(&msg::OperatorMotionControl {
+            header: now_header("base_link"),
+            source_id: source_id.to_owned(),
+            source_epoch: epoch,
+            source_sequence: seq,
+            request_id: rel_id.clone(),
+            action: enums::OperatorMotionAction::RELEASE,
+            lease_ttl_ms: 0,
+            reason: "lingtu_nav_control done".into(),
+        });
+        let rel_dl = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < rel_dl {
+            if let Ok(Some((ack, _))) = ack_sub.wait_take(Duration::from_millis(20)) {
+                if ack.request_id == rel_id {
+                    break;
+                }
+            }
+        }
+    };
+
+    if let Some(path) = ready_file {
+        if let Err(err) = write_ready_marker(path) {
+            publish_release(2);
+            return Err(err);
+        }
+    }
+
+    let period = Duration::from_secs_f64(1.0 / rate_hz.max(1.0));
+    let end = Instant::now() + Duration::from_secs_f64(duration_s.max(0.05));
+    let mut seq = 2u64;
+    let mut sent = 0u64;
+    while Instant::now() < end {
+        let sample = msg::OperatorMotionSample {
+            header: now_header("base_link"),
+            source_id: source_id.to_owned(),
+            source_epoch: epoch,
+            source_sequence: seq,
+            request_id: format!("op-sample-{seq}"),
+            deadman: true,
+            manual_mode: false,
+            velocity: msg::Twist {
+                linear: msg::Vector3 { x: vx, y: vy, z: 0.0 },
+                angular: msg::Vector3 { x: 0.0, y: 0.0, z: wz },
+            },
+            freshness_budget_ms,
+            source_stamp_ns: now_unix_ns(),
+        };
+        sample_pub.publish(&sample)?;
+        seq += 1;
+        sent += 1;
+        let rem = end.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        thread::sleep(period.min(rem));
+    }
+
+    publish_release(seq);
+    Ok(sent)
 }
 
 fn parse_f64(s: &str, name: &str) -> Result<f64, String> {
@@ -185,6 +339,41 @@ pub fn run_cli() -> ExitCode {
         }
     };
     let timeout = Duration::from_millis(flags.timeout_ms.max(100));
+
+    if matches!(cmd, "operator-motion" | "teleop") {
+        if pos.len() < 3 {
+            eprintln!("lingtu_nav_control: {cmd} requires VX VY WZ");
+            return ExitCode::from(2);
+        }
+        let res = (|| -> Result<u64, String> {
+            let vx = parse_f64(&pos[0], "VX")?;
+            let vy = parse_f64(&pos[1], "VY")?;
+            let wz = parse_f64(&pos[2], "WZ")?;
+            run_operator_motion(
+                flags.domain_id,
+                vx,
+                vy,
+                wz,
+                flags.duration_s,
+                flags.rate_hz,
+                &flags.source_id,
+                flags.lease_ttl_ms,
+                flags.freshness_budget_ms,
+                flags.ready_file.as_deref(),
+                timeout,
+            )
+        })();
+        return match res {
+            Ok(sent) => {
+                println!("{}", json!({"ok": true, "samples_sent": sent}));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("lingtu_nav_control: {e}");
+                ExitCode::from(3)
+            }
+        };
+    }
 
     let client = match NavClient::open(flags.domain_id, "lingtu-nav-control") {
         Ok(c) => c,
@@ -401,38 +590,6 @@ pub fn run_cli() -> ExitCode {
                 }
             }
         }
-        "operator-motion" | "teleop" => {
-            if pos.len() < 3 {
-                eprintln!("lingtu_nav_control: {cmd} requires VX VY WZ");
-                return ExitCode::from(2);
-            }
-            let res = (|| -> Result<u64, String> {
-                let vx = parse_f64(&pos[0], "VX")?;
-                let vy = parse_f64(&pos[1], "VY")?;
-                let wz = parse_f64(&pos[2], "WZ")?;
-                client.send_operator_motion(
-                    vx,
-                    vy,
-                    wz,
-                    flags.duration_s,
-                    flags.rate_hz,
-                    &flags.source_id,
-                    flags.lease_ttl_ms,
-                    flags.freshness_budget_ms,
-                    timeout,
-                )
-            })();
-            match res {
-                Ok(sent) => {
-                    println!("{}", json!({"ok": true, "samples_sent": sent}));
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("lingtu_nav_control: {e}");
-                    ExitCode::from(3)
-                }
-            }
-        }
         "clear" => {
             let target = pos.first().map(String::as_str).unwrap_or("all");
             match client.publish_clear(target) {
@@ -495,4 +652,57 @@ pub fn run_cli() -> ExitCode {
 #[allow(dead_code)]
 fn main() -> ExitCode {
     run_cli()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parse_ready_file_and_neg_vel() {
+        let args: Vec<String> = [
+            "-0.2",
+            "0",
+            "-0.3",
+            "--duration-s",
+            "2",
+            "--rate-hz",
+            "50",
+            "--source-id",
+            "lingtu-drive",
+            "--domain-id",
+            "7",
+            "--ready-file",
+            "/tmp/op.ready",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (pos, flags) = parse_common(&args).expect("parse_common");
+        assert_eq!(pos, vec!["-0.2", "0", "-0.3"]);
+        assert_eq!(flags.domain_id, 7);
+        assert_eq!(flags.source_id, "lingtu-drive");
+        assert_eq!(flags.ready_file, Some(PathBuf::from("/tmp/op.ready")));
+
+        let bad: Vec<String> = ["--ready-file", ""]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(parse_common(&bad).is_err());
+    }
+
+    #[test]
+    fn write_ready_marker_atomic() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = env::temp_dir()
+            .join(format!("lingtu_ready_test_{}_{ns}", std::process::id()))
+            .join("marker.ready");
+        write_ready_marker(&path).expect("write_ready_marker");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ready\n");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
 }

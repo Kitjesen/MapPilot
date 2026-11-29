@@ -15,7 +15,7 @@ from pydantic import BaseModel, ValidationError
 from gateway.navigation.commands import CommandBoundaryError
 from gateway.schemas import SafetyEstopRequest, SafetyEstopResponse
 from gateway.services import native_control
-from gateway.services.safety_status import safety_stop_active
+from gateway.services.stop import cancel_active_tasks_for_estop, reconcile_estop_state
 
 
 def _clean_header(value: Any) -> str | None:
@@ -33,15 +33,7 @@ def _validated_update(model: BaseModel, updates: dict[str, Any]) -> Any:
 
 
 def _estop_state(gw: Any) -> dict[str, Any]:
-    with gw._state_lock:
-        safety = getattr(gw, "_navigation_state", None)
-        mode = str(getattr(gw, "_mode", "") or "").strip().lower()
-    active = safety_stop_active(safety) or mode == "estop"
-    timestamp: Any = None
-    if isinstance(safety, Mapping):
-        timestamp = safety.get("timestamp", safety.get("_ts", safety.get("ts")))
-    if timestamp is None:
-        timestamp = getattr(gw, "_estop_timestamp", None)
+    active, timestamp = reconcile_estop_state(gw)
     try:
         timestamp = float(timestamp)
     except (TypeError, ValueError):
@@ -94,7 +86,9 @@ def register_safety_routes(app, gw) -> None:
             )
 
         def _activate() -> dict[str, Any]:
-            if not native_control.estop(gw, "gateway_estop", request_id=request_id):
+            wrote = native_control.estop(gw, "gateway_estop", request_id=request_id)
+            cancel_active_tasks_for_estop(gw, reason="estop")
+            if not wrote:
                 raise CommandBoundaryError("native emergency-stop command boundary is unavailable")
             timestamp = time.time()
             with gw._state_lock:

@@ -6,7 +6,7 @@ import { useMapThumbnails, type Thumbnail } from '../hooks/useMapThumbnails.ts'
 import { useSavedCloud } from '../hooks/useSavedCloud.ts'
 import { useNoGo } from '../hooks/useNoGo.ts'
 import type { MapEditScene } from '../types/mapEdit.ts'
-import { mapLibraryStatus, type MapLibraryEntry } from '../services/mapSavePresentation.ts'
+import { mapBlockerLabel, mapLibraryStatus, type MapLibraryEntry } from '../services/mapSavePresentation.ts'
 import { mapCleanupLabel, mapUpdateTime } from '../services/mapThumbnail.ts'
 import { MapStatusIcon } from './MapLibrary.tsx'
 import { MapSaveHistory } from './MapSaveHistory.tsx'
@@ -206,7 +206,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
           <p>{status.detail}</p>
           <p>更新时间：{mapUpdateTime(ready?.data.built_at_ms)}</p>
           <p>{ready && `${ready.data.total_points.toLocaleString()} 个点`}{current.map?.patch_count != null && ` · ${current.map.patch_count} 个子图`}</p>
-          {current.map?.activation_blockers?.map(reason => <p key={reason}>{reason}</p>)}
+          {current.map?.activation_blockers?.map(reason => <p key={reason}>{mapBlockerLabel(reason, typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1')}</p>)}
           <MapSaveHistory operations={current.operations} saves={saves} readOnly={readOnly} />
           {!readOnly && current.map && <div className={styles.actions}>
             <button type="button" className={styles.textButton} disabled={current.map.is_active || Boolean(editing)}

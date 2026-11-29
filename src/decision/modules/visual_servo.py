@@ -17,7 +17,7 @@ from decision.vision.follow_tasks import FollowTaskLedger
 from decision.vision.person import PersonTracker, verify_candidate
 from runtime.module import Module, skill
 from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
-from runtime.msgs.nav import NavigationGoalStatus, VisualGoalCancel, VisualGoalRequest
+from runtime.msgs.nav import NavigationGoalStatus, NavigationState, VisualGoalCancel, VisualGoalRequest
 from runtime.msgs.numpy_compat import np
 from runtime.msgs.semantic import Detection3D, SemanticObservation
 from runtime.registry import get, register
@@ -109,6 +109,7 @@ class VisualServoModule(Module, layer=4):
     servo_target: In[str]  # "find:red chair" / "follow:person in red" / "stop"
     goal_status: In[dict]
     navigation_goal_status: In[NavigationGoalStatus]
+    navigation_state: In[NavigationState]
 
     # -- Outputs --
     goal_pose: Out[VisualGoalRequest]
@@ -230,6 +231,7 @@ class VisualServoModule(Module, layer=4):
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
         self._llm_module = None
+        self._estop_active = False
 
     def on_system_modules(self, modules: dict) -> None:
         """Discover the optional vision-capable LLM."""
@@ -331,6 +333,7 @@ class VisualServoModule(Module, layer=4):
         self.servo_target.subscribe(self._on_servo_target)
         self.goal_status.subscribe(self._on_goal_status)
         self.navigation_goal_status.subscribe(self._on_navigation_goal_status)
+        self.navigation_state.subscribe(self._on_navigation_state)
 
     def start(self) -> None:
         """Start the timeout check after every Module has completed setup."""
@@ -913,6 +916,52 @@ class VisualServoModule(Module, layer=4):
             return
         self._follow_tasks.finish_cancel(self._follow_task_id, self._status())
 
+    @staticmethod
+    def _is_estop_reason(reason: Any) -> bool:
+        text = str(reason or "").strip().lower()
+        return text in {"estop", "estop_active", "estop_latched", "safety_stop"} or text.startswith("estop_")
+
+    @classmethod
+    def _is_estop_state(cls, state: Any) -> bool:
+        if state is None:
+            return False
+        authority = str(getattr(state, "authority", "") or "").strip().lower()
+        hold_reason = getattr(state, "hold_reason", "")
+        return authority == "estop" or cls._is_estop_reason(hold_reason)
+
+    def _on_navigation_state(self, state: NavigationState) -> None:
+        estop_active = self._is_estop_state(state)
+        with self._state_lock:
+            self._estop_active = estop_active
+            if estop_active:
+                self.cancel_for_estop("estop")
+
+    def cancel_for_estop(self, reason: str = "estop") -> dict:
+        """Cancel active follow or find tracking so E-stop release never resumes motion."""
+        with self._state_lock:
+            task = self._follow_tasks.get(self._follow_task_id)
+            active_task = task is not None and not task["terminal"]
+            if (
+                not active_task
+                and self._mode == MODE_IDLE
+                and not self._navigation_tasks
+                and not self._goal_published
+            ):
+                return {
+                    "cancelled": False,
+                    "reason": "idle",
+                    "follow_task_id": self._follow_task_id or None,
+                }
+            if active_task:
+                task["state"] = "cancelling"
+                task["reason"] = reason
+            self._cancel_tracking(reason=reason, publish_status=True)
+            return {
+                "cancelled": True,
+                "reason": reason,
+                "follow_task_id": self._follow_task_id or None,
+            }
+
     def _on_goal_status(self, status: dict) -> None:
         """Consume admission ACKs; native lifecycle comes through the typed input."""
         if not isinstance(status, dict) or status.get("source") == "native_goal_status":
@@ -958,6 +1007,9 @@ class VisualServoModule(Module, layer=4):
                 if not accepted:
                     self._goal_published = False
                     self._clear_goal_request(keep_rate_limit=True)
+            if not accepted and self._is_estop_reason(reason):
+                self.cancel_for_estop(reason or "estop")
+                return
             if accepted and self._mode == MODE_IDLE:
                 self.goal_cancel.publish(VisualGoalCancel(
                     task_ids=(task_id,), reason="visual_servo_stop",
@@ -994,6 +1046,9 @@ class VisualServoModule(Module, layer=4):
                 self._goal_requests.pop(task_id, None)
                 if task is not None:
                     self._follow_tasks.trim_child_history(task)
+            if status.terminal and self._is_estop_reason(status.reason):
+                self.cancel_for_estop(status.reason or "estop")
+                return
             self._finish_follow_cancel()
             self._publish_status(force=True)
 
@@ -1836,6 +1891,8 @@ class VisualServoModule(Module, layer=4):
         yaw: float | None = None,
     ) -> bool:
         """Publish a changed map goal at the bounded visual-follow update rate."""
+        if self._estop_active:
+            return False
         task = self._follow_tasks.get(self._follow_task_id)
         if task is not None and not task["terminal"] and task.get("confirmation_required"):
             return False

@@ -26,6 +26,13 @@ def _runtime_projection(gw: Any) -> dict[str, Any]:
     """Project session identity from the live RuntimeModeController or RunPlan."""
 
     controller = getattr(gw, "_mode_controller", None)
+    if controller is None and hasattr(gw, "_mode_controller"):
+        from gateway.navigation.commands import navigation_commands
+
+        if navigation_commands(gw) is not None:
+            from gateway.routes.mode import ensure_mode_controller
+
+            controller = ensure_mode_controller(gw)
     if controller is not None and callable(getattr(controller, "current_mode", None)):
         state = controller.current_mode()
         saved_active_map = read_active_map(gw)

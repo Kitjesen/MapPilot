@@ -57,16 +57,23 @@ export function loadAMap(config: AMapConfig): Promise<AMapAPI> {
   return loading
 }
 
+export const AMAP_CONVERT_BATCH_SIZE = 40
+
 export async function amapPositions(api: AMapAPI, points: { longitude: number; latitude: number; datum: string }[]): Promise<LngLat[]> {
   const gps = points.filter(point => point.datum === 'WGS84')
-  const converted = gps.length ? await new Promise<LngLat[]>((resolve, reject) => {
-    const timeout = window.setTimeout(() => reject(new Error('GPS 显示坐标转换超时')), 10_000)
-    api.convertFrom(gps.map(point => [point.longitude, point.latitude]), 'gps', (status, result) => {
-      window.clearTimeout(timeout)
-      if (status !== 'complete' || result.locations?.length !== gps.length) reject(new Error('GPS 显示坐标转换失败'))
-      else resolve(result.locations.map(point => [point.getLng(), point.getLat()]))
+  const converted: LngLat[] = []
+  for (let offset = 0; offset < gps.length; offset += AMAP_CONVERT_BATCH_SIZE) {
+    const batch = gps.slice(offset, offset + AMAP_CONVERT_BATCH_SIZE)
+    const batchResult = await new Promise<LngLat[]>((resolve, reject) => {
+      const timeout = globalThis.setTimeout(() => reject(new Error('GPS 显示坐标转换超时')), 10_000)
+      api.convertFrom(batch.map(point => [point.longitude, point.latitude]), 'gps', (status, result) => {
+        globalThis.clearTimeout(timeout)
+        if (status !== 'complete' || result.locations?.length !== batch.length) reject(new Error('GPS 显示坐标转换失败'))
+        else resolve(result.locations.map(point => [point.getLng(), point.getLat()]))
+      })
     })
-  }) : []
+    converted.push(...batchResult)
+  }
   let index = 0
   return points.map(point => point.datum === 'WGS84' ? converted[index++] : [point.longitude, point.latitude])
 }

@@ -39,7 +39,10 @@ export function useCamera(url: string = '/ws/camera'): CameraState {
 
     // An empty URL keeps a hidden preview or a WHEP consumer idle,
     // without opening an unnecessary camera WebSocket.
-    if (!url) return
+    if (!url) {
+      setError(null)
+      return
+    }
 
     // Build absolute ws URL from current location + path
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -106,6 +109,7 @@ export function useCamera(url: string = '/ws/camera'): CameraState {
 
   const reconnect = useCallback(() => {
     if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
+    setError(null)
     connect()
   }, [connect])
 

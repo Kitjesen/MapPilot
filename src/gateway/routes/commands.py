@@ -42,7 +42,12 @@ from gateway.services.instructions import cancel_run, get_run, send
 from gateway.services.native_control import (
     estop as native_estop,
 )
-from gateway.services.stop import clear_emergency_stop, stop
+from gateway.services.stop import (
+    cancel_active_tasks_for_estop,
+    clear_emergency_stop,
+    is_estop_active,
+    stop,
+)
 
 CONTROL_COMMAND_ERROR_RESPONSES = {
     409: {"model": GatewayErrorResponse},
@@ -608,6 +613,21 @@ def register_command_routes(app, gw) -> None:
         responses=CONTROL_COMMAND_ERROR_RESPONSES,
     )
     async def post_mode(body: ModeRequest):
+        if body.mode != "estop" and is_estop_active(gw):
+            return command_service.rejected_response(
+                "mode",
+                body,
+                error="estop_latched",
+                message="Emergency stop is active; clear E-STOP via /api/v1/estop/reset first.",
+                detail=command_service.command_error_detail(
+                    reason_code="estop_latched",
+                    reason="Emergency stop is active; clear E-STOP via /api/v1/estop/reset first.",
+                    source="safety",
+                    path="/api/v1/estop/reset",
+                    blockers=["estop_latched"],
+                ),
+            )
+
         def _publish() -> dict[str, Any]:
             if body.mode == "estop":
                 wrote_dds = native_estop(
@@ -615,10 +635,13 @@ def register_command_routes(app, gw) -> None:
                     "mode_estop",
                     request_id=body.request_id,
                 )
+                cancel_active_tasks_for_estop(gw, reason="estop")
                 if not wrote_dds:
                     raise CommandBoundaryError("native estop command boundary is unavailable")
             with gw._state_lock:
                 gw._mode = body.mode
+                if body.mode == "estop":
+                    gw._estop_timestamp = time.time()
             gw.mode_cmd.publish(body.mode)
             return {
                 "accepted": True,

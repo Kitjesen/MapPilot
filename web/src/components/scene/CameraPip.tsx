@@ -73,6 +73,8 @@ export const CameraPip = memo(function CameraPip({
   const jpegRecovered = jpegConnected && imgSrc != null
     && lastFrameAt != null && localNowS * 1000 - lastFrameAt < 3000
   const hasFrame = useWebRTCCamera || jpegRecovered
+  const effectiveLastFrameAt = useWebRTCCamera ? cameraVideoFrame.lastFrameAt : lastFrameAt
+  const latestFrameAtRef = useRef<number | null>(null)
   const cameraPipRecovered = connected && hasFrame
   const sceneTarget = deriveSceneTarget({
     task: instructionStatus,
@@ -86,8 +88,21 @@ export const CameraPip = memo(function CameraPip({
   }, [cameraVideoFrame.stalled, whepConnected, whepReconnect])
 
   useEffect(() => {
-    onStateChange({ hasFrame, lastFrameAt })
-  }, [hasFrame, lastFrameAt, onStateChange])
+    if (!visible) {
+      latestFrameAtRef.current = null
+      onStateChange({ hasFrame: false, lastFrameAt: null })
+      return
+    }
+    if (effectiveLastFrameAt !== null) latestFrameAtRef.current = effectiveLastFrameAt
+    onStateChange({
+      hasFrame,
+      lastFrameAt: effectiveLastFrameAt ?? (hasFrame ? null : latestFrameAtRef.current),
+    })
+  }, [effectiveLastFrameAt, hasFrame, onStateChange, visible])
+
+  useEffect(() => () => {
+    onStateChange({ hasFrame: false, lastFrameAt: null })
+  }, [onStateChange])
 
   useEffect(() => {
     if (!expanded || !hasFrame) return

@@ -69,6 +69,9 @@ pub trait GlobalLocalizer: Send + Sync {
     fn clear_map(&mut self) {}
     fn cancel(&self) {}
     fn clear_cancel(&self) {}
+    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 fn chunk_points_to_f32(points: &[ChunkPoint]) -> Vec<[f32; 3]> {
@@ -137,7 +140,7 @@ impl GlobalLocalizer for Bbs3dLocalizer {
 /// Pure-Rust `Bbs3dLocalizer` adapter with cooperative cancellation for `NativeRelocalizer`.
 pub struct Bbs3dGlobalLocalizer {
     inner: Bbs3dLocalizer,
-    cancel_flag: AtomicBool,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl Default for Bbs3dGlobalLocalizer {
@@ -148,9 +151,13 @@ impl Default for Bbs3dGlobalLocalizer {
 
 impl Bbs3dGlobalLocalizer {
     pub fn new(config: Bbs3dConfig) -> Self {
+        Self::with_cancel_flag(config, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_cancel_flag(config: Bbs3dConfig, cancel_flag: Arc<AtomicBool>) -> Self {
         Self {
             inner: Bbs3dLocalizer::new(config),
-            cancel_flag: AtomicBool::new(false),
+            cancel_flag,
         }
     }
 }
@@ -200,6 +207,10 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
 
     fn clear_cancel(&self) {
         self.cancel_flag.store(false, Ordering::Release);
+    }
+
+    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.cancel_flag))
     }
 }
 
@@ -368,6 +379,10 @@ impl NativeRelocalizer {
 
     pub fn map_icp(&self) -> &Arc<MapIcp> {
         &self.map_icp
+    }
+
+    pub fn global_cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.global_localizer.cancel_flag()
     }
 
     pub fn has_map(&self) -> bool {
@@ -771,7 +786,12 @@ impl NativeRelocalizer {
         if self.global_localizer.available() && self.global_localizer.has_map() {
             let body_to_level = body_to_gravity_frame(&odom_lt);
             let gl_res = self.global_localizer.localize(scan_body, &body_to_level);
-            if self.map_icp.is_cancelled() {
+            if self.map_icp.is_cancelled()
+                || self
+                    .global_localizer
+                    .cancel_flag()
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+            {
                 return RelocalizeOutcome {
                     cancelled: true,
                     engine: "bbs3d_gicp".to_owned(),

@@ -22,33 +22,48 @@ function isAvailableSensor(
   id: SensorId,
   capabilities: Record<string, unknown> | null,
   modalities: ReadonlySet<string>,
+  gnssFallbackAvailable = false,
 ): boolean {
   if (!capabilities) return true
   if (id === 'thermal' || id === 'acoustic' || id === 'semantic') return modalities.has(id)
   const source = (id === 'imu' || id === 'joints' || id === 'motors' || id === 'voltages')
     ? (capabilities.sensors as Record<string, Record<string, unknown>> | undefined)?.[id]
     : (capabilities[id] as Record<string, unknown> | undefined)
-  if (!source) return false
-  if (typeof source.configured === 'boolean') return source.configured
-  if (typeof source.available === 'boolean') return source.available
+  if (source) {
+    if (typeof source.configured === 'boolean' && source.configured) return true
+    if (typeof source.available === 'boolean' && source.available) return true
+    if (id !== 'gnss') return false
+  }
+  if (id === 'gnss') return gnssFallbackAvailable
   return false
 }
 
-function SensorPicker({ cards, anchor, opener, onOpen, onClose }: { cards: CardState[]; anchor: DOMRect | null; opener: HTMLElement | null; onOpen: (id: SensorId) => void; onClose: () => void }) {
+function isGnssLocationAvailable(body: Record<string, unknown> | null | undefined): boolean {
+  if (!body) return false
+  const state = typeof body.state === 'string' ? body.state : ''
+  return Boolean(state && state !== 'unavailable')
+}
+
+function SensorPicker({ cards, anchor, opener, hasSseGnss, onOpen, onClose }: { cards: CardState[]; anchor: DOMRect | null; opener: HTMLElement | null; hasSseGnss: boolean; onOpen: (id: SensorId) => void; onClose: () => void }) {
   const [query, setQuery] = useState('')
   const [capabilities, setCapabilities] = useState<Record<string, unknown> | null>(null)
   const [modalities, setModalities] = useState<ReadonlySet<string>>(() => new Set())
+  const [geoGnssAvailable, setGeoGnssAvailable] = useState(false)
   const menu = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const abort = new AbortController()
     void Promise.allSettled([
       sensorRequest('/api/v1/robot/capabilities', abort.signal),
       listMeasurements(abort.signal),
-    ]).then(([robot, extra]) => {
+      sensorRequest('/api/v1/geography/location', abort.signal),
+    ]).then(([robot, extra, geo]) => {
       if (abort.signal.aborted) return
       if (robot.status === 'fulfilled') setCapabilities(robot.value)
       if (extra.status === 'fulfilled') {
         setModalities(new Set(extra.value.sensors.map(s => s.modality).filter((m): m is string => typeof m === 'string')))
+      }
+      if (geo.status === 'fulfilled') {
+        setGeoGnssAvailable(isGnssLocationAvailable(geo.value))
       }
     })
     return () => abort.abort()
@@ -61,8 +76,9 @@ function SensorPicker({ cards, anchor, opener, onOpen, onClose }: { cards: CardS
     document.addEventListener('pointerdown', outside)
     return () => { document.removeEventListener('pointerdown', outside); if (restoreFocus && previous?.isConnected) previous.focus() }
   }, [onClose, opener])
+  const gnssFallbackAvailable = hasSseGnss || geoGnssAvailable
   const availableCards = sensorCards.filter(item =>
-    cards.some(card => card.id === item.id) || isAvailableSensor(item.id, capabilities, modalities),
+    cards.some(card => card.id === item.id) || isAvailableSensor(item.id, capabilities, modalities, gnssFallbackAvailable),
   )
   const matches = availableCards.filter(item => `${item.id} ${item.name} ${item.detail}`.toLowerCase().includes(query.trim().toLowerCase()))
   const position: CSSProperties = anchor ? {
@@ -146,6 +162,6 @@ export function SensorMonitorProvider({ children, onAnalyze, sseState, localNowS
             </Suspense>
       </SensorFrame>)}</div>
     </section>}
-    {catalog && <SensorPicker cards={cards} anchor={catalog.anchor} opener={catalog.opener} onOpen={open} onClose={closeCatalog} />}
+    {catalog && <SensorPicker cards={cards} anchor={catalog.anchor} opener={catalog.opener} hasSseGnss={Boolean(sseState?.gnssFusion)} onOpen={open} onClose={closeCatalog} />}
   </ImuMonitorContext.Provider></SensorMonitorContext.Provider>
 }

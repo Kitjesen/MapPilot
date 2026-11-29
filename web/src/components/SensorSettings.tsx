@@ -3,9 +3,23 @@ import { ChevronRight, RefreshCw } from 'lucide-react'
 import { SensorMark } from './sensors/SensorMark.tsx'
 import { useSensorMonitor } from '../hooks/useSensorMonitor.ts'
 import { readDisplay, sensorCards, sensorRequest, type DisplaySettings, type SensorId } from '../services/sensors.ts'
-import { listMeasurements, type MeasurementStatus } from '../services/measurements.ts'
+import { listMeasurements, MeasurementApiError, type MeasurementStatus } from '../services/measurements.ts'
 import { text, type Locale } from '../i18n'
 import styles from './SensorSettings.module.css'
+
+function isMeasurementDisabledError(reason: unknown): boolean {
+  if (reason instanceof MeasurementApiError) {
+    return reason.status === 503 && /measurement_unavailable|disabled/i.test(reason.message)
+  }
+  const message = reason instanceof Error ? reason.message : String(reason)
+  return /measurement_unavailable/i.test(message)
+}
+
+function isGnssLocationAvailable(body: Record<string, unknown> | null | undefined): boolean {
+  if (!body) return false
+  const state = typeof body.state === 'string' ? body.state : ''
+  return Boolean(state && state !== 'unavailable')
+}
 
 const CORE_SENSORS: ReadonlySet<SensorId> = new Set(['imu', 'joints', 'motors', 'voltages', 'camera', 'lidar', 'gnss'])
 const EXTRA_SENSORS: ReadonlySet<SensorId> = new Set(['thermal', 'acoustic'])
@@ -36,6 +50,7 @@ export function SensorSettings({ locale, onOpen }: { locale: Locale; onOpen?: ()
   const open = useSensorMonitor()
   const [capabilities, setCapabilities] = useState<Record<string, unknown> | null>(null)
   const [measurements, setMeasurements] = useState<MeasurementStatus[] | null>(null)
+  const [geoGnssAvailable, setGeoGnssAvailable] = useState(false)
   const [errors, setErrors] = useState<string[]>([])
   const [revision, setRevision] = useState(0)
   const [display, setDisplay] = useState(readDisplay)
@@ -45,14 +60,27 @@ export function SensorSettings({ locale, onOpen }: { locale: Locale; onOpen?: ()
     void Promise.allSettled([
       sensorRequest('/api/v1/robot/capabilities', abort.signal),
       listMeasurements(abort.signal),
-    ]).then(([robot, extra]) => {
+      sensorRequest('/api/v1/geography/location', abort.signal),
+    ]).then(([robot, extra, geo]) => {
       if (abort.signal.aborted) return
       setCapabilities(robot.status === 'fulfilled' ? robot.value : null)
-      setMeasurements(extra.status === 'fulfilled' ? extra.value.sensors : null)
-      setErrors([robot, extra].flatMap(result => result.status === 'rejected' ? [String(result.reason)] : []))
+      const nextErrors: string[] = []
+      if (robot.status === 'rejected') {
+        nextErrors.push(text(locale, 'Failed to read hardware status', '硬件状态读取失败'))
+      }
+      if (extra.status === 'fulfilled') {
+        setMeasurements(extra.value.sensors)
+      } else if (isMeasurementDisabledError(extra.reason)) {
+        setMeasurements([])
+      } else {
+        setMeasurements(null)
+        nextErrors.push(text(locale, 'Failed to read sensor status', '测量设备读取失败'))
+      }
+      setGeoGnssAvailable(geo.status === 'fulfilled' && isGnssLocationAvailable(geo.value))
+      setErrors(nextErrors)
     })
     return () => abort.abort()
-  }, [revision])
+  }, [revision, locale])
 
   function configure(next: DisplaySettings) {
     setDisplay(next)
@@ -76,6 +104,9 @@ export function SensorSettings({ locale, onOpen }: { locale: Locale; onOpen?: ()
         ready = source.available
       } else {
         ready = false
+      }
+      if (item.id === 'gnss' && !ready && geoGnssAvailable) {
+        ready = true
       }
       status = ready ? text(locale, 'Connected', '已接入') : text(locale, 'Not connected', '未接入')
     } else {

@@ -42,10 +42,11 @@ use serde_json::json;
 use lingtu_nav_rt::client::{now_header, now_unix_ns};
 use lingtu_nav_rt::geofence::GeofenceStore;
 use lingtu_nav_rt::navd::{
-    build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls,
-    load_estop_latch, mls_pose, plan_execution_segment, save_estop_latch, twist_to_msg,
-    yaw_from_quat, GlobalPlanWorker, NavdConfig, ObstacleScene3D, OperatorAuthority, PathTracker,
-    PlanWorkerJob, PlanWorkerReply, TrackOutcome, SEGMENT_CMD_CANCEL, SEGMENT_CMD_EXECUTE,
+    build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls, is_tf_jump,
+    load_estop_latch, mls_pose, now_boottime_ns, plan_execution_segment, read_host_boot_id,
+    save_estop_latch, twist_to_msg, yaw_from_quat, GlobalPlanWorker, LocalizationGate, NavdConfig,
+    ObstacleScene3D, OperatorAuthority, PathTracker, PlanWorkerJob, PlanWorkerReply,
+    RequestIdCache, StopEvidence, TrackOutcome, SEGMENT_CMD_CANCEL, SEGMENT_CMD_EXECUTE,
     SEGMENT_STATE_ACCEPTED, SEGMENT_STATE_CANCELLED, SEGMENT_STATE_EXECUTING,
     SEGMENT_STATE_FAILED, SEGMENT_STATE_REACHED, SEGMENT_STATE_STALE_BINDING,
 };
@@ -91,56 +92,6 @@ fn now_seconds() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
-}
-
-/// Host monotonic boot clock in nanoseconds, matching `QueryPerformanceCounter`
-/// (Windows) and `CLOCK_BOOTTIME` (Linux) used by `lt-driver` and `mujoco_driver_bridge`.
-#[cfg(windows)]
-fn now_boottime_ns() -> u64 {
-    extern "system" {
-        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
-        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
-    }
-    let mut counter: i64 = 0;
-    let mut freq: i64 = 0;
-    unsafe {
-        if QueryPerformanceCounter(&mut counter) != 0
-            && QueryPerformanceFrequency(&mut freq) != 0
-            && counter > 0
-            && freq > 0
-        {
-            let ticks = counter as u64;
-            let tps = freq as u64;
-            let secs = ticks / tps;
-            let rem = ticks % tps;
-            return secs
-                .saturating_mul(1_000_000_000)
-                .saturating_add(((rem as u128) * 1_000_000_000 / (tps as u128)) as u64);
-        }
-    }
-    now_unix_ns()
-}
-
-#[cfg(target_os = "linux")]
-fn now_boottime_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe {
-        if libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0
-        {
-            return (ts.tv_sec as u64)
-                .saturating_mul(1_000_000_000)
-                .saturating_add(ts.tv_nsec as u64);
-        }
-    }
-    now_unix_ns()
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn now_boottime_ns() -> u64 {
-    now_unix_ns()
 }
 
 fn cstr_str(bytes: &'static [u8]) -> &'static str {
@@ -190,6 +141,26 @@ struct ActiveSegment {
     reset_epoch: u64,
     generation: u64,
     live: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PosturePhase {
+    Prepare,
+    WaitZeroStop,
+    Commit,
+}
+
+struct PendingPosture {
+    task_id: String,
+    request_id: String,
+    client_id: String,
+    action: i32,
+    profile_name: String,
+    external_session_id: String,
+    phase: PosturePhase,
+    started_at: Instant,
+    last_pub_at: Instant,
+    zero_barrier_until: Option<Instant>,
 }
 
 struct Counters {
@@ -257,12 +228,19 @@ struct NavdRuntime {
     pose_buf: TransformBuffer,
     map_odom_tf: Option<RigidTransform>,
     map_odom_buf: TransformBuffer,
+    last_map_odom_at_s: f64,
+    last_odom_frame_id: String,
     last_sensor_origin: [f64; 3],
     measured_twist: LtNavTwist,
     last_odom_at_s: f64,
     odom_clock_origin_s: Option<f64>,
     last_odom_rel_s: f64,
-    driver_zero_output: bool,
+    stop_evidence: StopEvidence,
+    loc_gate: LocalizationGate,
+    has_health_pub: bool,
+    pending_posture: Option<PendingPosture>,
+    nav_cmd_cache: RequestIdCache<(i32, bool, String)>,
+    insp_cmd_cache: RequestIdCache<(i32, bool, String)>,
     operator: OperatorAuthority,
     geofence: GeofenceStore,
     scene: ObstacleScene3D,
@@ -320,25 +298,7 @@ struct NavdRuntime {
 
 impl NavdRuntime {
     fn new(cfg: NavdConfig) -> Self {
-        let pid_mix = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let fallback_host = format!("{:016x}{:016x}", pid_mix, now_unix_ns());
-        let host_boot_id = env::var("LINGTU_HOST_BOOT_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                if !cfg.product_session_id.trim().is_empty() {
-                    Some(cfg.product_session_id.clone())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(fallback_host);
+        let host_boot_id = read_host_boot_id(Some(&cfg.product_session_id));
         // Match C++ platform::producerBootId: "<host_boot_id>:<pid>:<boottime_ns>"
         let boot_id = format!(
             "{}:{}:{}",
@@ -385,12 +345,19 @@ impl NavdRuntime {
             pose_buf: TransformBuffer::new(2.0),
             map_odom_tf: None,
             map_odom_buf: TransformBuffer::new(2.0),
+            last_map_odom_at_s: 0.0,
+            last_odom_frame_id: String::new(),
             last_sensor_origin: [0.0, 0.0, sensor_offset_z_m],
             measured_twist: LtNavTwist::default(),
             last_odom_at_s: 0.0,
             odom_clock_origin_s: None,
             last_odom_rel_s: 0.0,
-            driver_zero_output: true,
+            stop_evidence: StopEvidence::default(),
+            loc_gate: LocalizationGate::default(),
+            has_health_pub: false,
+            pending_posture: None,
+            nav_cmd_cache: RequestIdCache::new(256, 60.0),
+            insp_cmd_cache: RequestIdCache::new(256, 60.0),
             operator: OperatorAuthority::default(),
             geofence,
             scene,
@@ -466,6 +433,239 @@ impl NavdRuntime {
         !self.map_path.is_empty() && Path::new(&self.map_path).is_file()
     }
 
+    fn requires_map_tf(&self) -> bool {
+        self.map_frame != "odom"
+            && (self.control_mode == enums::NavigationControlMode::AUTONOMY
+                || self.has_valid_static_map()
+                || !self.map_id.is_empty()
+                || !self.map_path.is_empty())
+    }
+
+    fn map_tf_fresh(&self, mono_s: f64) -> bool {
+        self.map_odom_tf.is_some()
+            && self.last_map_odom_at_s > 0.0
+            && (mono_s - self.last_map_odom_at_s) <= self.cfg.tf_max_age_s.max(0.1)
+    }
+
+    fn evaluate_gate(&self, now_s: f64, mono_s: f64) -> (bool, &'static str, bool) {
+        let odom_fresh =
+            self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
+        let map_tf_required = self.requires_map_tf() && self.last_odom_frame_id != self.map_frame;
+        self.loc_gate.evaluate(
+            self.control_mode,
+            self.cfg.check_obstacle,
+            self.has_valid_static_map(),
+            map_tf_required,
+            self.map_odom_tf.is_some(),
+            self.map_tf_fresh(mono_s),
+            odom_fresh,
+            self.has_health_pub,
+            self.cfg.require_localization_health,
+            mono_s,
+            self.cfg.localization_health_max_age_s,
+        )
+    }
+
+    fn reset_spatial_state(&mut self, clear_map_odom: bool) {
+        self.scene.clear();
+        self.pose = None;
+        self.pose_tf = None;
+        self.pose_buf.clear();
+        if clear_map_odom {
+            self.map_odom_tf = None;
+            self.last_map_odom_at_s = 0.0;
+        }
+        self.map_odom_buf.clear();
+        self.tracker.clear();
+        self.scan_local.reset();
+        self.scan_plan_in_flight = None;
+        self.last_global_path.clear();
+        self.last_global_path_points = 0;
+        self.last_local_path.clear();
+        self.last_local_path_points = 0;
+        self.last_local_reason.clear();
+        self.last_plan_accepted = false;
+        self.exec_grid = None;
+    }
+
+    fn cancel_active_inspection(&mut self, reason: &str, now_s: f64) {
+        self.inspection_goal_dispatched = false;
+        if self.inspection_exec.active() {
+            if self.inspection_exec.status().state == InspectionRunState::Pausing as i32 {
+                self.inspection_exec.commit_pause(now_s);
+            }
+            if self.inspection_exec.status().state == InspectionRunState::Cancelling as i32 {
+                self.inspection_exec.commit_cancel(now_s);
+            } else if self
+                .inspection_exec
+                .request_cancel(reason.as_bytes(), b"", now_s)
+            {
+                self.inspection_exec.commit_cancel(now_s);
+            }
+        }
+    }
+
+    fn publish_posture_req(
+        &self,
+        p: &PendingPosture,
+        phase: i32,
+        posture_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
+    ) {
+        let _ = posture_req_pub.publish(&msg::MotionPostureRequest {
+            header: now_header("body"),
+            host_boot_id: self.host_boot_id.clone(),
+            producer_boot_id: self.boot_id.clone(),
+            source_boottime_ns: now_boottime_ns(),
+            client_id: p.client_id.clone(),
+            request_id: p.request_id.clone(),
+            action: p.action,
+            phase,
+            profile_name: p.profile_name.clone(),
+            external_session_id: p.external_session_id.clone(),
+        });
+    }
+
+    fn finish_pending_posture(
+        &mut self,
+        p: PendingPosture,
+        accepted: bool,
+        reason: String,
+        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
+    ) {
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+        self.nav_cmd_cache.insert(
+            p.request_id.clone(),
+            (p.action, accepted, reason.clone()),
+            mono_s,
+        );
+        self.counters.command_acks += 1;
+        self.last_command_accepted = accepted;
+        let _ = ack_pub.publish(&msg::NavigationCommandAck {
+            header: now_header("map"),
+            task_id: p.task_id,
+            request_id: p.request_id,
+            kind: p.action,
+            accepted,
+            duplicate: false,
+            reason,
+        });
+    }
+
+    fn abort_pending_posture(
+        &mut self,
+        reason: &str,
+        posture_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
+        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
+    ) {
+        if let Some(p) = self.pending_posture.take() {
+            self.publish_posture_req(&p, 2, posture_req_pub);
+            self.finish_pending_posture(p, false, reason.to_owned(), ack_pub);
+        }
+    }
+
+    fn handle_posture_ack(
+        &mut self,
+        ack: &msg::MotionPostureAck,
+        now_s: f64,
+        posture_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
+        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) {
+        let matches = self.pending_posture.as_ref().is_some_and(|p| {
+            ack.producer_boot_id == self.boot_id
+                && ack.client_id == p.client_id
+                && ack.request_id == p.request_id
+                && ack.action == p.action
+        });
+        if !matches {
+            return;
+        }
+        if !ack.final_result && ack.reason == "stop_required" {
+            let need_stop = self
+                .pending_posture
+                .as_ref()
+                .is_some_and(|p| p.phase == PosturePhase::Prepare);
+            if need_stop {
+                self.cancel_active_goal("posture_stop_required", goal_pub);
+                self.cancel_active_segment(
+                    "posture_stop_required",
+                    SEGMENT_STATE_CANCELLED,
+                    seg_status_pub,
+                );
+                self.cancel_active_inspection("posture_stop_required", now_s);
+                self.operator.clear("posture_stop_required");
+                self.last_teleop_cmd = LtNavTwist::default();
+                self.last_final_cmd = LtNavTwist::default();
+                self.smoother.reset();
+                self.stop_evidence.on_stop_requested();
+                if let Some(p) = self.pending_posture.as_mut() {
+                    p.phase = PosturePhase::WaitZeroStop;
+                    p.zero_barrier_until = Some(Instant::now() + Duration::from_millis(50));
+                }
+            }
+            return;
+        }
+        if ack.final_result {
+            if let Some(p) = self.pending_posture.take() {
+                let reason = if ack.reason.is_empty() {
+                    if ack.accepted {
+                        "accepted".to_owned()
+                    } else {
+                        "rejected".to_owned()
+                    }
+                } else {
+                    ack.reason.clone()
+                };
+                self.finish_pending_posture(p, ack.accepted, reason, ack_pub);
+            }
+            let _ = posture_req_pub;
+        }
+    }
+
+    fn tick_posture(
+        &mut self,
+        posture_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
+        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
+    ) {
+        let now = Instant::now();
+        let timed_out = self
+            .pending_posture
+            .as_ref()
+            .is_some_and(|p| now.duration_since(p.started_at) >= Duration::from_secs(8));
+        if timed_out {
+            self.abort_pending_posture("driver_posture_timeout", posture_req_pub, ack_pub);
+            return;
+        }
+        let mut send_phase: Option<i32> = None;
+        if let Some(p) = self.pending_posture.as_mut() {
+            match p.phase {
+                PosturePhase::Prepare => {
+                    if p.last_pub_at.elapsed() >= Duration::from_millis(150) {
+                        p.last_pub_at = now;
+                        send_phase = Some(0);
+                    }
+                }
+                PosturePhase::WaitZeroStop => {
+                    if p.zero_barrier_until.is_none_or(|dl| now >= dl) {
+                        p.phase = PosturePhase::Commit;
+                        p.last_pub_at = now;
+                        send_phase = Some(1);
+                    }
+                }
+                PosturePhase::Commit => {
+                    if p.last_pub_at.elapsed() >= Duration::from_millis(150) {
+                        p.last_pub_at = now;
+                        send_phase = Some(1);
+                    }
+                }
+            }
+        }
+        if let (Some(phase), Some(p)) = (send_phase, self.pending_posture.as_ref()) {
+            self.publish_posture_req(p, phase, posture_req_pub);
+        }
+    }
+
     fn fsm_map_identity(&self) -> FsmMapIdentity {
         let m = self.map_identity();
         FsmMapIdentity {
@@ -518,6 +718,9 @@ impl NavdRuntime {
         self.cancel_pending_goal(reason, goal_pub);
         if let Some(g) = self.active_goal.take() {
             g.cancel_flag.store(true, Ordering::SeqCst);
+            if g.from_inspection {
+                self.inspection_goal_dispatched = false;
+            }
             self.emit_goal_status(
                 goal_pub,
                 &g.task_id,
@@ -868,14 +1071,22 @@ impl NavdRuntime {
                 control_mode_name(self.control_mode)
             ));
         }
+        let now_s = now_seconds();
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+        let (gate_ready, gate_reason, _) = self.evaluate_gate(now_s, mono_s);
+        if !gate_ready {
+            return Err(gate_reason.to_owned());
+        }
         let Some((start_pos, start_yaw)) = self.pose else {
             return Err("odometry_unavailable".to_owned());
         };
         if let Some(zone) = self.geofence.violated_zone(goal_xyz[0], goal_xyz[1]) {
             return Err(format!("goal_in_geofence:{zone}"));
         }
+        if !from_inspection && self.inspection_exec.active() {
+            self.cancel_active_inspection("superseded_by_new_goal", now_s);
+        }
 
-        let mono_s = self.start_instant.elapsed().as_secs_f64();
         let radius = if acceptance_radius_m.is_finite() && acceptance_radius_m > 0.01 {
             acceptance_radius_m
         } else {
@@ -1070,15 +1281,52 @@ impl NavdRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_nav_command(
         &mut self,
         req: &msg::NavigationCommandRequest,
+        now_s: f64,
         ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
         path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
         seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+        posture_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
     ) {
         self.counters.nav_cmd_rx += 1;
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+
+        if !req.request_id.is_empty() {
+            if let Some((cached_kind, cached_ok, cached_reason)) =
+                self.nav_cmd_cache.get(&req.request_id, mono_s).cloned()
+            {
+                let (accepted, duplicate, reason) = if cached_kind == req.kind {
+                    (cached_ok, true, cached_reason)
+                } else {
+                    (false, false, "request_id_conflict".to_owned())
+                };
+                self.counters.command_acks += 1;
+                self.last_command_accepted = accepted;
+                let _ = ack_pub.publish(&msg::NavigationCommandAck {
+                    header: now_header("map"),
+                    task_id: req.task_id.clone(),
+                    request_id: req.request_id.clone(),
+                    kind: req.kind,
+                    accepted,
+                    duplicate,
+                    reason,
+                });
+                return;
+            }
+            if self
+                .pending_posture
+                .as_ref()
+                .is_some_and(|p| p.request_id == req.request_id && p.action == req.kind)
+            {
+                // Retried while the correlated driver posture transition is still in flight.
+                return;
+            }
+        }
+
         let (accepted, reason) = match req.kind {
             enums::NavigationCommandKind::GOAL => {
                 let goal_xyz = [
@@ -1132,12 +1380,19 @@ impl NavdRuntime {
                 {
                     self.cancel_pending_goal("cancelled_by_command", goal_pub);
                 } else {
+                    let cancel_insp = req.task_id.is_empty()
+                        || self.active_goal.as_ref().is_some_and(|g| g.from_inspection)
+                        || (self.inspection_exec.active()
+                            && self.inspection_exec.status().task_id == req.task_id.as_bytes());
                     self.cancel_active_goal("cancelled_by_command", goal_pub);
                     self.cancel_active_segment(
                         "cancelled_by_command",
                         SEGMENT_STATE_CANCELLED,
                         seg_status_pub,
                     );
+                    if cancel_insp {
+                        self.cancel_active_inspection("cancelled_by_command", now_s);
+                    }
                     self.smoother.reset();
                 }
                 (true, "cancelled".to_owned())
@@ -1149,32 +1404,48 @@ impl NavdRuntime {
                     SEGMENT_STATE_CANCELLED,
                     seg_status_pub,
                 );
+                self.cancel_active_inspection("stopped_by_command", now_s);
                 self.operator.clear("stop_command");
                 self.last_teleop_cmd = LtNavTwist::default();
                 self.last_final_cmd = LtNavTwist::default();
                 self.smoother.reset();
+                self.stop_evidence.on_stop_requested();
                 (true, "stopped".to_owned())
             }
             enums::NavigationCommandKind::ESTOP => {
                 self.estop = true;
                 save_estop_latch(self.cfg.estop_latch_file.as_deref(), true);
+                if self
+                    .pending_posture
+                    .as_ref()
+                    .is_some_and(|p| p.action != enums::NavigationCommandKind::DISABLE_MOTORS)
+                {
+                    self.abort_pending_posture("estop_active", posture_req_pub, ack_pub);
+                }
                 self.cancel_active_goal("estop", goal_pub);
                 self.cancel_active_segment("estop", SEGMENT_STATE_CANCELLED, seg_status_pub);
+                self.cancel_active_inspection("estop", now_s);
                 self.operator.clear("estop");
+                self.last_teleop_cmd = LtNavTwist::default();
+                self.last_final_cmd = LtNavTwist::default();
                 self.smoother.reset();
+                self.stop_evidence.on_stop_requested();
                 self.hold_reason = "estop_latched".to_owned();
                 (true, "estop_latched".to_owned())
             }
             enums::NavigationCommandKind::CLEAR_ESTOP => {
                 self.estop = false;
                 save_estop_latch(self.cfg.estop_latch_file.as_deref(), false);
+                self.operator.clear("estop_cleared");
+                self.last_teleop_cmd = LtNavTwist::default();
+                self.last_final_cmd = LtNavTwist::default();
+                self.smoother.reset();
                 if self.hold_reason == "estop_latched" {
                     self.hold_reason.clear();
                 }
                 (true, "estop_cleared".to_owned())
             }
             enums::NavigationCommandKind::PAUSE_TASK => {
-                let mono_s = self.start_instant.elapsed().as_secs_f64();
                 if let Some(g) = self.active_goal.as_mut() {
                     g.paused = true;
                     let tid = g.task_id.clone();
@@ -1201,7 +1472,6 @@ impl NavdRuntime {
                 }
             }
             enums::NavigationCommandKind::RESUME_TASK => {
-                let mono_s = self.start_instant.elapsed().as_secs_f64();
                 if self.estop {
                     (false, "estop_active".to_owned())
                 } else if self.active_goal.is_some() {
@@ -1247,58 +1517,66 @@ impl NavdRuntime {
                 }
             }
             enums::NavigationCommandKind::CONFIGURE_MODE => {
-                let target_mode = req.control_mode;
-                if matches!(
-                    target_mode,
-                    enums::NavigationControlMode::AUTONOMY
-                        | enums::NavigationControlMode::TELEOP
-                        | enums::NavigationControlMode::TELEOP_AVOID
-                ) {
-                    // Atomically stop active motion before applying new mode/map bindings.
-                    self.cancel_active_goal("mode_switched", goal_pub);
-                    self.cancel_active_segment(
-                        "mode_switched",
-                        SEGMENT_STATE_CANCELLED,
-                        seg_status_pub,
-                    );
-                    self.operator.clear("mode_switched");
-                    self.last_teleop_cmd = LtNavTwist::default();
-                    self.last_final_cmd = LtNavTwist::default();
-                    self.smoother.reset();
-                    self.control_mode = target_mode;
-                    self.cfg.teleop_local_planner = match target_mode {
-                        enums::NavigationControlMode::TELEOP => false,
-                        enums::NavigationControlMode::TELEOP_AVOID => true,
-                        _ => req.teleop_local_planner,
-                    };
-                    // Replace/clear map identity on full mode switches (mode_name set, non-autonomy,
-                    // or explicit map fields), while allowing bare CLI `mode autonomy` to keep `--map`.
-                    let replace_map = !req.profile_name.is_empty()
-                        || !req.map_path.is_empty()
-                        || !req.map_id.is_empty()
-                        || target_mode != enums::NavigationControlMode::AUTONOMY;
-                    if replace_map {
-                        self.map_path = req.map_path.clone();
-                        self.map_id = req.map_id.clone();
-                        self.map_content_epoch = req.map_content_epoch;
-                        self.map_frame = if req.map_frame.is_empty() {
-                            "map".to_owned()
-                        } else {
-                            req.map_frame.clone()
-                        };
-                    }
-                    if self.has_valid_static_map() {
-                        let _ = self.planner.submit(PlanWorkerJob::Prewarm {
-                            request_id: req.request_id.clone(),
-                            map_path: PathBuf::from(&self.map_path),
-                            identity: self.map_identity(),
-                            options: self.cfg.octo_options,
-                        });
-                    }
-                    self.authority_label = control_mode_name(target_mode).to_owned();
-                    (true, format!("mode:{}", control_mode_name(target_mode)))
+                if self.estop {
+                    (false, "estop_active".to_owned())
                 } else {
-                    (false, "invalid_control_mode".to_owned())
+                    let target_mode = req.control_mode;
+                    if matches!(
+                        target_mode,
+                        enums::NavigationControlMode::AUTONOMY
+                            | enums::NavigationControlMode::TELEOP
+                            | enums::NavigationControlMode::TELEOP_AVOID
+                    ) {
+                        // Atomically stop active motion & drop stale spatial state before applying new mode/map bindings.
+                        self.cancel_active_goal("mode_switched", goal_pub);
+                        self.cancel_active_segment(
+                            "mode_switched",
+                            SEGMENT_STATE_CANCELLED,
+                            seg_status_pub,
+                        );
+                        self.cancel_active_inspection("mode_switched", now_s);
+                        self.operator.clear("mode_switched");
+                        self.last_teleop_cmd = LtNavTwist::default();
+                        self.last_final_cmd = LtNavTwist::default();
+                        self.smoother.reset();
+                        self.stop_evidence.on_stop_requested();
+                        self.reset_spatial_state(true);
+                        self.loc_gate.on_mode_switch();
+                        self.control_mode = target_mode;
+                        self.cfg.teleop_local_planner = match target_mode {
+                            enums::NavigationControlMode::TELEOP => false,
+                            enums::NavigationControlMode::TELEOP_AVOID => true,
+                            _ => req.teleop_local_planner,
+                        };
+                        // Replace/clear map identity on full mode switches (mode_name set, non-autonomy,
+                        // or explicit map fields), while allowing bare CLI `mode autonomy` to keep `--map`.
+                        let replace_map = !req.profile_name.is_empty()
+                            || !req.map_path.is_empty()
+                            || !req.map_id.is_empty()
+                            || target_mode != enums::NavigationControlMode::AUTONOMY;
+                        if replace_map {
+                            self.map_path = req.map_path.clone();
+                            self.map_id = req.map_id.clone();
+                            self.map_content_epoch = req.map_content_epoch;
+                            self.map_frame = if req.map_frame.is_empty() {
+                                "map".to_owned()
+                            } else {
+                                req.map_frame.clone()
+                            };
+                        }
+                        if self.has_valid_static_map() {
+                            let _ = self.planner.submit(PlanWorkerJob::Prewarm {
+                                request_id: req.request_id.clone(),
+                                map_path: PathBuf::from(&self.map_path),
+                                identity: self.map_identity(),
+                                options: self.cfg.octo_options,
+                            });
+                        }
+                        self.authority_label = control_mode_name(target_mode).to_owned();
+                        (true, format!("mode:{}", control_mode_name(target_mode)))
+                    } else {
+                        (false, "invalid_control_mode".to_owned())
+                    }
                 }
             }
             enums::NavigationCommandKind::RESUME_AUTONOMY => {
@@ -1354,11 +1632,72 @@ impl NavdRuntime {
             | enums::NavigationCommandKind::ENTER_EXTERNAL
             | enums::NavigationCommandKind::EXIT_EXTERNAL
             | enums::NavigationCommandKind::ENABLE_EXTERNAL => {
-                (true, "acknowledged".to_owned())
+                let allow_under_estop = matches!(
+                    req.kind,
+                    enums::NavigationCommandKind::DISABLE_MOTORS
+                        | enums::NavigationCommandKind::EXIT_EXTERNAL
+                );
+                if self.estop && !allow_under_estop {
+                    (false, "estop_active".to_owned())
+                } else if req.request_id.trim().is_empty() {
+                    (false, "empty_request_id".to_owned())
+                } else if posture_req_pub.matched_subscribers() == 0 {
+                    // Fail closed: never report accepted:true without a live driver consumer.
+                    (false, "driver_posture_unavailable".to_owned())
+                } else if self.pending_posture.is_some() {
+                    (false, "posture_request_in_progress".to_owned())
+                } else {
+                    if matches!(
+                        req.kind,
+                        enums::NavigationCommandKind::DISABLE_MOTORS
+                            | enums::NavigationCommandKind::ENTER_EXTERNAL
+                    ) {
+                        self.cancel_active_goal("posture_command", goal_pub);
+                        self.cancel_active_segment(
+                            "posture_command",
+                            SEGMENT_STATE_CANCELLED,
+                            seg_status_pub,
+                        );
+                        self.cancel_active_inspection("posture_command", now_s);
+                        self.operator.clear("posture_command");
+                        self.last_teleop_cmd = LtNavTwist::default();
+                        self.last_final_cmd = LtNavTwist::default();
+                        self.smoother.reset();
+                        self.stop_evidence.on_stop_requested();
+                    }
+                    let client_id = if req.client_id.trim().is_empty() {
+                        self.boot_id.clone()
+                    } else {
+                        req.client_id.clone()
+                    };
+                    let now = Instant::now();
+                    let pending = PendingPosture {
+                        task_id: req.task_id.clone(),
+                        request_id: req.request_id.clone(),
+                        client_id,
+                        action: req.kind,
+                        profile_name: req.profile_name.clone(),
+                        external_session_id: req.external_session_id.clone(),
+                        phase: PosturePhase::Prepare,
+                        started_at: now,
+                        last_pub_at: now,
+                        zero_barrier_until: None,
+                    };
+                    self.publish_posture_req(&pending, 0, posture_req_pub);
+                    self.pending_posture = Some(pending);
+                    return;
+                }
             }
             _ => (false, "unsupported_command_kind".to_owned()),
         };
 
+        if !req.request_id.is_empty() {
+            self.nav_cmd_cache.insert(
+                req.request_id.clone(),
+                (req.kind, accepted, reason.clone()),
+                mono_s,
+            );
+        }
         self.counters.command_acks += 1;
         self.last_command_accepted = accepted;
         let _ = ack_pub.publish(&msg::NavigationCommandAck {
@@ -1451,6 +1790,12 @@ impl NavdRuntime {
             reject("control_mode_not_autonomy", 0, false, false);
             return;
         }
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+        let (gate_ready, gate_reason, _) = self.evaluate_gate(now_s, mono_s);
+        if !gate_ready {
+            reject(gate_reason, 0, false, false);
+            return;
+        }
         let Some((pose_pos, _)) = self.pose else {
             reject("odometry_unavailable", 0, false, false);
             return;
@@ -1485,6 +1830,7 @@ impl NavdRuntime {
                 let session_id = grid.session_id.clone();
                 let reset_epoch = grid.reset_epoch;
                 self.cancel_active_goal("preempted_by_segment", goal_pub);
+                self.cancel_active_inspection("preempted_by_segment", now_s);
                 self.last_plan_accepted = true;
             self.last_global_path_points = waypoints.len();
             self.last_global_path = waypoints.clone();
@@ -1995,9 +2341,40 @@ impl NavdRuntime {
         ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionTaskAck>,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
     ) {
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+        if !req.request_id.is_empty() {
+            if let Some((cached_kind, cached_ok, cached_reason)) =
+                self.insp_cmd_cache.get(&req.request_id, mono_s).cloned()
+            {
+                let (accepted, reason) = if cached_kind == req.kind {
+                    (cached_ok, cached_reason)
+                } else {
+                    (false, "request_id_conflict".to_owned())
+                };
+                let _ = ack_pub.publish(&msg::InspectionTaskAck {
+                    header: now_header("map"),
+                    task_id: req.task_id.clone(),
+                    request_id: req.request_id.clone(),
+                    kind: req.kind,
+                    accepted,
+                    reason,
+                });
+                return;
+            }
+        }
         let (accepted, reason) = match req.kind {
             enums::InspectionCommandKind::START => {
-                if let Some(store) = self.inspection_store.as_ref() {
+                if self.estop {
+                    (false, "estop_active".to_owned())
+                } else if self.control_mode != enums::NavigationControlMode::AUTONOMY {
+                    (
+                        false,
+                        format!(
+                            "control_mode_not_autonomy:{}",
+                            control_mode_name(self.control_mode)
+                        ),
+                    )
+                } else if let Some(store) = self.inspection_store.as_ref() {
                     if let Some(route) =
                         store.get(self.map_id.as_bytes(), req.route_id.as_bytes())
                     {
@@ -2041,17 +2418,29 @@ impl NavdRuntime {
                 }
             }
             enums::InspectionCommandKind::RESUME => {
-                let ok = self.inspection_exec.resume(
-                    self.map_id.as_bytes(),
-                    self.map_content_epoch.max(1),
-                    now_s,
-                    req.request_id.as_bytes(),
-                );
-                if ok {
-                    self.inspection_goal_dispatched = false;
-                    (true, "resumed".to_owned())
+                if self.estop {
+                    (false, "estop_active".to_owned())
+                } else if self.control_mode != enums::NavigationControlMode::AUTONOMY {
+                    (
+                        false,
+                        format!(
+                            "control_mode_not_autonomy:{}",
+                            control_mode_name(self.control_mode)
+                        ),
+                    )
                 } else {
-                    (false, "inspection_not_paused".to_owned())
+                    let ok = self.inspection_exec.resume(
+                        self.map_id.as_bytes(),
+                        self.map_content_epoch.max(1),
+                        now_s,
+                        req.request_id.as_bytes(),
+                    );
+                    if ok {
+                        self.inspection_goal_dispatched = false;
+                        (true, "resumed".to_owned())
+                    } else {
+                        (false, "inspection_not_paused".to_owned())
+                    }
                 }
             }
             enums::InspectionCommandKind::CANCEL => {
@@ -2072,6 +2461,13 @@ impl NavdRuntime {
             _ => (false, "unknown_inspection_command".to_owned()),
         };
 
+        if !req.request_id.is_empty() {
+            self.insp_cmd_cache.insert(
+                req.request_id.clone(),
+                (req.kind, accepted, reason.clone()),
+                mono_s,
+            );
+        }
         let _ = ack_pub.publish(&msg::InspectionTaskAck {
             header: now_header("map"),
             task_id: req.task_id.clone(),
@@ -2091,57 +2487,62 @@ impl NavdRuntime {
         insp_event_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionTaskEvent>,
         insp_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionStatus>,
     ) {
-        if !self.inspection_exec.active() {
-            return;
-        }
-        self.inspection_exec.tick(now_s);
+        let active = self.inspection_exec.active();
+        if active {
+            self.inspection_exec.tick(now_s);
 
-        if self.pose.is_some()
-            && self.inspection_exec.status().state == InspectionRunState::Settling as i32
-        {
-            let sample = ArrivalSample {
-                sample_time_s: now_s,
-                linear_speed_mps: linear_speed(self.measured_twist),
-                angular_speed_radps: self.measured_twist.wz.abs(),
-            };
-            self.inspection_exec.on_arrival_sample(sample, now_s);
-        }
+            if self.pose.is_some()
+                && self.inspection_exec.status().state == InspectionRunState::Settling as i32
+            {
+                let sample = ArrivalSample {
+                    sample_time_s: now_s,
+                    linear_speed_mps: linear_speed(self.measured_twist),
+                    angular_speed_radps: self.measured_twist.wz.abs(),
+                };
+                self.inspection_exec.on_arrival_sample(sample, now_s);
+            }
 
-        if !self.inspection_goal_dispatched {
-            if let Some(pt) = self.inspection_exec.pending_goal().cloned() {
-                let st = self.inspection_exec.status().clone();
-                let task_id = String::from_utf8_lossy(&st.task_id).into_owned();
-                let req_id = format!("insp-{}-{}", task_id, st.point_index);
-                self.inspection_exec.on_planning_started(now_s);
-                match self.start_goal(
-                    task_id,
-                    req_id,
-                    [pt.x_m, pt.y_m, pt.z_m],
-                    pt.yaw_rad,
-                    pt.position_tolerance_m,
-                    true,
-                    false,
-                    goal_pub,
-                    path_pub,
-                    seg_status_pub,
-                ) {
-                    Ok(()) => {
-                        self.inspection_goal_dispatched = true;
-                        self.inspection_exec.on_plan_ready(now_s);
-                    }
-                    Err(reason) => {
-                        self.inspection_exec
-                            .on_navigation_failed(reason.as_bytes(), now_s);
+            if !self.inspection_goal_dispatched
+                && !self.estop
+                && self.control_mode == enums::NavigationControlMode::AUTONOMY
+            {
+                if let Some(pt) = self.inspection_exec.pending_goal().cloned() {
+                    let st = self.inspection_exec.status().clone();
+                    let task_id = String::from_utf8_lossy(&st.task_id).into_owned();
+                    let req_id = format!("insp-{}-{}", task_id, st.point_index);
+                    self.inspection_exec.on_planning_started(now_s);
+                    match self.start_goal(
+                        task_id,
+                        req_id,
+                        [pt.x_m, pt.y_m, pt.z_m],
+                        pt.yaw_rad,
+                        pt.position_tolerance_m,
+                        true,
+                        false,
+                        goal_pub,
+                        path_pub,
+                        seg_status_pub,
+                    ) {
+                        Ok(()) => {
+                            self.inspection_goal_dispatched = true;
+                            self.inspection_exec.on_plan_ready(now_s);
+                        }
+                        Err(reason) => {
+                            self.inspection_exec
+                                .on_navigation_failed(reason.as_bytes(), now_s);
+                        }
                     }
                 }
             }
+
+            if self.inspection_exec.route_completion_pending() {
+                self.inspection_exec.commit_route_completion(now_s);
+            }
         }
 
-        if self.inspection_exec.route_completion_pending() {
-            self.inspection_exec.commit_route_completion(now_s);
-        }
-
-        for ev in self.inspection_exec.take_task_events() {
+        let events = self.inspection_exec.take_task_events();
+        let had_events = !events.is_empty();
+        for ev in events {
             let _ = insp_event_pub.publish(&msg::InspectionTaskEvent {
                 header: now_header("map"),
                 boot_id: self.boot_id.clone(),
@@ -2166,25 +2567,27 @@ impl NavdRuntime {
             });
         }
 
-        let st = self.inspection_exec.status();
-        let _ = insp_status_pub.publish(&msg::InspectionStatus {
-            header: now_header("map"),
-            task_id: String::from_utf8_lossy(&st.task_id).into_owned(),
-            route_id: String::from_utf8_lossy(&st.route_id).into_owned(),
-            route_revision: st.route_revision,
-            state: st.state as i32,
-            point_index: st.point_index as u32,
-            point_count: st.point_count as u32,
-            loop_index: st.loop_index as u32,
-            retry_count: st.retry_count as u32,
-            action: String::from_utf8_lossy(&st.action).into_owned(),
-            action_request_id: String::from_utf8_lossy(&st.action_request_id).into_owned(),
-            evidence_id: String::from_utf8_lossy(&st.evidence_id).into_owned(),
-            phase_started_at: st.phase_started_at_s,
-            stable_since: st.stable_since_s,
-            deadline: st.deadline_s,
-            reason: String::from_utf8_lossy(&st.reason).into_owned(),
-        });
+        if active || had_events {
+            let st = self.inspection_exec.status();
+            let _ = insp_status_pub.publish(&msg::InspectionStatus {
+                header: now_header("map"),
+                task_id: String::from_utf8_lossy(&st.task_id).into_owned(),
+                route_id: String::from_utf8_lossy(&st.route_id).into_owned(),
+                route_revision: st.route_revision,
+                state: st.state as i32,
+                point_index: st.point_index as u32,
+                point_count: st.point_count as u32,
+                loop_index: st.loop_index as u32,
+                retry_count: st.retry_count as u32,
+                action: String::from_utf8_lossy(&st.action).into_owned(),
+                action_request_id: String::from_utf8_lossy(&st.action_request_id).into_owned(),
+                evidence_id: String::from_utf8_lossy(&st.evidence_id).into_owned(),
+                phase_started_at: st.phase_started_at_s,
+                stable_since: st.stable_since_s,
+                deadline: st.deadline_s,
+                reason: String::from_utf8_lossy(&st.reason).into_owned(),
+            });
+        }
     }
 
     fn compute_control(
@@ -2240,6 +2643,12 @@ impl NavdRuntime {
             self.smoother.reset();
             return LtNavTwist::default();
         }
+        if self.pending_posture.is_some() {
+            self.hold_reason = "posture_transition".to_owned();
+            self.last_teleop_cmd = LtNavTwist::default();
+            self.smoother.reset();
+            return LtNavTwist::default();
+        }
 
         let op_cmd = self.operator.evaluate(now_s);
         let in_teleop_mode = self.control_mode != enums::NavigationControlMode::AUTONOMY;
@@ -2252,6 +2661,7 @@ impl NavdRuntime {
         let mut using_scan_spline = false;
         let mut awaiting_scan = false;
         let mut scan_blocked = false;
+        let mut gate_blocked = false;
 
         let (raw_cmd, manual_mode, is_autonomy_path) = if in_teleop_mode || operator_takeover {
             self.authority_label = if operator_takeover {
@@ -2274,12 +2684,13 @@ impl NavdRuntime {
         } else {
             self.authority_label = "autonomy".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
-            let odom_fresh =
-                self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
-            if !odom_fresh {
+            let (gate_ready, gate_reason, _) = self.evaluate_gate(now_s, mono_s);
+            if !gate_ready {
                 if self.active_goal.is_some() || self.active_segment.is_some() {
-                    self.hold_reason = "odometry_stale".to_owned();
+                    self.hold_reason = gate_reason.to_owned();
+                    gate_blocked = true;
                 }
+                self.smoother.reset();
                 (LtNavTwist::default(), false, false)
             } else if let Some((pos, yaw)) = self.pose {
                 // Advance NavFsm backoff timers before stepping motion.
@@ -2686,7 +3097,7 @@ impl NavdRuntime {
         } else if scan_blocked {
             self.hold_reason = self.last_local_reason.clone();
             self.execution_state = enums::NavigationExecutionState::BLOCKED;
-        } else if decision.stopped == 0 && !recovery_active {
+        } else if decision.stopped == 0 && !recovery_active && !gate_blocked {
             self.hold_reason.clear();
             if self.execution_state == enums::NavigationExecutionState::REACHED {
                 self.last_local_reason = "goal_reached".to_owned();
@@ -2890,19 +3301,19 @@ impl NavdRuntime {
             let _ = fs::create_dir_all(parent);
         }
         let now_s = now_seconds();
-        let odom_fresh =
-            self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
-        let (gate_ready, gate_reason) = if self.control_mode == enums::NavigationControlMode::TELEOP
-            || !self.cfg.check_obstacle
-        {
-            (true, "ready")
-        } else if !odom_fresh {
-            (false, "waiting_for_odometry")
-        } else {
-            (true, "ready")
-        };
+        let mono_s = self.start_instant.elapsed().as_secs_f64();
+        let (gate_ready, gate_reason, require_loc_health) = self.evaluate_gate(now_s, mono_s);
         let zero_output = linear_speed(self.last_final_cmd) < 1e-4
             && self.last_final_cmd.wz.abs() < 1e-4;
+        let (stop_state, stop_reason, driver_zero_confirmed) = self.stop_evidence.evaluate(
+            zero_output,
+            self.cfg.publish_cmd_vel,
+            mono_s,
+            self.cfg.driver_control_max_age_s,
+        );
+        let driver_fresh = self
+            .stop_evidence
+            .driver_fresh(mono_s, self.cfg.driver_control_max_age_s);
         let goal_reached = self.execution_state == enums::NavigationExecutionState::REACHED
             || self.lifecycle_state == enums::NavigationLifecycle::SUCCESS;
         let counters = json!({
@@ -2986,19 +3397,15 @@ impl NavdRuntime {
                 "overruns": [],
             },
         });
-        let motion_stop_evidence = if zero_output && self.driver_zero_output {
-            json!({
-                "state": "CONFIRMED",
-                "reason": "stop_confirmed",
-                "output_sequence": self.output_seq,
-            })
-        } else {
-            json!({
-                "state": "NOT_REQUESTED",
-                "reason": "nonzero_output_published",
-                "output_sequence": self.output_seq,
-            })
-        };
+        let motion_stop_evidence = json!({
+            "state": stop_state,
+            "reason": stop_reason,
+            "output_sequence": self.output_seq,
+            "driver_seen": self.stop_evidence.driver_seen,
+            "driver_fresh": driver_fresh,
+            "driver_zero_output": self.stop_evidence.driver_zero_output,
+            "driver_accepted_sequence": self.stop_evidence.driver_accepted_seq,
+        });
         let operator_takeover_latched = self.control_mode == enums::NavigationControlMode::AUTONOMY
             && self.operator.has_authority;
         let resume_required = operator_takeover_latched;
@@ -3045,7 +3452,17 @@ impl NavdRuntime {
                 "ready": gate_ready,
                 "reason": gate_reason,
                 "require_odom": true,
-                "require_localization_health": true,
+                "require_localization_health": require_loc_health,
+                "map_odom_tf_fresh": self.map_tf_fresh(mono_s),
+            },
+            "localization_health": {
+                "seen": self.loc_gate.seen,
+                "fresh": self.loc_gate.health_fresh(mono_s, self.cfg.localization_health_max_age_s),
+                "state": self.loc_gate.state,
+                "reason": self.loc_gate.reason,
+                "source_epoch": self.loc_gate.source_epoch,
+                "map_frame_jump_sequence": self.loc_gate.jump_seq,
+                "quality": self.loc_gate.quality,
             },
             "ready": gate_ready,
             "navigation_ready": gate_ready && !self.estop && !resume_required,
@@ -3066,7 +3483,7 @@ impl NavdRuntime {
             "local_planner": "scan",
             "estop": self.estop,
             "zero_output": zero_output,
-            "driver_zero_output": self.driver_zero_output,
+            "driver_zero_output": driver_zero_confirmed,
             "authority": self.authority_label,
             "hold_reason": self.hold_reason,
             "recovery_state": self.recovery_state,
@@ -3195,11 +3612,27 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::MAPS_STATE.wire_key,
         topics::MAPS_STATE.qos,
     )?;
+    let loc_health_sub = session.declare_typed_subscriber::<msg::Text>(
+        topics::LOCALIZATION_HEALTH.wire_key,
+        topics::LOCALIZATION_HEALTH.qos,
+    )?;
+    let loc_quality_sub = session.declare_typed_subscriber::<msg::Float32>(
+        topics::LOCALIZATION_QUALITY.wire_key,
+        topics::LOCALIZATION_QUALITY.qos,
+    )?;
+    let posture_ack_sub = session.declare_typed_subscriber::<msg::MotionPostureAck>(
+        topics::MOTION_POSTURE_ACK.wire_key,
+        topics::MOTION_POSTURE_ACK.qos,
+    )?;
 
     // Publishers
     let cmd_vel_pub = session.declare_typed_publisher::<msg::FinalVelocityCommand>(
         topics::CMD_VEL.wire_key,
         topics::CMD_VEL.qos,
+    )?;
+    let posture_req_pub = session.declare_typed_publisher::<msg::MotionPostureRequest>(
+        topics::MOTION_POSTURE_REQUEST.wire_key,
+        topics::MOTION_POSTURE_REQUEST.qos,
     )?;
     let nav_ack_pub = session.declare_typed_publisher::<msg::NavigationCommandAck>(
         topics::NAV_COMMAND_ACK.wire_key,
@@ -3296,22 +3729,63 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         }
         let loop_start = Instant::now();
         let now_s = now_seconds();
+        let mono_s = rt.start_instant.elapsed().as_secs_f64();
         rt.counters.ticks += 1;
+        rt.has_health_pub = loc_health_sub.matched_publishers() > 0;
+        let mut status_dirty = false;
 
         // 1. Drain latest sensor & state inputs.
         while let Ok(Some((tf, _))) = tf_sub.take() {
             if let Some(next_tf) = RigidTransform::from_tf_map_odom(&tf) {
+                if let Some(prev_tf) = rt.map_odom_tf {
+                    if is_tf_jump(&prev_tf, &next_tf) {
+                        rt.cancel_active_goal("map_frame_jump", &goal_status_pub);
+                        rt.cancel_active_segment(
+                            "map_frame_jump",
+                            SEGMENT_STATE_CANCELLED,
+                            &seg_status_pub,
+                        );
+                        rt.smoother.reset();
+                        rt.reset_spatial_state(false);
+                        status_dirty = true;
+                    }
+                }
                 rt.map_odom_tf = Some(next_tf);
+                rt.last_map_odom_at_s = mono_s;
                 if next_tf.stamp_s.is_finite() && next_tf.stamp_s > 0.0 {
                     rt.map_odom_buf.push(next_tf.stamp_s, next_tf);
                 }
             }
         }
 
+        while let Ok(Some((health, _))) = loc_health_sub.take() {
+            if rt.loc_gate.on_health_json(&health.data, mono_s) {
+                rt.cancel_active_goal("map_frame_jump", &goal_status_pub);
+                rt.cancel_active_segment(
+                    "map_frame_jump",
+                    SEGMENT_STATE_CANCELLED,
+                    &seg_status_pub,
+                );
+                rt.smoother.reset();
+                rt.reset_spatial_state(false);
+                status_dirty = true;
+            }
+        }
+        while let Ok(Some((qual, _))) = loc_quality_sub.take() {
+            rt.loc_gate.on_quality(qual.data, mono_s);
+        }
+
         while let Ok(Some((odom, _))) = odom_sub.take() {
             let p = &odom.pose.pose.position;
             let q = &odom.pose.pose.orientation;
             if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                rt.last_odom_frame_id = odom.header.frame_id.clone();
+                rt.measured_twist = LtNavTwist {
+                    vx: odom.twist.twist.linear.x,
+                    vy: odom.twist.twist.linear.y,
+                    wz: odom.twist.twist.angular.z,
+                };
+                rt.counters.odom_rx += 1;
                 let odom_stamp = (odom.header.stamp.sec as f64)
                     + (odom.header.stamp.nanosec as f64) * 1e-9;
                 let ob = RigidTransform::from_odometry(&odom).unwrap_or(RigidTransform {
@@ -3324,20 +3798,34 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     qw: 1.0,
                     stamp_s: odom_stamp,
                 });
-                let map_body = if odom.header.frame_id == "odom" {
-                    let mo = if odom_stamp.is_finite() && odom_stamp > 0.0 {
-                        rt.map_odom_buf
-                            .sample(odom_stamp, 0.50)
-                            .map(|(t, _)| t)
-                            .or_else(|| {
-                                rt.map_odom_tf.filter(|tf| {
-                                    tf.stamp_s <= 0.0 || (odom_stamp - tf.stamp_s).abs() <= 1.0
+                let map_body = if odom.header.frame_id == "odom" && rt.map_frame != "odom" {
+                    let mo = if rt.map_tf_fresh(mono_s) {
+                        if odom_stamp.is_finite() && odom_stamp > 0.0 {
+                            rt.map_odom_buf
+                                .sample(odom_stamp, 0.50)
+                                .map(|(t, _)| t)
+                                .or_else(|| {
+                                    rt.map_odom_tf.filter(|tf| {
+                                        tf.stamp_s <= 0.0
+                                            || (odom_stamp - tf.stamp_s).abs()
+                                                <= rt.cfg.tf_max_age_s.max(0.1)
+                                    })
                                 })
-                            })
+                        } else {
+                            rt.map_odom_tf
+                        }
                     } else {
-                        rt.map_odom_tf
+                        None
                     };
-                    mo.map(|mo| mo.compose(&ob)).unwrap_or(ob)
+                    match mo {
+                        Some(mo) => mo.compose(&ob),
+                        None if rt.requires_map_tf() => {
+                            rt.pose = None;
+                            rt.pose_tf = None;
+                            continue;
+                        }
+                        None => ob,
+                    }
                 } else {
                     ob
                 };
@@ -3353,78 +3841,94 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     rt.pose_buf.push(odom_stamp, map_body);
                     rt.update_odom_clock(odom_stamp);
                 }
-                rt.measured_twist = LtNavTwist {
-                    vx: odom.twist.twist.linear.x,
-                    vy: odom.twist.twist.linear.y,
-                    wz: odom.twist.twist.angular.z,
-                };
                 rt.last_odom_at_s = now_s;
-                rt.counters.odom_rx += 1;
                 rt.scene.ensure_initialized(pos);
             }
+        }
+        if rt.requires_map_tf()
+            && rt.last_odom_frame_id == "odom"
+            && !rt.map_tf_fresh(mono_s)
+        {
+            rt.pose = None;
+            rt.pose_tf = None;
         }
 
         if let Ok(Some((cloud, _, drained))) = cloud_sub.take_latest() {
             rt.counters.cloud_rx += drained as u64;
-            let c_stamp = (cloud.header.stamp.sec as f64)
-                + (cloud.header.stamp.nanosec as f64) * 1e-9;
-            let map_body = if c_stamp.is_finite() && c_stamp > 0.0 {
-                rt.pose_buf
-                    .sample(c_stamp, 0.35)
-                    .map(|(t, _)| t)
+            if !(rt.requires_map_tf() && rt.pose_tf.is_none()) {
+                let c_stamp = (cloud.header.stamp.sec as f64)
+                    + (cloud.header.stamp.nanosec as f64) * 1e-9;
+                let map_body = if c_stamp.is_finite() && c_stamp > 0.0 {
+                    rt.pose_buf
+                        .sample(c_stamp, 0.35)
+                        .map(|(t, _)| t)
+                        .or_else(|| {
+                            rt.pose_tf.filter(|tf| {
+                                tf.stamp_s <= 0.0 || (c_stamp - tf.stamp_s).abs() <= 0.35
+                            })
+                        })
+                } else {
+                    rt.pose_tf
+                };
+                let map_odom = if c_stamp.is_finite() && c_stamp > 0.0 {
+                    rt.map_odom_buf
+                        .sample(c_stamp, 0.50)
+                        .map(|(t, _)| t)
+                        .or_else(|| {
+                            rt.map_odom_tf.filter(|tf| {
+                                tf.stamp_s <= 0.0 || (c_stamp - tf.stamp_s).abs() <= 0.50
+                            })
+                        })
+                } else {
+                    rt.map_odom_tf
+                };
+                let origin = map_body
+                    .map(|tf| {
+                        tf.transform_point([
+                            rt.cfg.sensor_offset_x_m,
+                            rt.cfg.sensor_offset_y_m,
+                            rt.cfg.sensor_offset_z_m,
+                        ])
+                    })
                     .or_else(|| {
-                        rt.pose_tf.filter(|tf| {
-                            tf.stamp_s <= 0.0 || (c_stamp - tf.stamp_s).abs() <= 0.35
+                        rt.pose.map(|(p, _)| {
+                            [
+                                p[0] + rt.cfg.sensor_offset_x_m,
+                                p[1] + rt.cfg.sensor_offset_y_m,
+                                p[2] + rt.cfg.sensor_offset_z_m,
+                            ]
                         })
                     })
-            } else {
-                rt.pose_tf
-            };
-            let map_odom = if c_stamp.is_finite() && c_stamp > 0.0 {
-                rt.map_odom_buf
-                    .sample(c_stamp, 0.50)
-                    .map(|(t, _)| t)
-                    .or_else(|| {
-                        rt.map_odom_tf.filter(|tf| {
-                            tf.stamp_s <= 0.0 || (c_stamp - tf.stamp_s).abs() <= 0.50
-                        })
-                    })
-            } else {
-                rt.map_odom_tf
-            };
-            let origin = map_body
-                .map(|tf| {
-                    tf.transform_point([
-                        rt.cfg.sensor_offset_x_m,
-                        rt.cfg.sensor_offset_y_m,
-                        rt.cfg.sensor_offset_z_m,
-                    ])
-                })
-                .or_else(|| {
-                    rt.pose.map(|(p, _)| {
-                        [
-                            p[0] + rt.cfg.sensor_offset_x_m,
-                            p[1] + rt.cfg.sensor_offset_y_m,
-                            p[2] + rt.cfg.sensor_offset_z_m,
-                        ]
-                    })
-                })
-                .unwrap_or([0.0, 0.0, rt.cfg.sensor_offset_z_m]);
-            rt.last_sensor_origin = origin;
-            let mono_s = rt.start_instant.elapsed().as_secs_f64();
-            rt.scene.ingest_cloud_transformed(
-                origin,
-                &cloud,
-                map_body.as_ref(),
-                map_odom.as_ref(),
-                now_s,
-                mono_s,
-            );
+                    .unwrap_or([0.0, 0.0, rt.cfg.sensor_offset_z_m]);
+                rt.last_sensor_origin = origin;
+                let cloud_mono_s = rt.start_instant.elapsed().as_secs_f64();
+                rt.scene.ingest_cloud_transformed(
+                    origin,
+                    &cloud,
+                    map_body.as_ref(),
+                    map_odom.as_ref(),
+                    now_s,
+                    cloud_mono_s,
+                );
+            }
         }
 
         while let Ok(Some((ds, _))) = driver_sub.take() {
-            rt.driver_zero_output = ds.zero_output;
+            rt.stop_evidence.on_driver_state(&ds, mono_s);
         }
+
+        while let Ok(Some((ack, _))) = posture_ack_sub.take() {
+            rt.handle_posture_ack(
+                &ack,
+                now_s,
+                &posture_req_pub,
+                &nav_ack_pub,
+                &goal_status_pub,
+                &seg_status_pub,
+            );
+            status_dirty = true;
+        }
+        rt.tick_posture(&posture_req_pub, &nav_ack_pub);
 
         while let Ok(Some((ms, _))) = maps_state_sub.take() {
             if ms.active_map.present && !ms.active_map.map_id.is_empty() {
@@ -3458,14 +3962,15 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         }
 
         // 2. Process control commands & queries.
-        let mut status_dirty = false;
         while let Ok(Some((req, _))) = nav_cmd_sub.take() {
             rt.handle_nav_command(
                 &req,
+                now_s,
                 &nav_ack_pub,
                 &goal_status_pub,
                 &global_path_pub,
                 &seg_status_pub,
+                &posture_req_pub,
             );
             status_dirty = true;
         }
@@ -3514,6 +4019,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 now_s,
                 rt.control_mode,
                 rt.cfg.allow_teleop_takeover,
+                rt.estop,
                 rt.output_seq,
             );
             let _ = op_ack_pub.publish(&ack);
@@ -3522,8 +4028,12 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
 
         while let Ok(Some((sample, _))) = op_sample_sub.take() {
             rt.counters.op_sample_rx += 1;
-            rt.operator
-                .handle_sample(&sample, now_s, rt.cfg.teleop_cmd_max_age_s);
+            rt.operator.handle_sample(
+                &sample,
+                now_s,
+                rt.cfg.teleop_cmd_max_age_s,
+                rt.estop,
+            );
         }
 
         while let Ok(Some((req, _))) = geofence_sub.take() {
@@ -3589,6 +4099,8 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             cmd_vel_msg.source_wall_ns = now_unix_ns();
             cmd_vel_msg.twist = twist_to_msg(final_cmd);
             let _ = cmd_vel_pub.publish(&cmd_vel_msg);
+            let is_zero = linear_speed(final_cmd) < 1e-4 && final_cmd.wz.abs() < 1e-4;
+            rt.stop_evidence.on_cmd_published(is_zero);
         }
 
         // 5. Publish periodic NavigationState & OperatorMotionStatus (10 Hz or immediately on control change).

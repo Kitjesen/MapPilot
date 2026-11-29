@@ -44,9 +44,16 @@ export function useRecordingSceneWindow(sessionId: string, time: number, info: R
         const scene = await readWindow(index)
         if (controller.signal.aborted) return
         setResult({ key, scene, sessionId, roles })
-        if ((index + 1) * SCENE_WINDOW_SECONDS < duration) await readWindow(index + 1)
       } catch (cause: unknown) {
         if (!controller.signal.aborted) setResult({ key, sessionId, roles, error: cause instanceof Error ? cause.message : String(cause) })
+        return
+      }
+      if ((index + 1) * SCENE_WINDOW_SECONDS < duration) {
+        try {
+          await readWindow(index + 1)
+        } catch {
+          // Speculative lookahead failure must not erase the loaded current window.
+        }
       }
     }
     void read()

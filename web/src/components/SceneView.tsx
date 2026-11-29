@@ -32,7 +32,7 @@ import {
   sceneRelocalizationSeed,
   sceneTrailStorageKey,
 } from '../services/sceneTelemetry.ts'
-import { shouldRefreshMapChunks, type MapChunkFocus } from '../services/mapPreview.ts'
+import { MapPreviewError, shouldRefreshMapChunks, type MapChunkFocus } from '../services/mapPreview.ts'
 import {
   archivedMapStatus,
   failedMapSaveStatus,
@@ -229,6 +229,11 @@ function SceneViewComponent(props: SceneViewProps) {
   const [cameraExpanded, setCameraExpanded] = useState(false)
   const [cameraStatus, setCameraStatus] = useState<CameraMediaStatus | null>(null)
   const [cameraPipState, setCameraPipState] = useState<CameraPipState>({ hasFrame: false, lastFrameAt: null })
+  const [cameraEverLive, setCameraEverLive] = useState(false)
+  const handleCameraPipStateChange = useCallback((next: CameraPipState) => {
+    if (next.hasFrame || next.lastFrameAt !== null) setCameraEverLive(true)
+    setCameraPipState(next)
+  }, [])
   const [saveModalOpen, setSaveModalOpen] = useState(false)
   const [autoProcess, setAutoProcess] = useState(true)
   const [sceneDockTarget, setSceneDockTarget] = useState<HTMLElement | null>(null)
@@ -243,6 +248,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const [sceneAssets, setSceneAssets] = useState<MapSceneAssets | null>(null)
   const sceneAssetsInitMapRef = useRef<string | null>(null)
   const fittedSavedMapRef = useRef<string | null>(null)
+  const savedMapEpochRefreshRef = useRef<string | null>(null)
   const [localNowS, setLocalNowS] = useState(() => Date.now() / 1000)
   const [localPlannerSnapshot, setLocalPlannerSnapshot] = useState<NavigationDdsSnapshotResponse | null>(null)
   const [safetyView, setSafetyView] = useState<'slice' | 'volume'>('slice')
@@ -369,6 +375,7 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [sseState.connected])
 
   const cameraAvailable = cameraPipState.hasFrame || cameraPipState.lastFrameAt !== null
+    || (cameraEverLive && sseState.connected && cameraStatus?.status !== 'not_loaded')
     || (cameraStatus !== null && cameraStatus.status !== 'not_loaded')
   const cameraVisible = cameraPreference && cameraAvailable
   const cameraPipLabel = cameraPipState.hasFrame ? '实时画面'
@@ -830,6 +837,7 @@ function SceneViewComponent(props: SceneViewProps) {
   useEffect(() => {
     setSavedMapCloud(undefined); setSavedMapLoadError(null); setSavedMapChunkFocus(null)
     setSceneAssets(null); sceneAssetsInitMapRef.current = null; fittedSavedMapRef.current = null
+    savedMapEpochRefreshRef.current = null
     setLayers(prev => (prev.cloud && !prev.splatScene && !prev.structuralMesh)
       ? prev
       : { ...prev, cloud: true, splatScene: false, structuralMesh: false })
@@ -864,7 +872,8 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [activeMapName, activeMapContentEpoch, showSavedMapInScene, sseState.connected])
 
   useEffect(() => {
-    if (!showSavedMapInScene || !poseAvailable || requiredSavedMapLod === 'full' || savedMapCloud?.chunked === false) return
+    // Only track chunk focus when chunk streaming is actually active; avoids restarting full-PCD loads on robot motion.
+    if (!showSavedMapInScene || !poseAvailable || requiredSavedMapLod === 'full' || savedMapCloud?.chunked !== true) return
     const liveFocus = { x: robotX, y: robotY }
     const reference = savedMapChunkFocus ?? savedMapCloud?.chunkCenter
     if (shouldRefreshMapChunks(reference, liveFocus, savedMapCloud?.chunkSizeM ?? undefined)) setSavedMapChunkFocus(liveFocus)
@@ -878,8 +887,9 @@ function SceneViewComponent(props: SceneViewProps) {
     )
     const contentEpochChanged = activeMapContentEpoch != null && savedMapCloud?.contentEpoch != null && savedMapCloud.contentEpoch !== activeMapContentEpoch
     const needsLodUpgrade = requiredSavedMapLod === 'full' && savedMapCloud?.lod !== 'full'
+    const chunkFocus = savedMapCloud?.chunked === true ? savedMapChunkFocus : null
     const needsChunkRefresh = requiredSavedMapLod !== 'full' && savedMapCloud?.chunked === true
-      && shouldRefreshMapChunks(savedMapCloud.chunkCenter, savedMapChunkFocus, savedMapCloud.chunkSizeM ?? undefined)
+      && shouldRefreshMapChunks(savedMapCloud.chunkCenter, chunkFocus, savedMapCloud.chunkSizeM ?? undefined)
     if (savedMapFlat !== undefined && !savedMapNeedsEpochRebind && !contentEpochChanged && !needsLodUpgrade && !needsChunkRefresh) return
 
     let cancelled = false
@@ -892,19 +902,44 @@ function SceneViewComponent(props: SceneViewProps) {
       activeAbort = abort
       api.fetchSavedMapPointCloud(activeMapName, {
         lod: requiredSavedMapLod, contentEpoch: targetContentEpoch,
-        streamChunks: false, focus: savedMapChunkFocus, signal: abort.signal,
+        streamChunks: false, focus: chunkFocus, signal: abort.signal,
       })
-        .then(savedMap => { if (!cancelled) { setSavedMapCloud(savedMap); setSavedMapLoadError(null) } })
+        .then(savedMap => {
+          if (!cancelled) {
+            savedMapEpochRefreshRef.current = null
+            setSavedMapCloud(savedMap)
+            setSavedMapLoadError(null)
+          }
+        })
         .catch((error: unknown) => {
           if (!cancelled && !abort.signal.aborted) {
             setSavedMapLoadError(error instanceof Error ? error.message : String(error))
+            if (error instanceof MapPreviewError && error.code === 'epoch_mismatch') {
+              const epochKey = `${activeMapName}:${targetContentEpoch ?? ''}`
+              if (!observe && savedMapEpochRefreshRef.current !== epochKey) {
+                savedMapEpochRefreshRef.current = epochKey
+                api.invalidateCoalesced('mapList')
+                void loadMaps()
+              }
+              return
+            }
+            if (
+              error instanceof MapPreviewError
+              && error.status != null
+              && error.status >= 400
+              && error.status < 500
+              && error.status !== 408
+              && error.status !== 429
+            ) {
+              return
+            }
             retryTimer = setTimeout(loadSavedMap, 1500)
           }
         })
     }
     loadSavedMap()
     return () => { cancelled = true; activeAbort?.abort(); if (retryTimer !== null) clearTimeout(retryTimer) }
-  }, [activeMapContentEpoch, activeMapName, cloud.epoch, cloud.frameId, mapListStatus, observe, requiredSavedMapLod, savedMapChunkFocus, savedMapCloud, savedMapFlat, showSavedMapInScene, session?.product_session_id, sseState.connected])
+  }, [activeMapContentEpoch, activeMapName, cloud.epoch, cloud.frameId, loadMaps, mapListStatus, observe, requiredSavedMapLod, savedMapChunkFocus, savedMapCloud, savedMapFlat, showSavedMapInScene, session?.product_session_id, sseState.connected])
 
   const handleRouteDraftPoint = useCallback((x: number, y: number, selectedZ?: number, mode: GoalPickMode = 'plane') => {
     if (routeDraftLocked) return
@@ -1204,11 +1239,15 @@ function SceneViewComponent(props: SceneViewProps) {
   }
 
   const toggleLayer = useCallback((key: keyof SceneLayers) => {
-    setLayers(prev => {
-      const enabled = !prev[key]
-      if (key === 'elevation') onElevationSubscriptionChange?.(enabled)
-      return { ...prev, [key]: enabled }
-    })
+    setLayers(prev => ({ ...prev, [key]: !prev[key] }))
+  }, [])
+
+  useEffect(() => {
+    onElevationSubscriptionChange?.(layers.elevation)
+  }, [layers.elevation, onElevationSubscriptionChange])
+
+  useEffect(() => () => {
+    onElevationSubscriptionChange?.(false)
   }, [onElevationSubscriptionChange])
 
   // Stable layers object so React.memo(Scene3D) skips redundant reconciliations.
@@ -1489,7 +1528,7 @@ function SceneViewComponent(props: SceneViewProps) {
                   toggleRef={cameraToggleRef}
                   onToggleExpand={handleToggleCameraExpand}
                   onCollapseExpand={handleCollapseCameraExpand}
-                  onStateChange={setCameraPipState}
+                  onStateChange={handleCameraPipStateChange}
                 />
               </Suspense>
             )}

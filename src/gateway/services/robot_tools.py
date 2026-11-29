@@ -19,6 +19,36 @@ def snapshot_jpeg(gw):
     return _snapshot_jpeg(gw)
 
 
+def _gnss_capability(gw, description: dict) -> dict:
+    from gateway.services.geography import geographic_location
+
+    geo = geographic_location()
+    state = str(geo.get("state") or "unavailable")
+    available = state == "ready"
+    configured = state in {"ready", "no_fix", "stale"}
+    if not configured and isinstance(description.get("sensors"), dict) and "gnss" in description["sensors"]:
+        configured = True
+    if not configured:
+        loc = getattr(gw, "_localization_status", None)
+        if isinstance(loc, dict):
+            fusion = loc.get("gnss_fusion_health")
+            if isinstance(fusion, dict) and any(
+                fusion.get(key) is True for key in ("enabled", "configured", "available")
+            ):
+                configured = True
+    if not configured:
+        plan = getattr(gw, "_compiled_run_plan", None)
+        has_process = getattr(plan, "has_process", None)
+        if callable(has_process) and has_process("gnss"):
+            configured = True
+    return {
+        "configured": configured,
+        "available": available,
+        "state": state,
+        "datum": geo.get("datum", "WGS84"),
+    }
+
+
 def capabilities(gw):
     source = getattr(gw, "_observations", None)
     description = source.capabilities() if source is not None else {"provider": None, "sensors": {}}
@@ -28,9 +58,12 @@ def capabilities(gw):
     if joint is not None:
         sensors["joints"] = {"configured": True, "provider": "joint_state", "names": joint.names,
                              "joint_count": len(joint.names), "clock": "unix", "units": "rad, rad/s, N m"}
+    camera = build_camera_status(gw)
+    camera.setdefault("configured", camera.get("status") != "not_loaded")
     return {"success": True, "robot": robot_model(gw), "provider": description["provider"], "sensors": sensors,
-            "camera": build_camera_status(gw),
+            "camera": camera,
             "lidar": {"configured": getattr(gw, "_cloud_viewer", None) is not None, "kind": "scan", "units": "m"},
+            "gnss": _gnss_capability(gw, description),
             "navigation": {"configured": read_navigation_status() is not None},
             "note": "Configured means an adapter exists, not proof of a live measurement. Read a sample to verify."}
 

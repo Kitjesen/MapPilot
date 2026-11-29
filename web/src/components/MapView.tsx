@@ -10,7 +10,7 @@ import { PromptModal, ConfirmModal } from './Modal'
 import { MapStatusIcon } from './MapLibrary.tsx'
 import { MapGallery } from './MapGallery.tsx'
 import { useMapSaves } from '../hooks/useMapSaves.ts'
-import { mapLibraryEntries, mapLibraryStatus } from '../services/mapSavePresentation.ts'
+import { mapBlockerLabel, mapLibraryEntries, mapLibraryStatus } from '../services/mapSavePresentation.ts'
 import type { Locale } from '../i18n'
 import { isObservationMode } from '../services/observationMode.ts'
 import { parseInitialPose, type InitialPoseInput, type LocalizationInitialPose } from '../services/localizationInitialPose.ts'
@@ -454,8 +454,8 @@ export function MapView({
                       <div><dt>保存点云</dt><dd>{selectedInfo.has_pcd ? '已保存' : '缺失'}</dd></div>
                     </dl>}
                     {!!selectedInfo?.activation_blockers?.length && <details>
-                      <summary>服务原因</summary>
-                      {selectedInfo.activation_blockers.map(blocker => <p key={blocker}>{blocker}</p>)}
+                      <summary>未就绪原因</summary>
+                      {selectedInfo.activation_blockers.map(blocker => <p key={blocker}>{mapBlockerLabel(blocker, typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1')}</p>)}
                     </details>}
                     {saveStatus?.state === 'saved' && saveStatus.name === selectedMap && <details>
                       <summary>保存详情</summary>

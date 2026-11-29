@@ -44,6 +44,7 @@ SSE_EVENT_TYPES = (
     "agent_message",
     "agent_turn",
     "agent_approval",
+    "agent_thought",
 )
 SSE_DIAGNOSTIC_EVENT_TYPES = (
     "gnss_fusion",

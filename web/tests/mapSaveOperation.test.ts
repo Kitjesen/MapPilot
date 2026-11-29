@@ -270,7 +270,8 @@ test('successful save with skipped PGO does not claim optimization or navigation
   assert.match(status.summary!, /优化未完成（连续轨迹约束不完整）/)
   assert.doesNotMatch(status.summary!, /优化已完成/)
   assert.match(status.summary!, /动态点清理完成/)
-  assert.match(status.detail, /保存成功不等于可走/)
+  assert.equal(status.detail, '地图已保存')
+  assert.doesNotMatch(status.detail, /保存成功不等于可走/)
   assert.equal(status.location, '机载地图 / warehouse')
   const unconfirmed = savedMapStatus({ ...admission(), success: true })
   assert.match(unconfirmed.summary!, /优化未完成.*动态点清理未确认/)
@@ -345,14 +346,16 @@ test('both save callbacks continue the pending operation without resubmitting or
     assert.equal(failed.state, 'failed', component)
     if (failed.state !== 'failed') throw new Error('Expected failed UI state')
     assert.equal(failed.operation?.operation_id, 'save-17', component)
-    assert.match(failed.summary!, /清理动态点.*dynamic_filter_failed/)
+    assert.match(failed.summary!, /清理动态点.*动态点清理失败/)
+    assert.doesNotMatch(failed.summary!, /dynamic_filter_failed/)
     assert.equal(posts, 1, component)
     const archive = { ...admission(), operation: { state: 'CAPTURED', source_saved: true } }
     context.api.waitForMapSaveOperation = async () => ({ state: 'source_saved', result: archive })
     const loadedBeforeCapture = mapLoads
     await confirm('warehouse', admission())
     assert.equal(saved.at(-1)?.state, 'archived', component)
-    assert.match(saved.at(-1)!.detail, /PCD 已保存/)
+    assert.match(saved.at(-1)!.detail, /点云已保存/)
+    assert.doesNotMatch(saved.at(-1)!.detail, /PCD/)
     assert.equal(mapLoads, loadedBeforeCapture, `${component} refreshed formal maps before processing completed`)
   }
 })
@@ -397,7 +400,8 @@ test('source_saved and failed processing remain two separate facts', async () =>
   if (source.state !== 'source_saved') throw new Error('Expected stored source')
   const status = archivedMapStatus(source.result)
   assert.equal(status.state, 'failed')
-  assert.match(status.detail, /PCD 已保存，处理失败/)
+  assert.match(status.detail, /原始点云已保存，处理失败/)
+  assert.doesNotMatch(status.detail, /PCD/)
   await assert.rejects(waitForMapSaveOperation(result), MapSaveError)
 })
 
@@ -583,7 +587,8 @@ test('save history lists durable states and retries through the operation endpoi
   const history = await fetchMapSaveOperations()
   assert.deepEqual(history.operations.map(operation => mapSaveStateLabel(operation.state)), ['失败', '进行中', '已取消', '成功'])
   assert.equal(history.ts, 20)
-  assert.match(mapSaveReason(history.operations[0]), /导航地图生成失败.*artifact_failed/)
+  assert.equal(mapSaveReason(history.operations[0]), '导航地图生成失败')
+  assert.match(mapSaveReason(history.operations[0], true), /导航地图生成失败.*artifact_failed/)
   assert.equal(mapSavePhaseLabel(history.operations[0].phase), '生成导航地图')
   assert.deepEqual(requests, [{ url: '/api/v1/maps/operations', method: 'GET' }])
   const retried = await retryMapSaveOperation('failed-1')
@@ -612,7 +617,8 @@ test('failed operation errors retain the queried task and actual failure stage',
     if (status.state !== 'failed') return false
     assert.equal(status.operation?.operation_id, 'save-17')
     assert.equal(status.operation?.operation?.state, 'FAILED')
-    assert.match(status.summary!, /生成导航地图.*artifact_failed/)
+    assert.match(status.summary!, /生成导航地图.*导航地图生成失败/)
+    assert.doesNotMatch(status.summary!, /artifact_failed/)
     return true
   })
   assert.equal(failedMapSaveStatus('warehouse', new Error('connection unavailable')).state, 'failed')
@@ -637,7 +643,8 @@ test('expired snapshot retry keeps the operation reason for the history recovery
   await assert.rejects(retryMapSaveOperation('failed-1'), error => {
     assert.ok(error instanceof MapSaveError)
     assert.equal(error.result.operation_id, 'failed-1')
-    assert.match(mapSaveReason(error.result.operation!), /原建图会话已结束，请重新保存地图。.*snapshot_session_expired/)
+    assert.equal(mapSaveReason(error.result.operation!), '原建图会话已结束，请重新保存地图。')
+    assert.match(mapSaveReason(error.result.operation!, true), /snapshot_session_expired/)
     return true
   })
 })

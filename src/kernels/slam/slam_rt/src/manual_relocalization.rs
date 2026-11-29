@@ -6,6 +6,7 @@
 use crate::types::{Pose3d, RelocalizationSearch, SlamBackend, Status};
 
 pub const CANCELLED_BY_MODE_SWITCH: &str = "relocalization_cancelled_by_mode_switch";
+pub const CANCELLED_BY_BACKEND_RESET: &str = "relocalization_cancelled_by_backend_reset";
 
 /// Owned request identity kept alive until async registration completes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,9 +63,19 @@ impl ManualRelocalization {
         if self.request.is_none() {
             return None;
         }
-        let status = backend.poll_relocalize_async()?;
-        let request = self.request.take()?;
-        Some(ManualRelocalizationCompletion { request, status })
+        if let Some(status) = backend.poll_relocalize_async() {
+            let request = self.request.take()?;
+            return Some(ManualRelocalizationCompletion { request, status });
+        }
+        // Backend reset/cancelled the worker out from under us; release the pending request.
+        if !backend.relocalize_async_in_flight() {
+            let request = self.request.take()?;
+            return Some(ManualRelocalizationCompletion {
+                request,
+                status: Status::error(CANCELLED_BY_BACKEND_RESET),
+            });
+        }
+        None
     }
 
     pub fn cancel(
@@ -315,5 +326,46 @@ mod tests {
         backend.in_flight = true;
         assert!(manual.cancel(&mut backend).is_none());
         assert!(!backend.relocalize_async_in_flight());
+    }
+
+    // Verify poll() releases a wedged request when the backend cancels the worker internally.
+    #[test]
+    fn poll_recovers_after_backend_reset() {
+        let mut backend = MockBackend::default();
+        let mut manual = ManualRelocalization::new();
+        let req = RelocalizationRequestIdentity {
+            request_id: "reset-req".to_owned(),
+            action: "global_relocalize".to_owned(),
+            engine: "bbs3d_gicp".to_owned(),
+        };
+        assert!(
+            manual
+                .start(&mut backend, req, None, RelocalizationSearch::Global)
+                .ok
+        );
+        assert!(manual.pending());
+
+        // Simulate reset_frontend_keeping_map() cancelling the worker directly.
+        backend.cancel_relocalize_async();
+        assert!(!backend.relocalize_async_in_flight());
+
+        let lost = manual.poll(&mut backend).expect("expected reset error");
+        assert!(!lost.status.ok);
+        assert_eq!(lost.status.message, CANCELLED_BY_BACKEND_RESET);
+        assert_eq!(lost.request.request_id, "reset-req");
+        assert!(!manual.pending());
+
+        // Subsequent manual relocalization must be accepted immediately.
+        let retry = RelocalizationRequestIdentity {
+            request_id: "retry-req".to_owned(),
+            action: "global_relocalize".to_owned(),
+            engine: "bbs3d_gicp".to_owned(),
+        };
+        assert!(
+            manual
+                .start(&mut backend, retry, None, RelocalizationSearch::Global)
+                .ok
+        );
+        assert!(manual.pending());
     }
 }

@@ -10,10 +10,10 @@ import {
 
 test('modeControl service targets direct /api/v1/mode routes', async () => {
   const originalFetch = globalThis.fetch
-  const calls: Array<{ url: string; method?: string; body?: string }> = []
+  const calls: Array<{ url: string; method?: string; headers?: HeadersInit; body?: string }> = []
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString()
-    calls.push({ url, method: init?.method, body: typeof init?.body === 'string' ? init.body : undefined })
+    calls.push({ url, method: init?.method, headers: init?.headers, body: typeof init?.body === 'string' ? init.body : undefined })
     if (url.endsWith('/switch') && init?.body?.includes('"bogus"')) {
       return new Response(JSON.stringify({ ok: false, error: 'invalid_mode', message: 'bad mode' }), {
         status: 400,
@@ -56,9 +56,31 @@ test('modeControl service targets direct /api/v1/mode routes', async () => {
       ['POST', '/api/v1/mode/stop'],
     ])
     assert.equal(JSON.parse(calls[2]!.body!).allow_mapless, true)
+    assert.equal((calls[1]!.headers as Record<string, string>)['X-Operator-Id'], 'web-dashboard')
+    assert.equal((calls[3]!.headers as Record<string, string>)['X-Operator-Id'], 'web-dashboard')
     await assert.rejects(
       () => submitModeSwitch({ mode: 'bogus' as never }),
       (err: unknown) => err instanceof ModeControlError && err.status === 400 && err.code === 'invalid_mode' && err.message === '模式无效',
+    )
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      ok: false,
+      error: 'control_lease',
+      message: 'Another operator currently owns motion control.',
+    }), { status: 403, headers: { 'Content-Type': 'application/json' } })) as typeof fetch
+    await assert.rejects(
+      () => submitModeSwitch({ mode: 'map' }),
+      (err: unknown) => err instanceof ModeControlError && err.status === 403 && err.code === 'control_lease' && err.message === '控制权被占用',
+    )
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      ok: false,
+      error: 'estop_latched',
+      message: 'Mode switch blocked while E-STOP is latched; clear E-STOP first',
+    }), { status: 409, headers: { 'Content-Type': 'application/json' } })) as typeof fetch
+    await assert.rejects(
+      () => submitModeSwitch({ mode: 'map' }),
+      (err: unknown) => err instanceof ModeControlError && err.status === 409 && err.code === 'estop_latched' && err.message === '急停已触发',
     )
 
     globalThis.fetch = (async () => new Response(JSON.stringify({

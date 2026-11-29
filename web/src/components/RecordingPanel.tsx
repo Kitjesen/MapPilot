@@ -81,14 +81,44 @@ function stateLabel(state: string | undefined, locale: Locale): string {
   return label ? text(locale, label[0], label[1]) : state || text(locale, 'Unknown', '未知')
 }
 
+const RECORDING_PREFIX_RE = /^[A-Za-z0-9_-]{1,40}$/
+
 function recordingErrorMessage(message: string, locale: Locale, debug = false): string {
+  if (/invalid_recording_prefix/i.test(message)) {
+    return text(locale, 'Invalid name', '名称格式无效')
+  }
+  if (/recording_not_terminal/i.test(message)) {
+    return text(locale, 'Recording active', '录制尚未结束')
+  }
   if (/native_recorder_unavailable|recorder_unavailable|HTTP 404|HTTP 502|HTTP 503|Failed to fetch|NetworkError/i.test(message)) {
-    return text(locale, 'Recording not available', '未接入录制服务')
+    return text(locale, 'Recording unavailable', '未接入录制服务')
   }
   if (!debug && /^[a-z0-9_.:-]+$/i.test(message.trim())) {
-    return text(locale, 'Recording not available', '未接入录制服务')
+    return text(locale, 'Recording unavailable', '录制异常')
   }
   return message
+}
+
+function artifactBaseLabel(path: string, locale: Locale): string {
+  const name = path.split('/').pop() || path
+  if (/\.mcap(\.tmp)?$/i.test(name)) return text(locale, 'Sensor data', '数据文件')
+  if (/\.(mkv|mp4|avi|mov)$/i.test(name)) return text(locale, 'Video file', '视频文件')
+  if (/\.json$/i.test(name)) return text(locale, 'Session info', '记录信息')
+  return name
+}
+
+function formatArtifactLabels(paths: string[], locale: Locale, debug: boolean): string[] {
+  if (debug) return paths
+  const bases = paths.map(path => artifactBaseLabel(path, locale))
+  const totals = new Map<string, number>()
+  for (const label of bases) totals.set(label, (totals.get(label) ?? 0) + 1)
+  const seen = new Map<string, number>()
+  return bases.map(label => {
+    if ((totals.get(label) ?? 0) <= 1) return label
+    const next = (seen.get(label) ?? 0) + 1
+    seen.set(label, next)
+    return `${label} ${next}`
+  })
 }
 
 const TOPIC_GROUP_LABELS: Record<string, [string, string]> = {
@@ -155,9 +185,10 @@ export function RecordingReceivedStreams({ summary, topics, locale }: {
   topics: RecordingTopic[]
   locale: Locale
 }) {
+  const debugMode = isDebugMode()
   return <>
     {summary.topics.map(topic => <div key={topic.topic} className={styles.streamCount}>
-      <span title={topic.dds_topic}>{topics.find(item => item.topic === topic.topic)?.label ?? topic.topic}</span>
+      <span title={debugMode ? topic.dds_topic : undefined}>{topics.find(item => item.topic === topic.topic)?.label ?? topic.topic}</span>
       <strong>{topic.message_count.toLocaleString()}</strong>
     </div>)}
     {summary.missing_topics.map(topic => <div key={topic} className={styles.missingStream}><span>{topics.find(item => item.topic === topic)?.label ?? topic}</span><span>{text(locale, 'No samples', '未收到')}</span></div>)}
@@ -185,9 +216,9 @@ export function RecordingPanel({
   const [topicCatalogError, setTopicCatalogError] = useState<string | null>(null)
   const [selectedTopics, setSelectedTopics] = useState<string[] | null>(() => readRecordingPreferences()?.topics ?? null)
   const [detail, setDetail] = useState<RecordingDetailResponse | null>(null)
-  const [summary, setSummary] = useState<RecordingSummaryResponse | null>(null)
-  const [summaryError, setSummaryError] = useState<string | null>(null)
-  const [validation, setValidation] = useState<RecordingValidationResponse | null>(null)
+  const [summaryState, setSummaryState] = useState<{ sessionId: string; data: RecordingSummaryResponse } | null>(null)
+  const [summaryErrorState, setSummaryErrorState] = useState<{ sessionId: string; message: string } | null>(null)
+  const [validationState, setValidationState] = useState<{ sessionId: string; data: RecordingValidationResponse } | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [duration, setDuration] = useState('600')
   const [prefix, setPrefix] = useState('web')
@@ -196,8 +227,16 @@ export function RecordingPanel({
   const [busy, setBusy] = useState<string | null>(null)
   const [catalogError, setCatalogError] = useState<string | null>(null)
   const selectedIdRef = useRef<string | null>(null)
+  const detailRef = useRef<RecordingDetailResponse | null>(null)
+  const detailLoadingForRef = useRef<string | null>(null)
+  const catalogRequestIdRef = useRef(0)
   const detailRequestIdRef = useRef(0)
   const statusSessionId = status?.session_id ?? null
+  const active = recordingStatusIsActive(status)
+  const setDetailState = useCallback((next: RecordingDetailResponse | null) => {
+    detailRef.current = next
+    setDetail(next)
+  }, [])
   const updateSelectedTopics = (topics: string[]) => {
     setSelectedTopics(topics)
     writeRecordingPreferences({ topics, camera })
@@ -218,9 +257,11 @@ export function RecordingPanel({
 
   useEffect(() => { void refreshTopicCatalog() }, [refreshTopicCatalog])
 
-  const refreshCatalog = useCallback(async (loadDetail = true) => {
+  const refreshCatalog = useCallback(async (forceDetail = false) => {
+    const catalogRequestId = ++catalogRequestIdRef.current
     try {
       const nextCatalog = await api.fetchRecordingList()
+      if (catalogRequestId !== catalogRequestIdRef.current) return
       setCatalog(nextCatalog)
       setCatalogError(null)
       const currentSelectedId = selectedIdRef.current
@@ -234,39 +275,62 @@ export function RecordingPanel({
         : currentStatusId || nextCatalog.sessions[0]?.session_id || null
       selectedIdRef.current = nextSelected
       setSelectedId(nextSelected)
-      if (loadDetail && nextSelected) {
-        const requestId = ++detailRequestIdRef.current
-        try {
-          const nextDetail = await api.fetchRecordingDetail(nextSelected)
-          if (
-            requestId === detailRequestIdRef.current
-            && selectedIdRef.current === nextSelected
-          ) {
-            setDetail(nextDetail)
-          }
-        } catch {
-          if (
-            requestId === detailRequestIdRef.current
-            && selectedIdRef.current === nextSelected
-          ) {
-            setDetail(null)
-          }
-        }
-      } else if (!nextSelected) {
+      if (!nextSelected) {
         detailRequestIdRef.current += 1
-        setDetail(null)
+        detailLoadingForRef.current = null
+        setDetailState(null)
+        return
+      }
+      const nextSession = nextCatalog.sessions.find(item => item.session_id === nextSelected)
+      const currentDetail = detailRef.current
+      const alreadyLoaded = currentDetail?.session.session_id === nextSelected
+      const immutableLoaded = alreadyLoaded
+        && !recordingArtifactDownloadBlocked(currentDetail.session.state)
+        && currentDetail.session.state === nextSession?.state
+      const inFlightForSame = detailLoadingForRef.current === nextSelected
+      if (!forceDetail && (immutableLoaded || inFlightForSame)) return
+      const requestId = ++detailRequestIdRef.current
+      detailLoadingForRef.current = nextSelected
+      try {
+        const nextDetail = await api.fetchRecordingDetail(nextSelected)
+        if (
+          requestId === detailRequestIdRef.current
+          && selectedIdRef.current === nextSelected
+        ) {
+          setDetailState(nextDetail)
+        }
+      } catch {
+        if (
+          requestId === detailRequestIdRef.current
+          && selectedIdRef.current === nextSelected
+        ) {
+          setDetailState(null)
+        }
+      } finally {
+        if (requestId === detailRequestIdRef.current) detailLoadingForRef.current = null
       }
     } catch (cause: unknown) {
+      if (catalogRequestId !== catalogRequestIdRef.current) return
       const message = cause instanceof Error ? cause.message : String(cause)
       setCatalogError(message)
     }
-  }, [statusSessionId])
+  }, [setDetailState, statusSessionId])
 
+  const shouldPollCatalog = view === 'history' || active
   useEffect(() => {
-    void refreshCatalog()
-    const timer = window.setInterval(() => void refreshCatalog(), 2500)
-    return () => window.clearInterval(timer)
-  }, [refreshCatalog])
+    if (!shouldPollCatalog) return
+    let cancelled = false
+    let timer: number | undefined
+    const loop = async () => {
+      await refreshCatalog()
+      if (!cancelled) timer = window.setTimeout(() => void loop(), 2500)
+    }
+    void loop()
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [shouldPollCatalog, refreshCatalog])
 
   const [blackbox, setBlackbox] = useState<BlackboxStatusResponse | null>(null)
   const refreshBlackbox = useCallback(async () => {
@@ -302,7 +366,6 @@ export function RecordingPanel({
     }
   }
 
-  const active = recordingStatusIsActive(status)
   const recoveryRequired = recordingNeedsRecovery(status)
   const recorderReady = statusError === null
     && recordingStatusCanStart(status)
@@ -326,34 +389,38 @@ export function RecordingPanel({
   const detailSessionId = detail?.session.session_id
   const detailSessionState = detail?.session.state
   const detailHasDds = detail?.session.children.some(child => child.name === 'dds') ?? false
+  const summary = detailSessionId && summaryState?.sessionId === detailSessionId ? summaryState.data : null
+  const summaryError = detailSessionId && summaryErrorState?.sessionId === detailSessionId ? summaryErrorState.message : null
+  const validation = detailSessionId && validationState?.sessionId === detailSessionId ? validationState.data : null
   const artifactDownloadExplanation = text(
     locale,
-    'Downloads are enabled only after the session stops.',
-    '录制停止后可下载文件。',
+    'Available after stop',
+    '停止后可下载',
   )
 
   useEffect(() => {
+    if (!detailSessionId || !detailHasDds || recordingArtifactDownloadBlocked(detailSessionState)) return
     let current = true
-    setSummary(null)
-    setSummaryError(null)
-    setValidation(null)
-    if (detailSessionId && detailHasDds && !recordingArtifactDownloadBlocked(detailSessionState)) {
-      void api.fetchRecordingSummary(detailSessionId).then(next => {
-        if (current) setSummary(next)
-      }).catch((cause: unknown) => {
-        if (current) setSummaryError(cause instanceof Error ? cause.message : String(cause))
-      })
-    }
+    void api.fetchRecordingSummary(detailSessionId).then(next => {
+      if (current) {
+        setSummaryState({ sessionId: detailSessionId, data: next })
+        setSummaryErrorState(prev => (prev?.sessionId === detailSessionId ? null : prev))
+      }
+    }).catch((cause: unknown) => {
+      if (current) {
+        setSummaryErrorState({ sessionId: detailSessionId, message: cause instanceof Error ? cause.message : String(cause) })
+      }
+    })
     return () => { current = false }
   }, [detailSessionId, detailSessionState, detailHasDds])
 
   const refreshAll = async () => {
-    await Promise.all([refreshStatus(), refreshCatalog(), refreshTopicCatalog()])
+    await Promise.all([refreshStatus(), refreshCatalog(true), refreshTopicCatalog()])
   }
 
   const start = async () => {
     if (!recorderReady) {
-      showToast(text(locale, 'Recorder is not ready.', '录制服务未就绪'), 'error')
+      showToast(text(locale, 'Recorder not ready', '录制服务未就绪'), 'error')
       return
     }
     if (!topicCatalog || (!selectedTopics?.length && !includeCamera)) {
@@ -370,11 +437,16 @@ export function RecordingPanel({
       showToast(text(locale, 'Minimum free space must be 1–100 GiB', '最小空间需为 1–100 GiB'), 'error')
       return
     }
+    const trimmedPrefix = prefix.trim() || 'web'
+    if (!RECORDING_PREFIX_RE.test(trimmedPrefix)) {
+      showToast(text(locale, 'Name allows letters, digits, _ and -', '名称仅限字母、数字、_、-'), 'error')
+      return
+    }
     setBusy('start')
     try {
       await api.startRecording({
         duration: seconds,
-        prefix: prefix.trim() || 'web',
+        prefix: trimmedPrefix,
         capture_profile: 'sensors',
         camera: includeCamera,
         minimum_free_gib: minimumFree,
@@ -411,15 +483,18 @@ export function RecordingPanel({
     selectedIdRef.current = id
     setSelectedId(id)
     const requestId = ++detailRequestIdRef.current
+    detailLoadingForRef.current = id
     try {
       const nextDetail = await api.fetchRecordingDetail(id)
       if (requestId === detailRequestIdRef.current && selectedIdRef.current === id) {
-        setDetail(nextDetail)
+        setDetailState(nextDetail)
       }
     } catch (cause: unknown) {
       if (requestId !== detailRequestIdRef.current || selectedIdRef.current !== id) return
       showToast(api.formatCommandError(cause, text(locale, 'Load session failed', '读取会话失败')), 'error')
-      setDetail(null)
+      setDetailState(null)
+    } finally {
+      if (requestId === detailRequestIdRef.current) detailLoadingForRef.current = null
     }
   }
 
@@ -430,11 +505,13 @@ export function RecordingPanel({
     try {
       await api.deleteRecording(sessionId)
       showToast(text(locale, 'Recording deleted', '录制已删除'), 'success')
+      catalogRequestIdRef.current += 1
       detailRequestIdRef.current += 1
+      detailLoadingForRef.current = null
       selectedIdRef.current = null
-      setDetail(null)
+      setDetailState(null)
       setSelectedId(null)
-      await refreshCatalog(false)
+      await refreshCatalog(true)
     } catch (cause: unknown) {
       showToast(api.formatCommandError(cause, text(locale, 'Delete recording failed', '删除录制失败')), 'error')
     } finally {
@@ -448,7 +525,7 @@ export function RecordingPanel({
     setBusy('validate')
     try {
       const result = await api.validateRecording(sessionId)
-      if (selectedIdRef.current === sessionId) setValidation(result)
+      if (selectedIdRef.current === sessionId) setValidationState({ sessionId, data: result })
       showToast(text(locale, 'Validation completed', '数据校验完成'), 'success')
     } catch (cause: unknown) {
       showToast(api.formatCommandError(cause, text(locale, 'Validation failed', '数据校验失败')), 'error')
@@ -459,6 +536,11 @@ export function RecordingPanel({
 
   const labelForTopic = (topicName: string) =>
     topicCatalog?.topics.find(item => item.topic === topicName)?.label ?? topicName
+  const artifactLabels = formatArtifactLabels(
+    (detail?.session.artifacts ?? []).map(item => item.path),
+    locale,
+    debugMode,
+  )
 
   return (
     <div
@@ -513,8 +595,8 @@ export function RecordingPanel({
           <div className={styles.recoveryNotice} role="alert">
             <AlertTriangle size={15} />
             <span>
-              {text(locale, 'Session unhealthy. Stop to recover.', '当前录制异常，请先停止以恢复。')}
-              {status?.error && <small>{status.error}</small>}
+              {text(locale, 'Recording unhealthy, stop first', '录制异常，请先停止')}
+              {status?.error && <small>{recordingErrorMessage(status.error, locale, debugMode)}</small>}
             </span>
           </div>
         )}
@@ -525,7 +607,7 @@ export function RecordingPanel({
         </div>
         <div className={styles.formRow}>
           <label>{text(locale, 'Duration (s)', '时长（秒）')}<input value={duration} onChange={event => setDuration(event.target.value)} inputMode="numeric" disabled={controlsDisabled} /></label>
-          <label>{text(locale, 'Name', '名称')}<input value={prefix} onChange={event => setPrefix(event.target.value)} maxLength={40} disabled={controlsDisabled} /></label>
+          <label>{text(locale, 'Name', '名称')}<input value={prefix} onChange={event => setPrefix(event.target.value)} maxLength={40} placeholder="web" pattern="[A-Za-z0-9_-]{1,40}" disabled={controlsDisabled} /></label>
         </div>
         <div className={styles.captureActions}>
           <label className={styles.cameraOption}>
@@ -610,18 +692,18 @@ export function RecordingPanel({
                   </div>}
                   {summaryError && <p className={styles.streamNote}>{text(locale, 'Summary unavailable', '样本统计暂不可用')} · {recordingErrorMessage(summaryError, locale, debugMode)}</p>}
                   <div className={styles.artifacts}>
-                    {detail.session.artifacts.map(artifact => detailDownloadsBlocked ? (
+                    {detail.session.artifacts.map((artifact, index) => detailDownloadsBlocked ? (
                       <span
                         key={artifact.path}
                         className={[styles.artifact, styles.artifactDisabled].join(' ')}
                         aria-disabled="true"
                         title={artifactDownloadExplanation}
                       >
-                        <span>{artifact.path}</span><Download size={14} />
+                        <span>{artifactLabels[index]}</span><Download size={14} />
                       </span>
                     ) : (
                       <a key={artifact.path} href={api.recordingArtifactUrl(detail.session.session_id, artifact.path)} target="_blank" rel="noreferrer" className={styles.artifact}>
-                        <span>{artifact.path}</span><Download size={14} />
+                        <span>{artifactLabels[index]}</span><Download size={14} />
                       </a>
                     ))}
                     {detailDownloadsBlocked && (

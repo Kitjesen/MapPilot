@@ -184,8 +184,10 @@ test('map rows keep text details closed, separate selection from status, and ope
   const details = blocked.find(element => element.props.id === 'map-details')!
   assert.equal(details.props.hidden, true)
   const reasons = elements(details).filter(element => element.type === 'p').map(element => element.props.children)
-  assert.ok(reasons.includes('metadata missing'))
-  assert.ok(reasons.includes('no saved rays'))
+  assert.ok(reasons.includes('缺少地图信息'))
+  assert.ok(reasons.includes('缺少射线数据'))
+  assert.ok(!reasons.includes('metadata missing'))
+  assert.ok(!reasons.includes('no saved rays'))
   opened = false
   preview = ''
   entry.map = undefined

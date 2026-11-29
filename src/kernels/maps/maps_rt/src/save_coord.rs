@@ -133,6 +133,7 @@ pub struct SaveCommitWork {
     pub src_pcd: PathBuf,
     pub frame_id: String,
     pub force_reoptimize: bool,
+    pub clone_from_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,11 +149,18 @@ pub fn run_commit_work(work: &SaveCommitWork) -> Result<SaveCommitSummary, Strin
 
 pub fn run_commit_work_with_progress<F>(
     work: &SaveCommitWork,
-    on_phase: F,
+    mut on_phase: F,
 ) -> Result<SaveCommitSummary, String>
 where
     F: FnMut(&str, f64, &str),
 {
+    if let Some(ref source_dir) = work.clone_from_dir {
+        on_phase("OPTIMIZE_SOURCE", 0.12, "cloning archived scan capture");
+        if let Err(e) = copy_dir_recursive(source_dir, &work.capture_dir) {
+            let _ = fs::remove_dir_all(&work.capture_dir);
+            return Err(format!("failed to clone capture dir: {e}"));
+        }
+    }
     commit_captured_map_inner(
         &work.store,
         &work.map_id,
@@ -178,6 +186,7 @@ pub struct SaveCoordinator {
     request_to_job: HashMap<String, String>,
     pending_captures: HashMap<String, PendingCapture>,
     outbound_requests: Vec<msg::SlamMapSnapshotRequest>,
+    pending_commits: Vec<SaveCommitWork>,
     next_capture_attempt: u64,
 }
 
@@ -191,12 +200,21 @@ impl SaveCoordinator {
             request_to_job: HashMap::new(),
             pending_captures: HashMap::new(),
             outbound_requests: Vec::new(),
+            pending_commits: Vec::new(),
             next_capture_attempt: 0,
         }
     }
 
     pub fn drain_outbound_requests(&mut self) -> Vec<msg::SlamMapSnapshotRequest> {
         std::mem::take(&mut self.outbound_requests)
+    }
+
+    pub fn enqueue_commit_work(&mut self, work: SaveCommitWork) {
+        self.pending_commits.push(work);
+    }
+
+    pub fn drain_pending_commits(&mut self) -> Vec<SaveCommitWork> {
+        std::mem::take(&mut self.pending_commits)
     }
 
     fn session_allowed(&self) -> bool {
@@ -408,70 +426,94 @@ impl SaveCoordinator {
         }
     }
 
-    pub fn reoptimize_save_map_json(&mut self, job_id: &str, request_id: &str) -> String {
+    /// Transitions a captured job into `RUNNING` and returns commit work for a background thread.
+    pub fn start_process_save_map_async(&mut self, job_id: &str) -> (String, Option<SaveCommitWork>) {
+        match self.begin_commit_job(job_id) {
+            Ok(work) => {
+                let status = self.jobs[job_id].to_status_json();
+                (
+                    json!({
+                        "action": "process_save_map",
+                        "accepted": true,
+                        "success": true,
+                        "status": status,
+                    })
+                    .to_string(),
+                    work,
+                )
+            }
+            Err((code, msg)) => (save_failure("process_save_map", &code, &msg), None),
+        }
+    }
+
+    fn prepare_reoptimize_job(
+        &mut self,
+        job_id: &str,
+        request_id: &str,
+    ) -> Result<Result<(Value, SaveCommitWork), String>, String> {
         let req_id = request_id.trim();
         if req_id.is_empty()
             || !req_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "invalid_request",
                 "request_id must contain only letters, digits, '_' or '-'",
-            );
+            ));
         }
         if let Some(existing_id) = self.request_to_job.get(req_id) {
             if let Some(job) = self.jobs.get(existing_id) {
                 if job.source_job_id != job_id {
-                    return save_failure(
+                    return Err(save_failure(
                         "reoptimize_save_map",
                         "idempotency_conflict",
                         "request_id already belongs to a different SaveMap request",
-                    );
+                    ));
                 }
-                return json!({
+                return Ok(Err(json!({
                     "action": "reoptimize_save_map",
                     "accepted": true,
                     "success": true,
                     "replayed": true,
                     "status": job.to_status_json(),
                 })
-                .to_string();
+                .to_string()));
             }
         }
         let Some(source) = self.jobs.get(job_id).cloned() else {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "job_not_found",
                 &format!("save job not found: {job_id}"),
-            );
+            ));
         };
         if !matches!(
             source.state.as_str(),
             "SUCCEEDED" | "FAILED" | "CANCELLED" | "CAPTURED"
         ) {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "job_not_ready",
                 "wait for the current map save to finish",
-            );
+            ));
         }
         if !source.output_path.is_file() {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "source_not_saved",
                 "the archived map source is unavailable",
-            );
+            ));
         }
         if !source.capture_dir.join("poses.txt").is_file()
             || !source.capture_dir.join("patches").is_dir()
         {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "patch_bundle_incomplete",
                 "reoptimization requires saved poses and scan patches",
-            );
+            ));
         }
         let new_capture_dir = self
             .store
@@ -479,14 +521,6 @@ impl SaveCoordinator {
             .join(".save_jobs")
             .join(req_id)
             .join("capture");
-        if let Err(e) = copy_dir_recursive(&source.capture_dir, &new_capture_dir) {
-            let _ = fs::remove_dir_all(&new_capture_dir);
-            return save_failure(
-                "reoptimize_save_map",
-                "capture_dir_failed",
-                &format!("failed to clone capture dir: {e}"),
-            );
-        }
         let new_output_path = new_capture_dir.join("map.pcd");
         let now = now_unix_ms();
         let job = SaveJob {
@@ -516,7 +550,35 @@ impl SaveCoordinator {
         self.job_order.push(req_id.to_owned());
         self.request_to_job
             .insert(req_id.to_owned(), req_id.to_owned());
-        match self.process_job_internal(req_id) {
+        let mut work = match self.begin_commit_job(req_id) {
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                return Err(save_failure(
+                    "reoptimize_save_map",
+                    "invalid_job_state",
+                    "reoptimization job could not start",
+                ));
+            }
+            Err((code, msg)) => return Err(save_failure("reoptimize_save_map", &code, &msg)),
+        };
+        work.clone_from_dir = Some(source.capture_dir);
+        if let Some(j) = self.jobs.get_mut(req_id) {
+            j.phase = "OPTIMIZE_SOURCE".into();
+            j.progress = 0.10;
+            j.message = "reoptimization queued".into();
+        }
+        let status = self.jobs[req_id].to_status_json();
+        Ok(Ok((status, work)))
+    }
+
+    pub fn reoptimize_save_map_json(&mut self, job_id: &str, request_id: &str) -> String {
+        let work = match self.prepare_reoptimize_job(job_id, request_id) {
+            Ok(Ok((_, work))) => work,
+            Ok(Err(replayed)) => return replayed,
+            Err(failure) => return failure,
+        };
+        let commit_res = run_commit_work(&work);
+        match self.finish_commit_job(&work.job_id, commit_res) {
             Ok(status) => json!({
                 "action": "reoptimize_save_map",
                 "accepted": true,
@@ -526,6 +588,29 @@ impl SaveCoordinator {
             })
             .to_string(),
             Err((code, msg)) => save_failure("reoptimize_save_map", &code, &msg),
+        }
+    }
+
+    /// Registers a reoptimization job without holding the lock across capture cloning or commit.
+    pub fn start_reoptimize_save_map_async(
+        &mut self,
+        job_id: &str,
+        request_id: &str,
+    ) -> (String, Option<SaveCommitWork>) {
+        match self.prepare_reoptimize_job(job_id, request_id) {
+            Ok(Ok((status, work))) => (
+                json!({
+                    "action": "reoptimize_save_map",
+                    "accepted": true,
+                    "success": true,
+                    "replayed": false,
+                    "status": status,
+                })
+                .to_string(),
+                Some(work),
+            ),
+            Ok(Err(replayed)) => (replayed, None),
+            Err(failure) => (failure, None),
         }
     }
 
@@ -562,6 +647,7 @@ impl SaveCoordinator {
             src_pcd: job.output_path.clone(),
             frame_id: job.frame_id.clone(),
             force_reoptimize: !job.source_job_id.is_empty(),
+            clone_from_dir: None,
         }))
     }
 
@@ -702,6 +788,95 @@ impl SaveCoordinator {
             "status": status,
         })
         .to_string()
+    }
+
+    /// Retries a save job asynchronously: returns commit work when a cached capture PCD exists.
+    pub fn start_retry_save_map_async(&mut self, job_id: &str) -> (String, Option<SaveCommitWork>) {
+        let Some((state, map_id, output_path, has_pcd)) = self.jobs.get(job_id).map(|j| {
+            (
+                j.state.clone(),
+                j.map_id.clone(),
+                j.output_path.clone(),
+                j.output_path.is_file(),
+            )
+        }) else {
+            return (
+                save_failure(
+                    "retry_save_map",
+                    "job_not_found",
+                    &format!("save job not found: {job_id}"),
+                ),
+                None,
+            );
+        };
+        if state == "RUNNING" {
+            return (
+                save_failure(
+                    "retry_save_map",
+                    "invalid_job_state",
+                    &format!("save job {job_id} is already running"),
+                ),
+                None,
+            );
+        }
+        if has_pcd {
+            if let Some(j) = self.jobs.get_mut(job_id) {
+                j.state = "QUEUED".into();
+                j.phase = "VALIDATE".into();
+                j.progress = 0.20;
+                j.source_saved = true;
+                j.completed_at_ms = 0;
+                j.updated_at_ms = now_unix_ms();
+            }
+            return match self.begin_commit_job(job_id) {
+                Ok(work) => {
+                    let status = self.jobs[job_id].to_status_json();
+                    (
+                        json!({
+                            "action": "retry_save_map",
+                            "accepted": true,
+                            "success": true,
+                            "status": status,
+                        })
+                        .to_string(),
+                        work,
+                    )
+                }
+                Err((code, msg)) => (save_failure("retry_save_map", &code, &msg), None),
+            };
+        }
+        if !self.session_allowed() {
+            return (
+                save_failure(
+                    "retry_save_map",
+                    "map_product_required",
+                    "Capturing a new snapshot requires a mapping-capable session",
+                ),
+                None,
+            );
+        }
+        if let Some(j) = self.jobs.get_mut(job_id) {
+            j.state = "WAITING_SNAPSHOT".into();
+            j.phase = "CAPTURE".into();
+            j.progress = 0.08;
+            j.source_saved = false;
+            j.reason_code.clear();
+            j.completed_at_ms = 0;
+            j.message = "retrying SLAM snapshot".into();
+            j.updated_at_ms = now_unix_ms();
+        }
+        self.enqueue_snapshot_request(job_id, &map_id, &output_path);
+        let status = self.jobs.get(job_id).unwrap().to_status_json();
+        (
+            json!({
+                "action": "retry_save_map",
+                "accepted": true,
+                "success": true,
+                "status": status,
+            })
+            .to_string(),
+            None,
+        )
     }
 
     pub fn get_status_json(&self, job_id: &str) -> String {

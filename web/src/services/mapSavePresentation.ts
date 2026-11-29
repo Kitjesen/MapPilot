@@ -156,9 +156,36 @@ export function mapSavePhaseLabel(phase?: string | null): string {
   return phase ? PHASES[phase.toUpperCase()] ?? phase : '阶段未提供'
 }
 
-export function mapSaveReason(operation: MapSaveOperationStatus): string {
+export function mapBlockerLabel(blocker: string, debug = false): string {
+  const raw = blocker.trim()
+  if (!raw) return '地图未就绪'
+  if (debug) return raw
+  const lower = raw.toLowerCase()
+  if (lower === 'map_is_retired') return '地图已停用'
+  if (lower === 'map_record_failed') return '地图记录异常'
+  if (lower.includes('map.pcd') && lower.includes('missing')) return '缺少点云'
+  if (lower.includes('map.pcd')) return '点云损坏'
+  if (lower.includes('metadata') && lower.includes('missing')) return '缺少地图信息'
+  if (lower.includes('metadata') && (lower.includes('data_source') || lower.includes('source_profile'))) return '数据来源不匹配'
+  if (lower.includes('metadata') && lower.includes('frame_id')) return '坐标系不支持'
+  if (lower.includes('frame mismatch')) return '坐标系不匹配'
+  if (lower.includes('octomap') && lower.includes('missing')) return '缺少导航图'
+  if (lower.includes('octomap')) return '导航图损坏'
+  if (lower.includes('occupancy') && lower.includes('missing')) return '缺少栅格图'
+  if (lower.includes('occupancy')) return '栅格图损坏'
+  if (lower.includes('no saved rays') || lower.includes('saved_rays')) return '缺少射线数据'
+  if (lower.includes('write in progress')) return '正在写入'
+  if (lower.includes('map not found')) return '地图不存在'
+  if (lower.includes('invalid map id')) return '地图名无效'
+  return /[\u4e00-\u9fff]/.test(raw) ? raw : '地图信息不完整'
+}
+
+export function mapSaveReason(operation: MapSaveOperationStatus, debug = false): string {
   const code = operation.reason_code
-  if (code) return REASONS[code] ? `${REASONS[code]}（${code}）` : code
+  if (code) {
+    if (REASONS[code]) return debug ? `${REASONS[code]}（${code}）` : REASONS[code]
+    return debug ? code : '处理失败'
+  }
   return operation.message || '未提供原因'
 }
 
@@ -169,7 +196,7 @@ export function failedMapSaveStatus(name: string, error: unknown): MapSaveStatus
   return {
     name, state: 'failed', operation,
     phase: result?.operation?.phase ?? undefined,
-    detail: `${result?.operation?.source_saved ? 'PCD 已保存，处理失败。' : ''}${error instanceof Error ? error.message : String(error)}`,
+    detail: `${result?.operation?.source_saved ? '原始点云已保存，处理失败。' : ''}${error instanceof Error ? error.message : String(error)}`,
     summary: result?.operation
       ? `${mapSavePhaseLabel(result.operation.phase)} · ${mapSaveReason(result.operation)}` : undefined,
   }
@@ -178,12 +205,12 @@ export function failedMapSaveStatus(name: string, error: unknown): MapSaveStatus
 export function archivedMapStatus(result: SaveMapResult & { operation_id: string }): MapSaveStatus {
   const operation = result.operation
   if (operation?.state === 'FAILED') return failedMapSaveStatus(
-    result.name, new MapSaveError('请点击地图状态图标查看失败原因。', result),
+    result.name, new MapSaveError('查看地图状态了解失败原因', result),
   )
   return {
     name: result.name, state: 'archived', operation: result,
-    detail: operation?.state === 'CAPTURED' ? 'PCD 已保存，可点击地图状态图标开始处理。' : 'PCD 已保存，可点击地图状态图标查看处理进度。',
-    summary: '此处保存的是建图点云存档。导航产物完成后会更新地图库。',
+    detail: operation?.state === 'CAPTURED' ? '点云已保存，等待处理' : '点云已保存，正在处理',
+    summary: '点云已存档，导航地图处理中。',
   }
 }
 
@@ -234,9 +261,11 @@ export function formatMapSaveElapsed(ms: number): string {
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
 }
 
-function processingReason(step?: MapSaveProcessingStep): string {
+function processingReason(step?: MapSaveProcessingStep, debug = false): string {
   const code = step?.reason_code
-  return code ? `（${REASONS[code] ?? `处理原因：${code}`}）` : ''
+  if (!code) return ''
+  if (REASONS[code]) return `（${REASONS[code]}）`
+  return debug ? `（处理原因：${code}）` : ''
 }
 
 export function formatMapSaveProgress(result: SaveMapResult): string {
@@ -275,7 +304,7 @@ export function savedMapStatus(result: SaveMapResult): MapSaveStatus {
     name: result.name, state: 'saved', phase: 'DONE',
     processing: result.operation?.processing ?? undefined,
     location: `机载地图 / ${result.name}`,
-    detail: '地图已保存。保存成功不等于可走，仍需检查地图质量、定位和路径。',
+    detail: '地图已保存',
     summary,
   }
 }

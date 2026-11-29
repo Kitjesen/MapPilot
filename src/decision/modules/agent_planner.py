@@ -167,6 +167,7 @@ class AgentPlannerModule(Module, layer=4):
 
         # Nav status (cached from mission_status for agent context)
         self._last_nav_state: str = ""
+        self._estop_active: bool = False
         self._navigation_goal_status_by_request: dict[str, dict[str, Any]] = {}
         self._inspection_task_status_by_task: dict[str, dict[str, Any]] = {}
 
@@ -297,6 +298,15 @@ class AgentPlannerModule(Module, layer=4):
         if (self._navigation_context is not None and self._navigation_context[0] == state.boot_id
                 and state.sequence <= self._navigation_sequence):
             return
+        authority = str(getattr(state, "authority", "") or "").strip().lower()
+        hold_reason = str(getattr(state, "hold_reason", "") or "").strip().lower()
+        estop_active = (
+            authority == "estop"
+            or hold_reason in {"estop", "estop_active", "estop_latched", "safety_stop"}
+            or hold_reason.startswith("estop_")
+        )
+        entered_estop = estop_active and not self._estop_active
+        self._estop_active = estop_active
         if self._navigation_context is not None and self._navigation_context != context:
             if self._cancel_active_run("navigation_context_changed"):
                 self.planner_status.publish("AGENT_CANCELLED")
@@ -307,6 +317,8 @@ class AgentPlannerModule(Module, layer=4):
         self._navigation_context = context
         self._navigation_sequence = int(state.sequence)
         self._last_nav_state = state.to_dict()["lifecycle_state_name"]
+        if entered_estop:
+            self.cancel_all_for_estop("estop")
 
     def _on_navigation_goal_status(self, status: NavigationGoalStatus) -> None:
         data = status.to_dict()
@@ -473,10 +485,53 @@ class AgentPlannerModule(Module, layer=4):
             )
         return self._inspection_task_status_by_task.get(run.domain_task_id)
 
-    @staticmethod
-    def _cancel_run_motion(run: AgentRun, reason: str) -> bool:
-        if run.domain_task_id:
+    def _cancel_domain_task(self, run: AgentRun, reason: str) -> bool:
+        if self._backends is None or not run.domain_task_id:
             return False
+        request_id = f"agent-cancel-{uuid.uuid4().hex}"
+        if run.domain_task_type == "inspection":
+            inspection = self._backends.get("nav.inspection")
+            cancel = getattr(inspection, "cancel_task", None) if inspection is not None else None
+            if callable(cancel):
+                try:
+                    return cancel(task_id=run.domain_task_id, reason=reason, request_id=request_id) is True
+                except Exception:
+                    logger.warning("Agent failed to cancel inspection task %s", run.domain_task_id, exc_info=True)
+                    return False
+            commands = self._backends.get("nav.commands")
+            cancel_cmd = getattr(commands, "cancel_inspection_task", None) if commands is not None else None
+            if callable(cancel_cmd):
+                try:
+                    return cancel_cmd(task_id=run.domain_task_id, reason=reason, request_id=request_id) is True
+                except Exception:
+                    logger.warning("Agent failed to cancel inspection task %s", run.domain_task_id, exc_info=True)
+                    return False
+            return False
+        goals = self._backends.get("nav.goals")
+        submit_cancel = getattr(goals, "submit_cancel", None) if goals is not None else None
+        if callable(submit_cancel):
+            try:
+                result = submit_cancel(reason, task_id=run.domain_task_id, request_id=request_id)
+                return isinstance(result, dict) and (result.get("accepted") is True or result.get("success") is True)
+            except Exception:
+                logger.warning("Agent failed to cancel navigation task %s", run.domain_task_id, exc_info=True)
+                return False
+        commands = self._backends.get("nav.commands")
+        cancel_task = getattr(commands, "cancel_task", None) if commands is not None else None
+        if callable(cancel_task):
+            try:
+                receipt = cancel_task(run.domain_task_id, reason, request_id=request_id)
+                if isinstance(receipt, dict):
+                    return receipt.get("accepted") is True
+                return getattr(receipt, "accepted", False) is True
+            except Exception:
+                logger.warning("Agent failed to cancel navigation task %s", run.domain_task_id, exc_info=True)
+                return False
+        return False
+
+    def _cancel_run_motion(self, run: AgentRun, reason: str) -> bool:
+        if run.domain_task_id:
+            return self._cancel_domain_task(run, reason)
         if run.planner is None:
             return False
         if run.follow_ref is not None:
@@ -594,8 +649,19 @@ class AgentPlannerModule(Module, layer=4):
 
     def get_conversation(self, conversation_id: str, before_seq: int | None = None) -> dict:
         snapshot = self._conversation_store().snapshot(conversation_id, before_seq=before_seq, limit=200)
-        status = _json.loads(self.get_agent_status())
-        snapshot["active_run"] = status if status.get("run_id") else None
+        with self._run_lock:
+            status = _json.loads(self.get_agent_status())
+            run = self._active_run
+            run_id = status.get("run_id")
+            run_conversation_id = run.conversation_id if run is not None and run.run_id == run_id else ""
+        owns_run = bool(run_id) and (
+            run_conversation_id == conversation_id
+            or (not run_conversation_id and any(turn.get("run_id") == run_id for turn in snapshot["turns"]))
+        )
+        is_active = status.get("state") == "running" or (
+            status.get("state") in {"cancelled", "failed"} and not status.get("stop_confirmed")
+        )
+        snapshot["active_run"] = status if (owns_run and is_active) else None
         return snapshot
 
     def list_bots(self) -> dict:
@@ -668,6 +734,50 @@ class AgentPlannerModule(Module, layer=4):
 
     def get_conversation_turn(self, conversation_id: str, turn_id: str) -> dict:
         return self._conversation_store().turn(conversation_id, turn_id)
+
+    def cancel_all_for_estop(self, reason: str = "estop") -> dict:
+        """Cancel all running/queued turns, pending approvals, and active motion on E-stop."""
+        cancelled_turns = []
+        orphan_approvals = []
+        total_approvals = 0
+        with self._run_lock:
+            store = self._conversations
+        if store is not None:
+            cancelled_turns, orphan_approvals = store.cancel_active_turns(reason=reason)
+            for cid, turn, final_message, approvals in cancelled_turns:
+                if final_message is not None:
+                    self.agent_message.publish(
+                        {**final_message, "ts": time.time(), "phase": turn.get("kind") or "control"}
+                    )
+                for approval in approvals:
+                    total_approvals += 1
+                    self._publish_conversation_event("agent_approval", cid, approval=approval)
+                future = self._conversation_turn_futures.get(turn["turn_id"])
+                if future is not None:
+                    future.cancel()
+                self._publish_conversation_event("agent_turn", cid, turn=turn)
+            for cid, approval in orphan_approvals:
+                total_approvals += 1
+                self._publish_conversation_event("agent_approval", cid, approval=approval)
+        for future in list(self._conversation_turn_futures.values()):
+            future.cancel()
+        with self._run_lock:
+            run_cancelled = self._cancel_active_run(reason)
+            if run_cancelled:
+                self.planner_status.publish("AGENT_CANCELLED")
+        servo = self._backends.get("VisualServoModule") if self._backends is not None else None
+        cancel_servo = getattr(servo, "cancel_for_estop", None) if servo is not None else None
+        if callable(cancel_servo):
+            try:
+                cancel_servo(reason)
+            except Exception:
+                logger.warning("Agent failed to cancel VisualServoModule on E-stop", exc_info=True)
+        return {
+            "cancelled_turns": len(cancelled_turns),
+            "cancelled_approvals": total_approvals,
+            "cancelled_run": run_cancelled,
+            "reason": reason,
+        }
 
     def cancel_conversation_turn(self, conversation_id: str, turn_id: str) -> dict:
         store = self._conversation_store()
@@ -997,13 +1107,14 @@ class AgentPlannerModule(Module, layer=4):
         if name in {"start_navigation", "start_inspection_route"}:
             accepted = payload.get("accepted") is True or payload.get("ok") is True
             task_id = str(payload.get("task_id") or "").strip()
+            run.motion_attempted = True
             if accepted and task_id:
-                run.motion_attempted = True
                 run.motion_submitted = True
                 run.motion_success = False
                 run.persistent_task = True
                 run.domain_task_id = task_id
                 run.domain_task_type = "inspection" if name == "start_inspection_route" else "navigation"
+                run.domain_completion_reported = False
             return
         if name not in {"get_navigation_status", "get_inspection_status"}:
             return
@@ -1150,7 +1261,9 @@ class AgentPlannerModule(Module, layer=4):
                 return _json.dumps({"cancel_requested": False, "reason": "not_current"})
             if self._active_run.state == "done":
                 return _json.dumps({"cancel_requested": False, "reason": "task_not_running"})
-            if self._active_run.cancelled and self._active_run.follow_ref is not None:
+            if self._active_run.cancelled and (
+                self._active_run.follow_ref is not None or self._active_run.domain_task_id
+            ):
                 self._cancel_run_motion(self._active_run, "agent_user_cancel")
             else:
                 self._cancel_active_run("agent_user_cancel")

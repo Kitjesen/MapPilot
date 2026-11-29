@@ -255,3 +255,170 @@ fn pure_rust_motion_mock_dds_cmd_vel_to_odometry_e2e() {
     assert!(st["counters"]["nonzero_commands"].as_u64().unwrap() > 0);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn op_motion_ready_file_after_claim() {
+    use std::fs;
+    use std::process::Stdio;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    const DOMAIN: i32 = 209;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!(
+        "lingtu_ready_file_e2e_{}_{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let ready_ok = tmp.join("ok.ready");
+    let ready_rej = tmp.join("rej.ready");
+
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let allow_claim = Arc::new(AtomicBool::new(false));
+    let reject_claim = Arc::new(AtomicBool::new(false));
+    let claim_seen = Arc::new(AtomicBool::new(false));
+
+    let stop_bg = Arc::clone(&stop_srv);
+    let allow_bg = Arc::clone(&allow_claim);
+    let reject_bg = Arc::clone(&reject_claim);
+    let seen_bg = Arc::clone(&claim_seen);
+
+    let srv = thread::spawn(move || {
+        let sess = BusSession::open(DOMAIN, None).expect("mock op session");
+        let ctrl_sub = sess
+            .declare_typed_subscriber::<msg::OperatorMotionControl>(
+                topics::OPERATOR_MOTION_CONTROL.wire_key,
+                topics::OPERATOR_MOTION_CONTROL.qos,
+            )
+            .unwrap();
+        let ack_pub = sess
+            .declare_typed_publisher::<msg::OperatorMotionAck>(
+                topics::OPERATOR_MOTION_ACK.wire_key,
+                topics::OPERATOR_MOTION_ACK.qos,
+            )
+            .unwrap();
+        while !stop_bg.load(Ordering::Relaxed) {
+            if let Ok(Some((ctrl, _))) = ctrl_sub.take() {
+                if ctrl.action == enums::OperatorMotionAction::CLAIM {
+                    seen_bg.store(true, Ordering::SeqCst);
+                    if reject_bg.load(Ordering::SeqCst) {
+                        let _ = ack_pub.publish(&msg::OperatorMotionAck {
+                            source_id: ctrl.source_id,
+                            source_epoch: ctrl.source_epoch,
+                            source_sequence: ctrl.source_sequence,
+                            request_id: ctrl.request_id,
+                            action: ctrl.action,
+                            accepted: false,
+                            reason: "estop_active".into(),
+                            ..Default::default()
+                        });
+                    } else if allow_bg.load(Ordering::SeqCst) {
+                        let _ = ack_pub.publish(&msg::OperatorMotionAck {
+                            source_id: ctrl.source_id,
+                            source_epoch: ctrl.source_epoch,
+                            source_sequence: ctrl.source_sequence,
+                            request_id: ctrl.request_id,
+                            action: ctrl.action,
+                            accepted: true,
+                            reason: "claimed".into(),
+                            ..Default::default()
+                        });
+                    }
+                } else {
+                    let _ = ack_pub.publish(&msg::OperatorMotionAck {
+                        source_id: ctrl.source_id,
+                        source_epoch: ctrl.source_epoch,
+                        source_sequence: ctrl.source_sequence,
+                        request_id: ctrl.request_id,
+                        action: ctrl.action,
+                        accepted: true,
+                        reason: "released".into(),
+                        ..Default::default()
+                    });
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    thread::sleep(Duration::from_millis(200));
+
+    // 1. Spawn operator-motion with --ready-file; marker must appear only AFTER CLAIM ACK.
+    let child = Command::new(env!("CARGO_BIN_EXE_lingtu_nav_control"))
+        .args([
+            "operator-motion",
+            "0.2",
+            "0",
+            "0",
+            "--duration-s",
+            "0.35",
+            "--rate-hz",
+            "20",
+            "--source-id",
+            "lingtu-drive",
+            "--domain-id",
+            "209",
+            "--timeout-ms",
+            "4000",
+            "--ready-file",
+            ready_ok.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lingtu_nav_control");
+
+    let wait_claim = Instant::now() + Duration::from_secs(3);
+    while !claim_seen.load(Ordering::SeqCst) && Instant::now() < wait_claim {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(claim_seen.load(Ordering::SeqCst), "expected CLAIM request");
+    assert!(
+        !ready_ok.exists(),
+        "ready-file must not exist before CLAIM ACK"
+    );
+
+    allow_claim.store(true, Ordering::SeqCst);
+    let wait_ready = Instant::now() + Duration::from_secs(3);
+    while !ready_ok.is_file() && Instant::now() < wait_ready {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready_ok.is_file(), "ready-file must be written after CLAIM ACK");
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "operator-motion failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Rejected CLAIM must exit non-zero and never write ready-file.
+    reject_claim.store(true, Ordering::SeqCst);
+    let out_rej = Command::new(env!("CARGO_BIN_EXE_lingtu_nav_control"))
+        .args([
+            "operator-motion",
+            "0.2",
+            "0",
+            "0",
+            "--duration-s",
+            "0.2",
+            "--domain-id",
+            "209",
+            "--timeout-ms",
+            "3000",
+            "--ready-file",
+            ready_rej.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn rejected operator-motion");
+    assert!(!out_rej.status.success());
+    assert!(
+        !ready_rej.exists(),
+        "ready-file must not exist when CLAIM is rejected"
+    );
+
+    stop_srv.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&tmp);
+}

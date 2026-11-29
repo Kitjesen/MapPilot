@@ -1,3 +1,4 @@
+import { invalidateCoalesced } from './api.ts'
 import { dashboardFetch } from './observationMode.ts'
 
 export interface NoGoRegion { id: string; min: [number, number, number]; max: [number, number, number]; label?: string; kind?: 'no_go' | 'glass' }
@@ -27,12 +28,22 @@ export async function fetchNoGo(name: string, signal?: AbortSignal): Promise<NoG
 }
 
 export async function putNoGo(name: string, epoch: number, region: NoGoRegion): Promise<void> {
-  await responseData(await dashboardFetch(endpoint(name), {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ expected_content_epoch: epoch, region }),
-  }))
+  invalidateCoalesced('mapList')
+  try {
+    await responseData(await dashboardFetch(endpoint(name), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expected_content_epoch: epoch, region }),
+    }))
+  } finally {
+    invalidateCoalesced('mapList')
+  }
 }
 
 export async function deleteNoGo(name: string, epoch: number, id: string): Promise<void> {
-  await responseData(await dashboardFetch(`${endpoint(name)}/${encodeURIComponent(id)}?expected_content_epoch=${epoch}`, { method: 'DELETE' }))
+  invalidateCoalesced('mapList')
+  try {
+    await responseData(await dashboardFetch(`${endpoint(name)}/${encodeURIComponent(id)}?expected_content_epoch=${epoch}`, { method: 'DELETE' }))
+  } finally {
+    invalidateCoalesced('mapList')
+  }
 }

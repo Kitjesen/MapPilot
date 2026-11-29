@@ -110,7 +110,7 @@ test('topic picker toggles actual catalog entries and never invents motor stream
     assert.match(samples, /原始 IMU/)
     assert.match(samples, /关节与电机状态/)
     assert.match(samples, /未收到/)
-    assert.match(samples, /title="rt\/imu\/raw"/)
+    assert.doesNotMatch(samples, /rt\/imu\/raw/)
   } finally {
     await server.close()
   }

@@ -59,9 +59,13 @@ export class ModeControlError extends Error {
   }
 }
 
+const WEB_OPERATOR_ID = 'web-dashboard'
+
 const MODE_ERROR_LABELS: Record<string, string> = {
   nav_commands_unavailable: '控制未连接',
   mode_switch_in_progress: '模式切换中',
+  control_lease: '控制权被占用',
+  estop_latched: '急停已触发',
   map_name_required: '请先选择地图',
   map_name_not_allowed: '参数无效',
   invalid_mode: '模式无效',
@@ -110,7 +114,7 @@ export function formatModeControlError(code?: string | null, rawMessage?: string
 async function modeFetch<T>(path: string, body?: object): Promise<T> {
   const response = await dashboardFetch(`/api/v1/mode${path}`, {
     method: body ? 'POST' : 'GET',
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: body ? { 'Content-Type': 'application/json', 'X-Operator-Id': WEB_OPERATOR_ID } : undefined,
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(body ? 65_000 : 15_000),
   })

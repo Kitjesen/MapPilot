@@ -7,7 +7,7 @@
 //! - `PathTracker`: lookahead & heading-align path follower with smooth deceleration
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::env;
 use std::f64::consts::PI;
 use std::fs;
@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+use crate::client::{now_header, now_unix_ns};
 
 use lingtu_mls_core::planner::{LtMlsExternalBlockedRegion, LtMlsPlannerConfig};
 use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
@@ -41,7 +43,6 @@ use lingtu_nav_core::scan_grid::{
 };
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 
-use crate::client::now_header;
 use crate::geofence::GeofenceStore;
 use crate::scan_local::{ScanLocalPlanner, ScanPlanOutcome};
 use crate::traversability::RigidTransform;
@@ -116,6 +117,10 @@ pub struct NavdConfig {
     pub segment_map_max_age_s: f64,
     pub odom_max_age_s: f64,
     pub cloud_max_age_s: f64,
+    pub tf_max_age_s: f64,
+    pub localization_health_max_age_s: f64,
+    pub driver_control_max_age_s: f64,
+    pub require_localization_health: Option<bool>,
     pub local_map_debug_points: usize,
     pub octo_options: LtMlsPlannerConfig,
 }
@@ -182,6 +187,10 @@ impl Default for NavdConfig {
             segment_map_max_age_s: 5.0,
             odom_max_age_s: 1.5,
             cloud_max_age_s: 2.0,
+            tf_max_age_s: 1.0,
+            localization_health_max_age_s: 2.0,
+            driver_control_max_age_s: 1.0,
+            require_localization_health: None,
             local_map_debug_points: 0,
             octo_options: default_planner_config(),
         }
@@ -379,6 +388,19 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_CLOUD_MAX_AGE_S")? {
             cfg.cloud_max_age_s = v;
         }
+        if let Some(v) = env_f64("LINGTU_NAV_TF_MAX_AGE_S")? {
+            cfg.tf_max_age_s = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_LOCALIZATION_HEALTH_MAX_AGE_S")? {
+            cfg.localization_health_max_age_s = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_DRIVER_CONTROL_MAX_AGE_S")? {
+            cfg.driver_control_max_age_s = v;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_REQUIRE_LOCALIZATION_HEALTH") {
+            cfg.require_localization_health =
+                Some(parse_bool(&v, "LINGTU_NAV_REQUIRE_LOCALIZATION_HEALTH")?);
+        }
         if let Some(v) = env_f64("LINGTU_NAV_LOCAL_BLOCK_REPLAN_TIMEOUT_S")? {
             cfg.local_block_replan_timeout_s = v;
         }
@@ -561,6 +583,16 @@ impl NavdConfig {
                 "--segment-map-max-age-s" => cfg.segment_map_max_age_s = parse_f64(&mut i, a)?,
                 "--odom-max-age-s" => cfg.odom_max_age_s = parse_f64(&mut i, a)?,
                 "--cloud-max-age-s" => cfg.cloud_max_age_s = parse_f64(&mut i, a)?,
+                "--tf-max-age-s" => cfg.tf_max_age_s = parse_f64(&mut i, a)?,
+                "--localization-health-max-age-s" => {
+                    cfg.localization_health_max_age_s = parse_f64(&mut i, a)?;
+                }
+                "--driver-control-max-age-s" => {
+                    cfg.driver_control_max_age_s = parse_f64(&mut i, a)?;
+                }
+                "--require-localization-health" => {
+                    cfg.require_localization_health = Some(parse_bool(&next(&mut i)?, a)?);
+                }
                 "--local-map-debug-points" => {
                     cfg.local_map_debug_points = parse_i32(&mut i, a)?.max(0) as usize;
                 }
@@ -673,10 +705,7 @@ impl NavdConfig {
                 | "--dynamic-min-speed-mps"
                 | "--dynamic-confirm-frames"
                 | "--traversability-max-age-s"
-                | "--localization-health-max-age-s"
-                | "--driver-control-max-age-s"
                 | "--terrain-map-max-age-s"
-                | "--tf-max-age-s"
                 | "--cloud-pose-max-gap-s"
                 | "--input-future-tolerance-s"
                 | "--traversability-hard-cost"
@@ -831,6 +860,7 @@ impl OperatorAuthority {
         now_s: f64,
         control_mode: i32,
         allow_autonomy_takeover: bool,
+        estop: bool,
         final_output_seq: u64,
     ) -> msg::OperatorMotionAck {
         let mut accepted = false;
@@ -841,7 +871,9 @@ impl OperatorAuthority {
         } else {
             match req.action {
                 enums::OperatorMotionAction::CLAIM => {
-                    if control_mode == enums::NavigationControlMode::AUTONOMY
+                    if estop {
+                        reason = "estop_active".to_owned();
+                    } else if control_mode == enums::NavigationControlMode::AUTONOMY
                         && !allow_autonomy_takeover
                     {
                         reason = "autonomy_takeover_disabled".to_owned();
@@ -857,6 +889,17 @@ impl OperatorAuthority {
                         } else {
                             req.lease_ttl_ms.clamp(100, 60_000)
                         };
+                        let session_changed = !self.has_authority
+                            || self.active_source_id != req.source_id
+                            || self.active_source_epoch != req.source_epoch;
+                        if session_changed {
+                            self.has_sample = false;
+                            self.last_sample_seq = 0;
+                            self.last_sample_at_s = 0.0;
+                            self.sample_deadman = false;
+                            self.sample_manual_mode = false;
+                            self.sample_twist = LtNavTwist::default();
+                        }
                         self.active_source_id = req.source_id.clone();
                         self.active_source_epoch = req.source_epoch;
                         self.has_authority = true;
@@ -922,8 +965,9 @@ impl OperatorAuthority {
         sample: &msg::OperatorMotionSample,
         now_s: f64,
         default_budget_s: f64,
+        estop: bool,
     ) {
-        if !self.has_authority || !self.matches_active(&sample.source_id, sample.source_epoch) {
+        if estop || !self.has_authority || !self.matches_active(&sample.source_id, sample.source_epoch) {
             return;
         }
         if sample.source_sequence < self.last_sample_seq && self.has_sample {
@@ -956,7 +1000,10 @@ impl OperatorAuthority {
         self.has_authority = false;
         self.holding = false;
         self.has_sample = false;
+        self.last_sample_seq = 0;
+        self.last_sample_at_s = 0.0;
         self.sample_deadman = false;
+        self.sample_manual_mode = false;
         self.sample_twist = LtNavTwist::default();
         self.authority_reason = reason.to_owned();
         self.input_gate_reason = reason.to_owned();
@@ -1338,6 +1385,9 @@ impl ObstacleScene3D {
         self.last_motion_stamp_s = -1.0;
         self.last_prediction_mono_s = -10.0;
         self.dynamic_cluster_count = 0;
+        Arc::make_mut(&mut self.inflated_bits).clear();
+        Arc::make_mut(&mut self.measured_bits).clear();
+        self.last_cloud_at_s = 0.0;
         self.initialized = false;
         self.cached_grid = None;
         self.last_map_gen = u64::MAX;
@@ -2776,5 +2826,769 @@ pub fn mls_pose(pos: [f64; 3], yaw: f64) -> LtMlsPose {
         },
         yaw,
         has_yaw: 1,
+    }
+}
+
+// ============================================================================
+// Host Boot Identity, Monotonic Boottime, Stop Evidence, Localization Gate
+// ============================================================================
+
+/// Read the OS host boot id matching `lingtu-driver` (`LINGTU_HOST_BOOT_ID`
+/// override, then Linux `/proc/sys/kernel/random/boot_id`, with safe fallback).
+pub fn read_host_boot_id(fallback_hint: Option<&str>) -> String {
+    let pid_mix = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let fallback_host = format!("{:016x}{:016x}", pid_mix, now_unix_ns());
+    env::var("LINGTU_HOST_BOOT_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            fallback_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or(fallback_host)
+}
+
+/// Host monotonic boot clock in nanoseconds, matching `CLOCK_BOOTTIME` (Linux)
+/// and `QueryPerformanceCounter` (Windows) used by `lingtu-driver` and sim bridge.
+#[cfg(windows)]
+pub fn now_boottime_ns() -> u64 {
+    extern "system" {
+        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+    }
+    let mut counter: i64 = 0;
+    let mut freq: i64 = 0;
+    unsafe {
+        if QueryPerformanceCounter(&mut counter) != 0
+            && QueryPerformanceFrequency(&mut freq) != 0
+            && counter > 0
+            && freq > 0
+        {
+            let ticks = counter as u64;
+            let tps = freq as u64;
+            let secs = ticks / tps;
+            let rem = ticks % tps;
+            return secs
+                .saturating_mul(1_000_000_000)
+                .saturating_add(((rem as u128) * 1_000_000_000 / (tps as u128)) as u64);
+        }
+    }
+    now_unix_ns()
+}
+
+#[cfg(target_os = "linux")]
+pub fn now_boottime_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        if libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0
+        {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+    }
+    now_unix_ns()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn now_boottime_ns() -> u64 {
+    now_unix_ns()
+}
+
+/// Return true when a `map -> odom` transform update represents a relocalization
+/// or rebase jump discontinuity large enough to invalidate cached local voxels/buffers.
+pub fn is_tf_jump(prev: &RigidTransform, next: &RigidTransform) -> bool {
+    let dx = next.tx - prev.tx;
+    let dy = next.ty - prev.ty;
+    let dz = next.tz - prev.tz;
+    let trans = (dx * dx + dy * dy + dz * dz).sqrt();
+    let dot = (prev.qx * next.qx + prev.qy * next.qy + prev.qz * next.qz + prev.qw * next.qw)
+        .abs()
+        .clamp(0.0, 1.0);
+    let rot = 2.0 * dot.acos();
+    !trans.is_finite() || !rot.is_finite() || trans >= 0.25 || rot >= 0.15
+}
+
+/// Freshness- and sequence-correlated motion stop confirmation evidence.
+/// Defaults fail-closed (`driver_zero_output = false`) until a fresh driver
+/// confirmation arrives after a zero-velocity command is published.
+#[derive(Clone, Debug, Default)]
+pub struct StopEvidence {
+    pub driver_seen: bool,
+    pub driver_zero_output: bool,
+    pub driver_ready: bool,
+    pub driver_connected: bool,
+    pub driver_motors_enabled: bool,
+    pub driver_state_at_s: f64,
+    pub driver_accepted_seq: u64,
+    pub driver_sample_count: u64,
+    pub zero_cmd_published: bool,
+    pub zero_cmd_driver_count: u64,
+    pub last_nonzero_driver_seq: Option<u64>,
+}
+
+impl StopEvidence {
+    pub fn on_driver_state(&mut self, ds: &msg::DriverControlState, mono_s: f64) {
+        self.driver_seen = true;
+        self.driver_state_at_s = mono_s;
+        self.driver_sample_count = self.driver_sample_count.saturating_add(1);
+        self.driver_zero_output = ds.zero_output;
+        self.driver_ready = ds.ready;
+        self.driver_connected = ds.connected;
+        self.driver_motors_enabled = ds.motors_enabled;
+        self.driver_accepted_seq = ds.accepted_sequence;
+        if !ds.zero_output && ds.accepted_sequence > 0 {
+            self.last_nonzero_driver_seq = Some(ds.accepted_sequence);
+        } else if ds.zero_output
+            && self.zero_cmd_published
+            && self.driver_sample_count > self.zero_cmd_driver_count
+            && self
+                .last_nonzero_driver_seq
+                .is_none_or(|nz| ds.accepted_sequence == 0 || ds.accepted_sequence > nz)
+        {
+            self.last_nonzero_driver_seq = None;
+        }
+    }
+
+    pub fn on_stop_requested(&mut self) {
+        self.zero_cmd_published = false;
+        self.zero_cmd_driver_count = self.driver_sample_count;
+    }
+
+    pub fn on_cmd_published(&mut self, zero: bool) {
+        if !zero {
+            self.zero_cmd_published = false;
+            self.zero_cmd_driver_count = self.driver_sample_count;
+        } else if !self.zero_cmd_published {
+            self.zero_cmd_published = true;
+            self.zero_cmd_driver_count = self.driver_sample_count;
+        }
+    }
+
+    pub fn driver_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
+        self.driver_seen && (mono_s - self.driver_state_at_s) <= max_age_s.max(0.05)
+    }
+
+    /// Returns `(state, reason, confirmed_driver_zero)`.
+    pub fn evaluate(
+        &self,
+        zero_output: bool,
+        publish_cmd_vel: bool,
+        mono_s: f64,
+        max_age_s: f64,
+    ) -> (&'static str, &'static str, bool) {
+        if !zero_output {
+            return ("NOT_REQUESTED", "nonzero_output_published", false);
+        }
+        if !self.driver_seen {
+            return ("PENDING", "driver_control_missing", false);
+        }
+        if !self.driver_fresh(mono_s, max_age_s) {
+            return ("UNCONFIRMED", "driver_control_stale", false);
+        }
+        if !self.driver_zero_output {
+            return ("PENDING", "driver_nonzero_output", false);
+        }
+        if publish_cmd_vel {
+            if !self.zero_cmd_published {
+                return ("PENDING", "awaiting_zero_output_publish", false);
+            }
+            if self.driver_sample_count <= self.zero_cmd_driver_count {
+                return ("PENDING", "awaiting_driver_zero_confirmation", false);
+            }
+            if let Some(nz_seq) = self.last_nonzero_driver_seq {
+                if self.driver_accepted_seq > 0 && self.driver_accepted_seq <= nz_seq {
+                    return ("PENDING", "awaiting_driver_sequence_advance", false);
+                }
+            }
+        }
+        ("CONFIRMED", "stop_confirmed", true)
+    }
+}
+
+/// Bounded TTL cache for idempotent `request_id` deduplication in `navd`.
+pub struct RequestIdCache<T> {
+    max_entries: usize,
+    ttl_s: f64,
+    order: VecDeque<String>,
+    entries: HashMap<String, (f64, T)>,
+}
+
+impl<T> RequestIdCache<T> {
+    pub fn new(max_entries: usize, ttl_s: f64) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            ttl_s: ttl_s.max(1.0),
+            order: VecDeque::with_capacity(max_entries.max(1)),
+            entries: HashMap::with_capacity(max_entries.max(1)),
+        }
+    }
+
+    fn prune(&mut self, mono_s: f64) {
+        while let Some(front) = self.order.front() {
+            let expired = self
+                .entries
+                .get(front)
+                .is_none_or(|(ts, _)| mono_s - *ts > self.ttl_s);
+            if expired {
+                if let Some(k) = self.order.pop_front() {
+                    self.entries.remove(&k);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn get(&mut self, request_id: &str, mono_s: f64) -> Option<&T> {
+        if request_id.is_empty() {
+            return None;
+        }
+        self.prune(mono_s);
+        self.entries
+            .get(request_id)
+            .filter(|(ts, _)| mono_s - *ts <= self.ttl_s)
+            .map(|(_, v)| v)
+    }
+
+    pub fn insert(&mut self, request_id: String, value: T, mono_s: f64) {
+        if request_id.is_empty() {
+            return;
+        }
+        self.prune(mono_s);
+        if self.entries.contains_key(&request_id) {
+            self.entries.insert(request_id, (mono_s, value));
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(request_id.clone());
+        self.entries.insert(request_id, (mono_s, value));
+    }
+}
+
+/// Tracks `/slam/localization_health` state and gates autonomy/readiness on
+/// fresh `map -> odom` TF and localization health.
+#[derive(Clone, Debug, Default)]
+pub struct LocalizationGate {
+    pub seen: bool,
+    pub state: String,
+    pub reason: String,
+    pub received_at_s: f64,
+    pub source_epoch: u64,
+    pub jump_seq: u64,
+    pub quality: Option<f32>,
+    pub quality_at_s: f64,
+}
+
+impl LocalizationGate {
+    /// Parse one `/slam/localization_health` JSON payload.
+    /// Returns `true` when `source_epoch` or `map_frame_jump_sequence` jumps.
+    pub fn on_health_json(&mut self, raw: &str, mono_s: f64) -> bool {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let state = val
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let reason = val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let epoch = val
+            .get("source_epoch")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(self.source_epoch);
+        let jump_seq = val
+            .get("map_frame_jump_sequence")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(self.jump_seq);
+
+        let jumped = self.received_at_s > 0.0
+            && ((epoch != 0 && self.source_epoch != 0 && epoch != self.source_epoch)
+                || jump_seq > self.jump_seq);
+        self.seen = true;
+        self.state = state;
+        self.reason = reason;
+        self.received_at_s = mono_s;
+        self.source_epoch = epoch;
+        self.jump_seq = jump_seq;
+        jumped
+    }
+
+    pub fn on_quality(&mut self, quality: f32, mono_s: f64) {
+        if quality.is_finite() {
+            self.quality = Some(quality);
+            self.quality_at_s = mono_s;
+        }
+    }
+
+    /// Clear cached health sample on mode switch while remembering if a health
+    /// producer has been seen on the bus.
+    pub fn on_mode_switch(&mut self) {
+        self.state.clear();
+        self.reason.clear();
+        self.received_at_s = 0.0;
+        self.quality = None;
+        self.quality_at_s = 0.0;
+    }
+
+    pub fn health_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
+        self.seen && self.received_at_s > 0.0 && (mono_s - self.received_at_s) <= max_age_s.max(0.1)
+    }
+
+    /// Evaluate the input gate. Returns `(ready, reason, require_localization_health)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate(
+        &self,
+        control_mode: i32,
+        check_obstacle: bool,
+        has_static_map: bool,
+        map_tf_required: bool,
+        map_tf_present: bool,
+        map_tf_fresh: bool,
+        odom_fresh: bool,
+        has_health_pub: bool,
+        explicit_require_health: Option<bool>,
+        mono_s: f64,
+        health_max_age_s: f64,
+    ) -> (bool, &'static str, bool) {
+        if control_mode == enums::NavigationControlMode::TELEOP || !check_obstacle {
+            return (true, "ready", false);
+        }
+        let require_health = explicit_require_health.unwrap_or(self.seen || has_health_pub);
+        if map_tf_required {
+            if !map_tf_present {
+                return (false, "tf_missing", require_health);
+            }
+            if !map_tf_fresh {
+                return (false, "tf_stale", require_health);
+            }
+        }
+        if !odom_fresh {
+            return (false, "waiting_for_odometry", require_health);
+        }
+        if require_health {
+            if !self.seen || self.received_at_s <= 0.0 {
+                return (false, "localization_health_missing", true);
+            }
+            if !self.health_fresh(mono_s, health_max_age_s) {
+                return (false, "localization_health_stale", true);
+            }
+            match self.state.as_str() {
+                "TRACKING" => {}
+                "MAPPING" if !has_static_map => {}
+                "LOCALIZING" | "INITIALIZING" | "UNCONFIGURED" | "MAPPING" => {
+                    return (false, "localization_not_tracking", true);
+                }
+                _ => return (false, "localization_unhealthy", true),
+            }
+        }
+        (true, "ready", require_health)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_authority_estop_and_epoch() {
+        let mut auth = OperatorAuthority::default();
+        let claim1 = msg::OperatorMotionControl {
+            source_id: "pad".into(),
+            source_epoch: 1,
+            source_sequence: 1,
+            request_id: "r1".into(),
+            action: enums::OperatorMotionAction::CLAIM,
+            lease_ttl_ms: 2000,
+            ..Default::default()
+        };
+        // Reject CLAIM during ESTOP.
+        let ack = auth.handle_control(
+            &claim1,
+            10.0,
+            enums::NavigationControlMode::TELEOP_AVOID,
+            true,
+            true,
+            0,
+        );
+        assert!(!ack.accepted);
+        assert_eq!(ack.reason, "estop_active");
+        assert!(!auth.has_authority);
+
+        // Claim succeeds once ESTOP is cleared.
+        let ack = auth.handle_control(
+            &claim1,
+            10.0,
+            enums::NavigationControlMode::TELEOP_AVOID,
+            true,
+            false,
+            0,
+        );
+        assert!(ack.accepted);
+        let sample = msg::OperatorMotionSample {
+            source_id: "pad".into(),
+            source_epoch: 1,
+            source_sequence: 5,
+            deadman: true,
+            velocity: msg::Twist {
+                linear: msg::Vector3 { x: 0.4, y: 0.0, z: 0.0 },
+                angular: msg::Vector3::default(),
+            },
+            freshness_budget_ms: 500,
+            ..Default::default()
+        };
+        // Ignored while ESTOP active.
+        auth.handle_sample(&sample, 10.1, 0.35, true);
+        assert!(!auth.has_sample);
+
+        // Accepted when not estopped.
+        auth.handle_sample(&sample, 10.1, 0.35, false);
+        assert!(auth.has_sample);
+        assert_eq!(auth.last_sample_seq, 5);
+        assert!((auth.sample_twist.vx - 0.4).abs() < 1e-6);
+
+        // New source_epoch resets stale sample state and allows seq 1.
+        let claim2 = msg::OperatorMotionControl {
+            source_epoch: 2,
+            source_sequence: 1,
+            request_id: "r2".into(),
+            ..claim1
+        };
+        let ack2 = auth.handle_control(
+            &claim2,
+            10.2,
+            enums::NavigationControlMode::TELEOP_AVOID,
+            true,
+            false,
+            1,
+        );
+        assert!(ack2.accepted);
+        assert!(!auth.has_sample);
+        assert_eq!(auth.last_sample_seq, 0);
+        assert_eq!(auth.sample_twist.vx, 0.0);
+
+        let sample_new_epoch = msg::OperatorMotionSample {
+            source_epoch: 2,
+            source_sequence: 1,
+            ..sample
+        };
+        auth.handle_sample(&sample_new_epoch, 10.3, 0.35, false);
+        assert!(auth.has_sample);
+        assert_eq!(auth.last_sample_seq, 1);
+    }
+
+    #[test]
+    fn stop_evidence_fresh_and_seq() {
+        let mut ev = StopEvidence::default();
+        assert!(!ev.driver_zero_output);
+        let (st, reason, ok) = ev.evaluate(true, true, 1.0, 1.0);
+        assert_eq!((st, reason, ok), ("PENDING", "driver_control_missing", false));
+
+        // Moving with driver sequence 10.
+        ev.on_cmd_published(false);
+        ev.on_driver_state(
+            &msg::DriverControlState {
+                zero_output: false,
+                ready: true,
+                connected: true,
+                motors_enabled: true,
+                accepted_sequence: 10,
+                ..Default::default()
+            },
+            1.1,
+        );
+        assert_eq!(
+            ev.evaluate(false, true, 1.2, 1.0),
+            ("NOT_REQUESTED", "nonzero_output_published", false)
+        );
+
+        // Stop requested and zero published; driver still reports nonzero output.
+        ev.on_stop_requested();
+        ev.on_cmd_published(true);
+        assert_eq!(
+            ev.evaluate(true, true, 1.3, 1.0),
+            ("PENDING", "driver_nonzero_output", false)
+        );
+        // Old sequence 10 with zero_output=true cannot confirm stop after nonzero seq 10.
+        ev.on_driver_state(
+            &msg::DriverControlState {
+                zero_output: true,
+                accepted_sequence: 10,
+                ..Default::default()
+            },
+            1.35,
+        );
+        assert_eq!(
+            ev.evaluate(true, true, 1.4, 1.0),
+            ("PENDING", "awaiting_driver_sequence_advance", false)
+        );
+
+        // Fresh post-zero sample with advanced sequence confirms stop.
+        ev.on_driver_state(
+            &msg::DriverControlState {
+                zero_output: true,
+                accepted_sequence: 11,
+                ..Default::default()
+            },
+            1.45,
+        );
+        assert_eq!(
+            ev.evaluate(true, true, 1.5, 1.0),
+            ("CONFIRMED", "stop_confirmed", true)
+        );
+
+        // New stop request requires a new post-zero driver sample even if already zero.
+        ev.on_stop_requested();
+        ev.on_cmd_published(true);
+        assert_eq!(
+            ev.evaluate(true, true, 1.55, 1.0),
+            ("PENDING", "awaiting_driver_zero_confirmation", false)
+        );
+        ev.on_driver_state(
+            &msg::DriverControlState {
+                zero_output: true,
+                accepted_sequence: 12,
+                ..Default::default()
+            },
+            1.6,
+        );
+        assert_eq!(
+            ev.evaluate(true, true, 1.65, 1.0),
+            ("CONFIRMED", "stop_confirmed", true)
+        );
+
+        // Stale driver telemetry revokes confirmation.
+        assert_eq!(
+            ev.evaluate(true, true, 3.0, 1.0),
+            ("UNCONFIRMED", "driver_control_stale", false)
+        );
+    }
+
+    #[test]
+    fn loc_gate_tf_and_health() {
+        let mut gate = LocalizationGate::default();
+        // Missing map->odom TF blocks autonomy.
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                false,
+                false,
+                true,
+                true,
+                None,
+                5.0,
+                2.0,
+            ),
+            (false, "tf_missing", true)
+        );
+        // Stale TF blocks autonomy.
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                false,
+                true,
+                true,
+                None,
+                5.0,
+                2.0,
+            ),
+            (false, "tf_stale", true)
+        );
+        // Health publisher active but no sample yet.
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                5.0,
+                2.0,
+            ),
+            (false, "localization_health_missing", true)
+        );
+        // MAPPING allowed mapless, blocked with static map.
+        assert!(!gate.on_health_json(
+            r#"{"state":"MAPPING","reason":"ok","source_epoch":1,"map_frame_jump_sequence":0}"#,
+            5.0
+        ));
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                false,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                5.5,
+                2.0,
+            ),
+            (true, "ready", true)
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                5.5,
+                2.0,
+            ),
+            (false, "localization_not_tracking", true)
+        );
+        // First map_frame_jump_sequence increment (0 -> 1) is detected.
+        assert!(gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"ok","source_epoch":1,"map_frame_jump_sequence":1}"#,
+            6.0
+        ));
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                6.2,
+                2.0,
+            ),
+            (true, "ready", true)
+        );
+        // LOST blocks autonomy; TELEOP still passes.
+        assert!(!gate.on_health_json(
+            r#"{"state":"LOST","reason":"low_inliers","source_epoch":1,"map_frame_jump_sequence":1}"#,
+            6.5
+        ));
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                6.6,
+                2.0,
+            ),
+            (false, "localization_unhealthy", true)
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::TELEOP,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                true,
+                None,
+                6.6,
+                2.0,
+            ),
+            (true, "ready", false)
+        );
+        // Mode switch clears sample without flagging next health message as a jump.
+        gate.on_mode_switch();
+        assert!(!gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"ok","source_epoch":2,"map_frame_jump_sequence":0}"#,
+            7.0
+        ));
+    }
+
+    #[test]
+    fn tf_jump_threshold_sub10m() {
+        let a = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 0.0,
+        };
+        let small = RigidTransform { tx: 0.05, ..a };
+        let jump_t = RigidTransform { tx: 0.5, ..a };
+        let half = 0.25_f64 * 0.5;
+        let jump_r = RigidTransform {
+            qz: half.sin(),
+            qw: half.cos(),
+            ..a
+        };
+        assert!(!is_tf_jump(&a, &small));
+        assert!(is_tf_jump(&a, &jump_t));
+        assert!(is_tf_jump(&a, &jump_r));
+    }
+
+    #[test]
+    fn req_cache_ttl_and_cap() {
+        let mut cache = RequestIdCache::new(2, 5.0);
+        cache.insert("r1".into(), (1, true), 1.0);
+        cache.insert("r2".into(), (2, false), 2.0);
+        cache.insert("r3".into(), (3, true), 3.0);
+        assert!(cache.get("r1", 3.1).is_none());
+        assert_eq!(cache.get("r2", 3.1), Some(&(2, false)));
+        assert!(cache.get("r2", 8.0).is_none());
+        assert_eq!(cache.get("r3", 7.5), Some(&(3, true)));
+    }
+
+    #[test]
+    fn boottime_and_host_boot_id() {
+        let id = read_host_boot_id(None);
+        assert!(!id.trim().is_empty());
+        assert!(!id.starts_with("nav-client-rs-"));
+        let t1 = now_boottime_ns();
+        let t2 = now_boottime_ns();
+        assert!(t1 > 0 && t2 >= t1);
     }
 }

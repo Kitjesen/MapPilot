@@ -89,6 +89,7 @@ fn rot_from_pose(pose: &Pose3d) -> [[f64; 3]; 3] {
 struct AsyncRelocalizeJob {
     done: Arc<AtomicBool>,
     outcome: Arc<Mutex<Option<RelocalizeOutcome>>>,
+    global_cancel: Option<Arc<AtomicBool>>,
     handle: Option<JoinHandle<()>>,
     alignment_update: bool,
 }
@@ -111,6 +112,7 @@ pub struct LtlioBackend {
     online_loop: OnlineLoopBackend,
     relocalizer: Arc<Mutex<NativeRelocalizer>>,
     map_icp: Arc<MapIcp>,
+    global_cancel: Option<Arc<AtomicBool>>,
     reloc_gate_cfg: RelocalizationGateConfig,
     track_gate_cfg: RelocalizationGateConfig,
     chunk_size_m: f32,
@@ -665,6 +667,7 @@ impl LtlioBackend {
         let reloc_cfg = NativeRelocalizerConfig::default();
         let relocalizer = NativeRelocalizer::with_global_localizer(reloc_cfg, global_localizer);
         let map_icp = Arc::clone(relocalizer.map_icp());
+        let global_cancel = relocalizer.global_cancel_flag();
         let online_loop = OnlineLoopBackend::new(OnlineMappingConfig::default())
             .expect("default online loop backend");
         let mut outputs = SlamOutputs::default();
@@ -679,6 +682,7 @@ impl LtlioBackend {
             online_loop,
             relocalizer: Arc::new(Mutex::new(relocalizer)),
             map_icp,
+            global_cancel,
             reloc_gate_cfg: RelocalizationGateConfig::default(),
             track_gate_cfg: RelocalizationGateConfig {
                 max_alignment_translation_m: 0.15,
@@ -840,6 +844,7 @@ impl LtlioBackend {
     pub fn set_global_localizer(&mut self, global_localizer: Box<dyn GlobalLocalizer>) {
         if let Ok(mut guard) = self.relocalizer.lock() {
             guard.set_global_localizer(global_localizer);
+            self.global_cancel = guard.global_cancel_flag();
             self.outputs.global_relocalization_supported = guard.global_localizer_available();
         }
     }
@@ -1139,7 +1144,7 @@ impl LtlioBackend {
                 .preview_cloud(stamp_s, &self.slam_config.map_frame);
             self.outputs.global_map_cloud = Some(Arc::new(preview));
             if let Some(map_odom) = sum.latest_map_odom {
-                if self.mode == SlamMode::Mapping {
+                if self.mode == SlamMode::Mapping && !self.pending_relocalized_link {
                     self.outputs.map_odom_tf = Some(Transform3d {
                         frame_id: self.slam_config.map_frame.clone(),
                         child_frame_id: self.slam_config.odom_frame.clone(),
@@ -1314,12 +1319,25 @@ impl LtlioBackend {
         self.last_lidar_stamp_s = f64::NEG_INFINITY;
         self.imu_samples_since_lidar = 0;
         self.latest_registered_body.clear();
+        self.pending_relocalized_link = false;
         self.frontend_anchor = Pose3d::default();
         self.frontend_anchored = false;
         self.pending_lidar.clear();
         self.outputs.map_odom_tf = None;
         self.outputs.odometry_odom_body = None;
+        self.outputs.odometry_twist_body = None;
         self.outputs.state_estimation_at_scan = None;
+        self.outputs.registered_cloud_body = None;
+        self.outputs.map_cloud_map = None;
+        self.outputs.relocalization_map_body = None;
+        self.outputs.relocalization_state = if self.outputs.map_loaded {
+            "ready".to_owned()
+        } else {
+            "unloaded".to_owned()
+        };
+        self.outputs.localization_quality = 0.0;
+        self.outputs.relocalization_quality = 0.0;
+        self.outputs.last_relocalization_message.clear();
         self.outputs.source_epoch = new_source_epoch();
         self.outputs.state = SlamState::Initializing;
         self.outputs.confidence = 0.0;
@@ -1484,8 +1502,9 @@ impl LtlioBackend {
             }
         }
 
-        // Feed online loop-closure backend when actively mapping (using map-frame pose
-        // so restored/relocalized sessions keep keyframes in one consistent frame).
+        // Feed online loop-closure backend when actively mapping. Always pass raw
+        // odom-frame `scan_body_pose` so loop-closure corrections are not re-injected
+        // as odometry jumps; anchor explicitly at `map_body` on relocalized/first links.
         if scan_out.map_ready
             && scan_out.update_accepted
             && !self.mapping_paused
@@ -1493,20 +1512,28 @@ impl LtlioBackend {
             && self.mode == SlamMode::Mapping
             && !scan_out.elevator.active
         {
-            let force_first = self.online_loop.keyframe_count() == 0;
+            let is_first = self.online_loop.keyframe_count() == 0;
+            let force = is_first || self.pending_relocalized_link;
             if self
                 .online_loop
-                .should_accept_keyframe(scan_out.scan_end_s, &map_body, force_first)
+                .should_accept_keyframe(scan_out.scan_end_s, &scan_body_pose, force)
             {
                 let reloc_link = self.pending_relocalized_link;
-                self.pending_relocalized_link = false;
-                let _ = self.online_loop.append_keyframe(
-                    scan_out.scan_end_s,
-                    &map_body,
-                    &reg_body_cloud.points,
-                    reloc_link,
-                );
-                self.sync_online_loop_outputs(scan_out.scan_end_s);
+                let initial_map_pose = (reloc_link || is_first).then_some(&map_body);
+                if self
+                    .online_loop
+                    .append_keyframe(
+                        scan_out.scan_end_s,
+                        &scan_body_pose,
+                        initial_map_pose,
+                        &reg_body_cloud.points,
+                        reloc_link,
+                    )
+                    .is_ok()
+                {
+                    self.pending_relocalized_link = false;
+                    self.sync_online_loop_outputs(scan_out.scan_end_s);
+                }
             }
         }
 
@@ -1902,6 +1929,7 @@ impl SlamBackend for LtlioBackend {
         self.async_relocalize = Some(AsyncRelocalizeJob {
             done,
             outcome: outcome_slot,
+            global_cancel: self.global_cancel.clone(),
             handle: Some(handle),
             alignment_update,
         });
@@ -1938,15 +1966,23 @@ impl SlamBackend for LtlioBackend {
 
     fn cancel_relocalize_async(&mut self) {
         self.map_icp.cancel();
-        if let Ok(reloc) = self.relocalizer.try_lock() {
+        if let Some(flag) = self.global_cancel.as_ref() {
+            flag.store(true, Ordering::Release);
+        } else if let Ok(reloc) = self.relocalizer.try_lock() {
             reloc.cancel();
         }
         if let Some(mut job) = self.async_relocalize.take() {
+            if let Some(flag) = job.global_cancel.as_ref() {
+                flag.store(true, Ordering::Release);
+            }
             if let Some(handle) = job.handle.take() {
                 let _ = handle.join();
             }
         }
         self.map_icp.clear_cancel();
+        if let Some(flag) = self.global_cancel.as_ref() {
+            flag.store(false, Ordering::Release);
+        }
         if let Ok(reloc) = self.relocalizer.lock() {
             reloc.clear_cancel();
         }
@@ -2138,6 +2174,7 @@ impl SlamBackend for LtlioBackend {
                 };
                 *guard = fresh;
                 self.map_icp = Arc::clone(guard.map_icp());
+                self.global_cancel = guard.global_cancel_flag();
                 drop(guard);
                 self.update_saved_map_outputs();
                 Some(Status::ok("map_loaded"))

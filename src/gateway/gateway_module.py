@@ -392,9 +392,13 @@ class GatewayModule(Module, layer=6):
         setup_subscriptions(self)
 
     def start(self) -> None:
+        from gateway.routes.mode import ensure_mode_controller
         from gateway.services.lifecycle import start_background_threads
 
         super().start()
+        ensure_mode_controller(self)
+        refresh_session_projection(self)
+        reconcile_native_explore(self)
         if self._stop_event.is_set():
             self._stop_event = threading.Event()
         start_background_threads(self)

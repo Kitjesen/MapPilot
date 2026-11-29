@@ -8,10 +8,11 @@ import logging
 import math
 import os
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from gateway.navigation.commands import navigation_commands
-from gateway.services.native_exploration import read_fresh_status
+from gateway.services.native_exploration import read_fresh_status, status_is_fresh
 from runtime.tf.frames import map_frame_id
 
 GATEWAY_MAP_FRAME_ID = map_frame_id()
@@ -25,6 +26,10 @@ def product_control_owns_explore(gw: Any) -> bool:
     """Return whether the active runtime mode is explore."""
 
     controller = getattr(gw, "_mode_controller", None)
+    if controller is None and hasattr(gw, "_mode_controller") and navigation_commands(gw) is not None:
+        from gateway.routes.mode import ensure_mode_controller
+
+        controller = ensure_mode_controller(gw)
     if controller is not None and callable(getattr(controller, "current_mode", None)):
         return controller.current_mode().mode == "explore"
     return False
@@ -179,7 +184,101 @@ def _native_commands(gw: Any) -> Any | None:
 
 
 def _native_status() -> dict[str, Any] | None:
-    return read_fresh_status()
+    status = read_fresh_status()
+    if status is not None:
+        return status
+    if os.environ.get("LINGTU_EXPLORE_STATUS_FILE", "").strip():
+        return None
+    session_root = os.environ.get("LINGTU_SESSION_ROOT", "").strip()
+    if not session_root:
+        return None
+    sim_path = Path(session_root).expanduser() / "explore.status.json"
+    try:
+        payload = json.loads(sim_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema_version") != "lingtu.explore.status.v2":
+        return None
+    return payload if status_is_fresh(payload) else None
+
+
+def _native_explore_active(status: Any) -> bool:
+    if not isinstance(status, Mapping):
+        return False
+    if status.get("active") is True or status.get("paused") is True:
+        return True
+    if status.get("pending_goal") is not None or status.get("pending_segment") is not None:
+        return True
+    state = str(status.get("state") or "").strip().lower()
+    return state not in {"", "idle", "completed", "cancelled", "failed"}
+
+
+def _session_id_for_gateway(gw: Any, status: Mapping[str, Any] | None = None) -> str:
+    if isinstance(status, Mapping):
+        from_status = str(status.get("product_session_id") or "").strip()
+        if from_status:
+            return from_status
+    controller = getattr(gw, "_mode_controller", None)
+    if controller is not None and callable(getattr(controller, "current_mode", None)):
+        from_ctrl = str(controller.current_mode().session_id or "").strip()
+        if from_ctrl:
+            return from_ctrl
+    return str(getattr(gw, "_compiled_product_session_id", "") or "persistent").strip() or "persistent"
+
+
+def _active_run_from_journal(gw: Any, session_id: str) -> tuple[str, str] | None:
+    runs = getattr(gw, "_explore_runs", None)
+    if runs is None:
+        try:
+            from gateway.services.explore_runs import ensure_explore_runs
+
+            if hasattr(gw, "_explore_runs") or os.environ.get("LINGTU_EXPLORE_RUNS_JOURNAL"):
+                runs = ensure_explore_runs(gw)
+        except Exception:
+            runs = None
+    if runs is None:
+        return None
+    candidates: list[Mapping[str, Any]] = []
+    latest_fn = getattr(runs, "latest_for_session", None)
+    if callable(latest_fn) and session_id:
+        latest = latest_fn(session_id)
+        if isinstance(latest, Mapping):
+            candidates.append(latest)
+    list_fn = getattr(runs, "list_recent", None)
+    if callable(list_fn):
+        for item in list_fn(limit=20):
+            if isinstance(item, Mapping):
+                candidates.append(item)
+    for run in candidates:
+        if run.get("terminal") is True or run.get("admission") == "rejected":
+            continue
+        run_id = str(run.get("exploration_run_id") or "").strip()
+        if not run_id:
+            continue
+        identity = run.get("identity")
+        run_session = (
+            str(identity.get("product_session_id") or "").strip()
+            if isinstance(identity, Mapping)
+            else ""
+        )
+        return run_id, (run_session or session_id)
+    return None
+
+
+def _resolve_explore_stop_identity(
+    gw: Any,
+    *,
+    status: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
+    session_id = _session_id_for_gateway(gw, status)
+    if isinstance(status, Mapping):
+        run_id = str(status.get("exploration_run_id") or "").strip()
+        if run_id:
+            return run_id, session_id
+    from_journal = _active_run_from_journal(gw, session_id)
+    if from_journal is not None:
+        return from_journal
+    return "", session_id
 
 
 def reconcile_exploration_runtime(
@@ -1093,8 +1192,11 @@ def begin_exploration(
     exploration_run_id: str = "",
     request_id: str = "",
 ) -> Any:
+    from gateway.services.explore_runs import new_request_id
+
     commands = _native_commands(gw)
-    if commands is not None and _native_status() is not None:
+    status = _native_status()
+    if commands is not None and status is not None:
         if product_control_owns_explore(gw):
             binding = external_explore_binding(gw)
             if not binding["valid"]:
@@ -1117,29 +1219,77 @@ def begin_exploration(
                 )
             _require_explorer_ack(
                 commands.start_exploration(
-                    product_session_id=binding["product_session_id"],
+                    exploration_run_id=new_request_id(),
+                    product_session_id=str(binding["product_session_id"]),
                     reason="gateway_start",
+                    request_id=new_request_id(),
                 ),
                 action="start",
             )
         else:
+            run_id = str(exploration_run_id or "").strip() or new_request_id()
+            req_id = str(request_id or "").strip() or new_request_id()
+            session_id = _session_id_for_gateway(gw, status)
             _require_explorer_ack(
-                commands.start_exploration(reason="gateway_start"),
+                commands.start_exploration(
+                    exploration_run_id=run_id,
+                    product_session_id=session_id,
+                    reason="gateway_start",
+                    request_id=req_id,
+                ),
                 action="start",
             )
         return {"accepted": True, "backend": "tare", "runtime": "native_dds"}
     raise RuntimeError("explorer_not_running")
 
 
-def end_exploration(gw: Any) -> Any:
+def end_exploration(gw: Any, *, reason: str = "gateway_stop") -> Any:
+    from gateway.services.explore_runs import new_request_id
+
     commands = _native_commands(gw)
-    if commands is not None:
-        _require_explorer_ack(
-            commands.stop_exploration(reason="gateway_stop"),
-            action="stop",
-        )
-        return {"accepted": True, "backend": "tare", "runtime": "native_dds"}
-    raise RuntimeError("explorer_not_running")
+    if commands is None:
+        raise RuntimeError("explorer_not_running")
+    status = _native_status()
+    run_id, session_id = _resolve_explore_stop_identity(gw, status=status)
+    if not run_id:
+        if status is not None and _native_explore_active(status):
+            raise RuntimeError(
+                "exploration stop rejected: active exploration_run_id unavailable"
+            )
+        if status is not None and not getattr(gw, "_exploring", False):
+            return {"accepted": True, "backend": "tare", "runtime": "native_dds"}
+    _require_explorer_ack(
+        commands.stop_exploration(
+            exploration_run_id=run_id,
+            product_session_id=session_id,
+            reason=str(reason or "gateway_stop"),
+            request_id=new_request_id(),
+        ),
+        action="stop",
+    )
+    return {"accepted": True, "backend": "tare", "runtime": "native_dds"}
+
+
+def stop_active_exploration(gw: Any, *, reason: str = "mode_switch") -> None:
+    """Stop active native exploration before mode switch; fail closed if stop fails."""
+
+    status = _native_status()
+    session_id = _session_id_for_gateway(gw, status)
+    journal_run = _active_run_from_journal(gw, session_id)
+    active = (
+        _native_explore_active(status)
+        or bool(getattr(gw, "_exploring", False))
+        or journal_run is not None
+    )
+    if not active:
+        return
+    end_exploration(gw, reason=reason)
+    gw._exploring = False
+    if hasattr(gw, "push_event"):
+        try:
+            gw.push_event({"type": "exploring", "active": False})
+        except Exception:
+            logger.debug("Failed to broadcast exploring=False event", exc_info=True)
 
 
 def tare_status_payload(gw: Any) -> dict[str, Any]:

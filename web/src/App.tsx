@@ -116,10 +116,10 @@ function Dashboard() {
     })
   }, [])
   const sseState = useSSE(
-    elevationSubscription ? '/api/v1/events?include_elevation=1' : '/api/v1/events',
+    sceneWorkspace && elevationSubscription ? '/api/v1/events?include_elevation=1' : '/api/v1/events',
     true,
   )
-  const modeControl = useModeControl(sseState.mode, handleModeChanged)
+  const modeControl = useModeControl(sseState.mode, handleModeChanged, sseState.connected)
   const standby = false
   const liveNavigation = liveNavigationStatus(sseState, nowMs / 1000)
   const activeTaskId = liveNavigation?.task.task_id
@@ -397,12 +397,22 @@ function Dashboard() {
     return () => clearInterval(t)
   }, [])
 
+  const cancelAgentForEstop = agentConversation.cancelForEstop
+  const prevEstopCancelRef = useRef(estop)
+  useEffect(() => {
+    const wasEstop = prevEstopCancelRef.current
+    prevEstopCancelRef.current = estop
+    if (!wasEstop && estop) {
+      setQuickFollowTask(null)
+      void cancelAgentForEstop(false)
+    }
+  }, [cancelAgentForEstop, estop])
+
   const handleStop = useCallback(async () => {
     setEstopReleaseDialogOpen(false)
     setEstopResetIssuedAt(null)
-    if (agentConversation.active) {
-      void agentConversation.cancelTurn()
-    }
+    setQuickFollowTask(null)
+    void cancelAgentForEstop(true)
     try {
       const response = await api.sendStop()
       showToast(
@@ -419,7 +429,7 @@ function Dashboard() {
         'error',
       )
     }
-  }, [agentConversation, locale, showToast])
+  }, [cancelAgentForEstop, locale, showToast])
 
   const executeResetEstop = useCallback(async () => {
     setEstopReleaseDialogOpen(false)

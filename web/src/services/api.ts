@@ -160,7 +160,7 @@ interface CoalescedEntry {
 }
 const coalescedReads = new Map<CoalescedKey, CoalescedEntry>()
 
-function invalidateCoalesced(...keys: CoalescedKey[]): void {
+export function invalidateCoalesced(...keys: CoalescedKey[]): void {
   for (const key of keys) coalescedReads.delete(key)
 }
 
@@ -1569,7 +1569,7 @@ export async function validateMapPlan(
 ): Promise<Record<string, unknown>> {
   return postJson<Record<string, unknown>>(
     mapNamedPath('map_validate_plan', '/api/v1/maps/{name}/validate_plan', name),
-    { x, y, z, client_id: WEB_CLIENT_ID },
+    { x, y, z },
   )
 }
 
@@ -1701,6 +1701,7 @@ export async function fetchSavedMapPoints(name: string): Promise<Float32Array> {
 }
 
 const RELOCALIZE_TIMEOUT_MS = 30_000
+const GLOBAL_RELOCALIZE_TIMEOUT_MS = 50_000
 
 export async function relocalize(
   mapName: string,
@@ -1734,7 +1735,7 @@ export async function globalRelocalize(mapName: string): Promise<LocalizationOpe
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ map_name: mapName, mode: 'global' }),
-      signal: AbortSignal.timeout(RELOCALIZE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(GLOBAL_RELOCALIZE_TIMEOUT_MS),
     })
     return await readLocalizationOperation(res)
   } finally {

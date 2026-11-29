@@ -6,9 +6,9 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import Mapping
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 
 from gateway.maps.transport import mapd_request
 from gateway.navigation.commands import navigation_commands
+from gateway.services.stop import is_estop_active
 
 if TYPE_CHECKING:
     from lingtu.mode_controller import ModeState, RuntimeModeController
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _ACTIVE_MAP_SAVE_STATES = frozenset({"WAITING_SNAPSHOT", "QUEUED", "RUNNING"})
+_MODE_CONTROLLER_INIT_LOCK = threading.Lock()
 
 
 def _assert_gateway_map_save_idle(gw: Any) -> None:
@@ -58,10 +60,9 @@ def _assert_gateway_map_save_idle(gw: Any) -> None:
 
 
 def _stop_gateway_exploration(gw: Any, reason: str) -> None:
-    if getattr(gw, "_exploring", False):
-        end_fn = getattr(gw, "_end_exploration", None)
-        if callable(end_fn):
-            end_fn()
+    from gateway.services.exploration import stop_active_exploration
+
+    stop_active_exploration(gw, reason=reason)
 
 
 def _stop_gateway_visual_servo(gw: Any, reason: str) -> None:
@@ -72,9 +73,24 @@ def _stop_gateway_visual_servo(gw: Any, reason: str) -> None:
         cancel_fn(reason)
 
 
+def _mode_payload(controller: Any, state: ModeState) -> dict[str, Any]:
+    commands_available = getattr(controller, "commands_available", None)
+    available = bool(commands_available()) if callable(commands_available) else True
+    return {"available": available, **state.to_dict()}
+
+
+def mode_status_payload(gw: Any) -> dict[str, Any]:
+    """Return the GET /api/v1/mode payload shape for routes and state snapshots."""
+
+    controller = ensure_mode_controller(gw)
+    return _mode_payload(controller, controller.current_mode())
+
+
 def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
     try:
-        gw.push_event({"type": "mode", "data": state.to_dict()})
+        controller = getattr(gw, "_mode_controller", None)
+        payload = _mode_payload(controller, state) if controller is not None else state.to_dict()
+        gw.push_event({"type": "mode", "data": payload})
         zenoh_bridge = getattr(gw, "_zenoh_bridge", None)
         if zenoh_bridge is not None:
             zenoh_bridge.notify_state_changed()
@@ -88,10 +104,17 @@ def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
         logger.debug("Failed to broadcast mode change event", exc_info=True)
 
 
-def _recover_live_mode(gw: Any, default_mode: str) -> tuple[str, str | None]:
+def _recover_live_mode(
+    gw: Any,
+    default_mode: str,
+    *,
+    env: str | None = None,
+) -> tuple[str, str | None]:
     """Recover live mode and map from resident slamd/mapd after a Gateway-only restart."""
 
-    slam_path = Path(str(os.environ.get("LINGTU_SLAM_STATUS_JSON") or "/tmp/lingtu_slam_status.json"))
+    from lingtu.mode_controller import resolve_slam_status_path
+
+    slam_path = resolve_slam_status_path(env=env)
     try:
         stat = slam_path.stat()
         if time.time() - stat.st_mtime > 15.0:
@@ -117,47 +140,53 @@ def _recover_live_mode(gw: Any, default_mode: str) -> tuple[str, str | None]:
 
 
 def ensure_mode_controller(gw: Any) -> RuntimeModeController:
-    """Return or lazily construct the Gateway-owned RuntimeModeController."""
+    """Return or construct the Gateway-owned RuntimeModeController safely."""
 
     existing = getattr(gw, "_mode_controller", None)
     if existing is not None and callable(getattr(existing, "switch_mode", None)):
         return existing
 
-    from lingtu.mode_controller import (
-        DEFAULT_MODE,
-        DEFAULT_PROFILE,
-        MODES,
-        PROFILES,
-        RuntimeModeController,
-    )
+    with _MODE_CONTROLLER_INIT_LOCK:
+        existing = getattr(gw, "_mode_controller", None)
+        if existing is not None and callable(getattr(existing, "switch_mode", None)):
+            return existing
 
-    raw_env = str(getattr(gw, "_compiled_env", None) or os.environ.get("LINGTU_ENV") or "real").strip().lower()
-    env = raw_env if raw_env in {"real", "sim"} else "real"
+        from lingtu.mode_controller import (
+            DEFAULT_MODE,
+            DEFAULT_PROFILE,
+            MODES,
+            PROFILES,
+            RuntimeModeController,
+        )
 
-    raw_profile = str(os.environ.get("LINGTU_PROFILE") or DEFAULT_PROFILE).strip().lower()
-    profile = raw_profile if raw_profile in PROFILES else DEFAULT_PROFILE
+        raw_env = str(getattr(gw, "_compiled_env", None) or os.environ.get("LINGTU_ENV") or "real").strip().lower()
+        env = raw_env if raw_env in {"real", "sim"} else "real"
 
-    compiled_product = str(getattr(gw, "_compiled_product", "") or "").strip().lower()
-    initial_mode = compiled_product if compiled_product in MODES else DEFAULT_MODE
-    initial_map_name: str | None = None
-    if compiled_product in {"", DEFAULT_MODE} and navigation_commands(gw) is not None:
-        initial_mode, initial_map_name = _recover_live_mode(gw, initial_mode)
-    session_id = str(getattr(gw, "_compiled_product_session_id", "") or "persistent").strip() or "persistent"
+        raw_profile = str(os.environ.get("LINGTU_PROFILE") or DEFAULT_PROFILE).strip().lower()
+        profile = raw_profile if raw_profile in PROFILES else DEFAULT_PROFILE
 
-    controller = RuntimeModeController(
-        env=env,
-        profile=profile,
-        session_id=session_id,
-        initial_mode=initial_mode,
-        initial_map_name=initial_map_name,
-        nav_commands_provider=lambda: navigation_commands(gw),
-        map_save_check=lambda: _assert_gateway_map_save_idle(gw),
-        explore_stop=lambda reason: _stop_gateway_exploration(gw, reason),
-        visual_servo_stop=lambda reason: _stop_gateway_visual_servo(gw, reason),
-        on_mode_changed=lambda state: _broadcast_mode_change(gw, state),
-    )
-    gw._mode_controller = controller
-    return controller
+        compiled_product = str(getattr(gw, "_compiled_product", "") or "").strip().lower()
+        initial_mode = compiled_product if compiled_product in MODES else DEFAULT_MODE
+        initial_map_name: str | None = None
+        if compiled_product in {"", DEFAULT_MODE} and navigation_commands(gw) is not None:
+            initial_mode, initial_map_name = _recover_live_mode(gw, initial_mode, env=env)
+        session_id = str(getattr(gw, "_compiled_product_session_id", "") or "persistent").strip() or "persistent"
+
+        controller = RuntimeModeController(
+            env=env,
+            profile=profile,
+            session_id=session_id,
+            initial_mode=initial_mode,
+            initial_map_name=initial_map_name,
+            nav_commands_provider=lambda: navigation_commands(gw),
+            map_save_check=lambda: _assert_gateway_map_save_idle(gw),
+            estop_check=lambda: is_estop_active(gw),
+            explore_stop=lambda reason: _stop_gateway_exploration(gw, reason),
+            visual_servo_stop=lambda reason: _stop_gateway_visual_servo(gw, reason),
+            on_mode_changed=lambda state: _broadcast_mode_change(gw, state),
+        )
+        gw._mode_controller = controller
+        return controller
 
 
 def follow_mode_blocker(gw: Any) -> str | None:
@@ -255,10 +284,7 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
 
     @app.get("/api/v1/mode", summary="Current runtime mode and capabilities")
     async def mode_status():
-        controller = ensure_mode_controller(gw)
-        commands_available = getattr(controller, "commands_available", None)
-        available = bool(commands_available()) if callable(commands_available) else True
-        return {"available": available, **controller.current_mode().to_dict()}
+        return mode_status_payload(gw)
 
     @app.post("/api/v1/mode/switch", summary="Switch active runtime mode online")
     async def mode_switch(request: HttpRequest):
@@ -280,6 +306,31 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
             return JSONResponse(
                 {"ok": False, "error": "mode_required", "message": "mode field is required"},
                 status_code=400,
+            )
+
+        client_id = (
+            str(request.headers.get("X-Operator-Id") or body.get("client_id") or "unknown").strip()
+            or "unknown"
+        )
+        lease = getattr(gw, "_lease", None)
+        if lease is not None and callable(getattr(lease, "check", None)) and not lease.check(client_id):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "control_lease",
+                    "message": "Another operator currently owns motion control.",
+                    "detail": {"lease": lease.to_dict()},
+                },
+                status_code=403,
+            )
+        if is_estop_active(gw):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "estop_latched",
+                    "message": "Mode switch blocked while E-STOP is latched; clear E-STOP first",
+                },
+                status_code=409,
             )
 
         map_name = body.get("map_name")
@@ -324,6 +375,15 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
                 {"ok": False, "error": "invalid_json", "message": "Invalid JSON request"},
                 status_code=400,
             )
+        if is_estop_active(gw):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "estop_latched",
+                    "message": "Mode switch blocked while E-STOP is latched; clear E-STOP first",
+                },
+                status_code=409,
+            )
 
         controller = ensure_mode_controller(gw)
         from lingtu.mode_controller import ModeSwitchError
@@ -340,6 +400,7 @@ __all__ = [
     "ensure_follow_autonomy_mode",
     "ensure_mode_controller",
     "follow_mode_blocker",
+    "mode_status_payload",
     "register_mode_routes",
     "restore_follow_standby_mode",
 ]

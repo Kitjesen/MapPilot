@@ -369,8 +369,15 @@ class HostBus(Module):
 
     def _poll_map_scene(self) -> None:
         assert self._session is not None
-        payload = self._session.take_map_scene()
-        health = self._session.read_map_scene_health()
+        try:
+            payload = self._session.take_map_scene()
+            health = self._session.read_map_scene_health()
+        except NativeCommandClientError as exc:
+            # Display telemetry read errors must not terminate HostBus polling.
+            self._scene_error = f"native_map_scene_read_failed:{exc}"
+            self._scene_discarded += 1
+            logger.debug("MapScene display sample discarded: %s", exc)
+            return
         self._map_health = dict(health)
         valid_states = int(health.get("state_valid_samples", 0) or 0)
         if valid_states > self._map_state_valid_samples:
@@ -386,32 +393,37 @@ class HostBus(Module):
         if payload is None:
             return
 
-        producer_boot_id = str(payload.get("producer_boot_id") or "")
-        receive_sequence = int(payload.get("receive_sequence", 0) or 0)
-        cursor = (producer_boot_id, receive_sequence)
-        if (
-            not producer_boot_id
-            or receive_sequence <= 0
-            or (
-                self._scene_cursor is not None
-                and cursor[0] == self._scene_cursor[0]
-                and cursor[1] <= self._scene_cursor[1]
+        try:
+            producer_boot_id = str(payload.get("producer_boot_id") or "")
+            receive_sequence = int(payload.get("receive_sequence", 0) or 0)
+            cursor = (producer_boot_id, receive_sequence)
+            if (
+                not producer_boot_id
+                or receive_sequence <= 0
+                or (
+                    self._scene_cursor is not None
+                    and cursor[0] == self._scene_cursor[0]
+                    and cursor[1] <= self._scene_cursor[1]
+                )
+            ):
+                self._scene_discarded += 1
+                return
+            frame = self._map_scene_frame(payload)
+            self._scene_cursor = cursor
+            self._scene_received = True
+            self._scene_received_monotonic = time.monotonic()
+            self._scene_source_timestamp_s = float(payload["timestamp_s"])
+            self._scene_live = bool(payload["live"])
+            self._scene_reset_epoch = int(payload["reset_epoch"])
+            self._scene_observation_sequence = int(
+                payload["observation_sequence"]
             )
-        ):
+            self._scene_generation = int(payload["generation"])
+            self.map_scene.publish(frame)
+        except (NativeCommandClientError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+            self._scene_error = f"invalid_native_map_scene:{exc}"
             self._scene_discarded += 1
-            return
-        frame = self._map_scene_frame(payload)
-        self._scene_cursor = cursor
-        self._scene_received = True
-        self._scene_received_monotonic = time.monotonic()
-        self._scene_source_timestamp_s = float(payload["timestamp_s"])
-        self._scene_live = bool(payload["live"])
-        self._scene_reset_epoch = int(payload["reset_epoch"])
-        self._scene_observation_sequence = int(
-            payload["observation_sequence"]
-        )
-        self._scene_generation = int(payload["generation"])
-        self.map_scene.publish(frame)
+            logger.warning("MapScene display sample discarded: %s", exc)
 
     @staticmethod
     def _map_scene_frame(payload: dict[str, object]) -> MapSceneFrame:

@@ -188,13 +188,14 @@ export class TeleopWsClient {
       if (ack.type !== 'input_ack') this.onAck?.(ack)
     }
     socket.onerror = event => {
+      if (this.socket !== socket) return
       this.onState?.('error')
       this.onAck?.(parseAck({
         type: 'control_rejected',
         error: 'connection_unavailable',
         message: String(event.type),
       }))
-      if (this.socket === socket) socket.close()
+      socket.close()
     }
     socket.onclose = event => this.finishConnection(socket, event?.code)
   }

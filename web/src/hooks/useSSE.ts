@@ -166,6 +166,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
+function snapshotModeFrom(payload: unknown): SSEState['mode'] {
+  if (!isRecord(payload)) return null
+  const raw = isRecord(payload.mode) ? payload.mode : null
+  if (!raw || typeof raw.mode !== 'string') return null
+  return raw as unknown as NonNullable<SSEState['mode']>
+}
+
+function latestModeSnapshot(
+  prev: SSEState['mode'],
+  next: SSEState['mode'],
+): SSEState['mode'] {
+  if (!next) return prev
+  if (!prev) return next
+  if (
+    typeof prev.updated_at === 'number'
+    && Number.isFinite(prev.updated_at)
+    && typeof next.updated_at === 'number'
+    && Number.isFinite(next.updated_at)
+    && next.updated_at < prev.updated_at
+  ) {
+    return prev
+  }
+  return next
+}
+
 function finiteNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
@@ -509,6 +534,10 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             )
           const nextNav = latestNavigationStatus(base.navigationStatus, statePayload?.navigation)
           lastNavStatusRef.current = nextNav
+          const nextMode = latestModeSnapshot(base.mode, snapshotModeFrom(statePayload))
+          if (nextMode) {
+            lastModeRef.current = { mode: nextMode.mode, activeMap: nextMode.active_map ?? null }
+          }
           const nextOdom = statePayload && isNewerOdometry(base.odometry, odometry) ? odometry : base.odometry
           lastSyncedOdomRef.current = nextOdom
           return {
@@ -517,6 +546,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             odometry: nextOdom,
             safetyState: safety ?? base.safetyState,
             session: (statePayload?.session as SSEState['session'] | undefined) ?? base.session,
+            mode: nextMode,
             navigationStatus: nextNav,
             visualServoStatus: statePayload?.visual_servo ?? base.visualServoStatus,
             lease: statePayload?.lease ?? base.lease,
@@ -894,6 +924,14 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               const safety = snapshotSafety(snapshot)
               if (safety) patch.safetyState = safety
               if (d.session) patch.session = d.session as never
+              const snapMode = snapshotModeFrom(d)
+              if (snapMode) {
+                const nextMode = isInitialSnapshot ? snapMode : latestModeSnapshot(curState.mode, snapMode)
+                patch.mode = nextMode
+                if (nextMode) {
+                  lastModeRef.current = { mode: nextMode.mode, activeMap: nextMode.active_map ?? null }
+                }
+              }
               if (snapshot.navigation) {
                 const nextNav = isInitialSnapshot
                   ? snapshot.navigation

@@ -15,6 +15,7 @@ interface InspectionCalendarProps {
   routes: InspectionRoute[]
   locale: Locale
   onOpenTask: (taskId: string) => void
+  onSelectMap?: (mapId: string) => void
   routeSettings?: ReactNode
   routeUnavailable?: boolean
 }
@@ -74,7 +75,7 @@ function reasonLabel(reason: string, locale: Locale): string {
   return reasons[reason] ? text(locale, ...reasons[reason]) : reason
 }
 
-export function InspectionCalendar({ routes, locale, onOpenTask, routeSettings, routeUnavailable }: InspectionCalendarProps) {
+export function InspectionCalendar({ routes, locale, onOpenTask, onSelectMap, routeSettings, routeUnavailable }: InspectionCalendarProps) {
   const [today, setToday] = useState(() => inspectionToday())
   const [month, setMonth] = useState(today.slice(0, 7))
   const [selectedDate, setSelectedDate] = useState(today)
@@ -95,7 +96,7 @@ export function InspectionCalendar({ routes, locale, onOpenTask, routeSettings, 
   const end = cells[cells.length - 1].date
   const choices = routes.filter(route => Boolean(route.map_id) && Number.isInteger(route.revision) && Number(route.revision) > 0)
   const selectedRoute = choices.find(route => routeKey(route) === draft.routeKey)
-    ?? (!editingId && !draft.routeKey ? choices[0] : undefined)
+    ?? (!editingId ? choices[0] : undefined)
   const routeRevision = draft.revision || Number(selectedRoute?.revision ?? 0)
   const revisionChanged = Boolean(selectedRoute && routeRevision !== Number(selectedRoute.revision))
 
@@ -150,6 +151,7 @@ export function InspectionCalendar({ routes, locale, onOpenTask, routeSettings, 
   }
 
   const edit = (schedule: InspectionSchedule) => {
+    onSelectMap?.(schedule.map_id)
     setEditingId(schedule.id)
     setDraft({ name: schedule.name, routeKey: `${schedule.map_id}/${schedule.route_id}`, revision: schedule.revision,
       start_date: schedule.start_date, end_date: schedule.end_date, local_time: schedule.local_time,

@@ -1,7 +1,7 @@
 import { useId, useState } from 'react'
 import { CircleAlert, CircleCheck, LoaderCircle, MoreHorizontal, Pencil, Search, Trash2 } from 'lucide-react'
 import type { MapSaves } from '../hooks/useMapSaves.ts'
-import { mapLibraryStatus, type MapLibraryEntry } from '../services/mapSavePresentation.ts'
+import { mapBlockerLabel, mapLibraryStatus, type MapLibraryEntry } from '../services/mapSavePresentation.ts'
 import { MapSaveHistory } from './MapSaveHistory.tsx'
 import styles from './MapView.module.css'
 
@@ -54,7 +54,7 @@ function MapRow({ entry, saves, selected, readOnly, onPreview, onRename, onDelet
       {saves.error && <button className={styles.quietButton} onClick={() => void saves.load()}>刷新保存状态</button>}
       {!!map?.activation_blockers?.length && <details>
         <summary>原因详情</summary>
-        {map.activation_blockers.map(blocker => <p key={blocker}>{blocker}</p>)}
+        {map.activation_blockers.map(blocker => <p key={blocker}>{mapBlockerLabel(blocker, typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1')}</p>)}
       </details>}
       {map?.is_active && <p>当前加载的地图</p>}
       {map && <div className={styles.mapMeta}>

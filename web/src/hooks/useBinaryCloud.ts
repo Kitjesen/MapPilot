@@ -361,7 +361,6 @@ export function useBinaryCloud(
 
     async function pollHttpPoints() {
       if (cancelled || !httpFallbackActive || fallbackUrl == null) return
-      const pollGeneration = activeConnectionGeneration
       const requestGeneration = httpRequestGeneration
       const controller = new AbortController()
       httpAbortController = controller
@@ -375,7 +374,6 @@ export function useBinaryCloud(
           if (
             !cancelled
             && httpFallbackActive
-            && pollGeneration === activeConnectionGeneration
             && requestGeneration === httpRequestGeneration
           ) {
             markHttpConnectedUnchanged()
@@ -389,13 +387,12 @@ export function useBinaryCloud(
           const frame = await res.arrayBuffer()
           if (
             cancelled || !httpFallbackActive
-            || pollGeneration !== activeConnectionGeneration
             || requestGeneration !== httpRequestGeneration
           ) return
           const summary = res.headers.get('x-lingtu-global-mapping')
           pendingWsFrame = {
             frame,
-            connectionGeneration: pollGeneration,
+            connectionGeneration: activeConnectionGeneration,
             httpRequestGeneration: requestGeneration,
             globalMapping: summary ? JSON.parse(summary) as Record<string, unknown> : undefined,
           }
@@ -406,7 +403,6 @@ export function useBinaryCloud(
         if (
           cancelled
           || !httpFallbackActive
-          || pollGeneration !== activeConnectionGeneration
           || requestGeneration !== httpRequestGeneration
         ) return
         const metadata = parseHttpCloudMetadata(payload)
@@ -446,7 +442,6 @@ export function useBinaryCloud(
           decoded
           && !cancelled
           && httpFallbackActive
-          && pollGeneration === activeConnectionGeneration
           && requestGeneration === httpRequestGeneration
         ) {
           const checkedCount = declaredCount ?? decoded.count
@@ -475,7 +470,6 @@ export function useBinaryCloud(
         if (
           !cancelled
           && httpFallbackActive
-          && pollGeneration === activeConnectionGeneration
           && requestGeneration === httpRequestGeneration
         ) {
           unchangedHttpPolls = 0
@@ -502,15 +496,7 @@ export function useBinaryCloud(
 
     function startHttpFallback(reason: string) {
       if (cancelled) return
-      if (httpFallbackActive) {
-        setCloud(prev => ({
-          ...prev,
-          connected: false,
-          transport: 'http',
-          error: reason,
-        }))
-        return
-      }
+      if (httpFallbackActive) return
       if (fallbackUrl == null) {
         resetCloudState({ connected: false, transport: 'none', error: reason })
         return
@@ -578,8 +564,10 @@ export function useBinaryCloud(
       }) & { httpRequestGeneration?: number; globalMapping?: Record<string, unknown> }
       decodeBusy = false
       const fromHttp = m.httpRequestGeneration !== undefined
-      if (cancelled || !isActiveGeneration(m.connectionGeneration)
-        || (fromHttp && (!httpFallbackActive || m.httpRequestGeneration !== httpRequestGeneration))) {
+      if (cancelled
+        || (fromHttp
+          ? (!httpFallbackActive || m.httpRequestGeneration !== httpRequestGeneration)
+          : !isActiveGeneration(m.connectionGeneration))) {
         flushPendingWsFrame()
         return
       }
@@ -682,8 +670,12 @@ export function useBinaryCloud(
       acceptedCursor = { epoch: null, sequence: null }
       sawDecodedFrame = false
       bypassNextRateLimit = false
-      pendingWsFrame = null
-      resetCloudState({ connected: false, transport: 'none' })
+      if (pendingWsFrame?.httpRequestGeneration === undefined) pendingWsFrame = null
+      // Preserve active HTTP fallback cloud while attempting background WS reconnect.
+      const preserveHttpCloud = !allowEarlyAdopt && httpFallbackActive
+      if (!preserveHttpCloud) {
+        resetCloudState({ connected: false, transport: 'none' })
+      }
       if (path == null) {
         startHttpFallback('')
         return
@@ -721,7 +713,9 @@ export function useBinaryCloud(
 
       ws.onopen = () => {
         if (!isActiveGeneration(generation) || wsRef.current !== ws) return
-        resetCloudState({ connected: true, transport: 'ws' })
+        if (!httpFallbackActive) {
+          resetCloudState({ connected: true, transport: 'ws' })
+        }
         armFrameTimeout(generation)
       }
 
@@ -735,21 +729,28 @@ export function useBinaryCloud(
         if (!isActiveGeneration(generation) || wsRef.current !== ws) return
         activeConnectionGeneration = ++connectionGeneration
         wsRef.current = null
-        pendingWsFrame = null
+        if (pendingWsFrame?.httpRequestGeneration === undefined) pendingWsFrame = null
         acceptedCursor = { epoch: null, sequence: null }
         if (noFrameTimer.current) {
           clearTimeout(noFrameTimer.current)
           noFrameTimer.current = null
         }
-        resetCloudState({ connected: false, transport: 'none', error: 'cloud_ws_closed' })
-        startHttpFallback(sawDecodedFrame ? 'cloud_ws_closed' : 'cloud_ws_unavailable')
+        if (!httpFallbackActive) {
+          if (fallbackUrl == null) {
+            resetCloudState({ connected: false, transport: 'none', error: 'cloud_ws_closed' })
+          } else {
+            startHttpFallback(sawDecodedFrame ? 'cloud_ws_closed' : 'cloud_ws_unavailable')
+          }
+        }
         reconnectTimer.current = setTimeout(() => connect(false), 3000)
       }
       ws.onclose = reopen
       ws.onerror = () => ws.close()
 
       if (ws.readyState === WebSocket.OPEN) {
-        resetCloudState({ connected: true, transport: 'ws' })
+        if (!httpFallbackActive) {
+          resetCloudState({ connected: true, transport: 'ws' })
+        }
         armFrameTimeout(generation)
       }
       for (const frame of bufferedFrames) {

@@ -30,14 +30,32 @@ const ENGLISH_STAGES: Record<string, string> = {
   '正在规划路线': 'Planning a route', '正在理解指令': 'Understanding the instruction',
 }
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
+function formatOperatorError(value: string, locale: Locale, debug: boolean): string {
+  if (debug || !value) return value
+  const stripped = value.replace(/[（(][a-z0-9_.:-]+[）)]/gi, '').trim()
+  if (/^[a-z0-9_.:-]+$/i.test(stripped)) {
+    const mapped = operatorReasonMessage(stripped, locale)
+    return mapped && mapped !== stripped
+      ? mapped
+      : (locale === 'zh' ? '操作未完成' : 'Request failed')
+  }
+  return stripped || (locale === 'zh' ? '操作未完成' : 'Request failed')
+}
+
 export function InstructionTaskBar({ controller, locale, motionStartAllowed,
   motionStartBlockedReason, hasNativeTask, showComposer = true }: InstructionTaskBarProps) {
+  const debugMode = isDebugMode()
   const [input, setInput] = useState('')
   const [composerOpen, setComposerOpen] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
   const { task, receipt, sending, error } = controller
   const view = task ? presentInstructionTask(task) : null
   const text = (en: string, zh: string) => locale === 'zh' ? zh : en
+  const visibleError = formatOperatorError(error, locale, debugMode)
 
   const send = async () => {
     if (!input.trim() || sending) return
@@ -72,11 +90,11 @@ export function InstructionTaskBar({ controller, locale, motionStartAllowed,
       </div>
       {sending ? <p className={styles.stage} role="status">{text('Sending instruction…', '正在发送指令…')}</p> : !task && (
         <div className={styles.examples} aria-label={text('Fill an example instruction', '填入示例指令')}>
-          <button type="button" onClick={() => fillExample(text('What is the current task?', '当前任务是什么？'))}>{text('Current task', '当前任务')}</button>
+          <button type="button" onClick={() => fillExample(text('Task status', '当前任务'))}>{text('Current task', '当前任务')}</button>
         </div>
       )}
       {!motionStartAllowed && motionStartBlockedReason && <p className={styles.notice}>{motionStartBlockedReason}</p>}
-      {error && <p className={styles.notice} role="alert">{error}</p>}
+      {visibleError && <p className={styles.notice} role="alert">{visibleError}</p>}
     </div>
   )
 
@@ -112,10 +130,10 @@ export function InstructionTaskBar({ controller, locale, motionStartAllowed,
               aria-label={text('Dismiss task result', '关闭任务结果')}><X size={18} /></button>
           )}
         </div>
-        {task.cancelError && <p className={styles.notice} role="alert">{text('End request failed: ', '结束请求未成功：')}{task.cancelError}</p>}
+        {task.cancelError && <p className={styles.notice} role="alert">{text('End request failed: ', '结束请求未成功：')}{formatOperatorError(task.cancelError, locale, debugMode)}</p>}
         {(task.cancelRequested || (!view.terminal && task.status.motion_attempted === true
           && ['failed', 'cancelled'].includes(task.status.state ?? ''))) && (
-          <p className={styles.notice}>{text('The motion task has not yet confirmed its stop.', '运动任务停止尚未确认。')}</p>
+          <p className={styles.notice}>{text('Waiting for stop confirmation', '等待停车确认')}</p>
         )}
         <details className={styles.details} name="lingtu-menu" onKeyDown={event => {
           if (event.key !== 'Escape') return
@@ -129,16 +147,17 @@ export function InstructionTaskBar({ controller, locale, motionStartAllowed,
             <p>{locale === 'zh' ? view.detail : task.status.summary ?? stage}</p>
             {locale === 'zh' && task.status.summary && <p>{task.status.summary}</p>}
             <dl>
-              {task.pollError && <div><dt>{text('Connection', '连接信息')}</dt><dd>{task.pollError}</dd></div>}
-              <div><dt>{text('Feedback', '反馈来源')}</dt><dd>{task.statusSource === 'ack'
-                ? text('Request acceptance only', '仅请求受理') : text('Task status query', '任务状态查询')}</dd></div>
-              <div><dt>Agent run_id</dt><dd>{task.runId}</dd></div>
-              <div><dt>{text('Executor', '执行器')}</dt><dd>{task.executor}</dd></div>
-              <div><dt>{text('State', '状态')}</dt><dd>{task.status.state ?? text('Unknown', '未知')}</dd></div>
-              {task.status.navigation?.state && <div><dt>{text('Domain state', '领域状态')}</dt><dd>{task.status.navigation.state}</dd></div>}
-              {task.status.navigation?.task_id && <div><dt>task_id</dt><dd>{task.status.navigation.task_id}</dd></div>}
-              {task.status.navigation?.follow_task_id && <div><dt>follow_task_id</dt><dd>{task.status.navigation.follow_task_id}</dd></div>}
-              {(task.status.failure_reason || task.status.reason || task.status.navigation?.reason) && (
+              {task.pollError && <div><dt>{text('Connection', '连接状态')}</dt><dd>{debugMode ? task.pollError : text('Disconnected', '连接中断')}</dd></div>}
+              <div><dt>{text('Status', '状态')}</dt><dd>{stage}</dd></div>
+              {debugMode && <div><dt>{text('Feedback', '反馈来源')}</dt><dd>{task.statusSource === 'ack'
+                ? text('Request acceptance only', '仅请求受理') : text('Task status query', '任务状态查询')}</dd></div>}
+              {debugMode && <div><dt>Agent run_id</dt><dd>{task.runId}</dd></div>}
+              {debugMode && <div><dt>{text('Executor', '执行器')}</dt><dd>{task.executor}</dd></div>}
+              {debugMode && <div><dt>{text('Raw state', '原始状态')}</dt><dd>{task.status.state ?? text('Unknown', '未知')}</dd></div>}
+              {debugMode && task.status.navigation?.state && <div><dt>{text('Domain state', '领域状态')}</dt><dd>{task.status.navigation.state}</dd></div>}
+              {debugMode && task.status.navigation?.task_id && <div><dt>task_id</dt><dd>{task.status.navigation.task_id}</dd></div>}
+              {debugMode && task.status.navigation?.follow_task_id && <div><dt>follow_task_id</dt><dd>{task.status.navigation.follow_task_id}</dd></div>}
+              {debugMode && (task.status.failure_reason || task.status.reason || task.status.navigation?.reason) && (
                 <div><dt>{text('Reason', '原因')}</dt><dd>{task.status.failure_reason ?? task.status.reason ?? task.status.navigation?.reason}</dd></div>
               )}
             </dl>
@@ -165,8 +184,8 @@ export function InstructionTaskBar({ controller, locale, motionStartAllowed,
     )
   }
 
-  if (!showComposer) return sending || error
-    ? <p className={styles.bar} role={error ? 'alert' : 'status'}>{error || text('Sending instruction…', '正在发送指令…')}</p>
+  if (!showComposer) return sending || visibleError
+    ? <p className={styles.bar} role={visibleError ? 'alert' : 'status'}>{visibleError || text('Sending instruction…', '正在发送指令…')}</p>
     : null
 
   const compact = hasNativeTask && !composerOpen && !sending

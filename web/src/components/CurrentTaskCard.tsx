@@ -41,6 +41,10 @@ function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
 function formatAge(timestamp: number, now: number, locale: Locale): string {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return text(locale, 'unknown', '未知')
   const seconds = Math.max(0, Math.floor(now - timestamp))
@@ -65,6 +69,7 @@ function nextActionLabel(
     cancelState: 'idle' | 'requesting' | 'requested'
     resumeAllowed: boolean
     resumeBlockedReason: string
+    unknownConfirmed?: boolean
   },
 ): string {
   if (options.terminal) {
@@ -80,6 +85,7 @@ function nextActionLabel(
     }
   }
   if (options.stale) return text(locale, 'Waiting for task status to reconnect', '等待任务状态恢复连接')
+  if (options.unknownConfirmed) return text(locale, 'Task expired', '任务已失效')
   if (options.cancelState !== 'idle') {
     return options.cancelState === 'requested'
       ? text(locale, 'Waiting for the robot to confirm it has stopped', '等待机器人确认停车')
@@ -122,7 +128,17 @@ export function CurrentTaskCard({
   resumeAllowed = true,
   resumeBlockedReason = '',
 }: CurrentTaskCardProps) {
-  const { identity, snapshot, loading, stale, error, dismiss } = useCurrentNavigationTask()
+  const debugMode = isDebugMode()
+  const {
+    identity,
+    snapshot,
+    loading,
+    stale,
+    error,
+    unknownConfirmed,
+    staleConfirmed,
+    dismiss,
+  } = useCurrentNavigationTask()
   const [now, setNow] = useState(() => Date.now() / 1000)
   const [controlRequest, setControlRequest] = useState<NavigationTaskControlRequest | null>(null)
   const [confirmation, setConfirmation] = useState<{ taskId: string; action: 'resume' | 'cancel' } | null>(null)
@@ -170,6 +186,7 @@ export function CurrentTaskCard({
   const knownState = STATE_LABELS[task.state]
 
   const terminal = task.terminal
+  const canDismiss = terminal || unknownConfirmed || staleConfirmed
   const rawReason = cleanText(status?.reason)
     || cleanText(snapshot?.reason)
     || (loading ? text(locale, 'Waiting for task feedback', '等待任务状态更新') : '-')
@@ -177,13 +194,15 @@ export function CurrentTaskCard({
     && rawReason === 'replan_waiting'
   const state = stale
     ? { label: text(locale, 'Task feedback interrupted', '任务反馈中断'), tone: 'waiting' as StateTone }
-    : !snapshot
-      ? { label: text(locale, 'Awaiting robot confirmation', '等待机器人确认'), tone: 'waiting' as StateTone }
-      : !snapshot.found || !status
+    : unknownConfirmed
+      ? { label: text(locale, 'Task expired', '任务已失效'), tone: 'muted' as StateTone }
+      : !snapshot
         ? { label: text(locale, 'Awaiting robot confirmation', '等待机器人确认'), tone: 'waiting' as StateTone }
-        : knownState
-          ? { label: navigationTaskLabel(task.state, locale, rawReason), tone: waitingForRoute ? 'waiting' as StateTone : knownState.tone }
-          : { label: text(locale, 'Unknown', '未知'), tone: 'muted' as StateTone }
+        : !snapshot.found || !status
+          ? { label: text(locale, 'Awaiting robot confirmation', '等待机器人确认'), tone: 'waiting' as StateTone }
+          : knownState
+            ? { label: navigationTaskLabel(task.state, locale, rawReason), tone: waitingForRoute ? 'waiting' as StateTone : knownState.tone }
+            : { label: text(locale, 'Unknown', '未知'), tone: 'muted' as StateTone }
   const reason = operatorReasonMessage(navigationTaskReasonMessage(rawReason), locale)
   const showReason = !waitingForRoute && reason !== '-' && Boolean(reason) && (
     stale || !snapshot?.found || ['PAUSED', 'RECOVERING', 'FAILED', 'UNKNOWN'].includes(task.state)
@@ -209,6 +228,7 @@ export function CurrentTaskCard({
     cancelState,
     resumeAllowed,
     resumeBlockedReason,
+    unknownConfirmed,
   })
 
   const requestPause = async () => {
@@ -391,7 +411,7 @@ export function CurrentTaskCard({
         </button>
       )}
 
-      {!terminal && task.canCancel && (
+      {!terminal && task.canCancel && !unknownConfirmed && (
         <button
           type="button"
           className={styles.cancelButton}
@@ -422,28 +442,30 @@ export function CurrentTaskCard({
           )}
           <dl className={styles.meta}>
             <div><dt>{text(locale, 'Updated', '最近更新')}</dt><dd>{freshness}</dd></div>
-            <div><dt>{text(locale, 'Task ID', '任务 ID')}</dt><dd><code>{identity.task_id}</code></dd></div>
-            {identity.request_id && (
+            {debugMode && <div><dt>{text(locale, 'Task ID', '任务 ID')}</dt><dd><code>{identity.task_id}</code></dd></div>}
+            {debugMode && identity.request_id && (
               <div><dt>{text(locale, 'Request ID', '请求 ID')}</dt><dd><code>{identity.request_id}</code></dd></div>
             )}
-            {snapshotSource && (
+            {debugMode && snapshotSource && (
               <div><dt>{text(locale, 'Status source', '状态来源')}</dt><dd><code>{snapshotSource}</code></dd></div>
             )}
-            {evidenceStatus && (
+            {debugMode && evidenceStatus && (
               <div><dt>{text(locale, 'Evidence', '状态证据')}</dt><dd><code>{evidenceStatus}</code></dd></div>
             )}
-            <div><dt>{text(locale, 'Raw reason', '原始原因')}</dt><dd><code>{rawReason}</code></dd></div>
-            {error && <div><dt>{text(locale, 'Connection', '连接信息')}</dt><dd>{error}</dd></div>}
+            {debugMode && <div><dt>{text(locale, 'Raw reason', '原始原因')}</dt><dd><code>{rawReason}</code></dd></div>}
+            {error && <div><dt>{text(locale, 'Connection', '连接状态')}</dt><dd>{debugMode ? error : text(locale, 'Disconnected', '连接中断')}</dd></div>}
           </dl>
 
         </section>
       </details>
-      {terminal && (
+      {canDismiss && (
         <button
           type="button"
           className={styles.moreButton}
           onClick={dismiss}
-          aria-label={text(locale, 'Dismiss completed task', '关闭已结束任务')}
+          aria-label={terminal
+            ? text(locale, 'Dismiss completed task', '关闭已结束任务')
+            : text(locale, 'Dismiss task', '关闭任务')}
           title={text(locale, 'Dismiss', '关闭')}
         >
           <X size={16} aria-hidden="true" />

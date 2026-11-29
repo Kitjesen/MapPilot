@@ -32,6 +32,11 @@ export interface AgentRecipeOverlayProps {
 const MOTION_APPROVAL_TOOLS = new Set([
   'start_navigation',
   'navigate_to',
+  'navigate_to_object',
+  'navigate_to_deg',
+  'find_object',
+  'resume_navigation',
+  'set_navigation_speed',
   'start_inspection_route',
   'follow_person',
   'switch_runtime_mode',

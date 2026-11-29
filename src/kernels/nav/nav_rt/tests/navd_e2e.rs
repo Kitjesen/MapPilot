@@ -865,3 +865,574 @@ fn navd_follow_and_recovery_e2e() {
     mock_guard.stop_and_wait();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn navd_swarm_safety_and_state_e2e() {
+    use lingtu_inspection_core_rs::{FailurePolicy, Point as InspPoint, Route, RunState, Store};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    let domain = 220;
+    let tmp = unique_tmp_dir("navd_swarm_e2e");
+    let insp_dir = tmp.join("inspection");
+    let navd_status = tmp.join("navd_status.json");
+    let navd_stop = tmp.join("navd.stop");
+
+    // Seed one valid 2-point inspection route for map "test_map".
+    let store = Store::new(insp_dir.clone());
+    let route = Route {
+        id: b"route_1".to_vec(),
+        name: b"Patrol".to_vec(),
+        map_id: b"test_map".to_vec(),
+        map_content_epoch: 1,
+        revision: 1,
+        loop_count: 1,
+        failure_policy: FailurePolicy::Stop as i32,
+        max_retries: 0,
+        loop_interval_s: 0.0,
+        points: vec![
+            InspPoint {
+                id: b"p1".to_vec(),
+                frame_id: b"map".to_vec(),
+                x_m: 2.0,
+                y_m: 0.0,
+                z_m: 0.0,
+                has_yaw: true,
+                yaw_rad: 0.0,
+                position_tolerance_m: 0.25,
+                yaw_tolerance_rad: 0.2,
+                dwell_s: 0.0,
+                enabled: true,
+                action: b"none".to_vec(),
+            },
+            InspPoint {
+                id: b"p2".to_vec(),
+                frame_id: b"map".to_vec(),
+                x_m: 4.0,
+                y_m: 0.0,
+                z_m: 0.0,
+                has_yaw: true,
+                yaw_rad: 0.0,
+                position_tolerance_m: 0.25,
+                yaw_tolerance_rad: 0.2,
+                dwell_s: 0.0,
+                enabled: true,
+                action: b"none".to_vec(),
+            },
+        ],
+    };
+    let saved = store.put(&route);
+    assert!(saved.ok, "route save failed: {}", saved.reason);
+
+    let navd_child = Command::new(env!("CARGO_BIN_EXE_navd"))
+        .args([
+            "--domain-id",
+            &domain.to_string(),
+            "--control-mode",
+            "autonomy",
+            "--tick-hz",
+            "30",
+            "--status-s",
+            "0.1",
+            "--map-id",
+            "test_map",
+            "--map-content-epoch",
+            "1",
+            "--tf-max-age-s",
+            "0.6",
+            "--driver-control-max-age-s",
+            "0.6",
+            "--inspection-dir",
+            insp_dir.to_str().unwrap(),
+            "--status-file",
+            navd_status.to_str().unwrap(),
+            "--stop-file",
+            navd_stop.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn navd");
+    let navd_guard = ChildGuard {
+        child: navd_child,
+        stop_file: navd_stop,
+    };
+    assert!(
+        wait_for_file(&navd_status, Duration::from_secs(6)),
+        "navd did not write status file"
+    );
+
+    let sess = BusSession::open(domain, None).expect("open zenoh session");
+    let nav_cmd_pub = sess
+        .declare_typed_publisher::<msg::NavigationCommandRequest>(
+            topics::NAV_COMMAND_REQUEST.wire_key,
+            topics::NAV_COMMAND_REQUEST.qos,
+        )
+        .unwrap();
+    let nav_ack_sub = sess
+        .declare_typed_subscriber::<msg::NavigationCommandAck>(
+            topics::NAV_COMMAND_ACK.wire_key,
+            topics::NAV_COMMAND_ACK.qos,
+        )
+        .unwrap();
+    let goal_status_sub = sess
+        .declare_typed_subscriber::<msg::NavigationGoalStatus>(
+            topics::NAV_GOAL_STATUS.wire_key,
+            topics::NAV_GOAL_STATUS.qos,
+        )
+        .unwrap();
+    let op_ctrl_pub = sess
+        .declare_typed_publisher::<msg::OperatorMotionControl>(
+            topics::OPERATOR_MOTION_CONTROL.wire_key,
+            topics::OPERATOR_MOTION_CONTROL.qos,
+        )
+        .unwrap();
+    let op_ack_sub = sess
+        .declare_typed_subscriber::<msg::OperatorMotionAck>(
+            topics::OPERATOR_MOTION_ACK.wire_key,
+            topics::OPERATOR_MOTION_ACK.qos,
+        )
+        .unwrap();
+    let odom_pub = sess
+        .declare_typed_publisher::<msg::Odometry>(
+            topics::ODOMETRY.wire_key,
+            topics::ODOMETRY.qos,
+        )
+        .unwrap();
+    let tf_pub = sess
+        .declare_typed_publisher::<msg::TFMessage>(topics::TF.wire_key, topics::TF.qos)
+        .unwrap();
+    let loc_health_pub = sess
+        .declare_typed_publisher::<msg::Text>(
+            topics::LOCALIZATION_HEALTH.wire_key,
+            topics::LOCALIZATION_HEALTH.qos,
+        )
+        .unwrap();
+    let drv_pub = sess
+        .declare_typed_publisher::<msg::DriverControlState>(
+            topics::DRIVER_CONTROL_STATE.wire_key,
+            topics::DRIVER_CONTROL_STATE.qos,
+        )
+        .unwrap();
+    let cloud_pub = sess
+        .declare_typed_publisher::<msg::PointCloud2>(
+            topics::REGISTERED_CLOUD.wire_key,
+            topics::REGISTERED_CLOUD.qos,
+        )
+        .unwrap();
+    let insp_req_pub = sess
+        .declare_typed_publisher::<msg::InspectionTaskRequest>(
+            topics::INSPECTION_TASK_REQUEST.wire_key,
+            topics::INSPECTION_TASK_REQUEST.qos,
+        )
+        .unwrap();
+    let insp_ack_sub = sess
+        .declare_typed_subscriber::<msg::InspectionTaskAck>(
+            topics::INSPECTION_TASK_ACK.wire_key,
+            topics::INSPECTION_TASK_ACK.qos,
+        )
+        .unwrap();
+    let insp_event_sub = sess
+        .declare_typed_subscriber::<msg::InspectionTaskEvent>(
+            topics::INSPECTION_TASK_EVENT.wire_key,
+            topics::INSPECTION_TASK_EVENT.qos,
+        )
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(250));
+
+    let send_nav = |req: msg::NavigationCommandRequest| -> msg::NavigationCommandAck {
+        let rid = req.request_id.clone();
+        let kind = req.kind;
+        while let Ok(Some(_)) = nav_ack_sub.wait_take(Duration::ZERO) {}
+        let dl = Instant::now() + Duration::from_secs(4);
+        let mut next = Instant::now();
+        while Instant::now() < dl {
+            if Instant::now() >= next {
+                nav_cmd_pub.publish(&req).unwrap();
+                next = Instant::now() + Duration::from_millis(500);
+            }
+            if let Ok(Some((ack, _))) = nav_ack_sub.wait_take(Duration::from_millis(25)) {
+                if ack.request_id == rid && ack.kind == kind {
+                    return ack;
+                }
+            }
+        }
+        panic!("timed out waiting for NavigationCommandAck({rid})");
+    };
+
+    let read_status = || -> serde_json::Value {
+        for _ in 0..20 {
+            if let Ok(raw) = fs::read_to_string(&navd_status) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    return v;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("failed to parse navd status JSON");
+    };
+
+    // P0 #1 (fail-closed): DISABLE_MOTORS without driver posture subscriber must fail closed.
+    let ack = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "posture-unavail-1".into(),
+        kind: enums::NavigationCommandKind::DISABLE_MOTORS,
+        ..Default::default()
+    });
+    assert!(!ack.accepted, "DISABLE_MOTORS must fail closed without driver");
+    assert_eq!(ack.reason, "driver_posture_unavailable");
+
+    // P0 #1 (bridged two-phase): mock posture responder sends stop_required on phase 0,
+    // then final accepted on phase 1.
+    let stop_posture = Arc::new(AtomicBool::new(false));
+    let stop_posture_bg = Arc::clone(&stop_posture);
+    let posture_ready = Arc::new(AtomicBool::new(false));
+    let posture_ready_bg = Arc::clone(&posture_ready);
+    let saw_phases = Arc::new(AtomicU32::new(0));
+    let saw_phases_bg = Arc::clone(&saw_phases);
+    let posture_thread = thread::spawn(move || {
+        let ps = BusSession::open(domain, None).unwrap();
+        let req_sub = ps
+            .declare_typed_subscriber::<msg::MotionPostureRequest>(
+                topics::MOTION_POSTURE_REQUEST.wire_key,
+                topics::MOTION_POSTURE_REQUEST.qos,
+            )
+            .unwrap();
+        let ack_pub = ps
+            .declare_typed_publisher::<msg::MotionPostureAck>(
+                topics::MOTION_POSTURE_ACK.wire_key,
+                topics::MOTION_POSTURE_ACK.qos,
+            )
+            .unwrap();
+        let disc_dl = Instant::now() + Duration::from_secs(3);
+        while (req_sub.matched_publishers() == 0 || ack_pub.matched_subscribers() == 0)
+            && Instant::now() < disc_dl
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(100));
+        posture_ready_bg.store(true, Ordering::SeqCst);
+        while !stop_posture_bg.load(Ordering::Relaxed) {
+            if let Ok(Some((preq, _))) = req_sub.wait_take(Duration::from_millis(25)) {
+                assert!(!preq.host_boot_id.is_empty());
+                assert!(preq.source_boottime_ns > 0);
+                if preq.phase == 0 {
+                    saw_phases_bg.fetch_or(1, Ordering::SeqCst);
+                    let _ = ack_pub.publish(&msg::MotionPostureAck {
+                        header: now_header("body"),
+                        producer_boot_id: preq.producer_boot_id,
+                        client_id: preq.client_id,
+                        request_id: preq.request_id,
+                        action: preq.action,
+                        phase: preq.phase,
+                        accepted: false,
+                        final_result: false,
+                        reason: "stop_required".into(),
+                        ..Default::default()
+                    });
+                } else if preq.phase == 1 {
+                    saw_phases_bg.fetch_or(2, Ordering::SeqCst);
+                    let _ = ack_pub.publish(&msg::MotionPostureAck {
+                        header: now_header("body"),
+                        producer_boot_id: preq.producer_boot_id,
+                        client_id: preq.client_id,
+                        request_id: preq.request_id,
+                        action: preq.action,
+                        phase: preq.phase,
+                        accepted: true,
+                        final_result: true,
+                        reason: "standing".into(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    });
+    let wait_p = Instant::now() + Duration::from_secs(5);
+    while !posture_ready.load(Ordering::SeqCst) && Instant::now() < wait_p {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(posture_ready.load(Ordering::SeqCst), "mock posture responder did not discover navd");
+    let stand_ack = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "stand-ok-1".into(),
+        kind: enums::NavigationCommandKind::STAND,
+        ..Default::default()
+    });
+    assert!(stand_ack.accepted, "STAND should bridge to driver: {stand_ack:?}");
+    assert_eq!(stand_ack.reason, "standing");
+    assert_eq!(saw_phases.load(Ordering::SeqCst), 3, "expected phase 0 and phase 1");
+    stop_posture.store(true, Ordering::SeqCst);
+    let _ = posture_thread.join();
+
+    // P0 #11 + P0 #5: ESTOP rejects CONFIGURE_MODE and OperatorMotion CLAIM.
+    let estop_ack = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "estop-1".into(),
+        kind: enums::NavigationCommandKind::ESTOP,
+        ..Default::default()
+    });
+    assert!(estop_ack.accepted);
+    let mode_rej = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "mode-under-estop".into(),
+        kind: enums::NavigationCommandKind::CONFIGURE_MODE,
+        control_mode: enums::NavigationControlMode::TELEOP_AVOID,
+        ..Default::default()
+    });
+    assert!(!mode_rej.accepted);
+    assert_eq!(mode_rej.reason, "estop_active");
+
+    op_ctrl_pub
+        .publish(&msg::OperatorMotionControl {
+            header: now_header("map"),
+            source_id: "pad".into(),
+            source_epoch: 1,
+            source_sequence: 1,
+            request_id: "op-under-estop".into(),
+            action: enums::OperatorMotionAction::CLAIM,
+            lease_ttl_ms: 1500,
+            reason: "claim".into(),
+        })
+        .unwrap();
+    let op_dl = Instant::now() + Duration::from_secs(3);
+    let mut got_op_rej = false;
+    while Instant::now() < op_dl {
+        if let Ok(Some((oa, _))) = op_ack_sub.wait_take(Duration::from_millis(25)) {
+            if oa.request_id == "op-under-estop" {
+                assert!(!oa.accepted);
+                assert_eq!(oa.reason, "estop_active");
+                got_op_rej = true;
+                break;
+            }
+        }
+    }
+    assert!(got_op_rej, "expected OperatorMotionAck rejecting CLAIM under ESTOP");
+
+    // Clear ESTOP & verify P1 #19 request_id deduplication and conflict detection.
+    let clr = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "clear-1".into(),
+        kind: enums::NavigationCommandKind::CLEAR_ESTOP,
+        ..Default::default()
+    });
+    assert!(clr.accepted);
+    let dup = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "clear-1".into(),
+        kind: enums::NavigationCommandKind::CLEAR_ESTOP,
+        ..Default::default()
+    });
+    assert!(dup.accepted && dup.duplicate);
+    let conflict = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "clear-1".into(),
+        kind: enums::NavigationCommandKind::STOP,
+        ..Default::default()
+    });
+    assert!(!conflict.accepted);
+    assert_eq!(conflict.reason, "request_id_conflict");
+
+    // P0 #3 + P1 #15: odom without map->odom TF & no driver_control_state must stay unready/unconfirmed.
+    let mut odom = msg::Odometry::default();
+    odom.header = now_header("odom");
+    odom.pose.pose.orientation.w = 1.0;
+    for _ in 0..4 {
+        odom_pub.publish(&odom).unwrap();
+        thread::sleep(Duration::from_millis(40));
+    }
+    thread::sleep(Duration::from_millis(160));
+    let st_no_tf = read_status();
+    assert_eq!(st_no_tf["navigation_ready"], false, "status={st_no_tf}");
+    assert_eq!(st_no_tf["input_gate"]["reason"], "tf_missing");
+    assert_eq!(st_no_tf["driver_zero_output"], false);
+    assert_ne!(st_no_tf["motion_stop_evidence"]["state"], "CONFIRMED");
+
+    let goal_no_tf = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        task_id: "g-notf".into(),
+        request_id: "req-notf".into(),
+        kind: enums::NavigationCommandKind::GOAL,
+        goal: msg::Pose {
+            position: msg::Point { x: 2.0, y: 0.0, z: 0.0 },
+            orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+        ..Default::default()
+    });
+    assert!(!goal_no_tf.accepted);
+    assert_eq!(goal_no_tf.reason, "tf_missing");
+
+    // Helper to publish fresh TF + odom + localization health + driver zero state.
+    let pub_tf = |tx: f64| {
+        let mut tf_msg = msg::TFMessage::default();
+        tf_msg.transforms.push(msg::TransformStamped {
+            header: now_header("map"),
+            child_frame_id: "odom".into(),
+            transform: msg::Transform {
+                translation: msg::Vector3 { x: tx, y: 0.0, z: 0.0 },
+                rotation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+        });
+        tf_pub.publish(&tf_msg).unwrap();
+    };
+    let pub_health = |state: &str| {
+        loc_health_pub
+            .publish(&msg::Text {
+                data: format!(
+                    r#"{{"state":"{state}","reason":"test","source_epoch":1,"map_frame_jump_sequence":0}}"#
+                ),
+            })
+            .unwrap();
+    };
+    let pub_drv = |seq: u64| {
+        drv_pub
+            .publish(&msg::DriverControlState {
+                header: now_header("body"),
+                ready: true,
+                connected: true,
+                motors_enabled: true,
+                zero_output: true,
+                accepted_sequence: seq,
+                ..Default::default()
+            })
+            .unwrap();
+    };
+
+    for seq in 1..=6u64 {
+        pub_tf(0.0);
+        odom.header = now_header("odom");
+        odom_pub.publish(&odom).unwrap();
+        pub_health("TRACKING");
+        pub_drv(seq);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let st_ready = read_status();
+    assert_eq!(st_ready["navigation_ready"], true, "status={st_ready}");
+    assert_eq!(st_ready["driver_zero_output"], true, "status={st_ready}");
+    assert_eq!(
+        st_ready["motion_stop_evidence"]["state"], "CONFIRMED",
+        "status={st_ready}"
+    );
+
+    // Localization LOST must drop navigation_ready to false.
+    pub_tf(0.0);
+    pub_health("LOST");
+    thread::sleep(Duration::from_millis(180));
+    let st_lost = read_status();
+    assert_eq!(st_lost["navigation_ready"], false, "status={st_lost}");
+    assert_eq!(st_lost["input_gate"]["reason"], "localization_unhealthy");
+
+    // Restore TRACKING, inject obstacle cloud + active goal, then trigger 1.5m TF jump (P1 #21).
+    for _ in 0..4 {
+        pub_tf(0.0);
+        odom.header = now_header("odom");
+        odom_pub.publish(&odom).unwrap();
+        pub_health("TRACKING");
+        cloud_pub.publish(&build_wall_cloud(1.5)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    let st_obs = read_status();
+    assert!(
+        st_obs["local_map_occupied_cells"].as_u64().unwrap_or(0) > 0,
+        "expected obstacles before TF jump: {st_obs}"
+    );
+    let g_ack = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        task_id: "g-jump".into(),
+        request_id: "req-jump".into(),
+        kind: enums::NavigationCommandKind::GOAL,
+        goal: msg::Pose {
+            position: msg::Point { x: 3.0, y: 0.0, z: 0.0 },
+            orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+        ..Default::default()
+    });
+    assert!(g_ack.accepted, "goal should be accepted when ready: {g_ack:?}");
+
+    // Publish 1.5m map->odom relocalization jump (<10m).
+    pub_tf(1.5);
+    let mut jump_cancelled = false;
+    let j_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < j_dl && !jump_cancelled {
+        if let Ok(Some((gs, _))) = goal_status_sub.wait_take(Duration::from_millis(30)) {
+            if gs.task_id == "g-jump"
+                && gs.state == enums::NavigationGoalState::CANCELLED
+                && gs.reason == "map_frame_jump"
+            {
+                jump_cancelled = true;
+            }
+        }
+    }
+    assert!(jump_cancelled, "expected active goal cancelled on 1.5m TF jump");
+    thread::sleep(Duration::from_millis(160));
+    let st_after_jump = read_status();
+    assert_eq!(
+        st_after_jump["local_map_occupied_cells"].as_u64().unwrap_or(99),
+        0,
+        "stale ObstacleScene3D must clear on TF jump"
+    );
+    assert_eq!(
+        st_after_jump["global_path_points"].as_u64().unwrap_or(99),
+        0,
+        "cached global_path must clear on TF jump"
+    );
+
+    // P0 #4: Start inspection route, then STOP cancels active InspectionExecutor & emits Cancelled event.
+    for _ in 0..3 {
+        pub_tf(1.5);
+        odom.header = now_header("odom");
+        odom_pub.publish(&odom).unwrap();
+        pub_health("TRACKING");
+        thread::sleep(Duration::from_millis(40));
+    }
+    insp_req_pub
+        .publish(&msg::InspectionTaskRequest {
+            header: now_header("map"),
+            task_id: "insp-t1".into(),
+            request_id: "insp-start-1".into(),
+            kind: enums::InspectionCommandKind::START,
+            route_id: "route_1".into(),
+            route_revision: 1,
+            reason: "start".into(),
+        })
+        .unwrap();
+    let i_dl = Instant::now() + Duration::from_secs(3);
+    let mut insp_started = false;
+    while Instant::now() < i_dl {
+        if let Ok(Some((ia, _))) = insp_ack_sub.wait_take(Duration::from_millis(30)) {
+            if ia.request_id == "insp-start-1" {
+                assert!(ia.accepted, "inspection start rejected: {ia:?}");
+                insp_started = true;
+                break;
+            }
+        }
+    }
+    assert!(insp_started, "expected inspection START ack");
+    thread::sleep(Duration::from_millis(120));
+
+    let stop_ack = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "stop-cancels-insp".into(),
+        kind: enums::NavigationCommandKind::STOP,
+        ..Default::default()
+    });
+    assert!(stop_ack.accepted);
+
+    let mut insp_cancelled_ev = false;
+    let ev_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ev_dl && !insp_cancelled_ev {
+        if let Ok(Some((ev, _))) = insp_event_sub.wait_take(Duration::from_millis(30)) {
+            if ev.task_id == "insp-t1" && ev.state == RunState::Cancelled as i32 {
+                insp_cancelled_ev = true;
+            }
+        }
+    }
+    assert!(
+        insp_cancelled_ev,
+        "STOP must cancel active InspectionExecutor and emit Cancelled event"
+    );
+
+    navd_guard.stop_and_wait();
+    let _ = fs::remove_dir_all(&tmp);
+}

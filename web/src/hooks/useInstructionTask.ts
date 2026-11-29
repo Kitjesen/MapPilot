@@ -108,7 +108,13 @@ export function useInstructionTask({ motionStartAllowed, motionStartBlockedReaso
       }
       const operation = response.operation
       if (operation !== 'start') {
-        if (operation !== 'query' && operation !== 'keep' && operation !== 'cancel') {
+        if (
+          operation !== 'query'
+          && operation !== 'keep'
+          && operation !== 'cancel'
+          && operation !== 'pause'
+          && operation !== 'resume'
+        ) {
           throw new Error(response.reason ?? '当前任务不支持这项控制。')
         }
         const latest = taskRef.current
@@ -137,10 +143,17 @@ export function useInstructionTask({ motionStartAllowed, motionStartBlockedReaso
             setReceipt(null)
             return
           }
+          const receiptOperation: InstructionReceipt['operation'] =
+            operation === 'pause' || operation === 'resume' ? 'keep' : operation
+          const fallbackMessage = operation === 'pause'
+            ? '暂停请求已受理。'
+            : operation === 'resume'
+              ? '继续请求已受理。'
+              : '任务服务已响应；当前执行状态尚未确认。'
           setReceipt({ instruction: text, executor: response.executor ?? '',
-            operation, message: idle ? '当前没有正在执行的任务。'
+            operation: receiptOperation, message: idle ? '当前没有正在执行的任务。'
               : snapshot ? snapshot.summary || presentAgentTask(snapshot).detail
-                : '任务服务已响应；当前执行状态尚未确认。' })
+                : fallbackMessage })
         }
         return
       }

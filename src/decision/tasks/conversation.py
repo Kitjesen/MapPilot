@@ -510,7 +510,10 @@ class ConversationStore:
     def forget_robot_memory(self, *, memory_id: str, old_content: str,
                             domain: str | None = None, owner_id: str | None = None) -> dict:
         with self._lock, self._db:
-            row = self._db.execute("SELECT content FROM robot_memories WHERE id=? AND archived=0", (memory_id,)).fetchone()
+            row = self._db.execute(
+                "SELECT content, domain, owner_id FROM robot_memories WHERE id=? AND archived=0",
+                (memory_id,),
+            ).fetchone()
             if row is None:
                 return {"error": "robot_memory_not_found"}
             if domain is not None and row["domain"] != self._memory_domain(domain):
@@ -859,6 +862,7 @@ class ConversationStore:
     @staticmethod
     def _approval(row) -> dict:
         return {"approval_id": row["approval_id"], "turn_id": row["turn_id"],
+                "tool_call_id": row["tool_call_id"],
                 "tool_name": row["tool_name"], "arguments": json.loads(row["arguments"]), "state": row["state"]}
 
     def request_approval(self, conversation_id: str, turn_id: str, tool_call_id: str,
@@ -964,7 +968,32 @@ class ConversationStore:
         )
         return final_message
 
-    def _cancel_turn_details(self, conversation_id: str, turn_id: str) -> tuple[dict, dict | None, list[dict], bool]:
+    def cancel_pending_approvals(self, conversation_id: str, turn_id: str) -> list[dict]:
+        """Cancel all pending approvals for one turn and wake waiting threads immediately."""
+        with self._lock:
+            with self._db:
+                rows = self._db.execute(
+                    "SELECT * FROM approvals WHERE conversation_id=? AND turn_id=? AND state='pending'",
+                    (conversation_id, turn_id),
+                ).fetchall()
+                if not rows:
+                    return []
+                self._db.execute(
+                    "UPDATE approvals SET state='cancelled' WHERE conversation_id=? AND turn_id=? AND state='pending'",
+                    (conversation_id, turn_id),
+                )
+                cancelled = [{**self._approval(row), "state": "cancelled"} for row in rows]
+            events = [
+                event for row in rows
+                if (event := self._approval_events.pop(row["approval_id"], None)) is not None
+            ]
+        for event in events:
+            event.set()
+        return cancelled
+
+    def _cancel_turn_details(
+        self, conversation_id: str, turn_id: str, *, reason: str = "cancelled"
+    ) -> tuple[dict, dict | None, list[dict], bool]:
         with self._lock:
             turn = self.turn(conversation_id, turn_id)
             state = turn["state"]
@@ -976,7 +1005,7 @@ class ConversationStore:
                 kind, text = "control", "本轮执行已取消。"
             final_message, cancelled_approvals = self._finish_turn(
                 conversation_id, turn_id, state="cancelled", kind=kind,
-                text=text, model_items=[], failure_reason="cancelled",
+                text=text, model_items=[], failure_reason=reason,
                 metadata={"status": "cancelled", "activity_type": "model", "activity_state": "cancelled"},
             )
             return self.turn(conversation_id, turn_id), final_message, cancelled_approvals, True
@@ -984,6 +1013,39 @@ class ConversationStore:
     def cancel_turn(self, conversation_id: str, turn_id: str) -> dict:
         turn, _, _, _ = self._cancel_turn_details(conversation_id, turn_id)
         return turn
+
+    def cancel_active_turns(
+        self, *, reason: str = "estop"
+    ) -> tuple[list[tuple[str, dict, dict | None, list[dict]]], list[tuple[str, dict]]]:
+        """Atomically cancel all running/queued turns and pending approvals."""
+        cancelled_turns: list[tuple[str, dict, dict | None, list[dict]]] = []
+        orphan_approvals: list[tuple[str, dict]] = []
+        events: list[threading.Event] = []
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT conversation_id, turn_id FROM turns
+                   WHERE state IN ('queued', 'running')
+                   ORDER BY CASE state WHEN 'queued' THEN 0 ELSE 1 END, ordinal"""
+            ).fetchall()
+            for row in rows:
+                cid, tid = row["conversation_id"], row["turn_id"]
+                turn, final_message, approvals, changed = self._cancel_turn_details(cid, tid, reason=reason)
+                if changed:
+                    cancelled_turns.append((cid, turn, final_message, approvals))
+            with self._db:
+                pending_rows = self._db.execute("SELECT * FROM approvals WHERE state='pending'").fetchall()
+                if pending_rows:
+                    self._db.execute("UPDATE approvals SET state='cancelled' WHERE state='pending'")
+                    for row in pending_rows:
+                        orphan_approvals.append(
+                            (row["conversation_id"], {**self._approval(row), "state": "cancelled"})
+                        )
+                        event = self._approval_events.pop(row["approval_id"], None)
+                        if event is not None:
+                            events.append(event)
+        for event in events:
+            event.set()
+        return cancelled_turns, orphan_approvals
 
     def context_checkpoint(self, conversation_id: str) -> dict:
         with self._lock:

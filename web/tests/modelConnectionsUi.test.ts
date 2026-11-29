@@ -51,9 +51,9 @@ test('closing a pending login cancels that exact authorization before closing', 
 test('connected account displays disconnect without claiming inference success', () => {
   const tree = render([{ connected: true }])
   const markup = require('react-dom/server').renderToStaticMarkup(tree)
-  assert.match(markup, /模型可用性以实际请求为准/)
+  assert.match(markup, /已授权/)
   assert.match(markup, /断开/)
-  assert.doesNotMatch(markup, /连接正常|额度充足/)
+  assert.doesNotMatch(markup, /模型可用性以实际请求为准|连接正常|额度充足/)
 })
 
 test('manual login copies the official URL and device code separately without starting another login', async () => {
@@ -101,8 +101,7 @@ test('provider tabs show only the selected connection panel', () => {
   assert.equal(nodes.filter(node => node.props.role === 'tabpanel').length, 1)
   const panel = require('react-dom/server').renderToStaticMarkup(nodes.find(node => node.props.role === 'tabpanel'))
   assert.match(panel, /Claude API/)
-  assert.match(panel, /ANTHROPIC_API_KEY/)
-  assert.doesNotMatch(panel, /ChatGPT 账号|OPENAI_API_KEY|DASHSCOPE_API_KEY/)
+  assert.doesNotMatch(panel, /ChatGPT 账号|ANTHROPIC_API_KEY|OPENAI_API_KEY|DASHSCOPE_API_KEY/)
 })
 
 test('switching the panel preserves pending authorization and supports arrow navigation', () => {

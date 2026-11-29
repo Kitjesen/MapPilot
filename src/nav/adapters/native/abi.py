@@ -1338,9 +1338,14 @@ class NativeCommandSession:
                     raise NativeCommandClientError(
                         "native plan preview did not complete its buffered copy"
                     )
+                actual_count = int(result.point_count)
+                if actual_count < 0 or actual_count > point_count:
+                    raise NativeCommandClientError(
+                        "native plan preview returned inconsistent point count"
+                    )
                 path = [
                     {"x": float(point.x), "y": float(point.y), "z": float(point.z)}
-                    for point in point_buffer
+                    for point in point_buffer[:actual_count]
                 ]
             else:
                 if status < 0:
@@ -1705,9 +1710,14 @@ class NativeCommandSession:
                     raise NativeCommandClientError(
                         "native path telemetry did not complete its buffered copy"
                     )
+                actual_count = int(header.point_count)
+                if actual_count < 0 or actual_count > point_count:
+                    raise NativeCommandClientError(
+                        "native path telemetry returned inconsistent point count"
+                    )
                 points = [
                     {"x": float(point.x), "y": float(point.y), "z": float(point.z)}
-                    for point in point_buffer
+                    for point in point_buffer[:actual_count]
                 ]
             else:
                 raise NativeCommandClientError(
@@ -1780,14 +1790,41 @@ class NativeCommandSession:
                 raise NativeCommandClientError(
                     "native map scene did not complete its buffered copy"
                 )
-            point_bytes = {
-                name: ctypes.string_at(ctypes.addressof(buf), ctypes.sizeof(buf))
-                for name, buf in point_buffers.items()
+            copied_point_counts = {
+                "live": int(header.live_point_count),
+                "voxel": int(header.voxel_point_count),
+                "accumulated": int(header.accumulated_point_count),
             }
-            grid_bytes = {
-                name: ctypes.string_at(ctypes.addressof(buf), ctypes.sizeof(buf))
-                for name, buf in grid_buffers.items()
+            copied_grid_counts = {
+                name: int(getattr(header, name).cell_count)
+                for name in grid_counts
             }
+            point_stride = ctypes.sizeof(_NativeMapScenePoint)
+            point_bytes: dict[str, bytes] = {}
+            for name, actual in copied_point_counts.items():
+                if actual < 0 or actual > point_counts[name]:
+                    raise NativeCommandClientError(
+                        f"native map scene returned inconsistent {name} point count"
+                    )
+                buf = point_buffers.get(name)
+                point_bytes[name] = (
+                    ctypes.string_at(ctypes.addressof(buf), actual * point_stride)
+                    if actual and buf is not None
+                    else b""
+                )
+            grid_stride = ctypes.sizeof(ctypes.c_float)
+            grid_bytes: dict[str, bytes] = {}
+            for name, actual in copied_grid_counts.items():
+                if actual < 0 or actual > grid_counts[name]:
+                    raise NativeCommandClientError(
+                        f"native map scene returned inconsistent {name} cell count"
+                    )
+                buf = grid_buffers.get(name)
+                grid_bytes[name] = (
+                    ctypes.string_at(ctypes.addressof(buf), actual * grid_stride)
+                    if actual and buf is not None
+                    else b""
+                )
             return self._map_scene_result(header, point_bytes, grid_bytes)
 
     def take_traversability_grid(self) -> dict[str, object] | None:
@@ -1814,6 +1851,11 @@ class NativeCommandSession:
                 raise NativeCommandClientError(
                     "native traversability grid buffered copy was incomplete"
                 )
+            actual_count = int(header.cell_count)
+            if actual_count < 0 or actual_count > count:
+                raise NativeCommandClientError(
+                    "native traversability grid returned inconsistent cell count"
+                )
             return {
                 "timestamp_s": float(header.timestamp_s),
                 "frame_id": self._decode_fixed_text(header.frame_id),
@@ -1828,7 +1870,7 @@ class NativeCommandSession:
                     "z": float(header.origin_z),
                 },
                 "yaw": float(header.yaw),
-                "cells_u8": bytes(cells),
+                "cells_u8": bytes(cells)[:actual_count],
             }
 
     def take_joint_state(self) -> dict[str, object] | None:

@@ -4,6 +4,11 @@ import { SensorMark } from './SensorMark.tsx'
 import { useCamera } from '../../hooks/useCamera.ts'
 import styles from '../SensorMonitor.module.css'
 
+function cameraErrorLabel(error: string): string {
+  if (error === 'socket') return '连接失败'
+  return '画面异常'
+}
+
 export function CameraCard() {
   const [paused, setPaused] = useState(false)
   const camera = useCamera(paused ? '' : '/ws/camera')
@@ -22,7 +27,7 @@ export function CameraCard() {
     }}>{paused ? <Play size={14} /> : <Pause size={14} />}{paused ? '继续' : '暂停'}</button></div>
     <div className={styles.media}>{paused ? last && <img className={styles.camera} src={last.url} alt="暂停的相机画面" /> : camera.imgSrc && <img ref={image} className={styles.camera} src={camera.imgSrc} alt="实时相机" />}{!(paused ? last : camera.imgSrc) && <div className={styles.mediaEmpty}><SensorMark sensor="camera" size={36} /><p>等待相机画面</p></div>}</div>
     {(paused ? last?.received : camera.lastFrameAt) && <p className={styles.note}>更新时间：{new Date((paused ? last!.received : camera.lastFrameAt)!).toLocaleTimeString()}</p>}
-    {camera.error && <p role="status" className={styles.error}>{camera.error}</p>}
+    {!paused && camera.error && <p role="status" className={styles.error}>{cameraErrorLabel(camera.error)}</p>}
   </>
 }
 

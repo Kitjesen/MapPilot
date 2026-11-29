@@ -10,7 +10,12 @@ import { useVideoFrame } from '../hooks/useVideoFrame'
 import { useRotatedVideoLayout } from '../hooks/useRotatedVideoLayout'
 import styles from './RecordingLiveCamera.module.css'
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
 export function RecordingLiveCamera({ locale, embedded = false }: { locale: Locale; embedded?: boolean }) {
+  const debugMode = isDebugMode()
   const [status, setStatus] = useState<CameraMediaStatus | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [refresh, setRefresh] = useState(0)
@@ -68,8 +73,8 @@ export function RecordingLiveCamera({ locale, embedded = false }: { locale: Loca
       {whep.stream && <video ref={videoRef} className={styles.media} style={{ ...videoLayout.style, opacity: live && useWebRTC ? 1 : 0 }} autoPlay muted playsInline aria-label={text(locale, 'Current robot camera video', '机器人当前相机视频')} />}
       {live && !useWebRTC && jpeg.imgSrc && <img className={styles.media} src={jpeg.imgSrc} alt={text(locale, 'Current robot camera frame', '机器人当前相机画面')} />}
       {!live && <div className={styles.empty}><Camera size={20} strokeWidth={1.5} /><span role="status">{labels[state]}</span></div>}
-      {live && <span className={styles.live} role="status" data-live title={`${useWebRTC ? 'WebRTC' : 'JPEG'} · ${lastFrameAt !== null ? new Date(lastFrameAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') : ''}`}>{labels.live}</span>}
+      {live && <span className={styles.live} role="status" data-live title={lastFrameAt !== null ? `${debugMode ? `${useWebRTC ? 'WebRTC' : 'JPEG'} · ` : ''}${new Date(lastFrameAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US')}` : undefined}>{labels.live}</span>}
     </div>
-    {statusError && !live && <details className={styles.detail}><summary>{text(locale, 'Details', '详情')}</summary><code>{statusError}</code></details>}
+    {debugMode && statusError && !live && <details className={styles.detail}><summary>{text(locale, 'Details', '详情')}</summary><code>{statusError}</code></details>}
   </section>
 }

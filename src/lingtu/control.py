@@ -199,7 +199,7 @@ class ProductControl:
         allow_mapless: bool = False,
         reason: str = "cli_mode_switch",
         gateway_url: str | None = None,
-        timeout_s: float = 30.0,
+        timeout_s: float = 65.0,
     ) -> dict[str, Any]:
         """Switch the active runtime mode online through the persistent Gateway."""
 

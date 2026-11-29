@@ -24,6 +24,13 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
+def is_hard_safety_hold(reason: str) -> bool:
+    """Return whether a hold reason blocks both autonomy and operator takeover."""
+
+    text = _text(reason).lower()
+    return text == "estop_latched" or text.startswith("geofence:")
+
+
 def _finite_float(value: Any) -> float | None:
     try:
         parsed = float(value)
@@ -135,16 +142,19 @@ def _control_projection(
     # The public flag answers whether the operator must use the motion-resume
     # boundary.  Native takeover and the independent runtime hold are separate
     # implementation facts, but either one requires that same operator action.
+    hold_reason = _text(control.get("hold_reason"))
     resume_required = (
         control.get("resume_required") is True
         or control.get("operator_takeover_latched") is True
     )
     if control.get("estop_latched") is True or source == "estop":
         reason = "estop_latched"
-    elif _text(control.get("hold_reason")):
-        reason = _text(control["hold_reason"])
+    elif is_hard_safety_hold(hold_reason):
+        reason = hold_reason
     elif control.get("operator_takeover_latched") is True:
         reason = "operator_takeover"
+    elif hold_reason:
+        reason = hold_reason
     elif resume_required:
         reason = "resume_required"
     elif authority == "AUTONOMY":
@@ -178,12 +188,25 @@ def _motion_permission(
     if endpoint_unknown:
         return "UNKNOWN", "native_endpoint_status_unavailable"
 
-    if _text(control.get("hold_reason")):
-        return "HELD", _text(control["hold_reason"])
+    hold_reason = _text(control.get("hold_reason"))
     input_gate = _mapping(native_endpoint.get("input_gate"))
-    if input_gate.get("ready") is False:
-        return "HELD", _text(input_gate.get("reason")) or "input_gate_blocked"
+    input_gate_reason = (
+        (_text(input_gate.get("reason")) or "input_gate_blocked")
+        if input_gate.get("ready") is False
+        else ""
+    )
     blockers = [_text(code) for code in readiness.get("blockers", []) if _text(code)]
+
+    # Hard safety holds (e.g. geofence breaches) take precedence over autonomy
+    # and operator takeover so clients cannot miss a safety boundary block.
+    for candidate in (hold_reason, input_gate_reason, *blockers):
+        if is_hard_safety_hold(candidate):
+            return "HELD", candidate
+
+    if hold_reason:
+        return "HELD", hold_reason
+    if input_gate_reason:
+        return "HELD", input_gate_reason
     if control.get("operator_takeover_latched") is True:
         return "HELD", "operator_takeover"
     if control.get("resume_required") is True:
