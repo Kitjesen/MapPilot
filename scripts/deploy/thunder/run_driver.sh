@@ -105,22 +105,26 @@ doso)
   DRIVER_TARGET="${LINGTU_DRIVER_TARGET:-}"
   BRAINSTEM_HOST="${LINGTU_BRAINSTEM_HOST:-${DRIVER_TARGET%%:*}}"
   BRAINSTEM_PORT="${LINGTU_BRAINSTEM_PORT:-${DRIVER_TARGET##*:}}"
-  if ! valid_ipv4 "${BRAINSTEM_HOST}" || [[ "${BRAINSTEM_HOST}" == 127.* ]] ||
-      [[ "${BRAINSTEM_HOST}" == "0.0.0.0" ]]; then
-    echo "ERROR: field driver requires the remote Brainstem's literal IPv4 address; got '${BRAINSTEM_HOST:-<unset>}'" >&2
-    echo "Set driver.target in the selected robot's robot.yaml." >&2
-    exit 64
-  fi
-  for variable in \
-      LINGTU_DRIVER_TLS_CA_FILE \
-      LINGTU_DRIVER_TLS_CERT_FILE \
-      LINGTU_DRIVER_TLS_KEY_FILE; do
-    path="${!variable:-}"
-    if [[ -z "${path}" || ! -r "${path}" || ! -s "${path}" ]]; then
-      echo "ERROR: remote Brainstem mTLS requires readable ${variable}; got '${path:-<unset>}'" >&2
+  if [[ "${LINGTU_BRAINSTEM_ALLOW_LOOPBACK:-0}" == "1" ]] && [[ "${BRAINSTEM_HOST}" == "127.0.0.1" ]]; then
+    : # Single-board S100P Domain A/B loopback: local Brainstem does not use mTLS.
+  else
+    if ! valid_ipv4 "${BRAINSTEM_HOST}" || [[ "${BRAINSTEM_HOST}" == 127.* ]] ||
+        [[ "${BRAINSTEM_HOST}" == "0.0.0.0" ]]; then
+      echo "ERROR: field driver requires the remote Brainstem's literal IPv4 address; got '${BRAINSTEM_HOST:-<unset>}'" >&2
+      echo "Set driver.target in the selected robot's robot.yaml." >&2
       exit 64
     fi
-  done
+    for variable in \
+        LINGTU_DRIVER_TLS_CA_FILE \
+        LINGTU_DRIVER_TLS_CERT_FILE \
+        LINGTU_DRIVER_TLS_KEY_FILE; do
+      path="${!variable:-}"
+      if [[ -z "${path}" || ! -r "${path}" || ! -s "${path}" ]]; then
+        echo "ERROR: remote Brainstem mTLS requires readable ${variable}; got '${path:-<unset>}'" >&2
+        exit 64
+      fi
+    done
+  fi
   export LINGTU_BRAINSTEM_HOST="${BRAINSTEM_HOST}"
   if [[ "${BRAINSTEM_PORT}" =~ ^[0-9]+$ ]]; then
     export LINGTU_BRAINSTEM_PORT="${BRAINSTEM_PORT}"

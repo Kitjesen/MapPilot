@@ -8,7 +8,7 @@ Type=simple
 Group=lingtu
 RuntimeDirectory=lingtu-mapd
 RuntimeDirectoryMode=0770
-UMask=0007
+UMask=0002
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_MAPD_BIN=/opt/lingtu/current/bin/mapd

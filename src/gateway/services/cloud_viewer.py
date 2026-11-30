@@ -1176,6 +1176,7 @@ class CloudViewerService:
         self._last_scan_publish_ts = 0.0
         self._observation_epoch = 0
         self._observation_sequence = 0
+        self._last_observation_mono = 0.0
         self._stale_observation_drops = 0
 
     def viewer_scan_allowed_frames(self) -> set[str]:
@@ -1218,6 +1219,12 @@ class CloudViewerService:
             self._on_lidar_scan_locked(cloud)
 
     def _on_lidar_scan_locked(self, cloud: PointCloud2) -> None:
+        # Suppress duplicate raw lidar_scan only while registered MapObservations are live.
+        if (
+            self._last_observation_mono > 0.0
+            and time.monotonic() - self._last_observation_mono < 1.5
+        ):
+            return
         if self._session_mode() == "navigating" and not self._scan_ws.has_subscribers():
             return
         if not self.is_viewer_scan_frame_compatible(cloud):
@@ -1252,6 +1259,7 @@ class CloudViewerService:
                 )
             self._observation_epoch = frame.reset_epoch
             self._observation_sequence = frame.sequence
+            self._last_observation_mono = time.monotonic()
             if not self._scan_ws.has_subscribers():
                 return
             # The input coordinates are in sensor_frame_id (normally body), not map.
@@ -1984,7 +1992,7 @@ class CloudViewerService:
             "ts": snapshot_ts,
         }
 
-    def debug_snapshot(self) -> dict[str, Any]:
+    def debug_snapshot(self, *, live_map_query: bool = True) -> dict[str, Any]:
         cache_points = self._map_cache.point_count()
         frames_seen = self._map_cache.frames_seen()
         has_latest, latest = self._cloud_ws.latest_debug()
@@ -1993,7 +2001,7 @@ class CloudViewerService:
         return {
             "session_mode": session_mode,
             "active_map": self._active_session_map() if session_mode == "navigating" else None,
-            "saved_active_map": self._saved_active_map(),
+            "saved_active_map": self._saved_active_map() if live_map_query else self._scene_map_id,
             "cache_points": cache_points,
             "frames_seen": frames_seen,
             "viewer_voxel_size_m": self._map_voxel_size,
@@ -2059,6 +2067,7 @@ class CloudViewerService:
         self._last_elevation_identity = None
         self._last_elevation_cohort = None
         self._last_scan_publish_ts = 0.0
+        self._last_observation_mono = 0.0
 
         now = time.time()
         self._map_source_stamp_s = now

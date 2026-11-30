@@ -6,6 +6,7 @@ import {
   go2JointSampleStatus,
   type Go2JointName,
   type Go2JointSample,
+  type RobotJointSample,
 } from '../../../services/robotJointState.ts'
 import { GO2_URDF, resolveGo2GlbPath } from './go2UrdfSpec.ts'
 
@@ -21,7 +22,7 @@ export type Go2JointStateStatus = 'fallback' | 'live' | 'stale'
 export type Go2Model = THREE.Group & {
   ready: Promise<void>
   cancelLoading: () => void
-  ingestJointState: (sample: Go2JointSample, nowMs: number) => boolean
+  ingestJointState: (sample: Go2JointSample | RobotJointSample, nowMs: number) => boolean
   updateJointPose: (nowMs: number) => boolean
   jointStateStatus: (nowMs: number) => Go2JointStateStatus
 }
@@ -170,6 +171,7 @@ export function createGo2Model(loadMesh: MeshLoader = loadGo2Glb): Go2Model {
   }
 
   display.ingestJointState = (sample, nowMs) => {
+    if ('robotModel' in sample && sample.robotModel !== 'go2') return false
     if (!Number.isFinite(nowMs) || !Number.isFinite(sample.stamp)
       || !Number.isFinite(sample.receivedAtMs)
       || go2JointSampleStatus(sample, nowMs) === 'stale'

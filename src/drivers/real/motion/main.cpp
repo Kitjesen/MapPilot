@@ -157,17 +157,38 @@ int main(int argc, char **argv) {
       return false;
     };
 
+    // Throttle identical repeated stop_output logs (e.g. lease_missing while RC holds control).
+    std::string last_stop_log_key;
+    Clock::time_point last_stop_log_at{};
+    uint64_t suppressed_stop_logs = 0;
+    constexpr auto kStopLogRepeatPeriod = std::chrono::seconds(5);
+
     auto stop_output = [&](std::string reason,
                            const char *operation, double call_ms) {
       // Preserve the triggering result before attempting zero output.
-      std::fprintf(stderr,
-                   "lingtu_driver: stop_output operation=%s call_ms=%.1f reason=%s backend_reason=%s "
-                   "backend_error=%s body_age_ms=%.1f ready=%d connected=%d last_output=%s\n",
-                   operation, call_ms, reason.c_str(), stats.control.reason.c_str(), stats.last_error.c_str(),
-                   stats.body.observed_at == Clock::time_point{} ? -1.0 :
-                       std::chrono::duration<double, std::milli>(Clock::now() - stats.body.observed_at).count(),
-                   stats.ready ? 1 : 0, stats.connected ? 1 : 0,
-                   stats.last_output_kind.c_str());
+      const auto log_now = Clock::now();
+      const std::string log_key = std::string(operation) + "|" + reason + "|" +
+                                  stats.control.reason + "|" + stats.last_error;
+      const bool should_log =
+          last_stop_log_key != log_key ||
+          last_stop_log_at == Clock::time_point{} ||
+          (log_now - last_stop_log_at) >= kStopLogRepeatPeriod;
+      if (should_log) {
+        std::fprintf(stderr,
+                     "lingtu_driver: stop_output operation=%s call_ms=%.1f reason=%s backend_reason=%s "
+                     "backend_error=%s body_age_ms=%.1f ready=%d connected=%d last_output=%s suppressed=%llu\n",
+                     operation, call_ms, reason.c_str(), stats.control.reason.c_str(), stats.last_error.c_str(),
+                     stats.body.observed_at == Clock::time_point{} ? -1.0 :
+                         std::chrono::duration<double, std::milli>(log_now - stats.body.observed_at).count(),
+                     stats.ready ? 1 : 0, stats.connected ? 1 : 0,
+                     stats.last_output_kind.c_str(),
+                     static_cast<unsigned long long>(suppressed_stop_logs));
+        last_stop_log_key = log_key;
+        last_stop_log_at = log_now;
+        suppressed_stop_logs = 0;
+      } else {
+        ++suppressed_stop_logs;
+      }
       stats.last_output_kind = "control_loss_stop";
       // Stop this output without releasing the adapter or discarding newer input.
       const auto stopped = body->move({});

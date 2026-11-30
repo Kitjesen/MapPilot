@@ -84,6 +84,35 @@ def _load_httpx() -> Any | None:
     return httpx
 
 
+def _go2rtc_active_streams(data: Any) -> list[str]:
+    if not isinstance(data, dict):
+        return []
+    active: list[str] = []
+    for name, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        producers = entry.get("producers")
+        if not isinstance(producers, list):
+            continue
+        for producer in producers:
+            if not isinstance(producer, dict):
+                continue
+            bytes_recv = producer.get("bytes_recv")
+            if isinstance(bytes_recv, (int, float)) and bytes_recv > 0:
+                active.append(str(name))
+                break
+            receivers = producer.get("receivers")
+            if isinstance(receivers, list) and any(
+                isinstance(r, dict)
+                and isinstance(r.get("packets"), (int, float))
+                and r["packets"] > 0
+                for r in receivers
+            ):
+                active.append(str(name))
+                break
+    return active
+
+
 def register_video_routes(app: Any, gw: Any) -> None:
     go2rtc = gw._go2rtc_upstream.rstrip("/")
     native_endpoint = getattr(gw, "_webrtc_upstream", "")
@@ -108,7 +137,11 @@ def register_video_routes(app: Any, gw: Any) -> None:
             if response.status_code != 200:
                 return {"available": False, "status": response.status_code}
             data = response.json()
-            return {"available": True, "streams": list(data) if isinstance(data, dict) else []}
+            return {
+                "available": True,
+                "streams": list(data) if isinstance(data, dict) else [],
+                "active_streams": _go2rtc_active_streams(data),
+            }
         except (httpx.HTTPError, ValueError) as error:
             return {"available": False, "reason": type(error).__name__}
 

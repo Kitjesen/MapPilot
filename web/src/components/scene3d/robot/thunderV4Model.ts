@@ -1,6 +1,14 @@
 import * as THREE from 'three'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
 
+import {
+  THUNDER_V4_JOINT_NAMES,
+  THUNDER_V4_JOINT_SOURCE_MAX_AGE_S,
+  go2JointSampleStatus,
+  type Go2JointSampleStatus,
+  type RobotJointSample,
+  type ThunderV4JointName,
+} from '../../../services/robotJointState.ts'
 import { THUNDER_V4_DISPLAY_SCALE } from './thunderV4ModelSpec.ts'
 
 type Vec3 = readonly [number, number, number]
@@ -18,13 +26,14 @@ interface LegSpec {
   calfAxis: Vec3
   calfAngle: number
   footPosition: Vec3
+  footAxis: Vec3
 }
 
 const LEGS: readonly LegSpec[] = [
-  { prefix: 'fr', hipFile: 'fr_hip_link.STL', hipPosition: [0.249499, -0.0649956, 0.08105], hipAxis: [-1, 0, 0], hipAngle: -0.1, thighPosition: [0.078, -0.0795, 0], thighAxis: [0, 1, 0], thighAngle: -1.2, calfPosition: [-0.249452, -0.0695, -0.01655], calfAxis: [0, 1, 0], calfAngle: 2.7, footPosition: [0.240758, -0.0729, 0.0305] },
-  { prefix: 'fl', hipFile: 'fl_hip_Link.STL', hipPosition: [0.249499, 0.0650044, 0.08105], hipAxis: [-1, 0, 0], hipAngle: 0.1, thighPosition: [0.078, 0.0795, 0], thighAxis: [0, -1, 0], thighAngle: 1.2, calfPosition: [-0.249478, 0.0695, -0.01615], calfAxis: [0, -1, 0], calfAngle: -2.7, footPosition: [0.240809, 0.0729, 0.0301] },
-  { prefix: 'rr', hipFile: 'rr_hip_Link.STL', hipPosition: [-0.249501, -0.0649956, 0.08105], hipAxis: [1, 0, 0], hipAngle: 0.1, thighPosition: [-0.078, -0.0795, 0], thighAxis: [0, 1, 0], thighAngle: 1.2, calfPosition: [0.249452, -0.0695, -0.01655], calfAxis: [0, 1, 0], calfAngle: -2.7, footPosition: [-0.240758, -0.0729, 0.0305] },
-  { prefix: 'rl', hipFile: 'rl_hip_Link.STL', hipPosition: [-0.249501, 0.0650044, 0.08105], hipAxis: [1, 0, 0], hipAngle: -0.1, thighPosition: [-0.078, 0.0795, 0], thighAxis: [0, -1, 0], thighAngle: -1.2, calfPosition: [0.249452, 0.0695, -0.01655], calfAxis: [0, -1, 0], calfAngle: 2.7, footPosition: [-0.240758, 0.0729, 0.0305] },
+  { prefix: 'fr', hipFile: 'fr_hip_link.STL', hipPosition: [0.249499, -0.0649956, 0.08105], hipAxis: [-1, 0, 0], hipAngle: -0.1, thighPosition: [0.078, -0.0795, 0], thighAxis: [0, 1, 0], thighAngle: -1.2, calfPosition: [-0.249452, -0.0695, -0.01655], calfAxis: [0, 1, 0], calfAngle: 2.7, footPosition: [0.240758, -0.0729, 0.0305], footAxis: [0, 1, 0] },
+  { prefix: 'fl', hipFile: 'fl_hip_Link.STL', hipPosition: [0.249499, 0.0650044, 0.08105], hipAxis: [-1, 0, 0], hipAngle: 0.1, thighPosition: [0.078, 0.0795, 0], thighAxis: [0, -1, 0], thighAngle: 1.2, calfPosition: [-0.249478, 0.0695, -0.01615], calfAxis: [0, -1, 0], calfAngle: -2.7, footPosition: [0.240809, 0.0729, 0.0301], footAxis: [0, -1, 0] },
+  { prefix: 'rr', hipFile: 'rr_hip_Link.STL', hipPosition: [-0.249501, -0.0649956, 0.08105], hipAxis: [1, 0, 0], hipAngle: 0.1, thighPosition: [-0.078, -0.0795, 0], thighAxis: [0, 1, 0], thighAngle: 1.2, calfPosition: [0.249452, -0.0695, -0.01655], calfAxis: [0, 1, 0], calfAngle: -2.7, footPosition: [-0.240758, -0.0729, 0.0305], footAxis: [0, 1, 0] },
+  { prefix: 'rl', hipFile: 'rl_hip_Link.STL', hipPosition: [-0.249501, 0.0650044, 0.08105], hipAxis: [1, 0, 0], hipAngle: -0.1, thighPosition: [-0.078, 0.0795, 0], thighAxis: [0, -1, 0], thighAngle: -1.2, calfPosition: [0.249452, 0.0695, -0.01655], calfAxis: [0, -1, 0], calfAngle: 2.7, footPosition: [-0.240758, 0.0729, 0.0305], footAxis: [0, -1, 0] },
 ]
 
 const SENSOR_LINKS = [
@@ -34,10 +43,26 @@ const SENSOR_LINKS = [
   { file: 'camera2_Link.STL', position: [-0.4259093184, 0, 0.0790135977] as Vec3, quaternion: [0.7070918521, -0.00459746036, -0.7070918352, -0.004594863066] as const },
 ] as const
 
+const THUNDER_HEADING_OFFSET_M = 0.24
+const JOINT_INTERP_MIN_MS = 16
+const JOINT_INTERP_MAX_MS = 120
+const JOINT_INTERP_DEFAULT_MS = 67
+
+export type ThunderV4Model = THREE.Group & {
+  ingestJointState: (sample: RobotJointSample, nowMs: number) => boolean
+  updateJointPose: (nowMs: number) => boolean
+  jointStateStatus: (nowMs: number) => Go2JointSampleStatus
+}
+
+interface JointFrame {
+  frame: THREE.Group
+  axis: THREE.Vector3
+}
+
 function joint(parent: THREE.Object3D, position: Vec3, axis?: Vec3, angle = 0): THREE.Group {
   const group = new THREE.Group()
   group.position.set(...position)
-  if (axis && angle !== 0) group.rotateOnAxis(new THREE.Vector3(...axis).normalize(), angle)
+  if (axis && angle !== 0) group.quaternion.setFromAxisAngle(new THREE.Vector3(...axis).normalize(), angle)
   parent.add(group)
   return group
 }
@@ -63,21 +88,28 @@ function loadMesh(
   )
 }
 
-/** Build the nominal-standing Thunder V4 URDF link tree at a smaller UI scale. */
-export function createThunderV4Model(): THREE.Group {
-  const displayRoot = new THREE.Group()
+/** Build the Thunder V4 URDF tree anchored at the published body/base origin with 16-joint articulation. */
+export function createThunderV4Model(
+  options?: { loadMeshes?: boolean },
+): ThunderV4Model {
+  const shouldLoadMeshes = options?.loadMeshes ?? typeof window !== 'undefined'
+  const displayRoot = new THREE.Group() as ThunderV4Model
   displayRoot.name = 'thunder-v4-urdf-model'
   displayRoot.scale.setScalar(THUNDER_V4_DISPLAY_SCALE)
+  displayRoot.userData.anchor = 'body'
+  displayRoot.userData.loadState = 'ready'
+  displayRoot.userData.jointTelemetry = false
+  displayRoot.userData.jointPose = 'nominal-standing'
 
-  // URDF/STL is X-forward, Y-left, Z-up.  Scene3D is X-forward, Y-up, Z-right.
+  // URDF/STL is X-forward, Y-left, Z-up. Scene3D is X-forward, Y-up, Z-right.
   const urdfRoot = new THREE.Group()
   urdfRoot.rotation.x = -Math.PI / 2
   displayRoot.add(urdfRoot)
 
-  // Nominal joint pose has an 8.8 cm wheel-bottom offset at root z=0.60.
-  // Re-anchor that envelope to the viewer ground plane.
-  const base = joint(urdfRoot, [0, 0, 0.512])
-  const loader = new STLLoader()
+  // Anchor base_link at [0, 0, 0] to match SLAM's body/base_link pose without double-lifting.
+  const base = joint(urdfRoot, [0, 0, 0])
+  base.name = 'thunder_v4:base'
+  const loader = shouldLoadMeshes ? new STLLoader() : null
   const bodyMaterial = new THREE.MeshStandardMaterial({ color: 0xdbe7f5, roughness: 0.58, metalness: 0.18 })
   const wheelMaterial = new THREE.MeshStandardMaterial({ color: 0x202735, roughness: 0.9 })
   const sensorMaterial = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x082f49, roughness: 0.5 })
@@ -89,36 +121,131 @@ export function createThunderV4Model(): THREE.Group {
   fallback.rotation.x = Math.PI / 2
   fallback.position.z = 0.08
   base.add(fallback)
-  loadMesh(loader, base, 'base_link.STL', bodyMaterial, () => {
-    fallback.visible = false
-  })
+  if (loader) {
+    loadMesh(loader, base, 'base_link.STL', bodyMaterial, () => {
+      fallback.visible = false
+    })
+  }
+
+  const measuredJoints = new Map<ThunderV4JointName, JointFrame>()
+  const nominalAngles = {} as Record<ThunderV4JointName, number>
+
+  const registerJoint = (name: ThunderV4JointName, frame: THREE.Group, rawAxis: Vec3, initialAngle: number) => {
+    const axis = new THREE.Vector3(...rawAxis).normalize()
+    frame.name = `thunder_v4:joint:${name}`
+    frame.userData.jointAngle = initialAngle
+    measuredJoints.set(name, { frame, axis })
+    nominalAngles[name] = initialAngle
+  }
 
   for (const leg of LEGS) {
+    const prefix = leg.prefix.toUpperCase() as 'FR' | 'FL' | 'RR' | 'RL'
     const hip = joint(base, leg.hipPosition, leg.hipAxis, leg.hipAngle)
-    loadMesh(loader, hip, leg.hipFile, bodyMaterial)
+    registerJoint(`${prefix}_hip_joint`, hip, leg.hipAxis, leg.hipAngle)
+    if (loader) loadMesh(loader, hip, leg.hipFile, bodyMaterial)
+
     const thigh = joint(hip, leg.thighPosition, leg.thighAxis, leg.thighAngle)
-    loadMesh(loader, thigh, `${leg.prefix}_thigh_Link.STL`, bodyMaterial)
+    registerJoint(`${prefix}_thigh_joint`, thigh, leg.thighAxis, leg.thighAngle)
+    if (loader) loadMesh(loader, thigh, `${leg.prefix}_thigh_Link.STL`, bodyMaterial)
+
     const calf = joint(thigh, leg.calfPosition, leg.calfAxis, leg.calfAngle)
-    loadMesh(loader, calf, `${leg.prefix}_calf_Link.STL`, bodyMaterial)
-    const foot = joint(calf, leg.footPosition)
-    loadMesh(loader, foot, `${leg.prefix}_foot_Link.STL`, wheelMaterial)
+    registerJoint(`${prefix}_calf_joint`, calf, leg.calfAxis, leg.calfAngle)
+    if (loader) loadMesh(loader, calf, `${leg.prefix}_calf_Link.STL`, bodyMaterial)
+
+    const foot = joint(calf, leg.footPosition, leg.footAxis, 0)
+    registerJoint(`${prefix}_foot_joint`, foot, leg.footAxis, 0)
+    if (loader) loadMesh(loader, foot, `${leg.prefix}_foot_Link.STL`, wheelMaterial)
   }
 
   for (const sensor of SENSOR_LINKS) {
     const link = joint(base, sensor.position)
     const [w, x, y, z] = sensor.quaternion
     link.quaternion.set(x, y, z, w)
-    loadMesh(loader, link, sensor.file, sensorMaterial)
+    if (loader) loadMesh(loader, link, sensor.file, sensorMaterial)
   }
 
   const heading = new THREE.ArrowHelper(
     new THREE.Vector3(1, 0, 0),
-    new THREE.Vector3(0.22, 0.68, 0),
+    new THREE.Vector3(0.22, THUNDER_HEADING_OFFSET_M, 0),
     0.42,
     0xffffff,
     0.12,
     0.07,
   )
   displayRoot.add(heading)
+
+  let lastStampS: number | null = null
+  let receivedAtMs: number | null = null
+  let sourceAgeS = 0
+  let transitionStartMs = 0
+  let transitionDurationMs = JOINT_INTERP_DEFAULT_MS
+  let hasMeasuredPose = false
+  const current = { ...nominalAngles }
+  const start = { ...nominalAngles }
+  const target = { ...nominalAngles }
+
+  const applyAngle = (name: ThunderV4JointName, angle: number) => {
+    const entry = measuredJoints.get(name)!
+    entry.frame.quaternion.setFromAxisAngle(entry.axis, angle)
+    entry.frame.userData.jointAngle = angle
+  }
+
+  displayRoot.jointStateStatus = nowMs => {
+    if (receivedAtMs === null) return 'fallback'
+    return go2JointSampleStatus(
+      { sourceAgeS, receivedAtMs },
+      nowMs,
+      THUNDER_V4_JOINT_SOURCE_MAX_AGE_S,
+    )
+  }
+
+  displayRoot.updateJointPose = nowMs => {
+    if (!Number.isFinite(nowMs) || receivedAtMs === null
+      || displayRoot.jointStateStatus(nowMs) === 'stale') return false
+    const progress = Math.max(0, Math.min(1, (nowMs - transitionStartMs) / transitionDurationMs))
+    for (const name of THUNDER_V4_JOINT_NAMES) {
+      current[name] = start[name] + (target[name] - start[name]) * progress
+      applyAngle(name, current[name])
+    }
+    return true
+  }
+
+  displayRoot.ingestJointState = (sample, nowMs) => {
+    if (sample.robotModel !== 'thunder_v4') return false
+    if (!Number.isFinite(nowMs) || !Number.isFinite(sample.stamp)
+      || !Number.isFinite(sample.receivedAtMs)
+      || go2JointSampleStatus(sample, nowMs, THUNDER_V4_JOINT_SOURCE_MAX_AGE_S) === 'stale'
+      || (lastStampS !== null && sample.stamp <= lastStampS)) return false
+    for (const name of THUNDER_V4_JOINT_NAMES) {
+      if (!Number.isFinite(sample.positions[name])) return false
+    }
+    if (hasMeasuredPose) displayRoot.updateJointPose(nowMs)
+    const previousReceipt = receivedAtMs
+    for (const name of THUNDER_V4_JOINT_NAMES) {
+      start[name] = current[name]
+      target[name] = sample.positions[name]
+    }
+    lastStampS = sample.stamp
+    receivedAtMs = sample.receivedAtMs
+    sourceAgeS = sample.sourceAgeS
+    transitionStartMs = nowMs
+    transitionDurationMs = previousReceipt === null
+      ? JOINT_INTERP_DEFAULT_MS
+      : Math.max(JOINT_INTERP_MIN_MS, Math.min(
+          JOINT_INTERP_MAX_MS, sample.receivedAtMs - previousReceipt,
+        ))
+    if (!hasMeasuredPose) {
+      for (const name of THUNDER_V4_JOINT_NAMES) {
+        current[name] = target[name]
+        start[name] = target[name]
+        applyAngle(name, current[name])
+      }
+      hasMeasuredPose = true
+    }
+    displayRoot.userData.jointTelemetry = true
+    displayRoot.userData.jointPose = 'measured'
+    return true
+  }
+
   return displayRoot
 }

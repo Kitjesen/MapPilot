@@ -45,7 +45,8 @@ export function deriveSystemAlerts(
     })
   }
 
-  const battery = sseState.robotStatus?.battery
+  const robot = sseState.robotStatus
+  const battery = robot?.battery
   if (sseState.connected && typeof battery === 'number' && Number.isFinite(battery)) {
     const pct = Math.round(battery)
     if (pct <= 15) {
@@ -60,6 +61,53 @@ export function deriveSystemAlerts(
         id: 'battery-low',
         severity: 'warn',
         label: text(locale, `Low battery ${pct}%`, `电量偏低 ${pct}%`),
+        dismissible: true,
+      })
+    }
+  }
+
+  if (sseState.connected && robot) {
+    if (robot.fault === true) {
+      alerts.push({
+        id: 'body-fault',
+        severity: 'danger',
+        label: text(locale, 'Body fault', '机身故障'),
+        dismissible: false,
+      })
+    } else if (robot.connected === false) {
+      alerts.push({
+        id: 'body-offline',
+        severity: 'warn',
+        label: text(locale, 'Chassis offline', '底盘离线'),
+        dismissible: true,
+      })
+    }
+    if (
+      typeof robot.motors_online === 'number'
+      && typeof robot.motors_total === 'number'
+      && robot.motors_total > 0
+      && robot.motors_online < robot.motors_total
+    ) {
+      alerts.push({
+        id: 'motors-offline',
+        severity: 'warn',
+        label: text(
+          locale,
+          `Motors ${robot.motors_online}/${robot.motors_total}`,
+          `电机离线 ${robot.motors_online}/${robot.motors_total}`,
+        ),
+        dismissible: true,
+      })
+    }
+    if (typeof robot.temperature === 'number' && Number.isFinite(robot.temperature) && robot.temperature > 65) {
+      alerts.push({
+        id: 'motor-overtemp',
+        severity: 'warn',
+        label: text(
+          locale,
+          `Motor temp ${Math.round(robot.temperature)}°C`,
+          `电机过温 ${Math.round(robot.temperature)}°C`,
+        ),
         dismissible: true,
       })
     }

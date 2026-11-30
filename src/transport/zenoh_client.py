@@ -159,8 +159,9 @@ def _candidate_library_paths() -> list[Path]:
         _REPO_ROOT / "build" / "kernels",
         _REPO_ROOT / "build" / "cargo-target" / "release",
         _REPO_ROOT / "build" / "cargo-target" / "debug",
-        Path("/opt/doso/lib"),
+        _REPO_ROOT / "lib",
         Path("/opt/lingtu/current/lib"),
+        Path("/opt/doso/lib"),
     ]
     if target_dir := os.environ.get("CARGO_TARGET_DIR"):
         base = Path(target_dir).expanduser()

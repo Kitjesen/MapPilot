@@ -698,12 +698,14 @@ def _process_environment(
         driver = robot_config.driver
         speed = robot_config.speed
         safety = robot_config.safety
+        robot_config_path_value: str | None = None
+        if env_spec.robot_config_ref is not None:
+            try:
+                robot_config_path_value = env_spec.robot_config_ref.relative_to(_REPO_ROOT).as_posix()
+            except ValueError:
+                robot_config_path_value = str(env_spec.robot_config_ref)
         values = {
-            "LINGTU_CONFIG_PATH": (
-                env_spec.robot_config_ref.relative_to(_REPO_ROOT).as_posix()
-                if env_spec.robot_config_ref is not None
-                else None
-            ),
+            "LINGTU_CONFIG_PATH": robot_config_path_value,
             "LINGTU_DRIVER_BACKEND": driver.backend,
             "LINGTU_DRIVER_TARGET": driver.target,
             "LINGTU_DRIVER_NETWORK_INTERFACE": driver.network_interface,

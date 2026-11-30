@@ -575,6 +575,46 @@ def test_brainstem_probe_rejects_stale_driver_status(monkeypatch, tmp_path):
     assert info["ready"] is True
 
 
+# External RC holding lease_missing is standby, not unreachable.
+def test_brainstem_probe_rc_standby(monkeypatch, tmp_path):
+    import gateway.routes.health as status_routes
+
+    status_path = tmp_path / "driver_status.json"
+    status_path.write_text(
+        json.dumps(
+            {
+                "ready": False,
+                "connected": False,
+                "last_error": "lease_missing",
+                "stamp_s": time.time(),
+                "adapter": {"target": "127.0.0.1:13145", "control_owner": "yunzhuo"},
+                "control": {"fsm": "grounded", "decision": "lease_missing"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LINGTU_DRIVER_STATUS_FILE", str(status_path))
+
+    info = status_routes._probe_brainstem()
+    assert info["status"] == "standby"
+    assert info["owner"] == "yunzhuo"
+
+    status_path.write_text(
+        json.dumps(
+            {
+                "ready": False,
+                "connected": False,
+                "last_error": "connection_refused",
+                "stamp_s": time.time(),
+                "adapter": {"target": "127.0.0.1:13145", "control_owner": ""},
+                "control": {"fsm": "unknown"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert status_routes._probe_brainstem()["status"] == "unreachable"
+
+
 def test_health_uses_cached_brainstem_probe_for_short_app_polling_window(monkeypatch):
     import gateway.routes.health as status_routes
     from gateway.gateway_module import GatewayModule

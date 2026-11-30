@@ -133,10 +133,12 @@ run_cpp_if_dirty "cpp_camera_dds" \
   "scripts/build/build_camera_dds.sh" \
   "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated"
 
-run_cpp_if_dirty "cpp_camera_video" \
-  "build/camera_video/lingtu_camera_webrtc" \
-  "scripts/build/build_camera_video.sh" \
-  "src/drivers/real/camera"
+if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
+  run_cpp_if_dirty "cpp_camera_video" \
+    "build/camera_video/lingtu_camera_webrtc" \
+    "scripts/build/build_camera_video.sh" \
+    "src/drivers/real/camera"
+fi
 
 if [[ "${LINGTU_CAMERA_DRIVER}" == "realsense_native" ]]; then
   run_cpp_if_dirty "cpp_realsense_native" \

@@ -96,6 +96,9 @@ def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
             zenoh_bridge.notify_state_changed()
         if state.switching:
             return
+        voice_bridge = getattr(gw, "_voice_cue_bridge", None)
+        if voice_bridge is not None:
+            voice_bridge.notify_mode(state.mode)
         from gateway.services.session_view import refresh_session_projection, session_snapshot
 
         refresh_session_projection(gw)

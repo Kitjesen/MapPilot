@@ -35,6 +35,14 @@ def build_state_snapshot(gw: Any) -> dict[str, Any]:
         gw=gw,
     )
     navigation = build_navigation_status(gw, facts=facts)
+    state_lock = getattr(gw, "_state_lock", None)
+    if state_lock is not None:
+        with state_lock:
+            latest_robot_status = getattr(gw, "_latest_robot_status", None)
+            robot_status = dict(latest_robot_status) if isinstance(latest_robot_status, dict) else None
+    else:
+        latest_robot_status = getattr(gw, "_latest_robot_status", None)
+        robot_status = dict(latest_robot_status) if isinstance(latest_robot_status, dict) else None
     return {
         "schema_version": STATE_SNAPSHOT_SCHEMA_VERSION,
         "ts": now,
@@ -53,6 +61,7 @@ def build_state_snapshot(gw: Any) -> dict[str, Any]:
         "localization": localization,
         "navigation": navigation,
         "visual_servo": facts["visual_servo_status"],
+        "robot_status": robot_status,
         "map": _map_summary(gw, session),
         "scene": {
             "available": bool(facts["scene_graph_json"]) and facts["scene_graph_json"] != "{}",

@@ -2795,6 +2795,7 @@ class StateResponse(GatewayResponseModel):
     localization: LocalizationStatusResponse
     navigation: NavigationStatusResponse
     visual_servo: dict[str, Any] | None = None
+    robot_status: dict[str, Any] | None = None
     map: dict[str, Any]
     scene: dict[str, Any]
     path: dict[str, Any]

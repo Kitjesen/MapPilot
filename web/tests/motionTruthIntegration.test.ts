@@ -90,7 +90,7 @@ test('scene preview is read-only and single-goal admission belongs to navigation
   const dispatch = previewHook.slice(previewHook.indexOf('const handleConfirmGoal ='), previewHook.indexOf('const handleDirectedExploration ='))
   assert.ok(dispatch.indexOf('if (!canSendGoal)') < dispatch.indexOf('api.sendGoal'))
   assert.match(dispatch, /if \(!res\.ok\)/)
-  const canConfirmExpr = goalCard.match(/const canConfirm =([\s\S]*?)\n\n/)?.[1] ?? ''
+  const canConfirmExpr = goalCard.match(/const canConfirm =([\s\S]*?)\r?\n\r?\n/)?.[1] ?? ''
   for (const gate of ['goalSendPending', 'goalHeadingEditing', 'goalPreviewPending', 'previewCurrent', 'plannedGoal', 'canSendGoal']) {
     assert.ok(canConfirmExpr.includes(gate), `goal confirmation must retain ${gate}`)
   }

@@ -50,7 +50,20 @@ def _probe_brainstem() -> dict[str, Any]:
         max_age_s = 1.5
     stale = not math.isfinite(age_s) or age_s < -0.05 or age_s > max_age_s
     connected = payload.get("connected") is True
-    status = "stale" if stale else ("connected" if connected else "unreachable")
+    owner = str(adapter.get("control_owner") or "").strip()
+    lease_held_externally = (
+        not connected
+        and bool(owner)
+        and (payload.get("last_error") == "lease_missing" or control.get("decision") == "lease_missing")
+    )
+    if stale:
+        status = "stale"
+    elif connected:
+        status = "connected"
+    elif lease_held_externally:
+        status = "standby"
+    else:
+        status = "unreachable"
 
     info = dict(control)
     info.update(
@@ -254,7 +267,7 @@ def _slam_rates(
 async def build_health(gw: Any, details: bool = False) -> dict[str, Any]:
     traffic = traffic_snapshot(gw)
     commands = gw._command_stats_snapshot()
-    cloud_debug = gw._cloud_viewer.debug_snapshot()
+    cloud_debug = gw._cloud_viewer.debug_snapshot(live_map_query=details)
     n_sse = traffic["sse"]["clients"]
     map_pts = gw._cloud_viewer.cache_point_count()
 
@@ -478,7 +491,7 @@ def register_health_routes(app, gw) -> None:
     )
     async def liveness_health():
         traffic = traffic_snapshot(gw)
-        cloud = gw._cloud_viewer.debug_snapshot()
+        cloud = gw._cloud_viewer.debug_snapshot(live_map_query=False)
         localization_status = getattr(gw, "_localization_status", None)
         localization_status = localization_status if isinstance(localization_status, Mapping) else {}
         processed_scan_hz, odom_hz, slam_hz = _slam_rates(gw, localization_status)

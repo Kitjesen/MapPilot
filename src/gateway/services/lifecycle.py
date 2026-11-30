@@ -27,10 +27,18 @@ def start_background_threads(gw: Any) -> None:
         from gateway.rpc.server import start
 
         gw._grpc_server = start(gw, f"{gw._host}:{gw._grpc_port}")
-    if not gw._defer_server and getattr(gw, "_zenoh_bridge", None) is None:
+    if getattr(gw, "_zenoh_bridge", None) is None:
         from gateway.services.zenoh_bridge import start_zenoh_bridge
 
         start_zenoh_bridge(gw)
+    if getattr(gw, "_voice_cue_bridge", None) is None:
+        from gateway.services.voice_cue_bridge import start_voice_cue_bridge
+
+        start_voice_cue_bridge(gw)
+    if getattr(gw, "_brainstem_telemetry", None) is None:
+        from gateway.services.brainstem_telemetry import start_brainstem_telemetry
+
+        start_brainstem_telemetry(gw)
 
     if gw._drift_watchdog_enabled and (gw._drift_watchdog_thread is None or not gw._drift_watchdog_thread.is_alive()):
         gw._drift_watchdog_thread = threading.Thread(
@@ -54,6 +62,14 @@ def stop_background_threads(gw: Any) -> None:
         from gateway.services.zenoh_bridge import stop_zenoh_bridge
 
         stop_zenoh_bridge(gw)
+    if getattr(gw, "_voice_cue_bridge", None) is not None:
+        from gateway.services.voice_cue_bridge import stop_voice_cue_bridge
+
+        stop_voice_cue_bridge(gw)
+    if getattr(gw, "_brainstem_telemetry", None) is not None:
+        from gateway.services.brainstem_telemetry import stop_brainstem_telemetry
+
+        stop_brainstem_telemetry(gw)
     server = gw._server
     if server is not None:
         try:

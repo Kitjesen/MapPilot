@@ -5,6 +5,7 @@ import type { MotionTelemetryStream } from '../../services/motionTelemetryStream
 import { freshScenePose, projectScenePose } from '../../services/sceneTelemetry.ts'
 import { supportsWebTeleop } from '../../services/teleopControl.ts'
 import { shortMapLabel } from '../../services/mapLabel.ts'
+import { formatRobotFsm, formatRobotStatusTitle } from '../../services/robotBodyStatus.ts'
 import type { ElevationLayerState } from '../scene3d/layers/elevationLayer.ts'
 import type { NativeTraversabilityLayerState } from '../scene3d/layers/traversabilityLayer.ts'
 import type { SafetyEnvelope } from '../scene3d/layers/safetyEnvelope.ts'
@@ -323,6 +324,11 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
   const battery = typeof robotStatus?.battery === 'number' && Number.isFinite(robotStatus.battery)
     ? Math.round(robotStatus.battery)
     : null
+  const temperature = typeof robotStatus?.temperature === 'number' && Number.isFinite(robotStatus.temperature)
+    ? Math.round(robotStatus.temperature)
+    : null
+  const fsmLabel = formatRobotFsm(robotStatus?.fsm, 'zh')
+  const robotStatusTitle = formatRobotStatusTitle(robotStatus, 'zh')
   const mapShort = shortMapLabel(activeMapName ?? null)
   const hasLocAnchor = Boolean(mapShort || poseLabel)
   const canOpenLocPopover = !observe && canRelocalize && !isMappingWorkspace && !isMappingSession
@@ -420,8 +426,14 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
       </div>
       <div className={styles.telemetryRow}>
         <span ref={distanceWrapRef} title="本次累计里程"><span>里程</span><strong>{distance}</strong><small>m</small></span>
+        {fsmLabel && (
+          <span title={robotStatusTitle || fsmLabel}><span>机身</span><strong>{fsmLabel}</strong></span>
+        )}
         {battery !== null && (
-          <span><span>电量</span><strong>{battery}</strong><small>%</small></span>
+          <span title={robotStatusTitle || undefined}><span>电量</span><strong>{battery}</strong><small>%</small></span>
+        )}
+        {temperature !== null && (
+          <span title={robotStatusTitle || undefined}><span>温度</span><strong>{temperature}</strong><small>°C</small></span>
         )}
       </div>
     </div>

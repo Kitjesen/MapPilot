@@ -166,6 +166,7 @@ export interface StateResponse {
   localization?: Record<string, unknown> | null
   navigation?: NavigationStatusResponse | null
   visual_servo?: VisualServoStatus | null
+  robot_status?: RobotStatusEvent | null
   map?: Record<string, unknown> | null
   scene?: Record<string, unknown> | null
   path?: Record<string, unknown> | null
@@ -1788,8 +1789,17 @@ export interface SlamStatusEvent {
 
 export interface RobotStatusEvent {
   type: 'robot_status'
-  battery: number
-  temperature: number
+  battery?: number
+  temperature?: number
+  voltage_v?: number
+  vbus_min_v?: number
+  motors_online?: number
+  motors_total?: number
+  motors_enabled?: boolean
+  fsm?: string
+  connected?: boolean
+  fault?: boolean
+  ts?: number
 }
 
 export interface PathPoint {

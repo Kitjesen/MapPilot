@@ -215,14 +215,14 @@ def build_camera_video_diagnostics(gw: Any, video: Mapping[str, Any]) -> dict[st
         isinstance(age, (int, float)) and math.isfinite(age) and 0 <= age <= 3.0
         and heartbeat_age is not None and 0 <= heartbeat_age <= 3.0
     )
+    sidecar_active = not native and bool(video.get("active_streams"))
     if not native:
         if video.get("available") is False:
             reason = str(video.get("reason") or "whep_unavailable")
             pipeline_ready = False
-        elif camera.get("available") is True:
-            # Go2RTC exposes no versioned heartbeat file. Its HTTP stream
-            # inventory plus fresh camera frames is the strongest read-only
-            # readiness evidence available for this sidecar.
+        elif camera.get("available") is True or sidecar_active:
+            # Go2RTC exposes no versioned heartbeat file; active receiving
+            # producers (or fresh host camera frames) prove the pipeline is live.
             reason = None
             pipeline_ready = True
         else:
@@ -241,11 +241,14 @@ def build_camera_video_diagnostics(gw: Any, video: Mapping[str, Any]) -> dict[st
         pipeline_ready = raw.get("ready") is True and raw.get("source_fresh") is True and raw.get("status") == "running"
         reason = None if pipeline_ready else "video_source_not_ready"
     whep_available = video.get("whep_available") if native else video.get("available")
-    errors = [value for value in (camera.get("reason"), reason) if value]
+    camera_reason = None if (sidecar_active and camera["status"] == "not_loaded") else camera.get("reason")
+    errors = [value for value in (camera_reason, reason) if value]
     if whep_available is False:
         errors.append("whep_unavailable")
     if valid and raw.get("last_error"):
         errors.append("native_video_error")
+    video_source = "native_video_status" if native else ("go2rtc_streams" if sidecar_active else "not_reported")
+    video_status = raw.get("status") if valid else ("running" if sidecar_active else None)
     return {
         "schema_version": "lingtu.camera_video.diagnostics.v1",
         "observed_at_s": now,
@@ -259,8 +262,8 @@ def build_camera_video_diagnostics(gw: Any, video: Mapping[str, Any]) -> dict[st
             "depth": camera["depth"],
         },
         "video": {
-            "source": "native_video_status" if native else "not_reported",
-            "status": raw.get("status") if valid else None,
+            "source": video_source,
+            "status": video_status,
             "reason": reason,
             "status_age_s": age,
             "heartbeat_age_s": heartbeat_age,

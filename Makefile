@@ -66,7 +66,7 @@ build:
 	  *) echo "Unsupported camera driver: $(LINGTU_CAMERA_DRIVER)" >&2; exit 2 ;; \
 	esac
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_camera_dds.sh
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_camera_video.sh
+	@if [ "$${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_camera_video.sh; fi
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_gnss_dds.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_nav_endpoint.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_driver.sh

@@ -549,6 +549,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             mode: nextMode,
             navigationStatus: nextNav,
             visualServoStatus: statePayload?.visual_servo ?? base.visualServoStatus,
+            robotStatus: statePayload?.robot_status ?? base.robotStatus,
             lease: statePayload?.lease ?? base.lease,
             stateSnapshot: statePayload ?? base.stateSnapshot,
             stateSnapshotReceivedAt: statePayload ? stateReceivedAt : base.stateSnapshotReceivedAt,
@@ -940,6 +941,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                 lastNavStatusRef.current = nextNav
               }
               if (d.visual_servo) patch.visualServoStatus = d.visual_servo as never
+              if (d.robot_status) patch.robotStatus = d.robot_status as never
               if (d.lease) patch.lease = d.lease as never
               Object.assign(patch, observeAuthoritativeTruth(curState, { ok: true }))
               break

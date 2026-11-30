@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { SSEState } from '../types'
+import { formatRobotFsm, formatRobotStatusTitle } from '../services/robotBodyStatus.ts'
 import styles from './CameraHud.module.css'
 
 interface CameraHudProps {
@@ -40,8 +41,12 @@ export function CameraHud({ sseState, videoFps = null }: CameraHudProps) {
   const displayScanHz = numericMetric(slamDiag, 'processed_scan_hz') ?? slam?.slam_hz
   const scanHz = typeof displayScanHz === 'number' ? `${displayScanHz.toFixed(0)} Hz` : '--'
   const battery = typeof robot?.battery === 'number'
-    ? `${robot.battery.toFixed(0)}%`
+    ? (typeof robot.voltage_v === 'number' && Number.isFinite(robot.voltage_v)
+      ? `${robot.battery.toFixed(0)}% · ${robot.voltage_v.toFixed(1)}V`
+      : `${robot.battery.toFixed(0)}%`)
     : '--'
+  const fsmLabel = formatRobotFsm(robot?.fsm, 'zh')
+  const robotTitle = formatRobotStatusTitle(robot, 'zh')
   const temp = fmt(robot?.temperature, 1, '°C')
   const heartbeatAge = heartbeatAgeMs != null ? `${heartbeatAgeMs} ms` : '--'
   const speed = fmt(odom?.vx, 2, 'm/s')
@@ -59,7 +64,13 @@ export function CameraHud({ sseState, videoFps = null }: CameraHudProps) {
         <span className={styles.key}>速度</span>
         <span className={styles.val}>{speed}</span>
       </div>
-      <div className={styles.row}>
+      {fsmLabel && (
+        <div className={styles.row} title={robotTitle || undefined}>
+          <span className={styles.key}>机身</span>
+          <span className={robot?.fault ? styles.valWarn : styles.val}>{fsmLabel}</span>
+        </div>
+      )}
+      <div className={styles.row} title={robotTitle || undefined}>
         <span className={styles.key}>电量</span>
         <span className={batteryLow ? styles.valWarn : styles.val}>{battery}</span>
       </div>

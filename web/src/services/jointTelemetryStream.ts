@@ -1,7 +1,7 @@
-import { parseGo2JointState, type Go2JointSample } from './robotJointState.ts'
+import { parseRobotJointState, type RobotJointSample } from './robotJointState.ts'
 
 export interface JointTelemetrySnapshot {
-  sample: Go2JointSample | null
+  sample: RobotJointSample | null
   connected: boolean
 }
 
@@ -25,7 +25,7 @@ export function createJointTelemetryStream() {
       if (connected !== snapshot.connected) publish({ ...snapshot, connected })
     },
     ingest(event: unknown, receivedAtMs: number) {
-      const sample = parseGo2JointState(event, receivedAtMs)
+      const sample = parseRobotJointState(event, receivedAtMs)
       if (!sample || (snapshot.sample && sample.stamp <= snapshot.sample.stamp)) return false
       publish({ ...snapshot, sample })
       return true

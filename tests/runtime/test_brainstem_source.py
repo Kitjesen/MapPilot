@@ -103,3 +103,42 @@ def test_remote_default_requires_mtls_independently_of_driver(configuration):
 def test_invalid_transport_and_conflicting_tls_fail_without_downgrade(configuration, reason):
     with pytest.raises(ValueError, match=reason):
         Observations({"LINGTU_DRIVER_TARGET": "127.0.0.1:13145", **configuration})._channel()
+
+
+# Repeated read() polling reuses one gRPC channel until close() resets it.
+def test_read_reuses_shared_channel(monkeypatch):
+    created = 0
+    closed = 0
+
+    class _FakeFuture:
+        def cancel(self):
+            return True
+
+    class _FakeChannel:
+        def unary_unary(self, *_args, **_kwargs):
+            return type("_Rpc", (), {"future": staticmethod(lambda *_a, **_k: _FakeFuture())})()
+
+        def close(self):
+            nonlocal closed
+            closed += 1
+
+    source = Observations({"LINGTU_DRIVER_TARGET": "127.0.0.1:13145"})
+
+    def make_channel():
+        nonlocal created
+        created += 1
+        return _FakeChannel()
+
+    monkeypatch.setattr(source, "_channel", make_channel)
+    with source.read("voltages", timeout=1.0):
+        pass
+    with source.read("motors", timeout=1.0):
+        pass
+    assert created == 1
+    assert closed == 0
+
+    source.close()
+    assert closed == 1
+    with source.read("voltages", timeout=1.0):
+        pass
+    assert created == 2

@@ -61,7 +61,7 @@ import {
   type GroupedMesh,
 } from './scene3d/layers/layerUtils'
 import { lingtuToThree } from '../services/coordinateFrame.ts'
-import { createThunderV4Model } from './scene3d/robot/thunderV4Model'
+import { createThunderV4Model, type ThunderV4Model } from './scene3d/robot/thunderV4Model'
 import { createGo2Model, loadGo2Glb, type Go2Model } from './scene3d/robot/go2Model.ts'
 import type { JointTelemetryStream } from '../services/jointTelemetryStream.ts'
 import type { MotionTelemetryStream } from '../services/motionTelemetryStream.ts'
@@ -304,6 +304,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   const robotCorridorWidthRef = useRef(robotCorridorWidth)
   const robotRef = useRef<THREE.Group | null>(null)
   const go2Ref = useRef<Go2Model | null>(null)
+  const articulatedRobotRef = useRef<Go2Model | ThunderV4Model | null>(null)
   const jointTelemetryRef = useRef(jointTelemetry)
   const motionTelemetryRef = useRef(motionTelemetry)
   const lastMotionOdomSeqRef = useRef(-1)
@@ -572,8 +573,9 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
         }
       }
       const joints = jointTelemetryRef.current?.getSnapshot()
-      if (joints?.connected && joints.sample && go2Ref.current && go2Ref.current.userData.loadState === 'ready') {
-        if (go2Ref.current.ingestJointState(joints.sample, frameNowMs)) {
+      const articulatedRobot = articulatedRobotRef.current
+      if (joints?.connected && joints.sample && articulatedRobot && articulatedRobot.userData.loadState === 'ready') {
+        if (articulatedRobot.ingestJointState(joints.sample, frameNowMs)) {
           const nextPos = joints.sample.positions
           let maxDelta = lastJointPositions === null ? 1 : 0
           if (lastJointPositions !== null) {
@@ -582,13 +584,13 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
               if (d > maxDelta) maxDelta = d
             }
           }
-          // Ignore stationary breathing micro-oscillation (~0.056 rad p2p); real trot gait moves 0.34-0.48 rad.
+          // Ignore stationary breathing micro-oscillation (~0.056 rad p2p); real gait moves 0.34-0.48 rad.
           if (maxDelta > 0.075) {
             lastActivityAtRef.current = frameNowMs
             lastJointPositions = { ...nextPos }
           }
         }
-        go2Ref.current.updateJointPose(frameNowMs)
+        articulatedRobot.updateJointPose(frameNowMs)
       }
       // Consume high-rate odometry & local path directly from external stream (zero React re-renders).
       const motion = motionTelemetryRef.current?.getSnapshot()
@@ -1015,8 +1017,10 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     const scene = sceneRef.current
     if (!scene) return
     const go2 = robotModel === 'go2' ? createGo2Model(loadGo2Glb) : null
+    const thunder = robotModel === 'thunder_v4' ? createThunderV4Model() : null
     go2Ref.current = go2
-    const robot = go2 ?? (robotModel === 'thunder_v4' ? createThunderV4Model() : createPoseMarker())
+    articulatedRobotRef.current = go2 ?? thunder
+    const robot = go2 ?? thunder ?? createPoseMarker()
     // Show an immediate lightweight pose indicator while Go2 GLB meshes stream/parse in the background.
     let placeholder: THREE.Group | null = null
     if (go2) {
@@ -1052,6 +1056,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       removeFrom(scene, robot)
       if (robotRef.current === robot) robotRef.current = null
       if (go2Ref.current === go2) go2Ref.current = null
+      if (articulatedRobotRef.current === (go2 ?? thunder)) articulatedRobotRef.current = null
     }
   }, [robotModel])
 

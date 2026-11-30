@@ -221,7 +221,22 @@ impl LiveMapEngine {
             orientation: obs.map_sensor.rotation.clone(),
         };
 
-        decode_xyz_soa(&obs.scan, &mut self.last_x, &mut self.last_y, &mut self.last_z);
+        let scan_in_map_frame = !obs.scan.header.frame_id.is_empty()
+            && obs.scan.header.frame_id == frame;
+        if let Err(err) = decode_transformed_xyz_soa(
+            &obs.scan,
+            if scan_in_map_frame {
+                None
+            } else {
+                Some(&obs.map_sensor)
+            },
+            &mut self.last_x,
+            &mut self.last_y,
+            &mut self.last_z,
+        ) {
+            self.stats.last_error = err;
+            return;
+        }
         let point_count = self.last_x.len();
 
         let slice = CloudSlice {
@@ -668,18 +683,68 @@ fn build_xyz_cloud_layer(
     }
 }
 
-fn decode_xyz_soa(
+fn rigid_transform_matrix(tf: &msg::Transform) -> Result<([[f64; 3]; 3], [f64; 3]), String> {
+    let tx = tf.translation.x;
+    let ty = tf.translation.y;
+    let tz = tf.translation.z;
+    let qx = tf.rotation.x;
+    let qy = tf.rotation.y;
+    let qz = tf.rotation.z;
+    let qw = tf.rotation.w;
+    if !(tx.is_finite()
+        && ty.is_finite()
+        && tz.is_finite()
+        && qx.is_finite()
+        && qy.is_finite()
+        && qz.is_finite()
+        && qw.is_finite())
+    {
+        return Err("map_sensor transform contains non-finite values".to_owned());
+    }
+    let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+    // Treat an uninitialized zero quaternion as identity (matches slam frames.rs).
+    let (qx, qy, qz, qw) = if norm <= 1.0e-12 {
+        (0.0, 0.0, 0.0, 1.0)
+    } else {
+        (qx / norm, qy / norm, qz / norm, qw / norm)
+    };
+    let rot = [
+        [
+            1.0 - 2.0 * (qy * qy + qz * qz),
+            2.0 * (qx * qy - qz * qw),
+            2.0 * (qx * qz + qy * qw),
+        ],
+        [
+            2.0 * (qx * qy + qz * qw),
+            1.0 - 2.0 * (qx * qx + qz * qz),
+            2.0 * (qy * qz - qx * qw),
+        ],
+        [
+            2.0 * (qx * qz - qy * qw),
+            2.0 * (qy * qz + qx * qw),
+            1.0 - 2.0 * (qx * qx + qy * qy),
+        ],
+    ];
+    Ok((rot, [tx, ty, tz]))
+}
+
+fn decode_transformed_xyz_soa(
     cloud: &msg::PointCloud2,
+    transform: Option<&msg::Transform>,
     out_x: &mut Vec<f32>,
     out_y: &mut Vec<f32>,
     out_z: &mut Vec<f32>,
-) {
+) -> Result<(), String> {
+    let rigid = match transform {
+        Some(tf) => Some(rigid_transform_matrix(tf)?),
+        None => None,
+    };
     out_x.clear();
     out_y.clear();
     out_z.clear();
     let step = cloud.point_step as usize;
     if step < 12 || cloud.data.is_empty() {
-        return;
+        return Ok(());
     }
     let mut ox = 0usize;
     let mut oy = 4usize;
@@ -707,11 +772,11 @@ fn decode_xyz_soa(
             }
         }
         if found != 7 {
-            return;
+            return Ok(());
         }
     }
     if ox + 4 > step || oy + 4 > step || oz + 4 > step {
-        return;
+        return Ok(());
     }
     let total_points = ((cloud.width as usize) * (cloud.height as usize))
         .min(cloud.data.len() / step);
@@ -720,13 +785,144 @@ fn decode_xyz_soa(
     out_z.reserve(total_points);
     for i in 0..total_points {
         let base = i * step;
-        let x = f32::from_le_bytes(cloud.data[base + ox..base + ox + 4].try_into().unwrap());
-        let y = f32::from_le_bytes(cloud.data[base + oy..base + oy + 4].try_into().unwrap());
-        let z = f32::from_le_bytes(cloud.data[base + oz..base + oz + 4].try_into().unwrap());
-        if x.is_finite() && y.is_finite() && z.is_finite() {
-            out_x.push(x);
-            out_y.push(y);
-            out_z.push(z);
+        let sx = f32::from_le_bytes(cloud.data[base + ox..base + ox + 4].try_into().unwrap());
+        let sy = f32::from_le_bytes(cloud.data[base + oy..base + oy + 4].try_into().unwrap());
+        let sz = f32::from_le_bytes(cloud.data[base + oz..base + oz + 4].try_into().unwrap());
+        if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
+            continue;
         }
+        let (x, y, z) = if let Some((rot, trans)) = rigid {
+            let px = sx as f64;
+            let py = sy as f64;
+            let pz = sz as f64;
+            let mx = (rot[0][0] * px + rot[0][1] * py + rot[0][2] * pz + trans[0]) as f32;
+            let my = (rot[1][0] * px + rot[1][1] * py + rot[1][2] * pz + trans[1]) as f32;
+            let mz = (rot[2][0] * px + rot[2][1] * py + rot[2][2] * pz + trans[2]) as f32;
+            if !(mx.is_finite() && my.is_finite() && mz.is_finite()) {
+                continue;
+            }
+            (mx, my, mz)
+        } else {
+            (sx, sy, sz)
+        };
+        out_x.push(x);
+        out_y.push(y);
+        out_z.push(z);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_xyz_cloud(frame_id: &str, pts: &[[f32; 3]]) -> msg::PointCloud2 {
+        let mut data = Vec::with_capacity(pts.len() * 12);
+        for p in pts {
+            data.extend_from_slice(&p[0].to_le_bytes());
+            data.extend_from_slice(&p[1].to_le_bytes());
+            data.extend_from_slice(&p[2].to_le_bytes());
+        }
+        msg::PointCloud2 {
+            header: msg::Header {
+                stamp: msg::Time { sec: 10, nanosec: 0 },
+                frame_id: frame_id.to_owned(),
+            },
+            height: 1,
+            width: pts.len() as u32,
+            fields: vec![point_field("x", 0), point_field("y", 4), point_field("z", 8)],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: (pts.len() * 12) as u32,
+            data,
+            is_dense: true,
+        }
+    }
+
+    // Body-frame scans must be rotated and translated by map_sensor into map frame.
+    #[test]
+    fn transforms_body_scan_into_map_frame() {
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).expect("engine");
+        let half_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        // +90 deg yaw around Z, translated to (2.0, -1.0, 0.41).
+        let obs = msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time { sec: 10, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            observation_sequence: 1,
+            reset_epoch: 1,
+            sensor_frame: "body".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 { x: 2.0, y: -1.0, z: 0.41 },
+                rotation: msg::Quaternion {
+                    x: 0.0,
+                    y: 0.0,
+                    z: half_sqrt2,
+                    w: half_sqrt2,
+                },
+            },
+            sensor_origin: msg::Vector3 { x: 2.0, y: -0.6, z: 0.47 },
+            scan: pack_xyz_cloud("body", &[[1.0, 0.0, -0.40]]),
+            pose_confidence: 0.95,
+            localization_quality: 0.95,
+            pose_state: "TRACKING".into(),
+            ..Default::default()
+        };
+
+        engine.ingest_observation(&obs);
+        let live = engine.build_live_cloud();
+        assert_eq!(live.cloud.header.frame_id, "map");
+        assert_eq!(live.cloud.width, 1);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut zs = Vec::new();
+        decode_transformed_xyz_soa(&live.cloud, None, &mut xs, &mut ys, &mut zs).unwrap();
+        // R(+90 deg) * (1, 0, -0.40) + (2, -1, 0.41) = (2.0, 0.0, 0.01).
+        assert!((xs[0] - 2.0).abs() < 1e-4, "expected x~2.0, got {}", xs[0]);
+        assert!((ys[0] - 0.0).abs() < 1e-4, "expected y~0.0, got {}", ys[0]);
+        assert!((zs[0] - 0.01).abs() < 1e-4, "expected z~0.01, got {}", zs[0]);
+
+        let voxel = engine.build_voxel_cloud();
+        assert_eq!(voxel.cloud.width, 1);
+        decode_transformed_xyz_soa(&voxel.cloud, None, &mut xs, &mut ys, &mut zs).unwrap();
+        assert!((xs[0] - 2.0).abs() < 0.15, "voxel x={}", xs[0]);
+        assert!((ys[0] - 0.0).abs() < 0.15, "voxel y={}", ys[0]);
+        assert!((zs[0] - 0.01).abs() < 0.15, "voxel z={}", zs[0]);
+    }
+
+    // Scans already stamped with the map frame must not be double-transformed.
+    #[test]
+    fn preserves_scan_already_in_map_frame() {
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).expect("engine");
+        let obs = msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time { sec: 10, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            observation_sequence: 1,
+            reset_epoch: 1,
+            sensor_frame: "map".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 { x: 5.0, y: 5.0, z: 1.0 },
+                rotation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+            sensor_origin: msg::Vector3 { x: 5.0, y: 5.0, z: 1.0 },
+            scan: pack_xyz_cloud("map", &[[1.25, -0.5, 0.25]]),
+            pose_confidence: 0.95,
+            localization_quality: 0.95,
+            pose_state: "TRACKING".into(),
+            ..Default::default()
+        };
+
+        engine.ingest_observation(&obs);
+        let live = engine.build_live_cloud();
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut zs = Vec::new();
+        decode_transformed_xyz_soa(&live.cloud, None, &mut xs, &mut ys, &mut zs).unwrap();
+        assert!((xs[0] - 1.25).abs() < 1e-4);
+        assert!((ys[0] + 0.5).abs() < 1e-4);
+        assert!((zs[0] - 0.25).abs() < 1e-4);
     }
 }

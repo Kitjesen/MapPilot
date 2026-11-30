@@ -104,7 +104,7 @@ class CodexAppServer:
         self._reader = threading.Thread(target=self._read_output, name="codex-app-server", daemon=True)
         self._reader.start()
         self._request("initialize", {
-            "clientInfo": {"name": "lingtu", "title": "LingTu", "version": "2.3.0"},
+            "clientInfo": {"name": "lingtu", "title": "LingTu", "version": "0.0.1"},
             "capabilities": {"experimentalApi": True, "optOutNotificationMethods": None},
         }, timeout=8.0)
         self._notify("initialized", {})

@@ -1,0 +1,50 @@
+{
+  "schema": "lingtu.audio_cues.v1",
+  "sample_rate_hz": 24000,
+  "channels": 1,
+  "sample_width_bytes": 2,
+  "voice_preset": "xiaosuan",
+  "speaker": "zh_female_wanwanxiaohe_moon_bigtts",
+  "cues": {
+    "mode_teleop": {
+      "file": "mode_teleop.wav",
+      "mode": "teleop",
+      "text": "纯遥控模式",
+      "duration_ms": 1160.0,
+      "bytes": 55724,
+      "sha256_16": "1e387be6c9dc0bb0"
+    },
+    "mode_teleop_avoid": {
+      "file": "mode_teleop_avoid.wav",
+      "mode": "teleop_avoid",
+      "text": "遥控避障模式",
+      "duration_ms": 1300.0,
+      "bytes": 62444,
+      "sha256_16": "e2c432250bf13646"
+    },
+    "mode_map": {
+      "file": "mode_map.wav",
+      "mode": "map",
+      "text": "建图模式",
+      "duration_ms": 960.0,
+      "bytes": 46124,
+      "sha256_16": "02a5ac45cae7768d"
+    },
+    "mode_nav": {
+      "file": "mode_nav.wav",
+      "mode": "nav",
+      "text": "自主导航模式",
+      "duration_ms": 1340.0,
+      "bytes": 64364,
+      "sha256_16": "437124b9f69701a9"
+    },
+    "mode_explore": {
+      "file": "mode_explore.wav",
+      "mode": "explore",
+      "text": "自主探索模式",
+      "duration_ms": 1300.0,
+      "bytes": 62444,
+      "sha256_16": "b2da96e8970f5232"
+    }
+  }
+}

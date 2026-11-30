@@ -49,7 +49,7 @@ class JointState:
             raise ValueError("joint state timestamp must be positive and finite")
         if not isinstance(self.robot_model, str) or not self.robot_model or len(self.robot_model) > 31:
             raise ValueError("joint state robot model is invalid")
-        if not 1 <= len(self.names) <= 12 or any(
+        if not 1 <= len(self.names) <= 32 or any(
             not isinstance(name, str) or not name or len(name) > 63 for name in self.names
         ) or len(set(self.names)) != len(self.names):
             raise ValueError("joint state names must be bounded and unique")

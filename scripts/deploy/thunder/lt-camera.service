@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Group=lingtu
+UMask=0002
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_DDS_DOMAIN_ID=0

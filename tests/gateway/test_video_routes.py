@@ -239,3 +239,23 @@ def test_diagnostics_keeps_unobserved_native_pipeline_unknown_for_go2rtc(monkeyp
     assert status["video"]["reason"] == "camera_source_not_ready"
     assert status["whep"]["available"] is True
     assert status["ready_for_receiver"] is None
+
+
+def test_diagnostics_reports_active_go2rtc_producer_as_ready(monkeypatch):
+    payload = {
+        "cam": {
+            "producers": [
+                {"bytes_recv": 204800, "receivers": [{"packets": 420}]},
+            ]
+        }
+    }
+    client = client_for(monkeypatch, lambda request: httpx.Response(200, json=payload))
+    status = client.get("/api/v1/camera/diagnostics").json()
+    assert status["camera"]["status"] == "not_loaded"
+    assert status["video"]["source"] == "go2rtc_streams"
+    assert status["video"]["status"] == "running"
+    assert status["video"]["pipeline_ready"] is True
+    assert status["video"]["reason"] is None
+    assert status["whep"]["available"] is True
+    assert status["ready_for_receiver"] is True
+    assert status["errors"] == []

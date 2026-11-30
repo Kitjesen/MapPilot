@@ -19,6 +19,7 @@ SSE_EVENT_TYPES = (
     "ping",
     "odometry",
     "joint_state",
+    "robot_status",
     "slam_status",
     "map_cloud",
     "map_scene",
@@ -55,7 +56,7 @@ SSE_DIAGNOSTIC_EVENT_TYPES = (
 )
 DROP_OLDEST_POLICY = "drop_oldest"
 SSE_LATEST_STATE_TYPES = frozenset({
-    "odometry", "joint_state", "slam_status", "map_cloud", "map_scene",
+    "odometry", "joint_state", "robot_status", "slam_status", "map_cloud", "map_scene",
     "scene_graph", "visual_servo_status", "safety", "navigation_status",
     "lease", "gnss_fusion", "slam_diag", "slam_drift", "exploring",
     "tare_stats", "exploration_supervisor", "global_path", "local_path",

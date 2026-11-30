@@ -458,6 +458,46 @@ def test_camera_snapshot_falls_back_to_go2rtc_frame(monkeypatch):
     assert response.status_code == 200
     assert response.body == b"\xff\xd8\xffgo2rtc"
     assert calls and calls[0][0].endswith("/api/frame.jpeg?src=cam")
+    assert calls[0][1]["timeout"] == 2.0
+
+
+# go2rtc fallback in /api/v1/camera/snapshot runs off the asyncio event loop.
+def test_snapshot_offloads_go2rtc_http(monkeypatch):
+    from fastapi import FastAPI
+
+    from gateway.routes.camera import register_camera_routes
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class _Resp:
+        status_code = 200
+        headers = {"Content-Type": "image/jpeg"}
+        content = b"\xff\xd8\xffoffloaded"
+
+    def slow_get(url, **kwargs):
+        started.set()
+        assert release.wait(2.0)
+        return _Resp()
+
+    monkeypatch.setattr("gateway.routes.camera.httpx.get", slow_get)
+    app = FastAPI()
+    gw = SimpleNamespace(_go2rtc_upstream="http://127.0.0.1:1984", _all_modules={})
+    register_camera_routes(app, gw)
+    route = next(route for route in app.routes if route.path == "/api/v1/camera/snapshot")
+
+    async def run():
+        task = asyncio.create_task(route.endpoint())
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        # Event loop stays responsive while slow_get blocks in worker thread.
+        await asyncio.sleep(0)
+        release.set()
+        return await task
+
+    response = asyncio.run(run())
+    assert response.status_code == 200
+    assert response.body == b"\xff\xd8\xffoffloaded"
 
 
 def test_camera_snapshot_uses_camera_relay_one_shot_encoder(monkeypatch):

@@ -131,10 +131,13 @@ jobs:
           echo "CMAKE_PREFIX_PATH=${RUNNER_TEMP}/gtsam" >> "${GITHUB_ENV}"
 
       - name: Build native product artifacts
+        env:
+          LINGTU_SKIP_CAMERA_VIDEO: '1'
         run: make build PYTHON=python3
 
       - name: Package signed native release
         env:
+          LINGTU_SKIP_CAMERA_VIDEO: '1'
           OTA_PRIVATE_KEY: ${{ secrets.OTA_PRIVATE_KEY }}
         run: |
           KEY_FILE=""

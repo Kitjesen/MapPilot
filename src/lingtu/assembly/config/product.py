@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -668,6 +669,14 @@ def _single_sim_backend(graph: RuntimeGraph) -> str | None:
 
 
 def _resolve_robot_config_ref(robot: str, robot_dir: Path) -> Path:
+    override = str(os.environ.get("LINGTU_ROBOT_CONFIG") or "").strip()
+    if override:
+        candidate = Path(override).expanduser().resolve()
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"LINGTU_ROBOT_CONFIG for robot {robot!r} not found: {candidate}"
+            )
+        return candidate
     candidate = (robot_dir / "robot.yaml").resolve()
     if not candidate.is_file():
         raise FileNotFoundError(

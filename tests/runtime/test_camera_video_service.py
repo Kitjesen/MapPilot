@@ -94,7 +94,7 @@ def test_video_launcher_uses_exact_encoder_and_preinstalled_runtime() -> None:
     packager = _read("scripts/deploy/package_native_release.sh")
     assert "build/camera_video/lingtu_camera_webrtc" in packager
     assert "install_cmake_tree \"${ROOT}/build/${component}\"" in packager
-    assert "    camera_video " in packager
+    assert "camera_video" in packager
     assert 'VIDEO_RUNTIME_ARCH="$(tr -d' in packager
     assert '"${VIDEO_RUNTIME_ARCH}" != "${ARCH}"' in packager
     assert "lib/lingtu/video/bin/gst-inspect-1.0" in packager

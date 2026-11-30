@@ -16,9 +16,11 @@ NATIVE_EXECUTABLES=(
   build/dds_probe/lingtu_dds_probe
   build/driver/lingtu_driver
   build/camera_dds/lingtu_camera_dds
-  build/camera_video/lingtu_camera_webrtc
   build/gnss_dds/lingtu_gnss_dds
 )
+if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
+  NATIVE_EXECUTABLES+=(build/camera_video/lingtu_camera_webrtc)
+fi
 
 NAV_EXECUTABLES=(
   navd
@@ -1109,6 +1111,11 @@ list_checkout_files "${ROOT}" \
   --include='/sim/__init__.py' \
   --include='/sim/runtime/' \
   --include='/sim/runtime/qualification/***' \
+  --include='/sim/packages/' \
+  --include='/sim/packages/robots/' \
+  --include='/sim/packages/robots/doso/' \
+  --include='/sim/packages/robots/doso/thunder_v4/' \
+  --include='/sim/packages/robots/doso/thunder_v4/meshes/***' \
   --exclude='/sim/***' \
   --exclude='/tests/' \
   --exclude='/third_party/' \
@@ -1217,11 +1224,11 @@ prepare_default_install_prefix() {
     reset_install_directory "${INSTALL_PREFIX}/${directory}"
   done
 
-  for component in \
-    livox_sdk2_stream \
-    camera_dds \
-    camera_video \
-    driver; do
+  local cmake_components=(livox_sdk2_stream camera_dds driver)
+  if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
+    cmake_components+=(camera_video)
+  fi
+  for component in "${cmake_components[@]}"; do
     install_cmake_tree "${ROOT}/build/${component}"
   done
 
@@ -1317,6 +1324,7 @@ require_install_library() {
   fi
 }
 
+if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
 VIDEO_RUNTIME_DIR="${INSTALL_PREFIX}/lib/lingtu/video"
 if [[ ! -r "${VIDEO_RUNTIME_DIR}/env.sh" || ! -r "${VIDEO_RUNTIME_DIR}/runtime-arch" ]]; then
   echo "Standard install prefix is missing the prepared camera-video runtime: ${VIDEO_RUNTIME_DIR}" >&2
@@ -1339,6 +1347,7 @@ fi
 if [[ ! -x "${VIDEO_RUNTIME_DIR}/bin/gst-inspect-1.0" ]]; then
   echo "Standard install prefix is missing camera-video runtime tools" >&2
   exit 1
+fi
 fi
 
 for relative in "${NATIVE_EXECUTABLES[@]}"; do

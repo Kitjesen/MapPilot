@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import type { SSEState } from '../types'
 import { text, type Locale } from '../i18n'
 import { liveNavigationStatus, presentNavigationStatus } from '../services/navigationStatus'
+import { formatRobotFsm, formatRobotStatusTitle } from '../services/robotBodyStatus.ts'
 import styles from './StatusBar.module.css'
 
 interface StatusBarProps {
@@ -75,12 +76,19 @@ export function StatusBar({ sseState, uptimeSeconds, locale }: StatusBarProps) {
   const displaySlamHz = numericMetric(slamDiag, 'processed_scan_hz') ?? sseState.slamStatus?.slam_hz
   const lidarHz = numericMetric(slamDiag, 'lidar_input_hz')
   const heartbeatAlive = sseState.lastHeartbeat && now > 0 && now - sseState.lastHeartbeat < 5000
+  const robotStatus = sseState.robotStatus
+  const robotBattery = typeof robotStatus?.battery === 'number' && Number.isFinite(robotStatus.battery)
+    ? robotStatus.battery
+    : null
+  const robotFsm = formatRobotFsm(robotStatus?.fsm, locale)
+  const robotSummary = formatRobotStatusTitle(robotStatus, locale)
   const statusTitle = [
     `${text(locale, 'Uptime', '运行时长')} ${formatUptime(uptimeSeconds)}`,
     typeof displaySlamHz === 'number' ? `${text(locale, 'Localization', '定位处理')} ${displaySlamHz.toFixed(1)} Hz` : null,
     typeof lidarHz === 'number' ? `${text(locale, 'LiDAR input', '雷达输入')} ${lidarHz.toFixed(1)} Hz` : null,
     sseState.slamStatus ? `${text(locale, 'Degeneracy', '退化')} ${sseState.slamStatus.degeneracy_count}` : null,
-    sseState.robotStatus ? `${text(locale, 'Battery', '电量')} ${sseState.robotStatus.battery.toFixed(0)}%` : null,
+    robotBattery !== null ? `${text(locale, 'Battery', '电量')} ${robotBattery.toFixed(0)}%` : null,
+    robotSummary || null,
     `${text(locale, 'Version', '版本')} ${import.meta.env.VITE_APP_VERSION ?? '--'}`,
   ].filter(Boolean).join(' · ')
 
@@ -126,6 +134,30 @@ export function StatusBar({ sseState, uptimeSeconds, locale }: StatusBarProps) {
           {navigationView.motion.permission.label}
         </span>
       </span>
+
+      {robotFsm && (
+        <>
+          <span className={styles.sep}>·</span>
+          <span className={styles.item} title={robotSummary || robotFsm}>
+            <span className={styles.label}>{text(locale, 'Body', '机身')}</span>
+            <span className={`${styles.value} ${robotStatus?.fault ? styles.navFail : robotStatus?.motors_enabled ? styles.ready : ''}`}>
+              {robotFsm}
+            </span>
+          </span>
+        </>
+      )}
+
+      {robotBattery !== null && (
+        <>
+          <span className={styles.sep}>·</span>
+          <span className={styles.item} title={robotSummary || undefined}>
+            <span className={styles.label}>{text(locale, 'Batt', '电量')}</span>
+            <span className={`${styles.value} ${robotBattery <= 20 ? styles.navFail : robotBattery <= 35 ? styles.warn : ''}`}>
+              {robotBattery.toFixed(0)}%
+            </span>
+          </span>
+        </>
+      )}
 
       {stopNeedsAttention && <>
         <span className={styles.sep}>·</span>

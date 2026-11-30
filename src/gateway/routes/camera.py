@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from typing import Any
 from urllib.parse import urlencode
@@ -109,7 +110,7 @@ def _go2rtc_snapshot_jpeg(gw: Any | None) -> bytes | None:
         return None
     url = f"{upstream}/api/frame.jpeg?{urlencode({'src': 'cam'})}"
     try:
-        response = _httpx().get(url, headers={"Accept": "image/jpeg", "Connection": "close"}, timeout=5.0)
+        response = _httpx().get(url, headers={"Accept": "image/jpeg", "Connection": "close"}, timeout=2.0)
         if response.status_code != 200 or not str(response.headers.get("Content-Type", "")).lower().startswith("image/"):
             return None
         data = response.content
@@ -127,6 +128,9 @@ def snapshot_jpeg(gw: Any | None) -> Response:
 
     unavailable = _camera_unavailable(gw)
     if unavailable is not None:
+        data = _go2rtc_snapshot_jpeg(gw)
+        if data:
+            return Response(content=data, media_type="image/jpeg")
         return unavailable
 
     try:
@@ -167,4 +171,4 @@ def register_camera_routes(app, gw=None) -> None:
     )
     async def camera_snapshot():
         """Return the current JPEG frame without blocking cold-start clients."""
-        return snapshot_jpeg(gw)
+        return await asyncio.to_thread(snapshot_jpeg, gw)

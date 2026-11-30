@@ -32,6 +32,7 @@ class ImuMonitor:
         self.origin = time.monotonic()
         self.requested = -math.inf
         self.cancel = None
+        self._worker_stop = None
         self.worker = None
         self.manager = None
         self.error = None
@@ -56,9 +57,15 @@ class ImuMonitor:
             with self.lock:
                 wanted = self.file is not None or time.monotonic() - self.requested < 3
                 if wanted and (self.worker is None or not self.worker.is_alive()):
-                    self.worker = threading.Thread(target=self._read, name="imu-source", daemon=True)
+                    stop = threading.Event()
+                    self._worker_stop = stop
+                    self.worker = threading.Thread(
+                        target=self._read, args=(stop,), name="imu-source", daemon=True,
+                    )
                     self.worker.start()
                 elif not wanted:
+                    if self._worker_stop is not None:
+                        self._worker_stop.set()
                     if self.cancel is not None:
                         self.cancel()
                     if self.worker is None or not self.worker.is_alive():
@@ -66,7 +73,7 @@ class ImuMonitor:
                         return
             self.closed.wait(1)
 
-    def _read(self):
+    def _read(self, stop):
         import grpc
 
         try:
@@ -75,16 +82,22 @@ class ImuMonitor:
                     self.cancel = cancel
                     self.gap = True
                 for values in samples:
-                    if self.closed.is_set():
+                    if self.closed.is_set() or stop.is_set():
                         break
                     self._append(values)
         except (grpc.RpcError, OSError, ValueError) as error:
             with self.lock:
-                self.error = error.details() if isinstance(error, grpc.RpcError) else str(error)
+                cancelled = (
+                    isinstance(error, grpc.RpcError)
+                    and error.code() == grpc.StatusCode.CANCELLED
+                )
+                if not (cancelled and (stop.is_set() or self.closed.is_set())):
+                    self.error = error.details() if isinstance(error, grpc.RpcError) else str(error)
                 self.gap = True
         finally:
             with self.lock:
-                self.cancel = None
+                if self._worker_stop is stop:
+                    self.cancel = None
 
     def _write(self, value):
         self.file.write(json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n")
@@ -280,6 +293,8 @@ class ImuMonitor:
     def close(self):
         self.closed.set()
         with self.lock:
+            if self._worker_stop is not None:
+                self._worker_stop.set()
             if self.cancel:
                 self.cancel()
             if self.file:

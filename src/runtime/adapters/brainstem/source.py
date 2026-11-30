@@ -1,5 +1,6 @@
 """Request-scoped Brainstem observations using the native driver's endpoint."""
 
+import threading
 from collections.abc import Mapping
 from contextlib import contextmanager
 from ipaddress import IPv4Address, IPv4Network
@@ -27,6 +28,21 @@ from .generated.brainstem_api.cms_pb2 import (
 class Observations:
     def __init__(self, environment: Mapping[str, str]):
         self._environment = dict(environment)
+        self._channel_lock = threading.Lock()
+        self._read_channel = None
+
+    def close(self) -> None:
+        with self._channel_lock:
+            channel = self._read_channel
+            self._read_channel = None
+        if channel is not None:
+            channel.close()
+
+    def _shared_read_channel(self):
+        with self._channel_lock:
+            if self._read_channel is None:
+                self._read_channel = self._channel()
+            return self._read_channel
 
     def capabilities(self):
         return {"provider": "brainstem", "sensors": {
@@ -97,16 +113,16 @@ class Observations:
             "control": ("GetControlStatus", ControlStatus),
             "profile": ("GetProfile", ProfileInfo),
         }[sensor]
-        with self._channel() as channel:
-            call = channel.unary_unary(
-                f"/brainstem.api.v1.RobotControl/{method}",
-                request_serializer=Empty.SerializeToString,
-                response_deserializer=response.FromString,
-            ).future(Empty(), timeout=timeout)
-            try:
-                yield call
-            finally:
-                call.cancel()
+        channel = self._shared_read_channel()
+        call = channel.unary_unary(
+            f"/brainstem.api.v1.RobotControl/{method}",
+            request_serializer=Empty.SerializeToString,
+            response_deserializer=response.FromString,
+        ).future(Empty(), timeout=timeout)
+        try:
+            yield call
+        finally:
+            call.cancel()
 
     @contextmanager
     def watch(self, sensor: str, timeout: float | None = None):

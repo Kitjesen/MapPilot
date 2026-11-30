@@ -8,6 +8,7 @@ External interfaces are assembled into one Host:
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from runtime.host import HostBuilder
@@ -48,6 +49,15 @@ def gateway(
         }.items()
         if value is not None
     }
+    raw_grpc_port = os.environ.get("LINGTU_GATEWAY_GRPC_PORT", "").strip()
+    if raw_grpc_port:
+        try:
+            grpc_port = int(raw_grpc_port)
+        except ValueError as exc:
+            raise ValueError(f"LINGTU_GATEWAY_GRPC_PORT must be an integer, got {raw_grpc_port!r}") from exc
+        if not 0 <= grpc_port <= 65535:
+            raise ValueError(f"LINGTU_GATEWAY_GRPC_PORT out of range: {grpc_port}")
+        gateway_config["grpc_port"] = grpc_port
     if measurement_sensor_ids is not None:
         gateway_config["measurement_sensor_ids"] = measurement_sensor_ids
     if run_plan is not None and run_plan.env == "real":

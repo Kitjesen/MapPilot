@@ -188,3 +188,51 @@ def test_incremental_reads_keep_sequence_order_and_report_truncation(monitor):
     result = monitor.snapshot(after=1)
     assert len(result["samples"]) == 3000 and result["samples"][0]["seq"] == 501
     assert result["truncated"]
+
+
+# An older cancelled worker finishing after reconnect must not overwrite error or active cancel.
+def test_stale_cancel_keeps_clean_error(tmp_path):
+    import grpc
+
+    class _CancelledError(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.CANCELLED
+
+        def details(self):
+            return "Locally cancelled by application!"
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    class _CancelSource:
+        def capabilities(self):
+            return {"provider": "fixture", "sensors": {"imu": {"stream": True}}}
+
+        @contextmanager
+        def stream(self, _sensor):
+            def _gen():
+                entered.set()
+                release.wait(2)
+                raise _CancelledError()
+                yield
+
+            yield _gen(), lambda: None
+
+    monitor = ImuMonitor(_CancelSource(), tmp_path, "fixture-robot")
+    old_stop = threading.Event()
+    new_stop = threading.Event()
+
+    def new_cancel():
+        return None
+    worker = threading.Thread(target=monitor._read, args=(old_stop,), daemon=True)
+    worker.start()
+    assert entered.wait(2)
+    with monitor.lock:
+        old_stop.set()
+        monitor._worker_stop = new_stop
+        monitor.cancel = new_cancel
+    release.set()
+    worker.join(timeout=2)
+
+    assert monitor.error is None
+    assert monitor.cancel is new_cancel

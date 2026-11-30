@@ -129,3 +129,33 @@ def test_unobserved_scan_does_not_encode_but_next_subscriber_gets_new_sample(mon
     assert latest is None
     service.on_map_observation(observation(sequence=2))
     assert decode_pointcloud_frame(queue.get_nowait()).frame_id == "map"
+
+
+# Raw lidar_scan is suppressed only while MapObservation is fresh, and resumes on staleness or clear.
+def test_lidar_resumes_after_obs_stops(viewer, monkeypatch):
+    service, queue, _ = viewer
+    now = [100.0]
+    monkeypatch.setattr(cloud_viewer_module.time, "monotonic", lambda: now[0])
+    scan = PointCloud2(points=np.array([[2.0, 0.0, 0.0]], dtype=np.float32), frame_id="map", ts=100.0)
+
+    service.on_map_observation(observation(sequence=1))
+    assert decode_pointcloud_frame(queue.get_nowait()).stream_kind == "scan"
+
+    # Fresh observation suppresses duplicate raw lidar_scan.
+    now[0] = 100.5
+    service.on_lidar_scan(scan)
+    assert queue.empty()
+
+    # Once observation stops for >1.5 s, raw lidar_scan resumes.
+    now[0] = 102.0
+    service.on_lidar_scan(scan)
+    assert decode_pointcloud_frame(queue.get_nowait()).stream_kind == "scan"
+
+    # Manual clear also releases suppression immediately.
+    now[0] = 102.2
+    service.on_map_observation(observation(sequence=2))
+    assert decode_pointcloud_frame(queue.get_nowait()).stream_kind == "scan"
+    service.clear("mode_switch")
+    assert decode_pointcloud_frame(queue.get_nowait()).stream_kind == "reset"
+    service.on_lidar_scan(scan)
+    assert decode_pointcloud_frame(queue.get_nowait()).stream_kind == "scan"
