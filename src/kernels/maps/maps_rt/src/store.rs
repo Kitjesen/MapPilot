@@ -476,11 +476,13 @@ pub fn copy_preserved_annotations(existing_dir: &Path, staging_dir: &Path) -> Re
                 .map_err(|e| format!("failed to preserve {name}: {e}"))?;
         }
     }
-    let sem_dst = staging_dir.join("semantic_map.bin");
-    let sem_src = existing_dir.join("semantic_map.bin");
-    if !sem_dst.exists() && sem_src.is_file() {
-        fs::copy(&sem_src, &sem_dst)
-            .map_err(|e| format!("failed to preserve semantic_map.bin: {e}"))?;
+    for name in ["semantic_map.bin", "terrain_semantics.bin"] {
+        let dst = staging_dir.join(name);
+        let src = existing_dir.join(name);
+        if !dst.exists() && src.is_file() {
+            fs::copy(&src, &dst)
+                .map_err(|e| format!("failed to preserve {name}: {e}"))?;
+        }
     }
     Ok(())
 }

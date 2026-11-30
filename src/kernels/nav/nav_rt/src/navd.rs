@@ -19,6 +19,9 @@ use std::thread::{self, JoinHandle};
 
 use crate::client::{now_header, now_unix_ns};
 
+use lingtu_map_core_rs::terrain_semantics::{
+    CombinedTerrainSemantics, TerrainCostParams, DEFAULT_MIN_OBSERVED,
+};
 use lingtu_mls_core::planner::{LtMlsExternalBlockedRegion, LtMlsPlannerConfig};
 use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use lingtu_mls_core::session::{
@@ -123,6 +126,9 @@ pub struct NavdConfig {
     pub require_localization_health: Option<bool>,
     pub local_map_debug_points: usize,
     pub octo_options: LtMlsPlannerConfig,
+    pub terrain_semantics_enabled: bool,
+    pub terrain_cost_params: TerrainCostParams,
+    pub terrain_semantics_bspline_weight: f64,
 }
 
 impl Default for NavdConfig {
@@ -193,6 +199,9 @@ impl Default for NavdConfig {
             require_localization_health: None,
             local_map_debug_points: 0,
             octo_options: default_planner_config(),
+            terrain_semantics_enabled: true,
+            terrain_cost_params: TerrainCostParams::default(),
+            terrain_semantics_bspline_weight: 1.5,
         }
     }
 }
@@ -736,6 +745,35 @@ impl NavdConfig {
         cfg.octo_options.body_offset_m = cfg.collision_cylinder_offset_m.max(0.0);
         cfg.octo_options.body_clearance_below_m = cfg.collision_clearance_below_m.max(0.0);
         cfg.octo_options.body_clearance_above_m = cfg.collision_clearance_above_m.max(0.0);
+
+        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_ENABLED") {
+            cfg.terrain_semantics_enabled = parse_bool(&v, "LINGTU_TERRAIN_SEMANTICS_ENABLED")?;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_RISK_WEIGHT")? {
+            cfg.terrain_cost_params.risk_weight = v.max(0.0);
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT")? {
+            cfg.terrain_cost_params.non_pref_weight = v.max(0.0);
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS")? {
+            cfg.terrain_cost_params.unsteppable_bonus = v.max(0.0);
+        }
+        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_MIN_OBS") {
+            let parsed = v
+                .parse::<i64>()
+                .map_err(|_| "invalid LINGTU_TERRAIN_SEMANTICS_MIN_OBS".to_owned())?;
+            cfg.terrain_cost_params.min_observed = parsed.clamp(1, 255) as u8;
+        } else {
+            cfg.terrain_cost_params.min_observed = DEFAULT_MIN_OBSERVED;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M")? {
+            cfg.terrain_cost_params.support_height_m = v.max(0.0);
+        } else if cfg.octo_options.support_height_m > 0.0 {
+            cfg.terrain_cost_params.support_height_m = cfg.octo_options.support_height_m;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_BSPLINE_WEIGHT")? {
+            cfg.terrain_semantics_bspline_weight = v.max(0.0);
+        }
 
         if cfg.map_id.is_empty() && !cfg.map_path.is_empty() {
             cfg.map_id = Path::new(&cfg.map_path)
@@ -2054,6 +2092,7 @@ pub enum PlanWorkerJob {
         options: LtMlsPlannerConfig,
         no_go: Vec<LtMlsMetricRegion>,
         temporary_overlay: TemporaryOverlay,
+        terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)>,
         cancel: Arc<AtomicBool>,
     },
     PlanQuery {
@@ -2064,6 +2103,7 @@ pub enum PlanWorkerJob {
         goal: LtMlsPose,
         options: LtMlsPlannerConfig,
         no_go: Vec<LtMlsMetricRegion>,
+        terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)>,
     },
     Shutdown,
 }
@@ -2131,6 +2171,7 @@ impl GlobalPlanWorker {
                         options,
                         no_go,
                         temporary_overlay,
+                        terrain_semantics,
                         cancel,
                     } => {
                         let req = MlsPlanRequest {
@@ -2139,11 +2180,25 @@ impl GlobalPlanWorker {
                             options,
                             temporary_overlay,
                         };
-                        let result = session
-                            .run(&map_path, &identity, &req, &no_go, || {
+                        let result = match terrain_semantics {
+                            Some((ref sem, ref params)) if !sem.is_empty() => {
+                                let cost_scale = |xyz: [f64; 3]| {
+                                    sem.cost_multiplier_at_surface(xyz, params) as f32
+                                };
+                                session.run_with_cost_scale(
+                                    &map_path,
+                                    &identity,
+                                    &req,
+                                    &no_go,
+                                    Some(&cost_scale),
+                                    || cancel.load(AtomicOrdering::Relaxed),
+                                )
+                            }
+                            _ => session.run(&map_path, &identity, &req, &no_go, || {
                                 cancel.load(AtomicOrdering::Relaxed)
-                            })
-                            .map_err(|e| e.0);
+                            }),
+                        }
+                        .map_err(|e| e.0);
                         let _ = rep_tx.send(PlanWorkerReply::GoalPlanned {
                             goal_epoch,
                             task_id,
@@ -2159,6 +2214,7 @@ impl GlobalPlanWorker {
                         goal,
                         options,
                         no_go,
+                        terrain_semantics,
                     } => {
                         let req = MlsPlanRequest {
                             start,
@@ -2166,9 +2222,23 @@ impl GlobalPlanWorker {
                             options,
                             temporary_overlay: TemporaryOverlay::default(),
                         };
-                        let result = session
-                            .run(&map_path, &identity, &req, &no_go, || false)
-                            .map_err(|e| e.0);
+                        let result = match terrain_semantics {
+                            Some((ref sem, ref params)) if !sem.is_empty() => {
+                                let cost_scale = |xyz: [f64; 3]| {
+                                    sem.cost_multiplier_at_surface(xyz, params) as f32
+                                };
+                                session.run_with_cost_scale(
+                                    &map_path,
+                                    &identity,
+                                    &req,
+                                    &no_go,
+                                    Some(&cost_scale),
+                                    || false,
+                                )
+                            }
+                            _ => session.run(&map_path, &identity, &req, &no_go, || false),
+                        }
+                        .map_err(|e| e.0);
                         let _ = rep_tx.send(PlanWorkerReply::QueryPlanned {
                             request_id,
                             start: [start.point.x, start.point.y, start.point.z],

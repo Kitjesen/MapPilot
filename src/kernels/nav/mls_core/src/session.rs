@@ -608,6 +608,7 @@ pub(crate) fn build_state_from_pcd(
     .map_err(|e| SessionError(e.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_prepared_plan(
     state: &PlannerState,
     resolution: f64,
@@ -615,6 +616,7 @@ fn execute_prepared_plan(
     sanitized_cfg: &LtMlsPlannerConfig,
     req: &PlanRequest,
     no_go: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     mut cancel: impl FnMut() -> bool,
     started: Instant,
 ) -> Result<PlanResult, SessionError> {
@@ -625,7 +627,7 @@ fn execute_prepared_plan(
     validate_pose(req.goal)?;
 
     let mut result = empty_plan_result(req);
-    let plan_outcome = planner::plan_route(
+    let plan_outcome = planner::plan_route_with_cost(
         state,
         sanitized_cfg,
         resolution,
@@ -634,6 +636,7 @@ fn execute_prepared_plan(
         req.goal,
         no_go,
         &req.temporary_overlay.blocked_regions,
+        cost_scale,
         &mut cancel,
     );
 
@@ -887,6 +890,18 @@ impl PlannerSession {
         identity: &MapIdentity,
         req: &PlanRequest,
         no_go: &[LtMlsMetricRegion],
+        cancel: impl FnMut() -> bool,
+    ) -> Result<PlanResult, SessionError> {
+        self.run_with_cost_scale(map_path, identity, req, no_go, None, cancel)
+    }
+
+    pub fn run_with_cost_scale(
+        &self,
+        map_path: impl AsRef<Path>,
+        identity: &MapIdentity,
+        req: &PlanRequest,
+        no_go: &[LtMlsMetricRegion],
+        cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<PlanResult, SessionError> {
         let map_path = map_path.as_ref();
@@ -930,6 +945,7 @@ impl PlannerSession {
             &sanitized,
             req,
             no_go,
+            cost_scale,
             cancel,
             started,
         )
@@ -1170,6 +1186,7 @@ pub fn run_plan_once(
         &sanitized,
         req,
         no_go,
+        None,
         cancel,
         started,
     )

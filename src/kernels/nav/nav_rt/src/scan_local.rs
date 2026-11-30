@@ -8,19 +8,21 @@
 //!   tracking error stays within one control-point spacing.
 
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use lingtu_map_core_rs::terrain_semantics::{CombinedTerrainSemantics, TerrainCostParams};
 use lingtu_nav_core::bspline::{
     derivative_control_points, evaluate_de_boor_3d, heading_direction_3d,
     parameterize_to_bspline_3d, set_spline_boundary_3d,
 };
 use lingtu_nav_core::bspline_opt::{
-    init_control_points, opt_reason_cstr, solve_rebound, AStarBackend, OptWorkspace,
+    init_control_points, opt_reason_cstr, solve_rebound_with_semantics, AStarBackend, OptWorkspace,
     LT_SCAN_OPT_REASON_ACCEPTED,
 };
 use lingtu_nav_core::control::LtNavTwist;
-use lingtu_nav_core::dyn_astar::DynAStar;
+use lingtu_nav_core::dyn_astar::{DynAStar, LT_SCAN_ASTAR_SUCCESS};
 use lingtu_nav_core::plan_manage::{
     apply_reference_seed, check_deadend_retreat, rebound_poly_seed, retime_trajectory,
     search_pool_size, ClosedLoopControllerCore, LtScanControllerParams, LtScanControllerState,
@@ -101,6 +103,7 @@ pub struct ScanPlanRequest {
     pub max_acc: f64,
     pub submit_s: f64,
     pub grid_snapshot: ScanGridSnapshot,
+    pub terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams, f64)>,
 }
 
 pub enum ScanPlanJob {
@@ -135,6 +138,10 @@ impl ScanPlanWorker {
                     ScanPlanJob::Plan(req) => {
                         let grid = req.grid_snapshot.build_grid();
                         let view = grid.view(req.grid_snapshot.bitmaps());
+                        let sem_ref = req
+                            .terrain_semantics
+                            .as_ref()
+                            .map(|(s, p, w)| (s.as_ref(), p, *w));
                         let outcome = match plan_scan_spline_core(
                             &mut opt_ws,
                             &mut dyn_astar,
@@ -153,6 +160,7 @@ impl ScanPlanWorker {
                             req.max_acc,
                             req.submit_s,
                             &view,
+                            sem_ref,
                         ) {
                             Ok(Some(planned)) => ScanWorkerOutcome::Ready(planned),
                             Ok(None) => ScanWorkerOutcome::TooShort,
@@ -434,6 +442,45 @@ impl ScanLocalPlanner {
         grid: &ScanGridView<'_>,
         astar: &mut DynAStar,
     ) -> ScanPlanOutcome {
+        self.plan_segment_with_semantics(
+            pos,
+            yaw,
+            measured_body_vel,
+            reference_path,
+            goal_xyz,
+            goal_yaw,
+            align_terminal_yaw,
+            acceptance_radius_m,
+            height_tolerance_m,
+            max_vel,
+            max_acc,
+            now_s,
+            grid,
+            astar,
+            None,
+        )
+    }
+
+    /// Optimize and install a 3D cubic B-spline with optional terrain semantics soft costs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_segment_with_semantics(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        measured_body_vel: LtNavTwist,
+        reference_path: &[[f64; 3]],
+        goal_xyz: [f64; 3],
+        goal_yaw: Option<f64>,
+        align_terminal_yaw: bool,
+        acceptance_radius_m: f64,
+        height_tolerance_m: f64,
+        max_vel: f64,
+        max_acc: f64,
+        now_s: f64,
+        grid: &ScanGridView<'_>,
+        astar: &mut DynAStar,
+        terrain_semantics: Option<(&CombinedTerrainSemantics, &TerrainCostParams, f64)>,
+    ) -> ScanPlanOutcome {
         self.mark_replan_submitted(now_s);
         let max_vel_c = max_vel.clamp(0.15, 2.5);
         let handoff = self.prepare_handoff_state(pos, yaw, measured_body_vel, max_vel_c);
@@ -455,6 +502,7 @@ impl ScanLocalPlanner {
             max_acc,
             now_s,
             grid,
+            terrain_semantics,
         ) {
             Ok(Some(planned)) => match self.install_spline(planned, now_s) {
                 Ok(local_path) => ScanPlanOutcome::Ready { local_path },
@@ -729,6 +777,131 @@ impl ScanLocalPlanner {
     }
 }
 
+const SEM_FOOTPRINT_OFFSETS: [[f64; 2]; 5] =
+    [[0.0, 0.0], [0.22, 0.0], [-0.22, 0.0], [0.0, 0.22], [0.0, -0.22]];
+const SEM_FOOTPRINT_WEIGHTS: [f64; 5] = [0.40, 0.15, 0.15, 0.15, 0.15];
+
+#[inline]
+fn footprint_cost_multiplier(
+    sem: &CombinedTerrainSemantics,
+    params: &TerrainCostParams,
+    p: [f64; 3],
+) -> f64 {
+    let mut worst = 1.0_f64;
+    for &[ox, oy] in &SEM_FOOTPRINT_OFFSETS {
+        let c = sem.cost_multiplier_at_body([p[0] + ox, p[1] + oy, p[2]], params);
+        if c > worst {
+            worst = c;
+        }
+    }
+    worst
+}
+
+#[inline]
+fn footprint_bspline_penalty_and_grad(
+    sem: &CombinedTerrainSemantics,
+    params: &TerrainCostParams,
+    p: [f64; 3],
+) -> (f64, [f64; 2]) {
+    let mut total_pen = 0.0_f64;
+    let mut total_gx = 0.0_f64;
+    let mut total_gy = 0.0_f64;
+    for (idx, &[ox, oy]) in SEM_FOOTPRINT_OFFSETS.iter().enumerate() {
+        let w = SEM_FOOTPRINT_WEIGHTS[idx];
+        let (pen, grad) = sem.bspline_penalty_and_grad([p[0] + ox, p[1] + oy, p[2]], params);
+        total_pen += w * pen;
+        total_gx += w * grad[0];
+        total_gy += w * grad[1];
+    }
+    (total_pen, [total_gx, total_gy])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adjust_target_for_semantics(
+    pos: [f64; 3],
+    reference_path: &[[f64; 3]],
+    target: [f64; 3],
+    target_dir: [f64; 2],
+    is_final: bool,
+    grid: &ScanGridView<'_>,
+    sem: &CombinedTerrainSemantics,
+    params: &TerrainCostParams,
+) -> ([f64; 3], [f64; 2], bool) {
+    if is_final
+        || reference_path.len() < 2
+        || footprint_cost_multiplier(sem, params, target) <= 4.0
+    {
+        return (target, target_dir, is_final);
+    }
+
+    let mut best_seg = 0usize;
+    let mut proj = reference_path[0];
+    let mut best_d_sq = (proj[0] - pos[0]).powi(2) + (proj[1] - pos[1]).powi(2);
+    for (i, w) in reference_path.windows(2).enumerate() {
+        let abx = w[1][0] - w[0][0];
+        let aby = w[1][1] - w[0][1];
+        let len_sq = abx * abx + aby * aby;
+        let t = if len_sq > 1e-12 {
+            (((pos[0] - w[0][0]) * abx + (pos[1] - w[0][1]) * aby) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cand = [
+            w[0][0] + t * abx,
+            w[0][1] + t * aby,
+            w[0][2] + t * (w[1][2] - w[0][2]),
+        ];
+        let d_sq = (cand[0] - pos[0]).powi(2) + (cand[1] - pos[1]).powi(2);
+        if d_sq < best_d_sq {
+            best_d_sq = d_sq;
+            best_seg = i;
+            proj = cand;
+        }
+    }
+
+    let mut base_s = (target[0] - proj[0]).hypot(target[1] - proj[1]);
+    let mut best_s = base_s;
+    let mut best_match_d = f64::INFINITY;
+    for step in 1..=28 {
+        let s = (step as f64) * 0.25;
+        let (pt, _, _) = sample_polyline_at(reference_path, best_seg, proj, s);
+        let d = (pt[0] - target[0]).hypot(pt[1] - target[1]);
+        if d < best_match_d {
+            best_match_d = d;
+            best_s = s;
+        }
+    }
+    if best_match_d < 0.35 {
+        base_s = best_s;
+    }
+
+    for step in 1..=12 {
+        let s = base_s + (step as f64) * 0.25;
+        let (cand, cand_dir, cand_final) = sample_polyline_at(reference_path, best_seg, proj, s);
+        let d_pos = (cand[0] - pos[0]).hypot(cand[1] - pos[1]);
+        if d_pos > 6.5 {
+            break;
+        }
+        if grid.pose_clear(cand, cand_dir[1].atan2(cand_dir[0]))
+            && footprint_cost_multiplier(sem, params, cand) <= 4.0
+        {
+            return (cand, cand_dir, cand_final);
+        }
+    }
+    let mut cand_s = base_s - 0.25;
+    while cand_s >= 0.45 {
+        let (cand, cand_dir, _) = sample_polyline_at(reference_path, best_seg, proj, cand_s);
+        if (cand[0] - pos[0]).hypot(cand[1] - pos[1]) >= 0.45
+            && grid.pose_clear(cand, cand_dir[1].atan2(cand_dir[0]))
+            && footprint_cost_multiplier(sem, params, cand) <= 4.0
+        {
+            return (cand, cand_dir, false);
+        }
+        cand_s -= 0.25;
+    }
+    (target, target_dir, is_final)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_scan_spline_core(
     opt_ws: &mut OptWorkspace,
@@ -748,13 +921,30 @@ fn plan_scan_spline_core(
     max_acc: f64,
     submit_s: f64,
     grid: &ScanGridView<'_>,
+    terrain_semantics: Option<(&CombinedTerrainSemantics, &TerrainCostParams, f64)>,
 ) -> Result<Option<PlannedSpline>, &'static str> {
     let plan_started = Instant::now();
     let max_vel = max_vel.clamp(0.15, 2.5);
     let max_acc = max_acc.clamp(0.25, 4.0);
 
-    let (target_pt, target_dir, is_final, truncated_at_obstacle, ref_total_len) =
+    let (mut target_pt, mut target_dir, mut is_final, truncated_at_obstacle, ref_total_len) =
         select_local_target(pos, reference_path, goal_xyz, grid);
+    if !truncated_at_obstacle {
+        if let Some((sem, params, _)) = terrain_semantics {
+            if !sem.is_empty() {
+                (target_pt, target_dir, is_final) = adjust_target_for_semantics(
+                    pos,
+                    reference_path,
+                    target_pt,
+                    target_dir,
+                    is_final,
+                    grid,
+                    sem,
+                    params,
+                );
+            }
+        }
+    }
     let dist_xy = (target_pt[0] - pos[0]).hypot(target_pt[1] - pos[1]);
     if !dist_xy.is_finite() || dist_xy < 0.30 {
         return Ok(None);
@@ -796,6 +986,7 @@ fn plan_scan_spline_core(
         reference_path,
         grid,
         astar,
+        terrain_semantics,
     );
 
     if matches!(solved, Err("retime_dynamic"))
@@ -825,6 +1016,7 @@ fn plan_scan_spline_core(
             reference_path,
             grid,
             astar,
+            terrain_semantics,
         );
     }
 
@@ -862,6 +1054,7 @@ fn plan_scan_spline_core(
                 reference_path,
                 grid,
                 astar,
+                terrain_semantics,
             );
             if solved.is_ok() {
                 from_spline_used = false;
@@ -892,6 +1085,7 @@ fn plan_scan_spline_core(
                 reference_path,
                 grid,
                 astar,
+                terrain_semantics,
             );
             if solved.is_ok() {
                 from_spline_used = false;
@@ -958,6 +1152,7 @@ fn solve_and_retime(
     reference_path: &[[f64; 3]],
     grid: &ScanGridView<'_>,
     astar: &mut DynAStar,
+    terrain_semantics: Option<(&CombinedTerrainSemantics, &TerrainCostParams, f64)>,
 ) -> Result<(Vec<f64>, usize, f64, Vec<f64>), &'static str> {
     let poly_in = LtScanReboundPolySeedInput {
         start_pt,
@@ -1006,6 +1201,47 @@ fn solve_and_retime(
         }
     }
 
+    // Break straight-line L-BFGS symmetry over flat semantic hazards via cost-scaled DynAStar.
+    if let Some((sem, params, _)) = terrain_semantics {
+        if !sem.is_empty()
+            && seed_pts
+                .iter()
+                .any(|&p| footprint_cost_multiplier(sem, params, p) > 4.0)
+        {
+            let astar_step = 0.15_f64.max(grid.effective_resolution());
+            let cost_scale = |p: [f64; 3]| footprint_cost_multiplier(sem, params, p);
+            let rc = astar.search_with_grid_and_cost(
+                astar_step,
+                start_pt,
+                target_pt,
+                *grid,
+                None,
+                Some(&cost_scale),
+            );
+            if rc == LT_SCAN_ASTAR_SUCCESS && astar.path().len() >= 2 {
+                let sem_path = astar.path().to_vec();
+                let sem_out = apply_reference_seed(
+                    &seed_pts,
+                    ts,
+                    Some(&sem_path),
+                    true,
+                    &sem_path,
+                    start_pt,
+                    start_vel,
+                    target_pt,
+                    CTRL_PT_DIST_M,
+                    Some(grid),
+                    false,
+                    0.0,
+                );
+                if sem_out.applied && sem_out.points.len() >= 4 {
+                    seed_pts = sem_out.points;
+                    ts = sem_out.interval;
+                }
+            }
+        }
+    }
+
     if seed_pts.len() <= DEGREE {
         return Err("seed_too_short");
     }
@@ -1034,7 +1270,18 @@ fn solve_and_retime(
     let pair_offsets = opt_ws.init_pair_offsets().to_vec();
     let base_dirs = opt_ws.init_base_dirs().to_vec();
 
-    let solve_out = solve_rebound(
+    let sem_pen_fn = |p: [f64; 3]| -> (f64, [f64; 2]) {
+        match terrain_semantics {
+            Some((sem, params, _)) => footprint_bspline_penalty_and_grad(sem, params, p),
+            None => (0.0, [0.0, 0.0]),
+        }
+    };
+    let sem_arg: Option<(&dyn Fn([f64; 3]) -> (f64, [f64; 2]), f64)> =
+        match terrain_semantics {
+            Some((sem, _, w)) if !sem.is_empty() && w > 0.0 => Some((&sem_pen_fn, w)),
+            _ => None,
+        };
+    let solve_out = solve_rebound_with_semantics(
         &mut controls,
         cols,
         DEGREE,
@@ -1050,6 +1297,7 @@ fn solve_and_retime(
         &base_dirs,
         grid,
         AStarBackend::Direct(astar),
+        sem_arg,
         opt_ws,
     );
     if solve_out.reason_code != LT_SCAN_OPT_REASON_ACCEPTED {
@@ -1751,6 +1999,7 @@ mod tests {
             max_acc: 1.0,
             submit_s: 1.0,
             grid_snapshot,
+            terrain_semantics: None,
         }));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -2133,6 +2382,121 @@ mod tests {
         assert_eq!(planner.replan_failures(), 2);
         planner.reset();
         assert_eq!(planner.replan_failures(), 0);
+    }
+
+    #[test]
+    fn plan_scan_spline_detours_flat_semantic_zone() {
+        use lingtu_map_core_rs::terrain_semantics::{
+            TerrainSample, TerrainSemanticsGrid,
+        };
+
+        let cfg = NavdConfig::default();
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let geofence = GeofenceStore::new(None);
+        let pos = [0.0, 0.0, 0.35];
+        scene.ensure_initialized(pos);
+        let snap = scene.snapshot_scan_grid(pos, 0.0, &geofence, 1.0);
+        let grid = snap.build_grid();
+        let view = grid.view(snap.bitmaps());
+
+        let ref_path = vec![[0.0, 0.0, 0.35], [5.0, 0.0, 0.35]];
+        let handoff = ScanLocalPlanner::new().prepare_handoff_state(
+            pos,
+            0.0,
+            LtNavTwist::default(),
+            1.0,
+        );
+
+        let empty_sem = CombinedTerrainSemantics::default();
+        let params = TerrainCostParams::default();
+        let mut astar_empty = DynAStar::new();
+        astar_empty.init_pool(search_pool_size(0.15));
+        let mut ws_empty = OptWorkspace::new();
+        let out_empty = plan_scan_spline_core(
+            &mut ws_empty,
+            &mut astar_empty,
+            0,
+            handoff,
+            pos,
+            0.0,
+            LtNavTwist::default(),
+            &ref_path,
+            [5.0, 0.0, 0.35],
+            Some(0.0),
+            false,
+            0.25,
+            0.75,
+            1.0,
+            1.0,
+            1.0,
+            &view,
+            Some((&empty_sem, &params, 1.5)),
+        )
+        .expect("empty semantics plan")
+        .expect("non-empty spline");
+        let max_y_empty = out_empty
+            .local_path
+            .iter()
+            .map(|p| p[1].abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_y_empty < 0.05, "empty semantics stays straight: {max_y_empty}");
+
+        // Inject flat puddle across (1.4..=3.2, -0.5..=0.5) at ground z=0.0.
+        let mut sem_grid = TerrainSemanticsGrid::new(0.15, 0.35, 100_000);
+        let mut samples = Vec::new();
+        for ix in 9..=21 {
+            for iy in -3..=3 {
+                samples.push(TerrainSample {
+                    x: (ix as f32 + 0.5) * 0.15,
+                    y: (iy as f32 + 0.5) * 0.15,
+                    z: 0.0,
+                    risk: 245,
+                    steppable: 15,
+                    preferred: 10,
+                    weight: 220,
+                });
+            }
+        }
+        sem_grid.ingest_samples(&samples);
+        let sem = CombinedTerrainSemantics {
+            static_grid: None,
+            live_grid: Some(Arc::new(sem_grid)),
+        };
+
+        let mut astar_sem = DynAStar::new();
+        astar_sem.init_pool(search_pool_size(0.15));
+        let mut ws_sem = OptWorkspace::new();
+        let out_sem = plan_scan_spline_core(
+            &mut ws_sem,
+            &mut astar_sem,
+            0,
+            handoff,
+            pos,
+            0.0,
+            LtNavTwist::default(),
+            &ref_path,
+            [5.0, 0.0, 0.35],
+            Some(0.0),
+            false,
+            0.25,
+            0.75,
+            1.0,
+            1.0,
+            1.0,
+            &view,
+            Some((&sem, &params, 1.5)),
+        )
+        .expect("semantic plan")
+        .expect("non-empty semantic spline");
+        let max_y_sem = out_sem
+            .local_path
+            .iter()
+            .map(|p| p[1].abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_y_sem > 0.45,
+            "live semantics must detour around flat puddle: max_y_sem={max_y_sem}"
+        );
     }
 }
 

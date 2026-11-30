@@ -20,6 +20,7 @@ pub mod semantic_occupancy;
 pub mod spatial_chunks;
 pub mod stairs;
 pub mod surface;
+pub mod terrain_semantics;
 pub mod under_floor;
 pub mod voxel;
 

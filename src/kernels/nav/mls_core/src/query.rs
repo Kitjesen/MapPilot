@@ -12,6 +12,46 @@ use crate::{edges, graph_cells, nodes, GraphConfig, PlannerState, SurfaceCell, S
 const REVERSE_BIT: u32 = 1u32 << 31;
 const EDGE_MASK: u32 = !REVERSE_BIT;
 
+pub(crate) type EdgeCostScale<'a> = Option<(f64, &'a dyn Fn([f64; 3]) -> f32)>;
+
+#[inline]
+fn cell_surface_world(cell: SurfaceCell, res: f64) -> [f64; 3] {
+    [
+        (cell.x as f64 + 0.5) * res,
+        (cell.y as f64 + 0.5) * res,
+        (cell.z as f64 + 1.0) * res,
+    ]
+}
+
+fn sample_edge_cost_scale(
+    graph: &crate::SurfaceGraph,
+    edge: usize,
+    res: f64,
+    scale_fn: &dyn Fn([f64; 3]) -> f32,
+) -> f32 {
+    let raw_corridor = graph.edge_corridor(&graph.edges[edge]);
+    if raw_corridor.is_empty() {
+        return 1.0;
+    }
+    let n = raw_corridor.len();
+    let stride = (n / 6).max(1);
+    let mut sum = 0.0_f32;
+    let mut count = 0u32;
+    let mut max_s = 1.0_f32;
+    for (i, &c) in raw_corridor.iter().enumerate() {
+        if i == 0 || i + 1 == n || i == n / 2 || i % stride == 0 {
+            let s = scale_fn(cell_surface_world(c, res)).max(1.0);
+            sum += s;
+            if s > max_s {
+                max_s = s;
+            }
+            count += 1;
+        }
+    }
+    let avg = sum / (count.max(1) as f32);
+    (0.5 * avg + 0.5 * max_s).max(1.0)
+}
+
 #[derive(Clone, Debug, Default)]
 struct CsrNodeLinks {
     offsets: Vec<u32>,
@@ -721,6 +761,7 @@ impl SnapCandidates {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn surface_search(
     surface: &Surface,
     seeds: &[(usize, f32)],
@@ -728,6 +769,7 @@ fn surface_search(
     goals: Option<&FastHashMap<usize, f32>>,
     reverse: bool,
     budget: &mut Budget,
+    edge_cost_scale: EdgeCostScale<'_>,
     check: &mut impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
     admitted: &mut FastHashMap<(usize, usize), bool>,
     checked_detour: bool,
@@ -831,7 +873,21 @@ fn surface_search(
             {
                 continue;
             }
-            let next_cost = cost + surface.cost(current, next, base);
+            let next_cost = cost
+                + surface.cost(current, next, base)
+                    * match edge_cost_scale {
+                        Some((res, scale_fn)) => {
+                            let p0 = cell_surface_world(surface.cells[current], res);
+                            let p1 = cell_surface_world(surface.cells[next], res);
+                            let mid = [
+                                0.5 * (p0[0] + p1[0]),
+                                0.5 * (p0[1] + p1[1]),
+                                0.5 * (p0[2] + p1[2]),
+                            ];
+                            scale_fn(mid).max(1.0)
+                        }
+                        None => 1.0,
+                    };
             let next_bound = next_cost + estimate(next);
             if next_cost + 1e-6 >= tree.distance(next) || next_bound >= best_goal - 1e-6 {
                 continue;
@@ -961,6 +1017,7 @@ fn all_seeds_reached_node(tree: &Tree, seeds: &[(usize, f32)], surface: &Surface
     seeds.iter().all(|&(s, _)| attached.contains(&s))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sparse_search(
     state: &PlannerState,
     surface: &Surface,
@@ -968,6 +1025,7 @@ fn sparse_search(
     goals: &Tree,
     budget: &mut Budget,
     policy: FastEdgePolicy<'_>,
+    edge_cost_scale: EdgeCostScale<'_>,
     check: &mut impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
     admitted: &mut FastHashMap<(usize, usize), bool>,
 ) -> Result<SparseOutcome, QueryError> {
@@ -1100,6 +1158,11 @@ fn sparse_search(
         }
         _ => fast_map_with_capacity::<u32, bool>(256),
     };
+    let mut edge_scale_cache = if edge_cost_scale.is_some() {
+        fast_map_with_capacity::<usize, f32>(256)
+    } else {
+        FastHashMap::default()
+    };
     let mut corridor = Vec::new();
     while let Some(Reverse((OrderedF32(bound), OrderedF32(cost), current_u32))) = queue.pop() {
         let current = current_u32 as usize;
@@ -1127,7 +1190,18 @@ fn sparse_search(
             let next = next_u32 as usize;
             let edge = (edge_and_rev & EDGE_MASK) as usize;
             let reverse = (edge_and_rev & REVERSE_BIT) != 0;
-            let next_cost = cost + graph.edges[edge].cost;
+            let scale = if let Some((res, scale_fn)) = edge_cost_scale {
+                if let Some(&cached) = edge_scale_cache.get(&edge) {
+                    cached
+                } else {
+                    let computed = sample_edge_cost_scale(graph, edge, res, scale_fn);
+                    edge_scale_cache.insert(edge, computed);
+                    computed
+                }
+            } else {
+                1.0
+            };
+            let next_cost = cost + graph.edges[edge].cost * scale;
             let h_next = heuristic(next);
             let next_bound = next_cost + h_next;
             if next_cost + 1e-6 >= distance[next]
@@ -1342,6 +1416,33 @@ pub(crate) fn plan_budgeted_with_fast_policy(
     geometry_checked: bool,
     policy: FastEdgePolicy<'_>,
     stage: &mut QueryStage,
+    check: impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
+) -> Result<Vec<SurfaceCell>, QueryError> {
+    plan_budgeted_with_fast_policy_and_cost(
+        state,
+        start,
+        goal,
+        max_snap_cells,
+        budget,
+        geometry_checked,
+        policy,
+        None,
+        stage,
+        check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_budgeted_with_fast_policy_and_cost(
+    state: &PlannerState,
+    start: SurfaceCell,
+    goal: SurfaceCell,
+    max_snap_cells: i32,
+    budget: &mut Budget,
+    geometry_checked: bool,
+    policy: FastEdgePolicy<'_>,
+    edge_cost_scale: EdgeCostScale<'_>,
+    stage: &mut QueryStage,
     mut check: impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
 ) -> Result<Vec<SurfaceCell>, QueryError> {
     checked(&mut check, start, goal, 3)?;
@@ -1379,6 +1480,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
                 Some(&goal_costs),
                 false,
                 budget,
+                edge_cost_scale,
                 &mut check,
                 &mut admitted,
                 geometry_checked,
@@ -1401,6 +1503,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
                     None,
                     false,
                     budget,
+                    edge_cost_scale,
                     &mut check,
                     &mut admitted,
                     false,
@@ -1412,6 +1515,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
                     None,
                     true,
                     budget,
+                    edge_cost_scale,
                     &mut check,
                     &mut admitted,
                     false,
@@ -1425,6 +1529,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
             &goal_tree,
             budget,
             policy,
+            edge_cost_scale,
             &mut check,
             &mut admitted,
         )? {
@@ -1463,6 +1568,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
             Some(&goal_costs),
             false,
             budget,
+            edge_cost_scale,
             &mut check,
             &mut admitted,
             geometry_checked,
@@ -1761,6 +1867,7 @@ mod tests {
             goals,
             budget,
             FastEdgePolicy::None,
+            None,
             check,
             admitted,
         )? {

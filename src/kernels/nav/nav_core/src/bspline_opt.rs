@@ -713,6 +713,60 @@ pub fn combine_rebound_after_smoothness(
     g_feasibility_scratch: &mut [f64],
     grad_vars_out: &mut [f64],
 ) -> f64 {
+    combine_rebound_after_smoothness_with_semantics(
+        q,
+        cols,
+        order,
+        ts,
+        clearance,
+        max_vel,
+        max_acc,
+        lambda1,
+        lambda2,
+        new_lambda2,
+        lambda3,
+        pair_offsets,
+        base_dirs,
+        rebound_yaws,
+        rebound_preview_yaws,
+        rebound_measured,
+        clearance_src,
+        f_smoothness,
+        g_smoothness,
+        g_distance_scratch,
+        g_feasibility_scratch,
+        None,
+        grad_vars_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn combine_rebound_after_smoothness_with_semantics(
+    q: &[f64],
+    cols: usize,
+    order: usize,
+    ts: f64,
+    clearance: f64,
+    max_vel: f64,
+    max_acc: f64,
+    lambda1: f64,
+    lambda2: f64,
+    new_lambda2: f64,
+    lambda3: f64,
+    pair_offsets: &[i32],
+    base_dirs: &[f64],
+    rebound_yaws: Option<&[f64]>,
+    rebound_preview_yaws: Option<&[f64]>,
+    rebound_measured: Option<&[u8]>,
+    clearance_src: &ClearanceSource<'_>,
+    f_smoothness: f64,
+    g_smoothness: &[f64],
+    g_distance_scratch: &mut [f64],
+    g_feasibility_scratch: &mut [f64],
+    sem_cost: Option<(&dyn Fn([f64; 3]) -> (f64, [f64; 2]), f64)>,
+    grad_vars_out: &mut [f64],
+) -> f64 {
     let total_elems = 3 * cols;
     g_distance_scratch[..total_elems].fill(0.0);
     g_feasibility_scratch[..total_elems].fill(0.0);
@@ -741,9 +795,10 @@ pub fn combine_rebound_after_smoothness(
         &mut g_feasibility_scratch[..total_elems],
     );
 
-    let f_combine = lambda1 * f_smoothness + new_lambda2 * f_distance + lambda3 * f_feasibility;
+    let mut f_combine = lambda1 * f_smoothness + new_lambda2 * f_distance + lambda3 * f_feasibility;
 
     let var_offset = 3 * order;
+    let end_id = cols.saturating_sub(order);
     let n_vars = grad_vars_out.len().min(total_elems.saturating_sub(var_offset));
     for k in 0..n_vars {
         let idx = var_offset + k;
@@ -753,6 +808,31 @@ pub fn combine_rebound_after_smoothness(
             grad_vars_out[k] = lambda1 * g_smoothness[idx]
                 + new_lambda2 * g_distance_scratch[idx]
                 + lambda3 * g_feasibility_scratch[idx];
+        }
+    }
+    if let Some((sem_fn, lambda_sem)) = sem_cost {
+        let eff_lambda = if new_lambda2 > 0.0 {
+            lambda_sem.clamp(0.0, new_lambda2 * 0.9)
+        } else {
+            lambda_sem.max(0.0)
+        };
+        if eff_lambda > 0.0 && end_id > order {
+            for i in order..end_id {
+                let p = [q[3 * i], q[3 * i + 1], q[3 * i + 2]];
+                let (pen, grad_xy) = sem_fn(p);
+                if pen > 0.0 && pen.is_finite() {
+                    f_combine += eff_lambda * pen;
+                }
+                let base_k = 3 * (i - order);
+                if base_k + 1 < n_vars {
+                    if grad_xy[0].is_finite() {
+                        grad_vars_out[base_k] += eff_lambda * grad_xy[0];
+                    }
+                    if grad_xy[1].is_finite() {
+                        grad_vars_out[base_k + 1] += eff_lambda * grad_xy[1];
+                    }
+                }
+            }
         }
     }
     f_combine
@@ -2422,6 +2502,7 @@ pub fn init_control_points(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn polish_clearance(
     points_inout: &mut [f64],
     cols: usize,
@@ -2436,6 +2517,7 @@ fn polish_clearance(
     lambda3: f64,
     heading_preview_time_s: f64,
     grid: &ScanGridView<'_>,
+    sem_cost: Option<(&dyn Fn([f64; 3]) -> (f64, [f64; 2]), f64)>,
     ws: &mut OptWorkspace,
     out: &mut LtScanOptSolveOutput,
 ) {
@@ -2553,7 +2635,7 @@ fn polish_clearance(
             points_inout[3 * start_id..3 * start_id + x.len()].copy_from_slice(x);
             g_smooth.fill(0.0);
             let f_smooth = calc_smoothness_cost(points_inout, cols, true, g_smooth);
-            combine_rebound_after_smoothness(
+            combine_rebound_after_smoothness_with_semantics(
                 points_inout,
                 cols,
                 order,
@@ -2575,6 +2657,7 @@ fn polish_clearance(
                 g_smooth,
                 g_dist,
                 g_feas,
+                sem_cost,
                 grad,
             )
         };
@@ -2633,7 +2716,48 @@ pub fn solve_rebound(
     init_pair_offsets: &[i32],
     init_base_dirs: &[f64],
     grid: &ScanGridView<'_>,
+    astar: AStarBackend<'_>,
+    ws: &mut OptWorkspace,
+) -> LtScanOptSolveOutput {
+    solve_rebound_with_semantics(
+        points_inout,
+        cols,
+        order,
+        bspline_interval,
+        clearance,
+        max_vel,
+        max_acc,
+        lambda1,
+        lambda2,
+        lambda3,
+        heading_preview_time_s,
+        init_pair_offsets,
+        init_base_dirs,
+        grid,
+        astar,
+        None,
+        ws,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_rebound_with_semantics(
+    points_inout: &mut [f64],
+    cols: usize,
+    order: usize,
+    bspline_interval: f64,
+    clearance: f64,
+    max_vel: f64,
+    max_acc: f64,
+    lambda1: f64,
+    lambda2: f64,
+    lambda3: f64,
+    heading_preview_time_s: f64,
+    init_pair_offsets: &[i32],
+    init_base_dirs: &[f64],
+    grid: &ScanGridView<'_>,
     mut astar: AStarBackend<'_>,
+    sem_cost: Option<(&dyn Fn([f64; 3]) -> (f64, [f64; 2]), f64)>,
     ws: &mut OptWorkspace,
 ) -> LtScanOptSolveOutput {
     const MAX_RESTART_NUMS_SET: i32 = 4;
@@ -2719,7 +2843,7 @@ pub fn solve_rebound(
                         );
                     }
 
-                    let cost = combine_rebound_after_smoothness(
+                    let cost = combine_rebound_after_smoothness_with_semantics(
                         points_inout,
                         cols,
                         order,
@@ -2741,6 +2865,7 @@ pub fn solve_rebound(
                         &sc.g_smooth[..total_elems],
                         &mut sc.g_dist[..total_elems],
                         &mut sc.g_feas[..total_elems],
+                        sem_cost,
                         grad,
                     );
                     iter_num += 1;
@@ -2814,6 +2939,7 @@ pub fn solve_rebound(
                     lambda3,
                     heading_preview_time_s,
                     grid,
+                    sem_cost,
                     ws,
                     &mut out,
                 );
@@ -2834,6 +2960,7 @@ pub fn solve_rebound(
                     lambda3,
                     heading_preview_time_s,
                     grid,
+                    sem_cost,
                     ws,
                     &mut out,
                 );
@@ -3637,5 +3764,147 @@ mod tests {
                 assert!((a - b).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn solve_rebound_with_semantics_preserves_detour_and_hard_safety() {
+        // Soft high-risk Gaussian mound around (2.5, 0.0) with flat empty 3D grid:
+        // initial bent control points seeded around y = 1.0 must stay clear of y = 0.0
+        // instead of being pulled straight back by smoothness.
+        let (empty_grid, empty_inf, empty_meas) = make_init_test_grid(&[]);
+        let empty_view = empty_grid.view(ScanBitmaps {
+            inflated: &empty_inf,
+            measured: &empty_meas,
+        });
+        let cols = 16usize;
+        let mut seeded_pts = vec![0.0_f64; 3 * cols];
+        for i in 0..cols {
+            let t = (i as f64) / ((cols - 1) as f64);
+            let x = t * 5.0;
+            let bump = if t > 0.2 && t < 0.8 {
+                let s = ((t - 0.5) / 0.3).abs();
+                0.9 * (1.0 - s * s)
+            } else {
+                0.0
+            };
+            seeded_pts[3 * i] = x;
+            seeded_pts[3 * i + 1] = bump;
+            seeded_pts[3 * i + 2] = 0.5;
+        }
+        let empty_offsets = vec![0i32; cols + 1];
+
+        let mut base_pts = seeded_pts.clone();
+        let mut base_astar = DynAStar::new();
+        base_astar.init_pool([100, 100, 10]);
+        let mut base_ws = OptWorkspace::new();
+        let out_base = solve_rebound_with_semantics(
+            &mut base_pts,
+            cols,
+            3,
+            0.25,
+            0.35,
+            1.5,
+            2.5,
+            1.0,
+            5.0,
+            0.1,
+            0.8,
+            &empty_offsets,
+            &[],
+            &empty_view,
+            AStarBackend::Direct(&mut base_astar),
+            None,
+            &mut base_ws,
+        );
+        assert_eq!(out_base.success, 1);
+        let base_mid_y = base_pts[3 * (cols / 2) + 1];
+        assert!(base_mid_y < 0.15, "without semantics, smoothness pulls straight: {base_mid_y}");
+
+        let sem_mound = |p: [f64; 3]| -> (f64, [f64; 2]) {
+            let dx = p[0] - 2.5;
+            let dy = p[1] - 0.0;
+            let d2 = dx * dx + dy * dy;
+            let val = 8.0 * (-d2 / 0.7).exp();
+            let factor = -2.0 * val / 0.7;
+            (val, [factor * dx, factor * dy])
+        };
+
+        let mut sem_pts = seeded_pts;
+        let mut sem_astar = DynAStar::new();
+        sem_astar.init_pool([100, 100, 10]);
+        let mut sem_ws = OptWorkspace::new();
+        let out_sem = solve_rebound_with_semantics(
+            &mut sem_pts,
+            cols,
+            3,
+            0.25,
+            0.35,
+            1.5,
+            2.5,
+            1.0,
+            5.0,
+            0.1,
+            0.8,
+            &empty_offsets,
+            &[],
+            &empty_view,
+            AStarBackend::Direct(&mut sem_astar),
+            Some((&sem_mound, 2.0)),
+            &mut sem_ws,
+        );
+        assert_eq!(out_sem.success, 1);
+        let sem_mid_y = sem_pts[3 * (cols / 2) + 1];
+        assert!(
+            sem_mid_y > 0.65,
+            "semantic repulsion must preserve detour without smoothing pullback: {sem_mid_y}"
+        );
+
+        // Hard safety check: even with false zero ("safe") semantics at a real wall,
+        // geometry collision & rebound still reject/avoid the obstacle.
+        let (wall_grid, wall_inf, wall_meas) = make_init_test_grid(&[(30, 36, 37, 42)]);
+        let wall_view = wall_grid.view(ScanBitmaps {
+            inflated: &wall_inf,
+            measured: &wall_meas,
+        });
+        let wcols = 20usize;
+        let mut wall_pts = vec![0.0_f64; 3 * wcols];
+        for i in 0..wcols {
+            wall_pts[3 * i] = -1.0 + 0.35 * (i as f64);
+            wall_pts[3 * i + 2] = 0.5;
+        }
+        let w_offsets = vec![0i32; wcols + 1];
+        let zero_sem = |_p: [f64; 3]| -> (f64, [f64; 2]) { (0.0, [0.0, 0.0]) };
+        let mut wall_astar = DynAStar::new();
+        wall_astar.init_pool([100, 100, 10]);
+        let mut wall_ws = OptWorkspace::new();
+        let out_wall = solve_rebound_with_semantics(
+            &mut wall_pts,
+            wcols,
+            3,
+            0.25,
+            0.35,
+            1.5,
+            2.5,
+            1.0,
+            5.0,
+            0.1,
+            0.8,
+            &w_offsets,
+            &[],
+            &wall_view,
+            AStarBackend::Direct(&mut wall_astar),
+            Some((&zero_sem, 2.0)),
+            &mut wall_ws,
+        );
+        assert_eq!(out_wall.success, 1);
+        assert_eq!(out_wall.collision_valid, 0);
+        let wall_max_y = wall_pts
+            .chunks_exact(3)
+            .map(|c| c[1].abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            wall_max_y > 0.35,
+            "hard wall must still force detour even with false safe semantics: {wall_max_y}"
+        );
     }
 }

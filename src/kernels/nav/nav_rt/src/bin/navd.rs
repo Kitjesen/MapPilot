@@ -17,6 +17,10 @@ use lingtu_inspection_core_rs::{
     ArrivalSample, Executor as InspectionExecutor, RunState as InspectionRunState,
     Store as InspectionStore,
 };
+use lingtu_map_core_rs::terrain_semantics::{
+    decode_snapshot, read_terrain_semantics, CombinedTerrainSemantics, TerrainCostParams,
+    TerrainSemanticsGrid, TERRAIN_SEMANTICS_FILENAME,
+};
 use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
 use lingtu_nav_core::control::{
     cmd_safety_reason_cstr, linear_speed, LtNavSmootherState, LtNavTwist, LT_SMOOTHER_ERR_OK,
@@ -36,7 +40,7 @@ use lingtu_nav_core::recovery::{
     LT_RECOVERY_STATUS_TIMEOUT,
 };
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
-use lingtu_zenoh_bus::BusSession;
+use lingtu_zenoh_bus::{BusSession, QosProfile};
 use serde_json::json;
 
 use lingtu_nav_rt::client::{now_header, now_unix_ns};
@@ -293,6 +297,11 @@ struct NavdRuntime {
     loop_history_first_seq: u64,
     last_geofence_alert_active: bool,
     last_geofence_alert_zone: String,
+    static_terrain: Option<Arc<TerrainSemanticsGrid>>,
+    static_terrain_map_path: String,
+    live_terrain: Option<Arc<TerrainSemanticsGrid>>,
+    live_terrain_gen: u64,
+    combined_terrain: Arc<CombinedTerrainSemantics>,
     counters: Counters,
 }
 
@@ -328,7 +337,7 @@ impl NavdRuntime {
         let sensor_offset_z_m = cfg.sensor_offset_z_m;
         let scan_worker = ScanPlanWorker::spawn(cfg.obstacle_voxel_size_m.clamp(0.04, 0.20));
 
-        Self {
+        let mut rt = Self {
             cfg,
             boot_id,
             host_boot_id,
@@ -410,8 +419,15 @@ impl NavdRuntime {
             loop_history_first_seq: 1,
             last_geofence_alert_active: false,
             last_geofence_alert_zone: String::new(),
+            static_terrain: None,
+            static_terrain_map_path: String::new(),
+            live_terrain: None,
+            live_terrain_gen: 0,
+            combined_terrain: Arc::new(CombinedTerrainSemantics::default()),
             counters: Counters::default(),
-        }
+        };
+        rt.refresh_static_terrain();
+        rt
     }
 
     fn map_identity(&self) -> MlsMapIdentity {
@@ -431,6 +447,92 @@ impl NavdRuntime {
 
     fn has_valid_static_map(&self) -> bool {
         !self.map_path.is_empty() && Path::new(&self.map_path).is_file()
+    }
+
+    fn rebuild_combined_terrain(&mut self) {
+        self.combined_terrain = Arc::new(CombinedTerrainSemantics {
+            static_grid: self.static_terrain.clone(),
+            live_grid: self.live_terrain.clone(),
+        });
+    }
+
+    fn refresh_static_terrain(&mut self) {
+        if !self.cfg.terrain_semantics_enabled || self.map_path.is_empty() {
+            if self.static_terrain.is_some() || !self.static_terrain_map_path.is_empty() {
+                self.static_terrain = None;
+                self.static_terrain_map_path.clear();
+                self.rebuild_combined_terrain();
+            }
+            return;
+        }
+        if self.map_path == self.static_terrain_map_path {
+            return;
+        }
+        self.static_terrain_map_path = self.map_path.clone();
+        self.static_terrain = Path::new(&self.map_path)
+            .parent()
+            .map(|p| p.join(TERRAIN_SEMANTICS_FILENAME))
+            .filter(|p| p.is_file())
+            .and_then(|p| match read_terrain_semantics(&p) {
+                Ok(grid) => Some(Arc::new(grid)),
+                Err(err) => {
+                    eprintln!("[navd] warning: failed to load {}: {err}", p.display());
+                    None
+                }
+            });
+        self.rebuild_combined_terrain();
+    }
+
+    fn current_terrain_for_plan(&self) -> Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)> {
+        if !self.cfg.terrain_semantics_enabled || self.combined_terrain.is_empty() {
+            return None;
+        }
+        Some((Arc::clone(&self.combined_terrain), self.cfg.terrain_cost_params))
+    }
+
+    fn on_live_terrain_updated(&mut self) {
+        if !self.cfg.terrain_semantics_enabled || self.combined_terrain.is_empty() {
+            return;
+        }
+        let pose_xy = self.pose.map(|(p, _)| [p[0], p[1]]);
+        let sem = &self.combined_terrain;
+        let params = &self.cfg.terrain_cost_params;
+        let hit_local = self
+            .last_local_path
+            .iter()
+            .any(|&p| sem.cost_multiplier_at_body(p, params) > 4.0);
+        let Some(g) = self.active_goal.as_mut() else {
+            return;
+        };
+        if hit_local {
+            g.spline_dirty = true;
+            return;
+        }
+        let mut hit_ref = false;
+        let near = |p: [f64; 3]| -> bool {
+            pose_xy.is_none_or(|pxy| (p[0] - pxy[0]).hypot(p[1] - pxy[1]) <= 12.0)
+        };
+        for w in g.reference_path.windows(2) {
+            let dx = w[1][0] - w[0][0];
+            let dy = w[1][1] - w[0][1];
+            let dz = w[1][2] - w[0][2];
+            let len = dx.hypot(dy);
+            let steps = (len / 0.25).ceil().max(1.0) as usize;
+            for k in 0..=steps {
+                let t = (k as f64) / (steps as f64);
+                let pt = [w[0][0] + t * dx, w[0][1] + t * dy, w[0][2] + t * dz];
+                if near(pt) && sem.cost_multiplier_at_body(pt, params) > 4.0 {
+                    hit_ref = true;
+                    break;
+                }
+            }
+            if hit_ref {
+                break;
+            }
+        }
+        if hit_ref {
+            g.spline_dirty = true;
+        }
     }
 
     fn requires_map_tf(&self) -> bool {
@@ -923,6 +1025,7 @@ impl NavdRuntime {
                 options: self.cfg.octo_options,
                 no_go: self.geofence.mls_no_go_regions(),
                 temporary_overlay: overlay,
+                terrain_semantics: self.current_terrain_for_plan(),
                 cancel: Arc::clone(&cancel_flag),
             };
             if self.planner.submit(job).is_ok() {
@@ -1151,6 +1254,7 @@ impl NavdRuntime {
                 options: self.cfg.octo_options,
                 no_go: self.geofence.mls_no_go_regions(),
                 temporary_overlay: TemporaryOverlay::default(),
+                terrain_semantics: self.current_terrain_for_plan(),
                 cancel: Arc::clone(&cancel_flag),
             };
             self.planner.submit(job)?;
@@ -1349,6 +1453,7 @@ impl NavdRuntime {
                     if req.map_content_epoch > 0 {
                         self.map_content_epoch = req.map_content_epoch;
                     }
+                    self.refresh_static_terrain();
                     let yaw = yaw_from_quat(&req.goal.orientation);
                     match self.start_goal(
                         req.task_id.clone(),
@@ -1564,6 +1669,7 @@ impl NavdRuntime {
                                 req.map_frame.clone()
                             };
                         }
+                        self.refresh_static_terrain();
                         if self.has_valid_static_map() {
                             let _ = self.planner.submit(PlanWorkerJob::Prewarm {
                                 request_id: req.request_id.clone(),
@@ -1605,6 +1711,7 @@ impl NavdRuntime {
                 if !req.map_frame.is_empty() {
                     self.map_frame = req.map_frame.clone();
                 }
+                self.refresh_static_terrain();
                 if self.has_valid_static_map() {
                     let _ = self.planner.submit(PlanWorkerJob::Prewarm {
                         request_id: req.request_id.clone(),
@@ -2873,6 +2980,11 @@ impl NavdRuntime {
                                         max_acc: amax,
                                         submit_s: scan_s,
                                         grid_snapshot,
+                                        terrain_semantics: self.current_terrain_for_plan().map(
+                                            |(sem, params)| {
+                                                (sem, params, self.cfg.terrain_semantics_bspline_weight)
+                                            },
+                                        ),
                                     }) {
                                         self.scan_plan_in_flight = Some(job_id);
                                         self.scan_plan_submitted_at_s = mono_s;
@@ -3494,6 +3606,8 @@ impl NavdRuntime {
             "local_map": local_map_info,
             "local_map_occupied_cells": self.scene.occupied_cells(),
             "local_map_generation": self.scene.generation(),
+            "terrain_semantics_static_cells": self.combined_terrain.static_len(),
+            "terrain_semantics_live_cells": self.combined_terrain.live_len(),
             "dynamic_clusters": self.scene.dynamic_cluster_count(),
             "predicted_volumes": self.scene.predicted_volume_count(),
             "scan_spline_active": self.scan_local.has_trajectory(),
@@ -3624,6 +3738,8 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::MOTION_POSTURE_ACK.wire_key,
         topics::MOTION_POSTURE_ACK.qos,
     )?;
+    let terrain_sem_sub =
+        session.declare_subscriber("rt/maps/terrain_semantics", QosProfile::MapGrid)?;
 
     // Publishers
     let cmd_vel_pub = session.declare_typed_publisher::<msg::FinalVelocityCommand>(
@@ -3913,6 +4029,24 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             }
         }
 
+        let mut latest_sem_bytes: Option<Vec<u8>> = None;
+        while let Some(sample) = terrain_sem_sub.take() {
+            latest_sem_bytes = Some(sample.as_bytes().to_vec());
+        }
+        if let Some(bytes) = latest_sem_bytes {
+            if rt.cfg.terrain_semantics_enabled {
+                if let Ok((gen, _stamp_ns, grid)) = decode_snapshot(&bytes) {
+                    if gen != rt.live_terrain_gen || rt.live_terrain.is_none() {
+                        rt.live_terrain_gen = gen;
+                        rt.live_terrain = Some(Arc::new(grid));
+                        rt.rebuild_combined_terrain();
+                        rt.on_live_terrain_updated();
+                        status_dirty = true;
+                    }
+                }
+            }
+        }
+
         while let Ok(Some((ds, _))) = driver_sub.take() {
             rt.stop_evidence.on_driver_state(&ds, mono_s);
         }
@@ -3986,6 +4120,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         goal: mls_pose([req.goal.x, req.goal.y, req.goal.z], 0.0),
                         options: rt.cfg.octo_options,
                         no_go: rt.geofence.mls_no_go_regions(),
+                        terrain_semantics: rt.current_terrain_for_plan(),
                     });
                 } else {
                     let pts = sample_straight_line(start_pos, [req.goal.x, req.goal.y, req.goal.z], 0.5);
