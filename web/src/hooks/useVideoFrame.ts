@@ -98,7 +98,7 @@ export function useVideoFrame(
       })
     }
 
-    video.srcObject = stream
+    if (video.srcObject !== stream) video.srcObject = stream
     const hasVideoFrameCallback = typeof video.requestVideoFrameCallback === 'function'
     if (hasVideoFrameCallback) scheduleFrame()
     else {

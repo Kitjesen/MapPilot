@@ -425,7 +425,7 @@ function ComposerMenu({ label, value, options, disabled, allowOpenWhenDisabled =
         return <button type="button" key={option.id} role="menuitemradio" aria-checked={option.id === value}
           data-unconfigured={unconfigured || undefined}
           disabled={unconfigured ? !canConfigure : disabled}
-          title={unconfigured ? option.provider === 'codex' ? '点击前往登录 Codex' : `点击配置 ${option.key_env || '模型连接'}` : undefined}
+          title={unconfigured ? option.provider === 'codex' ? '点击前往登录 Codex' : (isDebugMode() && option.key_env ? `点击配置 ${option.key_env}` : '点击配置模型连接') : undefined}
           onClick={() => {
             if (unconfigured) {
               onManage?.(option.provider)
@@ -622,6 +622,9 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   useEffect(() => { setBotProfile(readBotProfile(conversation.botId)); setBotRoster(readBotRoster()) }, [conversation.botId])
   useEffect(() => { setSharingId(null) }, [currentId])
   useEffect(() => { setEditingTitle(null) }, [currentId])
+  useEffect(() => { setSnapshotError('') }, [currentId, conversation.botId])
+  useEffect(() => { if (!conversation.open) setSnapshotError('') }, [conversation.open])
+  useEffect(() => { if (conversation.error || conversation.optionsError) setSnapshotError('') }, [conversation.error, conversation.optionsError])
   const hasOptions = Boolean(conversation.options)
   useEffect(() => {
     if (!hasOptions || typeof fetchBotRosterFromServer !== 'function') return
@@ -717,6 +720,8 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   const historyViewport = useRef<HTMLDivElement>(null)
   const historyPositions = useRef(new Map<string, { top: number; follow: boolean }>())
   const latestTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const historyContent = useRef<HTMLDivElement>(null)
+  const historyScrollState = useRef<{ lastTop: number; suppressUntil: number; touchY: number | null }>({ lastTop: 0, suppressUntil: 0, touchY: null })
   const [awayConversation, setAwayConversation] = useState<string | null>(null)
   const [sideDocked, setSideDocked] = useState(false)
   useEffect(() => { if (!conversation.open) setSideDocked(false) }, [conversation.open])
@@ -889,6 +894,8 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     const saved = historyPositions.current.get(id)
     followLatest.current = saved?.follow ?? true
     viewport.scrollTop = followLatest.current ? viewport.scrollHeight : saved?.top ?? 0
+    historyScrollState.current.lastTop = viewport.scrollTop
+    historyScrollState.current.suppressUntil = 0
     const frame = requestAnimationFrame(() => setAwayConversation(followLatest.current ? null : id))
     const positions = historyPositions.current
     return () => {
@@ -900,12 +907,27 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   useLayoutEffect(() => {
     const viewport = historyViewport.current
     if (!viewport || !conversation.open) return
-    const follow = () => { if (followLatest.current) viewport.scrollTop = viewport.scrollHeight }
+    const follow = () => {
+      if (!followLatest.current) return
+      viewport.scrollTop = viewport.scrollHeight
+      historyScrollState.current.lastTop = viewport.scrollTop
+    }
     follow()
+    if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(follow)
-    for (const child of viewport.children) observer.observe(child)
+    if (historyContent.current) observer.observe(historyContent.current)
+    else for (const child of viewport.children) observer.observe(child)
     return () => observer.disconnect()
-  }, [conversation.open, messages, showHistory])
+  }, [
+    conversation.open,
+    messages,
+    conversation.snapshot?.turns,
+    conversation.snapshot?.approvals,
+    conversation.liveThoughts,
+    conversation.error,
+    conversation.notice,
+    showHistory,
+  ])
   useEffect(() => {
     const target = conversation.searchTarget
     if (!showHistory || !target || target.conversationId !== currentId || locatedSearch.current === target) return
@@ -914,6 +936,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     if (!element) return
     locatedSearch.current = target
     followLatest.current = false
+    historyScrollState.current.suppressUntil = Date.now() + 700
     setAwayConversation(target.conversationId)
     element.scrollIntoView({ block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
     element.focus({ preventScroll: true })
@@ -981,7 +1004,8 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   ) : null
 
   const followCardInMessages = Boolean(activeFollowSelection && messages.some(message => {
-    if (message.role !== 'tool' || message.metadata?.tool_name !== 'follow_person') return false
+    if (message.role !== 'tool') return false
+    if (message.kind !== 'follow_person' && message.metadata?.tool_name !== 'follow_person') return false
     try {
       const parsed = JSON.parse(message.text) as Record<string, unknown>
       return parsed.follow_task_id === activeFollowSelection.follow_task_id
@@ -994,7 +1018,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   const compactBar = !showHistory && !conversation.sessionListOpen && !conversation.active && !showExternalFollowCard
     && (approvals.length === 0 || Boolean(recipeOverlayActive)) && !conversation.draft.trim() && conversation.attachments.length === 0
     && !conversation.replyTo && !conversation.pending && !conversation.sending && !conversation.uploading
-    && !conversation.error && !snapshotError && !composerFocused && !mapSettings?.editing
+    && !conversation.error && !conversation.optionsError && !snapshotError && !composerFocused && !mapSettings?.editing
 
   async function handleCaptureSnapshot() {
     if (capturingSnapshot || controlsDisabled) return
@@ -1006,14 +1030,15 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
       const blob = await response.blob()
       if (!blob.size) throw new Error(text('Camera snapshot unavailable', '当前无可用相机画面'))
       const file = new File([blob], `camera-${Date.now()}.jpg`, { type: blob.type || 'image/jpeg' })
-      await conversation.addAttachments([file])
+      const added = await conversation.addAttachments([file])
+      if (added !== true) return
       const poseSummary = robotPose
         ? text(
           `Current pose: X ${robotPose.x.toFixed(2)}, Y ${robotPose.y.toFixed(2)}, Z ${robotPose.z.toFixed(2)}, yaw ${robotPose.yawDeg.toFixed(0)}°${robotPose.mapName ? `, map ${robotPose.mapName}` : ''}. Analyze what is ahead from this live camera frame.`,
           `结合当前相机画面与位姿（X ${robotPose.x.toFixed(2)}, Y ${robotPose.y.toFixed(2)}, Z ${robotPose.z.toFixed(2)}, 航向 ${robotPose.yawDeg.toFixed(0)}°${robotPose.mapName ? `，地图 ${robotPose.mapName}` : ''}）分析前方环境与障碍情况。`,
         )
         : text('Analyze what is ahead from this live camera frame.', '结合当前相机画面分析前方环境与障碍情况。')
-      conversation.setDraft(`${conversation.draft.trim() ? `${conversation.draft}\n` : ''}${poseSummary}`.slice(0, 8000))
+      conversation.setDraft(current => `${current.trim() ? `${current}\n` : ''}${poseSummary}`.slice(0, 8000))
       conversation.setOpen(true)
       draftInput.current?.focus()
     } catch (reason) {
@@ -1023,10 +1048,12 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     }
   }
 
+  const isSideDocked = sideDocked && conversation.open && !expanded
+
   return (
     <section ref={root}
-      className={`${styles.conversation} ${mapSettings?.editing ? styles.editing : ''} ${expanded && conversation.open ? styles.expanded : ''} ${sideDocked && conversation.open && !expanded ? styles.sideDocked : ''}`}
-      data-side-docked={sideDocked && conversation.open && !expanded ? 'true' : undefined}
+      className={`${styles.conversation} ${mapSettings?.editing ? styles.editing : ''} ${expanded && conversation.open ? styles.expanded : ''} ${isSideDocked ? styles.sideDocked : ''}`}
+      data-side-docked={isSideDocked || undefined}
       data-agent-conversation
       data-compact={compactBar || undefined}
       onFocus={event => {
@@ -1120,6 +1147,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
               aria-current={anchorId === message.id ? 'step' : undefined} onClick={() => {
                 setAnchorId(message.id)
                 followLatest.current = false
+                historyScrollState.current.suppressUntil = Date.now() + 700
                 setAwayConversation(conversation.snapshot?.conversation_id ?? '')
                 const target = [...(root.current?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [])]
                   .find(element => element.dataset.messageId === message.id)
@@ -1127,15 +1155,52 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
               }}><span /></button>)}
           </nav>}
           <div ref={historyViewport} className={styles.messages} role="log" aria-live="polite" aria-relevant="additions text"
+            onWheel={event => {
+              if (event.deltaY < 0) {
+                followLatest.current = false
+                historyScrollState.current.suppressUntil = 0
+                clearTimeout(latestTimer.current)
+                const { scrollHeight, clientHeight } = event.currentTarget
+                if (scrollHeight > clientHeight) setAwayConversation(conversation.snapshot?.conversation_id ?? '')
+              } else if (event.deltaY > 0) {
+                historyScrollState.current.suppressUntil = 0
+              }
+            }}
+            onTouchStart={event => {
+              historyScrollState.current.touchY = event.touches[0]?.clientY ?? null
+            }}
+            onTouchMove={event => {
+              const y = event.touches[0]?.clientY
+              const startY = historyScrollState.current.touchY
+              if (y == null || startY == null) return
+              if (y > startY + 2) {
+                followLatest.current = false
+                historyScrollState.current.suppressUntil = 0
+                clearTimeout(latestTimer.current)
+                const { scrollHeight, clientHeight } = event.currentTarget
+                if (scrollHeight > clientHeight) setAwayConversation(conversation.snapshot?.conversation_id ?? '')
+              } else if (y < startY - 2) {
+                historyScrollState.current.suppressUntil = 0
+              }
+              historyScrollState.current.touchY = y
+            }}
             onScroll={event => {
               setSelectionQuote(null)
               const { scrollHeight, scrollTop, clientHeight } = event.currentTarget
-              followLatest.current = scrollHeight - scrollTop - clientHeight <= 48
+              const prevTop = historyScrollState.current.lastTop
+              historyScrollState.current.lastTop = scrollTop
+              const distance = scrollHeight - scrollTop - clientHeight
+              if (scrollTop < prevTop - 1) {
+                followLatest.current = false
+              } else if (Date.now() >= historyScrollState.current.suppressUntil) {
+                followLatest.current = distance <= 48
+              }
               clearTimeout(latestTimer.current)
               if (followLatest.current) setAwayConversation(null)
               else latestTimer.current = setTimeout(() => setAwayConversation(conversation.snapshot?.conversation_id ?? ''), 150)
             }}
             hidden={!messages.length && !turns.length && !conversation.active && !initialLoading && !approvals.length}>
+            <div ref={historyContent}>
             {initialLoading && <p className={styles.empty}>{text('Loading…', '读取中…')}</p>}
             {conversation.snapshot?.history_cursor != null && <button type="button" className={styles.iconButton}
               disabled={conversation.historyLoading} onClick={async () => {
@@ -1179,7 +1244,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                     : message.role === 'assistant'
                       ? <ReplyText id={message.id} text={message.text} locale={locale}
                         failureReason={message.kind === 'failed' ? turnsById.get(message.turn_id)?.failure_reason || message.text : undefined} />
-                      : message.role === 'tool' ? <ToolActivityGroup messages={group} onSelectModel={conversation.setModel} onOpenConnections={() => setConnectionsOpen(true)} now={conversation.snapshot?.server_time} active={turnsById.get(message.turn_id)?.state === 'running'}
+                      : message.role === 'tool' ? <ToolActivityGroup messages={group} onSelectModel={conversation.setModel} onOpenConnections={openConnections} now={conversation.snapshot?.server_time} active={turnsById.get(message.turn_id)?.state === 'running'}
                         awaiting={approvals.filter(approval => approval.turn_id === message.turn_id).map(approval => approval.tool_name)} /> : <>
                         {(turnsById.get(message.turn_id)?.reply_to_message_id || turnsById.get(message.turn_id)?.reply_quote) && <ReplyQuote locale={locale}
                           quote={turnsById.get(message.turn_id)?.reply_quote}
@@ -1240,7 +1305,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                 <div className={styles.approvalTitle}><ShieldCheck size={16} aria-hidden="true" />
                   <strong>{approvalAction(approval.tool_name)}</strong><span>{approval.state === 'pending' ? text('Awaiting approval', '等待确认')
                     : approval.state === 'approved' ? text('Allowed', '已允许') : approval.state === 'denied' ? text('Denied', '已拒绝') : text('Closed', '已关闭')}</span></div>
-                {approval.tool_name === 'run_python' && <><p>将在本机运行分析脚本，使用本轮观测数据，此环境不是隔离沙箱。</p><pre className={styles.approvalArguments}>{String(approval.arguments.code ?? '')}</pre></>}
+                {approval.tool_name === 'run_python' && <><p>将在本机运行分析脚本。</p><pre className={styles.approvalArguments}>{String(approval.arguments.code ?? '')}</pre></>}
                 {approval.tool_name === 'save_map_copy' && <dl className={styles.approvalFields}>
                   <div><dt>原地图</dt><dd>{String(approval.arguments.map_id ?? '—')}</dd></div>
                   <div><dt>另存为</dt><dd>{String(approval.arguments.name ?? '—')}</dd></div>
@@ -1282,8 +1347,10 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
               </section>)}
             </section>}
             <div ref={historyEnd} />
+            </div>
           </div>
           {showLatest && <button type="button" className={styles.latest} onClick={() => {
+            historyScrollState.current.suppressUntil = 0
             followLatest.current = true
             historyEnd.current?.scrollIntoView({ block: 'nearest' })
             setAwayConversation(null)
@@ -1299,7 +1366,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
       {!conversation.sessionListOpen
         && (workStatus || !conversation.options)
         && !(recipeOverlayActive && !showHistory && approvals.length > 0)
-        && (conversation.open || Boolean(conversation.options) || Boolean(conversation.active) || approvals.length > 0 || conversation.sending || conversation.uploading)
+        && (conversation.open || Boolean(conversation.options) || Boolean(conversation.optionsError) || Boolean(conversation.active) || approvals.length > 0 || conversation.sending || conversation.uploading)
         && <div className={styles.botStatus} role="status"
         data-tone={botState === 'waiting' ? 'waiting' : botState === 'error' || botState === 'unavailable' ? 'error' : 'working'}>
         <div className={styles.botCaption}>
@@ -1320,6 +1387,8 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
         {approvals.map(approval => <button type="button" key={approval.approval_id} onClick={() => {
           conversation.setSessionListOpen(false)
           conversation.setOpen(true)
+          followLatest.current = false
+          historyScrollState.current.suppressUntil = Date.now() + 700
           requestAnimationFrame(() => {
             const target = [...(root.current?.querySelectorAll<HTMLElement>('[data-approval-id]') ?? [])]
               .find(element => element.dataset.approvalId === approval.approval_id)
@@ -1329,7 +1398,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
         }}><ShieldCheck size={12} />{approvalAction(approval.tool_name)}<ChevronDown size={12} /></button>)}
       </nav>}
       {(conversation.error && !conversation.optionsError) || snapshotError
-        ? <p className={styles.connectionError} role="status">{snapshotError || conversation.error}</p> : null}
+        ? <p className={styles.connectionError} role="status">{!conversation.optionsError && conversation.error ? conversation.error : snapshotError}</p> : null}
       {!messages.length && !conversation.active && !conversation.sessionListOpen && conversation.options && !archived && <div className={styles.suggestions}>
         {[text('Check robot status', '查看机器人状态'), mapSettings?.map
           ? text('Inspect this map', '检查当前地图') : text('What can you help with?', '你能帮我做什么')].map(prompt => <button
@@ -1373,7 +1442,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
         editing={conversation.queuedEdit ?? null} setEditing={conversation.setQueuedEdit}
         onChange={conversation.changeQueuedMessage} onRecover={conversation.setDraft}
         draftEmpty={!conversation.draft && !conversation.pending && !conversation.attachments.length && !conversation.replyTo} />
-      <form className={styles.composer} onSubmit={event => { event.preventDefault(); void conversation.send() }}>
+      <form className={styles.composer} onSubmit={event => { event.preventDefault(); setSnapshotError(''); void conversation.send() }}>
         {conversation.replyTo && <ReplyQuote locale={locale} message={messages.find(message => message.id === conversation.replyTo)}
           quote={conversation.replyQuote}
           disabled={Boolean(conversation.pending) || !conversation.editable} onClear={() => conversation.setReplyTo('')} />}
@@ -1385,7 +1454,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                 if (event.key === 'Enter') event.preventDefault()
                 return
               }
-              if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void conversation.send() }
+              if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); setSnapshotError(''); void conversation.send() }
               if (event.key === 'Escape') { conversation.setOpen(false); event.currentTarget.blur() }
             }}
             placeholder={mapSettings?.map ? text('Edit this map or find an inspection point…', '补齐选区、标注玻璃、查找巡检点…') : text('Talk to the robot…', '与机器人对话…')} aria-label={text('Message to the robot', '与机器人对话')}
@@ -1422,10 +1491,16 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
               disabled={controlsDisabled || reasoningOptions.length <= 1} reasoning
               placeholder={text('Default', '默认')} onChange={conversation.setReasoning} />
             <ComposerMenu label={text('Model', '模型')} value={conversation.model} options={availableModels}
-              disabled={controlsDisabled} allowOpenWhenDisabled={!conversation.options && !conversation.sending && !conversation.uploading && !conversation.sessionBusy && !conversation.pending}
+              disabled={!conversation.options || conversation.sending || conversation.uploading || Boolean(conversation.sessionBusy) || archived}
+              allowOpenWhenDisabled={!conversation.options && !conversation.sending && !conversation.uploading && !conversation.sessionBusy}
               placeholder={conversation.optionsLoading ? text('Connecting…', '连接中…') : text('Disconnected', '未连接')}
               onChange={conversation.setModel} onManage={openConnections} />
           </div>
+          {conversation.pending && <button type="button" className={styles.discardPendingButton}
+            disabled={conversation.sending || conversation.uploading || Boolean(conversation.sessionBusy)}
+            onClick={() => { setSnapshotError(''); conversation.discardPending?.(); draftInput.current?.focus() }}
+            aria-label={text('Cancel retry', '取消重试')} title={text('Cancel retry', '取消重试')}>
+            {text('Cancel', '取消重试')}</button>}
           {activeTurn && typeof conversation.cancelTurn === 'function' && <button type="button" className={styles.stopButton}
             disabled={Boolean(conversation.cancelling)} onClick={() => { void conversation.cancelTurn?.() }}
             aria-label={text('Stop current turn', '停止当前轮')} title={text('Stop current turn', '停止当前轮')}>

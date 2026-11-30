@@ -164,11 +164,17 @@ export function navigationTaskReasonMessage(reason: string): string {
   return reason
 }
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined'
+    && typeof URLSearchParams !== 'undefined'
+    && new URLSearchParams(window.location?.search ?? '').get('debug') === '1'
+}
+
 /**
  * Convert native reason codes into the short message an operator needs.
- * Known reasons explain the affected step; unknown values stay visible for diagnosis.
+ * Known reasons explain the affected step; unknown codes stay hidden unless debug=1.
  */
-export function operatorReasonMessage(reason: string, locale: Locale): string {
+export function operatorReasonMessage(reason: string, locale: Locale, debug = isDebugMode()): string {
   const value = reason.trim()
   if (!value) return ''
 
@@ -291,7 +297,8 @@ export function operatorReasonMessage(reason: string, locale: Locale): string {
   if (match) return locale === 'zh' ? match[1] : match[2]
 
   if (/^[a-z][a-z0-9_:-]*$/i.test(value)) {
-    return locale === 'zh' ? `导航状态：${value}` : `Navigation status: ${value}`
+    if (debug) return locale === 'zh' ? `导航状态：${value}` : `Navigation status: ${value}`
+    return locale === 'zh' ? '导航受限' : 'Navigation limited'
   }
   return value
 }

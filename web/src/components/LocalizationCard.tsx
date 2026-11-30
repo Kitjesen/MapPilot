@@ -83,7 +83,7 @@ export function LocalizationCard({ sseState, localNowS, locale, initialTab = 'sl
       </div>
       <div className={styles.body}>
         {tab === 'slam' && <PosePanel sseState={sseState} localNowS={localNowS} locale={locale} debug={debugMode} />}
-        {tab === 'gnss' && <GnssPanel localNowS={localNowS} locale={locale} />}
+        {tab === 'gnss' && <GnssPanel localNowS={localNowS} locale={locale} debug={debugMode} />}
         {tab === 'fusion' && <FusionPanel sseState={sseState} locale={locale} />}
       </div>
     </div>
@@ -194,7 +194,7 @@ function fixTypeLabel(code: number | undefined, locale: Locale): string {
   return (locale === 'en' ? en[code] : zh[code]) ?? String(code)
 }
 
-function GnssPanel({ localNowS, locale }: { localNowS: number; locale: Locale }) {
+function GnssPanel({ localNowS, locale, debug }: { localNowS: number; locale: Locale; debug: boolean }) {
   const [snapshot, setSnapshot] = useState<{ data: Record<string, unknown>; receivedAt: number } | null>(null)
   const [error, setError] = useState('')
   useEffect(() => {
@@ -208,7 +208,7 @@ function GnssPanel({ localNowS, locale }: { localNowS: number; locale: Locale })
         setSnapshot({ data, receivedAt: started }); setError('')
       } catch (cause) {
         if (abort.signal.aborted) return
-        setSnapshot(null); setError(String(cause))
+        setSnapshot(null); setError(cause instanceof Error ? cause.message : String(cause))
       } finally { if (!abort.signal.aborted) timer = setTimeout(() => void poll(), 1000) }
     }
     void poll()
@@ -236,7 +236,7 @@ function GnssPanel({ localNowS, locale }: { localNowS: number; locale: Locale })
       <Field label={locale === 'en' ? 'Accuracy' : '精度'} value={fmt(num(location, 'accuracy_m'), 3)} unit="m" />
       <Field label={locale === 'en' ? 'Fix quality' : '定位级别'} value={fixTypeLabel(num(location, 'fix_type'), locale)} />
       <Field label={locale === 'en' ? 'Age' : '更新间隔'} value={fmt(age, 1)} unit="s" />
-    </div> : <Empty text={error || (locale === 'en' ? 'No satellite fix' : '暂无卫星定位')} />}
+    </div> : <Empty text={error ? (debug ? error : (locale === 'en' ? 'Satellite data unavailable' : '卫星数据读取失败')) : (locale === 'en' ? 'No satellite fix' : '暂无卫星定位')} />}
   </>
 }
 

@@ -64,28 +64,37 @@ function AnswerText({ answer, sources, activeCitation, onCitation, cursor }: { a
   </div>
 }
 
+const TOKEN_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7af]\s*|[^\s\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7af]+\s*|\s+/g
+
+function tokenizeAnswer(text: string): string[] {
+  return text.match(TOKEN_RE) ?? []
+}
+
 export function AIAnswer({ question, sources, answer, streaming = false, animate = true, speed = 38, followUps = [], onFollowUp, onRegenerate, onStop, onFeedback, feedbackReasons = defaultReasons, onCopy, framed = false, className = '' }: AIAnswerProps) {
   const [visibleAnswer, setVisibleAnswer] = useState(animate ? '' : answer)
   const [activeCitation, setActiveCitation] = useState<number | null>(null)
   const [feedback, setFeedback] = useState<'up' | 'down' | null>(null)
   const [showReasons, setShowReasons] = useState(false)
   const [copyState, setCopyState] = useState<'idle' | 'done'>('idle')
-  const answerRef = useRef(answer)
+  const visibleRef = useRef(animate ? '' : answer)
 
   useEffect(() => {
-    if (!animate) return
-    if (answerRef.current !== answer && answer.startsWith(answerRef.current)) {
-      answerRef.current = answer
-    } else {
-      answerRef.current = answer
+    if (!animate) {
+      visibleRef.current = answer
+      return
     }
-    const words = answer.match(/\S+\s*/g) ?? []
-    if (!words.length) return
+    const prefix = answer.startsWith(visibleRef.current) ? visibleRef.current : ''
+    visibleRef.current = prefix
+    const remaining = answer.slice(prefix.length)
+    const tokens = tokenizeAnswer(remaining)
+    if (!tokens.length) return
     let index = 0
     const interval = window.setInterval(() => {
       index += 1
-      setVisibleAnswer(words.slice(0, index).join(''))
-      if (index >= words.length) window.clearInterval(interval)
+      const next = prefix + tokens.slice(0, index).join('')
+      visibleRef.current = next
+      setVisibleAnswer(next)
+      if (index >= tokens.length) window.clearInterval(interval)
     }, Math.max(18, Math.round(1000 / Math.max(1, speed))))
     return () => window.clearInterval(interval)
   }, [answer, animate, speed])
@@ -98,7 +107,9 @@ export function AIAnswer({ question, sources, answer, streaming = false, animate
 
   const activeSource = activeCitation == null ? null : sources[activeCitation - 1]
   const sourceCopy = useMemo(() => answerCopyText(answer, sources), [answer, sources])
-  const displayed = answer ? (animate ? visibleAnswer : answer) : ''
+  const displayed = answer
+    ? (animate ? (answer.startsWith(visibleAnswer) ? visibleAnswer : '') : answer)
+    : ''
   const caughtUp = displayed.length >= answer.length
 
   const copy = async () => {

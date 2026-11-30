@@ -31,11 +31,9 @@ export function useVideoDecodeRate(
       callbackId = video.requestVideoFrameCallback(observe)
     }
 
-    video.srcObject = stream
     if (typeof video.requestVideoFrameCallback !== 'function') {
       return () => {
         active = false
-        if (video.srcObject === stream) video.srcObject = null
       }
     }
 
@@ -44,7 +42,6 @@ export function useVideoDecodeRate(
       active = false
       setSample(null)
       if (callbackId !== null) video.cancelVideoFrameCallback(callbackId)
-      if (video.srcObject === stream) video.srcObject = null
     }
   }, [enabled, stream, videoRef])
 

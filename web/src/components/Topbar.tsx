@@ -65,12 +65,14 @@ export function Topbar(props: TopbarProps) {
   const [dragging, setDragging] = useState(false)
   const [dockWidth, setDockWidth] = useState(INITIAL_DOCK_WIDTH)
   const dockRef = useRef<HTMLElement>(null)
+  const collapseButtonRef = useRef<HTMLButtonElement>(null)
   const [position, setPosition] = useState(() => {
     const layout = loadLayouts().operatorDock
     return { x: layout?.x ?? 16, y: layout?.y ?? 14 }
   })
-  const dragRef = useRef<{ startX: number; startY: number; originX: number; originY: number; moved: boolean } | null>(null)
+  const dragRef = useRef<{ startX: number; startY: number; originX: number; originY: number; moved: boolean; fromCollapseButton: boolean } | null>(null)
   const suppressClickRef = useRef(false)
+  const suppressClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mapInfoMenu = useRef<HTMLDetailsElement>(null)
   const closeSettings = useCallback(() => { setSettingsOpen(false) }, [setSettingsOpen])
   const observe = isObservationMode()
@@ -92,6 +94,11 @@ export function Topbar(props: TopbarProps) {
     : text(locale, 'Waiting for data', '等待连接')
 
   useEffect(() => {
+    suppressClickRef.current = false
+    if (suppressClickTimerRef.current !== null) {
+      clearTimeout(suppressClickTimerRef.current)
+      suppressClickTimerRef.current = null
+    }
     const element = dockRef.current
     if (!element) return
     if (collapsed) for (const menu of element.querySelectorAll<HTMLDetailsElement>('details[data-hover-menu]')) menu.open = false
@@ -99,6 +106,10 @@ export function Topbar(props: TopbarProps) {
     observer.observe(element)
     return () => observer.disconnect()
   }, [collapsed])
+
+  useEffect(() => () => {
+    if (suppressClickTimerRef.current !== null) clearTimeout(suppressClickTimerRef.current)
+  }, [])
 
   const dockHeight = useCallback((isCollapsed: boolean) => {
     if (isCollapsed) return 56
@@ -124,6 +135,7 @@ export function Topbar(props: TopbarProps) {
       originX: position.x,
       originY: position.y,
       moved: false,
+      fromCollapseButton: handle === collapseButtonRef.current,
     }
     handle.setPointerCapture?.(event.pointerId)
     setDragging(true)
@@ -141,7 +153,14 @@ export function Topbar(props: TopbarProps) {
   const endDrag = useCallback(() => {
     const drag = dragRef.current
     if (!drag) return
-    if (drag?.moved) suppressClickRef.current = true
+    if (drag.moved && drag.fromCollapseButton) {
+      suppressClickRef.current = true
+      if (suppressClickTimerRef.current !== null) clearTimeout(suppressClickTimerRef.current)
+      suppressClickTimerRef.current = setTimeout(() => {
+        suppressClickRef.current = false
+        suppressClickTimerRef.current = null
+      }, 0)
+    }
     dragRef.current = null
     setDragging(false)
   }, [])
@@ -212,13 +231,17 @@ export function Topbar(props: TopbarProps) {
     <>
       <header ref={dockRef} className={`${styles.topbar} ${collapsed ? styles.collapsed : ''} ${dragging ? styles.dragging : ''}`} data-dock-open={!collapsed || undefined} style={dockStyle}
         onPointerDown={beginDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag}>
-        <button className={styles.collapseButton} data-dock-drag
+        <button ref={collapseButtonRef} className={styles.collapseButton} data-dock-drag
           aria-label={`${text(locale, 'Expand controls', '展开操作坞')}${compactContext ? ` · ${compactContext}` : ''}`}
           aria-describedby={connectionNotice ? 'operator-connection-notice' : undefined}
           title={`${text(locale, 'Expand controls', '展开操作坞')}${compactContext ? ` · ${compactContext}` : ''}`}
           onClick={() => {
             if (suppressClickRef.current) {
               suppressClickRef.current = false
+              if (suppressClickTimerRef.current !== null) {
+                clearTimeout(suppressClickTimerRef.current)
+                suppressClickTimerRef.current = null
+              }
               return
             }
             setCollapsed(false)

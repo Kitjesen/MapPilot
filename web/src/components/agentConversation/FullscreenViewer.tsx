@@ -21,6 +21,8 @@ export type FullscreenViewerProps = {
 
 export function FullscreenViewer({ open, title, kind, src, alt = '', table, children, onClose }: FullscreenViewerProps) {
   const closeButton = useRef<HTMLButtonElement>(null)
+  const onCloseRef = useRef(onClose)
+  useEffect(() => { onCloseRef.current = onClose }, [onClose])
 
   useEffect(() => {
     if (!open) return
@@ -32,7 +34,7 @@ export function FullscreenViewer({ open, title, kind, src, alt = '', table, chil
       if (event.key !== 'Escape') return
       event.preventDefault()
       event.stopPropagation()
-      onClose()
+      onCloseRef.current()
     }
     document.addEventListener('keydown', onKeyDown, true)
     return () => {
@@ -40,7 +42,7 @@ export function FullscreenViewer({ open, title, kind, src, alt = '', table, chil
       document.removeEventListener('keydown', onKeyDown, true)
       if (previousFocus?.isConnected) previousFocus.focus()
     }
-  }, [open, onClose])
+  }, [open])
 
   if (!open) return null
 

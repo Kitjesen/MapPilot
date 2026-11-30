@@ -28,6 +28,7 @@ export function useMenuDismiss(root: RefObject<HTMLElement | null>, enabled = tr
               state.openedByHover = true
             }
           } else {
+            if (document.activeElement && menu.contains(document.activeElement)) return
             menu.open = false
             state.openedByHover = false
           }
@@ -57,13 +58,16 @@ export function useMenuDismiss(root: RefObject<HTMLElement | null>, enabled = tr
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
       let summary: HTMLElement | null = null
+      let closedAny = false
       for (const menu of menus()) {
         cancel(menu)
         if (menu.open) {
           menu.open = false
+          closedAny = true
           summary ??= menu.querySelector('summary')
         }
       }
+      if (closedAny) event.preventDefault?.()
       summary?.focus()
     }
     element.addEventListener('pointerover', hover)

@@ -18,18 +18,46 @@
 }
 
 .topbar:not(.collapsed) {
+  z-index: 38;
   width: max-content;
 }
 
-@media (max-width: 1480px) and (min-width: 701px) {
+@media (min-width: 1200px) and (max-width: 1720px) {
   .topbar:not(.collapsed) {
     flex-wrap: wrap;
-    max-width: min(410px, calc(50vw - 196px));
+    max-width: min(460px, calc(50vw - 220px));
     border-radius: var(--hud-radius);
   }
 
   .topbar:not(.collapsed) .dockContent {
     width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .topbar:not(.collapsed) .right {
+    margin-left: auto;
+    gap: 4px;
+  }
+
+  .topbar:not(.collapsed) .sceneActionsSlot:not(:empty) {
+    flex: 1 0 100%;
+    border-left: 0;
+    border-top: 1px solid var(--hud-sep);
+    margin-left: 0;
+    padding: 6px 4px 2px;
+  }
+}
+
+@media (max-width: 1199px) and (min-width: 701px) {
+  .topbar:not(.collapsed) {
+    flex-wrap: wrap;
+    max-width: calc(100vw - 32px);
+    border-radius: var(--hud-radius);
+  }
+
+  .topbar:not(.collapsed) .dockContent {
+    width: 100%;
+    flex-wrap: wrap;
   }
 
   .topbar:not(.collapsed) .right {
@@ -693,6 +721,7 @@
 
   .dockContent {
     flex: 1 0 100%;
+    flex-wrap: wrap;
     gap: 4px;
   }
 

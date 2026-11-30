@@ -9,7 +9,12 @@ interface MapSaveHistoryProps {
   readOnly: boolean
 }
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
 export function MapSaveHistory({ operations, saves, readOnly }: MapSaveHistoryProps) {
+  const debugMode = isDebugMode()
   const { history, busy, act, onContinue } = saves
   const feedback = saves.feedback && operations.some(operation => operation.operation_id === saves.feedback?.id)
     ? saves.feedback : null
@@ -30,7 +35,7 @@ export function MapSaveHistory({ operations, saves, readOnly }: MapSaveHistoryPr
       </div>
       {(operation.reason_code || (operation.state === 'FAILED' && operation.message))
         && <p className={styles.reason}>{mapSaveReason(operation)}</p>}
-      {id && <p className={styles.id} title={id}>任务 {id}</p>}
+      {debugMode && id && <p className={styles.id} title={id}>任务 {id}</p>}
       {canOptimize && <p className={styles.reason}>按这次存档重新生成，完成后替换同名地图。</p>}
       <div className={styles.actions}>
         {running && id && <button type="button" onClick={() => onContinue({
@@ -42,7 +47,7 @@ export function MapSaveHistory({ operations, saves, readOnly }: MapSaveHistoryPr
         {canOptimize && <button type="button"
           disabled={readOnly || busy !== null || mapBusy} onClick={() => void act(operation, 'reoptimize')}
           title="重新对齐存档扫描并生成新版导航地图">重新优化</button>}
-        {operation.source_saved && id && <a href={api.mapSaveSourceUrl(id)} download={`${name}.pcd`}>下载存档 PCD</a>}
+        {operation.source_saved && id && <a href={api.mapSaveSourceUrl(id)} download={`${name}.pcd`}>下载点云</a>}
         {running && id && <button type="button" disabled={readOnly || busy !== null || operation.cancel_requested === true}
           onClick={() => void act(operation, 'cancel')}>{operation.cancel_requested ? '取消待确认' : '取消保存'}</button>}
       </div>

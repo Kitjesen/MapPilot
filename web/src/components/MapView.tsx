@@ -409,40 +409,6 @@ export function MapView({
               onOpenMap: name => { setEditTool(null); selectMap(name); void loadMaps() },
               onMapsChanged: () => void loadMaps(), onExitGuardChange: registerEditGuard,
             } : null}
-            inlineActions={!observe && !editing && selectedMap ? <>
-              {selectedInfo && mapIsActivationReady(selectedInfo) && !selectedNavigationMap && (
-                <button type="button" className={styles.directNavButton} disabled={!productSwitchAllowed}
-                  title={productSwitchReason || '直接加载并开始导航'} onClick={() => onUseMap(selectedMap)}>
-                  <Navigation size={15} />开始导航
-                </button>
-              )}
-              {selectedNavigationMap && (
-                <button type="button" className={styles.directNavButton} onClick={onReturnLive}>
-                  <Navigation size={15} />返回{returnLabel}
-                </button>
-              )}
-              {selectedInfo && mapIsActivationReady(selectedInfo) && !selectedNavigationMap && (
-                <button type="button" className={styles.inlineSubButton} disabled={!productSwitchAllowed}
-                  title={productSwitchReason || '指定初始位姿后导航'}
-                  onClick={() => { setUseInitialPose(true); setUseMapTarget({ name: selectedMap, action: 'nav' }) }}>
-                  指定位姿
-                </button>
-              )}
-              {selectedInfo?.has_pcd && onResumeMap && (
-                <button type="button" className={styles.inlineSubButton} disabled={!productSwitchAllowed}
-                  title={productSwitchReason || '基于此图续建图'}
-                  onClick={() => { setUseInitialPose(false); setUseMapTarget({ name: selectedMap, action: 'map' }) }}>
-                  <PlusCircle size={14} />续建图
-                </button>
-              )}
-              {selectedInfo && mapIsActivationReady(selectedInfo) && onExploreMap && (
-                <button type="button" className={styles.inlineSubButton} disabled={!productSwitchAllowed}
-                  title={productSwitchReason || '基于此图探索'}
-                  onClick={() => { setUseInitialPose(false); setUseMapTarget({ name: selectedMap, action: 'explore' }) }}>
-                  <Compass size={14} />探索
-                </button>
-              )}
-            </> : undefined}
             actions={<>
                 {selectedMap && <details className={styles.mapDetailsToggle} key={selectedMap} data-hover-menu>
                   <summary aria-label={`地图状态：${selectedIcon.label}`} title={selectedIcon.label} data-status={selectedIcon.kind}><MapStatusIcon kind={selectedIcon.kind} /></summary>
@@ -467,6 +433,13 @@ export function MapView({
                   <button className={styles.primaryButton} disabled={!productSwitchAllowed}
                     title={productSwitchReason || '加载这张地图并切换导航'} onClick={() => onUseMap(selectedMap)}>
                     <Navigation size={16} />开始导航
+                  </button>
+                )}
+                {!observe && !editing && selectedMap && selectedInfo && mapIsActivationReady(selectedInfo) && !selectedNavigationMap && (
+                  <button type="button" className={styles.quietButton} disabled={!productSwitchAllowed}
+                    title={productSwitchReason || '指定初始位姿后导航'}
+                    onClick={() => { setUseInitialPose(true); setUseMapTarget({ name: selectedMap, action: 'nav' }) }}>
+                    指定位姿
                   </button>
                 )}
                 {!observe && !editing && selectedMap && selectedInfo?.has_pcd && onResumeMap && (

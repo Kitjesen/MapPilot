@@ -1099,7 +1099,6 @@ test('attachment-only drafts persist metadata and timeout retries freeze model r
   assert.equal(original.model, 'model-a')
   assert.equal(original.reasoning, 'high')
   assert.equal(original.attachment_ids?.length, 1)
-  h.render().setModel('model-b')
   h.render().setReasoning('default')
   h.render().removeAttachment(original.attachment_ids![0])
   assert.equal(h.render().model, 'model-a')
@@ -1269,7 +1268,8 @@ test('composer menus show the selected model and reasoning without changing the 
   assert.doesNotMatch(html, /<select/)
   const pending = render({ message_id: 'original', text: '去门口' })
   assert.match(pending, /aria-label="思考深度"[^>]*aria-disabled="true"/)
-  assert.match(pending, /aria-label="模型"[^>]*aria-disabled="true"/)
+  assert.match(pending, /aria-label="模型"[^>]*aria-disabled="false"/)
+  assert.match(pending, /aria-label="取消重试"/)
   assert.match(pending, /aria-label="重试原消息"/)
 })
 

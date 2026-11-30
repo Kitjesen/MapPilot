@@ -73,7 +73,8 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
       if (target?.closest('input, select, textarea, [contenteditable="true"]')) return
       if (event.key === 'Escape') {
         event.preventDefault()
-        onDismiss()
+        if (goalHeadingEditing) onHeadingEditingChange(false)
+        else onDismiss()
       } else if (
         event.key === 'Enter'
         && !event.repeat
@@ -90,7 +91,7 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [canConfirm, directedExplorationBusy, goalSendPending, onConfirm, onDismiss])
+  }, [canConfirm, directedExplorationBusy, goalHeadingEditing, goalSendPending, onConfirm, onDismiss, onHeadingEditingChange])
 
   return (
     <section
@@ -151,11 +152,20 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
       </div>
       )}
 
+      {!isExplorationSession && goalHeadingEditing && (
+        <div className={styles.goalHeadingBar} role="group" aria-label="朝向设置操作">
+          <button type="button" className={styles.goalHeadingActionBtn} disabled={goalSendPending}
+            onClick={() => onHeadingEditingChange(false)}>退出设朝向</button>
+          <button type="button" className={styles.goalHeadingActionBtn} disabled={goalSendPending}
+            onClick={() => { onHeadingChange(undefined); onHeadingEditingChange(false) }}>不限朝向</button>
+        </div>
+      )}
+
       {!isExplorationSession && (
       <div className={styles.goalFooter}>
         <span className={styles.goalPlanSummary} role="status" aria-live="polite" aria-atomic="true"
           data-state={pendingGoalStatus}>
-          {goalHeadingEditing ? '拖动设定朝向，或选择不限朝向'
+          {goalHeadingEditing ? '点击或拖动地图设朝向'
             : goalSendPending ? '正在提交导航…'
               : goalPreviewPending ? '正在规划路线…'
                 : goalPreviewMessage || (previewCurrent ? goalDisabledReason || '路线已就绪' : '')
@@ -166,6 +176,7 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
         <details className={styles.goalSettings} name="lingtu-menu"
           onKeyDown={event => {
             if (event.key === 'Escape' && event.currentTarget.open) {
+              event.preventDefault()
               event.currentTarget.open = false
               event.currentTarget.querySelector('summary')?.focus()
               event.stopPropagation()

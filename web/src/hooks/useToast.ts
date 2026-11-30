@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import type { AppNotification, NotificationKind, Toast, ToastKind } from '../types'
-import { operatorReasonMessage } from '../services/navigationStatus'
+import { operatorReasonMessage } from '../services/navigationStatus.ts'
 import {
   loadNotifications,
   markAllNotificationsRead,
@@ -58,7 +58,7 @@ export function operatorToastMessage(message: string): string {
     })
     .replace(/\b(native_recorder_unavailable|recorder_unavailable)\b/gi, locale === 'zh' ? '未接入录制服务' : 'Recording unavailable')
     .replace(/\b(Failed to fetch|Load failed|NetworkError[^\s，。；;]*)\b/gi, locale === 'zh' ? '服务暂未响应' : 'Service unreachable')
-    .replace(/\bHTTP\s*(502|503|504)\b[^，。；;]*/gi, locale === 'zh' ? '服务暂未响应' : 'Service unavailable')
+    .replace(/\bHTTP\s*(502|503|504)\b[^，。；;）)]*/gi, locale === 'zh' ? '服务暂未响应' : 'Service unavailable')
     .replace(/\b(AbortError|TimeoutError|timed out)\b/gi, locale === 'zh' ? '请求超时' : 'Request timed out')
     // Request IDs and planner counters help developers, but do not help an operator recover.
     .replace(/\s*[（(]\s*#?[a-f0-9]{6,}\s*[）)]\s*$/i, '')

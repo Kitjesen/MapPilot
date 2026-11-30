@@ -15,6 +15,19 @@ import { IconGlyph } from '../icons/IconGlyph.tsx'
 import { conversationToolNames as toolNames, type ConversationActivityState, type ConversationMessage, type ConversationOptions } from '../../services/agentConversation.ts'
 import styles from '../AgentConversation.module.css'
 
+function isDebugMode(): boolean {
+  if (typeof window === 'undefined') return false
+  const search = window.location?.search ?? ''
+  if (!search) return false
+  try {
+    return typeof URLSearchParams === 'function'
+      ? new URLSearchParams(search).get('debug') === '1'
+      : /(?:^\?|&)debug=1(?:&|$)/.test(search)
+  } catch {
+    return false
+  }
+}
+
 function activityState(message: ConversationMessage): ConversationActivityState {
   const value = message.metadata?.activity_state
   if (value) return value
@@ -42,7 +55,7 @@ function WebSources({ sources, extracted }: { sources: unknown[]; extracted: boo
   })
   if (!entries.length) return <p className={styles.toolReason}>没有找到可展示的来源。</p>
   return <section className={styles.webSources} aria-label={extracted ? '网页正文' : '搜索来源'}>
-    <header>{extracted ? '网页正文' : `${entries.length} 个来源`}<span>Tavily · {extracted ? '提取结果' : '搜索摘要'}</span></header>
+    <header>{extracted ? '网页正文' : `${entries.length} 个来源`}<span>{extracted ? '提取结果' : '搜索摘要'}</span></header>
     {entries.map((source, index) => <article key={`${source.url}-${index}`}>
       <a href={source.url} target="_blank" rel="noreferrer"><span>{index + 1}</span><strong>{source.title}</strong><span aria-hidden="true">↗</span></a>
       <small className={styles.webSourceUrl}>{source.url}</small>
@@ -68,7 +81,7 @@ function ToolDetails({ text, result }: { text: string; result: Record<string, un
 }
 
 export function ToolActivityGroup({ messages, active, awaiting, now, onSelectModel, onOpenConnections }: {
-  messages: ConversationMessage[]; active: boolean; awaiting: string[]; now?: number; onSelectModel?: (model: string) => void; onOpenConnections?: () => void
+  messages: ConversationMessage[]; active: boolean; awaiting: string[]; now?: number; onSelectModel?: (model: string) => void; onOpenConnections?: (provider?: string) => void
 }) {
   messages = messages.filter((message, index) => {
     if (message.kind !== 'tool_start') return true
@@ -116,7 +129,7 @@ export function ToolActivityGroup({ messages, active, awaiting, now, onSelectMod
   </details>
 }
 
-export function ToolActivity({ message, active = true, awaiting = [], now, onSelectModel, onOpenConnections }: { message: ConversationMessage; active?: boolean; awaiting?: string[]; now?: number; onSelectModel?: (model: string) => void; onOpenConnections?: () => void }) {
+export function ToolActivity({ message, active = true, awaiting = [], now, onSelectModel, onOpenConnections }: { message: ConversationMessage; active?: boolean; awaiting?: string[]; now?: number; onSelectModel?: (model: string) => void; onOpenConnections?: (provider?: string) => void }) {
   const [expanded, setExpanded] = useState(false)
   const [enlarged, setEnlarged] = useState(false)
   const [copyState, setCopyState] = useState('')
@@ -253,16 +266,20 @@ export function ToolActivity({ message, active = true, awaiting = [], now, onSel
       {[...connections].map(([provider, models]) => {
         const ready = models.filter(model => model.configured)
         const label = ({ moonshot: 'Kimi', openai: 'OpenAI', codex: 'ChatGPT / Codex', claude: 'Claude', qwen: 'Qwen' } as Record<string, string>)[provider] ?? models[0].label
+        const missingHint = provider === 'codex'
+          ? '等待账号授权'
+          : (isDebugMode() && models[0].key_env ? `需要配置 ${models[0].key_env}` : '需要配置模型连接')
         return <section key={provider} className={styles.connectionCard}>
           <span className={styles.connectionLogo} aria-hidden="true">{provider === 'codex' ? <IconGlyph name="brand" size={22} /> : label.slice(0, 1)}</span>
-          <div><strong>{label}<span className={styles.connectionVerified} aria-label="提供商"><IconGlyph name={ready.length ? 'online' : 'offline'} size={11} /></span></strong><small>{ready.length ? provider === 'codex' ? '已授权，可选择模型' : '已配置，可选择模型' : provider === 'codex' ? '等待账号授权' : `需要配置 ${models[0].key_env ?? '模型连接'}`}</small></div>
-          <button type="button" className={styles.connectionAction} onClick={() => ready.length > 0 ? onSelectModel?.(ready[0].id) : onOpenConnections?.()}>{ready.length > 0 ? '选择模型' : '连接'}</button>
-          {ready.length > 0 && onSelectModel && <details className={styles.connectionModels}>
-            <summary>选择模型</summary><div>{ready.map(model => <button key={model.id} type="button" onClick={event => {
-              onSelectModel(model.id)
-              event.currentTarget.closest('details')?.removeAttribute('open')
-            }}>{model.label}</button>)}</div>
-          </details>}
+          <div><strong>{label}<span className={styles.connectionVerified} aria-label="提供商"><IconGlyph name={ready.length ? 'online' : 'offline'} size={11} /></span></strong><small>{ready.length ? provider === 'codex' ? '已授权，可选择模型' : '已配置，可选择模型' : missingHint}</small></div>
+          {ready.length === 0
+            ? <button type="button" className={styles.connectionAction} onClick={() => onOpenConnections?.(provider)}>连接</button>
+            : onSelectModel && <details className={styles.connectionModels}>
+              <summary>选择模型</summary><div>{ready.map(model => <button key={model.id} type="button" onClick={event => {
+                onSelectModel(model.id)
+                event.currentTarget.closest('details')?.removeAttribute('open')
+              }}>{model.label}</button>)}</div>
+            </details>}
         </section>
       })}
     </div>}

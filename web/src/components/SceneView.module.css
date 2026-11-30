@@ -3069,11 +3069,6 @@
     max-height: 65vh;
   }
 
-  .canvasOverlayTop {
-    top: 10px;
-    right: 10px;
-  }
-
   .scaleLabel {
     font-size: 10px;
   }
@@ -4067,6 +4062,19 @@
   top: calc(var(--camera-empty-top) + 64px);
   bottom: auto;
   right: var(--scene-tools-inset);
+  z-index: 19;
+}
+
+.workspace:has(.cameraPip:not(.cameraDockEmpty)) .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud {
+  right: calc(var(--camera-width) + var(--scene-tools-inset) + 12px);
+}
+
+.workspace:has(> .drawer) .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud {
+  right: calc(max(var(--camera-width), 320px) + var(--scene-tools-inset) + 12px);
+}
+
+.workspace:has(> .sidePanel) .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud {
+  right: calc(max(var(--camera-width), 336px) + var(--scene-tools-inset) + 12px);
 }
 
 .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud .gridScaleBadge {
@@ -4278,6 +4286,37 @@
   font-size: 12px;
   margin-left: 1px;
   color: var(--hud-muted);
+}
+
+.goalHeadingBar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.goalHeadingActionBtn {
+  flex: 1;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--hud-field);
+  color: var(--hud-fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.goalHeadingActionBtn:hover:not(:disabled) {
+  background: var(--hud-hover);
+}
+
+.goalHeadingActionBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .goalFooter {
@@ -4642,6 +4681,10 @@
     --scene-panel-top: calc(var(--camera-empty-top) + 56px + var(--robot-summary-height, 0px));
     right: calc(var(--camera-width) + var(--scene-tools-inset) + 12px);
   }
+
+  .workspace:has(.cameraPip:not(.cameraDockEmpty)):has(> .sidePanel) .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud {
+    right: calc(var(--camera-width) + 336px + var(--scene-tools-inset) + 24px);
+  }
 }
 
 @media (max-height: 520px) and (min-width: 600px) {
@@ -4813,6 +4856,10 @@
   box-shadow: none;
   pointer-events: none;
   text-shadow: var(--hud-text-shadow);
+}
+
+.centerTelemetry:has([data-loc-popover='true']) {
+  z-index: 24;
 }
 
 .speedHero {
@@ -5236,4 +5283,84 @@
   .singleGoalPanel .goalDismissBtn {
     min-height: 40px;
   }
+}
+
+@media (max-width: 1360px) {
+  .mapTools .cameraToggle,
+  .mapTools .sceneSaveBtn {
+    min-width: 38px;
+    padding: 0 9px;
+    gap: 4px;
+  }
+
+  .mapTools .cameraToggle>span,
+  .mapTools .sceneSaveBtn>span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .mapTools .cameraEntry {
+    min-width: 38px;
+  }
+}
+
+@media (min-width: 961px) and (max-width: 1280px) {
+  .missionDock {
+    width: min(320px, calc(100% - 24px));
+  }
+
+  .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .navigationPanels:not(:has([data-side-docked='true'])) {
+    left: 236px;
+    right: 356px;
+    width: auto;
+    max-width: 500px;
+    transform: none;
+  }
+}
+
+@media (min-width: 761px) and (max-width: 960px) {
+  .navigationPanels:not(:has([data-side-docked='true'])) {
+    left: 236px;
+    right: 20px;
+    width: auto;
+    max-width: 480px;
+    transform: none;
+  }
+
+  .missionDock {
+    right: 20px;
+    bottom: calc(92px + env(safe-area-inset-bottom));
+    width: min(328px, calc(100% - 40px));
+  }
+}
+
+@media (max-width: 1199px) {
+  .canvasOverlayTop {
+    top: 114px;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    max-width: calc(100% - 24px);
+  }
+}
+
+@media (max-width: 700px) {
+  .canvasOverlayTop {
+    top: 172px;
+  }
+}
+
+.navigationPanels:has([data-side-docked='true']) {
+  right: 20px;
+  left: auto;
+  bottom: 84px;
+  width: min(368px, calc(100vw - 40px));
+  max-width: none;
+  transform: none;
+  z-index: 26;
 }

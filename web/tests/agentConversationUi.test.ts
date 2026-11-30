@@ -744,7 +744,8 @@ test('unconfigured providers open configuration on click without being selected'
   assert.match(markup, /alt="openai"/)
   assert.match(markup, /去配置/)
   assert.doesNotMatch(markup, /openai · 未配置/)
-  assert.match(markup, /data-unconfigured="true"[^>]*title="点击配置 OPENAI_API_KEY"/)
+  assert.match(markup, /data-unconfigured="true"[^>]*title="点击配置模型连接"/)
+  assert.doesNotMatch(markup, /OPENAI_API_KEY/)
   let selected = ''
   const render = component({ useRef: () => ({ current: null }), useEffect() {}, useLayoutEffect() {},
     useState: (initial: unknown) => [typeof initial === 'function' ? initial() : initial, () => {}] })
@@ -791,7 +792,8 @@ test('connection cards distinguish configured models and missing server keys', (
       { id: 'gpt', label: 'GPT', configured: false, key_env: 'OPENAI_API_KEY' },
     ] }), metadata: { status: 'completed', duration_ms: 23 } }], turns: [] }, setModel() {} })
   assert.match(markup, /已配置/)
-  assert.match(markup, /需要配置 OPENAI_API_KEY/)
+  assert.match(markup, /需要配置模型连接/)
+  assert.doesNotMatch(markup, /OPENAI_API_KEY/)
   assert.match(markup, /23 ms/)
   assert.equal((markup.match(/<summary>选择模型<\/summary>/g) ?? []).length, 1)
 })
@@ -875,7 +877,8 @@ test('Python approval shows the code and execution environment before allowing i
     { approval_id: 'python', turn_id: 't', tool_name: 'run_python', arguments: { code: 'print(6 * 7)' }, state: 'pending' },
   ] }, active: true })
   assert.match(markup, /print\(6 \* 7\)/)
-  assert.match(markup, /不是隔离沙箱/)
+  assert.match(markup, /本机运行分析脚本/)
+  assert.doesNotMatch(markup, /不是隔离沙箱/)
   assert.match(markup, /允许执行/)
 })
 

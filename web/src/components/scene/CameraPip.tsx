@@ -29,6 +29,12 @@ export interface CameraPipProps {
   onStateChange: (state: CameraPipState) => void
 }
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined'
+    && typeof URLSearchParams !== 'undefined'
+    && new URLSearchParams(window.location?.search ?? '').get('debug') === '1'
+}
+
 export const CameraPip = memo(function CameraPip({
   visible,
   connected,
@@ -42,6 +48,7 @@ export const CameraPip = memo(function CameraPip({
   onCollapseExpand,
   onStateChange,
 }: CameraPipProps) {
+  const debugMode = isDebugMode()
   const whep = useWHEP('/api/v1/webrtc/whep', 'cam', visible && connected)
   const whepConnected = whep.connected
   const whepReconnect = whep.reconnect
@@ -58,7 +65,7 @@ export const CameraPip = memo(function CameraPip({
   const cameraVideoFps = useVideoDecodeRate(
     cameraVideoRef,
     whepStream,
-    visible && connected && whepConnected,
+    debugMode && visible && connected && whepConnected,
   )
   const cameraVideoLayout = useRotatedVideoLayout(
     cameraMediaRef,
@@ -155,7 +162,7 @@ export const CameraPip = memo(function CameraPip({
           {!useWebRTCCamera && jpegRecovered && imgSrc ? (
             <img src={imgSrc} className={styles.cameraPipImg} alt="机器人相机实时画面" draggable={false} />
           ) : null}
-          {useWebRTCCamera && cameraVideoFps !== null && Number.isFinite(cameraVideoFps) ? (
+          {debugMode && useWebRTCCamera && cameraVideoFps !== null && Number.isFinite(cameraVideoFps) ? (
             <span className={styles.cameraDecodeFps}>{cameraVideoFps.toFixed(1)} fps</span>
           ) : null}
         </div>

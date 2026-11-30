@@ -13,6 +13,10 @@ import styles from '../SceneView.module.css'
 
 const TELEMETRY_HZ_INTERVAL_MS = 200
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
 interface HudTelemetryDisplay {
   fresh: boolean
   speedInt: string
@@ -526,6 +530,7 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
             <>
               <button type="button" className={styles.sceneSaveBtn}
                 disabled={Boolean(saveBlockedReason) || Boolean(saveActive)}
+                aria-label={saveActive ? '保存中' : '保存地图'}
                 title={saveBlockedReason || '保存地图'}
                 onClick={onOpenSaveModal}>
                 <Save size={16} aria-hidden="true" /><span>{saveActive ? '保存中…' : '保存地图'}</span>
@@ -579,7 +584,7 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
                 <Camera size={17} aria-hidden="true" /><span>相机</span>
                 {cameraVisible && (
                   <small className={styles.cameraState} role="status" aria-label={cameraPipLabel}
-                    title={cameraStatus?.available
+                    title={isDebugMode() && cameraStatus?.available
                       ? `${cameraPipLabel} · 彩色 ${cameraStatus.color.fps.toFixed(0)} fps · 深度 ${cameraStatus.depth.fps.toFixed(0)} fps`
                       : cameraPipLabel}>
                     {cameraHasFrame ? '实时' : cameraLastFrameAt ? '中断' : '等待'}

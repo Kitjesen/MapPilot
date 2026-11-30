@@ -119,6 +119,40 @@ const INTERNAL_TOOLS = new Set([
   'skill_view',
 ])
 
+const READ_ONLY_PLAN_TOOLS = new Set([
+  'get_runtime_mode',
+  'list_saved_maps',
+  'inspect_saved_map',
+  'view_saved_map',
+  'preview_navigation',
+  'get_navigation_status',
+  'list_inspection_routes',
+  'find_inspection_points',
+  'get_inspection_status',
+  'capture_camera',
+  'view_live_camera',
+  'view_robot_card',
+  'get_robot_capabilities',
+  'read_robot_sensor',
+  'inspect_lidar',
+  'inspect_navigation',
+  'detect_object',
+  'preview_map_edits',
+  'web_search',
+  'web_extract',
+  'get_agent_status',
+  'list_imu_records',
+  'read_imu_record',
+  'query_memory',
+  'search_conversation_history',
+  'read_conversation_turn',
+  'list_mcp_connections',
+  'list_mcp_resources',
+  'read_mcp_resource',
+  'list_mcp_prompts',
+  'get_mcp_prompt',
+])
+
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
@@ -472,7 +506,15 @@ export function extractAgentRecipe(
     return !(next && typeof parsed.tool === 'string' && next.kind === parsed.tool)
   })
 
-  if (planMessage?.metadata?.plan && toolMessages.length === 0 && turnApprovals.length === 0) {
+  const hasMutatingTool = toolMessages.some(msg => {
+    const parsed = parseJsonObject(msg.text)
+    const toolName = msg.kind === 'tool_start' && typeof parsed.tool === 'string'
+      ? parsed.tool
+      : msg.kind || ''
+    return !READ_ONLY_PLAN_TOOLS.has(toolName)
+  })
+
+  if (planMessage?.metadata?.plan && turnApprovals.length === 0 && !hasMutatingTool) {
     return buildPlanRecipe(targetTurn, instruction, planMessage.metadata.plan, planMessage.id, locale)
   }
 

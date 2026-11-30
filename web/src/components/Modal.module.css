@@ -42,7 +42,7 @@
   top: 72px;
   right: 20px;
   margin: 0;
-  z-index: 46;
+  z-index: 84;
   width: min(376px, calc(100vw - 32px));
 }
 

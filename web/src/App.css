@@ -507,11 +507,14 @@ body {
 .view-loading { display: grid; place-items: center; flex: 1; color: var(--text-dim); font-size: var(--type-body); }
 .global-task-slot { position: fixed; z-index: 30; left: 50%; bottom: 20px; display: flex; flex-direction: column; gap: 10px; width: min(520px, calc(100vw - 280px)); transform: translateX(-50%); }
 .global-task-slot:empty { display: none; }
+.app:has([data-map-editor="true"]) .global-task-slot { display: none; }
+.global-task-slot:has([data-side-docked="true"]) { left: auto; right: 20px; bottom: 84px; width: min(368px, calc(100vw - 40px)); transform: none; }
 .main-content:has([aria-label="点云显示设置"]:not([hidden])) { z-index: auto; }
 .main-content:has([data-gallery-open='true']) { position: absolute; inset: 0; padding: 0; gap: 0; animation: none; }
 .main-content[data-scene='true'] { padding: 0; gap: 0; }
 @media (max-width: 760px) {
   .global-task-slot { bottom: 86px; width: min(520px, calc(100vw - 24px)); }
+  .global-task-slot:has([data-side-docked="true"]) { left: 12px; right: 12px; width: auto; bottom: 76px; }
 }
 /* Product switches can outlive the managed Host connection. */
 .product-transition {

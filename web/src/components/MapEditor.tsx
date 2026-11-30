@@ -93,7 +93,7 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
   const mapSettings = useMapSettings()
   const [filter, setFilter] = useState<MapFilterOperation>(filters[0])
   const [previewState, setPreviewState] = useState<{
-    operations: readonly MapEditOperation[]; result?: MapEditPreview; error?: string
+    operations: readonly MapEditOperation[]; result?: MapEditPreview; fallback?: MapEditPreview; error?: string
   } | null>(null)
   const [previewRetry, setPreviewRetry] = useState(0)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -115,12 +115,13 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
   const nativePreview = operations.some(edit => !isLocalMapEdit(edit))
   const currentPreview = nativePreview && previewState?.operations === operations ? previewState : null
   const preview = currentPreview?.result ?? null
+  const displayPreview = nativePreview ? (preview ?? previewState?.result ?? previewState?.fallback ?? null) : null
   const previewPending = nativePreview && !currentPreview && !recovery && !pendingSave
   const footerVisible = Boolean(history.edits.length || recovery || pendingSave || busy || saved || error || nativePreview)
   const previewError = currentPreview?.error
   const saveReady = !nativePreview || !!preview && preview.point_count > 0
-  const draftPoints = useMemo(() => nativePreview ? preview?.preview_points ?? []
-    : operations.length ? applyMapEditOperations(points, operations) : points, [points, operations, nativePreview, preview])
+  const draftPoints = useMemo(() => nativePreview ? displayPreview?.preview_points ?? points
+    : operations.length ? applyMapEditOperations(points, operations) : points, [points, operations, nativePreview, displayPreview])
   const selectionImpact = useMemo(() => selection ? mapEditSelectionImpact(draftPoints, selection) : null, [draftPoints, selection])
   const fullHeight = selection && cloudBounds && selection.min.z <= cloudBounds.min.z && selection.max.z >= cloudBounds.max.z
   const savedCounts = saved ? [
@@ -145,7 +146,15 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
     let active = true
     void api.previewEditedMap({ name: sourceName, contentEpoch, frameId }, operations, controller.signal).then(
       result => { if (active) setPreviewState({ operations, result }) },
-      reason => { if (active) setPreviewState({ operations, error: reason instanceof Error ? reason.message : '清洗预览失败' }) },
+      reason => {
+        if (active) {
+          setPreviewState(previous => ({
+            operations,
+            fallback: previous?.result ?? previous?.fallback,
+            error: reason instanceof Error ? reason.message : '清洗预览失败',
+          }))
+        }
+      },
     )
     return () => { active = false; controller.abort() }
   }, [sourceName, contentEpoch, frameId, operations, nativePreview, recovery, pendingSave, saved, previewRetry])
@@ -173,9 +182,9 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
     return () => observer.disconnect()
   }, [footerTarget, footerVisible])
   useEffect(() => {
-    onSceneChange({ selecting: !locked && selecting, selection, operations, view, showDeleted, preview,
+    onSceneChange({ selecting: !locked && selecting, selection, operations, view, showDeleted, preview: displayPreview,
       surface: !locked && view === 'draft' && surfaceValid ? surface : null })
-  }, [selecting, selection, operations, view, showDeleted, locked, preview, surface, surfaceValid, onSceneChange])
+  }, [selecting, selection, operations, view, showDeleted, locked, displayPreview, surface, surfaceValid, onSceneChange])
   useEffect(() => {
     const element = selectionRef.current
     if (!selection || !element) return
@@ -234,10 +243,11 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
       ) return
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopImmediatePropagation()
-        const disclosure = rootRef.current?.querySelector<HTMLDetailsElement>('details[open]')
-          ?? footerTarget?.querySelector<HTMLDetailsElement>('details[open]')
-        if (disclosure) { disclosure.open = false; disclosure.querySelector<HTMLElement>('summary')?.focus() }
-        else if (selecting || selection) { setSelecting(false); setSelection(null); selectRef.current?.focus() }
+        const disclosure = rootRef.current?.querySelector<HTMLDetailsElement>('details[open]:not([data-map-section])')
+          ?? footerTarget?.querySelector<HTMLDetailsElement>('details[open]:not([data-map-section])')
+        if (selecting) { setSelecting(false); selectRef.current?.focus() }
+        else if (disclosure) { disclosure.open = false; disclosure.querySelector<HTMLElement>('summary')?.focus() }
+        else if (selection) { setSelection(null); selectRef.current?.focus() }
         else requestClose()
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
         event.preventDefault(); if (event.shiftKey) redo(); else undo()
@@ -392,7 +402,11 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
   </>
   const footer = footerVisible && <div ref={footerRef} className={styles.footerStack}>
     {error && dialog !== 'save' && <p role="alert" className={styles.error}>{error}</p>}
-    {previewError && <div role="alert" className={styles.error}>{previewError}<button type="button" onClick={() => { setPreviewState(null); setPreviewRetry(value => value + 1) }}>重试预览</button></div>}
+    {previewError && <div role="alert" className={styles.error}>{previewError}<button type="button" onClick={() => {
+      setPreviewState(previous => previous?.fallback || previous?.result
+        ? { operations: [], fallback: previous.result ?? previous.fallback } : null)
+      setPreviewRetry(value => value + 1)
+    }}>重试预览</button></div>}
     <div className={styles.bar} aria-label="地图编辑草稿" aria-busy={busy || previewPending}>
       <div className={styles.barSummary}>
         <strong role="status">{recovery ? recovery.kind === 'ready' ? '发现未保存草稿' : '原地图已更新' : phase === 'saving' ? '正在保存点云' : phase === 'building' ? '正在重建导航数据'
@@ -433,7 +447,7 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
     : initialTool === 'surface' ? '人工补面'
       : initialTool === 'clean' ? '点云清洗' : '点云整理'
 
-  return <div className={styles.editor} ref={rootRef} data-map-editor>
+  return <div className={styles.editor} ref={rootRef} data-map-editor="true">
     <div className={styles.toolbar} role="group" aria-label="点云整理工具">
       <strong className={styles.mode}>{editorModeLabel}</strong>
       <button type="button" ref={selectRef} aria-label="框选范围" aria-pressed={selecting} title="框选三维范围" disabled={locked} onClick={startSelection}><BoxSelect size={20} /><span className={styles.toolLabel}>框选</span></button>

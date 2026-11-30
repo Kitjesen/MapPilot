@@ -95,13 +95,21 @@ function commandFromKeys(
   }
 }
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined'
+    && typeof URLSearchParams !== 'undefined'
+    && new URLSearchParams(window.location?.search ?? '').get('debug') === '1'
+}
+
 function rejectionMessage(ack: TeleopAck): string {
   if (ack.error === 'control_in_use') return '另一个控制端正在使用机器人'
   if (ack.error === 'safety_stop') return '安全停车仍在生效'
   if (ack.error === 'hold_unconfirmed') return '机器人没有确认保持指令'
-  if (ack.error === 'connection_unavailable') return '遥控连接暂时不可用'
+  if (ack.error === 'connection_unavailable') return '遥控未连接'
   if (ack.error === 'input_expired' || ack.error === 'input_timeout') return '遥控响应超时，请重新按键'
-  return ack.message ?? '遥控暂时不可用'
+  const message = ack.message?.trim()
+  if (message && (isDebugMode() || !/^[a-z0-9_.:-]+$/i.test(message))) return message
+  return '遥控未就绪'
 }
 
 export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
@@ -351,12 +359,17 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
     setResumePending(true)
     try {
       const response = await api.resumeNavigation()
-      if (!response.ok) throw new Error(response.status || 'navigation_resume_rejected')
+      if (!response.ok) {
+        const reason = response.status || 'navigation_resume_rejected'
+        showToast(isDebugMode() ? `恢复控制失败：${reason}` : '恢复控制失败', 'error')
+        return
+      }
       showToast(inputMode === 'gamepad'
         ? '控制已恢复，请回中后操控'
         : '控制已恢复，请重新按键', 'success')
     } catch (cause: unknown) {
-      showToast(`恢复控制失败：${cause instanceof Error ? cause.message : String(cause)}`, 'error')
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      showToast(isDebugMode() ? `恢复控制失败：${detail}` : '恢复控制失败', 'error')
     } finally {
       setResumePending(false)
     }
@@ -388,6 +401,7 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
       }
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return
       const key = teleopKey(event)
       if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
         if (keysRef.current.size > 0 || inputActiveRef.current || manualModeRef.current) quiesceInput()
@@ -581,8 +595,9 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
       </details>
       <span className={styles.connection} role="status" title={controlDisabledReason || controlStatus}
         data-connected={connectionReady && enabled && !inputBlocked}
+        data-precision={precisionMode && connectionReady && enabled && !inputBlocked ? 'true' : undefined}
         data-soft-hold={connectionReady && enabled && !inputBlocked && (product === 'teleop' || product === 'teleop_avoid' || product === 'map' || navigation?.control.authority === 'OPERATOR')}
-        data-attention={inputMode === 'gamepad' || !controlKnown || inputBlocked || Boolean(bootstrapError) || openState === 'error' || (openState === 'closed' && sessionActive)}>
+        data-attention={precisionMode || !enabled || openState === 'connecting' || inputMode === 'gamepad' || !controlKnown || inputBlocked || Boolean(bootstrapError) || openState === 'error' || (openState === 'closed' && sessionActive)}>
         <i aria-hidden="true" /><span>{controlStatus}</span>
       </span>
       {resumeRequired && navigation?.motion.permission !== 'ESTOPPED' && <button className={styles.actionBtn} disabled={resumePending || !sseState.connected} onClick={resumeControl}>

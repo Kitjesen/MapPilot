@@ -208,6 +208,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const inspectorPanelRef = useRef<HTMLElement>(null)
   const layerDismissTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const dismissOnlyCanvasClick = useRef(false)
+  const contextMenuRef = useRef<HTMLDivElement>(null)
   const cameraToggleRef = useRef<HTMLButtonElement>(null)
   const mapListRequestInFlight = useRef(false)
   const saveStartedAt = useRef(0)
@@ -1068,17 +1069,23 @@ function SceneViewComponent(props: SceneViewProps) {
     const loaded = routeDraftFromSaved(route)
     const loop = Math.max(1, route.loop_count ?? 1)
     const name = route.name || '连续点路线'
-    setRouteDraft(loaded)
+    const sameMap = Boolean(routeDraftIdentity && (!route.map_id || route.map_id === routeDraftIdentity.mapId))
+    const epochMismatch = Boolean(sameMap && routeDraftIdentity && !sameRouteDraftIdentity(loaded.identity, routeDraftIdentity))
+    const draft = epochMismatch && routeDraftIdentity
+      ? { ...loaded, identity: routeDraftIdentity }
+      : loaded
+    setRouteDraft(draft)
     setRouteName(name)
     setRouteLoopCount(loop)
-    setSavedDraftRoute({
-      signature: routeDraftSignature(loaded, goal.goalAcceptanceRadius, name, loop),
+    setSavedDraftRoute(epochMismatch ? null : {
+      signature: routeDraftSignature(draft, goal.goalAcceptanceRadius, name, loop),
       id: route.id,
       revision: route.revision ?? 1,
     })
     setRouteStartIntent(null)
     setRouteTaskError(null)
-  }, [goal.goalAcceptanceRadius])
+    if (epochMismatch) showToast('地图已更新，请核对点位', 'info')
+  }, [goal.goalAcceptanceRadius, routeDraftIdentity, showToast])
 
   const handleRecenterRobot = useCallback(() => {
     setFollowRobot(true)
@@ -1301,16 +1308,20 @@ function SceneViewComponent(props: SceneViewProps) {
   useEffect(() => {
     if (!contextMenu) return
     const close = () => setContextMenu(null)
+    const onPointerDown = (event: PointerEvent) => {
+      if (contextMenuRef.current?.contains(event.target as Node)) return
+      close()
+    }
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       event.preventDefault()
       event.stopPropagation()
       close()
     }
-    window.addEventListener('pointerdown', close, true)
+    window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKey, true)
     return () => {
-      window.removeEventListener('pointerdown', close, true)
+      window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKey, true)
     }
   }, [contextMenu])
@@ -1612,6 +1623,7 @@ function SceneViewComponent(props: SceneViewProps) {
 
             {contextMenu && (
               <div
+                ref={contextMenuRef}
                 className={styles.canvasContextMenu}
                 role="menu"
                 aria-label="场景快捷操作"

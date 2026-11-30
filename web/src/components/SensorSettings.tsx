@@ -84,7 +84,12 @@ export function SensorSettings({ locale, onOpen }: { locale: Locale; onOpen?: ()
 
   function configure(next: DisplaySettings) {
     setDisplay(next)
-    try { localStorage.setItem('lingtu.sensor-display', JSON.stringify(next)) }
+    try {
+      localStorage.setItem('lingtu.sensor-display', JSON.stringify(next))
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('lingtu:sensor-display-change', { detail: next }))
+      }
+    }
     catch { setErrors(previous => [...previous, text(locale, 'Failed to save preferences.', '偏好保存失败。')]) }
   }
 

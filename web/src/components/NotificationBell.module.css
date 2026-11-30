@@ -77,7 +77,7 @@
   position: fixed;
   top: 76px;
   right: 20px;
-  z-index: 48;
+  z-index: 86;
   width: min(344px, calc(100vw - 24px));
   max-height: calc(100dvh - 104px);
   display: flex;
@@ -314,6 +314,12 @@
 .card:hover .cardDismiss,
 .card:focus-within .cardDismiss {
   opacity: 1;
+}
+
+@media (hover: none) {
+  .cardDismiss {
+    opacity: 0.72;
+  }
 }
 
 .cardDismiss:hover {

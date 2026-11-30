@@ -266,7 +266,7 @@ export function formatCommandAck(response: CommandResponse, label = '命令'): s
 export function formatCommandError(error: unknown, label = '命令失败'): string {
   if (isGatewayApiError(error)) {
     if (!error.body && [502, 503, 504].includes(error.statusCode)) {
-      return `${label}: 未收到机器人服务的确认（HTTP ${error.statusCode}）。请检查服务连接，并核对执行结果后再操作。`
+      return `${label}: 未收到机器人服务的确认（HTTP ${error.statusCode}），请核对执行结果。`
     }
     const message = error.body?.message || error.body?.error || error.message || `HTTP ${error.statusCode}`
     const blockers = detailStrings(error.detail, 'blockers')
@@ -277,7 +277,7 @@ export function formatCommandError(error: unknown, label = '命令失败'): stri
     return `${label}${rejected}: ${message}${reason}${commandSuffix(error.command)}`
   }
   if (error instanceof TypeError && /failed to fetch|networkerror|network request failed|load failed/i.test(error.message)) {
-    return `${label}: 网络请求未完成，请检查机器人服务连接，并核对执行结果后再操作。`
+    return `${label}: 网络请求未完成，请核对执行结果。`
   }
   if (error instanceof Error) {
     return `${label}: ${error.message}`

@@ -20,6 +20,16 @@
   top: 122px;
 }
 
+@media (max-width: 1199px) {
+  .container {
+    top: 114px;
+  }
+
+  :global(body:has([data-system-alerts='true'])) .container {
+    top: 156px;
+  }
+}
+
 @media (max-width: 1200px) {
   :global(body:has([data-gallery-open='true'] [aria-label='左侧地图库'][open])) .container {
     top: 138px;

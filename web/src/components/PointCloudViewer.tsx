@@ -10,6 +10,10 @@ import type { RecordingCloudView } from '../types/recordingScene.ts'
 
 export type { PointCloudPick } from '../services/pcdPicking.ts'
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
 interface HeightColors { lo: number[]; hi: number[] }
 type ViewMode = '2d' | '3d'
 
@@ -693,10 +697,10 @@ export function PointCloudViewer({
                     <div><dt>水平范围</dt><dd>{info.width.toFixed(1)} × {info.depth.toFixed(1)} m</dd></div>
                     <div><dt>当前显示</dt><dd>{info.visibleCount.toLocaleString('zh-CN')} / {info.count.toLocaleString('zh-CN')} 点</dd></div>
                     <div><dt>原始点数</dt><dd>{info.originalCount?.toLocaleString('zh-CN') ?? '未知'}</dd></div>
-                    <div><dt>地图坐标系</dt><dd>{info.frameId}</dd></div>
+                    {isDebugMode() && <div><dt>地图坐标系</dt><dd>{info.frameId}</dd></div>}
                     <div><dt>网格间距</dt><dd>{Number(info.gridStep.toPrecision(2))} m</dd></div>
                   </dl>
-                  <p>网格位于点云最低高度，仅作坐标参考。</p>
+                  {isDebugMode() && <p>网格位于点云最低高度，仅作坐标参考。</p>}
                   <p>{onPick ? '点击选点 · ' : ''}{viewMode === '2d' ? '拖拽平移' : '拖拽旋转'} · 滚轮缩放</p>
                 </div>
               </details>

@@ -56,7 +56,8 @@ test('native modal opens with conservative focus and restores its opener on clea
   const title = require('react').createElement('span', null, '继续导航')
   const dialog = ModalShell({ open: true, title, onClose() {} })
   dialog.props.ref.current = { showModal() { opened += 1 }, close() { closed += 1 }, querySelector: () => cancel }
-  const cleanup = effects[0]()
+  effects[0]()
+  const cleanup = effects[1]()
   assert.equal(opened, 1)
   assert.equal(cancel.focused, 1)
   assert.equal(dialog.props['aria-labelledby'], dialog.props.children[0].props.children[1].props.id)
@@ -73,9 +74,10 @@ test('prompt focus uses its input and a closed modal does not open', () => {
   const dialog = ModalShell({ open: true, title: '保存', initialFocus: { current: input }, onClose() {} })
   dialog.props.ref.current = { showModal() {}, close() {} }
   effects[0]()
+  effects[1]()
   assert.equal(input.focused, 1)
   assert.equal(ModalShell({ open: false, title: '关闭', onClose() {} }), null)
-  assert.equal(effects[1](), undefined)
+  assert.equal(effects[3](), undefined)
 })
 
 test('Escape and backdrop dismiss while dialog padding and child clicks do not', () => {

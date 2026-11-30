@@ -12,7 +12,7 @@ import { lingtuToThree } from '../services/coordinateFrame.ts'
 import { createSavedMapLayer, SAVED_MAP_Z_CEIL, SAVED_MAP_Z_FLOOR } from './scene3d/layers/savedMapLayer.ts'
 import { createPcdLayer } from './scene3d/layers/pcdLayer.ts'
 import { createNoGoLayer } from './scene3d/layers/noGoLayer.ts'
-import { selectSavedMapBounds, type ScreenRectangle } from './scene3d/stairAnnotations.ts'
+import { projectBoundsOnPlane, selectSavedMapBounds, type ScreenRectangle } from './scene3d/stairAnnotations.ts'
 import { createMapEditBox, frameMapEditView, mapEditSelectionAnchor } from './scene3d/mapEditing.ts'
 import styles from './MapGallery.module.css'
 
@@ -86,8 +86,10 @@ function drawAxes(context: CanvasRenderingContext2D, rotation: THREE.Quaternion)
 
 function editedCloud(cloud: PcdCloud | undefined, editView?: string, operations?: readonly MapEditOperation[], preview?: MapEditPreview | null): PcdCloud | undefined {
   if (!cloud || editView !== 'draft' || !operations?.length) return cloud
-  const positions = operations.every(isLocalMapEdit)
-    ? applyMapEditOperations(cloud.positions, operations) : preview?.preview_points ?? []
+  const local = operations.every(isLocalMapEdit)
+  if (!local && !preview) return cloud
+  const positions = local
+    ? applyMapEditOperations(cloud.positions, operations) : preview!.preview_points
   let bounds = cloud.bounds
   for (const operation of operations) if (operation.operation === 'add_plane') {
     if (bounds === cloud.bounds) bounds = { min: [...bounds.min], max: [...bounds.max] }
@@ -502,8 +504,21 @@ export function MapGalleryScene({ name, points, cloud, pointSize, opacity, ceili
       clearPointer(event)
       if (!v || !(object instanceof THREE.Points) || !displayCloud
         || Math.abs(active.rectangle.x1 - active.rectangle.x0) < 5 || Math.abs(active.rectangle.y1 - active.rectangle.y0) < 5) return
-      const bounds = selectSavedMapBounds(displayCloud.positions, object, v.camera,
-        event.currentTarget.getBoundingClientRect(), active.rectangle)
+      const viewportRect = event.currentTarget.getBoundingClientRect()
+      const minZ = displayCloud.bounds.min[2]
+      const maxZ = displayCloud.bounds.max[2]
+      const floorZ = Number.isFinite(minZ) ? minZ : v.controls.target.y
+      const bounds = selectSavedMapBounds(displayCloud.positions, object, v.camera, viewportRect, active.rectangle, {
+        planeZ: floorZ,
+        minZ: Number.isFinite(minZ) ? minZ : floorZ,
+        maxZ: Number.isFinite(maxZ) ? maxZ : floorZ,
+      }) ?? (Number.isFinite(v.controls.target.y) && v.controls.target.y !== floorZ
+        ? projectBoundsOnPlane(v.camera, viewportRect, active.rectangle, {
+          planeZ: v.controls.target.y,
+          minZ: Number.isFinite(minZ) ? minZ : v.controls.target.y,
+          maxZ: Number.isFinite(maxZ) ? maxZ : v.controls.target.y,
+        })
+        : null)
       if (bounds) onMapEditBounds?.(bounds)
     }}
     onPointerCancel={clearPointer}

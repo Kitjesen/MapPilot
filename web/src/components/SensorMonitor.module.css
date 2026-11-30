@@ -172,7 +172,7 @@
 
 .workspace {
   position: fixed;
-  z-index: 75;
+  z-index: 40;
   inset: 66px 18px auto auto;
   width: var(--sensor-space);
   max-height: calc(100dvh - 84px);
@@ -1012,12 +1012,6 @@
 }
 
 @container sensor-card (max-height: 440px) {
-
-  .channels,
-  .details {
-    display: none;
-  }
-
   .cardSubtitle {
     display: none;
   }
