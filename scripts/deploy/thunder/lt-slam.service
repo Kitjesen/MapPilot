@@ -2,6 +2,7 @@
 Description=LingTu C++ Zenoh SLAM runtime
 After=network-online.target
 Wants=network-online.target
+PartOf=lt-stack.target
 
 [Service]
 Type=simple

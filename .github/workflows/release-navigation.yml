@@ -138,6 +138,7 @@ jobs:
       - name: Package signed native release
         env:
           LINGTU_SKIP_CAMERA_VIDEO: '1'
+          LINGTU_NATIVE_RELEASE_KEY_ID: lingtu-release-key-01
           OTA_PRIVATE_KEY: ${{ secrets.OTA_PRIVATE_KEY }}
         run: |
           KEY_FILE=""

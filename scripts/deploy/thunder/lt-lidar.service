@@ -2,6 +2,7 @@
 Description=LingTu native Livox SDK2 DDS publisher
 After=network-online.target
 Wants=network-online.target
+PartOf=lt-stack.target
 
 [Service]
 Type=simple

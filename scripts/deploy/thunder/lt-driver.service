@@ -2,6 +2,7 @@
 Description=LingTu native field driver
 After=network-online.target
 Wants=network-online.target
+PartOf=lt-stack.target
 Conflicts=lingtu-driver.service lingtu-thunder-dds-endpoint.service thunder-dds-endpoint.service dds-endpoint.service driver.service
 
 [Service]
