@@ -91,10 +91,22 @@ impl Default for LtSlamDeskewConfig {
     }
 }
 
-/// Exact Livox timed-point intake matching `lingtu::ltlio::selectPoints`:
-/// skips point 0 when `skip_first != 0`, validates `line < 6` and Livox return tag
-/// (`(tag & 0x30) in {0x00, 0x10}`) when `check_livox_tag != 0`, strides valid returns,
-/// converts `offset_ns` to milliseconds in `curvature`, and enforces `(blind^2, max_range^2]`.
+/// Livox timed-point intake: skips point 0 when `skip_first != 0`, validates `line < 6`
+/// and Livox Mid-360 hardware tag confidence bits when `check_livox_tag != 0`, strides
+/// valid returns, converts `offset_ns` to milliseconds in `curvature`, and enforces
+/// `(blind^2, max_range^2]`.
+///
+/// Upstream comparison:
+/// - Pinned upstream `hku-mars/FAST_LIO` (`src/preprocess.cpp::avia_handler`) and
+///   `hku-mars/r3live` (`r3live/src/loam/LiDAR_front_end.cpp`) check only `line < N_SCANS`
+///   and `(tag & 0x30) in {0x00, 0x10}`.
+/// - Local difference (Livox Mid-360 Ethernet Protocol §1.2.1.3.4, Tag Information):
+///   in addition to `bits [5:4]` (`0x30`, return/other confidence), also reject
+///   low (`2`) and reserved (`3`) confidence on `bits [3:2]` (`0x0C`, spatial/rain/fog/dust)
+///   and `bits [1:0]` (`0x03`, adjacent-object edge-dragging/multipath), while keeping
+///   high (`0`) and medium (`1`) returns and leaving `bits [7:6]` unchecked.
+/// - Reason: drops hardware-flagged atmospheric and edge-dragging noise at intake while
+///   staying compatible with sim (`0x00`), FAST-LIO2 `0x00`/`0x10`, and normal Mid-360 returns.
 pub fn select_timed_points(
     raw: &[LtSlamRawTimedPoint],
     cfg: &LtSlamDeskewConfig,
@@ -122,8 +134,13 @@ pub fn select_timed_points(
 
     for pt in &raw[start_idx..] {
         if check_tag {
-            let tag_bits = pt.tag & 0x30;
-            if pt.line >= 6 || (tag_bits != 0x10 && tag_bits != 0x00) {
+            // Keep high (0) and medium (1) confidence across bits [5:4], [3:2], [1:0];
+            // reject low (2) and reserved (3) hardware noise flags (Mid-360 §1.2.1.3.4).
+            if pt.line >= 6
+                || (pt.tag & 0x30) >= 0x20
+                || (pt.tag & 0x0C) >= 0x08
+                || (pt.tag & 0x03) >= 0x02
+            {
                 continue;
             }
         }

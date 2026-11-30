@@ -22,8 +22,9 @@ Zero-dependency (`std`-only) Rust spatial, voxel, occupancy, surface, DUFOMap dy
 10. `edit.rs`: Pure-Rust 3D KD-tree, voxel downsampling, statistical outlier removal (SOR), radius outlier filter, DBSCAN clustering, deterministic RANSAC multi-plane crop, AABB box crop, and synthetic plane generation (`lt_map_edit_*`).
 11. `surface.rs`: Multi-level 3D `SurfaceIndex` (`LtMapSurfaceIndexHandle`) built from point clouds or voxel spans, 2D EDT bounded hole completion with known-free & headroom checks, height/occupancy/region queries, binary serialization, and JSON preview generation (`lt_map_surface_*`).
 12. `dufo.rs`: Streaming DUFOMap dynamic-point cleaner (`LtMapDufoHandle`) with signed voxel-key coordinate math, 3x3x3 bitwise erosion, `std::thread::scope` parallel scan/mask execution, field-preserving ASCII/binary/LZF PCD I/O reusing `crate::pcd`, and transactional save/backup (`lt_map_dufo_*`).
-13. `semantic_occupancy.rs`: Thread-safe 3D semantic occupancy voxel fusion (`LtMapSemOccHandle`) with Welford mean/covariance, log-odds raycasting, multi-class label voting, generation-guarded updates/replacement, capacity eviction, radius queries, and chunked snapshots (`lt_map_sem_occ_*`).
-14. `ffi/{mod,no_go,stairs,voxel,block_grid,rolling_occupancy,pcd,grids,spatial_chunks,exploration_edit,surface,dufo,semantic_occupancy}.rs`: Modular non-unwinding C ABI bindings (ABI v2).
+13. `under_floor.rs`: Save-time removal of below-floor returns whose ray would pass through an observed floor slab (specular floor reflections, multipath). Runs inside `clean_static_map` after the DUFOMap mask; `prune --keep-under-floor` disables it. See [Under-floor cleanup](#under-floor-cleanup).
+14. `semantic_occupancy.rs`: Thread-safe 3D semantic occupancy voxel fusion (`LtMapSemOccHandle`) with Welford mean/covariance, log-odds raycasting, multi-class label voting, generation-guarded updates/replacement, capacity eviction, radius queries, and chunked snapshots (`lt_map_sem_occ_*`).
+15. `ffi/{mod,no_go,stairs,voxel,block_grid,rolling_occupancy,pcd,grids,spatial_chunks,exploration_edit,surface,dufo,semantic_occupancy}.rs`: Modular non-unwinding C ABI bindings (ABI v2).
 
 ## C++ Consumers (`lingtu_maps_artifacts`, `lingtu_maps_surface`, `lingtu_maps`, `prune`)
 
@@ -40,6 +41,10 @@ Zero-dependency (`std`-only) Rust spatial, voxel, occupancy, surface, DUFOMap dy
 - `src/maps/cpp/build/spatial_chunks.cpp`
 - `src/maps/cpp/edit.cpp`
 - `src/maps/prune/cpp/{cleaner,core/dufo,core/io,core/save}.cpp` (standalone `prune`, zero external `liblzf`/`liblz4`/`UFOMap`/`OpenMP` dependencies)
+
+## Under-floor cleanup
+
+`under_floor.rs` removes saved-map points below the local floor whose sensor-to-point ray contradicts an observed solid floor slab (e.g., specular floor reflections that DUFOMap's free-space test cannot reach), completes co-located strictly-below-floor mirror-ghost clusters across glossy no-return floor patches (local `0.30 m` 3D components with `>=5` and `>=50%` Pass-3-proven voxels), and removes lone deep isolated spikes (`>1.0 m` below local floor with zero neighboring kept `0.1 m` voxels within `0.35 m`). It reuses the scan slices verified during `clean_static_map` with deterministic `std::thread::scope` parallelism, checks area-dense 2D floor evidence plus immediate `3x3` center coverage above grazing rays, uses a `5x5` solid floor patch (with 4-cardinal surrounded holes in `7x7`, plus outer-ring forward-corridor allowance for `13..30 deg` moderate-steep specular rays), falls back to the local fitted floor plane on gentle (`<=3 deg`) slopes, and skips non-planar/stair keyframes. Removed points are written to `map.removed.pcd` alongside DUFOMap removals; pass `--keep-under-floor` to `prune` to disable it.
 
 ## Test & Benchmark
 

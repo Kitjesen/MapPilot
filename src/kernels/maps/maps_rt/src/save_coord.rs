@@ -1403,6 +1403,9 @@ where
     let mut dufo_applied = false;
     let mut dufo_success = true;
     let mut dufo_removed = 0u64;
+    let mut under_floor_removed = 0u64;
+    let mut under_floor_evaluated = false;
+    let mut under_floor_skip_reason: Option<String> = None;
     let mut dufo_code = if has_patch_bundle {
         "skipped"
     } else {
@@ -1417,10 +1420,25 @@ where
         if clean_res.stats.success != 0 && clean_res.stats.applied != 0 {
             dufo_applied = true;
             dufo_removed = clean_res.stats.removed_points;
+            under_floor_removed = clean_res.under_floor.removed;
+            under_floor_evaluated = clean_res.under_floor.evaluated;
+            if !clean_res.under_floor.skip_reason.is_empty() {
+                eprintln!(
+                    "save_coord: under_floor skipped for map '{id}': {} (frames={}, floor_frames={})",
+                    clean_res.under_floor.skip_reason,
+                    clean_res.under_floor.frames,
+                    clean_res.under_floor.floor_frames,
+                );
+                under_floor_skip_reason = Some(clean_res.under_floor.skip_reason);
+            }
             dufo_code = "cleaned";
         } else if clean_res.stats.success == 0 {
             dufo_success = false;
             dufo_code = "dynamic_filter_failed";
+            eprintln!(
+                "save_coord: dynamic clean failed for map '{id}' ({}): {}",
+                clean_res.reason_code, clean_res.message,
+            );
         }
     }
 
@@ -1493,6 +1511,9 @@ where
         "dynamic_clean": {
             "applied": dufo_applied,
             "removed_points": dufo_removed,
+            "under_floor_removed_points": under_floor_removed,
+            "under_floor_evaluated": under_floor_evaluated,
+            "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
         },
         "artifacts": artifacts,
     });
@@ -1517,6 +1538,9 @@ where
             "success": dufo_success,
             "code": dufo_code,
             "removed_points": dufo_removed,
+            "under_floor_removed_points": under_floor_removed,
+            "under_floor_evaluated": under_floor_evaluated,
+            "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
         },
     });
     Ok(SaveCommitSummary {
@@ -1737,8 +1761,10 @@ mod tests {
     use super::*;
     use lingtu_map_core_rs::pcd::read_pcd_declared_point_count;
     use lingtu_map_core_rs::spatial_chunks::{MANIFEST_MAGIC, MANIFEST_VERSION};
-    use lingtu_map_opt_core::cloud_io::{read_poses, write_pcd_binary};
-    use lingtu_map_opt_core::se3::LtMapOptPoint;
+    use lingtu_map_opt_core::cloud_io::{
+        read_poses, write_pcd_binary, write_poses, write_transformed_map_pcd, Keyframe,
+    };
+    use lingtu_map_opt_core::se3::{LtMapOptPoint, LtMapOptPose};
 
     static SAVE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2244,6 +2270,245 @@ mod tests {
         assert!(st_done["status"]["completed_at_ns"].as_u64().unwrap_or(0) > 0);
         assert!(st_done["status"]["source_report"]["optimization"].is_object());
         assert!(st_done["status"]["source_report"]["dynamic_filter"].is_object());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // End-to-end commit_captured_map_inner test: verifies under_floor removes injected
+    // mirror ghosts while keeping real floor, walls, and pit/overhang returns, and records
+    // exact counts without skipping in metadata.json and source_report.
+    #[test]
+    fn commit_under_floor_e2e() {
+        let tmp = temp_root("under_floor_e2e");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let capture_dir = tmp.join("capture");
+        let patches_dir = capture_dir.join("patches");
+        fs::create_dir_all(&patches_dir).unwrap();
+
+        let sensor_origin = [0.24_f64, 0.0, 0.55];
+        let in_pit = |x: f64, y: f64| x > 2.0 && x < 4.5 && y > 0.7 && y < 2.5;
+        let in_pit_inner = |x: f64, y: f64| x > 2.25 && x < 4.25 && y > 0.95 && y < 2.25;
+
+        let mut keyframes = Vec::new();
+        let mut expected_ghosts = 0usize;
+        let mut expected_pit = 0usize;
+        let mut expected_walls = 0usize;
+        let mut expected_floor = 0usize;
+
+        for idx in 0..7usize {
+            let rx = (idx as f64) * 0.5;
+            let sx = rx + sensor_origin[0];
+            let sz = sensor_origin[2];
+            let mut body_pts = Vec::new();
+
+            // 1. Real floor (z = 0) with an open pit cut-out on +y.
+            let mut ix = -20i32;
+            while ix <= 40 {
+                let wx = rx + (ix as f64) * 0.09;
+                let mut iy = -46i32;
+                while iy <= 34 {
+                    let wy = (iy as f64) * 0.09;
+                    if !in_pit(wx, wy) {
+                        body_pts.push(LtMapOptPoint {
+                            x: (wx - rx) as f32,
+                            y: wy as f32,
+                            z: 0.0,
+                            intensity: 10.0,
+                        });
+                        expected_floor += 1;
+                    }
+                    iy += 1;
+                }
+                ix += 1;
+            }
+
+            // 2. Real static wall at x = -1.8, z in [0.3, 1.5].
+            for wy_i in -10..=10 {
+                for wz_i in 0..=6 {
+                    body_pts.push(LtMapOptPoint {
+                        x: (-1.8 - rx) as f32,
+                        y: (wy_i as f32) * 0.2,
+                        z: 0.3 + (wz_i as f32) * 0.2,
+                        intensity: 20.0,
+                    });
+                    expected_walls += 1;
+                }
+            }
+
+            // 3. Real below-floor pit + under-overhang returns visible through the pit opening.
+            for px_i in 0..=14 {
+                let px = 2.2 + (px_i as f64) * 0.15;
+                for py_i in 0..=8 {
+                    let py = 1.6 + (py_i as f64) * 0.15; // reaches y = 2.8 (under floor overhang)
+                    let pz = -0.55;
+                    let cross = |z_plane: f64| {
+                        let t = (sz - z_plane) / (sz - pz);
+                        (sx + t * (px - sx), t * py)
+                    };
+                    let (f0x, f0y) = cross(0.0);
+                    let (f1x, f1y) = cross(-0.10);
+                    if in_pit_inner(f0x, f0y) && in_pit_inner(f1x, f1y) {
+                        body_pts.push(LtMapOptPoint {
+                            x: (px - rx) as f32,
+                            y: py as f32,
+                            z: pz as f32,
+                            intensity: 15.0,
+                        });
+                        expected_pit += 1;
+                    }
+                }
+            }
+
+            // 4. Injected mirror ghosts (both grazing -10 deg and steep -22 deg) behind solid -y floor.
+            for (el_deg, horiz_dist) in [(10.0_f64, 5.2_f64), (22.0_f64, 2.5_f64)] {
+                let slope = el_deg.to_radians().tan();
+                for az_deg in [-80.0_f64, -90.0, -100.0] {
+                    let az = az_deg.to_radians();
+                    let gx = sx + horiz_dist * az.cos();
+                    let gy = horiz_dist * az.sin();
+                    let gz = sz - horiz_dist * slope;
+                    body_pts.push(LtMapOptPoint {
+                        x: (gx - rx) as f32,
+                        y: gy as f32,
+                        z: gz as f32,
+                        intensity: 30.0,
+                    });
+                    expected_ghosts += 1;
+                }
+            }
+
+            let patch_name = format!("patch_{idx:06}.pcd");
+            write_pcd_binary(&patches_dir.join(&patch_name), &body_pts).unwrap();
+            keyframes.push(Keyframe {
+                patch_name,
+                pose: LtMapOptPose {
+                    x: rx,
+                    ..LtMapOptPose::identity()
+                },
+            });
+        }
+
+        assert!(expected_ghosts == 42);
+        assert!(expected_pit >= 50, "expected >= 50 real pit/overhang points, got {expected_pit}");
+
+        write_poses(&capture_dir.join("poses.txt"), &keyframes).unwrap();
+        write_transformed_map_pcd(&capture_dir.join("map.pcd"), &patches_dir, &keyframes).unwrap();
+        write_synthetic_manifest(&capture_dir, keyframes.len()).unwrap();
+        fs::write(
+            capture_dir.join("scan_origin.txt"),
+            format!(
+                "lidar_origin_in_patch {} {} {}\n",
+                sensor_origin[0], sensor_origin[1], sensor_origin[2]
+            ),
+        )
+        .unwrap();
+
+        let summary = commit_captured_map_inner(
+            &store,
+            "hall_e2e",
+            &capture_dir,
+            &capture_dir.join("map.pcd"),
+            "map",
+            false,
+            |_, _, _| {},
+        )
+        .expect("commit under_floor e2e bundle");
+
+        let df = &summary.source_report["dynamic_filter"];
+        assert_eq!(df["performed"], true);
+        assert_eq!(df["success"], true);
+        assert_eq!(df["under_floor_evaluated"], true);
+        assert!(
+            df["under_floor_skip_reason"].is_null(),
+            "unexpected skip_reason in source_report: {df}"
+        );
+        assert_eq!(df["under_floor_removed_points"], expected_ghosts as u64);
+
+        let map_dir = store.map_path("hall_e2e").unwrap();
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
+                .unwrap();
+        let dc = &meta["dynamic_clean"];
+        assert_eq!(dc["applied"], true);
+        assert_eq!(dc["under_floor_evaluated"], true);
+        assert!(
+            dc["under_floor_skip_reason"].is_null(),
+            "unexpected skip_reason in metadata.json: {dc}"
+        );
+        assert_eq!(dc["under_floor_removed_points"], expected_ghosts as u64);
+
+        let cleaned = load_pcd_file(&map_dir.join("map.pcd")).unwrap();
+        let remaining_ghosts = cleaned
+            .iter()
+            .filter(|p| p.y < -0.5 && p.z < -0.25)
+            .count();
+        let kept_pit = cleaned.iter().filter(|p| p.y > 0.7 && p.z < -0.4).count();
+        let kept_walls = cleaned.iter().filter(|p| p.z >= 0.25).count();
+        let kept_floor = cleaned.iter().filter(|p| p.z.abs() < 0.05).count();
+        assert_eq!(remaining_ghosts, 0, "mirror ghosts leaked into published map.pcd");
+        assert_eq!(kept_pit, expected_pit, "real below-floor pit/overhang points were clipped");
+        assert_eq!(kept_walls, expected_walls, "real wall points were clipped");
+        assert_eq!(kept_floor, expected_floor, "real floor points were clipped");
+        assert_eq!(
+            read_pcd_declared_point_count(&map_dir.join("map.removed.pcd")).unwrap(),
+            df["removed_points"].as_u64().unwrap()
+        );
+        assert_no_temp_dirs(store.root_dir());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies map/patch mismatch surfaces under_floor_skip_reason in metadata and source_report.
+    #[test]
+    fn under_floor_skip_reported() {
+        let tmp = temp_root("under_floor_skip");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let capture_dir = tmp.join("capture");
+        let patches_dir = capture_dir.join("patches");
+        fs::create_dir_all(&patches_dir).unwrap();
+
+        let patch0 = small_scene_patch(0.0, 0.0);
+        write_pcd_binary(&patches_dir.join("0.pcd"), &patch0).unwrap();
+        let mut diverged_map = patch0.clone();
+        diverged_map.push(LtMapOptPoint {
+            x: 10.0,
+            y: 10.0,
+            z: 0.5,
+            intensity: 1.0,
+        });
+        write_pcd_binary(&capture_dir.join("map.pcd"), &diverged_map).unwrap();
+        fs::write(capture_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(
+            capture_dir.join("scan_origin.txt"),
+            "lidar_origin_in_patch 0 0 0.55\n",
+        )
+        .unwrap();
+
+        let summary = commit_captured_map_inner(
+            &store,
+            "skip_site",
+            &capture_dir,
+            &capture_dir.join("map.pcd"),
+            "map",
+            false,
+            |_, _, _| {},
+        )
+        .expect("commit diverged bundle");
+
+        let df = &summary.source_report["dynamic_filter"];
+        assert_eq!(df["performed"], true);
+        assert_eq!(df["under_floor_evaluated"], false);
+        assert_eq!(df["under_floor_skip_reason"], "map_patch_mismatch");
+        assert_eq!(df["under_floor_removed_points"], 0);
+
+        let map_dir = store.map_path("skip_site").unwrap();
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
+                .unwrap();
+        let dc = &meta["dynamic_clean"];
+        assert_eq!(dc["applied"], true);
+        assert_eq!(dc["under_floor_evaluated"], false);
+        assert_eq!(dc["under_floor_skip_reason"], "map_patch_mismatch");
+        assert_eq!(dc["under_floor_removed_points"], 0);
+        assert_no_temp_dirs(store.root_dir());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
