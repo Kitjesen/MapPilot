@@ -3,6 +3,7 @@ import { AlignStartVertical, ChevronLeft, ChevronRight, Pause, Play, RotateCcw, 
 import { text, type Locale } from '../i18n'
 import { fetchRecordingEvents, fetchRecordingSeries } from '../services/api'
 import { advancePlayhead, canPlayRecordingWindow, formatSeriesValue, sampleAt, shiftSamples } from '../services/recordingSeries'
+import { recordingArtifactDownloadBlocked } from '../services/recordingStatus'
 import { eventLabel, eventTimeline } from '../services/recordingEvents'
 import type { RecordingEvent, RecordingSessionSummary, RecordingSummaryResponse, RecordingTopic } from '../types'
 import type { RecordingSeries } from '../types/recordingSeries'
@@ -14,6 +15,19 @@ import styles from './RecordingHistory.module.css'
 
 interface HistoryResult { key: string; bId?: string; a?: RecordingSeries; b?: RecordingSeries; error?: string; bError?: string }
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
+function formatHistoryError(message: string, locale: Locale, debug: boolean): string {
+  if (debug) return message
+  if (/recording_not_terminal/i.test(message)) return text(locale, 'Recording active', '录制未结束')
+  if (/HTTP 404|not_found/i.test(message)) return text(locale, 'Not found', '记录不存在')
+  if (/HTTP 5\d\d|Failed to fetch|NetworkError/i.test(message)) return text(locale, 'Read failed', '读取失败')
+  if (/^[a-z0-9_.:-]+$/i.test(message.trim())) return text(locale, 'Read failed', '读取失败')
+  return message
+}
+
 export function RecordingHistory({ sessionId, sessions, summary, topics, locale }: {
   sessionId: string
   sessions: RecordingSessionSummary[]
@@ -21,6 +35,8 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
   topics: RecordingTopic[]
   locale: Locale
 }) {
+  const debugMode = isDebugMode()
+  const compareSessions = sessions.filter(item => item.session_id !== sessionId && !recordingArtifactDownloadBlocked(item.state))
   const available = summary?.topics.filter(topic => topic.message_count > 0) ?? []
   const defaultTopic = ['/slam/odometry', '/robot/joint_states', '/imu/raw'].find(topic => available.some(item => item.topic === topic)) ?? available[0]?.topic ?? ''
   const [chosenTopic, setChosenTopic] = useState(defaultTopic)
@@ -31,6 +47,7 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
   const offsetS = Number.isFinite(Number(offset)) ? Number(offset) : 0
   const [windowRange, setWindowRange] = useState<[number, number] | null>(null)
   const [cursor, setCursor] = useState(0)
+  const [seekDraft, setSeekDraft] = useState<string | null>(null)
   const [playing, setPlaying] = useState(false)
   const [rate, setRate] = useState(1)
   const [result, setResult] = useState<HistoryResult>({ key: '' })
@@ -131,22 +148,35 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
     return () => window.clearInterval(timer)
   }, [isPlaying, rate, start, end])
 
-  const seek = (time: number) => { setPlaying(false); setCursor(Math.max(start, Math.min(end, time))) }
-  const resetView = () => { setPlaying(false); setWindowRange(null); setCursor(0) }
+  const seek = (time: number) => {
+    setSeekDraft(null)
+    setPlaying(false)
+    setCursor(Math.max(start, Math.min(end, time)))
+  }
+  const commitSeekDraft = () => {
+    if (seekDraft === null) return
+    const trimmed = seekDraft.trim()
+    setSeekDraft(null)
+    if (!trimmed) return
+    const parsed = Number(trimmed)
+    if (Number.isFinite(parsed)) seek(parsed)
+  }
+  const resetView = () => { setSeekDraft(null); setPlaying(false); setWindowRange(null); setCursor(0) }
   const zoom = (scale: number) => {
     const span = Math.min(fullEnd - fullStart, Math.max(.05, (end - start) * scale))
     const left = Math.max(fullStart, Math.min(fullEnd - span, playhead - span / 2))
+    setSeekDraft(null)
     setPlaying(false)
     setWindowRange([left, left + span])
   }
 
   return <section ref={rootRef} className={styles.history} aria-label={text(locale, 'Historical numeric inspector', '历史数值查看器')}>
-    <header className={styles.heading}><div><h3>{text(locale, 'Recording history', '历史回看')}</h3><span>{text(locale, 'Inspect saved recordings or compare two runs', '查看已保存的录制，也可以对齐比较两次运行')}</span></div><span className={styles.readOnly}>{text(locale, 'Recorded · not live', '录制回看 · 非实时')}</span></header>
+    <header className={styles.heading}><div><h3>{text(locale, 'Recording history', '历史回看')}</h3></div><span className={styles.readOnly}>{text(locale, 'Recorded · not live', '录制回看 · 非实时')}</span></header>
     <div className={styles.comparison}>
-      <label><AlignStartVertical size={14} /><span>{text(locale, 'Compare B', '对比 B')}</span><select aria-label={text(locale, 'Comparison recording B', '对比记录 B')} value={compareId} onChange={event => { setCompareId(event.target.value); setOffset('0'); resetView() }}><option value="">{text(locale, 'No comparison', '不比较')}</option>{sessions.filter(item => item.session_id !== sessionId).map(item => <option key={item.session_id} value={item.session_id}>{item.session_id}</option>)}</select></label>
+      <label><AlignStartVertical size={14} /><span>{text(locale, 'Compare B', '对比 B')}</span><select aria-label={text(locale, 'Comparison recording B', '对比记录 B')} value={compareId} onChange={event => { setCompareId(event.target.value); setOffset('0'); resetView() }}><option value="">{text(locale, 'No comparison', '不比较')}</option>{compareSessions.map(item => <option key={item.session_id} value={item.session_id}>{item.session_id}</option>)}</select></label>
       {compareId && <label className={styles.offset}>{text(locale, 'B offset', 'B 偏移')}<input aria-label={text(locale, 'B time offset in seconds; positive delays B', 'B 时间偏移秒数，正数使 B 延后')} type="number" step="0.1" value={offset} onChange={event => { setOffset(event.target.value); setPlaying(false) }} /><span>s</span><button type="button" onClick={() => { setOffset('0'); resetView() }} aria-label={text(locale, 'Reset alignment', '重置对齐')} title={text(locale, 'Reset alignment', '重置对齐')}><RotateCcw size={13} /></button></label>}
     </div>
-    {compareId && <p className={styles.hint}>{text(locale, 'Both recordings start at 0 s. Positive offset moves B later; negative offset extends the shared timeline before 0. Values are unchanged; differences do not establish accuracy.', '默认以各自起点对齐到 0 秒；正偏移使 B 延后，负偏移可将共同时间轴延伸到 0 秒之前。仅移动时间，数值差异不代表精度。')}</p>}
+    {compareId && debugMode && <p className={styles.hint}>{text(locale, 'Both recordings start at 0 s. Positive offset moves B later; negative offset extends the shared timeline before 0.', '默认以各自起点对齐到 0 秒；正偏移使 B 延后，负偏移可将共同时间轴延伸到 0 秒之前。')}</p>}
     <div className={styles.timeline}>
       <div className={styles.coverage} aria-label={text(locale, 'Recording time coverage', '记录时间覆盖')}>
         {[[mediaStartA, durationA, 'A'], ...(compareId ? [[mediaStartB + offsetS, durationB + offsetS, 'B']] : [])].map(([left, right, label]) => {
@@ -168,7 +198,28 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
           <button type="button" onClick={() => seek(playhead + 1)} title={text(locale, 'Forward one second', '前进一秒')} aria-label={text(locale, 'Forward one second', '前进一秒')}><ChevronRight size={16} /></button>
           <select aria-label={text(locale, 'Historical playback speed', '历史回看倍速')} value={rate} onChange={event => setRate(Number(event.target.value))}>{[.25, .5, 1, 2, 4].map(value => <option key={value} value={value}>{value}×</option>)}</select>
         </div>
-        <span className={styles.time}><input aria-label={text(locale, 'Seek to second', '跳转到秒')} type="number" min={start} max={end} step="0.1" value={Number(playhead.toFixed(2))} onChange={event => seek(Number(event.target.value))} /> / {end.toFixed(2)} s</span>
+        <span className={styles.time}>
+          <input
+            aria-label={text(locale, 'Seek to second', '跳转到秒')}
+            type="number"
+            min={start}
+            max={end}
+            step="0.1"
+            value={seekDraft ?? String(Number(playhead.toFixed(2)))}
+            onChange={event => setSeekDraft(event.target.value)}
+            onBlur={commitSeekDraft}
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                commitSeekDraft()
+                event.currentTarget.blur()
+              } else if (event.key === 'Escape') {
+                setSeekDraft(null)
+                event.currentTarget.blur()
+              }
+            }}
+          /> / {end.toFixed(2)} s
+        </span>
         <div className={styles.zoom}><button onClick={() => zoom(.5)} aria-label={text(locale, 'Zoom into timeline', '放大时间窗')} title={text(locale, 'Zoom in around playhead', '以播放位置放大')}><ZoomIn size={15} /></button><button onClick={() => zoom(2)} aria-label={text(locale, 'Zoom out of timeline', '缩小时间窗')}><ZoomOut size={15} /></button><button onClick={resetView} title={text(locale, 'Show full recording', '显示完整时间')} aria-label={text(locale, 'Show full recording', '显示完整时间')}><RotateCcw size={13} /></button></div>
       </div>
       {!!notable.length && <div className={styles.eventList}>
@@ -180,19 +231,19 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
       </div>}
     </div>
     {(hasVisualA || hasVisualB) && <>
-      {compareId && narrow && <div className={styles.visualSourceTabs} role="group" aria-label={text(locale, 'Visible comparison source', '当前比较画面来源')}><button aria-pressed={visualSource === 'A'} onClick={() => setVisualSource('A')}>A</button><button aria-pressed={visualSource === 'B'} onClick={() => setVisualSource('B')}>B</button><span>{text(locale, 'Same shared playhead', '共用同一播放位置')}</span></div>}
+      {compareId && narrow && <div className={styles.visualSourceTabs} role="group" aria-label={text(locale, 'Visible comparison source', '当前比较画面来源')}><button aria-pressed={visualSource === 'A'} onClick={() => setVisualSource('A')}>A</button><button aria-pressed={visualSource === 'B'} onClick={() => setVisualSource('B')}>B</button><span>{text(locale, 'Shared playhead', '同步播放位置')}</span></div>}
       <div className={styles.visualGrid} data-compare={!!compareId && !narrow}>
-        {(!narrow || visualSource === 'A' || !compareId) && <RecordingVisualSource key={`A:${sessionId}`} label="A" sessionId={sessionId} time={playhead} cameraTime={cameraTime} playing={isPlaying} info={infoA.info} error={infoA.error} locale={locale} single={!compareId} />}
-        {compareId && (!narrow || visualSource === 'B') && <RecordingVisualSource key={`B:${compareId}`} label="B" sessionId={compareId} time={playhead - offsetS} cameraTime={cameraCursorTime(playhead, offsetS, isPlaying)} playing={isPlaying} info={infoB.info} error={infoB.error} locale={locale} />}
+        {(!narrow || visualSource === 'A' || !compareId) && <RecordingVisualSource key={`A:${sessionId}`} label="A" sessionId={sessionId} time={playhead} cameraTime={cameraTime} playing={isPlaying} info={infoA.info} error={infoA.error} topics={topics} locale={locale} single={!compareId} />}
+        {compareId && (!narrow || visualSource === 'B') && <RecordingVisualSource key={`B:${compareId}`} label="B" sessionId={compareId} time={playhead - offsetS} cameraTime={cameraCursorTime(playhead, offsetS, isPlaying)} playing={isPlaying} info={infoB.info} error={infoB.error} topics={topics} locale={locale} />}
       </div>
     </>}
-    {!hasVisualA && !hasVisualB && (infoA.error || infoB.error) && <p className={styles.hint}>{text(locale, 'Visual data unavailable', '场景数据暂不可用')} · {infoA.error || infoB.error}</p>}
+    {!hasVisualA && !hasVisualB && (infoA.error || infoB.error) && <p className={styles.hint}>{text(locale, 'Visual data unavailable', '场景数据不可用')}{debugMode ? ` · ${infoA.error || infoB.error}` : ''}</p>}
     {!!available.length && <details className={styles.numericDetails} open={!hasVisualA && !hasVisualB}>
       <summary>{text(locale, 'Numeric curves', '数值曲线')}</summary>
     {!!available.length && <div className={styles.selectors}>
       <label>{text(locale, 'Data stream', '数据流')}<select aria-label={text(locale, 'Historical data stream', '历史数据流')} value={topic} onChange={event => { setChosenTopic(event.target.value); setField(''); resetView() }}>
         {!available.length && <option value="">{text(locale, 'No received streams', '没有收到的数据流')}</option>}
-        {available.map(item => <option key={item.topic} value={item.topic}>{topics.find(value => value.topic === item.topic)?.label ?? item.topic} · {item.topic}</option>)}
+        {available.map(item => <option key={item.topic} value={item.topic}>{topics.find(value => value.topic === item.topic)?.label ?? item.topic}{debugMode ? ` · ${item.topic}` : ''}</option>)}
       </select></label>
       <label>{text(locale, 'Numeric field', '数值字段')}<select aria-label={text(locale, 'Historical numeric field', '历史数值字段')} value={plottedField} disabled={!a?.fields.length} onChange={event => { setField(event.target.value); setPlaying(false) }}>
         {!a?.fields.length && <option value="">{loading ? text(locale, 'Reading fields…', '正在读取字段…') : text(locale, 'No numeric field', '无数值字段')}</option>}
@@ -203,22 +254,22 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
       <RecordingPlot traces={[{ label: `A · ${sessionId}`, samples: loading ? [] : a?.samples ?? [], localTimeOffset: 0 }, ...(compatible && !loading ? [{ label: `B · ${compareId}`, samples: shiftedB, secondary: true, localTimeOffset: offsetS }] : [])]} start={start} end={end} cursor={playhead} unit={unitA} locale={locale} onSeek={seek} />
       {loading && <span className={styles.loading} role="status">{text(locale, 'Reading recorded messages…', '正在读取录制消息…')}</span>}
     </div>}
-    {compareId && compatible && !loading && <div className={styles.difference}><span>{text(locale, 'Δ B − A · displayed samples', 'Δ B − A · 显示采样值')}</span><strong>{formatSeriesValue(difference)}{unitA ? ` ${unitA}` : ''}</strong></div>}
-    {result.key === queryKey && (result.error || result.bError) && <p className={styles.error} role="alert">{result.error ? `A · ${result.error}` : `B · ${result.bError}`}</p>}
-    {compareId && b && !compatible && !loading && <p className={styles.error} role="status">{text(locale, 'B does not contain the same numeric field and unit; it is not plotted on this axis.', 'B 没有相同数值字段或单位，因此不叠加到此坐标轴。')}</p>}
-    {compareId && a?.frame_id && b?.frame_id && a.frame_id !== b.frame_id && <p className={styles.hint}>{text(locale, 'Different coordinate frames', '坐标系不同')} · A: {a.frame_id} / B: {b.frame_id}</p>}
+    {compareId && compatible && !loading && <div className={styles.difference}><span>{text(locale, 'Δ B − A', 'Δ B − A')}</span><strong>{formatSeriesValue(difference)}{unitA ? ` ${unitA}` : ''}</strong></div>}
+    {result.key === queryKey && (result.error || result.bError) && <p className={styles.error} role="alert">{result.error ? `A · ${formatHistoryError(result.error, locale, debugMode)}` : `B · ${formatHistoryError(result.bError!, locale, debugMode)}`}</p>}
+    {compareId && b && !compatible && !loading && <p className={styles.error} role="status">{text(locale, 'B field mismatch', 'B 字段或单位不同')}</p>}
+    {compareId && a?.frame_id && b?.frame_id && a.frame_id !== b.frame_id && <p className={styles.hint}>{text(locale, 'Different coordinate frames', '坐标系不同')}{debugMode ? ` · A: ${a.frame_id} / B: ${b.frame_id}` : ''}</p>}
     {!loading && a && <>
       <footer className={styles.footer}>
-        {sourceRecords.map(([label, source]) => <span key={label}>{label} · {source.returned_count.toLocaleString()} / {source.numeric_count.toLocaleString()} {text(locale, 'numeric samples', '数值样本')}{source.downsampling.method === 'minmax' ? text(locale, ' · min/max downsampled', ' · 极值降采样') : ''}</span>)}
-        <span>{text(locale, 'Gaps stay empty. Playback never publishes DDS or motion commands.', '缺失数据留空，回看不发布 DDS 或运动指令。')}</span>
+        {sourceRecords.map(([label, source]) => <span key={label}>{label} · {source.returned_count.toLocaleString()} / {source.numeric_count.toLocaleString()} {text(locale, 'samples', '样本')}{debugMode && source.downsampling.method === 'minmax' ? text(locale, ' · min/max downsampled', ' · 极值降采样') : ''}</span>)}
+        {debugMode && <span>{text(locale, 'Gaps stay empty. Playback never publishes DDS or motion commands.', '缺失数据留空，回看不发布 DDS 或运动指令。')}</span>}
       </footer>
-      <details className={styles.metadata}>
+      {debugMode && <details className={styles.metadata}>
         <summary>{text(locale, 'Source time and coordinate frames', '原始时间与坐标系')}</summary>
         {sourceRecords.map(([label, source]) => <dl key={label}>
           <div><dt>{label} · {text(locale, 'File start (Unix ns)', '文件起点（Unix ns）')}</dt><dd>{source.start_time_ns}</dd></div>
           <div><dt>{label} · frame_id</dt><dd>{source.frame_id || '—'}</dd></div>
         </dl>)}
-      </details>
+      </details>}
     </>}
     </details>}
   </section>

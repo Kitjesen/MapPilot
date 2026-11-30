@@ -405,17 +405,29 @@ def evaluate_navigation_gate(
     navigation_state_fresh = bool(native_state and native_control_status_is_fresh({"stamp_s": native_state.get("ts")}))
     authority = _mapping(native_endpoint.get("control_authority"))
     active_source = str(native_endpoint.get("active_cmd_source") or "").strip().lower()
+    if native_endpoint.get("status_available") is True:
+        estop_latched = authority.get("estop_latched") is True or active_source == "estop"
+        from gateway.services.stop import reconcile_gw_estop_mode
+
+        reconcile_gw_estop_mode(gw, estop_latched)
+    elif navigation_state_fresh:
+        estop_latched = safety_stop_active(safety)
+        from gateway.services.stop import reconcile_gw_estop_mode
+
+        reconcile_gw_estop_mode(gw, estop_latched)
+    else:
+        estop_latched = (
+            authority.get("estop_latched") is True
+            or active_source == "estop"
+            or mode == "estop"
+            or safety_stop_active(safety)
+        )
     control = {
         "active_cmd_source": active_source,
         "operator_takeover_latched": authority.get("operator_takeover_latched") is True,
         "resume_required": authority.get("resume_required") is True,
         "hold_reason": str(authority.get("hold_reason") or ""),
-        "estop_latched": (
-            authority.get("estop_latched") is True
-            or active_source == "estop"
-            or mode == "estop"
-            or safety_stop_active(safety)
-        ),
+        "estop_latched": estop_latched,
     }
 
     blockers: list[str] = []

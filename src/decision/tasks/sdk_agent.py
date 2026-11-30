@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import inspect
 import json
 import os
 import threading
@@ -14,6 +15,16 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from decision.llm.client import LLMConfig
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def model_tool_output(output, *, image_input=True):
@@ -123,6 +134,7 @@ async def run_turn(
     conversation_turn_id: str | None = None,
     conversation_id: str | None = None,
     workspace_cwd: str | None = None,
+    cancel_approvals: Callable[[], None] | None = None,
 ) -> TurnResult:
     """Return the complete replayable history, with no SDK-managed session."""
     from decision.llm.client import resolve_llm_backend
@@ -144,6 +156,7 @@ async def run_turn(
     client = None
     codex_worker = None
     codex_stop = None
+    acp_stop = None
     stopped = False
     terminal: tuple[str, str] | None = None
     choices: list[str] | None = None
@@ -160,6 +173,7 @@ async def run_turn(
         if resolve_llm_backend(config.backend) == "acp":
             from decision.llm.acp import AcpClient
 
+            acp_stop = threading.Event()
             streamed_text = False
 
             def acp_event(event: dict) -> None:
@@ -170,9 +184,25 @@ async def run_turn(
                         metrics["first_text_ms"] = round((time.monotonic() - started) * 1000)
                 on_event(event)
 
+            def acp_approval(request: dict, *, stop: threading.Event | None = None) -> str:
+                effective_stop = stop or acp_stop
+                if effective_stop is not None and effective_stop.is_set():
+                    return "decline"
+                if approval_handler is None:
+                    return "decline"
+                if _accepts_kwarg(approval_handler, "stop"):
+                    decision = approval_handler(request, stop=effective_stop)
+                else:
+                    decision = approval_handler(request)
+                return "decline" if (effective_stop is not None and effective_stop.is_set()) else decision
+
             acp_config = replace(config, cwd=workspace_cwd) if workspace_cwd else config
-            reply = await AcpClient(acp_config).chat(input_items, permission_mode=permission_mode,
-                                                     approval_handler=approval_handler, on_event=acp_event)
+            reply = await AcpClient(acp_config).chat(
+                input_items,
+                permission_mode=permission_mode,
+                approval_handler=acp_approval if approval_handler is not None else None,
+                on_event=acp_event,
+            )
             if reply and not streamed_text:
                 metrics["first_text_ms"] = round((time.monotonic() - started) * 1000)
                 on_event({"type": "text_delta", "delta": reply})
@@ -365,10 +395,30 @@ async def run_turn(
                 future.cancel()
                 return {"success": False, "contentItems": [{"type": "inputText", "text": "Conversation turn has ended"}]}
 
+            def codex_on_event(event: dict) -> None:
+                if codex_stop.is_set() or loop.is_closed():
+                    return
+                try:
+                    loop.call_soon_threadsafe(on_event, event)
+                except RuntimeError:
+                    pass
+
+            def codex_approval_handler(request: dict, *, stop: threading.Event | None = None) -> str:
+                effective_stop = stop or codex_stop
+                if effective_stop.is_set() or approval_handler is None:
+                    return "decline"
+                if _accepts_kwarg(approval_handler, "stop"):
+                    decision = approval_handler(request, stop=effective_stop)
+                else:
+                    decision = approval_handler(request)
+                return "decline" if effective_stop.is_set() else decision
+
             codex_worker = asyncio.create_task(asyncio.to_thread(
                 app_server.chat, input_items, model=config.model, cwd=workspace_cwd,
                 permission_mode=permission_mode, reasoning=reasoning,
-                on_event=on_event, approval_handler=approval_handler, tools=definitions,
+                on_event=codex_on_event,
+                approval_handler=codex_approval_handler if approval_handler is not None else None,
+                tools=definitions,
                 instructions=instructions, invoke_tool=bridge, stop=codex_stop,
                 conversation_id=conversation_id))
             try:
@@ -496,8 +546,12 @@ async def run_turn(
         return TurnResult("failed", reply, items, reason, metrics=metrics)
     finally:
         stopped = True
+        if acp_stop is not None:
+            acp_stop.set()
         if codex_stop is not None:
             codex_stop.set()
+        if cancel_approvals is not None and (codex_stop is not None or acp_stop is not None):
+            cancel_approvals()
         if codex_worker is not None:
             await asyncio.gather(codex_worker, return_exceptions=True)
         if streamed is not None and not streamed.is_complete:

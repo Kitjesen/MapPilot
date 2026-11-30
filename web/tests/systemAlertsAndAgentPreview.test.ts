@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { deriveSystemAlerts } from '../src/services/systemAlerts.ts'
+import { deriveSystemAlerts, pruneDismissedAlerts } from '../src/services/systemAlerts.ts'
 import { extractAgentGoalPreview } from '../src/services/agentTargetPreview.ts'
 import { buildInspectionRouteRequest, routeDraftDistanceM } from '../src/services/routeDraft.ts'
 import type { SSEState } from '../src/types'
@@ -122,4 +122,57 @@ test('routeDraftDistanceM and loopCount work cleanly on multi-point inspection r
   )
   assert.equal(req.loop_count, 3)
   assert.equal(req.points.length, 3)
+})
+
+// Relocalizing, initializing, and teleop modes must not emit false weak-localization alerts.
+test('suppresses non-tracking low-conf', () => {
+  const relocState = baseSseState({
+    mode: { mode: 'nav', active_map: 'office' } as SSEState['mode'],
+    stateSnapshot: {
+      ts: 100,
+      localization: { state: 'relocalizing', pose_fresh: false, confidence: 0 },
+    },
+  } as Partial<SSEState>)
+  assert.deepEqual(deriveSystemAlerts(relocState, null, 100, 'zh'), [])
+
+  const initState = baseSseState({
+    mode: { mode: 'nav', active_map: 'office' } as SSEState['mode'],
+    stateSnapshot: {
+      ts: 100,
+      localization: { state: 'initializing', pose_fresh: true, confidence: 0 },
+    },
+  } as Partial<SSEState>)
+  assert.deepEqual(deriveSystemAlerts(initState, null, 100, 'zh'), [])
+
+  const teleopState = baseSseState({
+    mode: { mode: 'teleop_avoid', active_map: null } as SSEState['mode'],
+    session: { product: 'nav', mode: 'navigating', active_map: 'office' } as SSEState['session'],
+    stateSnapshot: {
+      ts: 100,
+      localization: { state: 'tracking', pose_fresh: true, confidence: 0.1 },
+    },
+  } as Partial<SSEState>)
+  assert.deepEqual(deriveSystemAlerts(teleopState, null, 100, 'zh'), [])
+
+  const weakTracking = baseSseState({
+    mode: { mode: 'nav', active_map: 'office' } as SSEState['mode'],
+    stateSnapshot: {
+      ts: 100,
+      localization: { state: 'tracking', pose_fresh: true, confidence: 0.2 },
+    },
+  } as Partial<SSEState>)
+  assert.deepEqual(deriveSystemAlerts(weakTracking, null, 100, 'zh').map(a => a.id), ['loc-low-conf'])
+})
+
+// Clearing an alert removes its dismissed flag so a later recurrence surfaces again.
+test('prunes cleared dismissed alerts', () => {
+  const initial: Record<string, true> = { 'lidar-lost': true, 'loc-degraded': true }
+  const unchanged = pruneDismissedAlerts(initial, ['lidar-lost', 'loc-degraded'])
+  assert.equal(unchanged, initial)
+
+  const pruned = pruneDismissedAlerts(initial, ['loc-degraded'])
+  assert.deepEqual(pruned, { 'loc-degraded': true })
+
+  const empty = pruneDismissedAlerts(pruned, [])
+  assert.deepEqual(empty, {})
 })

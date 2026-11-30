@@ -404,7 +404,7 @@ export function PointCloudViewer({
         const decoded = await decodePcdBuffer(preview.buffer, controller.signal)
         if (controller.signal.aborted) return
         const pts = decoded.positions
-        if (pts.length < 3) throw new Error('PCD 为空或格式不支持')
+        if (pts.length < 3) throw new Error('点云为空或格式不支持')
         const canvas = canvasRef.current!
         resizeCanvas()
         const uploaded = uploadCloudScene(canvas, pts, appearanceRef.current, undefined, [], decoded)

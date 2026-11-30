@@ -107,7 +107,7 @@ test('artifacts remain non-downloadable until the native session is terminal', (
   assert.equal(recordingArtifactDownloadBlocked('completed'), false)
   assert.equal(recordingArtifactDownloadBlocked('failed'), false)
   assert.match(recordingPanelSource, /aria-disabled="true"/)
-  assert.match(recordingPanelSource, /Downloads are enabled only after the session stops/)
+  assert.match(recordingPanelSource, /Available after stop/)
 })
 
 test('session detail races cannot redirect deletion to a different selection', () => {
@@ -122,7 +122,7 @@ test('session detail races cannot redirect deletion to a different selection', (
 test('recording panel sends bounded configuration and hides Gateway/DDS/ltplay jargon from operators', () => {
   assert.match(recordingPanelSource, /minimumFreeGiB/)
   assert.match(recordingPanelSource, /camera/)
-  assert.match(recordingPanelSource, /Recorder is not ready/)
+  assert.match(recordingPanelSource, /Recorder not ready/)
   assert.doesNotMatch(recordingPanelSource, /Gateway is unavailable|启动 Gateway|原生录制器|DDS 样本/)
   assert.match(recordingPanelSource, /native_recorder_unavailable/)
   assert.match(recordingPanelSource, /未接入录制服务/)

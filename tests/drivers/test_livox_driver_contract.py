@@ -49,3 +49,24 @@ def test_sdk2_stream_has_bounded_timestamp_paced_replay() -> None:
     assert "stdin cloud payload truncated" in stream
     assert "validate_records" in module
     assert "replay_rate" in module
+
+
+def test_livox_sdk2_supports_mid360s() -> None:
+    # Mid-360S reports dev_type=35 (0x23) over SDK2 discovery and uses Mid-360 ports/4-line frames.
+    sdk_def = (SDK_ROOT / "include" / "livox_lidar_def.h").read_text(encoding="utf-8-sig")
+    parse_cfg = (SDK_ROOT / "sdk_core" / "parse_cfg_file.cpp").read_text(encoding="utf-8-sig")
+    params_check = (SDK_ROOT / "sdk_core" / "params_check.cpp").read_text(encoding="utf-8-sig")
+    dev_mgr = (SDK_ROOT / "sdk_core" / "device_manager.cpp").read_text(encoding="utf-8-sig")
+    gen_cmd = (SDK_ROOT / "sdk_core" / "command_handler" / "general_command_handler.cpp").read_text(encoding="utf-8-sig")
+    mid_cmd = (SDK_ROOT / "sdk_core" / "command_handler" / "mid360_command_handler.cpp").read_text(encoding="utf-8-sig")
+    build_req = (SDK_ROOT / "sdk_core" / "command_handler" / "build_request.cpp").read_text(encoding="utf-8-sig")
+    stream = (ROOT / "real" / "lidar" / "sdk2_stream" / "main.cpp").read_text(encoding="utf-8-sig")
+
+    assert "kLivoxLidarTypeMid360s = 35" in sdk_def
+    assert '"Mid360s"' in parse_cfg
+    assert "kLivoxLidarTypeMid360s" in params_check
+    assert "kLivoxLidarTypeMid360s" in dev_mgr
+    assert "kLivoxLidarTypeMid360s" in gen_cmd
+    assert "kLivoxLidarTypeMid360s" in mid_cmd
+    assert "kLivoxLidarTypeMid360s" in build_req
+    assert "kLivoxLidarTypeMid360s" in stream

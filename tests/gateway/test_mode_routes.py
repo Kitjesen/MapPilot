@@ -272,3 +272,43 @@ def test_runtime_projection_keeps_mapless_nav_without_saved_map(monkeypatch):
     assert proj_map["active_map"] == "hall"
 
 
+# Gateway-only restart recovers live nav/map mode from resident slamd and mapd.
+def test_recover_live_mode_on_restart(tmp_path, monkeypatch):
+    import json
+    from gateway.routes.mode import ensure_mode_controller
+    from gateway.maps import transport as map_transport
+
+    status_file = tmp_path / "slam_status.json"
+    status_file.write_text(json.dumps({"alive": True, "mode": "localization"}), encoding="utf-8")
+    monkeypatch.setenv("LINGTU_SLAM_STATUS_JSON", str(status_file))
+    monkeypatch.setattr(map_transport, "active_map", lambda _gw: "go2_1129")
+
+    class _RestartedGw:
+        _compiled_env = "real"
+        _compiled_product = "teleop_avoid"
+        _compiled_product_session_id = "persistent"
+        _nav_commands = _FakeNav()
+
+        def push_event(self, _event: dict[str, Any]) -> None:
+            pass
+
+    ctrl = ensure_mode_controller(_RestartedGw())
+    assert ctrl.current_mode().mode == "nav"
+    assert ctrl.current_mode().map_name == "go2_1129"
+
+
+# Native LOCALIZING state without map pose must report relocalizing (not stale/no_odometry) while staying not-ready.
+def test_localizing_state_maps_to_relocalizing():
+    from gateway.services.runtime_status import build_localization_status_from_parts
+
+    status = build_localization_status_from_parts(
+        None,
+        {"mode": "navigating", "active_map": "go2_1129", "localizer_ready": False},
+        0.0,
+        {"state": "LOCALIZING", "confidence": 0.0, "mode": "localization", "reason": "awaiting_relocalization"},
+    )
+    assert status["state"] == "relocalizing"
+    assert status["ready"] is False
+    assert "relocalization_pending" in status["reasons"]
+
+

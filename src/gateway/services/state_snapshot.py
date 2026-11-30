@@ -19,6 +19,9 @@ STATE_SNAPSHOT_SCHEMA_VERSION = 4
 
 def build_state_snapshot(gw: Any) -> dict[str, Any]:
     """Return the current session, localization, and navigation snapshot."""
+    from gateway.routes.mode import mode_status_payload
+
+    mode = mode_status_payload(gw)
     facts = capture_runtime_facts(gw)
     now = facts["ts"]
     teleop_clients = gw._teleop_client_count()
@@ -44,6 +47,7 @@ def build_state_snapshot(gw: Any) -> dict[str, Any]:
             "active": facts["teleop_active"],
             "clients": int(teleop_clients),
         },
+        "mode": mode,
         "session": session,
         "safety": safety_summary(facts["navigation_state"]),
         "localization": localization,

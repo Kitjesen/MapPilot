@@ -73,6 +73,8 @@ export const CameraPip = memo(function CameraPip({
   const jpegRecovered = jpegConnected && imgSrc != null
     && lastFrameAt != null && localNowS * 1000 - lastFrameAt < 3000
   const hasFrame = useWebRTCCamera || jpegRecovered
+  const effectiveLastFrameAt = useWebRTCCamera ? cameraVideoFrame.lastFrameAt : lastFrameAt
+  const latestFrameAtRef = useRef<number | null>(null)
   const cameraPipRecovered = connected && hasFrame
   const sceneTarget = deriveSceneTarget({
     task: instructionStatus,
@@ -86,20 +88,37 @@ export const CameraPip = memo(function CameraPip({
   }, [cameraVideoFrame.stalled, whepConnected, whepReconnect])
 
   useEffect(() => {
-    onStateChange({ hasFrame, lastFrameAt })
-  }, [hasFrame, lastFrameAt, onStateChange])
+    if (!visible) {
+      latestFrameAtRef.current = null
+      onStateChange({ hasFrame: false, lastFrameAt: null })
+      return
+    }
+    if (effectiveLastFrameAt !== null) latestFrameAtRef.current = effectiveLastFrameAt
+    onStateChange({
+      hasFrame,
+      lastFrameAt: effectiveLastFrameAt ?? (hasFrame ? null : latestFrameAtRef.current),
+    })
+  }, [effectiveLastFrameAt, hasFrame, onStateChange, visible])
+
+  useEffect(() => () => {
+    onStateChange({ hasFrame: false, lastFrameAt: null })
+  }, [onStateChange])
 
   useEffect(() => {
-    if (!expanded) return
+    if (!expanded || !hasFrame) return
     const close = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (document.querySelector('dialog[open]:not([data-non-blocking]), [role="dialog"][aria-modal="true"]')) return
+      const target = event.target as HTMLElement | null
+      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
       event.preventDefault()
+      event.stopPropagation()
       onCollapseExpand()
       toggleRef.current?.focus()
     }
-    document.addEventListener('keydown', close, true)
-    return () => document.removeEventListener('keydown', close, true)
-  }, [expanded, onCollapseExpand, toggleRef])
+    document.addEventListener('keydown', close)
+    return () => document.removeEventListener('keydown', close)
+  }, [expanded, hasFrame, onCollapseExpand, toggleRef])
 
   if (!visible) return null
 

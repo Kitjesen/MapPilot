@@ -54,12 +54,41 @@ require_persistent_stack_binaries() {
     done
 }
 
+prepare_shared_runtime_environment() {
+    local config_dir="${LINGTU_CONFIG_DIR:-/opt/lingtu/config}"
+    local tmpfiles_dir="${LINGTU_TMPFILES_DIR:-/etc/tmpfiles.d}"
+    if ! getent passwd lingtu >/dev/null 2>&1; then
+        sudo useradd --system --home-dir /var/lib/lingtu --create-home \
+            --shell /usr/sbin/nologin lingtu
+    fi
+    sudo install -d -o lingtu -g lingtu -m 0755 /var/lib/lingtu
+    sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/maps
+    sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/logs
+    sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/task_journal
+    sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/inspection
+    sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/inspection_evidence
+    sudo chown lingtu:lingtu /var/lib/lingtu
+    sudo chown -R lingtu:lingtu \
+        /var/lib/lingtu/maps \
+        /var/lib/lingtu/logs \
+        /var/lib/lingtu/task_journal \
+        /var/lib/lingtu/inspection \
+        /var/lib/lingtu/inspection_evidence
+
+    sudo mkdir -p "${config_dir}"
+    install_lingtu_python_env "${config_dir}/python.env" "${PYTHON_BIN}"
+    sudo cp "${SCRIPT_DIR}/runtime-env.sh" "${config_dir}/thunder-runtime-env.sh"
+    sudo chmod 0644 "${config_dir}/thunder-runtime-env.sh"
+    sudo mkdir -p "${tmpfiles_dir}"
+    sudo cp "${SCRIPT_DIR}/lingtu-runtime.conf" "${tmpfiles_dir}/lingtu.conf"
+    sudo chmod 0644 "${tmpfiles_dir}/lingtu.conf"
+    sudo systemd-tmpfiles --create "${tmpfiles_dir}/lingtu.conf"
+}
+
 install_stack_target() {
     local systemd_dir="${LINGTU_SYSTEMD_DIR:-/etc/systemd/system}"
     sudo cp "${SCRIPT_DIR}/lt-stack.target" "${systemd_dir}/lt-stack.target"
     sudo chmod 0644 "${systemd_dir}/lt-stack.target"
-    sudo systemctl daemon-reload
-    sudo systemctl disable lt-stack.target
 }
 
 catalog_services_for_mode() {
@@ -81,33 +110,92 @@ usage() {
 
 run_catalog_services() {
     local service_text="$1"
+    local include_stack_target="${2:-0}"
     local services=()
     mapfile -t services <<< "${service_text}"
     if [ "${#services[@]}" -eq 0 ]; then
         echo "real service install plan is empty." >&2
         exit 2
     fi
-    local service
-    for service in "${services[@]}"; do
-        if [ "${service}" = "driver" ]; then
-            bash "${SCRIPT_DIR}/install_driver_service.sh"
+
+    # Resolve all unit files and retired units in one Python call so batch installation
+    # performs one shared prep pass, one daemon-reload, and one disable call.
+    local systemd_dir="${LINGTU_SYSTEMD_DIR:-/etc/systemd/system}"
+    prepare_shared_runtime_environment
+
+    mapfile -t resolved_rows < <(
+        PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" \
+            "${PYTHON_BIN}" - "${services[@]}" <<'PY'
+import sys
+from lingtu.real.service_catalog import service_install_unit, service_spec
+
+for name in sys.argv[1:]:
+    unit = service_install_unit(name)
+    spec = service_spec(name)
+    if not unit or spec is None:
+        raise SystemExit(f"Unknown real catalog service: {name}")
+    retired = ",".join(spec.retired_units)
+    print(f"{name}\t{unit}\t{retired}")
+PY
+    )
+
+    local installed_units=()
+    local retired_units=()
+    local row svc unit retired_csv
+    for row in "${resolved_rows[@]}"; do
+        IFS=$'\t' read -r svc unit retired_csv <<< "${row}"
+        installed_units+=("${unit}")
+        if [ -n "${retired_csv}" ]; then
+            IFS=',' read -ra _ret <<< "${retired_csv}"
+            retired_units+=("${_ret[@]}")
+        fi
+        if [ "${svc}" = "driver" ]; then
+            LINGTU_BATCH_SERVICE_INSTALL=1 LINGTU_SERVICE_UNIT="${unit}" \
+                bash "${SCRIPT_DIR}/install_driver_service.sh"
         else
-            bash "${SCRIPT_DIR}/install_catalog_service.sh" "${service}"
+            sudo cp "${SCRIPT_DIR}/${unit}" "${systemd_dir}/${unit}"
+            sudo chmod 0644 "${systemd_dir}/${unit}"
+            echo "Installed Thunder ${svc} service: ${systemd_dir}/${unit}"
         fi
     done
+
+    if [ "${include_stack_target}" = "1" ]; then
+        install_stack_target
+        installed_units+=("lt-stack.target")
+    fi
+
+    sudo systemctl daemon-reload
+
+    local active_retired=()
+    if [ "${#retired_units[@]}" -gt 0 ]; then
+        mapfile -t existing_retired < <(
+            systemctl list-unit-files "${retired_units[@]}" --no-legend 2>/dev/null \
+                | awk '{print $1}'
+        )
+        for unit in "${existing_retired[@]}"; do
+            [ -n "${unit}" ] && active_retired+=("${unit}")
+        done
+    fi
+    if [ "${#active_retired[@]}" -gt 0 ]; then
+        sudo systemctl disable --now "${active_retired[@]}"
+        echo "Disabled retired LingTu services: ${active_retired[*]}"
+    fi
+
+    if [ "${#installed_units[@]}" -gt 0 ]; then
+        sudo systemctl disable "${installed_units[@]}"
+    fi
 }
 
 main() {
     local service_text
     if service_text="$(catalog_services_for_mode "${MODE}")"; then
         require_dual_release_layout
+        local include_stack_target=0
         if [ "${MODE}" = "field-cpp" ]; then
             require_persistent_stack_binaries
+            include_stack_target=1
         fi
-        run_catalog_services "${service_text}"
-        if [ "${MODE}" = "field-cpp" ]; then
-            install_stack_target
-        fi
+        run_catalog_services "${service_text}" "${include_stack_target}"
         return
     fi
 

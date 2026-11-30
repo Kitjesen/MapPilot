@@ -7,15 +7,27 @@ and collects assistant text; robot tools stay in the LingTu Agent loop.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 
 from decision.llm.client import LLMClientBase, LLMConfig, LLMError
+
+
+def _accepts_kwarg(fn: object, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 ACP_AGENTS = {
     "acp:grok": {
@@ -197,6 +209,7 @@ class AcpClient(LLMClientBase):
             raise LLMError(f"无法启动 ACP Agent：{exc}") from exc
 
         next_id = 0
+        acp_stop = threading.Event()
 
         async def respond_request(message: dict) -> None:
             request_id = message.get("id")
@@ -207,11 +220,20 @@ class AcpClient(LLMClientBase):
                 result = None
             else:
                 decision = "decline"
-                if permission_mode == "full_access":
+                if permission_mode == "read_only":
+                    decision = "decline"
+                elif permission_mode == "full_access":
                     decision = "accept"
                 elif approval_handler is not None:
                     try:
-                        decision = approval_handler(message)
+                        if inspect.iscoroutinefunction(approval_handler):
+                            decision = await approval_handler(message)
+                        elif _accepts_kwarg(approval_handler, "stop"):
+                            decision = await asyncio.to_thread(approval_handler, message, stop=acp_stop)
+                        else:
+                            decision = await asyncio.to_thread(approval_handler, message)
+                        if acp_stop.is_set():
+                            decision = "decline"
                     except Exception:
                         decision = "decline"
                 if decision == "accept":
@@ -292,6 +314,7 @@ class AcpClient(LLMClientBase):
         except asyncio.TimeoutError:
             raise LLMError(f"ACP Agent 超时（{self.config.timeout_sec:g} 秒）。") from None
         finally:
+            acp_stop.set()
             if process.stdin is not None and not process.stdin.is_closing():
                 process.stdin.close()
                 await process.stdin.wait_closed()

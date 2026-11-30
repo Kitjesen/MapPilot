@@ -416,7 +416,7 @@ def _runtime_readiness_reasons(
         # operator control does not require an autonomous navigation session.
         operator_control = (
             native_endpoint.get("required") is True
-            and native_endpoint.get("expected_control_mode") == "teleop"
+            and native_endpoint.get("expected_control_mode") in {"teleop", "teleop_avoid"}
         )
         reasons.extend(
             f"navigation_blocked:{blocker}" for blocker in blockers

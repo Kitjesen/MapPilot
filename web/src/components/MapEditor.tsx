@@ -56,7 +56,7 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
   { source, points, anchor, footerTarget, cameraExpanded = false, initialTool, onExitGuardChange, onSceneChange, onView, onClose, onOpenMap, onMapsChanged }, ref,
 ) {
   const { name: sourceName, contentEpoch, frameId } = source
-  const [storedDraft] = useState(() => readMapDraft(source))
+  const [storedDraft] = useState(() => (initialTool === 'region' ? null : readMapDraft(source)))
   const [recovery, setRecovery] = useState<MapDraftResult | null>(() => storedDraft?.kind === 'unconfirmed' ? null : storedDraft)
   const [pendingSave, setPendingSave] = useState<MapEditDraft | null>(() => storedDraft?.kind === 'unconfirmed' ? storedDraft.draft : null)
   const [history, setHistory] = useState<{ edits: MapEditOperation[]; cursor: number }>({ edits: [], cursor: 0 })
@@ -226,8 +226,12 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
   }, [locked])
   useEffect(() => {
     const handleKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || dialog || cameraExpanded || document.fullscreenElement || (event.target instanceof HTMLElement
-        && event.target.closest('input, textarea, select, [contenteditable="true"], [aria-modal="true"]'))) return
+      if (
+        event.defaultPrevented || dialog || cameraExpanded || document.fullscreenElement
+        || document.querySelector('dialog[open]:not([data-non-blocking]), [role="dialog"][aria-modal="true"]')
+        || (event.target instanceof HTMLElement
+          && event.target.closest('input, textarea, select, [contenteditable="true"], [aria-modal="true"], dialog[open]'))
+      ) return
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopImmediatePropagation()
         const disclosure = rootRef.current?.querySelector<HTMLDetailsElement>('details[open]')
@@ -408,7 +412,10 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
         }}>恢复草稿</button>}
       </div> : busy ? null : phase === 'saved' ? <div className={styles.resultActions}>
         <button type="button" className={styles.primary} title="查看新地图，不切换当前活动地图" onClick={() => saved && onOpenMap(saved.name)}>查看新地图<ArrowRight size={17} /></button></div>
-        : phase === 'unconfirmed' ? <button type="button" className={styles.primary} onClick={() => void save()}>确认保存结果</button>
+        : phase === 'unconfirmed' ? <div className={styles.resultActions}>
+            <button type="button" className={styles.secondary} onClick={() => { removeMapDraft(source); setPendingSave(null); setPhase('editing'); setError('') }}>放弃草稿</button>
+            <button type="button" className={styles.primary} onClick={() => void save()}>确认保存结果</button>
+          </div>
           : phase === 'build_failed' && saved ? <div className={styles.resultActions}>
             <button type="button" className={styles.secondary} title="仅查看已保存点云，导航数据尚未就绪" onClick={() => onOpenMap(saved.name)}>查看已保存点云</button>
             <button type="button" className={styles.primary} onClick={() => void rebuild(saved)}>重试重建</button>
@@ -515,8 +522,10 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
         }}><option value="z">地面（XY）</option><option value="x">墙面（YZ）</option><option value="y">墙面（XZ）</option></select></label>
         <div className={styles.filterFields}>
           <label><span>{planeAxis.toUpperCase()} 坐标 m</span><input type="number" aria-label="补面坐标" step="0.01"
-            value={surface?.offset ?? ''} onChange={event => setPlaneOffset(event.currentTarget.valueAsNumber)} /></label>
-          <label><span>点间距 m</span><input type="number" aria-label="补面点间距" min="0.01" step="0.01" value={planeSpacing}
+            value={surface && Number.isFinite(surface.offset) ? surface.offset : ''}
+            onChange={event => setPlaneOffset(Number.isFinite(event.currentTarget.valueAsNumber) ? event.currentTarget.valueAsNumber : null)} /></label>
+          <label><span>点间距 m</span><input type="number" aria-label="补面点间距" min="0.01" step="0.01"
+            value={Number.isFinite(planeSpacing) ? planeSpacing : ''}
             onChange={event => setPlaneSpacing(event.currentTarget.valueAsNumber)} /></label>
         </div>
         <p>橙色为人工补面预览，原图不变</p>

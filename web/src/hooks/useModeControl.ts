@@ -24,6 +24,7 @@ export interface SwitchModeOptions {
 export function useModeControl(
   sseMode: ModeSnapshot | null | undefined,
   onModeChanged: (mode: RuntimeMode, restoring: boolean) => void,
+  sseConnected?: boolean,
 ) {
   const observe = isObservationMode()
   const [snapshot, setSnapshot] = useState<ModeSnapshot | null>(null)
@@ -31,12 +32,16 @@ export function useModeControl(
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const availableRef = useRef(false)
+  const initialFetchDoneRef = useRef(false)
+  const prevConnectedRef = useRef<boolean | undefined>(sseConnected)
   const submittingRef = useRef(false)
   const lastModeRef = useRef<RuntimeMode | null>(null)
   const lastMapRef = useRef<string | null>(null)
   const lastUpdatedAtRef = useRef<number | null>(null)
+  const localErrorRef = useRef(false)
 
-  const applySnapshot = useCallback((next: ModeSnapshot) => {
+  const applySnapshot = useCallback((next: ModeSnapshot, fromCommand = false) => {
     if (
       typeof next.updated_at === 'number'
       && Number.isFinite(next.updated_at)
@@ -48,16 +53,23 @@ export function useModeControl(
     if (typeof next.updated_at === 'number' && Number.isFinite(next.updated_at)) {
       lastUpdatedAtRef.current = next.updated_at
     }
+    const wasAvailable = availableRef.current
+    const nextAvailable = next.available !== false
+    const nextMap = next.active_map ?? next.map_name ?? null
+    const transitioned = next.switching !== true
+      && (next.mode !== lastModeRef.current || nextMap !== lastMapRef.current)
+    availableRef.current = nextAvailable
     setSnapshot(next)
-    setAvailable(next.available !== false)
+    setAvailable(nextAvailable)
     if (next.last_error) {
+      localErrorRef.current = false
       setError(formatModeControlError(undefined, next.last_error))
-    } else {
+    } else if (fromCommand || transitioned || !localErrorRef.current || (!wasAvailable && nextAvailable)) {
+      localErrorRef.current = false
       setError('')
     }
     if (next.switching === true) return
-    const nextMap = next.active_map ?? next.map_name ?? null
-    if (next.mode !== lastModeRef.current || nextMap !== lastMapRef.current) {
+    if (transitioned) {
       const restoring = lastModeRef.current === null
       lastModeRef.current = next.mode
       lastMapRef.current = nextMap
@@ -66,7 +78,11 @@ export function useModeControl(
   }, [onModeChanged])
 
   useEffect(() => {
+    const wasConnected = prevConnectedRef.current
+    prevConnectedRef.current = sseConnected
     if (observe) return
+    if (initialFetchDoneRef.current && !(sseConnected === true && wasConnected === false)) return
+    initialFetchDoneRef.current = true
     let disposed = false
     fetchModeStatus()
       .then(next => {
@@ -74,12 +90,14 @@ export function useModeControl(
       })
       .catch(() => {
         if (!disposed) {
+          availableRef.current = false
           setAvailable(false)
+          localErrorRef.current = true
           setError('模式服务未连接')
         }
       })
     return () => { disposed = true }
-  }, [applySnapshot, observe])
+  }, [applySnapshot, observe, sseConnected])
 
   useEffect(() => {
     if (!sseMode) return
@@ -92,6 +110,7 @@ export function useModeControl(
     if (observe || submittingRef.current || busy) return null
     submittingRef.current = true
     setSubmitting(true)
+    localErrorRef.current = false
     setError('')
     setNotice('')
     const request: ModeSwitchRequest = {
@@ -105,12 +124,13 @@ export function useModeControl(
     }
     try {
       const next = await submitModeSwitch(request)
-      applySnapshot(next)
+      applySnapshot(next, true)
       return next
     } catch (cause) {
       const message = cause instanceof ModeControlError
         ? formatModeControlError(cause.code, cause.message)
         : '切换失败'
+      localErrorRef.current = true
       setError(message)
       return null
     } finally {
@@ -123,16 +143,18 @@ export function useModeControl(
     if (observe || submittingRef.current || busy) return null
     submittingRef.current = true
     setSubmitting(true)
+    localErrorRef.current = false
     setError('')
     setNotice('')
     try {
       const next = await submitModeStop(reason)
-      applySnapshot(next)
+      applySnapshot(next, true)
       return next
     } catch (cause) {
       const message = cause instanceof ModeControlError
         ? formatModeControlError(cause.code, cause.message)
         : '切换失败'
+      localErrorRef.current = true
       setError(message)
       return null
     } finally {
@@ -174,6 +196,6 @@ export function useModeControl(
     switchMode,
     stopToStandby,
     toggleMapTeleopAvoid,
-    dismiss: () => { if (!busy) { setError(''); setNotice('') } },
+    dismiss: () => { if (!busy) { localErrorRef.current = false; setError(''); setNotice('') } },
   }
 }

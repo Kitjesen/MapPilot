@@ -7,6 +7,20 @@ import { cancelCodexLogin, deleteProviderKey, disconnectCodex, getAcpProviders, 
 import { knownConversationModels, type ConversationOptions } from '../../services/agentConversation.ts'
 import styles from './ModelConnections.module.css'
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
+function formatDefaultModelError(reason: unknown, debug: boolean): string {
+  const message = reason instanceof Error ? reason.message : String(reason)
+  if (debug) return message
+  if (/agent_unavailable|HTTP 503/i.test(message)) return '服务未连接'
+  if (/unknown_model/i.test(message)) return '模型无效'
+  if (/read.?only|observation|403/i.test(message)) return '只读模式不可修改'
+  if (/^[a-z0-9_.:-]+$|^HTTP \d+/i.test(message.trim())) return '设置失败'
+  return message || '设置失败'
+}
+
 function ProviderKeyForm({ provider, ready, onSaved }: {
   provider: string
   ready: boolean
@@ -92,23 +106,29 @@ function ProviderKeyForm({ provider, ready, onSaved }: {
   )
 }
 
-function DefaultModelControl({ modelId, isDefault, onSaved }: {
+function DefaultModelControl({ modelId, isDefault, onSaved, debugMode = false }: {
   modelId: string
   isDefault: boolean
   onSaved: () => void
+  debugMode?: boolean
 }) {
   const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
   if (isDefault) return <span className={styles.defaultBadge}><Star size={11} aria-hidden="true" />默认</span>
   return (
-    <button type="button" className={styles.defaultBtn} disabled={busy || typeof setDefaultModel !== 'function'}
-      onClick={async () => {
-        if (busy || typeof setDefaultModel !== 'function') return
-        setBusy(true)
-        try { await setDefaultModel(modelId); onSaved() }
-        finally { setBusy(false) }
-      }}>
-      {busy ? '设置中…' : '设为默认'}
-    </button>
+    <>
+      <button type="button" className={styles.defaultBtn} disabled={busy || typeof setDefaultModel !== 'function'}
+        onClick={async () => {
+          if (busy || typeof setDefaultModel !== 'function') return
+          setBusy(true); setErr('')
+          try { await setDefaultModel(modelId); onSaved() }
+          catch (reason) { setErr(formatDefaultModelError(reason, debugMode)) }
+          finally { setBusy(false) }
+        }}>
+        {busy ? '设置中…' : '设为默认'}
+      </button>
+      {err && <small className={styles.testFail} role="alert">{err}</small>}
+    </>
   )
 }
 
@@ -175,11 +195,20 @@ export function ModelConnections({ options, initialProvider, onClose, onChanged,
     catch { setCopyError('请手动复制下方内容') }
   }
   function close() {
-    void action(async () => {
-      if (pending) await cancelCodexLogin(login.id)
-      onClose()
-    })
+    if (busy) return
+    void (async () => {
+      setBusy(true)
+      try {
+        if (pending) await cancelCodexLogin(login.id)
+      } catch {
+        // Best-effort cancel so modal dismissal is never trapped on network/404 errors.
+      } finally {
+        setBusy(false)
+        onClose()
+      }
+    })()
   }
+  const debugMode = isDebugMode()
   const providerOrder = embedded
     ? ['moonshot', 'claude', 'openai', 'qwen', 'grok']
     : ['moonshot', 'claude', 'openai', 'qwen', 'grok', 'acp']
@@ -312,7 +341,7 @@ export function ModelConnections({ options, initialProvider, onClose, onChanged,
           <span className={styles.srOnly} role="status">{copied === 'link' ? '登录链接已复制' : copied === 'code' ? '验证码已复制' : ''}</span>
           {copyError && <p className={styles.error} role="alert">{copyError}</p>}
         </> : <>
-          {!embedded && <p className={styles.description}>{account?.connected ? '模型可用性以实际请求为准' : '使用 ChatGPT 账号登录。'}</p>}
+          {!embedded && !account?.connected && <p className={styles.description}>使用 ChatGPT 账号登录。</p>}
           <div className={styles.actions}>
             <button type="button" disabled={busy || testing} onClick={() => refreshStatusFor('codex')}><RotateCw size={12} aria-hidden="true" />刷新状态</button>
             <button type="button" disabled={busy || testing} onClick={() => void runTestFor('codex')}>{testing ? '测试中…' : '测试连接'}</button>
@@ -332,7 +361,7 @@ export function ModelConnections({ options, initialProvider, onClose, onChanged,
             <details className={styles.help}><summary>模型列表 · {models.length}</summary><ul>{models.map(model => <li key={model.id}>
               <span>{model.label}</span>
               <span className={styles.modelRowMeta}>
-                <DefaultModelControl modelId={model.id} isDefault={options?.default_model === model.id} onSaved={() => refreshStatusFor('codex')} />
+                <DefaultModelControl modelId={model.id} isDefault={options?.default_model === model.id} onSaved={() => refreshStatusFor('codex')} debugMode={debugMode} />
               </span>
             </li>)}</ul></details>
           )}
@@ -347,7 +376,7 @@ export function ModelConnections({ options, initialProvider, onClose, onChanged,
           <span className={styles.status} data-ready={ready}>{ready ? '已配置' : '未配置'}</span>
         </div>
         <ProviderKeyForm provider={activeProvider} ready={ready} onSaved={() => refreshStatusFor(activeProvider)} />
-        {!ready && !embedded && models[0]?.key_env && <code className={styles.envKey}>{models[0].key_env}</code>}
+        {debugMode && !ready && !embedded && models[0]?.key_env && <code className={styles.envKey}>{models[0].key_env}</code>}
         <div className={styles.actions}>
           <button type="button" disabled={busy || testing} onClick={() => refreshStatusFor(activeProvider)}><RotateCw size={12} aria-hidden="true" />刷新状态</button>
           <button type="button" disabled={busy || testing} onClick={() => void runTestFor(activeProvider)}>{testing ? '测试中…' : '测试连接'}</button>
@@ -356,7 +385,7 @@ export function ModelConnections({ options, initialProvider, onClose, onChanged,
         <details className={styles.help}><summary>模型列表 · {models.length}</summary><ul>{models.map(model => <li key={model.id}>
           <span>{model.label}</span>
           <span className={styles.modelRowMeta}>
-            {model.configured && <DefaultModelControl modelId={model.id} isDefault={options?.default_model === model.id} onSaved={() => refreshStatusFor(activeProvider)} />}
+            {model.configured && <DefaultModelControl modelId={model.id} isDefault={options?.default_model === model.id} onSaved={() => refreshStatusFor(activeProvider)} debugMode={debugMode} />}
             <small>{model.configured ? '已配置' : '未配置'}</small>
           </span>
         </li>)}</ul></details>

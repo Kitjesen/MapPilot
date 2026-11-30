@@ -61,3 +61,19 @@ test('global relocalization sends the selected Product map explicitly', async ()
     mode: 'global',
   })
 })
+
+// Both seeded and global relocalization requests attach an AbortSignal timeout.
+test('relocalize sets abort signal', async () => {
+  const signals: Array<AbortSignal | null | undefined> = []
+  globalThis.fetch = async (_input, init) => {
+    signals.push(init?.signal)
+    return successfulResponse('global')
+  }
+
+  await relocalize('factory-a', 1, 2, 0.5, 0)
+  await globalRelocalize('factory-a')
+
+  assert.equal(signals.length, 2)
+  assert.ok(signals[0] instanceof AbortSignal)
+  assert.ok(signals[1] instanceof AbortSignal)
+})

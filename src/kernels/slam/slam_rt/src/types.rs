@@ -707,6 +707,9 @@ pub trait SlamBackend {
     fn restore_mapping(&mut self, _map_path: &str) -> Status {
         Status::error("mapping_restore_unsupported")
     }
+    fn restore_mapping_loaded(&mut self, map_path: &str) -> Status {
+        self.restore_mapping(map_path)
+    }
     fn set_elevator(&mut self, _active: bool) -> Status {
         Status::error("elevator_unsupported")
     }
@@ -746,6 +749,15 @@ pub trait SlamBackend {
         None
     }
     fn load_map(&mut self, pcd_path: &str) -> Status;
+    fn start_load_map_async(&mut self, pcd_path: &str) -> Status {
+        self.load_map(pcd_path)
+    }
+    fn load_map_async_in_flight(&self) -> bool {
+        false
+    }
+    fn poll_load_map_async(&mut self) -> Option<Status> {
+        None
+    }
     fn outputs(&self) -> SlamOutputs;
     fn map_geometry_snapshot(&mut self) -> Option<MapGeometrySnapshot> {
         None

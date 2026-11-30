@@ -326,7 +326,7 @@ export class TrajectoryRibbonPool {
   readonly group: THREE.Group
   readonly mesh: THREE.Mesh
   private readonly kind: TrajectoryRibbonKind
-  private readonly geometry: THREE.BufferGeometry
+  private geometry!: THREE.BufferGeometry
   private readonly material: THREE.ShaderMaterial
   private capacitySamples = 0
   private positions = new Float32Array(0)
@@ -351,7 +351,6 @@ export class TrajectoryRibbonPool {
     this.group.name = `trajectory-ribbon-${kind}`
     this.group.visible = false
 
-    this.geometry = new THREE.BufferGeometry()
     this.allocate(Math.max(32, initialSamples))
 
     this.material = new THREE.ShaderMaterial({
@@ -401,13 +400,20 @@ export class TrajectoryRibbonPool {
       this.indices[idx + 4] = v + 3
       this.indices[idx + 5] = v + 2
     }
-    this.geometry.setAttribute('position', new THREE.BufferAttribute(this.positions, 3))
-    this.geometry.setAttribute('aSide', new THREE.BufferAttribute(this.sides, 1))
-    this.geometry.setAttribute('aDist', new THREE.BufferAttribute(this.dists, 1))
-    this.geometry.setAttribute('aProgress', new THREE.BufferAttribute(this.progresses, 1))
-    this.geometry.setAttribute('aTurn', new THREE.BufferAttribute(this.turns, 1))
-    this.geometry.setIndex(new THREE.BufferAttribute(this.indices, 1))
-    this.geometry.setDrawRange(0, 0)
+    const nextGeometry = new THREE.BufferGeometry()
+    nextGeometry.setAttribute('position', new THREE.BufferAttribute(this.positions, 3))
+    nextGeometry.setAttribute('aSide', new THREE.BufferAttribute(this.sides, 1))
+    nextGeometry.setAttribute('aDist', new THREE.BufferAttribute(this.dists, 1))
+    nextGeometry.setAttribute('aProgress', new THREE.BufferAttribute(this.progresses, 1))
+    nextGeometry.setAttribute('aTurn', new THREE.BufferAttribute(this.turns, 1))
+    nextGeometry.setIndex(new THREE.BufferAttribute(this.indices, 1))
+    nextGeometry.setDrawRange(0, 0)
+    const oldGeometry = this.geometry
+    this.geometry = nextGeometry
+    if (this.mesh) {
+      this.mesh.geometry = nextGeometry
+    }
+    oldGeometry?.dispose()
   }
 
   private syncUniformColors() {

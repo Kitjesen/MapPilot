@@ -237,6 +237,146 @@ def _nav_control_mode_enum(mode: str, teleop_avoid: bool) -> int:
     return int(NavigationControlMode.TELEOP_AVOID if teleop_avoid else NavigationControlMode.TELEOP)
 
 
+def resolve_slam_status_path(
+    *,
+    env: str | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve slamd's status JSON path matching slamd_runtime.rs."""
+
+    mapping = environment if environment is not None else os.environ
+    for key in ("LINGTU_SLAM_STATUS_FILE", "LINGTU_SLAM_STATUS_JSON"):
+        configured = str(mapping.get(key) or "").strip()
+        if configured:
+            return Path(configured).expanduser()
+    runtime_env = str(env or mapping.get("LINGTU_ENV") or "").strip().lower()
+    if runtime_env == "sim":
+        session_root = str(mapping.get("LINGTU_SESSION_ROOT") or "").strip()
+        if session_root:
+            return Path(session_root).expanduser() / "slam.status.json"
+    return Path("/tmp/lingtu_slam_status.json")
+
+
+def resolve_nav_status_path(
+    *,
+    env: str | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve navd's status JSON path matching native_status.py."""
+
+    mapping = environment if environment is not None else os.environ
+    configured = str(mapping.get("LINGTU_NAV_STATUS_FILE") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    runtime_env = str(env or mapping.get("LINGTU_ENV") or "").strip().lower()
+    if runtime_env == "sim":
+        session_root = str(mapping.get("LINGTU_SESSION_ROOT") or "").strip()
+        if session_root:
+            return Path(session_root).expanduser() / "nav.status.json"
+    return Path("/dev/shm/lingtu/nav_endpoint_status.json")
+
+
+def resolve_explore_status_path(environment: Mapping[str, str] | None = None) -> Path:
+    """Resolve lingtu_explore_dds status path matching lingtu_explore_dds.rs."""
+
+    mapping = environment if environment is not None else os.environ
+    configured = str(mapping.get("LINGTU_EXPLORE_STATUS_FILE") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    session_root = str(mapping.get("LINGTU_SESSION_ROOT") or "").strip()
+    if session_root:
+        return Path(session_root).expanduser() / "explore.status.json"
+    return Path("/dev/shm/lingtu/explore_status.json")
+
+
+def _optional_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _optional_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _read_slam_marker(path: Path) -> dict[str, Any] | None:
+    try:
+        stat = path.stat()
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    reloc_state = str(payload.get("relocalization_state") or "").strip().lower()
+    was_localized = (
+        payload.get("mode") == "localization"
+        and payload.get("map_loaded") is True
+        and reloc_state in {"completed", "localized", "failed", "idle"}
+    )
+    return {
+        "was_localized": was_localized,
+        "source_epoch": _optional_int(payload.get("source_epoch")),
+        "saved_map_revision": _optional_int(payload.get("saved_map_revision")),
+        "map_frame_jump_sequence": _optional_int(payload.get("map_frame_jump_sequence")),
+        "stamp_s": _optional_float(payload.get("stamp_s")),
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _slam_status_advanced(
+    pre_marker: Mapping[str, Any] | None,
+    current: Mapping[str, Any],
+    cur_mtime_ns: int,
+) -> bool:
+    """Confirm localization status reflects the new map instead of a stale pre-switch map."""
+
+    if pre_marker is None or not pre_marker.get("was_localized"):
+        return True
+    pre_rev = pre_marker.get("saved_map_revision")
+    cur_rev = _optional_int(current.get("saved_map_revision"))
+    pre_epoch = pre_marker.get("source_epoch")
+    cur_epoch = _optional_int(current.get("source_epoch"))
+    pre_jump = pre_marker.get("map_frame_jump_sequence")
+    cur_jump = _optional_int(current.get("map_frame_jump_sequence"))
+
+    has_version = False
+    if pre_rev is not None and cur_rev is not None:
+        has_version = True
+        if cur_rev > pre_rev:
+            return True
+    if pre_epoch is not None and cur_epoch is not None:
+        has_version = True
+        if cur_epoch > pre_epoch:
+            return True
+    if pre_jump is not None and cur_jump is not None:
+        if cur_jump > pre_jump:
+            return True
+    if has_version:
+        return False
+    pre_stamp = pre_marker.get("stamp_s")
+    cur_stamp = _optional_float(current.get("stamp_s"))
+    if pre_stamp is not None and cur_stamp is not None and cur_stamp > pre_stamp:
+        return True
+    return cur_mtime_ns > int(pre_marker.get("mtime_ns") or 0)
+
+
+def _explore_snapshot_active(snapshot: Mapping[str, Any]) -> bool:
+    if snapshot.get("active") is True or snapshot.get("paused") is True:
+        return True
+    if snapshot.get("pending_goal") is not None or snapshot.get("pending_segment") is not None:
+        return True
+    state = str(snapshot.get("state") or "").strip().lower()
+    return state not in {"", "idle", "completed", "cancelled", "failed"}
+
+
 class RuntimeModeController:
     """Serialize online mode transitions across mapd, slamd, navd, and explore."""
 
@@ -247,11 +387,14 @@ class RuntimeModeController:
         profile: str = DEFAULT_PROFILE,
         session_id: str = "persistent",
         initial_mode: str = DEFAULT_MODE,
+        initial_map_name: str | None = None,
         nav_commands: Any | None = None,
         nav_commands_provider: Callable[[], Any | None] | None = None,
         map_activator: Callable[[str, str | None, float], Mapping[str, Any]] | None = None,
+        map_validator: Callable[[str, bool], None] | None = None,
         map_save_check: Callable[[], None] | None = None,
         recording_check: Callable[[], None] | None = None,
+        estop_check: Callable[[], bool] | None = None,
         explore_stop: Callable[[str], None] | None = None,
         visual_servo_stop: Callable[[str], None] | None = None,
         on_mode_changed: Callable[[ModeState], None] | None = None,
@@ -277,18 +420,22 @@ class RuntimeModeController:
         self._nav_commands = nav_commands
         self._nav_commands_provider = nav_commands_provider
         self._map_activator = map_activator
+        self._map_validator = map_validator
         self._map_save_check = map_save_check
         self._recording_check = recording_check
+        self._estop_check = estop_check
         self._explore_stop = explore_stop
         self._visual_servo_stop = visual_servo_stop
         self._on_mode_changed = on_mode_changed
         self._binary_cache: dict[tuple[str, str | None], Path | None] = {}
+        clean_map = (str(initial_map_name).strip() or None) if initial_map_name is not None else None
         self._state = ModeState(
             mode=clean_initial,
             profile=clean_profile,
             env=clean_env,
+            map_name=clean_map if clean_initial in {"nav", "explore", "map"} else None,
             teleop_avoid=(clean_initial != "teleop"),
-            explore_route=("live" if clean_initial == "explore" else None),
+            explore_route=(("map" if clean_map else "live") if clean_initial == "explore" else None),
             session_id=str(session_id or "persistent").strip() or "persistent",
             updated_at=self._wall_clock(),
         )
@@ -359,12 +506,15 @@ class RuntimeModeController:
             ):
                 return current
 
-            # Step 1: Safety preconditions (SaveMap & recording must be idle).
+            # Step 1: Safety preconditions (E-stop, SaveMap, recording, target map read-only check).
+            self._assert_not_estopped()
             self._assert_map_save_idle()
             self._assert_recording_idle()
             nav = self._nav_commands or (self._nav_commands_provider() if self._nav_commands_provider else None)
             if nav is None:
                 raise ModeSwitchError("nav_commands_unavailable", "Native navigation command client is unavailable", status_code=503)
+            if target_map is not None and not avoid_toggle_in_place and not preserve_odometry_in_place:
+                self._prevalidate_target_map(target_map, require_occupancy=(target_mode == "explore"))
 
             self._set_state(
                 replace(current, switching=True, target_mode=target_mode, last_error=None, updated_at=self._wall_clock()),
@@ -386,42 +536,56 @@ class RuntimeModeController:
                     nav.stop_motion(f"mode_switch:{target_mode}")
                 except Exception as exc:
                     raise ModeSwitchError("motion_stop_failed", f"Failed to confirm zero-speed stop before mode switch: {exc}", status_code=503) from exc
-                mutated_runtime = True
 
             # Step 3: Map & SLAM online reconfiguration.
+            # Set mutated_runtime only after mapd/slamd/navd state is actually altered so
+            # failed map staging never triggers destructive fallback that wipes an unsaved map.
             map_identity: MapIdentity | None = current.map_identity if avoid_toggle_in_place else None
             pcd_path = ""
             occupancy_path = ""
+            slam_status_path = resolve_slam_status_path(env=current.env, environment=self._environment)
+            pre_slam = (
+                _read_slam_marker(slam_status_path)
+                if target_mode in {"nav", "explore"} and target_map is not None
+                else None
+            )
 
             if not avoid_toggle_in_place and not preserve_odometry_in_place:
                 if target_mode in {"teleop", "teleop_avoid"}:
                     self._mapctl("clear")
+                    mutated_runtime = True
                     self._slamctl("start-odometry", nav=nav)
                 elif target_mode == "map" and target_map is None:
                     self._mapctl("clear")
+                    mutated_runtime = True
                     self._slamctl("start-mapping", nav=nav)
                 elif target_mode == "map":
                     assert target_map is not None
                     map_identity = self._stage_map(target_map)
+                    mutated_runtime = True
                     pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
-                    self._slamctl("restore-mapping", pcd_path, initial_pose=parsed_pose, nav=nav)
+                    self._slamctl("restore-mapping", pcd_path, initial_pose=parsed_pose, timeout_s=30.0, nav=nav)
                 elif target_mode == "nav" and target_map is None:
                     self._mapctl("clear")
+                    mutated_runtime = True
                     self._slamctl("start-odometry", nav=nav)
                 elif target_mode == "nav":
                     assert target_map is not None
                     map_identity = self._stage_map(target_map)
+                    mutated_runtime = True
                     pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
-                    self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, nav=nav)
+                    self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, timeout_s=30.0, nav=nav)
                 elif target_mode == "explore" and target_map is None:
                     self._mapctl("clear")
+                    mutated_runtime = True
                     self._slamctl("start-mapping", nav=nav)
                 elif target_mode == "explore":
                     assert target_map is not None
                     map_identity = self._stage_map(target_map)
+                    mutated_runtime = True
                     pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
                     occupancy_path = self._artifact_path(occupancy_artifact(map_identity), map_identity.map_id)
-                    self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, nav=nav)
+                    self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, timeout_s=30.0, nav=nav)
 
             # Step 4: Reconfigure navd (and explore endpoint when entering explore).
             use_nav_map = target_mode in {"nav", "explore"} and map_identity is not None and bool(pcd_path)
@@ -440,6 +604,7 @@ class RuntimeModeController:
                 reject_code="nav_configure_mode_rejected",
                 label="navd mode switch",
             )
+            mutated_runtime = True
 
             if target_mode == "explore":
                 assert explore_route is not None
@@ -463,6 +628,7 @@ class RuntimeModeController:
                     nav,
                     target_mode=target_mode,
                     wait_relocalization=use_nav_map,
+                    pre_slam=pre_slam,
                 )
 
             # Step 5: Commit in-memory state and notify observers (SSE).
@@ -525,6 +691,38 @@ class RuntimeModeController:
             reject_reason = str(receipt.get("reason") or "rejected")
             raise ModeSwitchError(reject_code, f"{label} rejected: {reject_reason}", status_code=409, detail={"reason": reject_reason})
 
+    def _assert_not_estopped(self) -> None:
+        if self._estop_check is not None:
+            try:
+                latched = bool(self._estop_check())
+            except ModeSwitchError:
+                raise
+            except Exception as exc:
+                raise ModeSwitchError("estop_status_unavailable", f"Failed to verify E-STOP status: {exc}", status_code=503) from exc
+            if latched:
+                raise ModeSwitchError("estop_latched", "Mode switch blocked while E-STOP is latched; clear E-STOP first", status_code=409)
+            return
+
+        nav_path = resolve_nav_status_path(env=self._state.env, environment=self._environment)
+        try:
+            snapshot = json.loads(nav_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(snapshot, Mapping):
+            return
+        stamp_s = _optional_float(snapshot.get("stamp_s"))
+        max_age_s = _optional_float(self._environment.get("LINGTU_NAV_STATUS_MAX_AGE_S") or 1.0)
+        if stamp_s is None or max_age_s is None or max_age_s < 0.0:
+            return
+        age_s = self._wall_clock() - stamp_s
+        if not (-0.05 <= age_s <= max_age_s):
+            return
+        authority = snapshot.get("control_authority")
+        estop_latched = isinstance(authority, Mapping) and authority.get("estop_latched") is True
+        active_source = str(snapshot.get("active_cmd_source") or "").strip().lower()
+        if estop_latched or active_source == "estop":
+            raise ModeSwitchError("estop_latched", "Mode switch blocked while E-STOP is latched; clear E-STOP first", status_code=409)
+
     def _assert_map_save_idle(self) -> None:
         if self._map_save_check is None:
             return
@@ -536,6 +734,71 @@ class RuntimeModeController:
             msg = str(exc) or "SaveMap check failed"
             code = "map_save_in_progress" if "map_save_in_progress" in msg else "map_save_status_unavailable"
             raise ModeSwitchError(code, msg, status_code=409 if code == "map_save_in_progress" else 503) from exc
+
+    def _prevalidate_target_map(self, map_name: str, *, require_occupancy: bool) -> None:
+        """Read-only target map & artifact validation before stopping motion or mutating state."""
+
+        if self._map_validator is not None:
+            try:
+                self._map_validator(map_name, require_occupancy)
+            except ModeSwitchError:
+                raise
+            except Exception as exc:
+                msg = str(exc) or f"Target map {map_name!r} validation failed"
+                status = 404 if "not found" in msg.lower() or "missing" in msg.lower() else 409
+                raise ModeSwitchError("map_prevalidation_failed", msg, status_code=status) from exc
+            return
+        if self._map_activator is not None:
+            return
+
+        from runtime.endpoints.mapd import MapClientError
+
+        client = self._make_map_client(timeout_s=5.0)
+        try:
+            payload = client.service("get_record", map_id=map_name)
+        except MapClientError as exc:
+            if exc.response:
+                payload = exc.response
+            else:
+                raise ModeSwitchError("map_prevalidation_failed", f"mapd get_record failed: {exc}", status_code=503) from exc
+        except OSError as exc:
+            raise ModeSwitchError("map_prevalidation_failed", f"mapd get_record socket error: {exc}", status_code=503) from exc
+
+        if not isinstance(payload, Mapping) or payload.get("success") is not True:
+            detail = str((payload or {}).get("message") if isinstance(payload, Mapping) else "rejected").strip() or "rejected"
+            reason_code = str((payload or {}).get("reason_code") if isinstance(payload, Mapping) else "").strip()
+            lower = f"{reason_code} {detail}".lower()
+            status = 404 if "not_found" in lower or "not found" in lower or "missing" in lower else 400 if "invalid" in lower else 409
+            raise ModeSwitchError(reason_code or "map_not_ready", f"Target map {map_name!r} unavailable: {detail}", status_code=status)
+
+        record = payload.get("record")
+        if not isinstance(record, Mapping):
+            raise ModeSwitchError("map_not_ready", f"Target map {map_name!r} returned an invalid record", status_code=503)
+        health = record.get("health")
+        if isinstance(health, Mapping) and health.get("activation_ready") is False:
+            blockers = [str(item) for item in (health.get("blockers") or []) if str(item)]
+            suffix = f" ({', '.join(blockers)})" if blockers else ""
+            raise ModeSwitchError("map_not_ready", f"Target map {map_name!r} is not ready for activation{suffix}", status_code=409)
+        scope = record.get("scope")
+        frame_id = str(scope.get("frame_id") or "map") if isinstance(scope, Mapping) else "map"
+        try:
+            identity = map_identity_from_native(
+                {
+                    "present": True,
+                    "map_id": record.get("map_id") or map_name,
+                    "content_epoch": record.get("content_epoch"),
+                    "frame_id": frame_id,
+                    "artifacts": record.get("artifacts"),
+                },
+                field_name="target map",
+            )
+            self._artifact_path(pointcloud_artifact(identity), identity.map_id)
+            if require_occupancy:
+                self._artifact_path(occupancy_artifact(identity), identity.map_id)
+        except ModeSwitchError:
+            raise
+        except Exception as exc:
+            raise ModeSwitchError("map_artifacts_incomplete", f"Target map {map_name!r} artifacts are incomplete: {exc}", status_code=409) from exc
 
     def _assert_recording_idle(self) -> None:
         if self._recording_check is not None:
@@ -576,6 +839,7 @@ class RuntimeModeController:
         *,
         target_mode: str,
         wait_relocalization: bool,
+        pre_slam: Mapping[str, Any] | None = None,
     ) -> None:
         """Clear navd's map_frame_jump hold caused by SLAM's mode-switch TF rebase."""
 
@@ -590,8 +854,9 @@ class RuntimeModeController:
         if not wait_relocalization:
             return
 
-        slam_path = Path(str(self._environment.get("LINGTU_SLAM_STATUS_JSON") or "/tmp/lingtu_slam_status.json"))
-        nav_path = Path(str(self._environment.get("LINGTU_NAV_STATUS_FILE") or "/dev/shm/lingtu/nav_endpoint_status.json"))
+        env_name = self.current_mode().env
+        slam_path = resolve_slam_status_path(env=env_name, environment=self._environment)
+        nav_path = resolve_nav_status_path(env=env_name, environment=self._environment)
         if not slam_path.is_file() and not nav_path.is_file():
             return
 
@@ -599,12 +864,15 @@ class RuntimeModeController:
         while time.monotonic() < deadline:
             reloc_done = False
             try:
+                stat = slam_path.stat()
                 slam = json.loads(slam_path.read_text(encoding="utf-8"))
                 reloc_state = str(slam.get("relocalization_state") or "").strip().lower()
                 if (
-                    slam.get("mode") == "localization"
+                    isinstance(slam, Mapping)
+                    and slam.get("mode") == "localization"
                     and slam.get("map_loaded") is True
-                    and reloc_state in {"completed", "failed", "idle"}
+                    and reloc_state in {"completed", "localized", "failed", "idle"}
+                    and _slam_status_advanced(pre_slam, slam, stat.st_mtime_ns)
                 ):
                     reloc_done = True
             except (OSError, ValueError, json.JSONDecodeError):
@@ -622,25 +890,49 @@ class RuntimeModeController:
         if self._explore_stop is not None:
             try:
                 self._explore_stop(reason)
+            except ModeSwitchError:
+                raise
             except Exception as exc:
-                logger.warning("Stopping active exploration before mode switch raised: %s", exc)
+                raise ModeSwitchError(
+                    "explore_stop_failed",
+                    f"Failed to stop active exploration before mode switch: {exc}",
+                    status_code=503,
+                ) from exc
+            return
+        status_path = resolve_explore_status_path(self._environment)
+        try:
+            snapshot = json.loads(status_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise ModeSwitchError(
+                "explore_stop_failed",
+                f"Failed to read native exploration status before mode switch: {exc}",
+                status_code=503,
+            ) from exc
+        if not isinstance(snapshot, Mapping) or not _explore_snapshot_active(snapshot):
             return
         stop_fn = getattr(nav, "stop_exploration", None)
         if not callable(stop_fn):
-            return
-        status_path = Path(str(self._environment.get("LINGTU_EXPLORE_STATUS_FILE") or "/dev/shm/lingtu/explore_status.json"))
-        try:
-            snapshot = json.loads(status_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
-            return
-        if isinstance(snapshot, Mapping) and snapshot.get("active") is True:
-            run_id = str(snapshot.get("exploration_run_id") or "").strip()
-            session_id = str(snapshot.get("product_session_id") or self.current_mode().session_id).strip()
-            if run_id and session_id:
-                try:
-                    stop_fn(run_id, session_id, reason=reason)
-                except Exception as exc:
-                    logger.warning("Native stop_exploration before mode switch raised: %s", exc)
+            raise ModeSwitchError(
+                "explore_stop_failed",
+                "Active exploration cannot be stopped: stop_exploration command is unavailable",
+                status_code=503,
+            )
+        run_id = str(snapshot.get("exploration_run_id") or "").strip()
+        session_id = str(snapshot.get("product_session_id") or self.current_mode().session_id).strip()
+        if not run_id or not session_id:
+            raise ModeSwitchError(
+                "explore_stop_failed",
+                "Active exploration cannot be stopped: exploration run identity is missing",
+                status_code=409,
+            )
+        self._call_native_receipt(
+            lambda: stop_fn(run_id, session_id, reason=reason),
+            fail_code="explore_stop_failed",
+            reject_code="explore_stop_rejected",
+            label="lingtu_explore_dds stop",
+        )
 
     def _stage_map(self, map_name: str) -> MapIdentity:
         payload = self._mapctl("stage", map_name, timeout_s=20.0)
@@ -659,8 +951,8 @@ class RuntimeModeController:
             return Path(session_root).expanduser() / "mapd.sock"
         return Path("/run/lingtu-mapd/mapd.sock")
 
-    def _activate_map_uds(self, operation: str, operand: str | None, timeout_s: float) -> Mapping[str, Any]:
-        from runtime.endpoints.mapd import MapClient, MapClientError
+    def _make_map_client(self, *, timeout_s: float) -> Any:
+        from runtime.endpoints.mapd import MapClient
 
         raw_domain = str(
             self._environment.get("LINGTU_DDS_DOMAIN_ID")
@@ -673,7 +965,12 @@ class RuntimeModeController:
         }
         if raw_domain.lstrip("-").isdigit():
             kwargs["domain_id"] = int(raw_domain)
-        client = MapClient(**kwargs)
+        return MapClient(**kwargs)
+
+    def _activate_map_uds(self, operation: str, operand: str | None, timeout_s: float) -> Mapping[str, Any]:
+        from runtime.endpoints.mapd import MapClientError
+
+        client = self._make_map_client(timeout_s=timeout_s)
         try:
             return client.service(
                 "activate_map",
@@ -853,4 +1150,7 @@ __all__ = [
     "ModeSwitchError",
     "RuntimeModeController",
     "parse_initial_pose",
+    "resolve_explore_status_path",
+    "resolve_nav_status_path",
+    "resolve_slam_status_path",
 ]

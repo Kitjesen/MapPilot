@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, ArrowLeft, LocateFixed, MapPinned, Pencil, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { Activity, Check, CircleAlert, CircleCheck, EyeOff, LoaderCircle, LocateFixed, MapPinned, Pencil, RefreshCw, Save, Trash2, X } from 'lucide-react'
 import type { Locale } from '../../i18n'
 import type {
   LocationEntry,
@@ -12,7 +12,7 @@ import type {
 import * as api from '../../services/api'
 import { parseInitialPose } from '../../services/localizationInitialPose.ts'
 import { navigationGoalErrorMessage } from '../../services/navigationPreview.ts'
-import { formatMapSaveElapsed, mapLibraryEntries, type MapSaveStatus } from '../../services/mapSavePresentation.ts'
+import { formatMapSaveElapsed, mapLibraryEntries, mapSavePipelineSteps, type MapSaveStatus } from '../../services/mapSavePresentation.ts'
 import { MapLibrary } from '../MapLibrary.tsx'
 import type { useMapSaves } from '../../hooks/useMapSaves.ts'
 import {
@@ -58,6 +58,8 @@ export interface SceneToolsDrawerProps {
   goalMaxSpeed: number | null
   savedMapRelocalizeSupported: boolean
   relocalizeUnavailableMessage: string
+  pickedRelocPoint?: { x: number; y: number; nonce: number } | null
+  onPickedRelocPointConsumed?: () => void
   requiredSavedMapLod: 'preview' | 'full'
   savedMapChunkFocus: { x: number; y: number } | null
   locale: Locale
@@ -67,6 +69,7 @@ export interface SceneToolsDrawerProps {
   onSelectTool: (tool: 'maps' | 'locations' | 'localization') => void
   onLoadMaps: () => Promise<void>
   onContinueSave: (name: string, existing: api.SaveMapResult & { operation_id: string }) => void
+  onDismissSaveStatus?: () => void
   onOpenSavedMap: (name: string | null) => void
   onRenameMap: (name: string) => void
   onDeleteMap: (name: string) => void
@@ -82,9 +85,9 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
     savedMapLoaded, saveBlockedReason, saveStatus, saveActive, saveTiming, saveClock,
     saveProgress, savedLocations, pendingGoal, poseAvailable, odom, robotX, robotY, robotZ,
     yaw, poseLabel, canSendGoal, goalDisabledReason, goalAcceptanceRadius, goalMaxSpeed,
-    savedMapRelocalizeSupported, relocalizeUnavailableMessage, requiredSavedMapLod,
+    savedMapRelocalizeSupported, relocalizeUnavailableMessage, pickedRelocPoint, onPickedRelocPointConsumed, requiredSavedMapLod,
     savedMapChunkFocus, locale, showToast, onClose, onClearSavedMap, onSelectTool,
-    onLoadMaps, onContinueSave, onOpenSavedMap, onRenameMap, onDeleteMap,
+    onLoadMaps, onContinueSave, onDismissSaveStatus, onOpenSavedMap, onRenameMap, onDeleteMap,
     onLocationsOverride, onRequestDeleteLocation, onSavedMapLoaded,
   } = props
 
@@ -92,7 +95,9 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
   const [locationBusy, setLocationBusy] = useState<string | null>(null)
   const [relocDropOpen, setRelocDropOpen] = useState(false)
   const [relocMap, setRelocMap] = useState(activeMapName ?? '')
+  const prevActiveMapRef = useRef<string | null>(activeMapName)
   const relocDropRef = useRef<HTMLDivElement>(null)
+  const manualRelocDetailsRef = useRef<HTMLDetailsElement>(null)
   const [relocX, setRelocX] = useState('0')
   const [relocY, setRelocY] = useState('0')
   const [relocZ, setRelocZ] = useState('0')
@@ -115,15 +120,29 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
   const workbenchTargetMapName = workbenchMapName.trim() || (showSavedMapInScene ? activeMapName : '') || ''
 
   useEffect(() => {
-    if (!relocMap && activeMapName) setRelocMap(activeMapName)
+    if (activeMapName && (prevActiveMapRef.current !== activeMapName || !relocMap)) {
+      setRelocMap(activeMapName)
+      setRelocDirty(false)
+    }
+    prevActiveMapRef.current = activeMapName
   }, [activeMapName, relocMap])
+
+  useEffect(() => {
+    if (!pickedRelocPoint) return
+    setRelocX(pickedRelocPoint.x.toFixed(2))
+    setRelocY(pickedRelocPoint.y.toFixed(2))
+    if (prevActiveMapRef.current) setRelocMap(prevActiveMapRef.current)
+    setRelocDirty(true)
+    if (manualRelocDetailsRef.current) manualRelocDetailsRef.current.open = true
+    onPickedRelocPointConsumed?.()
+  }, [pickedRelocPoint, onPickedRelocPointConsumed])
 
   useEffect(() => {
     if (relocDirty || !odom || !poseAvailable) return
     setRelocX(robotX.toFixed(2))
     setRelocY(robotY.toFixed(2))
     setRelocZ(robotZ.toFixed(2))
-    setRelocYaw(yaw.toFixed(3))
+    setRelocYaw(((yaw * 180) / Math.PI).toFixed(1))
   }, [odom, poseAvailable, robotX, robotY, robotZ, yaw, relocDirty])
 
   useEffect(() => {
@@ -274,8 +293,11 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
     if (!relocMap) { showToast('请先选择地图', 'error'); return }
     setRelocPending(true)
     try {
-      const seed = parseInitialPose({ x: relocX, y: relocY, z: relocZ, yaw: relocYaw })
+      const yawDeg = Number(relocYaw)
+      const yawRad = relocYaw.trim() && Number.isFinite(yawDeg) ? String((yawDeg * Math.PI) / 180) : relocYaw
+      const seed = parseInitialPose({ x: relocX, y: relocY, z: relocZ, yaw: yawRad })
       await api.relocalize(relocMap, seed.x, seed.y, seed.yaw, seed.z)
+      setRelocDirty(false)
       showToast(`重定位完成：${relocMap}`, 'success')
       await reloadSavedMapAfterReloc(relocMap, { x: seed.x, y: seed.y })
     } catch (e: unknown) {
@@ -297,66 +319,159 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
     } finally { setRelocPending(false) }
   }
 
+  const closeDrawer = () => {
+    onClose()
+    requestAnimationFrame(() => (isMappingWorkspace && !inspectorOpen
+      ? document.querySelector<HTMLElement>('summary[aria-label="显示设置"]')
+      : document.querySelector<HTMLElement>('[aria-controls="scene-inspector"]'))?.focus())
+  }
+  const saveElapsedMs = saveTiming.elapsedMs + (saveActive ? Math.max(0, saveClock - saveTiming.observedAt) : 0)
+  const savePercent = saveStatus?.state === 'saved'
+    ? 100
+    : saveProgress !== undefined ? Math.round(saveProgress * 100) : undefined
+  const pipelineSteps = saveStatus ? mapSavePipelineSteps(saveStatus) : []
+
   return (
     <div className={styles.drawer}>
       <div className={styles.drawerHeader}>
-        <button className={styles.backToInspector} onClick={() => {
-          onClose()
-          requestAnimationFrame(() => (isMappingWorkspace && !inspectorOpen
-            ? document.querySelector<HTMLElement>('summary[aria-label="显示设置"]')
-            : document.querySelector<HTMLElement>('[aria-controls="scene-inspector"]'))?.focus())
-        }}>
-          <ArrowLeft size={16} /> 关闭工具
-        </button>
-        <div style={{ display: 'flex', gap: 4 }}>
-          {savedMapLoaded && (
-            <button className={styles.drawerToggle} onClick={onClearSavedMap} title="清除已加载地图">
-              <X size={14} />
+        {isMappingWorkspace ? (
+          <div className={styles.drawerTitle}>
+            <span>地图库</span>
+            {mapEntries.length > 0 && <span className={styles.drawerCount}>{mapEntries.length}</span>}
+          </div>
+        ) : (
+          <div className={styles.workspaceTabs} role="tablist" aria-label="场景工具">
+            <button role="tab" aria-selected={workspaceTool === 'maps'} onClick={() => onSelectTool('maps')}>地图</button>
+            <button role="tab" aria-selected={workspaceTool === 'locations'} onClick={() => onSelectTool('locations')}>位置</button>
+            <button role="tab" aria-selected={workspaceTool === 'localization'} onClick={() => onSelectTool('localization')}>定位</button>
+          </div>
+        )}
+        <div className={styles.drawerHeaderActions}>
+          {workspaceTool === 'maps' && (
+            <button
+              type="button"
+              className={styles.drawerIconBtn}
+              onClick={() => { void onLoadMaps(); void mapSaves.load() }}
+              disabled={mapListStatus === 'loading'}
+              aria-label="刷新地图库"
+              title="刷新地图库"
+            >
+              <RefreshCw size={15} className={mapListStatus === 'loading' ? styles.spinIcon : undefined} />
             </button>
           )}
+          {savedMapLoaded && (
+            <button
+              type="button"
+              className={styles.drawerIconBtn}
+              onClick={onClearSavedMap}
+              aria-label="清除已加载地图"
+              title="隐藏已加载地图"
+            >
+              <EyeOff size={15} />
+            </button>
+          )}
+          <button
+            type="button"
+            className={styles.drawerIconBtn}
+            onClick={closeDrawer}
+            aria-label="关闭工具"
+            title="关闭"
+          >
+            <X size={16} />
+          </button>
         </div>
-      </div>
-
-      <div className={styles.workspaceTabs} role="tablist" aria-label="场景工具">
-        <button role="tab" aria-selected={workspaceTool === 'maps'} onClick={() => onSelectTool('maps')}>地图</button>
-        {!isMappingWorkspace && <button role="tab" aria-selected={workspaceTool === 'locations'} onClick={() => onSelectTool('locations')}>位置</button>}
-        {!isMappingWorkspace && <button role="tab" aria-selected={workspaceTool === 'localization'} onClick={() => onSelectTool('localization')}>定位</button>}
       </div>
 
       <div className={styles.drawerBody}>
         {workspaceTool === 'maps' && (
           <>
-            <div className={styles.mapToolbar}>
-              <button className={styles.toolbarBtn} onClick={() => { void onLoadMaps(); void mapSaves.load() }} disabled={mapListStatus === 'loading'}>
-                <RefreshCw size={13} />刷新地图库
-              </button>
-            </div>
-            {saveBlockedReason && <p role="status">{saveBlockedReason}</p>}
-            {saveStatus && !['archived', 'saved'].includes(saveStatus.state) && (
+            {saveBlockedReason && <p className={styles.saveBlockedHint} role="status">{saveBlockedReason}</p>}
+            {saveStatus && saveStatus.state !== 'archived' && (
               <div
                 className={[
                   styles.saveStatusCard,
                   saveStatus.state === 'saving' ? styles.saveStatusBusy : '',
+                  saveStatus.state === 'saved' ? styles.saveStatusSaved : '',
                   saveStatus.state === 'failed' ? styles.saveStatusError : '',
                 ].filter(Boolean).join(' ')}
                 title={saveStatus.summary ?? saveStatus.detail}
               >
                 <div className={styles.saveStatusHeader}>
-                  <span>{saveStatus.state === 'saving' ? '保存进度' : saveStatus.state === 'pending' ? '等待确认' : '保存失败'}</span>
-                  <span className={styles.saveStatusName}>{saveStatus.name}</span>
+                  <div className={styles.saveStatusTitle}>
+                    {saveStatus.state === 'saving' ? (
+                      <LoaderCircle size={14} className={`${styles.saveStateIcon} ${styles.spinIcon}`} data-state="saving" aria-hidden="true" />
+                    ) : saveStatus.state === 'saved' ? (
+                      <CircleCheck size={14} className={styles.saveStateIcon} data-state="saved" aria-hidden="true" />
+                    ) : (
+                      <CircleAlert size={14} className={styles.saveStateIcon} data-state={saveStatus.state} aria-hidden="true" />
+                    )}
+                    <span className={styles.saveStatusName}>{saveStatus.name}</span>
+                  </div>
+                  <div className={styles.saveStatusMeta}>
+                    {savePercent !== undefined && saveStatus.state === 'saving' && (
+                      <span className={styles.savePercent}>{savePercent}%</span>
+                    )}
+                    <span>{formatMapSaveElapsed(saveElapsedMs)}</span>
+                    {(saveStatus.state === 'saved' || saveStatus.state === 'failed' || saveStatus.state === 'pending') && onDismissSaveStatus && (
+                      <button
+                        type="button"
+                        className={styles.saveDismissBtn}
+                        onClick={onDismissSaveStatus}
+                        aria-label="关闭保存状态"
+                        title="关闭"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className={styles.saveStatusDetail}>{saveStatus.detail}</div>
+
+                <div
+                  className={styles.saveProgressTrack}
+                  role="progressbar"
+                  aria-label="地图保存进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={savePercent}
+                >
+                  <div
+                    className={[
+                      styles.saveProgressFill,
+                      saveStatus.state === 'saving' && savePercent === undefined ? styles.saveProgressIndeterminate : '',
+                      saveStatus.state === 'saved' ? styles.saveProgressFillDone : '',
+                      saveStatus.state === 'failed' ? styles.saveProgressFillError : '',
+                    ].filter(Boolean).join(' ')}
+                    style={savePercent !== undefined ? { width: `${savePercent}%` } : undefined}
+                  />
+                </div>
+
+                <ol className={styles.saveSteps}>
+                  {pipelineSteps.map(step => (
+                    <li key={step.id} className={styles.saveStep} data-step-status={step.status}>
+                      <span className={styles.saveStepIcon} aria-hidden="true">
+                        {step.status === 'done' ? <Check size={12} strokeWidth={2.5} />
+                          : step.status === 'active' ? <LoaderCircle size={12} className={styles.spinIcon} />
+                          : step.status === 'failed' ? <X size={12} strokeWidth={2.5} />
+                          : <span className={styles.saveStepDot} />}
+                      </span>
+                      <span className={styles.saveStepLabel}>{step.label}</span>
+                      {(step.status === 'active' || step.note) && (
+                        <span className={styles.saveStepNote}>
+                          {step.note ?? (saveStatus.state === 'pending' ? '待确认' : '进行中')}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ol>
+
                 {saveStatus.state === 'pending' && saveStatus.operation && (
-                  <button className={styles.toolbarBtn} onClick={() => onContinueSave(saveStatus.name, saveStatus.operation!)}>
+                  <button className={styles.saveContinueBtn} onClick={() => onContinueSave(saveStatus.name, saveStatus.operation!)}>
                     <RefreshCw size={13} />继续查询
                   </button>
                 )}
-                <div className={styles.saveStatusDetail}>
-                  {saveActive ? '已等待' : '耗时'} {formatMapSaveElapsed(saveTiming.elapsedMs + (saveActive ? Math.max(0, saveClock - saveTiming.observedAt) : 0))}
-                </div>
-                {saveActive && <progress style={{ width: '100%' }} aria-label="地图保存进度" max={1} value={saveProgress} />}
-                {saveStatus.location && <div className={styles.saveLocation}><span>位置</span><code>{saveStatus.location}</code></div>}
-                {saveStatus.summary && <div className={styles.saveSummary}>{saveStatus.summary}</div>}
+                {saveStatus.state === 'failed' && (
+                  <div className={styles.saveStatusErrorLine}>{saveStatus.summary ?? saveStatus.detail}</div>
+                )}
               </div>
             )}
 
@@ -482,7 +597,7 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
               </button>
             </div>
             {!savedMapRelocalizeSupported && <p className={styles.statusLine}>{relocalizeUnavailableMessage}</p>}
-            <details className={styles.statusDetails}>
+            <details ref={manualRelocDetailsRef} className={styles.statusDetails}>
               <summary>手动初始位姿</summary>
               <div className={styles.customSelect} ref={relocDropRef}>
                 <button type="button" className={styles.customSelectTrigger} onClick={() => setRelocDropOpen(v => !v)}>
@@ -518,8 +633,8 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
                 <input className={styles.relocInput} type="number" step="0.1" value={relocY} onChange={e => { setRelocDirty(true); setRelocY(e.target.value) }} />
                 <label>Z</label>
                 <input className={styles.relocInput} type="number" step="0.1" aria-label="初始位姿 Z（米）" value={relocZ} onChange={e => { setRelocDirty(true); setRelocZ(e.target.value) }} />
-                <label>航向</label>
-                <input className={styles.relocInput} type="number" step="0.1" value={relocYaw} onChange={e => { setRelocDirty(true); setRelocYaw(e.target.value) }} />
+                <label>航向(°)</label>
+                <input className={styles.relocInput} type="number" step="5" aria-label="初始位姿 航向（度）" value={relocYaw} onChange={e => { setRelocDirty(true); setRelocYaw(e.target.value) }} />
               </div>
               <button className={styles.relocConfirmBtn} onClick={() => void handleRelocalize()}
                 disabled={relocPending || !relocMap || !savedMapRelocalizeSupported}>

@@ -69,6 +69,9 @@ pub struct SaveJob {
     pub map_id: String,
     pub product_session_id: String,
     pub state: String,
+    pub phase: String,
+    pub progress: f64,
+    pub source_saved: bool,
     pub reason_code: String,
     pub message: String,
     pub capture_dir: PathBuf,
@@ -76,9 +79,11 @@ pub struct SaveJob {
     pub auto_process: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    pub completed_at_ms: u64,
     pub frame_id: String,
     pub point_count: u64,
     pub content_epoch: i64,
+    pub source_report: Option<Value>,
 }
 
 impl SaveJob {
@@ -90,18 +95,30 @@ impl SaveJob {
             "map_id": self.map_id,
             "product_session_id": self.product_session_id,
             "state": self.state,
+            "phase": self.phase,
+            "progress": self.progress,
+            "source_saved": self.source_saved,
             "reason_code": self.reason_code,
             "message": self.message,
             "capture_dir": self.capture_dir.to_string_lossy(),
             "auto_process": self.auto_process,
             "created_at_ms": self.created_at_ms,
             "updated_at_ms": self.updated_at_ms,
+            "created_at_ns": self.created_at_ms.saturating_mul(1_000_000),
+            "updated_at_ns": self.updated_at_ms.saturating_mul(1_000_000),
             "frame_id": self.frame_id,
             "point_count": self.point_count,
             "content_epoch": self.content_epoch,
         });
+        if self.completed_at_ms > 0 {
+            obj["completed_at_ms"] = json!(self.completed_at_ms);
+            obj["completed_at_ns"] = json!(self.completed_at_ms.saturating_mul(1_000_000));
+        }
         if !self.source_job_id.is_empty() {
             obj["source_job_id"] = Value::String(self.source_job_id.clone());
+        }
+        if let Some(ref report) = self.source_report {
+            obj["source_report"] = report.clone();
         }
         obj
     }
@@ -116,9 +133,34 @@ pub struct SaveCommitWork {
     pub src_pcd: PathBuf,
     pub frame_id: String,
     pub force_reoptimize: bool,
+    pub clone_from_dir: Option<PathBuf>,
 }
 
-pub fn run_commit_work(work: &SaveCommitWork) -> Result<(i64, u64), String> {
+#[derive(Clone, Debug)]
+pub struct SaveCommitSummary {
+    pub content_epoch: i64,
+    pub point_count: u64,
+    pub source_report: Value,
+}
+
+pub fn run_commit_work(work: &SaveCommitWork) -> Result<SaveCommitSummary, String> {
+    run_commit_work_with_progress(work, |_, _, _| {})
+}
+
+pub fn run_commit_work_with_progress<F>(
+    work: &SaveCommitWork,
+    mut on_phase: F,
+) -> Result<SaveCommitSummary, String>
+where
+    F: FnMut(&str, f64, &str),
+{
+    if let Some(ref source_dir) = work.clone_from_dir {
+        on_phase("OPTIMIZE_SOURCE", 0.12, "cloning archived scan capture");
+        if let Err(e) = copy_dir_recursive(source_dir, &work.capture_dir) {
+            let _ = fs::remove_dir_all(&work.capture_dir);
+            return Err(format!("failed to clone capture dir: {e}"));
+        }
+    }
     commit_captured_map_inner(
         &work.store,
         &work.map_id,
@@ -126,6 +168,7 @@ pub fn run_commit_work(work: &SaveCommitWork) -> Result<(i64, u64), String> {
         &work.src_pcd,
         &work.frame_id,
         work.force_reoptimize,
+        on_phase,
     )
 }
 
@@ -143,6 +186,7 @@ pub struct SaveCoordinator {
     request_to_job: HashMap<String, String>,
     pending_captures: HashMap<String, PendingCapture>,
     outbound_requests: Vec<msg::SlamMapSnapshotRequest>,
+    pending_commits: Vec<SaveCommitWork>,
     next_capture_attempt: u64,
 }
 
@@ -156,12 +200,21 @@ impl SaveCoordinator {
             request_to_job: HashMap::new(),
             pending_captures: HashMap::new(),
             outbound_requests: Vec::new(),
+            pending_commits: Vec::new(),
             next_capture_attempt: 0,
         }
     }
 
     pub fn drain_outbound_requests(&mut self) -> Vec<msg::SlamMapSnapshotRequest> {
         std::mem::take(&mut self.outbound_requests)
+    }
+
+    pub fn enqueue_commit_work(&mut self, work: SaveCommitWork) {
+        self.pending_commits.push(work);
+    }
+
+    pub fn drain_pending_commits(&mut self) -> Vec<SaveCommitWork> {
+        std::mem::take(&mut self.pending_commits)
     }
 
     fn session_allowed(&self) -> bool {
@@ -228,6 +281,9 @@ impl SaveCoordinator {
             map_id: clean_map_id.clone(),
             product_session_id: self.config.product_session_id.clone(),
             state: "WAITING_SNAPSHOT".into(),
+            phase: "CAPTURE".into(),
+            progress: 0.08,
+            source_saved: false,
             reason_code: String::new(),
             message: "waiting for SLAM snapshot".into(),
             capture_dir,
@@ -235,9 +291,11 @@ impl SaveCoordinator {
             auto_process,
             created_at_ms: now,
             updated_at_ms: now,
+            completed_at_ms: 0,
             frame_id: "map".into(),
             point_count: 0,
             content_epoch: 0,
+            source_report: None,
         };
         let status = job.to_status_json();
         self.jobs.insert(job_id.clone(), job);
@@ -295,6 +353,7 @@ impl SaveCoordinator {
             job.reason_code = "slam_snapshot_failed".into();
             job.message = reason;
             job.updated_at_ms = now;
+            job.completed_at_ms = now;
             return None;
         }
         let ack_path = PathBuf::from(&ack.output_path);
@@ -308,6 +367,7 @@ impl SaveCoordinator {
                 "SLAM snapshot acknowledgement does not match the requested map, path, or session"
                     .into();
             job.updated_at_ms = now;
+            job.completed_at_ms = now;
             return None;
         }
 
@@ -317,12 +377,19 @@ impl SaveCoordinator {
             ack.frame_id.clone()
         };
         job.point_count = ack.point_count;
+        job.source_saved = true;
         let should_process = job.auto_process;
         job.state = if should_process {
             "QUEUED".into()
         } else {
             "CAPTURED".into()
         };
+        job.phase = if should_process {
+            "VALIDATE".into()
+        } else {
+            "CAPTURE".into()
+        };
+        job.progress = 0.20;
         job.message = if should_process {
             "snapshot captured".into()
         } else {
@@ -359,70 +426,94 @@ impl SaveCoordinator {
         }
     }
 
-    pub fn reoptimize_save_map_json(&mut self, job_id: &str, request_id: &str) -> String {
+    /// Transitions a captured job into `RUNNING` and returns commit work for a background thread.
+    pub fn start_process_save_map_async(&mut self, job_id: &str) -> (String, Option<SaveCommitWork>) {
+        match self.begin_commit_job(job_id) {
+            Ok(work) => {
+                let status = self.jobs[job_id].to_status_json();
+                (
+                    json!({
+                        "action": "process_save_map",
+                        "accepted": true,
+                        "success": true,
+                        "status": status,
+                    })
+                    .to_string(),
+                    work,
+                )
+            }
+            Err((code, msg)) => (save_failure("process_save_map", &code, &msg), None),
+        }
+    }
+
+    fn prepare_reoptimize_job(
+        &mut self,
+        job_id: &str,
+        request_id: &str,
+    ) -> Result<Result<(Value, SaveCommitWork), String>, String> {
         let req_id = request_id.trim();
         if req_id.is_empty()
             || !req_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "invalid_request",
                 "request_id must contain only letters, digits, '_' or '-'",
-            );
+            ));
         }
         if let Some(existing_id) = self.request_to_job.get(req_id) {
             if let Some(job) = self.jobs.get(existing_id) {
                 if job.source_job_id != job_id {
-                    return save_failure(
+                    return Err(save_failure(
                         "reoptimize_save_map",
                         "idempotency_conflict",
                         "request_id already belongs to a different SaveMap request",
-                    );
+                    ));
                 }
-                return json!({
+                return Ok(Err(json!({
                     "action": "reoptimize_save_map",
                     "accepted": true,
                     "success": true,
                     "replayed": true,
                     "status": job.to_status_json(),
                 })
-                .to_string();
+                .to_string()));
             }
         }
         let Some(source) = self.jobs.get(job_id).cloned() else {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "job_not_found",
                 &format!("save job not found: {job_id}"),
-            );
+            ));
         };
         if !matches!(
             source.state.as_str(),
             "SUCCEEDED" | "FAILED" | "CANCELLED" | "CAPTURED"
         ) {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "job_not_ready",
                 "wait for the current map save to finish",
-            );
+            ));
         }
         if !source.output_path.is_file() {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "source_not_saved",
                 "the archived map source is unavailable",
-            );
+            ));
         }
         if !source.capture_dir.join("poses.txt").is_file()
             || !source.capture_dir.join("patches").is_dir()
         {
-            return save_failure(
+            return Err(save_failure(
                 "reoptimize_save_map",
                 "patch_bundle_incomplete",
                 "reoptimization requires saved poses and scan patches",
-            );
+            ));
         }
         let new_capture_dir = self
             .store
@@ -430,14 +521,6 @@ impl SaveCoordinator {
             .join(".save_jobs")
             .join(req_id)
             .join("capture");
-        if let Err(e) = copy_dir_recursive(&source.capture_dir, &new_capture_dir) {
-            let _ = fs::remove_dir_all(&new_capture_dir);
-            return save_failure(
-                "reoptimize_save_map",
-                "capture_dir_failed",
-                &format!("failed to clone capture dir: {e}"),
-            );
-        }
         let new_output_path = new_capture_dir.join("map.pcd");
         let now = now_unix_ms();
         let job = SaveJob {
@@ -447,6 +530,9 @@ impl SaveCoordinator {
             map_id: source.map_id.clone(),
             product_session_id: source.product_session_id.clone(),
             state: "QUEUED".into(),
+            phase: "OPTIMIZE_SOURCE".into(),
+            progress: 0.10,
+            source_saved: true,
             reason_code: String::new(),
             message: "reoptimization queued".into(),
             capture_dir: new_capture_dir,
@@ -454,15 +540,45 @@ impl SaveCoordinator {
             auto_process: true,
             created_at_ms: now,
             updated_at_ms: now,
+            completed_at_ms: 0,
             frame_id: source.frame_id.clone(),
             point_count: source.point_count,
             content_epoch: 0,
+            source_report: None,
         };
         self.jobs.insert(req_id.to_owned(), job);
         self.job_order.push(req_id.to_owned());
         self.request_to_job
             .insert(req_id.to_owned(), req_id.to_owned());
-        match self.process_job_internal(req_id) {
+        let mut work = match self.begin_commit_job(req_id) {
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                return Err(save_failure(
+                    "reoptimize_save_map",
+                    "invalid_job_state",
+                    "reoptimization job could not start",
+                ));
+            }
+            Err((code, msg)) => return Err(save_failure("reoptimize_save_map", &code, &msg)),
+        };
+        work.clone_from_dir = Some(source.capture_dir);
+        if let Some(j) = self.jobs.get_mut(req_id) {
+            j.phase = "OPTIMIZE_SOURCE".into();
+            j.progress = 0.10;
+            j.message = "reoptimization queued".into();
+        }
+        let status = self.jobs[req_id].to_status_json();
+        Ok(Ok((status, work)))
+    }
+
+    pub fn reoptimize_save_map_json(&mut self, job_id: &str, request_id: &str) -> String {
+        let work = match self.prepare_reoptimize_job(job_id, request_id) {
+            Ok(Ok((_, work))) => work,
+            Ok(Err(replayed)) => return replayed,
+            Err(failure) => return failure,
+        };
+        let commit_res = run_commit_work(&work);
+        match self.finish_commit_job(&work.job_id, commit_res) {
             Ok(status) => json!({
                 "action": "reoptimize_save_map",
                 "accepted": true,
@@ -472,6 +588,29 @@ impl SaveCoordinator {
             })
             .to_string(),
             Err((code, msg)) => save_failure("reoptimize_save_map", &code, &msg),
+        }
+    }
+
+    /// Registers a reoptimization job without holding the lock across capture cloning or commit.
+    pub fn start_reoptimize_save_map_async(
+        &mut self,
+        job_id: &str,
+        request_id: &str,
+    ) -> (String, Option<SaveCommitWork>) {
+        match self.prepare_reoptimize_job(job_id, request_id) {
+            Ok(Ok((status, work))) => (
+                json!({
+                    "action": "reoptimize_save_map",
+                    "accepted": true,
+                    "success": true,
+                    "replayed": false,
+                    "status": status,
+                })
+                .to_string(),
+                Some(work),
+            ),
+            Ok(Err(replayed)) => (replayed, None),
+            Err(failure) => (failure, None),
         }
     }
 
@@ -493,7 +632,12 @@ impl SaveCoordinator {
             ));
         }
         job.state = "RUNNING".into();
-        job.message = "committing saved map artifacts".into();
+        job.phase = "VALIDATE".into();
+        job.progress = 0.20;
+        job.reason_code.clear();
+        job.completed_at_ms = 0;
+        job.source_report = None;
+        job.message = "validating captured point cloud".into();
         job.updated_at_ms = now_unix_ms();
         Ok(Some(SaveCommitWork {
             job_id: job_id.to_owned(),
@@ -503,13 +647,29 @@ impl SaveCoordinator {
             src_pcd: job.output_path.clone(),
             frame_id: job.frame_id.clone(),
             force_reoptimize: !job.source_job_id.is_empty(),
+            clone_from_dir: None,
         }))
+    }
+
+    pub fn update_job_phase(&mut self, job_id: &str, phase: &str, progress: f64, message: &str) {
+        let Some(job) = self.jobs.get_mut(job_id) else {
+            return;
+        };
+        if job.state != "RUNNING" {
+            return;
+        }
+        job.phase = phase.to_owned();
+        if progress.is_finite() {
+            job.progress = progress.clamp(0.0, 1.0);
+        }
+        job.message = message.to_owned();
+        job.updated_at_ms = now_unix_ms();
     }
 
     pub fn finish_commit_job(
         &mut self,
         job_id: &str,
-        commit_res: Result<(i64, u64), String>,
+        commit_res: Result<SaveCommitSummary, String>,
     ) -> Result<Value, (String, String)> {
         let now = now_unix_ms();
         let Some(job) = self.jobs.get_mut(job_id) else {
@@ -519,13 +679,17 @@ impl SaveCoordinator {
             return Err(("cancelled".into(), "cancelled".into()));
         }
         match commit_res {
-            Ok((epoch, pts)) => {
+            Ok(summary) => {
                 job.state = "SUCCEEDED".into();
+                job.phase = "DONE".into();
+                job.progress = 1.0;
                 job.reason_code.clear();
                 job.message = "saved".into();
-                job.content_epoch = epoch;
-                job.point_count = pts;
+                job.content_epoch = summary.content_epoch;
+                job.point_count = summary.point_count;
+                job.source_report = Some(summary.source_report);
                 job.updated_at_ms = now;
+                job.completed_at_ms = now;
                 Ok(job.to_status_json())
             }
             Err(err) => {
@@ -533,6 +697,7 @@ impl SaveCoordinator {
                 job.reason_code = "save_commit_failed".into();
                 job.message = err.clone();
                 job.updated_at_ms = now;
+                job.completed_at_ms = now;
                 Err(("save_commit_failed".into(), err))
             }
         }
@@ -557,9 +722,11 @@ impl SaveCoordinator {
             );
         };
         if matches!(job.state.as_str(), "WAITING_SNAPSHOT" | "QUEUED" | "RUNNING") {
+            let now = now_unix_ms();
             job.state = "CANCELLED".into();
             job.message = "cancelled".into();
-            job.updated_at_ms = now_unix_ms();
+            job.updated_at_ms = now;
+            job.completed_at_ms = now;
         }
         json!({
             "action": "cancel_save_map",
@@ -587,6 +754,10 @@ impl SaveCoordinator {
         if has_pcd {
             if let Some(j) = self.jobs.get_mut(job_id) {
                 j.state = "QUEUED".into();
+                j.phase = "VALIDATE".into();
+                j.progress = 0.20;
+                j.source_saved = true;
+                j.completed_at_ms = 0;
                 j.updated_at_ms = now_unix_ms();
             }
             return self.process_save_map_json(job_id);
@@ -600,7 +771,11 @@ impl SaveCoordinator {
         }
         if let Some(j) = self.jobs.get_mut(job_id) {
             j.state = "WAITING_SNAPSHOT".into();
+            j.phase = "CAPTURE".into();
+            j.progress = 0.08;
+            j.source_saved = false;
             j.reason_code.clear();
+            j.completed_at_ms = 0;
             j.message = "retrying SLAM snapshot".into();
             j.updated_at_ms = now_unix_ms();
         }
@@ -613,6 +788,95 @@ impl SaveCoordinator {
             "status": status,
         })
         .to_string()
+    }
+
+    /// Retries a save job asynchronously: returns commit work when a cached capture PCD exists.
+    pub fn start_retry_save_map_async(&mut self, job_id: &str) -> (String, Option<SaveCommitWork>) {
+        let Some((state, map_id, output_path, has_pcd)) = self.jobs.get(job_id).map(|j| {
+            (
+                j.state.clone(),
+                j.map_id.clone(),
+                j.output_path.clone(),
+                j.output_path.is_file(),
+            )
+        }) else {
+            return (
+                save_failure(
+                    "retry_save_map",
+                    "job_not_found",
+                    &format!("save job not found: {job_id}"),
+                ),
+                None,
+            );
+        };
+        if state == "RUNNING" {
+            return (
+                save_failure(
+                    "retry_save_map",
+                    "invalid_job_state",
+                    &format!("save job {job_id} is already running"),
+                ),
+                None,
+            );
+        }
+        if has_pcd {
+            if let Some(j) = self.jobs.get_mut(job_id) {
+                j.state = "QUEUED".into();
+                j.phase = "VALIDATE".into();
+                j.progress = 0.20;
+                j.source_saved = true;
+                j.completed_at_ms = 0;
+                j.updated_at_ms = now_unix_ms();
+            }
+            return match self.begin_commit_job(job_id) {
+                Ok(work) => {
+                    let status = self.jobs[job_id].to_status_json();
+                    (
+                        json!({
+                            "action": "retry_save_map",
+                            "accepted": true,
+                            "success": true,
+                            "status": status,
+                        })
+                        .to_string(),
+                        work,
+                    )
+                }
+                Err((code, msg)) => (save_failure("retry_save_map", &code, &msg), None),
+            };
+        }
+        if !self.session_allowed() {
+            return (
+                save_failure(
+                    "retry_save_map",
+                    "map_product_required",
+                    "Capturing a new snapshot requires a mapping-capable session",
+                ),
+                None,
+            );
+        }
+        if let Some(j) = self.jobs.get_mut(job_id) {
+            j.state = "WAITING_SNAPSHOT".into();
+            j.phase = "CAPTURE".into();
+            j.progress = 0.08;
+            j.source_saved = false;
+            j.reason_code.clear();
+            j.completed_at_ms = 0;
+            j.message = "retrying SLAM snapshot".into();
+            j.updated_at_ms = now_unix_ms();
+        }
+        self.enqueue_snapshot_request(job_id, &map_id, &output_path);
+        let status = self.jobs.get(job_id).unwrap().to_status_json();
+        (
+            json!({
+                "action": "retry_save_map",
+                "accepted": true,
+                "success": true,
+                "status": status,
+            })
+            .to_string(),
+            None,
+        )
     }
 
     pub fn get_status_json(&self, job_id: &str) -> String {
@@ -1072,17 +1336,24 @@ pub fn commit_captured_map(
     src_pcd: &Path,
     frame_id: &str,
 ) -> Result<(i64, u64), String> {
-    commit_captured_map_inner(store, map_id, capture_dir, src_pcd, frame_id, false)
+    let summary =
+        commit_captured_map_inner(store, map_id, capture_dir, src_pcd, frame_id, false, |_, _, _| {})?;
+    Ok((summary.content_epoch, summary.point_count))
 }
 
-fn commit_captured_map_inner(
+fn commit_captured_map_inner<F>(
     store: &MapStore,
     map_id: &str,
     capture_dir: &Path,
     src_pcd: &Path,
     frame_id: &str,
     force_reoptimize: bool,
-) -> Result<(i64, u64), String> {
+    mut on_phase: F,
+) -> Result<SaveCommitSummary, String>
+where
+    F: FnMut(&str, f64, &str),
+{
+    on_phase("VALIDATE", 0.22, "validating captured point cloud");
     let id = MapStore::normalize_map_id(map_id)?;
     let frame = if frame_id.trim().is_empty() {
         "map"
@@ -1121,13 +1392,26 @@ fn commit_captured_map_inner(
     }
 
     // 1. Auto/explicit PGO loop-closure optimization BEFORE DUFO dynamic pruning.
+    on_phase("OPTIMIZE_SOURCE", 0.35, "optimizing pose graph");
     let pgo_outcome = run_pgo_stage(&source_work, &optimized_work, force_reoptimize)?;
     let processed_dir = pgo_outcome.source_dir.as_path();
 
     // 2. DUFOMap dynamic-point pruning against PGO-corrected poses and patches.
+    on_phase("PROCESS_SOURCE", 0.55, "cleaning dynamic points");
+    let has_patch_bundle =
+        processed_dir.join("patches").is_dir() && processed_dir.join("poses.txt").is_file();
     let mut dufo_applied = false;
+    let mut dufo_success = true;
     let mut dufo_removed = 0u64;
-    if processed_dir.join("patches").is_dir() && processed_dir.join("poses.txt").is_file() {
+    let mut under_floor_removed = 0u64;
+    let mut under_floor_evaluated = false;
+    let mut under_floor_skip_reason: Option<String> = None;
+    let mut dufo_code = if has_patch_bundle {
+        "skipped"
+    } else {
+        "no_patch_bundle"
+    };
+    if has_patch_bundle {
         let mut opts = CleanStaticOptions::default();
         opts.map_dir = processed_dir.to_path_buf();
         opts.apply_to_map = true;
@@ -1136,9 +1420,29 @@ fn commit_captured_map_inner(
         if clean_res.stats.success != 0 && clean_res.stats.applied != 0 {
             dufo_applied = true;
             dufo_removed = clean_res.stats.removed_points;
+            under_floor_removed = clean_res.under_floor.removed;
+            under_floor_evaluated = clean_res.under_floor.evaluated;
+            if !clean_res.under_floor.skip_reason.is_empty() {
+                eprintln!(
+                    "save_coord: under_floor skipped for map '{id}': {} (frames={}, floor_frames={})",
+                    clean_res.under_floor.skip_reason,
+                    clean_res.under_floor.frames,
+                    clean_res.under_floor.floor_frames,
+                );
+                under_floor_skip_reason = Some(clean_res.under_floor.skip_reason);
+            }
+            dufo_code = "cleaned";
+        } else if clean_res.stats.success == 0 {
+            dufo_success = false;
+            dufo_code = "dynamic_filter_failed";
+            eprintln!(
+                "save_coord: dynamic clean failed for map '{id}' ({}): {}",
+                clean_res.reason_code, clean_res.message,
+            );
         }
     }
 
+    on_phase("BUILD_ARTIFACTS", 0.72, "building navigation maps");
     let processed_pcd = processed_dir.join("map.pcd");
     let pts = load_pcd_file(&processed_pcd)
         .map_err(|e| format!("failed to read processed map.pcd: {}", e.message))?;
@@ -1153,6 +1457,7 @@ fn commit_captured_map_inner(
 
     write_map_pcd_with_preview(&staging_dir, &pts)?;
     let _ = prewarm_spatial_chunks(&staging_dir.join("map.pcd"), &pts);
+    on_phase("BUILD_ARTIFACTS", 0.82, "generating 2D navigation grids");
     let occ_ok = build_2d_artifacts(&staging_dir, &pts).is_ok();
     copy_saved_aux_artifacts(processed_dir, &source_work, &staging_dir, pgo_outcome.performed)?;
     copy_preserved_annotations(&target_dir, &staging_dir)?;
@@ -1206,15 +1511,43 @@ fn commit_captured_map_inner(
         "dynamic_clean": {
             "applied": dufo_applied,
             "removed_points": dufo_removed,
+            "under_floor_removed_points": under_floor_removed,
+            "under_floor_evaluated": under_floor_evaluated,
+            "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
         },
         "artifacts": artifacts,
     });
     write_text_atomic(&staging_dir.join("metadata.json"), &metadata.to_string())?;
 
     // 4. Verify required artifacts exist & are non-empty, then atomically swap into place.
+    on_phase("VERIFY", 0.92, "verifying map artifacts");
     verify_staged_map_artifacts(&staging_dir)?;
+    on_phase("COMMIT", 0.96, "committing map");
     atomic_commit_dir(store.root_dir(), &id, staging, &target_dir, true)?;
-    Ok((epoch, point_count))
+
+    let source_report = json!({
+        "optimization": {
+            "performed": pgo_outcome.performed,
+            "success": true,
+            "code": pgo_outcome.code,
+            "pose_count": pgo_outcome.pose_count,
+            "loop_count": pgo_outcome.loop_count,
+        },
+        "dynamic_filter": {
+            "performed": dufo_applied,
+            "success": dufo_success,
+            "code": dufo_code,
+            "removed_points": dufo_removed,
+            "under_floor_removed_points": under_floor_removed,
+            "under_floor_evaluated": under_floor_evaluated,
+            "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+        },
+    });
+    Ok(SaveCommitSummary {
+        content_epoch: epoch,
+        point_count,
+        source_report,
+    })
 }
 
 /// Builds 2D occupancy (`occupancy.npz`, `map.pgm`, `map.yaml`), `esdf.npz`, and
@@ -1428,8 +1761,10 @@ mod tests {
     use super::*;
     use lingtu_map_core_rs::pcd::read_pcd_declared_point_count;
     use lingtu_map_core_rs::spatial_chunks::{MANIFEST_MAGIC, MANIFEST_VERSION};
-    use lingtu_map_opt_core::cloud_io::{read_poses, write_pcd_binary};
-    use lingtu_map_opt_core::se3::LtMapOptPoint;
+    use lingtu_map_opt_core::cloud_io::{
+        read_poses, write_pcd_binary, write_poses, write_transformed_map_pcd, Keyframe,
+    };
+    use lingtu_map_opt_core::se3::{LtMapOptPoint, LtMapOptPose};
 
     static SAVE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1908,10 +2243,272 @@ mod tests {
         let work = sc.handle_snapshot_ack_async(&ack).expect("commit work");
         let st_running: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
         assert_eq!(st_running["status"]["state"], "RUNNING");
-        let res = run_commit_work(&work);
+        assert_eq!(st_running["status"]["phase"], "VALIDATE");
+        assert_eq!(st_running["status"]["source_saved"], true);
+        let mut phases = Vec::new();
+        let res = run_commit_work_with_progress(&work, |phase, progress, msg| {
+            phases.push(phase.to_owned());
+            sc.update_job_phase(&work.job_id, phase, progress, msg);
+        });
+        assert_eq!(
+            phases,
+            vec![
+                "VALIDATE",
+                "OPTIMIZE_SOURCE",
+                "PROCESS_SOURCE",
+                "BUILD_ARTIFACTS",
+                "BUILD_ARTIFACTS",
+                "VERIFY",
+                "COMMIT",
+            ]
+        );
         sc.finish_commit_job(&job_id, res).expect("finish commit");
         let st_done: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
         assert_eq!(st_done["status"]["state"], "SUCCEEDED");
+        assert_eq!(st_done["status"]["phase"], "DONE");
+        assert_eq!(st_done["status"]["progress"], 1.0);
+        assert!(st_done["status"]["completed_at_ns"].as_u64().unwrap_or(0) > 0);
+        assert!(st_done["status"]["source_report"]["optimization"].is_object());
+        assert!(st_done["status"]["source_report"]["dynamic_filter"].is_object());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // End-to-end commit_captured_map_inner test: verifies under_floor removes injected
+    // mirror ghosts while keeping real floor, walls, and pit/overhang returns, and records
+    // exact counts without skipping in metadata.json and source_report.
+    #[test]
+    fn commit_under_floor_e2e() {
+        let tmp = temp_root("under_floor_e2e");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let capture_dir = tmp.join("capture");
+        let patches_dir = capture_dir.join("patches");
+        fs::create_dir_all(&patches_dir).unwrap();
+
+        let sensor_origin = [0.24_f64, 0.0, 0.55];
+        let in_pit = |x: f64, y: f64| x > 2.0 && x < 4.5 && y > 0.7 && y < 2.5;
+        let in_pit_inner = |x: f64, y: f64| x > 2.25 && x < 4.25 && y > 0.95 && y < 2.25;
+
+        let mut keyframes = Vec::new();
+        let mut expected_ghosts = 0usize;
+        let mut expected_pit = 0usize;
+        let mut expected_walls = 0usize;
+        let mut expected_floor = 0usize;
+
+        for idx in 0..7usize {
+            let rx = (idx as f64) * 0.5;
+            let sx = rx + sensor_origin[0];
+            let sz = sensor_origin[2];
+            let mut body_pts = Vec::new();
+
+            // 1. Real floor (z = 0) with an open pit cut-out on +y.
+            let mut ix = -20i32;
+            while ix <= 40 {
+                let wx = rx + (ix as f64) * 0.09;
+                let mut iy = -46i32;
+                while iy <= 34 {
+                    let wy = (iy as f64) * 0.09;
+                    if !in_pit(wx, wy) {
+                        body_pts.push(LtMapOptPoint {
+                            x: (wx - rx) as f32,
+                            y: wy as f32,
+                            z: 0.0,
+                            intensity: 10.0,
+                        });
+                        expected_floor += 1;
+                    }
+                    iy += 1;
+                }
+                ix += 1;
+            }
+
+            // 2. Real static wall at x = -1.8, z in [0.3, 1.5].
+            for wy_i in -10..=10 {
+                for wz_i in 0..=6 {
+                    body_pts.push(LtMapOptPoint {
+                        x: (-1.8 - rx) as f32,
+                        y: (wy_i as f32) * 0.2,
+                        z: 0.3 + (wz_i as f32) * 0.2,
+                        intensity: 20.0,
+                    });
+                    expected_walls += 1;
+                }
+            }
+
+            // 3. Real below-floor pit + under-overhang returns visible through the pit opening.
+            for px_i in 0..=14 {
+                let px = 2.2 + (px_i as f64) * 0.15;
+                for py_i in 0..=8 {
+                    let py = 1.6 + (py_i as f64) * 0.15; // reaches y = 2.8 (under floor overhang)
+                    let pz = -0.55;
+                    let cross = |z_plane: f64| {
+                        let t = (sz - z_plane) / (sz - pz);
+                        (sx + t * (px - sx), t * py)
+                    };
+                    let (f0x, f0y) = cross(0.0);
+                    let (f1x, f1y) = cross(-0.10);
+                    if in_pit_inner(f0x, f0y) && in_pit_inner(f1x, f1y) {
+                        body_pts.push(LtMapOptPoint {
+                            x: (px - rx) as f32,
+                            y: py as f32,
+                            z: pz as f32,
+                            intensity: 15.0,
+                        });
+                        expected_pit += 1;
+                    }
+                }
+            }
+
+            // 4. Injected mirror ghosts (both grazing -10 deg and steep -22 deg) behind solid -y floor.
+            for (el_deg, horiz_dist) in [(10.0_f64, 5.2_f64), (22.0_f64, 2.5_f64)] {
+                let slope = el_deg.to_radians().tan();
+                for az_deg in [-80.0_f64, -90.0, -100.0] {
+                    let az = az_deg.to_radians();
+                    let gx = sx + horiz_dist * az.cos();
+                    let gy = horiz_dist * az.sin();
+                    let gz = sz - horiz_dist * slope;
+                    body_pts.push(LtMapOptPoint {
+                        x: (gx - rx) as f32,
+                        y: gy as f32,
+                        z: gz as f32,
+                        intensity: 30.0,
+                    });
+                    expected_ghosts += 1;
+                }
+            }
+
+            let patch_name = format!("patch_{idx:06}.pcd");
+            write_pcd_binary(&patches_dir.join(&patch_name), &body_pts).unwrap();
+            keyframes.push(Keyframe {
+                patch_name,
+                pose: LtMapOptPose {
+                    x: rx,
+                    ..LtMapOptPose::identity()
+                },
+            });
+        }
+
+        assert!(expected_ghosts == 42);
+        assert!(expected_pit >= 50, "expected >= 50 real pit/overhang points, got {expected_pit}");
+
+        write_poses(&capture_dir.join("poses.txt"), &keyframes).unwrap();
+        write_transformed_map_pcd(&capture_dir.join("map.pcd"), &patches_dir, &keyframes).unwrap();
+        write_synthetic_manifest(&capture_dir, keyframes.len()).unwrap();
+        fs::write(
+            capture_dir.join("scan_origin.txt"),
+            format!(
+                "lidar_origin_in_patch {} {} {}\n",
+                sensor_origin[0], sensor_origin[1], sensor_origin[2]
+            ),
+        )
+        .unwrap();
+
+        let summary = commit_captured_map_inner(
+            &store,
+            "hall_e2e",
+            &capture_dir,
+            &capture_dir.join("map.pcd"),
+            "map",
+            false,
+            |_, _, _| {},
+        )
+        .expect("commit under_floor e2e bundle");
+
+        let df = &summary.source_report["dynamic_filter"];
+        assert_eq!(df["performed"], true);
+        assert_eq!(df["success"], true);
+        assert_eq!(df["under_floor_evaluated"], true);
+        assert!(
+            df["under_floor_skip_reason"].is_null(),
+            "unexpected skip_reason in source_report: {df}"
+        );
+        assert_eq!(df["under_floor_removed_points"], expected_ghosts as u64);
+
+        let map_dir = store.map_path("hall_e2e").unwrap();
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
+                .unwrap();
+        let dc = &meta["dynamic_clean"];
+        assert_eq!(dc["applied"], true);
+        assert_eq!(dc["under_floor_evaluated"], true);
+        assert!(
+            dc["under_floor_skip_reason"].is_null(),
+            "unexpected skip_reason in metadata.json: {dc}"
+        );
+        assert_eq!(dc["under_floor_removed_points"], expected_ghosts as u64);
+
+        let cleaned = load_pcd_file(&map_dir.join("map.pcd")).unwrap();
+        let remaining_ghosts = cleaned
+            .iter()
+            .filter(|p| p.y < -0.5 && p.z < -0.25)
+            .count();
+        let kept_pit = cleaned.iter().filter(|p| p.y > 0.7 && p.z < -0.4).count();
+        let kept_walls = cleaned.iter().filter(|p| p.z >= 0.25).count();
+        let kept_floor = cleaned.iter().filter(|p| p.z.abs() < 0.05).count();
+        assert_eq!(remaining_ghosts, 0, "mirror ghosts leaked into published map.pcd");
+        assert_eq!(kept_pit, expected_pit, "real below-floor pit/overhang points were clipped");
+        assert_eq!(kept_walls, expected_walls, "real wall points were clipped");
+        assert_eq!(kept_floor, expected_floor, "real floor points were clipped");
+        assert_eq!(
+            read_pcd_declared_point_count(&map_dir.join("map.removed.pcd")).unwrap(),
+            df["removed_points"].as_u64().unwrap()
+        );
+        assert_no_temp_dirs(store.root_dir());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies map/patch mismatch surfaces under_floor_skip_reason in metadata and source_report.
+    #[test]
+    fn under_floor_skip_reported() {
+        let tmp = temp_root("under_floor_skip");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let capture_dir = tmp.join("capture");
+        let patches_dir = capture_dir.join("patches");
+        fs::create_dir_all(&patches_dir).unwrap();
+
+        let patch0 = small_scene_patch(0.0, 0.0);
+        write_pcd_binary(&patches_dir.join("0.pcd"), &patch0).unwrap();
+        let mut diverged_map = patch0.clone();
+        diverged_map.push(LtMapOptPoint {
+            x: 10.0,
+            y: 10.0,
+            z: 0.5,
+            intensity: 1.0,
+        });
+        write_pcd_binary(&capture_dir.join("map.pcd"), &diverged_map).unwrap();
+        fs::write(capture_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(
+            capture_dir.join("scan_origin.txt"),
+            "lidar_origin_in_patch 0 0 0.55\n",
+        )
+        .unwrap();
+
+        let summary = commit_captured_map_inner(
+            &store,
+            "skip_site",
+            &capture_dir,
+            &capture_dir.join("map.pcd"),
+            "map",
+            false,
+            |_, _, _| {},
+        )
+        .expect("commit diverged bundle");
+
+        let df = &summary.source_report["dynamic_filter"];
+        assert_eq!(df["performed"], true);
+        assert_eq!(df["under_floor_evaluated"], false);
+        assert_eq!(df["under_floor_skip_reason"], "map_patch_mismatch");
+        assert_eq!(df["under_floor_removed_points"], 0);
+
+        let map_dir = store.map_path("skip_site").unwrap();
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
+                .unwrap();
+        let dc = &meta["dynamic_clean"];
+        assert_eq!(dc["applied"], true);
+        assert_eq!(dc["under_floor_evaluated"], false);
+        assert_eq!(dc["under_floor_skip_reason"], "map_patch_mismatch");
+        assert_eq!(dc["under_floor_removed_points"], 0);
+        assert_no_temp_dirs(store.root_dir());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

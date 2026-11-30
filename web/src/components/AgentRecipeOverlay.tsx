@@ -19,6 +19,8 @@ export interface AgentRecipeOverlayProps {
   locale: Locale
   approvalBusyId?: string | null
   cancelling?: boolean
+  sessionBusy?: boolean
+  motionBlocked?: boolean
   canExecutePlan?: boolean
   onApprove: (approvalId: string, approved: boolean) => void
   onFocusPoint?: (x: number, y: number, z: number) => void
@@ -26,6 +28,19 @@ export interface AgentRecipeOverlayProps {
   onExecutePlan?: (recipe: AgentRecipe) => void
   onDismiss: () => void
 }
+
+const MOTION_APPROVAL_TOOLS = new Set([
+  'start_navigation',
+  'navigate_to',
+  'navigate_to_object',
+  'navigate_to_deg',
+  'find_object',
+  'resume_navigation',
+  'set_navigation_speed',
+  'start_inspection_route',
+  'follow_person',
+  'switch_runtime_mode',
+])
 
 function formatDuration(ms: number | undefined, locale: Locale): string {
   if (ms === undefined || !Number.isFinite(ms) || ms <= 0) return ''
@@ -83,6 +98,8 @@ export const AgentRecipeOverlay = memo(function AgentRecipeOverlay({
   locale,
   approvalBusyId = null,
   cancelling = false,
+  sessionBusy = false,
+  motionBlocked = false,
   canExecutePlan = true,
   onApprove,
   onFocusPoint,
@@ -123,7 +140,7 @@ export const AgentRecipeOverlay = memo(function AgentRecipeOverlay({
             <button
               type="button"
               className={styles.stopPill}
-              disabled={cancelling}
+              disabled={cancelling || Boolean(approvalBusyId)}
               aria-label={text(locale, 'Stop task', '停止当前流程')}
               onClick={onCancelTurn}
             >
@@ -161,7 +178,8 @@ export const AgentRecipeOverlay = memo(function AgentRecipeOverlay({
             const awaitingApproval = step.state === 'awaiting' && step.approval?.state === 'pending'
               ? step.approval
               : null
-            const busy = Boolean(awaitingApproval && approvalBusyId === awaitingApproval.approval_id)
+            const busy = Boolean(approvalBusyId) || cancelling || sessionBusy
+            const approveDisabled = busy || Boolean(motionBlocked && awaitingApproval && MOTION_APPROVAL_TOOLS.has(awaitingApproval.tool_name))
 
             return (
               <li
@@ -203,8 +221,8 @@ export const AgentRecipeOverlay = memo(function AgentRecipeOverlay({
                       <button
                         type="button"
                         className={styles.approveBtn}
-                        disabled={busy}
-                        aria-busy={busy}
+                        disabled={approveDisabled}
+                        aria-busy={Boolean(awaitingApproval && approvalBusyId === awaitingApproval.approval_id)}
                         onClick={() => onApprove(awaitingApproval.approval_id, true)}
                       >
                         <Check size={13} strokeWidth={2.4} aria-hidden="true" />

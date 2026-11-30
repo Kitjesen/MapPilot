@@ -693,6 +693,10 @@ async def save_map(gw: Any, body: MapSaveRequest):
             status_code=400,
         )
     mode_controller = getattr(gw, "_mode_controller", None)
+    if mode_controller is None and hasattr(gw, "_mode_controller") and navigation_commands(gw) is not None:
+        from gateway.routes.mode import ensure_mode_controller
+
+        mode_controller = ensure_mode_controller(gw)
     if mode_controller is not None:
         mode_state = mode_controller.current_mode()
         if not mode_state.map_save_allowed:

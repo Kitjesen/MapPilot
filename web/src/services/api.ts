@@ -160,7 +160,7 @@ interface CoalescedEntry {
 }
 const coalescedReads = new Map<CoalescedKey, CoalescedEntry>()
 
-function invalidateCoalesced(...keys: CoalescedKey[]): void {
+export function invalidateCoalesced(...keys: CoalescedKey[]): void {
   for (const key of keys) coalescedReads.delete(key)
 }
 
@@ -1409,15 +1409,23 @@ export async function waitForMapSaveOperation(
   })
   options.onProgress?.(last)
 
+  let transientErrors = 0
   while (Date.now() <= deadline) {
     if (options.signal?.aborted) {
       throw new DOMException('Map save wait aborted', 'AbortError')
     }
     try {
       last = { ...admission, ...await fetchMapSaveOperation(operationId, options.signal) }
+      transientErrors = 0
     } catch (error) {
       if (options.signal?.aborted) throw error
-      return pending('status_unavailable')
+      if (error instanceof GatewayApiError && error.statusCode >= 400 && error.statusCode < 500 && error.statusCode !== 408 && error.statusCode !== 429) {
+        throw error
+      }
+      transientErrors += 1
+      if (transientErrors >= 3) return pending('status_unavailable')
+      await waitDelay(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())), options.signal)
+      continue
     }
     options.onProgress?.(last)
     const state = mapSaveState(last)
@@ -1561,7 +1569,7 @@ export async function validateMapPlan(
 ): Promise<Record<string, unknown>> {
   return postJson<Record<string, unknown>>(
     mapNamedPath('map_validate_plan', '/api/v1/maps/{name}/validate_plan', name),
-    { x, y, z, client_id: WEB_CLIENT_ID },
+    { x, y, z },
   )
 }
 
@@ -1692,6 +1700,9 @@ export async function fetchSavedMapPoints(name: string): Promise<Float32Array> {
   return (await fetchSavedMapPointCloud(name)).points
 }
 
+const RELOCALIZE_TIMEOUT_MS = 30_000
+const GLOBAL_RELOCALIZE_TIMEOUT_MS = 50_000
+
 export async function relocalize(
   mapName: string,
   x: number,
@@ -1709,6 +1720,7 @@ export async function relocalize(
         mode: 'seeded',
         initial_pose: { x, y, z, yaw },
       }),
+      signal: AbortSignal.timeout(RELOCALIZE_TIMEOUT_MS),
     })
     return await readLocalizationOperation(res)
   } finally {
@@ -1723,6 +1735,7 @@ export async function globalRelocalize(mapName: string): Promise<LocalizationOpe
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ map_name: mapName, mode: 'global' }),
+      signal: AbortSignal.timeout(GLOBAL_RELOCALIZE_TIMEOUT_MS),
     })
     return await readLocalizationOperation(res)
   } finally {

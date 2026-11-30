@@ -18,26 +18,70 @@ export interface LiveCloudLayerOptions {
   heightColors?: boolean
 }
 
-function updateHeightColors(geometry: THREE.BufferGeometry, count: number): void {
-  const positions = geometry.getAttribute('position')
-  const posArr = positions.array as Float32Array
-  let colors = geometry.getAttribute('color') as THREE.BufferAttribute | undefined
-  if (!colors || colors.name !== 'map-height' || colors.count < count) {
-    colors = new THREE.BufferAttribute(new Float32Array(positions.count * 3), 3)
-    colors.name = 'map-height'
-    geometry.setAttribute('color', colors)
-  }
+function writeHeightColorArray(posArr: Float32Array, out: Float32Array, count: number): void {
   // Three Y is map Z. Reuse the display buffer; preserve incoming sensor RGB.
-  const out = colors.array as Float32Array
   for (let i = 0; i < count; i++) {
     const off = i * 3
     writeCloudHeightColor(posArr[off + 1], out, off)
   }
-  if (typeof colors.clearUpdateRanges === 'function') {
-    colors.clearUpdateRanges()
-    colors.addUpdateRange(0, count * 3)
+}
+
+function nextVertexCapacity(vertices: number): number {
+  let capacity = 4096
+  while (capacity < vertices) capacity = Math.ceil(capacity * 1.5)
+  return capacity
+}
+
+function updateAttributeInPlace(attr: THREE.BufferAttribute, data: Float32Array): void {
+  ;(attr.array as Float32Array).set(data, 0)
+  if (typeof attr.clearUpdateRanges === 'function') {
+    attr.clearUpdateRanges()
+    attr.addUpdateRange(0, data.length)
   }
-  colors.needsUpdate = true
+  attr.needsUpdate = true
+}
+
+function buildLiveCloudGeometry(
+  positionData: Float32Array,
+  colorData: Float32Array | null,
+  count: number,
+  heightColors: boolean,
+  useVertexColors: boolean,
+  growCapacity: boolean,
+): THREE.BufferGeometry {
+  const geometry = new THREE.BufferGeometry()
+  const capacity = growCapacity ? nextVertexCapacity(count) : count
+  const posBuffer = growCapacity ? new Float32Array(capacity * 3) : positionData
+  if (growCapacity) posBuffer.set(positionData, 0)
+  const posAttr = new THREE.BufferAttribute(posBuffer, 3)
+  if (growCapacity && typeof posAttr.clearUpdateRanges === 'function') {
+    posAttr.clearUpdateRanges()
+    posAttr.addUpdateRange(0, positionData.length)
+  }
+  geometry.setAttribute('position', posAttr)
+
+  if (heightColors) {
+    const colorBuffer = new Float32Array(capacity * 3)
+    writeHeightColorArray(posBuffer, colorBuffer, count)
+    const colorAttr = new THREE.BufferAttribute(colorBuffer, 3)
+    colorAttr.name = 'map-height'
+    if (growCapacity && typeof colorAttr.clearUpdateRanges === 'function') {
+      colorAttr.clearUpdateRanges()
+      colorAttr.addUpdateRange(0, count * 3)
+    }
+    geometry.setAttribute('color', colorAttr)
+  } else if (colorData && useVertexColors) {
+    const colorBuffer = growCapacity ? new Float32Array(capacity * 3) : colorData
+    if (growCapacity) colorBuffer.set(colorData, 0)
+    const colorAttr = new THREE.BufferAttribute(colorBuffer, 3)
+    if (growCapacity && typeof colorAttr.clearUpdateRanges === 'function') {
+      colorAttr.clearUpdateRanges()
+      colorAttr.addUpdateRange(0, colorData.length)
+    }
+    geometry.setAttribute('color', colorAttr)
+  }
+  geometry.setDrawRange(0, count)
+  return geometry
 }
 
 export function pointSizeToWorld(pointSize: number): number {
@@ -63,10 +107,14 @@ export function createLiveCloudLayer(
     : null
   const useVertexColors = options.heightColors || (options.vertexColors ?? Boolean(colorData))
 
-  const geometry = new THREE.BufferGeometry()
-  geometry.setAttribute('position', new THREE.BufferAttribute(positionData, 3))
-  if (options.heightColors) updateHeightColors(geometry, count)
-  else if (colorData && useVertexColors) geometry.setAttribute('color', new THREE.BufferAttribute(colorData, 3))
+  const geometry = buildLiveCloudGeometry(
+    positionData,
+    colorData,
+    count,
+    Boolean(options.heightColors),
+    useVertexColors,
+    false,
+  )
 
   const material = new THREE.PointsMaterial({
     size: pointSizeToWorld(pointSize) * (options.pointSizeScale ?? 1),
@@ -95,33 +143,23 @@ export function createLiveCloudLayer(
   return points
 }
 
-function updateBufferAttribute(
+function canReuseLiveCloudGeometry(
   geometry: THREE.BufferGeometry,
-  name: string,
-  data: Float32Array,
-): void {
-  const required = data.length
-  const current = geometry.getAttribute(name) as THREE.BufferAttribute | undefined
-  if (current && current.array instanceof Float32Array && current.array.length >= required) {
-    current.array.set(data, 0)
-    if (typeof current.clearUpdateRanges === 'function') {
-      current.clearUpdateRanges()
-      current.addUpdateRange(0, required)
-    }
-    current.needsUpdate = true
-    return
+  requiredFloats: number,
+  count: number,
+  heightColors: boolean,
+  hasVertexColors: boolean,
+): boolean {
+  const pos = geometry.getAttribute('position') as THREE.BufferAttribute | undefined
+  if (!pos || !(pos.array instanceof Float32Array) || pos.array.length < requiredFloats) return false
+  const color = geometry.getAttribute('color') as THREE.BufferAttribute | undefined
+  if (heightColors) {
+    return Boolean(color && color.name === 'map-height' && color.array instanceof Float32Array && color.count >= count)
   }
-  const vertices = Math.ceil(required / 3)
-  let capacityVertices = 4096
-  while (capacityVertices < vertices) capacityVertices = Math.ceil(capacityVertices * 1.5)
-  const next = new Float32Array(capacityVertices * 3)
-  next.set(data, 0)
-  const attr = new THREE.BufferAttribute(next, 3)
-  if (typeof attr.clearUpdateRanges === 'function') {
-    attr.clearUpdateRanges()
-    attr.addUpdateRange(0, required)
+  if (hasVertexColors) {
+    return Boolean(color && color.name !== 'map-height' && color.array instanceof Float32Array && color.array.length >= requiredFloats)
   }
-  geometry.setAttribute(name, attr)
+  return !color
 }
 
 export function upsertLiveCloudLayer(
@@ -185,12 +223,33 @@ export function upsertLiveCloudLayer(
     && cache.useVertexColors === useVertexColors,
   )
   if (!sameGeometry) {
-    updateBufferAttribute(current.geometry, 'position', positionData)
-    current.geometry.boundingSphere = null
-    if (options.heightColors) updateHeightColors(current.geometry, count)
-    else if (colorData && useVertexColors) updateBufferAttribute(current.geometry, 'color', colorData)
-    else current.geometry.deleteAttribute('color')
-    current.geometry.setDrawRange(0, count)
+    const heightColors = Boolean(options.heightColors)
+    const hasVertexColors = Boolean(colorData && useVertexColors)
+    if (canReuseLiveCloudGeometry(current.geometry, positionData.length, count, heightColors, hasVertexColors)) {
+      const posAttr = current.geometry.getAttribute('position') as THREE.BufferAttribute
+      updateAttributeInPlace(posAttr, positionData)
+      current.geometry.boundingSphere = null
+      if (heightColors) {
+        const colorAttr = current.geometry.getAttribute('color') as THREE.BufferAttribute
+        writeHeightColorArray(posAttr.array as Float32Array, colorAttr.array as Float32Array, count)
+        if (typeof colorAttr.clearUpdateRanges === 'function') {
+          colorAttr.clearUpdateRanges()
+          colorAttr.addUpdateRange(0, count * 3)
+        }
+        colorAttr.needsUpdate = true
+      } else if (hasVertexColors && colorData) {
+        updateAttributeInPlace(current.geometry.getAttribute('color') as THREE.BufferAttribute, colorData)
+      }
+      current.geometry.setDrawRange(0, count)
+    } else {
+      // Swap to a fresh BufferGeometry and dispose the old one so WebGL deletes retired VBOs.
+      const existingPos = current.geometry.getAttribute('position') as THREE.BufferAttribute | undefined
+      const needsGrow = !existingPos || !(existingPos.array instanceof Float32Array) || existingPos.array.length < positionData.length
+      const nextGeometry = buildLiveCloudGeometry(positionData, colorData, count, heightColors, useVertexColors, needsGrow)
+      const oldGeometry = current.geometry
+      current.geometry = nextGeometry
+      oldGeometry.dispose()
+    }
     current.userData._liveCloudCache = cloud.seq > 0
       ? {
           seq: cloud.seq,

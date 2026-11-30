@@ -1088,6 +1088,14 @@ list_checkout_files "${ROOT}" \
   --exclude='/**/__pycache__/' \
   --exclude='*.pyc' \
   --exclude='/tools/calibration/' \
+  --exclude='/tools/simstudio/' \
+  --exclude='/tools/bench/' \
+  --exclude='/tools/datasets/' \
+  --exclude='/tools/robot/' \
+  --exclude='/paper/' \
+  --exclude='/result/' \
+  --exclude='/designs/' \
+  --exclude='/datasets/' \
   "${ROBOT_MESH_SOURCE_EXCLUDES[@]}" \
   --include='/docs/' \
   --include='/docs/customer-deployment.md' \
@@ -1458,11 +1466,12 @@ fi
 install -m 0755 "${INSTALLER_SOURCE}" "${PACKAGE_ROOT}/install_nav.sh"
 
 mkdir -p "${PACKAGE_ROOT}/config"
+HASH_JOBS="${LINGTU_HASH_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 (
   cd "${PACKAGE_ROOT}"
   find bin lib etc share build -type f -print0 \
-    | LC_ALL=C sort -z \
-    | xargs -0 sha256sum
+    | xargs -0 -n 8 -P "${HASH_JOBS}" sha256sum \
+    | LC_ALL=C sort -k2
 ) > "${PACKAGE_ROOT}/config/native-release-sha256.txt"
 
 GIT_COMMIT="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -1543,6 +1552,15 @@ Path(output).write_text(
     encoding="utf-8",
 )
 PY
+
+if [[ -n "${LINGTU_STAGE_DIR:-}" ]]; then
+  STAGE_TARGET="${LINGTU_STAGE_DIR}/${PACKAGE_NAME}"
+  mkdir -p "${LINGTU_STAGE_DIR}"
+  rm -rf -- "${STAGE_TARGET}"
+  mv -- "${PACKAGE_ROOT}" "${STAGE_TARGET}"
+  echo "Native release staged directory: ${STAGE_TARGET}"
+  exit 0
+fi
 
 TARBALL="${OUTPUT_DIR}/${PACKAGE_NAME}.tar.gz"
 SHA_FILE="${OUTPUT_DIR}/${PACKAGE_NAME}.sha256"

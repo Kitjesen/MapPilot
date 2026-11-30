@@ -42,16 +42,12 @@ build-rust:
 	  CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
 	    -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
 	    -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
-	    -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds --lib && \
-	  CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
-	    -p lingtu_zenoh_bus --bin lingtu_dds_probe \
-	    -p lingtu_slam_rt --bin slamd --bin slamctl \
-	    -p lingtu_map_opt_core --bin lt_pgo --bin lt_loop_verify \
-	    -p lingtu_nav_rt --bin navd \
-	    -p lingtu_maps_rt --bin mapd \
-	    -p lingtu_map_core_rs --bin prune \
-	    -p lingtu_recording_cli --bin lingtu_recorder \
-	    -p lingtu_gnss_dds --bin lingtu_gnss_dds; \
+	    -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
+	    -p lingtu_slam_rt -p lingtu_map_opt_core \
+	    --lib \
+	    --bin lingtu_dds_probe --bin slamd --bin slamctl \
+	    --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
+	    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds; \
 	fi
 
 build:

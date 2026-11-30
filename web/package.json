@@ -8,6 +8,7 @@
     "test:product-contract": "node --experimental-strip-types --test --test-isolation=none tests/robotStatusPanel.test.ts",
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:bundle": "vite build",
     "lint": "eslint .",
     "test:cloud-decoder": "node --experimental-strip-types --test tests/cloudDecoderCore.test.ts",
     "test:camera-transport": "node --experimental-strip-types --test tests/cameraTransport.test.ts",

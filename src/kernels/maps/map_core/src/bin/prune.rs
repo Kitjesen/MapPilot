@@ -20,6 +20,7 @@ Options:
   --max-range M               Max raycast range in meters (-1 disables cap, default -1)
   --keyframe-step M           Skip redundant scans closer than M meters (default 0, keep all)
   --sensor-origin X Y Z       LiDAR origin in scan coordinates; otherwise read scan_origin.txt
+  --keep-under-floor          Keep below-floor returns that pass through an observed floor slab
   --dry-run                   Analyze and print JSON; write no files
   --apply                     Preserve map.before_clean.pcd (or the existing legacy backup), then replace map.pcd
   --overwrite                 Replace existing output files
@@ -49,6 +50,7 @@ where
         apply_to_map: false,
         dry_run: false,
         num_threads: 0,
+        remove_under_floor: true,
     };
 
     let mut i = 0usize;
@@ -105,6 +107,7 @@ where
             "--apply" => opts.apply_to_map = true,
             "--dry-run" => opts.dry_run = true,
             "--overwrite" => opts.overwrite = true,
+            "--keep-under-floor" => opts.remove_under_floor = false,
             other => return Err(format!("unknown or incomplete argument: {other}")),
         }
         i += 1;
@@ -265,6 +268,7 @@ mod tests {
             "--dry-run",
             "--overwrite",
             "--apply",
+            "--keep-under-floor",
         ])
         .expect("parse should succeed");
         match parsed {
@@ -277,6 +281,7 @@ mod tests {
                 assert!((o.keyframe_step_m - 0.25).abs() < 1e-12);
                 assert_eq!(o.sensor_origin, Some([0.1, -0.2, 0.35]));
                 assert!(o.dry_run && o.overwrite && o.apply_to_map);
+                assert!(!o.remove_under_floor);
             }
             ParseOutcome::Help => panic!("unexpected help"),
         }

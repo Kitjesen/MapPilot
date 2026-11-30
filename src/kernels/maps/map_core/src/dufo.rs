@@ -23,6 +23,7 @@ use crate::common::{
     fast_map_with_capacity, json_escape_into, FastHashMap, MapError, MapResult,
 };
 use crate::pcd::lzf_decompress;
+use crate::under_floor::{mark_under_floor_threads, UnderFloorStats};
 
 pub const DUFO_DEPTH_LEVELS: u8 = 20;
 pub const DUFO_HALF_MAX_VALUE: u32 = 1u32 << (DUFO_DEPTH_LEVELS - 2);
@@ -133,6 +134,9 @@ pub struct CleanStaticOptions {
     pub apply_to_map: bool,
     pub dry_run: bool,
     pub num_threads: usize,
+    /// Also remove below-floor returns that pass through an observed floor
+    /// slab (`under_floor`); DUFOMap's free-space test cannot reach them.
+    pub remove_under_floor: bool,
 }
 
 impl Default for CleanStaticOptions {
@@ -149,6 +153,7 @@ impl Default for CleanStaticOptions {
             apply_to_map: false,
             dry_run: false,
             num_threads: 0,
+            remove_under_floor: true,
         }
     }
 }
@@ -172,6 +177,7 @@ pub struct CleanStaticResult {
     pub clean_pcd: String,
     pub removed_pcd: String,
     pub backup_pcd: String,
+    pub under_floor: UnderFloorStats,
 }
 
 impl CleanStaticResult {
@@ -183,6 +189,7 @@ impl CleanStaticResult {
             clean_pcd: String::new(),
             removed_pcd: String::new(),
             backup_pcd: String::new(),
+            under_floor: UnderFloorStats::default(),
         }
     }
 
@@ -221,6 +228,21 @@ impl CleanStaticResult {
             removed_fraction,
         ));
         out.push_str("  \"removal_semantics\": \"dufomap_seen_free_not_semantic_motion\",\n");
+        let uf = &self.under_floor;
+        out.push_str(&format!(
+            "  \"under_floor\": {{\"evaluated\": {}, \"skip_reason\": ",
+            uf.evaluated
+        ));
+        json_escape_into(&uf.skip_reason, &mut out);
+        let uf_sensor_h = if uf.sensor_height_m.is_finite() {
+            uf.sensor_height_m
+        } else {
+            0.0
+        };
+        out.push_str(&format!(
+            ", \"frames\": {}, \"floor_frames\": {}, \"sensor_height_m\": {:.4}, \"candidates\": {}, \"removed_points\": {}, \"semantics\": \"ray_through_observed_floor_slab\"}},\n",
+            uf.frames, uf.floor_frames, uf_sensor_h, uf.candidates, uf.removed,
+        ));
         out.push_str("  \"algorithm\": \"dufomap.9e239ddd_ufomap.fcb20f44\",\n");
         out.push_str(
             "  \"license_boundary\": \"DUFOMap and UFOMap BSD-3-Clause notices accompany the binary\"\n",
@@ -2533,9 +2555,16 @@ pub fn write_cleaned_map(options: &SaveMapOptions, remove_mask: &[u8]) -> CleanS
         } else {
             String::new()
         },
+        under_floor: UnderFloorStats::default(),
     };
     res.stats.dry_run = 0;
     res
+}
+
+struct ScanSpanMeta {
+    len: usize,
+    first_world: Option<[f32; 3]>,
+    last_world: Option<[f32; 3]>,
 }
 
 struct MatchedScan {
@@ -2819,6 +2848,14 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
     }
 
     let matched_patches = matched_scans.len() as u64;
+    let all_frames: Vec<(String, PathBuf, LtMapDufoPose)> = if options.remove_under_floor {
+        matched_scans
+            .iter()
+            .map(|s| (s.name.clone(), s.path.clone(), s.pose))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let selected_scans = select_keyframes(matched_scans, options.keyframe_step_m);
 
     let dufo_cfg = match ValidatedConfig::from_raw(&LtMapDufoConfig {
@@ -2835,6 +2872,13 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
     // enabling lock-free parallel scan reading + ray casting + erosion across threads.
     let shared_seen_free: Mutex<FastHashMap<u64, BitBlock>> =
         Mutex::new(fast_map_with_capacity(256));
+    let shared_scan_meta: Mutex<HashMap<String, ScanSpanMeta>> =
+        Mutex::new(HashMap::with_capacity(if options.remove_under_floor {
+            selected_scans.len()
+        } else {
+            0
+        }));
+    let collect_meta = options.remove_under_floor;
     let has_scan_points = AtomicBool::new(false);
     let next_scan = AtomicUsize::new(0);
     let first_error: Mutex<Option<(usize, String, String)>> = Mutex::new(None);
@@ -2847,6 +2891,7 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
             scope.spawn(|| {
                 let mut scratch = ScanScratch::new();
                 let mut local_seen = fast_map_with_capacity::<u64, BitBlock>(128);
+                let mut local_meta = Vec::new();
                 loop {
                     if failed_flag.load(Ordering::Relaxed) {
                         break;
@@ -2876,6 +2921,19 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
                     if !points.is_empty() {
                         has_scan_points.store(true, Ordering::Relaxed);
                     }
+                    if collect_meta {
+                        let xf = PoseTransform::from_pose(&scan.pose);
+                        let first_world = points.first().map(|p| xf.apply_xyz(p.x, p.y, p.z));
+                        let last_world = points.last().map(|p| xf.apply_xyz(p.x, p.y, p.z));
+                        local_meta.push((
+                            scan.name.clone(),
+                            ScanSpanMeta {
+                                len: points.len(),
+                                first_world,
+                                last_world,
+                            },
+                        ));
+                    }
                     if let Err(e) = scratch.integrate_single_scan(
                         &dufo_cfg,
                         &points,
@@ -2896,6 +2954,12 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
                 if !local_seen.is_empty() {
                     let mut guard = shared_seen_free.lock().unwrap_or_else(|e| e.into_inner());
                     merge_block_maps(&mut guard, local_seen);
+                }
+                if !local_meta.is_empty() {
+                    let mut guard = shared_scan_meta.lock().unwrap_or_else(|e| e.into_inner());
+                    for (name, meta) in local_meta {
+                        guard.insert(name, meta);
+                    }
                 }
             });
         }
@@ -2924,6 +2988,74 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
         &source_map,
         &mut remove_mask,
     );
+
+    let mut under_floor = UnderFloorStats::default();
+    if !options.remove_under_floor {
+        under_floor.skip_reason = "disabled".into();
+    } else {
+        // Verify that `source_map` is the patches transformed and concatenated in
+        // `poses.txt` order using the metadata already collected in the scan pass.
+        let mut scan_meta = shared_scan_meta
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut frame_poses = Vec::with_capacity(all_frames.len());
+        let mut frame_spans = Vec::with_capacity(all_frames.len());
+        let mut offset = 0usize;
+        let mut matched = true;
+        let close = |q: &LtMapDufoPointXyzi, p: [f32; 3]| {
+            (q.x - p[0]).abs() < 1e-3 && (q.y - p[1]).abs() < 1e-3 && (q.z - p[2]).abs() < 1e-3
+        };
+        for (name, path, pose) in &all_frames {
+            let meta = if let Some(m) = scan_meta.remove(name) {
+                m
+            } else {
+                // Only reached when --keyframe-step skipped this patch in the DUFOMap pass.
+                let pts = match read_pcd_xyzi(path) {
+                    Ok(pts) => pts,
+                    Err(e) => return CleanStaticResult::fail("exception", e.message),
+                };
+                let xf = PoseTransform::from_pose(pose);
+                ScanSpanMeta {
+                    len: pts.len(),
+                    first_world: pts.first().map(|p| xf.apply_xyz(p.x, p.y, p.z)),
+                    last_world: pts.last().map(|p| xf.apply_xyz(p.x, p.y, p.z)),
+                }
+            };
+            let end = offset.saturating_add(meta.len);
+            if end > source_map.len() {
+                matched = false;
+                break;
+            }
+            if let Some(fw) = meta.first_world {
+                if !close(&source_map[offset], fw) {
+                    matched = false;
+                    break;
+                }
+            }
+            if let Some(lw) = meta.last_world {
+                if !close(&source_map[end - 1], lw) {
+                    matched = false;
+                    break;
+                }
+            }
+            frame_poses.push(*pose);
+            frame_spans.push((offset, end));
+            offset = end;
+        }
+        if matched && offset == source_map.len() {
+            under_floor = mark_under_floor_threads(
+                &frame_poses,
+                sensor_origin,
+                &frame_spans,
+                &source_map,
+                &mut remove_mask,
+                dufo_cfg.num_threads,
+            );
+        } else {
+            under_floor.frames = all_frames.len();
+            under_floor.skip_reason = "map_patch_mismatch".into();
+        }
+    }
 
     let removed_points = remove_mask.iter().filter(|&&v| v == 1).count() as u64;
     let source_points = source_map.len() as u64;
@@ -2955,6 +3087,7 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
         clean_pcd: String::new(),
         removed_pcd: String::new(),
         backup_pcd: String::new(),
+        under_floor,
     };
 
     if !options.dry_run {
@@ -3309,6 +3442,92 @@ mod tests {
                 intensity: 42.0,
             }]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --keyframe-step > 0 skips intermediate patches in DUFOMap, exercising the
+    // fallback span-loading path so under_floor still evaluates all frames.
+    #[test]
+    fn keyframe_step_under_floor_spans() {
+        let root = std::env::temp_dir().join(format!(
+            "lt_dufo_kf_uf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let patches = root.join("patches");
+        fs::create_dir_all(&patches).unwrap();
+
+        let sensor_z = 0.55_f32;
+        let mut poses_txt = String::new();
+        let mut map_pts = Vec::new();
+        // 8 frames spaced by 0.15 m: keyframe_step=0.5 skips frames 1,2,3,5,6 in DUFOMap.
+        for k in 0..8usize {
+            let tx = k as f64 * 0.15;
+            let pose = LtMapDufoPose {
+                tx,
+                ..LtMapDufoPose::default()
+            };
+            let xf = PoseTransform::from_pose(&pose);
+            let mut local = Vec::new();
+            // Dense local floor ring (0.7..3.8 m, 8 cm spacing) at z = 0 in body/world frame.
+            for ix in -48..=48 {
+                for iy in -48..=48 {
+                    let x = ix as f32 * 0.08;
+                    let y = iy as f32 * 0.08;
+                    let d = x.hypot(y);
+                    if d > 0.7 && d < 3.8 {
+                        local.push(pt(x, y, 0.0));
+                    }
+                }
+            }
+            // Inject mirror ghost on skipped frame k=2 (ray crosses solid floor at x~2.6 m).
+            if k == 2 {
+                let e = -12.0_f64.to_radians();
+                let len = (sensor_z as f64) / (-e.sin()) + 2.5;
+                local.push(pt(
+                    (len * e.cos()) as f32,
+                    0.0,
+                    (sensor_z as f64 + len * e.sin()) as f32,
+                ));
+            }
+            let name = format!("f{k:02}.pcd");
+            write_pcd_xyzi(&patches.join(&name), &local).unwrap();
+            for p in &local {
+                let w = xf.apply_xyz(p.x, p.y, p.z);
+                map_pts.push(pt(w[0], w[1], w[2]));
+            }
+            poses_txt.push_str(&format!("{name} {tx:.4} 0 0 1 0 0 0\n"));
+        }
+        write_pcd_xyzi(&root.join("map.pcd"), &map_pts).unwrap();
+        fs::write(root.join("poses.txt"), poses_txt).unwrap();
+        fs::write(
+            root.join("scan_origin.txt"),
+            format!("lidar_origin_in_patch 0 0 {sensor_z}\n"),
+        )
+        .unwrap();
+
+        let res_step = clean_static_map(&CleanStaticOptions {
+            map_dir: root.clone(),
+            keyframe_step_m: 0.5,
+            dry_run: true,
+            remove_under_floor: true,
+            ..CleanStaticOptions::default()
+        });
+        assert_eq!(res_step.stats.success, 1, "{}", res_step.message);
+        assert!(res_step.under_floor.evaluated, "{}", res_step.under_floor.skip_reason);
+        assert_eq!(res_step.under_floor.frames, 8);
+        assert_eq!(res_step.under_floor.floor_frames, 8);
+        assert_eq!(res_step.under_floor.removed, 1);
+
+        // Guard: non-finite sensor_height_m serializes to valid JSON (0.0000, not NaN).
+        let mut res_nan = res_step.clone();
+        res_nan.under_floor.sensor_height_m = f64::NAN;
+        let json = res_nan.to_json();
+        assert!(json.contains("\"sensor_height_m\": 0.0000"), "{json}");
 
         let _ = fs::remove_dir_all(&root);
     }

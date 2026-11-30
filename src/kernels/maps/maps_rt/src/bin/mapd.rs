@@ -24,8 +24,10 @@ use lingtu_maps_rt::activation::{
     ActivationResult,
 };
 use lingtu_maps_rt::live_engine::{LiveEngineConfig, LiveEngineStats, LiveMapEngine};
-use lingtu_maps_rt::save_coord::{run_commit_work, SaveCoordinator, SaveCoordinatorConfig};
-use lingtu_maps_rt::service::{dispatch_query_json, MapsService};
+use lingtu_maps_rt::save_coord::{
+    run_commit_work_with_progress, SaveCoordinator, SaveCoordinatorConfig,
+};
+use lingtu_maps_rt::service::{dispatch_query_json_shared, MapsService};
 use lingtu_maps_rt::store::{write_text_atomic, MapStore};
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::{BusPublisher, BusSession, CdrEncode};
@@ -511,8 +513,8 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                     };
                     Ok(format_activation_result_json(&res, op, false))
                 };
-            let mut sc_guard = sc.lock().unwrap_or_else(|e| e.into_inner());
-            let reply = dispatch_query_json(&svc, Some(&mut sc_guard), req_text, Some(&mut handler));
+            let reply =
+                dispatch_query_json_shared(&svc, Some(sc.as_ref()), req_text, Some(&mut handler));
             Ok(reply.into_bytes())
         })?)
     } else {
@@ -567,6 +569,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                     write_failures += 1;
                 }
             }
+            pending_commits.extend(sc.drain_pending_commits());
             while let Ok(Some((ack, _))) = snap_ack_sub.take() {
                 if let Some(work) = sc.handle_snapshot_ack_async(&ack) {
                     pending_commits.push(work);
@@ -576,7 +579,11 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         for work in pending_commits {
             let sc_clone = Arc::clone(&save_coord);
             commit_handles.push(thread::spawn(move || {
-                let res = run_commit_work(&work);
+                let job_id = work.job_id.clone();
+                let res = run_commit_work_with_progress(&work, |phase, progress, msg| {
+                    let mut sc = sc_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    sc.update_job_phase(&job_id, phase, progress, msg);
+                });
                 let mut sc = sc_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = sc.finish_commit_job(&work.job_id, res);
             }));

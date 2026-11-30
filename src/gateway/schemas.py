@@ -2388,9 +2388,13 @@ class ExplorationRunResponse(GatewayResponseModel):
     exploration_run_id: str
     replay: bool = False
     admission: str | None = None
-    state: str
+    state: str | None = None
+    state_available: bool = False
     state_source: str | None = None
-    reason: str
+    phase: str | None = None
+    transition: dict[str, Any] | None = None
+    continuity: dict[str, Any] | None = None
+    reason: str = ""
     terminal: bool = False
     can_resume: bool = False
     motion_stop: dict[str, Any] = Field(default_factory=dict)
@@ -2785,6 +2789,7 @@ class StateResponse(GatewayResponseModel):
     server: ServerInfo
     lease: dict[str, Any]
     teleop: TeleopSummary
+    mode: dict[str, Any] | None = None
     session: dict[str, Any]
     safety: dict[str, Any]
     localization: LocalizationStatusResponse

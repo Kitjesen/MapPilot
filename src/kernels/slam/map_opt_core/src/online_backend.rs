@@ -437,6 +437,7 @@ fn voxel_centroid_uncapped(points: &[LtMapOptPoint], leaf: f64) -> Vec<LtMapOptP
 struct StoredFrame {
     stamp_s: f64,
     odom: LtMapOptPose,
+    session_id: u32,
     filtered: Vec<LtMapOptPoint>,
 }
 
@@ -476,6 +477,7 @@ pub struct OnlineBackend {
     records: Vec<StoredRecord>,
     pending: Vec<PendingObservation>,
     loops: usize,
+    current_session_id: u32,
 }
 
 impl OnlineBackend {
@@ -489,6 +491,7 @@ impl OnlineBackend {
             records: Vec::new(),
             pending: Vec::new(),
             loops: 0,
+            current_session_id: 0,
         })
     }
 
@@ -499,6 +502,7 @@ impl OnlineBackend {
         self.records.clear();
         self.pending.clear();
         self.loops = 0;
+        self.current_session_id = 0;
     }
 
     pub fn configure(&mut self, config: LtMapOptOnlineConfig) -> Result<(), &'static str> {
@@ -759,14 +763,31 @@ impl OnlineBackend {
         relocalized: bool,
         recorded: Option<(&LtMapOptOnlineLoopResult, &[usize])>,
     ) -> Result<LtMapOptOnlineLoopResult, &'static str> {
+        self.append_anchored(stamp_s, odom, None, cloud, relocalized, recorded)
+    }
+
+    /// Appends a keyframe whose raw odometry pose is `odom`, optionally anchoring its
+    /// initial map-frame pose at `initial_map_pose` (used after relocalization or
+    /// `restore_mapping` so `odom` remains in the raw frontend `odom` frame).
+    pub fn append_anchored(
+        &mut self,
+        stamp_s: f64,
+        odom: LtMapOptPose,
+        initial_map_pose: Option<LtMapOptPose>,
+        cloud: &[LtMapOptPoint],
+        relocalized: bool,
+        recorded: Option<(&LtMapOptOnlineLoopResult, &[usize])>,
+    ) -> Result<LtMapOptOnlineLoopResult, &'static str> {
         if !stamp_s.is_finite()
             || !is_valid_pose(odom)
+            || initial_map_pose.is_some_and(|p| !is_valid_pose(p))
             || cloud.is_empty()
             || (!self.frames.is_empty() && stamp_s <= self.frames.last().unwrap().stamp_s)
         {
             return Err("invalid or discontinuous LIO-SAM frame");
         }
         let odom_norm = normalize_pose(odom);
+        let initial_map_norm = initial_map_pose.map(normalize_pose);
         let index = self.frames.len();
         if let Some((rec, _)) = recorded {
             if rec.current != index
@@ -788,9 +809,20 @@ impl OnlineBackend {
         }
 
         if index == 0 {
-            self.poses.push(odom_norm);
+            self.poses.push(initial_map_norm.unwrap_or(odom_norm));
         } else {
-            let delta = between_poses(self.frames[index - 1].odom, odom_norm);
+            let (delta, init_pose) = if let Some(target_map) = initial_map_norm {
+                // Anchor to an explicit map pose across an odom session discontinuity.
+                self.current_session_id = self.current_session_id.saturating_add(1);
+                (between_poses(self.poses[index - 1], target_map), target_map)
+            } else {
+                let delta = between_poses(self.frames[index - 1].odom, odom_norm);
+                let init_pose = compose_pose(self.poses[index - 1], delta);
+                (delta, init_pose)
+            };
+            if !is_valid_pose(init_pose) {
+                return Err("nonfinite iSAM2 estimate");
+            }
             let mut variance = self.config.odom_variance;
             if relocalized {
                 let rv = self.config.rotation_sigma_rad * self.config.rotation_sigma_rad;
@@ -810,10 +842,6 @@ impl OnlineBackend {
                 inv_var,
                 kernel: RobustKernel::L2,
             });
-            let init_pose = compose_pose(self.poses[index - 1], delta);
-            if !is_valid_pose(init_pose) {
-                return Err("nonfinite iSAM2 estimate");
-            }
             self.poses.push(init_pose);
         }
 
@@ -821,6 +849,7 @@ impl OnlineBackend {
         self.frames.push(StoredFrame {
             stamp_s,
             odom: odom_norm,
+            session_id: self.current_session_id,
             filtered,
         });
 
@@ -1112,8 +1141,13 @@ impl OnlineBackend {
         best.reason_code = LT_MAP_OPT_ONLINE_REASON_CONFIRMATION_PENDING;
         let mut confirmed = false;
         let prev_idx = best.previous as usize;
+        let cur_session = self.frames[current].session_id;
+        let prev_session = self.frames[prev_idx].session_id;
         for earlier in &self.pending {
-            if earlier.current == prev_idx {
+            if earlier.current == prev_idx
+                || self.frames[earlier.current].session_id != cur_session
+                || self.frames[earlier.previous].session_id != prev_session
+            {
                 continue;
             }
             let source_delta = between_poses(self.frames[earlier.current].odom, self.frames[current].odom);
@@ -1154,6 +1188,11 @@ impl OnlineBackend {
         ];
         let mut represented = false;
         for earlier in &self.pending {
+            if self.frames[earlier.current].session_id != cur_session
+                || self.frames[earlier.previous].session_id != prev_session
+            {
+                continue;
+            }
             let ec = &self.frames[earlier.current].odom;
             let ep = &self.frames[earlier.previous].odom;
             if norm3([ec.x - cur_odom_t[0], ec.y - cur_odom_t[1], ec.z - cur_odom_t[2]])

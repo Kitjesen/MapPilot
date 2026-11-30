@@ -263,6 +263,7 @@ function AssistantSettings({ locale, agentOptions, onClose, onAgentOptionsChange
     setActiveId(bot.id)
     setPermission(readStoredPermission(bot.id, fallbackPermission))
     setEditing(false)
+    onAgentOptionsChanged?.()
   }
 
   function updatePermission(next: ConversationPermission) {

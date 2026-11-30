@@ -7,6 +7,9 @@ import {
 import type { NavigationTaskStatusQueryResponse } from '../types'
 
 export const CURRENT_NAVIGATION_TASK_POLL_INTERVAL_MS = 2_000
+export const UNKNOWN_TASK_MAX_POLLS = 3
+export const UNKNOWN_TASK_GRACE_S = 15
+export const STALE_DISMISS_POLLS = 3
 
 export type NavigationTaskQuerySnapshot = NavigationTaskStatusQueryResponse
 
@@ -16,6 +19,8 @@ interface PollingState {
   loading: boolean
   stale: boolean
   error: string | null
+  unknownConfirmed: boolean
+  staleConfirmed: boolean
 }
 
 export interface CurrentNavigationTaskState {
@@ -24,6 +29,8 @@ export interface CurrentNavigationTaskState {
   loading: boolean
   stale: boolean
   error: string | null
+  unknownConfirmed: boolean
+  staleConfirmed: boolean
   dismiss: () => void
 }
 
@@ -57,11 +64,15 @@ export function useCurrentNavigationTask(): CurrentNavigationTaskState {
     loading: false,
     stale: false,
     error: null,
+    unknownConfirmed: false,
+    staleConfirmed: false,
   })
 
   useEffect(() => {
     let cancelled = false
     let timer: number | undefined
+    let unknownPolls = 0
+    let stalePolls = 0
 
     if (!identity || !identityKey) {
       setPolling({
@@ -70,6 +81,8 @@ export function useCurrentNavigationTask(): CurrentNavigationTaskState {
         loading: false,
         stale: false,
         error: null,
+        unknownConfirmed: false,
+        staleConfirmed: false,
       })
       return undefined
     }
@@ -80,6 +93,8 @@ export function useCurrentNavigationTask(): CurrentNavigationTaskState {
       loading: true,
       stale: false,
       error: null,
+      unknownConfirmed: false,
+      staleConfirmed: false,
     })
 
     const scheduleNext = (load: () => Promise<void>) => {
@@ -91,23 +106,48 @@ export function useCurrentNavigationTask(): CurrentNavigationTaskState {
         const next = await fetchNavigationTaskStatus(identity.task_id)
         if (cancelled) return
 
+        stalePolls = 0
+        if (!next.found) {
+          unknownPolls += 1
+          const ageS = Date.now() / 1000 - identity.submitted_at
+          const confirmedUnknown = unknownPolls >= UNKNOWN_TASK_MAX_POLLS
+            || (Number.isFinite(ageS) && ageS >= UNKNOWN_TASK_GRACE_S)
+          setPolling({
+            identityKey,
+            snapshot: next,
+            loading: false,
+            stale: false,
+            error: null,
+            unknownConfirmed: confirmedUnknown,
+            staleConfirmed: false,
+          })
+          if (!confirmedUnknown) scheduleNext(load)
+          return
+        }
+
+        unknownPolls = 0
         setPolling({
           identityKey,
           snapshot: next,
           loading: false,
           stale: false,
           error: null,
+          unknownConfirmed: false,
+          staleConfirmed: false,
         })
         if (!isTerminal(next)) scheduleNext(load)
       } catch (error: unknown) {
         if (cancelled) return
 
+        stalePolls += 1
+        const confirmedStale = stalePolls >= STALE_DISMISS_POLLS
         setPolling(previous => previous.identityKey === identityKey
           ? {
               ...previous,
               loading: false,
               stale: true,
               error: errorMessage(error),
+              staleConfirmed: confirmedStale,
             }
           : {
               identityKey,
@@ -115,6 +155,8 @@ export function useCurrentNavigationTask(): CurrentNavigationTaskState {
               loading: false,
               stale: true,
               error: errorMessage(error),
+              unknownConfirmed: false,
+              staleConfirmed: confirmedStale,
             })
         scheduleNext(load)
       }
@@ -134,6 +176,8 @@ export function useCurrentNavigationTask(): CurrentNavigationTaskState {
     loading: isCurrent ? polling.loading : identity !== null,
     stale: isCurrent ? polling.stale : false,
     error: isCurrent ? polling.error : null,
+    unknownConfirmed: isCurrent ? polling.unknownConfirmed : false,
+    staleConfirmed: isCurrent ? polling.staleConfirmed : false,
     dismiss: currentNavigationTaskStore.clear,
   }
 }

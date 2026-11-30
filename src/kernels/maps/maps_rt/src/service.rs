@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lingtu_map_core_rs::common::{parse_json, LtMapBounds, LtMapPointXyz};
@@ -2566,9 +2567,67 @@ fn parse_edit_ops(obj: &Map<String, Value>) -> Result<Vec<LtMapEditOperation>, S
     Ok(ops)
 }
 
+enum SaveCoordAccess<'a> {
+    Direct(&'a mut SaveCoordinator),
+    Shared(&'a Mutex<SaveCoordinator>),
+}
+
+impl SaveCoordAccess<'_> {
+    fn with_ref<R>(&self, f: impl FnOnce(&SaveCoordinator) -> R) -> R {
+        match self {
+            Self::Direct(sc) => f(sc),
+            Self::Shared(mu) => {
+                let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                f(&guard)
+            }
+        }
+    }
+
+    fn with_mut<R>(&mut self, f: impl FnOnce(&mut SaveCoordinator) -> R) -> R {
+        match self {
+            Self::Direct(sc) => f(sc),
+            Self::Shared(mu) => {
+                let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                f(&mut guard)
+            }
+        }
+    }
+}
+
 pub fn dispatch_query_json(
     service: &MapsService,
-    mut save_coord: Option<&mut SaveCoordinator>,
+    save_coord: Option<&mut SaveCoordinator>,
+    request_json: &str,
+    activation_handler: Option<ActivationHandler<'_>>,
+) -> String {
+    dispatch_query_inner(
+        service,
+        save_coord.map(SaveCoordAccess::Direct),
+        request_json,
+        activation_handler,
+    )
+}
+
+/// Lock-scoped `rt/maps/query` dispatcher for concurrent daemons (`mapd`): acquires the
+/// `SaveCoordinator` mutex only for fast SaveMap metadata mutations and offloads heavy
+/// commit/reoptimize work onto `SaveCoordinator::drain_pending_commits()`.
+pub fn dispatch_query_json_shared(
+    service: &MapsService,
+    save_coord: Option<&Mutex<SaveCoordinator>>,
+    request_json: &str,
+    activation_handler: Option<ActivationHandler<'_>>,
+) -> String {
+    dispatch_query_inner(
+        service,
+        save_coord.map(SaveCoordAccess::Shared),
+        request_json,
+        activation_handler,
+    )
+}
+
+fn dispatch_query_inner(
+    service: &MapsService,
+    mut save_coord: Option<SaveCoordAccess<'_>>,
     request_json: &str,
     mut activation_handler: Option<ActivationHandler<'_>>,
 ) -> String {
@@ -2635,56 +2694,86 @@ pub fn dispatch_query_json(
             ))
         }
         "save_map" => {
-            let Some(sc) = save_coord.as_deref_mut() else {
+            let Some(sc) = save_coord.as_mut() else {
                 return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
             };
             let request_id = req_str(obj, "request_id").map_err(|e| ("invalid_request".into(), e))?;
             let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
             let auto_process = req_bool_or(obj, "auto_process", true);
-            Ok(sc.save_map_json(request_id, map_id, auto_process))
+            Ok(sc.with_mut(|c| c.save_map_json(request_id, map_id, auto_process)))
         }
         "process_save_map" => {
-            let Some(sc) = save_coord.as_deref_mut() else {
+            let Some(sc) = save_coord.as_mut() else {
                 return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
             };
             let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(sc.process_save_map_json(job_id))
+            Ok(match sc {
+                SaveCoordAccess::Direct(c) => c.process_save_map_json(job_id),
+                SaveCoordAccess::Shared(mu) => {
+                    let mut c = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    let (reply, work) = c.start_process_save_map_async(job_id);
+                    if let Some(w) = work {
+                        c.enqueue_commit_work(w);
+                    }
+                    reply
+                }
+            })
         }
         "reoptimize_save_map" => {
-            let Some(sc) = save_coord.as_deref_mut() else {
+            let Some(sc) = save_coord.as_mut() else {
                 return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
             };
             let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
             let request_id = req_str(obj, "request_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(sc.reoptimize_save_map_json(job_id, request_id))
+            Ok(match sc {
+                SaveCoordAccess::Direct(c) => c.reoptimize_save_map_json(job_id, request_id),
+                SaveCoordAccess::Shared(mu) => {
+                    let mut c = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    let (reply, work) = c.start_reoptimize_save_map_async(job_id, request_id);
+                    if let Some(w) = work {
+                        c.enqueue_commit_work(w);
+                    }
+                    reply
+                }
+            })
         }
         "get_save_map_status" => {
-            let Some(sc) = save_coord.as_deref() else {
+            let Some(sc) = save_coord.as_ref() else {
                 return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
             };
             let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(sc.get_status_json(job_id))
+            Ok(sc.with_ref(|c| c.get_status_json(job_id)))
         }
         "list_save_map_jobs" | "list_operations" => {
-            let Some(sc) = save_coord.as_deref() else {
+            let Some(sc) = save_coord.as_ref() else {
                 return Ok(json!({"action": action, "success": true, "jobs": [], "operations": []}).to_string());
             };
             let limit = req_u64_or(obj, "limit", 100) as usize;
-            Ok(sc.list_jobs_json(action, limit))
+            Ok(sc.with_ref(|c| c.list_jobs_json(action, limit)))
         }
         "cancel_save_map" => {
-            let Some(sc) = save_coord.as_deref_mut() else {
+            let Some(sc) = save_coord.as_mut() else {
                 return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
             };
             let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(sc.cancel_save_map_json(job_id))
+            Ok(sc.with_mut(|c| c.cancel_save_map_json(job_id)))
         }
         "retry_save_map" => {
-            let Some(sc) = save_coord.as_deref_mut() else {
+            let Some(sc) = save_coord.as_mut() else {
                 return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
             };
             let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(sc.retry_save_map_json(job_id))
+            Ok(match sc {
+                SaveCoordAccess::Direct(c) => c.retry_save_map_json(job_id),
+                SaveCoordAccess::Shared(mu) => {
+                    let mut c = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    let (reply, work) = c.start_retry_save_map_async(job_id);
+                    if let Some(w) = work {
+                        c.enqueue_commit_work(w);
+                    }
+                    reply
+                }
+            })
         }
         "activate_map" => {
             let Some(handler) = activation_handler.as_mut() else {
@@ -3586,6 +3675,153 @@ mod tests {
             .filter(|n| n.starts_with(".save_staging_") || n.starts_with(".save_backup_"))
             .collect();
         assert!(stray.is_empty(), "stray temp dirs: {stray:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verify dispatch_query_json_shared never locks SaveCoordinator on non-save RPCs
+    // and enqueues process/reoptimize/retry commits asynchronously without holding the Mutex.
+    #[test]
+    fn shared_query_lock_decoupled() {
+        use lingtu_zenoh_bus::generated::messages as msg;
+
+        use crate::save_coord::{
+            run_commit_work_with_progress, SaveCoordinatorConfig,
+        };
+
+        let tmp = temp_dir("lock_decoupled");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+        let sc = Mutex::new(SaveCoordinator::new(
+            store.clone(),
+            SaveCoordinatorConfig::default(),
+        ));
+
+        let src_pcd = tmp.join("src.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &make_cloud(600)).unwrap();
+
+        // 1. Holding SaveCoordinator lock must not block non-save RPCs like list_maps / import_pcd.
+        {
+            let _held = sc.lock().unwrap();
+            let listed: Value = serde_json::from_str(&dispatch_query_json_shared(
+                &svc,
+                Some(&sc),
+                r#"{"action":"list_maps"}"#,
+                None,
+            ))
+            .unwrap();
+            assert_eq!(listed["success"], true);
+
+            let imp: Value = serde_json::from_str(&dispatch_query_json_shared(
+                &svc,
+                Some(&sc),
+                &json!({
+                    "action": "import_pcd",
+                    "map_id": "unlocked_import",
+                    "source_path": src_pcd.to_string_lossy(),
+                })
+                .to_string(),
+                None,
+            ))
+            .unwrap();
+            assert_eq!(imp["success"], true, "import_pcd failed: {imp}");
+        }
+
+        // 2. Capture a SaveMap job with auto_process=false so process/reoptimize/retry can run.
+        let saved: Value = serde_json::from_str(&dispatch_query_json_shared(
+            &svc,
+            Some(&sc),
+            &json!({
+                "action": "save_map",
+                "request_id": "req-lock-1",
+                "map_id": "async_site",
+                "auto_process": false,
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(saved["accepted"], true);
+        let job_id = saved["status"]["job_id"].as_str().unwrap().to_owned();
+
+        let req = sc.lock().unwrap().drain_outbound_requests().pop().unwrap();
+        let cap_pcd = PathBuf::from(&req.output_path);
+        let cap_dir = cap_pcd.parent().unwrap().to_path_buf();
+        fs::create_dir_all(cap_dir.join("patches")).unwrap();
+        write_binary_xyz_pcd_file(&cap_pcd, &make_cloud(400)).unwrap();
+        write_binary_xyz_pcd_file(&cap_dir.join("patches").join("0.pcd"), &make_cloud(400)).unwrap();
+        fs::write(cap_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+
+        let ack = msg::SlamMapSnapshotAck {
+            request_id: req.request_id,
+            map_id: req.map_id,
+            success: true,
+            output_path: req.output_path,
+            product_session_id: req.product_session_id,
+            point_count: 400,
+            ..Default::default()
+        };
+        assert!(sc.lock().unwrap().handle_snapshot_ack_async(&ack).is_none());
+
+        // 3. process_save_map returns RUNNING immediately and enqueues commit work off-lock.
+        let proc_resp: Value = serde_json::from_str(&dispatch_query_json_shared(
+            &svc,
+            Some(&sc),
+            &json!({"action": "process_save_map", "job_id": job_id}).to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(proc_resp["accepted"], true);
+        assert_eq!(proc_resp["status"]["state"], "RUNNING");
+        let work = sc.lock().unwrap().drain_pending_commits().pop().expect("process work");
+        let res = run_commit_work_with_progress(&work, |_, _, _| {});
+        sc.lock().unwrap().finish_commit_job(&work.job_id, res).unwrap();
+
+        // 4. reoptimize_save_map returns RUNNING immediately without cloning/committing under lock.
+        let reopt_resp: Value = serde_json::from_str(&dispatch_query_json_shared(
+            &svc,
+            Some(&sc),
+            &json!({
+                "action": "reoptimize_save_map",
+                "job_id": job_id,
+                "request_id": "reopt_lock_1",
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(reopt_resp["accepted"], true, "reopt={reopt_resp}");
+        assert_eq!(reopt_resp["status"]["state"], "RUNNING");
+        let reopt_work = sc.lock().unwrap().drain_pending_commits().pop().expect("reopt work");
+        assert!(reopt_work.clone_from_dir.is_some());
+        assert!(!reopt_work.capture_dir.exists(), "capture dir must clone off-lock");
+        let res = run_commit_work_with_progress(&reopt_work, |_, _, _| {});
+        assert!(reopt_work.capture_dir.is_dir(), "capture dir should be cloned by worker");
+        assert!(res.is_err(), "single-keyframe force_reoptimize should fail cleanly");
+        assert!(sc.lock().unwrap().finish_commit_job(&reopt_work.job_id, res).is_err());
+        let st_reopt: Value = serde_json::from_str(&dispatch_query_json_shared(
+            &svc,
+            Some(&sc),
+            &json!({"action": "get_save_map_status", "job_id": "reopt_lock_1"}).to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(st_reopt["status"]["state"], "FAILED");
+        assert_eq!(st_reopt["status"]["reason_code"], "save_commit_failed");
+
+        // 5. retry_save_map with cached PCD returns RUNNING and enqueues commit work off-lock.
+        let retry_resp: Value = serde_json::from_str(&dispatch_query_json_shared(
+            &svc,
+            Some(&sc),
+            &json!({"action": "retry_save_map", "job_id": job_id}).to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(retry_resp["accepted"], true, "retry={retry_resp}");
+        assert_eq!(retry_resp["status"]["state"], "RUNNING");
+        let retry_work = sc.lock().unwrap().drain_pending_commits().pop().expect("retry work");
+        let res = run_commit_work_with_progress(&retry_work, |_, _, _| {});
+        sc.lock().unwrap().finish_commit_job(&retry_work.job_id, res).unwrap();
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -491,12 +491,55 @@ export function extractAgentRecipe(
       : msg.kind || 'tool'
     const args = asRecord(msg.metadata?.arguments)
     const toolCallId = msg.metadata?.tool_call_id
+    const approvalCallIdOf = (item: ConversationApproval) => {
+      const raw = (item as ConversationApproval & { tool_call_id?: unknown }).tool_call_id
+      return typeof raw === 'string' && raw.length > 0 ? raw : undefined
+    }
+    const msgIdx = toolMessages.indexOf(msg)
+    const msgTerminal = msg.kind !== 'tool_start'
+      && msg.metadata?.status !== 'running'
+      && msg.metadata?.activity_state !== 'running'
+      && msg.metadata?.activity_state !== 'awaiting'
+      && (Boolean(result.error)
+        || result.success === false
+        || result.ok === false
+        || result.accepted === false
+        || msg.metadata?.status === 'failed'
+        || msg.metadata?.status === 'completed')
 
-    const approval = turnApprovals.find(item => {
-      if (matchedApprovalIds.has(item.approval_id)) return false
-      if (toolCallId && item.approval_id.includes(toolCallId)) return true
-      return item.tool_name === toolName
-    })
+    const approval = (toolCallId
+      ? turnApprovals.find(item => {
+        if (matchedApprovalIds.has(item.approval_id)) return false
+        const approvalCallId = approvalCallIdOf(item)
+        return approvalCallId === toolCallId || item.approval_id.includes(toolCallId)
+      })
+      : undefined)
+      ?? turnApprovals.find(item => {
+        if (matchedApprovalIds.has(item.approval_id)) return false
+        if (item.tool_name !== toolName) return false
+        const approvalCallId = approvalCallIdOf(item)
+        if (approvalCallId) {
+          if (toolCallId && approvalCallId !== toolCallId) return false
+          if (!toolCallId && toolMessages.some(other => other !== msg && other.metadata?.tool_call_id === approvalCallId)) {
+            return false
+          }
+        } else if (item.state === 'pending' && msgTerminal) {
+          const hasLaterLiveCall = toolMessages.slice(msgIdx + 1).some(other => {
+            const otherResult = parseJsonObject(other.text)
+            const otherName = other.kind === 'tool_start' && typeof otherResult.tool === 'string'
+              ? otherResult.tool
+              : other.kind || 'tool'
+            return otherName === toolName && (
+              other.kind === 'tool_start'
+              || other.metadata?.status === 'running'
+              || other.metadata?.activity_state === 'running'
+              || other.metadata?.activity_state === 'awaiting'
+            )
+          })
+          if (hasLaterLiveCall) return false
+        }
+        return true
+      })
     if (approval) matchedApprovalIds.add(approval.approval_id)
 
     const mergedArgs = approval ? { ...args, ...approval.arguments } : args

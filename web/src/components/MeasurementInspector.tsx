@@ -2,13 +2,30 @@ import { useEffect, useReducer, useRef, useState } from 'react'
 import { text, type Locale } from '../i18n'
 import { isObservationMode } from '../services/observationMode.ts'
 import {
-  acousticBin, bindingKey, controlDisabledReason, controlMeasurement, getMeasurementPreview,
-  hasFreshMeasurement, listMeasurements, measurementControlReducer, measurementNoise,
+  acousticBin, bindingKey, controlMeasurement, getMeasurementPreview,
+  hasFreshMeasurement, listMeasurements, MeasurementApiError, measurementControlReducer, measurementNoise,
   pollMeasurements, semanticValue, thermalValue,
   type AcousticDisplay, type ControlAck, type ControlOperation, type MeasurementPreview,
   type MeasurementStatus, type SemanticDisplay, type ThermalDisplay,
 } from '../services/measurements.ts'
 import styles from './MeasurementInspector.module.css'
+
+function measurementStatusLabel(status: string, locale: Locale): string {
+  const labels: Record<string, [string, string]> = {
+    live: ['Receiving', '已收到观测'],
+    stale: ['Stale', '数据过期'],
+    disabled: ['Disabled', '已停用'],
+    no_sample: ['No data', '暂无数据'],
+    invalid_clock: ['Clock error', '时间异常'],
+  }
+  return labels[status] ? text(locale, ...labels[status]) : text(locale, 'Abnormal', '状态异常')
+}
+
+function measurementErrorText(error: string, locale: Locale, debug: boolean): string {
+  if (debug) return `${text(locale, 'Measurement unavailable', '测量不可用')}: ${error}`
+  if (/measurement_unavailable|disabled/i.test(error)) return text(locale, 'Not connected', '未接入设备')
+  return text(locale, 'Measurement unavailable', '测量不可用')
+}
 
 function isDebugMode(): boolean {
   if (typeof window === 'undefined') return false
@@ -83,9 +100,9 @@ function ImagePreview({ display, locale }: { display: ThermalDisplay | SemanticD
   </figure>
 }
 
-function Waveform({ display, locale }: { display: AcousticDisplay; locale: Locale }) {
+function Waveform({ display, locale, debugMode }: { display: AcousticDisplay; locale: Locale; debugMode: boolean }) {
   return <figure className={styles.visual}>
-    <figcaption>{text(locale, 'Pressure envelope', '声压包络')}<span>{display.sample_rate_hz} Hz · {display.source_sample_count} {text(locale, 'samples', '样本')}</span></figcaption>
+    <figcaption>{text(locale, 'Pressure envelope', '声压包络')}<span>{debugMode ? `${display.sample_rate_hz} Hz · ` : ''}{display.source_sample_count} {text(locale, 'samples', '样本')}</span></figcaption>
     {display.pressure_min_pa.map((bins, channel) => {
       const samples = bins.map((_, bin) => acousticBin(display, channel, bin))
       const peak = Math.max(...samples.flatMap(bin => bin ? [Math.abs(bin.min), Math.abs(bin.max)] : []), 1e-12)
@@ -114,7 +131,13 @@ function SensorControls({ status, online, locale, onConfirmed }: {
   const command = useRef<AbortController | null>(null)
   useEffect(() => () => command.current?.abort(), [])
   const settings = status.controls
-  const reason = isObservationMode() ? text(locale, 'Read-only observation session', '只读监控会话') : controlDisabledReason(status, online)
+  const reason = isObservationMode()
+    ? text(locale, 'Read-only mode', '只读模式')
+    : !online
+      ? text(locale, 'Offline', '已离线')
+      : !status.source_identity?.product_session_id
+        ? text(locale, 'Device unbound', '设备未绑定')
+        : ''
   const send = async (operation: ControlOperation, params: Record<string, unknown>) => {
     if (command.current || reason) return
     const controller = new AbortController()
@@ -153,7 +176,7 @@ function SensorControls({ status, online, locale, onConfirmed }: {
           {operation === 'enabled' ? text(locale, 'Enabled', '启用') : operation === 'recording' ? text(locale, 'Recording', '录制') : text(locale, 'Noise', '噪声开关')}
         </label>})}
       </div>
-      {typeof settings?.rate_hz === 'number' && <form className={styles.fields} key={`rate:${settings.rate_hz}`} onSubmit={e => {
+      {debugMode && typeof settings?.rate_hz === 'number' && <form className={styles.fields} key={`rate:${settings.rate_hz}`} onSubmit={e => {
         e.preventDefault(); const data = new FormData(e.currentTarget); void send('rate', { rate_hz: Number(data.get('rate')) })
       }}><label>{text(locale, 'Rate Hz', '频率 Hz')}<input name="rate" type="number" required min="0.000001" step="any" defaultValue={settings.rate_hz} /></label><button>{text(locale, 'Apply', '应用')}</button></form>}
       {debugMode && noise && <form className={styles.fields} key={`noise:${JSON.stringify(noise)}`} onSubmit={e => {
@@ -172,6 +195,7 @@ function SensorControls({ status, online, locale, onConfirmed }: {
 }
 
 function OpenInspector({ locale, modality }: { locale: Locale; modality?: string }) {
+  const debugMode = isDebugMode()
   const [{ sensors }, updateControls] = useReducer(measurementControlReducer, { sensors: [], controlRevision: 0 })
   const controlRevision = useRef(0)
   const [selected, setSelected] = useState('')
@@ -190,7 +214,18 @@ function OpenInspector({ locale, modality }: { locale: Locale; modality?: string
       setError('')
       const current = selected ? result.sensors.find(sensor => sensor.sensor_id === selected) : modality ? result.sensors[0] : undefined
       if (!current || !hasFreshMeasurement(current)) { clearTimeout(expiry); setPreview(null); return }
-      const next = await getMeasurementPreview(current.sensor_id, signal)
+      let next: MeasurementPreview
+      try {
+        next = await getMeasurementPreview(current.sensor_id, signal)
+      } catch (previewError) {
+        if (signal.aborted) return
+        if (previewError instanceof MeasurementApiError && [404, 409, 503].includes(previewError.status)) {
+          clearTimeout(expiry)
+          setPreview(null)
+          return
+        }
+        throw previewError
+      }
       if (signal.aborted || startedAtRevision !== controlRevision.current) return
       clearTimeout(expiry)
       if (!hasFreshMeasurement(next.measurement) || bindingKey(current) !== bindingKey(next.measurement)) { setPreview(null); return }
@@ -210,11 +245,11 @@ function OpenInspector({ locale, modality }: { locale: Locale; modality?: string
     <div className={styles.toolbar}><label>{text(locale, 'Sensor', '传感器')}<select aria-label={text(locale, 'Measurement sensor', '测量传感器')} value={sensor?.sensor_id ?? ''} onChange={e => { setPreview(null); setSelected(e.target.value) }}>
       <option value="">{text(locale, 'Select a sensor', '选择传感器')}</option>
       {sensors.map(item => <option key={item.sensor_id} value={item.sensor_id}>{item.sensor_id}</option>)}
-    </select></label>{sensor && <span>{online ? sensor.status === 'live' ? text(locale, 'Receiving', '已收到观测') : sensor.status : text(locale, 'Offline', '离线')} · {sensor.receipt_age_s?.toFixed(1) ?? '—'} s</span>}</div>
-    {error && <p role="status" className={styles.error}>{text(locale, 'Measurement unavailable', '测量不可用')}: {error}</p>}
+    </select></label>{sensor && <span>{online ? measurementStatusLabel(sensor.status, locale) : text(locale, 'Offline', '离线')} · {sensor.receipt_age_s?.toFixed(1) ?? '—'} s</span>}</div>
+    {error && <p role="status" className={styles.error}>{measurementErrorText(error, locale, debugMode)}</p>}
     {online && sensors.length === 0 && <p className={styles.note}>{text(locale, 'No sensors available', '暂无可用传感器')}</p>}
     {preview ? <>
-      {preview.display.kind === 'acoustic' ? <Waveform display={preview.display} locale={locale} /> : <ImagePreview display={preview.display} locale={locale} />}
+      {preview.display.kind === 'acoustic' ? <Waveform display={preview.display} locale={locale} debugMode={debugMode} /> : <ImagePreview display={preview.display} locale={locale} />}
       <a href={preview.measurement.raw_url}>{text(locale, 'Download data', '下载原始数据')}</a>
     </> : sensor && <p className={styles.note}>{text(locale, 'No live data', '暂无实时数据')}</p>}
     {sensor && <details><summary>{text(locale, 'Device settings', '设备设置')}</summary><SensorControls key={bindingKey(sensor)} status={sensor} online={online} locale={locale} onConfirmed={ack => {

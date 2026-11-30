@@ -9,49 +9,105 @@ import { dashboardFetch } from '../services/observationMode'
 import { fetchAMapConfig, amapPositions, loadAMap, type AMapAPI } from '../services/amap'
 import { GEOGRAPHIC_DRAFT_KEY, MAX_GEOGRAPHIC_POINTS, geographicPoint, parseGeographicPoints,
   serializeGeographicPoints, type GeographicDatum, type GeographicPoint } from '../services/geographicPoints'
+import { operatorReasonMessage } from '../services/navigationStatus'
 import styles from './GeographicPlanner.module.css'
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
+function inspectionTaskStateLabel(state: string | null | undefined, locale: Locale, debug: boolean): string {
+  const raw = (state ?? '').trim()
+  if (!raw) return text(locale, 'Unknown', '未知状态')
+  const normalized = raw.toUpperCase()
+  const labels: Record<string, [string, string]> = {
+    IDLE: ['Idle', '空闲'],
+    PENDING: ['Pending', '等待中'],
+    ACCEPTED: ['Accepted', '已受理'],
+    PLANNING: ['Planning', '规划中'],
+    EXECUTING: ['Running', '执行中'],
+    RUNNING: ['Running', '执行中'],
+    PAUSED: ['Paused', '已暂停'],
+    RECOVERING: ['Recovering', '恢复中'],
+    SUCCESS: ['Completed', '已完成'],
+    DONE: ['Completed', '已完成'],
+    REACHED: ['Completed', '已完成'],
+    FAILED: ['Failed', '已失败'],
+    CANCELLED: ['Cancelled', '已取消'],
+    UNKNOWN: ['Unknown', '未知状态'],
+  }
+  if (labels[normalized]) return text(locale, ...labels[normalized])
+  return debug ? raw : text(locale, 'Unknown', '未知状态')
+}
+
+function inspectionTaskReasonLabel(reason: string | null | undefined, locale: Locale, debug: boolean): string {
+  const raw = (reason ?? '').trim()
+  if (!raw) return ''
+  if (debug) return raw
+  const mapped = operatorReasonMessage(raw, locale)
+  if (mapped && mapped !== raw) return mapped
+  return /^[a-z0-9_.:-]+$/i.test(raw) ? '' : raw
+}
+
 function InspectionPlans({ locale }: { locale: Locale }) {
+  const debugMode = isDebugMode()
   const [maps, setMaps] = useState<MapInfo[]>([])
   const [mapId, setMapId] = useState('')
   const [routes, setRoutes] = useState<InspectionRoute[]>([])
-  const [error, setError] = useState('')
+  const [routeError, setRouteError] = useState('')
   const [taskId, setTaskId] = useState('')
+  const [taskSeq, setTaskSeq] = useState(0)
   const [task, setTask] = useState<InspectionTaskStatusResponse | null>(null)
+  const [taskError, setTaskError] = useState('')
   useEffect(() => {
     let active = true
     void api.fetchMaps().then(result => {
-      if (active) { setMaps(result); setMapId(result.find(map => map.is_active)?.name ?? result[0]?.name ?? '') }
+      if (active) {
+        setMaps(result)
+        setMapId(current => current || result.find(map => map.is_active)?.name || result[0]?.name || '')
+      }
     })
-      .catch(reason => { if (active) setError(String(reason.message)) })
+      .catch(reason => { if (active) setRouteError(String(reason.message)) })
     return () => { active = false }
   }, [])
   useEffect(() => {
     if (!mapId) return
     let active = true
-    void api.fetchInspectionRoutes(mapId).then(result => { if (active) setRoutes(result.routes) })
-      .catch(reason => { if (active) setError(reason.message === 'inspection service is unavailable' ? '巡检路线服务未连接' : String(reason.message)) })
+    void api.fetchInspectionRoutes(mapId).then(result => {
+      if (active) { setRoutes(result.routes); setRouteError('') }
+    })
+      .catch(reason => { if (active) setRouteError(reason.message === 'inspection service is unavailable' ? '巡检路线服务未连接' : String(reason.message)) })
     return () => { active = false }
   }, [mapId])
   useEffect(() => {
     if (!taskId) return
     let active = true
-    void api.fetchInspectionTask(taskId).then(result => { if (active) setTask(result) })
-      .catch(reason => { if (active) setError(String(reason.message)) })
+    void api.fetchInspectionTask(taskId).then(result => {
+      if (active) { setTask(result); setTaskError('') }
+    })
+      .catch(reason => { if (active) setTaskError(String(reason.message)) })
     return () => { active = false }
-  }, [taskId])
+  }, [taskId, taskSeq])
+  const taskReason = inspectionTaskReasonLabel(task?.reason, locale, debugMode)
   return <>
-    <InspectionCalendar key={mapId} locale={locale} routes={routes} routeUnavailable={Boolean(error)}
+    <InspectionCalendar locale={locale} routes={routes} routeUnavailable={Boolean(routeError)}
+      onSelectMap={nextMapId => {
+        if (!nextMapId || nextMapId === mapId) return
+        setMapId(nextMapId)
+        setRoutes([])
+        setRouteError('')
+      }}
       routeSettings={<details className={styles.routeSource}><summary>路线来源</summary>
         <label className={styles.mapChoice}><span>地图</span><select aria-label="巡检计划本地地图" value={mapId} onChange={event => {
-          setMapId(event.target.value); setRoutes([]); setError(''); setTaskId(''); setTask(null)
-        }}>{!maps.length && <option value="">暂无已保存地图</option>}{maps.map(map => <option key={map.name} value={map.name}>{map.name}</option>)}</select></label>
-        {error && <p className={styles.error} role="status">{error}</p>}
-      </details>} onOpenTask={id => { setTask(null); setError(''); setTaskId(id) }} />
+          setMapId(event.target.value); setRoutes([]); setRouteError('')
+        }}>{!maps.length && !mapId && <option value="">暂无已保存地图</option>}{mapId && !maps.some(map => map.name === mapId) && <option value={mapId}>{mapId}</option>}{maps.map(map => <option key={map.name} value={map.name}>{map.name}</option>)}</select></label>
+        {routeError && <p className={styles.error} role="status">{routeError}</p>}
+      </details>} onOpenTask={id => { setTask(null); setTaskError(''); setTaskId(id); setTaskSeq(seq => seq + 1) }} />
     {taskId && <section className={styles.taskSnapshot} aria-label="计划任务回执"><strong>任务回执</strong>
-      <span>{taskId}</span><span>{task ? task.current_state : error ? `回执读取失败：${error}` : '正在读取…'}</span>
-      {task && <span>{task.execution_confirmed ? '执行已确认' : '执行待确认'}{task.reason ? ` · ${task.reason}` : ''}</span>}
-      <button onClick={() => { setTaskId(''); setTask(null) }}>收起</button></section>}
+      {debugMode && <span>{taskId}</span>}
+      <span>{task ? inspectionTaskStateLabel(task.current_state, locale, debugMode) : taskError ? (debugMode ? `回执读取失败：${taskError}` : '回执读取失败') : '正在读取…'}</span>
+      {task && <span>{task.execution_confirmed ? '执行已确认' : '执行待确认'}{taskReason ? ` · ${taskReason}` : ''}</span>}
+      <button onClick={() => { setTaskId(''); setTask(null); setTaskError('') }}>收起</button></section>}
   </>
 }
 

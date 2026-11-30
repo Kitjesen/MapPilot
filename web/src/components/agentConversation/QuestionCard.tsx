@@ -27,7 +27,7 @@ export function QuestionCard({ message, disabled, answer, onAnswer }: {
     }}>
       <input autoFocus value={text} maxLength={1000} aria-label="其他回复" placeholder="输入你的想法…"
         disabled={disabled} onChange={event => setText(event.target.value)}
-        onKeyDown={event => { if (event.key === 'Enter' && event.nativeEvent.isComposing) event.preventDefault() }} />
+        onKeyDown={event => { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault() }} />
       <button type="submit" disabled={disabled || !text.trim()} aria-label="发送其他回复"><ArrowUp size={16} /></button>
     </form>}
   </section>

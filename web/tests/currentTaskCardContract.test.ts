@@ -116,13 +116,14 @@ test('task card shares the operator task vocabulary while keeping task-specific 
   assert.match(card, /navigationTaskLabel\(task\.state, locale, rawReason\)/)
 })
 
-test('non-terminal task card cannot be dismissed from the operator screen', () => {
+test('active confirmed task card cannot be dismissed; terminal or confirmed unknown/stale can', () => {
   const card = readFileSync(
     new URL('../src/components/CurrentTaskCard.tsx', import.meta.url),
     'utf8',
   )
 
-  assert.match(card, /\{terminal && \(/)
+  assert.match(card, /const canDismiss = terminal \|\| unknownConfirmed \|\| staleConfirmed/)
+  assert.match(card, /\{canDismiss && \(/)
   assert.match(card, /Dismiss completed task/)
 })
 

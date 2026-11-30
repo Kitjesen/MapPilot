@@ -76,9 +76,11 @@ export function MapInspectionPoints({ mapName, epoch, picked, onMarkers, onFocus
     setDwell(settings.dwell); setAction(settings.action); setError(''); setMessage(''); setDirty(false)
     onFocus(point)
   }
+  const positionValid = Boolean(position && [position.x, position.y, position.z].every(Number.isFinite))
+  const supportValid = !fromSurface || (typeof supportHeight === 'number' && Number.isFinite(supportHeight) && supportHeight >= 0)
   const save = async () => {
-    if (!position || !name.trim() || fromSurface && supportHeight == null) return
-    if (!existing && points.some(point => point.name === name.trim())) { setError('名称已存在，请从列表选择该点进行编辑。'); return }
+    if (!positionValid || !position || !name.trim() || !supportValid) return
+    if (!existing && points.some(point => point.name === name.trim())) { setError('名称已存在'); return }
     setBusy(true); setError(''); setMessage('')
     try {
       const previous = points.find(point => point.name === name.trim())
@@ -87,9 +89,9 @@ export function MapInspectionPoints({ mapName, epoch, picked, onMarkers, onFocus
         map_id: mapName, expected_map_content_epoch: epoch, source: 'map_editor',
         tags: [...new Set([...(previous?.tags ?? []), 'inspection'])],
         metadata: { ...previous?.metadata, region: region.trim(), inspection: { dwell, action } } })
-      if (!result.ok || !result.location) throw new Error(result.error || result.message || '巡检点保存失败')
+      if (!result.ok || !result.location) throw new Error(result.error || result.message || '保存失败')
       const next = [...points.filter(point => point.name !== result.location!.name), result.location]
-      setPoints(next); onMarkers(next); select(result.location); setMessage('已保存。可在巡检页面加入路线；尚未启动任务。')
+      setPoints(next); onMarkers(next); select(result.location); setMessage('已保存')
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
@@ -101,7 +103,7 @@ export function MapInspectionPoints({ mapName, epoch, picked, onMarkers, onFocus
       const next = points.filter(point => point.name !== name)
       setPoints(next); onMarkers(next); setExisting(false); setName(''); setPosition(null)
       setDirty(false)
-      setMessage('已删除巡检点。已经保存的巡检路线保持原有点位快照。')
+      setMessage('已删除')
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
@@ -110,12 +112,12 @@ export function MapInspectionPoints({ mapName, epoch, picked, onMarkers, onFocus
     <input aria-label="按点名或区域查找" placeholder="搜索点名或区域…" value={query} onChange={event => setQuery(event.target.value)} />
     <div className={styles.list}>{findInspectionPoints(points, query).map(point => <button key={point.name} type="button"
       aria-pressed={existing && name === point.name} disabled={busy} onClick={() => requestLeave(() => select(point))}>
-      <span>{point.name}</span><small>{String(point.metadata?.region ?? '未分区')}{point.map_content_epoch !== epoch ? ' · 地图内容已变化' : ''}</small>
+      <span>{point.name}</span><small>{String(point.metadata?.region ?? '未分区')}{point.map_content_epoch !== epoch ? ' · 地图已更新' : ''}</small>
     </button>)}</div>
     <button type="button" className={styles.newPoint} disabled={busy} onClick={() => requestLeave(() => {
       setExisting(false); setName(''); setRegion(''); setPosition(null); setFromSurface(false); setError(''); setMessage(''); setDirty(false)
     })}><Plus size={15} />新建巡检点</button>
-    <p>点击地图上的实测点选择位置，也可输入机身坐标。拖动仍用于旋转地图。</p>
+    <p>点选地图或输入坐标</p>
     <form onChange={() => setDirty(true)} onSubmit={event => { event.preventDefault(); void save() }}>
       <label>点位名称<input required maxLength={128} value={name} disabled={existing} placeholder="如 1 号配电柜"
         onChange={event => setName(event.target.value)} /></label>
@@ -123,22 +125,26 @@ export function MapInspectionPoints({ mapName, epoch, picked, onMarkers, onFocus
         onChange={event => setRegion(event.target.value)} /></label>
       <datalist id="inspection-region-names">{[...new Set(points.map(point => String(point.metadata?.region ?? '')).filter(Boolean))].map(value => <option key={value} value={value} />)}</datalist>
       <div className={styles.coordinates}>{(['x', 'y', 'z'] as const).map(axis => <label key={axis}>
-        {axis.toUpperCase()} {axis === 'z' && fromSurface ? '表面' : ''} m<input type="number" required step="0.01" value={position?.[axis] ?? ''}
+        {axis.toUpperCase()} {axis === 'z' && fromSurface ? '表面' : ''} m<input type="number" required step="0.01"
+          value={position && Number.isFinite(position[axis]) ? position[axis] : ''}
           onChange={event => setPosition({ ...(position ?? { x: 0, y: 0, z: 0 }), [axis]: event.currentTarget.valueAsNumber })} />
       </label>)}</div>
-      {fromSurface && <label>机身离地高度 m<input type="number" required min="0" step="0.01" value={supportHeight ?? ''}
-        placeholder="读取机器人配置或填写实测高度" onChange={event => setSupportHeight(event.currentTarget.valueAsNumber)} /></label>}
-      <div className={styles.coordinates}><label>朝向 °<input type="number" required step="1" value={yaw} onChange={event => setYaw(event.currentTarget.valueAsNumber)} /></label>
-        <label>停留 秒<input type="number" required min="0" max="3600" step="0.5" value={dwell} onChange={event => setDwell(event.currentTarget.valueAsNumber)} /></label></div>
+      {fromSurface && <label>机身离地高度 m<input type="number" required min="0" step="0.01"
+        value={typeof supportHeight === 'number' && Number.isFinite(supportHeight) ? supportHeight : ''}
+        placeholder="读取机器人配置或填写实测高度"
+        onChange={event => setSupportHeight(Number.isFinite(event.currentTarget.valueAsNumber) ? event.currentTarget.valueAsNumber : null)} /></label>}
+      <div className={styles.coordinates}><label>朝向 °<input type="number" required step="1"
+          value={Number.isFinite(yaw) ? yaw : ''} onChange={event => setYaw(event.currentTarget.valueAsNumber)} /></label>
+        <label>停留 秒<input type="number" required min="0" max="3600" step="0.5"
+          value={Number.isFinite(dwell) ? dwell : ''} onChange={event => setDwell(event.currentTarget.valueAsNumber)} /></label></div>
       <label>到点动作<select value={action} onChange={event => setAction(event.target.value)}>{inspectionActions.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
-      <p>采集动作执行时需要相机与对应检测服务就绪。</p>
       {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
-      <button type="submit" className={styles.save} disabled={busy || !position || fromSurface && supportHeight == null}>{busy ? '保存中…' : '保存巡检点'}</button>
+      <button type="submit" className={styles.save} disabled={busy || !positionValid || !supportValid}>{busy ? '保存中…' : '保存巡检点'}</button>
       {existing && <button type="button" disabled={busy} onClick={() => setDeleteOpen(true)}>删除此巡检点</button>}
     </form>
-    <ConfirmModal open={deleteOpen} title="删除巡检点" message={`删除“${name}”？已保存的路线不会自动修改。`}
+    <ConfirmModal open={deleteOpen} title="删除巡检点" message={`确认删除“${name}”？`}
       confirmLabel="删除" onCancel={() => setDeleteOpen(false)} onConfirm={() => void remove()} />
-    <ConfirmModal open={pendingLeave !== null} title="放弃未保存的点位修改？" message="已保存的巡检点不会改变。"
+    <ConfirmModal open={pendingLeave !== null} title="放弃未保存修改？" message="未保存的更改将丢失。"
       confirmLabel="放弃修改" onCancel={() => setPendingLeave(null)} onConfirm={() => {
         const proceed = pendingLeave; setPendingLeave(null); setDirty(false); proceed?.()
       }} />

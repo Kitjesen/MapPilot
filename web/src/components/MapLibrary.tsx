@@ -1,7 +1,7 @@
 import { useId, useState } from 'react'
 import { CircleAlert, CircleCheck, LoaderCircle, MoreHorizontal, Pencil, Search, Trash2 } from 'lucide-react'
 import type { MapSaves } from '../hooks/useMapSaves.ts'
-import { mapLibraryStatus, type MapLibraryEntry } from '../services/mapSavePresentation.ts'
+import { mapBlockerLabel, mapLibraryStatus, type MapLibraryEntry } from '../services/mapSavePresentation.ts'
 import { MapSaveHistory } from './MapSaveHistory.tsx'
 import styles from './MapView.module.css'
 
@@ -33,6 +33,11 @@ function MapRow({ entry, saves, selected, readOnly, onPreview, onRename, onDelet
       <button className={styles.mapChoice} onClick={() => map?.has_pcd ? onPreview(name) : setDetailsOpen(true)}
         aria-pressed={selected} title={name}>
         <span className={styles.mapName}>{name}</span>
+        {status.kind === 'busy'
+          ? <span className={styles.mapBadgeBusy}>{status.label}</span>
+          : map && typeof map.size_mb === 'number' && map.size_mb > 0
+            ? <span className={styles.mapSize}>{map.size_mb.toFixed(1)} MB</span>
+            : null}
       </button>
       <button type="button" className={styles.iconButton} data-status={status.kind}
         aria-label={`${name}：${status.label}，查看详情`} title={status.label}
@@ -49,7 +54,7 @@ function MapRow({ entry, saves, selected, readOnly, onPreview, onRename, onDelet
       {saves.error && <button className={styles.quietButton} onClick={() => void saves.load()}>刷新保存状态</button>}
       {!!map?.activation_blockers?.length && <details>
         <summary>原因详情</summary>
-        {map.activation_blockers.map(blocker => <p key={blocker}>{blocker}</p>)}
+        {map.activation_blockers.map(blocker => <p key={blocker}>{mapBlockerLabel(blocker, typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1')}</p>)}
       </details>}
       {map?.is_active && <p>当前加载的地图</p>}
       {map && <div className={styles.mapMeta}>
@@ -61,8 +66,8 @@ function MapRow({ entry, saves, selected, readOnly, onPreview, onRename, onDelet
       </div>}
       <MapSaveHistory operations={operations} saves={saves} readOnly={readOnly} />
       {!readOnly && map && <div className={styles.rowActions}>
-        <button className={styles.quietButton} onClick={() => onRename(name)}><Pencil size={15} />重命名</button>
-        <button className={styles.dangerButton} onClick={() => onDelete(name)}><Trash2 size={15} />删除</button>
+        <button className={styles.quietButton} disabled={map.is_active} title={map.is_active ? '使用中' : '重命名'} onClick={() => onRename(name)}><Pencil size={15} />重命名</button>
+        <button className={styles.dangerButton} disabled={map.is_active} title={map.is_active ? '使用中' : '删除'} onClick={() => onDelete(name)}><Trash2 size={15} />删除</button>
       </div>}
     </div>
   </li>

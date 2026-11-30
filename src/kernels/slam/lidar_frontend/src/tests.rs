@@ -2343,3 +2343,136 @@ fn voxel_map_subdivides_corner_and_boundary_match() {
     assert_eq!(vm.root_count(), 0);
 }
 
+fn make_raw_pt(x: f32, line: u8, tag: u8) -> LtSlamRawTimedPoint {
+    LtSlamRawTimedPoint {
+        x,
+        y: 0.0,
+        z: 0.0,
+        intensity: tag as f32,
+        offset_ns: 1_500_000,
+        line,
+        tag,
+        _pad: [0; 6],
+    }
+}
+
+// High (0) and medium (1) confidence on Mid-360 bits [5:4], [3:2], [1:0] are kept.
+#[test]
+fn livox_tag_accepts_high_medium() {
+    let mut raw = Vec::new();
+    for hi in [0x00_u8, 0x40, 0x80, 0xC0] {
+        for ret in [0x00_u8, 0x10] {
+            for spatial in [0x00_u8, 0x04] {
+                for edge in [0x00_u8, 0x01] {
+                    let tag = hi | ret | spatial | edge;
+                    raw.push(make_raw_pt(3.0, (raw.len() % 6) as u8, tag));
+                }
+            }
+        }
+    }
+    let cfg = LtSlamDeskewConfig {
+        skip_first: 0,
+        check_livox_tag: 1,
+        ..LtSlamDeskewConfig::default()
+    };
+    let mut out = vec![LtSlamPoint::default(); raw.len()];
+    let n = deskew::select_timed_points(&raw, &cfg, &mut out).unwrap();
+    assert_eq!(n, raw.len());
+    for (src, dst) in raw.iter().zip(out[..n].iter()) {
+        assert_eq!(dst.intensity, src.tag as f32);
+        assert!((dst.curvature - 1.5).abs() < 1e-6);
+    }
+}
+
+// Low (2) and reserved (3) confidence on spatial [3:2], edge [1:0], or [5:4] are dropped.
+#[test]
+fn livox_tag_rejects_low_reserved() {
+    let raw: Vec<LtSlamRawTimedPoint> = (0u8..=255)
+        .map(|tag| make_raw_pt(4.0, 0, tag))
+        .collect();
+    let cfg = LtSlamDeskewConfig {
+        skip_first: 0,
+        check_livox_tag: 1,
+        ..LtSlamDeskewConfig::default()
+    };
+    let mut out = vec![LtSlamPoint::default(); raw.len()];
+    let n = deskew::select_timed_points(&raw, &cfg, &mut out).unwrap();
+
+    let kept: Vec<u8> = out[..n].iter().map(|p| p.intensity as u8).collect();
+    let expected: Vec<u8> = (0u8..=255)
+        .filter(|&t| (t & 0x30) < 0x20 && (t & 0x0C) < 0x08 && (t & 0x03) < 0x02)
+        .collect();
+    assert_eq!(kept, expected);
+
+    // Explicit checks for spatial dust/rain (0x08/0x0C) and edge-dragging (0x02/0x03).
+    for bad in [0x02_u8, 0x03, 0x08, 0x0C, 0x12, 0x13, 0x18, 0x1C, 0x20, 0x30] {
+        assert!(!kept.contains(&bad), "tag 0x{bad:02X} must be rejected");
+    }
+
+    // Rejected tags and line >= 6 must not advance the stride counter.
+    let strided_raw = [
+        make_raw_pt(2.0, 6, 0x00), // bad line
+        make_raw_pt(2.0, 0, 0x08), // low spatial confidence
+        make_raw_pt(2.0, 0, 0x02), // low edge confidence
+        make_raw_pt(2.0, 0, 0x00), // valid #1 (dropped by stride=2)
+        make_raw_pt(5.0, 1, 0x15), // valid #2 (kept by stride=2)
+    ];
+    let stride_cfg = LtSlamDeskewConfig {
+        stride: 2,
+        skip_first: 0,
+        check_livox_tag: 1,
+        ..LtSlamDeskewConfig::default()
+    };
+    let mut strided_out = vec![LtSlamPoint::default(); strided_raw.len()];
+    let sn = deskew::select_timed_points(&strided_raw, &stride_cfg, &mut strided_out).unwrap();
+    assert_eq!(sn, 1);
+    assert_eq!(strided_out[0].x, 5.0);
+    assert_eq!(strided_out[0].intensity, 0x15 as f32);
+}
+
+// Disabling check_livox_tag bypasses all tag and line filters across Rust and C ABI.
+#[test]
+fn livox_tag_bypass_when_disabled() {
+    let raw: Vec<LtSlamRawTimedPoint> = (0u8..=255)
+        .map(|tag| make_raw_pt(3.0, 7, tag))
+        .collect();
+    let cfg = LtSlamDeskewConfig {
+        skip_first: 0,
+        check_livox_tag: 0,
+        ..LtSlamDeskewConfig::default()
+    };
+    let mut out = vec![LtSlamPoint::default(); raw.len()];
+    let n = deskew::select_timed_points(&raw, &cfg, &mut out).unwrap();
+    assert_eq!(n, 256);
+
+    let mut ffi_out = vec![LtSlamPoint::default(); raw.len()];
+    let mut ffi_n: usize = 0;
+    let rc = unsafe {
+        lt_slam_select_timed_points(
+            raw.as_ptr(),
+            raw.len(),
+            &cfg,
+            ffi_out.as_mut_ptr(),
+            ffi_out.len(),
+            &mut ffi_n,
+        )
+    };
+    assert_eq!(rc, LT_SLAM_OK);
+    assert_eq!(ffi_n, 256);
+    assert_eq!(ffi_out[..ffi_n], out[..n]);
+}
+
+// LtSlamDeskewConfig C ABI size, alignment, and field offsets remain unchanged.
+#[test]
+fn deskew_config_abi_layout() {
+    assert_eq!(std::mem::size_of::<LtSlamDeskewConfig>(), 24);
+    assert_eq!(std::mem::align_of::<LtSlamDeskewConfig>(), 8);
+    assert_eq!(lt_slam_deskew_config_size(), 24);
+    assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, blind_m), 0);
+    assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, max_range_m), 8);
+    assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, stride), 16);
+    assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, skip_first), 20);
+    assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, check_livox_tag), 21);
+    assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, _pad), 22);
+}
+

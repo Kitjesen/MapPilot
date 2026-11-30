@@ -634,13 +634,16 @@ body {
   right: 20px;
   z-index: 36;
 }
-@media (max-width: 1439px) and (min-width: 1160px) {
+@media (max-width: 1439px) and (min-width: 1200px) {
   .mode-switcher-bar {
-    left: 176px;
-    transform: none;
+    gap: 1px;
+  }
+  .mode-pill {
+    font-size: 13.5px;
+    padding: 5px 7px;
   }
 }
-@media (max-width: 1159px) {
+@media (max-width: 1199px) {
   .mode-switcher-bar {
     top: 68px;
     left: 50%;

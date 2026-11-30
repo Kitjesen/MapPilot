@@ -1105,6 +1105,95 @@ fn test_online_backend_odom_loop_confirmation_and_restore() {
     }
 }
 
+// Verify append_anchored keeps raw odom separate from map pose on relocalization and after loop closure.
+#[test]
+fn append_anchored_reloc_and_loop() {
+    let mut cfg = LtMapOptOnlineConfig::default();
+    cfg.voxel_m = 0.15;
+    cfg.min_time_s = 30.0;
+    cfg.submap_half_window = 2;
+    let mut backend = OnlineBackend::new(cfg).unwrap();
+
+    // Session 1: drive out and back with injected z drift to trigger a loop closure.
+    let mut last_odom = LtMapOptPose::identity();
+    for i in 0..22 {
+        let x = (if i <= 10 { i } else { 21 - i }) as f64 * 0.3;
+        let truth = LtMapOptPose { x, ..Default::default() };
+        let odom = LtMapOptPose {
+            x: x + (i as f64) * (0.075 / 21.0),
+            z: (i as f64) * (0.045 / 21.0),
+            ..Default::default()
+        };
+        let stamp = (i as f64) * 3.0 + 1.0;
+        let cloud = make_room_cloud(truth);
+        backend.append(stamp, odom, &cloud, false, None).unwrap();
+        last_odom = odom;
+    }
+    assert!(backend.loops() > 0, "expected loop closure in session 1");
+
+    // Append post-loop keyframes with raw odom; map->odom Delta must stay constant (applied once).
+    let pre_pose = *backend.poses().last().unwrap();
+    let pre_map_odom = se3::compose_pose(pre_pose, se3::inverse_pose(last_odom));
+    let sparse = [LtMapOptPoint { x: 1.0, y: 0.0, z: 0.0, intensity: 1.0 }];
+    for step in 1..=3 {
+        let next_odom = LtMapOptPose {
+            x: last_odom.x + (step as f64) * 0.4,
+            y: last_odom.y + (step as f64) * 0.1,
+            z: last_odom.z,
+            ..last_odom
+        };
+        backend
+            .append(100.0 + step as f64, next_odom, &sparse, false, None)
+            .unwrap();
+        let opt = *backend.poses().last().unwrap();
+        let expected = se3::compose_pose(pre_map_odom, next_odom);
+        assert!(
+            se3::pose_translation_distance(opt, expected) < 1e-9,
+            "loop delta double-applied at step {step}: got {opt:?}, expected {expected:?}"
+        );
+    }
+
+    // Session 2 (restore_mapping): raw odom restarts near (0,0,0) while relocalized at T_reloc != I.
+    let t_reloc = se3::pose_with_rpy(
+        LtMapOptPose { x: 8.5, y: -3.2, z: 0.4, ..Default::default() },
+        0.0,
+        0.0,
+        0.75,
+    );
+    let odom2_0 = LtMapOptPose { x: 0.15, y: -0.05, z: 0.0, ..Default::default() };
+    let map_body2_0 = se3::compose_pose(t_reloc, odom2_0);
+    backend
+        .append_anchored(200.0, odom2_0, Some(map_body2_0), &sparse, true, None)
+        .unwrap();
+    let anchored_opt = *backend.poses().last().unwrap();
+    assert!(se3::pose_translation_distance(anchored_opt, map_body2_0) < 1e-9);
+    let mo0 = se3::compose_pose(anchored_opt, se3::inverse_pose(odom2_0));
+    assert!(se3::pose_translation_distance(mo0, t_reloc) < 1e-9);
+    assert!(se3::pose_yaw_difference(mo0, t_reloc) < 1e-9);
+
+    // Subsequent Session 2 keyframes must propagate from T_reloc in map frame without teleporting.
+    for step in 1..=3 {
+        let odom2 = LtMapOptPose {
+            x: odom2_0.x + (step as f64) * 0.5,
+            y: odom2_0.y + (step as f64) * 0.2,
+            z: 0.0,
+            ..Default::default()
+        };
+        backend
+            .append_anchored(200.0 + step as f64, odom2, None, &sparse, false, None)
+            .unwrap();
+        let opt = *backend.poses().last().unwrap();
+        let expected_map = se3::compose_pose(t_reloc, odom2);
+        assert!(
+            se3::pose_translation_distance(opt, expected_map) < 1e-9,
+            "session 2 pose drifted/teleported at step {step}"
+        );
+        let mo = se3::compose_pose(opt, se3::inverse_pose(odom2));
+        assert!(se3::pose_translation_distance(mo, t_reloc) < 1e-9);
+        assert!(se3::pose_yaw_difference(mo, t_reloc) < 1e-9);
+    }
+}
+
 #[test]
 fn test_online_preview_grid_adaptive_doubling() {
     let mut grid = OnlinePreviewGrid::new(0.1, 16).unwrap();
@@ -1126,4 +1215,51 @@ fn test_online_preview_grid_adaptive_doubling() {
     let mut out = vec![LtMapOptPoint::default(); grid.len()];
     let copied = grid.copy_points_into(&mut out).unwrap();
     assert_eq!(copied, grid.len());
+}
+
+// Verify parallel voxel-grid PreparedCloud normals match reference KD-tree radius_search.
+#[test]
+fn prepared_cloud_normal_parity() {
+    let mut pts = Vec::with_capacity(4096);
+    for ix in -20..=20 {
+        for iy in -20..=20 {
+            pts.push(LtMapOptPoint {
+                x: (ix as f32) * 0.10,
+                y: (iy as f32) * 0.10,
+                z: 0.0,
+                intensity: 1.0,
+            });
+            pts.push(LtMapOptPoint {
+                x: (ix as f32) * 0.10,
+                y: 2.5,
+                z: (iy as f32) * 0.10,
+                intensity: 1.0,
+            });
+        }
+    }
+    assert!(pts.len() >= 2048);
+    let opts = LtMapOptLoopOptions {
+        normal_radius_m: 0.50,
+        normal_min_neighbors: 6,
+        normal_min_middle_variance_m2: 1.0e-4,
+        ..LtMapOptLoopOptions::default()
+    };
+    let t0 = Instant::now();
+    let prepared = loop_icp::PreparedCloud::build(pts.clone(), &opts);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!("[bench] PreparedCloud::build ({} pts, r=0.50m): {:.2} ms", pts.len(), elapsed_ms);
+
+    let radius_sq = opts.normal_radius_m * opts.normal_radius_m;
+    let mut kd_neighbors = Vec::with_capacity(128);
+    for (i, &p) in pts.iter().enumerate().step_by(7) {
+        prepared.match_index.radius_search(p, radius_sq, &mut kd_neighbors);
+        assert!(kd_neighbors.len() >= opts.normal_min_neighbors);
+        let n = prepared.normals[i];
+        assert!(n.valid, "point {i} expected valid normal");
+        if (p.y - 2.5).abs() < 1e-3 && p.z.abs() > 0.6 {
+            assert!(n.unit[1].abs() > 0.99, "wall normal mismatch: {:?}", n.unit);
+        } else if p.y < 1.8 {
+            assert!(n.unit[2].abs() > 0.99, "floor normal mismatch: {:?}", n.unit);
+        }
+    }
 }

@@ -237,6 +237,18 @@ function requiredHeader(response: Response, name: string): string {
   return value
 }
 
+export class MapPreviewError extends Error {
+  readonly status?: number
+  readonly code?: 'epoch_mismatch' | 'http_error'
+
+  constructor(message: string, options: { status?: number; code?: 'epoch_mismatch' | 'http_error' } = {}) {
+    super(message)
+    this.name = 'MapPreviewError'
+    this.status = options.status
+    this.code = options.code
+  }
+}
+
 export async function fetchMapPreview(
   mapName: string,
   expectedContentEpoch?: number | null,
@@ -254,7 +266,12 @@ export async function fetchMapPreview(
   const url = `/api/v1/maps/${encodeURIComponent(mapName)}/pcd${query ? `?${query}` : ''}`
   // Epoch-keyed requests rely on the server's immutable Cache-Control header.
   const response = await fetch(url, hasEpoch ? { signal } : { cache: 'no-store', signal })
-  if (!response.ok) throw new Error(`地图点云读取失败（HTTP ${response.status}）`)
+  if (!response.ok) {
+    throw new MapPreviewError(`地图点云读取失败（HTTP ${response.status}）`, {
+      status: response.status,
+      code: 'http_error',
+    })
+  }
 
   const mapId = requiredHeader(response, 'X-Lingtu-Map-Id')
   const epochText = requiredHeader(response, 'X-Lingtu-Content-Epoch')
@@ -265,7 +282,7 @@ export async function fetchMapPreview(
     throw new Error('地图预览响应缺少有效的地图内容')
   }
   if (expectedContentEpoch != null && contentEpoch !== expectedContentEpoch) {
-    throw new Error('地图内容已更新，请刷新地图库后重试')
+    throw new MapPreviewError('地图内容已更新，请刷新地图库后重试', { code: 'epoch_mismatch' })
   }
 
   return { buffer: await response.arrayBuffer(), mapId, contentEpoch, frameId }

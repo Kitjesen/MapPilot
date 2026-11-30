@@ -148,7 +148,8 @@ uint8_t line_count_for_device(uint8_t dev_type) {
       dev_type == LivoxLidarDeviceType::kLivoxLidarTypeHAP) {
     return kLineNumberHap;
   }
-  if (dev_type == LivoxLidarDeviceType::kLivoxLidarTypeMid360) {
+  if (dev_type == LivoxLidarDeviceType::kLivoxLidarTypeMid360 ||
+      dev_type == LivoxLidarDeviceType::kLivoxLidarTypeMid360s) {
     return kLineNumberMid360;
   }
   return kLineNumberDefault;

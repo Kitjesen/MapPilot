@@ -17,6 +17,8 @@ export function useMapSaves({ refreshKey, currentOperationId, onContinue, onComp
   const [busy, setBusy] = useState<string | null>(null)
   const previousStates = useRef(new Map<string, string | null | undefined>())
   const optimizeRequests = useRef(new Map<string, string>())
+  const onCompleteRef = useRef(onComplete)
+  onCompleteRef.current = onComplete
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true)
@@ -57,11 +59,11 @@ export function useMapSaves({ refreshKey, currentOperationId, onContinue, onComp
       const id = operation.operation_id
       if (id && operation.state === 'SUCCEEDED' && previous.get(id) !== 'SUCCEEDED'
         && (previous.has(id) || id === currentOperationId)) {
-        onComplete({ schema_version: 1, ok: true, success: true,
+        onCompleteRef.current({ schema_version: 1, ok: true, success: true,
           name: operation.map_id || operation.name || '', operation_id: id, operation, ts: history.ts })
       }
     }
-  }, [history, currentOperationId, onComplete])
+  }, [history, currentOperationId])
 
   const act = async (operation: api.MapSaveOperationStatus, action: 'retry' | 'process' | 'reoptimize' | 'cancel') => {
     const id = operation.operation_id!

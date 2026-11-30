@@ -116,15 +116,15 @@ const PRODUCT_DEFAULTS: TuningState = {
 const PRESETS: Record<string, { label: string; description: string; values: TuningState }> = {
   product: {
     label: '产品默认',
-    description: '真实机器人优先，保留 0.60 m 机身包络和保守避障。',
+    description: '真实机器人优先，保留 0.40 m 机身包络和保守避障（实际机身半径随机器人配置而定）。',
     values: PRODUCT_DEFAULTS,
   },
   narrowStairs: {
     label: '窄楼梯样例',
-    description: '用于 building2_9 这类窄通道验证，会降低机身包络。',
+    description: '用于 building2_9 这类窄通道验证，将机身包络降至 0.32 m。',
     values: {
       ...PRODUCT_DEFAULTS,
-      robot_radius: 0.4,
+      robot_radius: 0.32,
       obstacle_clearance_radius_cells: 3,
       obstacle_clearance_weight: 2,
       floor_change_penalty: 4,

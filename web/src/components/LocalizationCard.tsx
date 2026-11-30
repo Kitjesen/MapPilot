@@ -252,9 +252,7 @@ interface FusionStatusData {
 }
 
 function FusionPanel({ sseState, locale }: { sseState: SSEState; locale: Locale }) {
-  const events = sseState.events as unknown as Array<{ type?: string; data?: FusionStatusData }>
-  const evt = events.slice().reverse().find((e) => e?.type === 'gnss_fusion')
-  const d = evt?.data
+  const d = sseState.gnssFusion?.data as FusionStatusData | undefined
   const hasData = d != null
   const aligned = d?.aligned ?? false
 

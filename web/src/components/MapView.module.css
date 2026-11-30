@@ -568,18 +568,19 @@
 .searchField {
   display: flex;
   align-items: center;
-  gap: 9px;
-  min-height: 38px;
-  margin: 4px 8px 12px;
-  padding: 0 12px;
-  color: var(--text-dim);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--bg-layer-2);
+  gap: 8px;
+  min-height: 36px;
+  margin: 2px 0 6px;
+  padding: 0 11px;
+  color: var(--text-faint);
+  border: 0;
+  border-radius: 10px;
+  background: var(--hud-field, var(--bg-layer-2));
+  transition: box-shadow 140ms var(--ease-out), background 140ms var(--ease-out);
 }
 
 .searchField:focus-within {
-  border-color: var(--border-focus);
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .searchField input {
@@ -600,9 +601,9 @@
 }
 
 .mapRow {
-  border: 1px solid transparent;
-  border-radius: 14px;
-  margin-bottom: 3px;
+  border: 0;
+  border-radius: 10px;
+  margin-bottom: 2px;
   transition: background var(--duration-ui) var(--ease-out), color var(--duration-ui) var(--ease-out);
 }
 
@@ -618,7 +619,7 @@
 }
 
 .mapRow:hover:not(.mapRowSelected) {
-  background: var(--bg-layer-2);
+  background: var(--hud-field, var(--bg-layer-2));
 }
 
 .mapRowSelected :is(.mapChoice, .mapChoice svg) {
@@ -628,13 +629,13 @@
 .mapChoice {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 8px;
   flex: 1;
   min-width: 0;
-  min-height: 44px;
-  padding: 10px;
+  min-height: 38px;
+  padding: 7px 10px;
   border: 0;
-  border-radius: var(--r-lg);
+  border-radius: 10px;
   background: transparent;
   color: var(--text);
   text-align: left;
@@ -644,6 +645,8 @@
 }
 .mapChoice svg { flex-shrink: 0; color: var(--text-dim); }
 .mapName { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mapSize { flex-shrink: 0; font-size: 11px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.mapBadgeBusy { flex-shrink: 0; font-size: 11px; color: var(--accent); }
 .iconButton[data-status='attention'], .snapshotInfo > summary[data-status='attention'] { color: var(--warn); }
 .iconButton[data-status='busy'], .snapshotInfo > summary[data-status='busy'] { color: var(--accent); }
 .statusBusy { animation: map-status-spin 1.2s linear infinite; }

@@ -912,7 +912,9 @@ impl FlatKdTree {
             return;
         }
         let q = [query.x as f64, query.y as f64, query.z as f64];
-        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        let mut stack_buf = [0u32; 64];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<u32> = Vec::new();
         let mut curr = 0u32;
         loop {
             let node = self.nodes[curr as usize];
@@ -927,8 +929,16 @@ impl FlatKdTree {
                         out.push(p.original_index as usize);
                     }
                 }
-                match stack.pop() {
-                    Some(next) => curr = next,
+                let next = if let Some(v) = overflow.pop() {
+                    Some(v)
+                } else if stack_len > 0 {
+                    stack_len -= 1;
+                    Some(stack_buf[stack_len])
+                } else {
+                    None
+                };
+                match next {
+                    Some(n) => curr = n,
                     None => break,
                 }
             } else {
@@ -939,7 +949,12 @@ impl FlatKdTree {
                     (node.right_or_end, node.left_or_start)
                 };
                 if diff * diff <= radius_squared {
-                    stack.push(far_child);
+                    if stack_len < stack_buf.len() {
+                        stack_buf[stack_len] = far_child;
+                        stack_len += 1;
+                    } else {
+                        overflow.push(far_child);
+                    }
                 }
                 curr = near_child;
             }
@@ -948,13 +963,257 @@ impl FlatKdTree {
 }
 
 // ============================================================================
-// Prepared Cloud (KD-Tree + PCA Surface Normals)
+// Prepared Cloud (KD-Tree + Parallel Voxel-Grid PCA Surface Normals)
 // ============================================================================
 
 #[derive(Clone, Copy, Default)]
 pub struct NormalEstimate {
     pub unit: [f64; 3],
     pub valid: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct VoxelCellSlot {
+    key: (i32, i32, i32),
+    start: u32,
+    end: u32,
+}
+
+struct VoxelRadiusGrid {
+    inv_cell: f64,
+    indices: Vec<u32>,
+    slots: Vec<VoxelCellSlot>,
+    mask: usize,
+}
+
+#[inline]
+fn hash_cell_key(key: (i32, i32, i32)) -> usize {
+    let mut h = (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (key.1 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (key.2 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h as usize
+}
+
+impl VoxelRadiusGrid {
+    fn build(points: &[LtMapOptPoint], radius_m: f64) -> Option<Self> {
+        if points.is_empty() || !radius_m.is_finite() || radius_m <= 0.0 {
+            return None;
+        }
+        // Slightly widen cell width so exact-radius boundary points never miss a neighbor cell due to ULP rounding.
+        let inv_cell = 1.0 / (radius_m * (1.0 + 1.0e-6));
+        const MAX_COORD: f64 = 1.0e8;
+        let mut entries: Vec<((i32, i32, i32), u32)> = Vec::with_capacity(points.len());
+        for (i, &p) in points.iter().enumerate() {
+            if !p.is_finite() {
+                continue;
+            }
+            let cx = (p.x as f64) * inv_cell;
+            let cy = (p.y as f64) * inv_cell;
+            let cz = (p.z as f64) * inv_cell;
+            if cx.abs() > MAX_COORD || cy.abs() > MAX_COORD || cz.abs() > MAX_COORD {
+                return None;
+            }
+            entries.push(((cx.floor() as i32, cy.floor() as i32, cz.floor() as i32), i as u32));
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_unstable_by_key(|e| e.0);
+
+        let mut unique_cells = 1usize;
+        for w in entries.windows(2) {
+            if w[0].0 != w[1].0 {
+                unique_cells += 1;
+            }
+        }
+        let cap = (unique_cells * 2).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slots = vec![VoxelCellSlot::default(); cap];
+        let mut indices = Vec::with_capacity(entries.len());
+
+        let mut run_start = 0usize;
+        while run_start < entries.len() {
+            let key = entries[run_start].0;
+            let mut run_end = run_start + 1;
+            while run_end < entries.len() && entries[run_end].0 == key {
+                run_end += 1;
+            }
+            for e in &entries[run_start..run_end] {
+                indices.push(e.1);
+            }
+            let mut pos = hash_cell_key(key) & mask;
+            while slots[pos].end != 0 {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = VoxelCellSlot {
+                key,
+                start: run_start as u32,
+                end: run_end as u32,
+            };
+            run_start = run_end;
+        }
+
+        Some(Self {
+            inv_cell,
+            indices,
+            slots,
+            mask,
+        })
+    }
+
+    #[inline]
+    fn cell_slice(&self, key: (i32, i32, i32)) -> &[u32] {
+        let mut pos = hash_cell_key(key) & self.mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot.end == 0 {
+                return &[];
+            }
+            if slot.key == key {
+                return &self.indices[slot.start as usize..slot.end as usize];
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
+    fn radius_search(
+        &self,
+        points: &[LtMapOptPoint],
+        center: LtMapOptPoint,
+        radius_sq: f64,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        if !center.is_finite() {
+            return;
+        }
+        let cx = ((center.x as f64) * self.inv_cell).floor() as i32;
+        let cy = ((center.y as f64) * self.inv_cell).floor() as i32;
+        let cz = ((center.z as f64) * self.inv_cell).floor() as i32;
+        let qx = center.x as f64;
+        let qy = center.y as f64;
+        let qz = center.z as f64;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &idx in self.cell_slice((cx + dx, cy + dy, cz + dz)) {
+                        let p = points[idx as usize];
+                        let ddx = (p.x as f64) - qx;
+                        let ddy = (p.y as f64) - qy;
+                        let ddz = (p.z as f64) - qz;
+                        if ddx * ddx + ddy * ddy + ddz * ddz <= radius_sq {
+                            out.push(idx as usize);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn estimate_normal_from_neighbors(
+    points: &[LtMapOptPoint],
+    neighbors: &[usize],
+    options: &LtMapOptLoopOptions,
+) -> NormalEstimate {
+    if neighbors.len() < options.normal_min_neighbors {
+        return NormalEstimate::default();
+    }
+    let inv_n = 1.0 / (neighbors.len() as f64);
+    let mut centroid = [0.0_f64; 3];
+    for &ni in neighbors {
+        let p = points[ni];
+        centroid[0] += p.x as f64;
+        centroid[1] += p.y as f64;
+        centroid[2] += p.z as f64;
+    }
+    centroid[0] *= inv_n;
+    centroid[1] *= inv_n;
+    centroid[2] *= inv_n;
+
+    let mut cov = [[0.0_f64; 3]; 3];
+    for &ni in neighbors {
+        let p = points[ni];
+        let dx = (p.x as f64) - centroid[0];
+        let dy = (p.y as f64) - centroid[1];
+        let dz = (p.z as f64) - centroid[2];
+        cov[0][0] += dx * dx;
+        cov[0][1] += dx * dy;
+        cov[0][2] += dx * dz;
+        cov[1][1] += dy * dy;
+        cov[1][2] += dy * dz;
+        cov[2][2] += dz * dz;
+    }
+    cov[0][0] *= inv_n;
+    cov[0][1] *= inv_n;
+    cov[0][2] *= inv_n;
+    cov[1][1] *= inv_n;
+    cov[1][2] *= inv_n;
+    cov[2][2] *= inv_n;
+    cov[1][0] = cov[0][1];
+    cov[2][0] = cov[0][2];
+    cov[2][1] = cov[1][2];
+
+    let Some((evals, evecs)) = sym_eigen(&cov) else {
+        return NormalEstimate::default();
+    };
+    let middle = evals[1];
+    let largest = evals[2];
+    if middle < options.normal_min_middle_variance_m2
+        || largest <= 1.0e-12
+        || evals[0] / middle > options.normal_max_small_to_middle_ratio
+        || middle / largest < options.normal_min_middle_to_large_ratio
+    {
+        return NormalEstimate::default();
+    }
+    NormalEstimate {
+        unit: [evecs[0][0], evecs[1][0], evecs[2][0]],
+        valid: true,
+    }
+}
+
+fn compute_normals_parallel(
+    points: &[LtMapOptPoint],
+    grid: &VoxelRadiusGrid,
+    options: &LtMapOptLoopOptions,
+) -> Vec<NormalEstimate> {
+    let mut normals = vec![NormalEstimate::default(); points.len()];
+    let radius_sq = options.normal_radius_m * options.normal_radius_m;
+    let threads = if points.len() >= 2048 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 6)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        let mut neighbors = Vec::with_capacity(64);
+        for (i, &center) in points.iter().enumerate() {
+            grid.radius_search(points, center, radius_sq, &mut neighbors);
+            normals[i] = estimate_normal_from_neighbors(points, &neighbors, options);
+        }
+        return normals;
+    }
+
+    let chunk_size = points.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        for (chunk_idx, out_chunk) in normals.chunks_mut(chunk_size).enumerate() {
+            let start = chunk_idx * chunk_size;
+            s.spawn(move || {
+                let mut neighbors = Vec::with_capacity(64);
+                for (offset, dst) in out_chunk.iter_mut().enumerate() {
+                    let center = points[start + offset];
+                    grid.radius_search(points, center, radius_sq, &mut neighbors);
+                    *dst = estimate_normal_from_neighbors(points, &neighbors, options);
+                }
+            });
+        }
+    });
+    normals
 }
 
 pub struct PreparedCloud {
@@ -965,67 +1224,33 @@ pub struct PreparedCloud {
 
 impl PreparedCloud {
     pub fn build(points: Vec<LtMapOptPoint>, options: &LtMapOptLoopOptions) -> Self {
+        if let Some(grid) = VoxelRadiusGrid::build(&points, options.normal_radius_m) {
+            let (match_index, normals) = if points.len() >= 2048 {
+                std::thread::scope(|s| {
+                    let kd_handle = s.spawn(|| FlatKdTree::build(&points));
+                    let normals = compute_normals_parallel(&points, &grid, options);
+                    let match_index = kd_handle.join().expect("kd-tree builder panicked");
+                    (match_index, normals)
+                })
+            } else {
+                let match_index = FlatKdTree::build(&points);
+                let normals = compute_normals_parallel(&points, &grid, options);
+                (match_index, normals)
+            };
+            return Self {
+                points,
+                match_index,
+                normals,
+            };
+        }
+
         let match_index = FlatKdTree::build(&points);
         let mut normals = vec![NormalEstimate::default(); points.len()];
         let radius_sq = options.normal_radius_m * options.normal_radius_m;
         let mut neighbors = Vec::with_capacity(64);
-
         for (i, &center) in points.iter().enumerate() {
             match_index.radius_search(center, radius_sq, &mut neighbors);
-            if neighbors.len() < options.normal_min_neighbors {
-                continue;
-            }
-            let inv_n = 1.0 / (neighbors.len() as f64);
-            let mut centroid = [0.0_f64; 3];
-            for &ni in &neighbors {
-                let p = points[ni];
-                centroid[0] += p.x as f64;
-                centroid[1] += p.y as f64;
-                centroid[2] += p.z as f64;
-            }
-            centroid[0] *= inv_n;
-            centroid[1] *= inv_n;
-            centroid[2] *= inv_n;
-
-            let mut cov = [[0.0_f64; 3]; 3];
-            for &ni in &neighbors {
-                let p = points[ni];
-                let dx = (p.x as f64) - centroid[0];
-                let dy = (p.y as f64) - centroid[1];
-                let dz = (p.z as f64) - centroid[2];
-                cov[0][0] += dx * dx;
-                cov[0][1] += dx * dy;
-                cov[0][2] += dx * dz;
-                cov[1][1] += dy * dy;
-                cov[1][2] += dy * dz;
-                cov[2][2] += dz * dz;
-            }
-            cov[0][0] *= inv_n;
-            cov[0][1] *= inv_n;
-            cov[0][2] *= inv_n;
-            cov[1][1] *= inv_n;
-            cov[1][2] *= inv_n;
-            cov[2][2] *= inv_n;
-            cov[1][0] = cov[0][1];
-            cov[2][0] = cov[0][2];
-            cov[2][1] = cov[1][2];
-
-            let Some((evals, evecs)) = sym_eigen(&cov) else {
-                continue;
-            };
-            let middle = evals[1];
-            let largest = evals[2];
-            if middle < options.normal_min_middle_variance_m2
-                || largest <= 1.0e-12
-                || evals[0] / middle > options.normal_max_small_to_middle_ratio
-                || middle / largest < options.normal_min_middle_to_large_ratio
-            {
-                continue;
-            }
-            normals[i] = NormalEstimate {
-                unit: [evecs[0][0], evecs[1][0], evecs[2][0]],
-                valid: true,
-            };
+            normals[i] = estimate_normal_from_neighbors(&points, &neighbors, options);
         }
         Self {
             points,

@@ -459,6 +459,7 @@ pub extern "C" fn lt_map_dufo_clean_static_map(
             apply_to_map: raw.apply_to_map != 0,
             dry_run: raw.dry_run != 0,
             num_threads: raw.num_threads as usize,
+            remove_under_floor: true,
         };
         let result = dufo::clean_static_map(&opts);
         let json = result.to_json();

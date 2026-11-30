@@ -1000,7 +1000,7 @@ test('pending approvals render once without duplicate DecisionInbox and show Chi
   assert.equal((markup.match(/>允许执行<\/button>/g) ?? []).length, 3)
   assert.match(markup, /切换运行模式/)
   assert.match(markup, /目标模式/)
-  assert.match(markup, /导航 \(nav\)/)
+  assert.match(markup, />导航</)
   assert.match(markup, /office_floor_1/)
   assert.match(markup, /发起导航|开始导航/)
   assert.match(markup, /目标坐标/)

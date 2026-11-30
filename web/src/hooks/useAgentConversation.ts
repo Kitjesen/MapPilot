@@ -89,6 +89,17 @@ function readStoredConversation(key = `lingtu.agent.conversation:${location.orig
   return { conversation_id: '', draft: '', replyTo: '', replyQuote: '', pending: null, model: '', reasoning: '', permissionMode: 'default', attachments: [], includeMapContext: true, includeSelection: true, workspaceId: '' }
 }
 
+function persistStoredConversation(targetBotId: string, next: StoredConversation): boolean {
+  try {
+    const serialized = JSON.stringify(next)
+    localStorage.setItem(conversationStorageKey(targetBotId), serialized)
+    if (next.conversation_id) localStorage.setItem(`lingtu.agent.draft:${location.origin}:${next.conversation_id}`, serialized)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function useAgentConversation(
   onRunObserved?: (runId: string, instruction: string) => void,
   enabled = true,
@@ -166,12 +177,9 @@ export function useAgentConversation(
   const save = useCallback((next: StoredConversation) => {
     storedRef.current = next
     if (mounted.current) setStored(next)
-    try {
-      const serialized = JSON.stringify(next)
-      localStorage.setItem(conversationStorageKey(botIdRef.current), serialized)
-      if (next.conversation_id) localStorage.setItem(`lingtu.agent.draft:${location.origin}:${next.conversation_id}`, serialized)
+    if (!persistStoredConversation(botIdRef.current, next) && mounted.current) {
+      setNotice('浏览器无法保存会话，刷新后可能无法自动恢复。')
     }
-    catch { if (mounted.current) setNotice('浏览器无法保存会话，刷新后可能无法自动恢复。') }
   }, [])
 
   useEffect(() => {
@@ -202,11 +210,15 @@ export function useAgentConversation(
         setOptions(next)
         setOptionsError('')
         const current = storedRef.current
+        const persisted = readStoredConversation(conversationStorageKey(botId))
+        const permissionMode = next.permission_modes.includes(persisted.permissionMode)
+          ? persisted.permissionMode
+          : current.permissionMode
         const model = next.models.find(item => item.id === current.model && item.configured !== false)
           ?? next.models.find(item => item.id === next.default_model)!
         const reasoning = model.reasoning.find(item => item.id === current.reasoning)?.id
           ?? model.reasoning.find(item => item.id === next.default_reasoning)?.id ?? model.reasoning[0].id
-        save({ ...current, model: model.id, reasoning })
+        save({ ...current, permissionMode, model: model.id, reasoning })
       } catch (failure) {
         optionsRef.current = null
         if (mounted.current) {
@@ -217,7 +229,7 @@ export function useAgentConversation(
     }
     optionsRequest.current = operation()
     try { await optionsRequest.current } finally { optionsRequest.current = null }
-  }, [save])
+  }, [botId, save])
 
   // Defer /api/v1/agent/options off first paint in browsers until chat opens, composer is focused, or idle.
   const deferOptionsOnBoot = typeof window !== 'undefined' && typeof document !== 'undefined'
@@ -769,16 +781,32 @@ export function useAgentConversation(
 
   const decideApproval = useCallback(async (approvalId: string, approved: boolean) => {
     const id = storedRef.current.conversation_id
-    if (!id || approvalBusyRef.current || sessionBusyRef.current
+    if (!id || approvalBusyRef.current || cancellingRef.current || sessionBusyRef.current
       || !snapshotRef.current?.approvals?.some(item => item.approval_id === approvalId && item.state === 'pending')) return
+    const epoch = sessionEpoch.current
     approvalBusyRef.current = approvalId
     setApprovalBusy(approvalId)
     setError('')
     try {
-      await resolveConversationApproval(id, approvalId, approved)
+      const resolved = await resolveConversationApproval(id, approvalId, approved)
       mutationEpoch.current++
+      if (mounted.current && epoch === sessionEpoch.current) {
+        const latest = snapshotRef.current
+        if (latest && latest.conversation_id === id && latest.approvals) {
+          const nextApprovals = latest.approvals.map(item =>
+            item.approval_id === approvalId
+              ? { ...item, ...resolved, state: resolved?.state ?? (approved ? 'approved' : 'rejected') }
+              : item,
+          )
+          const nextSnapshot: ConversationSnapshot = { ...latest, approvals: nextApprovals }
+          snapshotRef.current = nextSnapshot
+          setSnapshot(nextSnapshot)
+        }
+      }
     } catch (failure) {
-      if (mounted.current) setError(failure instanceof Error ? failure.message : String(failure))
+      if (mounted.current && epoch === sessionEpoch.current) {
+        setError(failure instanceof Error ? failure.message : String(failure))
+      }
     } finally {
       if (refreshRef.current) await refreshRef.current
       await refresh()
@@ -805,6 +833,8 @@ export function useAgentConversation(
     const model = optionsRef.current?.models.find(item => item.id === storedRef.current.model)
     const limits = baseLimits ? { ...baseLimits, accept: model?.attachment_accept ?? baseLimits.accept } : undefined
     if (!files.length || !limits || uploadingRef.current || sendingRef.current || sessionBusyRef.current || (current.pending && !current.editable)) return
+    const epoch = sessionEpoch.current
+    const targetBotId = botIdRef.current
     setOpen(true)
     setError('')
     if (current.attachments.length + files.length > limits.max_files) {
@@ -815,14 +845,22 @@ export function useAgentConversation(
     setUploading(true)
     try {
       if (!storedRef.current.conversation_id) await refresh()
+      if (!mounted.current || epoch !== sessionEpoch.current || botIdRef.current !== targetBotId) return
       const id = storedRef.current.conversation_id
+      const targetModel = storedRef.current.model
       if (!id) throw new Error('会话尚未连接，请刷新后重试。')
       for (const file of files) {
-        const attachment = await uploadConversationAttachment(id, file, makeRequestId('attachment'), limits, storedRef.current.model)
+        if (!mounted.current || epoch !== sessionEpoch.current || botIdRef.current !== targetBotId
+          || storedRef.current.conversation_id !== id) return
+        const attachment = await uploadConversationAttachment(id, file, makeRequestId('attachment'), limits, targetModel)
+        if (!mounted.current || epoch !== sessionEpoch.current || botIdRef.current !== targetBotId
+          || storedRef.current.conversation_id !== id) return
         save({ ...storedRef.current, attachments: [...storedRef.current.attachments, attachment], pending: null })
       }
     } catch (failure) {
-      if (mounted.current) setError(failure instanceof Error ? failure.message : String(failure))
+      if (mounted.current && epoch === sessionEpoch.current && botIdRef.current === targetBotId) {
+        setError(failure instanceof Error ? failure.message : String(failure))
+      }
     } finally {
       uploadingRef.current = false
       if (mounted.current) setUploading(false)
@@ -843,9 +881,12 @@ export function useAgentConversation(
       || storedRef.current.draft.trim() || storedRef.current.replyTo || storedRef.current.attachments.length
       || snapshot?.turns.some(turn => turn.state === 'running') || snapshot?.active_run
       || snapshot?.approvals?.some(approval => approval.state === 'pending'))) return
+    const startEpoch = sessionEpoch.current
+    const startBotId = botIdRef.current
     if (!optionsRef.current && enabled && !optionsAttempted.current) {
       await loadOptions()
     }
+    if (!mounted.current || startEpoch !== sessionEpoch.current || startBotId !== botIdRef.current) return
     if (sendingRef.current || uploadingRef.current || sessionBusyRef.current || !optionsRef.current
       || (!regenerateMessageId && !reply && !storedRef.current.draft.trim() && !storedRef.current.attachments.length && !storedRef.current.pending)) return
     if (snapshotRef.current?.metadata?.archived) { setError('此会话已归档，恢复后可以继续对话。'); return }
@@ -857,15 +898,21 @@ export function useAgentConversation(
       setError('当前模型不支持图片，请切换支持图片的模型或移除图片附件。')
       return
     }
+    const epoch = sessionEpoch.current
+    const targetBotId = botIdRef.current
+    let targetConversationId = current.conversation_id
+    let sentStored: StoredConversation | null = null
     sendingRef.current = true
     setSending(true)
     setError('')
     setOpen(true)
     try {
       if (!storedRef.current.conversation_id) await refresh()
+      if (!mounted.current || epoch !== sessionEpoch.current || botIdRef.current !== targetBotId) return
       const current = storedRef.current
       if (!current.conversation_id) return
-      const persona = botPersona(readBotProfile(botIdRef.current))
+      targetConversationId = current.conversation_id
+      const persona = botPersona(readBotProfile(targetBotId))
       const replyId = regenerateMessageId ?? reply?.messageId ?? current.replyTo
       // Regeneration is a new read-only turn; retrying its receipt keeps the same request ID.
       const pending = current.pending ?? { enqueue: true, message_id: makeRequestId('message'), text: regenerateMessageId
@@ -876,21 +923,50 @@ export function useAgentConversation(
         ...(current.workspaceId ? { workspace_id: current.workspaceId } : {}),
         model: current.model, reasoning: current.reasoning, permission_mode: regenerateMessageId ? 'read_only' as const : current.permissionMode, map_context: mapContext.current,
         attachment_ids: current.attachments.map(item => item.id) }
-      save({ ...current, pending, editable: false })
-      const turn = await sendConversationMessage(current.conversation_id, pending)
+      sentStored = { ...current, pending, editable: false }
+      save(sentStored)
+      const turn = await sendConversationMessage(targetConversationId, pending)
       mutationEpoch.current++
-      if (!mounted.current) return
-      const next = snapshotRef.current ?? { conversation_id: current.conversation_id, messages: [], turns: [] }
+      const stillSameSession = mounted.current
+        && epoch === sessionEpoch.current
+        && botIdRef.current === targetBotId
+        && storedRef.current.conversation_id === targetConversationId
+      if (!stillSameSession) {
+        persistStoredConversation(targetBotId, {
+          ...sentStored,
+          pending: null,
+          draft: '',
+          replyTo: '',
+          replyQuote: '',
+          attachments: [],
+        })
+        return
+      }
+      const next = snapshotRef.current?.conversation_id === targetConversationId
+        ? snapshotRef.current
+        : { conversation_id: targetConversationId, messages: [], turns: [] }
       snapshotRef.current = { ...next, turns: [...next.turns.filter(item => item.turn_id !== turn.turn_id), turn] }
       setSnapshot(snapshotRef.current)
       save({ ...storedRef.current, pending: null, draft: '', replyTo: '', replyQuote: '', attachments: [] })
       if (refreshRef.current) await refreshRef.current
-      await refresh()
-    } catch (failure) {
-      if (failure instanceof ConversationError && failure.status >= 400 && failure.status < 500) {
-        save({ ...storedRef.current, editable: true })
+      if (mounted.current && epoch === sessionEpoch.current && botIdRef.current === targetBotId) {
+        await refresh()
       }
-      if (mounted.current) setError(`${failure instanceof Error ? failure.message : String(failure)} 原消息和请求 ID 已保留，可重试确认。`)
+    } catch (failure) {
+      const stillSameSession = mounted.current
+        && epoch === sessionEpoch.current
+        && botIdRef.current === targetBotId
+        && (!targetConversationId || storedRef.current.conversation_id === targetConversationId)
+      if (failure instanceof ConversationError && failure.status >= 400 && failure.status < 500) {
+        if (stillSameSession) {
+          save({ ...storedRef.current, editable: true })
+        } else if (sentStored) {
+          persistStoredConversation(targetBotId, { ...sentStored, editable: true })
+        }
+      }
+      if (stillSameSession) {
+        setError(`${failure instanceof Error ? failure.message : String(failure)} 原消息和请求 ID 已保留，可重试确认。`)
+      }
     } finally {
       sendingRef.current = false
       if (mounted.current) setSending(false)
@@ -901,7 +977,7 @@ export function useAgentConversation(
     const id = storedRef.current.conversation_id
     const current = snapshotRef.current
     const runningTurn = current?.turns.find(turn => turn.state === 'running')
-    if (!id || !runningTurn || cancellingRef.current) return
+    if (!id || !runningTurn || cancellingRef.current || approvalBusyRef.current) return
     const epoch = sessionEpoch.current
     cancellingRef.current = true
     setCancelling(true)
@@ -941,6 +1017,60 @@ export function useAgentConversation(
     }
   }, [])
 
+  const cancelForEstop = useCallback(async (triggerRemote = true) => {
+    const id = storedRef.current.conversation_id
+    const latest = snapshotRef.current
+    const epoch = sessionEpoch.current
+    const targetBotId = botIdRef.current
+    const activeTurns = latest?.turns.filter(turn => turn.state === 'running' || turn.state === 'queued') ?? []
+    const pendingApprovals = latest?.approvals?.filter(approval => approval.state === 'pending') ?? []
+    if (latest && (activeTurns.length > 0 || pendingApprovals.length > 0 || latest.active_run)) {
+      const nextSnapshot: ConversationSnapshot = {
+        ...latest,
+        turns: latest.turns.map(turn =>
+          turn.state === 'running' || turn.state === 'queued'
+            ? { ...turn, state: 'cancelled' as const }
+            : turn,
+        ),
+        ...(latest.approvals
+          ? {
+            approvals: latest.approvals.map(approval =>
+              approval.state === 'pending'
+                ? { ...approval, state: 'cancelled' as const }
+                : approval,
+            ),
+          }
+          : {}),
+        active_run: null,
+      }
+      snapshotRef.current = nextSnapshot
+      if (mounted.current) {
+        setSnapshot(nextSnapshot)
+        setLiveThoughts({})
+      }
+    } else if (mounted.current) {
+      setLiveThoughts({})
+    }
+    if (storedRef.current.queuedEdit) {
+      save({ ...storedRef.current, queuedEdit: null })
+    }
+    if (!id) return
+    if (triggerRemote && activeTurns.length > 0) {
+      // Remove queued turns before cancelling the running turn so no queued turn can auto-start.
+      const queuedTurns = activeTurns.filter(turn => turn.state === 'queued')
+      const runningTurns = activeTurns.filter(turn => turn.state === 'running')
+      await Promise.allSettled(queuedTurns.map(turn => editQueuedMessage(id, turn.turn_id, null)))
+      await Promise.allSettled(runningTurns.map(turn => cancelConversationTurn(id, turn.turn_id)))
+      mutationEpoch.current++
+    }
+    if (mounted.current && epoch === sessionEpoch.current && botIdRef.current === targetBotId) {
+      if (refreshRef.current) await refreshRef.current
+      if (mounted.current && epoch === sessionEpoch.current && botIdRef.current === targetBotId) {
+        await refresh()
+      }
+    }
+  }, [refresh, save])
+
   const reconnect = useCallback(async () => {
     await loadOptions()
     if (optionsRef.current) await refresh()
@@ -958,5 +1088,5 @@ export function useAgentConversation(
     addAttachments, removeAttachment, uploading, options, optionsLoading, optionsError,
     answerQuestion: (messageId: string, text: string) => send(undefined, { messageId, text }),
     queuedEdit: stored.queuedEdit ?? null, setQueuedEdit, loadHistory, historyLoading,
-    changeQueuedMessage, sending, loading, active, cancelTurn, cancelling, error: error || refreshError, notice, send, refresh, reconnect, liveThoughts }
+    changeQueuedMessage, sending, loading, active, cancelTurn, cancelForEstop, cancelling, error: error || refreshError, notice, send, refresh, reconnect, liveThoughts }
 }

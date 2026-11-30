@@ -65,9 +65,9 @@ export function deriveSystemAlerts(
     }
   }
 
-  const product = sseState.session?.product
-  const isMapping = product === 'map'
-  if (sseState.connected && !isMapping) {
+  const product = sseState.mode?.mode ?? sseState.session?.runtime_mode ?? sseState.session?.product
+  const isNonLocMode = product === 'map' || product === 'teleop' || product === 'teleop_avoid'
+  if (sseState.connected && !isNonLocMode) {
     const locState = mapLocalizationState(sseState, localNowS)
     const rawConf = sseState.stateSnapshot?.localization?.confidence
     const confRatio = typeof rawConf === 'number' && Number.isFinite(rawConf)
@@ -94,7 +94,7 @@ export function deriveSystemAlerts(
         label: text(locale, 'Localization stale', '定位更新超时'),
         dismissible: true,
       })
-    } else if (confRatio !== null && confRatio < 0.35) {
+    } else if (locState === 'tracking' && confRatio !== null && confRatio < 0.35) {
       alerts.push({
         id: 'loc-low-conf',
         severity: 'warn',
@@ -138,4 +138,19 @@ export function deriveSystemAlerts(
   }
 
   return alerts.slice(0, 3)
+}
+
+/** Drop dismissed alert IDs once cleared so a later recurrence surfaces again. */
+export function pruneDismissedAlerts(
+  dismissed: Record<string, true>,
+  activeIds: Iterable<string>,
+): Record<string, true> {
+  const active = new Set(activeIds)
+  let changed = false
+  const next: Record<string, true> = {}
+  for (const id of Object.keys(dismissed)) {
+    if (active.has(id)) next[id] = true
+    else changed = true
+  }
+  return changed ? next : dismissed
 }

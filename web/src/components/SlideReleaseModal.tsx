@@ -25,6 +25,8 @@ export function SlideReleaseModal({
   onCancel,
 }: SlideReleaseModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const cancelBtnRef = useRef<HTMLButtonElement>(null)
+  const backdropDownRef = useRef(false)
   const trackRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
   const fillRef = useRef<HTMLDivElement>(null)
@@ -52,12 +54,19 @@ export function SlideReleaseModal({
     const dialog = dialogRef.current
     if (!dialog) return
     if (open && !dialog.open) {
+      const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
       dragRef.current = null
       applyProgress(0, 1)
       dialog.showModal()
+      cancelBtnRef.current?.focus()
+      return () => {
+        if (dialog.open) dialog.close()
+        if (previousFocus?.isConnected) previousFocus.focus()
+      }
     } else if (!open && dialog.open) {
       dialog.close()
     }
+    return undefined
   }, [open])
 
   if (!open) return null
@@ -110,8 +119,13 @@ export function SlideReleaseModal({
   }
 
   const handleTrackKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === ' ') {
+      event.preventDefault()
+      onCancel()
+      return
+    }
     if (disabled || released) return
-    if (event.key === 'End' || event.key === 'Enter' || event.key === ' ') {
+    if (event.key === 'End') {
       event.preventDefault()
       const track = trackRef.current
       const maxX = Math.max(1, (track?.clientWidth ?? 260) - THUMB_SIZE_PX - TRACK_PADDING_PX * 2)
@@ -119,14 +133,30 @@ export function SlideReleaseModal({
     }
   }
 
+  const isOutsideDialog = (dialog: HTMLDialogElement, clientX: number, clientY: number) => {
+    const bounds = dialog.getBoundingClientRect()
+    return clientX < bounds.left || clientX > bounds.right
+      || clientY < bounds.top || clientY > bounds.bottom
+  }
+
   return (
     <dialog
       ref={dialogRef}
       className={styles.dialog}
+      data-slide-release="true"
       aria-modal="true"
       aria-labelledby="slide-release-title"
       onCancel={event => { event.preventDefault(); onCancel() }}
-      onClick={event => { if (event.target === dialogRef.current) onCancel() }}
+      onPointerDown={event => {
+        backdropDownRef.current = event.target === dialogRef.current
+          && isOutsideDialog(event.currentTarget, event.clientX, event.clientY)
+      }}
+      onClick={event => {
+        const startedOnBackdrop = backdropDownRef.current
+        backdropDownRef.current = false
+        if (!startedOnBackdrop || event.target !== dialogRef.current) return
+        if (isOutsideDialog(event.currentTarget, event.clientX, event.clientY)) onCancel()
+      }}
     >
       <div className={styles.header}>
         <span className={styles.iconWrap} aria-hidden="true">
@@ -181,7 +211,7 @@ export function SlideReleaseModal({
       </div>
 
       <div className={styles.actions}>
-        <button type="button" className={styles.cancelBtn} onClick={onCancel}>
+        <button ref={cancelBtnRef} type="button" className={styles.cancelBtn} onClick={onCancel}>
           {text(locale, 'Cancel', '取消')}
         </button>
       </div>

@@ -60,10 +60,17 @@ function teleopLimitsFromBootstrap(bootstrap: AppBootstrapResponse | null): Tele
 }
 
 function blocksTeleopKeyboard(target: EventTarget | null, teleopRoot: HTMLElement | null): boolean {
+  if (
+    typeof document !== 'undefined'
+    && typeof document.querySelector === 'function'
+    && document.querySelector('dialog[open]:not([data-non-blocking]), [role="dialog"][aria-modal="true"]') !== null
+  ) {
+    return true
+  }
   if (!(target instanceof Element)) return false
-  if (target.closest('input, textarea, select, summary, details[open]') || (target instanceof HTMLElement && target.isContentEditable)) return true
+  if (target.closest('input, textarea, select, summary, details[open], dialog[open]') || (target instanceof HTMLElement && target.isContentEditable)) return true
   if (teleopRoot?.contains(target)) return false
-  return target.closest('button, a[href], summary, [role="button"], [role="tab"], [role="dialog"], [role="menu"], [role="listbox"], details[open]') !== null
+  return target.closest('button, a[href], summary, [role="button"], [role="tab"], [role="dialog"], [role="menu"], [role="listbox"], details[open], dialog[open]') !== null
 }
 
 function teleopKey(event: KeyboardEvent): string {
@@ -141,7 +148,8 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
   const navigation = liveNavigationStatus(sseState, nowMs / 1000)
   const controlKnown = navigation !== null && navigation.control.authority !== 'UNKNOWN'
   const resumeRequired = navigation?.control.resume_required === true
-  const inputBlocked = teleopInputBlocked(product, navigation)
+  const modeSwitching = sseState.mode?.switching === true
+  const inputBlocked = modeSwitching || teleopInputBlocked(product, navigation)
   const enabled = Boolean(controlKnown && product && teleopPath)
   const connectionReady = openState === 'open'
 
@@ -296,8 +304,18 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
       holdGamepad('此手柄未提供标准键位')
       return
     }
+    const modalOrInputFocused = (
+      typeof document.querySelector === 'function'
+      && document.querySelector('dialog[open]:not([data-non-blocking]), [role="dialog"][aria-modal="true"]') !== null
+    ) || (
+      document.activeElement instanceof Element
+      && (
+        document.activeElement.closest('input, textarea, select, details[open], dialog[open], [role="dialog"]') !== null
+        || (document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable)
+      )
+    )
     if (!enabled || !connectionReady || inputBlocked || document.hidden || !document.hasFocus()
-      || blocksTeleopKeyboard(document.activeElement, panelRef.current)) {
+      || modalOrInputFocused) {
       holdGamepad('恢复后先松开 L1/LB 并回中')
       return
     }
@@ -346,14 +364,17 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
 
   useEffect(() => {
     const stopForWindowLoss = () => quiesceInput()
+    const clearBlockedOnFocus = () => { blockedKeysRef.current.clear() }
     const onVisibility = () => {
       if (document.hidden) quiesceInput()
     }
     window.addEventListener('blur', stopForWindowLoss)
+    window.addEventListener('focus', clearBlockedOnFocus)
     window.addEventListener('pagehide', stopForWindowLoss)
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
       window.removeEventListener('blur', stopForWindowLoss)
+      window.removeEventListener('focus', clearBlockedOnFocus)
       window.removeEventListener('pagehide', stopForWindowLoss)
       document.removeEventListener('visibilitychange', onVisibility)
     }
@@ -399,7 +420,8 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
         event.preventDefault()
         return
       }
-      if (event.code === 'Space' && connectionReady) {
+      const softHoldAllowed = product === 'teleop' || product === 'teleop_avoid' || product === 'map' || inputActiveRef.current
+      if (event.code === 'Space' && connectionReady && softHoldAllowed) {
         event.preventDefault()
         quiesceInput()
         return
@@ -488,7 +510,7 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
   const controlStatus = !sseState.connected ? '连接已断开'
     : !controlKnown ? '控制状态未知'
     : inputBlocked ? (resumeRequired ? '需解除暂停' : '运动已保持') : bootstrapError ? '连接失败'
-    : !enabled ? '准备中' : connectionReady ? (inputMode === 'gamepad' ? gamepadStatus : precisionMode ? '精细模式' : product === 'nav' ? '人工接管已就绪' : '遥控已连接')
+    : !enabled ? '准备中' : connectionReady ? (inputMode === 'gamepad' ? gamepadStatus : precisionMode ? '精细模式' : (product === 'nav' || product === 'explore') ? '人工接管已就绪' : '遥控已连接')
     : sessionActive ? (openState === 'error' || openState === 'closed' ? '连接已断开' : '连接中') : '按键开始'
 
   return (
@@ -559,10 +581,11 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
       </details>
       <span className={styles.connection} role="status" title={controlDisabledReason || controlStatus}
         data-connected={connectionReady && enabled && !inputBlocked}
+        data-soft-hold={connectionReady && enabled && !inputBlocked && (product === 'teleop' || product === 'teleop_avoid' || product === 'map' || navigation?.control.authority === 'OPERATOR')}
         data-attention={inputMode === 'gamepad' || !controlKnown || inputBlocked || Boolean(bootstrapError) || openState === 'error' || (openState === 'closed' && sessionActive)}>
         <i aria-hidden="true" /><span>{controlStatus}</span>
       </span>
-      {resumeRequired && inputBlocked && <button className={styles.actionBtn} disabled={resumePending || !sseState.connected} onClick={resumeControl}>
+      {resumeRequired && navigation?.motion.permission !== 'ESTOPPED' && <button className={styles.actionBtn} disabled={resumePending || !sseState.connected} onClick={resumeControl}>
         <RotateCcw size={13} /> {resumePending ? '恢复中' : '恢复控制'}
       </button>}
       <button className={styles.exitBtn} aria-label="退出遥控" title="退出遥控 · Esc" onClick={() => {

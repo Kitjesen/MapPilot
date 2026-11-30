@@ -56,7 +56,21 @@ interface AgentConversationProps {
   onFocusScenePoint?: (x: number, y: number, z: number) => void
   recipeOverlayActive?: boolean
   activeFollowSelection?: FollowTaskRef | null
+  motionBlocked?: boolean
 }
+
+const MOTION_APPROVAL_TOOLS = new Set([
+  'start_navigation',
+  'navigate_to',
+  'navigate_to_object',
+  'navigate_to_deg',
+  'find_object',
+  'resume_navigation',
+  'set_navigation_speed',
+  'start_inspection_route',
+  'follow_person',
+  'switch_runtime_mode',
+])
 
 function InlineBusinessCard({ card }: { card: NonNullable<NonNullable<ConversationMessage['metadata']>['card']> }) {
   const actions = card.actions?.filter(action => action && typeof action.label === 'string' && typeof action.href === 'string') ?? []
@@ -500,7 +514,13 @@ function ConversationSessions({ locale, controller: conversation, onShare }: Age
           }}>
             <input autoFocus aria-label={text('Conversation title', '会话名称')} maxLength={120} value={editing.title}
               onChange={event => setEditing({ ...editing, title: event.target.value })}
-              onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setEditing(null) } }} />
+              onKeyDown={event => {
+                if ((event.nativeEvent.isComposing || event.keyCode === 229) && event.key === 'Enter') {
+                  event.preventDefault()
+                  return
+                }
+                if (event.key === 'Escape') { event.preventDefault(); setEditing(null) }
+              }} />
             <button type="submit" className={styles.iconButton} disabled={busy || !editing.title.trim()}
               aria-label={text('Save title', '保存名称')}><Check size={16} /></button>
             <button type="button" className={styles.iconButton} onClick={() => setEditing(null)}
@@ -540,17 +560,35 @@ function ConversationSessions({ locale, controller: conversation, onShare }: Age
   </section>
 }
 
-export function AgentConversation({ locale, controller: conversation, onBotChange, robotPose, onFocusScenePoint, recipeOverlayActive = false, activeFollowSelection = null }: AgentConversationProps) {
+export function AgentConversation({ locale, controller: conversation, onBotChange, robotPose, onFocusScenePoint, recipeOverlayActive = false, activeFollowSelection = null, motionBlocked = false }: AgentConversationProps) {
   const openImu = useImuMonitor()
   const openSensor = useSensorMonitor()
-  const monitorSeen = useRef<Set<string> | null>(null)
+  const monitorSeen = useRef<{ convId: string; ids: Set<string>; minSeq: number } | null>(null)
   useEffect(() => {
-    if (!conversation.snapshot) return
+    if (!conversation.snapshot) {
+      monitorSeen.current = null
+      return
+    }
+    const convId = conversation.snapshot.conversation_id ?? '__default__'
     const messages = conversation.snapshot.messages
-    if (monitorSeen.current === null) { monitorSeen.current = new Set(messages.filter(item => item.metadata?.status !== 'running').map(item => item.id)); return }
+    const nextMinSeq = messages.length ? Math.min(...messages.map(item => item.seq)) : 0
+    if (monitorSeen.current === null || monitorSeen.current.convId !== convId) {
+      monitorSeen.current = {
+        convId,
+        minSeq: nextMinSeq,
+        ids: new Set(messages.filter(item => item.metadata?.status !== 'running').map(item => item.id)),
+      }
+      return
+    }
+    const prevMinSeq = monitorSeen.current.minSeq
+    if (messages.length > 0 && (prevMinSeq === 0 || nextMinSeq < prevMinSeq)) {
+      monitorSeen.current.minSeq = nextMinSeq
+    }
     for (const message of messages) {
-      if (message.role !== 'tool' || message.metadata?.status === 'running' || monitorSeen.current.has(message.id)) continue
-      monitorSeen.current.add(message.id)
+      if (message.role !== 'tool' || message.metadata?.status === 'running' || monitorSeen.current.ids.has(message.id)) continue
+      monitorSeen.current.ids.add(message.id)
+      // Older messages prepended via history pagination must not replay panel side effects.
+      if (prevMinSeq > 0 && message.seq < prevMinSeq) continue
       try {
         const result = JSON.parse(message.text)
         if (result.success !== true) continue
@@ -693,22 +731,45 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     if (message.role === 'tool' && previous?.[0].role === 'tool' && previous[0].turn_id === message.turn_id) previous.push(message)
     else messageGroups.push([message])
   }
-  const seenToolResults = useRef<Set<string> | null>(null)
+  const seenToolResults = useRef<{ convId: string; keys: Set<string>; minSeq: number } | null>(null)
   const refreshMap = mapSettings?.map?.onChanged
   useEffect(() => {
-    const seen = seenToolResults.current
+    if (!conversation.snapshot) {
+      seenToolResults.current = null
+      return
+    }
+    const convId = conversation.snapshot.conversation_id ?? '__default__'
+    const nextMinSeq = messages.length ? Math.min(...messages.map(item => item.seq)) : 0
+    if (seenToolResults.current === null || seenToolResults.current.convId !== convId) {
+      seenToolResults.current = {
+        convId,
+        minSeq: nextMinSeq,
+        keys: new Set(messages.map(message => `${message.id}:${message.metadata?.status}`)),
+      }
+      return
+    }
+    const prevMinSeq = seenToolResults.current.minSeq
+    if (messages.length > 0 && (prevMinSeq === 0 || nextMinSeq < prevMinSeq)) {
+      seenToolResults.current.minSeq = nextMinSeq
+    }
+    const seen = seenToolResults.current.keys
     let changed = false
-    if (seen) for (const message of messages) {
+    for (const message of messages) {
       if (seen.has(`${message.id}:${message.metadata?.status}`) || message.role !== 'tool'
         || !['save_map_copy', 'set_navigation_region', 'save_inspection_point'].includes(message.kind ?? '')) continue
+      if (prevMinSeq > 0 && message.seq < prevMinSeq) continue
       try {
         const result = JSON.parse(message.text)
         changed ||= result.success === true || result.ok === true
       } catch { /* Plain tool messages cannot confirm a saved change. */ }
     }
-    seenToolResults.current = new Set(messages.map(message => `${message.id}:${message.metadata?.status}`))
+    seenToolResults.current = {
+      convId,
+      minSeq: seenToolResults.current.minSeq,
+      keys: new Set(messages.map(message => `${message.id}:${message.metadata?.status}`)),
+    }
     if (changed) refreshMap?.()
-  }, [messages, refreshMap])
+  }, [conversation.snapshot, messages, refreshMap])
   const turns = conversation.snapshot?.turns ?? []
   const turnsById = new Map(turns.map(turn => [turn.turn_id, turn]))
   const unreportedTurns = turns.filter(turn => turn.kind !== 'queue' && ['failed', 'cancelled', 'interrupted'].includes(turn.state)
@@ -751,7 +812,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
       catch { /* A legacy start can omit a parseable tool name. */ }
     } else if (currentTool?.kind) workingLabel = `${text('Working', '工作中')} · ${toolNames[currentTool.kind] ?? currentTool.kind}`
   } else if (writingReply) workingLabel = text('Replying', '回复中')
-  else if (currentTool) workingLabel = text('整理结果', '整理结果')
+  else if (currentTool) workingLabel = text('Summarizing', '整理结果')
   const latestTurn = turns.at(-1)
   const workStatus = approvals.length ? text('Waiting for confirmation', '等待确认')
     : conversation.optionsLoading ? text('Connecting', '连接中')
@@ -783,6 +844,13 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
             : botState === 'done' ? text('Reply complete', '回复完成') : botProfile.name)
   const botHeaderDetails = [botProfile.role ?? text('General assistant', '通用助手'), botState === 'idle' ? text('Ready', '就绪') : botLabel,
   ...(botProfile.capabilities ?? [])].join(' · ')
+  const botSwitchDisabled = Boolean(
+    conversation.sending
+    || conversation.uploading
+    || conversation.sessionBusy
+    || conversation.approvalBusy
+    || conversation.cancelling,
+  )
   const botSwitcher = <details className={styles.botSwitcher} name="lingtu-menu"
     onKeyDown={event => {
       if (event.key === 'Escape' && event.currentTarget.open) {
@@ -792,18 +860,22 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
         event.currentTarget.querySelector('summary')?.focus()
       }
     }}>
-    <summary aria-label={text('Switch Bot', '切换 Bot')} title={text('Switch Bot', '切换 Bot')}>
+    <summary aria-label={text('Switch Bot', '切换 Bot')} title={text('Switch Bot', '切换 Bot')}
+      aria-disabled={botSwitchDisabled || undefined} tabIndex={botSwitchDisabled ? -1 : 0}
+      onClick={event => { if (botSwitchDisabled) event.preventDefault() }}>
       <Bot state={botState} shape={botProfile.shape} color={botProfile.color} size={32} activity={botActivity} />
       <span>{botProfile.name}</span><ChevronDown size={12} aria-hidden="true" />
     </summary>
     <div className={styles.botSwitcherPanel} role="menu" aria-label={text('Bot roster', 'Bot 列表')}>
       {[botProfile, ...botRoster.filter(profile => profile.id !== botProfile.id)].map(profile => <button key={profile.id} type="button" role="menuitemradio" aria-checked={profile.id === botProfile.id}
-        onClick={event => { onBotChange?.(profile.id); event.currentTarget.closest('details')?.removeAttribute('open') }}>
+        disabled={botSwitchDisabled}
+        onClick={event => { if (botSwitchDisabled) return; onBotChange?.(profile.id); event.currentTarget.closest('details')?.removeAttribute('open') }}>
         <Bot state={profile.id === conversation.botId ? botState : 'idle'} shape={profile.shape} color={profile.color} size={32} />
         <span className={styles.botOptionText}><strong>{profile.name}</strong><small>{profile.role ?? text('General assistant', '通用助手')}</small></span>
         {profile.id === botProfile.id && <Check size={14} aria-hidden="true" />}
       </button>)}
-      <button type="button" className={styles.botSwitcherEdit} role="menuitem" onClick={event => { event.currentTarget.closest('details')?.removeAttribute('open'); setBotStudioOpen(true) }}>
+      <button type="button" className={styles.botSwitcherEdit} role="menuitem" disabled={botSwitchDisabled}
+        onClick={event => { if (botSwitchDisabled) return; event.currentTarget.closest('details')?.removeAttribute('open'); setBotStudioOpen(true) }}>
         <SlidersHorizontal size={14} aria-hidden="true" /><span>{text('Bot name and appearance', 'Bot 名称与外观')}</span>
       </button>
     </div>
@@ -877,11 +949,11 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     ...toolNames,
   } as Record<string, string>)[name] ?? name
   const runtimeModeLabels: Record<string, string> = {
-    teleop: text('Teleop (teleop)', '遥控 (teleop)'),
-    teleop_avoid: text('Avoidance teleop (teleop_avoid)', '避障遥控 (teleop_avoid)'),
-    map: text('Mapping (map)', '建图 (map)'),
-    nav: text('Navigation (nav)', '导航 (nav)'),
-    explore: text('Explore (explore)', '自主探索 (explore)'),
+    teleop: text('Teleop', '纯遥控'),
+    teleop_avoid: text('Avoidance teleop', '避障遥控'),
+    map: text('Mapping', '建图'),
+    nav: text('Navigation', '导航'),
+    explore: text('Explore', '自主探索'),
   }
   const formatCoord = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
     ? Number(value.toFixed(2)).toString() : String(value ?? '—')
@@ -997,7 +1069,13 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
             }}>
               <input autoFocus aria-label={text('Conversation title', '会话名称')} maxLength={120} value={editingTitle}
                 onChange={event => setEditingTitle(event.target.value)}
-                onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setEditingTitle(null) } }} />
+                onKeyDown={event => {
+                  if ((event.nativeEvent.isComposing || event.keyCode === 229) && event.key === 'Enter') {
+                    event.preventDefault()
+                    return
+                  }
+                  if (event.key === 'Escape') { event.preventDefault(); setEditingTitle(null) }
+                }} />
               <button type="submit" className={styles.iconButton} disabled={!editingTitle.trim() || Boolean(conversation.sessionBusy)}
                 aria-label={text('Save title', '保存名称')}><Check size={16} /></button>
               <button type="button" className={styles.iconButton} onClick={() => setEditingTitle(null)}
@@ -1195,9 +1273,10 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                       )
                     }}>{text('View on map', '在地图查看')}</button>
                   )}
-                  <button type="button" disabled={conversation.approvalBusy === approval.approval_id || Boolean(conversation.sessionBusy)}
+                  <button type="button" disabled={Boolean(conversation.approvalBusy) || conversation.cancelling || Boolean(conversation.sessionBusy)}
                     onClick={() => { void conversation.decideApproval(approval.approval_id, false) }}>{text('Reject', '拒绝')}</button>
-                  <button type="button" className={styles.approveButton} aria-busy={conversation.approvalBusy === approval.approval_id} disabled={conversation.approvalBusy === approval.approval_id || Boolean(conversation.sessionBusy)}
+                  <button type="button" className={styles.approveButton} aria-busy={conversation.approvalBusy === approval.approval_id}
+                    disabled={Boolean(conversation.approvalBusy) || conversation.cancelling || Boolean(conversation.sessionBusy) || (motionBlocked && MOTION_APPROVAL_TOOLS.has(approval.tool_name))}
                     onClick={() => { void conversation.decideApproval(approval.approval_id, true) }}>{text('Allow action', '允许执行')}</button>
                 </div>}
               </section>)}

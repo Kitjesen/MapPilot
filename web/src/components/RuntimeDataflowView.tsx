@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Radio, RotateCcw } from 'lucide-react'
 import type {
   ProductFieldCheckResponse,
@@ -102,16 +102,27 @@ export function RuntimeDataflowView({ sseState }: RuntimeDataflowViewProps) {
   const [detailError, setDetailError] = useState<string | null>(null)
   const [fieldError, setFieldError] = useState<string | null>(null)
   const [streamError, setStreamError] = useState<string | null>(null)
+  const summaryRequestIdRef = useRef(0)
+  const detailRequestIdRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const loadSummary = useCallback(async () => {
+    const requestId = ++summaryRequestIdRef.current
     setLoading(true)
     try {
       const next = await api.fetchRuntimeDataflow()
+      if (!mountedRef.current || requestId !== summaryRequestIdRef.current) return
       const realRuntime = isRealRuntimeBoundary(next)
       const fieldCheckMode = realRuntime ? 'field' : 'simulation'
       const [fieldCheckResult] = await Promise.allSettled([
         api.runProductFieldCheck({ mode: fieldCheckMode }),
       ])
+      if (!mountedRef.current || requestId !== summaryRequestIdRef.current) return
       setDataflow(next)
       setError(null)
       setSelected(prev => prev ?? next.topics[0]?.topic ?? null)
@@ -124,35 +135,51 @@ export function RuntimeDataflowView({ sseState }: RuntimeDataflowViewProps) {
           : null,
       )
     } catch (err) {
+      if (!mountedRef.current || requestId !== summaryRequestIdRef.current) return
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (mountedRef.current && requestId === summaryRequestIdRef.current) {
+        setLoading(false)
+      }
     }
   }, [])
 
   const loadDetail = useCallback(async (topic: string | null) => {
+    const requestId = ++detailRequestIdRef.current
     if (!topic) {
       setDetail(null)
+      setDetailError(null)
+      setDetailLoading(false)
       return
     }
     setDetailLoading(true)
     try {
       const next = await api.fetchRuntimeDataflowTopic(topic)
+      if (!mountedRef.current || requestId !== detailRequestIdRef.current) return
       setDetail(next)
       setDetailError(next.ok ? null : next.error ?? 'runtime_topic_not_found')
     } catch (err) {
+      if (!mountedRef.current || requestId !== detailRequestIdRef.current) return
       setDetailError(err instanceof Error ? err.message : String(err))
     } finally {
-      setDetailLoading(false)
+      if (mountedRef.current && requestId === detailRequestIdRef.current) {
+        setDetailLoading(false)
+      }
     }
   }, [])
 
   useEffect(() => {
-    void loadSummary()
-    const timer = window.setInterval(() => {
-      void loadSummary()
-    }, 5000)
-    return () => window.clearInterval(timer)
+    let cancelled = false
+    let timer: number | undefined
+    const poll = async () => {
+      await loadSummary()
+      if (!cancelled) timer = window.setTimeout(() => void poll(), 5000)
+    }
+    void poll()
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
   }, [loadSummary])
 
   useEffect(() => {
@@ -181,6 +208,8 @@ export function RuntimeDataflowView({ sseState }: RuntimeDataflowViewProps) {
       }
 
       const recordEvent = (event: MessageEvent, eventType: string) => {
+        if (cancelled) return
+        setStreamError(null)
         try {
           const raw = JSON.parse(event.data) as unknown
           const payload = asRecord(raw)
@@ -199,6 +228,9 @@ export function RuntimeDataflowView({ sseState }: RuntimeDataflowViewProps) {
       }
 
       source = new EventSource(subscriptionPlan.stream_url)
+      source.onopen = () => {
+        if (!cancelled) setStreamError(null)
+      }
       source.onmessage = event => recordEvent(event, 'message')
       for (const eventType of subscriptionPlan.event_types) {
         source.addEventListener(eventType, event => {

@@ -932,6 +932,48 @@ fn map_icp_cancel_and_gate_reject() {
     assert!(stale.generation_mismatch && !stale.ok);
 }
 
+// Default bounded seed verification accepts ~50% close-range unmapped occlusion around the true pose.
+#[test]
+fn occluded_seed_passes_verification() {
+    let world_pts = build_synthetic_room_world();
+    let map_chunks: Vec<ChunkPoint> = world_pts
+        .iter()
+        .map(|p| ChunkPoint {
+            x: p[0] as f32,
+            y: p[1] as f32,
+            z: p[2] as f32,
+            intensity: 1.0,
+        })
+        .collect();
+    let icp = MapIcp::new(MapIcpConfig::default());
+    let gen = icp.set_map_points(&map_chunks).expect("set map points");
+
+    let mut occluded_scan = map_chunks.clone();
+    // Inject an unmapped close pocket baffle (~45% extra unmatched obstacle points at x = 0.65).
+    for iy in -25..=25 {
+        for iz in 0..16 {
+            occluded_scan.push(ChunkPoint {
+                x: 0.65,
+                y: (iy as f32) * 0.05,
+                z: (iz as f32) * 0.05,
+                intensity: 1.0,
+            });
+        }
+    }
+    let identity = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let res = icp.verify_seed(&occluded_scan, &identity, Some(gen));
+    assert!(
+        res.ok,
+        "explicit/bounded seed should verify despite close unmapped pocket occlusion: msg={} overlap={}",
+        res.message, res.overlap_inlier_ratio
+    );
+}
+
 #[test]
 fn semantic_map_icp_and_profiles() {
     // 1) SemanticMapClient -> MapIcp loading & generation tracking.
@@ -1208,6 +1250,307 @@ fn chunked_map_global_relocalize() {
     let yaw_err = wrap_angle(pose_yaw(&outcome.map_body) - true_yaw).abs().to_degrees();
     assert!(pos_err < 0.15, "pos_err={pos_err:.3} m");
     assert!(yaw_err < 3.0, "yaw_err={yaw_err:.2} deg");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Verify background map loading completes without blocking and refreshes map outputs.
+#[test]
+fn load_map_async_completes() {
+    use lingtu_map_core_rs::common::LtMapPointXyz;
+    use lingtu_map_core_rs::pcd::encode_binary_xyz_pcd;
+
+    let dir = temp_dir("ltlio-async-load");
+    let map_pcd = dir.join("map.pcd");
+    let pts: Vec<LtMapPointXyz> = build_synthetic_room_world()
+        .into_iter()
+        .map(|p| LtMapPointXyz {
+            x: p[0] as f32,
+            y: p[1] as f32,
+            z: p[2] as f32,
+        })
+        .collect();
+    fs::write(&map_pcd, encode_binary_xyz_pcd(&pts)).unwrap();
+
+    let mut backend = LtlioBackend::new();
+    let st = backend.start_load_map_async(map_pcd.to_str().unwrap());
+    assert!(st.ok, "start_load_map_async failed: {}", st.message);
+    assert!(backend.load_map_async_in_flight());
+
+    let mut result = None;
+    for _ in 0..400 {
+        if let Some(done) = backend.poll_load_map_async() {
+            result = Some(done);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let done = result.expect("async map load timed out");
+    assert!(done.ok, "poll_load_map_async failed: {}", done.message);
+    assert!(!backend.load_map_async_in_flight());
+    let out = backend.outputs();
+    assert!(out.map_loaded);
+    assert_eq!(out.saved_map_points as usize, pts.len());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Verify restore_mapping after relocalizing at T_reloc != I keeps T_reloc when new keyframes append.
+#[test]
+fn restore_mapping_keeps_reloc_pose() {
+    let dir = temp_dir("ltlio-restore-reloc");
+    let map_pcd = dir.join("saved").join("map.pcd");
+    let world_pts = build_synthetic_room_world();
+    let g = 9.80665;
+
+    // Session 1: map around origin and save archive.
+    let mut s1 = make_test_backend();
+    assert!(s1.start_mapping().ok);
+    feed_static_imu_range(&mut s1, 0.0, 40, 0.005, g);
+    let mut t = 0.20;
+    for step in 0..5 {
+        let p = Pose3d::translation(step as f64 * 0.12, 0.0, 0.0);
+        feed_static_imu_range(&mut s1, t, 20, 0.005, g);
+        let frame = observe_room_frame(&world_pts, &p, t, 0);
+        assert!(s1.process_lidar(&frame).ok);
+        t += 0.10;
+    }
+    assert!(s1.online_loop().keyframe_count() >= 1);
+    assert!(s1.save_map(map_pcd.to_str().unwrap()).ok);
+
+    // Session 2: restore_mapping, observe room from a non-identity pose T_reloc, relocalize, and resume mapping.
+    let mut session = SlamSession::new(Box::new(make_test_backend()));
+    let restore_res = session.execute_mode_command("restore_mapping", map_pcd.to_str().unwrap());
+    assert!(restore_res.status.ok, "restore_mapping failed: {}", restore_res.status.message);
+
+    let true_yaw = 35.0_f64.to_radians();
+    let (qx, qy, qz, qw) = yaw_to_quat(true_yaw);
+    let t_reloc = Pose3d {
+        x: 1.1,
+        y: -0.7,
+        z: 0.0,
+        qx,
+        qy,
+        qz,
+        qw,
+    };
+
+    feed_static_imu_range(session.backend_mut(), 50.0, 40, 0.005, g);
+    let mut st = 50.20;
+    for _ in 0..4 {
+        feed_static_imu_range(session.backend_mut(), st, 20, 0.005, g);
+        let frame = observe_room_frame(&world_pts, &t_reloc, st, 0);
+        assert!(session.feed_lidar(&frame).ok);
+        st += 0.10;
+    }
+
+    let align_st = session.relocalize(Some(&t_reloc), RelocalizationSearch::Automatic);
+    assert!(align_st.ok, "relocalize at T_reloc failed: {}", align_st.message);
+    assert_eq!(session.mode_state().runtime_mode, SlamMode::Mapping);
+    let reloc_tf = session
+        .outputs()
+        .map_odom_tf
+        .expect("map_odom_tf after relocalize")
+        .pose;
+    assert!(
+        (reloc_tf.x - t_reloc.x).hypot(reloc_tf.y - t_reloc.y) < 0.25,
+        "unexpected initial reloc_tf: {reloc_tf:?}"
+    );
+
+    // Feed additional scans in resumed Mapping mode so new keyframes append to OnlineLoopBackend.
+    let kf_before = session.outputs().global_map_keyframes;
+    for _ in 0..3 {
+        feed_static_imu_range(session.backend_mut(), st, 20, 0.005, g);
+        let frame = observe_room_frame(&world_pts, &t_reloc, st, 0);
+        assert!(session.feed_lidar(&frame).ok);
+        st += 0.10;
+    }
+    let after = session.outputs();
+    assert!(
+        after.global_map_keyframes > kf_before,
+        "expected new keyframe appended after restore_mapping resume"
+    );
+    let after_tf = after.map_odom_tf.expect("map_odom_tf after new keyframe").pose;
+    let tf_jump = ((after_tf.x - reloc_tf.x).powi(2)
+        + (after_tf.y - reloc_tf.y).powi(2)
+        + (after_tf.z - reloc_tf.z).powi(2))
+    .sqrt();
+    assert!(
+        tf_jump < 0.05,
+        "map_odom_tf teleported after appending keyframe: before={reloc_tf:?} after={after_tf:?}"
+    );
+    let body_map = session.resolved_map_frames().body.expect("body in map");
+    let body_err = (body_map.x - t_reloc.x).hypot(body_map.y - t_reloc.y);
+    assert!(
+        body_err < 0.25,
+        "robot pose teleported away from T_reloc: got {body_map:?}, expected ~{t_reloc:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Verify lock-free global cancellation interrupts a busy GlobalLocalizer and frontend reset
+// releases ManualRelocalization while clearing stale relocalization/quality/twist outputs.
+#[test]
+fn reset_and_lockfree_global_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use lingtu_slam_rt::manual_relocalization::{
+        ManualRelocalization, RelocalizationRequestIdentity, CANCELLED_BY_BACKEND_RESET,
+    };
+    use lingtu_slam_rt::native_relocalizer::Bbs3dGlobalLocalizer;
+
+    struct BlockingGlobalLocalizer {
+        entered: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        has_map: bool,
+    }
+
+    impl GlobalLocalizer for BlockingGlobalLocalizer {
+        fn available(&self) -> bool {
+            true
+        }
+        fn set_map(&mut self, pts: &[ChunkPoint]) -> Result<(), String> {
+            self.has_map = !pts.is_empty();
+            Ok(())
+        }
+        fn has_map(&self) -> bool {
+            self.has_map
+        }
+        fn localize(&self, _: &[ChunkPoint], _: &[f64; 9]) -> GlobalLocalizationResult {
+            self.entered.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if self.cancel.load(Ordering::Acquire) {
+                    return GlobalLocalizationResult {
+                        success: false,
+                        message: "relocalization_cancelled".to_owned(),
+                        ..GlobalLocalizationResult::default()
+                    };
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            GlobalLocalizationResult {
+                success: false,
+                message: "timed_out_without_cancel".to_owned(),
+                ..GlobalLocalizationResult::default()
+            }
+        }
+        fn clear_map(&mut self) {
+            self.has_map = false;
+        }
+        fn cancel(&self) {
+            self.cancel.store(true, Ordering::Release);
+        }
+        fn clear_cancel(&self) {
+            self.cancel.store(false, Ordering::Release);
+        }
+        fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+            Some(Arc::clone(&self.cancel))
+        }
+    }
+
+    assert!(Bbs3dGlobalLocalizer::default().cancel_flag().is_some());
+
+    let dir = temp_dir("ltlio-reset-cancel");
+    let map_pcd = dir.join("map.pcd");
+    let world_pts = build_synthetic_room_world();
+    let g = 9.80665;
+
+    let mut s1 = make_test_backend();
+    assert!(s1.start_mapping().ok);
+    feed_static_imu_range(&mut s1, 0.0, 40, 0.005, g);
+    let mut t = 0.20;
+    for _ in 0..4 {
+        feed_static_imu_range(&mut s1, t, 20, 0.005, g);
+        let frame = observe_room_frame(&world_pts, &Pose3d::default(), t, 0);
+        assert!(s1.process_lidar(&frame).ok);
+        t += 0.10;
+    }
+    assert!(s1.save_map(map_pcd.to_str().unwrap()).ok);
+    // Remove poses.txt so global_relocalize enters Phase 2 (BlockingGlobalLocalizer).
+    for name in ["poses.txt", "poses.raw.txt", "trajectory.txt", "trajectory.raw.txt"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut backend = make_test_backend();
+    backend.set_global_localizer(Box::new(BlockingGlobalLocalizer {
+        entered: Arc::clone(&entered),
+        cancel: Arc::clone(&cancel),
+        has_map: false,
+    }));
+    assert!(backend.start_localization(map_pcd.to_str().unwrap()).ok);
+
+    feed_static_imu_range(&mut backend, 10.0, 40, 0.005, g);
+    let mut st = 10.20;
+    for _ in 0..4 {
+        feed_static_imu_range(&mut backend, st, 20, 0.005, g);
+        let frame = observe_room_frame(&world_pts, &Pose3d::default(), st, 0);
+        assert!(backend.process_lidar(&frame).ok);
+        st += 0.10;
+    }
+    // Establish localized state so stale outputs exist prior to frontend reset.
+    assert!(backend
+        .relocalize(Some(&Pose3d::default()), RelocalizationSearch::Automatic)
+        .ok);
+    let localized = backend.outputs();
+    assert_eq!(localized.relocalization_state, "localized");
+    assert!(localized.relocalization_map_body.is_some());
+    assert!(localized.localization_quality > 0.0);
+    assert!(localized.odometry_twist_body.is_some());
+
+    // Start async global relocalization via ManualRelocalization; worker holds relocalizer mutex.
+    let mut manual = ManualRelocalization::new();
+    let start = manual.start(
+        &mut backend,
+        RelocalizationRequestIdentity {
+            request_id: "global-1".to_owned(),
+            action: "global_relocalize".to_owned(),
+            engine: "bbs3d_gicp".to_owned(),
+        },
+        None,
+        RelocalizationSearch::Global,
+    );
+    assert!(start.ok, "async start failed: {}", start.message);
+    for _ in 0..200 {
+        if entered.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered.load(Ordering::Acquire), "worker never entered localize");
+
+    // Trigger reset_frontend_keeping_map() via a >3.0s LiDAR gap while worker holds mutex.
+    let gap_start = Instant::now();
+    let gap_frame = observe_room_frame(&world_pts, &Pose3d::default(), st + 4.0, 0);
+    let _ = backend.feed_lidar(&gap_frame);
+    let elapsed = gap_start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "cancel_relocalize_async blocked waiting on GlobalLocalizer: {elapsed:?}"
+    );
+    assert!(!backend.relocalize_async_in_flight());
+
+    // Stale localization outputs must be cleared while keeping the loaded map.
+    let after = backend.outputs();
+    assert!(after.map_loaded);
+    assert_eq!(after.relocalization_state, "ready");
+    assert!(after.relocalization_map_body.is_none());
+    assert_eq!(after.localization_quality, 0.0);
+    assert!(after.odometry_twist_body.is_none());
+    assert!(after.map_odom_tf.is_none());
+
+    // ManualRelocalization::poll() must detect the cancelled worker and unwedge.
+    let done = manual
+        .poll(&mut backend)
+        .expect("manual relocalization stayed wedged after frontend reset");
+    assert!(!done.status.ok);
+    assert_eq!(done.status.message, CANCELLED_BY_BACKEND_RESET);
+    assert!(!manual.pending());
 
     let _ = fs::remove_dir_all(&dir);
 }

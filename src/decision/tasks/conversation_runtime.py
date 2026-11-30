@@ -316,8 +316,12 @@ async def execute_conversation_turn(
             "find_object": owner._tool_find_object,
             "follow_person": owner._tool_start_follow_person,
         }
-        writes = name in motions or any(tool.get("writes") and tool["function"]["name"] == name
-                                        for tool in tools)
+        domain_motions = {"start_navigation", "start_inspection_route"}
+        writes = (
+            name in motions
+            or name in domain_motions
+            or any(tool.get("writes") and tool["function"]["name"] == name for tool in tools)
+        )
         if writes:
             if blocked:
                 return _json.dumps({"accepted": False, "reason": blocked})
@@ -345,6 +349,15 @@ async def execute_conversation_turn(
                 return _json.dumps({"accepted": False, "reason": blocked})
             result = await motions[name](**args, run=run)
         elif invoke_domain_tool and any(tool["function"]["name"] == name for tool in (domain_tools or [])):
+            if name in domain_motions:
+                if run is not None and run.motion_submitted and run.persistent_task:
+                    blocked = "task_active"
+                    return _json.dumps({"accepted": False, "reason": blocked})
+                receipt = motion_guard(admit, tool_call_id) if motion_guard else {
+                    "accepted": False, "reason": "motion_guard_unavailable"}
+                if receipt.get("accepted") is not True:
+                    blocked = str(receipt.get("reason") or receipt.get("error") or "motion_rejected")
+                    return _json.dumps({"accepted": False, "reason": blocked})
             try:
                 result = await invoke_domain_tool(
                     name,
@@ -360,8 +373,11 @@ async def execute_conversation_turn(
                 if "unexpected keyword argument" not in str(exc):
                     raise
                 result = await invoke_domain_tool(name, args)
-            owner._record_domain_task(run, name, result)
-            owner._sync_cached_domain_task(run)
+            target_run = run if run is not None else (
+                owner._active_run if name in {"get_navigation_status", "get_inspection_status"} else None
+            )
+            owner._record_domain_task(target_run, name, result)
+            owner._sync_cached_domain_task(target_run)
         elif name in {"web_search", "web_extract"}:
             result = await execute_web_tool(name, args)
         elif name in {"skills_list", "skill_view"}:
@@ -676,7 +692,13 @@ async def execute_conversation_turn(
                 updated = store.update_message(conversation_id, identity, value, metadata)
                 owner.agent_message.publish({**updated, "ts": time.time(), "phase": "specialist_review"})
 
-        def codex_approval(request):
+        def cancel_turn_approvals() -> None:
+            for cancelled in store.cancel_pending_approvals(conversation_id, turn_id):
+                owner._publish_conversation_event("agent_approval", conversation_id, approval=cancelled)
+
+        def codex_approval(request, *, stop=None):
+            if stop is not None and stop.is_set():
+                return "decline"
             request_id = str(request.get("id") or f"codex-{turn_id}")
             method = str(request.get("method") or "codex_action")
             arguments = request.get("params") or {}
@@ -685,16 +707,37 @@ async def execute_conversation_turn(
                 f"codex:{method.rsplit('/', 1)[-1]}", arguments,
             )
             owner._publish_conversation_event("agent_approval", conversation_id, approval=approval)
+            approval_message_id = f"approval-{approval['approval_id']}"
             message(
                 "tool", "等待确认外部 Agent 操作", "approval",
-                message_id=f"approval-{approval['approval_id']}",
-                metadata={**approval, "method": method},
+                message_id=approval_message_id,
+                metadata={**approval, "method": method, "status": "running", "activity_state": "awaiting"},
             )
             while approval["state"] == "pending":
-                if store.turn(conversation_id, turn_id)["state"] != "running":
-                    return "decline"
-                approval = store.wait_approval(conversation_id, approval["approval_id"], timeout=0.5)
-            return "accept" if approval["state"] == "approved" else "decline"
+                if (stop is not None and stop.is_set()) or store.turn(conversation_id, turn_id)["state"] != "running":
+                    cancel_turn_approvals()
+                    approval = store.approval(conversation_id, approval["approval_id"])
+                    break
+                approval = store.wait_approval(conversation_id, approval["approval_id"], timeout=0.1)
+            approved = approval["state"] == "approved" and not (stop is not None and stop.is_set())
+            final_state = "approved" if approved else ("denied" if approval["state"] == "denied" else "cancelled")
+            final_status = "completed" if approved else ("failed" if final_state == "denied" else "cancelled")
+            final_text = (
+                "已允许外部 Agent 操作"
+                if approved
+                else ("已拒绝外部 Agent 操作" if final_state == "denied" else "已取消外部 Agent 操作")
+            )
+            final_metadata = {
+                **approval,
+                "state": final_state,
+                "method": method,
+                "status": final_status,
+                "activity_type": activity_type("approval", role="tool"),
+                "activity_state": normalize_activity_state(final_status),
+            }
+            updated = store.update_message(conversation_id, approval_message_id, final_text, final_metadata)
+            owner.agent_message.publish({**updated, "ts": time.time(), "phase": "approval"})
+            return "accept" if approved else "decline"
 
         def context_event(event):
             identity = f"context-{turn_id}"
@@ -736,6 +779,8 @@ async def execute_conversation_turn(
             run_kwargs["conversation_id"] = conversation_id
         if _supports_kwarg(run_turn, "workspace_cwd"):
             run_kwargs["workspace_cwd"] = workspace_cwd
+        if _supports_kwarg(run_turn, "cancel_approvals"):
+            run_kwargs["cancel_approvals"] = cancel_turn_approvals
         result = await run_turn(**run_kwargs)
         if store.turn(conversation_id, turn_id)["state"] != "running":
             raise asyncio.CancelledError

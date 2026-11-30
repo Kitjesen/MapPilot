@@ -25,13 +25,21 @@ export function removeFrom(scene: THREE.Scene, obj: THREE.Object3D | undefined |
   scene.remove(obj)
   const geometries = new Set<THREE.BufferGeometry>()
   const materials = new Set<THREE.Material>()
+  const textures = new Set<THREE.Texture>()
   obj.traverse(child => {
     const mesh = child as THREE.Mesh
     if (mesh.geometry) geometries.add(mesh.geometry)
     if (mesh.material) (Array.isArray(mesh.material) ? mesh.material : [mesh.material])
-      .forEach(material => materials.add(material))
+      .forEach(material => {
+        materials.add(material)
+        const mapped = material as THREE.Material & { map?: THREE.Texture | null }
+        if (mapped.map && typeof mapped.map.dispose === 'function') {
+          textures.add(mapped.map)
+        }
+      })
   })
   geometries.forEach(geometry => geometry.dispose())
+  textures.forEach(texture => texture.dispose())
   materials.forEach(material => material.dispose())
 }
 

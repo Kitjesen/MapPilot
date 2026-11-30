@@ -158,7 +158,7 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
               <LayerButton active={layers.structuralMesh} icon={<Box size={13} />} label="结构模型" onClick={() => onToggleLayer('structuralMesh')} />
             )}
             {isMappingSession ? (
-              <LayerButton active={mappingView === 'points'} icon={<Cloud size={13} />} label="空间点云" onClick={onToggleMappingView} />
+              <LayerButton active={mappingView !== 'coverage'} icon={<Cloud size={13} />} label="空间点云" onClick={onToggleMappingView} />
             ) : (
               <LayerButton active={layers.cloud} icon={<Cloud size={13} />} label="地图点云" onClick={() => onToggleLayer('cloud')} />
             )}

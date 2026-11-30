@@ -19,11 +19,25 @@ class _Commands:
         self.calls: list[tuple[str, str]] = []
         self.ack = ack
 
-    def start_exploration(self, *, reason: str) -> bool:
+    def start_exploration(
+        self,
+        exploration_run_id: str,
+        product_session_id: str,
+        reason: str = "operator_start",
+        request_id: str | None = None,
+    ) -> bool:
+        assert exploration_run_id and product_session_id
         self.calls.append(("start", reason))
         return self.ack
 
-    def stop_exploration(self, *, reason: str) -> bool:
+    def stop_exploration(
+        self,
+        exploration_run_id: str,
+        product_session_id: str,
+        reason: str = "operator_stop",
+        request_id: str | None = None,
+    ) -> bool:
+        assert product_session_id
         self.calls.append(("stop", reason))
         return self.ack
 

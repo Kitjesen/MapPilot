@@ -14,6 +14,7 @@ TEST_ROOT="${LINGTU_NATIVE_RELEASE_TEST_ROOT:-}"
 TEST_CONTROL="${LINGTU_NATIVE_RELEASE_TEST_CONTROL:-}"
 TEST_MODE=0
 DRY_RUN=0
+MOVE_PACKAGE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -35,6 +36,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    --move-package)
+      MOVE_PACKAGE=1
       shift
       ;;
     -h|--help)
@@ -88,10 +93,55 @@ if [[ ! "${VERSION}" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; the
   exit 1
 fi
 
-(
-  cd "${PACKAGE_DIR}"
-  sha256sum -c config/native-release-sha256.txt
-)
+verify_release_checksums() {
+  local root_dir="$1"
+  local jobs="${LINGTU_HASH_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+  (
+    cd "${root_dir}"
+    python3 - "${jobs}" config/native-release-sha256.txt <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+from pathlib import Path
+import sys
+
+jobs = max(1, int(sys.argv[1]))
+manifest = Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
+entries = []
+for raw in manifest:
+    line = raw.strip()
+    if not line:
+        continue
+    digest, rel = line.split(maxsplit=1)
+    entries.append((digest.lower(), rel.lstrip("*")))
+
+def check_one(item):
+    expected, rel = item
+    p = Path(rel)
+    if not p.is_file():
+        return (rel, f"MISSING: {rel}")
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(262144), b""):
+            h.update(chunk)
+    actual = h.hexdigest()
+    if actual != expected:
+        return (rel, f"FAILED: {rel}")
+    return None
+
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    failures = [err for err in pool.map(check_one, entries) if err is not None]
+if failures:
+    for _, msg in failures:
+        print(msg, file=sys.stderr)
+    raise SystemExit(1)
+print(f"Verified {len(entries)} release artifact checksums ({jobs} workers): OK")
+PY
+  )
+}
+
+if [[ "${DRY_RUN}" == "1" ]]; then
+  verify_release_checksums "${PACKAGE_DIR}"
+fi
 
 for absolute_path in "${RELEASES_DIR}" "${CURRENT_LINK}" "${STATE_DIR}"; do
   if [[ "${absolute_path}" != /* ]]; then
@@ -242,11 +292,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cp -a "${PACKAGE_DIR}/." "${STAGE_DIR}/"
-(
-  cd "${STAGE_DIR}"
-  sha256sum -c config/native-release-sha256.txt
-)
+if [[ "${MOVE_PACKAGE}" == "1" ]] \
+    && [[ "$(stat -c %d "${PACKAGE_DIR}" 2>/dev/null || echo a)" == "$(stat -c %d "${RELEASES_DIR}" 2>/dev/null || echo b)" ]]; then
+  verify_release_checksums "${PACKAGE_DIR}"
+  rmdir "${STAGE_DIR}"
+  mv -- "${PACKAGE_DIR}" "${STAGE_DIR}"
+else
+  cp -a "${PACKAGE_DIR}/." "${STAGE_DIR}/"
+  verify_release_checksums "${STAGE_DIR}"
+fi
 
 OLD_TARGET=""
 if [[ -L "${CURRENT_LINK}" ]]; then

@@ -10,14 +10,14 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::{BusSession, TypedPublisher, TypedSubscriber};
 
 use crate::client::{make_request_id, now_header, now_unix_ns, quat_from_yaw};
-use crate::navd::yaw_from_quat;
+use crate::navd::{now_boottime_ns, read_host_boot_id, yaw_from_quat};
 
 pub const LINGTU_NAV_CLIENT_ABI_VERSION: u32 = 15;
 pub const MAP_SCENE_MAX_POINTS_PER_LAYER: usize = 300_000;
@@ -473,33 +473,231 @@ pub struct CExternalState {
 }
 
 // ============================================================================
+// Concurrent RPC Reply Demultiplexer (per reply topic)
+// ============================================================================
+
+const RPC_DEMUX_MAX_REPLIES: usize = 256;
+const RPC_DEMUX_TTL: Duration = Duration::from_secs(30);
+
+struct RpcDemuxState<T> {
+    reader_active: bool,
+    replies: HashMap<String, (Instant, T)>,
+    order: VecDeque<String>,
+}
+
+impl<T> Default for RpcDemuxState<T> {
+    fn default() -> Self {
+        Self {
+            reader_active: false,
+            replies: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+struct RpcDemux<T> {
+    inner: Mutex<RpcDemuxState<T>>,
+    cv: Condvar,
+}
+
+impl<T> Default for RpcDemux<T> {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(RpcDemuxState::default()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+struct DemuxReaderGuard<'a, T> {
+    demux: &'a RpcDemux<T>,
+}
+
+impl<T> Drop for DemuxReaderGuard<'_, T> {
+    fn drop(&mut self) {
+        let mut st = self.demux.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.reader_active = false;
+        self.demux.cv.notify_all();
+    }
+}
+
+enum DemuxTurn<'a, T> {
+    Matched(T),
+    Reader(DemuxReaderGuard<'a, T>),
+    WaitAgain,
+}
+
+impl<T> RpcDemux<T> {
+    fn prune_locked(st: &mut RpcDemuxState<T>, now: Instant) {
+        while let Some(front) = st.order.front() {
+            let expired = st
+                .replies
+                .get(front)
+                .is_none_or(|(ts, _)| now.saturating_duration_since(*ts) > RPC_DEMUX_TTL);
+            if expired {
+                if let Some(k) = st.order.pop_front() {
+                    st.replies.remove(&k);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_pop(&self, req_id: &str) -> Option<T> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_locked(&mut st, Instant::now());
+        st.replies.remove(req_id).map(|(_, v)| v)
+    }
+
+    fn stash(&self, reply_id: String, reply: T) {
+        if reply_id.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_locked(&mut st, now);
+        if st.replies.contains_key(&reply_id) {
+            st.replies.insert(reply_id, (now, reply));
+        } else {
+            while st.replies.len() >= RPC_DEMUX_MAX_REPLIES {
+                if let Some(old) = st.order.pop_front() {
+                    st.replies.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            st.order.push_back(reply_id.clone());
+            st.replies.insert(reply_id, (now, reply));
+        }
+        self.cv.notify_all();
+    }
+
+    fn acquire_or_wait(&self, req_id: &str, max_wait: Duration) -> DemuxTurn<'_, T> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_locked(&mut st, Instant::now());
+        if let Some((_, reply)) = st.replies.remove(req_id) {
+            return DemuxTurn::Matched(reply);
+        }
+        if !st.reader_active {
+            st.reader_active = true;
+            return DemuxTurn::Reader(DemuxReaderGuard { demux: self });
+        }
+        let (mut st, _) = self
+            .cv
+            .wait_timeout(st, max_wait.max(Duration::from_millis(1)))
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, reply)) = st.replies.remove(req_id) {
+            return DemuxTurn::Matched(reply);
+        }
+        DemuxTurn::WaitAgain
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exchange<PubFn, WaitFn, TakeFn, IdFn>(
+        &self,
+        req_id: &str,
+        timeout: Duration,
+        retry_interval: Duration,
+        poll_slice: Duration,
+        mut publish: PubFn,
+        mut wait_take: WaitFn,
+        mut try_take: TakeFn,
+        reply_id: IdFn,
+        timeout_err: String,
+    ) -> Result<T, String>
+    where
+        PubFn: FnMut() -> Result<(), String>,
+        WaitFn: FnMut(Duration) -> Result<Option<T>, String>,
+        TakeFn: FnMut() -> Result<Option<T>, String>,
+        IdFn: Fn(&T) -> &str,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut next_pub = Instant::now();
+        while Instant::now() < deadline {
+            let now = Instant::now();
+            if now >= next_pub {
+                publish()?;
+                next_pub = now + retry_interval;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let until_pub = next_pub
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            let slice = poll_slice.min(remaining).min(until_pub);
+            match self.acquire_or_wait(req_id, slice) {
+                DemuxTurn::Matched(reply) => return Ok(reply),
+                DemuxTurn::WaitAgain => {}
+                DemuxTurn::Reader(_guard) => {
+                    let mut matched = None;
+                    if let Some(reply) = wait_take(slice)? {
+                        let rid = reply_id(&reply).to_owned();
+                        if rid == req_id {
+                            matched = Some(reply);
+                        } else {
+                            self.stash(rid, reply);
+                        }
+                    }
+                    while let Some(extra) = try_take()? {
+                        let rid = reply_id(&extra).to_owned();
+                        if matched.is_none() && rid == req_id {
+                            matched = Some(extra);
+                        } else {
+                            self.stash(rid, extra);
+                        }
+                    }
+                    if let Some(reply) = matched {
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
+        if let Some(reply) = self.try_pop(req_id) {
+            return Ok(reply);
+        }
+        Err(timeout_err)
+    }
+}
+
+// ============================================================================
 // Process-local Zenoh Client Session
 // ============================================================================
 
 struct NavClientHandle {
     _session: BusSession,
     boot_id: String,
+    host_boot_id: String,
     nav_cmd_pub: TypedPublisher<msg::NavigationCommandRequest>,
     nav_ack_sub: TypedSubscriber<msg::NavigationCommandAck>,
+    nav_ack_demux: RpcDemux<msg::NavigationCommandAck>,
     nav_state_sub: TypedSubscriber<msg::NavigationState>,
     goal_status_sub: TypedSubscriber<msg::NavigationGoalStatus>,
     plan_req_pub: TypedPublisher<msg::PlanRequest>,
     plan_res_sub: TypedSubscriber<msg::PlanResult>,
+    plan_res_demux: RpcDemux<msg::PlanResult>,
     sem_req_pub: TypedPublisher<msg::SemanticViewRequest>,
     sem_res_sub: TypedSubscriber<msg::SemanticViewResult>,
+    sem_res_demux: RpcDemux<msg::SemanticViewResult>,
     slam_req_pub: TypedPublisher<msg::RelocalizationRequest>,
     slam_res_sub: TypedSubscriber<msg::RelocalizationResponse>,
+    slam_res_demux: RpcDemux<msg::RelocalizationResponse>,
     ext_cmd_pub: TypedPublisher<msg::ExternalCommand>,
     ext_state_sub: TypedSubscriber<msg::ExternalControlState>,
     exp_cmd_pub: TypedPublisher<msg::ExplorationCommandRequest>,
     exp_ack_sub: TypedSubscriber<msg::ExplorationCommandAck>,
+    exp_ack_demux: RpcDemux<msg::ExplorationCommandAck>,
     exp_event_sub: TypedSubscriber<msg::ExplorationRunEvent>,
     insp_req_pub: TypedPublisher<msg::InspectionTaskRequest>,
     insp_ack_sub: TypedSubscriber<msg::InspectionTaskAck>,
+    insp_ack_demux: RpcDemux<msg::InspectionTaskAck>,
     insp_event_sub: TypedSubscriber<msg::InspectionTaskEvent>,
     op_ctrl_pub: TypedPublisher<msg::OperatorMotionControl>,
     op_sample_pub: TypedPublisher<msg::OperatorMotionSample>,
     op_ack_sub: TypedSubscriber<msg::OperatorMotionAck>,
+    op_ack_demux: RpcDemux<msg::OperatorMotionAck>,
     op_status_sub: TypedSubscriber<msg::OperatorMotionStatus>,
     global_path_sub: TypedSubscriber<msg::Path>,
     local_path_sub: TypedSubscriber<msg::Path>,
@@ -531,6 +729,7 @@ impl NavClientHandle {
     fn open(domain_id: i32) -> Result<Self, String> {
         let session = BusSession::open(domain_id, None)?;
         let boot_id = format!("nav-client-rs-{}-{}", std::process::id(), now_unix_ns());
+        let host_boot_id = read_host_boot_id(None);
         Ok(Self {
             nav_cmd_pub: session.declare_typed_publisher(
                 topics::NAV_COMMAND_REQUEST.wire_key,
@@ -540,6 +739,7 @@ impl NavClientHandle {
                 topics::NAV_COMMAND_ACK.wire_key,
                 topics::NAV_COMMAND_ACK.qos,
             )?,
+            nav_ack_demux: RpcDemux::default(),
             nav_state_sub: session.declare_typed_subscriber(
                 topics::NAV_STATE.wire_key,
                 topics::NAV_STATE.qos,
@@ -556,6 +756,7 @@ impl NavClientHandle {
                 topics::PLAN_RESULT.wire_key,
                 topics::PLAN_RESULT.qos,
             )?,
+            plan_res_demux: RpcDemux::default(),
             sem_req_pub: session.declare_typed_publisher(
                 topics::SEMANTIC_VIEW_REQUEST.wire_key,
                 topics::SEMANTIC_VIEW_REQUEST.qos,
@@ -564,6 +765,7 @@ impl NavClientHandle {
                 topics::SEMANTIC_VIEW_RESULT.wire_key,
                 topics::SEMANTIC_VIEW_RESULT.qos,
             )?,
+            sem_res_demux: RpcDemux::default(),
             slam_req_pub: session.declare_typed_publisher(
                 topics::SLAM_RELOCALIZATION_REQUEST.wire_key,
                 topics::SLAM_RELOCALIZATION_REQUEST.qos,
@@ -572,6 +774,7 @@ impl NavClientHandle {
                 topics::SLAM_RELOCALIZATION_RESPONSE.wire_key,
                 topics::SLAM_RELOCALIZATION_RESPONSE.qos,
             )?,
+            slam_res_demux: RpcDemux::default(),
             ext_cmd_pub: session.declare_typed_publisher(
                 topics::EXTERNAL_COMMAND.wire_key,
                 topics::EXTERNAL_COMMAND.qos,
@@ -588,6 +791,7 @@ impl NavClientHandle {
                 topics::EXPLORATION_ACK.wire_key,
                 topics::EXPLORATION_ACK.qos,
             )?,
+            exp_ack_demux: RpcDemux::default(),
             exp_event_sub: session.declare_typed_subscriber(
                 topics::EXPLORATION_RUN_EVENT.wire_key,
                 topics::EXPLORATION_RUN_EVENT.qos,
@@ -600,6 +804,7 @@ impl NavClientHandle {
                 topics::INSPECTION_TASK_ACK.wire_key,
                 topics::INSPECTION_TASK_ACK.qos,
             )?,
+            insp_ack_demux: RpcDemux::default(),
             insp_event_sub: session.declare_typed_subscriber(
                 topics::INSPECTION_TASK_EVENT.wire_key,
                 topics::INSPECTION_TASK_EVENT.qos,
@@ -616,6 +821,7 @@ impl NavClientHandle {
                 topics::OPERATOR_MOTION_ACK.wire_key,
                 topics::OPERATOR_MOTION_ACK.qos,
             )?,
+            op_ack_demux: RpcDemux::default(),
             op_status_sub: session.declare_typed_subscriber(
                 topics::OPERATOR_MOTION_STATUS.wire_key,
                 topics::OPERATOR_MOTION_STATUS.qos,
@@ -646,6 +852,7 @@ impl NavClientHandle {
             )?,
             _session: session,
             boot_id,
+            host_boot_id,
             state: Mutex::new(CachedState::default()),
         })
     }
@@ -662,21 +869,18 @@ impl NavClientHandle {
             req.client_id = self.boot_id.clone();
         }
         req.header = now_header("map");
-        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
-        let deadline = Instant::now() + timeout;
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                self.nav_cmd_pub.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(120);
-            }
-            if let Some((ack, _)) = self.nav_ack_sub.wait_take(Duration::from_millis(20))? {
-                if ack.request_id == req.request_id {
-                    return Ok(ack);
-                }
-            }
-        }
-        Err(format!("navigation command timed out (request_id={})", req.request_id))
+        let req_id = req.request_id.clone();
+        self.nav_ack_demux.exchange(
+            &req_id,
+            Duration::from_millis(timeout_ms.max(1) as u64),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            || self.nav_cmd_pub.publish(&req),
+            |w| self.nav_ack_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
+            || self.nav_ack_sub.take().map(|o| o.map(|(m, _)| m)),
+            |ack| ack.request_id.as_str(),
+            format!("navigation command timed out (request_id={req_id})"),
+        )
     }
 
     fn send_explore_cmd(
@@ -688,20 +892,18 @@ impl NavClientHandle {
             req.request_id = make_request_id("exp");
         }
         req.header = now_header("map");
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                self.exp_cmd_pub.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(120);
-            }
-            if let Some((ack, _)) = self.exp_ack_sub.wait_take(Duration::from_millis(20))? {
-                if ack.request_id == req.request_id {
-                    return Ok(ack);
-                }
-            }
-        }
-        Err(format!("exploration command timed out (request_id={})", req.request_id))
+        let req_id = req.request_id.clone();
+        self.exp_ack_demux.exchange(
+            &req_id,
+            Duration::from_millis(timeout_ms.max(1) as u64),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            || self.exp_cmd_pub.publish(&req),
+            |w| self.exp_ack_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
+            || self.exp_ack_sub.take().map(|o| o.map(|(m, _)| m)),
+            |ack| ack.request_id.as_str(),
+            format!("exploration command timed out (request_id={req_id})"),
+        )
     }
 
     fn send_inspection_cmd(
@@ -713,20 +915,18 @@ impl NavClientHandle {
             req.request_id = make_request_id("insp");
         }
         req.header = now_header("map");
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                self.insp_req_pub.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(120);
-            }
-            if let Some((ack, _)) = self.insp_ack_sub.wait_take(Duration::from_millis(20))? {
-                if ack.request_id == req.request_id {
-                    return Ok(ack);
-                }
-            }
-        }
-        Err(format!("inspection command timed out (request_id={})", req.request_id))
+        let req_id = req.request_id.clone();
+        self.insp_ack_demux.exchange(
+            &req_id,
+            Duration::from_millis(timeout_ms.max(1) as u64),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            || self.insp_req_pub.publish(&req),
+            |w| self.insp_ack_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
+            || self.insp_ack_sub.take().map(|o| o.map(|(m, _)| m)),
+            |ack| ack.request_id.as_str(),
+            format!("inspection command timed out (request_id={req_id})"),
+        )
     }
 
     fn send_op_ctrl(
@@ -741,15 +941,46 @@ impl NavClientHandle {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
         let mut next_pub = Instant::now();
         while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
+            let now = Instant::now();
+            if now >= next_pub {
                 self.op_ctrl_pub.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(100);
+                next_pub = now + Duration::from_millis(100);
             }
-            if let Some((ack, _)) = self.op_ack_sub.wait_take(Duration::from_millis(15))? {
-                if ack.request_id == req.request_id {
-                    return Ok(ack);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let until_pub = next_pub
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            let slice = Duration::from_millis(15).min(remaining).min(until_pub);
+            match self.op_ack_demux.acquire_or_wait(&req.request_id, slice) {
+                DemuxTurn::Matched(ack) => return Ok(ack),
+                DemuxTurn::WaitAgain => {}
+                DemuxTurn::Reader(_guard) => {
+                    let mut matched = None;
+                    if let Some((ack, _)) = self.op_ack_sub.wait_take(slice)? {
+                        if ack.request_id == req.request_id {
+                            matched = Some(ack);
+                        } else {
+                            self.op_ack_demux.stash(ack.request_id.clone(), ack);
+                        }
+                    }
+                    while let Some((extra, _)) = self.op_ack_sub.take()? {
+                        if matched.is_none() && extra.request_id == req.request_id {
+                            matched = Some(extra);
+                        } else {
+                            self.op_ack_demux.stash(extra.request_id.clone(), extra);
+                        }
+                    }
+                    if let Some(ack) = matched {
+                        return Ok(ack);
+                    }
                 }
             }
+        }
+        if let Some(ack) = self.op_ack_demux.try_pop(&req.request_id) {
+            return Ok(ack);
         }
         Err(format!("operator motion control timed out (request_id={})", req.request_id))
     }
@@ -1062,22 +1293,17 @@ pub unsafe extern "C" fn lingtu_nav_client_preview_plan(
                     goal: msg::Point { x, y, z },
                     acceptance_radius_m,
                 };
-                let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
-                let mut next_pub = Instant::now();
-                let mut got = None;
-                while Instant::now() < deadline {
-                    if Instant::now() >= next_pub {
-                        c.plan_req_pub.publish(&req)?;
-                        next_pub = Instant::now() + Duration::from_millis(150);
-                    }
-                    if let Some((res, _)) = c.plan_res_sub.wait_take(Duration::from_millis(20))? {
-                        if res.request_id == req_id {
-                            got = Some(res);
-                            break;
-                        }
-                    }
-                }
-                got.ok_or_else(|| format!("plan preview timed out (request_id={req_id})"))?
+                c.plan_res_demux.exchange(
+                    &req_id,
+                    Duration::from_millis(timeout_ms.max(1) as u64),
+                    Duration::from_millis(150),
+                    Duration::from_millis(20),
+                    || c.plan_req_pub.publish(&req),
+                    |w| c.plan_res_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
+                    || c.plan_res_sub.take().map(|o| o.map(|(m, _)| m)),
+                    |res| res.request_id.as_str(),
+                    format!("plan preview timed out (request_id={req_id})"),
+                )?
             }
         };
 
@@ -1170,45 +1396,43 @@ pub unsafe extern "C" fn lingtu_nav_client_query_semantic_views(
             camera_horizontal_fov_rad,
             views: msg_views,
         };
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                c.sem_req_pub.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(150);
-            }
-            if let Some((res, _)) = c.sem_res_sub.wait_take(Duration::from_millis(20))? {
-                if res.request_id == req_id {
-                    let dst = &mut *result;
-                    dst.timestamp_s = stamp_to_s(&res.header.stamp);
-                    write_fixed(&mut dst.frame_id, &res.header.frame_id);
-                    write_fixed(&mut dst.request_id, &res.request_id);
-                    write_fixed(&mut dst.boot_id, &res.boot_id);
-                    write_fixed(&mut dst.map_id, &res.map_id);
-                    dst.map_content_epoch = res.map_content_epoch;
-                    dst.frame_epoch = res.frame_epoch;
-                    dst.reference_z = res.reference_z;
-                    dst.available = i32::from(res.available);
-                    dst.geometry_exhausted = i32::from(res.geometry_exhausted);
-                    write_fixed(&mut dst.reason, &res.reason);
-                    let n = res.candidates.len().min(SEMANTIC_VIEW_MAX_CANDIDATES);
-                    dst.candidate_count = n as u32;
-                    for (slot, cand) in dst.candidates[..n].iter_mut().zip(res.candidates.iter()) {
-                        *slot = CSemanticViewCandidate {
-                            x: cand.position.x,
-                            y: cand.position.y,
-                            z: cand.position.z,
-                            yaw: cand.yaw,
-                            score: cand.score,
-                            route_cost_m: cand.route_cost_m,
-                            visible_cells: cand.visible_cells,
-                        };
-                    }
-                    return Ok(0);
-                }
-            }
+        let res = c.sem_res_demux.exchange(
+            &req_id,
+            Duration::from_millis(timeout_ms.max(1) as u64),
+            Duration::from_millis(150),
+            Duration::from_millis(20),
+            || c.sem_req_pub.publish(&req),
+            |w| c.sem_res_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
+            || c.sem_res_sub.take().map(|o| o.map(|(m, _)| m)),
+            |r| r.request_id.as_str(),
+            format!("semantic view query timed out (request_id={req_id})"),
+        )?;
+        let dst = &mut *result;
+        dst.timestamp_s = stamp_to_s(&res.header.stamp);
+        write_fixed(&mut dst.frame_id, &res.header.frame_id);
+        write_fixed(&mut dst.request_id, &res.request_id);
+        write_fixed(&mut dst.boot_id, &res.boot_id);
+        write_fixed(&mut dst.map_id, &res.map_id);
+        dst.map_content_epoch = res.map_content_epoch;
+        dst.frame_epoch = res.frame_epoch;
+        dst.reference_z = res.reference_z;
+        dst.available = i32::from(res.available);
+        dst.geometry_exhausted = i32::from(res.geometry_exhausted);
+        write_fixed(&mut dst.reason, &res.reason);
+        let n = res.candidates.len().min(SEMANTIC_VIEW_MAX_CANDIDATES);
+        dst.candidate_count = n as u32;
+        for (slot, cand) in dst.candidates[..n].iter_mut().zip(res.candidates.iter()) {
+            *slot = CSemanticViewCandidate {
+                x: cand.position.x,
+                y: cand.position.y,
+                z: cand.position.z,
+                yaw: cand.yaw,
+                score: cand.score,
+                route_cost_m: cand.route_cost_m,
+                visible_cells: cand.visible_cells,
+            };
         }
-        Err(format!("semantic view query timed out (request_id={req_id})"))
+        Ok(0)
     })
 }
 
@@ -1418,29 +1642,27 @@ pub unsafe extern "C" fn lingtu_nav_client_slam_command(
             },
             timeout_s: (timeout_ms.max(100) as f64) * 1e-3,
         };
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100) as u64);
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                c.slam_req_pub.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(200);
-            }
-            if let Some((resp, _)) = c.slam_res_sub.wait_take(Duration::from_millis(25))? {
-                if resp.request_id == req_id {
-                    let dst = &mut *response;
-                    dst.success = i32::from(resp.success);
-                    dst.map_loaded = i32::from(resp.map_loaded);
-                    write_fixed(&mut dst.request_id, &resp.request_id);
-                    write_fixed(&mut dst.action, &resp.action);
-                    write_fixed(&mut dst.engine, &resp.engine);
-                    write_fixed(&mut dst.state, &resp.state);
-                    write_fixed(&mut dst.message, &resp.message);
-                    dst.quality = resp.quality;
-                    return Ok(0);
-                }
-            }
-        }
-        Err(format!("slam command timed out (request_id={req_id})"))
+        let resp = c.slam_res_demux.exchange(
+            &req_id,
+            Duration::from_millis(timeout_ms.max(100) as u64),
+            Duration::from_millis(200),
+            Duration::from_millis(25),
+            || c.slam_req_pub.publish(&req),
+            |w| c.slam_res_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
+            || c.slam_res_sub.take().map(|o| o.map(|(m, _)| m)),
+            |r| r.request_id.as_str(),
+            format!("slam command timed out (request_id={req_id})"),
+        )?;
+        let dst = &mut *response;
+        dst.success = i32::from(resp.success);
+        dst.map_loaded = i32::from(resp.map_loaded);
+        write_fixed(&mut dst.request_id, &resp.request_id);
+        write_fixed(&mut dst.action, &resp.action);
+        write_fixed(&mut dst.engine, &resp.engine);
+        write_fixed(&mut dst.state, &resp.state);
+        write_fixed(&mut dst.message, &resp.message);
+        dst.quality = resp.quality;
+        Ok(0)
     })
 }
 
@@ -1731,10 +1953,10 @@ pub unsafe extern "C" fn lingtu_nav_client_external_frame(
             };
         }
         let cmd = msg::ExternalCommand {
-            host_boot_id: c.boot_id.clone(),
+            host_boot_id: c.host_boot_id.clone(),
             session_id: opt_cstr(session_id),
             frame_sequence: sequence,
-            source_boottime_ns: now_unix_ns(),
+            source_boottime_ns: now_boottime_ns(),
             input_window,
             heartbeat: false,
             joints: out_joints,
@@ -1751,10 +1973,10 @@ pub unsafe extern "C" fn lingtu_nav_client_external_heartbeat(
 ) -> c_int {
     with_handle(handle, |c| {
         let cmd = msg::ExternalCommand {
-            host_boot_id: c.boot_id.clone(),
+            host_boot_id: c.host_boot_id.clone(),
             session_id: opt_cstr(session_id),
             frame_sequence: 0,
-            source_boottime_ns: now_unix_ns(),
+            source_boottime_ns: now_boottime_ns(),
             input_window: 0,
             heartbeat: true,
             joints: Default::default(),
@@ -2488,13 +2710,22 @@ unsafe fn take_path_impl(
     } else {
         &c.local_path_sub
     };
-    if let Some((p, _, drained)) = sub.take_latest()? {
-        st.seq += drained as u64;
-        let seq = st.seq;
-        if is_global {
-            st.pending_global_path = Some((seq, p));
-        } else {
-            st.pending_local_path = Some((seq, p));
+    // Keep a probed snapshot intact during the follow-up copy call so newly arriving
+    // paths cannot change point_count between probe and copy.
+    let has_pending = if is_global {
+        st.pending_global_path.is_some()
+    } else {
+        st.pending_local_path.is_some()
+    };
+    if !has_pending || points.is_null() {
+        if let Some((p, _, drained)) = sub.take_latest()? {
+            st.seq += drained as u64;
+            let seq = st.seq;
+            if is_global {
+                st.pending_global_path = Some((seq, p));
+            } else {
+                st.pending_local_path = Some((seq, p));
+            }
         }
     }
     let slot = if is_global {
@@ -2566,10 +2797,12 @@ pub unsafe extern "C" fn lingtu_nav_client_take_traversability_grid(
             return Err("header pointer is null".to_owned());
         }
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((g, _, drained)) = c.trav_sub.take_latest()? {
-            if g.data.len() <= TRAVERSABILITY_MAX_CELLS {
-                st.seq += drained as u64;
-                st.pending_trav = Some((st.seq, g));
+        if st.pending_trav.is_none() || cells.is_null() {
+            if let Some((g, _, drained)) = c.trav_sub.take_latest()? {
+                if g.data.len() <= TRAVERSABILITY_MAX_CELLS {
+                    st.seq += drained as u64;
+                    st.pending_trav = Some((st.seq, g));
+                }
             }
         }
         let Some((seq, ref g)) = st.pending_trav else {
@@ -2646,18 +2879,20 @@ pub unsafe extern "C" fn lingtu_nav_client_take_map_scene(
             return Err("header pointer is null".to_owned());
         }
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((sc, _, drained)) = c.map_scene_sub.take_latest()? {
-            let drained_u64 = drained as u64;
-            st.scene_health.received_samples += drained_u64;
-            st.scene_health.valid_samples += drained_u64;
-            let prior_pending = u64::from(st.pending_scene.is_some());
-            st.scene_health.replaced_samples += prior_pending + drained_u64.saturating_sub(1);
-            st.seq += drained_u64;
-            st.scene_health.last_receive_sequence = st.seq;
-            st.scene_health.last_generation = sc.generation;
-            st.scene_health.last_sample_timestamp_s = stamp_to_s(&sc.header.stamp);
-            st.scene_health.pending = 1;
-            st.pending_scene = Some((st.seq, sc));
+        if st.pending_scene.is_none() || buffers.is_null() {
+            if let Some((sc, _, drained)) = c.map_scene_sub.take_latest()? {
+                let drained_u64 = drained as u64;
+                st.scene_health.received_samples += drained_u64;
+                st.scene_health.valid_samples += drained_u64;
+                let prior_pending = u64::from(st.pending_scene.is_some());
+                st.scene_health.replaced_samples += prior_pending + drained_u64.saturating_sub(1);
+                st.seq += drained_u64;
+                st.scene_health.last_receive_sequence = st.seq;
+                st.scene_health.last_generation = sc.generation;
+                st.scene_health.last_sample_timestamp_s = stamp_to_s(&sc.header.stamp);
+                st.scene_health.pending = 1;
+                st.pending_scene = Some((st.seq, sc));
+            }
         }
         let Some((seq, ref sc)) = st.pending_scene else {
             return Ok(0);
@@ -2834,4 +3069,71 @@ pub unsafe extern "C" fn lingtu_nav_client_read_map_scene_health(
         *health = st.scene_health;
         Ok(0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+
+    #[test]
+    fn rpc_demux_concurrent_no_steal() {
+        let demux = Arc::new(RpcDemux::<(String, u32)>::default());
+        let (tx, rx) = mpsc::channel::<(String, u32)>();
+        let _keep_tx = tx.clone();
+        let rx = Arc::new(Mutex::new(rx));
+
+        // Deliver replies in reverse order after a brief delay so the first thread
+        // to claim reader receives replies belonging to other concurrent callers.
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            for i in (0..4u32).rev() {
+                tx.send((format!("req-{i}"), i * 10)).unwrap();
+            }
+        });
+
+        let mut handles = Vec::new();
+        for i in 0..4u32 {
+            let d = Arc::clone(&demux);
+            let r = Arc::clone(&rx);
+            handles.push(thread::spawn(move || {
+                let req_id = format!("req-{i}");
+                let res = d
+                    .exchange(
+                        &req_id,
+                        Duration::from_secs(2),
+                        Duration::from_millis(100),
+                        Duration::from_millis(20),
+                        || Ok(()),
+                        |w| {
+                            let guard = r.lock().unwrap();
+                            match guard.recv_timeout(w) {
+                                Ok(v) => Ok(Some(v)),
+                                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        },
+                        || {
+                            let guard = r.lock().unwrap();
+                            match guard.try_recv() {
+                                Ok(v) => Ok(Some(v)),
+                                Err(mpsc::TryRecvError::Empty) => Ok(None),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        },
+                        |item| item.0.as_str(),
+                        format!("timeout {req_id}"),
+                    )
+                    .expect("expected matching demuxed reply");
+                assert_eq!(res.0, req_id);
+                assert_eq!(res.1, i * 10);
+            }));
+        }
+
+        producer.join().unwrap();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
 }

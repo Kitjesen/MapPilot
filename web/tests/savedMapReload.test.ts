@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { shouldRefreshMapChunks } from '../src/services/mapPreview.ts'
+import { MapPreviewError, shouldRefreshMapChunks } from '../src/services/mapPreview.ts'
 
 const source = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
 const ast = ts.createSourceFile('SceneView.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
@@ -31,9 +31,13 @@ function harness(
     showSavedMapInScene: true, activeMapName: '903room_v4', savedMapCloud: undefined,
     savedMapFlat: undefined, cloud: { frameId: 'map', epoch: 2 }, sseState: { connected: true },
     observe: false, mapListStatus: 'ready', activeMapContentEpoch: 17, requiredSavedMapLod: 'preview',
-    savedMapChunkFocus: null, shouldRefreshMapChunks,
+    savedMapChunkFocus: null, shouldRefreshMapChunks, MapPreviewError,
+    savedMapEpochRefreshRef: { current: null as string | null },
+    loadMaps: () => { },
     savedMapNeedsSceneRebind: () => false, AbortController,
-    setSavedMapLoadError: () => { }, api: { fetchSavedMapPointCloud: fetch }, setSavedMapCloud: (value: unknown) => loaded.push(value),
+    setSavedMapLoadError: () => { },
+    api: { fetchSavedMapPointCloud: fetch, invalidateCoalesced: () => { } },
+    setSavedMapCloud: (value: unknown) => loaded.push(value),
     setTimeout: (callback: () => void) => { timers.set(++sequence, callback); return sequence },
     clearTimeout: (id: number) => timers.delete(id),
     ...overrides,
@@ -163,4 +167,35 @@ test('connection and product session changes restart saved-map loading', () => {
   assert.match(dependencies, /session\?\.product_session_id/)
   assert.match(dependencies, /requiredSavedMapLod/)
   assert.match(dependencies, /savedMapChunkFocus/)
+})
+
+// Bug #38: epoch mismatch refreshes map list once, 4xx stops retrying, and unchunked initial fetch ignores pose motion.
+test('stops retry loops on epoch mismatch and 4xx', async () => {
+  let loadMapCalls = 0
+  let invalidated = 0
+  const epochRef = { current: null as string | null }
+  const hEpoch = harness(async () => {
+    throw new MapPreviewError('地图内容已更新，请刷新地图库后重试', { code: 'epoch_mismatch' })
+  }, {
+    savedMapEpochRefreshRef: epochRef,
+    loadMaps: () => { loadMapCalls += 1 },
+    api: {
+      fetchSavedMapPointCloud: async () => {
+        throw new MapPreviewError('地图内容已更新，请刷新地图库后重试', { code: 'epoch_mismatch' })
+      },
+      invalidateCoalesced: () => { invalidated += 1 },
+    },
+  })
+  await flush()
+  assert.equal(hEpoch.timers.size, 0, 'epoch mismatch must not retry in a 1.5s loop')
+  assert.equal(loadMapCalls, 1)
+  assert.equal(invalidated, 1)
+  hEpoch.cleanup()
+
+  const h404 = harness(async () => {
+    throw new MapPreviewError('地图点云读取失败（HTTP 404）', { status: 404, code: 'http_error' })
+  })
+  await flush()
+  assert.equal(h404.timers.size, 0, 'non-transient 4xx must not retry forever')
+  h404.cleanup()
 })

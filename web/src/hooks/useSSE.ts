@@ -166,6 +166,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
+function snapshotModeFrom(payload: unknown): SSEState['mode'] {
+  if (!isRecord(payload)) return null
+  const raw = isRecord(payload.mode) ? payload.mode : null
+  if (!raw || typeof raw.mode !== 'string') return null
+  return raw as unknown as NonNullable<SSEState['mode']>
+}
+
+function latestModeSnapshot(
+  prev: SSEState['mode'],
+  next: SSEState['mode'],
+): SSEState['mode'] {
+  if (!next) return prev
+  if (!prev) return next
+  if (
+    typeof prev.updated_at === 'number'
+    && Number.isFinite(prev.updated_at)
+    && typeof next.updated_at === 'number'
+    && Number.isFinite(next.updated_at)
+    && next.updated_at < prev.updated_at
+  ) {
+    return prev
+  }
+  return next
+}
+
 function finiteNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
@@ -235,13 +260,31 @@ function snapshotOdometry(snapshot: StateResponse): OdometryEvent | null {
 
 function snapshotSafety(snapshot: StateResponse): SafetyStateEvent | null {
   const raw = snapshot.safety
-  if (!isRecord(raw)) return null
+  const navEstop = snapshot.navigation?.motion?.permission === 'ESTOPPED'
+  if (!isRecord(raw)) {
+    return navEstop ? { type: 'safety_state', estop: true, level: '2' } : null
+  }
   const level = raw.level
+  const estop = Boolean(raw.estop || raw.stop_active || level === 2 || level === '2' || navEstop)
   return {
     type: 'safety_state',
-    estop: Boolean(raw.estop),
+    estop,
     level: typeof level === 'string' ? level : String(level ?? 'unknown'),
   }
+}
+
+function syncSafetyFromNavigation(
+  current: SafetyStateEvent | null,
+  nav: SSEState['navigationStatus'],
+): SafetyStateEvent | null {
+  const permission = nav?.motion?.permission
+  if (permission === 'ESTOPPED') {
+    return current?.estop ? current : { type: 'safety_state', estop: true, level: '2' }
+  }
+  if ((permission === 'CLEAR' || permission === 'HELD') && current?.estop) {
+    return { type: 'safety_state', estop: false, level: '0' }
+  }
+  return current
 }
 
 function snapshotSceneGraph(scene: Awaited<ReturnType<typeof api.fetchSceneGraph>>): SceneGraphEvent {
@@ -276,6 +319,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
   const lastSlamStatusModeRef = useRef<string | null>(null)
   const lastSlamDiagKeyRef = useRef<string>('')
   const lastNavStatusRef = useRef<SSEState['navigationStatus']>(null)
+  const lastModeRef = useRef<{ mode: string; activeMap: string | null } | null>(null)
   const esRef = useRef<EventSource | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -362,6 +406,8 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     if (pending.navigationStatus) {
       const nextNav = latestNavigationStatus(base.navigationStatus, pending.navigationStatus)
       patch.navigationStatus = nextNav
+      const nextSafety = syncSafetyFromNavigation(base.safetyState, nextNav)
+      if (nextSafety !== base.safetyState) patch.safetyState = nextSafety
       lastNavStatusRef.current = nextNav
       if (pending.navigationStatusEvent) events.push(pending.navigationStatusEvent)
     }
@@ -488,6 +534,10 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             )
           const nextNav = latestNavigationStatus(base.navigationStatus, statePayload?.navigation)
           lastNavStatusRef.current = nextNav
+          const nextMode = latestModeSnapshot(base.mode, snapshotModeFrom(statePayload))
+          if (nextMode) {
+            lastModeRef.current = { mode: nextMode.mode, activeMap: nextMode.active_map ?? null }
+          }
           const nextOdom = statePayload && isNewerOdometry(base.odometry, odometry) ? odometry : base.odometry
           lastSyncedOdomRef.current = nextOdom
           return {
@@ -496,6 +546,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             odometry: nextOdom,
             safetyState: safety ?? base.safetyState,
             session: (statePayload?.session as SSEState['session'] | undefined) ?? base.session,
+            mode: nextMode,
             navigationStatus: nextNav,
             visualServoStatus: statePayload?.visual_servo ?? base.visualServoStatus,
             lease: statePayload?.lease ?? base.lease,
@@ -714,6 +765,26 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           if (event.type === 'global_path') {
             motionTelemetry.ingestGlobalPath(event as GlobalPathEvent)
           }
+          if (event.type === 'mode') {
+            const raw = (event.data ?? event) as unknown as { mode?: unknown; active_map?: unknown }
+            const nextMode = typeof raw.mode === 'string' ? raw.mode : null
+            const nextMap = typeof raw.active_map === 'string' && raw.active_map ? raw.active_map : null
+            const prevMode = lastModeRef.current
+            if (nextMode !== null) {
+              const changed = prevMode !== null && (prevMode.mode !== nextMode || prevMode.activeMap !== nextMap)
+              lastModeRef.current = { mode: nextMode, activeMap: nextMap }
+              if (changed) {
+                if (pendingPeriodicRef.current) {
+                  pendingPeriodicRef.current.hasOdometry = false
+                  pendingPeriodicRef.current.odometry = null
+                  pendingPeriodicRef.current.odometryEvent = undefined
+                }
+                emitPose(null, receivedAtMs)
+                motionTelemetry.ingestGlobalPath(null)
+                motionTelemetry.ingestLocalPath(null)
+              }
+            }
+          }
           if (event.type === 'slam_status') {
             const mode = typeof (event as { mode?: unknown }).mode === 'string' ? (event as { mode: string }).mode : null
             const changed = mode !== lastSlamStatusModeRef.current
@@ -853,6 +924,14 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               const safety = snapshotSafety(snapshot)
               if (safety) patch.safetyState = safety
               if (d.session) patch.session = d.session as never
+              const snapMode = snapshotModeFrom(d)
+              if (snapMode) {
+                const nextMode = isInitialSnapshot ? snapMode : latestModeSnapshot(curState.mode, snapMode)
+                patch.mode = nextMode
+                if (nextMode) {
+                  lastModeRef.current = { mode: nextMode.mode, activeMap: nextMode.active_map ?? null }
+                }
+              }
               if (snapshot.navigation) {
                 const nextNav = isInitialSnapshot
                   ? snapshot.navigation
@@ -882,6 +961,8 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             case 'navigation_status': {
               const nextNav = latestNavigationStatus(curState.navigationStatus, (evt.data ?? evt) as never)
               patch.navigationStatus = nextNav
+              const nextSafety = syncSafetyFromNavigation(curState.safetyState, nextNav)
+              if (nextSafety !== curState.safetyState) patch.safetyState = nextSafety
               lastNavStatusRef.current = nextNav
               break
             }
@@ -956,9 +1037,22 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             case 'session':
               patch.session = (evt.data ?? evt) as never
               break
-            case 'mode':
-              patch.mode = (evt.data ?? evt) as never
+            case 'mode': {
+              const nextMode = (evt.data ?? evt) as unknown as SSEState['mode']
+              const prevMode = curState.mode
+              if (
+                prevMode
+                && nextMode
+                && (prevMode.mode !== nextMode.mode || (prevMode.active_map ?? null) !== (nextMode.active_map ?? null))
+              ) {
+                patch.odometry = null
+                lastSyncedOdomRef.current = null
+                patch.globalPath = null
+                patch.localPath = null
+              }
+              patch.mode = nextMode
               break
+            }
             case 'native_traversability':
               patch.nativeTraversability = event as NativeTraversabilityEvent
               break
@@ -1035,6 +1129,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       lastSlamStatusModeRef.current = null
       lastSlamDiagKeyRef.current = ''
       lastNavStatusRef.current = null
+      lastModeRef.current = null
       jointTelemetry.setConnected(false)
       motionTelemetry.setConnected(false)
       if (refreshTimer.current) clearTimeout(refreshTimer.current)

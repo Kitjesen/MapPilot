@@ -241,10 +241,14 @@ impl OnlineLoopBackend {
     }
 
     /// Appends a body-frame scan keyframe to the incremental pose graph and preview grid.
+    /// `odom_pose` must be the raw frontend `odom`-frame body pose; when anchoring after
+    /// relocalization or `restore_mapping`, supply the resolved `map`-frame pose in
+    /// `initial_map_pose` so `latest_map_odom()` stays consistent.
     pub fn append_keyframe(
         &mut self,
         stamp_s: f64,
         odom_pose: &Pose3d,
+        initial_map_pose: Option<&Pose3d>,
         body_points: &[PointXyzit],
         relocalized: bool,
     ) -> Result<LtMapOptOnlineLoopResult, String> {
@@ -268,11 +272,16 @@ impl OnlineLoopBackend {
             raw_cloud
         };
         let odom_opt = pose_to_opt(odom_pose);
+        let initial_map_opt = initial_map_pose.map(pose_to_opt);
         let loops_before = self.backend.loops();
-        let loop_res = match self
-            .backend
-            .append(stamp_s, odom_opt, &body_cloud, relocalized, None)
-        {
+        let loop_res = match self.backend.append_anchored(
+            stamp_s,
+            odom_opt,
+            initial_map_opt,
+            &body_cloud,
+            relocalized,
+            None,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 self.rejected_keyframes += 1;
@@ -659,4 +668,182 @@ fn load_keyframe_timestamps(path: &Path) -> Vec<f64> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn room_body_cloud(pose: &Pose3d) -> Vec<PointXyzit> {
+        let mut pts = Vec::new();
+        for ix in -16..=16 {
+            let x = (ix as f64) * 0.25;
+            for iz in 0..=8 {
+                let z = (iz as f64) * 0.25;
+                for &y in &[-2.5_f64, 2.5_f64] {
+                    pts.push((x, y, z));
+                }
+            }
+        }
+        for iy in -10..=10 {
+            let y = (iy as f64) * 0.25;
+            for iz in 0..=8 {
+                let z = (iz as f64) * 0.25;
+                for &x in &[-4.0_f64, 4.0_f64] {
+                    pts.push((x, y, z));
+                }
+            }
+        }
+        for ix in -16..=16 {
+            for iy in -10..=10 {
+                pts.push(((ix as f64) * 0.25, (iy as f64) * 0.25, 0.0));
+            }
+        }
+        pts.into_iter()
+            .map(|(wx, wy, wz)| PointXyzit {
+                x: (wx - pose.x) as f32,
+                y: (wy - pose.y) as f32,
+                z: (wz - pose.z) as f32,
+                intensity: 1.0,
+                offset_time_ns: 0,
+                line: 0,
+                tag: 0,
+            })
+            .collect()
+    }
+
+    // Verify loop-closure correction is applied once and subsequent keyframes do not compound Delta^2.
+    #[test]
+    fn loop_closure_single_delta() {
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.patch_voxel_m = 0.0;
+        cfg.online_config.voxel_m = 0.15;
+        cfg.online_config.min_time_s = 30.0;
+        cfg.online_config.submap_half_window = 2;
+        let mut ol = OnlineLoopBackend::new(cfg).unwrap();
+
+        let mut last_odom = Pose3d::default();
+        for i in 0..22 {
+            let x = (if i <= 10 { i } else { 21 - i }) as f64 * 0.3;
+            let truth = Pose3d::translation(x, 0.0, 0.0);
+            let odom = Pose3d::translation(
+                x + (i as f64) * (0.075 / 21.0),
+                0.0,
+                (i as f64) * (0.045 / 21.0),
+            );
+            let stamp = (i as f64) * 3.0 + 1.0;
+            let cloud = room_body_cloud(&truth);
+            ol.append_keyframe(stamp, &odom, None, &cloud, false)
+                .unwrap();
+            last_odom = odom;
+        }
+        assert!(ol.summary().loops > 0, "expected loop closure");
+        let loop_mo = ol.latest_map_odom().expect("map_odom after loop");
+        assert!(
+            loop_mo.z.abs() > 1e-3,
+            "expected non-trivial loop correction in z, got {}",
+            loop_mo.z
+        );
+
+        let sparse = vec![PointXyzit {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            intensity: 1.0,
+            offset_time_ns: 0,
+            line: 0,
+            tag: 0,
+        }];
+        for step in 1..=3 {
+            let next_odom = Pose3d::translation(
+                last_odom.x + (step as f64) * 0.4,
+                0.2 * (step as f64),
+                last_odom.z,
+            );
+            ol.append_keyframe(100.0 + step as f64, &next_odom, None, &sparse, false)
+                .unwrap();
+            let mo = ol.latest_map_odom().unwrap();
+            assert!(
+                pose_translation_distance(pose_to_opt(&mo), pose_to_opt(&loop_mo)) < 1e-9,
+                "map_odom drifted after loop at step {step}: {mo:?} vs {loop_mo:?}"
+            );
+            let opt = *ol.optimized_poses().last().unwrap();
+            let expected = opt_to_pose(compose_pose(pose_to_opt(&loop_mo), pose_to_opt(&next_odom)));
+            assert!(
+                pose_translation_distance(pose_to_opt(&opt), pose_to_opt(&expected)) < 1e-9,
+                "keyframe pose compounded loop delta at step {step}"
+            );
+        }
+    }
+
+    // Verify restore_archive + relocalized anchor at T_reloc != I preserves T_reloc without teleporting.
+    #[test]
+    fn restore_anchor_preserves_reloc() {
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.patch_voxel_m = 0.0;
+        cfg.online_config.min_time_s = 1000.0;
+        let mut ol = OnlineLoopBackend::new(cfg.clone()).unwrap();
+        let sparse = vec![PointXyzit {
+            x: 1.0,
+            y: 0.5,
+            z: 0.2,
+            intensity: 1.0,
+            offset_time_ns: 0,
+            line: 0,
+            tag: 0,
+        }];
+        for i in 0..3 {
+            let p = Pose3d::translation((i as f64) * 0.5, 0.0, 0.0);
+            ol.append_keyframe((i + 1) as f64, &p, None, &sparse, false)
+                .unwrap();
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lingtu-ol-restore-{nanos}"));
+        ol.write_archive(&dir, &[], [0.0; 3]).unwrap();
+
+        let mut restored = OnlineLoopBackend::new(cfg).unwrap();
+        assert_eq!(restored.restore_archive(&dir).unwrap(), 3);
+
+        // Relocalized at T_reloc = (5.0, -2.5, 0.3, yaw=90 deg) while Session 2 odom starts at (0.1, 0, 0).
+        let half = std::f64::consts::FRAC_PI_4;
+        let t_reloc = Pose3d {
+            x: 5.0,
+            y: -2.5,
+            z: 0.3,
+            qx: 0.0,
+            qy: 0.0,
+            qz: half.sin(),
+            qw: half.cos(),
+        };
+        let odom0 = Pose3d::translation(0.1, 0.0, 0.0);
+        let map_body0 = opt_to_pose(compose_pose(pose_to_opt(&t_reloc), pose_to_opt(&odom0)));
+        restored
+            .append_keyframe(50.0, &odom0, Some(&map_body0), &sparse, true)
+            .unwrap();
+        let mo0 = restored.latest_map_odom().unwrap();
+        assert!(
+            pose_translation_distance(pose_to_opt(&mo0), pose_to_opt(&t_reloc)) < 1e-9,
+            "first restored keyframe teleported: {mo0:?}"
+        );
+        assert!(pose_yaw_difference(pose_to_opt(&mo0), pose_to_opt(&t_reloc)) < 1e-9);
+
+        let odom1 = Pose3d::translation(0.6, 0.2, 0.0);
+        restored
+            .append_keyframe(51.0, &odom1, None, &sparse, false)
+            .unwrap();
+        let mo1 = restored.latest_map_odom().unwrap();
+        assert!(
+            pose_translation_distance(pose_to_opt(&mo1), pose_to_opt(&t_reloc)) < 1e-9,
+            "subsequent restored keyframe drifted: {mo1:?}"
+        );
+        let opt1 = *restored.optimized_poses().last().unwrap();
+        let expected1 = opt_to_pose(compose_pose(pose_to_opt(&t_reloc), pose_to_opt(&odom1)));
+        assert!(pose_translation_distance(pose_to_opt(&opt1), pose_to_opt(&expected1)) < 1e-9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

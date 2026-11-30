@@ -24,6 +24,12 @@
   }
 }
 
+@media (max-width: 1199px) {
+  .strip {
+    top: 112px;
+  }
+}
+
 @media (max-width: 1120px) {
   :global(body:has([data-gallery-open='true'])) .strip {
     top: 138px;

@@ -14,19 +14,46 @@ export function teleopAvoidanceActive(
   return false
 }
 
+const HARD_SAFETY_HOLD_REASONS = new Set([
+  'estop',
+  'estop_latched',
+  'native_estop_latched',
+  'geofence_breach',
+  'native_control_loop_unhealthy',
+  'driver_not_ready',
+  'native_endpoint_status_unavailable',
+  'native_endpoint_status_missing_or_stale',
+  'native_cmd_vel_publish_disabled',
+  'native_control_authority_invalid',
+  'native_active_cmd_source_invalid',
+  'mode_switch_in_progress',
+  'mode_switch_hold',
+  'run_plan_missing',
+])
+
+function isHardSafetyHold(reason: string | null | undefined): boolean {
+  if (!reason) return false
+  const normalized = reason.trim().toLowerCase()
+  return normalized.startsWith('geofence:') || HARD_SAFETY_HOLD_REASONS.has(normalized)
+}
+
 /** A takeover requires confirmation before autonomy resumes, not between manual inputs. */
 export function teleopInputBlocked(
   product: ProductName | null,
   navigation: NavigationStatusResponse | null,
 ): boolean {
   if (!navigation || navigation.control.authority === 'UNKNOWN') return true
-  if (product !== 'nav') return navigation.control.resume_required
-
-  const takeover = navigation.control.authority === 'OPERATOR'
-    && navigation.control.reason === 'operator_takeover'
   if (navigation.motion.permission === 'ESTOPPED' || navigation.motion.permission === 'UNKNOWN') return true
   if (navigation.motion.permission === 'HELD'
-    && !(takeover && navigation.motion.reason === 'operator_takeover')) return true
+    && (isHardSafetyHold(navigation.motion.reason) || isHardSafetyHold(navigation.control.reason))) {
+    return true
+  }
+  if (product !== 'nav' && product !== 'explore') return navigation.control.resume_required
+
+  // Operator takeover in nav/explore stays usable across autonomy, localization, and obstacle holds.
+  const takeover = navigation.control.authority === 'OPERATOR'
+    && Boolean(navigation.control.reason)
+    && navigation.control.reason !== 'resume_required'
   return navigation.control.resume_required && !takeover
 }
 

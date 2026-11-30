@@ -10,7 +10,7 @@ import { PromptModal, ConfirmModal } from './Modal'
 import { MapStatusIcon } from './MapLibrary.tsx'
 import { MapGallery } from './MapGallery.tsx'
 import { useMapSaves } from '../hooks/useMapSaves.ts'
-import { mapLibraryEntries, mapLibraryStatus } from '../services/mapSavePresentation.ts'
+import { mapBlockerLabel, mapLibraryEntries, mapLibraryStatus } from '../services/mapSavePresentation.ts'
 import type { Locale } from '../i18n'
 import { isObservationMode } from '../services/observationMode.ts'
 import { parseInitialPose, type InitialPoseInput, type LocalizationInitialPose } from '../services/localizationInitialPose.ts'
@@ -89,6 +89,11 @@ export function MapView({
   const [saveProgress, setSaveProgress] = useState<number | undefined>()
   const [saveClock, setSaveClock] = useState(0)
   const saveStartedAt = useRef(0)
+  const saveWaitAbortRef = useRef<AbortController | null>(null)
+  const activeSaveOpRef = useRef<string | null>(null)
+  const handledSaveOpsRef = useRef<Set<string>>(new Set())
+  const saveSubmittingRef = useRef(false)
+  useEffect(() => () => { saveWaitAbortRef.current?.abort() }, [])
   const saveActive = saveStatus?.state === 'saving' || saveStatus?.state === 'pending'
   useEffect(() => {
     if (!saveActive) return
@@ -119,8 +124,6 @@ export function MapView({
     }
     catch (e: unknown) {
       if (request !== listRequest.current) return null
-      setMaps([])
-      setSelectedMap(null)
       const raw = e instanceof Error ? e.message : String(e)
       const friendly = /Failed to fetch|Load failed|NetworkError/i.test(raw)
         ? '服务暂未响应'
@@ -147,9 +150,9 @@ export function MapView({
     if (!name) return
     try {
       await api.deleteMap(name); showToast(`已删除: ${name}`, 'success')
-      if (selectedMap === name) setSelectedMap(null)
+      setSelectedMap(current => (current === name ? null : current))
       void loadMaps()
-    } catch { showToast(`删除失败: ${name}`, 'error') }
+    } catch (cause) { showToast(`删除失败: ${cause instanceof Error ? cause.message : name}`, 'error') }
   }
   const confirmRename = async (newName: string) => {
     const oldName = renameFrom
@@ -157,17 +160,23 @@ export function MapView({
     if (!oldName || newName === oldName) return
     try {
       await api.renameMap(oldName, newName); showToast(`已重命名: ${newName}`, 'success')
-      if (selectedMap === oldName) setSelectedMap(newName); void loadMaps()
+      setSelectedMap(current => (current === oldName ? newName : current)); void loadMaps()
     } catch (cause) { showToast(cause instanceof Error ? cause.message : '重命名失败', 'error') }
   }
   const confirmSave = async (name: string, existing?: api.SaveMapResult & { operation_id: string }) => {
+    if (!existing && saveSubmittingRef.current) return
     setSaveOpen(false)
     const blocked = mapSaveBlockedReason(session)
     if (!existing && blocked) {
       showToast(blocked, 'error')
       return
     }
-    if (!existing) saveStartedAt.current = Date.now()
+    saveWaitAbortRef.current?.abort()
+    const waitAbort = new AbortController()
+    saveWaitAbortRef.current = waitAbort
+    if (!existing) saveSubmittingRef.current = true
+    const createdMs = existing?.operation?.created_at_ns ? existing.operation.created_at_ns / 1e6 : 0
+    saveStartedAt.current = createdMs > 0 ? createdMs : Date.now()
     const updateProgress = (result?: api.SaveMapResult) => {
       const now = Date.now()
       setSaveTiming({ elapsedMs: mapSaveElapsedMs(result, now - saveStartedAt.current), observedAt: now })
@@ -178,21 +187,34 @@ export function MapView({
     setSaveStatus({
       name,
       state: 'saving',
+      phase: existing?.operation?.phase ?? undefined,
       detail: existing ? formatMapSaveProgress(existing) : '正在提交保存请求',
     })
     try {
       const admission = existing ?? await api.saveMap(name, autoProcess)
+      saveSubmittingRef.current = false
+      const opId = admission.operation_id ?? admission.operation?.operation_id ?? null
+      activeSaveOpRef.current = opId
       const outcome = await api.waitForMapSaveOperation(admission, {
-        until: 'source',
+        until: !existing && !autoProcess ? 'source' : 'ready',
+        pollIntervalMs: 400,
+        signal: waitAbort.signal,
         onProgress: progress => {
           updateProgress(progress)
-          setSaveStatus({ name, state: 'saving', detail: formatMapSaveProgress(progress) })
+          setSaveStatus({
+            name,
+            state: 'saving',
+            phase: progress.operation?.phase ?? undefined,
+            detail: formatMapSaveProgress(progress),
+          })
         },
       })
+      if (waitAbort.signal.aborted) return
       if (outcome.state === 'pending') {
         setSaveStatus(pendingMapSaveStatus(outcome.result, outcome.reason))
         return
       }
+      if (opId) handledSaveOpsRef.current.add(opId)
       if (outcome.state === 'source_saved') {
         updateProgress(outcome.result)
         setSaveStatus(archivedMapStatus(outcome.result))
@@ -208,13 +230,20 @@ export function MapView({
       showToast(`已保存 ${savedName}`, 'success')
       if (r.warnings?.length) showToast(r.warnings.join('；'), 'info')
       await loadMaps()
-      setPreviewRefresh(value => value + 1)
+      if (!editTool) setPreviewRefresh(value => value + 1)
     }
     catch (e: unknown) {
-      updateProgress()
+      if (waitAbort.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      updateProgress(e instanceof api.MapSaveError ? e.result : undefined)
       const message = e instanceof Error ? e.message : String(e)
       setSaveStatus(failedMapSaveStatus(name, e))
       showToast(`保存失败：${message}`, 'error')
+    } finally {
+      saveSubmittingRef.current = false
+      if (saveWaitAbortRef.current === waitAbort) {
+        saveWaitAbortRef.current = null
+        activeSaveOpRef.current = null
+      }
     }
   }
 
@@ -237,13 +266,20 @@ export function MapView({
     refreshKey: `${session?.product_session_id ?? ''}:${saveStatus?.state ?? ''}`,
     currentOperationId: saveStatus && 'operation' in saveStatus ? saveStatus.operation?.operation_id : undefined,
     onContinue: result => void confirmSave(result.name, result),
-    onComplete: result => void confirmSave(result.name, result),
+    onComplete: result => {
+      if (handledSaveOpsRef.current.has(result.operation_id) || activeSaveOpRef.current === result.operation_id) return
+      handledSaveOpsRef.current.add(result.operation_id)
+      setSaveStatus(savedMapStatus(result))
+      showToast(`已保存 ${result.name}`, 'success')
+      void loadMaps()
+      if (!editTool) setPreviewRefresh(value => value + 1)
+    },
   })
   const entries = mapLibraryEntries(maps, saves.history.operations)
   const settingsRefresh = useCallback(() => {
     void loadMaps()
-    setPreviewRefresh(value => value + 1)
-  }, [loadMaps])
+    if (!editTool) setPreviewRefresh(value => value + 1)
+  }, [editTool, loadMaps])
   const setSettingsMap = mapSettings?.setMap
   useEffect(() => {
     setSettingsMap?.(selectedInfo?.content_epoch ? { name: selectedInfo.name,
@@ -318,11 +354,11 @@ export function MapView({
             指定初始位姿
           </label>
           {useInitialPose ? <>
-            <p>填写机身在所选地图中的位置。Z 是地图坐标中的机身高度，航向单位为弧度。</p>
+            <p>填写机身在所选地图中的位置与航向。</p>
             <div className={styles.poseFields}>
               {(['x', 'y', 'z', 'yaw'] as const).map(key => <label key={key}>
-                {key === 'yaw' ? '航向（rad）' : `${key.toUpperCase()}（m）`}
-                <input type="number" step="0.1" value={initialPose[key]}
+                {key === 'yaw' ? '航向（°）' : `${key.toUpperCase()}（m）`}
+                <input type="number" step={key === 'yaw' ? '5' : '0.1'} value={initialPose[key]}
                   onChange={event => setInitialPose(value => ({ ...value, [key]: event.target.value }))} />
               </label>)}
             </div>
@@ -332,7 +368,11 @@ export function MapView({
         onCancel={() => setUseMapTarget(null)}
         onConfirm={() => {
           try {
-            const pose = useInitialPose ? parseInitialPose(initialPose) : undefined
+            const yawDeg = Number(initialPose.yaw)
+            const yawRad = initialPose.yaw.trim() && Number.isFinite(yawDeg)
+              ? String((yawDeg * Math.PI) / 180)
+              : initialPose.yaw
+            const pose = useInitialPose ? parseInitialPose({ ...initialPose, yaw: yawRad }) : undefined
             const target = useMapTarget
             if (target) {
               if (target.action === 'map') onResumeMap?.(target.name, pose)
@@ -355,7 +395,7 @@ export function MapView({
         {saveStatus.summary && <span>{saveStatus.summary}</span>}
         {saveStatus.state === 'pending' && <button className={styles.quietButton}
           onClick={() => void confirmSave(saveStatus.name, saveStatus.operation)}><RefreshCw size={16} />继续查询</button>}
-        {(saveStatus.state === 'failed' || saveStatus.state === 'saved' || saveStatus.state === 'archived') && <button className={styles.iconButton}
+        {(saveStatus.state === 'failed' || saveStatus.state === 'saved' || saveStatus.state === 'archived' || saveStatus.state === 'pending') && <button className={styles.iconButton}
           onClick={() => setSaveStatus(null)} aria-label="关闭保存提示"><X size={16} /></button>}
       </div>}
       <div className={styles.mapWorkspace}>
@@ -414,8 +454,8 @@ export function MapView({
                       <div><dt>保存点云</dt><dd>{selectedInfo.has_pcd ? '已保存' : '缺失'}</dd></div>
                     </dl>}
                     {!!selectedInfo?.activation_blockers?.length && <details>
-                      <summary>服务原因</summary>
-                      {selectedInfo.activation_blockers.map(blocker => <p key={blocker}>{blocker}</p>)}
+                      <summary>未就绪原因</summary>
+                      {selectedInfo.activation_blockers.map(blocker => <p key={blocker}>{mapBlockerLabel(blocker, typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1')}</p>)}
                     </details>}
                     {saveStatus?.state === 'saved' && saveStatus.name === selectedMap && <details>
                       <summary>保存详情</summary>
@@ -431,13 +471,13 @@ export function MapView({
                 )}
                 {!observe && !editing && selectedMap && selectedInfo?.has_pcd && onResumeMap && (
                   <button className={styles.quietButton} disabled={!productSwitchAllowed}
-                    title={productSwitchReason || '基于此图继续建图补扫'} onClick={() => setUseMapTarget({ name: selectedMap, action: 'map' })}>
+                    title={productSwitchReason || '基于此图继续建图补扫'} onClick={() => { setUseInitialPose(false); setUseMapTarget({ name: selectedMap, action: 'map' }) }}>
                     <PlusCircle size={16} />续建图
                   </button>
                 )}
                 {!observe && !editing && selectedMap && selectedInfo && mapIsActivationReady(selectedInfo) && onExploreMap && (
                   <button className={styles.quietButton} disabled={!productSwitchAllowed}
-                    title={productSwitchReason || '加载此图并进入自主探索'} onClick={() => setUseMapTarget({ name: selectedMap, action: 'explore' })}>
+                    title={productSwitchReason || '加载此图并进入自主探索'} onClick={() => { setUseInitialPose(false); setUseMapTarget({ name: selectedMap, action: 'explore' }) }}>
                     <Compass size={16} />基于此图探索
                   </button>
                 )}

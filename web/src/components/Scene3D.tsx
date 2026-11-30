@@ -807,6 +807,15 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       structuralMeshRef.current = null
       splatLayerRef.current?.dispose(scene)
       splatLayerRef.current = null
+      disposeGroupedMesh(scene, mappingObservationRef.current)
+      mappingObservationRef.current = null
+      disposeGroupedMesh(scene, elevationMeshRef.current)
+      elevationMeshRef.current = null
+      disposeGroupedMesh(scene, nativeTraversabilityMeshRef.current)
+      nativeTraversabilityMeshRef.current = null
+      sgTexturesRef.current.forEach(t => t.dispose())
+      sgTexturesRef.current = []
+      sgGroupRef.current = null
       for (const child of [...scene.children]) removeFrom(scene, child)
       renderer.dispose()
       if (mount.contains(renderer.domElement)) mount.removeChild(renderer.domElement)
@@ -1201,7 +1210,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     arrow.visible = pendingGoalYaw !== undefined
     if (pendingGoalYaw !== undefined) arrow.setDirection(new THREE.Vector3(Math.cos(pendingGoalYaw), 0, -Math.sin(pendingGoalYaw)))
     markActivity()
-  }, [pendingGoalYaw, pendingGoal, pendingGoalLabel, plannedGoal, underlayDisplayZ])
+  }, [pendingGoalYaw, pendingGoal, pendingGoalLabel, plannedGoal, underlayDisplayZ, pendingGoalStatus, pendingGoalRadius])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1495,14 +1504,15 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       markActivity()
       return
     }
+    if (structuralMeshRef.current) {
+      structuralMeshRef.current.dispose(scene)
+      structuralMeshRef.current = null
+      markActivity()
+    }
     if (!visible) return
 
     let disposed = false
     const abort = new AbortController()
-    if (structuralMeshRef.current) {
-      structuralMeshRef.current.dispose(scene)
-      structuralMeshRef.current = null
-    }
     void loadStructuralMeshLayer(meshUrl, coordFrame, abort.signal)
       .then(layer => {
         if (disposed || sceneRef.current !== scene) {
@@ -1541,14 +1551,15 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       markActivity()
       return
     }
+    if (splatLayerRef.current) {
+      splatLayerRef.current.dispose(scene)
+      splatLayerRef.current = null
+      markActivity()
+    }
     if (!visible) return
 
     let disposed = false
     const abort = new AbortController()
-    if (splatLayerRef.current) {
-      splatLayerRef.current.dispose(scene)
-      splatLayerRef.current = null
-    }
     void loadGaussianSplatLayer(splatUrl, coordFrame, abort.signal)
       .then(layer => {
         if (disposed || sceneRef.current !== scene) {

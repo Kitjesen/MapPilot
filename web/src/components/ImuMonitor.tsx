@@ -9,11 +9,18 @@ import styles from './ImuMonitor.module.css'
 
 const states: Record<string, string> = { recording: '记录中', completed: '已保存', failed: '保存失败', interrupted: '已中断' }
 const time = (value: number) => `${Math.floor(value / 60)}:${Math.floor(value % 60).toString().padStart(2, '0')}`
+const isDebugMode = () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+const formatImuError = (value: string, debug: boolean): string => {
+  if (debug || !value) return value
+  if (/^[a-z0-9_.:-]+$|^HTTP \d+|Failed to fetch|NetworkError/i.test(value.trim())) return '设备读取失败'
+  return value
+}
 const imuChannels: TraceChannel[] = [
   ['angular_velocity_rad_s', '角速度', 'rad/s'], ['linear_acceleration_m_s2', '线加速度', 'm/s²'],
 ].flatMap(([field, group, unit]) => ['x','y','z'].map((axis,index) => ({ id: `${field}.${axis}`, label: axis.toUpperCase(), group, unit, color: ['#5b83cc','#49988a','#bd874c'][index] })))
 
 export function ImuPanel({ onAnalyze }: { onAnalyze?: (id: string, start: number, end: number) => void }) {
+  const debugMode = isDebugMode()
   const [live, setLive] = useState<ImuLive | null>(null)
   const [rows, setRows] = useState<ImuSample[]>([])
   const [paused, setPaused] = useState<ImuSample[] | null>(null)
@@ -100,9 +107,17 @@ export function ImuPanel({ onAnalyze }: { onAnalyze?: (id: string, start: number
   const start = Math.max(0, end - windowS)
   const currentRecord = history?.record ?? live?.recording
   const state = history ? '回看记录' : paused ? '画面已暂停' : streamError ? '连接异常' : live?.state === 'live' ? '实时' : live?.state === 'disconnected' ? '已断开' : '连接中'
+  const sourceLabel = debugMode
+    ? `${history?.record.source?.provider ?? live?.provider ?? '等待设备'}${live?.robot ? ` · ${live.robot}` : ''}`
+    : history
+      ? '历史记录'
+      : live
+        ? (live.robot || '惯导设备')
+        : '等待设备'
+  const visibleError = formatImuError(error || streamError || currentRecord?.error || '', debugMode)
   return <div className={styles.embedded}>
     <div className={styles.body}>
-      <div className={styles.source}><Radio size={12} /><span>{history?.record.source?.provider ?? live?.provider ?? '等待设备'}{live?.robot ? ` · ${live.robot}` : ''}</span><span className={styles.liveState} data-live={state === '实时'}>{state}</span></div>
+      <div className={styles.source}><Radio size={12} /><span>{sourceLabel}</span><span className={styles.liveState} data-live={state === '实时'}>{state}</span></div>
       <TraceChart rows={chartRows} channels={imuChannels} selected={selected} onSelect={setSelected} seconds={windowS} onSeconds={setWindow}
         end={history ? cursor : liveEnd} defaultLayout="stack" live={!history} onSeek={value => {
           if (history) { setCursor(value ?? history.samples.at(-1)?.t ?? 0); setPlaying(false) } else setLiveEnd(value)
@@ -114,7 +129,7 @@ export function ImuPanel({ onAnalyze }: { onAnalyze?: (id: string, start: number
       {currentRecord && currentRecord.state !== 'recording' && <div className={styles.downloads}><span>{states[currentRecord.state] ?? currentRecord.state} · {currentRecord.sample_count ?? '—'} 条</span><a href={api.imuDownload(currentRecord.id, 'csv')} download><Download size={13} />CSV</a><a href={api.imuDownload(currentRecord.id, 'jsonl')} download>JSONL</a></div>}
       {history && onAnalyze && <button type="button" className={styles.analyze} onClick={() => { onAnalyze(history.record.id, start, end); setNotice('已填入对话草稿') }}>分析区间 · {time(start)}–{time(end)}</button>}
       {records && <section className={styles.library} aria-label="惯导记录列表"><h3>最近记录</h3>{!records.length && <p>暂无记录</p>}{records.map(item => <button type="button" key={item.id} disabled={busy} onClick={() => void review(item.id)}><span>{new Date(item.started_at_s * 1000).toLocaleString()}<small>{states[item.state] ?? item.state} · {item.sample_count ?? '—'} 条</small></span><Play size={13} /></button>)}</section>}
-      {(error || streamError || currentRecord?.error) && <p className={styles.error} role="alert">{error || streamError || currentRecord?.error}</p>}
+      {visibleError && <p className={styles.error} role="alert">{visibleError}</p>}
     </div>
   </div>
 }

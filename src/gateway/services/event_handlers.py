@@ -376,7 +376,7 @@ def handle_exploration_supervisor(gw: Any, state: Any) -> None:
     gw.push_event({"type": "exploration_supervisor", "data": data})
 
 
-_AGENT_SSE_EVENT_TYPES = frozenset({"agent_message", "agent_turn", "agent_approval"})
+_AGENT_SSE_EVENT_TYPES = frozenset({"agent_message", "agent_turn", "agent_approval", "agent_thought"})
 
 
 def handle_agent_message(gw: Any, msg: Any) -> None:

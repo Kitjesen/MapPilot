@@ -69,6 +69,9 @@ pub trait GlobalLocalizer: Send + Sync {
     fn clear_map(&mut self) {}
     fn cancel(&self) {}
     fn clear_cancel(&self) {}
+    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 fn chunk_points_to_f32(points: &[ChunkPoint]) -> Vec<[f32; 3]> {
@@ -137,7 +140,7 @@ impl GlobalLocalizer for Bbs3dLocalizer {
 /// Pure-Rust `Bbs3dLocalizer` adapter with cooperative cancellation for `NativeRelocalizer`.
 pub struct Bbs3dGlobalLocalizer {
     inner: Bbs3dLocalizer,
-    cancel_flag: AtomicBool,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl Default for Bbs3dGlobalLocalizer {
@@ -148,9 +151,13 @@ impl Default for Bbs3dGlobalLocalizer {
 
 impl Bbs3dGlobalLocalizer {
     pub fn new(config: Bbs3dConfig) -> Self {
+        Self::with_cancel_flag(config, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_cancel_flag(config: Bbs3dConfig, cancel_flag: Arc<AtomicBool>) -> Self {
         Self {
             inner: Bbs3dLocalizer::new(config),
-            cancel_flag: AtomicBool::new(false),
+            cancel_flag,
         }
     }
 }
@@ -200,6 +207,10 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
 
     fn clear_cancel(&self) {
         self.cancel_flag.store(false, Ordering::Release);
+    }
+
+    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.cancel_flag))
     }
 }
 
@@ -362,8 +373,16 @@ impl NativeRelocalizer {
         self.map_icp.set_config(cfg.map_icp);
     }
 
+    pub fn config(&self) -> NativeRelocalizerConfig {
+        self.cfg
+    }
+
     pub fn map_icp(&self) -> &Arc<MapIcp> {
         &self.map_icp
+    }
+
+    pub fn global_cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.global_localizer.cancel_flag()
     }
 
     pub fn has_map(&self) -> bool {
@@ -473,10 +492,24 @@ impl NativeRelocalizer {
         self.map_path = Some(pcd_path.clone());
 
         if !opened.chunked {
-            self.map_icp.set_map_points(&opened.direct_cloud)?;
-            if self.global_localizer.available() {
-                let _ = self.global_localizer.set_map(&opened.direct_cloud);
-            }
+            let map_icp = &self.map_icp;
+            let global_localizer = &mut self.global_localizer;
+            let direct_cloud = &opened.direct_cloud;
+            let icp_res = std::thread::scope(|s| {
+                let bbs_handle = if global_localizer.available() {
+                    Some(s.spawn(|| {
+                        let _ = global_localizer.set_map(direct_cloud);
+                    }))
+                } else {
+                    None
+                };
+                let res = map_icp.set_map_points(direct_cloud);
+                if let Some(h) = bbs_handle {
+                    let _ = h.join();
+                }
+                res
+            });
+            icp_res?;
             self.direct_cloud = opened.direct_cloud;
         } else {
             let seed_xy = self
@@ -491,17 +524,32 @@ impl NativeRelocalizer {
             if local_pts.is_empty() {
                 return Err("chunked_map_empty_window".to_owned());
             }
-            self.map_icp.set_map_points(&local_pts)?;
-            if self.global_localizer.available() {
-                // Feed the full map to the global localizer so 3D-BBS covers the
-                // whole building instead of only the initial chunk window.
-                // Bbs3dLocalizer builds its own 0.10 m / 0.20 m pyramid and drops the input.
-                if let Some(full_pts) = load_finite_chunk_points(&pcd_path) {
-                    let _ = self.global_localizer.set_map(&full_pts);
+            let covers_full_map = self.metadata.point_count > 0
+                && local_pts.len() >= self.metadata.point_count;
+            let map_icp = &self.map_icp;
+            let global_localizer = &mut self.global_localizer;
+            let icp_res = std::thread::scope(|s| {
+                let bbs_handle = if global_localizer.available() {
+                    Some(s.spawn(|| {
+                        // Skip re-reading map.pcd when the initial chunk window already holds the entire map.
+                        if covers_full_map {
+                            let _ = global_localizer.set_map(&local_pts);
+                        } else if let Some(full_pts) = load_finite_chunk_points(&pcd_path) {
+                            let _ = global_localizer.set_map(&full_pts);
+                        } else {
+                            let _ = global_localizer.set_map(&local_pts);
+                        }
+                    }))
                 } else {
-                    let _ = self.global_localizer.set_map(&local_pts);
+                    None
+                };
+                let res = map_icp.set_map_points(&local_pts);
+                if let Some(h) = bbs_handle {
+                    let _ = h.join();
                 }
-            }
+                res
+            });
+            icp_res?;
             self.active_center = Some(seed_xy);
             self.direct_cloud = local_pts;
         }
@@ -738,7 +786,12 @@ impl NativeRelocalizer {
         if self.global_localizer.available() && self.global_localizer.has_map() {
             let body_to_level = body_to_gravity_frame(&odom_lt);
             let gl_res = self.global_localizer.localize(scan_body, &body_to_level);
-            if self.map_icp.is_cancelled() {
+            if self.map_icp.is_cancelled()
+                || self
+                    .global_localizer
+                    .cancel_flag()
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+            {
                 return RelocalizeOutcome {
                     cancelled: true,
                     engine: "bbs3d_gicp".to_owned(),

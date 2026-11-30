@@ -203,6 +203,13 @@ def workbench_tools(gw, *, client_id: str = "web"):
             if name == "get_runtime_mode":
                 return ensure_mode_controller(gw).current_mode().to_dict()
             if name == "switch_runtime_mode":
+                request_id = f"agent-mode-{uuid.uuid4().hex}"
+                safety_body = SimpleNamespace(client_id=client_id, request_id=request_id)
+                rejection = ControlCommandService(gw).motion_safety_rejection(
+                    "switch_runtime_mode", safety_body
+                )
+                if rejection is not None:
+                    return json.loads(rejection.body)
                 controller = ensure_mode_controller(gw)
                 try:
                     state = await asyncio.to_thread(
@@ -291,6 +298,11 @@ def workbench_tools(gw, *, client_id: str = "web"):
                 payload = json.loads(result.body) if isinstance(result, JSONResponse) else result
                 if not isinstance(payload, dict) or payload.get("accepted") is not True:
                     unbind_agent_task(task_id=task_id, request_id=request_id)
+                else:
+                    returned_task_id = str(payload.get("task_id") or "")
+                    if returned_task_id and returned_task_id != task_id:
+                        bind_agent_task(task_id=returned_task_id, request_id=request_id, run_id=run_id,
+                                        conversation_id=conversation_id, turn_id=turn_id, kind="navigation")
                 return payload
             if name == "get_navigation_status":
                 return query_navigation_task_status(gw, args["task_id"])

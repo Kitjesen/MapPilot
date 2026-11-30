@@ -232,7 +232,7 @@ export function createSavedMapLayerFromChunks(
   return createPointsFromBuffers({ positions: packedPositions, colors: packedColors }, pointSize)
 }
 
-/** Update an existing saved-map Points layer in place so streamed chunk refreshes preserve GPU material state. */
+/** Update an existing saved-map Points layer by swapping BufferGeometry so WebGL deletes retired VBOs. */
 export function updateSavedMapLayer(
   points: THREE.Points,
   savedMapFlat: ArrayLike<number> | undefined,
@@ -244,12 +244,21 @@ export function updateSavedMapLayer(
   const buffers = buildSavedMapBuffers(savedMapFlat, zFloor, zCeil, mapScene, colorMode)
   if (!buffers) return false
 
-  const geo = points.geometry
-  geo.setAttribute('position', new THREE.BufferAttribute(buffers.positions, 3))
-  if (buffers.colors) geo.setAttribute('color', new THREE.BufferAttribute(buffers.colors, 3))
-  else geo.deleteAttribute('color')
-  geo.boundingBox = null
-  geo.boundingSphere = null
+  const nextGeo = new THREE.BufferGeometry()
+  nextGeo.setAttribute('position', new THREE.BufferAttribute(buffers.positions, 3))
+  if (buffers.colors) nextGeo.setAttribute('color', new THREE.BufferAttribute(buffers.colors, 3))
+  const oldGeo = points.geometry
+  points.geometry = nextGeo
+  oldGeo.dispose()
+  const vertexColors = buffers.colors !== null
+  if (!Array.isArray(points.material)) {
+    const mat = points.material as THREE.PointsMaterial
+    if (mat.vertexColors !== vertexColors) {
+      mat.vertexColors = vertexColors
+      mat.color.setHex(vertexColors ? 0xffffff : 0x7896af)
+      mat.needsUpdate = true
+    }
+  }
   return true
 }
 

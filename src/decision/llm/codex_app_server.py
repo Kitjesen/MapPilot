@@ -7,6 +7,7 @@ conversation persistence, and the robot permission boundary.
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import os
 import queue
@@ -171,7 +172,22 @@ class CodexAppServer:
         message["error" if error is not None else "result"] = error if error is not None else (result or {})
         self._write(message)
 
-    def _handle_server_request(self, message: dict, approval_handler: Callable[[dict], str] | None = None) -> None:
+    @staticmethod
+    def _accepts_stop(fn: Callable[..., object]) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "stop" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+
+    def _handle_server_request(
+        self,
+        message: dict,
+        approval_handler: Callable[[dict], str] | None = None,
+        stop: threading.Event | None = None,
+    ) -> None:
         method = message.get("method")
         request_id = message.get("id")
         if request_id is None:
@@ -179,11 +195,18 @@ class CodexAppServer:
         if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                       "item/permissions/requestApproval"}:
             decision = "decline"
-            if approval_handler is not None:
+            if stop is not None and stop.is_set():
+                decision = "decline"
+            elif approval_handler is not None:
                 try:
-                    decision = approval_handler(message)
+                    if stop is not None and self._accepts_stop(approval_handler):
+                        decision = approval_handler(message, stop=stop)
+                    else:
+                        decision = approval_handler(message)
                 except Exception:
                     decision = "decline"
+            if stop is not None and stop.is_set():
+                decision = "decline"
             self._respond(request_id, {"decision": decision})
             return
         self._respond(request_id, error={"code": -32601, "message": "LingTu does not expose this App Server request"})
@@ -206,7 +229,7 @@ class CodexAppServer:
             if message.get("method") and message.get("id") is not None:
                 if message["method"] == "item/tool/call" and stop is not None:
                     return message
-                self._handle_server_request(message, approval_handler)
+                self._handle_server_request(message, approval_handler, stop)
                 continue
             return message
 
@@ -458,6 +481,7 @@ class CodexAppServer:
             "sandbox": sandbox,
         }})
         started = False
+        completed = False
         turn_id = None
         results: dict[str, tuple[str, dict, dict]] = {}
         chunks: list[str] = []
@@ -512,6 +536,7 @@ class CodexAppServer:
                     status_value = turn.get("status")
                     status = (status_value.get("type") if isinstance(status_value, dict)
                               else status_value)
+                    completed = True
                     if status not in {None, "completed"}:
                         raise LLMError(f"Codex turn 结束状态：{status}")
                     return "".join(chunks)
@@ -523,12 +548,15 @@ class CodexAppServer:
                 }:
                     on_event({"type": "codex_event", "method": method, "params": params})
         finally:
-            if stop.is_set():
+            if stop.is_set() or (started and not completed):
                 if turn_id:
-                    self._next_id += 1
-                    self._write({"jsonrpc": "2.0", "id": self._next_id, "method": "turn/interrupt",
-                                 "params": {"threadId": thread_id, "turnId": turn_id}})
-                elif self._process is not None and self._process.poll() is None:
+                    try:
+                        self._next_id += 1
+                        self._write({"jsonrpc": "2.0", "id": self._next_id, "method": "turn/interrupt",
+                                     "params": {"threadId": thread_id, "turnId": turn_id}})
+                    except (LLMError, OSError):
+                        pass
+                elif stop.is_set() and self._process is not None and self._process.poll() is None:
                     self._process.terminate()
                     self._clear_threads()
             for path in temporary:
@@ -606,7 +634,7 @@ class CodexAppServer:
                             if reusing:
                                 continue
                             raise
-                        except LLMError:
+                        except Exception:
                             self._drop_thread(conversation_id)
                             raise
                         if conversation_id:
