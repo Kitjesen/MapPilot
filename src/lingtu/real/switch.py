@@ -26,6 +26,7 @@ from lingtu.switch_contracts import (
 )
 
 _DEFAULT_SESSION_ROOT = Path("/run/lingtu")
+_STACK_TARGET = "lt-stack.target"
 
 
 class SwitchControl(Protocol):
@@ -191,6 +192,9 @@ def start_real_stack(
         start_report = systemd_runner.apply(resolved_plan)
         if not start_report.ok:
             raise ProcessFailed(start_report)
+        sync_target = getattr(systemd_runner, "sync_target", None)
+        if callable(sync_target):
+            sync_target(_STACK_TARGET, active=True)
         report.phases.append("services_started")
         report.degraded = dict(start_report.degraded)
         current_record = {
@@ -238,8 +242,12 @@ def stop_real_stack(
     env = environment if environment is not None else os.environ
     if not dry_run:
         stop_native_motion(env)
-    report = control._systemd_runner().stop(plan, dry_run=dry_run)
+    systemd_runner = control._systemd_runner()
+    report = systemd_runner.stop(plan, dry_run=dry_run)
     if report.ok and not dry_run:
+        sync_target = getattr(systemd_runner, "sync_target", None)
+        if callable(sync_target):
+            sync_target(_STACK_TARGET, active=False)
         session_env_path(env).unlink(missing_ok=True)
         root = resolve_product_state_dir(state_dir, environment=env)
         resolve_current_run_path(root, environment=env).unlink(missing_ok=True)

@@ -133,7 +133,7 @@ def test_active_ci_and_tag_release_use_native_aarch64_artifacts() -> None:
     assert "build/dds_probe/lingtu_dds_probe" in package_script_text
     assert "git -C \"${ROOT}\" ls-files --error-unmatch" in package_script_text
     assert "build/maps/mapd" in package_script_text
-    assert "--exclude='/web/'" in package_script_text
+    assert "--exclude='/web/***'" in package_script_text
     assert '"${ROOT}/web/dist' not in package_script_text
     assert "build/maps/liblingtu_maps.so" not in package_script_text
     assert 'INSTALLER_SOURCE="${SCRIPT_ROOT}/scripts/deploy/install_native_release.sh"' in package_script_text

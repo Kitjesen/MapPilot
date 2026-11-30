@@ -1385,3 +1385,105 @@ def test_rerun_gateway_live_is_ros_free_gateway_viewer() -> None:
     assert "runtime.adapters.ros2.context" not in imports
     assert "/api/v1/runtime/dataflow" in text
     assert "Gateway-backed Rerun live viewer" in text
+
+
+# Verify real stack startup/shutdown keeps lt-stack.target active for OTA restarts.
+def test_sync_stack_target(tmp_path: Path, monkeypatch) -> None:
+    from lingtu.assembly.graph import ProcessSpec
+    from lingtu.real.switch import start_real_stack, stop_real_stack
+    from lingtu.real.systemd import SystemdRunner
+    from lingtu.run_plan import RunPlan
+    from lingtu.switch_contracts import ProcessReport, SwitchRequest
+
+    class FakeManager:
+        def __init__(self) -> None:
+            self.active_units: set[str] = set()
+            self.calls: list[tuple[str, str]] = []
+
+        def available(self, target: str) -> bool:
+            return target == "lt-stack.target"
+
+        def active(self, target: str) -> bool:
+            return target in self.active_units
+
+        def start(self, target: str, timeout_s: float) -> None:
+            self.calls.append(("start", target))
+            self.active_units.add(target)
+
+        def stop(self, target: str, timeout_s: float) -> None:
+            self.calls.append(("stop", target))
+            self.active_units.discard(target)
+
+    mgr = FakeManager()
+    runner = SystemdRunner(manager=mgr, readiness=object())
+    assert runner.sync_target("missing.target", active=True) is False
+    assert runner.sync_target("lt-stack.target", active=True) is True
+    assert runner.sync_target("lt-stack.target", active=True) is False
+    assert runner.sync_target("lt-stack.target", active=False) is True
+    assert mgr.calls == [("start", "lt-stack.target"), ("stop", "lt-stack.target")]
+
+    mgr.calls.clear()
+
+    class StubRunner:
+        def apply(self, plan: RunPlan) -> ProcessReport:
+            return ProcessReport(product=plan.product, env="real", action="apply", ok=True, status="active")
+
+        def stop(self, plan: RunPlan, *, dry_run: bool = False) -> ProcessReport:
+            return ProcessReport(product=plan.product, env="real", action="stop", ok=True, status="stopped")
+
+        def sync_target(self, target: str, *, active: bool) -> bool:
+            return runner.sync_target(target, active=active)
+
+    class StubControl:
+        env = "real"
+
+        def _systemd_runner(self) -> StubRunner:
+            return StubRunner()
+
+    nav_proc = ProcessSpec("nav", "systemd", "lt-nav.service", 40, 20, "mode")
+    plan = RunPlan.create(
+        product="nav",
+        product_variant="standard",
+        env="real",
+        robot="doso/thunder_v4",
+        process_control="systemd",
+        modules=(),
+        processes=(nav_proc,),
+        available_processes=(nav_proc,),
+        stop_before_start=(),
+        required_topics=(),
+        required_capabilities=(),
+        critical_modules=(),
+        route_contract="robot",
+        host_config={"command_output_mode": "endpoint_only", "hardware_control_boundary": "driver"},
+        lifecycle={"product_variant": "standard"},
+        native_nav={
+            "control_mode": "autonomy",
+            "global_planner": "octoplanner3d",
+            "local_planner": "scan",
+            "publish_cmd_vel": True,
+            "check_obstacle": True,
+            "use_traversability_cost": False,
+            "allow_teleop_takeover": True,
+            "teleop_local_planner": True,
+        },
+    )
+    report = start_real_stack(
+        StubControl(),
+        SwitchRequest(target_product="nav"),
+        environment={"LINGTU_SESSION_ROOT": str(tmp_path)},
+        state_dir=tmp_path,
+        resolved_plan=plan,
+    )
+    assert report.ok is True
+    assert "lt-stack.target" in mgr.active_units
+    monkeypatch.setattr("lingtu.real.switch.stop_native_motion", lambda *_a, **_kw: None)
+    stop_report = stop_real_stack(
+        StubControl(),
+        plan,
+        environment={"LINGTU_SESSION_ROOT": str(tmp_path), "LINGTU_NAV_SERVICE": "missing.service"},
+        state_dir=tmp_path,
+    )
+    assert stop_report.ok is True
+    assert "lt-stack.target" not in mgr.active_units
+    assert mgr.calls == [("start", "lt-stack.target"), ("stop", "lt-stack.target")]

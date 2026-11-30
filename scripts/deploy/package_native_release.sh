@@ -242,13 +242,22 @@ run_self_test() {
   printf 'runtime = True\n' > "${test_root}/source/src/nav/inspection/service.py"
   printf 'internal only\n' > "${test_root}/source/src/nav/inspection/internal.hpp"
   printf 'removed before packaging\n' > "${test_root}/source/config/deleted.txt"
+  mkdir -p \
+    "${test_root}/source/paper" \
+    "${test_root}/source/tools/bench" \
+    "${test_root}/source/tests/unit" \
+    "${test_root}/source/web/src"
+  printf 'paper artifact\n' > "${test_root}/source/paper/leak.pdf"
+  printf 'bench script\n' > "${test_root}/source/tools/bench/leak.py"
+  printf 'unit test\n' > "${test_root}/source/tests/unit/test_leak.py"
+  printf 'export default null;\n' > "${test_root}/source/web/src/App.tsx"
   printf '/web/dist/\n' > "${test_root}/source/.gitignore"
   printf '<html>Dashboard self-test</html>\n' \
     > "${test_root}/source/web/dist/index.html"
   printf 'console.log("dashboard self-test");\n' \
     > "${test_root}/source/web/dist/assets/self-test.js"
   git -C "${test_root}/source" init -q
-  git -C "${test_root}/source" add VERSION config sim src scripts .gitignore
+  git -C "${test_root}/source" add VERSION config sim src scripts .gitignore paper tools tests web/src
   rm "${test_root}/source/config/deleted.txt"
   mkdir -p "${test_root}/source/src/message"
   printf 'CURRENT_CONTRACT = True\n' \
@@ -397,6 +406,7 @@ PY
     LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
     LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
     LINGTU_NATIVE_RELEASE_SIGNING_KEY="${key_file}" \
+    LINGTU_PACKAGE_DOSO_OTA=1 \
     SOURCE_DATE_EPOCH=1704067200 \
     bash "${BASH_SOURCE[0]}" v0.0.0 "${output_dir}"
 
@@ -481,6 +491,29 @@ PY
     echo "native release unexpectedly contains the Web application" >&2
     return 1
   fi
+  for forbidden_dir in paper tools/bench tests; do
+    if grep -Fq "lingtu-0.0.0-aarch64-native-release/${forbidden_dir}/" <<<"${tar_listing}"; then
+      echo "native release unexpectedly contains ${forbidden_dir}/" >&2
+      return 1
+    fi
+  done
+  local doso_ota_tarball="${output_dir}/lingtu-0.0.0-doso-ota-component.tar.gz"
+  test -s "${doso_ota_tarball}"
+  (cd "${output_dir}" && sha256sum -c lingtu-0.0.0-doso-ota-component.sha256)
+  local doso_ota_verbose
+  doso_ota_verbose="$(tar -tzvf "${doso_ota_tarball}")"
+  if grep -Eq '^h' <<<"${doso_ota_verbose}"; then
+    echo "doso-ota component archive unexpectedly contains hardlinks" >&2
+    return 1
+  fi
+  if grep -Eq '(^| )build/' <<<"${doso_ota_verbose}"; then
+    echo "doso-ota component archive unexpectedly contains legacy build/ tree" >&2
+    return 1
+  fi
+  local doso_ota_verify_dir="${test_root}/doso-ota-verify"
+  mkdir -p "${doso_ota_verify_dir}"
+  tar -xzf "${doso_ota_tarball}" -C "${doso_ota_verify_dir}"
+  (cd "${doso_ota_verify_dir}" && sha256sum -c SHA256SUMS >/dev/null)
   mv "${test_root}/web" "${test_root}/source/web"
   grep -Fq \
     'lingtu-0.0.0-aarch64-native-release/src/nav/inspection/service.py' \
@@ -1076,37 +1109,37 @@ list_checkout_files "${ROOT}" \
   --from0 \
   --files-from=- \
   --prune-empty-dirs \
-  --exclude='/.git/' \
-  --exclude='/.github/' \
-  --exclude='/build/' \
-  --exclude='/dist/' \
-  --exclude='/web/' \
-  --exclude='/log/' \
-  --exclude='/logs/' \
-  --exclude='/.lingtu/' \
-  --exclude='/.pytest_cache/' \
-  --exclude='/.mypy_cache/' \
-  --exclude='/.ruff_cache/' \
-  --exclude='/**/__pycache__/' \
+  --exclude='/.git/***' \
+  --exclude='/.github/***' \
+  --exclude='/build/***' \
+  --exclude='/dist/***' \
+  --exclude='/web/***' \
+  --exclude='/log/***' \
+  --exclude='/logs/***' \
+  --exclude='/.lingtu/***' \
+  --exclude='/.pytest_cache/***' \
+  --exclude='/.mypy_cache/***' \
+  --exclude='/.ruff_cache/***' \
+  --exclude='/**/__pycache__/***' \
   --exclude='*.pyc' \
-  --exclude='/tools/calibration/' \
-  --exclude='/tools/simstudio/' \
-  --exclude='/tools/bench/' \
-  --exclude='/tools/datasets/' \
-  --exclude='/tools/robot/' \
-  --exclude='/paper/' \
-  --exclude='/result/' \
-  --exclude='/designs/' \
-  --exclude='/datasets/' \
+  --exclude='/tools/calibration/***' \
+  --exclude='/tools/simstudio/***' \
+  --exclude='/tools/bench/***' \
+  --exclude='/tools/datasets/***' \
+  --exclude='/tools/robot/***' \
+  --exclude='/paper/***' \
+  --exclude='/result/***' \
+  --exclude='/designs/***' \
+  --exclude='/datasets/***' \
   "${ROBOT_MESH_SOURCE_EXCLUDES[@]}" \
   --include='/docs/' \
   --include='/docs/customer-deployment.md' \
   --include='/docs/operations.md' \
   --include='/docs/getting-started.md' \
   --exclude='/docs/***' \
-  --exclude='/integrations/' \
-  --exclude='/launch/' \
-  --exclude='/research/' \
+  --exclude='/integrations/***' \
+  --exclude='/launch/***' \
+  --exclude='/research/***' \
   --include='/sim/' \
   --include='/sim/__init__.py' \
   --include='/sim/runtime/' \
@@ -1117,9 +1150,9 @@ list_checkout_files "${ROOT}" \
   --include='/sim/packages/robots/doso/thunder_v4/' \
   --include='/sim/packages/robots/doso/thunder_v4/meshes/***' \
   --exclude='/sim/***' \
-  --exclude='/tests/' \
-  --exclude='/third_party/' \
-  --exclude='/docker/' \
+  --exclude='/tests/***' \
+  --exclude='/third_party/***' \
+  --exclude='/docker/***' \
   --exclude='/docker-compose.yml' \
   --exclude='/docker-compose.dev.yml' \
   --include='/src/' \
@@ -1716,6 +1749,36 @@ Path(system_manifest_path).write_text(
     encoding="utf-8",
 )
 PY
+
+if [[ "${LINGTU_PACKAGE_DOSO_OTA:-0}" == "1" ]]; then
+  DOSO_OTA_TARBALL="${OUTPUT_DIR}/lingtu-${VERSION_CLEAN}-doso-ota-component.tar.gz"
+  DOSO_OTA_SHA="${OUTPUT_DIR}/lingtu-${VERSION_CLEAN}-doso-ota-component.sha256"
+  # doso-ota rejects tar hardlinks and verifies root SHA256SUMS; omit legacy build/ copies.
+  (
+    cd "${PACKAGE_ROOT}"
+    find . -mindepth 1 -maxdepth 1 ! -name build ! -name SHA256SUMS -printf '%P\0' \
+      | xargs -0 -I{} find {} -type f -print0 \
+      | xargs -0 -n 8 -P "${HASH_JOBS}" sha256sum \
+      | LC_ALL=C sort -k2
+  ) > "${PACKAGE_ROOT}/SHA256SUMS"
+  mapfile -d '' -t DOSO_OTA_ROOTS < <(
+    cd "${PACKAGE_ROOT}"
+    find . -mindepth 1 -maxdepth 1 ! -name build -printf '%P\0' | LC_ALL=C sort -z
+  )
+  tar \
+    --sort=name \
+    --mtime="@${BUILD_EPOCH}" \
+    --owner=0 \
+    --group=0 \
+    --numeric-owner \
+    --hard-dereference \
+    -C "${PACKAGE_ROOT}" \
+    -cf - "${DOSO_OTA_ROOTS[@]}" \
+    | "${GZIP_CMD[@]}" > "${DOSO_OTA_TARBALL}"
+  DOSO_OTA_DIGEST="$(sha256sum "${DOSO_OTA_TARBALL}" | awk '{print $1}')"
+  printf '%s  %s\n' "${DOSO_OTA_DIGEST}" "$(basename "${DOSO_OTA_TARBALL}")" > "${DOSO_OTA_SHA}"
+  echo "DOSO OTA component package: ${DOSO_OTA_TARBALL}"
+fi
 
 echo "Native release package: ${TARBALL}"
 echo "Native release manifest: ${MANIFEST}"

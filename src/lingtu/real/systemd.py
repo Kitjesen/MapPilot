@@ -570,6 +570,20 @@ class SystemdRunner:
         detail["ready"] = bool(detail.get("ready"))
         return detail
 
+    def sync_target(self, target: str, *, active: bool, timeout_s: float = 15.0) -> bool:
+        """Keep an installed umbrella systemd target active so OTA restarts propagate."""
+
+        if not self._manager.available(target):
+            return False
+        is_active = self._manager.active(target)
+        if active and not is_active:
+            self._manager.start(target, timeout_s)
+            return True
+        if not active and is_active:
+            self._manager.stop(target, timeout_s)
+            return True
+        return False
+
     def apply(
         self,
         plan: RunPlan,
