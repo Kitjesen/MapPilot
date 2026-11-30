@@ -21,13 +21,21 @@ interface ModalProps {
   onPointerLeave?: React.PointerEventHandler<HTMLDialogElement>
 }
 
+const noop = () => undefined
+
 export function ModalShell({
   open, title, icon, danger, nonBlocking = false, onClose, children, footer, initialFocus,
   className, headerAction, onPointerMove, onPointerLeave,
 }: ModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const backdropDownRef = useRef<boolean | null>(null)
+  const onCloseRef = useRef(onClose)
+  const initialFocusRef = useRef(initialFocus)
   const titleId = useId()
+  useEffect(() => {
+    onCloseRef.current = onClose
+    initialFocusRef.current = initialFocus
+  }, [onClose, initialFocus])
   useEffect(() => {
     if (!open) return
     const dialog = dialogRef.current
@@ -38,7 +46,7 @@ export function ModalShell({
     } else {
       dialog.showModal()
     }
-    const focusTarget = initialFocus?.current ?? dialog.querySelector<HTMLButtonElement>('[data-modal-cancel]')
+    const focusTarget = initialFocusRef.current?.current ?? dialog.querySelector<HTMLButtonElement>('[data-modal-cancel]')
     focusTarget?.focus()
     let removeNonBlockingEsc: (() => void) | undefined
     if (nonBlocking && typeof window !== 'undefined') {
@@ -46,7 +54,7 @@ export function ModalShell({
         if (event.key !== 'Escape' || event.defaultPrevented) return
         event.preventDefault()
         event.stopPropagation()
-        onClose()
+        onCloseRef.current()
       }
       window.addEventListener('keydown', onWindowKeyDown)
       removeNonBlockingEsc = () => window.removeEventListener('keydown', onWindowKeyDown)
@@ -56,7 +64,7 @@ export function ModalShell({
       dialog.close()
       if (previousFocus?.isConnected) previousFocus.focus()
     }
-  }, [open, initialFocus, nonBlocking, onClose])
+  }, [open, nonBlocking])
 
   if (!open) return null
 
@@ -255,7 +263,7 @@ export function ConfirmModal({
       className={className}
       icon={icon ?? (danger ? <AlertTriangle size={20} /> : <Save size={20} />)}
       danger={danger}
-      onClose={busy ? () => undefined : onCancel}
+      onClose={busy ? noop : onCancel}
       footer={
         <>
           <button type="button" data-modal-cancel className={styles.btnCancel} onClick={onCancel} disabled={busy}>

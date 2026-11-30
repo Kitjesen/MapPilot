@@ -55,7 +55,5 @@
 
 @container sensor-card (max-height: 390px) {
   .body:has(> details) .visual canvas { max-height: max(65px, calc(100cqh - 180px)); width: auto; max-width: 100%; margin-inline: auto; object-fit: contain; }
-  .body > details { display: none; }
-  .body:has(> details) .visual details { display: none; }
 }
 @container sensor-card (max-width: 300px) { .body .toolbar label { min-width: 0; width: 100%; } .body .toolbar select { width: 100%; min-width: 0; } }

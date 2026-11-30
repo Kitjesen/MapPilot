@@ -594,10 +594,11 @@
 
 .fallbackFooter {
   position: absolute;
-  bottom: 20px;
+  bottom: max(20px, env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
   width: min(650px, calc(100% - 180px));
+  z-index: 20;
 }
 
 .mobileMore,

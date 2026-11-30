@@ -39,6 +39,15 @@ export function ImuPanel({ onAnalyze }: { onAnalyze?: (id: string, start: number
   const pendingRecord = useRef<{ action: 'start' | 'stop'; id?: string; uncertain?: boolean } | null>(null)
   const recording = live?.recording?.state === 'recording'
   useEffect(() => {
+    const onDisplayChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ window?: number }>).detail
+      const nextWindow = typeof detail?.window === 'number' ? detail.window : readDisplay().window
+      setWindow(nextWindow)
+    }
+    window.addEventListener('lingtu:sensor-display-change', onDisplayChange)
+    return () => window.removeEventListener('lingtu:sensor-display-change', onDisplayChange)
+  }, [])
+  useEffect(() => {
     const abort = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     async function poll() {

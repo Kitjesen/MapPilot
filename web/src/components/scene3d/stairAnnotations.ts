@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import type { Bounds, StairAnnotation, StairDraft } from '../../types/stairs.ts'
-import { lingtuToThree } from '../../services/coordinateFrame.ts'
+import { lingtuToThree, threeToLingtu } from '../../services/coordinateFrame.ts'
 import { cloudPointIsVisible } from './layers/layerUtils.ts'
 
 export interface ScreenRectangle {
@@ -10,6 +10,60 @@ export interface ScreenRectangle {
   y1: number
 }
 
+export interface ReferencePlaneFallback {
+  planeZ: number
+  minZ: number
+  maxZ: number
+}
+
+function expandThinBounds(min: Bounds['min'], max: Bounds['max']): Bounds {
+  for (const axis of ['x', 'y', 'z'] as const) {
+    if (max[axis] - min[axis] < 0.05) {
+      const center = (min[axis] + max[axis]) / 2
+      min[axis] = center - 0.025
+      max[axis] = center + 0.025
+    }
+  }
+  return { min, max }
+}
+
+/** Project a screen rectangle onto a horizontal reference plane when no observed points fall inside it. */
+export function projectBoundsOnPlane(
+  camera: THREE.Camera,
+  viewport: { width: number; height: number },
+  rectangle: ScreenRectangle,
+  fallback: ReferencePlaneFallback,
+): Bounds | null {
+  if (viewport.width <= 0 || viewport.height <= 0) return null
+  if (![fallback.planeZ, fallback.minZ, fallback.maxZ].every(Number.isFinite)) return null
+  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -fallback.planeZ)
+  const ray = new THREE.Raycaster()
+  const corners: [number, number, number][] = []
+  camera.updateWorldMatrix(true, false)
+  for (const [x, y] of [
+    [rectangle.x0, rectangle.y0],
+    [rectangle.x1, rectangle.y0],
+    [rectangle.x1, rectangle.y1],
+    [rectangle.x0, rectangle.y1],
+  ]) {
+    ray.setFromCamera(new THREE.Vector2((x / viewport.width) * 2 - 1, 1 - (y / viewport.height) * 2), camera)
+    const hit = ray.ray.intersectPlane(plane, new THREE.Vector3())
+    if (!hit || ![hit.x, hit.y, hit.z].every(Number.isFinite)) return null
+    corners.push(threeToLingtu([hit.x, hit.y, hit.z]))
+  }
+  const min = {
+    x: Math.min(...corners.map(point => point[0])),
+    y: Math.min(...corners.map(point => point[1])),
+    z: Math.min(fallback.minZ, fallback.maxZ),
+  }
+  const max = {
+    x: Math.max(...corners.map(point => point[0])),
+    y: Math.max(...corners.map(point => point[1])),
+    z: Math.max(fallback.minZ, fallback.maxZ),
+  }
+  return expandThinBounds(min, max)
+}
+
 /** A screen rectangle selects observed map points, not a floor or a traversable volume. */
 export function selectSavedMapBounds(
   savedMapFlat: ArrayLike<number>,
@@ -17,6 +71,7 @@ export function selectSavedMapBounds(
   camera: THREE.Camera,
   viewport: { width: number; height: number },
   rectangle: ScreenRectangle,
+  fallback?: ReferencePlaneFallback,
 ): Bounds | null {
   if (!savedPoints.visible || viewport.width <= 0 || viewport.height <= 0) return null
   const left = Math.min(rectangle.x0, rectangle.x1)
@@ -44,16 +99,11 @@ export function selectSavedMapBounds(
     min.y = Math.min(min.y, y); max.y = Math.max(max.y, y)
     min.z = Math.min(min.z, z); max.z = Math.max(max.z, z)
   }
-  if (!Number.isFinite(min.x)) return null
-  // Give planar observations a visible box without inventing an entrance or ground height.
-  for (const axis of ['x', 'y', 'z'] as const) {
-    if (max[axis] - min[axis] < 0.05) {
-      const center = (min[axis] + max[axis]) / 2
-      min[axis] = center - 0.025
-      max[axis] = center + 0.025
-    }
+  if (!Number.isFinite(min.x)) {
+    return fallback ? projectBoundsOnPlane(camera, viewport, rectangle, fallback) : null
   }
-  return { min, max }
+  // Give planar observations a visible box without inventing an entrance or ground height.
+  return expandThinBounds(min, max)
 }
 
 function addAnnotation(group: THREE.Group, annotation: StairDraft, draft: boolean): void {

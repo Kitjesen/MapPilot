@@ -113,7 +113,7 @@ test('enforces HCI safety contracts', () => {
   assert.match(app, /data-slide-release="true"/)
   assert.match(app, /data-soft-hold="true"/)
   assert.match(app, /if \(document\.querySelector\('\[aria-label="遥控模式"\]'\)\) return/)
-  assert.match(app, /<SystemAlertStrip[\s\S]*hidden=\{!sceneWorkspace\}/)
+  assert.match(app, /<SystemAlertStrip[\s\S]*hidden=\{!sceneWorkspace && !estop\}/)
 
   const slide = readSrc('components/SlideReleaseModal.tsx')
   assert.match(slide, /cancelBtnRef\.current\?\.focus\(\)/)

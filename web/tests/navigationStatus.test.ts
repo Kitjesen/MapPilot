@@ -158,6 +158,10 @@ test('operator reason copy distinguishes blockers and preserves an unknown reaso
   )
   assert.equal(
     operatorReasonMessage('planner_internal_code', 'zh'),
+    '导航受限',
+  )
+  assert.equal(
+    operatorReasonMessage('planner_internal_code', 'zh', true),
     '导航状态：planner_internal_code',
   )
   assert.equal(operatorReasonMessage('support_disconnected', 'zh'), '起点与目标之间的地面支撑尚未连通。')

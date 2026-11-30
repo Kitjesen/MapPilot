@@ -69,6 +69,20 @@ function ToastItem({
     itemRef.current.style.opacity = `${Math.max(0.25, 1 - Math.max(0, dx) / 180)}`
   }
 
+  const handlePointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    dragRef.current = null
+    setSwiping(false)
+    if (itemRef.current) {
+      itemRef.current.style.removeProperty('--swipe-x')
+      itemRef.current.style.removeProperty('opacity')
+    }
+  }
+
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
@@ -103,7 +117,7 @@ function ToastItem({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
     >
       <span className={styles.icon}>{kindIcon(toast.kind)}</span>
       <span className={styles.msg}>{toast.message}</span>
@@ -150,6 +164,16 @@ export function ToastContainer({ toasts, dismiss, onPause, onResume }: ToastCont
     onResume?.()
   }
 
+  const handlePointerEnter = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== 'mouse') return
+    handleEnter()
+  }
+
+  const handlePointerLeave = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== 'mouse') return
+    handleLeave()
+  }
+
   const content = (
     <div
       className={styles.container}
@@ -157,8 +181,8 @@ export function ToastContainer({ toasts, dismiss, onPause, onResume }: ToastCont
       data-expanded={expanded || undefined}
       aria-live="polite"
       aria-atomic="false"
-      onPointerEnter={handleEnter}
-      onPointerLeave={handleLeave}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
       onFocus={handleEnter}
       onBlur={event => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) handleLeave()

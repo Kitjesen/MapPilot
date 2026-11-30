@@ -26,7 +26,7 @@ export function addModelMarks(html: string): string {
       const mark = marks[key]
       if (!mark) return name
       const label = labels[key] ?? name
-      return `<span class="model-mention" title="${label} · 仅用于识别名称" data-provider="${label}"><img src="/assets/providers/${mark}" alt="" aria-hidden="true" draggable="false" width="14" height="14">${name}</span>`
+      return `<span class="model-mention" title="${label}" data-provider="${label}"><img src="/assets/providers/${mark}" alt="" aria-hidden="true" draggable="false" width="14" height="14">${name}</span>`
     })).join('')
   }).join('')
 }

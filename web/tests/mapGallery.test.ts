@@ -137,18 +137,18 @@ test('hover, focus and touch select one matching terrain and information without
   const choice = tree.find(e => typeof e.type === 'function' && e.type.name === 'MapChoice'
     && (e.props.entry as { name: string }).name === 'second')!
   const button = exports.MapChoice(choice.props) as Element
-  for (const event of ['onPointerEnter', 'onFocus', 'onClick']) {
-    props.selectedMap = 'first'
-    ;(button.props[event] as () => void)()
-    tree = render()
-    assert.ok(tree.some(e => e.type === 'figure' && e.props['aria-label'] === 'second 地图'), event)
-    const preview = tree.find(e => e.type === 'map-scene')!
-    assert.equal(preview.props.name, 'second', event)
-    assert.deepEqual(preview.props.points, [1, 0, 0, 1, 1, 2], event)
-    assert.ok(walk(button).some(e => e.props.role === 'img' && e.props['aria-label'] === '已清洗'), event)
-    assert.ok(!walk(button).some(e => e.props.children === '已清洗'), 'cleaning status is an icon, not repeated text')
-    assert.equal(props.selectedMap, 'second')
-  }
+  assert.equal(button.props.onPointerEnter, undefined, 'hover must not switch maps or rebuild WebGL')
+  assert.equal(button.props.onFocus, undefined, 'focus must not switch maps automatically')
+  props.selectedMap = 'first'
+  ;(button.props.onClick as () => void)()
+  tree = render()
+  assert.ok(tree.some(e => e.type === 'figure' && e.props['aria-label'] === 'second 地图'))
+  const preview = tree.find(e => e.type === 'map-scene')!
+  assert.equal(preview.props.name, 'second')
+  assert.deepEqual(preview.props.points, [1, 0, 0, 1, 1, 2])
+  assert.ok(walk(button).some(e => e.props.role === 'img' && e.props['aria-label'] === '已清洗'))
+  assert.ok(!walk(button).some(e => e.props.children === '已清洗'), 'cleaning status is an icon, not repeated text')
+  assert.equal(props.selectedMap, 'second')
   const opacity = tree.find(e => e.type === 'input' && e.props['aria-label'] === '地图不透明度')!
   ;(opacity.props.onChange as (event: object) => void)({ target: { value: '40' } })
   tree = render()

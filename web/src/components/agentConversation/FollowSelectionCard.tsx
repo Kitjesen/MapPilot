@@ -38,6 +38,7 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
           : await getFollowSelection(ref, previous === null && revision > 0)
         if (!live) return
         latest.current = next
+        setError('')
         setView(next)
         setSelected(value => value || (next.candidates?.some(candidate => candidate.target_id === next.suggested_target_id
           && candidate.kind === 'person') ? next.suggested_target_id! : ''))
@@ -114,12 +115,15 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
     {pending && <footer>
       <button type="button" className={styles.confirm} disabled={comparison === 'original' || busy || !reviewed || !retained.some(item => item.target_id === selected && item.kind === 'person')}
         onClick={() => { void act(false) }}>{busy ? '正在提交…' : '确认跟踪'}</button>
+      {comparison === 'original' && reviewed && (
+        <button type="button" disabled={busy} onClick={() => { setComparison('filtered'); setInspected('') }}>返回过滤结果</button>
+      )}
       <button type="button" disabled={busy} onClick={() => { void act(true) }}>取消</button>
       <button type="button" className={styles.refresh} disabled={busy} onClick={() => {
         setSelected(''); setView(null); setError(''); setComparison('filtered'); setInspected(''); setRevision(value => value + 1)
       }}><RotateCw size={13} />刷新画面</button>
     </footer>}
-    {(error || view?.review_state === 'unavailable' || reviewed && !retained.some(item => item.kind === 'person')) &&
-      <p role="status">{error || (view?.review_state === 'unavailable' ? '候选核验不可用，请稍后刷新' : '暂未确认可跟随的人员')}</p>}
+    {(error || (pending && reviewed && comparison === 'original') || view?.review_state === 'unavailable' || reviewed && !retained.some(item => item.kind === 'person')) &&
+      <p role="status">{error || (pending && reviewed && comparison === 'original' ? '请切回过滤结果确认' : view?.review_state === 'unavailable' ? '候选核验不可用，请稍后刷新' : '暂未确认可跟随的人员')}</p>}
   </section>
 }

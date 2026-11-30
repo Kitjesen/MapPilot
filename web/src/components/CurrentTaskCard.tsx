@@ -427,7 +427,7 @@ export function CurrentTaskCard({
         </button>
       )}
 
-      <details key={identity.task_id} className={styles.disclosure}>
+      <details key={identity.task_id} name="lingtu-menu" className={styles.disclosure}>
         <summary className={styles.moreButton} title={text(locale, 'Task details', '查看任务详情')}>
           <Ellipsis size={21} aria-hidden="true" />
           <span className={styles.srOnly}>{text(locale, 'Task details', '查看任务详情')}</span>

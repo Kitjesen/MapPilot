@@ -93,8 +93,8 @@ function recordingErrorMessage(message: string, locale: Locale, debug = false): 
   if (/native_recorder_unavailable|recorder_unavailable|HTTP 404|HTTP 502|HTTP 503|Failed to fetch|NetworkError/i.test(message)) {
     return text(locale, 'Recording unavailable', '未接入录制服务')
   }
-  if (!debug && /^[a-z0-9_.:-]+$/i.test(message.trim())) {
-    return text(locale, 'Recording unavailable', '录制异常')
+  if (!debug && (/^[a-z0-9_.:-]+$/i.test(message.trim()) || /\b(HTTP\s*\d+|Error:|TypeError:|SyntaxError:|JSON)\b/i.test(message))) {
+    return text(locale, 'Recording error', '录制异常')
   }
   return message
 }
@@ -690,7 +690,7 @@ export function RecordingPanel({
                     )}
                     {validation && <p className={styles.validationResult}>{text(locale, 'Validated', '已校验')} {validation.validation.validated_messages.toLocaleString()}</p>}
                   </div>}
-                  {summaryError && <p className={styles.streamNote}>{text(locale, 'Summary unavailable', '样本统计暂不可用')} · {recordingErrorMessage(summaryError, locale, debugMode)}</p>}
+                  {summaryError && <p className={styles.streamNote}>{debugMode ? `${text(locale, 'Summary failed', '统计读取失败')} · ${summaryError}` : recordingErrorMessage(summaryError, locale, false)}</p>}
                   <div className={styles.artifacts}>
                     {detail.session.artifacts.map((artifact, index) => detailDownloadsBlocked ? (
                       <span

@@ -135,6 +135,6 @@ test('preview refusal codes distinguish invalid goals, support, computation and 
     ['active_map_changed_during_planning', '地图已改变'], ['preview_result_invalid', '有效终点'],
   ]) assert.ok(navigationPreviewErrorMessage(`无法生成路线：${reason}`).includes(message))
   assert.doesNotMatch(navigationPreviewErrorMessage('无法生成路线：goal_snap_exhausted'), /目标.*被障碍占据/)
-  assert.equal(navigationPreviewErrorMessage('无法生成路线：new_native_reason'), '无法生成路线：导航未通过，请查看详细原因。')
+  assert.equal(navigationPreviewErrorMessage('无法生成路线：new_native_reason'), '无法生成路线：导航受限')
   assert.match(navigationPreviewErrorMessage('无法生成路线：start_unsupported；preview_timeout'), /地面支撑.*超时/)
 })

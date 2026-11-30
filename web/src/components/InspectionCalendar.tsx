@@ -32,6 +32,10 @@ interface ScheduleDraft {
   enabled: boolean
 }
 
+function isDebugMode(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+}
+
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 const DAY = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 const routeKey = (route: InspectionRoute) => `${route.map_id}/${route.id}`
@@ -95,10 +99,23 @@ export function InspectionCalendar({ routes, locale, onOpenTask, onSelectMap, ro
   const start = cells[0].date
   const end = cells[cells.length - 1].date
   const choices = routes.filter(route => Boolean(route.map_id) && Number.isInteger(route.revision) && Number(route.revision) > 0)
-  const selectedRoute = choices.find(route => routeKey(route) === draft.routeKey)
-    ?? (!editingId ? choices[0] : undefined)
-  const routeRevision = draft.revision || Number(selectedRoute?.revision ?? 0)
-  const revisionChanged = Boolean(selectedRoute && routeRevision !== Number(selectedRoute.revision))
+  const matchedRoute = choices.find(route => routeKey(route) === draft.routeKey)
+  const selectedRoute = matchedRoute ?? (!editingId ? choices[0] : undefined)
+  const routeRevision = matchedRoute
+    ? (draft.revision || Number(matchedRoute.revision))
+    : Number(selectedRoute?.revision ?? 0)
+  const revisionChanged = Boolean(matchedRoute && routeRevision !== Number(matchedRoute.revision))
+  const fallbackRouteKey = !editingId && draft.routeKey && !matchedRoute ? (selectedRoute ? routeKey(selectedRoute) : '') : null
+  const fallbackRevision = selectedRoute ? Number(selectedRoute.revision) : 0
+
+  useEffect(() => {
+    if (fallbackRouteKey === null) return
+    setDraft(current => (
+      current.routeKey === fallbackRouteKey && current.revision === fallbackRevision
+        ? current
+        : { ...current, routeKey: fallbackRouteKey, revision: fallbackRevision }
+    ))
+  }, [fallbackRouteKey, fallbackRevision])
 
   const refresh = useCallback(async () => {
     const generation = ++readGeneration.current
@@ -198,6 +215,12 @@ export function InspectionCalendar({ routes, locale, onOpenTask, onSelectMap, ro
     unknown: text(locale, 'Verify task', '待核对任务'),
   })[state]
 
+  const routeDisplayName = (schedule: InspectionSchedule) => {
+    const matched = routes.find(route => route.id === schedule.route_id && (!route.map_id || route.map_id === schedule.map_id))
+    if (matched?.name) return matched.name
+    return isDebugMode() ? schedule.route_id : text(locale, 'Saved route', '已存路线')
+  }
+
   return <section className={styles.root} aria-label={text(locale, 'Inspection calendar', '巡检日历')}>
     {(error || readError) && <p className={styles.error} role="alert">{error || readError}</p>}
     <div className={styles.layout}>
@@ -246,8 +269,8 @@ export function InspectionCalendar({ routes, locale, onOpenTask, onSelectMap, ro
           <label className={styles.fullField}><span>{text(locale, 'Route', '巡检路线')}</span>
             <select aria-label={text(locale, 'Scheduled route', '计划使用的路线')} value={selectedRoute ? routeKey(selectedRoute) : ''} disabled={busyId !== null || observe}
               onChange={event => { const route = choices.find(item => routeKey(item) === event.target.value); setDraft(current => ({ ...current, routeKey: event.target.value, revision: Number(route?.revision ?? 0) })) }}>
-              {!selectedRoute && <option value="">{routeUnavailable ? text(locale, 'Routes unavailable', '路线暂不可用') : text(locale, 'Choose a saved route', '选择已保存路线')}</option>}
-              {choices.map(route => <option key={routeKey(route)} value={routeKey(route)}>{route.name || route.id} · v{route.revision}</option>)}</select></label>
+              {!selectedRoute && <option value="">{routeUnavailable ? text(locale, 'Route invalid', '路线已失效') : text(locale, 'Choose a saved route', '选择已保存路线')}</option>}
+              {choices.map(route => <option key={routeKey(route)} value={routeKey(route)}>{route.name || text(locale, 'Unnamed route', '未命名路线')} · v{route.revision}</option>)}</select></label>
           {routeSettings && <div className={styles.routeSettings}>{routeSettings}</div>}
           {revisionChanged && <button type="button" className={styles.textButton} onClick={() => setDraft(current => ({ ...current, revision: Number(selectedRoute!.revision) }))}>{text(locale, `Use saved route v${selectedRoute!.revision}`, `更新到已保存路线 v${selectedRoute!.revision}`)}</button>}
           <div className={styles.formRow}><label><span>{text(locale, 'Time', '执行时间')}</span><input type="time" required aria-label={text(locale, 'Execution time', '执行时间')} value={draft.local_time} disabled={observe || busyId !== null} onChange={event => setDraft(current => ({ ...current, local_time: event.target.value }))} /></label>
@@ -269,7 +292,7 @@ export function InspectionCalendar({ routes, locale, onOpenTask, onSelectMap, ro
         {daySchedules.length === 0 && <p className={styles.empty}>{loading && !snapshot ? text(locale, 'Loading plans…', '正在读取计划…') : text(locale, 'No plans for this day', '当天暂无计划')}</p>}
         <div className={styles.planList}>{daySchedules.map(schedule => <article key={schedule.id} className={styles.plan} data-enabled={schedule.enabled}>
           <div className={styles.planTime}><Clock3 size={15} /><strong>{schedule.local_time}</strong></div>
-          <div className={styles.planBody}><strong>{schedule.name}</strong><span>{schedule.route_id} · v{schedule.revision} · {text(locale, schedule.frequency === 'once' ? 'Once' : schedule.frequency === 'daily' ? 'Daily' : 'Weekly', schedule.frequency === 'once' ? '单次' : schedule.frequency === 'daily' ? '每天' : '每周')}</span>
+          <div className={styles.planBody}><strong>{schedule.name}</strong><span>{routeDisplayName(schedule)} · v{schedule.revision} · {text(locale, schedule.frequency === 'once' ? 'Once' : schedule.frequency === 'daily' ? 'Daily' : 'Weekly', schedule.frequency === 'once' ? '单次' : schedule.frequency === 'daily' ? '每天' : '每周')}</span>
             <small>{schedule.enabled ? text(locale, 'Enabled', '已启用') : text(locale, 'Disabled', '未启用')}</small></div>
           <div className={styles.planActions}>
             <button type="button" className={styles.textButton} disabled={observe || busyId !== null} onClick={() => void mutate(schedule.id, async () => {

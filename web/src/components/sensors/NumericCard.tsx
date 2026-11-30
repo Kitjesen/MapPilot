@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Download, Pause, Play } from 'lucide-react'
-import { appendTrace, numericFields, readDisplay, sensorRequest, traceCsv, type NumericSensor, type SensorTrace } from '../../services/sensors.ts'
+import { appendTrace, numericFields, readDisplay, sensorRequest, traceCsv, type DisplaySettings, type NumericSensor, type SensorTrace } from '../../services/sensors.ts'
 import { numericChannels } from '../../services/sensorChart.ts'
 import { TraceChart } from './TraceChart.tsx'
 import { JointLimbDashboard, type JointMetricKey, SensorResult } from '../agentConversation/SensorResult.tsx'
@@ -13,8 +13,11 @@ const METRIC_GROUP: Record<JointMetricKey, string> = {
   velocity_rad_s: '速度',
 }
 
+const isDebugMode = () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
+
 export function NumericCard({ sensor }: { sensor: NumericSensor }) {
-  const [settings] = useState(readDisplay)
+  const debugMode = isDebugMode()
+  const [settings, setSettings] = useState(readDisplay)
   const [snapshot, setSnapshot] = useState<Record<string, unknown> | null>(null)
   const [rows, setRows] = useState<SensorTrace[]>([])
   const [error, setError] = useState('')
@@ -24,6 +27,18 @@ export function NumericCard({ sensor }: { sensor: NumericSensor }) {
   const [windowS, setWindow] = useState(settings.window)
   const [viewEnd, setViewEnd] = useState<number | null>(null)
   const origin = useRef(performance.now())
+  useEffect(() => {
+    const onDisplayChange = (event: Event) => {
+      const detail = (event as CustomEvent<DisplaySettings>).detail
+      const next = detail && typeof detail.interval === 'number' && typeof detail.window === 'number'
+        ? detail
+        : readDisplay()
+      setSettings(next)
+      setWindow(next.window)
+    }
+    window.addEventListener('lingtu:sensor-display-change', onDisplayChange)
+    return () => window.removeEventListener('lingtu:sensor-display-change', onDisplayChange)
+  }, [])
   useEffect(() => {
     if (paused) return
     const abort = new AbortController()
@@ -41,7 +56,7 @@ export function NumericCard({ sensor }: { sensor: NumericSensor }) {
         append(next.fresh === false ? {} : numericFields(next), source)
       } catch (cause) {
         if (abort.signal.aborted) return
-        setError(String(cause)); setSnapshot(null); append({})
+        setError(cause instanceof Error ? cause.message : String(cause)); setSnapshot(null); append({})
       } finally { if (!abort.signal.aborted) timer = setTimeout(() => void poll(), settings.interval) }
     }
     void poll()
@@ -155,7 +170,7 @@ export function NumericCard({ sensor }: { sensor: NumericSensor }) {
       </div>
     )}
 
-    {error && <p role="status" className={styles.error}>{error}</p>}
+    {error && <p role="status" className={styles.error}>{debugMode ? error : '数据读取失败'}</p>}
 
     <details className={styles.details} open={sensor !== 'joints'}>
       <summary>趋势曲线</summary>

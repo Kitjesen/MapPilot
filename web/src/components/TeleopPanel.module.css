@@ -109,6 +109,14 @@
   background: var(--hud-warn);
 }
 
+.connection[data-attention="true"][data-precision="true"] {
+  color: var(--hud-fg);
+}
+
+.connection[data-attention="true"][data-precision="true"] i {
+  background: var(--hud-ok);
+}
+
 .modeBar .exitBtn,
 .modeBar .actionBtn {
   display: inline-flex;

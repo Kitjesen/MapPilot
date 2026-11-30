@@ -39,20 +39,27 @@ export function slugify(value: string): string {
     .replace(/^-+|-+$/g, '') || 'section'
 }
 
+const CODE_FENCE_OPEN = /^```([^\s`]*)(?:[^`]*)$/
+const CODE_FENCE_CLOSE = /^```\s*$/
+const HEADING_LINE = /^(#{1,6})\s+(.+?)\s*$/
+
 function collectRawHeadings(markdown: string): RawHeading[] {
   const occurrences = new Map<string, number>()
   const headings: RawHeading[] = []
   let inCodeFence = false
 
   for (const line of markdown.replace(/\r\n/g, '\n').split('\n')) {
-    if (line.startsWith('```')) {
-      inCodeFence = !inCodeFence
-      continue
-    }
     if (inCodeFence) {
+      if (CODE_FENCE_CLOSE.test(line)) {
+        inCodeFence = false
+      }
       continue
     }
-    const match = /^(#{1,3})\s+(.+?)\s*$/.exec(line)
+    if (CODE_FENCE_OPEN.test(line)) {
+      inCodeFence = true
+      continue
+    }
+    const match = HEADING_LINE.exec(line)
     if (!match) {
       continue
     }
@@ -94,28 +101,44 @@ function isListItem(line: string): boolean {
   return /^\s*(?:[-+*]|\d+\.)\s+/.test(line)
 }
 
+function applyEmphasis(html: string): string {
+  return html
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
+}
+
 function inlineMarkdown(value: string, options: MarkdownRenderOptions): string {
   let html = escapeHtml(value)
+  const tokens: string[] = []
+  const stash = (fragment: string): string => {
+    const index = tokens.length
+    tokens.push(fragment)
+    return `\uE000${index}\uE001`
+  }
 
   html = html.replace(/&lt;br\s*\/?&gt;/gi, '<br>')
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>')
+  html = html.replace(/`([^`]+)`/g, (_match, code: string) => stash(`<code>${code}</code>`))
   html = html.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_match, alt: string, target: string) =>
-    options.renderImages && /^(?:https?:\/\/|\/(?!\/))/i.test(target)
-      ? `<img class="markdown-image" src="${target}" alt="${alt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
-      : `<span class="markdown-image-alt">${alt}</span>`)
+    stash(
+      options.renderImages && /^(?:https?:\/\/|\/(?!\/))/i.test(target)
+        ? `<img class="markdown-image" src="${target}" alt="${alt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
+        : `<span class="markdown-image-alt">${alt}</span>`,
+    ))
   html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label: string, target: string) => {
     const guideTarget = options.resolveDocumentLink(target)
     if (!guideTarget && isLocalSourceReference(target)) {
-      return `<span class="source-reference" title="Repository source: ${escapeHtml(target)}">${label}<span aria-hidden="true">source</span></span>`
+      return stash(`<span class="source-reference" title="Repository source: ${escapeHtml(target)}">${applyEmphasis(label)}<span aria-hidden="true">source</span></span>`)
     }
     const href = guideTarget ?? safeHref(target)
     const external = /^https?:\/\//.test(href)
     const attributes = external ? ' target="_blank" rel="noreferrer"' : ''
     const kind = external ? 'link-capsule external-link' : 'link-capsule app-link'
-    return `<a class="${kind}" href="${href}"${attributes}><span class="link-capsule-icon" aria-hidden="true">${external ? '↗' : '›'}</span><span>${label}</span></a>`
+    return stash(`<a class="${kind}" href="${href}"${attributes}><span class="link-capsule-icon" aria-hidden="true">${external ? '↗' : '›'}</span><span>${applyEmphasis(label)}</span></a>`)
   })
-  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-  html = html.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
+  html = applyEmphasis(html)
+  for (let index = tokens.length - 1; index >= 0; index -= 1) {
+    html = html.split(`\uE000${index}\uE001`).join(tokens[index])
+  }
   return html
 }
 
@@ -170,13 +193,13 @@ export function renderMarkdown(markdown: string, options: MarkdownRenderOptions)
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]
-    const codeFence = /^```([^\s]*)\s*$/.exec(line)
+    const codeFence = CODE_FENCE_OPEN.exec(line)
     if (codeFence) {
       flushParagraph()
       flushList()
       const codeLines: string[] = []
       index += 1
-      while (index < lines.length && !/^```\s*$/.test(lines[index])) {
+      while (index < lines.length && !CODE_FENCE_CLOSE.test(lines[index])) {
         codeLines.push(lines[index])
         index += 1
       }
@@ -200,16 +223,17 @@ export function renderMarkdown(markdown: string, options: MarkdownRenderOptions)
       continue
     }
 
-    const headingMatch = /^(#{1,3})\s+(.+?)\s*$/.exec(line)
+    const headingMatch = HEADING_LINE.exec(line)
     if (headingMatch) {
       flushParagraph()
       flushList()
       const heading = headings[headingIndex]
       headingIndex += 1
-      const depth = Math.min(headingMatch[1].length, 3)
+      const depth = Math.min(headingMatch[1].length, 6)
       const headingText = headingMatch[2].replace(/\s+#*$/, '')
-      const link = `#${options.pageId}::${heading.id}`
-      html += `<h${depth} id="${heading.id}" tabindex="-1">${inlineMarkdown(headingText, options)}<a class="heading-anchor" href="${link}" aria-label="复制 ${escapeHtml(headingText)} 的链接">#</a></h${depth}>`
+      const headingId = heading?.id ?? slugify(headingText)
+      const link = `#${options.pageId}::${headingId}`
+      html += `<h${depth} id="${headingId}" tabindex="-1">${inlineMarkdown(headingText, options)}<a class="heading-anchor" href="${link}" aria-label="复制 ${escapeHtml(headingText)} 的链接">#</a></h${depth}>`
       continue
     }
 

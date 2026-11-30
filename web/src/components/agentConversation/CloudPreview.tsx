@@ -45,8 +45,8 @@ export function CloudPreview({ result }: { result: Record<string, unknown> }) {
     try {
       const snapshot = scene.current?.snapshot()
       if (snapshot) setImage(snapshot)
-      if (close) setOpen(false)
     } catch { setError('截图失败，可继续查看三维预览。') }
+    if (close) setOpen(false)
   }
 
   const preview = loaded?.preview

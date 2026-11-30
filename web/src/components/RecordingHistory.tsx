@@ -214,6 +214,8 @@ export function RecordingHistory({ sessionId, sessions, summary, topics, locale 
                 commitSeekDraft()
                 event.currentTarget.blur()
               } else if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
                 setSeekDraft(null)
                 event.currentTarget.blur()
               }

@@ -584,7 +584,7 @@ function Dashboard() {
           localNowS={nowMs / 1000}
           locale={locale}
           observe={isObservationMode()}
-          hidden={!sceneWorkspace}
+          hidden={!sceneWorkspace && !estop}
           canResetEstop={estopResetGate.allowed && !estopResetBusy}
           onResetEstop={() => void handleResetEstop()}
           onAlertsActivated={handleAlertsActivated}
@@ -644,7 +644,7 @@ function Dashboard() {
           {modeControl.message && <div className="product-transition" data-busy={modeControl.busy || undefined} role="status">
             {modeControl.busy && <span className="product-transition-dot" aria-hidden="true" />}
             <span>{modeControl.message}</span>
-            {!modeControl.busy && <button onClick={modeControl.dismiss} aria-label="关闭模式切换提示">关闭</button>}
+            {!modeControl.busy && <button type="button" onClick={modeControl.dismiss} aria-label={text(locale, 'Dismiss mode notice', '关闭模式切换提示')}>{text(locale, 'Close', '关闭')}</button>}
           </div>}
           {!sceneWorkspace && activeTab !== 'map' && (
             <div className="global-notification-slot">{renderNotificationBell('standalone')}</div>
@@ -690,7 +690,18 @@ function Dashboard() {
                     cancelling={agentConversation.cancelling}
                     sessionBusy={Boolean(agentConversation.sessionBusy)}
                     motionBlocked={estop || !motionStartGate.allowed || modeControl.busy}
-                    canExecutePlan={!agentConversation.active && !agentConversation.sending && Boolean(agentConversation.options)}
+                    canExecutePlan={
+                      !agentConversation.active
+                      && !agentConversation.sending
+                      && !agentConversation.pending
+                      && !agentConversation.uploading
+                      && !agentConversation.sessionBusy
+                      && !agentConversation.snapshot?.metadata?.archived
+                      && !agentConversation.draft.trim()
+                      && agentConversation.attachments.length === 0
+                      && !agentConversation.replyTo
+                      && Boolean(agentConversation.options)
+                    }
                     onApprove={(approvalId, approved) => { void agentConversation.decideApproval(approvalId, approved) }}
                     onFocusPoint={handleFocusScenePoint}
                     onCancelTurn={() => { void agentConversation.cancelTurn() }}

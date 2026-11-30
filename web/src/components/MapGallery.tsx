@@ -41,14 +41,13 @@ interface Props {
   } | null
 }
 
-function MapChoice({ entry, thumbnail, active, unavailable, disabled, onSelect, onHoverSelect, load }: {
+function MapChoice({ entry, thumbnail, active, unavailable, disabled, onSelect, load }: {
   entry: MapLibraryEntry
   thumbnail?: Thumbnail
   active: boolean
   unavailable: boolean
   disabled: boolean
   onSelect: () => void
-  onHoverSelect?: () => void
   load: (entry: MapLibraryEntry) => void
 }) {
   const button = useRef<HTMLButtonElement>(null)
@@ -65,7 +64,7 @@ function MapChoice({ entry, thumbnail, active, unavailable, disabled, onSelect, 
   const cleanup = data?.data.cleanup_state ?? 'unknown'
   const CleanupIcon = cleanup === 'cleaned' ? Sparkles : cleanup === 'not_cleaned' ? Brush : CircleHelp
   return <button ref={button} type="button" className={styles.mapChoice} aria-pressed={active} disabled={disabled}
-    onPointerEnter={() => { if (!disabled) (onHoverSelect ?? onSelect)() }} onFocus={() => { if (!disabled) (onHoverSelect ?? onSelect)() }} onClick={() => { if (!disabled) onSelect() }}
+    onClick={() => { if (!disabled) onSelect() }}
     title={disabled ? '退出当前编辑后切换地图' : entry.name}>
     <span className={styles.miniature}>
       {data ? <img src={data.image} alt="" /> : <Image size={19} aria-hidden="true" />}
@@ -85,7 +84,7 @@ function MapChoice({ entry, thumbnail, active, unavailable, disabled, onSelect, 
 }
 
 export function MapGallery({ open, entries, selectedMap, saves, loading, error, readOnly,
-  onSelect, actions, inlineActions, onRename, onDelete, onRefresh, editing }: Props) {
+  onSelect, actions, onRename, onDelete, onRefresh, editing }: Props) {
   const mapSettings = useMapSettings()
   const [edit, setEdit] = useState<MapEditScene | null>(null)
   const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null)
@@ -100,8 +99,6 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const [grid, setGrid] = useState(true)
   const [gridStep, setGridStep] = useState(1)
   const [height, setHeight] = useState<{ key: string; value: number } | null>(null)
-  const [lockedMap, setLockedMap] = useState<string | null>(null)
-  const effectiveLockedMap = lockedMap && entries.some(entry => entry.name === lockedMap) ? lockedMap : null
   const [libraryPinned, setLibraryPinned] = useState(() => {
     if (typeof localStorage === 'undefined') return false
     try { return localStorage.getItem('lingtu.maps.libraryPinned') !== 'false' } catch { return false }
@@ -179,13 +176,12 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
         {visible.map(entry => {
           const isSelected = current?.name === entry.name
           return <div key={`${entry.name}:${entry.map?.content_epoch ?? ''}`} className={styles.mapRow}
-            data-active={isSelected} data-locked={effectiveLockedMap === entry.name || undefined}>
+            data-active={isSelected}>
             <div className={styles.mapRowMain}>
               <MapChoice entry={entry}
                 thumbnail={thumbnails[`${entry.name}:${entry.map?.content_epoch ?? ''}`]} active={isSelected}
                 unavailable={Boolean(saves.error)} disabled={Boolean(editing)}
-                onHoverSelect={() => { if (!effectiveLockedMap) onSelect(entry.name) }}
-                onSelect={() => { setLockedMap(entry.name); onSelect(entry.name) }} load={load} />
+                onSelect={() => onSelect(entry.name)} load={load} />
               {!readOnly && entry.map && <button type="button" className={styles.rowRename}
                 aria-label={`重命名 ${entry.name}`} disabled={entry.map.is_active || Boolean(editing)}
                 title={entry.map.is_active ? '使用中' : '重命名'} onClick={event => {
@@ -193,7 +189,6 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
                   onRename(entry.name)
                 }}><Pencil size={15} /></button>}
             </div>
-            {isSelected && inlineActions && <div className={styles.rowInlineActions}>{inlineActions}</div>}
           </div>
         })}
       </div>

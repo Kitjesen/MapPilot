@@ -108,7 +108,11 @@ export const AgentRecipeOverlay = memo(function AgentRecipeOverlay({
   onDismiss,
 }: AgentRecipeOverlayProps) {
   const [collapsedTurnId, setCollapsedTurnId] = useState<string | null>(null)
-  const collapsed = collapsedTurnId === recipe.turnId && recipe.pendingApprovalsCount === 0
+  const hasPendingApprovals = recipe.pendingApprovalsCount > 0
+  if (hasPendingApprovals && collapsedTurnId === recipe.turnId) {
+    setCollapsedTurnId(null)
+  }
+  const collapsed = !hasPendingApprovals && collapsedTurnId === recipe.turnId
 
   const active = recipe.state === 'running' || recipe.state === 'awaiting'
   const progressText = recipe.isDraftPlan
@@ -148,15 +152,17 @@ export const AgentRecipeOverlay = memo(function AgentRecipeOverlay({
               <span>{text(locale, 'Stop', '停止')}</span>
             </button>
           )}
-          <button
-            type="button"
-            className={styles.iconBtn}
-            aria-expanded={!collapsed}
-            aria-label={collapsed ? text(locale, 'Expand steps', '展开步骤') : text(locale, 'Collapse steps', '收起步骤')}
-            onClick={() => setCollapsedTurnId(prev => (prev === recipe.turnId ? null : recipe.turnId))}
-          >
-            <ChevronDown size={14} className={collapsed ? styles.chevronCollapsed : undefined} aria-hidden="true" />
-          </button>
+          {!hasPendingApprovals && (
+            <button
+              type="button"
+              className={styles.iconBtn}
+              aria-expanded={!collapsed}
+              aria-label={collapsed ? text(locale, 'Expand steps', '展开步骤') : text(locale, 'Collapse steps', '收起步骤')}
+              onClick={() => setCollapsedTurnId(prev => (prev === recipe.turnId ? null : recipe.turnId))}
+            >
+              <ChevronDown size={14} className={collapsed ? styles.chevronCollapsed : undefined} aria-hidden="true" />
+            </button>
+          )}
           {!active && (
             <button
               type="button"
@@ -255,11 +261,17 @@ export const AgentRecipeOverlay = memo(function AgentRecipeOverlay({
       )}
 
       {!collapsed && recipe.isDraftPlan && onExecutePlan && (
-        <div className={styles.planFooter}>
+        <div className={styles.planFooter} style={!canExecutePlan ? { alignItems: 'center', gap: 8 } : undefined}>
+          {!canExecutePlan && (
+            <span className={styles.metaRow} role="status">
+              {text(locale, 'Wait or clear draft', '需空闲且清空草稿')}
+            </span>
+          )}
           <button
             type="button"
             className={styles.executePlanBtn}
             disabled={!canExecutePlan}
+            title={!canExecutePlan ? text(locale, 'Wait for idle and clear draft', '需空闲且清空草稿') : undefined}
             onClick={() => onExecutePlan(recipe)}
           >
             <Play size={13} fill="currentColor" aria-hidden="true" />

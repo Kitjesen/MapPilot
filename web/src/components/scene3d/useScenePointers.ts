@@ -24,6 +24,7 @@ export interface ScenePointerDragState {
 
 export interface GoalHeadingPointerState {
   pointerId: number
+  adjusting: boolean
   yaw: number | undefined
   heading: number | undefined
   goal: { x: number; y: number; z?: number }
@@ -262,7 +263,7 @@ export function useScenePointers(options: UseScenePointersOptions) {
     const camera = cameraRef.current, renderer = rendererRef.current
     if (!pointer || pointer.pointerId !== event.pointerId || !camera || !renderer) return
     event.preventDefault(); event.stopPropagation()
-    if (Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) < 6) return
+    if (!pointer.adjusting && Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) < 6) return
     const rect = renderer.domElement.getBoundingClientRect()
     raycaster.current.setFromCamera(new THREE.Vector2(
       (event.clientX - rect.left) / rect.width * 2 - 1, 1 - (event.clientY - rect.top) / rect.height * 2,
@@ -274,8 +275,8 @@ export function useScenePointers(options: UseScenePointersOptions) {
   const handleGoalHeadingPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!goalGestureEnabled || event.button !== 0 || event.shiftKey || event.altKey || goalHeadingPointerRef.current) return
     event.preventDefault(); event.stopPropagation(); mouseDownPos.current = null
-    const adjusting = goalHeadingEditing && pendingGoal
-    let goal = adjusting ? pendingGoal : null
+    const adjusting = Boolean(goalHeadingEditing && pendingGoal)
+    let goal = adjusting ? pendingGoal! : null
     if (!goal) {
       const point = navigationPointAt(event.clientX, event.clientY, goalPickMode)
       if (!point) return
@@ -284,7 +285,7 @@ export function useScenePointers(options: UseScenePointersOptions) {
     }
     if (!goal || !Number.isFinite(goal.z)) return
     goalHeadingPointerRef.current = {
-      pointerId: event.pointerId, yaw: adjusting ? pendingGoalYaw : undefined,
+      pointerId: event.pointerId, adjusting, yaw: adjusting ? pendingGoalYaw : undefined,
       heading: undefined, goal, x: event.clientX, y: event.clientY,
       element: event.currentTarget, controlsEnabled: controlsRef.current?.enabled ?? true,
     }
@@ -300,7 +301,9 @@ export function useScenePointers(options: UseScenePointersOptions) {
     else onGoalHeadingChange?.(pointer.yaw)
     mouseDownPos.current = null
     clearGoalHeadingPointer()
-    if ((cancelled ? pointer.yaw : pointer.heading) !== undefined) onGoalHeadingComplete?.()
+    if ((cancelled ? pointer.yaw : pointer.heading) !== undefined || (cancelled && pointer.adjusting)) {
+      onGoalHeadingComplete?.()
+    }
   }
 
   // Coalesce raw mousemove events to at most one raycast per animation frame.

@@ -100,6 +100,25 @@ function persistStoredConversation(targetBotId: string, next: StoredConversation
   }
 }
 
+function resolveModelSelection(
+  options: ConversationOptions | null,
+  preferredModel: string,
+  preferredReasoning: string,
+  fallbackModel = '',
+): { model: string; reasoning: string } {
+  if (!options) return { model: preferredModel, reasoning: preferredReasoning }
+  const model = options.models.find(item => item.id === preferredModel && item.configured !== false)
+    ?? (fallbackModel ? options.models.find(item => item.id === fallbackModel && item.configured !== false) : undefined)
+    ?? options.models.find(item => item.id === options.default_model && item.configured !== false)
+    ?? options.models.find(item => item.configured !== false)
+    ?? options.models.find(item => item.id === options.default_model)
+  if (!model) return { model: preferredModel, reasoning: preferredReasoning }
+  const reasoning = model.reasoning.find(item => item.id === preferredReasoning)?.id
+    ?? model.reasoning.find(item => item.id === options.default_reasoning)?.id
+    ?? model.reasoning[0]?.id ?? ''
+  return { model: model.id, reasoning }
+}
+
 export function useAgentConversation(
   onRunObserved?: (runId: string, instruction: string) => void,
   enabled = true,
@@ -188,12 +207,20 @@ export function useAgentConversation(
     sessionEpoch.current++
     refreshRef.current = null
     snapshotRef.current = null
+    expandedHistory.current = null
+    historyRequest.current = null
+    setHistoryLoading(false)
     setSnapshot(null)
     setLiveThoughts({})
     setConversations([])
     setSearchResults([])
     setSearchTarget(null)
-    const next = readStoredConversation(conversationStorageKey(botId))
+    setError('')
+    setRefreshError('')
+    setNotice('')
+    const raw = readStoredConversation(conversationStorageKey(botId))
+    const resolved = resolveModelSelection(optionsRef.current, raw.model, raw.reasoning)
+    const next: StoredConversation = { ...raw, model: resolved.model, reasoning: resolved.reasoning }
     storedRef.current = next
     setStored(next)
   }, [botId])
@@ -214,11 +241,8 @@ export function useAgentConversation(
         const permissionMode = next.permission_modes.includes(persisted.permissionMode)
           ? persisted.permissionMode
           : current.permissionMode
-        const model = next.models.find(item => item.id === current.model && item.configured !== false)
-          ?? next.models.find(item => item.id === next.default_model)!
-        const reasoning = model.reasoning.find(item => item.id === current.reasoning)?.id
-          ?? model.reasoning.find(item => item.id === next.default_reasoning)?.id ?? model.reasoning[0].id
-        save({ ...current, permissionMode, model: model.id, reasoning })
+        const { model, reasoning } = resolveModelSelection(next, current.model, current.reasoning)
+        save({ ...current, permissionMode, model, reasoning })
       } catch (failure) {
         optionsRef.current = null
         if (mounted.current) {
@@ -522,17 +546,17 @@ export function useAgentConversation(
     return () => { disposed = true; if (timer) clearTimeout(timer) }
   }, [streamDriven, enabled, options, sseConnected, hasPendingTurn, refresh])
 
-  const loadSessions = useCallback(async (archived = archivedView) => {
+  const loadSessions = useCallback(async (archived = archivedView, targetBotId = botId) => {
     const requestId = ++sessionsRequest.current
     setSessionsLoading(true)
     try {
-      const items = await listConversations(archived, botIdRef.current)
-      const scoped = items.filter(item => (item.bot_id ?? 'lingtu-default') === botIdRef.current)
-      if (mounted.current && requestId === sessionsRequest.current) setConversations(scoped)
+      const items = await listConversations(archived, targetBotId)
+      const scoped = items.filter(item => (item.bot_id ?? 'lingtu-default') === targetBotId)
+      if (mounted.current && requestId === sessionsRequest.current && botIdRef.current === targetBotId) setConversations(scoped)
     } catch (failure) {
-      if (mounted.current && requestId === sessionsRequest.current) setError(failure instanceof Error ? failure.message : String(failure))
+      if (mounted.current && requestId === sessionsRequest.current && botIdRef.current === targetBotId) setError(failure instanceof Error ? failure.message : String(failure))
     } finally { if (mounted.current && requestId === sessionsRequest.current) setSessionsLoading(false) }
-  }, [archivedView])
+  }, [archivedView, botId])
 
   useEffect(() => { if (enabled && options && sessionListOpen) void loadSessions() }, [sessionListOpen, loadSessions, enabled, options])
 
@@ -545,14 +569,14 @@ export function useAgentConversation(
     if (!enabled || !options || !sessionListOpen || !query) return
     const timer = setTimeout(async () => {
       try {
-        const results = await searchConversations(query, archivedView, botIdRef.current)
+        const results = await searchConversations(query, archivedView, botId)
         if (!disposed) setSearchResults(results)
       } catch (failure) {
         if (!disposed) setSearchError(failure instanceof Error ? failure.message : String(failure))
       } finally { if (!disposed) setSearchBusy(false) }
     }, 250)
     return () => { disposed = true; clearTimeout(timer) }
-  }, [searchQuery, archivedView, sessionListOpen, enabled, options])
+  }, [searchQuery, archivedView, sessionListOpen, enabled, options, botId])
 
   const withSessionAction = useCallback(async (key: string, action: () => Promise<void>) => {
     if (sessionBusyRef.current || sendingRef.current || uploadingRef.current || approvalBusyRef.current || shareBusyRef.current || cancellingRef.current) {
@@ -581,10 +605,7 @@ export function useAgentConversation(
     const current = storedRef.current
     const draft = readStoredConversation(`lingtu.agent.draft:${location.origin}:${id}`)
     const options = optionsRef.current
-    const model = options?.models.find(item => item.id === (draft.model || current.model))
-      ?? options?.models.find(item => item.id === options.default_model)
-    const reasoning = model?.reasoning.find(item => item.id === (draft.reasoning || current.reasoning))?.id
-      ?? model?.reasoning[0]?.id ?? ''
+    const { model, reasoning } = resolveModelSelection(options, draft.model || current.model, draft.reasoning || current.reasoning, current.model)
     sessionEpoch.current++
     refreshRef.current = null
     snapshotRef.current = null
@@ -592,7 +613,7 @@ export function useAgentConversation(
     setLiveThoughts({})
     setRefreshError('')
     setNotice('')
-    save({ ...draft, conversation_id: id, model: model?.id ?? '', reasoning,
+    save({ ...draft, conversation_id: id, model, reasoning,
       ...(fresh && !current.conversation_id ? { draft: current.draft, attachments: current.attachments,
         includeMapContext: current.includeMapContext, includeSelection: current.includeSelection,
         workspaceId: current.workspaceId } : {}) })
@@ -719,14 +740,23 @@ export function useAgentConversation(
   const revokeShare = useCallback(async () => { await changeShare(true) }, [changeShare])
   const shareUrl = snapshot?.share ? `${location.origin}/?conversation-share=${encodeURIComponent(snapshot.share.token)}` : ''
 
-  const setDraft = useCallback((draft: string) => {
+  const setDraft = useCallback((nextDraft: string | ((current: string) => string)) => {
     if (enabled && !optionsRef.current && !optionsRequest.current && !optionsAttempted.current) {
       void loadOptions()
     }
     const current = storedRef.current
+    const draft = typeof nextDraft === 'function' ? nextDraft(current.draft) : nextDraft
     if (!current.pending || current.editable) save({ ...current, draft,
       pending: draft !== current.draft ? null : current.pending })
   }, [enabled, loadOptions, save])
+
+  const discardPending = useCallback(() => {
+    const current = storedRef.current
+    if (!current.pending || sendingRef.current || uploadingRef.current || sessionBusyRef.current) return
+    const restoredDraft = current.draft || current.pending.text
+    save({ ...current, pending: null, editable: true, draft: restoredDraft })
+    setError('')
+  }, [save])
 
   const setIncludeMapContext = useCallback((includeMapContext: boolean) => {
     const current = storedRef.current
@@ -759,10 +789,12 @@ export function useAgentConversation(
   const setModel = useCallback((id: string) => {
     const current = storedRef.current
     const model = optionsRef.current?.models.find(item => item.id === id)
-    if (!model || model.configured === false || sendingRef.current || uploadingRef.current || (current.pending && !current.editable)) return
+    if (!model || model.configured === false || sendingRef.current || uploadingRef.current || sessionBusyRef.current) return
+    const restoredDraft = current.pending ? (current.draft || current.pending.text) : current.draft
     save({ ...current, model: id,
       reasoning: model.reasoning.find(item => item.id === optionsRef.current?.default_reasoning)?.id ?? model.reasoning[0].id,
-      pending: null })
+      pending: null, editable: true, draft: restoredDraft })
+    if (current.pending) setError('')
   }, [save])
 
   const setReasoning = useCallback((reasoning: string) => {
@@ -827,40 +859,44 @@ export function useAgentConversation(
     }
   }, [refresh])
 
-  const addAttachments = useCallback(async (files: File[]) => {
+  const addAttachments = useCallback(async (files: File[]): Promise<boolean> => {
     const current = storedRef.current
     const baseLimits = optionsRef.current?.attachments
     const model = optionsRef.current?.models.find(item => item.id === storedRef.current.model)
     const limits = baseLimits ? { ...baseLimits, accept: model?.attachment_accept ?? baseLimits.accept } : undefined
-    if (!files.length || !limits || uploadingRef.current || sendingRef.current || sessionBusyRef.current || (current.pending && !current.editable)) return
+    if (!files.length || !limits || uploadingRef.current || sendingRef.current || sessionBusyRef.current || (current.pending && !current.editable)) return false
     const epoch = sessionEpoch.current
     const targetBotId = botIdRef.current
     setOpen(true)
     setError('')
     if (current.attachments.length + files.length > limits.max_files) {
       setError(`每条消息最多添加 ${limits.max_files} 个附件。`)
-      return
+      return false
     }
     uploadingRef.current = true
     setUploading(true)
+    let added = false
     try {
       if (!storedRef.current.conversation_id) await refresh()
-      if (!mounted.current || epoch !== sessionEpoch.current || botIdRef.current !== targetBotId) return
+      if (!mounted.current || epoch !== sessionEpoch.current || botIdRef.current !== targetBotId) return false
       const id = storedRef.current.conversation_id
       const targetModel = storedRef.current.model
       if (!id) throw new Error('会话尚未连接，请刷新后重试。')
       for (const file of files) {
         if (!mounted.current || epoch !== sessionEpoch.current || botIdRef.current !== targetBotId
-          || storedRef.current.conversation_id !== id) return
+          || storedRef.current.conversation_id !== id) return false
         const attachment = await uploadConversationAttachment(id, file, makeRequestId('attachment'), limits, targetModel)
         if (!mounted.current || epoch !== sessionEpoch.current || botIdRef.current !== targetBotId
-          || storedRef.current.conversation_id !== id) return
+          || storedRef.current.conversation_id !== id) return false
         save({ ...storedRef.current, attachments: [...storedRef.current.attachments, attachment], pending: null })
+        added = true
       }
+      return added
     } catch (failure) {
       if (mounted.current && epoch === sessionEpoch.current && botIdRef.current === targetBotId) {
         setError(failure instanceof Error ? failure.message : String(failure))
       }
+      return false
     } finally {
       uploadingRef.current = false
       if (mounted.current) setUploading(false)
@@ -891,7 +927,13 @@ export function useAgentConversation(
       || (!regenerateMessageId && !reply && !storedRef.current.draft.trim() && !storedRef.current.attachments.length && !storedRef.current.pending)) return
     if (snapshotRef.current?.metadata?.archived) { setError('此会话已归档，恢复后可以继续对话。'); return }
     const current = storedRef.current
-    const selected = optionsRef.current.models.find(item => item.id === current.model)
+    const targetModelId = current.pending?.model || current.model
+    const selected = optionsRef.current.models.find(item => item.id === targetModelId)
+    if (selected?.configured === false) {
+      setOpen(true)
+      setError('当前模型未配置，请先切换或配置模型连接。')
+      return
+    }
     if (!current.pending && selected && !selected.image_input
       && current.attachments.some(attachment => attachment.mime_type.startsWith('image/'))) {
       setOpen(true)
@@ -965,7 +1007,8 @@ export function useAgentConversation(
         }
       }
       if (stillSameSession) {
-        setError(`${failure instanceof Error ? failure.message : String(failure)} 原消息和请求 ID 已保留，可重试确认。`)
+        const base = failure instanceof Error ? failure.message : String(failure)
+        setError(`${base}${/[。！？.!?]$/.test(base) ? '' : '。'}可重试或取消。`)
       }
     } finally {
       sendingRef.current = false
@@ -1076,7 +1119,7 @@ export function useAgentConversation(
     if (optionsRef.current) await refresh()
   }, [loadOptions, refresh])
 
-  return { botId, open, setOpen, draft: stored.draft, setDraft, replyTo: stored.replyTo, replyQuote: stored.replyQuote, setReplyTo, pending: stored.pending, editable: !stored.pending || Boolean(stored.editable), snapshot,
+  return { botId, open, setOpen, draft: stored.draft, setDraft, discardPending, replyTo: stored.replyTo, replyQuote: stored.replyQuote, setReplyTo, pending: stored.pending, editable: !stored.pending || Boolean(stored.editable), snapshot,
     sessionListOpen, setSessionListOpen, conversations, archivedView, setArchivedView, sessionsLoading, sessionBusy,
     searchQuery, setSearchQuery, searchResults, searchBusy, searchError, openSearchResult, searchTarget,
     context, includeMapContext: stored.includeMapContext, includeSelection: stored.includeSelection, setIncludeMapContext, setIncludeSelection,

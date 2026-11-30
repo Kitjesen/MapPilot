@@ -107,7 +107,7 @@ export function MapInspectionPoints({ mapName, epoch, picked, onMarkers, onFocus
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
-  return <section className={styles.panel} aria-label="地图巡检点">
+  return <section className={styles.panel} data-map-editor="true" aria-label="地图巡检点">
     <header><strong><MapPin size={16} />巡检点</strong><button type="button" disabled={busy} aria-label="关闭巡检点编辑" onClick={() => requestLeave(onClose)}><X size={16} /></button></header>
     <input aria-label="按点名或区域查找" placeholder="搜索点名或区域…" value={query} onChange={event => setQuery(event.target.value)} />
     <div className={styles.list}>{findInspectionPoints(points, query).map(point => <button key={point.name} type="button"

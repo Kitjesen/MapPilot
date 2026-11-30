@@ -579,7 +579,7 @@ function SystemSettings({ locale, sseState, localNowS, showToast, debug, onOpenD
             setError(null); setLoading(true); setRevision(value => value + 1)
           }}><RefreshCw size={15} className={loading ? styles.spin : undefined} /></button>
       </div>
-      {error && <p className={styles.error} role="alert">{text(locale, 'Health check failed', '状态读取失败')}：{error}</p>}
+      {error && <p className={styles.error} role="alert">{text(locale, 'Status unavailable', '状态读取失败')}{debug ? `：${error}` : ''}</p>}
       {snapshot ? <>
         <div className={styles.healthSummary}>
           <span><strong>{okCount}</strong>{text(locale, ' healthy', ' 正常')}</span>
@@ -701,6 +701,7 @@ export function SettingsMenu({
 }: SettingsMenuProps) {
   void _resolvedTheme
   const panel = useRef<HTMLElement>(null)
+  const pointerDownOnBackdropRef = useRef(false)
   const openKey = `${open}:${openNonce}:${initialSection}`
   const [sectionOverride, setSectionOverride] = useState<{ key: string; value: SettingsSection } | null>(null)
   const [debugToolOverride, setDebugToolOverride] = useState<{ key: string; value: DebugTool | null } | null>(null)
@@ -710,17 +711,23 @@ export function SettingsMenu({
 
   useEffect(() => {
     if (!open) return
+    pointerDownOnBackdropRef.current = false
     const previousFocus = document.activeElement as HTMLElement | null
     panel.current?.focus({ preventScroll: true })
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); onClose() }
+      if (event.key === 'Escape') {
+        if (event.defaultPrevented || event.isComposing) return
+        event.preventDefault()
+        onClose()
+        return
+      }
       if (event.key !== 'Tab') return
       const controls = [...(panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary') ?? [])]
         .filter(control => control.getClientRects().length > 0
           && !control.matches('details:not([open]) > :not(summary), details:not([open]) > :not(summary) *'))
       if (!controls.length) return
       const firstControl = controls[0], lastControl = controls[controls.length - 1]
-      if (event.shiftKey && document.activeElement === firstControl) {
+      if (event.shiftKey && (document.activeElement === firstControl || document.activeElement === panel.current)) {
         event.preventDefault(); lastControl.focus()
       } else if (!event.shiftKey && document.activeElement === lastControl) {
         event.preventDefault(); firstControl.focus()
@@ -746,7 +753,17 @@ export function SettingsMenu({
     { value: 'system' as const, icon: Activity, en: 'System', zh: '系统' },
   ]
 
-  return createPortal(<div className={styles.backdrop} onClick={onClose}>
+  return createPortal(<div
+    className={styles.backdrop}
+    onPointerDown={event => {
+      pointerDownOnBackdropRef.current = event.target === event.currentTarget
+    }}
+    onClick={event => {
+      const startedOnBackdrop = pointerDownOnBackdropRef.current
+      pointerDownOnBackdropRef.current = false
+      if (startedOnBackdrop && event.target === event.currentTarget) onClose()
+    }}
+  >
     <aside ref={panel} tabIndex={-1} className={`${styles.panel} ${activeDebugTool ? styles.expandedPanel : ''}`} role="dialog" aria-modal="true"
       aria-label={text(locale, 'Settings', '设置')} onClick={event => event.stopPropagation()}>
       <header className={styles.header}>
