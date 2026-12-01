@@ -38,6 +38,7 @@ struct Capabilities {
   bool damp{false};
   bool motor_power{false};
   bool external_control{false};
+  bool control_lease{false};
 
   bool supports(BodyAction action) const noexcept {
     switch (action) {

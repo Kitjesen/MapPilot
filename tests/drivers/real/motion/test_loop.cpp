@@ -23,7 +23,12 @@ std::optional<TwistSample> pending;
 std::vector<Velocity> sent;
 std::vector<bool> zero_outputs;
 unsigned stop_calls = 0;
+unsigned inspect_calls = 0;
+unsigned refresh_calls = 0;
 unsigned reads = 0;
+bool remote_preempted = false;
+bool simulated_lease = false;
+std::vector<ControlState> control_states;
 
 TwistSample command(double vx) {
   TwistSample sample;
@@ -40,7 +45,21 @@ TwistSample command(double vx) {
 
 class TestBody final : public Body {
  public:
+  Result inspectControl() override {
+    ++inspect_calls;
+    Result result;
+    result.ok = result.transport_ok = true;
+    result.state.connected = true;
+    result.state.motors_enabled = true;
+    result.state.fsm = "standing";
+    result.state.owner = remote_preempted ? "yunzhuo" : (simulated_lease ? "grpc" : "none");
+    result.state.lease_valid = simulated_lease && !remote_preempted;
+    result.state.control_assured = result.state.lease_valid;
+    result.state.ready = result.state.lease_valid;
+    return result;
+  }
   Result refresh() override {
+    ++refresh_calls;
     // Newer commands arrive while the synchronous vendor call is in flight.
     if (scenario == "latest") {
       pending = command(0.2);
@@ -51,10 +70,24 @@ class TestBody final : public Body {
       if (scenario == "stale") pending->source_boottime_ns -= 1000000000ULL;
       std::this_thread::sleep_for(30ms);
     } else if (scenario != "rejection" && scenario != "unready" &&
-               scenario != "recovery" && scenario != "writer_missing") {
+               scenario != "recovery" && scenario != "writer_missing" &&
+               scenario != "lease_idle" && scenario != "lease_preempt" &&
+               scenario != "lease_release") {
       std::this_thread::sleep_for(220ms);
     }
     Result result;
+    if (scenario == "lease_preempt" || scenario == "lease_release") {
+      simulated_lease = !remote_preempted;
+      result.transport_ok = result.state.connected = true;
+      result.ok = result.accepted = simulated_lease;
+      result.state.motors_enabled = true;
+      result.state.fsm = "standing";
+      result.state.lease_valid = simulated_lease;
+      result.state.control_assured = simulated_lease;
+      result.state.ready = simulated_lease;
+      result.state.owner = remote_preempted ? "yunzhuo" : "grpc";
+      return result;
+    }
     result.ok = result.accepted = result.transport_ok = true;
     result.state.ready = result.state.connected = result.state.control_assured = true;
     result.state.motors_enabled = true;
@@ -63,6 +96,29 @@ class TestBody final : public Body {
   }
   Result move(const Velocity &velocity) override {
     sent.push_back(velocity);
+    if (scenario == "lease_preempt") {
+      remote_preempted = true;
+      simulated_lease = false;
+      Result result;
+      result.transport_ok = result.state.connected = true;
+      result.ok = result.accepted = false;
+      result.state.lease_valid = false;
+      result.state.control_assured = false;
+      result.state.ready = false;
+      result.state.motors_enabled = true;
+      result.state.owner = "yunzhuo";
+      result.state.reason = "preempted";
+      return result;
+    }
+    if (scenario == "lease_release") {
+      Result result;
+      result.transport_ok = result.ok = result.accepted = result.state.connected = true;
+      result.state.lease_valid = result.state.control_assured = result.state.ready = true;
+      result.state.motors_enabled = true;
+      result.state.fsm = "standing";
+      result.state.owner = "grpc";
+      return result;
+    }
     if (scenario == "rejection") std::this_thread::sleep_for(100ms);
     if (sent.size() == (scenario == "recovery" ? 3U : 1U)) std::raise(SIGTERM);
     Result result;
@@ -79,12 +135,20 @@ class TestBody final : public Body {
   }
   Result stop() noexcept override {
     ++stop_calls;
+    simulated_lease = false;
     Result result;
     result.ok = result.accepted = result.transport_ok = result.stop_confirmed = true;
+    result.state.connected = true;
+    result.state.owner = "none";
     return result;
   }
   Result act(BodyAction) override { return {}; }
-  Capabilities capabilities() const noexcept override { return {}; }
+  Capabilities capabilities() const noexcept override {
+    Capabilities caps;
+    caps.control_lease = scenario == "lease_idle" || scenario == "lease_preempt" ||
+                         scenario == "lease_release";
+    return caps;
+  }
   BodyState state() const override { return {}; }
   HealthState health() const override { return {}; }
   AdapterDiagnostics diagnostics() const override { return {}; }
@@ -95,13 +159,38 @@ namespace lingtu::driver {
 std::unique_ptr<Body> makeBody(const Config &) { return std::make_unique<TestBody>(); }
 struct DdsReader::Impl {};
 DdsReader::DdsReader(int) {
-  pending = command(scenario == "replace" || scenario == "stale" || scenario == "rejection" ? 0.0 : 0.1);
+  pending = command(scenario == "replace" || scenario == "stale" || scenario == "rejection" ||
+                            scenario == "lease_idle"
+                        ? 0.0
+                        : 0.1);
 }
 DdsReader::~DdsReader() = default;
 const std::string &DdsReader::hostBootId() const noexcept { return host; }
 std::uint32_t DdsReader::matchedCommandWriters() const { return scenario == "writer_missing" ? 0 : 1; }
 ReadResult DdsReader::takeLatest() {
-  if (++reads > 3 && sent.empty()) std::raise(SIGTERM);
+  ++reads;
+  if (scenario == "lease_idle") {
+    if (reads >= 5) std::raise(SIGTERM);
+    ReadResult result;
+    result.latest = command(0.0);
+    result.valid_samples = 1;
+    return result;
+  }
+  if (scenario == "lease_preempt") {
+    if (reads >= 18) std::raise(SIGTERM);
+    ReadResult result;
+    result.latest = command(0.2);
+    result.valid_samples = 1;
+    return result;
+  }
+  if (scenario == "lease_release") {
+    if (reads >= 35) std::raise(SIGTERM);
+    ReadResult result;
+    result.latest = command(reads <= 2 ? 0.2 : 0.0);
+    result.valid_samples = 1;
+    return result;
+  }
+  if (reads > 3 && sent.empty()) std::raise(SIGTERM);
   ReadResult result;
   result.latest = std::exchange(pending, std::nullopt);
   result.valid_samples = result.latest ? 1 : 0;
@@ -114,7 +203,8 @@ bool DdsReader::writePostureAck(const message::PostureAck &, double) { return tr
 bool DdsReader::writeExternalState(const message::ExternalState &, double) { return true; }
 bool DdsReader::writeProfileState(const ProfileStatus &, double) { return true; }
 bool DdsReader::writeJointState(const JointState &) { return true; }
-bool DdsReader::writeControlState(const ControlState &, bool zero_output, double) {
+bool DdsReader::writeControlState(const ControlState &state, bool zero_output, double) {
+  control_states.push_back(state);
   zero_outputs.push_back(zero_output);
   return true;
 }
@@ -131,6 +221,36 @@ int main(int argc, char **argv) {
   for (auto &argument : arguments) pointers.push_back(argument.data());
   const int result = runDriver(static_cast<int>(pointers.size()), pointers.data());
   std::filesystem::remove(file);
+  if (scenario == "lease_idle") {
+    if (result != 0 || refresh_calls != 0 || !sent.empty() || stop_calls != 0 ||
+        inspect_calls == 0 || zero_outputs.empty() || !zero_outputs.back() ||
+        control_states.empty() || !control_states.back().connected) {
+      std::fputs("idle lease_idle must stay unleased and connected with zero output\n", stderr);
+      return 1;
+    }
+    std::printf("driver scenario %s: idle unleased and connected\n", scenario.c_str());
+    return 0;
+  }
+  if (scenario == "lease_preempt") {
+    if (result != 0 || sent.size() != 1 || refresh_calls != 1 || inspect_calls < 2 ||
+        zero_outputs.empty() || !zero_outputs.back() || control_states.empty() ||
+        !control_states.back().connected || control_states.back().owner != "yunzhuo") {
+      std::fputs("lease_preempt must report yunzhuo connected without move({}) storm\n", stderr);
+      return 1;
+    }
+    std::printf("driver scenario %s: preemption keeps connected zero output\n", scenario.c_str());
+    return 0;
+  }
+  if (scenario == "lease_release") {
+    if (result != 0 || sent.size() < 2 || refresh_calls == 0 || stop_calls != 1 ||
+        zero_outputs.empty() || !zero_outputs.back() || control_states.empty() ||
+        control_states.back().lease_valid) {
+      std::fputs("lease_release must acquire on motion and release after idle zero\n", stderr);
+      return 1;
+    }
+    std::printf("driver scenario %s: on-demand acquire and idle release\n", scenario.c_str());
+    return 0;
+  }
   const double expected = scenario == "replace" ? 0.2 :
       (scenario == "unready" || scenario == "writer_missing" || scenario == "recovery") ? 0.1 : 0.0;
   const std::size_t expected_sends = scenario == "recovery" ? 3 : scenario == "rejection" ? 2 : 1;

@@ -141,3 +141,50 @@ test('enforces HCI safety contracts', () => {
   assert.doesNotMatch(agentConv, /\(teleop_avoid\)/)
   assert.match(agentConv, /text\('Summarizing', '整理结果'\)/)
 })
+
+// Takeover appends takeover=1 once and 4410 displacement halts auto-reconnect.
+test('teleop takeover query and displaced 4410 stop reconnect', async () => {
+  const urls: string[] = []
+  const sockets: Array<{
+    readyState: number
+    onopen: ((e: Event) => void) | null
+    onmessage: ((e: MessageEvent) => void) | null
+    onerror: ((e: Event) => void) | null
+    onclose: ((e: { code?: number }) => void) | null
+    send: () => void
+    close: (code?: number) => void
+  }> = []
+  const client = new TeleopWsClient({
+    url: '/ws/teleop',
+    reconnectDelayMs: 5,
+    socketFactory: (url: string) => {
+      urls.push(url)
+      const sock = {
+        readyState: 0,
+        onopen: null as ((e: Event) => void) | null,
+        onmessage: null as ((e: MessageEvent) => void) | null,
+        onerror: null as ((e: Event) => void) | null,
+        onclose: null as ((e: { code?: number }) => void) | null,
+        send() {},
+        close(code = 1000) {
+          this.readyState = 3
+          this.onclose?.({ code })
+        },
+      }
+      sockets.push(sock)
+      return sock
+    },
+  })
+  try {
+    client.connect({ takeover: true })
+    assert.match(urls[0], /takeover=1/)
+    sockets[0].readyState = 1
+    sockets[0].onopen?.({ type: 'open' } as Event)
+    sockets[0].onmessage?.({ data: JSON.stringify({ type: 'control_rejected', error: 'control_taken_over' }) } as MessageEvent)
+    sockets[0].close(4410)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(sockets.length, 1, 'displaced 4410 socket must not auto-reconnect')
+  } finally {
+    client.disconnect()
+  }
+})

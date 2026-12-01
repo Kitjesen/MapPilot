@@ -1787,6 +1787,22 @@ export interface SlamStatusEvent {
   degeneracy_count: number
 }
 
+export type ControlOwnerKind =
+  | 'estop'
+  | 'yunzhuo_direct'
+  | 'yunzhuo_avoid'
+  | 'web_teleop'
+  | 'autonomy'
+  | 'idle'
+
+export interface ControlStateSnapshot {
+  effective_owner: ControlOwnerKind
+  delegated: boolean
+  await_center_unlock?: boolean
+  motion_ready: boolean
+  mode: string
+}
+
 export interface RobotStatusEvent {
   type: 'robot_status'
   battery?: number
@@ -1799,6 +1815,7 @@ export interface RobotStatusEvent {
   fsm?: string
   connected?: boolean
   fault?: boolean
+  control_state?: ControlStateSnapshot
   ts?: number
 }
 

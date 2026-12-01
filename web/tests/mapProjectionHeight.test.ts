@@ -5,6 +5,7 @@ import {
   mapProjectionDisplayZ,
   riskProjectionDisplayZ,
   NOMINAL_GO2_FOOT_OFFSET_M,
+  NOMINAL_THUNDER_V4_FOOT_OFFSET_M,
 } from '../src/services/mapProjectionHeight.ts'
 
 const closeTo = (actual: number, expected: number) => {
@@ -39,7 +40,10 @@ test('keeps source display height when the Go2 pose is unavailable or invalid', 
   closeTo(mapProjectionDisplayZ(0.2, Number.POSITIVE_INFINITY, 'go2', true), 0.212)
 })
 
-test('does not infer a foot offset for other or unidentified robot models', () => {
-  closeTo(mapProjectionDisplayZ(-0.1, 0, 'thunder_v4', true), -0.088)
+test('places a body-origin Thunder V4 projection at its standing foot offset and leaves unidentified models unshifted', () => {
+  closeTo(
+    mapProjectionDisplayZ(-0.1, 0, 'thunder_v4', true),
+    -NOMINAL_THUNDER_V4_FOOT_OFFSET_M + 0.012,
+  )
   closeTo(mapProjectionDisplayZ(-0.1, 0, undefined, true), -0.088)
 })

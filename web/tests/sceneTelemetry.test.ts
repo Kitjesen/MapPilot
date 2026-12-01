@@ -13,6 +13,11 @@ test('slow simulation poses use source time while real poses keep wall-clock fre
   assert.equal(freshScenePose(100, 500.2, 'real', localization), false)
   assert.equal(freshScenePose(500, 500.2, 'real', localization), true)
   assert.equal(freshScenePose(95, 500.2, 'sim', localization), false, 'a newly delivered stale pose remains stale')
+  // Real robot booted before NTP sync: LiDAR/SLAM stamp lags wall clock while Gateway confirms fresh source progress.
+  const preNtpReal = { ...localization, pose_fresh: true }
+  assert.equal(freshScenePose(100, 500.2, 'real', preNtpReal), true)
+  assert.equal(freshScenePose(100, 503.5, 'real', preNtpReal), false, 'pre-NTP real pose still expires on stalled delivery')
+  assert.equal(freshScenePose(95, 500.2, 'real', preNtpReal), false, 'pre-NTP real pose still expires when stamp lags source')
 })
 
 test('simulation poses expire when source progress or Gateway delivery stops', () => {

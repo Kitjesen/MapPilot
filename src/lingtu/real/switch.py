@@ -185,6 +185,15 @@ def start_real_stack(
         product_session_id=session_id,
         profile=request.product_variant,
     )
+    if (
+        resolved_plan.has_process("video")
+        and not resolved_plan.process("video").required
+        and session_values.get("LINGTU_WEBRTC_URL")
+    ):
+        video_bin = Path(str(env.get("LINGTU_VIDEO_BIN") or "/opt/lingtu/current/bin/lingtu_camera_webrtc"))
+        video_available = video_bin.is_file() and (os.name == "nt" or os.access(video_bin, os.X_OK))
+        if not video_available:
+            session_values["LINGTU_WEBRTC_URL"] = ""
     systemd_runner = control._systemd_runner()
     try:
         _write_atomic_text(env_path, _format_env_file(session_values))

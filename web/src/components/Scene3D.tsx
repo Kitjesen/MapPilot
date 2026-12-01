@@ -12,7 +12,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { createSupportLayer } from './scene3d/layers/supportLayer.ts'
 import type { SurfaceMap } from '../services/surfaceMap.ts'
 import { projectScenePath, projectScenePose, scanCanStandAlone } from '../services/sceneTelemetry.ts'
-import { mapProjectionDisplayZ, NOMINAL_GO2_FOOT_OFFSET_M, riskProjectionDisplayZ } from '../services/mapProjectionHeight.ts'
+import { mapProjectionDisplayZ, nominalFootOffsetM, riskProjectionDisplayZ } from '../services/mapProjectionHeight.ts'
 import type { MappingObservationState } from '../services/mappingObservation.ts'
 import { createMappingObservationLayer } from './scene3d/layers/mappingObservationLayer.ts'
 import { setHeightColorRange } from './scene3d/layers/heightColor.ts'
@@ -76,10 +76,11 @@ function trajectoryZShift(
   robotValid: boolean,
   robotZ: number,
 ): number {
-  if (robotModel !== 'go2' || !robotValid || !Number.isFinite(robotZ) || points.length === 0) return 0
+  const footOffset = nominalFootOffsetM(robotModel)
+  if (footOffset === null || !robotValid || !Number.isFinite(robotZ) || points.length === 0) return 0
   const z0 = points[0].z
   if (typeof z0 === 'number' && Number.isFinite(z0) && Math.abs(z0 - robotZ) < 0.25) {
-    return -NOMINAL_GO2_FOOT_OFFSET_M
+    return -footOffset
   }
   return 0
 }

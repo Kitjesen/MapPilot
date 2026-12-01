@@ -165,3 +165,13 @@ def test_compile_profile_online_stack_preserves_autonomous_scan_vx_ceiling() -> 
     plan = compile_profile_run_plan("standard", "real", robot="unitree/go2", graph=graph)
     assert plan.native_nav["control_mode"] == "teleop_avoid"
     assert plan.parameters["scan_follower.max_vx_mps"] == pytest.approx(1.0)
+
+
+def test_thunder_v4_semantic_profile_selects_bpu_and_camera_rotation() -> None:
+    plan = compile_profile_run_plan("semantic", "real", robot="doso/thunder_v4")
+    assert plan.host_config["detector"] == "bpu"
+    assert "VisualServoModule" in plan.modules
+    assert "PerceptionModule" in plan.modules
+    builder = host_builder_from_run_plan(plan)
+    camera_entry = next(entry for entry in builder._entries if entry.alias == "camera")
+    assert camera_entry.config["rotate"] == 180

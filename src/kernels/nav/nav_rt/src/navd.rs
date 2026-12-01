@@ -424,6 +424,9 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M")? {
             cfg.octo_options.surface_closing_radius_m = v;
         }
+        if let Some(v) = env_f64("LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY")? {
+            cfg.octo_options.floor_change_penalty = v;
+        }
         if let Some(v) = env_f64("LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M")? {
             cfg.octo_options.max_step_height = v;
         }
@@ -834,6 +837,17 @@ impl NavdConfig {
 // Operator Motion Control Authority
 // ============================================================================
 
+/// Returns operator authority tier: physical RC (`yunzhuo:*`) unconditionally
+/// outranks software teleop clients (`web:*`, API, etc.).
+pub fn operator_source_priority(source_id: &str) -> u8 {
+    let lower = source_id.trim().to_ascii_lowercase();
+    if lower.starts_with("yunzhuo:") || lower == "yunzhuo" {
+        2
+    } else {
+        1
+    }
+}
+
 #[derive(Default)]
 pub struct OperatorAuthority {
     pub active_source_id: String,
@@ -879,11 +893,19 @@ impl OperatorAuthority {
                         reason = "autonomy_takeover_disabled".to_owned();
                     } else if self.has_authority
                         && now_s < self.lease_deadline_s
-                        && (self.active_source_id != req.source_id
-                            || req.source_epoch < self.active_source_epoch)
+                        && ((self.active_source_id == req.source_id
+                            && req.source_epoch < self.active_source_epoch)
+                            || (self.active_source_id != req.source_id
+                                && operator_source_priority(&req.source_id)
+                                    <= operator_source_priority(&self.active_source_id)))
                     {
                         reason = format!("authority_held_by:{}", self.active_source_id);
                     } else {
+                        let preempted = self.has_authority
+                            && now_s < self.lease_deadline_s
+                            && self.active_source_id != req.source_id
+                            && operator_source_priority(&req.source_id)
+                                > operator_source_priority(&self.active_source_id);
                         let ttl_ms = if req.lease_ttl_ms == 0 {
                             1500
                         } else {
@@ -906,9 +928,14 @@ impl OperatorAuthority {
                         self.holding = false;
                         self.lease_deadline_s = now_s + (ttl_ms as f64) * 1e-3;
                         self.admitted_seq = req.source_sequence;
-                        self.authority_reason = "claimed".to_owned();
+                        let claim_reason = if preempted {
+                            "preempted_by_higher_priority"
+                        } else {
+                            "claimed"
+                        };
+                        self.authority_reason = claim_reason.to_owned();
                         accepted = true;
-                        reason = "claimed".to_owned();
+                        reason = claim_reason.to_owned();
                     }
                 }
                 enums::OperatorMotionAction::HOLD => {
@@ -2099,7 +2126,13 @@ impl GlobalPlanWorker {
         let (job_tx, job_rx) = mpsc::channel::<PlanWorkerJob>();
         let (rep_tx, rep_rx) = mpsc::channel::<PlanWorkerReply>();
         let join = thread::spawn(move || {
+            let fixed_cache_dir = cache_dir.clone();
             let session = PlannerSession::new(cache_dir);
+            let sync_cache_dir = |map_path: &Path| {
+                if fixed_cache_dir.is_none() {
+                    session.set_cache_dir(map_path.parent().map(|p| p.join(".nav")));
+                }
+            };
             while let Ok(job) = job_rx.recv() {
                 match job {
                     PlanWorkerJob::Prewarm {
@@ -2108,6 +2141,7 @@ impl GlobalPlanWorker {
                         identity,
                         options,
                     } => {
+                        sync_cache_dir(&map_path);
                         let res = session.prepare(&map_path, &identity, &options, || false);
                         let (ok, reason) = match res {
                             Ok(true) => (true, "prewarmed".to_owned()),
@@ -2133,6 +2167,7 @@ impl GlobalPlanWorker {
                         temporary_overlay,
                         cancel,
                     } => {
+                        sync_cache_dir(&map_path);
                         let req = MlsPlanRequest {
                             start,
                             goal,
@@ -2160,6 +2195,7 @@ impl GlobalPlanWorker {
                         options,
                         no_go,
                     } => {
+                        sync_cache_dir(&map_path);
                         let req = MlsPlanRequest {
                             start,
                             goal,
@@ -3590,5 +3626,78 @@ mod tests {
         let t1 = now_boottime_ns();
         let t2 = now_boottime_ns();
         assert!(t1 > 0 && t2 >= t1);
+    }
+
+    // Physical Yunzhuo RC unconditionally preempts Web teleop and blocks Web from stealing it back.
+    #[test]
+    fn physical_rc_preempts_web_and_blocks_web_steal() {
+        let mut auth = OperatorAuthority::default();
+        let web_claim = msg::OperatorMotionControl {
+            header: now_header("map"),
+            source_id: "web:101".to_owned(),
+            source_epoch: 10,
+            source_sequence: 1,
+            request_id: "req-web-1".to_owned(),
+            action: enums::OperatorMotionAction::CLAIM,
+            lease_ttl_ms: 1500,
+            reason: String::new(),
+        };
+        let ack1 = auth.handle_control(
+            &web_claim,
+            10.0,
+            enums::NavigationControlMode::TELEOP_AVOID,
+            true,
+            false,
+            1,
+        );
+        assert!(ack1.accepted);
+        assert_eq!(auth.active_source_id, "web:101");
+
+        // Physical RC preempts active Web session immediately.
+        let rc_claim = msg::OperatorMotionControl {
+            source_id: "yunzhuo:rc".to_owned(),
+            source_epoch: 20,
+            source_sequence: 1,
+            request_id: "req-rc-1".to_owned(),
+            ..web_claim.clone()
+        };
+        let ack2 = auth.handle_control(
+            &rc_claim,
+            10.2,
+            enums::NavigationControlMode::TELEOP_AVOID,
+            true,
+            false,
+            2,
+        );
+        assert!(ack2.accepted);
+        assert_eq!(ack2.reason, "preempted_by_higher_priority");
+        assert_eq!(auth.active_source_id, "yunzhuo:rc");
+
+        // Web cannot steal back while physical RC lease is active.
+        let web_retry = msg::OperatorMotionControl {
+            source_epoch: 30,
+            source_sequence: 2,
+            request_id: "req-web-2".to_owned(),
+            ..web_claim
+        };
+        let ack3 = auth.handle_control(
+            &web_retry,
+            10.4,
+            enums::NavigationControlMode::TELEOP_AVOID,
+            true,
+            false,
+            3,
+        );
+        assert!(!ack3.accepted);
+        assert_eq!(ack3.reason, "authority_held_by:yunzhuo:rc");
+        assert_eq!(auth.active_source_id, "yunzhuo:rc");
+    }
+
+    // Verifies default step height and floor-change penalty alignment in NavdConfig.
+    #[test]
+    fn octo_defaults_align_with_global_settings() {
+        let cfg = NavdConfig::default();
+        assert_eq!(cfg.octo_options.max_step_height, 0.23);
+        assert_eq!(cfg.octo_options.floor_change_penalty, 4.0);
     }
 }

@@ -1081,7 +1081,7 @@ def test_websocket_maps_native_busy_to_stable_public_error(monkeypatch) -> None:
 
             assert response == {
                 "type": "control_rejected",
-                "error": "control_in_use",
+                "error": "external_control_in_use",
                 "message": "Another controller currently owns robot motion.",
                 "request_id": "busy-1",
             }

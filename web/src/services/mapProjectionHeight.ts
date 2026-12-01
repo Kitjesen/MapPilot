@@ -15,8 +15,19 @@ export const NOMINAL_GO2_FOOT_OFFSET_M =
   GO2_THIGH_LENGTH_M * Math.cos(GO2_STANDING_JOINTS.thigh)
   + GO2_CALF_LENGTH_M * Math.cos(GO2_STANDING_JOINTS.thigh + GO2_STANDING_JOINTS.calf)
 
+/** Thunder V4 nominal standing body-origin-to-ground offset (matches field floor measurement). */
+export const NOMINAL_THUNDER_V4_FOOT_OFFSET_M = 0.39
+
+export function nominalFootOffsetM(
+  robotModel: 'go2' | 'thunder_v4' | undefined,
+): number | null {
+  if (robotModel === 'go2') return NOMINAL_GO2_FOOT_OFFSET_M
+  if (robotModel === 'thunder_v4') return NOMINAL_THUNDER_V4_FOOT_OFFSET_M
+  return null
+}
+
 /**
- * Place the non-physical 2D observation projection beneath a valid Go2 pose.
+ * Place the non-physical 2D observation projection beneath a valid robot pose.
  * This changes display depth only; the source grid origin remains authoritative.
  */
 export function mapProjectionDisplayZ(
@@ -26,10 +37,11 @@ export function mapProjectionDisplayZ(
   robotValid: boolean,
 ): number {
   const sourceDisplayZ = originZ + MAP_PROJECTION_SURFACE_OFFSET_M
-  if (robotModel !== 'go2' || !robotValid || !Number.isFinite(robotZ)) return sourceDisplayZ
+  const footOffset = nominalFootOffsetM(robotModel)
+  if (footOffset === null || !robotValid || !Number.isFinite(robotZ)) return sourceDisplayZ
   return Math.min(
     sourceDisplayZ,
-    robotZ - NOMINAL_GO2_FOOT_OFFSET_M + MAP_PROJECTION_SURFACE_OFFSET_M,
+    robotZ - footOffset + MAP_PROJECTION_SURFACE_OFFSET_M,
   )
 }
 

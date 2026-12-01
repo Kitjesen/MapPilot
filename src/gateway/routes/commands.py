@@ -701,6 +701,17 @@ def register_command_routes(app, gw) -> None:
                 _publish_lease_event(result)
                 return result
 
+            if body.action == "takeover":
+                displaced = gw._lease.takeover(body.client_id, body.ttl)
+                result = {
+                    "ok": True,
+                    "status": "taken_over",
+                    "displaced_holder": displaced,
+                    **gw._lease.to_dict(),
+                }
+                _publish_lease_event(result)
+                return result
+
             if body.action == "release":
                 if not gw._lease.release(body.client_id):
                     raise PermissionError("not_lease_holder")

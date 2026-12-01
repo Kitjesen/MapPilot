@@ -828,3 +828,25 @@ test('opening a ready teleop panel prepares the connection before any direction 
     cleanup()
   }
 })
+
+test('rejectionMessage separates browser-tab occupation from external controller occupation', () => {
+  const fnDecls: string[] = []
+  function find(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name && ['isDebugMode', 'rejectionMessage'].includes(node.name.text)) {
+      fnDecls.push(node.getText(panelAst))
+    }
+    ts.forEachChild(node, find)
+  }
+  find(panelAst)
+  assert.equal(fnDecls.length, 2)
+  const rejectionMessage = runInNewContext(
+    ts.transpileModule(`${fnDecls.join('\n')}\nrejectionMessage;`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText,
+    {},
+  ) as (ack: { type: string; error?: string; message?: string }) => string
+
+  assert.equal(rejectionMessage({ type: 'control_rejected', error: 'control_in_use' }), '其他页面占用中')
+  assert.equal(rejectionMessage({ type: 'control_rejected', error: 'external_control_in_use' }), '外部控制器占用中')
+  assert.equal(rejectionMessage({ type: 'control_rejected', error: 'control_taken_over' }), '已由其他页面接管')
+})

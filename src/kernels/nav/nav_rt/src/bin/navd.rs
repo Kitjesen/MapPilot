@@ -54,6 +54,7 @@ use lingtu_nav_rt::scan_local::{
     ScanLocalPlanner, ScanPlanRequest, ScanPlanWorker, ScanStepOutcome, ScanWorkerOutcome,
     EMERGENCY_COLLISION_TIME_S,
 };
+use lingtu_nav_rt::teleop_avoid::TeleopAvoidPlanner;
 use lingtu_nav_rt::traversability::{RigidTransform, TransformBuffer};
 
 #[path = "lingtu_explore_dds.rs"]
@@ -252,6 +253,11 @@ struct NavdRuntime {
     scan_plan_submitted_at_s: f64,
     tracker: PathTracker,
     scan_local: ScanLocalPlanner,
+    teleop_avoid: TeleopAvoidPlanner,
+    teleop_detour_path_active: bool,
+    last_operator_takeover: bool,
+    last_driver_motors_enabled: Option<bool>,
+    last_driver_fsm: String,
     nav_fsm: NavFsm,
     recovery: RotateRecovery,
     blockage_gate: BlockageGate,
@@ -369,6 +375,11 @@ impl NavdRuntime {
             scan_plan_submitted_at_s: -10.0,
             tracker: PathTracker::default(),
             scan_local: ScanLocalPlanner::new(),
+            teleop_avoid: TeleopAvoidPlanner::default(),
+            teleop_detour_path_active: false,
+            last_operator_takeover: false,
+            last_driver_motors_enabled: None,
+            last_driver_fsm: String::new(),
             nav_fsm,
             recovery,
             blockage_gate: BlockageGate::default(),
@@ -708,6 +719,56 @@ impl NavdRuntime {
                 reason,
             );
         }
+    }
+
+    fn handle_driver_control_state(
+        &mut self,
+        ds: &msg::DriverControlState,
+        mono_s: f64,
+        now_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) -> bool {
+        self.stop_evidence.on_driver_state(ds, mono_s);
+        if !ds.connected {
+            return false;
+        }
+        let fsm = ds.fsm.trim().to_ascii_lowercase();
+        let motors_dropped = self.last_driver_motors_enabled == Some(true) && !ds.motors_enabled;
+        let posture_grounded = matches!(self.last_driver_fsm.as_str(), "standing" | "walking")
+            && matches!(fsm.as_str(), "grounded" | "damping");
+        let fault_entered = ds.critical_fault;
+        self.last_driver_motors_enabled = Some(ds.motors_enabled);
+        self.last_driver_fsm = fsm;
+
+        if !(motors_dropped || posture_grounded || fault_entered) {
+            return false;
+        }
+        let reason = if fault_entered {
+            "driver_critical_fault"
+        } else if motors_dropped {
+            "driver_motors_disabled"
+        } else {
+            "driver_posture_grounded"
+        };
+        let had_active = self.active_goal.is_some()
+            || self.pending_goal.is_some()
+            || self.active_segment.is_some()
+            || self.operator.has_authority
+            || self.inspection_goal_dispatched;
+        if !had_active {
+            return false;
+        }
+        self.cancel_active_goal(reason, goal_pub);
+        self.cancel_active_segment(reason, SEGMENT_STATE_CANCELLED, seg_status_pub);
+        self.cancel_active_inspection(reason, now_s);
+        self.operator.clear(reason);
+        self.last_teleop_cmd = LtNavTwist::default();
+        self.last_final_cmd = LtNavTwist::default();
+        self.teleop_avoid.reset();
+        self.smoother.reset();
+        self.last_operator_takeover = false;
+        true
     }
 
     fn cancel_active_goal(
@@ -2634,18 +2695,21 @@ impl NavdRuntime {
         if self.estop {
             self.hold_reason = "estop_latched".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
+            self.teleop_avoid.reset();
             self.smoother.reset();
             return LtNavTwist::default();
         }
         if let Some(zone) = breached_zone {
             self.hold_reason = format!("geofence:{zone}");
             self.last_teleop_cmd = LtNavTwist::default();
+            self.teleop_avoid.reset();
             self.smoother.reset();
             return LtNavTwist::default();
         }
         if self.pending_posture.is_some() {
             self.hold_reason = "posture_transition".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
+            self.teleop_avoid.reset();
             self.smoother.reset();
             return LtNavTwist::default();
         }
@@ -2655,6 +2719,8 @@ impl NavdRuntime {
         let operator_takeover = !in_teleop_mode
             && self.cfg.allow_teleop_takeover
             && op_cmd.is_some();
+        let takeover_ended = self.last_operator_takeover && !operator_takeover;
+        self.last_operator_takeover = operator_takeover;
 
         let mut recovery_escaping = false;
         let mut recovery_active = false;
@@ -2674,14 +2740,74 @@ impl NavdRuntime {
                     self.last_teleop_cmd = twist;
                     let force_manual =
                         manual || self.control_mode == enums::NavigationControlMode::TELEOP;
-                    (twist, force_manual, false)
+                    if !force_manual {
+                        if let Some((pos, yaw)) = self.pose {
+                            let measured_valid =
+                                (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
+                            let assist = self.teleop_avoid.assist(
+                                twist,
+                                pos,
+                                yaw,
+                                self.measured_twist,
+                                measured_valid,
+                                mono_s,
+                                &self.cfg,
+                                &mut self.scene,
+                                &self.geofence,
+                                self.task_speed_limit,
+                            );
+                            if assist.active {
+                                self.last_local_reason = assist.reason.to_owned();
+                                if assist.replanned {
+                                    self.counters.local_detours += 1;
+                                }
+                                if let Some(pts) = assist.local_path {
+                                    self.last_local_path_points = pts.len();
+                                    self.last_local_path = pts.clone();
+                                    if assist.replanned || !self.teleop_detour_path_active {
+                                        let _ = local_path_pub
+                                            .publish(&build_path_msg(&pts, &self.map_frame));
+                                    }
+                                    self.teleop_detour_path_active = true;
+                                }
+                            } else if self.teleop_detour_path_active {
+                                self.last_local_path_points = 0;
+                                self.last_local_path.clear();
+                                let _ = local_path_pub
+                                    .publish(&build_path_msg(&[], &self.map_frame));
+                                self.teleop_detour_path_active = false;
+                            }
+                            (assist.cmd, false, false)
+                        } else {
+                            self.teleop_avoid.reset();
+                            (twist, false, false)
+                        }
+                    } else {
+                        self.teleop_avoid.reset();
+                        if self.teleop_detour_path_active {
+                            self.last_local_path_points = 0;
+                            self.last_local_path.clear();
+                            let _ = local_path_pub.publish(&build_path_msg(&[], &self.map_frame));
+                            self.teleop_detour_path_active = false;
+                        }
+                        (twist, true, false)
+                    }
                 }
                 None => {
                     self.last_teleop_cmd = LtNavTwist::default();
+                    self.teleop_avoid.reset();
+                    if self.teleop_detour_path_active {
+                        self.last_local_path_points = 0;
+                        self.last_local_path.clear();
+                        let _ = local_path_pub.publish(&build_path_msg(&[], &self.map_frame));
+                        self.teleop_detour_path_active = false;
+                    }
                     (LtNavTwist::default(), false, false)
                 }
             }
         } else {
+            self.teleop_avoid.reset();
+            self.teleop_detour_path_active = false;
             self.authority_label = "autonomy".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
             let (gate_ready, gate_reason, _) = self.evaluate_gate(now_s, mono_s);
@@ -2693,6 +2819,24 @@ impl NavdRuntime {
                 self.smoother.reset();
                 (LtNavTwist::default(), false, false)
             } else if let Some((pos, yaw)) = self.pose {
+                // Replan smoothly from current pose after a temporary operator nudge ends.
+                if takeover_ended {
+                    self.scan_local.reset();
+                    self.blockage_gate.reset();
+                    self.smoother.reset();
+                    self.recovery.reset_history();
+                    if self.hold_reason != "estop_latched" {
+                        self.hold_reason.clear();
+                    }
+                    if self.has_valid_static_map()
+                        && self
+                            .active_goal
+                            .as_ref()
+                            .is_some_and(|g| !g.paused && !g.planning)
+                    {
+                        self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                    }
+                }
                 // Advance NavFsm backoff timers before stepping motion.
                 if let Some(fsm_goal) = self
                     .active_goal
@@ -3426,6 +3570,7 @@ impl NavdRuntime {
         };
         let control_authority = json!({
             "owner": "native_endpoint",
+            "active_source_id": self.operator.active_source_id,
             "estop_latched": self.estop,
             "operator_takeover_latched": operator_takeover_latched,
             "resume_required": resume_required,
@@ -3914,7 +4059,15 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         }
 
         while let Ok(Some((ds, _))) = driver_sub.take() {
-            rt.stop_evidence.on_driver_state(&ds, mono_s);
+            if rt.handle_driver_control_state(
+                &ds,
+                mono_s,
+                now_s,
+                &goal_status_pub,
+                &seg_status_pub,
+            ) {
+                status_dirty = true;
+            }
         }
 
         while let Ok(Some((ack, _))) = posture_ack_sub.take() {

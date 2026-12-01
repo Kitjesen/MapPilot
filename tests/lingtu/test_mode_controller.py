@@ -510,4 +510,51 @@ def test_preserve_odometry_and_visual_servo_for_follow():
     assert nav.calls[-1][1]["control_mode"] == int(NavigationControlMode.TELEOP_AVOID)
 
 
+# Post-relocalization hold release runs asynchronously so nav switch returns immediately.
+def test_nav_switch_releases_hold_async(tmp_path):
+    import json
+    import time
+
+    slam_status = tmp_path / "slam_status.json"
+    slam_status.write_text(
+        json.dumps({"mode": "odometry", "map_loaded": False, "relocalization_state": "idle"}),
+        encoding="utf-8",
+    )
+    resumed: list[str] = []
+
+    class _HoldAwareNav(_FakeNavCommands):
+        def resume_autonomy_with_receipt(self, reason: str = "resume") -> dict[str, Any]:
+            resumed.append(reason)
+            return {"accepted": True, "reason": "autonomy_resume_ready"}
+
+    controller = RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands=_HoldAwareNav(),
+        map_activator=_FakeMapActivator(),
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_SLAM_STATUS_FILE": str(slam_status),
+        },
+    )
+    t0 = time.monotonic()
+    state = controller.switch_mode("nav", map_name="office")
+    elapsed = time.monotonic() - t0
+    assert state.mode == "nav"
+    assert elapsed < 0.8
+    assert resumed == ["mode_switch:nav"]
+
+    # Advancing slam_status to localized triggers the background second hold release.
+    slam_status.write_text(
+        json.dumps({"mode": "localization", "map_loaded": True, "relocalization_state": "localized", "stamp_s": 42.0}),
+        encoding="utf-8",
+    )
+    deadline = time.monotonic() + 2.0
+    while len(resumed) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(resumed) == 2
+
+
+
 

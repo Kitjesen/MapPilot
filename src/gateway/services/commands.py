@@ -56,6 +56,15 @@ class ControlLease:
             self._expiry = now + ttl
             return True
 
+    def takeover(self, client_id: str, ttl: float) -> str | None:
+        """Unconditionally transfer the HTTP control lease to client_id."""
+        with self._lock:
+            now = time.monotonic()
+            previous = self._holder if (self._holder and now < self._expiry) else None
+            self._holder = client_id
+            self._expiry = now + ttl
+            return previous if previous != client_id else None
+
     def release(self, client_id: str) -> bool:
         with self._lock:
             if self._holder == client_id:

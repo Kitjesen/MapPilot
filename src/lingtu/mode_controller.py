@@ -414,6 +414,7 @@ class RuntimeModeController:
 
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._hold_release_cancel: threading.Event | None = None
         self._environment = environment if environment is not None else os.environ
         self._runner = runner
         self._wall_clock = wall_clock
@@ -473,6 +474,10 @@ class RuntimeModeController:
 
         if not self._lock.acquire(blocking=False):
             raise ModeSwitchError("mode_switch_in_progress", "Another mode switch is already in progress", status_code=409)
+
+        if self._hold_release_cancel is not None:
+            self._hold_release_cancel.set()
+            self._hold_release_cancel = None
 
         mutated_runtime = False
         try:
@@ -861,30 +866,41 @@ class RuntimeModeController:
             return
 
         deadline = time.monotonic() + 4.0
-        while time.monotonic() < deadline:
-            reloc_done = False
-            try:
-                stat = slam_path.stat()
-                slam = json.loads(slam_path.read_text(encoding="utf-8"))
-                reloc_state = str(slam.get("relocalization_state") or "").strip().lower()
-                if (
-                    isinstance(slam, Mapping)
-                    and slam.get("mode") == "localization"
-                    and slam.get("map_loaded") is True
-                    and reloc_state in {"completed", "localized", "failed", "idle"}
-                    and _slam_status_advanced(pre_slam, slam, stat.st_mtime_ns)
-                ):
-                    reloc_done = True
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
-            if reloc_done:
-                time.sleep(0.25)
+        cancel_event = threading.Event()
+        self._hold_release_cancel = cancel_event
+
+        def _wait_and_release() -> None:
+            while not cancel_event.is_set() and time.monotonic() < deadline:
+                reloc_done = False
                 try:
-                    resume_fn(reason)
-                except Exception:
-                    logger.debug("Post-relocalization hold release failed", exc_info=True)
-                return
-            time.sleep(0.1)
+                    stat = slam_path.stat()
+                    slam = json.loads(slam_path.read_text(encoding="utf-8"))
+                    reloc_state = str(slam.get("relocalization_state") or "").strip().lower()
+                    if (
+                        isinstance(slam, Mapping)
+                        and slam.get("mode") == "localization"
+                        and slam.get("map_loaded") is True
+                        and reloc_state in {"completed", "localized", "failed", "idle"}
+                        and _slam_status_advanced(pre_slam, slam, stat.st_mtime_ns)
+                    ):
+                        reloc_done = True
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+                if reloc_done:
+                    if cancel_event.wait(0.25):
+                        return
+                    try:
+                        resume_fn(reason)
+                    except Exception:
+                        logger.debug("Post-relocalization hold release failed", exc_info=True)
+                    return
+                cancel_event.wait(0.1)
+
+        threading.Thread(
+            target=_wait_and_release,
+            name=f"mode-hold-release-{target_mode}",
+            daemon=True,
+        ).start()
 
     def _stop_active_exploration(self, nav: Any, reason: str) -> None:
         if self._explore_stop is not None:

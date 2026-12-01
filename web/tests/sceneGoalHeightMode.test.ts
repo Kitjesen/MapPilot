@@ -94,6 +94,13 @@ test('fixed cloud slicing works without localization and remains fixed when the 
   context.cloudHeightModePreference = 'all'
   render()
   assert.equal(context.cloudMaxZ, null)
+  // Default (null preference) follows robot height so indoor ceilings clip out once localized.
+  context.cloudHeightModePreference = null
+  context.poseAvailable = true
+  context.robotZ = -0.1
+  render()
+  assert.equal(context.cloudHeightMode, 'follow')
+  assert.ok(Math.abs((context.cloudMaxZ as number) - 0.9) < 1e-9)
 })
 
 test('preview explains missing, stale and non-map poses without weakening its pose gate', () => {

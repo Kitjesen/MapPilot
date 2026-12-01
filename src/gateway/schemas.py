@@ -674,8 +674,8 @@ class LeaseRequest(BaseModel):
     @field_validator("action")
     @classmethod
     def valid_action(cls, v: str) -> str:
-        if v not in ("acquire", "release", "renew"):
-            raise ValueError(f"action must be acquire|release|renew, got {v!r}")
+        if v not in ("acquire", "release", "renew", "takeover"):
+            raise ValueError(f"action must be acquire|release|renew|takeover, got {v!r}")
         return v
 
 
@@ -2512,7 +2512,7 @@ class Go2RTCStatusResponse(GatewayResponseModel):
 
 
 class WebRTCStatusResponse(Go2RTCStatusResponse):
-    backend: Literal["go2rtc", "gstreamer"]
+    backend: Literal["go2rtc", "native", "gstreamer"]
     ice_servers: list[dict[str, Any]] = Field(default_factory=list)
     rotation_degrees: int = 0
     whep_available: bool | None = None

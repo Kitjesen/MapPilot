@@ -98,6 +98,10 @@ int main(int argc, char **argv) {
     double last_joint_stamp_s = 0.0;
     constexpr auto kControlStatePeriod = std::chrono::milliseconds(50);
     constexpr auto kJointStatePeriod = std::chrono::milliseconds(34);
+    constexpr auto kControlInspectPeriod = std::chrono::milliseconds(200);
+    constexpr auto kIdleLeaseReleaseDelay = std::chrono::milliseconds(500);
+    auto next_acquire = next_tick;
+    Clock::time_point idle_lease_since{};
     bool cmd_vel_writer_fault_active = false;
 
     auto publish_control_state = [&]() {
@@ -122,6 +126,22 @@ int main(int argc, char **argv) {
 
     auto stop_and_release = [&](const std::string &success_reason,
                                 const std::string &failure_prefix) noexcept {
+      idle_lease_since = Clock::time_point{};
+      if (stats.capabilities.control_lease && !stats.control.lease_valid) {
+        const Result inspected = body->inspectControl();
+        stats.backend_calls += inspected.calls;
+        if (inspected.transport_ok && !inspected.state.lease_valid) {
+          apply_result(inspected);
+          stats.ready = false;
+          stats.control.ready = false;
+          stats.control.control_assured = false;
+          stats.control.lease_valid = false;
+          stats.control.reason = success_reason;
+          stats.zero_output = true;
+          stats.last_error.clear();
+          return true;
+        }
+      }
       stats.zero_output = false;
       const Result result = body->stop();
       stats.backend_calls += result.calls;
@@ -222,9 +242,21 @@ int main(int argc, char **argv) {
       }
       if (!result.accepted) {
         ++stats.command_rejections;
+        if (stats.capabilities.control_lease && result.transport_ok && !result.state.lease_valid) {
+          stats.zero_output = true;
+          stats.last_send_s = epochSeconds();
+          stats.last_output_kind = "preempted_zero";
+          idle_lease_since = Clock::time_point{};
+          (void)publish_control_state();
+          next_control_state = now + kControlStatePeriod;
+          next_probe = now + kControlInspectPeriod;
+          next_acquire = now + config.reconnect_delay;
+          return;
+        }
         stop_output(result.state.reason,
                     isZeroVelocity(action.velocity) ? "zero" : "move", call_ms);
         next_probe = now + config.reconnect_delay;
+        next_acquire = next_probe;
         return;
       }
       stats.last_error.clear();
@@ -240,7 +272,26 @@ int main(int argc, char **argv) {
       }
     };
 
-    auto refresh_control = [&](Clock::time_point now) {
+    auto inspect_control = [&](Clock::time_point now) {
+      const Result result = body->inspectControl();
+      stats.backend_calls += result.calls;
+      apply_result(result);
+      if (!result.transport_ok) {
+        ++stats.backend_errors;
+        stats.zero_output = false;
+        idle_lease_since = Clock::time_point{};
+        next_probe = now + config.reconnect_delay;
+        return;
+      }
+      stats.last_error.clear();
+      if (!stats.control.lease_valid) {
+        stats.zero_output = true;
+        idle_lease_since = Clock::time_point{};
+      }
+      next_probe = now + kControlInspectPeriod;
+    };
+
+    auto refresh_control = [&](Clock::time_point now, bool acquiring = false) {
       ++stats.lease_refreshes;
       const auto started = Clock::now();
       const Result result = body->refresh();
@@ -249,14 +300,32 @@ int main(int argc, char **argv) {
       apply_result(result);
       if (!result.transport_ok) {
         ++stats.backend_errors;
-        stop_output(stats.control.reason, "refresh", call_ms);
+        if (!acquiring) {
+          stop_output(stats.control.reason, "refresh", call_ms);
+        } else {
+          stats.zero_output = false;
+        }
         next_probe = now + config.reconnect_delay;
+        next_acquire = next_probe;
         return;
       }
       if (!result.accepted) {
         ++stats.lease_rejections;
-        stop_output(result.state.reason, "refresh", call_ms);
+        if (stats.capabilities.control_lease && !result.state.lease_valid) {
+          stats.zero_output = true;
+          idle_lease_since = Clock::time_point{};
+          if (!acquiring) {
+            stats.last_output_kind = "preempted_zero";
+          }
+          (void)publish_control_state();
+          next_control_state = now + kControlStatePeriod;
+          next_probe = now + kControlInspectPeriod;
+          next_acquire = now + config.reconnect_delay;
+          return;
+        }
+        stop_output(result.state.reason, acquiring ? "acquire" : "refresh", call_ms);
         next_probe = now + config.reconnect_delay;
+        next_acquire = next_probe;
         return;
       }
       stats.last_error.clear();
@@ -327,6 +396,9 @@ int main(int argc, char **argv) {
         if (!writer_decision.ready) {
           if (!cmd_vel_writer_fault_active || writer_decision.requires_stop) {
             fail_cmd_vel_writer_gate(writer_decision);
+          } else if (stats.capabilities.control_lease && now >= next_probe) {
+            inspect_control(now);
+            (void)publish_control_state();
           }
           if (now >= next_status) {
             lingtu::driver::writeStatus(config, core, stats, body->diagnostics(), epochSeconds());
@@ -423,15 +495,21 @@ int main(int argc, char **argv) {
           }
           stats.ready = false;
           stats.control.ready = false;
-          if (const auto action = core.take(Clock::now()); action && isZeroVelocity(action->velocity)) {
+          if (const auto action = core.take(Clock::now());
+              action && isZeroVelocity(action->velocity) &&
+              (!stats.capabilities.control_lease || stats.control.lease_valid || !stats.zero_output)) {
             (void)stop_and_release("posture_hold_stop", "posture_hold_stop_unconfirmed");
           }
           posture_control.observeBody(body->state());
           core.reset();
         } else if (profile_hold) {
           if (!held_before) {
-            stats.zero_output = false;
-            stats.zero_output = body->stop().confirmsStop();
+            if (stats.capabilities.control_lease) {
+              (void)stop_and_release("profile_transition", "profile_transition_stop_unconfirmed");
+            } else {
+              stats.zero_output = false;
+              stats.zero_output = body->stop().confirmsStop();
+            }
           }
           // A planned body/profile handoff has no velocity output and does not
           // acquire a walking lease while the platform is Grounded.
@@ -443,6 +521,84 @@ int main(int argc, char **argv) {
           stats.body = body->state();
 
           core.reset();
+        } else if (stats.capabilities.control_lease) {
+          if (held_before) {
+            next_probe = now;
+            next_acquire = now;
+          }
+          if (stats.control.lease_valid) {
+            if (now >= next_probe) {
+              refresh_control(now);
+            }
+          } else if (now >= next_probe) {
+            inspect_control(now);
+          }
+          receive_command();
+          const auto send_time = Clock::now();
+          if (const auto action = core.take(send_time)) {
+            const bool want_motion =
+                action->reason == ActionReason::Command && !isZeroVelocity(action->velocity);
+            if (!stats.control.lease_valid) {
+              const bool was_zero = stats.zero_output;
+              if (!want_motion) {
+                idle_lease_since = Clock::time_point{};
+                stats.last_reason = lingtu::driver::reasonName(action->reason);
+                stats.zero_output = stats.connected;
+                if (stats.connected) {
+                  stats.last_send_s = epochSeconds();
+                  stats.last_output_kind = "idle_no_lease";
+                  lingtu::driver::recordMotionOutput(
+                      stats, {}, stats.body, stats.last_output_kind, stats.last_send_s);
+                }
+                if (stats.zero_output != was_zero) {
+                  next_control_state = send_time;
+                }
+              } else {
+                const bool owner_blocked =
+                    stats.control.owner == "yunzhuo" ||
+                    (stats.control.owner == "grpc" &&
+                     !stats.control.owner_id.empty() &&
+                     stats.control.owner_id != lingtu::driver::kDriverMotionPrincipal);
+                if (!owner_blocked && send_time >= next_acquire) {
+                  refresh_control(send_time, true);
+                }
+                if (stats.control.lease_valid) {
+                  idle_lease_since = Clock::time_point{};
+                  send(*action, send_time);
+                  next_control_state = send_time;
+                } else {
+                  stats.last_reason = lingtu::driver::reasonName(action->reason);
+                  stats.zero_output = stats.connected;
+                  if (owner_blocked) {
+                    stats.control.reason =
+                        stats.control.owner == "yunzhuo" ? "preempted_by_yunzhuo" : "preempted";
+                  }
+                  next_control_state = send_time;
+                }
+              }
+            } else {
+              send(*action, send_time);
+              next_control_state = send_time;
+              if (!stats.control.lease_valid || want_motion) {
+                idle_lease_since = Clock::time_point{};
+              } else {
+                const bool release_now = action->reason != ActionReason::Command;
+                if (idle_lease_since == Clock::time_point{}) {
+                  idle_lease_since = send_time;
+                }
+                if (release_now || send_time - idle_lease_since >= kIdleLeaseReleaseDelay) {
+                  (void)stop_and_release("idle_released", "idle_stop_unconfirmed");
+                  next_control_state = send_time;
+                  next_probe = send_time + kControlInspectPeriod;
+                }
+              }
+            }
+          } else if (stats.control.lease_valid && idle_lease_since != Clock::time_point{} &&
+                     send_time - idle_lease_since >= kIdleLeaseReleaseDelay) {
+            (void)stop_and_release("idle_released", "idle_stop_unconfirmed");
+            next_control_state = send_time;
+            next_probe = send_time + kControlInspectPeriod;
+          }
         } else {
           if (held_before) next_probe = now;
           if (now >= next_probe) {

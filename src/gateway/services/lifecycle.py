@@ -39,6 +39,10 @@ def start_background_threads(gw: Any) -> None:
         from gateway.services.brainstem_telemetry import start_brainstem_telemetry
 
         start_brainstem_telemetry(gw)
+    if getattr(gw, "_yunzhuo_avoid_bridge", None) is None:
+        from gateway.services.yunzhuo_avoid_bridge import start_yunzhuo_avoid_bridge
+
+        start_yunzhuo_avoid_bridge(gw)
 
     if gw._drift_watchdog_enabled and (gw._drift_watchdog_thread is None or not gw._drift_watchdog_thread.is_alive()):
         gw._drift_watchdog_thread = threading.Thread(
@@ -70,6 +74,10 @@ def stop_background_threads(gw: Any) -> None:
         from gateway.services.brainstem_telemetry import stop_brainstem_telemetry
 
         stop_brainstem_telemetry(gw)
+    if getattr(gw, "_yunzhuo_avoid_bridge", None) is not None:
+        from gateway.services.yunzhuo_avoid_bridge import stop_yunzhuo_avoid_bridge
+
+        stop_yunzhuo_avoid_bridge(gw)
     server = gw._server
     if server is not None:
         try:

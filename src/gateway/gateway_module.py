@@ -136,6 +136,19 @@ class GatewayModule(Module, layer=6):
             "_has_map_odom_tf",
         }
     )
+    @staticmethod
+    def resolve_webrtc_rotation() -> int:
+        from runtime.config import get_config
+
+        explicit = os.environ.get("LINGTU_WEBRTC_ROTATION", "").strip()
+        if explicit:
+            return int(explicit)
+        if os.environ.get("LINGTU_CAMERA_PRE_ROTATED", "").strip().lower() in {
+            "1", "true", "yes", "on",
+        }:
+            return 0
+        return int(get_config().camera.rotate)
+
     def __getattr__(self, name: str) -> Any:
         if name in self._RUNTIME_CACHE_ATTRS:
             runtime_cache = self.__dict__.get("_runtime_cache")
@@ -317,7 +330,7 @@ class GatewayModule(Module, layer=6):
         )
         self._webrtc_upstream = os.environ.get("LINGTU_WEBRTC_URL", "")
         self._webrtc_status_file = os.environ.get("LINGTU_VIDEO_STATUS_FILE", "")
-        self._webrtc_rotation = int(get_config().camera.rotate)
+        self._webrtc_rotation = self.resolve_webrtc_rotation()
         self._webrtc_ice_servers = json.loads(os.environ.get("LINGTU_WEBRTC_ICE_SERVERS", "[]"))
         if not isinstance(self._webrtc_ice_servers, list) or not all(
             isinstance(server, dict) and "urls" in server for server in self._webrtc_ice_servers

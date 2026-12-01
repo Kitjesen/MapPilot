@@ -192,7 +192,7 @@ Result Doso::refresh() {
 
 Result Doso::inspectControl() {
 #if defined(LINGTU_BRAINSTEM_EXTERNAL_API)
-  const auto inspected = impl_->remember(impl_->client.getControlStatus().result);
+  const auto inspected = impl_->remember(impl_->client.connect());
   if (inspected.ok && inspected.transport_ok) impl_->last_body.observed_at = Clock::now();
   return inspected;
 #else
@@ -248,9 +248,9 @@ Result Doso::act(BodyAction action) {
 
 Capabilities Doso::capabilities() const noexcept {
 #if defined(LINGTU_BRAINSTEM_EXTERNAL_API)
-  return {true, true, false, true, true, true};
+  return {true, true, false, true, true, true, true};
 #else
-  return {true, true, false, true, true, false};
+  return {true, true, false, true, true, false, true};
 #endif
 }
 

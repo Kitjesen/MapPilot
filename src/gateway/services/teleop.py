@@ -427,17 +427,59 @@ class NativeTeleopSession:
         self._claim_before_move = True
         self._last_native_activity_s = 0.0
 
-    def open(self) -> TeleopSessionResult:
+    def open(
+        self,
+        *,
+        takeover: bool = False,
+        on_displace: Callable[[], None] | None = None,
+    ) -> TeleopSessionResult:
         """Reserve the one connection-scoped Web controller slot."""
 
         lock = self._gw._web_teleop_owner_lock
+        displaced_cb: Callable[[], None] | None = None
+        displaced_session: NativeTeleopSession | None = None
         with lock:
             owner = self._gw._web_teleop_owner
             if owner not in (None, self._source_id):
-                return TeleopSessionResult(False, "connection_in_use")
+                if not takeover:
+                    return TeleopSessionResult(False, "connection_in_use")
+                displaced_cb = getattr(self._gw, "_web_teleop_displace_cb", None)
+                displaced_session = getattr(self._gw, "_web_teleop_session", None)
             self._gw._web_teleop_owner = self._source_id
+            self._gw._web_teleop_displace_cb = on_displace
+            self._gw._web_teleop_session = self
         self._opened = True
-        return TeleopSessionResult(True, "connected")
+        if displaced_session is not None and displaced_session is not self:
+            try:
+                displaced_session.release_for_takeover()
+            except Exception:
+                logger.debug("Displaced teleop session release failed", exc_info=True)
+        if callable(displaced_cb):
+            try:
+                displaced_cb()
+            except Exception:
+                logger.debug("Displaced teleop callback failed", exc_info=True)
+        return TeleopSessionResult(True, "taken_over" if displaced_session is not None else "connected")
+
+    def release_for_takeover(self) -> None:
+        """Stop and release native authority when another Web client takes over."""
+        self._opened = False
+        if not self._owns_native_authority:
+            self._claim_before_move = True
+            return
+        try:
+            hold_sequence = self._next_sequence()
+            self._gw._teleop_release(
+                source_id=self._source_id,
+                source_epoch=self._source_epoch,
+                sequence=hold_sequence,
+                release_sequence=self._next_sequence(),
+                request_id=f"{self._source_id}:takeover-release:{hold_sequence}",
+                reason="taken_over",
+            )
+        finally:
+            self._owns_native_authority = False
+            self._claim_before_move = True
 
     @property
     def identity(self) -> tuple[str, int]:
@@ -554,6 +596,8 @@ class NativeTeleopSession:
             with self._gw._web_teleop_owner_lock:
                 if self._gw._web_teleop_owner == self._source_id:
                     self._gw._web_teleop_owner = None
+                    self._gw._web_teleop_displace_cb = None
+                    self._gw._web_teleop_session = None
 
     def _ensure_native_authority(self) -> TeleopSessionResult:
         publisher = getattr(self._gw, "_teleop_native_publisher", None)

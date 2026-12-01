@@ -277,7 +277,9 @@ def test_teleop_rejections_and_connection_ownership(live_gateway):
         assert gateway._web_teleop_owner is not None
         gateway.reject_claim = True
         rejected = owner.move(0.1, 0, 0, request_id="rejected-move")
-        assert rejected["type"] == "control_rejected" and rejected["request_id"] == "rejected-move"
+        assert rejected["type"] == "control_rejected"
+        assert rejected["error"] == "external_control_in_use"
+        assert rejected["request_id"] == "rejected-move"
         assert gateway.samples == []
     wait_for(lambda: gateway._web_teleop_owner is None)
 

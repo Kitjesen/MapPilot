@@ -102,7 +102,9 @@ function isDebugMode(): boolean {
 }
 
 function rejectionMessage(ack: TeleopAck): string {
-  if (ack.error === 'control_in_use') return '另一个控制端正在使用机器人'
+  if (ack.error === 'control_in_use') return '其他页面占用中'
+  if (ack.error === 'external_control_in_use') return '外部控制器占用中'
+  if (ack.error === 'control_taken_over') return '已由其他页面接管'
   if (ack.error === 'safety_stop') return '安全停车仍在生效'
   if (ack.error === 'hold_unconfirmed') return '机器人没有确认保持指令'
   if (ack.error === 'connection_unavailable') return '遥控未连接'
@@ -200,10 +202,10 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
     setOpenState('closed')
   }, [clearInputIntent])
 
-  const connectClient = useCallback(() => {
+  const connectClient = useCallback((takeover = false) => {
     if (!teleopPath) return
     if (clientRef.current) {
-      clientRef.current.connect()
+      clientRef.current.connect({ takeover })
       return
     }
     const client = new TeleopWsClient({
@@ -227,7 +229,7 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
     })
     clientRef.current = client
     setSessionActive(true)
-    client.connect()
+    client.connect({ takeover })
   }, [clearInputIntent, showToast, teleopPath])
 
   useEffect(() => {
@@ -607,8 +609,15 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
         quiesceInput()
         onExit()
       }}><X size={15} aria-hidden="true" /></button>
-      {lastAck?.type === 'control_rejected' && sseState.connected &&
-        <span className={styles.rejection} role="status">{rejectionMessage(lastAck)}</span>}
+      {lastAck?.type === 'control_rejected' && sseState.connected && (
+        <span className={styles.rejection} role="status">{rejectionMessage(lastAck)}</span>
+      )}
+      {!connectionReady && sseState.connected && lastAck?.type === 'control_rejected'
+        && (lastAck.error === 'control_in_use' || lastAck.error === 'control_taken_over') && (
+        <button type="button" className={styles.actionBtn} onClick={() => connectClient(true)}>
+          接管控制
+        </button>
+      )}
     </div>
   )
 }

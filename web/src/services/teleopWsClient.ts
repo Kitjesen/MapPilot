@@ -130,6 +130,7 @@ export class TeleopWsClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private occupiedRetries = 0
   private lastCloseError: string | null = null
+  private pendingTakeover = false
   private pendingRequest: string | null = null
   private inputWindow: string | null = null
   private inputWindowDeadlineMs = 0
@@ -145,9 +146,10 @@ export class TeleopWsClient {
     this.inputTimeoutMs = Math.min(INPUT_WINDOW_MS, Math.max(1, options.inputTimeoutMs ?? INPUT_WINDOW_MS))
   }
 
-  connect(): void {
+  connect(options?: { takeover?: boolean }): void {
     this.reconnectEnabled = true
     this.occupiedRetries = 0
+    this.pendingTakeover = Boolean(options?.takeover)
     this.openSocket()
   }
 
@@ -159,7 +161,11 @@ export class TeleopWsClient {
     }
     this.lastCloseError = null
     this.onState?.('connecting')
-    const socket = this.socketFactory(this.url)
+    const url = this.pendingTakeover
+      ? `${this.url}${this.url.includes('?') ? '&' : '?'}takeover=1`
+      : this.url
+    this.pendingTakeover = false
+    const socket = this.socketFactory(url)
     this.socket = socket
     socket.onopen = () => {
       if (this.socket !== socket) return
@@ -175,8 +181,8 @@ export class TeleopWsClient {
     socket.onmessage = event => {
       if (this.socket !== socket) return
       const ack = parseAck(event.data)
-      if (ack.type === 'control_rejected' && ack.error === 'control_in_use') {
-        this.lastCloseError = 'control_in_use'
+      if (ack.type === 'control_rejected' && (ack.error === 'control_in_use' || ack.error === 'control_taken_over')) {
+        this.lastCloseError = ack.error
       } else if (ack.type === 'input_ack' || ack.type === 'ingress_ack' || ack.type === 'control_ack') {
         this.occupiedRetries = 0
       }
@@ -208,6 +214,12 @@ export class TeleopWsClient {
     this.inputWindow = null
     this.socket = null
     this.onState?.('closed')
+    const takenOver = closeCode === 4410 || this.lastCloseError === 'control_taken_over'
+    if (takenOver) {
+      // Displaced tab must stay passive until the operator explicitly clicks Take Over.
+      this.reconnectEnabled = false
+      return
+    }
     const occupied = closeCode === 4409 || this.lastCloseError === 'control_in_use'
     if (occupied) {
       this.occupiedRetries += 1

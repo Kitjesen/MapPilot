@@ -22,10 +22,13 @@ export function freshSource(stamp: unknown, nowS: number, maxAgeS = 3): boolean 
     && stamp > 0 && nowS - stamp <= maxAgeS && nowS - stamp >= -5
 }
 
-/** Simulation poses age with source progress, independently of physics running slower than wall time. */
+/** Compare poses in wall time when synced, or in source time when sim/pre-NTP hardware clock is confirmed fresh. */
 export function freshScenePose(stamp: unknown, nowS: number, env: unknown,
   localization: RecordValue | null | undefined): boolean {
-  if (env !== 'sim') return freshSource(stamp, nowS)
+  if (env !== 'sim') {
+    if (freshSource(stamp, nowS)) return true
+    if (localization?.pose_fresh !== true) return false
+  }
   const sourceStamp = localization?.ts
   const receivedStamp = localization?.diag_received_ts
   const raw = localization?.raw as RecordValue | null | undefined

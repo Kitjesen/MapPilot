@@ -533,7 +533,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const liveScanVisible = liveScanPreference ?? !isMappingSession
   const savedMapForScene = showSavedMapInScene && savedMapCloud?.mapName === activeMapName ? savedMapCloud : undefined
   const alignedScanCloud = scanOverlayEnabled
-    && freshSource(scanCloud.stampS, rasterNowS)
+    && freshScenePose(scanCloud.stampS, rasterNowS, sseState.session?.env, localization)
     && (showSavedMapInScene && savedMapForScene
       ? scanCloud.frameId != null && scanCloud.frameId.replace(/^\/+/, '') === savedMapForScene.frameId.replace(/^\/+/, '')
       : (cloudFramesShareCoordinateEpoch(cloud, scanCloud) || scanCanStandAlone(scanCloud, cloud)))
@@ -543,7 +543,7 @@ function SceneViewComponent(props: SceneViewProps) {
 
   const mapColorHeightRange = useMemo(() => cloudColorRange(savedMapForScene?.points ?? []), [savedMapForScene?.points])
   const cloudHeightKey = `${activeMap ?? ''}:${poseEpoch ?? ''}`
-  const cloudHeightMode = cloudHeightModePreference ?? 'all'
+  const cloudHeightMode = cloudHeightModePreference ?? 'follow'
   const lastCloudHeight = cloudHeightBase?.epoch === cloudHeightKey ? cloudHeightBase.z : null
   const followedCloudHeight = poseAvailable ? robotZ : lastCloudHeight
   const currentFixedHeight = fixedCloudHeight?.epoch === cloudHeightKey ? fixedCloudHeight : null

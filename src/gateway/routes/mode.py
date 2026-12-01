@@ -73,23 +73,31 @@ def _stop_gateway_visual_servo(gw: Any, reason: str) -> None:
         cancel_fn(reason)
 
 
-def _mode_payload(controller: Any, state: ModeState) -> dict[str, Any]:
+def _mode_payload(controller: Any, state: ModeState, gw: Any | None = None) -> dict[str, Any]:
     commands_available = getattr(controller, "commands_available", None)
     available = bool(commands_available()) if callable(commands_available) else True
-    return {"available": available, **state.to_dict()}
+    payload = {"available": available, **state.to_dict()}
+    if gw is not None:
+        try:
+            from gateway.services.control_state import build_control_state
+
+            payload["control_state"] = build_control_state(gw)
+        except Exception:
+            logger.debug("Failed to attach control_state to mode payload", exc_info=True)
+    return payload
 
 
 def mode_status_payload(gw: Any) -> dict[str, Any]:
     """Return the GET /api/v1/mode payload shape for routes and state snapshots."""
 
     controller = ensure_mode_controller(gw)
-    return _mode_payload(controller, controller.current_mode())
+    return _mode_payload(controller, controller.current_mode(), gw=gw)
 
 
 def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
     try:
         controller = getattr(gw, "_mode_controller", None)
-        payload = _mode_payload(controller, state) if controller is not None else state.to_dict()
+        payload = _mode_payload(controller, state, gw=gw) if controller is not None else state.to_dict()
         gw.push_event({"type": "mode", "data": payload})
         zenoh_bridge = getattr(gw, "_zenoh_bridge", None)
         if zenoh_bridge is not None:

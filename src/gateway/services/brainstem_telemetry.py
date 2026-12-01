@@ -251,6 +251,13 @@ class BrainstemTelemetryBridge:
         if payload is None:
             return None
 
+        try:
+            from gateway.services.control_state import build_control_state
+
+            payload["control_state"] = build_control_state(self._gw, driver_info=driver_info)
+        except Exception:
+            logger.debug("BrainstemTelemetryBridge: control_state attach skipped", exc_info=True)
+
         state_lock = getattr(self._gw, "_state_lock", None)
         if state_lock is not None:
             with state_lock:

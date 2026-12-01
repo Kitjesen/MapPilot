@@ -75,13 +75,13 @@ def _read_video_status_sync(gw: Any) -> dict[str, Any]:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     return {
-                        "backend": "gstreamer",
+                        "backend": "native",
                         "source_status": raw,
                         "source_status_age_s": max(0.0, time.time() - stat.st_mtime),
                         "whep_available": True,
                     }
             except Exception:
-                return {"backend": "gstreamer", "source_reason": "video_status_read_failed"}
+                return {"backend": "native", "source_reason": "video_status_read_failed"}
     return {"backend": "go2rtc", "available": True}
 
 

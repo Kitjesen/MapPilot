@@ -32,8 +32,11 @@ def _public_control_rejection(result: TeleopSessionResult, *, request_id: str) -
     if result.reason == "input_expired":
         error = "input_expired"
         message = "Teleop input expired; release and press the key again."
-    elif result.reason in {"authority_busy", "not_active_source", "connection_in_use"}:
+    elif result.reason == "connection_in_use":
         error = "control_in_use"
+        message = "Another operator is connected."
+    elif result.reason in {"authority_busy", "not_active_source"}:
+        error = "external_control_in_use"
         message = "Another controller currently owns robot motion."
     else:
         error = "control_unavailable"
@@ -108,6 +111,7 @@ def register_realtime_routes(app, gw) -> None:
             await asyncio.wait_for(ws.send_text(payload), timeout=REALTIME_SEND_TIMEOUT_S)
 
         client_id = str(ws.query_params.get("client_id") or f"teleop-ws-{id(ws)}")
+        takeover = str(ws.query_params.get("takeover") or "").strip().lower() in {"1", "true", "yes"}
         conn_id = f"teleop-{id(ws)}"
         session = NativeTeleopSession(gw, f"web:{id(ws)}")
         client_ip = None
@@ -118,7 +122,31 @@ def register_realtime_routes(app, gw) -> None:
         registry = getattr(gw, "_ws_registry", None)
         if registry is not None:
             registry.register(conn_id, "/ws/teleop", client_id=client_id, client_ip=client_ip)
-        opened = session.open()
+
+        loop = asyncio.get_running_loop()
+
+        async def _close_displaced() -> None:
+            try:
+                await send_teleop_text(
+                    json.dumps(
+                        {
+                            "type": "control_rejected",
+                            "error": "control_taken_over",
+                            "message": "控制权已被其他页面接管",
+                        }
+                    )
+                )
+                await asyncio.wait_for(ws.close(code=4410), timeout=REALTIME_SEND_TIMEOUT_S)
+            except Exception:
+                pass
+
+        def _on_displace() -> None:
+            try:
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(_close_displaced()))
+            except RuntimeError:
+                pass
+
+        opened = await asyncio.to_thread(session.open, takeover=takeover, on_displace=_on_displace)
         if not opened.accepted:
             try:
                 await send_teleop_text(
@@ -137,6 +165,10 @@ def register_realtime_routes(app, gw) -> None:
                 if registry is not None:
                     registry.unregister(conn_id)
             return
+        if takeover:
+            lease = getattr(gw, "_lease", None)
+            if lease is not None and callable(getattr(lease, "takeover", None)):
+                lease.takeover(client_id, 30.0)
         client_count = gw._teleop_client_connected()
         media_lifecycle = getattr(gw, "_camera_module", None)
         if media_lifecycle is not None:

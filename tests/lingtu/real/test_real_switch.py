@@ -156,3 +156,40 @@ def test_stop_native_motion_invokes_nav_control_when_nav_unit_active() -> None:
     stop_native_motion({"LINGTU_DDS_DOMAIN_ID": "7"}, runner=fake_run)
     assert commands[0][:3] == ["systemctl", "is-active", "--quiet"]
     assert "--domain-id" in commands[1] and "7" in commands[1]
+
+
+def test_start_real_stack_clears_webrtc_url_when_optional_video_binary_is_missing(tmp_path: Path) -> None:
+    from lingtu.assembly.compile_plan import compile_profile_run_plan
+
+    plan = compile_profile_run_plan("semantic", "real", robot="doso/thunder_v4")
+    runner = _FakeRunner()
+    env = {
+        "LINGTU_SESSION_ROOT": str(tmp_path),
+        "LINGTU_VIDEO_BIN": str(tmp_path / "missing_lingtu_camera_webrtc"),
+    }
+    start_real_stack(
+        _FakeControl(runner),
+        SwitchRequest(target_product="teleop_avoid", variant="semantic"),
+        environment=env,
+        state_dir=tmp_path,
+        resolved_plan=plan,
+    )
+    content = session_env_path(env).read_text(encoding="utf-8")
+    assert 'LINGTU_WEBRTC_URL=""' in content
+
+    present = tmp_path / "lingtu_camera_webrtc"
+    present.write_bytes(b"bin")
+    present.chmod(0o755)
+    env_present = {
+        "LINGTU_SESSION_ROOT": str(tmp_path / "with_bin"),
+        "LINGTU_VIDEO_BIN": str(present),
+    }
+    start_real_stack(
+        _FakeControl(runner),
+        SwitchRequest(target_product="teleop_avoid", variant="semantic"),
+        environment=env_present,
+        state_dir=tmp_path / "with_bin_state",
+        resolved_plan=plan,
+    )
+    content_present = session_env_path(env_present).read_text(encoding="utf-8")
+    assert 'LINGTU_WEBRTC_URL="http://127.0.0.1:9090/whep/endpoint"' in content_present
