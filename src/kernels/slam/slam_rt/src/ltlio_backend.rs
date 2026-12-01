@@ -2088,11 +2088,16 @@ impl SlamBackend for LtlioBackend {
         }
         self.wait_load_map_async();
         self.cancel_relocalize_async();
+        let target = Path::new(pcd_path);
         let load_res = {
             let Ok(mut reloc) = self.relocalizer.lock() else {
                 return Status::error("relocalizer_lock_poisoned");
             };
-            reloc.load_map(Path::new(pcd_path))
+            if self.outputs.map_loaded && reloc.matches_loaded_map(target) {
+                reloc.refresh_saved_pose_candidates();
+                return Status::ok("map_already_loaded");
+            }
+            reloc.load_map(target)
         };
         match load_res {
             Ok(_) => {
@@ -2111,10 +2116,15 @@ impl SlamBackend for LtlioBackend {
             return Status::error("map_load_in_progress");
         }
         self.cancel_relocalize_async();
+        let target = Path::new(pcd_path);
         let (reloc_cfg, global_enabled) = {
-            let Ok(reloc) = self.relocalizer.lock() else {
+            let Ok(mut reloc) = self.relocalizer.lock() else {
                 return Status::error("relocalizer_lock_poisoned");
             };
+            if self.outputs.map_loaded && reloc.matches_loaded_map(target) {
+                reloc.refresh_saved_pose_candidates();
+                return Status::ok("map_already_loaded");
+            }
             (reloc.config(), reloc.global_localizer_available())
         };
         let path_owned = PathBuf::from(pcd_path);

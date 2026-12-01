@@ -6,9 +6,11 @@
 //!
 //! Ported from `src/localization/slam/cpp/native_relocalizer.{hpp,cpp}`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use lingtu_slam_core::bbs3d::{Bbs3dConfig, Bbs3dLocalizer};
 use lingtu_slam_core::math::row_major_to_mat3;
@@ -305,6 +307,24 @@ fn lt_to_pose(p: LtSlamPose3d) -> Pose3d {
     }
 }
 
+fn file_stamp(path: &Path) -> Option<(u64, i64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
+        Ok(dur) => dur.as_nanos().min(i64::MAX as u128) as i64,
+        Err(err) => -(err.duration().as_nanos().min(i64::MAX as u128) as i64),
+    };
+    Some((meta.len(), mtime_ns))
+}
+
+fn resolve_map_pcd_path(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join("map.pcd")
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub struct NativeRelocalizer {
     cfg: NativeRelocalizerConfig,
     map_icp: Arc<MapIcp>,
@@ -315,6 +335,8 @@ pub struct NativeRelocalizer {
     chunked: bool,
     active_center: Option<(f64, f64)>,
     map_path: Option<PathBuf>,
+    loaded_file_stamp: Option<(u64, i64)>,
+    loaded_semantic_stamp: Option<(u64, i64)>,
     map_loaded: bool,
     semantic_loaded: bool,
     direct_cloud: Vec<ChunkPoint>,
@@ -342,6 +364,8 @@ impl NativeRelocalizer {
             chunked: false,
             active_center: None,
             map_path: None,
+            loaded_file_stamp: None,
+            loaded_semantic_stamp: None,
             map_loaded: false,
             semantic_loaded: false,
             direct_cloud: Vec::new(),
@@ -417,6 +441,45 @@ impl NativeRelocalizer {
         self.map_path.as_deref()
     }
 
+    /// Returns true if the requested map path matches the currently loaded map
+    /// and its on-disk file stamp is unchanged.
+    pub fn matches_loaded_map(&self, path: &Path) -> bool {
+        if !self.has_map() {
+            return false;
+        }
+        let Some(loaded_path) = self.map_path.as_deref() else {
+            return false;
+        };
+        let pcd_path = resolve_map_pcd_path(path);
+        let same_path = loaded_path == pcd_path
+            || match (fs::canonicalize(loaded_path), fs::canonicalize(&pcd_path)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+        if !same_path {
+            return false;
+        }
+        let map_dir = pcd_path.parent().unwrap_or_else(|| Path::new(""));
+        let semantic_path = map_dir.join(SEMANTIC_MAP_ARTIFACT_FILENAME);
+        let current_semantic_stamp = semantic_path.is_file().then(|| file_stamp(&semantic_path)).flatten();
+        if self.semantic_loaded {
+            return self.loaded_semantic_stamp.is_some()
+                && current_semantic_stamp == self.loaded_semantic_stamp;
+        }
+        if current_semantic_stamp.is_some() {
+            return false;
+        }
+        self.loaded_file_stamp.is_some() && file_stamp(&pcd_path) == self.loaded_file_stamp
+    }
+
+    /// Re-reads lightweight pose candidates (`poses.txt` / `track_seed.json`)
+    /// when reusing an already-loaded map across mode transitions.
+    pub fn refresh_saved_pose_candidates(&mut self) {
+        if let Some(pcd_path) = self.map_path.as_deref() {
+            self.saved_pose_candidates = load_saved_pose_candidates(pcd_path);
+        }
+    }
+
     pub fn cancel(&self) {
         self.map_icp.cancel();
         self.global_localizer.cancel();
@@ -436,6 +499,8 @@ impl NativeRelocalizer {
         self.chunked = false;
         self.active_center = None;
         self.map_path = None;
+        self.loaded_file_stamp = None;
+        self.loaded_semantic_stamp = None;
         self.map_loaded = false;
         self.semantic_loaded = false;
         self.direct_cloud.clear();
@@ -445,11 +510,7 @@ impl NativeRelocalizer {
     /// Priority: sibling `semantic_map.bin` -> `SpatialChunkStore::open_or_build` on `map.pcd`.
     pub fn load_map(&mut self, path: &Path) -> Result<LoadedMapMetadata, String> {
         self.clear();
-        let pcd_path = if path.is_dir() {
-            path.join("map.pcd")
-        } else {
-            path.to_path_buf()
-        };
+        let pcd_path = resolve_map_pcd_path(path);
         let map_dir = pcd_path.parent().unwrap_or_else(|| Path::new(""));
         self.saved_pose_candidates = load_saved_pose_candidates(&pcd_path);
 
@@ -471,6 +532,8 @@ impl NativeRelocalizer {
                 }
                 self.metadata = self.map_icp.metadata();
                 self.direct_cloud = pts;
+                self.loaded_file_stamp = file_stamp(&pcd_path);
+                self.loaded_semantic_stamp = file_stamp(&semantic_path);
                 self.map_path = Some(pcd_path);
                 self.map_loaded = true;
                 self.semantic_loaded = true;
@@ -554,6 +617,8 @@ impl NativeRelocalizer {
             self.direct_cloud = local_pts;
         }
 
+        self.loaded_file_stamp = file_stamp(&pcd_path);
+        self.loaded_semantic_stamp = None;
         self.map_loaded = true;
         Ok(self.metadata)
     }
@@ -683,6 +748,13 @@ impl NativeRelocalizer {
         }
     }
 
+    fn passes_global_quality(&self, icp: &MapIcpResult) -> bool {
+        icp.ok
+            && icp.fitness >= 0.0
+            && icp.fitness <= self.cfg.global_max_fitness
+            && icp.overlap_inlier_ratio >= self.cfg.global_min_overlap
+    }
+
     /// Global relocalization: tries saved `poses.txt` endpoint candidates first,
     /// then delegates to the plugged `GlobalLocalizer` + `MapIcp::refine`.
     pub fn global_relocalize(
@@ -711,11 +783,13 @@ impl NativeRelocalizer {
                 let gen = self.map_icp.generation();
                 let seed_mat = with_measured_tilt(&pose_to_matrix(cand), &odom_lt);
                 let res = self.map_icp.verify_seed(scan_body, &seed_mat, Some(gen));
+                // Require the same overlap/fitness bar as Phase 2 so a 180-deg flipped scan
+                // in a symmetric corridor falls through to full 360-deg global search.
                 let status = if res.cancelled {
                     LT_SLAM_CANDIDATE_CANCELLED
                 } else if res.generation_mismatch {
                     LT_SLAM_CANDIDATE_GEN_MISMATCH
-                } else if res.ok {
+                } else if self.passes_global_quality(&res) {
                     LT_SLAM_CANDIDATE_OK
                 } else {
                     LT_SLAM_CANDIDATE_FAILED
@@ -827,11 +901,7 @@ impl NativeRelocalizer {
                     ..RelocalizeOutcome::default()
                 };
             }
-            let quality_ok = refined.ok
-                && refined.fitness >= 0.0
-                && refined.fitness <= self.cfg.global_max_fitness
-                && refined.overlap_inlier_ratio >= self.cfg.global_min_overlap;
-            if !quality_ok {
+            if !self.passes_global_quality(&refined) {
                 return RelocalizeOutcome {
                     engine: "bbs3d_gicp".to_owned(),
                     message: "global_icp_quality_rejected".to_owned(),

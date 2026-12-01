@@ -1554,3 +1554,152 @@ fn reset_and_lockfree_global_cancel() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// Re-entering localization with the same unchanged map reuses the loaded map without async rebuild.
+#[test]
+fn start_load_map_async_reuses_unchanged_map() {
+    use std::time::{Duration, Instant};
+
+    let dir = temp_dir("slam-reuse-loaded-map");
+    let map_pcd = dir.join("map.pcd");
+    let world_pts = build_synthetic_room_world();
+    let g = 9.80665;
+
+    let mut s1 = make_test_backend();
+    assert!(s1.start_mapping().ok);
+    feed_static_imu_range(&mut s1, 0.0, 40, 0.005, g);
+    let mut t = 0.20;
+    for _ in 0..5 {
+        feed_static_imu_range(&mut s1, t, 20, 0.005, g);
+        let frame = observe_room_frame(&world_pts, &Pose3d::default(), t, 0);
+        assert!(s1.process_lidar(&frame).ok);
+        t += 0.10;
+    }
+    assert!(s1.save_map(map_pcd.to_str().unwrap()).ok);
+
+    let mut backend = make_test_backend();
+    let first = backend.start_load_map_async(map_pcd.to_str().unwrap());
+    assert!(first.ok, "initial async load failed: {}", first.message);
+    assert!(backend.load_map_async_in_flight());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut loaded = None;
+    while Instant::now() < deadline {
+        if let Some(st) = backend.poll_load_map_async() {
+            loaded = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(loaded.expect("async load timed out").ok);
+
+    // Switching back to odometry keeps the loaded map; re-entering skips async reload.
+    assert!(backend.start_odometry().ok);
+    let second = backend.start_load_map_async(map_pcd.to_str().unwrap());
+    assert!(second.ok);
+    assert_eq!(second.message, "map_already_loaded");
+    assert!(!backend.load_map_async_in_flight());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Verify Phase 1 saved-pose verification rejects partial-overlap 180-deg flipped corridor scans
+// (< global_min_overlap) and falls through to Phase 2 global relocalization.
+#[test]
+fn saved_pose_rejects_flipped_overlap() {
+    use lingtu_slam_rt::native_relocalizer::{NativeRelocalizer, NativeRelocalizerConfig};
+
+    let mut map_pts = Vec::new();
+    let step = 0.25_f32;
+    // Symmetric corridor floor + side walls along X in [-3.5, 3.5], Y in [-2.0, 2.0].
+    let mut x = -3.5_f32;
+    while x <= 3.5 + 1e-4 {
+        let mut y = -2.0_f32;
+        while y <= 2.0 + 1e-4 {
+            map_pts.push(ChunkPoint { x, y, z: -0.5, intensity: 1.0 });
+            y += step;
+        }
+        let mut z = -0.5_f32;
+        while z <= 1.5 + 1e-4 {
+            map_pts.push(ChunkPoint { x, y: -2.0, z, intensity: 1.0 });
+            map_pts.push(ChunkPoint { x, y: 2.0, z, intensity: 1.0 });
+            z += step;
+        }
+        x += step;
+    }
+    // Asymmetric front wall + alcove ONLY on the +X side (absent on -X) so a 180-deg flip
+    // still overlaps the floor and side walls (~65% >= 0.45) while missing this wall (< 0.80).
+    let mut y = -2.0_f32;
+    while y <= 2.0 + 1e-4 {
+        let mut z = -0.5_f32;
+        while z <= 1.5 + 1e-4 {
+            map_pts.push(ChunkPoint { x: 2.5, y, z, intensity: 1.0 });
+            map_pts.push(ChunkPoint { x: 1.5, y, z, intensity: 1.0 });
+            z += 0.20;
+        }
+        y += 0.20;
+    }
+
+    let (fqx, fqy, fqz, fqw) = yaw_to_quat(std::f64::consts::PI);
+    let true_flipped = Pose3d {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        qx: fqx,
+        qy: fqy,
+        qz: fqz,
+        qw: fqw,
+    };
+
+    let mut reloc = NativeRelocalizer::with_global_localizer(
+        NativeRelocalizerConfig::default(),
+        Box::new(MockGlobalLocalizer {
+            has_map: false,
+            hint_pose: true_flipped,
+        }),
+    );
+    reloc
+        .load_points(&map_pts, vec![Pose3d::default()])
+        .expect("load corridor map");
+
+    // Scan captured while the robot actually faces 180 deg opposite the saved origin pose.
+    let flipped_scan: Vec<ChunkPoint> = map_pts
+        .iter()
+        .map(|p| ChunkPoint {
+            x: -p.x,
+            y: -p.y,
+            z: p.z,
+            intensity: p.intensity,
+        })
+        .collect();
+
+    // Confirm raw verify_seed passes at the 0.45 seed floor with partial overlap (< 0.80).
+    let saved_seed = pose_to_matrix(&LtSlamPose3d::default());
+    let raw_seed = reloc.map_icp().verify_seed(&flipped_scan, &saved_seed, None);
+    assert!(
+        raw_seed.ok && raw_seed.overlap_inlier_ratio < 0.80,
+        "expected partial-overlap false seed match, got ok={} overlap={:.3} msg={}",
+        raw_seed.ok,
+        raw_seed.overlap_inlier_ratio,
+        raw_seed.message
+    );
+
+    // global_relocalize must reject Phase 1 and recover yaw=180 deg via Phase 2.
+    let odom = Pose3d::default();
+    let outcome = reloc.global_relocalize(&flipped_scan, &odom);
+    assert!(
+        outcome.ok,
+        "expected Phase 2 recovery, got engine={} msg={}",
+        outcome.engine,
+        outcome.message
+    );
+    assert_eq!(outcome.engine, "bbs3d_gicp");
+    let yaw_err = wrap_angle(pose_yaw(&outcome.map_body) - std::f64::consts::PI)
+        .abs()
+        .to_degrees();
+    assert!(yaw_err < 3.0, "expected ~180 deg yaw, err={yaw_err:.2} deg");
+
+    // When the robot truly matches the saved pose (yaw=0), Phase 1 fast path still succeeds.
+    let aligned = reloc.global_relocalize(&map_pts, &odom);
+    assert!(aligned.ok, "aligned saved pose failed: {}", aligned.message);
+    assert_eq!(aligned.engine, "saved_pose_icp");
+}

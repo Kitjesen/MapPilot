@@ -70,7 +70,9 @@ impl Default for MapIcpConfig {
             rough_score_thresh: 0.25,
             refine_score_thresh: 0.15,
             seed_max_xy_m: 0.75,
-            seed_max_z_m: 0.15,
+            // Allow grounded<->standing height shift (~0.32 m) and 2D Web pose-pick Z offset
+            // while remaining well below inter-floor separation (>= 2.5 m).
+            seed_max_z_m: 0.60,
             seed_max_yaw_rad: 15.0_f64.to_radians(),
             seed_min_overlap_ratio: 0.45,
             max_map_points: 200_000,

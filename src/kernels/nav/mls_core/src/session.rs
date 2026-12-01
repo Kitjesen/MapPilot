@@ -30,7 +30,8 @@ pub const PREPARATION_PROFILE_LEN: usize = 13;
 const METRIC_TOLERANCE_EPSILON_M: f64 = 1e-6;
 const DEFAULT_MAX_ITERATIONS: i32 = 500_000;
 const DEFAULT_ROBOT_RADIUS_FALLBACK_M: f64 = 0.20;
-const DEFAULT_MAX_STEP_HEIGHT_M: f64 = 0.45;
+const DEFAULT_FLOOR_CHANGE_PENALTY: f64 = 4.0;
+const DEFAULT_MAX_STEP_HEIGHT_M: f64 = 0.23;
 const DEFAULT_SAME_FLOOR_Z_TOLERANCE_M: f64 = 0.75;
 const DEFAULT_OBSTACLE_CLEARANCE_WEIGHT: f64 = 0.5;
 
@@ -207,7 +208,7 @@ pub fn default_planner_config() -> LtMlsPlannerConfig {
         support_height_m: 0.0,
         support_height_tolerance_m: 0.0,
         preblocked_costmap_weight: 0.0,
-        floor_change_penalty: 0.0,
+        floor_change_penalty: DEFAULT_FLOOR_CHANGE_PENALTY,
         max_step_height: DEFAULT_MAX_STEP_HEIGHT_M,
         max_slope: 0.0,
         same_floor_z_tolerance: DEFAULT_SAME_FLOOR_Z_TOLERANCE_M,
@@ -283,7 +284,10 @@ pub fn sanitize_planner_config(options: &LtMlsPlannerConfig) -> LtMlsPlannerConf
         },
         support_height_tolerance_m: nonnegative_or_default(options.support_height_tolerance_m, 0.0),
         preblocked_costmap_weight: nonnegative_or_default(options.preblocked_costmap_weight, 0.0),
-        floor_change_penalty: nonnegative_or_default(options.floor_change_penalty, 0.0),
+        floor_change_penalty: nonnegative_or_default(
+            options.floor_change_penalty,
+            DEFAULT_FLOOR_CHANGE_PENALTY,
+        ),
         max_step_height: nonnegative_or_default(options.max_step_height, DEFAULT_MAX_STEP_HEIGHT_M),
         max_slope: nonnegative_or_default(options.max_slope, 0.0),
         same_floor_z_tolerance: nonnegative_or_default(
@@ -858,6 +862,12 @@ impl PlannerSession {
         }
     }
 
+    /// Update the persistent `.nav/` cache directory used for subsequent preparations.
+    pub fn set_cache_dir(&self, cache_dir: Option<PathBuf>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cache_dir = cache_dir.filter(|p| !p.as_os_str().is_empty());
+    }
+
     /// Prepare map-derived state at activation without running a route query.
     /// Returns `Ok(true)` if prepared or `Ok(false)` if cancelled.
     pub fn prepare(
@@ -1307,7 +1317,8 @@ mod tests {
         assert_eq!(s.terminal_goal_z_tolerance_m, 0.75);
         assert_eq!(s.support_height_m, 0.0);
         assert_eq!(s.support_height_tolerance_m, 0.0);
-        assert_eq!(s.max_step_height, 0.45);
+        assert_eq!(s.floor_change_penalty, 4.0);
+        assert_eq!(s.max_step_height, 0.23);
         assert_eq!(s.same_floor_z_tolerance, 0.75);
         assert_eq!(s.obstacle_clearance_weight, 0.5);
         assert_eq!(s.max_iterations, 500_000);

@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 use lingtu_zenoh_bus::generated::messages as msg;
 
+use crate::save_coord::ensure_preview_pcd;
 use crate::store::{ArtifactType, MapLock, MapStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -559,6 +560,9 @@ impl ActivationCoordinator {
             );
         }
         if actual_previous == actual_target {
+            if let Ok(map_dir) = self.store.map_path(&req.target.map_id) {
+                let _ = ensure_preview_pcd(&map_dir);
+            }
             return ActivationResult {
                 request_id: req.request_id.clone(),
                 operation: req.operation,
@@ -592,6 +596,9 @@ impl ActivationCoordinator {
             return self.reject(req, format!("stage_failed:{err}"));
         }
         self.staged_identity = actual_target.clone();
+        if let Ok(map_dir) = self.store.map_path(&req.target.map_id) {
+            let _ = ensure_preview_pcd(&map_dir);
+        }
         let active = self.active_identity();
         if active != actual_target {
             return self.reject(req, "stage_postcondition_failed");

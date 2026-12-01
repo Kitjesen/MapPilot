@@ -84,7 +84,10 @@ impl Default for Bbs3dConfig {
 }
 
 impl Bbs3dConfig {
-    /// Field indoor preset matching legacy C++ `BBS3DGlobalLocalizer::Config`.
+    /// Field indoor preset tuned for real-world indoor relocalization.
+    /// Downstream GICP refinement (`global_max_fitness` + `global_min_overlap`)
+    /// still gates acceptance, so 0.75 avoids 30s single-threaded BnB timeouts
+    /// when furniture shifts or forward-mounted LiDAR views partial geometry.
     pub fn indoor_field() -> Self {
         Self {
             min_level_res: 0.2,
@@ -93,11 +96,11 @@ impl Bbs3dConfig {
             roll_pitch_margin: 0.02,
             yaw_search_min: -PI,
             yaw_search_max: PI,
-            score_threshold: 0.90,
+            score_threshold: 0.75,
             source_voxel_size: 0.5,
             source_max_range: 8.0,
             timeout_ms: 30_000,
-            num_threads: 1,
+            num_threads: 2,
         }
     }
 }

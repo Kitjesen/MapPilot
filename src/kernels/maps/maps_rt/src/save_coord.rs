@@ -15,7 +15,10 @@ use lingtu_map_core_rs::grids::{
     encode_traversability_npz, fuse_traversability_2d, occupancy_to_cost_2d, LtMapGridMeta,
     LtMapTraversabilityParams,
 };
-use lingtu_map_core_rs::pcd::{load_pcd_file, validate_pcd_file, write_binary_xyz_pcd_file};
+use lingtu_map_core_rs::pcd::{
+    load_pcd_file, load_pcd_sampled_file, read_pcd_declared_point_count, validate_pcd_file,
+    write_binary_xyz_pcd_file,
+};
 use lingtu_map_core_rs::spatial_chunks::{
     build_spatial_chunk_plan, clamp_chunk_size, DEFAULT_CHUNK_SIZE_M,
     DEFAULT_MIN_POINTS_FOR_CHUNKING,
@@ -1654,6 +1657,40 @@ pub fn write_map_pcd_with_preview(
         .map_err(|e| format!("failed to write preview.pcd: {}", e.message))
 }
 
+/// Ensures legacy or copied large maps have a downsampled `preview.pcd` beside
+/// `map.pcd` so the Web UI never downloads tens of megabytes for initial display.
+pub fn ensure_preview_pcd(map_dir: &Path) -> Result<bool, String> {
+    let map_pcd = map_dir.join("map.pcd");
+    if !map_pcd.is_file() {
+        return Ok(false);
+    }
+    let preview_path = map_dir.join("preview.pcd");
+    if let (Ok(map_meta), Ok(prev_meta)) = (fs::metadata(&map_pcd), fs::metadata(&preview_path)) {
+        if prev_meta.len() > 0 {
+            if let (Ok(map_m), Ok(prev_m)) = (map_meta.modified(), prev_meta.modified()) {
+                if prev_m >= map_m {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    let count = read_pcd_declared_point_count(&map_pcd).unwrap_or(0) as usize;
+    if count <= PREVIEW_MAX_POINTS {
+        return Ok(false);
+    }
+    let sampled = load_pcd_sampled_file(&map_pcd, PREVIEW_MAX_POINTS as u64)
+        .map_err(|e| format!("failed to sample map.pcd for preview: {}", e.message))?;
+    if sampled.points.is_empty() {
+        return Ok(false);
+    }
+    let tmp_path = map_dir.join("preview.pcd.tmp");
+    write_binary_xyz_pcd_file(&tmp_path, &sampled.points)
+        .map_err(|e| format!("failed to write preview.pcd.tmp: {}", e.message))?;
+    fs::rename(&tmp_path, &preview_path)
+        .map_err(|e| format!("failed to rename preview.pcd.tmp: {e}"))?;
+    Ok(true)
+}
+
 fn file_stamp(path: &Path) -> Result<(u64, i64), String> {
     let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
     let size = meta.len();
@@ -2509,6 +2546,37 @@ mod tests {
         assert_eq!(dc["under_floor_skip_reason"], "map_patch_mismatch");
         assert_eq!(dc["under_floor_removed_points"], 0);
         assert_no_temp_dirs(store.root_dir());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Large legacy map without preview.pcd gets backfilled once and skipped on repeat calls.
+    #[test]
+    fn ensure_preview_pcd_backfills_once() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lingtu_ensure_preview_{}_{}",
+            std::process::id(),
+            SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let count = PREVIEW_MAX_POINTS + 500;
+        let pts: Vec<LtMapPointXyz> = (0..count)
+            .map(|i| LtMapPointXyz {
+                x: (i % 400) as f32 * 0.05,
+                y: (i / 400) as f32 * 0.05,
+                z: 0.1,
+            })
+            .collect();
+        write_binary_xyz_pcd_file(&tmp.join("map.pcd"), &pts).unwrap();
+        assert!(!tmp.join("preview.pcd").exists());
+
+        assert_eq!(ensure_preview_pcd(&tmp).unwrap(), true);
+        assert!(tmp.join("preview.pcd").is_file());
+        let preview_count = read_pcd_declared_point_count(&tmp.join("preview.pcd")).unwrap() as usize;
+        assert!(preview_count > 0 && preview_count <= PREVIEW_MAX_POINTS && preview_count < count);
+        // Second call sees fresh preview.pcd and skips work.
+        assert_eq!(ensure_preview_pcd(&tmp).unwrap(), false);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

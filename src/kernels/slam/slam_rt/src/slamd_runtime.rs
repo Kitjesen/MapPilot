@@ -2663,6 +2663,18 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 bus.write_relocalization_response(&resp);
                 return;
             }
+            // Let explicit user relocalization/map requests preempt an idle background
+            // track_against_map worker (e.g. a 30s global BBS3D search) instead of
+            // rejecting the operator click with async_relocalization_in_progress.
+            if !manual_relocalization.pending()
+                && backend.relocalize_async_in_flight()
+                && matches!(
+                    action.as_str(),
+                    "seeded_relocalize" | "global_relocalize" | "track_against_map" | "load_map"
+                )
+            {
+                backend.cancel_relocalize_async();
+            }
             if manual_relocalization.pending() || backend.relocalize_async_in_flight() {
                 let out = backend.outputs();
                 let resp = relocalization_response(
