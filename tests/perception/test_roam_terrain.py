@@ -65,7 +65,20 @@ def test_roam_pipeline_vlm_san_rgbd_roundtrip() -> None:
             n = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(n).decode("utf-8"))
             if self.path.endswith("/chat/completions"):
+                calls = int(seen.get("vlm_attempts", 0)) + 1
+                seen["vlm_attempts"] = calls
+                if calls == 1:
+                    err_raw = json.dumps({"error": {"message": "overloaded"}}).encode("utf-8")
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_raw)))
+                    self.end_headers()
+                    self.wfile.write(err_raw)
+                    return
                 seen["vlm_model"] = body["model"]
+                assert "thinking" not in body
+                assert "temperature" not in body
+                assert body.get("reasoning_effort") == "low"
                 resp_obj = {
                     "choices": [
                         {
@@ -117,7 +130,9 @@ def test_roam_pipeline_vlm_san_rgbd_roundtrip() -> None:
     th.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        vlm = RoamVlmLabeler(RoamVlmConfig(base_url=base, model="kimi-k2.6", api_key="test-key"))
+        cfg = RoamVlmConfig(base_url=base, api_key="test-key", retry_backoff_s=0.01)
+        assert cfg.model == "kimi-k3.1-pro"
+        vlm = RoamVlmLabeler(cfg)
         san = RoamSanClient(base_url=base, softmax_temperature=0.15)
         assert san.health()["ok"] is True
 
@@ -134,7 +149,8 @@ def test_roam_pipeline_vlm_san_rgbd_roundtrip() -> None:
             ]
         )
         res, samples = pipe.process_rgbd_frame(rgb, depth, K, cam_to_world, stride=2, publish=False)
-        assert seen["vlm_model"] == "kimi-k2.6"
+        assert seen["vlm_attempts"] == 2
+        assert seen["vlm_model"] == "kimi-k3.1-pro"
         assert seen["san_labels"] == ["puddle", "road"]
         assert res.vocab == ["road", "puddle", "other"]
         assert len(samples) == 16

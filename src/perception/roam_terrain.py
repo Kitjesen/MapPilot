@@ -24,8 +24,9 @@ from perception.terrain_semantics import (
 )
 
 DEFAULT_ROAM_VLM_BASE_URL = "https://api.moonshot.cn/v1"
-DEFAULT_ROAM_VLM_MODEL = "kimi-k2.6"
+DEFAULT_ROAM_VLM_MODEL = "kimi-k3.1-pro"
 DEFAULT_ROAM_SAN_URL = "http://127.0.0.1:18088"
+_TRANSIENT_HTTP_CODES = {429, 502, 503}
 
 ROAM_NATURE_PROMPT = """Let's play a role play.
 I give you an image taken by an onboard camera of a robot. Please analyze the image and identify potential hazards and safe paths.
@@ -136,8 +137,10 @@ class RoamVlmConfig:
     )
     api_key: str = ""
     api_key_env: str = "MOONSHOT_API_KEY"
-    timeout_s: float = 45.0
-    max_tokens: int = 1024
+    timeout_s: float = 60.0
+    max_retries: int = 3
+    retry_backoff_s: float = 2.0
+    max_tokens: int = 4096
     prompt: str = ROAM_NATURE_PROMPT
 
 
@@ -155,15 +158,31 @@ class RoamSanResult:
     infer_ms: float
 
 
-def _http_json(url: str, payload: dict[str, Any] | None, headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None,
+    headers: dict[str, str],
+    timeout_s: float,
+    *,
+    max_retries: int = 0,
+    retry_backoff_s: float = 2.0,
+) -> dict[str, Any]:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="GET" if payload is None else "POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:400]}") from exc
+    attempts = max(1, int(max_retries) + 1)
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url, data=data, headers=headers, method="GET" if payload is None else "POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in _TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
+                time.sleep(float(retry_backoff_s) * (2**attempt))
+                continue
+            raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:400]}") from exc
+    raise RuntimeError(f"HTTP request failed after {attempts} attempts: {url}")
 
 
 class RoamVlmLabeler:
@@ -197,7 +216,11 @@ class RoamVlmLabeler:
         model_l = self.cfg.model.lower()
         if model_l in ("kimi-k2.5", "kimi-k2.6"):
             payload["thinking"] = {"type": "disabled"}
-        elif not model_l.startswith("kimi-k3"):
+            payload["response_format"] = {"type": "json_object"}
+        elif model_l.startswith("kimi-k3"):
+            payload["reasoning_effort"] = "low"
+            payload["response_format"] = {"type": "json_object"}
+        else:
             payload["temperature"] = 0.2
 
         url = f"{self.cfg.base_url.rstrip('/')}/chat/completions"
@@ -206,7 +229,14 @@ class RoamVlmLabeler:
             "Authorization": f"Bearer {self._api_key}",
         }
         t0 = time.perf_counter()
-        resp = _http_json(url, payload, headers, self.cfg.timeout_s)
+        resp = _http_json(
+            url,
+            payload,
+            headers,
+            self.cfg.timeout_s,
+            max_retries=self.cfg.max_retries,
+            retry_backoff_s=self.cfg.retry_backoff_s,
+        )
         latency_ms = (time.perf_counter() - t0) * 1000.0
         choices = resp.get("choices") or []
         if not choices:

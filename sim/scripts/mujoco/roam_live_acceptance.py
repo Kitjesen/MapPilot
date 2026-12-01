@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -105,6 +106,12 @@ PUDDLE_POS = (27.0, 6.5, 0.004)
 PUDDLE_HALF = (1.20, 0.88, 0.003)
 PUDDLE_CORE_BOUNDS = (26.10, 27.90, 5.82, 7.18)
 
+SURFACE_DIR = WT_ROOT / "sim" / "packages" / "worlds" / "factory_park_hf" / "visual" / "surfaces"
+INDUSTRIAL_LIB = WT_ROOT / "sim" / "library" / "industrial"
+
+_GLTF_FMT = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I", 5126: "f"}
+_GLTF_NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+
 
 def _puddle_lobe(ang: Any) -> Any:
     return 0.80 + 0.07 * np.sin(3.0 * ang + 0.5) + 0.04 * np.cos(5.0 * ang - 0.8)
@@ -150,105 +157,300 @@ def _signed_puddle_clearance(x: float, y: float) -> float:
     return -min_dist if inside else min_dist
 
 
-def _generate_textures(asset_dir: Path) -> tuple[Path, Path]:
-    """Generate realistic asphalt road and smooth sky-reflective water puddle textures."""
+def _read_gltf_accessor(doc: dict[str, Any], bin_blob: bytes, acc_idx: int) -> np.ndarray:
+    acc = doc["accessors"][acc_idx]
+    bv = doc["bufferViews"][acc["bufferView"]]
+    fmt = _GLTF_FMT[acc["componentType"]]
+    ncomp = _GLTF_NCOMP[acc["type"]]
+    count = int(acc["count"])
+    elem_bytes = struct.calcsize(fmt) * ncomp
+    stride = int(bv.get("byteStride") or elem_bytes)
+    start = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    dtype = np.dtype(fmt).newbyteorder("<")
+    if stride == elem_bytes:
+        arr = np.frombuffer(bin_blob, dtype=dtype, count=count * ncomp, offset=start).reshape(count, ncomp)
+        return arr.copy()
+    raw_u8 = np.frombuffer(bin_blob, dtype=np.uint8, count=count * stride, offset=start).reshape(count, stride)
+    return raw_u8[:, :elem_bytes].copy().view(dtype).reshape(count, ncomp)
+
+
+def _extract_glb_to_obj_and_tex(
+    glb_path: Path,
+    out_obj: Path,
+    out_png: Path,
+    target_height_m: float,
+    max_tex_px: int = 1024,
+) -> None:
+    """Convert single-primitive glTF 2.0 `.glb` to Z-up textured Wavefront OBJ + PNG."""
+    if out_obj.is_file() and out_png.is_file():
+        return
+    out_obj.parent.mkdir(parents=True, exist_ok=True)
+    raw = glb_path.read_bytes()
+    total_len = struct.unpack_from("<I", raw, 8)[0]
+    offset = 12
+    json_chunk = b""
+    bin_blob = b""
+    while offset < total_len:
+        clen, ctype = struct.unpack_from("<II", raw, offset)
+        payload = raw[offset + 8 : offset + 8 + clen]
+        if ctype == 0x4E4F534A:
+            json_chunk = payload
+        elif ctype == 0x004E4942:
+            bin_blob = payload
+        offset += 8 + clen
+
+    doc = json.loads(json_chunk.decode("utf-8"))
+    prim = doc["meshes"][0]["primitives"][0]
+    attrs = prim["attributes"]
+    pos_y_up = _read_gltf_accessor(doc, bin_blob, attrs["POSITION"]).astype(np.float64)
+    nrm_y_up = (
+        _read_gltf_accessor(doc, bin_blob, attrs["NORMAL"]).astype(np.float64)
+        if "NORMAL" in attrs
+        else None
+    )
+    uv = (
+        _read_gltf_accessor(doc, bin_blob, attrs["TEXCOORD_0"]).astype(np.float64)
+        if "TEXCOORD_0" in attrs
+        else None
+    )
+    idx = _read_gltf_accessor(doc, bin_blob, prim["indices"]).reshape(-1, 3)
+
+    # Convert glTF (+X right, +Y up, +Z forward) -> MuJoCo (+X, -Z, +Y up), grounded at Z=0.
+    pos_z_up = np.column_stack([pos_y_up[:, 0], -pos_y_up[:, 2], pos_y_up[:, 1]])
+    pos_z_up[:, 2] -= float(pos_z_up[:, 2].min())
+    cur_h = max(float(pos_z_up[:, 2].max()), 1e-4)
+    scale = float(target_height_m) / cur_h
+    pos_z_up *= scale
+    if nrm_y_up is not None:
+        nrm_z_up = np.column_stack([nrm_y_up[:, 0], -nrm_y_up[:, 2], nrm_y_up[:, 1]])
+    else:
+        nrm_z_up = None
+
+    lines = [f"# Extracted from {glb_path.name}\n"]
+    lines.extend(f"v {x:.5f} {y:.5f} {z:.5f}\n" for x, y, z in pos_z_up)
+    if uv is not None:
+        lines.extend(f"vt {u:.5f} {1.0 - v:.5f}\n" for u, v in uv)
+    if nrm_z_up is not None:
+        lines.extend(f"vn {nx:.5f} {ny:.5f} {nz:.5f}\n" for nx, ny, nz in nrm_z_up)
+    if uv is not None and nrm_z_up is not None:
+        lines.extend(
+            f"f {a+1}/{a+1}/{a+1} {b+1}/{b+1}/{b+1} {c+1}/{c+1}/{c+1}\n" for a, b, c in idx
+        )
+    elif uv is not None:
+        lines.extend(f"f {a+1}/{a+1} {b+1}/{b+1} {c+1}/{c+1}\n" for a, b, c in idx)
+    else:
+        lines.extend(f"f {a+1} {b+1} {c+1}\n" for a, b, c in idx)
+    out_obj.write_text("".join(lines), encoding="utf-8")
+
+    # Extract embedded baseColor texture.
+    tex_idx = doc["materials"][prim["material"]]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+    img_def = doc["images"][doc["textures"][tex_idx]["source"]]
+    bv_img = doc["bufferViews"][img_def["bufferView"]]
+    i_off = int(bv_img.get("byteOffset", 0))
+    img_bytes = bin_blob[i_off : i_off + int(bv_img["byteLength"])]
+    import io as _io
+
+    tex_img = Image.open(_io.BytesIO(img_bytes)).convert("RGB")
+    if max(tex_img.size) > max_tex_px:
+        tex_img.thumbnail((max_tex_px, max_tex_px), Image.Resampling.LANCZOS)
+    tex_img.save(out_png)
+
+
+def _prepare_pbr_png(src_jpg: Path, dst_png: Path, max_px: int = 1024) -> None:
+    if dst_png.is_file():
+        return
+    dst_png.parent.mkdir(parents=True, exist_ok=True)
+    im = Image.open(src_jpg).convert("RGB")
+    if max(im.size) > max_px:
+        im.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+    im.save(dst_png)
+
+
+def _generate_textures(asset_dir: Path, cache_dir: Path) -> dict[str, Path]:
+    """Prepare photorealistic PolyHaven PBR ground/wall textures, water puddle, and 3D props."""
     asset_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(42)
 
-    # 1. Clean speckled concrete/asphalt road texture (512x512).
-    h, w = 512, 512
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
-    grain = rng.normal(0.0, 12.0, (h, w))
-    coarse = np.sin(xx * 0.035) * 3.0 + np.cos(yy * 0.045) * 3.0
-    base = 104.0 + grain + coarse
-    road = np.stack([base - 1.0, base, base + 2.0], axis=-1)
-    road_u8 = np.clip(np.rint(road), 0, 255).astype(np.uint8)
-    asphalt_path = asset_dir / "asphalt_road.png"
-    Image.fromarray(road_u8, mode="RGB").save(asphalt_path)
+    pbr_sources = {
+        "asphalt": SURFACE_DIR / "asphalt_02_base.jpg",
+        "grass": SURFACE_DIR / "aerial_grass_rock_base.jpg",
+        "concrete": SURFACE_DIR / "concrete_floor_worn_001_base.jpg",
+        "metal_wall": SURFACE_DIR / "box_profile_metal_sheet_base.jpg",
+    }
+    paths: dict[str, Path] = {}
+    for key, src in pbr_sources.items():
+        cached = cache_dir / f"{key}.png"
+        _prepare_pbr_png(src, cached, max_px=1024)
+        dst = asset_dir / f"{key}.png"
+        shutil.copy2(cached, dst)
+        paths[key] = dst
 
-    # 2. Smooth deep sky-reflective water puddle on wet dark perimeter (no harsh stripes).
+    # Build rainwater puddle blended directly into the exact PolyHaven asphalt grain.
+    h, w = 512, 512
+    asphalt_tile = np.asarray(
+        Image.open(paths["asphalt"]).convert("RGB").resize((w, h), Image.Resampling.BILINEAR),
+        dtype=np.float64,
+    )
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
     nx = (xx / (w - 1) - 0.5) * 2.0
     ny = (yy / (h - 1) - 0.5) * 2.0
     ang = np.arctan2(ny, nx)
     lobe = _puddle_lobe(ang)
     dist = np.hypot(nx / 1.04, ny / 1.00) / lobe
     puddle_mask = np.clip((1.0 - dist) * 14.0, 0.0, 1.0)
-    wet_ring = np.clip((1.08 - dist) * 10.0, 0.0, 1.0) * (1.0 - puddle_mask)
+    wet_ring = np.clip((1.10 - dist) * 9.0, 0.0, 1.0) * (1.0 - puddle_mask)
 
-    # Smooth sky-gradient water interior with soft low-amplitude surface shimmer.
-    sky_ref = np.clip(0.55 - 0.45 * ny, 0.0, 1.0)
-    shimmer = np.sin(xx * 0.04) * 5.0 + np.cos(yy * 0.09) * 4.0 + rng.normal(0.0, 2.0, (h, w))
-    water_r = 20.0 + 55.0 * sky_ref + shimmer
-    water_g = 58.0 + 76.0 * sky_ref + shimmer
-    water_b = 102.0 + 114.0 * sky_ref + shimmer * 1.1
+    # Sunlit daytime outdoor sky reflection over murky shallow water.
+    sky_ref = np.clip(0.62 - 0.38 * ny, 0.0, 1.0)
+    shimmer = np.sin(xx * 0.045) * 4.5 + np.cos(yy * 0.11) * 3.5 + rng.normal(0.0, 1.8, (h, w))
+    water_r = 38.0 + 70.0 * sky_ref + shimmer
+    water_g = 78.0 + 82.0 * sky_ref + shimmer
+    water_b = 118.0 + 102.0 * sky_ref + shimmer * 1.1
     water = np.stack([water_r, water_g, water_b], axis=-1)
 
-    wet_asphalt = road * 0.50
+    wet_asphalt = asphalt_tile * 0.45
     img = (
-        road * (1.0 - np.maximum(puddle_mask, wet_ring))[:, :, None]
+        asphalt_tile * (1.0 - np.maximum(puddle_mask, wet_ring))[:, :, None]
         + wet_asphalt * wet_ring[:, :, None]
         + water * puddle_mask[:, :, None]
     )
-    puddle_u8 = np.clip(np.rint(img), 0, 255).astype(np.uint8)
     puddle_path = asset_dir / "water_puddle.png"
-    Image.fromarray(puddle_u8, mode="RGB").save(puddle_path)
-    return asphalt_path, puddle_path
+    Image.fromarray(np.clip(np.rint(img), 0, 255).astype(np.uint8), mode="RGB").save(puddle_path)
+    paths["puddle"] = puddle_path
+
+    # Extract real textured industrial 3D GLB props once in cache_dir and copy into asset_dir.
+    prop_specs = [
+        ("forklift", "forklift/1.0.0/model.glb", 2.05),
+        ("barrel", "ph_barrel/1.0.0/model.glb", 0.88),
+        ("waste_container", "waste_container/1.0.0/model.glb", 1.25),
+        ("fire_hydrant", "fire_hydrant/1.0.0/model.glb", 0.82),
+        ("storage_cart", "ph_storage_cart/1.0.0/model.glb", 1.38),
+    ]
+    for name, rel_glb, height_m in prop_specs:
+        c_obj = cache_dir / f"{name}.obj"
+        c_tex = cache_dir / f"{name}_tex.png"
+        _extract_glb_to_obj_and_tex(INDUSTRIAL_LIB / rel_glb, c_obj, c_tex, height_m)
+        shutil.copy2(c_obj, asset_dir / f"{name}.obj")
+        shutil.copy2(c_tex, asset_dir / f"{name}_tex.png")
+    return paths
 
 
-def _build_textured_scene(case_dir: Path, *, with_puddle: bool = True) -> Path:
+def _build_textured_scene(case_dir: Path, cache_dir: Path, *, with_puddle: bool = True) -> Path:
     tree = ET.parse(BASE_SCENE_XML)
     root = tree.getroot()
     asset = root.find("asset")
     worldbody = root.find("worldbody")
     assert asset is not None and worldbody is not None
 
-    _generate_textures(case_dir / "assets")
+    _generate_textures(case_dir / "assets", cache_dir)
+
+    # Replace dark indoor lighting/fog with crisp sunlit outdoor courtyard daylight.
+    visual = root.find("visual")
+    if visual is None:
+        visual = ET.SubElement(root, "visual")
+    headlight = visual.find("headlight")
+    if headlight is None:
+        headlight = ET.SubElement(visual, "headlight")
+    headlight.attrib["diffuse"] = "0.52 0.54 0.56"
+    headlight.attrib["ambient"] = "0.34 0.36 0.38"
+    headlight.attrib["specular"] = "0.10 0.10 0.10"
+    rgba_el = visual.find("rgba")
+    if rgba_el is not None:
+        rgba_el.attrib["haze"] = "0.70 0.82 0.94 1"
+
     ET.SubElement(
         asset,
         "texture",
-        {"name": "tex_asphalt", "type": "2d", "file": "assets/asphalt_road.png"},
-    )
-    ET.SubElement(
-        asset,
-        "material",
         {
-            "name": "mat_asphalt_road",
-            "texture": "tex_asphalt",
-            "texrepeat": "14 1",
-            "shininess": "0.05",
-            "specular": "0.08",
-        },
-    )
-    ET.SubElement(
-        asset,
-        "texture",
-        {"name": "tex_puddle", "type": "2d", "file": "assets/water_puddle.png"},
-    )
-    ET.SubElement(
-        asset,
-        "material",
-        {
-            "name": "mat_water_puddle",
-            "texture": "tex_puddle",
-            "texrepeat": "1 1",
-            "shininess": "0.35",
-            "specular": "0.25",
-            "reflectance": "0.04",
+            "name": "tex_skybox",
+            "type": "skybox",
+            "builtin": "gradient",
+            "rgb1": "0.36 0.62 0.92",
+            "rgb2": "0.86 0.93 0.99",
+            "width": "512",
+            "height": "512",
         },
     )
 
+    mat_specs = [
+        ("tex_asphalt", "assets/asphalt.png", "mat_asphalt_road", "18 2", "0.06", "0.08", "0.0"),
+        ("tex_grass", "assets/grass.png", "mat_grass_yard", "26 18", "0.02", "0.02", "0.0"),
+        ("tex_concrete", "assets/concrete.png", "mat_concrete_yard", "10 4", "0.04", "0.05", "0.0"),
+        ("tex_metal_wall", "assets/metal_wall.png", "mat_metal_wall", "12 2", "0.18", "0.20", "0.02"),
+        ("tex_puddle", "assets/water_puddle.png", "mat_water_puddle", "1 1", "0.45", "0.35", "0.06"),
+    ]
+    for tex_n, tex_file, mat_n, repeat, shin, spec, refl in mat_specs:
+        ET.SubElement(asset, "texture", {"name": tex_n, "type": "2d", "file": tex_file})
+        ET.SubElement(
+            asset,
+            "material",
+            {
+                "name": mat_n,
+                "texture": tex_n,
+                "texrepeat": repeat,
+                "shininess": shin,
+                "specular": spec,
+                "reflectance": refl,
+            },
+        )
+
+    for prop_name in ("forklift", "barrel", "waste_container", "fire_hydrant", "storage_cart"):
+        ET.SubElement(asset, "mesh", {"name": f"mesh_{prop_name}", "file": f"assets/{prop_name}.obj"})
+        ET.SubElement(asset, "texture", {"name": f"tex_{prop_name}", "type": "2d", "file": f"assets/{prop_name}_tex.png"})
+        ET.SubElement(
+            asset,
+            "material",
+            {"name": f"mat_{prop_name}", "texture": f"tex_{prop_name}", "shininess": "0.15", "specular": "0.15"},
+        )
+
+    hidden_roof_names = {
+        "roof_deck_main",
+        "roof_strip_west",
+        "roof_strip_east",
+        "beam_south_a",
+        "beam_south_b",
+        "beam_north_a",
+        "beam_north_b",
+        "pipe_run_west",
+        "pipe_run_center",
+        "pipe_run_east",
+        "start_disk",
+        "goal_disk",
+    }
     for geom in worldbody.findall("geom"):
-        if geom.attrib.get("name") == "road_spine":
-            # Lift road overlay 1 mm above concrete floor so asphalt texture is visible.
+        gname = geom.attrib.get("name", "")
+        if gname == "ground_main":
+            geom.attrib["material"] = "mat_grass_yard"
+        elif gname == "road_spine":
             geom.attrib["pos"] = "30 6.5 0.001"
             geom.attrib["size"] = "28 1.90 0.002"
             geom.attrib["material"] = "mat_asphalt_road"
             geom.attrib["contype"] = "0"
             geom.attrib["conaffinity"] = "0"
-        elif geom.attrib.get("name") == "start_disk":
-            geom.attrib["pos"] = f"{START_XY[0]:.2f} {START_XY[1]:.2f} 0.005"
-        elif geom.attrib.get("name") == "goal_disk":
-            geom.attrib["pos"] = f"{GOAL_XY[0]:.2f} {GOAL_XY[1]:.2f} 0.005"
+        elif gname in ("partition_east_low", "partition_east_high", "partition_west_low", "partition_west_high"):
+            geom.attrib["material"] = "mat_metal_wall"
+        elif gname.startswith("wall_"):
+            geom.attrib["material"] = "mat_concrete_yard"
+        elif gname in hidden_roof_names:
+            # Keep physics/lidar geometry intact for map.pcd alignment, hide visually for outdoor sky.
+            geom.attrib.pop("material", None)
+            geom.attrib["rgba"] = "0 0 0 0"
+
+    # Raised concrete road curbs along north/south road edges (visual only).
+    for cname, cy in (("curb_south", 4.55), ("curb_north", 8.45)):
+        ET.SubElement(
+            worldbody,
+            "geom",
+            {
+                "name": cname,
+                "type": "box",
+                "pos": f"30 {cy:.2f} 0.035",
+                "size": "28 0.12 0.035",
+                "material": "mat_concrete_yard",
+                "contype": "0",
+                "conaffinity": "0",
+            },
+        )
 
     if with_puddle:
         ET.SubElement(
@@ -265,7 +467,54 @@ def _build_textured_scene(case_dir: Path, *, with_puddle: bool = True) -> Path:
             },
         )
 
-    out_xml = case_dir / "scene_roam_textured.xml"
+    # Real textured 3D GLB industrial courtyard props framed cleanly outside the travel lane.
+    prop_placements = [
+        ("prop_forklift", "forklift", "31.8 9.65 0.00", "0 0 -0.95"),
+        ("prop_cart", "storage_cart", "27.8 9.45 0.00", "0 0 -0.15"),
+        ("prop_hydrant", "fire_hydrant", "26.6 8.75 0.00", "0 0 0.05"),
+        ("prop_waste", "waste_container", "30.4 3.45 0.00", "0 0 0.45"),
+        ("prop_barrel_1", "barrel", "27.2 3.85 0.00", "0 0 0.0"),
+        ("prop_barrel_2", "barrel", "27.9 3.60 0.00", "0 0 0.7"),
+    ]
+    for gname, pname, pos_str, euler_str in prop_placements:
+        ET.SubElement(
+            worldbody,
+            "geom",
+            {
+                "name": gname,
+                "type": "mesh",
+                "mesh": f"mesh_{pname}",
+                "material": f"mat_{pname}",
+                "pos": pos_str,
+                "euler": euler_str,
+                "contype": "0",
+                "conaffinity": "0",
+            },
+        )
+
+    for light in worldbody.findall("light"):
+        lname = light.attrib.get("name", "")
+        if lname == "sun":
+            light.attrib["diffuse"] = "0.95 0.93 0.86"
+            light.attrib["specular"] = "0.28 0.28 0.25"
+            light.attrib["castshadow"] = "true"
+        elif lname in ("fill_west", "fill_east"):
+            light.attrib["diffuse"] = "0.48 0.50 0.52"
+
+    # Overhead outdoor sky bounce light so south wall and shaded props retain PBR detail.
+    ET.SubElement(
+        worldbody,
+        "light",
+        {
+            "name": "sky_fill",
+            "pos": "28 6 12",
+            "dir": "0 0 -1",
+            "diffuse": "0.35 0.38 0.42",
+            "specular": "0.05 0.05 0.05",
+        },
+    )
+
+    out_xml = case_dir / "scene_roam_courtyard.xml"
     tree.write(out_xml, encoding="utf-8", xml_declaration=True)
     return out_xml
 
@@ -334,7 +583,7 @@ def _run_smoke(out_root: Path, san_url: str, vlm_model: str, softmax_temp: float
     if smoke_dir.exists():
         shutil.rmtree(smoke_dir, ignore_errors=True)
     smoke_dir.mkdir(parents=True, exist_ok=True)
-    scene_xml = _build_textured_scene(smoke_dir, with_puddle=True)
+    scene_xml = _build_textured_scene(smoke_dir, out_root / "_asset_cache", with_puddle=True)
 
     robot_cfg = RobotConfig.default_thunder_v4()
     robot_cfg.init_position = [24.20, 6.50, 0.50]
@@ -423,7 +672,7 @@ def _run_closed_loop_case(
     map_root = _prepare_temp_map(case_dir)
     map_dir = map_root / "industrial_park_tracking"
     map_pcd = map_dir / "map.pcd"
-    scene_xml = _build_textured_scene(case_dir, with_puddle=True)
+    scene_xml = _build_textured_scene(case_dir, out_root / "_asset_cache", with_puddle=True)
 
     use_camera = case_name == "roam_live_detour"
     use_mapd = case_name == "roam_live_detour"
@@ -1041,7 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=WT_ROOT / "build" / "roam_live_acceptance")
     parser.add_argument("--artifact-copy", type=Path, default=None)
     parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_ROAM_SAN_URL", "http://127.0.0.1:18088"))
-    parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_ROAM_VLM_MODEL", "kimi-k2.6"))
+    parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_ROAM_VLM_MODEL", "kimi-k3.1-pro"))
     parser.add_argument("--softmax-temp", type=float, default=0.15)
     parser.add_argument("--timeout-s", type=float, default=75.0)
     parser.add_argument("--base-domain", type=int, default=231)
