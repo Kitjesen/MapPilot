@@ -87,8 +87,8 @@ def test_roam_pipeline_vlm_san_rgbd_roundtrip() -> None:
                                     {
                                         "description": "road with puddle",
                                         "labels": {
-                                            "road": {"risk": 0.05, "steppable": 1.0, "preferred_area": 1.0},
-                                            "puddle": {"risk": 0.95, "steppable": 0.0, "preferred_area": 0.0},
+                                            "dirt_trail": {"risk": 0.05, "steppable": 1.0, "preferred_area": 1.0},
+                                            "water_puddle": {"risk": 0.95, "steppable": 0.0, "preferred_area": 0.0},
                                         },
                                     }
                                 )
@@ -110,9 +110,9 @@ def test_roam_pipeline_vlm_san_rgbd_roundtrip() -> None:
                 Image.fromarray(arg, mode="L").save(arg_buf, format="PNG")
                 resp_obj = {
                     "ok": True,
-                    "vocab": ["road", "puddle", "other"],
-                    "argmax_pct": {"road": 0.0, "puddle": 100.0, "other": 0.0},
-                    "max_probs": {"road": 0.05, "puddle": 0.95, "other": 0.0},
+                    "vocab": ["dirt trail", "water puddle", "other"],
+                    "argmax_pct": {"dirt trail": 0.0, "water puddle": 100.0, "other": 0.0},
+                    "max_probs": {"dirt trail": 0.05, "water puddle": 0.95, "other": 0.0},
                     "infer_ms": 12.5,
                     "channels_png_b64": base64.b64encode(ch_buf.getvalue()).decode("ascii"),
                     "argmax_png_b64": base64.b64encode(arg_buf.getvalue()).decode("ascii"),
@@ -151,8 +151,8 @@ def test_roam_pipeline_vlm_san_rgbd_roundtrip() -> None:
         res, samples = pipe.process_rgbd_frame(rgb, depth, K, cam_to_world, stride=2, publish=False)
         assert seen["vlm_attempts"] == 2
         assert seen["vlm_model"] == "kimi-k3.1-pro"
-        assert seen["san_labels"] == ["puddle", "road"]
-        assert res.vocab == ["road", "puddle", "other"]
+        assert seen["san_labels"] == ["dirt trail", "water puddle"]
+        assert res.vocab == ["dirt trail", "water puddle", "other"]
         assert len(samples) == 16
         assert all(s.risk == 240 and s.steppable == 10 for s in samples)
         assert pipe.vlm_calls == 1

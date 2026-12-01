@@ -30,7 +30,7 @@ _TRANSIENT_HTTP_CODES = {429, 502, 503}
 
 ROAM_NATURE_PROMPT = """Let's play a role play.
 I give you an image taken by an onboard camera of a robot. Please analyze the image and identify potential hazards and safe paths.
-Focus on ground types (e.g., road, asphalt, concrete, dirt_trail, grass, gravel, sand, mud, puddle, water, ice, snow) and obstacles (e.g., wall, fence, barrier, machine, box, crate, tree, bush, person, car).
+Focus on ground types (e.g., road, asphalt, concrete, dirt, grass, gravel, sand, mud, water_puddle, ice, snow) and obstacles (e.g., wall, fence, barrier, machine, box, crate, tree, bush, person, car).
 
 Robot description:
 As a quadruped robot designed for terrain navigation, your primary function is to analyze and navigate diverse terrains safely.
@@ -38,8 +38,8 @@ You cannot cross water puddles, spills, deep mud, or large solid obstacles, and 
 Solid flat roads, concrete floors, or dirt trails are low risk, steppable, and preferred over off-road or hazardous patches.
 
 Guidelines for your analysis:
-- Use simple, concise, non-directional lowercase English categories recognizable by SAN (e.g., road, asphalt, concrete, water, puddle, grass, wall, obstacle, box).
-- Avoid similar or overlapping synonyms for the same surface (e.g., never output both concrete and floor, or both road and asphalt, or both water and puddle); choose one single clear label per distinct material.
+- Use simple, concise, non-directional lowercase English categories recognizable by SAN (e.g., road, asphalt, concrete, dirt, water_puddle, grass, wall, obstacle, box).
+- Avoid similar or overlapping synonyms for the same surface (e.g., never output both concrete and floor, or both road and asphalt, or both water and water_puddle). Use "dirt" rather than "dirt_trail" for bare earth/dirt paths. For any standing water, puddle, mud bog, or liquid/oil/coolant spill on a road, trail, or floor, always use "water_puddle" rather than bare "water".
 - Do NOT use directional words like left, right, or ahead.
 - Output 4 to 8 labels covering the walkable surface, any visible hazard on the ground, and background walls or structures.
 - Return STRICT JSON only (no markdown wrapper) with this exact schema:
@@ -55,8 +55,8 @@ Guidelines for your analysis:
 }
 
 Field rules:
-- risk: 0.0 for safe flat ground, 0.2..0.5 for rough/suboptimal surface, 1.0 for water, puddle, obstacles, walls.
-- steppable: 1.0 for walkable ground, 0.0 for water, puddle, cliffs, walls, obstacles.
+- risk: 0.0 for safe flat ground, 0.2..0.5 for rough/suboptimal surface, 1.0 for water_puddle, spills, obstacles, walls.
+- steppable: 1.0 for walkable ground, 0.0 for water_puddle, cliffs, walls, obstacles.
 - preferred_area: assign 1.0 ONLY to the safest walkable path/road surface present, and 0.0 to everything else.
 """
 
@@ -280,7 +280,7 @@ class RoamSanClient:
         b64 = _encode_rgb_b64(rgb, fmt="JPEG", quality=92)
         payload = {
             "image_b64": b64,
-            "labels": {k: dict(v) for k, v in labels.items()},
+            "labels": {k.replace("_", " "): dict(v) for k, v in labels.items()},
             "softmax_temperature": temp,
         }
         resp = _http_json(
