@@ -57,6 +57,7 @@ CAMPUS_NATIVE_DIR = (
 POLYHAVEN_DIR = WT_ROOT / "sim" / "library" / "sources" / "polyhaven"
 SURFACE_DIR = WT_ROOT / "sim" / "packages" / "worlds" / "factory_park_hf" / "visual" / "surfaces"
 INDUSTRIAL_LIB = WT_ROOT / "sim" / "library" / "industrial"
+THUNDER_MESH_DIR = WT_ROOT / "sim" / "packages" / "robots" / "doso" / "thunder_v4" / "meshes"
 
 from message.generated.cdr_messages import (  # noqa: E402
     DriverControlState,
@@ -101,6 +102,11 @@ from sim.compat.engine.core.robot import RobotConfig  # noqa: E402
 from sim.compat.engine.core.sensor import CameraConfig, LidarConfig  # noqa: E402
 from sim.compat.engine.core.world import WorldConfig  # noqa: E402
 from sim.compat.engine.mujoco.engine import MuJoCoEngine  # noqa: E402
+from sim.scripts.mujoco.blender_photoreal_bridge import (  # noqa: E402
+    DEFAULT_BLENDER_EXE,
+    BlenderPhotorealClient,
+    extract_robot_body_transforms,
+)
 from sim.scripts.mujoco.rgbd_goal_acceptance import camera_optical_transform  # noqa: E402
 from sim.scripts.mujoco.roam_live_acceptance import (  # noqa: E402
     _extract_glb_to_obj_and_tex,
@@ -192,6 +198,7 @@ class TerrainField:
     timeout_s: float = 135.0
     max_speed_mps: float = 0.78
     vlm_refresh_s: float = 8.0
+    blender_spec: dict[str, Any] = field(default_factory=dict)
 
     def z_at(self, x: float, y: float) -> float:
         """Bilinearly interpolate world terrain elevation Z(x, y)."""
@@ -419,6 +426,52 @@ def _add_park_bench_geoms(
         ET.SubElement(body, "geom", {**common, "name": f"{prefix}_back_{bi}", "type": "box", "size": "0.70 0.020 0.055", "pos": f"0 {by:.2f} {bz:.2f}", "euler": "-0.20 0 0", "rgba": wood_rgba})
 
 
+def _save_blender_masks(
+    scene_dir: Path,
+    prefix: str,
+    *,
+    splat_r: np.ndarray,
+    splat_g: np.ndarray,
+    splat_b: np.ndarray,
+    det_r: np.ndarray,
+    det_g: np.ndarray,
+    det_b: np.ndarray,
+) -> tuple[Path, Path]:
+    """Save 6 Blender shader channels as two flipped RGB PNGs (`v=0` south, `v=1` north)."""
+    splat_u8 = np.clip(np.rint(np.stack([splat_r, splat_g, splat_b], axis=-1) * 255.0), 0, 255).astype(np.uint8)
+    det_u8 = np.clip(np.rint(np.stack([det_r, det_g, det_b], axis=-1) * 255.0), 0, 255).astype(np.uint8)
+    sp = scene_dir / f"{prefix}_splat_rgb.png"
+    dp = scene_dir / f"{prefix}_detail_rgb.png"
+    Image.fromarray(splat_u8[::-1, :, :], mode="RGB").save(sp)
+    Image.fromarray(det_u8[::-1, :, :], mode="RGB").save(dp)
+    return sp, dp
+
+
+def _common_blender_pbr_paths(paths: dict[str, Path]) -> dict[str, str]:
+    """Return shared asset paths expected by `blender_photoreal_bridge.py`."""
+    return {
+        "thunder_mesh_dir": str(THUNDER_MESH_DIR.resolve()),
+        "tree_pine_obj": str(paths["tree_pine_rich_obj"].resolve()),
+        "tree_pine_tex": str(paths["tree_pine_rich_tex"].resolve()),
+        "tree_airy_obj": str(paths["tree_airy_rich_obj"].resolve()),
+        "tree_airy_tex": str(paths["tree_airy_rich_tex"].resolve()),
+        "shrub_obj": str(paths["shrub_rich_obj"].resolve()),
+        "shrub_tex": str(paths["shrub_rich_tex"].resolve()),
+        "pine_bark_diff": str(paths["pine_bark_diff"].resolve()),
+        "pine_bark_nor": str(paths["pine_bark_nor"].resolve()),
+        "pine_bark_arm": str(paths["pine_bark_arm"].resolve()),
+        "rock_diff": str(paths["rock_diff"].resolve()),
+        "rock_nor": str(paths["rock_nor"].resolve()),
+        "rock_arm": str(paths["rock_arm"].resolve()),
+        "mountainside_diff": str(paths["mountainside_diff"].resolve()),
+        "mountainside_nor": str(paths["mountainside_nor"].resolve()),
+        "mountainside_arm": str(paths["mountainside_arm"].resolve()),
+        "barrier_diff": str(paths["barrier_diff"].resolve()),
+        "barrier_nor": str(paths["barrier_nor"].resolve()),
+        "barrier_arm": str(paths["barrier_arm"].resolve()),
+    }
+
+
 def _write_rock_obj(
     out_obj: Path,
     *,
@@ -514,8 +567,12 @@ def _write_cylinder_obj(
             b = (i + 1) * stride + j + 1
             c = (i + 1) * stride + (j + 1) + 1
             d = i * stride + (j + 1) + 1
-            faces.append((a, b, c))
-            faces.append((a, c, d))
+            if axis == "x":
+                faces.append((a, c, b))
+                faces.append((a, d, c))
+            else:
+                faces.append((a, b, c))
+                faces.append((a, c, d))
     lines = [f"# Procedural timber cylinder {axis}\n"]
     lines.extend(f"v {x:.5f} {y:.5f} {z:.5f}\n" for x, y, z in verts)
     lines.extend(f"vt {u:.5f} {v:.5f}\n" for u, v in uvs)
@@ -559,7 +616,7 @@ def _write_water_patch_obj(
             lx = rr * lobe * 0.96 * hx * math.cos(a)
             ly = rr * lobe * 0.94 * hy * math.sin(a)
             wx, wy = cx + lx, cy + ly
-            wz = z_center + 0.55 * (slope_x * lx + slope_y * ly) - 0.005 * (rr ** 4)
+            wz = z_center + 0.92 * (slope_x * lx + slope_y * ly) - 0.018 * (rr ** 3)
             verts.append((wx, wy, wz))
             uvs.append((0.5 + 0.5 * lx / hx, 0.5 + 0.5 * ly / hy))
             norms.append((0.0, 0.0, 1.0))
@@ -756,19 +813,40 @@ def _prepare_shared_assets(cache_dir: Path) -> dict[str, Path]:
         paths[key] = dst
 
     normal_sources = {
+        "grass_diff": SURFACE_DIR / "aerial_grass_rock_base.jpg",
         "grass_nor": SURFACE_DIR / "aerial_grass_rock_normal.png",
+        "grass_rough": SURFACE_DIR / "aerial_grass_rock_rough.jpg",
+        "rocky_trail_diff": POLYHAVEN_DIR / "textures" / "rocky_terrain_02" / "2k" / "rocky_terrain_02_diff_2k.jpg",
         "rocky_trail_nor": POLYHAVEN_DIR / "textures" / "rocky_terrain_02" / "2k" / "rocky_terrain_02_nor_gl_2k.jpg",
+        "rocky_trail_rough": POLYHAVEN_DIR / "textures" / "rocky_terrain_02" / "2k" / "rocky_terrain_02_rough_2k.jpg",
+        "mountainside_diff": POLYHAVEN_DIR / "mountainside" / "2k" / "textures" / "mountainside_diff_2k.jpg",
         "mountainside_nor": POLYHAVEN_DIR / "mountainside" / "2k" / "textures" / "mountainside_nor_gl_2k.jpg",
+        "mountainside_arm": POLYHAVEN_DIR / "mountainside" / "2k" / "textures" / "mountainside_arm_2k.jpg",
+        "rock_diff": POLYHAVEN_DIR / "rock_09" / "2k" / "textures" / "rock_09_diff_2k.jpg",
+        "rock_nor": POLYHAVEN_DIR / "rock_09" / "2k" / "textures" / "rock_09_nor_gl_2k.jpg",
+        "rock_arm": POLYHAVEN_DIR / "rock_09" / "2k" / "textures" / "rock_09_arm_2k.jpg",
+        "hangar_concrete_diff": POLYHAVEN_DIR / "textures" / "hangar_concrete_floor" / "4k" / "hangar_concrete_floor_diff_4k.jpg",
         "hangar_concrete_nor": POLYHAVEN_DIR / "textures" / "hangar_concrete_floor" / "4k" / "hangar_concrete_floor_nor_gl_4k.jpg",
+        "hangar_concrete_rough": POLYHAVEN_DIR / "textures" / "hangar_concrete_floor" / "4k" / "hangar_concrete_floor_rough_4k.jpg",
+        "concrete_diff": POLYHAVEN_DIR / "textures" / "concrete_floor_worn_001" / "2k" / "concrete_floor_worn_001_diff_2k.jpg",
         "concrete_nor": POLYHAVEN_DIR / "textures" / "concrete_floor_worn_001" / "2k" / "concrete_floor_worn_001_nor_gl_2k.jpg",
+        "concrete_rough": POLYHAVEN_DIR / "textures" / "concrete_floor_worn_001" / "2k" / "concrete_floor_worn_001_rough_2k.jpg",
+        "barrier_diff": POLYHAVEN_DIR / "concrete_road_barrier" / "2k" / "textures" / "concrete_road_barrier_diff_2k.jpg",
+        "barrier_nor": POLYHAVEN_DIR / "concrete_road_barrier" / "2k" / "textures" / "concrete_road_barrier_nor_gl_2k.jpg",
+        "barrier_arm": POLYHAVEN_DIR / "concrete_road_barrier" / "2k" / "textures" / "concrete_road_barrier_arm_2k.jpg",
+        "pine_bark_diff": POLYHAVEN_DIR / "pine_tree_01" / "2k" / "textures" / "pine_tree_01_bark_diff_2k.jpg",
+        "pine_bark_nor": POLYHAVEN_DIR / "pine_tree_01" / "2k" / "textures" / "pine_tree_01_bark_nor_gl_2k.jpg",
+        "pine_bark_arm": POLYHAVEN_DIR / "pine_tree_01" / "2k" / "textures" / "pine_tree_01_bark_arm_2k.jpg",
+        "meadow_exr": POLYHAVEN_DIR / "hdris" / "meadow" / "4k" / "meadow_4k.exr",
+        "factory_exr": POLYHAVEN_DIR / "hdris" / "factory_yard" / "4k" / "factory_yard_4k.exr",
     }
     for key, src in normal_sources.items():
         if not src.is_file():
-            raise FileNotFoundError(f"Missing normal map asset: {src}")
+            raise FileNotFoundError(f"Missing PBR/HDRI asset: {src}")
         paths[key] = src
 
-    meadow_exr = POLYHAVEN_DIR / "hdris" / "meadow" / "4k" / "meadow_4k.exr"
-    factory_exr = POLYHAVEN_DIR / "hdris" / "factory_yard" / "4k" / "factory_yard_4k.exr"
+    meadow_exr = paths["meadow_exr"]
+    factory_exr = paths["factory_exr"]
     skybox_meadow = cache_dir / "skybox_meadow.png"
     skybox_factory = cache_dir / "skybox_factory_yard.png"
     _bake_exr_to_mujoco_skybox(meadow_exr, skybox_meadow, face_px=512, exposure=0.85, yaw_offset_deg=35.0)
@@ -814,6 +892,28 @@ def _prepare_shared_assets(cache_dir: Path) -> dict[str, Path]:
         paths[f"{key}_obj"] = obj_p
         paths[f"{key}_tex"] = tex_p
 
+    # Rich dense-canopy meshes specifically for Blender Cycles GPU ray tracing.
+    for key, stem, kz, kr, stride, lscale in (
+        ("tree_pine_rich", "exterior_tree_0", 2.1, 0.35, 4, 1.22),
+        ("tree_airy_rich", "exterior_tree_airy_0", 2.1, 0.35, 4, 1.20),
+        ("shrub_rich", "exterior_shrub_0", 0.0, 0.0, 1, 1.05),
+    ):
+        obj_p = cache_dir / f"{key}.obj"
+        tex_p = cache_dir / f"{key}_tex.png"
+        _recenter_and_thin_foliage_obj(
+            CAMPUS_NATIVE_DIR / f"{stem}.obj",
+            CAMPUS_NATIVE_DIR / f"{stem}.png",
+            obj_p,
+            tex_p,
+            keep_z_below=kz,
+            keep_r_below=kr,
+            canopy_stride=stride,
+            leaf_scale=lscale,
+            max_tex_px=2048,
+        )
+        paths[f"{key}_obj"] = obj_p
+        paths[f"{key}_tex"] = tex_p
+
     for key, stem in (
         ("street_light", "exterior_street_light_0"),
         ("shipping_container", "exterior_shipping_container_0"),
@@ -848,15 +948,15 @@ def _prepare_shared_assets(cache_dir: Path) -> dict[str, Path]:
     _write_rock_obj(cache_dir / "crag_large.obj", seed=11, radii=(1.35, 1.05, 0.95), roughness=0.30)
     _write_rock_obj(cache_dir / "boulder_med.obj", seed=23, radii=(0.68, 0.54, 0.44), roughness=0.26)
     _write_rock_obj(cache_dir / "scree_slab.obj", seed=37, radii=(0.24, 0.19, 0.11), roughness=0.22)
-    _write_cylinder_obj(cache_dir / "fallen_log.obj", length=2.4, radius=0.14, axis="x")
-    _write_cylinder_obj(cache_dir / "trail_post.obj", length=1.1, radius=0.06, axis="z")
+    _write_cylinder_obj(cache_dir / "fallen_log_v2.obj", length=2.4, radius=0.14, axis="x")
+    _write_cylinder_obj(cache_dir / "trail_post_v2.obj", length=1.1, radius=0.06, axis="z")
     _write_jersey_barrier_obj(cache_dir / "road_barrier.obj")
 
     paths["crag_large_obj"] = cache_dir / "crag_large.obj"
     paths["boulder_med_obj"] = cache_dir / "boulder_med.obj"
     paths["scree_slab_obj"] = cache_dir / "scree_slab.obj"
-    paths["fallen_log_obj"] = cache_dir / "fallen_log.obj"
-    paths["trail_post_obj"] = cache_dir / "trail_post.obj"
+    paths["fallen_log_obj"] = cache_dir / "fallen_log_v2.obj"
+    paths["trail_post_obj"] = cache_dir / "trail_post_v2.obj"
     paths["road_barrier_obj"] = cache_dir / "road_barrier.obj"
     return paths
 
@@ -1033,6 +1133,18 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
     tex_path = scene_dir / "mountain_albedo.png"
     # Flip rows vertically: MuJoCo hfield row 0 is South (-Y), while PNG row 0 maps to North (+Y).
     Image.fromarray(shaded_sn[::-1, :, :], mode="RGB").save(tex_path)
+    m_wet = np.clip(m1_halo[:, :, 0] * 0.90 + m_t["m1_core"] + m_t["m3_rim"] * 0.45, 0.0, 1.0)
+    det_b = np.clip(1.0 - 0.30 * rut_mask - 0.25 * m2[:, :, 0] * (1.0 - fbm_d_t), 0.30, 1.0)
+    splat_path, detail_path = _save_blender_masks(
+        scene_dir,
+        "mountain",
+        splat_r=trail_alpha,
+        splat_g=np.clip(rock_blend + 0.85 * m2[:, :, 0], 0.0, 1.0),
+        splat_b=m_wet,
+        det_r=m_t["m3_pit"],
+        det_g=np.zeros_like(trail_alpha),
+        det_b=det_b,
+    )
 
     z1_xy = (17.0, float(_mountain_trail_y(17.0)))
     z2_xy = (22.2, float(_mountain_trail_y(22.2)) - 0.15)
@@ -1064,7 +1176,7 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
 
     # Organic contoured water puddle mesh hugging the mountain trail slope + rainwater at washout floor.
     water_obj = scene_dir / "mountain_puddle_water.obj"
-    _write_water_patch_obj(water_obj, field_obj, z1_xy, (1.05, 0.78), z_offset_m=-0.018)
+    _write_water_patch_obj(water_obj, field_obj, z1_xy, (1.05, 0.78), z_offset_m=-0.032)
     pit_water_obj = scene_dir / "mountain_washout_water.obj"
     _write_water_patch_obj(pit_water_obj, field_obj, z3_xy, (0.72, 0.54), z_offset_m=0.16)
 
@@ -1149,6 +1261,8 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
         return True
 
     # Alpine pine & birch grove framing north mountain wall & upper south crest (clear south & rear camera corridors).
+    bl_trees: list[dict[str, Any]] = []
+    bl_props: list[dict[str, Any]] = []
     tree_idx = 0
     for _ in range(180):
         tx = float(rng.uniform(3.0, 44.0))
@@ -1168,6 +1282,7 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
             "pos": f"{tx:.2f} {ty:.2f} {tz:.2f}", "euler": f"0 0 {yaw:.2f}",
             "group": "2", "contype": "0", "conaffinity": "0",
         })
+        bl_trees.append({"kind": kind, "pos": [tx, ty, tz], "yaw": yaw, "scale": 1.0})
         tree_idx += 1
         if tree_idx >= 18:
             break
@@ -1188,16 +1303,17 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
             "pos": f"{sx:.2f} {sy:.2f} {sz:.2f}", "euler": f"0 0 {yaw:.2f}",
             "group": "2", "contype": "0", "conaffinity": "0",
         })
+        bl_trees.append({"kind": "shrub", "pos": [sx, sy, sz], "yaw": yaw, "scale": 1.0})
         shrub_idx += 1
         if shrub_idx >= 20:
             break
 
     # Flanking mountain boulders (physical group=1 + reflected in map.pcd so LiDAR + OctoPlanner see them).
     boulder_spots = [
-        (14.5, 2.85, "boulder_med"), (18.4, -2.75, "crag_large"), (20.8, 3.05, "boulder_med"),
-        (24.6, -2.95, "crag_large"), (28.2, 2.85, "boulder_med"), (29.8, -3.10, "boulder_med"),
-        (16.2, -3.40, "boulder_med"), (25.5, 3.50, "crag_large"), (32.4, 2.65, "boulder_med"),
-        (33.0, -2.85, "crag_large"), (13.4, 3.45, "crag_large"), (21.8, 2.55, "boulder_med"),
+        (14.5, 3.35, "boulder_med"), (18.4, -3.75, "crag_large"), (20.8, 3.55, "boulder_med"),
+        (24.6, -3.85, "crag_large"), (28.2, 3.35, "boulder_med"), (29.8, -3.55, "boulder_med"),
+        (16.2, -3.65, "boulder_med"), (25.5, 4.10, "crag_large"), (32.4, 3.25, "boulder_med"),
+        (33.0, -3.75, "crag_large"), (13.4, 4.05, "crag_large"), (21.8, 3.25, "boulder_med"),
     ]
     for bi, (bx, bdy, bmesh) in enumerate(boulder_spots):
         by = float(_mountain_trail_y(bx)) + bdy
@@ -1208,8 +1324,9 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
             "pos": f"{bx:.2f} {by:.2f} {bz:.2f}", "euler": f"0 0 {yaw:.2f}",
             "group": "1", "contype": "1", "conaffinity": "1",
         })
-        r_approx = 0.85 if bmesh == "crag_large" else 0.48
-        h_approx = 0.72 if bmesh == "crag_large" else 0.38
+        bl_props.append({"key": bmesh, "obj": str(paths[f"{bmesh}_obj"].resolve()), "tex": "", "pos": [bx, by, bz], "euler": [0.0, 0.0, yaw]})
+        r_approx = 1.45 if bmesh == "crag_large" else 0.72
+        h_approx = 1.15 if bmesh == "crag_large" else 0.55
         collider_pts.append(_sample_cylinder_pcd(bx, by, bz + 0.05, r_approx, h_approx, step=0.14))
 
     # Small surface cobbles around landslide scree zone (visual only, <= 7 cm, so wheels roll unobstructed around rim).
@@ -1223,6 +1340,7 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
             "pos": f"{cx:.2f} {cy:.2f} {cz:.2f}", "euler": f"0 0 {ang:.2f}",
             "group": "2", "contype": "0", "conaffinity": "0",
         })
+        bl_props.append({"key": "scree_slab", "obj": str(paths["scree_slab_obj"].resolve()), "tex": "", "pos": [cx, cy, cz], "euler": [0.0, 0.0, ang]})
 
     # Fallen timber logs & wooden trail marker posts along outer meadow shoulders.
     for li, (lx, ldy, lyaw) in enumerate(((15.2, -3.2, 0.35), (24.0, 3.1, -0.45))):
@@ -1233,6 +1351,7 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
             "pos": f"{lx:.2f} {ly:.2f} {lz:.2f}", "euler": f"0 0 {lyaw:.2f}",
             "group": "2", "contype": "0", "conaffinity": "0",
         })
+        bl_props.append({"key": "fallen_log", "obj": str(paths["fallen_log_obj"].resolve()), "tex": "", "pos": [lx, ly, lz - 0.06], "euler": [0.0, 0.0, lyaw]})
     for pi, (px, pdy) in enumerate(((13.8, -2.15), (19.6, 2.20), (29.2, 2.15))):
         py = float(_mountain_trail_y(px)) + pdy
         pz = field_obj.z_at(px, py) - 0.12
@@ -1241,6 +1360,54 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
             "pos": f"{px:.2f} {py:.2f} {pz:.2f}",
             "group": "2", "contype": "0", "conaffinity": "0",
         })
+
+    # Organic 3D grass tufts along trail meadow borders + dense loose granite stones on Zone 2 scree.
+    grass_xy: list[list[float]] = []
+    for _ in range(3200):
+        gx_p = float(rng.uniform(7.5, 36.5))
+        gy_p = float(rng.uniform(9.5, 31.0))
+        d_tr = abs(gy_p - float(_mountain_trail_y(gx_p)))
+        if 1.95 <= d_tr <= 9.5 and math.hypot(gx_p - 12.0, gy_p - 20.3) > 2.2:
+            grass_xy.append([round(gx_p, 2), round(gy_p, 2)])
+            if len(grass_xy) >= 1350:
+                break
+    scree_xy: list[list[float]] = []
+    for _ in range(400):
+        ax = float(rng.uniform(-1.05, 1.05))
+        ay = float(rng.uniform(-0.68, 0.68))
+        if (ax / 1.05) ** 2 + (ay / 0.68) ** 2 <= 1.0:
+            scree_xy.append([round(z2_xy[0] + ax, 2), round(z2_xy[1] + ay, 2)])
+            if len(scree_xy) >= 110:
+                break
+
+    field_obj.blender_spec = {
+        **_common_blender_pbr_paths(paths),
+        "scene_id": "wilderness_mountain_trail",
+        "hf_bin_path": str(hf_path.resolve()),
+        "x_min": x_min, "x_max": x_max, "y_min": y_min, "y_max": y_max,
+        "z_min": z_min, "elev": elev,
+        "splat_rgb_path": str(splat_path.resolve()),
+        "detail_rgb_path": str(detail_path.resolve()),
+        "hdri_exr_path": str(paths["meadow_exr"].resolve()),
+        "hdri_rot_deg": 35.0,
+        "hdri_strength": 1.05,
+        "exposure": -0.25,
+        "sun_dir": [0.32, 0.28, -0.82],
+        "normal_strength": 0.78,
+        "layers": {
+            "base": {"diff": str(paths["grass_diff"].resolve()), "nor": str(paths["grass_nor"].resolve()), "rough": str(paths["grass_rough"].resolve()), "tile_m": 4.8, "tint": [0.74, 1.12, 0.68]},
+            "path": {"diff": str(paths["rocky_trail_diff"].resolve()), "nor": str(paths["rocky_trail_nor"].resolve()), "rough": str(paths["rocky_trail_rough"].resolve()), "tile_m": 3.6, "tint": [1.42, 1.16, 0.82]},
+            "rock": {"diff": str(paths["mountainside_diff"].resolve()), "nor": str(paths["mountainside_nor"].resolve()), "arm": str(paths["mountainside_arm"].resolve()), "tile_m": 6.8},
+            "snow_z": 4.3,
+        },
+        "water_meshes": [str(water_obj.resolve()), str(pit_water_obj.resolve())],
+        "water_cfg": {"base_color": [0.042, 0.040, 0.032], "roughness": 0.025, "transmission": 0.28},
+        "trees": bl_trees,
+        "props": bl_props,
+        "boxes": [],
+        "benches": [],
+        "scatter": {"grass_xy": grass_xy, "scree_xy": scree_xy},
+    }
 
     # Perimeter virtual bounding walls in map.pcd only so OctoPlanner3D search stays inside valley.
     collider_pts.append(_sample_box_wall_ring(field_obj.nav_xlim, field_obj.nav_ylim, field_obj.z_at, wall_h=2.5))
@@ -1318,6 +1485,17 @@ def build_park_curved_meadow_field(scene_dir: Path, paths: dict[str, Path]) -> T
     )
     tex_path = scene_dir / "park_albedo.png"
     Image.fromarray(shaded_sn[::-1, :, :], mode="RGB").save(tex_path)
+    park_det_b = np.where(seam & (walk_alpha > 0.5), 0.65, np.where(curb_band, 0.82, 1.0))
+    splat_path, detail_path = _save_blender_masks(
+        scene_dir,
+        "park",
+        splat_r=walk_alpha,
+        splat_g=np.where(curb_band, 0.78, 0.0),
+        splat_b=np.zeros_like(walk_alpha),
+        det_r=np.zeros_like(walk_alpha),
+        det_g=np.zeros_like(walk_alpha),
+        det_b=park_det_b,
+    )
 
     meadow_xy = (16.0, 12.0)
     zones = [
@@ -1362,11 +1540,18 @@ def build_park_curved_meadow_field(scene_dir: Path, paths: dict[str, Path]) -> T
         ET.SubElement(asset, "texture", {"name": f"tex_{nm}", "type": "2d", "file": str(mtex.resolve())})
         ET.SubElement(asset, "material", {"name": f"mat_{nm}", "texture": f"tex_{nm}", "shininess": "0.05", "specular": "0.05", "emission": "0.14" if nm in ("tree_pine", "tree_airy", "shrub") else "0.0"})
 
+    bl_trees: list[dict[str, Any]] = []
+    bl_props: list[dict[str, Any]] = []
+    bl_benches: list[list[float]] = []
+
     for li, (lx, ly) in enumerate(((11.8, 15.5), (16.0, 16.2), (20.2, 15.5))):
         lz = field_obj.z_at(lx, ly) - 0.04
         ET.SubElement(wb, "geom", {"name": f"park_lamp_{li}", "type": "mesh", "mesh": "mesh_street_light", "material": "mat_street_light", "pos": f"{lx:.2f} {ly:.2f} {lz:.2f}", "euler": "0 0 -1.57", "group": "2", "contype": "0", "conaffinity": "0"})
+        bl_props.append({"key": "street_light", "obj": str(paths["street_light_obj"].resolve()), "tex": str(paths["street_light_tex"].resolve()), "pos": [lx, ly, lz], "euler": [0.0, 0.0, -1.57]})
     for bi, (bx, by) in enumerate(((13.8, 15.4), (18.2, 15.4))):
-        _add_park_bench_geoms(wb, f"park_bench_{bi}", bx, by, field_obj.z_at(bx, by) - 0.01, yaw=0.0)
+        bz_b = field_obj.z_at(bx, by) - 0.01
+        _add_park_bench_geoms(wb, f"park_bench_{bi}", bx, by, bz_b, yaw=0.0)
+        bl_benches.append([bx, by, bz_b, 0.0])
 
     collider_pts: list[np.ndarray] = []
     park_trees = [
@@ -1376,17 +1561,67 @@ def build_park_curved_meadow_field(scene_dir: Path, paths: dict[str, Path]) -> T
     ]
     for ti, (tx, ty, tmesh) in enumerate(park_trees):
         tz = field_obj.z_at(tx, ty) - 0.12
-        ET.SubElement(wb, "geom", {"name": f"park_tree_{ti}", "type": "mesh", "mesh": f"mesh_{tmesh}", "material": f"mat_{tmesh}", "pos": f"{tx:.2f} {ty:.2f} {tz:.2f}", "euler": f"0 0 {0.7 * ti:.2f}", "group": "2", "contype": "0", "conaffinity": "0"})
+        tyaw = 0.7 * ti
+        ET.SubElement(wb, "geom", {"name": f"park_tree_{ti}", "type": "mesh", "mesh": f"mesh_{tmesh}", "material": f"mat_{tmesh}", "pos": f"{tx:.2f} {ty:.2f} {tz:.2f}", "euler": f"0 0 {tyaw:.2f}", "group": "2", "contype": "0", "conaffinity": "0"})
+        bl_trees.append({"kind": tmesh, "pos": [tx, ty, tz], "yaw": tyaw, "scale": 1.0})
     for si, (sx, sy) in enumerate(((12.5, 9.8), (15.5, 9.4), (19.0, 9.8), (13.8, 16.4), (18.2, 16.2), (14.5, 12.4), (17.6, 12.3))):
         # Skip placing shrubs directly in front of start or inside narrow detour, keep scenic borders.
         if math.hypot(sx - 16.0, sy - 12.3) < 2.2:
             continue
         sz = field_obj.z_at(sx, sy) - 0.06
-        ET.SubElement(wb, "geom", {"name": f"park_shrub_{si}", "type": "mesh", "mesh": "mesh_shrub", "material": "mat_shrub", "pos": f"{sx:.2f} {sy:.2f} {sz:.2f}", "euler": f"0 0 {si * 0.9:.2f}", "group": "2", "contype": "0", "conaffinity": "0"})
-    for bi, (bx, by) in enumerate(((13.2, 8.6), (18.8, 8.8), (14.2, 17.5), (18.5, 17.4))):
+        syaw = si * 0.9
+        ET.SubElement(wb, "geom", {"name": f"park_shrub_{si}", "type": "mesh", "mesh": "mesh_shrub", "material": "mat_shrub", "pos": f"{sx:.2f} {sy:.2f} {sz:.2f}", "euler": f"0 0 {syaw:.2f}", "group": "2", "contype": "0", "conaffinity": "0"})
+        bl_trees.append({"kind": "shrub", "pos": [sx, sy, sz], "yaw": syaw, "scale": 1.0})
+    park_rocks = ((13.2, 8.6), (18.8, 8.8), (14.2, 17.5), (18.5, 17.4))
+    for bi, (bx, by) in enumerate(park_rocks):
         bz = field_obj.z_at(bx, by) - 0.08
-        ET.SubElement(wb, "geom", {"name": f"park_rock_{bi}", "type": "mesh", "mesh": "mesh_boulder_med", "material": "mat_boulder_med", "pos": f"{bx:.2f} {by:.2f} {bz:.2f}", "euler": f"0 0 {bi * 1.1:.2f}", "group": "1", "contype": "1", "conaffinity": "1"})
+        byaw = bi * 1.1
+        ET.SubElement(wb, "geom", {"name": f"park_rock_{bi}", "type": "mesh", "mesh": "mesh_boulder_med", "material": "mat_boulder_med", "pos": f"{bx:.2f} {by:.2f} {bz:.2f}", "euler": f"0 0 {byaw:.2f}", "group": "1", "contype": "1", "conaffinity": "1"})
+        bl_props.append({"key": "boulder_med", "obj": str(paths["boulder_med_obj"].resolve()), "tex": "", "pos": [bx, by, bz], "euler": [0.0, 0.0, byaw]})
         collider_pts.append(_sample_cylinder_pcd(bx, by, bz + 0.05, 0.48, 0.38, step=0.14))
+
+    rng = np.random.default_rng(405)
+    grass_xy: list[list[float]] = []
+    for _ in range(4000):
+        gx_p = float(rng.uniform(5.5, 26.5))
+        gy_p = float(rng.uniform(6.5, 20.5))
+        if abs(gy_p - float(_park_path_y(gx_p))) <= 1.24:
+            continue
+        if math.hypot(gx_p - 10.0, gy_p - 12.0) <= 1.5 or math.hypot(gx_p - 22.0, gy_p - 12.0) <= 1.5:
+            continue
+        if any(math.hypot(gx_p - rx, gy_p - ry) <= 1.0 for rx, ry in park_rocks):
+            continue
+        grass_xy.append([round(gx_p, 2), round(gy_p, 2)])
+        if len(grass_xy) >= 1400:
+            break
+
+    field_obj.blender_spec = {
+        **_common_blender_pbr_paths(paths),
+        "scene_id": "park_curved_meadow",
+        "hf_bin_path": str(hf_path.resolve()),
+        "x_min": x_min, "x_max": x_max, "y_min": y_min, "y_max": y_max,
+        "z_min": z_min, "elev": elev,
+        "splat_rgb_path": str(splat_path.resolve()),
+        "detail_rgb_path": str(detail_path.resolve()),
+        "hdri_exr_path": str(paths["meadow_exr"].resolve()),
+        "hdri_rot_deg": 20.0,
+        "hdri_strength": 1.05,
+        "exposure": -0.20,
+        "sun_dir": [0.30, 0.25, -0.85],
+        "normal_strength": 0.65,
+        "layers": {
+            "base": {"diff": str(paths["grass_diff"].resolve()), "nor": str(paths["grass_nor"].resolve()), "rough": str(paths["grass_rough"].resolve()), "tile_m": 4.6, "tint": [0.86, 1.08, 0.77]},
+            "path": {"diff": str(paths["concrete_diff"].resolve()), "nor": str(paths["concrete_nor"].resolve()), "rough": str(paths["concrete_rough"].resolve()), "tile_m": 3.4, "tint": [1.22, 1.20, 1.14]},
+            "rock": {"diff": str(paths["rock_diff"].resolve()), "nor": str(paths["rock_nor"].resolve()), "arm": str(paths["rock_arm"].resolve()), "tile_m": 3.5},
+            "snow_z": 999.0,
+        },
+        "water_meshes": [],
+        "trees": bl_trees,
+        "props": bl_props,
+        "boxes": [],
+        "benches": bl_benches,
+        "scatter": {"grass_xy": grass_xy, "scree_xy": []},
+    }
 
     collider_pts.append(_sample_box_wall_ring(field_obj.nav_xlim, field_obj.nav_ylim, field_obj.z_at, wall_h=2.5))
     field_obj.collider_points = np.vstack(collider_pts)
@@ -1494,6 +1729,21 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
     )
     tex_path = scene_dir / "construction_albedo.png"
     Image.fromarray(shaded_sn[::-1, :, :], mode="RGB").save(tex_path)
+    m_wet = np.clip(m1_halo[:, :, 0] * 0.90 + m_t["m1_core"] + m_t["trench_rim"] * 0.35, 0.0, 1.0)
+    is_yellow = (((TXX + TYY) * 3.0) % 1.0) < 0.5
+    base_det_b = np.clip(np.where(joint, 0.72, 1.0) * (1.0 - 0.18 * stains), 0.30, 1.0)
+    det_g = np.where(stripe_band & is_yellow, 1.0, 0.0)
+    det_b = np.where(stripe_band & (~is_yellow), 0.14, base_det_b)
+    splat_path, detail_path = _save_blender_masks(
+        scene_dir,
+        "construction",
+        splat_r=m_t["in_road"],
+        splat_g=np.zeros_like(TXX),
+        splat_b=m_wet,
+        det_r=m_t["trench"],
+        det_g=det_g,
+        det_b=det_b,
+    )
 
     z1_xy = (15.0, 13.0)
     z2_xy = (19.8, 13.0)
@@ -1543,6 +1793,7 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
 
     # Timber trench shoring planks along excavated trench rim (visual only, flush at inner upper lip).
     trench_z_lip = field_obj.z_at(19.8, 12.1) - 0.14
+    bl_boxes: list[dict[str, Any]] = []
     for si, (px, py, sx, sy) in enumerate((
         (19.8, 12.18, 0.88, 0.045),
         (19.8, 13.82, 0.88, 0.045),
@@ -1554,6 +1805,7 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
             "pos": f"{px:.2f} {py:.2f} {trench_z_lip:.3f}", "rgba": "0.44 0.30 0.18 1",
             "group": "2", "contype": "0", "conaffinity": "0",
         })
+        bl_boxes.append({"pos": [px, py, trench_z_lip], "half_size": [sx, sy, 0.16]})
 
     for nm, mobj, mtex in (
         ("road_barrier", paths["road_barrier_obj"], paths["barrier_tex"]),
@@ -1586,6 +1838,7 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
         ("street_light", (12.5, 17.5), -1.57, False),
         ("street_light", (21.5, 17.5), -1.57, False),
     ]
+    bl_props: list[dict[str, Any]] = []
     for pi, (pmesh, (px, py), yaw, coll) in enumerate(props):
         pz = field_obj.z_at(px, py) - 0.03
         ET.SubElement(wb, "geom", {
@@ -1593,8 +1846,44 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
             "pos": f"{px:.2f} {py:.2f} {pz:.2f}", "euler": f"0 0 {yaw:.2f}",
             "group": "1" if coll else "2", "contype": "1" if coll else "0", "conaffinity": "1" if coll else "0",
         })
+        bl_props.append({
+            "key": pmesh,
+            "obj": str(paths[f"{pmesh}_obj"].resolve()),
+            "tex": "" if pmesh == "road_barrier" else str(paths[f"{pmesh}_tex"].resolve()),
+            "pos": [px, py, pz],
+            "euler": [0.0, 0.0, yaw],
+        })
         if coll:
             collider_pts.append(_sample_cylinder_pcd(px, py, pz, 0.55, 1.25, step=0.14))
+
+    field_obj.blender_spec = {
+        **_common_blender_pbr_paths(paths),
+        "scene_id": "construction_trench_potholes",
+        "hf_bin_path": str(hf_path.resolve()),
+        "x_min": x_min, "x_max": x_max, "y_min": y_min, "y_max": y_max,
+        "z_min": z_min, "elev": elev,
+        "splat_rgb_path": str(splat_path.resolve()),
+        "detail_rgb_path": str(detail_path.resolve()),
+        "hdri_exr_path": str(paths["factory_exr"].resolve()),
+        "hdri_rot_deg": 155.0,
+        "hdri_strength": 1.15,
+        "exposure": -0.20,
+        "sun_dir": [0.32, 0.25, -0.85],
+        "normal_strength": 0.72,
+        "layers": {
+            "base": {"diff": str(paths["rocky_trail_diff"].resolve()), "nor": str(paths["rocky_trail_nor"].resolve()), "rough": str(paths["rocky_trail_rough"].resolve()), "tile_m": 4.2, "tint": [1.04, 0.93, 0.78]},
+            "path": {"diff": str(paths["hangar_concrete_diff"].resolve()), "nor": str(paths["hangar_concrete_nor"].resolve()), "rough": str(paths["hangar_concrete_rough"].resolve()), "tile_m": 4.0, "tint": [1.16, 1.14, 1.10]},
+            "rock": {"diff": str(paths["rock_diff"].resolve()), "nor": str(paths["rock_nor"].resolve()), "arm": str(paths["rock_arm"].resolve()), "tile_m": 4.0},
+            "snow_z": 999.0,
+        },
+        "water_meshes": [str(water_obj.resolve()), str(trench_water_obj.resolve())],
+        "water_cfg": {"base_color": [0.08, 0.12, 0.17], "roughness": 0.015, "transmission": 0.06, "ior": 1.55, "specular": 0.90},
+        "trees": [],
+        "props": bl_props,
+        "boxes": bl_boxes,
+        "benches": [],
+        "scatter": {"grass_xy": [], "scree_xy": []},
+    }
 
     collider_pts.append(_sample_box_wall_ring(field_obj.nav_xlim, field_obj.nav_ylim, field_obj.z_at, wall_h=2.5))
     field_obj.collider_points = np.vstack(collider_pts)
@@ -1894,6 +2183,39 @@ def _build_minimap_base(
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), (cx0, cx1, cy0, cy1)
 
 
+def _ensure_blender_scene(
+    blender_client: BlenderPhotorealClient,
+    blender_state: dict[str, Any],
+    field: TerrainField,
+) -> None:
+    if blender_state.get("scene_id") != field.scene_id:
+        meta = blender_client.init_scene(field.blender_spec)
+        blender_state["scene_id"] = field.scene_id
+        print(f"[blender] initialized {field.scene_id} in {meta.get('init_s', 0.0):.2f}s", flush=True)
+
+
+def _build_ribbons_3d(
+    field: TerrainField,
+    baseline_traj: np.ndarray | None,
+    global_path: list[list[float]] | np.ndarray,
+    trav: np.ndarray,
+) -> dict[str, list[list[float]]]:
+    def _lift(pts: Any, z_lift: float, max_pts: int) -> list[list[float]]:
+        if pts is None or len(pts) < 2:
+            return []
+        arr = np.asarray(pts, dtype=np.float64)[:, :2]
+        if len(arr) > max_pts:
+            idx = np.linspace(0, len(arr) - 1, max_pts).astype(np.int64)
+            arr = arr[idx]
+        return [[float(p[0]), float(p[1]), float(field.z_at(float(p[0]), float(p[1])) + z_lift)] for p in arr]
+
+    return {
+        "baseline": _lift(baseline_traj, 0.045, 65),
+        "global": _lift(global_path, 0.055, 60),
+        "traveled": _lift(trav, 0.068, 90),
+    }
+
+
 def _render_motion_video_and_keyframes(
     field: TerrainField,
     records: list[dict[str, Any]],
@@ -1904,19 +2226,31 @@ def _render_motion_video_and_keyframes(
     out_gif: Path | None = None,
     out_storyboard: Path | None = None,
     fps: int = 30,
+    renderer_mode: str = "mujoco",
+    blender_client: BlenderPhotorealClient | None = None,
+    blender_state: dict[str, Any] | None = None,
+    cycles_samples: int = 16,
 ) -> dict[str, Any]:
-    """Replay recorded `qpos` at 720p 30 fps via mujoco_forward, pipe to H.264 MP4 + optional GIF."""
+    """Replay recorded `qpos` at 720p via Blender Cycles or MuJoCo, pipe to H.264 MP4 + optional GIF."""
     if not records:
         raise RuntimeError(f"No recorded frames for {field.scene_id}")
 
     engine = _create_policy_engine(field, pitch_deg=12.0)
     model, data = engine.model, engine.data
-    renderer = mujoco.Renderer(model, height=720, width=1280)
-    opt = mujoco.MjvOption()
-    opt.geomgroup[3] = 0  # hide leg collision capsules
-    opt.geomgroup[5] = 1  # show ThunderV4 visual STL body, legs, wheels & sensors
-    cam = mujoco.MjvCamera()
-    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    use_blender = renderer_mode == "blender"
+    renderer: mujoco.Renderer | None = None
+    opt: mujoco.MjvOption | None = None
+    cam: mujoco.MjvCamera | None = None
+    if use_blender:
+        assert blender_client is not None and blender_state is not None
+        _ensure_blender_scene(blender_client, blender_state, field)
+    else:
+        renderer = mujoco.Renderer(model, height=720, width=1280)
+        opt = mujoco.MjvOption()
+        opt.geomgroup[3] = 0  # hide leg collision capsules
+        opt.geomgroup[5] = 1  # show ThunderV4 visual STL body, legs, wheels & sensors
+        cam = mujoco.MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
 
     font_title = _load_font(17, bold=True)
     font_small = _load_font(14, bold=False)
@@ -2008,22 +2342,42 @@ def _render_motion_video_and_keyframes(
             target_el = math.degrees(el_probe)
             smooth_el = target_el if smooth_el is None else min(target_el, 0.88 * smooth_el + 0.12 * target_el)
 
-            cam.lookat[:] = smooth_lookat
-            cam.azimuth = float(smooth_az)
-            cam.distance = dist_val
-            cam.elevation = float(smooth_el)
-
-            renderer.update_scene(data, camera=cam, scene_option=opt)
-            # Overlay crisp 3D trajectory ribbons directly in world scene.
-            if baseline_traj is not None and len(baseline_traj) >= 2:
-                _add_path_ribbon(renderer.scene, baseline_traj, field, (0.96, 0.36, 0.24, 0.45), radius=0.015, z_lift=0.045, max_segs=65)
-            if len(rec.get("global_path", [])) >= 2:
-                _add_path_ribbon(renderer.scene, rec["global_path"], field, (0.10, 0.78, 0.96, 0.72), radius=0.016, z_lift=0.055, max_segs=60)
             trav = full_traj[: int(ridx) + 1]
-            if len(trav) >= 2:
-                _add_path_ribbon(renderer.scene, trav, field, (0.12, 0.88, 0.42, 0.95), radius=0.024, z_lift=0.068, max_segs=90)
+            if use_blender:
+                assert blender_client is not None
+                bxf = extract_robot_body_transforms(model, data)
+                ribbons = _build_ribbons_3d(field, baseline_traj, rec.get("global_path", []), trav)
+                frame_rgb = blender_client.render_chase(
+                    bxf,
+                    lookat=(float(smooth_lookat[0]), float(smooth_lookat[1]), float(smooth_lookat[2])),
+                    distance=dist_val,
+                    azimuth_deg=float(smooth_az),
+                    elevation_deg=float(smooth_el),
+                    width=1280,
+                    height=720,
+                    fovy_deg=52.0,
+                    samples=cycles_samples,
+                    ribbons=ribbons,
+                )
+                if fi == 0 or (fi + 1) % 100 == 0 or (fi + 1) == n_vid_frames:
+                    print(f"[blender_video] {field.scene_id} frame {fi + 1}/{n_vid_frames}", flush=True)
+            else:
+                assert renderer is not None and opt is not None and cam is not None
+                cam.lookat[:] = smooth_lookat
+                cam.azimuth = float(smooth_az)
+                cam.distance = dist_val
+                cam.elevation = float(smooth_el)
 
-            frame_rgb = renderer.render().copy()
+                renderer.update_scene(data, camera=cam, scene_option=opt)
+                # Overlay crisp 3D trajectory ribbons directly in world scene.
+                if baseline_traj is not None and len(baseline_traj) >= 2:
+                    _add_path_ribbon(renderer.scene, baseline_traj, field, (0.96, 0.36, 0.24, 0.45), radius=0.015, z_lift=0.045, max_segs=65)
+                if len(rec.get("global_path", [])) >= 2:
+                    _add_path_ribbon(renderer.scene, rec["global_path"], field, (0.10, 0.78, 0.96, 0.72), radius=0.016, z_lift=0.055, max_segs=60)
+                if len(trav) >= 2:
+                    _add_path_ribbon(renderer.scene, trav, field, (0.12, 0.88, 0.42, 0.95), radius=0.024, z_lift=0.068, max_segs=90)
+
+                frame_rgb = renderer.render().copy()
 
             # Update cached SAN onboard PiP image when simulation passes event timestamp.
             sidx = int(rec.get("san_idx", -1))
@@ -2090,7 +2444,8 @@ def _render_motion_video_and_keyframes(
         if rc != 0:
             raise RuntimeError(f"ffmpeg failed with exit code {rc}")
     finally:
-        renderer.close()
+        if renderer is not None:
+            renderer.close()
         engine.close()
 
     if out_gif is not None:
@@ -2173,15 +2528,30 @@ def _process_ground_rgbd(
     return san_res, ground_samples
 
 
-def _run_smoke(fields: list[TerrainField], out_dir: Path, san_url: str, vlm_model: str, softmax_temp: float) -> int:
+def _run_smoke(
+    fields: list[TerrainField],
+    out_dir: Path,
+    san_url: str,
+    vlm_model: str,
+    softmax_temp: float,
+    *,
+    renderer_mode: str = "mujoco",
+    blender_client: BlenderPhotorealClient | None = None,
+    blender_state: dict[str, Any] | None = None,
+    cycles_samples: int = 16,
+) -> int:
     smoke_dir = out_dir / "smoke"
     smoke_dir.mkdir(parents=True, exist_ok=True)
+    use_blender = renderer_mode == "blender"
     vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
     san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
-    print(f"[wilderness_smoke] SAN health: {san.health()}", flush=True)
+    print(f"[wilderness_smoke] renderer={renderer_mode} SAN health: {san.health()}", flush=True)
 
     records: list[dict[str, Any]] = []
     for fld in fields:
+        if use_blender:
+            assert blender_client is not None and blender_state is not None
+            _ensure_blender_scene(blender_client, blender_state, fld)
         eng = _create_policy_engine(fld, pitch_deg=12.0)
         try:
             st = eng.reset()
@@ -2202,27 +2572,54 @@ def _run_smoke(fields: list[TerrainField], out_dir: Path, san_url: str, vlm_mode
 
             frame = eng.get_camera_data("front_camera")
             assert frame is not None
-            rgb = frame.rgb.copy()
             depth = frame.depth.copy()
             cid = eng._cameras["front_camera"]._cam_id
             cam_to_world = camera_optical_transform(eng.data, cid)
             K = frame.K.copy()
+            if use_blender:
+                assert blender_client is not None
+                t_b0 = time.perf_counter()
+                rgb = blender_client.render_onboard(
+                    cam_to_world, width=640, height=480, fovy_deg=60.0, samples=min(14, max(10, cycles_samples))
+                )
+                onboard_s = time.perf_counter() - t_b0
+            else:
+                rgb = frame.rgb.copy()
 
             # Also capture crisp 3rd-person establishing view of the full scene!
-            renderer = mujoco.Renderer(eng.model, height=480, width=640)
-            opt = mujoco.MjvOption()
-            opt.geomgroup[3] = 0
-            opt.geomgroup[5] = 1  # show ThunderV4 visual STL body, legs, wheels & sensors
-            cam = mujoco.MjvCamera()
-            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
             mid_z = fld.z_at(fld.start_xy[0] + 5.5, cam_y)
-            cam.lookat[:] = [fld.start_xy[0] + 5.5, cam_y, mid_z + 0.3]
-            cam.distance = 11.0
-            cam.azimuth = math.degrees(look_yaw) - 20.0
-            cam.elevation = -24.0
-            renderer.update_scene(eng.data, camera=cam, scene_option=opt)
-            ext_rgb = renderer.render().copy()
-            renderer.close()
+            lookat_3p = (fld.start_xy[0] + 5.5, cam_y, mid_z + 0.3)
+            az_3p = math.degrees(look_yaw) - 20.0
+            if use_blender:
+                assert blender_client is not None
+                t_c0 = time.perf_counter()
+                ext_rgb = blender_client.render_chase(
+                    extract_robot_body_transforms(eng.model, eng.data),
+                    lookat=lookat_3p,
+                    distance=11.0,
+                    azimuth_deg=az_3p,
+                    elevation_deg=-24.0,
+                    width=640,
+                    height=480,
+                    fovy_deg=52.0,
+                    samples=cycles_samples,
+                )
+                chase_s = time.perf_counter() - t_c0
+                print(f"[blender_smoke] {fld.scene_id:28s} onboard={onboard_s:.3f}s chase={chase_s:.3f}s", flush=True)
+            else:
+                renderer = mujoco.Renderer(eng.model, height=480, width=640)
+                opt = mujoco.MjvOption()
+                opt.geomgroup[3] = 0
+                opt.geomgroup[5] = 1  # show ThunderV4 visual STL body, legs, wheels & sensors
+                cam = mujoco.MjvCamera()
+                cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+                cam.lookat[:] = lookat_3p
+                cam.distance = 11.0
+                cam.azimuth = az_3p
+                cam.elevation = -24.0
+                renderer.update_scene(eng.data, camera=cam, scene_option=opt)
+                ext_rgb = renderer.render().copy()
+                renderer.close()
 
             extra_probes: list[tuple[HazardZone, np.ndarray, np.ndarray, np.ndarray, float]] = []
             if len(fld.zones) > 1:
@@ -2237,7 +2634,15 @@ def _run_smoke(fields: list[TerrainField], out_dir: Path, san_url: str, vlm_mode
                         stp = eng.step(VelocityCommand(0.0, 0.0, 0.0))
                     fp = eng.get_camera_data("front_camera")
                     assert fp is not None
-                    extra_probes.append((zk, fp.rgb.copy(), fp.depth.copy(), camera_optical_transform(eng.data, cid), float(stp.position[2]) - settled_rel_z))
+                    ec2w = camera_optical_transform(eng.data, cid)
+                    if use_blender:
+                        assert blender_client is not None
+                        ep_rgb = blender_client.render_onboard(
+                            ec2w, width=640, height=480, fovy_deg=60.0, samples=min(14, max(10, cycles_samples))
+                        )
+                    else:
+                        ep_rgb = fp.rgb.copy()
+                    extra_probes.append((zk, ep_rgb, fp.depth.copy(), ec2w, float(stp.position[2]) - settled_rel_z))
         finally:
             eng.close()
 
@@ -2283,7 +2688,11 @@ def _run_smoke(fields: list[TerrainField], out_dir: Path, san_url: str, vlm_mode
         fld = rec["field"]
         san_res: RoamSanResult = rec["san"]
         axs[row, 0].imshow(rec["ext_rgb"])
-        axs[row, 0].set_title(f"{fld.title_cn} | MuJoCo 全景", fontsize=10.5, fontweight="bold")
+        axs[row, 0].set_title(
+            f"{fld.title_cn} | {'Blender Cycles 全景' if use_blender else 'MuJoCo 全景'}",
+            fontsize=10.5,
+            fontweight="bold",
+        )
         axs[row, 0].axis("off")
 
         axs[row, 1].imshow(rec["rgb"])
@@ -2322,6 +2731,10 @@ def _run_closed_loop(
     san_url: str,
     vlm_model: str,
     softmax_temp: float,
+    renderer_mode: str = "mujoco",
+    blender_client: BlenderPhotorealClient | None = None,
+    blender_state: dict[str, Any] | None = None,
+    cycles_samples: int = 16,
 ) -> dict[str, Any]:
     mode_tag = "roam" if enable_roam else "baseline"
     domain_id = field.domain_id if enable_roam else (field.domain_id + 10)
@@ -2349,6 +2762,17 @@ def _run_closed_loop(
     collected_samples: list[TerrainSample] = []
     san_thread: threading.Thread | None = None
     vlm_thread: threading.Thread | None = None
+    blender_lock = threading.Lock()
+    use_blender_roam = enable_roam and (renderer_mode == "blender")
+
+    def _capture_onboard_rgb(mj_rgb: np.ndarray, c2w_op: np.ndarray) -> np.ndarray:
+        if not use_blender_roam:
+            return mj_rgb
+        assert blender_client is not None
+        with blender_lock:
+            return blender_client.render_onboard(
+                c2w_op, width=640, height=480, fovy_deg=60.0, samples=min(14, max(10, cycles_samples))
+            )
 
     try:
         st = engine.reset()
@@ -2363,12 +2787,17 @@ def _run_closed_loop(
         pipe: RoamTerrainPipeline | None = None
         cid = engine._cameras["front_camera"]._cam_id
         if enable_roam:
+            if use_blender_roam:
+                assert blender_client is not None and blender_state is not None
+                with blender_lock:
+                    _ensure_blender_scene(blender_client, blender_state, field)
             init_frame = engine.get_camera_data("front_camera")
             assert init_frame is not None
             vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
             san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
             pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0)
-            init_labels = pipe.refresh_labels(init_frame.rgb)
+            init_rgb = _capture_onboard_rgb(init_frame.rgb, camera_optical_transform(engine.data, cid))
+            init_labels = pipe.refresh_labels(init_rgb)
             print(
                 f"[run] [{field.scene_id}] Init VLM ({vlm_model}, {pipe.last_vlm_latency_ms:.0f}ms) "
                 f"labels={list(init_labels.keys())} rel_z={settled_rel_z:.3f}m",
@@ -2392,10 +2821,12 @@ def _run_closed_loop(
                         engine.step(VelocityCommand(0.0, 0.0, 0.0))
                     mf = engine.get_camera_data("front_camera")
                     assert mf is not None
+                    c2w_m = camera_optical_transform(engine.data, cid)
+                    m_rgb = _capture_onboard_rgb(mf.rgb, c2w_m)
                     if idx_m in (0, 3):
-                        pipe.refresh_labels(mf.rgb)
+                        pipe.refresh_labels(m_rgb)
                     _, msamp = _process_ground_rgbd(
-                        pipe, mf.rgb, mf.depth, mf.K, camera_optical_transform(engine.data, cid), field,
+                        pipe, m_rgb, mf.depth, mf.K, c2w_m, field,
                         stride=6, min_depth=0.45, max_depth=5.5, weight=220,
                     )
                     mapping_samples.extend(msamp)
@@ -2578,9 +3009,17 @@ def _run_closed_loop(
             except Exception as exc:
                 print(f"[run] [{field.scene_id}] Async VLM refresh skipped: {exc}", flush=True)
 
-        def _san_worker(trig_x: float, g_cur: float, w_rgb: np.ndarray, w_depth: np.ndarray, w_K: np.ndarray, w_c2w: np.ndarray) -> None:
-            nonlocal pending_item, pending_vlm_update
+        def _san_worker(trig_x: float, g_cur: float, w_rgb: np.ndarray, w_depth: np.ndarray, w_K: np.ndarray, w_c2w: np.ndarray, want_vlm: bool) -> None:
+            nonlocal pending_item, pending_vlm_update, vlm_thread
             assert pipe is not None
+            w_rgb = _capture_onboard_rgb(w_rgb, w_c2w)
+            if want_vlm and (vlm_thread is None or not vlm_thread.is_alive()):
+                vlm_thread = threading.Thread(
+                    target=_vlm_worker,
+                    args=(w_rgb.copy(),),
+                    daemon=True,
+                )
+                vlm_thread.start()
             with labels_lock:
                 upd = pending_vlm_update
                 pending_vlm_update = None
@@ -2685,23 +3124,19 @@ def _run_closed_loop(
                 frame = engine.get_camera_data("front_camera")
                 publish_sensors(st, step_idx)
                 if frame is not None:
-                    rgb_snap = frame.rgb.copy()
                     cam_to_world = camera_optical_transform(engine.data, cid)
                     g_cur = float(st.position[2]) - settled_rel_z
+                    want_vlm = (vlm_thread is None or not vlm_thread.is_alive()) and (
+                        now_m - last_vlm_launch_s >= max(6.0, field.vlm_refresh_s)
+                    )
+                    if want_vlm:
+                        last_vlm_launch_s = now_m
                     san_thread = threading.Thread(
                         target=_san_worker,
-                        args=(float(st.position[0]), g_cur, rgb_snap, frame.depth.copy(), frame.K.copy(), cam_to_world.copy()),
+                        args=(float(st.position[0]), g_cur, frame.rgb.copy(), frame.depth.copy(), frame.K.copy(), cam_to_world.copy(), want_vlm),
                         daemon=True,
                     )
                     san_thread.start()
-                    if (vlm_thread is None or not vlm_thread.is_alive()) and (now_m - last_vlm_launch_s >= max(6.0, field.vlm_refresh_s)):
-                        last_vlm_launch_s = now_m
-                        vlm_thread = threading.Thread(
-                            target=_vlm_worker,
-                            args=(rgb_snap.copy(),),
-                            daemon=True,
-                        )
-                        vlm_thread.start()
 
             st = engine.step(cmd_vel)
             step_idx += 1
@@ -2782,6 +3217,7 @@ def _run_closed_loop(
         summary = {
             "scene_id": field.scene_id,
             "mode": mode_tag,
+            "renderer": renderer_mode,
             "goal_reached": bool(goal_reached),
             "goal_state": goal_state_name,
             "goal_err_m": round(end_err, 3),
@@ -2905,6 +3341,7 @@ def _render_multiterrain_analysis(
 # ---------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
+    default_renderer = "blender" if DEFAULT_BLENDER_EXE.is_file() else "mujoco"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", "--smoke-only", dest="smoke", action="store_true")
     parser.add_argument("--record-video", action="store_true")
@@ -2913,12 +3350,16 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default="wilderness_mountain_trail,park_curved_meadow,construction_trench_potholes",
     )
+    parser.add_argument("--renderer", choices=("blender", "mujoco"), default=default_renderer)
+    parser.add_argument("--video-fps", type=int, default=0)
+    parser.add_argument("--cycles-samples", type=int, default=14)
     parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_ROAM_VLM_MODEL", DEFAULT_ROAM_VLM_MODEL))
     parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_ROAM_SAN_URL", "http://127.0.0.1:18088"))
     parser.add_argument("--softmax-temp", type=float, default=0.15)
     parser.add_argument("--out-dir", type=Path, default=WT_ROOT / "build" / "wilderness_showcase")
     parser.add_argument("--artifact-dir", type=Path, default=None)
     args = parser.parse_args(argv)
+    video_fps = args.video_fps if args.video_fps > 0 else (18 if args.renderer == "blender" else 30)
 
     assets = _prepare_shared_assets(args.out_dir / "_asset_cache")
     builders = {
@@ -2933,76 +3374,110 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Unknown scene {tok!r}; valid={list(builders.keys())}")
         fields.append(builders[tok](args.out_dir / "_scenes" / tok, assets))
 
-    if args.smoke:
-        return _run_smoke(fields, args.out_dir, args.san_url, args.vlm_model, args.softmax_temp)
-
-    analysis_items: list[tuple[TerrainField, dict[str, Any], dict[str, Any] | None]] = []
-    report_scenes: list[dict[str, Any]] = []
-    failures: list[str] = []
-
-    for fld in fields:
-        base_res = _run_closed_loop(
-            fld, args.out_dir, enable_roam=False,
-            san_url=args.san_url, vlm_model=args.vlm_model, softmax_temp=args.softmax_temp,
-        )
-        roam_res = _run_closed_loop(
-            fld, args.out_dir, enable_roam=True,
-            san_url=args.san_url, vlm_model=args.vlm_model, softmax_temp=args.softmax_temp,
-        )
-        analysis_items.append((fld, roam_res, base_res))
-
-        vid_meta: dict[str, Any] = {}
-        if args.record_video:
-            is_flagship = fld.scene_id == "wilderness_mountain_trail"
-            mp4_name = "wilderness_mountain_roam_motion.mp4" if is_flagship else f"{fld.scene_id}_motion.mp4"
-            mp4_p = args.out_dir / mp4_name
-            gif_p = (args.out_dir / "wilderness_mountain_roam_preview.gif") if is_flagship else None
-            sb_p = (args.out_dir / "wilderness_mountain_keyframes.png") if is_flagship else None
-            vid_meta = _render_motion_video_and_keyframes(
-                fld, roam_res["records"], roam_res["san_events"],
-                base_res["trajectory_xyz"], mp4_p, out_gif=gif_p, out_storyboard=sb_p,
+    blender_client = BlenderPhotorealClient() if args.renderer == "blender" else None
+    blender_state: dict[str, Any] = {"scene_id": None}
+    try:
+        if args.smoke:
+            return _run_smoke(
+                fields,
+                args.out_dir,
+                args.san_url,
+                args.vlm_model,
+                args.softmax_temp,
+                renderer_mode=args.renderer,
+                blender_client=blender_client,
+                blender_state=blender_state,
+                cycles_samples=args.cycles_samples,
             )
-            if args.artifact_dir is not None:
-                args.artifact_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(mp4_p, args.artifact_dir / mp4_name)
-                if gif_p and gif_p.is_file():
-                    shutil.copy2(gif_p, args.artifact_dir / gif_p.name)
-                if sb_p and sb_p.is_file():
-                    shutil.copy2(sb_p, args.artifact_dir / sb_p.name)
 
-        if not roam_res["goal_reached"]:
-            failures.append(f"{fld.scene_id}: goal_not_reached ({roam_res['goal_err_m']}m)")
-        if roam_res["san_frames"] <= 0 or roam_res["navd_live_cells"] <= 0:
-            failures.append(f"{fld.scene_id}: missing live ROAM semantics")
-        for zid, zinfo in roam_res["zone_clearances"].items():
-            if zinfo["expect_roam_avoid"] and zinfo["crossed"]:
-                failures.append(f"{fld.scene_id}/{zid}: crossed hazard in ROAM run (clr={zinfo['min_clearance_m']}m)")
+        analysis_items: list[tuple[TerrainField, dict[str, Any], dict[str, Any] | None]] = []
+        report_scenes: list[dict[str, Any]] = []
+        scene_runs: list[tuple[TerrainField, dict[str, Any], dict[str, Any], dict[str, Any], bool]] = []
+        failures: list[str] = []
 
         def _strip_heavy(d: dict[str, Any]) -> dict[str, Any]:
             return {k: v for k, v in d.items() if k not in ("trajectory_xyz", "records", "san_events", "sem_bin")}
 
-        report_scenes.append({
-            "scene_id": fld.scene_id,
-            "baseline": _strip_heavy(base_res),
-            "roam": _strip_heavy(roam_res),
-            "media": vid_meta,
-        })
+        for fld in fields:
+            base_res = _run_closed_loop(
+                fld, args.out_dir, enable_roam=False,
+                san_url=args.san_url, vlm_model=args.vlm_model, softmax_temp=args.softmax_temp,
+                renderer_mode=args.renderer, blender_client=blender_client, blender_state=blender_state,
+                cycles_samples=args.cycles_samples,
+            )
+            roam_res = _run_closed_loop(
+                fld, args.out_dir, enable_roam=True,
+                san_url=args.san_url, vlm_model=args.vlm_model, softmax_temp=args.softmax_temp,
+                renderer_mode=args.renderer, blender_client=blender_client, blender_state=blender_state,
+                cycles_samples=args.cycles_samples,
+            )
+            analysis_items.append((fld, roam_res, base_res))
 
-    analysis_png = args.out_dir / "wilderness_roam_multiterrain_analysis.png"
-    _render_multiterrain_analysis(analysis_items, analysis_png)
-    if args.artifact_dir is not None:
-        args.artifact_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(analysis_png, args.artifact_dir / analysis_png.name)
+            scene_ok = True
+            if not roam_res["goal_reached"]:
+                failures.append(f"{fld.scene_id}: goal_not_reached ({roam_res['goal_err_m']}m)")
+                scene_ok = False
+            if roam_res["san_frames"] <= 0 or roam_res["navd_live_cells"] <= 0:
+                failures.append(f"{fld.scene_id}: missing live ROAM semantics")
+                scene_ok = False
+            for zid, zinfo in roam_res["zone_clearances"].items():
+                if zinfo["expect_roam_avoid"] and zinfo["crossed"]:
+                    failures.append(f"{fld.scene_id}/{zid}: crossed hazard in ROAM run (clr={zinfo['min_clearance_m']}m)")
+                    scene_ok = False
 
-    report = {
-        "ok": len(failures) == 0,
-        "failures": failures,
-        "analysis_png": str(analysis_png),
-        "scenes": report_scenes,
-    }
-    (args.out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[wilderness] ok={report['ok']} failures={failures} analysis={analysis_png}", flush=True)
-    return 0 if report["ok"] else 1
+            report_entry: dict[str, Any] = {
+                "scene_id": fld.scene_id,
+                "baseline": _strip_heavy(base_res),
+                "roam": _strip_heavy(roam_res),
+                "media": {},
+            }
+            report_scenes.append(report_entry)
+            scene_runs.append((fld, roam_res, base_res, report_entry, scene_ok))
+
+        if args.record_video:
+            for fld, roam_res, base_res, report_entry, scene_ok in scene_runs:
+                if not scene_ok:
+                    print(f"[video] skipping {fld.scene_id} due to failed closed-loop", flush=True)
+                    continue
+                is_flagship = fld.scene_id == "wilderness_mountain_trail"
+                mp4_name = "wilderness_mountain_roam_motion.mp4" if is_flagship else f"{fld.scene_id}_motion.mp4"
+                mp4_p = args.out_dir / mp4_name
+                gif_p = (args.out_dir / "wilderness_mountain_roam_preview.gif") if is_flagship else None
+                sb_p = (args.out_dir / "wilderness_mountain_keyframes.png") if is_flagship else None
+                vid_meta = _render_motion_video_and_keyframes(
+                    fld, roam_res["records"], roam_res["san_events"],
+                    base_res["trajectory_xyz"], mp4_p, out_gif=gif_p, out_storyboard=sb_p,
+                    fps=video_fps, renderer_mode=args.renderer, blender_client=blender_client,
+                    blender_state=blender_state, cycles_samples=args.cycles_samples,
+                )
+                report_entry["media"] = vid_meta
+                if args.artifact_dir is not None:
+                    args.artifact_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(mp4_p, args.artifact_dir / mp4_name)
+                    if gif_p and gif_p.is_file():
+                        shutil.copy2(gif_p, args.artifact_dir / gif_p.name)
+                    if sb_p and sb_p.is_file():
+                        shutil.copy2(sb_p, args.artifact_dir / sb_p.name)
+
+        analysis_png = args.out_dir / "wilderness_roam_multiterrain_analysis.png"
+        _render_multiterrain_analysis(analysis_items, analysis_png)
+        if args.artifact_dir is not None:
+            args.artifact_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(analysis_png, args.artifact_dir / analysis_png.name)
+
+        report = {
+            "ok": len(failures) == 0,
+            "renderer": args.renderer,
+            "failures": failures,
+            "analysis_png": str(analysis_png),
+            "scenes": report_scenes,
+        }
+        (args.out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"[wilderness] ok={report['ok']} failures={failures} analysis={analysis_png}", flush=True)
+        return 0 if report["ok"] else 1
+    finally:
+        if blender_client is not None:
+            blender_client.close()
 
 
 if __name__ == "__main__":

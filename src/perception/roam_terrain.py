@@ -183,6 +183,11 @@ def _http_json(
                 time.sleep(float(retry_backoff_s) * (2**attempt))
                 continue
             raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:400]}") from exc
+        except (urllib.error.URLError, TimeoutError):
+            if attempt + 1 < attempts:
+                time.sleep(float(retry_backoff_s) * (2**attempt))
+                continue
+            raise
     raise RuntimeError(f"HTTP request failed after {attempts} attempts: {url}")
 
 
