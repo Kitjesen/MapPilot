@@ -23,6 +23,7 @@ inline constexpr std::uint32_t kFormatUnknown = 0;
 inline constexpr std::uint32_t kFormatRgb8 = 1;
 inline constexpr std::uint32_t kFormatBgr8 = 2;
 inline constexpr std::uint32_t kFormatDepthU16 = 3;
+inline constexpr std::uint32_t kFormatNv12 = 4;
 inline constexpr double kDepthScaleMetersPerMillimeter = 0.001;
 inline constexpr std::uint32_t kMaxDimension = 16384;
 inline constexpr std::uint32_t kMaxPayloadBytes = 128u * 1024u * 1024u;
@@ -147,6 +148,24 @@ inline bool checkedImagePayloadBytes(
   return true;
 }
 
+inline bool checkedNv12PayloadBytes(
+    const RecordHeader& header,
+    std::uint64_t* payload_bytes) noexcept {
+  if (payload_bytes == nullptr || (header.width & 1u) != 0 ||
+      (header.height & 1u) != 0) {
+    return false;
+  }
+  *payload_bytes = 0;
+  const auto width = static_cast<std::uint64_t>(header.width);
+  const auto total_rows = static_cast<std::uint64_t>(header.height) +
+      static_cast<std::uint64_t>(header.height / 2u);
+  if (width != 0 && total_rows > std::numeric_limits<std::uint64_t>::max() / width) {
+    return false;
+  }
+  *payload_bytes = width * total_rows;
+  return true;
+}
+
 inline bool hasValidDimensions(const RecordHeader& header) noexcept {
   return header.width > 0 && header.height > 0 &&
       header.width <= kMaxDimension && header.height <= kMaxDimension;
@@ -236,6 +255,22 @@ inline RecordValidation validateRecordHeader(const RecordHeader& header) noexcep
   }
 
   if (header.kind == kKindColor) {
+    if (header.format == kFormatNv12) {
+      if ((header.width & 1u) != 0 || (header.height & 1u) != 0) {
+        return RecordValidation::kInvalidDimensions;
+      }
+      if (header.channels != 1) {
+        return RecordValidation::kInvalidColorChannels;
+      }
+      std::uint64_t expected = 0;
+      if (!checkedNv12PayloadBytes(header, &expected) ||
+          expected > kMaxPayloadBytes) {
+        return RecordValidation::kPayloadTooLarge;
+      }
+      return header.payload_size == expected
+          ? RecordValidation::kValid
+          : RecordValidation::kPayloadSizeMismatch;
+    }
     if (header.format != kFormatRgb8 && header.format != kFormatBgr8) {
       return RecordValidation::kInvalidColorFormat;
     }

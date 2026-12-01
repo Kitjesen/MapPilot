@@ -162,6 +162,7 @@ class ImageFormat(Enum):
     RGB = "RGB"
     RGBA = "RGBA"
     GRAY = "GRAY"
+    NV12 = "NV12"
     DEPTH_F32 = "DEPTH_F32"  # float32 metres
     DEPTH_U16 = "DEPTH_U16"  # uint16 millimetres
 
@@ -177,9 +178,32 @@ _ROS_IMAGE_ENCODING = {
     ImageFormat.RGB: "rgb8",
     ImageFormat.RGBA: "rgba8",
     ImageFormat.GRAY: "mono8",
+    ImageFormat.NV12: "nv12",
     ImageFormat.DEPTH_F32: "32FC1",
     ImageFormat.DEPTH_U16: "16UC1",
 }
+
+
+def _nv12_to_color(data: Any, *, to_rgb: bool) -> Any:
+    try:
+        import cv2  # type: ignore[import-untyped]
+
+        code = cv2.COLOR_YUV2RGB_NV12 if to_rgb else cv2.COLOR_YUV2BGR_NV12
+        return cv2.cvtColor(np.ascontiguousarray(data), code)
+    except ImportError:
+        arr = np.asarray(data)
+        h = (int(arr.shape[0]) * 2) // 3
+        w = int(arr.shape[1])
+        y = arr[:h, :w].astype(np.float32)
+        uv = arr[h : h + h // 2, :w].reshape(h // 2, w // 2, 2).astype(np.float32)
+        u = np.repeat(np.repeat(uv[:, :, 0], 2, axis=0), 2, axis=1) - 128.0
+        v = np.repeat(np.repeat(uv[:, :, 1], 2, axis=0), 2, axis=1) - 128.0
+        y_adj = 1.164383 * np.maximum(y - 16.0, 0.0)
+        r = np.clip(y_adj + 1.596027 * v, 0.0, 255.0).astype(np.uint8)
+        g = np.clip(y_adj - 0.391762 * u - 0.812968 * v, 0.0, 255.0).astype(np.uint8)
+        b = np.clip(y_adj + 2.017232 * u, 0.0, 255.0).astype(np.uint8)
+        channels = (r, g, b) if to_rgb else (b, g, r)
+        return np.stack(channels, axis=-1)
 
 
 @dataclass
@@ -207,6 +231,7 @@ class Image:
     # Host-local source metadata; zero means the producer did not declare it.
     source_generation: int = 0
     source_sequence: int = 0
+    upright: bool = False
 
     def __post_init__(self) -> None:
         if not is_numpy_array(self.data):
@@ -249,7 +274,8 @@ class Image:
     @property
     def height(self) -> int:
         if is_numpy_array(self.data):
-            return int(self.data.shape[0])
+            rows = int(self.data.shape[0])
+            return (rows * 2) // 3 if self.format is ImageFormat.NV12 else rows
         return len(self.data) if isinstance(self.data, list) else 0
 
     @property
@@ -263,6 +289,8 @@ class Image:
 
     @property
     def channels(self) -> int:
+        if self.format is ImageFormat.NV12:
+            return 3
         if is_numpy_array(self.data):
             return 1 if self.data.ndim == 2 else int(self.data.shape[2])
         if isinstance(self.data, list) and self.data and isinstance(self.data[0], list):
@@ -326,6 +354,17 @@ class Image:
                 source_generation=self.source_generation,
                 source_sequence=self.source_sequence,
             )
+        if self.format is ImageFormat.NV12:
+            return Image(
+                data=_nv12_to_color(self.data, to_rgb=True),
+                format=ImageFormat.RGB,
+                ts=self.ts,
+                frame_id=self.frame_id,
+                is_bigendian=self.is_bigendian,
+                source_generation=self.source_generation,
+                source_sequence=self.source_sequence,
+                upright=self.upright,
+            )
         raise ValueError(f"Cannot convert {self.format} to RGB")
 
     def to_bgr(self) -> Image:
@@ -341,6 +380,7 @@ class Image:
                 is_bigendian=self.is_bigendian,
                 source_generation=self.source_generation,
                 source_sequence=self.source_sequence,
+                upright=self.upright,
             )
         if self.format is ImageFormat.RGBA:
             return Image(
@@ -351,6 +391,7 @@ class Image:
                 is_bigendian=self.is_bigendian,
                 source_generation=self.source_generation,
                 source_sequence=self.source_sequence,
+                upright=self.upright,
             )
         if self.format is ImageFormat.GRAY:
             return Image(
@@ -361,13 +402,53 @@ class Image:
                 is_bigendian=self.is_bigendian,
                 source_generation=self.source_generation,
                 source_sequence=self.source_sequence,
+                upright=self.upright,
+            )
+        if self.format is ImageFormat.NV12:
+            return Image(
+                data=_nv12_to_color(self.data, to_rgb=False),
+                format=ImageFormat.BGR,
+                ts=self.ts,
+                frame_id=self.frame_id,
+                is_bigendian=self.is_bigendian,
+                source_generation=self.source_generation,
+                source_sequence=self.source_sequence,
+                upright=self.upright,
             )
         raise ValueError(f"Cannot convert {self.format} to BGR")
+
+    def luma_plane(self) -> np.ndarray:
+        """Return a 2-D uint8 luma view without copying when already NV12 or GRAY."""
+        if self.format is ImageFormat.NV12:
+            return self.data[: self.height, : self.width]
+        if self.format is ImageFormat.GRAY:
+            return self.data
+        return self.to_grayscale().data
+
+    def nv12_planes(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(y_hw, uv_hh_hw_2)`` views for an ``ImageFormat.NV12`` frame."""
+        if self.format is not ImageFormat.NV12:
+            raise ValueError(f"Expected ImageFormat.NV12, got {self.format}")
+        h, w = self.height, self.width
+        y = self.data[:h, :w]
+        uv = self.data[h : h + h // 2, :w].reshape(h // 2, w // 2, 2)
+        return y, uv
 
     def to_grayscale(self) -> Image:
         """Convert to single-channel grayscale."""
         if self.format is ImageFormat.GRAY:
             return self
+        if self.format is ImageFormat.NV12:
+            return Image(
+                data=self.luma_plane().copy(),
+                format=ImageFormat.GRAY,
+                ts=self.ts,
+                frame_id=self.frame_id,
+                is_bigendian=self.is_bigendian,
+                source_generation=self.source_generation,
+                source_sequence=self.source_sequence,
+                upright=self.upright,
+            )
         if self.format in (ImageFormat.BGR, ImageFormat.RGB):
             # ITU-R BT.601 luma weights
             if self.format is ImageFormat.RGB:

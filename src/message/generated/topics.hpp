@@ -20,9 +20,15 @@ inline constexpr TopicContract kCameraColor{
 inline constexpr TopicContract kCameraDepth{
     "/camera/depth/image_raw", "rt/camera/depth", "lingtu.dds.Image",
     dds::QosProfile::CameraStream};
+inline constexpr TopicContract kCameraH264{
+    "/camera/color/h264", "rt/camera/color/h264", "lingtu.dds.EncodedVideoFrame",
+    dds::QosProfile::CameraStream};
 inline constexpr TopicContract kCameraInfo{
     "/camera/color/camera_info", "rt/camera/info", "lingtu.dds.CameraInfo",
     dds::QosProfile::CameraInfo};
+inline constexpr TopicContract kCameraVideoControl{
+    "/camera/video/control", "rt/camera/video/control", "lingtu.dds.VideoControlCommand",
+    dds::QosProfile::ControlCommand};
 inline constexpr TopicContract kNavCloudClearing{
     "/nav/cloud_clearing", "rt/nav/cloud_clearing", "lingtu.dds.Bool",
     dds::QosProfile::ControlCommand};
@@ -321,7 +327,9 @@ inline constexpr TopicContract kNavTraversability{
 inline constexpr TopicContract kTopicContracts[] = {
     kCameraColor,
     kCameraDepth,
+    kCameraH264,
     kCameraInfo,
+    kCameraVideoControl,
     kNavCloudClearing,
     kNavCmdVel,
     kSlamCumulativeMapCloud,

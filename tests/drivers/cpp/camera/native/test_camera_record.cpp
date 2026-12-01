@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "camera_record.hpp"
+#include "image_transform.hpp"
 
 namespace {
 
@@ -254,6 +255,47 @@ int main() {
   CHECK(record::isValidRecordTimeoutMs(record::kMinRecordTimeoutMs));
   CHECK(record::isValidRecordTimeoutMs(record::kMaxRecordTimeoutMs));
   CHECK(!record::isValidRecordTimeoutMs(record::kMaxRecordTimeoutMs + 1));
+
+  // NV12 record validation and single-pass rotation transforms.
+  auto nv12_hdr = record::makeRecordHeader(record::kKindColor);
+  nv12_hdr.width = 4;
+  nv12_hdr.height = 2;
+  nv12_hdr.channels = 1;
+  nv12_hdr.format = record::kFormatNv12;
+  nv12_hdr.timestamp_s = 1.0;
+  nv12_hdr.payload_size = 12;
+  CHECK(record::validateRecordHeader(nv12_hdr) == RecordValidation::kValid);
+  nv12_hdr.width = 3;
+  nv12_hdr.payload_size = 9;
+  CHECK(record::validateRecordHeader(nv12_hdr) == RecordValidation::kInvalidDimensions);
+
+  // 4x2 NV12 frame rotated 180 deg must reverse Y and keep [U, V] byte pairs intact.
+  const std::vector<std::uint8_t> src_nv12 = {
+      1, 2, 3, 4, 5, 6, 7, 8,
+      10, 20, 30, 40,
+  };
+  std::vector<std::uint8_t> rot_nv12;
+  std::uint32_t out_w = 0, out_h = 0;
+  lingtu::drivers::camera::transform::rotateNv12(src_nv12.data(), 4, 2, 180, rot_nv12, out_w, out_h);
+  CHECK(out_w == 4 && out_h == 2);
+  CHECK(rot_nv12 == (std::vector<std::uint8_t>{8, 7, 6, 5, 4, 3, 2, 1, 30, 40, 10, 20}));
+
+  // 2x2 RGB -> 180 deg upright NV12 conversion + intrinsics rotation check.
+  const std::vector<std::uint8_t> rgb = {
+      255, 0, 0,   0, 255, 0,
+      0, 0, 255,   255, 255, 255,
+  };
+  std::vector<std::uint8_t> conv_nv12;
+  lingtu::drivers::camera::transform::packedColorToNv12(
+      rgb.data(), 2, 2, false, 180, conv_nv12, out_w, out_h);
+  CHECK(out_w == 2 && out_h == 2);
+  CHECK(conv_nv12.size() == 6);
+  CHECK(conv_nv12[0] == 235);  // bottom-right white pixel rotated to top-left
+
+  auto rot_intr = validIntrinsics();
+  lingtu::drivers::camera::transform::rotateIntrinsics(rot_intr, 180);
+  CHECK(rot_intr.cx == 639.0 - 320.0);
+  CHECK(rot_intr.cy == 479.0 - 240.0);
 
   return failures == 0 ? 0 : 1;
 }

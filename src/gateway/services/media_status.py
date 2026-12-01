@@ -201,7 +201,7 @@ def build_camera_video_diagnostics(gw: Any, video: Mapping[str, Any]) -> dict[st
     camera = build_camera_status(gw)
     now = time.time()
     raw = _mapping(video.get("source_status"))
-    native = video.get("backend") == "gstreamer"
+    native = video.get("backend") in {"native", "gstreamer"}
     age = video.get("source_status_age_s")
     valid = raw.get("schema_version") == "lingtu.camera_video.status.v1" and all(
         isinstance(raw.get(name), (int, float))

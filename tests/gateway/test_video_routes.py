@@ -76,7 +76,7 @@ def test_native_status_and_resource_deletion(monkeypatch):
         monkeypatch, upstream, native="http://127.0.0.1:9090/whep/endpoint", ice=ice
     )
     status = client.get("/api/v1/webrtc/status").json()
-    assert status["available"] and status["backend"] == "gstreamer"
+    assert status["available"] and status["backend"] == "native"
     assert status["ice_servers"] == ice
     assert status["rotation_degrees"] == 180
     answer = client.post("/api/v1/webrtc/whep?src=cam", content="offer")
@@ -259,3 +259,43 @@ def test_diagnostics_reports_active_go2rtc_producer_as_ready(monkeypatch):
     assert status["whep"]["available"] is True
     assert status["ready_for_receiver"] is True
     assert status["errors"] == []
+
+
+def test_gateway_and_perception_rotation_respect_pre_rotated_flag(monkeypatch):
+    from gateway.gateway_module import GatewayModule
+    from lingtu.assembly.host.stacks import perception as perception_stack
+    from runtime.config import CameraConfig, RobotConfig
+    from runtime.module import Module
+
+    monkeypatch.setattr("runtime.config.get_config", lambda: SimpleNamespace(camera=SimpleNamespace(rotate=180)))
+    monkeypatch.delenv("LINGTU_WEBRTC_ROTATION", raising=False)
+    monkeypatch.setenv("LINGTU_CAMERA_PRE_ROTATED", "1")
+    assert GatewayModule.resolve_webrtc_rotation() == 0
+
+    monkeypatch.setenv("LINGTU_WEBRTC_ROTATION", "90")
+    assert GatewayModule.resolve_webrtc_rotation() == 90
+
+    monkeypatch.delenv("LINGTU_WEBRTC_ROTATION", raising=False)
+    monkeypatch.delenv("LINGTU_CAMERA_PRE_ROTATED", raising=False)
+    assert GatewayModule.resolve_webrtc_rotation() == 180
+
+    class FakeModule(Module):
+        pass
+
+    monkeypatch.setattr(perception_stack, "stack_module", lambda *_a, **_kw: FakeModule)
+    monkeypatch.setattr(perception_stack, "optional_stack_module", lambda *_a, **_kw: None)
+    monkeypatch.setattr(perception_stack, "optional_fallback_module", lambda *_a, **_kw: None)
+
+    robot = RobotConfig(camera=CameraConfig(rotate=180))
+    bp_explicit = perception_stack.perception(
+        robot_config=robot, camera_rotate=0, use_driver_camera=False, detector="none",
+    )
+    cam_explicit = next(e for e in bp_explicit._entries if e.alias == "camera")
+    assert cam_explicit.config["rotate"] == 0
+
+    monkeypatch.setenv("LINGTU_CAMERA_PRE_ROTATED", "1")
+    bp_prerot = perception_stack.perception(
+        robot_config=robot, use_driver_camera=False, detector="none",
+    )
+    cam_prerot = next(e for e in bp_prerot._entries if e.alias == "camera")
+    assert cam_prerot.config["rotate"] == 0

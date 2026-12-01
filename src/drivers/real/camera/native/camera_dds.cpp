@@ -1,6 +1,7 @@
 #include <lingtu/settings.hpp>
 
 #include "camera_record.hpp"
+#include "image_transform.hpp"
 #include "shm_frame_ring.hpp"
 #include "transport/zenoh/bus.hpp"
 
@@ -95,6 +96,9 @@ struct CliConfig {
               lingtu::settings::camera::camera::capture::depth_height * 2})};
   bool publish_image_dds{lingtu::settings::camera::camera::shm::publish_image_dds};
   std::uint64_t max_frames{0};
+  std::string output_format{"native"};
+  int rotate_deg{0};
+  bool upright{false};
 };
 
 CliConfig parseArgs(int argc, char** argv) {
@@ -150,6 +154,17 @@ CliConfig parseArgs(int argc, char** argv) {
       cfg.max_frames = static_cast<std::uint64_t>(std::stoull(next()));
     } else if (arg == "--capture-stale-timeout-ms") {
       cfg.capture_stale_timeout_ms = std::stoi(next());
+    } else if (arg == "--output-format") {
+      const std::string fmt = next();
+      if (fmt != "native" && fmt != "nv12") {
+        throw std::runtime_error("unsupported --output-format '" + fmt + "'; expected native or nv12");
+      }
+      cfg.output_format = fmt;
+    } else if (arg == "--rotate") {
+      cfg.rotate_deg = lingtu::drivers::camera::transform::normalizeRotation(std::stoi(next()));
+      cfg.upright = true;
+    } else if (arg == "--upright") {
+      cfg.upright = true;
     } else if (arg == "--") {
       while (i + 1 < argc) {
         cfg.capture_args.emplace_back(argv[++i]);
@@ -166,6 +181,7 @@ CliConfig parseArgs(int argc, char** argv) {
                    "                         [--info-shm NAME] [--shm-slot-count N]\n"
                    "                         [--shm-slot-capacity-bytes N]\n"
                    "                         [--publish-image-dds|--no-publish-image-dds]\n"
+                   "                         [--output-format native|nv12] [--rotate DEG] [--upright]\n"
                    "                         [--capture-stale-timeout-ms N]\n"
                    "                         [-- CAPTURE_ARGS...]\n");
       std::exit(0);
@@ -429,10 +445,16 @@ std::string encodingFor(std::uint32_t format) {
   if (format == camera_record::kFormatDepthU16) {
     return "16UC1";
   }
+  if (format == camera_record::kFormatNv12) {
+    return "nv12";
+  }
   return "";
 }
 
 std::uint32_t stepFor(const RecordHeader& header) {
+  if (header.format == camera_record::kFormatNv12) {
+    return header.width;
+  }
   if (header.format == camera_record::kFormatDepthU16) {
     return header.width * 2;
   }
@@ -450,7 +472,8 @@ lingtu::drivers::camera::shm::FrameMetadata toShmMetadata(
     const RecordHeader& header,
     lingtu::drivers::camera::shm::StreamKind stream_kind,
     const std::string& encoding,
-    const std::string& frame_id) {
+    const std::string& frame_id,
+    std::uint32_t flags = 0u) {
   lingtu::drivers::camera::shm::FrameMetadata metadata;
   metadata.stream_kind = stream_kind;
   metadata.timestamp_ns = timestampNs(header.timestamp_s);
@@ -471,6 +494,7 @@ lingtu::drivers::camera::shm::FrameMetadata toShmMetadata(
   metadata.dist_p1 = header.dist_p1;
   metadata.dist_p2 = header.dist_p2;
   metadata.dist_k3 = header.dist_k3;
+  metadata.flags = flags;
   return metadata;
 }
 
@@ -657,7 +681,11 @@ int main(int argc, char** argv) {
                  cfg.record_source == RecordSource::kStdin ? "stdin" : cfg.capture_bin.c_str());
 
     std::vector<std::uint8_t> payload;
+    std::vector<std::uint8_t> transformed_payload;
     payload.reserve(cfg.shm_slot_capacity);
+    transformed_payload.reserve(cfg.shm_slot_capacity);
+    const std::uint32_t shm_flags =
+        cfg.upright ? lingtu::drivers::camera::shm::kFlagUpright : 0u;
     while (g_running) {
       RecordHeader header{};
       payload.clear();
@@ -695,46 +723,115 @@ int main(int argc, char** argv) {
       if (header.kind == kKindIntrinsics) {
         last_info_header = header;
         has_info = true;
+        RecordHeader published_info = header;
+        lingtu::drivers::camera::transform::rotateIntrinsics(published_info, cfg.rotate_deg);
         const auto metadata = toShmMetadata(
-            header,
+            published_info,
             lingtu::drivers::camera::shm::StreamKind::kInfo,
             "camera_info",
-            cfg.frame_id);
+            cfg.frame_id,
+            shm_flags);
         status.info_shm_sequence = info_shm.publish(metadata, nullptr, 0);
-        auto msg = toCameraInfoMsg(header, cfg.frame_id);
+        auto msg = toCameraInfoMsg(published_info, cfg.frame_id);
         dds.writeInfo(msg);
         status.info_frames += 1;
         next_info_publish_s = nowSeconds() + 1.0;
       } else if (header.kind == kKindColor) {
-        const std::string encoding = encodingFor(header.format);
-        const RecordHeader shm_header = has_info
-            ? withCalibrationFrom(header, last_info_header)
-            : header;
+        RecordHeader out_header = header;
+        const std::vector<std::uint8_t>* out_payload = &payload;
+        if (cfg.output_format == "nv12") {
+          std::uint32_t out_w = header.width;
+          std::uint32_t out_h = header.height;
+          if (header.format == camera_record::kFormatNv12) {
+            if (cfg.rotate_deg != 0) {
+              lingtu::drivers::camera::transform::rotateNv12(
+                  payload.data(), header.width, header.height, cfg.rotate_deg,
+                  transformed_payload, out_w, out_h);
+              out_payload = &transformed_payload;
+            }
+          } else {
+            lingtu::drivers::camera::transform::packedColorToNv12(
+                payload.data(), header.width, header.height,
+                header.format == camera_record::kFormatBgr8, cfg.rotate_deg,
+                transformed_payload, out_w, out_h);
+            out_payload = &transformed_payload;
+          }
+          out_header.format = camera_record::kFormatNv12;
+          out_header.channels = 1;
+          out_header.width = out_w;
+          out_header.height = out_h;
+          out_header.payload_size = static_cast<std::uint32_t>(out_payload->size());
+        } else if (cfg.rotate_deg != 0) {
+          std::uint32_t out_w = header.width;
+          std::uint32_t out_h = header.height;
+          if (header.format == camera_record::kFormatNv12) {
+            lingtu::drivers::camera::transform::rotateNv12(
+                payload.data(), header.width, header.height, cfg.rotate_deg,
+                transformed_payload, out_w, out_h);
+          } else {
+            lingtu::drivers::camera::transform::rotateRgbOrBgr(
+                payload.data(), header.width, header.height, cfg.rotate_deg,
+                transformed_payload, out_w, out_h);
+          }
+          out_header.width = out_w;
+          out_header.height = out_h;
+          out_header.payload_size = static_cast<std::uint32_t>(transformed_payload.size());
+          out_payload = &transformed_payload;
+        }
+        const std::string encoding = encodingFor(out_header.format);
+        RecordHeader shm_header = has_info
+            ? withCalibrationFrom(out_header, last_info_header)
+            : out_header;
+        if (has_info && cfg.rotate_deg != 0) {
+          RecordHeader rotated_info = last_info_header;
+          lingtu::drivers::camera::transform::rotateIntrinsics(rotated_info, cfg.rotate_deg);
+          shm_header = withCalibrationFrom(out_header, rotated_info);
+        }
         const auto metadata = toShmMetadata(
             shm_header,
             lingtu::drivers::camera::shm::StreamKind::kColor,
             encoding,
-            cfg.frame_id);
+            cfg.frame_id,
+            shm_flags);
         status.color_shm_sequence =
-            color_shm.publish(metadata, payload.data(), payload.size());
+            color_shm.publish(metadata, out_payload->data(), out_payload->size());
         if (dds.imageDdsEnabled()) {
-          dds.writeColor(header, encoding, cfg.frame_id, payload);
+          dds.writeColor(out_header, encoding, cfg.frame_id, *out_payload);
         }
         status.color_frames += 1;
       } else if (header.kind == kKindDepth) {
-        const std::string encoding = encodingFor(header.format);
-        const RecordHeader shm_header = has_info
-            ? withCalibrationFrom(header, last_info_header)
-            : header;
+        RecordHeader out_header = header;
+        const std::vector<std::uint8_t>* out_payload = &payload;
+        if (cfg.rotate_deg != 0) {
+          std::uint32_t out_w = header.width;
+          std::uint32_t out_h = header.height;
+          lingtu::drivers::camera::transform::rotateDepthU16(
+              payload.data(), header.width, header.height, cfg.rotate_deg,
+              transformed_payload, out_w, out_h);
+          out_header.width = out_w;
+          out_header.height = out_h;
+          out_header.payload_size = static_cast<std::uint32_t>(transformed_payload.size());
+          out_payload = &transformed_payload;
+        }
+        const std::string encoding = encodingFor(out_header.format);
+        RecordHeader shm_header = has_info
+            ? withCalibrationFrom(out_header, last_info_header)
+            : out_header;
+        if (has_info && cfg.rotate_deg != 0) {
+          RecordHeader rotated_info = last_info_header;
+          lingtu::drivers::camera::transform::rotateIntrinsics(rotated_info, cfg.rotate_deg);
+          shm_header = withCalibrationFrom(out_header, rotated_info);
+        }
         const auto metadata = toShmMetadata(
             shm_header,
             lingtu::drivers::camera::shm::StreamKind::kDepth,
             encoding,
-            cfg.frame_id);
+            cfg.frame_id,
+            shm_flags);
         status.depth_shm_sequence =
-            depth_shm.publish(metadata, payload.data(), payload.size());
+            depth_shm.publish(metadata, out_payload->data(), out_payload->size());
         if (dds.imageDdsEnabled()) {
-          dds.writeDepth(header, encoding, cfg.frame_id, payload);
+          dds.writeDepth(out_header, encoding, cfg.frame_id, *out_payload);
         }
         status.depth_frames += 1;
       }
@@ -742,11 +839,13 @@ int main(int argc, char** argv) {
       if (has_info && now_s >= next_info_publish_s) {
         RecordHeader info_header = last_info_header;
         info_header.timestamp_s = now_s;
+        lingtu::drivers::camera::transform::rotateIntrinsics(info_header, cfg.rotate_deg);
         const auto metadata = toShmMetadata(
             info_header,
             lingtu::drivers::camera::shm::StreamKind::kInfo,
             "camera_info",
-            cfg.frame_id);
+            cfg.frame_id,
+            shm_flags);
         status.info_shm_sequence = info_shm.publish(metadata, nullptr, 0);
         auto msg = toCameraInfoMsg(info_header, cfg.frame_id);
         dds.writeInfo(msg);

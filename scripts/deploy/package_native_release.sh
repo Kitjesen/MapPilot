@@ -19,7 +19,11 @@ NATIVE_EXECUTABLES=(
   build/gnss_dds/lingtu_gnss_dds
 )
 if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-  NATIVE_EXECUTABLES+=(build/camera_video/lingtu_camera_webrtc)
+  NATIVE_EXECUTABLES+=(
+    build/camera_video/lingtu_camera_webrtc
+    build/camera_video/lingtu_video_enc
+    build/camera_video/lingtu_whep
+  )
 fi
 
 NAV_EXECUTABLES=(
@@ -215,9 +219,6 @@ run_self_test() {
     "${install_prefix}/bin" \
     "${install_prefix}/etc/lingtu" \
     "${install_prefix}/lib/extensions/depthengine" \
-    "${install_prefix}/lib/lingtu/video/bin" \
-    "${install_prefix}/lib/lingtu/video/lib/aarch64-linux-gnu/gstreamer-1.0" \
-    "${install_prefix}/lib/lingtu/video/libexec/gstreamer-1.0" \
     "${install_prefix}/share/lingtu/schemas"
   printf '0.0.0\n' > "${test_root}/source/VERSION"
   printf 'native release self-test\n' > "${test_root}/source/config/self-test.txt"
@@ -286,20 +287,6 @@ run_self_test() {
   for relative in "${NAV_LIBRARIES[@]}"; do
     install -m 0644 /dev/null "${install_prefix}/lib/${relative}"
   done
-  printf '%s\n' aarch64 > "${install_prefix}/lib/lingtu/video/runtime-arch"
-  cat > "${install_prefix}/lib/lingtu/video/env.sh" <<'EOF'
-_lingtu_video_prefix="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export PATH="${_lingtu_video_prefix}/bin:${PATH}"
-export GST_PLUGIN_PATH="${_lingtu_video_prefix}/lib/aarch64-linux-gnu/gstreamer-1.0"
-export GST_PLUGIN_SCANNER="${_lingtu_video_prefix}/libexec/gstreamer-1.0/gst-plugin-scanner"
-unset _lingtu_video_prefix
-EOF
-  install -m 0644 /dev/null \
-    "${install_prefix}/lib/lingtu/video/lib/aarch64-linux-gnu/gstreamer-1.0/libgstwebrtcsink.so"
-  install -m 0755 /dev/null \
-    "${install_prefix}/lib/lingtu/video/libexec/gstreamer-1.0/gst-plugin-scanner"
-  install -m 0755 /dev/null \
-    "${install_prefix}/lib/lingtu/video/bin/gst-inspect-1.0"
   for relative in "${RECORDING_EXECUTABLES[@]}"; do
     install -m 0755 /dev/null "${install_prefix}/bin/${relative}"
   done
@@ -472,8 +459,6 @@ assert metadata["architecture"] == "aarch64"
 assert metadata["requiredLibraries"] == payload["requiredLibraries"] == sorted(found)
 verify(metadata)
 assert "liblingtu_nav_client.so" in found
-assert "lingtu/video/runtime-arch" not in found
-assert "lingtu/video/env.sh" not in found
 PY
   tar_listing="$(tar -tzf "${tarball}")"
   grep -Fq 'lingtu-0.0.0-aarch64-native-release/metadata.json' \
@@ -551,19 +536,13 @@ PY
     'lingtu-0.0.0-aarch64-native-release/build/camera_dds/lingtu_camera_dds' \
     <<<"${tar_listing}"
   grep -Fq \
-    'lingtu-0.0.0-aarch64-native-release/lib/lingtu/video/env.sh' \
+    'lingtu-0.0.0-aarch64-native-release/build/camera_video/lingtu_camera_webrtc' \
     <<<"${tar_listing}"
   grep -Fq \
-    'lingtu-0.0.0-aarch64-native-release/lib/lingtu/video/runtime-arch' \
+    'lingtu-0.0.0-aarch64-native-release/build/camera_video/lingtu_video_enc' \
     <<<"${tar_listing}"
   grep -Fq \
-    'lingtu-0.0.0-aarch64-native-release/lib/lingtu/video/lib/aarch64-linux-gnu/gstreamer-1.0/libgstwebrtcsink.so' \
-    <<<"${tar_listing}"
-  grep -Fq \
-    'lingtu-0.0.0-aarch64-native-release/lib/lingtu/video/libexec/gstreamer-1.0/gst-plugin-scanner' \
-    <<<"${tar_listing}"
-  grep -Fq \
-    'lingtu-0.0.0-aarch64-native-release/lib/lingtu/video/bin/gst-inspect-1.0' \
+    'lingtu-0.0.0-aarch64-native-release/build/camera_video/lingtu_whep' \
     <<<"${tar_listing}"
   grep -Fq \
     'lingtu-0.0.0-aarch64-native-release/build/orbbec_native/orbbec_capture' \
@@ -1264,6 +1243,9 @@ prepare_default_install_prefix() {
   for component in "${cmake_components[@]}"; do
     install_cmake_tree "${ROOT}/build/${component}"
   done
+  if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
+    install_pure_rust_bin_list "${ROOT}/build/camera_video" lingtu_whep
+  fi
 
   install_pure_rust_bin_list "${ROOT}/build/slam_core" slamd slamctl
   install_pure_rust_nav_endpoint "${ROOT}/build/nav_endpoint"
@@ -1356,32 +1338,6 @@ require_install_library() {
     exit 1
   fi
 }
-
-if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-VIDEO_RUNTIME_DIR="${INSTALL_PREFIX}/lib/lingtu/video"
-if [[ ! -r "${VIDEO_RUNTIME_DIR}/env.sh" || ! -r "${VIDEO_RUNTIME_DIR}/runtime-arch" ]]; then
-  echo "Standard install prefix is missing the prepared camera-video runtime: ${VIDEO_RUNTIME_DIR}" >&2
-  exit 1
-fi
-VIDEO_RUNTIME_ARCH="$(tr -d '[:space:]' < "${VIDEO_RUNTIME_DIR}/runtime-arch")"
-if [[ "${VIDEO_RUNTIME_ARCH}" != "${ARCH}" ]]; then
-  echo "Camera-video runtime architecture ${VIDEO_RUNTIME_ARCH} does not match release ${ARCH}" >&2
-  exit 1
-fi
-if [[ ! -d "${VIDEO_RUNTIME_DIR}/lib" ]] \
-    || [[ -z "$(find "${VIDEO_RUNTIME_DIR}/lib" -type f -name 'libgst*.so' -print -quit)" ]]; then
-  echo "Standard install prefix is missing camera-video GStreamer plugins: ${VIDEO_RUNTIME_DIR}/lib" >&2
-  exit 1
-fi
-if [[ ! -x "${VIDEO_RUNTIME_DIR}/libexec/gstreamer-1.0/gst-plugin-scanner" ]]; then
-  echo "Standard install prefix is missing the camera-video plugin scanner" >&2
-  exit 1
-fi
-if [[ ! -x "${VIDEO_RUNTIME_DIR}/bin/gst-inspect-1.0" ]]; then
-  echo "Standard install prefix is missing camera-video runtime tools" >&2
-  exit 1
-fi
-fi
 
 for relative in "${NATIVE_EXECUTABLES[@]}"; do
   require_install_executable "$(basename "${relative}")"

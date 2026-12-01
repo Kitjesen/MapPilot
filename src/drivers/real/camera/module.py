@@ -26,6 +26,8 @@ from runtime.registry import register
 from runtime.stream import Out
 from runtime.tf.frames import FRAMES
 
+from ._rotation import normalize_camera_rotation, rotate_camera_intrinsics, rotate_image_array
+
 logger = logging.getLogger(__name__)
 
 _HEADER = struct.Struct("<4sHHIIIIddddddIddddd")
@@ -208,7 +210,9 @@ class OrbbecNativeCameraModule(Module, layer=1):
         )
         self._device = str(config.get("device") or CAMERA_ROLE)
         self._camera_backend = CAMERA_BACKEND_ORBBEC
-        self._rotate = int(rotate if rotate is not None else config.get("rotate", 0))
+        self._rotate = normalize_camera_rotation(
+            rotate if rotate is not None else config.get("rotate", 0)
+        )
         self._frame_id = str(frame_id or config["frame_id"])
         self._timeout_ms = int(config["timeout_ms"])
         self._startup_timeout_ms = int(config["startup_timeout_ms"])
@@ -460,6 +464,7 @@ class OrbbecNativeCameraModule(Module, layer=1):
                 format=ImageFormat.BGR,
                 ts=float(record["ts"]) or time.time(),
                 frame_id=self._frame_id,
+                upright=bool(self._rotate),
             )
         )
 
@@ -477,71 +482,15 @@ class OrbbecNativeCameraModule(Module, layer=1):
                 format=ImageFormat.DEPTH_U16,
                 ts=float(record["ts"]) or time.time(),
                 frame_id=self._frame_id,
+                upright=bool(self._rotate),
             )
         )
 
     def _rotate_array(self, arr):
-        if self._rotate == 90:
-            return np.rot90(arr, k=3)
-        if self._rotate == 180:
-            return np.rot90(arr, k=2)
-        if self._rotate == 270:
-            return np.rot90(arr, k=1)
-        return arr
+        return rotate_image_array(arr, self._rotate)
 
     def _rotate_intrinsics(self, intrinsics: CameraIntrinsics) -> CameraIntrinsics:
-        w, h = intrinsics.width, intrinsics.height
-        fx, fy = intrinsics.fx, intrinsics.fy
-        cx, cy = intrinsics.cx, intrinsics.cy
-        if self._rotate == 90:
-            return CameraIntrinsics(
-                fx=fy,
-                fy=fx,
-                cx=float(h - 1 - cy),
-                cy=float(cx),
-                width=h,
-                height=w,
-                frame_id=intrinsics.frame_id,
-                depth_scale=intrinsics.depth_scale,
-                dist_k1=intrinsics.dist_k1,
-                dist_k2=intrinsics.dist_k2,
-                dist_p1=intrinsics.dist_p1,
-                dist_p2=intrinsics.dist_p2,
-                dist_k3=intrinsics.dist_k3,
-            )
-        if self._rotate == 180:
-            return CameraIntrinsics(
-                fx=fx,
-                fy=fy,
-                cx=float(w - 1 - cx),
-                cy=float(h - 1 - cy),
-                width=w,
-                height=h,
-                frame_id=intrinsics.frame_id,
-                depth_scale=intrinsics.depth_scale,
-                dist_k1=intrinsics.dist_k1,
-                dist_k2=intrinsics.dist_k2,
-                dist_p1=intrinsics.dist_p1,
-                dist_p2=intrinsics.dist_p2,
-                dist_k3=intrinsics.dist_k3,
-            )
-        if self._rotate == 270:
-            return CameraIntrinsics(
-                fx=fy,
-                fy=fx,
-                cx=float(cy),
-                cy=float(w - 1 - cx),
-                width=h,
-                height=w,
-                frame_id=intrinsics.frame_id,
-                depth_scale=intrinsics.depth_scale,
-                dist_k1=intrinsics.dist_k1,
-                dist_k2=intrinsics.dist_k2,
-                dist_p1=intrinsics.dist_p1,
-                dist_p2=intrinsics.dist_p2,
-                dist_k3=intrinsics.dist_k3,
-            )
-        return intrinsics
+        return rotate_camera_intrinsics(intrinsics, self._rotate)
 
 
 CameraModule = OrbbecNativeCameraModule

@@ -18,9 +18,29 @@ from pathlib import Path
 SHM_MAGIC = b"LTCSHM01"
 SHM_SCHEMA_VERSION = 1
 SHM_SCHEMA = "lingtu.camera.shm_frame.v1"
+FLAG_UPRIGHT = 1 << 0
 SUPERBLOCK = struct.Struct("<8sHHHHIIIIQQQQ")
 SLOT_HEADER = struct.Struct("<QQQIIIIIIIIHHHH16s64s10d24sQ")
 POSIX_SHM_DIRECTORY = Path("/dev/shm")
+
+
+def _expected_image_payload_bytes(encoding: str, width: int, height: int, stride: int) -> int | None:
+    if encoding == "nv12":
+        if width <= 0 or height <= 0 or (width & 1) or (height & 1) or stride < width:
+            return None
+        return stride * (height + height // 2)
+    bytes_per_pixel = {
+        "rgb8": 3,
+        "bgr8": 3,
+        "rgba8": 4,
+        "mono8": 1,
+        "8UC1": 1,
+        "16UC1": 2,
+        "32FC1": 4,
+    }.get(encoding)
+    if bytes_per_pixel is None or width <= 0 or height <= 0 or stride < width * bytes_per_pixel:
+        return None
+    return stride * height
 
 
 class StreamKind(IntEnum):
@@ -70,6 +90,7 @@ class FrameSnapshot:
     frame_id: str
     payload: bytes
     source_generation: int = 0
+    flags: int = 0
     fx: float = 0.0
     fy: float = 0.0
     cx: float = 0.0
@@ -86,6 +107,12 @@ class FrameSnapshot:
         """Return the Unix timestamp in seconds."""
 
         return self.timestamp_ns * 1e-9
+
+    @property
+    def upright(self) -> bool:
+        """Return whether pixels and intrinsics are already rotated upright."""
+
+        return bool(self.flags & FLAG_UPRIGHT)
 
 
 class ShmFrameWriter:
@@ -168,6 +195,7 @@ class ShmFrameWriter:
         encoding: str,
         frame_id: str,
         payload: bytes | bytearray | memoryview,
+        flags: int = 0,
         fx: float = 0.0,
         fy: float = 0.0,
         cx: float = 0.0,
@@ -222,7 +250,7 @@ class ShmFrameWriter:
             len(payload_bytes),
             self.slot_capacity,
             0,
-            0,
+            int(flags),
             0,
             int(self.stream_kind),
             len(encoding_bytes),
@@ -344,19 +372,15 @@ class ShmFrameWriter:
             if stride != 0 or payload_size != 0:
                 raise ValueError("camera info SHM frame must not carry image bytes")
             return
-        if stride <= 0 or payload_size != stride * height:
-            raise ValueError("camera image SHM payload must equal stride * height")
-        bytes_per_pixel = {
-            "rgb8": 3,
-            "bgr8": 3,
-            "rgba8": 4,
-            "mono8": 1,
-            "8UC1": 1,
-            "16UC1": 2,
-            "32FC1": 4,
-        }.get(encoding)
-        if bytes_per_pixel is None or stride < width * bytes_per_pixel:
+        if stride <= 0:
+            raise ValueError("camera image SHM stride must be positive")
+        expected = _expected_image_payload_bytes(encoding, width, height, stride)
+        if expected is None:
             raise ValueError("camera image SHM encoding or stride is invalid")
+        if payload_size != expected:
+            if encoding == "nv12":
+                raise ValueError("camera NV12 SHM payload must match stride * (height * 3 / 2)")
+            raise ValueError("camera image SHM payload must equal stride * height")
 
 
 def posix_shm_path(name: str) -> Path:
@@ -582,6 +606,7 @@ class ShmFrameReader:
             encoding=encoding,
             frame_id=frame_id,
             payload=payload,
+            flags=int(slot[9]),
             fx=calibration[0],
             fy=calibration[1],
             cx=calibration[2],
@@ -618,6 +643,13 @@ class ShmFrameReader:
             return
         if width <= 0 or height <= 0 or stride <= 0:
             raise FrameCorrupt("camera SHM image dimensions are invalid")
+        if encoding == "nv12":
+            expected = _expected_image_payload_bytes(encoding, width, height, stride)
+            if expected is None:
+                raise FrameCorrupt("camera NV12 SHM layout or stride is invalid")
+            if payload_size != expected:
+                raise FrameCorrupt("camera NV12 SHM payload does not match layout")
+            return
         if payload_size != stride * height:
             raise FrameCorrupt("camera SHM payload is not exactly stride * height")
         bytes_per_pixel = {

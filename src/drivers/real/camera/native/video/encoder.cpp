@@ -50,15 +50,26 @@ std::string child_status(int status) {
 void validate_frame(const shm::ColorFrame& frame) {
   if (frame.source_generation == 0 || frame.sequence == 0 || frame.timestamp_ns == 0 ||
       frame.width == 0 || frame.height == 0 ||
-      frame.width > std::numeric_limits<std::uint32_t>::max() / 3u ||
-      frame.stride < frame.width * 3u ||
-      frame.height > std::numeric_limits<std::size_t>::max() / frame.stride ||
-      frame.payload.size() != static_cast<std::size_t>(frame.stride) * frame.height ||
-      (frame.encoding != "rgb8" && frame.encoding != "bgr8")) {
+      frame.width > std::numeric_limits<std::uint32_t>::max() / 3u) {
     throw std::invalid_argument("video encoder received an invalid color frame");
   }
   if ((frame.width & 1u) != 0 || (frame.height & 1u) != 0) {
     throw std::invalid_argument("video encoder yuv420p output requires even frame dimensions");
+  }
+  if (frame.encoding == "nv12") {
+    const std::size_t rows = static_cast<std::size_t>(frame.height) * 3u / 2u;
+    if (frame.stride < frame.width ||
+        rows > std::numeric_limits<std::size_t>::max() / frame.stride ||
+        frame.payload.size() != static_cast<std::size_t>(frame.stride) * rows) {
+      throw std::invalid_argument("video encoder received an invalid color frame");
+    }
+    return;
+  }
+  if ((frame.encoding != "rgb8" && frame.encoding != "bgr8") ||
+      frame.stride < frame.width * 3u ||
+      frame.height > std::numeric_limits<std::size_t>::max() / frame.stride ||
+      frame.payload.size() != static_cast<std::size_t>(frame.stride) * frame.height) {
+    throw std::invalid_argument("video encoder received an invalid color frame");
   }
 }
 
@@ -162,7 +173,8 @@ struct Encoder::Impl {
       throw_system_error("creating FFmpeg video encoder pipes", saved_errno);
     }
 
-    const std::string pixel_format = frame.encoding == "rgb8" ? "rgb24" : "bgr24";
+    const std::string pixel_format =
+        frame.encoding == "nv12" ? "nv12" : (frame.encoding == "rgb8" ? "rgb24" : "bgr24");
     const std::string video_size =
         std::to_string(frame.width) + "x" + std::to_string(frame.height);
     const std::string fps = std::to_string(options.fps);
@@ -355,14 +367,17 @@ struct Encoder::Impl {
     }
 
     const auto deadline = std::chrono::steady_clock::now() + options.write_timeout;
-    const std::size_t row_size = static_cast<std::size_t>(frame.width) * 3u;
+    const bool is_nv12 = frame.encoding == "nv12";
+    const std::size_t row_size = static_cast<std::size_t>(frame.width) * (is_nv12 ? 1u : 3u);
+    const std::size_t row_count = is_nv12
+        ? static_cast<std::size_t>(frame.height) * 3u / 2u
+        : static_cast<std::size_t>(frame.height);
     try {
       if (frame.stride == row_size) {
         write_bytes(frame.payload.data(), frame.payload.size(), deadline);
       } else {
-        for (std::uint32_t row = 0; row < frame.height; ++row) {
-          write_bytes(frame.payload.data() + static_cast<std::size_t>(row) * frame.stride,
-                      row_size, deadline);
+        for (std::size_t row = 0; row < row_count; ++row) {
+          write_bytes(frame.payload.data() + row * frame.stride, row_size, deadline);
         }
       }
       last_sequence = frame.sequence;

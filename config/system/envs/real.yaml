@@ -79,7 +79,7 @@ processes:
     target: lt-video.service
     lifecycle: mode
     order: 80
-    timeout_s: 5
+    timeout_s: 20
   explore:
     target: lt-explore.service
     lifecycle: mode

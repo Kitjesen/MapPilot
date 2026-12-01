@@ -227,38 +227,56 @@ class BPUTracker:
             match_thresh=args.match_thresh,
         )
 
-    def track(self, bgr_frame: np.ndarray, text_prompt: str) -> list[TrackedDetection]:
-        """对单帧执行 BPU 检测 + BoT-SORT 跟踪。
-
-        Args:
-            bgr_frame: HxWx3 uint8 BGR 图像。
-            text_prompt: ". " 分隔的目标标签 (e.g. "person . chair . door")。
-
-        Returns:
-            已激活 track 的 TrackedDetection 列表，按 track_id 升序排列。
-            空帧返回空列表。
-        """
-        # 1. BPU 检测
+    def track(self, frame_or_bgr, text_prompt: str) -> list[TrackedDetection]:
+        """Run BPU detection and 2-D tracking from either BGR arrays or NV12 Images."""
+        is_nv12 = (
+            hasattr(frame_or_bgr, "format")
+            and getattr(frame_or_bgr.format, "name", None) == "NV12"
+        )
         t0 = time.perf_counter()
-        if self._candidate_confidence is None:
-            dets: list[Detection2D] = self._detector.detect(bgr_frame, text_prompt)
+        if is_nv12 and hasattr(self._detector, "detect_nv12"):
+            height = int(frame_or_bgr.height)
+            if self._candidate_confidence is None:
+                dets: list[Detection2D] = self._detector.detect_nv12(
+                    frame_or_bgr.data,
+                    text_prompt,
+                    height=height,
+                    width=int(frame_or_bgr.width),
+                )
+            else:
+                dets = self._detector.detect_nv12(
+                    frame_or_bgr.data,
+                    text_prompt,
+                    height=height,
+                    width=int(frame_or_bgr.width),
+                    min_confidence=self._candidate_confidence,
+                )
+            tracker_frame = (
+                frame_or_bgr.luma_plane()
+                if self._tracker_type == "native_bytetrack"
+                else frame_or_bgr.to_bgr().data
+            )
         else:
-            dets = self._detector.detect(bgr_frame, text_prompt, min_confidence=self._candidate_confidence)
+            bgr_frame = frame_or_bgr.to_bgr().data if hasattr(frame_or_bgr, "to_bgr") else frame_or_bgr
+            height = int(bgr_frame.shape[0])
+            if self._candidate_confidence is None:
+                dets = self._detector.detect(bgr_frame, text_prompt)
+            else:
+                dets = self._detector.detect(
+                    bgr_frame, text_prompt, min_confidence=self._candidate_confidence
+                )
+            tracker_frame = bgr_frame
         self.last_detect_ms = (time.perf_counter() - t0) * 1000.0
         self._last_dets = dets
 
-        # 2. 构造跟踪器输入
         t1 = time.perf_counter()
         results = _DetectionResults(dets)
 
-        # 3. BOTSORT/BYTETracker.update()
-        # 返回 (N, 7) float32: [x1, y1, x2, y2, track_id, score, cls, det_idx]
-        # STrack.result = [*xyxy, track_id, score, cls, idx]
-        raw_tracks = self._tracker.update(results, bgr_frame)
+        raw_tracks = self._tracker.update(results, tracker_frame)
         self.last_track_ms = (time.perf_counter() - t1) * 1000.0
 
         if len(raw_tracks) == 0:
-            self._person_counter.update([], frame_height=int(bgr_frame.shape[0]))
+            self._person_counter.update([], frame_height=height)
             return []
 
         # 4. 转换为 TrackedDetection
@@ -292,7 +310,7 @@ class BPUTracker:
             )
 
         tracked.sort(key=lambda t: t.track_id)
-        self._person_counter.update(tracked, frame_height=int(bgr_frame.shape[0]))
+        self._person_counter.update(tracked, frame_height=height)
         return tracked
 
     def reset(self) -> None:

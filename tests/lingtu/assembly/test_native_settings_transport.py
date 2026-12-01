@@ -73,6 +73,7 @@ _REQUIRED_SETTINGS_FIELDS = frozenset(
         "recovery_translation_speed_mps",
         "octo_options.search_resolution_m",
         "octo_options.surface_closing_radius_m",
+        "octo_options.floor_change_penalty",
         "octo_options.max_step_height",
         "octo_options.max_slope",
         "octo_options.max_iterations",

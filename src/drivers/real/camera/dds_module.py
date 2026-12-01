@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import cast
 
 from message.topics import TOPICS, dds_topic_name
+from runtime.config import get_config
 from runtime.contracts import CAMERA_BACKEND_DDS, CAMERA_ROLE
 from runtime.module import Module
 from runtime.msgs.numpy_compat import np
@@ -34,6 +35,13 @@ from runtime.transport.camera_shm import (
     posix_shm_path,
 )
 from runtime.yaml_helpers import load_yaml
+
+from ._rotation import (
+    normalize_camera_rotation,
+    rotate_camera_intrinsics,
+    rotate_image_array,
+    rotate_nv12_array,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,10 +87,14 @@ class DdsCameraModule(Module, layer=1):  # type: ignore[call-arg]
         info_shm_path: str | None = None,
         stale_timeout_s: float = 1.0,
         poll_interval_s: float = 0.005,
+        rotate: int | None = None,
         **kw,
     ) -> None:
         super().__init__(**kw)
         self._domain_id = domain_id
+        self._rotate = normalize_camera_rotation(
+            rotate if rotate is not None else get_config().camera.rotate
+        )
         self._color_topic = color_topic or dds_topic_name(TOPICS.camera_color)
         self._depth_topic = depth_topic or dds_topic_name(TOPICS.camera_depth)
         self._info_topic = info_topic or dds_topic_name(TOPICS.camera_info)
@@ -276,30 +288,46 @@ class DdsCameraModule(Module, layer=1):  # type: ignore[call-arg]
         if frame.stream_kind is not expected_kind:
             raise ValueError(f"{name} SHM carries {frame.stream_kind.name.lower()} frames")
         received_s = time.time()
+        effective_rotate = 0 if frame.upright else self._rotate
         if name == "color":
-            self.color_image.publish(self._decode_image(frame))
+            self.color_image.publish(
+                self._decode_image(
+                    frame,
+                    rotate=effective_rotate,
+                    already_upright=frame.upright,
+                )
+            )
             self._last_color_ts = received_s
         elif name == "depth":
-            self.depth_image.publish(self._decode_image(frame))
+            self.depth_image.publish(
+                self._decode_image(
+                    frame,
+                    rotate=effective_rotate,
+                    already_upright=frame.upright,
+                )
+            )
             self._last_depth_ts = received_s
         else:
-            intrinsics = CameraIntrinsics(
-                fx=frame.fx,
-                fy=frame.fy,
-                cx=frame.cx,
-                cy=frame.cy,
-                width=frame.width,
-                height=frame.height,
-                depth_scale=frame.depth_scale or 0.001,
-                dist_k1=frame.dist_k1,
-                dist_k2=frame.dist_k2,
-                dist_p1=frame.dist_p1,
-                dist_p2=frame.dist_p2,
-                dist_k3=frame.dist_k3,
-                ts=frame.timestamp_s,
-                frame_id=frame.frame_id,
-                source_generation=frame.source_generation,
-                source_sequence=frame.sequence,
+            intrinsics = rotate_camera_intrinsics(
+                CameraIntrinsics(
+                    fx=frame.fx,
+                    fy=frame.fy,
+                    cx=frame.cx,
+                    cy=frame.cy,
+                    width=frame.width,
+                    height=frame.height,
+                    depth_scale=frame.depth_scale or 0.001,
+                    dist_k1=frame.dist_k1,
+                    dist_k2=frame.dist_k2,
+                    dist_p1=frame.dist_p1,
+                    dist_p2=frame.dist_p2,
+                    dist_k3=frame.dist_k3,
+                    ts=frame.timestamp_s,
+                    frame_id=frame.frame_id,
+                    source_generation=frame.source_generation,
+                    source_sequence=frame.sequence,
+                ),
+                effective_rotate,
             )
             self._last_info = intrinsics
             self.camera_info.publish(intrinsics)
@@ -307,7 +335,26 @@ class DdsCameraModule(Module, layer=1):  # type: ignore[call-arg]
         self._frames[name] += 1
 
     @staticmethod
-    def _decode_image(frame: FrameSnapshot) -> Image:
+    def _decode_image(
+        frame: FrameSnapshot,
+        *,
+        rotate: int = 0,
+        already_upright: bool = False,
+    ) -> Image:
+        if frame.encoding == "nv12":
+            total_rows = frame.height + frame.height // 2
+            rows = np.frombuffer(frame.payload, dtype=np.uint8).reshape(total_rows, frame.stride)
+            visible = rows[:, : frame.width]
+            data = rotate_nv12_array(visible, frame.width, frame.height, rotate)
+            return Image(
+                data=np.ascontiguousarray(data),
+                format=ImageFormat.NV12,
+                ts=frame.timestamp_s,
+                frame_id=frame.frame_id,
+                source_generation=frame.source_generation,
+                source_sequence=frame.sequence,
+                upright=already_upright or rotate != 0,
+            )
         formats = {
             "rgb8": (np.uint8, 3, ImageFormat.RGB),
             "bgr8": (np.uint8, 3, ImageFormat.BGR),
@@ -336,6 +383,7 @@ class DdsCameraModule(Module, layer=1):  # type: ignore[call-arg]
         if frame.encoding == "rgb8":
             data = data[..., ::-1]
             image_format = ImageFormat.BGR
+        data = rotate_image_array(data, rotate)
         return Image(
             data=data.copy(),
             format=image_format,
@@ -343,6 +391,7 @@ class DdsCameraModule(Module, layer=1):  # type: ignore[call-arg]
             frame_id=frame.frame_id,
             source_generation=frame.source_generation,
             source_sequence=frame.sequence,
+            upright=already_upright or rotate != 0,
         )
 
     @staticmethod

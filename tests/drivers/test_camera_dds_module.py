@@ -378,3 +378,125 @@ def test_dds_camera_registers_as_camera_backend():
         assert cls.__module__ == "drivers.real.camera.dds_module"
     finally:
         restore(state)
+
+
+def test_camera_module_applies_mounting_rotation_to_frames_and_intrinsics(tmp_path):
+    paths = {
+        "color": tmp_path / "camera_color.shm",
+        "depth": tmp_path / "camera_depth.shm",
+        "info": tmp_path / "camera_info.shm",
+    }
+    write_committed_frame(
+        paths["color"],
+        width=2,
+        height=2,
+        stride=6,
+        encoding="rgb8",
+        payload=bytes([
+            10, 20, 30, 40, 50, 60,
+            70, 80, 90, 100, 110, 120,
+        ]),
+        source_generation=42,
+    )
+    write_committed_frame(
+        paths["depth"],
+        stream_kind=StreamKind.DEPTH,
+        encoding="16UC1",
+        stride=4,
+        payload=(1000).to_bytes(2, "little")
+        + (2000).to_bytes(2, "little")
+        + (3000).to_bytes(2, "little")
+        + (4000).to_bytes(2, "little"),
+        source_generation=42,
+    )
+    write_committed_frame(
+        paths["info"],
+        stream_kind=StreamKind.INFO,
+        encoding="camera_info",
+        stride=0,
+        payload=b"",
+        source_generation=42,
+        calibration=(500.0, 501.0, 0.25, 0.5, 0.001, 0.1, 0.2, 0.3, 0.4, 0.5),
+    )
+    module = DdsCameraModule(
+        color_shm_path=str(paths["color"]),
+        depth_shm_path=str(paths["depth"]),
+        info_shm_path=str(paths["info"]),
+        stale_timeout_s=30.0,
+        poll_interval_s=0.001,
+        rotate=180,
+    )
+    colors = []
+    depths = []
+    infos = []
+    module.color_image.subscribe(colors.append)
+    module.depth_image.subscribe(depths.append)
+    module.camera_info.subscribe(infos.append)
+
+    module.setup()
+    module.start()
+    try:
+        _wait_until(lambda: bool(colors and depths and infos))
+        assert colors[-1].data[0, 0].tolist() == [120, 110, 100]
+        assert colors[-1].data[1, 1].tolist() == [30, 20, 10]
+        assert int(depths[-1].data[0, 0]) == 4000
+        assert int(depths[-1].data[1, 1]) == 1000
+        assert (infos[-1].cx, infos[-1].cy) == (0.75, 0.5)
+        assert infos[-1].source_generation == 42
+        assert infos[-1].source_sequence == 7
+    finally:
+        module.stop()
+
+
+# NV12 frames preserve paired chroma on rotation and respect the upright SHM flag.
+def test_nv12_decode_rotation_and_upright_flag():
+    from runtime.transport.camera_shm import FLAG_UPRIGHT, FrameSnapshot
+    from runtime.msgs.sensor import ImageFormat
+
+    nv12_bytes = bytes([
+        1, 2, 3, 4,
+        5, 6, 7, 8,
+        10, 20, 30, 40,
+    ])
+    raw_snap = FrameSnapshot(
+        schema_version=1,
+        source_generation=1,
+        sequence=1,
+        timestamp_ns=1_000_000,
+        stream_kind=StreamKind.COLOR,
+        width=4,
+        height=2,
+        stride=4,
+        encoding="nv12",
+        frame_id="camera_link",
+        payload=nv12_bytes,
+        flags=0,
+    )
+    rot_img = DdsCameraModule._decode_image(raw_snap, rotate=180)
+    assert rot_img.format is ImageFormat.NV12
+    assert (rot_img.width, rot_img.height, rot_img.channels) == (4, 2, 3)
+    assert rot_img.upright is True
+    assert rot_img.data.tobytes() == bytes([8, 7, 6, 5, 4, 3, 2, 1, 30, 40, 10, 20])
+    assert rot_img.to_bgr().data.shape == (2, 4, 3)
+
+    upright_snap = FrameSnapshot(
+        schema_version=1,
+        source_generation=1,
+        sequence=2,
+        timestamp_ns=2_000_000,
+        stream_kind=StreamKind.COLOR,
+        width=4,
+        height=2,
+        stride=4,
+        encoding="nv12",
+        frame_id="camera_link",
+        payload=nv12_bytes,
+        flags=FLAG_UPRIGHT,
+    )
+    module = DdsCameraModule(rotate=180)
+    published = []
+    module.color_image.subscribe(published.append)
+    module._publish_frame("color", upright_snap)
+    assert len(published) == 1
+    assert published[0].upright is True
+    assert published[0].data.tobytes() == nv12_bytes

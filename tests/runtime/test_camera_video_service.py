@@ -77,39 +77,37 @@ def test_video_launcher_uses_exact_encoder_and_preinstalled_runtime() -> None:
     launcher = _read("scripts/deploy/thunder/run_video.sh")
 
     assert "prepare_camera_video.sh" not in launcher
-    assert 'source "${LINGTU_VIDEO_RUNTIME_ENV}"' in launcher
-    assert ': "${LINGTU_VIDEO_ENCODER:?Set an exact target encoder in /etc/lingtu/video.env}"' in launcher
+    assert ': "${LINGTU_VIDEO_ENCODER:=auto}"' in launcher
     assert '--encoder "${LINGTU_VIDEO_ENCODER}"' in launcher
     assert '--color-shm "${LINGTU_VIDEO_COLOR_SHM}"' in launcher
     assert '--status-file "${LINGTU_VIDEO_STATUS_FILE}"' in launcher
     assert '--idle-timeout-ms "${LINGTU_VIDEO_IDLE_TIMEOUT_MS}"' in launcher
     assert '--metrics "${LINGTU_VIDEO_METRICS_FILE}"' in launcher
+    assert '--rotate "${LINGTU_VIDEO_ROTATE}"' in launcher
+    assert '--domain-id "${LINGTU_DDS_DOMAIN_ID}"' in launcher
     assert 'exec "${LINGTU_VIDEO_BIN}"' in launcher
 
     example = _read("config/video.env.example")
-    assert "LINGTU_VIDEO_ENCODER=" in example
-    assert "LINGTU_VIDEO_RUNTIME_ENV=/opt/lingtu/current/lib/lingtu/video/env.sh" in example
-    assert "Do not copy build/deps/video/prefix/env.sh" in example
+    assert "LINGTU_VIDEO_ENCODER" in example
+    assert "GST_PLUGIN_SCANNER" not in example
 
     packager = _read("scripts/deploy/package_native_release.sh")
     assert "build/camera_video/lingtu_camera_webrtc" in packager
+    assert "build/camera_video/lingtu_video_enc" in packager
+    assert "build/camera_video/lingtu_whep" in packager
     assert "install_cmake_tree \"${ROOT}/build/${component}\"" in packager
     assert "camera_video" in packager
-    assert 'VIDEO_RUNTIME_ARCH="$(tr -d' in packager
-    assert '"${VIDEO_RUNTIME_ARCH}" != "${ARCH}"' in packager
-    assert "lib/lingtu/video/bin/gst-inspect-1.0" in packager
+    assert "gst-inspect-1.0" not in packager
 
     prepare = _read("scripts/build/prepare_camera_video.sh")
-    assert "gcc -print-multiarch" in prepare
-    assert '$(dirname "${BASH_SOURCE[0]}")' in prepare
-    assert "GST_PLUGIN_SCANNER" in prepare
-    assert 'printf \'%s\\n\' "${RUNTIME_ARCH}" > "${PREFIX}/runtime-arch"' in prepare
-    assert 'lib/x86_64-linux-gnu' not in prepare
+    assert "command -v cargo" in prepare
+    assert "command -v cmake" in prepare
+    assert "GST_PLUGIN_SCANNER" not in prepare
 
     build = _read("scripts/build/build_camera_video.sh")
-    assert "Run scripts/build/prepare_camera_video.sh explicitly before make build." in build
-    assert "runtime architecture ${RUNTIME_ARCH} does not match target ${TARGET_ARCH}" in build
-    assert '-DLINGTU_VIDEO_RUNTIME_PREFIX="${RUNTIME_PREFIX}"' in build
+    assert "lingtu_camera_webrtc lingtu_video_enc lingtu_camera_video" in build
+    assert "-p lingtu_whep --bin lingtu_whep" in build
+    assert "LINGTU_VIDEO_RUNTIME_PREFIX" not in build
 
     makefile = _read("Makefile")
     assert makefile.index("build_camera_dds.sh") < makefile.index("build_camera_video.sh")
@@ -118,10 +116,10 @@ def test_video_launcher_uses_exact_encoder_and_preinstalled_runtime() -> None:
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
 def test_video_launcher_fails_clearly_without_target_runtime(tmp_path: Path) -> None:
     launcher = _bash_path(ROOT / "scripts/deploy/thunder/run_video.sh")
-    missing = _bash_path(tmp_path / "missing-env.sh")
+    missing = _bash_path(tmp_path / "missing-camera-webrtc")
     command = (
-        f"LINGTU_VIDEO_BIN=/bin/true LINGTU_VIDEO_ENCODER=x264enc "
-        f"LINGTU_VIDEO_RUNTIME_ENV={shlex.quote(missing)} bash {shlex.quote(launcher)}"
+        f"LINGTU_VIDEO_BIN={shlex.quote(missing)} LINGTU_VIDEO_ENCODER=auto "
+        f"bash {shlex.quote(launcher)}"
     )
 
     result = subprocess.run(
@@ -135,19 +133,26 @@ def test_video_launcher_fails_clearly_without_target_runtime(tmp_path: Path) -> 
     )
 
     assert result.returncode == 2
-    assert "pinned camera-video runtime environment is missing" in result.stderr
-    assert "service start never builds dependencies" in result.stderr
+    assert "native camera WebRTC runtime is missing or not executable" in result.stderr
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
-def test_video_launcher_requires_explicit_target_encoder(tmp_path: Path) -> None:
+def test_video_launcher_defaults_encoder_to_auto(tmp_path: Path) -> None:
     launcher = _bash_path(ROOT / "scripts/deploy/thunder/run_video.sh")
-    runtime_env = tmp_path / "env.sh"
-    runtime_env.write_text("# test runtime\n", encoding="utf-8")
-    runtime = _bash_path(runtime_env)
+    settings = yaml.safe_load(_read("config/system/settings/camera.yaml"))["camera"]
+    environment = camera_environment(settings, CameraConfig(), include_video=True)
+    recorder = tmp_path / "record-args.sh"
+    recorder.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8", newline="\n")
+    executable = _bash_path(recorder)
+    environment.update({
+        "LINGTU_VIDEO_BIN": executable,
+        "LINGTU_VIDEO_STATUS_FILE": _bash_path(tmp_path / "video.json"),
+        "LINGTU_VIDEO_ENCODER": "",
+    })
     command = (
-        f"LINGTU_VIDEO_BIN=/bin/true LINGTU_VIDEO_ENCODER= "
-        f"LINGTU_VIDEO_RUNTIME_ENV={shlex.quote(runtime)} bash {shlex.quote(launcher)}"
+        f"chmod +x {shlex.quote(executable)} && env "
+        + " ".join(f"{key}={shlex.quote(value)}" for key, value in environment.items())
+        + f" bash {shlex.quote(launcher)}"
     )
 
     result = subprocess.run(
@@ -160,8 +165,9 @@ def test_video_launcher_requires_explicit_target_encoder(tmp_path: Path) -> None
         errors="replace",
     )
 
-    assert result.returncode != 0
-    assert "Set an exact target encoder" in result.stderr
+    assert result.returncode == 0, result.stderr
+    args = result.stdout.splitlines()
+    assert args[args.index("--encoder") + 1] == "auto"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")

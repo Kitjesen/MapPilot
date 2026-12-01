@@ -56,11 +56,14 @@ def _camera(config: dict, *, robot_config=None) -> HostBuilder:
             seed_group="camera_sim" if backend == CAMERA_BACKEND_SIM else "camera",
             fallback=fallback,
         )
-        cam_rotate = config.get("camera_rotate", 0)
-        if cam_rotate == 0:
-            if robot_config is None:
-                robot_config = get_config()
-            cam_rotate = robot_config.camera.rotate
+        cam_rotate = config.get("camera_rotate")
+        if cam_rotate is None:
+            if os.environ.get("LINGTU_CAMERA_PRE_ROTATED", "").strip().lower() in {"1", "true", "yes", "on"}:
+                cam_rotate = 0
+            else:
+                if robot_config is None:
+                    robot_config = get_config()
+                cam_rotate = robot_config.camera.rotate
         bp.add(CameraModule, alias=CAMERA_ROLE, rotate=int(cam_rotate))
 
     return bp

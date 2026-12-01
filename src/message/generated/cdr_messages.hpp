@@ -2361,6 +2361,125 @@ struct ExternalControlState {
   }
 };
 
+struct EncodedVideoFrame {
+  Header header{};
+  std::string codec;
+  std::uint32_t width{0};
+  std::uint32_t height{0};
+  std::uint64_t sequence{0};
+  std::uint64_t generation{0};
+  std::uint64_t pts_us{0};
+  bool is_keyframe{false};
+  bool upright{false};
+  std::uint32_t bitrate_kbps{0};
+  std::string encoder;
+  std::vector<std::uint8_t> data;
+
+  void encode_cdr_into(lingtu::cdr::Writer& _w) const {
+    this->header.encode_cdr_into(_w);
+    _w.write_string(this->codec);
+    _w.write_scalar<std::uint32_t>(this->width);
+    _w.write_scalar<std::uint32_t>(this->height);
+    _w.write_scalar<std::uint64_t>(this->sequence);
+    _w.write_scalar<std::uint64_t>(this->generation);
+    _w.write_scalar<std::uint64_t>(this->pts_us);
+    _w.write_bool(this->is_keyframe);
+    _w.write_bool(this->upright);
+    _w.write_scalar<std::uint32_t>(this->bitrate_kbps);
+    _w.write_string(this->encoder);
+    _w.write_bytes(this->data);
+  }
+
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::vector<std::uint8_t> encode_cdr() const {
+    lingtu::cdr::Writer _w(cdr_encoded_size());
+    encode_cdr_into(_w);
+    return std::move(_w).finish();
+  }
+
+  static EncodedVideoFrame decode_cdr_from(lingtu::cdr::Reader& _r) {
+    EncodedVideoFrame _out{};
+    _out.header = Header::decode_cdr_from(_r);
+    _out.codec = _r.read_string();
+    _out.width = _r.read_scalar<std::uint32_t>();
+    _out.height = _r.read_scalar<std::uint32_t>();
+    _out.sequence = _r.read_scalar<std::uint64_t>();
+    _out.generation = _r.read_scalar<std::uint64_t>();
+    _out.pts_us = _r.read_scalar<std::uint64_t>();
+    _out.is_keyframe = _r.read_bool();
+    _out.upright = _r.read_bool();
+    _out.bitrate_kbps = _r.read_scalar<std::uint32_t>();
+    _out.encoder = _r.read_string();
+    _out.data = _r.read_bytes(0U);
+    return _out;
+  }
+
+  static EncodedVideoFrame decode_cdr(const std::uint8_t* data, std::size_t size) {
+    lingtu::cdr::Reader _r(data, size);
+    return decode_cdr_from(_r);
+  }
+};
+
+struct VideoControlCommand {
+  Header header{};
+  bool force_keyframe{false};
+  std::uint32_t target_bitrate_kbps{0};
+  std::uint32_t target_fps{0};
+  std::string reason;
+
+  void encode_cdr_into(lingtu::cdr::Writer& _w) const {
+    this->header.encode_cdr_into(_w);
+    _w.write_bool(this->force_keyframe);
+    _w.write_scalar<std::uint32_t>(this->target_bitrate_kbps);
+    _w.write_scalar<std::uint32_t>(this->target_fps);
+    _w.write_string(this->reason);
+  }
+
+  std::size_t cdr_encoded_size() const {
+    auto _w = lingtu::cdr::Writer::counter();
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::size_t encode_cdr_to(std::uint8_t* dst, std::size_t cap) const {
+    auto _w = lingtu::cdr::Writer::in_place(dst, cap);
+    encode_cdr_into(_w);
+    return _w.size();
+  }
+
+  std::vector<std::uint8_t> encode_cdr() const {
+    lingtu::cdr::Writer _w(cdr_encoded_size());
+    encode_cdr_into(_w);
+    return std::move(_w).finish();
+  }
+
+  static VideoControlCommand decode_cdr_from(lingtu::cdr::Reader& _r) {
+    VideoControlCommand _out{};
+    _out.header = Header::decode_cdr_from(_r);
+    _out.force_keyframe = _r.read_bool();
+    _out.target_bitrate_kbps = _r.read_scalar<std::uint32_t>();
+    _out.target_fps = _r.read_scalar<std::uint32_t>();
+    _out.reason = _r.read_string();
+    return _out;
+  }
+
+  static VideoControlCommand decode_cdr(const std::uint8_t* data, std::size_t size) {
+    lingtu::cdr::Reader _r(data, size);
+    return decode_cdr_from(_r);
+  }
+};
+
 struct SlamMapGeometrySnapshot {
   std::uint64_t reset_epoch{0};
   std::uint64_t graph_revision{0};

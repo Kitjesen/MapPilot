@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the Product-scoped native WebRTC preview over the existing color SHM.
+# Run the Product-scoped native WebRTC preview (str0m + Zenoh + C++ encoder) over color SHM.
 # Product launch settings are supplied by session.env.
 
 set -euo pipefail
@@ -11,22 +11,21 @@ fi
 
 : "${LINGTU_REPO:=/opt/lingtu/current}"
 : "${LINGTU_VIDEO_BIN:=${LINGTU_REPO}/bin/lingtu_camera_webrtc}"
-: "${LINGTU_VIDEO_RUNTIME_ENV:=${LINGTU_REPO}/lib/lingtu/video/env.sh}"
-: "${LINGTU_VIDEO_ENCODER:?Set an exact target encoder in /etc/lingtu/video.env}"
+: "${LINGTU_VIDEO_ENCODER:=auto}"
+: "${LINGTU_VIDEO_ROTATE:=0}"
+: "${LINGTU_DDS_DOMAIN_ID:=0}"
 
 if [ ! -x "${LINGTU_VIDEO_BIN}" ]; then
     echo "ERROR: native camera WebRTC runtime is missing or not executable: ${LINGTU_VIDEO_BIN}" >&2
-    echo "Install the target-built lingtu_camera_webrtc artifact before starting the Product." >&2
-    exit 2
-fi
-if [ ! -r "${LINGTU_VIDEO_RUNTIME_ENV}" ]; then
-    echo "ERROR: pinned camera-video runtime environment is missing: ${LINGTU_VIDEO_RUNTIME_ENV}" >&2
-    echo "Install the target-built GStreamer runtime; service start never builds dependencies." >&2
+    echo "Build it with: bash scripts/build/build_camera_video.sh" >&2
     exit 2
 fi
 
-# shellcheck disable=SC1090
-source "${LINGTU_VIDEO_RUNTIME_ENV}"
+if [ -n "${LINGTU_VIDEO_RUNTIME_ENV:-}" ] && [ -r "${LINGTU_VIDEO_RUNTIME_ENV}" ]; then
+    # shellcheck disable=SC1090
+    source "${LINGTU_VIDEO_RUNTIME_ENV}"
+fi
+
 mkdir -p "$(dirname "${LINGTU_VIDEO_STATUS_FILE}")"
 
 args=(
@@ -43,6 +42,8 @@ args=(
     --metrics "${LINGTU_VIDEO_METRICS_FILE}"
     --status-file "${LINGTU_VIDEO_STATUS_FILE}"
     --stun-server "${LINGTU_VIDEO_STUN_SERVER}"
+    --rotate "${LINGTU_VIDEO_ROTATE}"
+    --domain-id "${LINGTU_DDS_DOMAIN_ID}"
 )
 
 exec "${LINGTU_VIDEO_BIN}" "${args[@]}"

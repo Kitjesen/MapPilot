@@ -552,7 +552,8 @@ def _intrinsics_are_valid(
     if not np.isfinite(intrinsics.D_vector).all():
         return False
     expected_shape = (int(intrinsics.height), int(intrinsics.width))
-    return bool(color.data.shape[:2] == expected_shape == depth.data.shape[:2])
+    color_shape = (int(color.height), int(color.width))
+    return bool(color_shape == expected_shape == depth.data.shape[:2])
 
 
 def _color_image_is_valid(image: Image) -> bool:
@@ -563,6 +564,13 @@ def _color_image_is_valid(image: Image) -> bool:
         return len(shape) == 3 and int(shape[2]) == 3
     if image.format is ImageFormat.RGBA:
         return len(shape) == 3 and int(shape[2]) == 4
+    if image.format is ImageFormat.NV12:
+        return (
+            len(shape) == 2
+            and int(shape[0]) >= 3
+            and int(shape[0]) % 3 == 0
+            and int(shape[1]) % 2 == 0
+        )
     return image.format is ImageFormat.GRAY and len(shape) == 2
 
 

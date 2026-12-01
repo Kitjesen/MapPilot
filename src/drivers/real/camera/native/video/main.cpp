@@ -32,7 +32,10 @@ struct Options {
   std::string metadata;
   video::EncoderOptions encoder;
   unsigned max_age_ms{lingtu::settings::camera::camera::video::max_age_ms};
-  unsigned idle_timeout_ms{lingtu::settings::camera::camera::video::idle_timeout_ms};
+  unsigned idle_timeout_ms{
+      lingtu::settings::camera::camera::video::idle_timeout_ms > 0
+          ? lingtu::settings::camera::camera::video::idle_timeout_ms
+          : 5000u};
   unsigned frames{0};
 };
 

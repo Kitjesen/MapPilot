@@ -23,11 +23,23 @@ pub const CAMERA_DEPTH: TopicContract = TopicContract {
     idl_type: "lingtu.dds.Image",
     qos: QosProfile::CameraStream,
 };
+pub const CAMERA_H264: TopicContract = TopicContract {
+    topic: "/camera/color/h264",
+    wire_key: "rt/camera/color/h264",
+    idl_type: "lingtu.dds.EncodedVideoFrame",
+    qos: QosProfile::CameraStream,
+};
 pub const CAMERA_INFO: TopicContract = TopicContract {
     topic: "/camera/color/camera_info",
     wire_key: "rt/camera/info",
     idl_type: "lingtu.dds.CameraInfo",
     qos: QosProfile::CameraInfo,
+};
+pub const CAMERA_VIDEO_CONTROL: TopicContract = TopicContract {
+    topic: "/camera/video/control",
+    wire_key: "rt/camera/video/control",
+    idl_type: "lingtu.dds.VideoControlCommand",
+    qos: QosProfile::ControlCommand,
 };
 pub const CLOUD_CLEARING: TopicContract = TopicContract {
     topic: "/nav/cloud_clearing",
@@ -621,7 +633,9 @@ pub const TRAVERSABILITY: TopicContract = TopicContract {
 pub const ALL_TOPICS: &[TopicContract] = &[
     CAMERA_COLOR,
     CAMERA_DEPTH,
+    CAMERA_H264,
     CAMERA_INFO,
+    CAMERA_VIDEO_CONTROL,
     CLOUD_CLEARING,
     CMD_VEL,
     CUMULATIVE_MAP_CLOUD,

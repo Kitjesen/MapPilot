@@ -23,6 +23,7 @@ inline constexpr char kMagic[8] = {'L', 'T', 'C', 'S', 'H', 'M', '0', '1'};
 inline constexpr std::uint16_t kSchemaVersion = 1;
 inline constexpr std::uint32_t kDefaultSlotCount = 2;
 inline constexpr std::uint32_t kDefaultSlotCapacity = 8u * 1024u * 1024u;
+inline constexpr std::uint32_t kFlagUpright = 1u << 0;
 
 enum class StreamKind : std::uint16_t {
   kInfo = 1,
@@ -104,6 +105,7 @@ struct FrameMetadata {
   double dist_p1{0.0};
   double dist_p2{0.0};
   double dist_k3{0.0};
+  std::uint32_t flags{0};
 };
 
 struct WriterConfig {
@@ -161,7 +163,7 @@ class FrameWriter {
     slot->payload_size = static_cast<std::uint32_t>(payload_size);
     slot->payload_capacity = config_.slot_capacity;
     slot->payload_crc32 = 0u;
-    slot->flags = 0;
+    slot->flags = metadata.flags;
     slot->reserved0 = 0;
     slot->stream_kind = static_cast<std::uint16_t>(metadata.stream_kind);
     slot->encoding_size = static_cast<std::uint16_t>(metadata.encoding.size());
@@ -337,6 +339,16 @@ class FrameWriter {
       if (metadata.width == 0 || metadata.height == 0 || metadata.stride != 0 ||
           payload_size != 0) {
         throw std::invalid_argument("camera info SHM frame geometry is invalid");
+      }
+      return;
+    }
+    if (metadata.encoding == "nv12") {
+      if (metadata.width == 0 || metadata.height == 0 ||
+          (metadata.width & 1u) != 0 || (metadata.height & 1u) != 0 ||
+          metadata.stride < metadata.width ||
+          payload_size != static_cast<std::size_t>(metadata.stride) *
+              (static_cast<std::size_t>(metadata.height) + metadata.height / 2u)) {
+        throw std::invalid_argument("camera NV12 SHM layout or stride is invalid");
       }
       return;
     }

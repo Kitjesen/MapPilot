@@ -26,6 +26,9 @@ esac
 : "${LINGTU_ORBBEC_SERIAL_NUMBER:=}"
 : "${LINGTU_ORBBEC_UID:=}"
 : "${LINGTU_CAMERA_CAPTURE_MAX_FRAMES:=}"
+: "${LINGTU_CAMERA_OUTPUT_FORMAT:=rgb8}"
+: "${LINGTU_CAMERA_ROTATE:=0}"
+: "${LINGTU_CAMERA_UPRIGHT:=0}"
 
 if [ ! -x "${LINGTU_CAMERA_DDS_BIN}" ]; then
     echo "ERROR: native camera DDS publisher is missing or not executable: ${LINGTU_CAMERA_DDS_BIN}" >&2
@@ -95,7 +98,14 @@ runtime_args=(
     --shm-slot-capacity-bytes "${LINGTU_CAMERA_SHM_SLOT_CAPACITY_BYTES}"
     --status-file "${LINGTU_CAMERA_STATUS_FILE}"
     --capture-stale-timeout-ms "${LINGTU_CAMERA_CAPTURE_STALE_TIMEOUT_MS}"
+    --output-format "${LINGTU_CAMERA_OUTPUT_FORMAT}"
+    --rotate "${LINGTU_CAMERA_ROTATE}"
 )
+case "${LINGTU_CAMERA_UPRIGHT}" in
+    1|true|TRUE|yes|YES|on|ON)
+        runtime_args+=(--upright)
+        ;;
+esac
 # Native defaults come from the message catalogue; preserve explicit overrides.
 for stream in color depth info; do
     key="LINGTU_CAMERA_${stream^^}_TOPIC"

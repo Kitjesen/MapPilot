@@ -13,7 +13,9 @@ class RuntimeTopics:
     added_obstacles: str = "/nav/added_obstacles"
     camera_color: str = "/camera/color/image_raw"
     camera_depth: str = "/camera/depth/image_raw"
+    camera_h264: str = "/camera/color/h264"
     camera_info: str = "/camera/color/camera_info"
+    camera_video_control: str = "/camera/video/control"
     check_obstacle: str = "/nav/check_obstacle"
     cloud_clearing: str = "/nav/cloud_clearing"
     cmd_vel: str = "/nav/cmd_vel"
@@ -155,11 +157,23 @@ TOPIC_SPECS = {
         "lingtu.dds.Image",
         "CameraStream",
     ),
+    "/camera/color/h264": TopicSpec(
+        "/camera/color/h264",
+        "rt/camera/color/h264",
+        "lingtu.dds.EncodedVideoFrame",
+        "CameraStream",
+    ),
     "/camera/color/camera_info": TopicSpec(
         "/camera/color/camera_info",
         "rt/camera/info",
         "lingtu.dds.CameraInfo",
         "CameraInfo",
+    ),
+    "/camera/video/control": TopicSpec(
+        "/camera/video/control",
+        "rt/camera/video/control",
+        "lingtu.dds.VideoControlCommand",
+        "ControlCommand",
     ),
     "/nav/cloud_clearing": TopicSpec(
         "/nav/cloud_clearing",

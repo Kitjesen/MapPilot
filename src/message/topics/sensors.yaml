@@ -106,6 +106,52 @@ topics:
       port: depth_image
       direction: out
       boundary: endpoint
+  camera_h264:
+    topic: /camera/color/h264
+    transport: dds
+    dds_topic: rt/camera/color/h264
+    message_type: lingtu.dds.EncodedVideoFrame
+    qos_profile: CameraStream
+    cpp_name: kCameraH264
+    role: camera_color_h264
+    frame: camera_link
+    nominal_rate_hz: 30.0
+    producer: video_encoder
+    consumers:
+    - whep_server
+    real_equivalent_required: false
+    semantics: annex_b_h264_access_units_with_source_generation_and_sequence
+    port_bindings:
+    - owner: video_encoder
+      port: color_h264
+      direction: out
+      boundary: endpoint
+    - owner: whep_server
+      port: color_h264
+      direction: in
+      boundary: endpoint
+  camera_video_control:
+    topic: /camera/video/control
+    transport: dds
+    dds_topic: rt/camera/video/control
+    message_type: lingtu.dds.VideoControlCommand
+    qos_profile: ControlCommand
+    cpp_name: kCameraVideoControl
+    role: camera_video_control
+    producer: whep_server
+    consumers:
+    - video_encoder
+    real_equivalent_required: false
+    semantics: advisory_idr_and_bitrate_adaptation_hints_from_whep_server_to_encoder
+    port_bindings:
+    - owner: whep_server
+      port: video_control
+      direction: out
+      boundary: endpoint
+    - owner: video_encoder
+      port: video_control
+      direction: in
+      boundary: endpoint
   driver_control_state:
     topic: /driver/control_state
     transport: dds

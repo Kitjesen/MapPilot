@@ -43,6 +43,7 @@ class CameraJpegRelayModule(Module, layer=6):
         self._running = False
         self._encode_thread: threading.Thread | None = None
         self._latest_raw: Any | None = None
+        self._latest_image: Image | None = None
         self._raw_lock = threading.Lock()
         self._new_frame = threading.Event()
         self._latest_detections: list[Any] = []
@@ -115,7 +116,7 @@ class CameraJpegRelayModule(Module, layer=6):
             self._camera_clients = max(0, self._camera_clients - 1)
 
     def _wake_encoder_if_ready(self) -> None:
-        if self._latest_raw is not None:
+        if self._latest_raw is not None or self._latest_image is not None:
             self._new_frame.set()
 
     def _on_scene_graph(self, scene_graph: SceneGraph) -> None:
@@ -171,7 +172,8 @@ class CameraJpegRelayModule(Module, layer=6):
         if self._gateway is None:
             return
         with self._raw_lock:
-            self._latest_raw = image.to_bgr().data
+            self._latest_image = image
+            self._latest_raw = None
         with self._viewer_lock:
             has_viewers = self._clients + self._camera_clients > 0
         if has_viewers:
@@ -187,8 +189,9 @@ class CameraJpegRelayModule(Module, layer=6):
             return cv2.rotate(frame, rotations[self._cam_rotate])
         return frame
 
-    def _encode(self, raw: Any, cv2: Any) -> bytes | None:
-        frame = self._rotate(self._draw_detections(raw.copy(), cv2), cv2)
+    def _encode(self, raw: Any, cv2: Any, *, apply_rotation: bool = True) -> bytes | None:
+        annotated = self._draw_detections(raw.copy(), cv2)
+        frame = self._rotate(annotated, cv2) if apply_rotation else annotated
         ok, buffer = cv2.imencode(
             ".jpg",
             frame,
@@ -196,9 +199,17 @@ class CameraJpegRelayModule(Module, layer=6):
         )
         return buffer.tobytes() if ok else None
 
-    def snapshot_jpeg(self) -> bytes | None:
+    def _extract_bgr_for_encode(self) -> tuple[Any | None, bool]:
         with self._raw_lock:
+            image = self._latest_image
             raw = None if self._latest_raw is None else self._latest_raw.copy()
+        if image is not None:
+            bgr = image.to_bgr().data
+            return bgr, not bool(getattr(image, "upright", False))
+        return raw, True
+
+    def snapshot_jpeg(self) -> bytes | None:
+        raw, apply_rotation = self._extract_bgr_for_encode()
         if raw is None:
             return None
         try:
@@ -206,7 +217,7 @@ class CameraJpegRelayModule(Module, layer=6):
         except ImportError:
             return None
         try:
-            data = self._encode(raw, cv2)
+            data = self._encode(raw, cv2, apply_rotation=apply_rotation)
             if data is not None and self._gateway is not None:
                 self._gateway.push_jpeg(data)
             return data
@@ -228,12 +239,11 @@ class CameraJpegRelayModule(Module, layer=6):
             gateway = self._gateway
             if gateway is None:
                 continue
-            with self._raw_lock:
-                raw = self._latest_raw
+            raw, apply_rotation = self._extract_bgr_for_encode()
             if raw is None:
                 continue
             try:
-                data = self._encode(raw, cv2)
+                data = self._encode(raw, cv2, apply_rotation=apply_rotation)
                 if data is not None:
                     gateway.push_jpeg(data)
             except Exception:

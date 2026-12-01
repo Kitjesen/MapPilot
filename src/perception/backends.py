@@ -124,7 +124,6 @@ class RgbdObservationSource:
             raise RuntimeError("observation_source_not_loaded")
 
         color = frame.color
-        bgr = color.to_bgr().data
         depth = frame.depth
         intrinsics = frame.intrinsics
         depth_scale = depth_scale_for_image(
@@ -136,15 +135,33 @@ class RgbdObservationSource:
         set_source_ts = getattr(self._detector, "set_source_ts", None)
         if callable(set_source_ts):
             set_source_ts(float(color.ts))
+        use_nv12 = (
+            getattr(self._detector, "supports_nv12", False)
+            and getattr(getattr(color, "format", None), "name", None) == "NV12"
+        )
+        det_input = color if use_nv12 else color.to_bgr().data
         if self._detector_tracker is not None:
             try:
-                detections_2d = list(self._detector_tracker.track(bgr, text_prompt))
+                detections_2d = list(self._detector_tracker.track(det_input, text_prompt))
             except Exception as exc:
                 self._tracker_fallbacks += 1
                 logger.warning("2-D tracker failed; using raw detector output: %s", exc)
-                detections_2d = list(self._detector.detect(bgr, text_prompt))
+                if use_nv12 and hasattr(self._detector, "detect_nv12"):
+                    detections_2d = list(
+                        self._detector.detect_nv12(
+                            color.data, text_prompt, height=color.height, width=color.width
+                        )
+                    )
+                else:
+                    detections_2d = list(self._detector.detect(color.to_bgr().data, text_prompt))
+        elif use_nv12 and hasattr(self._detector, "detect_nv12"):
+            detections_2d = list(
+                self._detector.detect_nv12(
+                    color.data, text_prompt, height=color.height, width=color.width
+                )
+            )
         else:
-            detections_2d = list(self._detector.detect(bgr, text_prompt))
+            detections_2d = list(self._detector.detect(det_input, text_prompt))
 
         if not detections_2d:
             return ObservationBatch((), observed_count=0)

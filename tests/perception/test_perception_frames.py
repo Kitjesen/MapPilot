@@ -421,6 +421,16 @@ def test_invalid_camera_intrinsics_drop_the_rgbd_frame(
             format=ImageFormat.DEPTH_U16,
             ts=10.0,
         ),
+        Image(
+            data=np.zeros((4, 2), dtype=np.uint8),
+            format=ImageFormat.NV12,
+            ts=10.0,
+        ),
+        Image(
+            data=np.zeros((3, 3), dtype=np.uint8),
+            format=ImageFormat.NV12,
+            ts=10.0,
+        ),
     ],
 )
 def test_malformed_color_images_are_dropped_before_buffering(image: Image) -> None:
@@ -430,6 +440,24 @@ def test_malformed_color_images_are_dropped_before_buffering(image: Image) -> No
         FrameDrop(reason="invalid_color_image", timestamp=10.0),
     )
     assert sync.health()["buffer_sizes"]["color"] == 0
+
+
+def test_nv12_color_synchronizes_with_depth() -> None:
+    sync = _synchronizer()
+    _prime(sync, ts=10.0)
+    sync.push_depth(_depth(10.0))
+    nv12 = Image(
+        data=np.zeros((3, 2), dtype=np.uint8),
+        format=ImageFormat.NV12,
+        ts=10.0,
+        frame_id="camera_link",
+    )
+
+    results = sync.push_color(nv12)
+
+    assert len(results) == 1
+    assert isinstance(results[0], SynchronizedFrame)
+    assert results[0].color is nv12
 
 
 @pytest.mark.parametrize(

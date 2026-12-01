@@ -542,9 +542,13 @@ class BPUDetector(DetectorBase):
         self._model_name_short = ""
         self._prompt_cache_key = ""
         self._allowed_cids: set = set()
+        self._custom_vocab: dict[int, str] | None = None
         self._canvas: np.ndarray | None = None
         self._canvas_roi: tuple[int, int, int, int] | None = None
         self._uv_buf: np.ndarray | None = None
+        self._nv12_y: np.ndarray | None = None
+        self._nv12_uv: np.ndarray | None = None
+        self._nv12_roi: tuple[int, int, int, int] | None = None
 
     def load_model(self) -> None:
         """Load the BPU .hbm model."""
@@ -688,6 +692,8 @@ class BPUDetector(DetectorBase):
                 logger.warning("Failed to load BPU vocabulary %s: %s", vocab_path, exc)
         return None
 
+    supports_nv12: bool = True
+
     @property
     def confidence(self) -> float:
         return self._conf_thr
@@ -695,27 +701,51 @@ class BPUDetector(DetectorBase):
     def detect(
         self, rgb: np.ndarray, text_prompt: str, *, min_confidence: float | None = None,
     ) -> list[Detection2D]:
-        """Run BPU inference and return filtered detections.
-
-        Args:
-            rgb: HxWx3 uint8 BGR image from perception_node.
-            text_prompt: dot-separated labels such as "door . chair . person".
-            min_confidence: lower candidate threshold for a tracker that only
-                uses weak boxes to recover existing tracks (ByteTrack).
-
-        Returns:
-            Detection2D results matching the prompt and model classes.
-        """
+        """Run BPU inference on an HxWx3 uint8 BGR frame."""
         if self._rt is None:
             raise RuntimeError("Model not loaded. Call load_model() first.")
+        h0, w0 = rgb.shape[:2]
+        y_plane, uv_plane, scale, pad_x, pad_y = self._preprocess(rgb)
+        return self._detect_prepared(
+            y_plane, uv_plane, scale, pad_x, pad_y, h0, w0,
+            text_prompt, min_confidence=min_confidence,
+        )
 
+    def detect_nv12(
+        self,
+        nv12: np.ndarray,
+        text_prompt: str,
+        *,
+        height: int | None = None,
+        width: int | None = None,
+        min_confidence: float | None = None,
+    ) -> list[Detection2D]:
+        """Run BPU inference directly from packed NV12 without BGR roundtrips."""
+        if self._rt is None:
+            raise RuntimeError("Model not loaded. Call load_model() first.")
+        arr = np.asarray(nv12)
+        h0 = int(height) if height is not None else (int(arr.shape[0]) * 2) // 3
+        w0 = int(width) if width is not None else int(arr.shape[1])
+        y_plane, uv_plane, scale, pad_x, pad_y = self._preprocess_nv12(arr, h0, w0)
+        return self._detect_prepared(
+            y_plane, uv_plane, scale, pad_x, pad_y, h0, w0,
+            text_prompt, min_confidence=min_confidence,
+        )
+
+    def _detect_prepared(
+        self,
+        y_plane: np.ndarray,
+        uv_plane: np.ndarray,
+        scale: float,
+        pad_x: int,
+        pad_y: int,
+        h0: int,
+        w0: int,
+        text_prompt: str,
+        *,
+        min_confidence: float | None = None,
+    ) -> list[Detection2D]:
         allowed = self._parse_prompt(text_prompt)
-
-        bgr = rgb
-        h0, w0 = bgr.shape[:2]
-
-        y_plane, uv_plane, scale, pad_x, pad_y = self._preprocess(bgr)
-
         outputs = self._rt.run({"images_y": y_plane, "images_uv": uv_plane})[self._mname]
 
         threshold = self._conf_thr if min_confidence is None else float(min_confidence)
@@ -729,7 +759,6 @@ class BPUDetector(DetectorBase):
         masks_list = self._generate_masks(raw, kept_mc, outputs, scale, pad_x, pad_y)
 
         results: list[Detection2D] = []
-        h0 * w0
         for i, (box, score, cid) in enumerate(raw):
             cid = int(cid)
             if allowed and cid not in allowed:
@@ -982,6 +1011,60 @@ class BPUDetector(DetectorBase):
             pad_x,
             pad_y,
         )
+
+    def _preprocess_nv12(self, nv12_arr: np.ndarray, h0: int, w0: int):
+        sz = self.INPUT_SIZE
+        half = sz // 2
+        scale = min(sz / h0, sz / w0)
+        nw = max(2, int(w0 * scale) & ~1)
+        nh = max(2, int(h0 * scale) & ~1)
+        pad_x = ((sz - nw) // 2) & ~1
+        pad_y = ((sz - nh) // 2) & ~1
+        roi = (pad_x, pad_y, nw, nh)
+
+        y_buf = self._nv12_y
+        uv_buf = self._nv12_uv
+        if y_buf is None or uv_buf is None or y_buf.shape != (1, sz, sz, 1):
+            y_buf = np.full((1, sz, sz, 1), 114, dtype=np.uint8)
+            uv_buf = np.full((1, half, half, 2), 128, dtype=np.uint8)
+            self._nv12_y = y_buf
+            self._nv12_uv = uv_buf
+            self._nv12_roi = roi
+        elif self._nv12_roi != roi:
+            y_buf.fill(114)
+            uv_buf.fill(128)
+            self._nv12_roi = roi
+
+        y_src = nv12_arr[:h0, :w0]
+        uv_src = nv12_arr[h0 : h0 + h0 // 2, :w0].reshape(h0 // 2, w0 // 2, 2)
+        if nw == w0 and nh == h0:
+            y_buf[0, pad_y : pad_y + nh, pad_x : pad_x + nw, 0] = y_src
+            uv_buf[
+                0,
+                pad_y // 2 : pad_y // 2 + nh // 2,
+                pad_x // 2 : pad_x // 2 + nw // 2,
+                :,
+            ] = uv_src
+        else:
+            cv2 = _require_cv2()
+            cv2.resize(
+                y_src,
+                (nw, nh),
+                dst=y_buf[0, pad_y : pad_y + nh, pad_x : pad_x + nw, 0],
+                interpolation=cv2.INTER_LINEAR,
+            )
+            cv2.resize(
+                uv_src,
+                (nw // 2, nh // 2),
+                dst=uv_buf[
+                    0,
+                    pad_y // 2 : pad_y // 2 + nh // 2,
+                    pad_x // 2 : pad_x // 2 + nw // 2,
+                    :,
+                ],
+                interpolation=cv2.INTER_LINEAR,
+            )
+        return y_buf, uv_buf, scale, pad_x, pad_y
 
     # ================================================================
     # ================================================================

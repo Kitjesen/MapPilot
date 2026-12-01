@@ -133,8 +133,13 @@ class PerceptionPipeline:
         content_epoch = int(getattr(frame, "content_epoch", 0) or 0)
         if self._source.name != "sim_scene":
             try:
-                bgr = frame.color.to_bgr().data
-                if _image_is_blurry(bgr, threshold=self._settings.laplacian_threshold):
+                color_fmt = getattr(frame.color, "format", None)
+                blur_input = (
+                    frame.color.luma_plane()
+                    if getattr(color_fmt, "name", None) == "NV12"
+                    else frame.color.to_bgr().data
+                )
+                if _image_is_blurry(blur_input, threshold=self._settings.laplacian_threshold):
                     return self._discard("dropped", "blurry_image", frame.timestamp)
             except (TypeError, ValueError):
                 return self._discard("dropped", "invalid_color_image", frame.timestamp)

@@ -100,11 +100,11 @@ run_stage "rust_workspace_unified" \
     -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
     -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
     -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
-    -p lingtu_slam_rt -p lingtu_map_opt_core \
+    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_whep \
     --lib \
     --bin lingtu_dds_probe --bin slamd --bin slamctl \
     --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
-    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds
+    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds --bin lingtu_whep
 
 stage_all_rust() {
   bash scripts/build/build_nav_endpoint.sh
@@ -134,10 +134,13 @@ run_cpp_if_dirty "cpp_camera_dds" \
   "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated"
 
 if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-  run_cpp_if_dirty "cpp_camera_video" \
-    "build/camera_video/lingtu_camera_webrtc" \
-    "scripts/build/build_camera_video.sh" \
-    "src/drivers/real/camera"
+  if needs_cpp_build "build/camera_video/lingtu_camera_webrtc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated" \
+      || needs_cpp_build "build/camera_video/lingtu_video_enc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated" \
+      || needs_cpp_build "build/camera_video/lingtu_whep" "src/kernels/media/whep_server" "src/message/generated"; then
+    run_stage "cpp_camera_video" bash "scripts/build/build_camera_video.sh"
+  else
+    echo "[TIMING] cpp_camera_video=0.00s (up-to-date)" | { [[ -n "${TIMING_FILE}" ]] && tee -a "${TIMING_FILE}" || cat; }
+  fi
 fi
 
 if [[ "${LINGTU_CAMERA_DRIVER}" == "realsense_native" ]]; then

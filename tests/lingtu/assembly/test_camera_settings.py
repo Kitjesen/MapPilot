@@ -66,6 +66,8 @@ def test_shm_diagnostics_use_session_channels(settings, monkeypatch):
     ("capture", "color_fps", True),
     ("orbbec", "frame_sync", "true"),
     ("shm", "slots", 0),
+    ("shm", "output_format", "yuv422"),
+    ("shm", "upright", "yes"),
     ("video", "fps", 121),
     ("video", "start_bitrate", 5000000),
 ])
@@ -73,3 +75,18 @@ def test_invalid_settings_fail_at_launch_compilation(settings, group, field, val
     settings[group][field] = value
     with pytest.raises(ValueError, match="camera"):
         camera_environment(settings, CameraConfig(), include_video=True)
+
+
+def test_upright_nv12_exports_single_rotation_owner(settings):
+    environment = camera_environment(
+        settings,
+        CameraConfig(rotate=180, video_encoder="auto"),
+        include_video=True,
+    )
+    assert environment["LINGTU_CAMERA_OUTPUT_FORMAT"] == "nv12"
+    assert environment["LINGTU_CAMERA_ROTATE"] == "180"
+    assert environment["LINGTU_CAMERA_UPRIGHT"] == "1"
+    assert environment["LINGTU_CAMERA_PRE_ROTATED"] == "1"
+    assert environment["LINGTU_WEBRTC_ROTATION"] == "0"
+    assert environment["LINGTU_VIDEO_ROTATE"] == "0"
+    assert environment["LINGTU_VIDEO_ENCODER"] == "auto"

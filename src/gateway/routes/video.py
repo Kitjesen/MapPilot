@@ -117,7 +117,7 @@ def register_video_routes(app: Any, gw: Any) -> None:
     go2rtc = gw._go2rtc_upstream.rstrip("/")
     native_endpoint = getattr(gw, "_webrtc_upstream", "")
     endpoint = native_endpoint or go2rtc + "/api/webrtc"
-    backend = "gstreamer" if native_endpoint else "go2rtc"
+    backend = "native" if native_endpoint else "go2rtc"
     ice_servers = getattr(gw, "_webrtc_ice_servers", [])
     rotation = getattr(gw, "_webrtc_rotation", 0)
     status_file = getattr(gw, "_webrtc_status_file", "")

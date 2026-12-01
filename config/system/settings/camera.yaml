@@ -26,6 +26,8 @@ camera:
     min_slot_bytes: 1048576  # Floor for a slot sized to fit the selected streams.
     # Images normally use SHM; CameraInfo remains available over DDS.
     publish_image_dds: false
+    output_format: nv12
+    upright: true
   video:
     listen: http://127.0.0.1:9090
     fps: 20
@@ -34,7 +36,7 @@ camera:
     start_bitrate: 1500000
     max_bitrate: 4000000
     max_age_ms: 250
-    idle_timeout_ms: 5000  # WHEP accepts 0 to wait indefinitely for frames.
+    idle_timeout_ms: 0  # Resident WebRTC service waits for initial/restarted camera frames.
     metrics_interval_ms: 1000
     metrics_file: /dev/null
     stun_server: ""

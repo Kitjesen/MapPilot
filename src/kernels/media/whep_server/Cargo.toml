@@ -1,0 +1,24 @@
+[package]
+name = "lingtu_whep"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust str0m + Zenoh WHEP server for LingTu camera live streaming"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_whep"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lingtu_whep"
+path = "src/bin/lingtu_whep.rs"
+
+[dependencies]
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

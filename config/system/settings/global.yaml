@@ -31,9 +31,12 @@ native_nav:
     support_patch_radius_cells: 0
     support_patch_min_samples: 0
     lowest_traversable_only: false
-    # Height-change costs bias the route without prohibiting cross-floor paths.
-    floor_change_penalty: 0.0
-    max_step_height_m: 0.45
+    # Height-change costs bias routes to stay on the floor without blocking stairs.
+    # Upstream DimOS mls_planner uses step_threshold_m=0.16 (0.08 m voxels) and
+    # step_penalty_weight=4.0; 0.23 m fits LingTu's 0.20 m global voxel grid and
+    # stair risers while rejecting >= 0.40 m furniture climbs.
+    floor_change_penalty: 4.0
+    max_step_height_m: 0.23
     same_floor_preference: false
     same_floor_z_tolerance_m: 0.75
 

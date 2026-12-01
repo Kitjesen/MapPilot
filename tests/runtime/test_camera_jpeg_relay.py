@@ -80,10 +80,32 @@ def test_concurrent_viewers_preserve_counts_and_encoder_wake() -> None:
 def test_camera_images_wake_encoder_only_with_a_viewer() -> None:
     relay = CameraJpegRelayModule()
     relay._gateway = object()
-    image = SimpleNamespace(to_bgr=lambda: SimpleNamespace(data=b"frame"))
+    called = []
+    image = SimpleNamespace(
+        to_bgr=lambda: called.append(1) or SimpleNamespace(data=b"frame"),
+        upright=True,
+    )
     relay._on_image(image)
     assert not relay._new_frame.is_set()
+    assert called == []
     relay.on_camera_client_connect()
     relay._new_frame.clear()
     relay._on_image(image)
     assert relay._new_frame.is_set()
+
+
+def test_upright_nv12_skips_duplicate_relay_rotation() -> None:
+    import numpy as np
+    from runtime.msgs.sensor import Image, ImageFormat
+
+    relay = CameraJpegRelayModule()
+    relay._cam_rotate = 180
+    nv12 = np.zeros((6, 4), dtype=np.uint8)
+    nv12[0, 0] = 200
+    image = Image(data=nv12, format=ImageFormat.NV12, upright=True)
+    relay._latest_image = image
+    data = relay.snapshot_jpeg()
+    assert data is not None
+    raw, apply_rot = relay._extract_bgr_for_encode()
+    assert raw.shape == (4, 4, 3)
+    assert apply_rot is False

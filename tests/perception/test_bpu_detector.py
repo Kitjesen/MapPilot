@@ -371,6 +371,34 @@ class TestMaskDecodeAndPreprocessParity(unittest.TestCase):
             np.testing.assert_array_equal(y_got, y_ref)
             np.testing.assert_array_equal(uv_got, uv_ref)
 
+    # 640x480 NV12 enters BPU tensors without resize/cvtColor and keeps tracker luma-only.
+    def test_nv12_fast_path_skips_bgr_conversion(self):
+        from runtime.msgs.sensor import Image, ImageFormat
+        from perception.tracking.bpu_tracker import BPUTracker
+
+        det = BPUDetector()
+        y_src = np.arange(640 * 480, dtype=np.uint8).reshape(480, 640)
+        uv_src = np.full((240, 640), 90, dtype=np.uint8)
+        nv12 = np.vstack([y_src, uv_src])
+        y_out, uv_out, scale, pad_x, pad_y = det._preprocess_nv12(nv12, 480, 640)
+        self.assertEqual((scale, pad_x, pad_y), (1.0, 0, 80))
+        np.testing.assert_array_equal(y_out[0, 80:560, :, 0], y_src)
+        np.testing.assert_array_equal(uv_out[0, 40:280, :, :].reshape(240, 640), uv_src)
+
+        class FakeRuntime:
+            def run(self, inputs):
+                return {"m": {"out": np.zeros((1, 0, 6), dtype=np.float32)}}
+
+        det._rt = FakeRuntime()
+        det._mname = "m"
+        det._is_yoloe = True
+        det._yoloe_det_name = "out"
+        det._yoloe_proto_name = None
+        img = Image(data=nv12, format=ImageFormat.NV12)
+        img.to_bgr = lambda: self.fail("NV12 BPU path must not convert to BGR")
+        tracker = BPUTracker(det, tracker_type="native_bytetrack")
+        self.assertEqual(tracker.track(img, "person"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

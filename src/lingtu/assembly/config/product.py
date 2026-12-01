@@ -389,6 +389,7 @@ def resolve_product_host_runtime(
         driver = robot_config.driver
         geometry = robot_config.geometry
         lidar = robot_config.lidar
+        camera = robot_config.camera
         config.update(
             {
                 "driver_backend": driver.backend,
@@ -406,6 +407,7 @@ def resolve_product_host_runtime(
                 "sensor_offset_x_m": lidar.offset_x,
                 "sensor_offset_y_m": lidar.offset_y,
                 "sensor_offset_z_m": lidar.offset_z,
+                "camera_rotate": int(camera.rotate),
             }
         )
         if uses_lidar:

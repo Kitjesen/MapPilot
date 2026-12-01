@@ -15,8 +15,8 @@ geometry:
   collision_hard_margin: 0.05
   collision_clearance_below: 0.05
   collision_clearance_above: 0.35
-  # shortcut: model-based standing estimate from the Thunder sim package; replace after field measurement (see README).
-  support_height: 0.435
+  # Field-measured standing body-origin-to-floor height on THUNDER-DEV-003 (floor median -0.39 m, std 0.012 m).
+  support_height: 0.39
   support_height_tolerance: 0.10
   sensor_offset_x: 0.3
   sensor_offset_y: 0.0
@@ -79,3 +79,11 @@ camera:
   height: 480
   depth_scale: 0.001
   rotate: 180
+  video_fps: 30
+
+# RDK S100P Nash BPU perception defaults for semantic/tracking profiles.
+perception:
+  skip_frames: 2
+  detector:
+    backend: "bpu"
+    confidence_threshold: 0.35

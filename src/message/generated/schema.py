@@ -4,6 +4,7 @@ MESSAGE_FIELDS = {
     'lingtu.dds.Bool': ('data',),
     'lingtu.dds.CameraInfo': ('header', 'height', 'width', 'depth_scale', 'distortion_model', 'd', 'k', 'r', 'p'),
     'lingtu.dds.DriverControlState': ('header', 'connected', 'ready', 'motors_enabled', 'critical_fault', 'control_assured', 'lease_valid', 'lease_remaining_ms', 'accepted_sequence', 'zero_output', 'fsm', 'owner', 'owner_id', 'reason'),
+    'lingtu.dds.EncodedVideoFrame': ('header', 'codec', 'width', 'height', 'sequence', 'generation', 'pts_us', 'is_keyframe', 'upright', 'bitrate_kbps', 'encoder', 'data'),
     'lingtu.dds.ExplorationCommandAck': ('header', 'request_id', 'exploration_run_id', 'kind', 'accepted', 'duplicate', 'reason', 'product_session_id', 'intent_revision'),
     'lingtu.dds.ExplorationCommandRequest': ('header', 'request_id', 'exploration_run_id', 'kind', 'product_session_id', 'has_directed_target', 'directed_target_x', 'directed_target_y', 'directed_target_ttl_s', 'reason', 'route', 'map_id', 'map_content_epoch', 'map_frame', 'occupancy_path'),
     'lingtu.dds.ExplorationExecutionGrid': ('header', 'info', 'occupancy', 'terrain_cost', 'session_id', 'reset_epoch', 'generation', 'live', 'terrain_risk_stamp', 'terrain_risk_ready'),
@@ -96,4 +97,5 @@ MESSAGE_FIELDS = {
     'lingtu.dds.TwistStamped': ('header', 'twist'),
     'lingtu.dds.TwistWithCovariance': ('twist', 'covariance'),
     'lingtu.dds.Vector3': ('x', 'y', 'z'),
+    'lingtu.dds.VideoControlCommand': ('header', 'force_keyframe', 'target_bitrate_kbps', 'target_fps', 'reason'),
 }

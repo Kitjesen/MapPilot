@@ -488,3 +488,40 @@ def test_cpp_camera_service_uses_shm_as_default_image_data_plane():
     assert "FrameWriter info_shm" in source
     assert "kSchemaVersion = 1" in contract
     assert "payload_crc32" in contract
+
+
+def test_shm_writer_and_reader_support_nv12_and_upright_flag(tmp_path):
+    from runtime.transport.camera_shm import FLAG_UPRIGHT
+
+    path = tmp_path / "camera_color.shm"
+    nv12_payload = bytes(range(24))
+    with ShmFrameWriter(path, stream_kind=StreamKind.COLOR, slot_capacity=128) as writer:
+        writer.publish(
+            timestamp_ns=123456,
+            width=4,
+            height=4,
+            stride=4,
+            encoding="nv12",
+            frame_id="camera_link",
+            payload=nv12_payload,
+            flags=FLAG_UPRIGHT,
+        )
+
+    frame = ShmFrameReader(path, max_age_s=None).read_latest()
+    assert frame is not None
+    assert frame.encoding == "nv12"
+    assert frame.flags == FLAG_UPRIGHT
+    assert frame.upright is True
+    assert frame.payload == nv12_payload
+
+    with ShmFrameWriter(tmp_path / "bad_nv12.shm", stream_kind=StreamKind.COLOR, slot_capacity=128) as bad_writer:
+        with pytest.raises(ValueError, match=r"nv12|layout|stride|encoding"):
+            bad_writer.publish(
+                timestamp_ns=123456,
+                width=3,
+                height=4,
+                stride=3,
+                encoding="nv12",
+                frame_id="camera_link",
+                payload=bytes(18),
+            )

@@ -1675,6 +1675,95 @@ class ExternalControlState:
 
 
 @dataclass
+class EncodedVideoFrame:
+    header: Header = field(default_factory=Header)
+    codec: str = ""
+    width: int = 0
+    height: int = 0
+    sequence: int = 0
+    generation: int = 0
+    pts_us: int = 0
+    is_keyframe: bool = False
+    upright: bool = False
+    bitrate_kbps: int = 0
+    encoder: str = ""
+    data: bytes = b""
+
+    def encode_cdr_into(self, w: CdrWriter) -> None:
+        self.header.encode_cdr_into(w)
+        w.write_str(self.codec)
+        w.write_u32(self.width)
+        w.write_u32(self.height)
+        w.write_u64(self.sequence)
+        w.write_u64(self.generation)
+        w.write_u64(self.pts_us)
+        w.write_bool(self.is_keyframe)
+        w.write_bool(self.upright)
+        w.write_u32(self.bitrate_kbps)
+        w.write_str(self.encoder)
+        w.write_bytes(self.data)
+
+    def encode_cdr(self) -> bytes:
+        w = CdrWriter()
+        self.encode_cdr_into(w)
+        return w.finish()
+
+    @classmethod
+    def decode_cdr_from(cls, r: CdrReader) -> EncodedVideoFrame:
+        _header = Header.decode_cdr_from(r)
+        _codec = r.read_str()
+        _width = r.read_u32()
+        _height = r.read_u32()
+        _sequence = r.read_u64()
+        _generation = r.read_u64()
+        _pts_us = r.read_u64()
+        _is_keyframe = r.read_bool()
+        _upright = r.read_bool()
+        _bitrate_kbps = r.read_u32()
+        _encoder = r.read_str()
+        _data = r.read_bytes(0)
+        return cls(header=_header, codec=_codec, width=_width, height=_height, sequence=_sequence, generation=_generation, pts_us=_pts_us, is_keyframe=_is_keyframe, upright=_upright, bitrate_kbps=_bitrate_kbps, encoder=_encoder, data=_data)
+
+    @classmethod
+    def decode_cdr(cls, data: bytes | bytearray | memoryview) -> EncodedVideoFrame:
+        return cls.decode_cdr_from(CdrReader(data))
+
+
+@dataclass
+class VideoControlCommand:
+    header: Header = field(default_factory=Header)
+    force_keyframe: bool = False
+    target_bitrate_kbps: int = 0
+    target_fps: int = 0
+    reason: str = ""
+
+    def encode_cdr_into(self, w: CdrWriter) -> None:
+        self.header.encode_cdr_into(w)
+        w.write_bool(self.force_keyframe)
+        w.write_u32(self.target_bitrate_kbps)
+        w.write_u32(self.target_fps)
+        w.write_str(self.reason)
+
+    def encode_cdr(self) -> bytes:
+        w = CdrWriter()
+        self.encode_cdr_into(w)
+        return w.finish()
+
+    @classmethod
+    def decode_cdr_from(cls, r: CdrReader) -> VideoControlCommand:
+        _header = Header.decode_cdr_from(r)
+        _force_keyframe = r.read_bool()
+        _target_bitrate_kbps = r.read_u32()
+        _target_fps = r.read_u32()
+        _reason = r.read_str()
+        return cls(header=_header, force_keyframe=_force_keyframe, target_bitrate_kbps=_target_bitrate_kbps, target_fps=_target_fps, reason=_reason)
+
+    @classmethod
+    def decode_cdr(cls, data: bytes | bytearray | memoryview) -> VideoControlCommand:
+        return cls.decode_cdr_from(CdrReader(data))
+
+
+@dataclass
 class SlamMapGeometrySnapshot:
     reset_epoch: int = 0
     graph_revision: int = 0

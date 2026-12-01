@@ -1634,6 +1634,89 @@ impl CdrDecode for ExternalControlState {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct EncodedVideoFrame {
+    pub header: Header,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub sequence: u64,
+    pub generation: u64,
+    pub pts_us: u64,
+    pub is_keyframe: bool,
+    pub upright: bool,
+    pub bitrate_kbps: u32,
+    pub encoder: String,
+    pub data: Vec<u8>,
+}
+
+impl CdrEncode for EncodedVideoFrame {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        self.header.encode_cdr_into(w);
+        w.write_str(&self.codec);
+        w.write_u32(self.width);
+        w.write_u32(self.height);
+        w.write_u64(self.sequence);
+        w.write_u64(self.generation);
+        w.write_u64(self.pts_us);
+        w.write_bool(self.is_keyframe);
+        w.write_bool(self.upright);
+        w.write_u32(self.bitrate_kbps);
+        w.write_str(&self.encoder);
+        w.write_bytes(&self.data);
+    }
+}
+
+impl CdrDecode for EncodedVideoFrame {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            header: Header::decode_cdr_from(r)?,
+            codec: r.read_string()?,
+            width: r.read_u32()?,
+            height: r.read_u32()?,
+            sequence: r.read_u64()?,
+            generation: r.read_u64()?,
+            pts_us: r.read_u64()?,
+            is_keyframe: r.read_bool()?,
+            upright: r.read_bool()?,
+            bitrate_kbps: r.read_u32()?,
+            encoder: r.read_string()?,
+            data: r.read_bytes(0)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VideoControlCommand {
+    pub header: Header,
+    pub force_keyframe: bool,
+    pub target_bitrate_kbps: u32,
+    pub target_fps: u32,
+    pub reason: String,
+}
+
+impl CdrEncode for VideoControlCommand {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        self.header.encode_cdr_into(w);
+        w.write_bool(self.force_keyframe);
+        w.write_u32(self.target_bitrate_kbps);
+        w.write_u32(self.target_fps);
+        w.write_str(&self.reason);
+    }
+}
+
+impl CdrDecode for VideoControlCommand {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            header: Header::decode_cdr_from(r)?,
+            force_keyframe: r.read_bool()?,
+            target_bitrate_kbps: r.read_u32()?,
+            target_fps: r.read_u32()?,
+            reason: r.read_string()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlamMapGeometrySnapshot {
     pub reset_epoch: u64,
     pub graph_revision: u64,

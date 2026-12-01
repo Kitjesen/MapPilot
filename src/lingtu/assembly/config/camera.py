@@ -32,9 +32,10 @@ _VIDEO_NUMBERS = {
 }
 
 
-def _group(settings: Mapping[str, Any], name: str, fields: set[str]) -> Mapping[str, Any]:
+def _group(settings: Mapping[str, Any], name: str, fields: set[str], optional: set[str] | None = None) -> Mapping[str, Any]:
     values = settings.get(name)
-    if not isinstance(values, Mapping) or set(values) != fields:
+    allowed = fields | (optional or set())
+    if not isinstance(values, Mapping) or not fields.issubset(values.keys()) or not set(values).issubset(allowed):
         raise ValueError(f"camera.{name} must define: {', '.join(sorted(fields))}")
     return values
 
@@ -61,7 +62,12 @@ def camera_environment(
         raise ValueError(f"unsupported camera capture driver: {camera.capture_driver}")
     capture = _group(settings, "capture", set(_CAPTURE_NUMBERS))
     orbbec = _group(settings, "orbbec", {"product_id", "device_index", "connect_timeout_ms", "sdk_config", "frame_sync"})
-    shm = _group(settings, "shm", {"color", "depth", "info", "slots", "min_slot_bytes", "publish_image_dds"})
+    shm = _group(
+        settings,
+        "shm",
+        {"color", "depth", "info", "slots", "min_slot_bytes", "publish_image_dds"},
+        optional={"output_format", "upright"},
+    )
     serial_key = "LINGTU_REALSENSE_SERIAL_NUMBER" if camera.capture_driver == "realsense_native" else "LINGTU_ORBBEC_SERIAL_NUMBER"
     environment = {"LINGTU_CAMERA_DRIVER": camera.capture_driver, serial_key: camera.serial_number}
 
@@ -104,6 +110,17 @@ def camera_environment(
     for field in ("color", "depth", "info"):
         environment[f"LINGTU_CAMERA_{field.upper()}_SHM"] = _text(shm[field], f"camera.shm.{field}")
     environment["LINGTU_CAMERA_SHM_SLOT_COUNT"] = str(_integer(shm["slots"], "camera.shm.slots"))
+    output_format = shm.get("output_format", "rgb8")
+    if not isinstance(output_format, str) or output_format not in {"rgb8", "bgr8", "nv12"}:
+        raise ValueError("camera.shm.output_format must be one of: rgb8, bgr8, nv12")
+    upright = shm.get("upright", False)
+    if not isinstance(upright, bool):
+        raise ValueError("camera.shm.upright must be a boolean")
+    environment["LINGTU_CAMERA_OUTPUT_FORMAT"] = output_format
+    environment["LINGTU_CAMERA_ROTATE"] = str(camera.rotate)
+    environment["LINGTU_CAMERA_UPRIGHT"] = "1" if upright else "0"
+    environment["LINGTU_CAMERA_PRE_ROTATED"] = "1" if upright else "0"
+    environment["LINGTU_WEBRTC_ROTATION"] = "0" if upright else str(camera.rotate)
 
     if include_video:
         video = _group(settings, "video", {*_VIDEO_NUMBERS, "listen", "metrics_file", "stun_server"})
@@ -120,8 +137,9 @@ def camera_environment(
         environment["LINGTU_VIDEO_COLOR_SHM"] = environment["LINGTU_CAMERA_COLOR_SHM"]
         environment["LINGTU_VIDEO_STATUS_FILE"] = status_files["video"]
         environment["LINGTU_WEBRTC_URL"] = environment["LINGTU_VIDEO_LISTEN"].rstrip("/") + "/whep/endpoint"
+        environment["LINGTU_VIDEO_ROTATE"] = "0" if upright else str(camera.rotate)
         if camera.video_encoder is not None:
             if not isinstance(camera.video_encoder, str) or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", camera.video_encoder) is None:
-                raise ValueError("camera.video_encoder must be a GStreamer factory name")
+                raise ValueError("camera.video_encoder must be a valid encoder backend name")
             environment["LINGTU_VIDEO_ENCODER"] = camera.video_encoder
     return environment

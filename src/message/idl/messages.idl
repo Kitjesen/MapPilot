@@ -566,6 +566,29 @@ struct ExternalControlState {
   boolean fresh;
   boolean motor_disable_confirmed;
 };
+@final
+struct EncodedVideoFrame {
+  Header header;
+  string codec;
+  unsigned long width;
+  unsigned long height;
+  unsigned long long sequence;
+  unsigned long long generation;
+  unsigned long long pts_us;
+  boolean is_keyframe;
+  boolean upright;
+  unsigned long bitrate_kbps;
+  string encoder;
+  sequence<octet> data;
+};
+@final
+struct VideoControlCommand {
+  Header header;
+  boolean force_keyframe;
+  unsigned long target_bitrate_kbps;
+  unsigned long target_fps;
+  string reason;
+};
 // Frozen authoritative keyframe scans and corrected poses in one map gauge.
 // SLAM retains the latest confirmed directory for late/restarted mapd readers.
 @final

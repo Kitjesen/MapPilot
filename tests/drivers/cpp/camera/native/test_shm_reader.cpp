@@ -127,6 +127,23 @@ int main() {
     assert(frame.source_generation == 103);
     assert(frame.sequence == 1);
     assert(frame.payload == recreated_payload);
+    assert(!frame.upright());
+
+    camera_shm::FrameMetadata nv12_meta;
+    nv12_meta.stream_kind = camera_shm::StreamKind::kColor;
+    nv12_meta.timestamp_ns = 1300;
+    nv12_meta.width = 4;
+    nv12_meta.height = 2;
+    nv12_meta.stride = 4;
+    nv12_meta.encoding = "nv12";
+    nv12_meta.frame_id = "camera_link";
+    nv12_meta.flags = camera_shm::kFlagUpright;
+    const std::vector<std::uint8_t> nv12_bytes(12, 42);
+    recreated.publish(nv12_meta, nv12_bytes.data(), nv12_bytes.size());
+    assert(reader.readLatest(frame, 1300, 100));
+    assert(frame.encoding == "nv12");
+    assert(frame.upright());
+    assert(frame.payload == nv12_bytes);
 
     const auto torn_payload = payload(160);
     const auto torn_sequence = recreated.publish(
