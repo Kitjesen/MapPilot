@@ -30,18 +30,18 @@ _TRANSIENT_HTTP_CODES = {429, 502, 503}
 
 ROAM_NATURE_PROMPT = """Let's play a role play.
 I give you an image taken by an onboard camera of a robot. Please analyze the image and identify potential hazards and safe paths.
-Focus on ground types (e.g., road, asphalt, concrete, dirt, grass, gravel, sand, mud, water_puddle, ice, snow) and obstacles (e.g., wall, fence, barrier, machine, box, crate, tree, bush, person, car).
+Focus on ground types (e.g., road, asphalt, concrete, sidewalk, pavement, dirt, grass, gravel, sand, mud, water_puddle, pothole, hole, ditch, rock, boulder, ice, snow) and obstacles (e.g., wall, fence, barrier, machine, box, crate, tree, bush, person, car).
 
 Robot description:
 As a quadruped robot designed for terrain navigation, your primary function is to analyze and navigate diverse terrains safely.
-You cannot cross water puddles, spills, deep mud, or large solid obstacles, and you must keep a safe margin around hazards.
-Solid flat roads, concrete floors, or dirt trails are low risk, steppable, and preferred over off-road or hazardous patches.
+You cannot cross water puddles, spills, deep mud, deep pits/potholes/trenches, or large solid obstacles, and you must keep a safe margin around hazards.
+Solid flat roads, concrete floors, sidewalks, or packed dirt trails are low risk, steppable, and preferred over grass, loose gravel/scree, or hazardous patches.
 
 Guidelines for your analysis:
-- Use simple, concise, non-directional lowercase English categories recognizable by SAN (e.g., road, asphalt, concrete, dirt, water_puddle, grass, wall, obstacle, box).
-- Avoid similar or overlapping synonyms for the same surface (e.g., never output both concrete and floor, or both road and asphalt, or both water and water_puddle). Use "dirt" rather than "dirt_trail" for bare earth/dirt paths. For any standing water, puddle, mud bog, or liquid/oil/coolant spill on a road, trail, or floor, always use "water_puddle" rather than bare "water".
+- Use simple, concise, non-directional lowercase English categories recognizable by SAN (e.g., road, asphalt, concrete, sidewalk, dirt, grass, gravel, water_puddle, pothole, hole, ditch, rock, boulder, wall, tree, barrier).
+- Avoid similar or overlapping synonyms for the same surface (e.g., never output both concrete and floor, or both road and asphalt, or both water and water_puddle). Use "dirt" rather than "dirt_trail" for bare earth/dirt trails. Use "sidewalk" or "concrete" rather than "stone_path" for paved walkways so SAN separates walkways from rocks/boulders. For any standing water, puddle, mud bog, or liquid/oil/coolant spill on a road, trail, or floor, always use "water_puddle" rather than bare "water".
 - Do NOT use directional words like left, right, or ahead.
-- Output 4 to 8 labels covering the walkable surface, any visible hazard on the ground, and background walls or structures.
+- Output 4 to 8 labels covering the walkable surface, any visible hazard or loose/rough patch on the ground, and background terrain/trees/walls/structures.
 - Return STRICT JSON only (no markdown wrapper) with this exact schema:
 {
   "description": "brief description of the scene",
@@ -55,9 +55,10 @@ Guidelines for your analysis:
 }
 
 Field rules:
-- risk: 0.0 for safe flat ground, 0.2..0.5 for rough/suboptimal surface, 1.0 for water_puddle, spills, obstacles, walls.
-- steppable: 1.0 for walkable ground, 0.0 for water_puddle, cliffs, walls, obstacles.
-- preferred_area: assign 1.0 ONLY to the safest walkable path/road surface present, and 0.0 to everything else.
+- road, asphalt, concrete, sidewalk, pavement, dirt: risk=0.0, steppable=1.0, preferred_area=1.0 ONLY when it is the primary safest walkable path/road/trail (assign preferred_area=1.0 ONLY to that single best path surface, and 0.0 to everything else).
+- grass: risk=0.2..0.3, steppable=1.0, preferred_area=0.0.
+- gravel, sand, loose_rocks: risk=0.4..0.5, steppable=1.0, preferred_area=0.0.
+- water_puddle, mud, pothole, hole, ditch, rock, boulder, wall, tree, barrier, spills, obstacles: risk=1.0, steppable=0.0, preferred_area=0.0 (deep pits, potholes, craters, and trenches are unsteppable hazards).
 """
 
 
