@@ -103,6 +103,9 @@ fn cstr_str(bytes: &'static [u8]) -> &'static str {
     std::str::from_utf8(&bytes[..len]).unwrap_or("unknown")
 }
 
+const SEM_HAZARD_COST_THRESH: f64 = 6.5;
+const SEMANTIC_REPLAN_COOLDOWN_S: f64 = 1.5;
+
 struct ActiveGoal {
     task_id: String,
     request_id: String,
@@ -115,6 +118,7 @@ struct ActiveGoal {
     paused: bool,
     planning: bool,
     replan_in_flight: bool,
+    semantic_replan_in_flight: bool,
     spline_dirty: bool,
     from_inspection: bool,
     reference_path: Vec<[f64; 3]>,
@@ -302,6 +306,7 @@ struct NavdRuntime {
     live_terrain: Option<Arc<TerrainSemanticsGrid>>,
     live_terrain_gen: u64,
     combined_terrain: Arc<CombinedTerrainSemantics>,
+    last_semantic_replan_s: f64,
     counters: Counters,
 }
 
@@ -424,6 +429,7 @@ impl NavdRuntime {
             live_terrain: None,
             live_terrain_gen: 0,
             combined_terrain: Arc::new(CombinedTerrainSemantics::default()),
+            last_semantic_replan_s: 0.0,
             counters: Counters::default(),
         };
         rt.refresh_static_terrain();
@@ -490,48 +496,133 @@ impl NavdRuntime {
         Some((Arc::clone(&self.combined_terrain), self.cfg.terrain_cost_params))
     }
 
-    fn on_live_terrain_updated(&mut self) {
+    fn on_live_terrain_updated(&mut self, mono_s: f64) {
         if !self.cfg.terrain_semantics_enabled || self.combined_terrain.is_empty() {
             return;
         }
-        let pose_xy = self.pose.map(|(p, _)| [p[0], p[1]]);
-        let sem = &self.combined_terrain;
-        let params = &self.cfg.terrain_cost_params;
+        let pose_opt = self.pose;
+        let pose_xy = pose_opt.map(|(p, _)| [p[0], p[1]]);
+        let sem = Arc::clone(&self.combined_terrain);
+        let params = self.cfg.terrain_cost_params;
         let hit_local = self
             .last_local_path
             .iter()
-            .any(|&p| sem.cost_multiplier_at_body(p, params) > 4.0);
-        let Some(g) = self.active_goal.as_mut() else {
-            return;
-        };
-        if hit_local {
-            g.spline_dirty = true;
-            return;
-        }
+            .any(|&p| sem.cost_multiplier_at_body(p, &params) > SEM_HAZARD_COST_THRESH);
+
         let mut hit_ref = false;
-        let near = |p: [f64; 3]| -> bool {
-            pose_xy.is_none_or(|pxy| (p[0] - pxy[0]).hypot(p[1] - pxy[1]) <= 12.0)
-        };
-        for w in g.reference_path.windows(2) {
-            let dx = w[1][0] - w[0][0];
-            let dy = w[1][1] - w[0][1];
-            let dz = w[1][2] - w[0][2];
-            let len = dx.hypot(dy);
-            let steps = (len / 0.25).ceil().max(1.0) as usize;
-            for k in 0..=steps {
-                let t = (k as f64) / (steps as f64);
-                let pt = [w[0][0] + t * dx, w[0][1] + t * dy, w[0][2] + t * dz];
-                if near(pt) && sem.cost_multiplier_at_body(pt, params) > 4.0 {
-                    hit_ref = true;
-                    break;
+        let mut replan_req: Option<(String, String, [f64; 3], f64, [f64; 3], f64)> = None;
+        if let Some(g) = self.active_goal.as_mut() {
+            if hit_local {
+                g.spline_dirty = true;
+            }
+            if g.reference_path.len() >= 2 {
+                let (mut proj_seg, mut proj_t) = (0usize, 0.0_f64);
+                if let Some(pxy) = pose_xy {
+                    let mut best_d_sq = f64::INFINITY;
+                    for (i, w) in g.reference_path.windows(2).enumerate() {
+                        let abx = w[1][0] - w[0][0];
+                        let aby = w[1][1] - w[0][1];
+                        let len_sq = abx * abx + aby * aby;
+                        let t = if len_sq > 1e-12 {
+                            (((pxy[0] - w[0][0]) * abx + (pxy[1] - w[0][1]) * aby) / len_sq)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let cx = w[0][0] + t * abx;
+                        let cy = w[0][1] + t * aby;
+                        let d_sq = (cx - pxy[0]).powi(2) + (cy - pxy[1]).powi(2);
+                        if d_sq < best_d_sq {
+                            best_d_sq = d_sq;
+                            proj_seg = i;
+                            proj_t = t;
+                        }
+                    }
+                }
+                for (offset_i, w) in g.reference_path[proj_seg..].windows(2).enumerate() {
+                    let dx = w[1][0] - w[0][0];
+                    let dy = w[1][1] - w[0][1];
+                    let dz = w[1][2] - w[0][2];
+                    let len = dx.hypot(dy);
+                    let steps = (len / 0.25).ceil().max(1.0) as usize;
+                    let k_start = if offset_i == 0 {
+                        (proj_t * (steps as f64)).floor() as usize
+                    } else {
+                        0
+                    };
+                    for k in k_start..=steps {
+                        let t = (k as f64) / (steps as f64);
+                        let pt = [w[0][0] + t * dx, w[0][1] + t * dy, w[0][2] + t * dz];
+                        let in_ahead = pose_xy.is_none_or(|pxy| {
+                            let d = (pt[0] - pxy[0]).hypot(pt[1] - pxy[1]);
+                            (0.5..=12.0).contains(&d)
+                        });
+                        if in_ahead && sem.cost_multiplier_at_body(pt, &params) > SEM_HAZARD_COST_THRESH {
+                            hit_ref = true;
+                            break;
+                        }
+                    }
+                    if hit_ref {
+                        break;
+                    }
                 }
             }
             if hit_ref {
-                break;
+                g.spline_dirty = true;
+                if let Some((pos, yaw)) = pose_opt {
+                    if !g.planning
+                        && !g.replan_in_flight
+                        && !g.semantic_replan_in_flight
+                        && (mono_s - self.last_semantic_replan_s) >= SEMANTIC_REPLAN_COOLDOWN_S
+                    {
+                        replan_req = Some((
+                            g.task_id.clone(),
+                            g.request_id.clone(),
+                            pos,
+                            yaw,
+                            g.goal_xyz,
+                            g.goal_yaw,
+                        ));
+                    }
+                }
             }
         }
-        if hit_ref {
-            g.spline_dirty = true;
+
+        if let Some((task_id, request_id, pos, yaw, goal_xyz, goal_yaw)) = replan_req {
+            if self.has_valid_static_map() {
+                self.plan_job_seq += 1;
+                let plan_job_id = self.plan_job_seq;
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let job = PlanWorkerJob::PlanGoal {
+                    goal_epoch: plan_job_id,
+                    task_id,
+                    request_id,
+                    map_path: PathBuf::from(&self.map_path),
+                    identity: self.map_identity(),
+                    start: mls_pose(pos, yaw),
+                    goal: mls_pose(goal_xyz, goal_yaw),
+                    options: self.cfg.octo_options,
+                    no_go: self.geofence.mls_no_go_regions(),
+                    temporary_overlay: fsm_overlay_to_mls(
+                        &self
+                            .nav_fsm
+                            .build_overlay(self.counters.ticks, self.scene.generation()),
+                    ),
+                    terrain_semantics: self.current_terrain_for_plan(),
+                    cancel: Arc::clone(&cancel_flag),
+                };
+                if self.planner.submit(job).is_ok() {
+                    if let Some(g) = self.active_goal.as_mut() {
+                        g.cancel_flag.store(true, Ordering::SeqCst);
+                        g.plan_job_id = plan_job_id;
+                        g.semantic_replan_in_flight = true;
+                        g.cancel_flag = cancel_flag;
+                    }
+                    self.last_semantic_replan_s = mono_s;
+                    self.counters.plans_started += 1;
+                    self.counters.replans += 1;
+                }
+            }
         }
     }
 
@@ -1033,6 +1124,7 @@ impl NavdRuntime {
                     g.cancel_flag.store(true, Ordering::SeqCst);
                     g.plan_job_id = plan_job_id;
                     g.replan_in_flight = true;
+                    g.semantic_replan_in_flight = false;
                     g.cancel_flag = cancel_flag;
                 }
                 self.counters.plans_started += 1;
@@ -1270,6 +1362,7 @@ impl NavdRuntime {
                 paused: false,
                 planning: true,
                 replan_in_flight: false,
+                semantic_replan_in_flight: false,
                 spline_dirty: true,
                 from_inspection,
                 reference_path: Vec::new(),
@@ -1359,6 +1452,7 @@ impl NavdRuntime {
                 paused: false,
                 planning: false,
                 replan_in_flight: false,
+                semantic_replan_in_flight: false,
                 spline_dirty: true,
                 from_inspection,
                 reference_path_flat: flatten_path_xyz(&waypoints),
@@ -2213,9 +2307,13 @@ impl NavdRuntime {
                     if !matches {
                         continue;
                     }
-                    let (goal_epoch, was_replan) = {
+                    let (goal_epoch, was_replan, was_semantic_replan) = {
                         let g = self.active_goal.as_ref().unwrap();
-                        (g.goal_epoch, g.replan_in_flight)
+                        (
+                            g.goal_epoch,
+                            g.replan_in_flight,
+                            g.semantic_replan_in_flight,
+                        )
                     };
                     match result {
                         Ok(pr) if pr.ok && !pr.path.is_empty() => {
@@ -2229,6 +2327,7 @@ impl NavdRuntime {
                                 let g = self.active_goal.as_mut().unwrap();
                                 g.planning = false;
                                 g.replan_in_flight = false;
+                                g.semantic_replan_in_flight = false;
                                 g.spline_dirty = true;
                                 if pts.last().is_none_or(|last| {
                                     (last[0] - g.goal_xyz[0]).hypot(last[1] - g.goal_xyz[1]) > 0.05
@@ -2271,7 +2370,7 @@ impl NavdRuntime {
                             );
                             if was_replan {
                                 let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
-                            } else {
+                            } else if !was_semantic_replan {
                                 let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
                             }
                             self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
@@ -2285,7 +2384,7 @@ impl NavdRuntime {
                                 &request_id,
                                 goal_epoch,
                                 enums::NavigationGoalState::PATH_ACTIVE,
-                                if was_replan {
+                                if was_replan || was_semantic_replan {
                                     "path_replanned"
                                 } else {
                                     "path_active"
@@ -2303,6 +2402,7 @@ impl NavdRuntime {
                                 let fsm_goal = {
                                     let g = self.active_goal.as_mut().unwrap();
                                     g.replan_in_flight = false;
+                                    g.semantic_replan_in_flight = false;
                                     FsmGoal {
                                         task_id: g.task_id.clone(),
                                         request_id: g.task_id.clone(),
@@ -2323,6 +2423,10 @@ impl NavdRuntime {
                                 } else {
                                     self.fail_active_goal(&reason, goal_pub);
                                 }
+                            } else if was_semantic_replan {
+                                if let Some(g) = self.active_goal.as_mut() {
+                                    g.semantic_replan_in_flight = false;
+                                }
                             } else {
                                 self.fail_active_goal(&reason, goal_pub);
                             }
@@ -2333,6 +2437,7 @@ impl NavdRuntime {
                                 let fsm_goal = {
                                     let g = self.active_goal.as_mut().unwrap();
                                     g.replan_in_flight = false;
+                                    g.semantic_replan_in_flight = false;
                                     FsmGoal {
                                         task_id: g.task_id.clone(),
                                         request_id: g.task_id.clone(),
@@ -2352,6 +2457,10 @@ impl NavdRuntime {
                                     );
                                 } else {
                                     self.fail_active_goal(&reason, goal_pub);
+                                }
+                            } else if was_semantic_replan {
+                                if let Some(g) = self.active_goal.as_mut() {
+                                    g.semantic_replan_in_flight = false;
                                 }
                             } else {
                                 self.fail_active_goal(&reason, goal_pub);
@@ -4040,7 +4149,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         rt.live_terrain_gen = gen;
                         rt.live_terrain = Some(Arc::new(grid));
                         rt.rebuild_combined_terrain();
-                        rt.on_live_terrain_updated();
+                        rt.on_live_terrain_updated(mono_s);
                         status_dirty = true;
                     }
                 }

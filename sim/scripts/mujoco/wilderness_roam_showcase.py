@@ -25,6 +25,7 @@ import time
 from typing import Any
 import xml.etree.ElementTree as ET
 
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 import cv2
 import matplotlib
 
@@ -228,23 +229,114 @@ def _fbm_2d(h: int, w: int, seed: int, octaves: tuple[tuple[int, float], ...]) -
     return acc / max(w_sum, 1e-6)
 
 
-def _mirror_tile_world(
+def _sample_pbr_layer(
     tex_path: Path,
     XX: np.ndarray,
     YY: np.ndarray,
     tile_size_m: float = 4.0,
+    max_px: int = 2048,
 ) -> np.ndarray:
-    """Sample a 2D texture seamlessly across world XX/YY using triangle-wave mirror wrapping."""
-    im = Image.open(tex_path).convert("RGB")
-    if max(im.size) > 768:
-        im.thumbnail((768, 768), Image.Resampling.BILINEAR)
-    arr = np.asarray(im, dtype=np.float64)
-    th, tw, _ = arr.shape
-    u = np.abs(((XX / tile_size_m) % 2.0) - 1.0) * (tw - 1)
-    v = np.abs(((YY / tile_size_m) % 2.0) - 1.0) * (th - 1)
-    iu = np.clip(np.rint(u).astype(np.int32), 0, tw - 1)
-    iv = np.clip(np.rint(v).astype(np.int32), 0, th - 1)
-    return arr[iv, iu]
+    """Bilinearly sample a 2D diffuse texture across world XX/YY using mirror wrapping."""
+    bgr = cv2.imread(str(tex_path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise FileNotFoundError(f"Failed to load PBR texture: {tex_path}")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    th, tw = rgb.shape[:2]
+    if max(th, tw) > max_px:
+        scale = max_px / float(max(th, tw))
+        nw, nh = max(64, int(round(tw * scale))), max(64, int(round(th * scale)))
+        rgb = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+        th, tw = nh, nw
+    u = (np.abs(((XX / tile_size_m) % 2.0) - 1.0) * (tw - 1)).astype(np.float32)
+    v = (np.abs(((YY / tile_size_m) % 2.0) - 1.0) * (th - 1)).astype(np.float32)
+    sampled = cv2.remap(rgb, u, v, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return sampled.astype(np.float64)
+
+
+def _sample_normal_layer(
+    nor_path: Path,
+    XX: np.ndarray,
+    YY: np.ndarray,
+    tile_size_m: float = 4.0,
+    max_px: int = 2048,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bilinearly sample an OpenGL normal map (R->+X, G->+Y) with mirror-parity correction."""
+    bgr = cv2.imread(str(nor_path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise FileNotFoundError(f"Failed to load normal map: {nor_path}")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    th, tw = rgb.shape[:2]
+    if max(th, tw) > max_px:
+        scale = max_px / float(max(th, tw))
+        nw, nh = max(64, int(round(tw * scale))), max(64, int(round(th * scale)))
+        rgb = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+        th, tw = nh, nw
+    u = (np.abs(((XX / tile_size_m) % 2.0) - 1.0) * (tw - 1)).astype(np.float32)
+    v = (np.abs(((YY / tile_size_m) % 2.0) - 1.0) * (th - 1)).astype(np.float32)
+    sampled = cv2.remap(rgb, u, v, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    nx = (sampled[:, :, 0].astype(np.float64) / 255.0) * 2.0 - 1.0
+    ny = (sampled[:, :, 1].astype(np.float64) / 255.0) * 2.0 - 1.0
+    sx = np.where((XX / tile_size_m) % 2.0 >= 1.0, 1.0, -1.0)
+    sy = np.where((YY / tile_size_m) % 2.0 >= 1.0, -1.0, 1.0)
+    return nx * sx, ny * sy
+
+
+def _aces_tonemap_u8(hdr_rgb: np.ndarray, exposure: float) -> np.ndarray:
+    c = np.maximum(0.0, hdr_rgb * exposure)
+    tm = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)
+    gamma = np.power(np.clip(tm, 0.0, 1.0), 1.0 / 2.2)
+    return np.clip(np.rint(gamma * 255.0), 0, 255).astype(np.uint8)
+
+
+def _bake_exr_to_mujoco_skybox(
+    exr_path: Path,
+    out_png: Path,
+    *,
+    face_px: int = 512,
+    exposure: float = 0.90,
+    yaw_offset_deg: float = 0.0,
+) -> None:
+    """Convert an equirectangular EXR HDRI into MuJoCo's 3x4 `.U..LFRB.D..` skybox atlas."""
+    if out_png.is_file():
+        return
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    hdr_bgr = cv2.imread(str(exr_path), cv2.IMREAD_ANYCOLOR | cv2.IMREAD_ANYDEPTH)
+    if hdr_bgr is None:
+        raise FileNotFoundError(f"Failed to read EXR skybox: {exr_path}")
+    hdr_rgb = cv2.cvtColor(hdr_bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
+    eq_h, eq_w = hdr_rgb.shape[:2]
+
+    uu, vv = np.meshgrid(
+        np.linspace(-1.0, 1.0, face_px, dtype=np.float32),
+        np.linspace(-1.0, 1.0, face_px, dtype=np.float32),
+    )
+    ones = np.ones_like(uu)
+    faces = {
+        (0, 1): (-ones, -uu, vv),   # L (-X)
+        (1, 1): (uu, -ones, vv),    # F (-Y)
+        (2, 1): (ones, uu, vv),     # R (+X)
+        (3, 1): (-uu, ones, vv),    # B (+Y)
+        (1, 0): (uu, -vv, ones),    # U (+Z)
+        (1, 2): (uu, vv, -ones),    # D (-Z)
+    }
+    yaw_rad = math.radians(yaw_offset_deg)
+    atlas = np.zeros((3 * face_px, 4 * face_px, 3), dtype=np.uint8)
+    for (col, row), (dx, dy, dz) in faces.items():
+        norm = np.sqrt(dx * dx + dy * dy + dz * dz)
+        nx, ny, nz = dx / norm, dy / norm, dz / norm
+        u_eq = (((np.arctan2(ny, nx) + yaw_rad) / (2.0 * math.pi)) % 1.0) * (eq_w - 1)
+        v_eq = (0.5 - np.arcsin(np.clip(nz, -1.0, 1.0)) / math.pi) * (eq_h - 1)
+        face_hdr = cv2.remap(
+            hdr_rgb,
+            u_eq.astype(np.float32),
+            v_eq.astype(np.float32),
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_WRAP,
+        )
+        atlas[row * face_px : (row + 1) * face_px, col * face_px : (col + 1) * face_px] = _aces_tonemap_u8(
+            face_hdr, exposure
+        )
+    Image.fromarray(atlas, mode="RGB").save(out_png)
 
 
 def _smoothstep(edge0: float, edge1: float, x: Any) -> Any:
@@ -262,8 +354,11 @@ def _shade_terrain_albedo(
     dy: float,
     *,
     sun_dir: tuple[float, float, float] = (-0.52, -0.44, 0.73),
+    tangent_xy: tuple[np.ndarray, np.ndarray] | None = None,
+    normal_strength: float = 0.45,
+    puddle_ao_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Bake golden-hour directional sunlight, sky fill, and crevice AO into terrain albedo."""
+    """Bake normal-mapped directional sunlight, sky fill, and crevice AO into terrain albedo."""
     gy, gx = np.gradient(Z_hr, dy, dx)
     nx, ny, nz = -gx, -gy, np.ones_like(gx)
     inv_n = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-12)
@@ -271,23 +366,57 @@ def _shade_terrain_albedo(
     ny *= inv_n
     nz *= inv_n
 
+    if tangent_xy is not None:
+        nx = nx + normal_strength * tangent_xy[0]
+        ny = ny + normal_strength * tangent_xy[1]
+        inv_n2 = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-12)
+        nx *= inv_n2
+        ny *= inv_n2
+        nz *= inv_n2
+
     sx, sy, sz = sun_dir
     sn = math.sqrt(sx * sx + sy * sy + sz * sz)
     sx, sy, sz = sx / sn, sy / sn, sz / sn
     ndotl = np.clip(nx * sx + ny * sy + nz * sz, 0.0, 1.0)
     sky = 0.5 + 0.5 * nz
 
-    # Local concavity proxy for dark crevice ambient occlusion inside pits & wheel ruts.
     z_smooth = cv2.GaussianBlur(Z_hr.astype(np.float32), (0, 0), sigmaX=4.0, sigmaY=4.0).astype(np.float64)
-    concavity = np.clip((z_smooth - Z_hr) * 3.8, 0.0, 0.58)
+    concavity = np.clip((z_smooth - Z_hr) * 3.2, 0.0, 0.50)
+    if puddle_ao_mask is not None:
+        concavity = concavity * (1.0 - 0.85 * np.clip(puddle_ao_mask, 0.0, 1.0))
     ao = 1.0 - concavity
 
-    light = (0.48 + 0.44 * ndotl + 0.14 * sky) * ao
+    light = (0.46 + 0.48 * ndotl + 0.14 * sky) * ao
     shaded = albedo * light[:, :, None]
-    # Subtle warm sunlight tint on sunlit ridges.
-    warm = 0.04 * ndotl[:, :, None] * np.array([1.15, 1.02, 0.82])
+    warm = 0.05 * ndotl[:, :, None] * np.array([1.15, 1.02, 0.82])
     out = shaded * (1.0 + warm)
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def _add_park_bench_geoms(
+    wb: ET.Element,
+    prefix: str,
+    cx: float,
+    cy: float,
+    cz: float,
+    yaw: float = 0.0,
+) -> None:
+    """Place a visual-only wooden slat and cast-iron park bench outside the walkway."""
+    body = ET.SubElement(
+        wb,
+        "body",
+        {"name": prefix, "pos": f"{cx:.3f} {cy:.3f} {cz:.3f}", "euler": f"0 0 {yaw:.3f}"},
+    )
+    common = {"group": "2", "contype": "0", "conaffinity": "0"}
+    iron_rgba = "0.15 0.17 0.19 1"
+    wood_rgba = "0.46 0.28 0.15 1"
+    for li, lx in enumerate((-0.56, 0.56)):
+        ET.SubElement(body, "geom", {**common, "name": f"{prefix}_leg_{li}", "type": "box", "size": "0.04 0.22 0.21", "pos": f"{lx:.2f} 0 0.21", "rgba": iron_rgba})
+        ET.SubElement(body, "geom", {**common, "name": f"{prefix}_post_{li}", "type": "box", "size": "0.035 0.035 0.22", "pos": f"{lx:.2f} 0.22 0.58", "euler": "-0.20 0 0", "rgba": iron_rgba})
+    for si, sy in enumerate((-0.14, 0.0, 0.14)):
+        ET.SubElement(body, "geom", {**common, "name": f"{prefix}_seat_{si}", "type": "box", "size": "0.70 0.055 0.020", "pos": f"0 {sy:.2f} 0.43", "rgba": wood_rgba})
+    for bi, (by, bz) in enumerate(((0.20, 0.62), (0.24, 0.76))):
+        ET.SubElement(body, "geom", {**common, "name": f"{prefix}_back_{bi}", "type": "box", "size": "0.70 0.020 0.055", "pos": f"0 {by:.2f} {bz:.2f}", "euler": "-0.20 0 0", "rgba": wood_rgba})
 
 
 def _write_rock_obj(
@@ -454,22 +583,56 @@ def _write_water_patch_obj(
     out_obj.write_text("".join(lines), encoding="utf-8")
 
 
-def _generate_muddy_water_tex(out_png: Path) -> None:
+def _generate_realistic_water_tex(
+    exr_path: Path,
+    out_png: Path,
+    *,
+    tint_rgb: tuple[float, float, float] = (46.0, 52.0, 48.0),
+    sky_weight: float = 0.72,
+    exposure: float = 0.95,
+    sky_tint: tuple[float, float, float] = (0.90, 0.98, 1.10),
+    lat_range: tuple[float, float] = (0.04, 0.28),
+    size: int = 512,
+) -> None:
+    """Bake natural Fresnel sky-dome reflection + wind-rippled murky puddle water from a real EXR HDRI."""
     if out_png.is_file():
         return
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    h, w = 512, 512
-    rng = np.random.default_rng(77)
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
-    nx = (xx / (w - 1) - 0.5) * 2.0
-    ny = (yy / (h - 1) - 0.5) * 2.0
-    # Generate crisp sky-blue puddle reflection so water surface contrasts cleanly against wet earth/asphalt.
-    sky = np.clip(0.72 - 0.34 * ny, 0.0, 1.0)
-    ripple = np.sin(nx * 14.0 + ny * 6.0) * 5.0 + np.cos(ny * 22.0) * 3.5 + rng.normal(0.0, 1.6, (h, w))
-    r = 42.0 + 78.0 * sky + ripple
-    g = 94.0 + 86.0 * sky + ripple
-    b = 148.0 + 98.0 * sky + ripple * 1.1
-    img = np.stack([r, g, b], axis=-1)
+    hdr_bgr = cv2.imread(str(exr_path), cv2.IMREAD_ANYCOLOR | cv2.IMREAD_ANYDEPTH)
+    if hdr_bgr is None:
+        raise FileNotFoundError(f"Failed to read EXR for water texture: {exr_path}")
+    hdr_rgb = cv2.cvtColor(hdr_bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
+    eq_h, eq_w = hdr_rgb.shape[:2]
+
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    nx = (xx / (size - 1) - 0.5) * 2.0
+    ny = (yy / (size - 1) - 0.5) * 2.0
+    rad = np.sqrt(nx * nx + ny * ny)
+    ripple = (
+        0.045 * np.sin(nx * 18.0 + ny * 9.0)
+        + 0.032 * np.cos(ny * 26.0 - nx * 7.0)
+        + 0.018 * np.sin((nx + ny) * 34.0)
+    )
+    # Sample upper sky dome (blue sky + white clouds, avoiding horizon treeline & haze band).
+    lat_mid = 0.5 * (lat_range[0] + lat_range[1])
+    lat_half = 0.5 * (lat_range[1] - lat_range[0])
+    az = (0.35 + 0.35 * nx + 0.14 * ripple) * eq_w
+    lat = np.clip(lat_mid + lat_half * ny + 0.05 * np.abs(ripple), lat_range[0], lat_range[1]) * eq_h
+    sky_patch = cv2.remap(
+        hdr_rgb,
+        az.astype(np.float32),
+        lat.astype(np.float32),
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_WRAP,
+    )
+    sky_u8 = np.clip(
+        _aces_tonemap_u8(sky_patch, exposure).astype(np.float64) * np.array(sky_tint, dtype=np.float64)[None, None, :],
+        0.0,
+        255.0,
+    )
+    fresnel = np.clip(sky_weight - 0.22 * np.clip(rad, 0.0, 1.0) ** 1.5 + 0.10 * ripple, 0.30, 0.84)[:, :, None]
+    base_mud = np.array(tint_rgb, dtype=np.float64)[None, None, :]
+    img = base_mud * (1.0 - fresnel) + sky_u8 * fresnel
     Image.fromarray(np.clip(np.rint(img), 0, 255).astype(np.uint8), mode="RGB").save(out_png)
 
 
@@ -588,9 +751,47 @@ def _prepare_shared_assets(cache_dir: Path) -> dict[str, Path]:
         "barrier_tex": POLYHAVEN_DIR / "concrete_road_barrier" / "2k" / "textures" / "concrete_road_barrier_diff_2k.jpg",
     }
     for key, src in pbr_sources.items():
-        dst = cache_dir / f"{key}.png"
-        _prepare_pbr_png(src, dst, max_px=1024)
+        dst = cache_dir / f"{key}_v2.png"
+        _prepare_pbr_png(src, dst, max_px=2048)
         paths[key] = dst
+
+    normal_sources = {
+        "grass_nor": SURFACE_DIR / "aerial_grass_rock_normal.png",
+        "rocky_trail_nor": POLYHAVEN_DIR / "textures" / "rocky_terrain_02" / "2k" / "rocky_terrain_02_nor_gl_2k.jpg",
+        "mountainside_nor": POLYHAVEN_DIR / "mountainside" / "2k" / "textures" / "mountainside_nor_gl_2k.jpg",
+        "hangar_concrete_nor": POLYHAVEN_DIR / "textures" / "hangar_concrete_floor" / "4k" / "hangar_concrete_floor_nor_gl_4k.jpg",
+        "concrete_nor": POLYHAVEN_DIR / "textures" / "concrete_floor_worn_001" / "2k" / "concrete_floor_worn_001_nor_gl_2k.jpg",
+    }
+    for key, src in normal_sources.items():
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing normal map asset: {src}")
+        paths[key] = src
+
+    meadow_exr = POLYHAVEN_DIR / "hdris" / "meadow" / "4k" / "meadow_4k.exr"
+    factory_exr = POLYHAVEN_DIR / "hdris" / "factory_yard" / "4k" / "factory_yard_4k.exr"
+    skybox_meadow = cache_dir / "skybox_meadow.png"
+    skybox_factory = cache_dir / "skybox_factory_yard.png"
+    _bake_exr_to_mujoco_skybox(meadow_exr, skybox_meadow, face_px=512, exposure=0.85, yaw_offset_deg=35.0)
+    _bake_exr_to_mujoco_skybox(factory_exr, skybox_factory, face_px=512, exposure=0.95, yaw_offset_deg=-25.0)
+    paths["skybox_meadow"] = skybox_meadow
+    paths["skybox_factory_yard"] = skybox_factory
+
+    water_mtn = cache_dir / "water_mountain_v4.png"
+    water_con = cache_dir / "water_construction_v3.png"
+    _generate_realistic_water_tex(
+        meadow_exr,
+        water_mtn,
+        tint_rgb=(52.0, 46.0, 38.0),
+        sky_weight=0.68,
+        exposure=0.80,
+        sky_tint=(0.88, 0.96, 1.12),
+        lat_range=(0.04, 0.17),
+    )
+    _generate_realistic_water_tex(
+        factory_exr, water_con, tint_rgb=(24.0, 38.0, 54.0), sky_weight=0.64, exposure=0.72, sky_tint=(0.82, 0.95, 1.16)
+    )
+    paths["water_mountain_tex"] = water_mtn
+    paths["water_construction_tex"] = water_con
 
     for key, stem, kz, kr, stride, lscale in (
         ("tree_pine", "exterior_tree_0", 2.1, 0.35, 20, 1.55),
@@ -608,6 +809,25 @@ def _prepare_shared_assets(cache_dir: Path) -> dict[str, Path]:
             keep_r_below=kr,
             canopy_stride=stride,
             leaf_scale=lscale,
+            max_tex_px=1024,
+        )
+        paths[f"{key}_obj"] = obj_p
+        paths[f"{key}_tex"] = tex_p
+
+    for key, stem in (
+        ("street_light", "exterior_street_light_0"),
+        ("shipping_container", "exterior_shipping_container_0"),
+        ("delivery_truck", "exterior_delivery_truck_0"),
+        ("pallet_cargo", "exterior_pallet_cargo_0"),
+        ("guardhouse", "exterior_guardhouse_0"),
+    ):
+        obj_p = cache_dir / f"{key}_recentered.obj"
+        tex_p = cache_dir / f"{key}_tex.png"
+        _recenter_baked_obj(
+            CAMPUS_NATIVE_DIR / f"{stem}.obj",
+            CAMPUS_NATIVE_DIR / f"{stem}.png",
+            obj_p,
+            tex_p,
             max_tex_px=1024,
         )
         paths[f"{key}_obj"] = obj_p
@@ -631,7 +851,6 @@ def _prepare_shared_assets(cache_dir: Path) -> dict[str, Path]:
     _write_cylinder_obj(cache_dir / "fallen_log.obj", length=2.4, radius=0.14, axis="x")
     _write_cylinder_obj(cache_dir / "trail_post.obj", length=1.1, radius=0.06, axis="z")
     _write_jersey_barrier_obj(cache_dir / "road_barrier.obj")
-    _generate_muddy_water_tex(cache_dir / "water_sheet.png")
 
     paths["crag_large_obj"] = cache_dir / "crag_large.obj"
     paths["boulder_med_obj"] = cache_dir / "boulder_med.obj"
@@ -639,7 +858,6 @@ def _prepare_shared_assets(cache_dir: Path) -> dict[str, Path]:
     paths["fallen_log_obj"] = cache_dir / "fallen_log.obj"
     paths["trail_post_obj"] = cache_dir / "trail_post.obj"
     paths["road_barrier_obj"] = cache_dir / "road_barrier.obj"
-    paths["water_sheet_tex"] = cache_dir / "water_sheet.png"
     return paths
 
 
@@ -736,8 +954,8 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
     hf_path = scene_dir / "mountain_hf.bin"
     hf_path.write_bytes(struct.pack("<ii", nrow, ncol) + Z_norm.tobytes())
 
-    # 2048x2048 PBR terrain texture on identical world coordinate grid.
-    tex_w, tex_h = 2048, 1536
+    # 3072x2304 normal-mapped PBR terrain texture on identical world coordinate grid.
+    tex_w, tex_h = 3072, 2304
     txs = np.linspace(x_min, x_max, tex_w)
     tys = np.linspace(y_min, y_max, tex_h)
     TXX, TYY = np.meshgrid(txs, tys)
@@ -745,10 +963,14 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
     fbm_d_t = _fbm_2d(tex_h, tex_w, 202, ((48, 0.55), (96, 0.30), (192, 0.15)))
     TZ_hr, m_t = _eval_mountain_elevation(TXX, TYY, fbm_l_t, fbm_d_t)
 
-    grass_t = _mirror_tile_world(paths["grass"], TXX, TYY, tile_size_m=5.2)
-    dirt_raw = _mirror_tile_world(paths["rocky_trail"], TXX, TYY, tile_size_m=3.8)
-    mtn_rock = _mirror_tile_world(paths["mountainside"], TXX, TYY, tile_size_m=7.5)
-    granite = _mirror_tile_world(paths["rock_tex"], TXX, TYY, tile_size_m=3.2)
+    grass_t = _sample_pbr_layer(paths["grass"], TXX, TYY, tile_size_m=5.2, max_px=2048)
+    dirt_raw = _sample_pbr_layer(paths["rocky_trail"], TXX, TYY, tile_size_m=3.8, max_px=2048)
+    mtn_rock = _sample_pbr_layer(paths["mountainside"], TXX, TYY, tile_size_m=7.5, max_px=2048)
+    granite = _sample_pbr_layer(paths["rock_tex"], TXX, TYY, tile_size_m=3.2, max_px=2048)
+
+    grass_nx, grass_ny = _sample_normal_layer(paths["grass_nor"], TXX, TYY, tile_size_m=5.2, max_px=2048)
+    dirt_nx, dirt_ny = _sample_normal_layer(paths["rocky_trail_nor"], TXX, TYY, tile_size_m=3.8, max_px=2048)
+    mtn_nx, mtn_ny = _sample_normal_layer(paths["mountainside_nor"], TXX, TYY, tile_size_m=7.5, max_px=2048)
 
     # Warm highland brown dirt path (distinct hue from lush alpine green grass for VLM/SAN).
     dirt_gray = dirt_raw.mean(axis=2, keepdims=True)
@@ -757,7 +979,6 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
         0.0,
         245.0,
     )
-    # Enhance grass saturation slightly for crisp dirt-vs-meadow boundary.
     grass_t = np.clip(grass_t * np.array([0.88, 1.06, 0.80]), 0.0, 240.0)
 
     # Blend trail dirt into alpine meadow grass using organic fBm-modulated boundary.
@@ -765,20 +986,27 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
     trail_alpha = 1.0 - _smoothstep(1.65, 2.35, trail_edge)
     albedo = grass_t * (1.0 - trail_alpha[:, :, None]) + dirt_t * trail_alpha[:, :, None]
 
+    # Subtle dual footpath / wheel-rut darkening along the mountain dirt track.
+    rut_mask = np.exp(-((np.abs(m_t["dy"]) - 0.42) ** 2) / 0.020) * trail_alpha
+    albedo = albedo * (1.0 - 0.14 * rut_mask[:, :, None])
+
     # Blend steep alpine rock faces & high ridge crests onto mountain walls.
     gy, gx = np.gradient(TZ_hr, (y_max - y_min) / (tex_h - 1), (x_max - x_min) / (tex_w - 1))
     slope_mag = np.hypot(gx, gy)
     rock_blend = np.clip(_smoothstep(0.32, 0.62, slope_mag) * (1.0 - trail_alpha), 0.0, 0.92)
     albedo = albedo * (1.0 - rock_blend[:, :, None]) + mtn_rock * rock_blend[:, :, None]
 
+    tan_nx = (grass_nx * (1.0 - trail_alpha) + dirt_nx * trail_alpha) * (1.0 - rock_blend) + mtn_nx * rock_blend
+    tan_ny = (grass_ny * (1.0 - trail_alpha) + dirt_ny * trail_alpha) * (1.0 - rock_blend) + mtn_ny * rock_blend
+
     crest_snow = np.clip(_smoothstep(4.2, 7.6, TZ_hr + 0.9 * fbm_l_t) * (1.0 - _smoothstep(0.42, 0.85, slope_mag)), 0.0, 0.72)
     snow_rgb = np.array([216.0, 222.0, 228.0])
     albedo = albedo * (1.0 - crest_snow[:, :, None]) + snow_rgb * crest_snow[:, :, None]
 
-    # Zone 1: Wet mud halo & dark basin bed under water sheet.
-    m1_halo = m_t["m1_halo"][:, :, None]
+    # Zone 1: Soft natural wet-mud bank transition under the sky-reflecting puddle sheet.
+    m1_halo = np.clip((1.22 - m_t["d1"]) * 5.0, 0.0, 1.0)[:, :, None]
     m1_core = m_t["m1_core"][:, :, None]
-    albedo = albedo * (1.0 - m1_halo * 0.56) * (1.0 - m1_core * 0.68)
+    albedo = albedo * (1.0 - m1_halo * 0.24) * (1.0 - m1_core * 0.34)
 
     # Zone 2: Bright pale dusty granite landslide scree + dark shadowed pothole troughs.
     scree_col = np.clip(granite * np.array([1.28, 1.25, 1.20]) + 18.0, 0.0, 248.0)
@@ -792,8 +1020,15 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
     pit_floor = np.clip(granite * np.array([0.28, 0.23, 0.19]), 12.0, 85.0)
     albedo = albedo * (1.0 - m3_pit) + pit_floor * m3_pit
 
+    puddle_ao_mask = np.clip(m_t["m1_core"] + 0.55 * m1_halo[:, :, 0], 0.0, 1.0)
     shaded_sn = _shade_terrain_albedo(
-        albedo, TZ_hr, (x_max - x_min) / (tex_w - 1), (y_max - y_min) / (tex_h - 1)
+        albedo,
+        TZ_hr,
+        (x_max - x_min) / (tex_w - 1),
+        (y_max - y_min) / (tex_h - 1),
+        tangent_xy=(tan_nx, tan_ny),
+        normal_strength=0.45,
+        puddle_ao_mask=puddle_ao_mask,
     )
     tex_path = scene_dir / "mountain_albedo.png"
     # Flip rows vertically: MuJoCo hfield row 0 is South (-Y), while PNG row 0 maps to North (+Y).
@@ -841,6 +1076,7 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
         haze_rgba="0.72 0.82 0.92 1",
         sun_pos="14 -8 24",
         sun_dir="0.32 0.28 -0.82",
+        skybox_png=paths["skybox_meadow"],
     )
     ET.SubElement(
         asset,
@@ -874,8 +1110,8 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
     # Water overlay meshes in group="2" (visible to RGB camera + 3rd person, transparent to LiDAR).
     ET.SubElement(asset, "mesh", {"name": "mesh_water_puddle", "file": str(water_obj.resolve())})
     ET.SubElement(asset, "mesh", {"name": "mesh_water_pit", "file": str(pit_water_obj.resolve())})
-    ET.SubElement(asset, "texture", {"name": "tex_water_puddle", "type": "2d", "file": str(paths["water_sheet_tex"].resolve())})
-    ET.SubElement(asset, "material", {"name": "mat_water_puddle", "texture": "tex_water_puddle", "shininess": "0.92", "specular": "0.75", "reflectance": "0.28"})
+    ET.SubElement(asset, "texture", {"name": "tex_water_puddle", "type": "2d", "file": str(paths["water_mountain_tex"].resolve())})
+    ET.SubElement(asset, "material", {"name": "mat_water_puddle", "texture": "tex_water_puddle", "shininess": "0.95", "specular": "0.80", "reflectance": "0.35"})
     ET.SubElement(wb, "geom", {"name": "water_sheet", "type": "mesh", "mesh": "mesh_water_puddle", "material": "mat_water_puddle", "group": "2", "contype": "0", "conaffinity": "0"})
     ET.SubElement(wb, "geom", {"name": "water_sheet_pit", "type": "mesh", "mesh": "mesh_water_pit", "material": "mat_water_puddle", "group": "2", "contype": "0", "conaffinity": "0"})
 
@@ -1045,7 +1281,7 @@ def build_park_curved_meadow_field(scene_dir: Path, paths: dict[str, Path]) -> T
     hf_path = scene_dir / "park_hf.bin"
     hf_path.write_bytes(struct.pack("<ii", nrow, ncol) + ((Z - z_min) / elev).astype("<f4").tobytes())
 
-    tex_w, tex_h = 1536, 1024
+    tex_w, tex_h = 2560, 1792
     TXX, TYY = np.meshgrid(np.linspace(x_min, x_max, tex_w), np.linspace(y_min, y_max, tex_h))
     knoll_t = 0.11 * np.exp(-(((TXX - 16.0) / 3.2) ** 2 + ((TYY - 12.0) / 1.8) ** 2))
     fbm_t = _fbm_2d(tex_h, tex_w, 404, ((8, 0.6), (18, 0.4)))
@@ -1053,19 +1289,33 @@ def build_park_curved_meadow_field(scene_dir: Path, paths: dict[str, Path]) -> T
     berm_t += 1.4 * np.maximum(_smoothstep(5.0, 0.5, TYY), _smoothstep(20.5, 25.5, TYY)) ** 1.3 * (0.6 + 0.8 * fbm_t)
     TZ_hr = 0.02 * np.sin(TXX * 0.25) * np.cos(TYY * 0.25) + knoll_t + berm_t
 
-    grass_t = _mirror_tile_world(paths["grass"], TXX, TYY, tile_size_m=4.6) * np.array([0.85, 1.08, 0.76])
-    stone_t = _mirror_tile_world(paths["concrete"], TXX, TYY, tile_size_m=3.4) * np.array([1.28, 1.27, 1.22])
-    # Clean expansion joints typical of a paved park sidewalk.
-    seam = (np.abs(((TXX + 0.5) % 1.0) - 0.5) < 0.018) | (np.abs(((TYY + 0.5) % 1.0) - 0.5) < 0.018)
-    stone_t[seam] *= 0.80
+    grass_t = _sample_pbr_layer(paths["grass"], TXX, TYY, tile_size_m=4.6, max_px=2048) * np.array([0.86, 1.08, 0.77])
+    stone_t = _sample_pbr_layer(paths["concrete"], TXX, TYY, tile_size_m=3.4, max_px=2048) * np.array([1.26, 1.24, 1.18])
+    grass_nx, grass_ny = _sample_normal_layer(paths["grass_nor"], TXX, TYY, tile_size_m=4.6, max_px=2048)
+    stone_nx, stone_ny = _sample_normal_layer(paths["concrete_nor"], TXX, TYY, tile_size_m=3.4, max_px=2048)
+
+    # Staggered park sandstone-gray flagstone joints.
+    row_id = np.floor(TYY / 0.55)
+    x_stagger = TXX + 0.45 * (row_id % 2.0)
+    seam = (np.abs((x_stagger % 0.90) - 0.45) < 0.016) | (np.abs((TYY % 0.55) - 0.275) < 0.014)
+    stone_t[seam] *= 0.82
 
     d_path = np.abs(TYY - _park_path_y(TXX))
     walk_alpha = 1.0 - _smoothstep(0.95, 1.12, d_path)
     curb_band = (d_path >= 0.98) & (d_path <= 1.14)
     albedo = grass_t * (1.0 - walk_alpha[:, :, None]) + stone_t * walk_alpha[:, :, None]
-    albedo[curb_band] = np.clip(albedo[curb_band] * 0.65 + 78.0, 0.0, 240.0)
+    albedo[curb_band] = np.clip(albedo[curb_band] * 0.72 + np.array([68.0, 66.0, 62.0]), 0.0, 240.0)
 
-    shaded_sn = _shade_terrain_albedo(albedo, TZ_hr, (x_max - x_min) / (tex_w - 1), (y_max - y_min) / (tex_h - 1))
+    tan_nx = grass_nx * (1.0 - walk_alpha) + stone_nx * walk_alpha
+    tan_ny = grass_ny * (1.0 - walk_alpha) + stone_ny * walk_alpha
+    shaded_sn = _shade_terrain_albedo(
+        albedo,
+        TZ_hr,
+        (x_max - x_min) / (tex_w - 1),
+        (y_max - y_min) / (tex_h - 1),
+        tangent_xy=(tan_nx, tan_ny),
+        normal_strength=0.40,
+    )
     tex_path = scene_dir / "park_albedo.png"
     Image.fromarray(shaded_sn[::-1, :, :], mode="RGB").save(tex_path)
 
@@ -1094,6 +1344,7 @@ def build_park_curved_meadow_field(scene_dir: Path, paths: dict[str, Path]) -> T
     root, asset, wb = _make_outdoor_root(
         scene_dir, sky_rgb1="0.34 0.64 0.94", sky_rgb2="0.88 0.94 0.99",
         haze_rgba="0.74 0.84 0.94 1", sun_pos="10 -6 20", sun_dir="0.30 0.25 -0.85",
+        skybox_png=paths["skybox_meadow"],
     )
     ET.SubElement(asset, "hfield", {"name": "terrain_hf", "file": str(hf_path.resolve()), "content_type": "image/vnd.mujoco.hfield", "size": f"{0.5 * (x_max - x_min):.3f} {0.5 * (y_max - y_min):.3f} {elev:.6f} 1.2"})
     ET.SubElement(asset, "texture", {"name": "tex_hf", "type": "2d", "file": str(tex_path.resolve())})
@@ -1105,10 +1356,17 @@ def build_park_curved_meadow_field(scene_dir: Path, paths: dict[str, Path]) -> T
         ("tree_airy", paths["tree_airy_obj"], paths["tree_airy_tex"]),
         ("shrub", paths["shrub_obj"], paths["shrub_tex"]),
         ("boulder_med", paths["boulder_med_obj"], paths["rock_tex"]),
+        ("street_light", paths["street_light_obj"], paths["street_light_tex"]),
     ):
         ET.SubElement(asset, "mesh", {"name": f"mesh_{nm}", "file": str(mobj.resolve())})
         ET.SubElement(asset, "texture", {"name": f"tex_{nm}", "type": "2d", "file": str(mtex.resolve())})
         ET.SubElement(asset, "material", {"name": f"mat_{nm}", "texture": f"tex_{nm}", "shininess": "0.05", "specular": "0.05", "emission": "0.14" if nm in ("tree_pine", "tree_airy", "shrub") else "0.0"})
+
+    for li, (lx, ly) in enumerate(((11.8, 15.5), (16.0, 16.2), (20.2, 15.5))):
+        lz = field_obj.z_at(lx, ly) - 0.04
+        ET.SubElement(wb, "geom", {"name": f"park_lamp_{li}", "type": "mesh", "mesh": "mesh_street_light", "material": "mat_street_light", "pos": f"{lx:.2f} {ly:.2f} {lz:.2f}", "euler": "0 0 -1.57", "group": "2", "contype": "0", "conaffinity": "0"})
+    for bi, (bx, by) in enumerate(((13.8, 15.4), (18.2, 15.4))):
+        _add_park_bench_geoms(wb, f"park_bench_{bi}", bx, by, field_obj.z_at(bx, by) - 0.01, yaw=0.0)
 
     collider_pts: list[np.ndarray] = []
     park_trees = [
@@ -1189,21 +1447,30 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
     hf_path = scene_dir / "construction_hf.bin"
     hf_path.write_bytes(struct.pack("<ii", nrow, ncol) + ((Z - z_min) / elev).astype("<f4").tobytes())
 
-    tex_w, tex_h = 1536, 1024
+    tex_w, tex_h = 2560, 1792
     TXX, TYY = np.meshgrid(np.linspace(x_min, x_max, tex_w), np.linspace(y_min, y_max, tex_h))
     fbm_t = _fbm_2d(tex_h, tex_w, 505, ((12, 0.6), (28, 0.4)))
     TZ_hr, m_t = _eval_construction_elevation(TXX, TYY, fbm_t)
 
-    road_t = _mirror_tile_world(paths["hangar_concrete"], TXX, TYY, tile_size_m=4.0) * np.array([1.22, 1.20, 1.16])
-    earth_t = _mirror_tile_world(paths["rocky_trail"], TXX, TYY, tile_size_m=4.2) * np.array([1.05, 0.94, 0.78])
+    road_t = _sample_pbr_layer(paths["hangar_concrete"], TXX, TYY, tile_size_m=4.0, max_px=2048) * np.array([1.22, 1.20, 1.16])
+    earth_t = _sample_pbr_layer(paths["rocky_trail"], TXX, TYY, tile_size_m=4.2, max_px=2048) * np.array([1.05, 0.94, 0.78])
+    road_nx, road_ny = _sample_normal_layer(paths["hangar_concrete_nor"], TXX, TYY, tile_size_m=4.0, max_px=2048)
+    earth_nx, earth_ny = _sample_normal_layer(paths["rocky_trail_nor"], TXX, TYY, tile_size_m=4.2, max_px=2048)
     albedo = earth_t * (1.0 - m_t["in_road"][:, :, None]) + road_t * m_t["in_road"][:, :, None]
 
-    # Subtle poured-concrete slab expansion joints outside pits.
+    # Subtle poured-concrete slab expansion joints & subtle job-site oil/damp patches.
     joint = ((np.abs((TXX % 3.0) - 1.5) < 0.028) | (np.abs(TYY - 13.0) < 0.022)) & (m_t["in_road"] > 0.65)
     albedo[joint] *= 0.76
+    stains = (
+        np.exp(-(((TXX - 13.4) / 0.85) ** 2 + ((TYY - 12.2) / 0.45) ** 2))
+        + 0.75 * np.exp(-(((TXX - 17.6) / 0.95) ** 2 + ((TYY - 14.0) / 0.50) ** 2))
+    ) * (m_t["in_road"] > 0.65)
+    albedo = albedo * (1.0 - 0.16 * stains[:, :, None])
 
-    # Shallow wet muddy pothole (15.0, 13.0) with softer rim darkening for clear concrete/water contrast.
-    albedo = albedo * (1.0 - m_t["m1_halo"][:, :, None] * 0.28) * (1.0 - m_t["m1_core"][:, :, None] * 0.35)
+    # Shallow wet muddy pothole (15.0, 13.0) with soft rim transition (no dark outline).
+    m1_halo = np.clip((1.20 - m_t["d1"]) * 5.0, 0.0, 1.0)[:, :, None]
+    m1_core = m_t["m1_core"][:, :, None]
+    albedo = albedo * (1.0 - m1_halo * 0.34) * (1.0 - m1_core * 0.42)
     # Deep construction trench (19.8, 13.0) dark raw earth interior + safety yellow/orange border strip.
     pit_dirt = np.clip(earth_t * 0.34, 15.0, 82.0)
     albedo = albedo * (1.0 - m_t["trench"][:, :, None]) + pit_dirt * m_t["trench"][:, :, None]
@@ -1213,7 +1480,18 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
     albedo[stripe_band, 1] = np.where(hazard_stripe[stripe_band] > 100.0, 155.0, 42.0)
     albedo[stripe_band, 2] = 28.0
 
-    shaded_sn = _shade_terrain_albedo(albedo, TZ_hr, (x_max - x_min) / (tex_w - 1), (y_max - y_min) / (tex_h - 1))
+    tan_nx = earth_nx * (1.0 - m_t["in_road"]) + road_nx * m_t["in_road"]
+    tan_ny = earth_ny * (1.0 - m_t["in_road"]) + road_ny * m_t["in_road"]
+    puddle_ao_mask = np.clip(m_t["m1_core"] + 0.55 * m1_halo[:, :, 0], 0.0, 1.0)
+    shaded_sn = _shade_terrain_albedo(
+        albedo,
+        TZ_hr,
+        (x_max - x_min) / (tex_w - 1),
+        (y_max - y_min) / (tex_h - 1),
+        tangent_xy=(tan_nx, tan_ny),
+        normal_strength=0.40,
+        puddle_ao_mask=puddle_ao_mask,
+    )
     tex_path = scene_dir / "construction_albedo.png"
     Image.fromarray(shaded_sn[::-1, :, :], mode="RGB").save(tex_path)
 
@@ -1242,13 +1520,14 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
     )
 
     water_obj = scene_dir / "construction_puddle_water.obj"
-    _write_water_patch_obj(water_obj, field_obj, z1_xy, (1.08, 0.78), z_offset_m=-0.012)
+    _write_water_patch_obj(water_obj, field_obj, z1_xy, (0.96, 0.68), z_offset_m=-0.016)
     trench_water_obj = scene_dir / "construction_trench_water.obj"
     _write_water_patch_obj(trench_water_obj, field_obj, z2_xy, (0.62, 0.48), z_offset_m=0.17)
 
     root, asset, wb = _make_outdoor_root(
         scene_dir, sky_rgb1="0.38 0.63 0.92", sky_rgb2="0.86 0.93 0.99",
         haze_rgba="0.74 0.84 0.94 1", sun_pos="10 -6 22", sun_dir="0.32 0.25 -0.85",
+        skybox_png=paths["skybox_factory_yard"],
     )
     ET.SubElement(asset, "hfield", {"name": "terrain_hf", "file": str(hf_path.resolve()), "content_type": "image/vnd.mujoco.hfield", "size": f"{0.5 * (x_max - x_min):.3f} {0.5 * (y_max - y_min):.3f} {elev:.6f} 1.2"})
     ET.SubElement(asset, "texture", {"name": "tex_hf", "type": "2d", "file": str(tex_path.resolve())})
@@ -1257,10 +1536,24 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
 
     ET.SubElement(asset, "mesh", {"name": "mesh_water_puddle", "file": str(water_obj.resolve())})
     ET.SubElement(asset, "mesh", {"name": "mesh_water_trench", "file": str(trench_water_obj.resolve())})
-    ET.SubElement(asset, "texture", {"name": "tex_water_puddle", "type": "2d", "file": str(paths["water_sheet_tex"].resolve())})
-    ET.SubElement(asset, "material", {"name": "mat_water_puddle", "texture": "tex_water_puddle", "shininess": "0.92", "specular": "0.75", "reflectance": "0.46"})
+    ET.SubElement(asset, "texture", {"name": "tex_water_puddle", "type": "2d", "file": str(paths["water_construction_tex"].resolve())})
+    ET.SubElement(asset, "material", {"name": "mat_water_puddle", "texture": "tex_water_puddle", "shininess": "0.95", "specular": "0.80", "reflectance": "0.45"})
     ET.SubElement(wb, "geom", {"name": "water_sheet", "type": "mesh", "mesh": "mesh_water_puddle", "material": "mat_water_puddle", "group": "2", "contype": "0", "conaffinity": "0"})
     ET.SubElement(wb, "geom", {"name": "water_sheet_trench", "type": "mesh", "mesh": "mesh_water_trench", "material": "mat_water_puddle", "group": "2", "contype": "0", "conaffinity": "0"})
+
+    # Timber trench shoring planks along excavated trench rim (visual only, flush at inner upper lip).
+    trench_z_lip = field_obj.z_at(19.8, 12.1) - 0.14
+    for si, (px, py, sx, sy) in enumerate((
+        (19.8, 12.18, 0.88, 0.045),
+        (19.8, 13.82, 0.88, 0.045),
+        (18.88, 13.0, 0.045, 0.78),
+        (20.72, 13.0, 0.045, 0.78),
+    )):
+        ET.SubElement(wb, "geom", {
+            "name": f"trench_shoring_{si}", "type": "box", "size": f"{sx:.3f} {sy:.3f} 0.16",
+            "pos": f"{px:.2f} {py:.2f} {trench_z_lip:.3f}", "rgba": "0.44 0.30 0.18 1",
+            "group": "2", "contype": "0", "conaffinity": "0",
+        })
 
     for nm, mobj, mtex in (
         ("road_barrier", paths["road_barrier_obj"], paths["barrier_tex"]),
@@ -1268,6 +1561,11 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
         ("forklift", paths["forklift_obj"], paths["forklift_tex"]),
         ("waste_container", paths["waste_container_obj"], paths["waste_container_tex"]),
         ("electrical_cabinet", paths["electrical_cabinet_obj"], paths["electrical_cabinet_tex"]),
+        ("shipping_container", paths["shipping_container_obj"], paths["shipping_container_tex"]),
+        ("delivery_truck", paths["delivery_truck_obj"], paths["delivery_truck_tex"]),
+        ("pallet_cargo", paths["pallet_cargo_obj"], paths["pallet_cargo_tex"]),
+        ("guardhouse", paths["guardhouse_obj"], paths["guardhouse_tex"]),
+        ("street_light", paths["street_light_obj"], paths["street_light_tex"]),
     ):
         ET.SubElement(asset, "mesh", {"name": f"mesh_{nm}", "file": str(mobj.resolve())})
         ET.SubElement(asset, "texture", {"name": f"tex_{nm}", "type": "2d", "file": str(mtex.resolve())})
@@ -1277,9 +1575,16 @@ def build_construction_trench_field(scene_dir: Path, paths: dict[str, Path]) -> 
     props = [
         ("road_barrier", (14.5, 16.2), 0.0, True), ("road_barrier", (18.8, 16.2), 0.04, True),
         ("road_barrier", (15.2, 9.8), -0.03, True), ("road_barrier", (20.2, 9.8), 0.0, True),
-        ("barrel", (18.6, 14.35), 0.0, False), ("barrel", (20.9, 14.35), 0.6, False),
-        ("barrel", (18.6, 11.65), 0.3, False), ("forklift", (23.2, 16.8), -1.1, True),
+        ("barrel", (17.2, 15.85), 0.0, False), ("barrel", (22.6, 15.85), 0.6, False),
+        ("barrel", (18.6, 11.35), 0.3, False), ("forklift", (23.2, 16.8), -1.1, True),
         ("waste_container", (21.8, 9.2), 0.35, True), ("electrical_cabinet", (16.8, 16.9), -1.57, True),
+        ("shipping_container", (28.5, 19.2), 0.05, False),
+        ("delivery_truck", (27.5, 7.6), 2.95, False),
+        ("guardhouse", (6.5, 19.6), -0.40, False),
+        ("pallet_cargo", (15.2, 17.6), 0.20, False),
+        ("pallet_cargo", (22.4, 8.1), -0.35, False),
+        ("street_light", (12.5, 17.5), -1.57, False),
+        ("street_light", (21.5, 17.5), -1.57, False),
     ]
     for pi, (pmesh, (px, py), yaw, coll) in enumerate(props):
         pz = field_obj.z_at(px, py) - 0.03
@@ -1311,6 +1616,9 @@ def _make_outdoor_root(
     haze_rgba: str,
     sun_pos: str,
     sun_dir: str,
+    skybox_png: Path | None = None,
+    fogstart: str = "0.65",
+    fogend: str = "2.20",
 ) -> tuple[ET.Element, ET.Element, ET.Element]:
     root = ET.Element("mujoco", {"model": "lingtu_wilderness_scene"})
     ET.SubElement(root, "compiler", {"angle": "radian", "autolimits": "true"})
@@ -1321,11 +1629,24 @@ def _make_outdoor_root(
     ET.SubElement(vis, "global", {"offwidth": "1280", "offheight": "720", "fovy": "52"})
     ET.SubElement(vis, "headlight", {"diffuse": "0.46 0.48 0.50", "ambient": "0.42 0.44 0.46", "specular": "0.06 0.06 0.06"})
     ET.SubElement(vis, "quality", {"shadowsize": "4096", "offsamples": "4"})
-    ET.SubElement(vis, "map", {"znear": "0.0005", "zfar": "10", "shadowclip": "1.5"})
+    ET.SubElement(vis, "map", {"znear": "0.0005", "zfar": "10", "shadowclip": "1.5", "fogstart": fogstart, "fogend": fogend})
     ET.SubElement(vis, "rgba", {"haze": haze_rgba})
 
     asset = ET.SubElement(root, "asset")
-    ET.SubElement(asset, "texture", {"name": "tex_sky", "type": "skybox", "builtin": "gradient", "rgb1": sky_rgb1, "rgb2": sky_rgb2, "width": "512", "height": "512"})
+    if skybox_png is not None:
+        ET.SubElement(
+            asset,
+            "texture",
+            {
+                "name": "tex_sky",
+                "type": "skybox",
+                "file": str(skybox_png.resolve()),
+                "gridsize": "3 4",
+                "gridlayout": ".U..LFRB.D..",
+            },
+        )
+    else:
+        ET.SubElement(asset, "texture", {"name": "tex_sky", "type": "skybox", "builtin": "gradient", "rgb1": sky_rgb1, "rgb2": sky_rgb2, "width": "512", "height": "512"})
     worldbody = ET.SubElement(root, "worldbody")
 
     robot = ET.SubElement(worldbody, "body", {"name": "robot_placeholder", "pos": "12 20 0.55"})
@@ -1632,6 +1953,8 @@ def _render_motion_video_and_keyframes(
 
     smooth_lookat: np.ndarray | None = None
     smooth_az: float | None = None
+    smooth_el: float | None = None
+    max_az_step = 25.0 / max(fps, 1)
     full_traj = np.array([[r["pos"][0], r["pos"][1]] for r in records], dtype=np.float64)
 
     try:
@@ -1644,7 +1967,7 @@ def _render_motion_video_and_keyframes(
             yaw = float(rec["yaw"])
             t_cur = float(rec["t"])
 
-            # Smooth camera choreography: establishing sweep -> 3rd-person trailing chase -> ridge finale.
+            # Smooth camera choreography decoupled from robot instant yaw along forward trail direction.
             t_open = min(1.0, t_cur / 2.2)
             ease_open = 1.0 - (1.0 - t_open) ** 3
             t_end = max(0.0, min(1.0, (t_cur - (total_dur - 2.0)) / 2.0))
@@ -1653,16 +1976,42 @@ def _render_motion_video_and_keyframes(
             target_look = np.array([pos[0] + 0.50, pos[1], pos[2] + 0.08], dtype=np.float64)
             smooth_lookat = target_look if smooth_lookat is None else (0.90 * smooth_lookat + 0.10 * target_look)
 
-            chase_az = math.degrees(yaw) + 16.0
-            open_az = math.degrees(yaw) + 46.0
+            if len(field.trail_ref_xy) >= 2 and float(pos[0]) < float(field.trail_ref_xy[-1, 0]) - 0.30:
+                x_ahead = min(float(field.trail_ref_xy[-1, 0]), float(pos[0]) + 1.5)
+                y_here = float(np.interp(pos[0], field.trail_ref_xy[:, 0], field.trail_ref_xy[:, 1]))
+                y_ahead = float(np.interp(x_ahead, field.trail_ref_xy[:, 0], field.trail_ref_xy[:, 1]))
+                trail_yaw = math.atan2(y_ahead - y_here, max(0.30, x_ahead - float(pos[0])))
+            else:
+                trail_yaw = math.atan2(field.goal_xy[1] - field.start_xy[1], field.goal_xy[0] - field.start_xy[0])
+            dyaw = math.atan2(math.sin(yaw - trail_yaw), math.cos(yaw - trail_yaw))
+            cam_yaw = 0.85 * trail_yaw + 0.15 * (trail_yaw + dyaw)
+
+            chase_az = math.degrees(cam_yaw) + 16.0
+            open_az = math.degrees(cam_yaw) + 46.0
             end_az = chase_az - 32.0 * ease_end
             target_az = (1.0 - ease_open) * open_az + ease_open * end_az
-            smooth_az = target_az if smooth_az is None else (0.92 * smooth_az + 0.08 * target_az)
+            if smooth_az is None:
+                smooth_az = target_az
+            else:
+                delta_az = ((target_az - smooth_az + 180.0) % 360.0) - 180.0
+                smooth_az = smooth_az + max(-max_az_step, min(max_az_step, 0.08 * delta_az))
+
+            dist_val = float((1.0 - ease_open) * 5.8 + ease_open * (3.65 + 1.15 * ease_end))
+            base_el = float((1.0 - ease_open) * -26.0 + ease_open * (-20.0 - 3.0 * ease_end))
+            az_rad = math.radians(smooth_az)
+            el_probe = math.radians(base_el)
+            for _ in range(2):
+                ex = float(smooth_lookat[0]) - dist_val * math.cos(el_probe) * math.cos(az_rad)
+                ey = float(smooth_lookat[1]) - dist_val * math.cos(el_probe) * math.sin(az_rad)
+                req_sin = max(0.0, min(0.84, (field.z_at(ex, ey) + 1.10 - float(smooth_lookat[2])) / max(dist_val, 0.5)))
+                el_probe = min(el_probe, -math.asin(req_sin))
+            target_el = math.degrees(el_probe)
+            smooth_el = target_el if smooth_el is None else min(target_el, 0.88 * smooth_el + 0.12 * target_el)
 
             cam.lookat[:] = smooth_lookat
             cam.azimuth = float(smooth_az)
-            cam.distance = float((1.0 - ease_open) * 5.8 + ease_open * (3.65 + 1.15 * ease_end))
-            cam.elevation = float((1.0 - ease_open) * -26.0 + ease_open * (-20.0 - 3.0 * ease_end))
+            cam.distance = dist_val
+            cam.elevation = float(smooth_el)
 
             renderer.update_scene(data, camera=cam, scene_option=opt)
             # Overlay crisp 3D trajectory ribbons directly in world scene.
@@ -1747,7 +2096,7 @@ def _render_motion_video_and_keyframes(
     if out_gif is not None:
         gif_cmd = [
             "ffmpeg", "-y", "-loglevel", "error", "-i", str(out_mp4),
-            "-vf", "fps=12,scale=720:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
+            "-vf", "setpts=0.40*PTS,fps=5,scale=512:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=112:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=2",
             str(out_gif),
         ]
         subprocess.run(gif_cmd, check=True)
@@ -1775,6 +2124,54 @@ def _render_motion_video_and_keyframes(
 # ---------------------------------------------------------------------------
 # Stage 1: Smoke Audit & Live Closed-Loop (`drive_mode="policy"`)
 # ---------------------------------------------------------------------------
+
+def _process_ground_rgbd(
+    pipe: RoamTerrainPipeline,
+    rgb: np.ndarray,
+    depth: np.ndarray,
+    K: np.ndarray,
+    c2w: np.ndarray,
+    field: TerrainField,
+    *,
+    stride: int = 6,
+    min_depth: float = 0.45,
+    max_depth: float = 5.2,
+    weight: int = 220,
+) -> tuple[RoamSanResult, list[TerrainSample]]:
+    """Run SAN + depth-edge masked, ground-filtered unprojection strictly onto navigable terrain."""
+    d_clean = np.where(np.isfinite(depth) & (depth > 0.05), depth, 0.0).astype(np.float32)
+    dx = np.abs(np.diff(d_clean, axis=1, prepend=d_clean[:, :1]))
+    dy = np.abs(np.diff(d_clean, axis=0, prepend=d_clean[:1, :]))
+    edge_mask = ((dx > 0.14) | (dy > 0.14) | (d_clean <= 0.0)).astype(np.uint8)
+    dilated = cv2.dilate(edge_mask, np.ones((9, 9), np.uint8)) > 0
+    filtered_depth = np.where(dilated, 0.0, d_clean).astype(np.float32)
+
+    z_floor = float(field.Z.min()) - 0.5
+    z_ceil = float(field.Z.max()) + 0.5
+    san_res, raw_samples = pipe.process_rgbd_frame(
+        rgb,
+        filtered_depth,
+        K,
+        c2w,
+        stride=stride,
+        min_depth=min_depth,
+        max_depth=max_depth,
+        z_min=z_floor,
+        z_max=z_ceil,
+        weight=weight,
+        publish=False,
+    )
+    x0, x1 = field.nav_xlim
+    y0, y1 = field.nav_ylim
+    ground_samples = [
+        s
+        for s in raw_samples
+        if (x0 <= s.x <= x1)
+        and (y0 <= s.y <= y1)
+        and abs(float(s.z) - field.z_at(float(s.x), float(s.y))) <= 0.18
+    ]
+    return san_res, ground_samples
+
 
 def _run_smoke(fields: list[TerrainField], out_dir: Path, san_url: str, vlm_model: str, softmax_temp: float) -> int:
     smoke_dir = out_dir / "smoke"
@@ -1845,13 +2242,10 @@ def _run_smoke(fields: list[TerrainField], out_dir: Path, san_url: str, vlm_mode
             eng.close()
 
         desc, labels, vlm_ms = vlm.analyze(rgb)
-        san_res = san.segment(rgb, labels, softmax_temperature=softmax_temp)
         pipe = RoamTerrainPipeline(vlm=vlm, san=san)
         pipe.labels = labels
-        g_cur = float(st.position[2]) - settled_rel_z
-        _, samples = pipe.process_rgbd_frame(
-            rgb, depth, K, cam_to_world, stride=6, min_depth=0.40, max_depth=6.0,
-            z_min=g_cur - 0.85, z_max=g_cur + 1.25, publish=False,
+        san_res, samples = _process_ground_rgbd(
+            pipe, rgb, depth, K, cam_to_world, fld, stride=6, min_depth=0.40, max_depth=5.2
         )
         zx, zy = z1.center_xy
         chx, chy = z1.core_half_xy
@@ -1869,7 +2263,9 @@ def _run_smoke(fields: list[TerrainField], out_dir: Path, san_url: str, vlm_mode
         for zk, erGB, edep, ec2w, egcur in extra_probes:
             ed, elbl, evms = vlm.analyze(erGB)
             pipe.labels = elbl
-            esan, esamp = pipe.process_rgbd_frame(erGB, edep, K, ec2w, stride=6, min_depth=0.40, max_depth=6.0, z_min=egcur - 0.85, z_max=egcur + 1.25, publish=False)
+            esan, esamp = _process_ground_rgbd(
+                pipe, erGB, edep, K, ec2w, fld, stride=6, min_depth=0.40, max_depth=5.2
+            )
             ekx, eky = zk.center_xy
             echx, echy = zk.core_half_xy
             ein = [s for s in esamp if (ekx - echx) <= s.x <= (ekx + echx) and (eky - echy) <= s.y <= (eky + echy)]
@@ -1965,6 +2361,7 @@ def _run_closed_loop(
         goal_xyz = [field.goal_xy[0], field.goal_xy[1], goal_gz + settled_rel_z]
 
         pipe: RoamTerrainPipeline | None = None
+        cid = engine._cameras["front_camera"]._cam_id
         if enable_roam:
             init_frame = engine.get_camera_data("front_camera")
             assert init_frame is not None
@@ -1977,6 +2374,44 @@ def _run_closed_loop(
                 f"labels={list(init_labels.keys())} rel_z={settled_rel_z:.3f}m",
                 flush=True,
             )
+            if field.scene_id == "park_curved_meadow":
+                sweep_poses = (
+                    (10.4, 12.1, 0.52),
+                    (12.6, 13.3, 0.25),
+                    (15.2, 14.0, -0.15),
+                    (15.2, 13.7, -0.85),
+                    (18.0, 13.7, -0.58),
+                    (19.8, 12.7, -0.40),
+                )
+                mapping_samples: list[TerrainSample] = []
+                for idx_m, (px, py, pyaw) in enumerate(sweep_poses):
+                    engine._robot_cfg.init_position = [px, py, field.z_at(px, py) + 0.56]
+                    engine._robot_cfg.init_orientation_wxyz = [math.cos(0.5 * pyaw), 0.0, 0.0, math.sin(0.5 * pyaw)]
+                    engine.reset()
+                    for _ in range(25):
+                        engine.step(VelocityCommand(0.0, 0.0, 0.0))
+                    mf = engine.get_camera_data("front_camera")
+                    assert mf is not None
+                    if idx_m in (0, 3):
+                        pipe.refresh_labels(mf.rgb)
+                    _, msamp = _process_ground_rgbd(
+                        pipe, mf.rgb, mf.depth, mf.K, camera_optical_transform(engine.data, cid), field,
+                        stride=6, min_depth=0.45, max_depth=5.5, weight=220,
+                    )
+                    mapping_samples.extend(msamp)
+                sem_static_path = map_pcd.parent / TERRAIN_SEMANTICS_FILENAME
+                write_terrain_semantics_bin(sem_static_path, mapping_samples, resolution_m=0.15)
+                print(
+                    f"[run] [{field.scene_id}] Wrote mapping-phase {sem_static_path.name} "
+                    f"({len(mapping_samples)} ground samples across {len(sweep_poses)} views)",
+                    flush=True,
+                )
+                engine._robot_cfg.init_position = [field.start_xy[0], field.start_xy[1], start_gz + 0.56]
+                engine._robot_cfg.init_orientation_wxyz = [1.0, 0.0, 0.0, 0.0]
+                st = engine.reset()
+                for _ in range(45):
+                    st = engine.step(VelocityCommand(0.0, 0.0, 0.0))
+                pipe.labels = init_labels
 
         env = os.environ.copy()
         env["LINGTU_DDS_DOMAIN_ID"] = str(domain_id)
@@ -2127,7 +2562,6 @@ def _run_closed_loop(
         )
         goal_bytes = goal_req.encode_cdr()
 
-        cid = engine._cameras["front_camera"]._cam_id
         pending_lock = threading.Lock()
         pending_item: tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, RoamSanResult, list[TerrainSample], str, dict[str, Any]] | None = None
         labels_lock = threading.Lock()
@@ -2152,9 +2586,8 @@ def _run_closed_loop(
                 pending_vlm_update = None
             if upd is not None:
                 pipe.labels, pipe.last_description, pipe.last_vlm_latency_ms = upd
-            s_res, g_samples = pipe.process_rgbd_frame(
-                w_rgb, w_depth, w_K, w_c2w, stride=6, min_depth=0.45, max_depth=5.8,
-                z_min=g_cur - 0.85, z_max=g_cur + 1.25, weight=220, publish=False,
+            s_res, g_samples = _process_ground_rgbd(
+                pipe, w_rgb, w_depth, w_K, w_c2w, field, stride=6, min_depth=0.45, max_depth=5.2, weight=220
             )
             with pending_lock:
                 pending_item = (trig_x, w_rgb, w_depth, w_K, w_c2w, s_res, g_samples, pipe.last_description, dict(pipe.labels))
@@ -2360,8 +2793,11 @@ def _run_closed_loop(
             "zone_clearances": zone_clearances,
             "san_frames": len(san_infer_times),
             "san_mean_ms": round(float(np.mean(san_infer_times)), 2) if san_infer_times else None,
+            "navd_static_cells": int(final_nav_status.get("terrain_semantics_static_cells", 0)),
             "navd_live_cells": int(final_nav_status.get("terrain_semantics_live_cells", 0)),
             "mapd_live_cells": int(final_map_status.get("terrain_live_cells", 0)),
+            "replans": int((final_nav_status.get("counters") or {}).get("replans", 0)),
+            "recoveries": int((final_nav_status.get("counters") or {}).get("recoveries", 0)),
             "safety_brakes": int((final_nav_status.get("counters") or {}).get("safety_brakes", 0)),
             "cmd_rx_count": cmd_rx_count,
             "vlm_model": vlm_model if enable_roam else None,

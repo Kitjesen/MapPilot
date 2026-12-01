@@ -777,6 +777,7 @@ impl ScanLocalPlanner {
     }
 }
 
+const SEM_HAZARD_COST_THRESH: f64 = 6.5;
 const SEM_FOOTPRINT_OFFSETS: [[f64; 2]; 5] =
     [[0.0, 0.0], [0.22, 0.0], [-0.22, 0.0], [0.0, 0.22], [0.0, -0.22]];
 const SEM_FOOTPRINT_WEIGHTS: [f64; 5] = [0.40, 0.15, 0.15, 0.15, 0.15];
@@ -829,7 +830,7 @@ fn adjust_target_for_semantics(
 ) -> ([f64; 3], [f64; 2], bool) {
     if is_final
         || reference_path.len() < 2
-        || footprint_cost_multiplier(sem, params, target) <= 4.0
+        || footprint_cost_multiplier(sem, params, target) <= SEM_HAZARD_COST_THRESH
     {
         return (target, target_dir, is_final);
     }
@@ -883,17 +884,30 @@ fn adjust_target_for_semantics(
             break;
         }
         if grid.pose_clear(cand, cand_dir[1].atan2(cand_dir[0]))
-            && footprint_cost_multiplier(sem, params, cand) <= 4.0
+            && footprint_cost_multiplier(sem, params, cand) <= SEM_HAZARD_COST_THRESH
         {
             return (cand, cand_dir, cand_final);
+        }
+    }
+    let perp = [-target_dir[1], target_dir[0]];
+    let tgt_yaw = target_dir[1].atan2(target_dir[0]);
+    for off in [-0.8_f64, 0.8, -1.4, 1.4, -2.0, 2.0] {
+        let cand = [target[0] + off * perp[0], target[1] + off * perp[1], target[2]];
+        if (cand[0] - pos[0]).hypot(cand[1] - pos[1]) >= 0.45
+            && grid.pose_clear(cand, tgt_yaw)
+            && footprint_cost_multiplier(sem, params, cand) <= SEM_HAZARD_COST_THRESH
+        {
+            return (cand, target_dir, is_final);
         }
     }
     let mut cand_s = base_s - 0.25;
     while cand_s >= 0.45 {
         let (cand, cand_dir, _) = sample_polyline_at(reference_path, best_seg, proj, cand_s);
-        if (cand[0] - pos[0]).hypot(cand[1] - pos[1]) >= 0.45
+        let fwd = (cand[0] - pos[0]) * target_dir[0] + (cand[1] - pos[1]) * target_dir[1];
+        if fwd >= 0.45
+            && (cand[0] - pos[0]).hypot(cand[1] - pos[1]) >= 0.45
             && grid.pose_clear(cand, cand_dir[1].atan2(cand_dir[0]))
-            && footprint_cost_multiplier(sem, params, cand) <= 4.0
+            && footprint_cost_multiplier(sem, params, cand) <= SEM_HAZARD_COST_THRESH
         {
             return (cand, cand_dir, false);
         }
@@ -1206,7 +1220,7 @@ fn solve_and_retime(
         if !sem.is_empty()
             && seed_pts
                 .iter()
-                .any(|&p| footprint_cost_multiplier(sem, params, p) > 4.0)
+                .any(|&p| footprint_cost_multiplier(sem, params, p) > SEM_HAZARD_COST_THRESH)
         {
             let astar_step = 0.15_f64.max(grid.effective_resolution());
             let cost_scale = |p: [f64; 3]| footprint_cost_multiplier(sem, params, p);
@@ -2496,6 +2510,87 @@ mod tests {
         assert!(
             max_y_sem > 0.45,
             "live semantics must detour around flat puddle: max_y_sem={max_y_sem}"
+        );
+    }
+
+    #[test]
+    fn plan_scan_spline_does_not_hard_detour_soft_grass_cost() {
+        use lingtu_map_core_rs::terrain_semantics::{
+            TerrainSample, TerrainSemanticsGrid,
+        };
+
+        let cfg = NavdConfig::default();
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let geofence = GeofenceStore::new(None);
+        let pos = [0.0, 0.0, 0.35];
+        scene.ensure_initialized(pos);
+        let snap = scene.snapshot_scan_grid(pos, 0.0, &geofence, 1.0);
+        let grid = snap.build_grid();
+        let view = grid.view(snap.bitmaps());
+        let ref_path = vec![[0.0, 0.0, 0.35], [5.0, 0.0, 0.35]];
+        let handoff = ScanLocalPlanner::new().prepare_handoff_state(
+            pos,
+            0.0,
+            LtNavTwist::default(),
+            1.0,
+        );
+        let params = TerrainCostParams::default();
+
+        // Walkable non-preferred grass (cost ~ 4.29 <= 6.5) should not trigger hard DynAStar jump.
+        let mut sem_grid = TerrainSemanticsGrid::new(0.15, 0.35, 100_000);
+        let mut samples = Vec::new();
+        for ix in 6..=26 {
+            for iy in -4..=4 {
+                samples.push(TerrainSample {
+                    x: (ix as f32 + 0.5) * 0.15,
+                    y: (iy as f32 + 0.5) * 0.15,
+                    z: 0.0,
+                    risk: 55,
+                    steppable: 255,
+                    preferred: 0,
+                    weight: 220,
+                });
+            }
+        }
+        sem_grid.ingest_samples(&samples);
+        let sem = CombinedTerrainSemantics {
+            static_grid: None,
+            live_grid: Some(Arc::new(sem_grid)),
+        };
+
+        let mut astar = DynAStar::new();
+        astar.init_pool(search_pool_size(0.15));
+        let mut ws = OptWorkspace::new();
+        let out = plan_scan_spline_core(
+            &mut ws,
+            &mut astar,
+            0,
+            handoff,
+            pos,
+            0.0,
+            LtNavTwist::default(),
+            &ref_path,
+            [5.0, 0.0, 0.35],
+            Some(0.0),
+            false,
+            0.25,
+            0.75,
+            1.0,
+            1.0,
+            1.0,
+            &view,
+            Some((&sem, &params, 1.5)),
+        )
+        .expect("soft grass plan")
+        .expect("non-empty soft grass spline");
+        let max_y = out
+            .local_path
+            .iter()
+            .map(|p| p[1].abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_y < 0.25,
+            "soft walkable grass must not trigger hard DynAStar jump: max_y={max_y}"
         );
     }
 }
