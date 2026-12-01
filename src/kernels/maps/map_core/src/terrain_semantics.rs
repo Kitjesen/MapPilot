@@ -290,9 +290,13 @@ pub fn cell_cost_multiplier(cell: TerrainCell, params: &TerrainCostParams) -> f6
     (1.0 + params.risk_weight.max(0.0) * r + params.non_pref_weight.max(0.0) * (1.0 - p) + unsteppable).max(1.0)
 }
 
+// Repel local B-splines only from hazardous terrain; penalizing walkable
+// non-preferred ground creates a gradient into unobserved voids / drop-offs (0.0).
+const LOCAL_HAZARD_COST_FLOOR: f64 = 5.5;
+
 #[inline]
 pub fn cell_penalty_scalar(cell: TerrainCell, params: &TerrainCostParams) -> f64 {
-    (cell_cost_multiplier(cell, params) - 1.0).max(0.0)
+    (cell_cost_multiplier(cell, params) - LOCAL_HAZARD_COST_FLOOR).max(0.0)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -882,5 +886,53 @@ mod tests {
                 "gradient mismatch at ({px}, {py}): analytical={g:?}, fd=[{fd_x}, {fd_y}]"
             );
         }
+    }
+
+    #[test]
+    fn walkable_grass_has_zero_bspline_penalty() {
+        let mut grid = TerrainSemanticsGrid::new(0.15, 0.5, 10_000);
+        for xi in 0..6 {
+            for yi in 0..6 {
+                grid.ingest_samples(&[TerrainSample {
+                    x: 1.0 + xi as f32 * 0.15,
+                    y: yi as f32 * 0.15,
+                    z: 0.0,
+                    risk: 64,
+                    steppable: 255,
+                    preferred: 0,
+                    weight: 100,
+                }]);
+            }
+        }
+        let params = TerrainCostParams::default();
+        let grass_only = CombinedTerrainSemantics {
+            static_grid: Some(Arc::new(grid)),
+            live_grid: None,
+        };
+        let (pen, grad) = grass_only.bspline_penalty_and_grad([1.4, -0.02, 0.35], &params);
+        assert_eq!(pen, 0.0, "walkable grass must not repel into unobserved voids");
+        assert_eq!(grad, [0.0, 0.0], "walkable grass gradient must be zero");
+
+        let mut haz_grid = TerrainSemanticsGrid::new(0.15, 0.5, 10_000);
+        for xi in 0..6 {
+            for yi in 0..6 {
+                haz_grid.ingest_samples(&[TerrainSample {
+                    x: 1.0 + xi as f32 * 0.15,
+                    y: yi as f32 * 0.15,
+                    z: 0.0,
+                    risk: 255,
+                    steppable: 0,
+                    preferred: 0,
+                    weight: 100,
+                }]);
+            }
+        }
+        let hazard = CombinedTerrainSemantics {
+            static_grid: Some(Arc::new(haz_grid)),
+            live_grid: None,
+        };
+        let (h_pen, h_grad) = hazard.bspline_penalty_and_grad([1.4, -0.02, 0.35], &params);
+        assert!(h_pen > 0.0, "hazard edge must retain positive penalty: {h_pen}");
+        assert!(h_grad[1] > 1.0, "hazard edge must retain repulsion gradient: {h_grad:?}");
     }
 }

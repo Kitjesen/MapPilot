@@ -30,7 +30,7 @@ _TRANSIENT_HTTP_CODES = {429, 502, 503}
 
 ROAM_NATURE_PROMPT = """Let's play a role play.
 I give you an image taken by an onboard camera of a robot. Please analyze the image and identify potential hazards and safe paths.
-Focus on ground types (e.g., road, asphalt, concrete, sidewalk, pavement, dirt, grass, gravel, sand, mud, water_puddle, pothole, hole, ditch, rock, boulder, ice, snow) and obstacles (e.g., wall, fence, barrier, machine, box, crate, tree, bush, person, car).
+Focus on ground types (e.g., road, asphalt, concrete, sidewalk, pavement, dirt_path, grass, gravel, sand, mud, water_puddle, pothole, hole, ditch, rock, ice, snow) and obstacles (e.g., wall, fence, barrier, machine, box, crate, tree, bush, person, car).
 
 Robot description:
 As a quadruped robot designed for terrain navigation, your primary function is to analyze and navigate diverse terrains safely.
@@ -38,8 +38,8 @@ You cannot cross water puddles, spills, deep mud, deep pits/potholes/trenches, o
 Solid flat roads, concrete floors, sidewalks, or packed dirt trails are low risk, steppable, and preferred over grass, loose gravel/scree, or hazardous patches.
 
 Guidelines for your analysis:
-- Use simple, concise, non-directional lowercase English categories recognizable by SAN (e.g., road, asphalt, concrete, sidewalk, dirt, grass, gravel, water_puddle, pothole, hole, ditch, rock, boulder, wall, tree, barrier).
-- Avoid similar or overlapping synonyms for the same surface (e.g., never output both concrete and floor, or both road and asphalt, or both water and water_puddle). Use "dirt" rather than "dirt_trail" for bare earth/dirt trails. Use "sidewalk" or "concrete" rather than "stone_path" for paved walkways so SAN separates walkways from rocks/boulders. For any standing water, puddle, mud bog, or liquid/oil/coolant spill on a road, trail, or floor, always use "water_puddle" rather than bare "water".
+- Use simple, concise, non-directional lowercase English categories recognizable by SAN (e.g., road, asphalt, concrete, sidewalk, dirt_path, grass, gravel, water_puddle, pothole, hole, ditch, rock, wall, tree, barrier).
+- Avoid similar or overlapping synonyms for the same surface (e.g., never output both concrete and floor, or both road and asphalt, or both water and water_puddle). Use "dirt_path" rather than bare "dirt" or "dirt_trail" for bare earth/dirt trails, and use "rock" rather than "boulder" for rocks/boulders (SAN separates "dirt path" and "rock" cleanly from grass/puddles). Use "sidewalk" or "concrete" rather than "stone_path" for paved walkways so SAN separates walkways from rocks/boulders. For any standing water, puddle, mud bog, or liquid/oil/coolant spill on a road, trail, or floor, always use "water_puddle" rather than bare "water".
 - Do NOT use directional words like left, right, or ahead.
 - Output 4 to 8 labels covering the walkable surface, any visible hazard or loose/rough patch on the ground, and background terrain/trees/walls/structures.
 - Return STRICT JSON only (no markdown wrapper) with this exact schema:
@@ -55,10 +55,10 @@ Guidelines for your analysis:
 }
 
 Field rules:
-- road, asphalt, concrete, sidewalk, pavement, dirt: risk=0.0, steppable=1.0, preferred_area=1.0 ONLY when it is the primary safest walkable path/road/trail (assign preferred_area=1.0 ONLY to that single best path surface, and 0.0 to everything else).
+- road, asphalt, concrete, sidewalk, pavement, dirt_path: risk=0.0, steppable=1.0, preferred_area=1.0 ONLY when it is the primary safest walkable path/road/trail (assign preferred_area=1.0 ONLY to that single best path surface, and 0.0 to everything else).
 - grass: risk=0.2..0.3, steppable=1.0, preferred_area=0.0.
 - gravel, sand, loose_rocks: risk=0.4..0.5, steppable=1.0, preferred_area=0.0.
-- water_puddle, mud, pothole, hole, ditch, rock, boulder, wall, tree, barrier, spills, obstacles: risk=1.0, steppable=0.0, preferred_area=0.0 (deep pits, potholes, craters, and trenches are unsteppable hazards).
+- water_puddle, mud, pothole, hole, ditch, rock, wall, tree, barrier, spills, obstacles: risk=1.0, steppable=0.0, preferred_area=0.0 (deep pits, potholes, craters, and trenches are unsteppable hazards).
 """
 
 
@@ -284,9 +284,22 @@ class RoamSanClient:
             raise ValueError("labels dictionary must not be empty")
         temp = self.softmax_temperature if softmax_temperature is None else float(softmax_temperature)
         b64 = _encode_rgb_b64(rgb, fmt="JPEG", quality=92)
+        san_labels: dict[str, dict[str, float]] = {}
+        for k, v in labels.items():
+            key = "rock" if k.strip().lower() == "boulder" else k.replace("_", " ")
+            entry = dict(v)
+            if key in san_labels:
+                prev = san_labels[key]
+                san_labels[key] = {
+                    "risk": max(float(prev.get("risk", 0.0)), float(entry.get("risk", 0.0))),
+                    "steppable": min(float(prev.get("steppable", 1.0)), float(entry.get("steppable", 1.0))),
+                    "preferred_area": min(float(prev.get("preferred_area", 0.0)), float(entry.get("preferred_area", 0.0))),
+                }
+            else:
+                san_labels[key] = entry
         payload = {
             "image_b64": b64,
-            "labels": {k.replace("_", " "): dict(v) for k, v in labels.items()},
+            "labels": san_labels,
             "softmax_temperature": temp,
         }
         resp = _http_json(

@@ -16,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
 import shutil
 import struct
 import subprocess
@@ -1083,7 +1084,7 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
 
     # Blend trail dirt into alpine meadow grass using organic fBm-modulated boundary.
     trail_edge = np.abs(m_t["dy"]) + 0.32 * (fbm_l_t - 0.5)
-    trail_alpha = 1.0 - _smoothstep(1.65, 2.35, trail_edge)
+    trail_alpha = 1.0 - _smoothstep(1.90, 2.55, trail_edge)
     albedo = grass_t * (1.0 - trail_alpha[:, :, None]) + dirt_t * trail_alpha[:, :, None]
 
     # Subtle dual footpath / wheel-rut darkening along the mountain dirt track.
@@ -1310,8 +1311,8 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
 
     # Flanking mountain boulders (physical group=1 + reflected in map.pcd so LiDAR + OctoPlanner see them).
     boulder_spots = [
-        (14.5, 3.35, "boulder_med"), (18.4, -3.75, "crag_large"), (20.8, 3.55, "boulder_med"),
-        (24.6, -3.85, "crag_large"), (28.2, 3.35, "boulder_med"), (29.8, -3.55, "boulder_med"),
+        (14.5, 3.35, "boulder_med"), (18.4, -4.55, "crag_large"), (20.8, 3.55, "boulder_med"),
+        (24.6, -5.00, "crag_large"), (28.2, 3.35, "boulder_med"), (29.8, -3.55, "boulder_med"),
         (16.2, -3.65, "boulder_med"), (25.5, 4.10, "crag_large"), (32.4, 3.25, "boulder_med"),
         (33.0, -3.75, "crag_large"), (13.4, 4.05, "crag_large"), (21.8, 3.25, "boulder_med"),
     ]
@@ -1367,7 +1368,7 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
         gx_p = float(rng.uniform(7.5, 36.5))
         gy_p = float(rng.uniform(9.5, 31.0))
         d_tr = abs(gy_p - float(_mountain_trail_y(gx_p)))
-        if 1.95 <= d_tr <= 9.5 and math.hypot(gx_p - 12.0, gy_p - 20.3) > 2.2:
+        if 2.20 <= d_tr <= 9.5 and math.hypot(gx_p - 12.0, gy_p - 20.3) > 2.2:
             grass_xy.append([round(gx_p, 2), round(gy_p, 2)])
             if len(grass_xy) >= 1350:
                 break
@@ -1393,10 +1394,10 @@ def build_wilderness_mountain_field(scene_dir: Path, paths: dict[str, Path]) -> 
         "hdri_strength": 1.05,
         "exposure": -0.25,
         "sun_dir": [0.32, 0.28, -0.82],
-        "normal_strength": 0.78,
+        "normal_strength": 0.72,
         "layers": {
             "base": {"diff": str(paths["grass_diff"].resolve()), "nor": str(paths["grass_nor"].resolve()), "rough": str(paths["grass_rough"].resolve()), "tile_m": 4.8, "tint": [0.74, 1.12, 0.68]},
-            "path": {"diff": str(paths["rocky_trail_diff"].resolve()), "nor": str(paths["rocky_trail_nor"].resolve()), "rough": str(paths["rocky_trail_rough"].resolve()), "tile_m": 3.6, "tint": [1.42, 1.16, 0.82]},
+            "path": {"diff": str(paths["rocky_trail_diff"].resolve()), "nor": str(paths["rocky_trail_nor"].resolve()), "rough": str(paths["rocky_trail_rough"].resolve()), "tile_m": 3.2, "tint": [1.42, 1.16, 0.82]},
             "rock": {"diff": str(paths["mountainside_diff"].resolve()), "nor": str(paths["mountainside_nor"].resolve()), "arm": str(paths["mountainside_arm"].resolve()), "tile_m": 6.8},
             "snow_z": 4.3,
         },
@@ -2252,18 +2253,28 @@ def _render_motion_video_and_keyframes(
         cam = mujoco.MjvCamera()
         cam.type = mujoco.mjtCamera.mjCAMERA_FREE
 
-    font_title = _load_font(17, bold=True)
     font_small = _load_font(14, bold=False)
 
     minimap_base, mm_bounds = _build_minimap_base(field, baseline_traj, width=308, height=188)
     mm_x0, mm_x1, mm_y0, mm_y1 = mm_bounds
 
     times = np.array([r["t"] for r in records], dtype=np.float64)
-    total_dur = max(float(times[-1]), 1.0)
+    start_ridx = 0
+    for idx_r, r_rec in enumerate(records):
+        if float(r_rec["speed"]) >= 0.08 and (not san_events or int(r_rec.get("san_idx", -1)) >= 0):
+            start_ridx = idx_r
+            break
+    else:
+        for idx_r, r_rec in enumerate(records):
+            if float(r_rec["speed"]) >= 0.08:
+                start_ridx = idx_r
+                break
+    t_start = float(times[start_ridx])
+    total_dur = max(float(times[-1]) - t_start, 1.0)
     n_vid_frames = max(int(round(total_dur * fps)), 30)
-    vid_times = np.linspace(0.0, total_dur, n_vid_frames)
+    vid_times = np.linspace(t_start, float(times[-1]), n_vid_frames)
     rec_idxs = np.searchsorted(times, vid_times, side="right") - 1
-    rec_idxs = np.clip(rec_idxs, 0, len(records) - 1)
+    rec_idxs = np.clip(rec_idxs, start_ridx, len(records) - 1)
 
     san_cursor = -1
     cached_san_pip: np.ndarray | None = None
@@ -2301,10 +2312,8 @@ def _render_motion_video_and_keyframes(
             yaw = float(rec["yaw"])
             t_cur = float(rec["t"])
 
-            # Smooth camera choreography decoupled from robot instant yaw along forward trail direction.
-            t_open = min(1.0, t_cur / 2.2)
-            ease_open = 1.0 - (1.0 - t_open) ** 3
-            t_end = max(0.0, min(1.0, (t_cur - (total_dur - 2.0)) / 2.0))
+            # Steady chase camera decoupled from robot instant yaw along forward trail direction.
+            t_end = max(0.0, min(1.0, (t_cur - (float(times[-1]) - 2.0)) / 2.0))
             ease_end = t_end * t_end * (3.0 - 2.0 * t_end)
 
             target_look = np.array([pos[0] + 0.50, pos[1], pos[2] + 0.08], dtype=np.float64)
@@ -2321,17 +2330,15 @@ def _render_motion_video_and_keyframes(
             cam_yaw = 0.85 * trail_yaw + 0.15 * (trail_yaw + dyaw)
 
             chase_az = math.degrees(cam_yaw) + 16.0
-            open_az = math.degrees(cam_yaw) + 46.0
-            end_az = chase_az - 32.0 * ease_end
-            target_az = (1.0 - ease_open) * open_az + ease_open * end_az
+            target_az = chase_az - 20.0 * ease_end
             if smooth_az is None:
                 smooth_az = target_az
             else:
                 delta_az = ((target_az - smooth_az + 180.0) % 360.0) - 180.0
                 smooth_az = smooth_az + max(-max_az_step, min(max_az_step, 0.08 * delta_az))
 
-            dist_val = float((1.0 - ease_open) * 5.8 + ease_open * (3.65 + 1.15 * ease_end))
-            base_el = float((1.0 - ease_open) * -26.0 + ease_open * (-20.0 - 3.0 * ease_end))
+            dist_val = float(3.65 + 0.85 * ease_end)
+            base_el = float(-20.0 - 2.0 * ease_end)
             az_rad = math.radians(smooth_az)
             el_probe = math.radians(base_el)
             for _ in range(2):
@@ -2417,27 +2424,21 @@ def _render_motion_video_and_keyframes(
             pil_img.paste(Image.fromarray(cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2RGB)), (1280 - 308 - 18, 720 - 188 - 18))
 
             draw = ImageDraw.Draw(pil_img, "RGBA")
-            # Borders and minimalist 2-6 word labels (zero lecturing).
+            # Keep top-right SAN risk header and clean minimap border only.
             if cached_san_pip is not None:
                 draw.rectangle((1280 - 308 - 20, 16, 1280 - 16, 18 + 224 + 2), outline=(226, 232, 240, 210), width=2)
                 draw.rectangle((1280 - 308 - 18, 18, 1280 - 18, 44), fill=(15, 23, 42, 185))
                 draw.text((1280 - 308 - 10, 21), "前视语义风险", font=font_small, fill=(248, 250, 252, 255))
 
             draw.rectangle((1280 - 308 - 20, 720 - 188 - 20, 1280 - 16, 720 - 16), outline=(226, 232, 240, 210), width=2)
-            draw.rectangle((1280 - 308 - 18, 720 - 188 - 18, 1280 - 18, 720 - 188 + 8), fill=(15, 23, 42, 185))
-            draw.text((1280 - 308 - 10, 720 - 188 - 16), "地形与轨迹", font=font_small, fill=(248, 250, 252, 255))
-
-            draw.rounded_rectangle((18, 720 - 78, 372, 720 - 18), radius=10, fill=(15, 23, 42, 195), outline=(148, 163, 184, 140), width=1)
-            draw.text((32, 720 - 72), f"{field.title_cn} · {field.subtitle_cn}", font=font_title, fill=(248, 250, 252, 255))
-            spd = float(rec["speed"])
-            z_rel = float(pos[2]) - field.z_at(field.start_xy[0], field.start_xy[1])
-            draw.text((32, 720 - 44), f"速度 {spd:.2f} m/s   海拔 {z_rel:+.2f} m   {t_cur:.1f}s", font=font_small, fill=(186, 230, 253, 255))
 
             out_arr = np.asarray(pil_img, dtype=np.uint8)
             proc.stdin.write(out_arr.tobytes())
 
             if fi in key_indices:
-                key_captures.append((f"t = {t_cur:.1f} s | z = {z_rel:+.2f} m", out_arr.copy()))
+                z_rel = float(pos[2]) - field.z_at(field.start_xy[0], field.start_xy[1])
+                t_rel = max(0.0, t_cur - t_start)
+                key_captures.append((f"t = {t_rel:.1f} s | z = {z_rel:+.2f} m", out_arr.copy()))
 
         proc.stdin.close()
         rc = proc.wait(timeout=30)
@@ -2771,7 +2772,7 @@ def _run_closed_loop(
         assert blender_client is not None
         with blender_lock:
             return blender_client.render_onboard(
-                c2w_op, width=640, height=480, fovy_deg=60.0, samples=min(14, max(10, cycles_samples))
+                c2w_op, width=640, height=480, fovy_deg=60.0, samples=min(10, max(8, cycles_samples))
             )
 
     try:
@@ -2786,6 +2787,9 @@ def _run_closed_loop(
 
         pipe: RoamTerrainPipeline | None = None
         cid = engine._cameras["front_camera"]._cam_id
+        init_frame: Any = None
+        init_c2w: np.ndarray | None = None
+        init_rgb: np.ndarray | None = None
         if enable_roam:
             if use_blender_roam:
                 assert blender_client is not None and blender_state is not None
@@ -2796,7 +2800,8 @@ def _run_closed_loop(
             vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
             san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
             pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0)
-            init_rgb = _capture_onboard_rgb(init_frame.rgb, camera_optical_transform(engine.data, cid))
+            init_c2w = camera_optical_transform(engine.data, cid).copy()
+            init_rgb = _capture_onboard_rgb(init_frame.rgb, init_c2w)
             init_labels = pipe.refresh_labels(init_rgb)
             print(
                 f"[run] [{field.scene_id}] Init VLM ({vlm_model}, {pipe.last_vlm_latency_ms:.0f}ms) "
@@ -2977,6 +2982,37 @@ def _run_closed_loop(
 
         _wait_json(navd_status, lambda d: bool(d.get("has_pose")), timeout_s=10.0)
 
+        san_infer_times: list[float] = []
+        last_sem_pub_s = 0.0
+        if enable_roam and pipe is not None and terrain_pub is not None:
+            assert init_rgb is not None and init_frame is not None and init_c2w is not None
+            init_san_res, init_samples = _process_ground_rgbd(
+                pipe, init_rgb, init_frame.depth, init_frame.K, init_c2w, field, stride=6, min_depth=0.45, max_depth=5.2, weight=220
+            )
+            if init_samples:
+                terrain_pub.publish_samples(init_samples, voxel_size_m=0.15)
+                collected_samples.extend(init_samples)
+            san_infer_times.append(init_san_res.infer_ms)
+            san_events.append({
+                "trigger_x": float(st.position[0]),
+                "rgb": init_rgb,
+                "san_res": init_san_res,
+                "san_risk": init_san_res.risk,
+                "samples": init_samples,
+                "vlm_desc": pipe.last_description,
+                "vlm_labels": dict(pipe.labels),
+            })
+            print(
+                f"[run] [{field.scene_id}] First live SAN ({init_san_res.infer_ms:.1f}ms) at x={float(st.position[0]):.2f}m: "
+                f"pct={init_san_res.argmax_pct} samples={len(init_samples)}",
+                flush=True,
+            )
+            last_sem_pub_s = time.monotonic()
+            for idx in range(12):
+                publish_sensors(st, 25 + idx)
+                st = engine.step(VelocityCommand(0.0, 0.0, 0.0))
+                time.sleep(0.02)
+
         goal_req = NavigationCommandRequest(
             header=_header("map"),
             client_id="wilderness_showcase",
@@ -3003,7 +3039,11 @@ def _run_closed_loop(
             nonlocal pending_vlm_update
             try:
                 v_desc, v_lbls, v_ms = vlm.analyze(v_rgb)
-                if v_lbls:
+                has_walkable = any(
+                    float(v.get("risk", 1.0)) <= 0.45 and float(v.get("steppable", 0.0)) >= 0.5
+                    for v in v_lbls.values()
+                )
+                if v_lbls and has_walkable:
                     with labels_lock:
                         pending_vlm_update = (dict(v_lbls), v_desc, float(v_ms))
             except Exception as exc:
@@ -3038,8 +3078,6 @@ def _run_closed_loop(
         global_path_xy: list[list[float]] = []
         cmd_vel = VelocityCommand(0.0, 0.0, 0.0)
         cmd_rx_count = 0
-        san_infer_times: list[float] = []
-        last_sem_pub_s = 0.0
         max_roll = 0.0
         max_pitch = 0.0
 
@@ -3345,6 +3383,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", "--smoke-only", dest="smoke", action="store_true")
     parser.add_argument("--record-video", action="store_true")
+    parser.add_argument("--replay-only", action="store_true")
     parser.add_argument(
         "--scenes",
         type=str,
@@ -3390,6 +3429,41 @@ def main(argv: list[str] | None = None) -> int:
                 cycles_samples=args.cycles_samples,
             )
 
+        def _export_video(
+            fld: TerrainField,
+            records: list[dict[str, Any]],
+            san_events: list[dict[str, Any]],
+            base_traj: np.ndarray | None,
+        ) -> dict[str, Any]:
+            is_flagship = fld.scene_id == "wilderness_mountain_trail"
+            mp4_name = "wilderness_mountain_roam_motion.mp4" if is_flagship else f"{fld.scene_id}_motion.mp4"
+            mp4_p = args.out_dir / mp4_name
+            gif_p = (args.out_dir / "wilderness_mountain_roam_preview.gif") if is_flagship else None
+            sb_p = (args.out_dir / "wilderness_mountain_keyframes.png") if is_flagship else None
+            vid_meta = _render_motion_video_and_keyframes(
+                fld, records, san_events, base_traj, mp4_p, out_gif=gif_p, out_storyboard=sb_p,
+                fps=video_fps, renderer_mode=args.renderer, blender_client=blender_client,
+                blender_state=blender_state, cycles_samples=args.cycles_samples,
+            )
+            if args.artifact_dir is not None:
+                args.artifact_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mp4_p, args.artifact_dir / mp4_name)
+                if gif_p and gif_p.is_file():
+                    shutil.copy2(gif_p, args.artifact_dir / gif_p.name)
+                if sb_p and sb_p.is_file():
+                    shutil.copy2(sb_p, args.artifact_dir / sb_p.name)
+            return vid_meta
+
+        if args.replay_only:
+            for fld in fields:
+                replay_p = args.out_dir / f"{fld.scene_id}_replay.pkl"
+                if not replay_p.is_file():
+                    raise FileNotFoundError(f"Missing cached replay bundle: {replay_p}")
+                with replay_p.open("rb") as f:
+                    bundle = pickle.load(f)
+                _export_video(fld, bundle["records"], bundle["san_events"], bundle["baseline_traj"])
+            return 0
+
         analysis_items: list[tuple[TerrainField, dict[str, Any], dict[str, Any] | None]] = []
         report_scenes: list[dict[str, Any]] = []
         scene_runs: list[tuple[TerrainField, dict[str, Any], dict[str, Any], dict[str, Any], bool]] = []
@@ -3425,6 +3499,20 @@ def main(argv: list[str] | None = None) -> int:
                     failures.append(f"{fld.scene_id}/{zid}: crossed hazard in ROAM run (clr={zinfo['min_clearance_m']}m)")
                     scene_ok = False
 
+            if scene_ok:
+                replay_p = args.out_dir / f"{fld.scene_id}_replay.pkl"
+                replay_p.parent.mkdir(parents=True, exist_ok=True)
+                with replay_p.open("wb") as f:
+                    pickle.dump(
+                        {
+                            "records": roam_res["records"],
+                            "san_events": roam_res["san_events"],
+                            "baseline_traj": base_res["trajectory_xyz"],
+                        },
+                        f,
+                        protocol=pickle.HIGHEST_PROTOCOL,
+                    )
+
             report_entry: dict[str, Any] = {
                 "scene_id": fld.scene_id,
                 "baseline": _strip_heavy(base_res),
@@ -3439,25 +3527,9 @@ def main(argv: list[str] | None = None) -> int:
                 if not scene_ok:
                     print(f"[video] skipping {fld.scene_id} due to failed closed-loop", flush=True)
                     continue
-                is_flagship = fld.scene_id == "wilderness_mountain_trail"
-                mp4_name = "wilderness_mountain_roam_motion.mp4" if is_flagship else f"{fld.scene_id}_motion.mp4"
-                mp4_p = args.out_dir / mp4_name
-                gif_p = (args.out_dir / "wilderness_mountain_roam_preview.gif") if is_flagship else None
-                sb_p = (args.out_dir / "wilderness_mountain_keyframes.png") if is_flagship else None
-                vid_meta = _render_motion_video_and_keyframes(
-                    fld, roam_res["records"], roam_res["san_events"],
-                    base_res["trajectory_xyz"], mp4_p, out_gif=gif_p, out_storyboard=sb_p,
-                    fps=video_fps, renderer_mode=args.renderer, blender_client=blender_client,
-                    blender_state=blender_state, cycles_samples=args.cycles_samples,
+                report_entry["media"] = _export_video(
+                    fld, roam_res["records"], roam_res["san_events"], base_res["trajectory_xyz"]
                 )
-                report_entry["media"] = vid_meta
-                if args.artifact_dir is not None:
-                    args.artifact_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(mp4_p, args.artifact_dir / mp4_name)
-                    if gif_p and gif_p.is_file():
-                        shutil.copy2(gif_p, args.artifact_dir / gif_p.name)
-                    if sb_p and sb_p.is_file():
-                        shutil.copy2(sb_p, args.artifact_dir / sb_p.name)
 
         analysis_png = args.out_dir / "wilderness_roam_multiterrain_analysis.png"
         _render_multiterrain_analysis(analysis_items, analysis_png)
