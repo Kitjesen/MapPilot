@@ -746,7 +746,7 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         bsdf.inputs["Subsurface Weight"].default_value = sss
         return mat
 
-    def import_obj_single_mesh(filepath: str, mat: Any) -> Any:
+    def import_obj_single_mesh(filepath: str, mat: Any, *, smooth: bool = True) -> Any:
         bpy.ops.wm.obj_import(filepath=filepath, forward_axis="Y", up_axis="Z")
         objs = list(bpy.context.selected_objects)
         if len(objs) > 1:
@@ -756,13 +756,13 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         else:
             ob = objs[0]
         me = ob.data
-        if len(me.polygons) < 5000:
+        if smooth and len(me.polygons) < 5000:
             bm = bmesh.new()
             bm.from_mesh(me)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             bm.to_mesh(me)
             bm.free()
-        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+        me.polygons.foreach_set("use_smooth", [smooth] * len(me.polygons))
         me.materials.clear()
         me.materials.append(mat)
         me.update()
@@ -950,6 +950,18 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         nor = _mix_col(nt, splat_sep.outputs["Green"], n01, n_rock, 20, 260)
         rgh = _mix_flt(nt, splat_sep.outputs["Green"], r01, r_rock, 20, 40)
 
+        if "cobble" in layers:
+            c_cob, n_cob, r_cob = _add_uv_pbr_layer(nt, tc.outputs["Object"], None, float(layers["cobble"]["tile_m"]), layers["cobble"], -980, -760)
+            col = _mix_col(nt, splat_a.outputs["Alpha"], col, c_cob, 110, 480)
+            nor = _mix_col(nt, splat_a.outputs["Alpha"], nor, n_cob, 110, 260)
+            rgh = _mix_flt(nt, splat_a.outputs["Alpha"], rgh, r_cob, 110, 40)
+
+        if "forest" in layers:
+            c_for, n_for, r_for = _add_uv_pbr_layer(nt, tc.outputs["Object"], None, float(layers["forest"]["tile_m"]), layers["forest"], -980, -1180)
+            col = _mix_col(nt, det_a.outputs["Alpha"], col, c_for, 180, 480)
+            nor = _mix_col(nt, det_a.outputs["Alpha"], nor, n_for, 180, 260)
+            rgh = _mix_flt(nt, det_a.outputs["Alpha"], rgh, r_for, 180, 40)
+
         macro_n = nt.nodes.new("ShaderNodeTexNoise")
         macro_n.inputs["Scale"].default_value = 0.055
         macro_n.inputs["Detail"].default_value = 4.0
@@ -1002,11 +1014,24 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         nmap = nt.nodes.new("ShaderNodeNormalMap")
         nmap.inputs["Strength"].default_value = float(spec.get("normal_strength", 0.72))
         nt.links.new(nor, nmap.inputs["Color"])
+        nor_socket = nmap.outputs["Normal"]
+        if spec.get("micro_pebble_bump"):
+            vor = nt.nodes.new("ShaderNodeTexVoronoi")
+            vor.feature = "F1"
+            vor.inputs["Scale"].default_value = 14.0
+            nt.links.new(tc.outputs["Object"], vor.inputs["Vector"])
+            pb_bump = nt.nodes.new("ShaderNodeBump")
+            pb_bump.invert = True
+            pb_bump.inputs["Strength"].default_value = 0.18
+            pb_bump.inputs["Distance"].default_value = 0.018
+            nt.links.new(vor.outputs["Distance"], pb_bump.inputs["Height"])
+            nt.links.new(nor_socket, pb_bump.inputs["Normal"])
+            nor_socket = pb_bump.outputs["Normal"]
 
         nt.links.new(col, bsdf.inputs["Base Color"])
         nt.links.new(rgh, bsdf.inputs["Roughness"])
         nt.links.new(wet_coat.outputs["Value"], bsdf.inputs["Coat Weight"])
-        nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+        nt.links.new(nor_socket, bsdf.inputs["Normal"])
         cor_me.materials.append(cmat)
         cor_ob = bpy.data.objects.new("AlpineCorridor", cor_me)
         bpy.context.collection.objects.link(cor_ob)
@@ -1060,17 +1085,33 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             b_nor = _mix_col(bnt, rock_fac.outputs["Value"], bn_f, bn_r, -100, 120)
             b_rgh = _mix_flt(bnt, rock_fac.outputs["Value"], br_f, br_r, -100, -80)
 
-            # Glacial snowpack above snowline (~96..145m) where ledges/ridges hold snow (`Normal.Z > 0.36`).
+            # Glacial snowpack above snowline where gullies/ledges hold snow (`Normal.Z > snow_slope_min`) with ridged noise.
+            snow_noise = bnt.nodes.new("ShaderNodeTexNoise")
+            snow_noise.inputs["Scale"].default_value = 0.016
+            snow_noise.inputs["Detail"].default_value = 4.0
+            bnt.links.new(b_geom.outputs["Position"], snow_noise.inputs["Vector"])
+
+            snow_jit = bnt.nodes.new("ShaderNodeMath")
+            snow_jit.operation = "MULTIPLY_ADD"
+            snow_jit.inputs[1].default_value = 55.0
+            snow_jit.inputs[2].default_value = -27.5
+            bnt.links.new(snow_noise.outputs["Fac"], snow_jit.inputs[0])
+
+            snow_z_eff = bnt.nodes.new("ShaderNodeMath")
+            snow_z_eff.operation = "ADD"
+            bnt.links.new(sep_p.outputs["Z"], snow_z_eff.inputs[0])
+            bnt.links.new(snow_jit.outputs["Value"], snow_z_eff.inputs[1])
+
             snow_alt = bnt.nodes.new("ShaderNodeMapRange")
             snow_alt.inputs["From Min"].default_value = float(layers.get("snow_z", 96.0))
             snow_alt.inputs["From Max"].default_value = float(layers.get("snow_z", 96.0)) + 44.0
             snow_alt.inputs["To Min"].default_value = 0.0
             snow_alt.inputs["To Max"].default_value = 1.0
-            bnt.links.new(sep_p.outputs["Z"], snow_alt.inputs["Value"])
+            bnt.links.new(snow_z_eff.outputs["Value"], snow_alt.inputs["Value"])
 
             snow_slope = bnt.nodes.new("ShaderNodeMapRange")
-            snow_slope.inputs["From Min"].default_value = 0.36
-            snow_slope.inputs["From Max"].default_value = 0.64
+            snow_slope.inputs["From Min"].default_value = float(layers.get("snow_slope_min", 0.36))
+            snow_slope.inputs["From Max"].default_value = float(layers.get("snow_slope_max", 0.64))
             snow_slope.inputs["To Min"].default_value = 0.0
             snow_slope.inputs["To Max"].default_value = 1.0
             bnt.links.new(sep_n.outputs["Z"], snow_slope.inputs["Value"])
@@ -1344,9 +1385,32 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         }
         if w_mat is not None:
             extra_mats["river_water"] = w_mat
+        if any(em.get("mat") == "alpine_lake" for em in spec.get("extra_meshes", [])):
+            extra_mats["alpine_lake"] = build_water_material({
+                "base_color": [0.010, 0.088, 0.095],
+                "roughness": 0.025,
+                "ior": 1.333,
+                "specular": 0.82,
+                "transmission": 0.14,
+                "bump": 0.022,
+            })
         for ei, einfo in enumerate(spec.get("extra_meshes", [])):
-            e_mat = extra_mats.get(einfo.get("mat", "timber"), weathered_log_mat)
-            e_ob = import_obj_single_mesh(einfo["obj"], e_mat)
+            is_sign = einfo.get("mat") == "textured_sign" and bool(einfo.get("tex"))
+            if is_sign:
+                e_mat = make_textured_mat(f"ExtraSignMat_{ei}", einfo["tex"], roughness=0.32)
+                s_bsdf = e_mat.node_tree.nodes.get("Principled BSDF")
+                if s_bsdf is not None:
+                    if "Specular IOR Level" in s_bsdf.inputs:
+                        s_bsdf.inputs["Specular IOR Level"].default_value = 0.55
+                    if s_bsdf.inputs["Base Color"].links:
+                        e_mat.node_tree.links.new(
+                            s_bsdf.inputs["Base Color"].links[0].from_socket,
+                            s_bsdf.inputs["Emission Color"],
+                        )
+                        s_bsdf.inputs["Emission Strength"].default_value = 0.08
+            else:
+                e_mat = extra_mats.get(einfo.get("mat", "timber"), weathered_log_mat)
+            e_ob = import_obj_single_mesh(einfo["obj"], e_mat, smooth=not is_sign)
             e_ob.name = f"ExtraMesh_{ei}_{einfo.get('mat', 'obj')}"
             e_ob.visible_shadow = bool(einfo.get("shadow", True))
 
@@ -1458,6 +1522,78 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
                 rs = float(rng_s.uniform(0.28, 0.65))
                 ob_s.scale = (rs, rs * float(rng_s.uniform(0.8, 1.25)), rs * float(rng_s.uniform(0.6, 1.0)))
                 bpy.context.collection.objects.link(ob_s)
+
+        cobble_pts = scatter.get("cobble_xyz", [])
+        if cobble_pts:
+            # Build 5,000+ angular limestone/granite cobbles as one fast numpy BVH mesh with world stone shading.
+            cob_mat = bpy.data.materials.new("AlpineCobbleScatterMat")
+            cob_mat.use_nodes = True
+            cnt = cob_mat.node_tree
+            cnt.nodes.clear()
+            c_out = cnt.nodes.new("ShaderNodeOutputMaterial")
+            c_bsdf = cnt.nodes.new("ShaderNodeBsdfPrincipled")
+            cnt.links.new(c_bsdf.outputs["BSDF"], c_out.inputs["Surface"])
+            c_tc = cnt.nodes.new("ShaderNodeTexCoord")
+            cob_src = (spec.get("layers") or {}).get("cobble") or {"diff": spec["rock_diff"], "nor": spec.get("rock_nor"), "arm": spec.get("rock_arm"), "tile_m": 1.6, "sat": 0.90, "val": 1.15}
+            cc_tex, cn_tex, cr_tex = _add_uv_pbr_layer(cnt, c_tc.outputs["Object"], None, float(cob_src.get("tile_m", 1.6)), cob_src, -600, 200, box_proj=True)
+            c_var_n = cnt.nodes.new("ShaderNodeTexNoise")
+            c_var_n.inputs["Scale"].default_value = 3.2
+            cnt.links.new(c_tc.outputs["Object"], c_var_n.inputs["Vector"])
+            c_var_r = cnt.nodes.new("ShaderNodeMapRange")
+            c_var_r.inputs["To Min"].default_value = 0.72
+            c_var_r.inputs["To Max"].default_value = 1.24
+            cnt.links.new(c_var_n.outputs["Fac"], c_var_r.inputs["Value"])
+            c_mul = cnt.nodes.new("ShaderNodeMix")
+            c_mul.data_type = "RGBA"
+            c_mul.blend_type = "MULTIPLY"
+            c_mul.inputs["Factor"].default_value = 0.85
+            cnt.links.new(cc_tex, c_mul.inputs[6])
+            cnt.links.new(c_var_r.outputs["Result"], c_mul.inputs[7])
+            c_nmap = cnt.nodes.new("ShaderNodeNormalMap")
+            c_nmap.inputs["Strength"].default_value = 0.65
+            cnt.links.new(cn_tex, c_nmap.inputs["Color"])
+            cnt.links.new(c_mul.outputs[2], c_bsdf.inputs["Base Color"])
+            cnt.links.new(cr_tex, c_bsdf.inputs["Roughness"])
+            cnt.links.new(c_nmap.outputs["Normal"], c_bsdf.inputs["Normal"])
+
+            rng_c = np.random.default_rng(1414)
+            # 3 lightweight angular faceted stone base shapes (12 verts, 20 tris each).
+            bm0 = bmesh.new()
+            bmesh.ops.create_icosphere(bm0, subdivisions=1, radius=1.0)
+            base_v = np.array([v.co[:] for v in bm0.verts], dtype=np.float64)
+            base_f = np.array([[v.index for v in f.verts] for f in bm0.faces], dtype=np.int32)
+            bm0.free()
+            shapes_v = []
+            for s_idx in range(3):
+                jitter = rng_c.uniform(0.70, 1.32, size=(len(base_v), 3))
+                sv = base_v * jitter
+                sv[:, 2] *= 0.48
+                shapes_v.append(sv.astype(np.float32))
+
+            n_stones = len(cobble_pts)
+            nv = len(base_v)
+            pts_arr = np.asarray(cobble_pts, dtype=np.float64)
+            scales = pts_arr[:, 3] if pts_arr.shape[1] >= 4 else rng_c.uniform(0.07, 0.24, size=n_stones)
+            yaws = rng_c.uniform(0.0, 2.0 * math.pi, size=n_stones)
+            tilts = rng_c.uniform(-0.22, 0.22, size=(n_stones, 2))
+            cy_a, sy_a = np.cos(yaws), np.sin(yaws)
+            all_v = np.empty((n_stones, nv, 3), dtype=np.float32)
+            all_f = np.empty((n_stones, len(base_f), 3), dtype=np.int32)
+            for si in range(n_stones):
+                sv = shapes_v[si % 3] * float(scales[si])
+                rx = sv[:, 0] * float(cy_a[si]) - sv[:, 1] * float(sy_a[si])
+                ry = sv[:, 0] * float(sy_a[si]) + sv[:, 1] * float(cy_a[si])
+                rz = sv[:, 2] + float(tilts[si, 0]) * rx + float(tilts[si, 1]) * ry
+                all_v[si, :, 0] = rx + float(pts_arr[si, 0])
+                all_v[si, :, 1] = ry + float(pts_arr[si, 1])
+                all_v[si, :, 2] = rz + float(pts_arr[si, 2]) - 0.14 * float(scales[si])
+                all_f[si] = base_f + si * nv
+            cob_me = bpy.data.meshes.new("CobbleScatterMesh")
+            cob_me.from_pydata(all_v.reshape(-1, 3).tolist(), [], all_f.reshape(-1, 3).tolist())
+            cob_me.materials.append(cob_mat)
+            cob_me.update()
+            cob_ob = bpy.data.objects.new("CobbleScatterAll", cob_me)
+            bpy.context.collection.objects.link(cob_ob)
 
         build_robot_and_ribbons(spec["thunder_mesh_dir"], clip_end=float(spec.get("clip_end", 400.0)))
 
