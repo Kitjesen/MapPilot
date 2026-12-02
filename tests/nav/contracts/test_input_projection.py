@@ -53,7 +53,7 @@ def _command_drain_stage() -> str:
     return _block_after(
         _main_loop(),
         "// 2. Process control commands & queries.",
-        "// 3. Collect async 3D global planner results & advance inspection FSM.",
+        "// 3. Refresh live static-map obstacle clearing, collect planner results, advance inspection.",
     )
 
 
@@ -83,7 +83,7 @@ def test_nav_native_main_includes_and_constructs_input_projector() -> None:
     source = _read(NAVD_BIN)
     runtime_new = _block_after(source, "fn new(cfg: NavdConfig) -> Self", "fn map_identity(&self)")
 
-    assert "ObstacleScene3D::new(&cfg)" in runtime_new
+    assert "AsyncObstacleScene::new(&cfg)" in runtime_new
     assert "TransformBuffer::new(" in runtime_new
     assert "OperatorAuthority::default()" in runtime_new
     assert "GeofenceStore::new(" in runtime_new
@@ -98,7 +98,7 @@ def test_endpoint_loop_batches_dds_input_before_runtime_work() -> None:
         [
             "while let Ok(Some((tf, _))) = tf_sub.take()",
             "while let Ok(Some((odom, _))) = odom_sub.take()",
-            "while let Ok(Some((cloud, _))) = cloud_sub.take()",
+            "if let Ok(Some((cloud, _, drained))) = cloud_sub.take_latest()",
             "while let Ok(Some((req, _))) = nav_cmd_sub.take()",
             "while let Ok(Some((ctrl, _))) = op_ctrl_sub.take()",
             "while let Ok(Some((sample, _))) = op_sample_sub.take()",
@@ -116,8 +116,8 @@ def test_sensor_batch_delegates_projection_to_input_projector() -> None:
     _assert_in_order(
         sensors,
         [
-            "while let Ok(Some((cloud, _))) = cloud_sub.take()",
-            "rt.scene.ingest_cloud_transformed(",
+            "if let Ok(Some((cloud, _, drained))) = cloud_sub.take_latest()",
+            "rt.scene.submit_cloud_transformed(",
         ],
     )
     assert "local_map.update(" not in sensors
@@ -160,7 +160,7 @@ def test_endpoint_loop_uses_projector_and_only_typed_motion_inputs() -> None:
         assert marker in source
     assert "rt.handle_nav_command(" in commands
     assert "rt.operator.handle_control(" in commands
-    assert ".handle_sample(&sample," in commands
+    assert "rt.operator.handle_sample(" in commands
     assert "rt.handle_inspection_request(" in commands
     assert "rt.handle_segment_request(" in commands
     assert "dds.drain" not in endpoint_input
@@ -192,13 +192,15 @@ def test_zero_publish_records_synchronous_stop_evidence() -> None:
     shutdown = _block_after(source, "// Motion-safe shutdown:", "fn main() -> ExitCode")
     stop_evidence = _block_after(
         source,
-        "let motion_stop_evidence = if zero_output && self.driver_zero_output {",
+        "let motion_stop_evidence = json!({",
         "let operator_takeover_latched =",
     )
 
-    assert '"state": "CONFIRMED"' in stop_evidence
-    assert '"reason": "stop_confirmed"' in stop_evidence
-    assert '"state": "NOT_REQUESTED"' in stop_evidence
+    assert '"state": stop_state' in stop_evidence
+    assert '"reason": stop_reason' in stop_evidence
+    assert '"CONFIRMED"' in navd_lib
+    assert '"stop_confirmed"' in navd_lib
+    assert '"NOT_REQUESTED"' in navd_lib
     assert "twist_to_msg(LtNavTwist::default())" in shutdown
     assert "StopConfirmation" not in source + navd_lib
 

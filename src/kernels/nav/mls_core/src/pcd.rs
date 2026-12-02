@@ -203,11 +203,73 @@ impl PackedVoxelAccumulator {
         let mut occupied = Vec::with_capacity(runs.len());
         for i in 0..runs.len() {
             let (key, count) = runs[i];
-            let has_dense_below = i > 0
-                && runs[i - 1].0 + 1 == key
-                && u64::from(count) * 20 < u64::from(runs[i - 1].1);
+            let col = key >> 21;
+            let has_below = i > 0 && runs[i - 1].0 + 1 == key;
             let has_above = i + 1 < runs.len() && runs[i + 1].0 == key + 1;
+            let has_dense_below = has_below
+                && (u64::from(count) * 20 < u64::from(runs[i - 1].1)
+                    || (count <= 3
+                        && runs[i - 1].1 >= 12
+                        && u64::from(count) * 10 <= u64::from(runs[i - 1].1)));
             if has_dense_below && !has_above {
+                continue;
+            }
+            // Drop isolated 1-3pt floating noise voxels above a dense floor (no cz±1 vertical neighbor),
+            // or isolated 2-cell sparse streaks (total <= 3 pts, unconnected above) over a dense floor.
+            let mut sparse_noise = false;
+            if count <= 3 && !has_below && !has_above {
+                let mut j = i;
+                while j > 0 {
+                    j -= 1;
+                    let (pk, pc) = runs[j];
+                    if (pk >> 21) != col || key - pk > 5 {
+                        break;
+                    }
+                    if pc >= 10 && u64::from(count) * 8 <= u64::from(pc) {
+                        sparse_noise = true;
+                        break;
+                    }
+                }
+            } else if count <= 2 {
+                // Floating 2-cell sparse streak disconnected from both floor below and ceiling/wall above.
+                if !has_below && has_above && runs[i + 1].1 <= 2 && count + runs[i + 1].1 <= 3 {
+                    let has_above2 = i + 2 < runs.len() && runs[i + 2].0 == key + 2;
+                    if !has_above2 {
+                        let pair_pts = u64::from(count + runs[i + 1].1);
+                        let mut j = i;
+                        while j > 0 {
+                            j -= 1;
+                            let (pk, pc) = runs[j];
+                            if (pk >> 21) != col || key - pk > 5 {
+                                break;
+                            }
+                            if pc >= 15 && pair_pts * 10 <= u64::from(pc) {
+                                sparse_noise = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if has_below && !has_above && runs[i - 1].1 <= 2 && count + runs[i - 1].1 <= 3
+                {
+                    let has_below2 = i >= 2 && runs[i - 2].0 + 1 == runs[i - 1].0;
+                    if !has_below2 {
+                        let pair_pts = u64::from(count + runs[i - 1].1);
+                        let mut j = i - 1;
+                        while j > 0 {
+                            j -= 1;
+                            let (pk, pc) = runs[j];
+                            if (pk >> 21) != col || key - pk > 5 {
+                                break;
+                            }
+                            if pc >= 15 && pair_pts * 10 <= u64::from(pc) {
+                                sparse_noise = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if sparse_noise {
                 continue;
             }
             occupied.push(unpack_cell(key));
@@ -297,16 +359,83 @@ impl VoxelAccumulator {
         let mut occupied = Vec::with_capacity(runs.len());
         for i in 0..runs.len() {
             let (cell, count) = runs[i];
-            let has_dense_below = i > 0
+            let has_below = i > 0
                 && runs[i - 1].0.x == cell.x
                 && runs[i - 1].0.y == cell.y
-                && runs[i - 1].0.z + 1 == cell.z
-                && u64::from(count) * 20 < u64::from(runs[i - 1].1);
+                && runs[i - 1].0.z + 1 == cell.z;
             let has_above = i + 1 < runs.len()
                 && runs[i + 1].0.x == cell.x
                 && runs[i + 1].0.y == cell.y
                 && runs[i + 1].0.z == cell.z + 1;
+            let has_dense_below = has_below
+                && (u64::from(count) * 20 < u64::from(runs[i - 1].1)
+                    || (count <= 3
+                        && runs[i - 1].1 >= 12
+                        && u64::from(count) * 10 <= u64::from(runs[i - 1].1)));
             if has_dense_below && !has_above {
+                continue;
+            }
+            let mut sparse_noise = false;
+            if count <= 3 && !has_below && !has_above {
+                let mut j = i;
+                while j > 0 {
+                    j -= 1;
+                    let (pc_cell, pc) = runs[j];
+                    if pc_cell.x != cell.x || pc_cell.y != cell.y || cell.z - pc_cell.z > 5 {
+                        break;
+                    }
+                    if pc >= 10 && u64::from(count) * 8 <= u64::from(pc) {
+                        sparse_noise = true;
+                        break;
+                    }
+                }
+            } else if count <= 2 {
+                if !has_below && has_above && runs[i + 1].1 <= 2 && count + runs[i + 1].1 <= 3 {
+                    let has_above2 = i + 2 < runs.len()
+                        && runs[i + 2].0.x == cell.x
+                        && runs[i + 2].0.y == cell.y
+                        && runs[i + 2].0.z == cell.z + 2;
+                    if !has_above2 {
+                        let pair_pts = u64::from(count + runs[i + 1].1);
+                        let mut j = i;
+                        while j > 0 {
+                            j -= 1;
+                            let (pc_cell, pc) = runs[j];
+                            if pc_cell.x != cell.x || pc_cell.y != cell.y || cell.z - pc_cell.z > 5
+                            {
+                                break;
+                            }
+                            if pc >= 15 && pair_pts * 10 <= u64::from(pc) {
+                                sparse_noise = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if has_below && !has_above && runs[i - 1].1 <= 2 && count + runs[i - 1].1 <= 3
+                {
+                    let has_below2 = i >= 2
+                        && runs[i - 2].0.x == cell.x
+                        && runs[i - 2].0.y == cell.y
+                        && runs[i - 2].0.z + 1 == runs[i - 1].0.z;
+                    if !has_below2 {
+                        let pair_pts = u64::from(count + runs[i - 1].1);
+                        let mut j = i - 1;
+                        while j > 0 {
+                            j -= 1;
+                            let (pc_cell, pc) = runs[j];
+                            if pc_cell.x != cell.x || pc_cell.y != cell.y || cell.z - pc_cell.z > 5
+                            {
+                                break;
+                            }
+                            if pc >= 15 && pair_pts * 10 <= u64::from(pc) {
+                                sparse_noise = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if sparse_noise {
                 continue;
             }
             occupied.push(cell);
@@ -1229,5 +1358,87 @@ DATA binary_compressed\n"
         let fallback = load_pcd_voxels_from_bytes(tiny_pcd, 0.001).expect("unpacked fallback");
         assert_eq!(fallback.point_count, 2);
         assert_eq!(fallback.occupied.len(), 2);
+    }
+
+    // Isolated 1-3pt floating noise voxels above a dense floor are dropped while
+    // vertically connected obstacles and dense overhangs remain intact.
+    #[test]
+    fn drops_isolated_floating_speckles_keeps_real_obstacles() {
+        let mut pts = Vec::new();
+        // Column (0, 0): dense floor at cz=-3 (z=-0.41, 30 pts) + 2-pt floating speckle at cz=-1 (z=-0.01).
+        for i in 0..30 {
+            pts.push((0.05 + (i % 5) as f64 * 0.01, 0.05, -0.41));
+        }
+        pts.push((0.08, 0.08, -0.01));
+        pts.push((0.09, 0.08, -0.01));
+
+        // Column (1, 0): dense floor at cz=-3 (30 pts) + dense 6-pt table edge at cz=-1 (kept).
+        for i in 0..30 {
+            pts.push((0.25 + (i % 5) as f64 * 0.01, 0.05, -0.41));
+        }
+        for i in 0..6 {
+            pts.push((0.25 + i as f64 * 0.01, 0.08, -0.01));
+        }
+
+        // Column (2, 0): dense floor at cz=-3 (30 pts) + connected post at cz=-2 & cz=-1 (2 pts each -> 4 pts total, kept).
+        for i in 0..30 {
+            pts.push((0.45 + (i % 5) as f64 * 0.01, 0.05, -0.41));
+        }
+        pts.push((0.48, 0.08, -0.21));
+        pts.push((0.49, 0.08, -0.21));
+        pts.push((0.48, 0.08, -0.01));
+        pts.push((0.49, 0.08, -0.01));
+
+        // Column (3, 0): dense floor at cz=-3 (35 pts) + 2-pt floor-bleed cap at cz=-2 (dropped).
+        for i in 0..35 {
+            pts.push((0.65 + (i % 5) as f64 * 0.01, 0.05, -0.41));
+        }
+        pts.push((0.68, 0.08, -0.21));
+        pts.push((0.69, 0.08, -0.21));
+
+        // Column (4, 0): dense floor at cz=-3 (50 pts) + floating 2-cell 1+1 sparse noise streak at cz=0 & cz=1 (dropped).
+        for i in 0..50 {
+            pts.push((0.85 + (i % 5) as f64 * 0.01, 0.05, -0.41));
+        }
+        pts.push((0.88, 0.08, 0.19));
+        pts.push((0.88, 0.08, 0.39));
+
+        let mut pcd = format!(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {}\nHEIGHT 1\nPOINTS {}\nDATA ascii\n",
+            pts.len(),
+            pts.len()
+        );
+        let mut scalar = VoxelAccumulator::new(0.20, pts.len());
+        for &(x, y, z) in &pts {
+            pcd.push_str(&format!("{x:.3} {y:.3} {z:.3}\n"));
+            scalar.push(x, y, z);
+        }
+        let packed = load_pcd_voxels_from_bytes(pcd.as_bytes(), 0.20).expect("packed load");
+        let unpacked = scalar.finish();
+        assert_eq!(packed.occupied, unpacked.occupied);
+
+        assert!(packed.occupied.contains(&SurfaceCell::new(0, 0, -3)));
+        assert!(
+            !packed.occupied.contains(&SurfaceCell::new(0, 0, -1)),
+            "isolated 2-pt speckle above dense floor must be pruned"
+        );
+        assert!(
+            packed.occupied.contains(&SurfaceCell::new(1, 0, -1)),
+            "dense 6-pt overhang must be kept"
+        );
+        assert!(
+            packed.occupied.contains(&SurfaceCell::new(2, 0, -2))
+                && packed.occupied.contains(&SurfaceCell::new(2, 0, -1)),
+            "vertically connected 4-pt post must be kept"
+        );
+        assert!(
+            !packed.occupied.contains(&SurfaceCell::new(3, 0, -2)),
+            "2-pt floor-bleed cap above 35-pt floor must be pruned"
+        );
+        assert!(
+            !packed.occupied.contains(&SurfaceCell::new(4, 0, 0))
+                && !packed.occupied.contains(&SurfaceCell::new(4, 0, 1)),
+            "floating 2-cell 1+1 sparse noise streak above 50-pt floor must be pruned"
+        );
     }
 }

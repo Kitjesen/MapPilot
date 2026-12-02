@@ -118,6 +118,12 @@ struct RayTarget {
     is_hit: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HitCell {
+    bounds: [f32; 6],
+    last_scan: u64,
+}
+
 pub struct LocalObstacleMap {
     cfg: LocalMapConfig,
     sx: usize,
@@ -129,6 +135,7 @@ pub struct LocalObstacleMap {
     ring: [usize; 3],
     initialized: bool,
     generation: u64,
+    scan_seq: u64,
     occupied_count: usize,
     z_inflated_count: usize,
     inflated_count: usize,
@@ -143,6 +150,8 @@ pub struct LocalObstacleMap {
     log_odds: Vec<i8>,
     occupied_bits: Vec<u64>,
     known_free_bits: Vec<u64>,
+    // Scan sequence of the last free-ray miss through each cell (0 = never marked free).
+    last_free_scan: Vec<u32>,
     // Separable Z-then-XY inflation: z_inflated_* tracks per-column vertical
     // support count/mask; inflated_* tracks 2D XY disks of Z-inflated cells.
     z_inflated_counts: Vec<u16>,
@@ -150,8 +159,8 @@ pub struct LocalObstacleMap {
     inflated_counts: Vec<u16>,
     inflated_bits: Vec<u64>,
     // Per-occupied-cell actual LiDAR hit AABB [min_x, min_y, min_z, max_x, max_y, max_z]
-    // for exact body/terrain surface contact checks without inflated cube artifacts.
-    hit_bounds: FxHashMap<u32, [f32; 6]>,
+    // and last-hit scan sequence for exact body/terrain checks and transient ghost pruning.
+    hit_bounds: FxHashMap<u32, HitCell>,
 
     // Reusable per-scan scratch (zero allocations after first scan)
     // ray_seen_mask doubles as scan_hit_mask during point ingestion + ray clearing.
@@ -645,6 +654,7 @@ impl LocalObstacleMap {
             ring: [0, 0, 0],
             initialized: false,
             generation: 0,
+            scan_seq: 0,
             occupied_count: 0,
             z_inflated_count: 0,
             inflated_count: 0,
@@ -657,6 +667,7 @@ impl LocalObstacleMap {
             log_odds: vec![0; total_cells],
             occupied_bits: vec![0; words],
             known_free_bits: vec![0; words],
+            last_free_scan: vec![0; total_cells],
             z_inflated_counts: vec![0; total_cells],
             z_inflated_bits: vec![0; words],
             inflated_counts: vec![0; total_cells],
@@ -681,6 +692,7 @@ impl LocalObstacleMap {
         self.log_odds.fill(0);
         self.occupied_bits.fill(0);
         self.known_free_bits.fill(0);
+        self.last_free_scan.fill(0);
         self.z_inflated_counts.fill(0);
         self.z_inflated_bits.fill(0);
         self.inflated_counts.fill(0);
@@ -689,6 +701,7 @@ impl LocalObstacleMap {
         self.origin_cell = [0, 0, 0];
         self.ring = [0, 0, 0];
         self.initialized = false;
+        self.scan_seq = 0;
         self.occupied_count = 0;
         self.z_inflated_count = 0;
         self.inflated_count = 0;
@@ -753,9 +766,9 @@ impl LocalObstacleMap {
     }
 
     pub fn for_each_hit_bounds<F: FnMut([f32; 6])>(&self, mut f: F) {
-        for (&phys, &bounds) in &self.hit_bounds {
+        for (&phys, cell) in &self.hit_bounds {
             if test_bit(&self.occupied_bits, phys as usize) {
-                f(bounds);
+                f(cell.bounds);
             }
         }
     }
@@ -918,10 +931,11 @@ impl LocalObstacleMap {
             clear_bit(&mut self.known_free_bits, p);
             self.known_free_count -= 1;
         }
+        self.last_free_scan[p] = 0;
     }
 
     #[inline(always)]
-    fn apply_miss_at(&mut self, lx: usize, ly: usize, lz: usize, p: usize) {
+    fn apply_miss_at(&mut self, lx: usize, ly: usize, lz: usize, p: usize, scan_seq: u32) {
         let next = self.log_odds[p].saturating_add(L_MISS).max(L_MIN);
         self.log_odds[p] = next;
         if next >= L_OCC {
@@ -937,6 +951,7 @@ impl LocalObstacleMap {
             set_bit(&mut self.known_free_bits, p);
             self.known_free_count += 1;
         }
+        self.last_free_scan[p] = scan_seq;
     }
 
     #[inline(always)]
@@ -990,6 +1005,7 @@ impl LocalObstacleMap {
                 }
             }
             self.log_odds[run_start..end].fill(0);
+            self.last_free_scan[run_start..end].fill(0);
             return;
         }
 
@@ -1029,6 +1045,7 @@ impl LocalObstacleMap {
             self.known_free_count -= clear_bit_range(&mut self.known_free_bits, run_start, run_len);
         }
         self.log_odds[run_start..end].fill(0);
+        self.last_free_scan[run_start..end].fill(0);
     }
 
     #[inline(always)]
@@ -1297,6 +1314,7 @@ impl LocalObstacleMap {
                     clear_bit_range(&mut self.known_free_bits, slice_start, plane);
             }
             self.log_odds[slice_start..slice_start + plane].fill(0);
+            self.last_free_scan[slice_start..slice_start + plane].fill(0);
         }
         self.origin_cell[2] += dz;
         let rz = ((rz_old as isize + dz as isize).rem_euclid(sz as isize)) as usize;
@@ -1402,6 +1420,7 @@ impl LocalObstacleMap {
         let oy = sensor_origin[1];
         let oz = sensor_origin[2];
 
+        let next_scan = self.scan_seq + 1;
         for chunk in points_xyzh.chunks_exact(4) {
             let px = chunk[0] as f64;
             let py = chunk[1] as f64;
@@ -1425,7 +1444,9 @@ impl LocalObstacleMap {
                     let fz = chunk[2];
                     self.hit_bounds
                         .entry(phys)
-                        .and_modify(|b| {
+                        .and_modify(|cell| {
+                            cell.last_scan = next_scan;
+                            let b = &mut cell.bounds;
                             if fx < b[0] {
                                 b[0] = fx;
                             }
@@ -1445,7 +1466,10 @@ impl LocalObstacleMap {
                                 b[5] = fz;
                             }
                         })
-                        .or_insert([fx, fy, fz, fx, fy, fz]);
+                        .or_insert(HitCell {
+                            bounds: [fx, fy, fz, fx, fy, fz],
+                            last_scan: next_scan,
+                        });
                     if !test_bit(&self.ray_seen_mask, lin as usize) {
                         set_bit(&mut self.ray_seen_mask, lin as usize);
                         self.hit_cells.push(lin);
@@ -1538,6 +1562,7 @@ impl LocalObstacleMap {
                     dgy,
                     dgz,
                     target.is_hit,
+                    u32::try_from(next_scan).unwrap_or(u32::MAX),
                 );
             }
         }
@@ -1560,6 +1585,7 @@ impl LocalObstacleMap {
             clear_bit(&mut self.ray_seen_mask, lin as usize);
         }
 
+        self.scan_seq = next_scan;
         self.generation += 1;
         self.meta()
     }
@@ -1622,6 +1648,7 @@ impl LocalObstacleMap {
         dgy: f64,
         dgz: f64,
         stop_before_end: bool,
+        scan_seq: u32,
     ) {
         let max_steps = (x1 - x0).abs() + (y1 - y0).abs() + (z1 - z0).abs();
         if max_steps == 0 {
@@ -1682,7 +1709,9 @@ impl LocalObstacleMap {
                 *word |= bit;
                 self.touched_ray_cells.push(lin as u32);
                 if self.log_odds[p] > L_MIN {
-                    self.apply_miss_at(x as usize, y as usize, z as usize, p);
+                    self.apply_miss_at(x as usize, y as usize, z as usize, p, scan_seq);
+                } else {
+                    self.last_free_scan[p] = scan_seq;
                 }
             }
             if at_end {
@@ -2031,10 +2060,11 @@ impl LocalObstacleMap {
             return None;
         }
         let mut samples = Vec::with_capacity(self.hit_bounds.len());
-        for (&phys, b) in &self.hit_bounds {
+        for (&phys, cell) in &self.hit_bounds {
             if !test_bit(&self.occupied_bits, phys as usize) {
                 continue;
             }
+            let b = &cell.bounds;
             let min_x = b[0] as f64;
             let min_y = b[1] as f64;
             let min_z = b[2] as f64;
@@ -2462,6 +2492,339 @@ impl LocalObstacleMap {
             }
         }
         confirmed
+    }
+
+    /// Clear stale above-ground speckle ghosts (e.g. dynamic actor wakes missed by
+    /// sparse non-repetitive LiDAR rays) that have gone unhit for `min_age_scans`
+    /// while sitting directly adjacent to at least two orthogonal known-free rays.
+    /// Real obstacles in unseen blind spots have no adjacent known-free rays and remain.
+    pub fn prune_ray_adjacent_ghosts(
+        &mut self,
+        min_age_scans: u64,
+        min_z_world: f64,
+        max_range_m: f64,
+        sensor_origin: [f64; 3],
+    ) -> usize {
+        if !self.initialized
+            || min_age_scans == 0
+            || !min_z_world.is_finite()
+            || !max_range_m.is_finite()
+            || max_range_m <= 0.0
+            || !sensor_origin.iter().all(|v| v.is_finite())
+        {
+            return 0;
+        }
+        let res = self.cfg.resolution_m;
+        let max_r_sq = max_range_m * max_range_m;
+        let sx = self.sx;
+        let sy = self.sy;
+        let sz = self.sz;
+        let plane = self.plane_xy;
+        let mut to_clear: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+        for (&phys_u32, cell) in &self.hit_bounds {
+            let p = phys_u32 as usize;
+            if !test_bit(&self.occupied_bits, p) {
+                continue;
+            }
+            if self.scan_seq.saturating_sub(cell.last_scan) < min_age_scans {
+                continue;
+            }
+            let pz = p / plane;
+            let rem = p - pz * plane;
+            let py = rem / sx;
+            let px = rem - py * sx;
+            let lx = (px + sx - self.ring[0]) % sx;
+            let ly = (py + sy - self.ring[1]) % sy;
+            let lz = (pz + sz - self.ring[2]) % sz;
+            let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
+            let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
+            let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
+            if cz < min_z_world {
+                continue;
+            }
+            let dx = cx - sensor_origin[0];
+            let dy = cy - sensor_origin[1];
+            if dx * dx + dy * dy > max_r_sq {
+                continue;
+            }
+            let mut free_neighbors = 0u8;
+            let dirs: [(isize, isize, isize); 6] = [
+                (-1, 0, 0),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ];
+            for (ddx, ddy, ddz) in dirs {
+                let nx = lx as isize + ddx;
+                let ny = ly as isize + ddy;
+                let nz = lz as isize + ddz;
+                if nx < 0
+                    || ny < 0
+                    || nz < 0
+                    || nx >= sx as isize
+                    || ny >= sy as isize
+                    || nz >= sz as isize
+                {
+                    continue;
+                }
+                let np = self.phys_index(nx as usize, ny as usize, nz as usize);
+                if test_bit(&self.known_free_bits, np)
+                    && !test_bit(&self.occupied_bits, np)
+                    && (self.last_free_scan[np] as u64) > cell.last_scan
+                {
+                    free_neighbors += 1;
+                    if free_neighbors >= 2 {
+                        break;
+                    }
+                }
+            }
+            if free_neighbors >= 2 {
+                to_clear.push((lx, ly, lz, p));
+            }
+        }
+
+        if to_clear.is_empty() {
+            return 0;
+        }
+        for &(lx, ly, lz, p) in &to_clear {
+            if test_bit(&self.occupied_bits, p) {
+                clear_bit(&mut self.occupied_bits, p);
+                self.occupied_count -= 1;
+                self.hit_bounds.remove(&(p as u32));
+                self.update_inflation(lx, ly, lz, -1);
+            }
+            // Return pruned cells to unknown instead of known-free so pruning cannot cascade.
+            self.log_odds[p] = 0;
+            self.last_free_scan[p] = 0;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        to_clear.len()
+    }
+
+    /// Extract coarse columns confirmed free of live obstacles across the body band
+    /// by live LiDAR rays, for in-memory static-map ghost clearing (`mls_core`).
+    /// Returns `[wx, wy, floor_z_or_nan, clear_min_z, clear_max_z]`.
+    pub fn extract_observed_clear_columns(
+        &self,
+        col_res_m: f64,
+        sensor_origin: [f64; 3],
+        max_range_m: f64,
+        ground_z: f64,
+        body_height_m: f64,
+    ) -> Vec<[f64; 5]> {
+        if !self.initialized
+            || !col_res_m.is_finite()
+            || col_res_m <= 0.0
+            || !max_range_m.is_finite()
+            || max_range_m <= 0.0
+            || !ground_z.is_finite()
+            || !body_height_m.is_finite()
+            || body_height_m <= 0.0
+            || !sensor_origin.iter().all(|v| v.is_finite())
+        {
+            return Vec::new();
+        }
+        let res = self.cfg.resolution_m;
+        let clear_min_z = ground_z + 0.22;
+        let clear_max_z = ground_z + body_height_m + 0.25;
+        let floor_min_z = ground_z - 0.16;
+        let floor_max_z = ground_z + 0.12;
+
+        let z_clear_lo = ((clear_min_z / res).floor() as i32 - self.origin_cell[2]).max(0);
+        let z_clear_hi =
+            ((clear_max_z / res).floor() as i32 - self.origin_cell[2]).min(self.sz as i32 - 1);
+        if z_clear_lo > z_clear_hi {
+            return Vec::new();
+        }
+        let z_floor_lo = ((floor_min_z / res).floor() as i32 - self.origin_cell[2]).max(0);
+        let z_floor_hi =
+            ((floor_max_z / res).floor() as i32 - self.origin_cell[2]).min(self.sz as i32 - 1);
+
+        let min_wx = (sensor_origin[0] - max_range_m).max(self.origin_cell[0] as f64 * res);
+        let max_wx =
+            (sensor_origin[0] + max_range_m).min((self.origin_cell[0] + self.sx as i32) as f64 * res);
+        let min_wy = (sensor_origin[1] - max_range_m).max(self.origin_cell[1] as f64 * res);
+        let max_wy =
+            (sensor_origin[1] + max_range_m).min((self.origin_cell[1] + self.sy as i32) as f64 * res);
+
+        let gx0 = (min_wx / col_res_m).floor() as i32;
+        let gx1 = (max_wx / col_res_m).floor() as i32;
+        let gy0 = (min_wy / col_res_m).floor() as i32;
+        let gy1 = (max_wy / col_res_m).floor() as i32;
+        let max_r_sq = max_range_m * max_range_m;
+
+        let mut out = Vec::new();
+        for gy in gy0..=gy1 {
+            let wy = (gy as f64 + 0.5) * col_res_m;
+            let dy = wy - sensor_origin[1];
+            if dy * dy > max_r_sq {
+                continue;
+            }
+            let ly0 = (((gy as f64 * col_res_m) / res).floor() as i32 - self.origin_cell[1]).max(0);
+            let ly1 = ((((gy + 1) as f64 * col_res_m) / res).floor() as i32
+                - 1
+                - self.origin_cell[1])
+                .min(self.sy as i32 - 1);
+            if ly0 > ly1 {
+                continue;
+            }
+            for gx in gx0..=gx1 {
+                let wx = (gx as f64 + 0.5) * col_res_m;
+                let dx = wx - sensor_origin[0];
+                if dx * dx + dy * dy > max_r_sq {
+                    continue;
+                }
+                let lx0 =
+                    (((gx as f64 * col_res_m) / res).floor() as i32 - self.origin_cell[0]).max(0);
+                let lx1 = ((((gx + 1) as f64 * col_res_m) / res).floor() as i32
+                    - 1
+                    - self.origin_cell[0])
+                    .min(self.sx as i32 - 1);
+                if lx0 > lx1 {
+                    continue;
+                }
+
+                let mut blocked = false;
+                let mut free_hits = 0usize;
+                'band: for lz in z_clear_lo as usize..=z_clear_hi as usize {
+                    let pz = wrap_add(self.ring[2], lz, self.sz) * self.plane_xy;
+                    for ly in ly0 as usize..=ly1 as usize {
+                        let row = pz + wrap_add(self.ring[1], ly, self.sy) * self.sx;
+                        for lx in lx0 as usize..=lx1 as usize {
+                            let p = row + wrap_add(self.ring[0], lx, self.sx);
+                            if test_bit(&self.occupied_bits, p) {
+                                blocked = true;
+                                break 'band;
+                            }
+                            if test_bit(&self.known_free_bits, p) {
+                                free_hits += 1;
+                            }
+                        }
+                    }
+                }
+                if blocked || free_hits < 12 {
+                    continue;
+                }
+
+                // Only report finite live floor_z when measured floor hits exist in this column;
+                // otherwise NaN tells mls_core to keep existing floor and never fabricate over pits.
+                let mut floor_sum = 0.0_f64;
+                let mut floor_cnt = 0usize;
+                if z_floor_lo <= z_floor_hi {
+                    for lz in z_floor_lo as usize..=z_floor_hi as usize {
+                        let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
+                        let pz = wrap_add(self.ring[2], lz, self.sz) * self.plane_xy;
+                        for ly in ly0 as usize..=ly1 as usize {
+                            let row = pz + wrap_add(self.ring[1], ly, self.sy) * self.sx;
+                            for lx in lx0 as usize..=lx1 as usize {
+                                let p = row + wrap_add(self.ring[0], lx, self.sx);
+                                if test_bit(&self.occupied_bits, p) {
+                                    floor_sum += cz;
+                                    floor_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let floor_z = if floor_cnt >= 2 {
+                    floor_sum / (floor_cnt as f64)
+                } else {
+                    f64::NAN
+                };
+                out.push([wx, wy, floor_z, clear_min_z, clear_max_z]);
+            }
+        }
+        out
+    }
+
+    /// Aggregate confirmed live obstacle voxels above `ground_z + 0.22` into
+    /// coarse XY columns `[wx, wy, min_z, max_z]` for initial static-map overlay filtering.
+    pub fn extract_live_obstacle_columns(
+        &self,
+        col_res_m: f64,
+        sensor_origin: [f64; 3],
+        max_range_m: f64,
+        ground_z: f64,
+        body_height_m: f64,
+    ) -> Vec<[f64; 4]> {
+        if !self.initialized
+            || !col_res_m.is_finite()
+            || col_res_m <= 0.0
+            || !max_range_m.is_finite()
+            || max_range_m <= 0.0
+            || !ground_z.is_finite()
+            || !body_height_m.is_finite()
+            || body_height_m <= 0.0
+            || !sensor_origin.iter().all(|v| v.is_finite())
+        {
+            return Vec::new();
+        }
+        let z_lo = ground_z + 0.22;
+        let z_hi = ground_z + body_height_m;
+        if z_lo > z_hi {
+            return Vec::new();
+        }
+        let res = self.cfg.resolution_m;
+        let max_r_sq = max_range_m * max_range_m;
+        let sx = self.sx;
+        let sy = self.sy;
+        let sz = self.sz;
+        let plane = self.plane_xy;
+        let mut cols: HashMap<(i32, i32), (u32, f64, f64)> = HashMap::new();
+
+        // Exclude unrefreshed transient trails from global pre-blocking while keeping them in
+        // LocalObstacleMap for local collision avoidance.
+        const MAX_LIVE_OBS_AGE_SCANS: u64 = 30;
+        for (&phys_u32, cell) in &self.hit_bounds {
+            let p = phys_u32 as usize;
+            if !test_bit(&self.occupied_bits, p) {
+                continue;
+            }
+            if self.scan_seq.saturating_sub(cell.last_scan) > MAX_LIVE_OBS_AGE_SCANS {
+                continue;
+            }
+            let pz = p / plane;
+            let rem = p - pz * plane;
+            let py = rem / sx;
+            let px = rem - py * sx;
+            let lx = (px + sx - self.ring[0]) % sx;
+            let ly = (py + sy - self.ring[1]) % sy;
+            let lz = (pz + sz - self.ring[2]) % sz;
+            let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
+            let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
+            let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
+            if cz < z_lo || cz > z_hi {
+                continue;
+            }
+            let dx = cx - sensor_origin[0];
+            let dy = cy - sensor_origin[1];
+            if dx * dx + dy * dy > max_r_sq {
+                continue;
+            }
+            let gx = (cx / col_res_m).floor() as i32;
+            let gy = (cy / col_res_m).floor() as i32;
+            cols.entry((gx, gy))
+                .and_modify(|e| {
+                    e.0 += 1;
+                    e.1 = e.1.min(cz);
+                    e.2 = e.2.max(cz);
+                })
+                .or_insert((1, cz, cz));
+        }
+
+        cols.into_iter()
+            .filter_map(|((gx, gy), (cnt, min_z, max_z))| {
+                (cnt >= 2).then_some([
+                    ((gx as f64) + 0.5) * col_res_m,
+                    ((gy as f64) + 0.5) * col_res_m,
+                    min_z,
+                    max_z,
+                ])
+            })
+            .collect()
     }
 
     pub fn is_inflated_at(&self, x: f64, y: f64, z: f64) -> bool {
@@ -3429,6 +3792,172 @@ mod tests {
         eprintln!(
             "[perf] 200x200x100 pack+neg_overlay={neg_ms:.3} ms (confirmed={confirmed}), build_terrain={ter_ms:.3} ms (hits={})",
             meta.hit_bounds_count
+        );
+    }
+
+    // Stale speckle adjacent to live rays clears while unseen blind-spot obstacles stay intact.
+    #[test]
+    fn prune_ghosts_keeps_blind_wall() {
+        let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+        let origin = [0.025, 0.025, 0.525];
+        let mut init = Vec::new();
+        // Transient ghost at x=1.525, y=0.025, z=0.525 and blind-spot wall behind robot at x=-2.025.
+        push_pt(&mut init, 1.525, 0.025, 0.525);
+        push_pt(&mut init, -2.025, 0.025, 0.525);
+        // Floor point below min_z_world must never be pruned.
+        push_pt(&mut init, 1.525, 0.025, 0.025);
+        map.update(origin, &init);
+        assert!(map.is_measured_at(1.525, 0.025, 0.525));
+        assert!(map.is_measured_at(-2.025, 0.025, 0.525));
+
+        // 10 scans shoot rays right past the ghost (y=+/-0.05) without hitting it or the rear wall.
+        let mut sweep = Vec::new();
+        push_pt(&mut sweep, 2.825, 0.075, 0.525);
+        push_pt(&mut sweep, 2.825, -0.025, 0.525);
+        push_pt(&mut sweep, 2.825, 0.025, 0.575);
+        for _ in 0..10 {
+            map.update(origin, &sweep);
+        }
+
+        let pruned = map.prune_ray_adjacent_ghosts(10, 0.14, 4.5, origin);
+        assert!(pruned >= 1, "expected ghost speckle pruned, got {pruned}");
+        verify_exact_inflation_invariant(&map);
+        assert!(!map.is_measured_at(1.525, 0.025, 0.525));
+        assert!(map.is_measured_at(1.525, 0.025, 0.025), "floor must stay");
+        assert!(
+            map.is_measured_at(-2.025, 0.025, 0.525),
+            "unseen blind-spot wall must stay"
+        );
+    }
+
+    // Blind-spot wall/corner with prior front known-free neighbors never erodes or cascades,
+    // while a genuine ghost surrounded by post-hit free rays (even in L_MIN air) still prunes.
+    #[test]
+    fn blind_wall_never_erodes() {
+        let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+        let origin = [0.025, 0.025, 0.525];
+
+        // Pre-saturate air around the future ghost at (1.525, 0.025, 0.525) to L_MIN.
+        let mut pre_sweep = Vec::new();
+        push_pt(&mut pre_sweep, 2.825, 0.075, 0.525);
+        push_pt(&mut pre_sweep, 2.825, -0.025, 0.525);
+        push_pt(&mut pre_sweep, 2.825, 0.025, 0.575);
+        for _ in 0..4 {
+            map.update(origin, &pre_sweep);
+        }
+
+        // Scan hits a real corner wall at (-1.525, 0.025..0.125, 0.525) plus adjacent wall cells
+        // so the corner cell gets >=2 orthogonal known-free neighbors from the same scan's rays,
+        // and also hits a transient ghost at (1.525, 0.025, 0.525).
+        let mut init = Vec::new();
+        // Front-viewed L-corner behind/beside robot: rays to (-1.525, 0.025) and (-1.575, 0.075)
+        // mark air in front (+X) and beside (-Y) of the corner known-free on this scan.
+        push_pt(&mut init, -1.525, 0.025, 0.525);
+        push_pt(&mut init, -1.575, 0.025, 0.525);
+        push_pt(&mut init, -1.525, 0.075, 0.525);
+        push_pt(&mut init, -1.575, 0.075, 0.525);
+        push_pt(&mut init, -2.025, -0.025, 0.525); // ray passes (-1.525, -0.025) adjacent to corner
+        // Ghost in front (plus an adjacent un-swept voxel that must not cascade-erode).
+        push_pt(&mut init, 1.525, 0.025, 0.525);
+        map.update(origin, &init);
+        assert!(map.is_measured_at(-1.525, 0.025, 0.525));
+        assert!(map.is_measured_at(1.525, 0.025, 0.525));
+
+        // 20 subsequent scans only sweep in front (+X); the rear corner sits in a LiDAR blind spot.
+        for i in 0..20 {
+            map.update(origin, &pre_sweep);
+            if i % 2 == 1 {
+                let _ = map.prune_ray_adjacent_ghosts(10, 0.14, 4.5, origin);
+            }
+        }
+        verify_exact_inflation_invariant(&map);
+        // Genuine ghost in L_MIN air swept by newer rays must be pruned, and NOT marked known-free.
+        assert!(!map.is_measured_at(1.525, 0.025, 0.525));
+        let (glx, gly, glz) = map.world_to_logical(1.525, 0.025, 0.525).unwrap();
+        let gp = map.phys_index(glx, gly, glz);
+        assert!(
+            !test_bit(&map.known_free_bits, gp),
+            "pruned ghost must not become known_free and cascade"
+        );
+        // All 4 corner/wall voxels in the blind spot must remain completely intact.
+        for &(wx, wy) in &[
+            (-1.525, 0.025),
+            (-1.575, 0.025),
+            (-1.525, 0.075),
+            (-1.575, 0.075),
+        ] {
+            assert!(
+                map.is_measured_at(wx, wy, 0.525),
+                "blind-spot corner/wall voxel ({wx}, {wy}) must never erode"
+            );
+        }
+    }
+
+    // Ray-cleared column emits clear entry; column with a live obstacle is skipped.
+    #[test]
+    fn extract_clear_columns_respects_live_obs() {
+        let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+        let origin = [0.025, 0.025, 0.525];
+        let mut cloud = Vec::new();
+        // Shoot rays across x in [0.4..2.4], y in [-0.2..0.2], z in [0.25..0.75] hitting a wall at x=3.0.
+        for iy in -4..=4 {
+            for iz in 4..=14 {
+                push_pt(&mut cloud, 3.025, iy as f64 * 0.05 + 0.025, iz as f64 * 0.05 + 0.025);
+            }
+            for ix in 8..=36 {
+                push_pt(&mut cloud, ix as f64 * 0.05 + 0.025, iy as f64 * 0.05 + 0.025, 0.025);
+            }
+        }
+        // Live obstacle inside column gx=7, gy=0 (center (1.50, +0.10), y in [0.0, 0.20)).
+        push_pt(&mut cloud, 1.50, 0.08, 0.45);
+        map.update(origin, &cloud);
+
+        let cols = map.extract_observed_clear_columns(0.20, origin, 4.0, 0.0, 0.65);
+        assert!(
+            cols.iter().any(|c| (c[0] - 1.1).abs() <= 0.15 && (c[1] - 0.1).abs() <= 0.05 && c[2].is_finite()),
+            "expected open column around (1.1, 0.1) with observed floor"
+        );
+        assert!(
+            !cols.iter().any(|c| (c[0] - 1.5).abs() <= 0.05 && (c[1] - 0.1).abs() <= 0.05),
+            "column (1.5, 0.1) containing live obstacle must not be emitted as clear"
+        );
+    }
+
+    // Fresh live obstacle columns are emitted while stale unrefreshed trails are skipped from
+    // global pre-blocking yet remain measured in LocalObstacleMap.
+    #[test]
+    fn extract_live_cols_skips_stale() {
+        let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+        let origin = [0.025, 0.025, 0.525];
+        let mut init = Vec::new();
+        // 3 obstacle hits in column (1.50, 0.10) at z=0.40..0.50.
+        push_pt(&mut init, 1.48, 0.08, 0.42);
+        push_pt(&mut init, 1.52, 0.08, 0.47);
+        push_pt(&mut init, 1.52, 0.12, 0.52);
+        map.update(origin, &init);
+
+        let fresh = map.extract_live_obstacle_columns(0.20, origin, 4.0, 0.0, 0.75);
+        assert_eq!(fresh.len(), 1, "fresh live obstacle column must be emitted");
+
+        // Advance 31 scans looking elsewhere so the old obstacle is never re-hit (not ray-cleared).
+        let mut other = Vec::new();
+        push_pt(&mut other, -1.50, 0.08, 0.42);
+        push_pt(&mut other, -1.52, 0.08, 0.47);
+        for _ in 0..31 {
+            map.update(origin, &other);
+        }
+        assert!(
+            map.is_measured_at(1.48, 0.08, 0.42),
+            "LocalObstacleMap must still retain blind-spot cell for local collision safety"
+        );
+        let after = map.extract_live_obstacle_columns(0.20, origin, 4.0, 0.0, 0.75);
+        assert!(
+            !after.iter().any(|c| (c[0] - 1.50).abs() <= 0.15 && (c[1] - 0.10).abs() <= 0.15),
+            "stale unrefreshed obstacle must be excluded from global live overlay: {after:?}"
+        );
+        assert!(
+            after.iter().any(|c| (c[0] - (-1.50)).abs() <= 0.15),
+            "actively observed obstacle must still be emitted: {after:?}"
         );
     }
 }

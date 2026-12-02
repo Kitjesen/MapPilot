@@ -20,7 +20,7 @@ native_nav:
   scan_motion_voxel_size_m: 0.08  # SCAN dynamic observations use their own motion layer.
   live_obstacle_decay_s: 0.45
   live_obstacle_ray_clearing: true
-  live_obstacle_ray_clear_max_range_m: 3.5
+  live_obstacle_ray_clear_max_range_m: 5.0
   live_obstacle_ray_clearing_interval_s: 0.10
   live_obstacle_max_clearing_rays: 512
   live_obstacle_min_hits: 1
@@ -41,4 +41,4 @@ parameters:
     feasibility_tolerance: 0.5  # Fractional spline allowance: limit * (1 + tolerance).
     velocity_tolerance: 1.0  # Additive acceptance allowance in m/s.
     acceleration_tolerance: 1.0  # Additive acceptance allowance in m/s2.
-    collision_distance_m: 0.20  # Optimizer clearance, separate from body radius.
+    collision_distance_m: 0.12  # Optimizer clearance, separate from body radius.

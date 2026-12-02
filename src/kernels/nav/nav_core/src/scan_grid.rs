@@ -574,6 +574,19 @@ impl<'a> ScanGridView<'a> {
             && self.cylinder_occupancy(pos, yaw) == 0
     }
 
+    #[inline]
+    pub fn follow_surface_z(
+        &self,
+        x: f64,
+        y: f64,
+        ref_z: f64,
+        support_height_m: f64,
+        max_dz: f64,
+    ) -> f64 {
+        self.grid
+            .follow_surface_z(self.bits, x, y, ref_z, support_height_m, max_dz)
+    }
+
     /// 3D escape-translation clearance enforcing dynamic prediction veto,
     /// inflated destination clearance (including cliff/pit negative obstacles),
     /// intermediate samples when starting clear, or `boundary_departure_free`.
@@ -1130,6 +1143,74 @@ impl ScanGrid {
             return -1;
         }
         self.occupied_grid_state(bits, self.to_grid_point(planning_point))
+    }
+
+    /// Estimate gently-sloped floor elevation at `(x, y)` relative to `ref_z`,
+    /// bounded by `max_dz` while rejecting columns with vertical obstacles or barriers above ground.
+    pub fn follow_surface_z(
+        &self,
+        bits: ScanBitmaps<'_>,
+        x: f64,
+        y: f64,
+        ref_z: f64,
+        support_height_m: f64,
+        max_dz: f64,
+    ) -> f64 {
+        if !self.valid
+            || !self.collision_valid
+            || !x.is_finite()
+            || !y.is_finite()
+            || !ref_z.is_finite()
+            || !support_height_m.is_finite()
+            || support_height_m <= 0.05
+            || !max_dz.is_finite()
+            || max_dz <= 0.0
+            || self.size_x <= 0
+            || self.size_y <= 0
+            || self.size_z <= 0
+        {
+            return ref_z;
+        }
+        let gp = self.to_grid_point([x, y, ref_z]);
+        let ix = self.axes[0].index(gp[0]);
+        let iy = self.axes[1].index(gp[1]);
+        if ix < 0 || ix >= self.size_x as i64 || iy < 0 || iy >= self.size_y as i64 {
+            return ref_z;
+        }
+        let sx = self.size_x as usize;
+        let sy = self.size_y as usize;
+        let sz = self.size_z as usize;
+        let plane = sx * sy;
+        let xy_lin = (iy as usize) * sx + (ix as usize);
+        let ref_floor_z = gp[2] - support_height_m;
+        let z_lo = self.axes[2].index(ref_floor_z - max_dz).clamp(0, sz as i64 - 1) as usize;
+        let z_hi = self.axes[2].index(ref_floor_z + max_dz).clamp(0, sz as i64 - 1) as usize;
+        let mut best_iz: Option<usize> = None;
+        for iz in (z_lo..=z_hi).rev() {
+            if Self::measured_linear(bits.measured, iz * plane + xy_lin) {
+                best_iz = Some(iz);
+                break;
+            }
+        }
+        let Some(floor_iz) = best_iz else {
+            return ref_z;
+        };
+        let floor_z = self.aabb_min[2] + (floor_iz as f64 + 0.5) * self.resolution;
+        let obs_lo = self.axes[2]
+            .index(floor_z + (self.resolution * 2.5).max(0.14))
+            .max(floor_iz as i64 + 1)
+            .min(sz as i64);
+        let obs_hi = self.axes[2]
+            .index(floor_z + support_height_m + 0.25)
+            .clamp(-1, sz as i64 - 1);
+        if obs_lo <= obs_hi {
+            for iz in (obs_lo as usize)..=(obs_hi as usize) {
+                if Self::measured_linear(bits.measured, iz * plane + xy_lin) {
+                    return ref_z;
+                }
+            }
+        }
+        ref_z + (floor_z - ref_floor_z).clamp(-max_dz, max_dz)
     }
 
     pub fn occupied_grid_segment(
@@ -5178,5 +5259,42 @@ mod tests {
         assert_eq!(grid.band_cache_valid_count(), cached_before);
         assert!(grid.allow_boundary_departure());
         assert!(!grid.bspline_prediction_intersects(pos_v, vel_v, 0.0, spline.duration, 0.01));
+    }
+
+    // Gentle ramp columns follow the measured slope floor, while columns with vertical
+    // walls or barriers above ground stay anchored at ref_z.
+    #[test]
+    fn follow_surface_z_ramp_vs_wall() {
+        let (sx, sy, sz, res) = (40usize, 40usize, 30usize, 0.05);
+        let bytes = (sx * sy * sz + 7) / 8;
+        let inf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        // Flat floor at iz = 2 (center z = 0.125) for x < 0.0, rising linearly to iz = 4 (0.225) at x = 0.40 m.
+        set_bit(&mut meas, sx, sy, 36, 20, 2); // world x = -0.20.. -> idx = (-0.2 + 2.0)/0.05 = 36
+        set_bit(&mut meas, sx, sy, 38, 20, 3);
+        set_bit(&mut meas, sx, sy, 39, 20, 4);
+        // Wall column at ix = 39, iy = 21 with floor at iz = 4 plus obstacle voxels up to iz = 14.
+        set_bit(&mut meas, sx, sy, 39, 21, 4);
+        for z in 9..=14 {
+            set_bit(&mut meas, sx, sy, 39, 21, z);
+        }
+        let grid = make_test_grid(40, 40, 30, res, &[], &[], None, None);
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let support_h = 0.40;
+        let ref_z = 0.525; // ref_floor = 0.125 (iz = 2)
+        // ix = 39 -> x = -0.025; iy = 20 -> y = -0.975; iy = 21 -> y = -0.925.
+        let ramp_z = grid.follow_surface_z(bits, -0.025, -0.975, ref_z, support_h, 0.15);
+        assert!(
+            (ramp_z - 0.625).abs() < 1e-6,
+            "expected ramp z=0.625 (iz=4), got {ramp_z}"
+        );
+        let wall_z = grid.follow_surface_z(bits, -0.025, -0.925, ref_z, support_h, 0.15);
+        assert!(
+            (wall_z - ref_z).abs() < 1e-6,
+            "expected wall column to keep ref_z={ref_z}, got {wall_z}"
+        );
     }
 }

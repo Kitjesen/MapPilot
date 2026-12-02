@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use crate::stable_graph::IncrementalGraph;
+use crate::fast_grid::{fast_set_with_capacity, FastHashSet};
+use crate::stable_graph::{GraphPatchDelta, IncrementalGraph};
 use crate::{GraphConfig, RegionBounds, SurfaceCell};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -16,28 +17,71 @@ pub(crate) fn relocate_nodes(
     window: RegionBounds,
     config: GraphConfig,
 ) -> RelocationReport {
-    let mut report = RelocationReport::default();
-    let old_nodes: Vec<_> = graph
-        .nodes
-        .values()
-        .filter(|node| window.contains(node.cell) || !next_cells.contains(&node.cell))
+    let lo = SurfaceCell::new(window.min_x, i32::MIN, i32::MIN);
+    let hi = SurfaceCell::new(window.max_x, i32::MAX, i32::MAX);
+    let window_cells: Vec<SurfaceCell> = next_cells
+        .range(lo..=hi)
+        .copied()
+        .filter(|cell| window.contains(*cell))
+        .collect();
+    let mut old_nodes: Vec<_> = graph
+        .nodes_slice()
+        .iter()
+        .filter(|node| !next_cells.contains(&node.cell))
         .map(|node| (node.id, node.cell))
         .collect();
-    let mut used: BTreeSet<_> = graph
-        .nodes
-        .values()
-        .filter(|node| !window.contains(node.cell) && next_cells.contains(&node.cell))
-        .map(|node| node.cell)
+    old_nodes.sort_unstable_by_key(|&(id, _)| id);
+    relocate_removed_nodes(graph, &old_nodes, &window_cells, window, config, None)
+}
+
+/// Fast local relocation when only surface cells inside `window` changed.
+pub(crate) fn relocate_nodes_local(
+    graph: &mut IncrementalGraph,
+    window_cells: &[SurfaceCell],
+    window: RegionBounds,
+    config: GraphConfig,
+    delta: Option<&mut GraphPatchDelta>,
+) -> RelocationReport {
+    let mut old_nodes: Vec<_> = graph
+        .node_ids_in_bounds(window)
+        .into_iter()
+        .filter_map(|id| {
+            let cell = graph.node_cell(id)?;
+            (window_cells.binary_search(&cell).is_err()).then_some((id, cell))
+        })
         .collect();
-    for (id, old_cell) in old_nodes {
-        // A node keeps its stable cell while that surface still exists. The
-        // repair window only decides which incident edges are rebuilt.
-        if next_cells.contains(&old_cell) {
-            continue;
+    // Preserve deterministic ascending node-ID order.
+    old_nodes.sort_unstable_by_key(|&(id, _)| id);
+    relocate_removed_nodes(graph, &old_nodes, window_cells, window, config, delta)
+}
+
+fn relocate_removed_nodes(
+    graph: &mut IncrementalGraph,
+    removed_nodes: &[(u32, SurfaceCell)],
+    window_cells: &[SurfaceCell],
+    window: RegionBounds,
+    config: GraphConfig,
+    mut delta: Option<&mut GraphPatchDelta>,
+) -> RelocationReport {
+    if removed_nodes.is_empty() {
+        return RelocationReport::default();
+    }
+    let mut report = RelocationReport::default();
+    // Candidate cells are strictly inside `window`, so only surviving nodes
+    // inside `window` can collide with a relocated target.
+    let mut used: FastHashSet<SurfaceCell> = fast_set_with_capacity(removed_nodes.len() * 2 + 16);
+    for id in graph.node_ids_in_bounds(window) {
+        if let Some(cell) = graph.node_cell(id) {
+            if window_cells.binary_search(&cell).is_ok() {
+                used.insert(cell);
+            }
         }
-        let candidate = next_cells
+    }
+    let max_link = config.max_link_cells.max(1);
+    for &(id, old_cell) in removed_nodes {
+        let candidate = window_cells
             .iter()
-            .filter(|cell| window.contains(**cell) && !used.contains(cell))
+            .filter(|cell| !used.contains(cell))
             .min_by_key(|cell| {
                 let dx = i64::from(cell.x - old_cell.x);
                 let dy = i64::from(cell.y - old_cell.y);
@@ -46,22 +90,23 @@ pub(crate) fn relocate_nodes(
             })
             .copied();
         if let Some(cell) = candidate {
-            let within = (cell.x - old_cell.x).abs() <= config.max_link_cells.max(1)
-                && (cell.y - old_cell.y).abs() <= config.max_link_cells.max(1)
-                && (cell.z - old_cell.z).abs() <= config.max_link_cells.max(1);
+            let within = (cell.x - old_cell.x).abs() <= max_link
+                && (cell.y - old_cell.y).abs() <= max_link
+                && (cell.z - old_cell.z).abs() <= max_link;
             if within {
-                graph.node_by_cell.remove(&old_cell);
-                graph.node_by_cell.insert(cell, id);
-                if let Some(node) = graph.nodes.get_mut(&id) {
-                    node.cell = cell;
+                graph.move_node_indexed(id, old_cell, cell);
+                if let Some(d) = delta.as_deref_mut() {
+                    d.upserted_nodes.push(id);
                 }
                 used.insert(cell);
                 report.relocated += 1;
                 continue;
             }
         }
-        graph.node_by_cell.remove(&old_cell);
-        graph.nodes.remove(&id);
+        graph.remove_node_indexed(id, old_cell);
+        if let Some(d) = delta.as_deref_mut() {
+            d.removed_nodes.push(id);
+        }
         report.removed += 1;
     }
     report

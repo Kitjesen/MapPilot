@@ -439,7 +439,7 @@ pub(crate) fn is_external_preblocked_at(
         return false;
     }
     let (below, above) = body_vertical_extent(cfg, resolution);
-    let reach = cfg.robot_radius + cfg.body_offset_m;
+    let reach = cfg.robot_radius;
     for reg in regions {
         if !reg.center.finite()
             || !reg.radius_xy_m.is_finite()
@@ -517,7 +517,7 @@ pub fn plan_route(
 
     let ground_cfg = LtMlsGroundConfig {
         resolution,
-        robot_radius: cfg.robot_radius + cfg.body_offset_m,
+        robot_radius: cfg.robot_radius,
         body_height: body_height(cfg, resolution),
         max_step: cfg.max_step_height,
         max_slope: cfg.max_slope,
@@ -601,7 +601,7 @@ pub fn plan_route(
                         && meta.start_raw_outside_bounds == 0
                     {
                         meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_START_SNAP;
-                        let reach = cfg.robot_radius + cfg.body_offset_m;
+                        let reach = cfg.robot_radius;
                         if no_go_intersects(
                             cfg,
                             resolution,

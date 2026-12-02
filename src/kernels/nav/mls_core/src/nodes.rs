@@ -1,10 +1,15 @@
-use crate::adjacency::CsrAdjacency;
-use crate::corridor::OrderedF32;
+use crate::adjacency::{self, CsrAdjacency};
+use crate::corridor::RadixMinHeap;
+use crate::edges::LocalWallSeed;
 use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, FastHashMap};
 use crate::surfaces::neighbors;
 #[cfg(test)]
 use crate::surfaces::squared_distance;
-use crate::{GraphConfig, SurfaceCell};
+use crate::{GraphConfig, RegionBounds, SurfaceCell};
+
+const PARALLEL_WALL_CELLS: usize = 8192;
+const MAX_WALL_THREADS: usize = 8;
+const MAX_DENSE_COARSE_BUCKETS: i64 = 1_000_000;
 
 /// Computes surface-graph distance to physical walls and drop-offs.
 ///
@@ -22,17 +27,58 @@ pub(crate) fn wall_distances_grid_with_occupied(
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
 ) -> Vec<f32> {
     let mut distance = vec![f32::INFINITY; cells.len()];
-    let mut queue = std::collections::BinaryHeap::<std::cmp::Reverse<(OrderedF32, u32)>>::new();
-    for (index, &cell) in cells.iter().enumerate() {
-        if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
-            distance[index] = 0.0;
-            queue.push(std::cmp::Reverse((OrderedF32(0.0), index as u32)));
+    let mut queue = RadixMinHeap::new();
+    let threads = if cells.len() >= PARALLEL_WALL_CELLS {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, MAX_WALL_THREADS)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        for (index, &cell) in cells.iter().enumerate() {
+            if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                distance[index] = 0.0;
+                queue.push(0.0, index as u32);
+            }
+        }
+    } else {
+        let chunk_size = cells.len().div_ceil(threads);
+        let seeds_per_chunk: Vec<Vec<u32>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let start = t * chunk_size;
+                if start >= cells.len() {
+                    break;
+                }
+                let end = (start + chunk_size).min(cells.len());
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    for (offset, &cell) in cells[start..end].iter().enumerate() {
+                        if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                            local.push((start + offset) as u32);
+                        }
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("wall seed worker panicked"))
+                .collect()
+        });
+        for chunk in seeds_per_chunk {
+            for idx_u32 in chunk {
+                distance[idx_u32 as usize] = 0.0;
+                queue.push(0.0, idx_u32);
+            }
         }
     }
     if queue.is_empty() {
         return vec![0.0; cells.len()];
     }
-    while let Some(std::cmp::Reverse((OrderedF32(cost), current_u32))) = queue.pop() {
+    while let Some((cost, current_u32)) = queue.pop() {
         let current = current_u32 as usize;
         if cost > distance[current] + 1e-6 {
             continue;
@@ -42,11 +88,224 @@ pub(crate) fn wall_distances_grid_with_occupied(
             let next_cost = cost + edge_cost;
             if next_cost + 1e-6 < distance[next] {
                 distance[next] = next_cost;
-                queue.push(std::cmp::Reverse((OrderedF32(next_cost), next_u32)));
+                queue.push(next_cost, next_u32);
             }
         }
     }
     distance
+}
+
+/// Local wall-distance Dijkstra over `cells` (`graph_window`) using `ctx_columns`
+/// for border-safe physical wall tests and `seed` (`prev_wall` + overlay) to skip
+/// redundant physical-wall tests outside `dirty_phys` and seed only the thin outer
+/// shell around `dirty_expanded`.
+pub(crate) fn wall_distances_local_seeded(
+    cells: &[SurfaceCell],
+    adjacency: &CsrAdjacency,
+    ctx_columns: &ColumnGrid<(i32, u32)>,
+    step_cells: i32,
+    occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
+    seed: &LocalWallSeed<'_>,
+) -> Vec<f32> {
+    let mut distance = vec![f32::INFINITY; cells.len()];
+    let mut queue = RadixMinHeap::new();
+    let has_overlay = !seed.prev_overlay.is_empty();
+    let lookup_prev = |cell: SurfaceCell| -> Option<f32> {
+        if let Some(prev_idx) = seed.prev_columns.find_index(cell) {
+            return Some(seed.prev_wall[prev_idx]);
+        }
+        if has_overlay {
+            return seed.prev_overlay.get(&cell).copied();
+        }
+        None
+    };
+
+    for (index, &cell) in cells.iter().enumerate() {
+        let in_dirty = seed.dirty_expanded.iter().any(|r| r.contains(cell));
+        if in_dirty {
+            let is_wall = if !seed.has_any_wall || seed.dirty_phys.contains(cell) {
+                real_wall_adjacent_grid(cell, ctx_columns, step_cells, occupied_clearance)
+            } else {
+                lookup_prev(cell).map_or_else(
+                    || real_wall_adjacent_grid(cell, ctx_columns, step_cells, occupied_clearance),
+                    |d| d == 0.0,
+                )
+            };
+            if is_wall {
+                distance[index] = 0.0;
+                queue.push(0.0, index as u32);
+            }
+        } else if let Some(d) = lookup_prev(cell) {
+            if d.is_finite() {
+                distance[index] = d;
+                if seed.shell_bounds.iter().any(|r| r.contains(cell)) {
+                    queue.push(d, index as u32);
+                }
+            }
+        } else if real_wall_adjacent_grid(cell, ctx_columns, step_cells, occupied_clearance) {
+            distance[index] = 0.0;
+            queue.push(0.0, index as u32);
+        }
+    }
+    if queue.is_empty() {
+        if distance.iter().all(|w| !w.is_finite()) {
+            return vec![0.0; cells.len()];
+        }
+        return distance;
+    }
+    while let Some((cost, current_u32)) = queue.pop() {
+        let current = current_u32 as usize;
+        if cost > distance[current] + 1e-6 {
+            continue;
+        }
+        for &(next_u32, edge_cost) in adjacency.neighbors(current) {
+            let next = next_u32 as usize;
+            let next_cost = cost + edge_cost;
+            if next_cost + 1e-6 < distance[next] {
+                distance[next] = next_cost;
+                queue.push(next_cost, next_u32);
+            }
+        }
+    }
+    distance
+}
+
+/// Incrementally patches cached wall distances around `dirty_regions` without
+/// materializing full-map CSR adjacency. Returns `None` if the dirty area is
+/// too large and callers should fall back to a full wall rebuild.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_wall_distances(
+    cells: &[SurfaceCell],
+    columns: &ColumnGrid<(i32, u32)>,
+    prev_columns: &ColumnGrid<(i32, u32)>,
+    prev_wall: &[f32],
+    dirty_regions: &[RegionBounds],
+    config: GraphConfig,
+    occupied_sorted: &[SurfaceCell],
+    clearance_cells: i32,
+) -> Option<Vec<f32>> {
+    if cells.is_empty() || dirty_regions.is_empty() || dirty_regions.len() > 8 {
+        return None;
+    }
+    let max_band = (config.wall_clearance_cells.max(0) + config.wall_buffer_cells.max(0))
+        .max(2)
+        .saturating_add(2);
+    let collar_pad = max_band.saturating_add(config.horizontal_hop_cells.max(2) + 1);
+    let inners: Vec<RegionBounds> = dirty_regions
+        .iter()
+        .map(|r| r.expand(max_band, 0))
+        .collect();
+    let outers: Vec<RegionBounds> = dirty_regions
+        .iter()
+        .map(|r| r.expand(max_band.saturating_add(collar_pad), 0))
+        .collect();
+    let occ_windows: Vec<RegionBounds> = outers.iter().map(|r| r.expand(1, 0)).collect();
+
+    let mut x_spans: Vec<(i32, i32)> = outers.iter().map(|r| (r.min_x, r.max_x)).collect();
+    x_spans.sort_unstable();
+    let mut merged_x: Vec<(i32, i32)> = Vec::with_capacity(x_spans.len());
+    for (lo, hi) in x_spans {
+        if let Some(last) = merged_x.last_mut() {
+            if lo <= last.1.saturating_add(1) {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged_x.push((lo, hi));
+    }
+
+    let mut outer_indices = Vec::new();
+    let mut outer_cells = Vec::new();
+    for &(min_x, max_x) in &merged_x {
+        let start = cells.partition_point(|c| c.x < min_x);
+        let end = cells.partition_point(|c| c.x <= max_x);
+        for (offset, &cell) in cells[start..end].iter().enumerate() {
+            if outers.iter().any(|r| r.contains(cell)) {
+                outer_indices.push(start + offset);
+                outer_cells.push(cell);
+            }
+        }
+    }
+    if outer_cells.is_empty() || outer_cells.len().saturating_mul(2) >= cells.len() {
+        return None;
+    }
+
+    let mut wall = vec![f32::INFINITY; cells.len()];
+    for (i, &cell) in cells.iter().enumerate() {
+        if !inners.iter().any(|r| r.contains(cell)) {
+            if let Some(prev_idx) = prev_columns.find_index(cell) {
+                wall[i] = prev_wall[prev_idx];
+            }
+        }
+    }
+
+    let local_occ_grid = (!occupied_sorted.is_empty()).then(|| {
+        let mut local_occ = Vec::new();
+        let mut prev_end = 0usize;
+        for &(min_x, max_x) in &merged_x {
+            let start = occupied_sorted
+                .partition_point(|c| c.x < min_x.saturating_sub(1))
+                .max(prev_end);
+            let end = occupied_sorted.partition_point(|c| c.x <= max_x.saturating_add(1));
+            if start < end {
+                for &cell in &occupied_sorted[start..end] {
+                    if occ_windows.iter().any(|r| r.contains(cell)) {
+                        local_occ.push(cell);
+                    }
+                }
+                prev_end = end;
+            }
+        }
+        ColumnGrid::from_sorted_z(&local_occ)
+    });
+    let occ_arg = local_occ_grid
+        .as_ref()
+        .map(|grid| (grid, clearance_cells));
+
+    let step_cells = config.max_link_cells.max(1);
+    let outer_columns = ColumnGrid::from_sorted_indexed(&outer_cells);
+    let outer_adj = adjacency::build_adjacency_with_columns(&outer_cells, &outer_columns, config);
+
+    let mut local_dist = vec![f32::INFINITY; outer_cells.len()];
+    let mut queue = RadixMinHeap::new();
+    for (li, &cell) in outer_cells.iter().enumerate() {
+        // Test physical walls against the FULL `columns` grid so cropped outer
+        // borders never produce false drop-offs.
+        if real_wall_adjacent_grid(cell, columns, step_cells, occ_arg) {
+            local_dist[li] = 0.0;
+            queue.push(0.0, li as u32);
+        } else if !inners.iter().any(|r| r.contains(cell)) {
+            let seed = wall[outer_indices[li]];
+            if seed.is_finite() {
+                local_dist[li] = seed;
+                queue.push(seed, li as u32);
+            }
+        }
+    }
+    while let Some((cost, current_u32)) = queue.pop() {
+        let current = current_u32 as usize;
+        if cost > local_dist[current] + 1e-6 {
+            continue;
+        }
+        for &(next_u32, edge_cost) in outer_adj.neighbors(current) {
+            let next = next_u32 as usize;
+            let next_cost = cost + edge_cost;
+            if next_cost + 1e-6 < local_dist[next] {
+                local_dist[next] = next_cost;
+                queue.push(next_cost, next_u32);
+            }
+        }
+    }
+
+    for (li, &gi) in outer_indices.iter().enumerate() {
+        if inners.iter().any(|r| r.contains(outer_cells[li])) {
+            wall[gi] = local_dist[li];
+        }
+    }
+    if wall.iter().all(|w| !w.is_finite()) {
+        wall.fill(0.0);
+    }
+    Some(wall)
 }
 
 fn real_wall_adjacent_grid(
@@ -128,6 +387,178 @@ fn real_wall_adjacent_grid(
     false
 }
 
+#[inline]
+fn coarse_coord(v: i32, step: i32, shift: u8) -> i32 {
+    if shift != 0 {
+        v >> shift
+    } else {
+        v.div_euclid(step)
+    }
+}
+
+enum CoarseBuckets {
+    Dense {
+        min_bx: i32,
+        min_by: i32,
+        width: usize,
+        height: usize,
+        shift: u8,
+        heads: Vec<u32>,
+        entries: Vec<(SurfaceCell, u32)>,
+    },
+    Sparse {
+        shift: u8,
+        map: FastHashMap<(i32, i32), Vec<SurfaceCell>>,
+    },
+}
+
+impl CoarseBuckets {
+    fn new(cells: &[SurfaceCell], step: i32) -> Self {
+        let shift = if step > 1 && (step as u32).is_power_of_two() {
+            step.trailing_zeros() as u8
+        } else {
+            0
+        };
+        if cells.is_empty() {
+            return Self::Sparse {
+                shift,
+                map: fast_map_with_capacity(0),
+            };
+        }
+        let min_bx = coarse_coord(cells[0].x, step, shift);
+        let max_bx = coarse_coord(cells[cells.len() - 1].x, step, shift);
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        for c in cells {
+            min_y = min_y.min(c.y);
+            max_y = max_y.max(c.y);
+        }
+        let min_by = coarse_coord(min_y, step, shift);
+        let max_by = coarse_coord(max_y, step, shift);
+        let span_x = i64::from(max_bx) - i64::from(min_bx) + 1;
+        let span_y = i64::from(max_by) - i64::from(min_by) + 1;
+        let area = span_x.saturating_mul(span_y);
+        if area > 0 && area <= MAX_DENSE_COARSE_BUCKETS {
+            let width = span_x as usize;
+            let height = span_y as usize;
+            Self::Dense {
+                min_bx,
+                min_by,
+                width,
+                height,
+                shift,
+                heads: vec![u32::MAX; width * height],
+                entries: Vec::with_capacity((cells.len() / 8).clamp(16, 65_536)),
+            }
+        } else {
+            Self::Sparse {
+                shift,
+                map: fast_map_with_capacity(cells.len() / 8 + 16),
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, c: SurfaceCell, step: i32) {
+        match self {
+            Self::Dense {
+                min_bx,
+                min_by,
+                width,
+                shift,
+                heads,
+                entries,
+                ..
+            } => {
+                let bx = coarse_coord(c.x, step, *shift);
+                let by = coarse_coord(c.y, step, *shift);
+                let slot = (by - *min_by) as usize * *width + (bx - *min_bx) as usize;
+                let idx = entries.len() as u32;
+                entries.push((c, heads[slot]));
+                heads[slot] = idx;
+            }
+            Self::Sparse { shift, map } => {
+                let bx = coarse_coord(c.x, step, *shift);
+                let by = coarse_coord(c.y, step, *shift);
+                map.entry((bx, by)).or_default().push(c);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_far(&self, c: SurfaceCell, step: i32, min_dist_sq: i64) -> bool {
+        match self {
+            Self::Dense {
+                min_bx,
+                min_by,
+                width,
+                height,
+                shift,
+                heads,
+                entries,
+            } => {
+                let bx = coarse_coord(c.x, step, *shift);
+                let by = coarse_coord(c.y, step, *shift);
+                let rx = bx - *min_bx;
+                let ry = by - *min_by;
+                let y0 = (ry - 1).max(0) as usize;
+                let y1 = ((ry + 1) as usize).min(height.saturating_sub(1));
+                let x0 = (rx - 1).max(0) as usize;
+                let x1 = ((rx + 1) as usize).min(width.saturating_sub(1));
+                for gy in y0..=y1 {
+                    let row = gy * *width;
+                    for gx in x0..=x1 {
+                        let mut cur = heads[row + gx];
+                        while cur != u32::MAX {
+                            let (o, next) = entries[cur as usize];
+                            if !(o.x == c.x && o.y == c.y && o.z != c.z) {
+                                let dx = i64::from(c.x - o.x);
+                                let dy = i64::from(c.y - o.y);
+                                let xy2 = dx * dx + dy * dy;
+                                if xy2 < min_dist_sq {
+                                    let dz = i64::from(c.z - o.z);
+                                    if xy2 + dz * dz < min_dist_sq {
+                                        return false;
+                                    }
+                                }
+                            }
+                            cur = next;
+                        }
+                    }
+                }
+                true
+            }
+            Self::Sparse { shift, map } => {
+                let bx = coarse_coord(c.x, step, *shift);
+                let by = coarse_coord(c.y, step, *shift);
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let Some(list) = map.get(&(bx + dx, by + dy)) else {
+                            continue;
+                        };
+                        for &o in list {
+                            if o.x == c.x && o.y == c.y && o.z != c.z {
+                                continue;
+                            }
+                            let ddx = i64::from(c.x - o.x);
+                            let ddy = i64::from(c.y - o.y);
+                            let xy2 = ddx * ddx + ddy * ddy;
+                            if xy2 >= min_dist_sq {
+                                continue;
+                            }
+                            let dz = i64::from(c.z - o.z);
+                            if xy2 + dz * dz < min_dist_sq {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
 pub(crate) fn place_nodes_with_forced(
     cells: &[SurfaceCell],
     adjacency: &CsrAdjacency,
@@ -159,74 +590,67 @@ pub(crate) fn place_nodes_with_forced(
         }
     } else {
         let min_dist_sq = spacing * spacing;
-        let reach = (spacing - 1) as i32;
-        let mut placed_cols: FastHashMap<(i32, i32), Vec<i32>> =
-            fast_map_with_capacity(cells.len() / 4 + 16);
+        let step = spacing as i32;
+        // Bucket placed nodes on a coarse grid of side `spacing`; any node within
+        // distance `< spacing` must lie in the 3x3 coarse neighborhood (9 checks).
+        let mut buckets = CoarseBuckets::new(cells, step);
         for &idx in &nodes {
-            let c = cells[idx];
-            placed_cols.entry((c.x, c.y)).or_default().push(c.z);
+            buckets.insert(cells[idx], step);
         }
-        let far_from_placed = |placed: &FastHashMap<(i32, i32), Vec<i32>>, c: SurfaceCell| {
-            for dx in -reach..=reach {
-                let dx2 = i64::from(dx) * i64::from(dx);
-                for dy in -reach..=reach {
-                    let xy2 = dx2 + i64::from(dy) * i64::from(dy);
-                    if xy2 >= min_dist_sq {
-                        continue;
-                    }
-                    let Some(zs) = placed.get(&(c.x + dx, c.y + dy)) else {
-                        continue;
-                    };
-                    for &oz in zs {
-                        if dx == 0 && dy == 0 && oz != c.z {
-                            continue;
-                        }
-                        let dz = i64::from(c.z) - i64::from(oz);
-                        if xy2 + dz * dz < min_dist_sq {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        };
-        let mut candidates: Vec<usize> = (0..cells.len())
+        let has_forced = !nodes.is_empty();
+        // Pre-pack `(wall[i], i)` and sort directly by index tie-break (`cells` is
+        // already strictly sorted in lexicographic `(x, y, z)` order) to avoid
+        // indirect random lookups into `wall[]` and `cells[]` during sorting.
+        let sorted_order = cells.windows(2).all(|w| w[0] < w[1]);
+        let mut candidates: Vec<(f32, u32)> = (0..cells.len())
             .filter(|&index| {
                 !is_selected[index]
                     && wall[index] + 1e-6 >= clearance
-                    && far_from_placed(&placed_cols, cells[index])
+                    && (!has_forced || buckets.is_far(cells[index], step, min_dist_sq))
             })
+            .map(|index| (wall[index], index as u32))
             .collect();
-        candidates.sort_unstable_by(|&a, &b| {
-            wall[b].total_cmp(&wall[a]).then(cells[a].cmp(&cells[b]))
-        });
-        for index in candidates {
+        if sorted_order {
+            candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        } else {
+            candidates.sort_unstable_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then(cells[a.1 as usize].cmp(&cells[b.1 as usize]))
+            });
+        }
+        for (_, index_u32) in candidates {
+            let index = index_u32 as usize;
             let c = cells[index];
-            if far_from_placed(&placed_cols, c) {
+            if buckets.is_far(c, step, min_dist_sq) {
                 nodes.push(index);
                 is_selected[index] = true;
-                placed_cols.entry((c.x, c.y)).or_default().push(c.z);
+                buckets.insert(c, step);
             }
         }
     }
 
     let mut seen = vec![false; cells.len()];
-    let mut component = Vec::new();
-    let mut stack = Vec::new();
+    let mut stack = Vec::with_capacity(64);
     for seed in 0..cells.len() {
         if seen[seed] {
             continue;
         }
-        component.clear();
         stack.clear();
         stack.push(seed);
         seen[seed] = true;
         let mut has_selected = false;
+        let mut best = seed;
         while let Some(current) = stack.pop() {
             if is_selected[current] {
                 has_selected = true;
+            } else if !has_selected
+                && wall[current]
+                    .total_cmp(&wall[best])
+                    .then(cells[best].cmp(&cells[current]))
+                    .is_gt()
+            {
+                best = current;
             }
-            component.push(current);
             for &(next_u32, _) in adjacency.neighbors(current) {
                 let next = next_u32 as usize;
                 if !seen[next] {
@@ -236,13 +660,8 @@ pub(crate) fn place_nodes_with_forced(
             }
         }
         if !has_selected {
-            if let Some(&best) = component
-                .iter()
-                .max_by(|&&a, &&b| wall[a].total_cmp(&wall[b]).then(cells[b].cmp(&cells[a])))
-            {
-                nodes.push(best);
-                is_selected[best] = true;
-            }
+            nodes.push(best);
+            is_selected[best] = true;
         }
     }
     nodes.sort_unstable();
