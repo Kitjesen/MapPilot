@@ -210,6 +210,18 @@ impl<'a> ScanGridView<'a> {
     }
 
     #[inline]
+    pub(crate) fn cylinder_occupancy_sincos(
+        &self,
+        center: [f64; 3],
+        yaw: f64,
+        cos_yaw: f64,
+        sin_yaw: f64,
+    ) -> i32 {
+        self.grid
+            .cylinder_occupancy_sincos(self.bits, center, yaw, cos_yaw, sin_yaw)
+    }
+
+    #[inline]
     pub fn inflated_occupancy(&self, center: [f64; 3], yaw: f64) -> i32 {
         self.grid.inflated_occupancy(self.bits, center, yaw)
     }
@@ -1057,6 +1069,80 @@ impl ScanGrid {
     }
 
     #[inline(always)]
+    pub(crate) fn check_obstacle(&self) -> bool {
+        self.check_obstacle
+    }
+
+    #[inline(always)]
+    pub(crate) fn collision_valid(&self) -> bool {
+        self.collision_valid
+    }
+
+    #[inline(always)]
+    pub(crate) fn cylinder_radius(&self) -> f64 {
+        self.cylinder_radius
+    }
+
+    #[inline(always)]
+    pub(crate) fn cylinder_offset(&self) -> f64 {
+        self.cylinder_offset
+    }
+
+    #[inline(always)]
+    pub(crate) fn clearance_below(&self) -> f64 {
+        self.clearance_below
+    }
+
+    #[inline(always)]
+    pub(crate) fn clearance_above(&self) -> f64 {
+        self.clearance_above
+    }
+
+    #[inline(always)]
+    pub(crate) fn dimensions(&self) -> (i32, i32, i32) {
+        (self.size_x, self.size_y, self.size_z)
+    }
+
+    #[inline(always)]
+    pub(crate) fn resolution(&self) -> f64 {
+        self.resolution
+    }
+
+    #[inline(always)]
+    pub(crate) fn aabb_min(&self) -> [f64; 3] {
+        self.aabb_min
+    }
+
+    #[inline(always)]
+    pub(crate) fn no_go_boxes(&self) -> &[LtScanNoGoBox] {
+        &self.no_go_boxes
+    }
+
+    #[inline(always)]
+    pub(crate) fn predictions(&self) -> &[LtScanPrediction] {
+        &self.predictions
+    }
+
+    #[inline(always)]
+    pub(crate) fn prediction_timing(&self) -> (f64, f64) {
+        (self.prediction_age_s, self.prediction_horizon_s)
+    }
+
+    #[inline(always)]
+    pub(crate) fn grid_from_planning_transform(&self) -> ([f64; 3], f64, f64) {
+        (
+            self.grid_from_planning_translation,
+            self.grid_from_planning_cos,
+            self.grid_from_planning_sin,
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn cell_count(&self) -> usize {
+        self.cell_count
+    }
+
+    #[inline(always)]
     pub fn effective_resolution(&self) -> f64 {
         if self.check_obstacle {
             self.resolution
@@ -1452,14 +1538,34 @@ impl ScanGrid {
         if let Some(&last_yaw) = self.body_headings.last() {
             yaw = last_yaw;
         }
-        if self.no_go_pose(center, yaw, 0.0) {
+        let (s, c) = yaw.sin_cos();
+        self.cylinder_occupancy_sincos(bits, center, yaw, c, s)
+    }
+
+    #[inline]
+    pub(crate) fn cylinder_occupancy_sincos(
+        &self,
+        bits: ScanBitmaps<'_>,
+        center: [f64; 3],
+        mut yaw: f64,
+        mut c: f64,
+        mut s: f64,
+    ) -> i32 {
+        if !self.valid {
+            return -1;
+        }
+        if let Some(&last_yaw) = self.body_headings.last() {
+            yaw = last_yaw;
+            let (ls, lc) = yaw.sin_cos();
+            s = ls;
+            c = lc;
+        }
+        if !self.no_go_boxes.is_empty() && self.no_go_pose(center, yaw, 0.0) {
             return 1;
         }
         if !self.check_obstacle {
             return 0;
         }
-        let c = yaw.cos();
-        let s = yaw.sin();
         let front = self.occupied_state(
             bits,
             [

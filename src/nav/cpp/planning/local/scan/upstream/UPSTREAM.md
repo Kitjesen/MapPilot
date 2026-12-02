@@ -1,5 +1,191 @@
 # SCAN-Planner upstream
 
+## 2026-12-03 (v4): 3D local ESDF + 3D twin-cylinder MPPI local controller in `navd`
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Rather than
+tuning discrete B-spline replan thresholds for legged ground robots, LingTu
+adds a pure-safe-Rust (`#[forbid(unsafe_code)]`, `std`-only) 3D local ESDF and
+3D twin-cylinder MPPI local controller inside `lingtu_nav_core`, wired as the
+default autonomy local controller in `navd` (`LINGTU_NAV_MPPI_LOCAL_ENABLED`,
+default `true`, with `ScanLocalPlanner` v3 retained intact as instant fallback
+when disabled). This is a LingTu local architecture extension, NOT an upstream
+SCAN default; `ClosedLoopControllerCore` and C FFI ABI v7 remain untouched.
+
+Upstream design references (combined in strictly 3D geometry — no 2D costmap):
+
+- **Felzenszwalb & Huttenlocher (2012) exact O(N) squared EDT** (`esdf_3d.rs`,
+  `LocalEsdf3d`): robot-centered `56 × 56 × 16` (`±2.8 m` XY, `[-0.6, +1.0] m`
+  Z at `0.10 m`) body-swept 3D ESDF. Each Z slice marks occupied cells from
+  `ScanGridView`'s raw `measured` 3D voxels overlapping
+  `[z - clearance_below, z + clearance_above]` plus `no_go_boxes`, excluding
+  ground below `z - clearance_below` while retaining low overhangs, high
+  lintels, and distinct multi-level surfaces at identical `(x, y)`. Rebuilds
+  incrementally only on `map_generation`/`geofence_rev` changes or `>= 0.30 m`
+  window shift with zero per-update heap allocations (`~141 µs/tick` release).
+- **Nav2 MPPI** (`ros-navigation/navigation2`) + **Nav2 Regulated Pure Pursuit**
+  + **CMU `local_planner` / SE-MPPI** (`mppi_3d.rs`, `Mppi3dController`):
+  evaluates `84 × 18` (`1.80 s` horizon, `dt = 0.10 s`) 3D trajectories per
+  50 Hz tick combining `44` fixed-seed AR(1) temporally-correlated Gaussian
+  perturbations (`regenerate_noises = false`, deterministic & zero steady-state
+  wobble) and `40` structured multi-modal seeds (elitism, spatial pure-pursuit,
+  left/right arc fans, S-curve dodge-rejoin arcs, parallel-lane tangent-holding
+  seeds, diagonal pull-over seeds, strafe-centering, in-place/turn-first turns).
+  Applies exponential softmax weighting with bi-modal detour-side separation,
+  5-point Savitzky-Golay control filtering (`[-3, 12, 17, 12, -3]/35`),
+  measured-velocity gait-lag inertia with quadruped lateral gain modeling
+  (`QUADRUPED_VY_EFF = 0.35`), oncoming dynamic-obstacle velocity-tube clearing,
+  high-water-mark local-minima stall escalation (`2.0 s` static / `3.5 s`
+  dynamic), forward stopping-distance ESDF checking, and final 3D collision
+  re-verification of the emitted control sequence (`mean 0.57 ms`, `P99 1.59 ms`
+  combined ESDF + MPPI on Windows x64; `~1.72 ms` mean / `~4.77 ms` P99
+  estimated on Jetson Orin NX ARM64 vs `20 ms` 50 Hz budget).
+- **Unified 3D safety & recovery ownership** (`bin/navd.rs`): every MPPI step
+  checks exact 3D twin-cylinder occupancy (`ScanGridView::cylinder_occupancy`),
+  3D timed dynamic predictions (`LtScanPrediction`), and continuous 3D ESDF
+  clearance, followed by independent 50 Hz `evaluate_safety` 3D braking checks
+  (with `mppi_margin_escaping` kept distinct from straight-line-only
+  `recovery_escaping` so curved margin departures do not trigger false
+  `BRAKE_BLOCKED` lockups). Dead-ends and concave U-traps report
+  `Mppi3dStepOutcome::Blocked` so `BlockageGate` → `NavFsm` → 3D
+  `RotateRecovery` escalate cleanly without blind reversing.
+
+Matched closed-loop release simulation evidence (`traces_v4.json` + 7-axis
+adversarial self-audit `audit_bench`, Windows x64, Thunder V4 twin-cylinder
+`r = 0.31 m`, `offset = 0.17 m`, `100 ms` transport delay + `180 ms` actuator
+tau, `vy_gain = 0.35`, `±1.5 cm` LiDAR jitter, 50 Hz `evaluate_safety` active —
+local simulation ONLY, NOT physical hardware qualification):
+
+- 20 unseen procedural courses (random 3-pillar clutter, narrow doorways, tight
+  0.90–1.06 m L-corridors, ±100–135° S-chicanes): v4 MPPI `20/20`, `0` physical
+  collisions, `0` safety stops, `21` total yaw flips (`-36%` vs v3 SCAN `33`),
+  `0` discrete replans (vs v3 `20` splines), `mean 5.98 s` (vs v3 `5.61 s`).
+- Harsh perturbations on 0.90 m L-corridor: `±4 cm / ±3°` SLAM noise (`6.08 s`,
+  `0` col, `0` stops), `10 cm` mid-corridor SLAM jump (`6.06 s`, `0` col, `0`
+  stops), extreme `200 ms` delay + `250 ms` tau + `vy_gain=0.15` (`7.24 s`, `0`
+  col, `0` stops, `0` flips).
+- Sudden pop-up obstacle (`~0.9 m` ahead at `t = 1.4 s`): v4 MPPI `5.88 s`,
+  `0` col, `0` stops, `min_clr = 0.129 m` (vs v3 SCAN `6.56 s`, `7` stops,
+  `min_clr = 0.098 m`).
+- Adversarial dynamic pedestrians (`2.0 m` hallway, `0.53 m` combined radius):
+  head-on `0.85 m/s` oncoming passes continuously (`reached = true`,
+  `min_center_sep = 0.535 m >= 0.530 m`, `0` stops); dual opposite crossings
+  (`reached = true`, `min_center_sep = 0.810 m`).
+- True 3D `+15°` sloped ramp (`z = 0.45 → 1.25 m`) + upper-landing overhang:
+  `reached_collision_free = true`, `overhang_dodge_y = 0.58 m`.
+- Concave U-trap deadlock: escalates `Blocked("mppi_local_minima_stall")`
+  cleanly with `0` physical collisions and `0` safety stops.
+- `l_corridor_090` / `doorway_45deg` / `slalom_compact` / `hall_10m_jitter` /
+  `sudden_pillar` (`traces_v4.json`, prior `202×32` profile): `-8%` to `-31%`
+  vs v1 baseline with `0` discrete replans and `0` safety stops.
+
+## 2026-12-03: quadruped spatial-progress B-spline controller, voxel hysteresis, and cadence
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Upstream SCAN
+(built for agile quadrotors) uses a rigid time-indexed omnidirectional
+`ClosedLoopController`, binary `45°` translation freeze, `3.5 m` planning
+horizon, `1.0 m` replan cadence, and unsmoothed command output. On a quadruped
+with `0.05 m` live voxels, 2–3 cm gait sway, weak lateral actuation
+(`vy_gain ≈ 0.35`), and ~100 ms command lag, those defaults caused stop-turn-go
+freezing at angled doorways, clock-runaway lateral crabbing, and excessive
+corridor replanning.
+
+LingTu quadruped local extensions (explicitly NOT upstream SCAN defaults; C++
+`ClosedLoopController` and C FFI remain untouched):
+
+- `scan_local.rs` (`ScanLocalPlanner::step`): replaces rigid time-clock
+  tracking with spatial-progress projection (`project_spline_t`), arc-length
+  pursuit & heading lookahead (`sample_spatial_lookahead`), smooth integrated
+  curvature speed regulation (`v_curv`), forward-dominant quadruped velocity
+  synthesis with bounded cross-track `vy` centering, and pure-pursuit curvature
+  feedforward (`wz_ff + 1.9 * yaw_err`).
+- `scan_local.rs` + `bin/navd.rs`: replaces binary `45°` translation freeze
+  with continuous alignment speed modulation (`0.35..1.14 rad`, full in-place
+  freeze only `>= 65°` exiting at `20°`). Whenever `|yaw_error| > 45°` while
+  arcing, `bin/navd.rs` enforces live 50 Hz 3D twin-cylinder `evaluate_safety`
+  (`braking_occupancy`) at actual robot yaw so open approaches arc fluidly and
+  tight walls automatically fall back to pure in-place rotation.
+- `scan_local.rs`: sets `PLANNING_HORIZON_M = 4.0 m` with `HORIZON_GOAL_SNAP_M
+  = 0.85 m` (preventing near-goal truncation stubs inside the `5.0 m` live
+  ray-clear radius), `REPLAN_DISTANCE_M = 2.0 m` (`rem_arc_m < 1.6 m`
+  continuation), `TRACKING_REPLAN_ERROR_M = 0.30 m` (cross-track only),
+  `NORMAL_REPLAN_COOLDOWN_S = 0.60 s`, and 2-tick (`100 ms`) debounce for
+  distant (`>= 1.0 s`) active-collision hits (near hits `< 1.0 s` stay
+  immediate on tick 1).
+- `local_map.rs`: adds asymmetric log-odds exit hysteresis (`L_OCC_EXIT = 16`,
+  `L_MAX = 65`) so a fresh wall-edge hit (`0 -> +35`) survives 1 grazing ray
+  miss (`+18`) and clears on the 2nd miss (`+1`), while a single hit in
+  known-free space (`-40 -> -5`) still clears on 1 miss (`-22`) and saturated
+  walls still clear on 3 misses (`65 -> 14`).
+- `scan_local.rs` (`ScanCommandShaper`, synced on safety stops in `bin/navd.rs`):
+  drops translation to `0.0` immediately when `execution_frozen` (preserving the
+  2026-11-17 zero-coasting invariant), limits yaw slew by `max_yaw_accel_rad_s2`,
+  applies asymmetric linear accel/fast-brake shaping, suppresses sub-deadband
+  lateral (`< 0.035 m/s`) / yaw (`< 0.04 rad/s`) micro-jitter, and zeroes
+  aligned sub-`min_speed_mps` startup creep.
+
+Matched closed-loop release simulation evidence (`traces_v3.json` /
+`tight_space_heading.rs`, Windows x64 — NOT physical hardware qualification):
+
+- `l_corridor_090` (0.90 m 90° L-corridor + lag/jitter): `7.12 s -> 4.74 s` (-33%), `splines 5 -> 1` (`0` mid-route replans), `wz_flips 3 -> 1`, `stops 0 -> 0`.
+- `doorway_45deg` (45° angled doorway + lag/jitter): `6.36 s -> 4.04 s` (-36%), `splines 6 -> 1` (`0` mid-route replans), `align_toggles 2 -> 0` (no stop-spin-go), `wz_flips 3 -> 1`.
+- `slalom_compact` (4.54 m S-slalom + lag/jitter): `10.30 s -> 6.02 s` (-42%), `splines 7 -> 1` (`0` mid-route replans), `wz_flips 4 -> 2`, `yaw_sum 3.93 -> 3.38 rad`.
+- `hall_10m_jitter` (10 m narrow hall + two 0.90 m pinch points + LiDAR jitter): `13.20 s -> 10.98 s` (-17%), `splines 16 -> 4` (-75%), `stops 5 -> 0`.
+
+## 2026-12-02: tight-space heading stability and pure-Rust SCAN parity
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Closed-loop
+compact-space diagnostics (`src/kernels/nav/nav_rt/tests/tight_space_heading.rs`,
+Thunder V4 twin-cylinder `r = 0.31 m`, `offset = 0.17 m`, `0.05 m` voxels)
+identified four pure-Rust `ScanLocalPlanner` divergences from C++ `Backend` plus
+three local tight-space heading-oscillation causes:
+
+Restored to C++ `Backend` / Product config parity (not upstream defaults where
+noted):
+
+- `REPLAN_DISTANCE_M` in `scan_local.rs` restored from `0.60 m` to `1.0 m`
+  (`config/system/settings/local.yaml`), and `position_gain` restored from `0.8`
+  to `1.5` (`config/system/products/nav.yaml`, local tuning recorded 2026-11-08).
+- `ScanLocalPlanner::step()` now suppresses `needs_replan` while
+  `execution_frozen` and retains a collision-free, well-tracked final segment
+  instead of replanning every `0.60 m` (matching `Backend::preferExecutingTail`
+  and `trackingReferenceSeparated`).
+- `plan_scan_spline_core()` now tries the smooth C2 executing-spline boundary
+  (`handoff.from_spline`) before applying `sanitize_vel` / zero-velocity
+  fallback, avoiding mid-corner `(vx, vy) = (0, 0)` stops and `wz` sign
+  reversals (matching `Backend::replanFromMeasured`).
+- `ScanLocalPlanner` persists the twin-cylinder `active_departure` window across
+  20 Hz `check_active_collision` ticks (matching `Backend::adoptManagerTrajectory`
+  / `runFutureCollisionCheck`), and `select_local_target()` searches both
+  forward and backward around an occupied horizon cell (matching
+  `Backend::selectLocalTarget`).
+
+LingTu local extensions (explicitly NOT upstream SCAN defaults):
+
+- `ScanLocalPlanner::step()` applies enter/exit heading-alignment hysteresis
+  (`heading_align_enter_rad` `0.7854 rad` -> `heading_align_exit_rad` `0.35 rad`,
+  mirrored into `BlockageGate` in `bin/navd.rs`) while leaving
+  `ClosedLoopControllerCore` and its C FFI contract unchanged.
+- Perturbed `random_poly` retries commit to `preferred_side` (or the side
+  already aligned with robot `yaw`) before trying the opposite side, replacing
+  blind `replan_failures % 2` left/right alternation.
+- `RotateRecovery::step()` requires the opposite sweep to clear past the
+  starting yaw (`accumulated_angle + max(early_exit_angle_rad, check_step)`)
+  before flipping `dir = -dir` mid-turn (otherwise transitioning directly to
+  linear escape), and finishes goal-directed rotations into SCAN's `0.785 rad`
+  forward cone before early-exiting.
+
+Matched closed-loop simulation evidence (`tight_space_heading.rs`, local
+kinematic/lag model on Windows x64 — NOT physical hardware qualification):
+
+- `2_tight_l_corridor_90deg`: `7.80 s -> 5.00 s`, `wz_flips 3 -> 1`, `splines 5 -> 2`.
+- `3_compact_centered_pillar_jitter`: `8.22 s -> 5.20 s`, `wz_flips 4 -> 2`, `yaw_sum 1.51 -> 1.22 rad`.
+- `4_compact_slalom`: `10.22 s -> 6.48 s`, `wz_flips 6 -> 2`, `splines 7 -> 3`.
+- `10_tight_096m_l_corridor`: `7.20 s -> 5.76 s`, `wz_flips 2 -> 0`, `splines 6 -> 2`.
+- `R2_tight_090m_l_corridor_lag`: `7.00 s -> 5.74 s`, `replan_fails 2 -> 0`, `safety_stops 5 -> 0`.
+- `R3_compact_slalom_lag`: `10.30 s -> 7.42 s`, `wz_flips 4 -> 2`, `splines 7 -> 3`.
+- `R6_recovery_tight_slot_wag`: exits at `yaw = 2.37 rad` (inside `45°` goal cone) instead of `1.57 rad` (sideways).
+- `R7_doorway_align_edge_chatter`: `6.36 s -> 4.90 s`, `wz_flips 3 -> 1`, `splines 6 -> 1`.
+
 ## 2026-11-22: 0.05 m A* search-window parity and frozen-spline collision withdrawal
 
 Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Upstream uses

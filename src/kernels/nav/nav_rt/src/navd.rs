@@ -36,6 +36,7 @@ use lingtu_nav_core::local_map::{LocalMapConfig, LocalMapMeta, LocalObstacleMap}
 use lingtu_nav_core::motion_layer::{
     LtMotionLayerConfig, LtSensorOrigin, MotionLayer, DYNAMIC_PREDICTION_HORIZON_S,
 };
+use lingtu_nav_core::mppi_3d::Mppi3dConfig;
 use lingtu_nav_core::nav_fsm::{LtNavFsmConfig, NavOverlay};
 use lingtu_nav_core::plan_manage::search_pool_size;
 use lingtu_nav_core::recovery::LtNavRecoveryConfig;
@@ -105,6 +106,7 @@ pub struct NavdConfig {
     pub recovery_escape_distance_m: f64,
     pub recovery_timeout_s: f64,
     pub scan_local_enabled: bool,
+    pub mppi_local_enabled: bool,
     pub scan_collision_distance_m: f64,
     pub velocity_smoother_enabled: bool,
     pub obstacle_voxel_size_m: f64,
@@ -179,6 +181,7 @@ impl Default for NavdConfig {
             recovery_escape_distance_m: 0.35,
             recovery_timeout_s: 10.0,
             scan_local_enabled: true,
+            mppi_local_enabled: true,
             scan_collision_distance_m: 0.12,
             velocity_smoother_enabled: true,
             obstacle_voxel_size_m: 0.05,
@@ -367,6 +370,9 @@ impl NavdConfig {
         }
         if let Some(v) = env_opt("LINGTU_NAV_SCAN_LOCAL_ENABLED") {
             cfg.scan_local_enabled = parse_bool(&v, "LINGTU_NAV_SCAN_LOCAL_ENABLED")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_MPPI_LOCAL_ENABLED") {
+            cfg.mppi_local_enabled = parse_bool(&v, "LINGTU_NAV_MPPI_LOCAL_ENABLED")?;
         }
         if let Some(v) = env_f64("LINGTU_NAV_SCAN_COLLISION_DISTANCE_M")? {
             if v.is_finite() && v > 0.0 {
@@ -570,6 +576,9 @@ impl NavdConfig {
                 }
                 "--teleop-local-planner" => {
                     cfg.teleop_local_planner = parse_bool(&next(&mut i)?, a)?;
+                }
+                "--mppi-local" => {
+                    cfg.mppi_local_enabled = parse_bool(&next(&mut i)?, a)?;
                 }
                 "--max-speed-mps" | "--path-follower-max-speed-mps" => {
                     cfg.max_speed_mps = parse_f64(&mut i, a)?;
@@ -884,6 +893,27 @@ impl NavdConfig {
         cfg.escape_distance_m = self.recovery_escape_distance_m.clamp(0.15, 0.48);
         cfg.timeout_s = self.recovery_timeout_s.max(1.0);
         cfg
+    }
+
+    pub fn mppi_config(&self, acceptance_radius_m: f64, task_speed_limit: Option<f64>) -> Mppi3dConfig {
+        let max_speed = task_speed_limit
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.min(self.max_speed_mps))
+            .unwrap_or(self.max_speed_mps)
+            .clamp(0.10, 2.5);
+        Mppi3dConfig {
+            max_speed_mps: max_speed,
+            min_speed_mps: self.min_speed_mps.clamp(0.02, max_speed),
+            max_lateral_mps: (0.35 * max_speed).clamp(0.12, 0.35),
+            max_accel_mps2: self.max_accel_mps2.clamp(0.25, 4.0),
+            max_yaw_rate_rad_s: self.max_yaw_rate_rad_s.clamp(0.20, 2.5),
+            max_yaw_accel_rad_s2: self.max_yaw_accel_rad_s2.clamp(0.5, 6.0),
+            heading_align_enter_rad: self.heading_align_enter_rad,
+            heading_align_exit_rad: self.heading_align_exit_rad,
+            acceptance_radius_m: acceptance_radius_m.max(0.05),
+            height_tolerance_m: self.goal_height_tolerance_m.max(0.10),
+            ..Mppi3dConfig::default()
+        }
     }
 }
 
@@ -2902,7 +2932,7 @@ impl SceneGridCache {
             measured: self.measured_bits.as_slice(),
         };
         let grid_ref = self.cached_grid.as_ref()?;
-        planner.check_active_collision(&grid_ref.view(bits), pos, now_s)
+        planner.check_active_collision(&grid_ref.view(bits), pos, yaw, now_s)
     }
 
     pub(crate) fn evaluate_safety(

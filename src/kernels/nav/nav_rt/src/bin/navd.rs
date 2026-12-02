@@ -21,6 +21,8 @@ use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
 use lingtu_nav_core::control::{
     cmd_safety_reason_cstr, linear_speed, LtNavSmootherState, LtNavTwist, LT_SMOOTHER_ERR_OK,
 };
+use lingtu_nav_core::esdf_3d::LocalEsdf3d;
+use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
 use lingtu_nav_core::nav_fsm::{
     GoalReplanIdentity, MapIdentity as FsmMapIdentity, NavDecision, NavFsm, NavGoal as FsmGoal,
     LT_NAV_ACTION_FAIL, LT_NAV_ACTION_START_RECOVERY, LT_NAV_ACTION_START_REPLAN,
@@ -206,6 +208,7 @@ struct Counters {
     local_detours: u64,
     replans: u64,
     splines_planned: u64,
+    mppi_steps: u64,
 }
 
 impl Default for Counters {
@@ -230,6 +233,7 @@ impl Default for Counters {
             local_detours: 0,
             replans: 0,
             splines_planned: 0,
+            mppi_steps: 0,
         }
     }
 }
@@ -277,6 +281,8 @@ struct NavdRuntime {
     scan_plan_submitted_at_s: f64,
     tracker: PathTracker,
     scan_local: ScanLocalPlanner,
+    mppi_local: Mppi3dController,
+    local_esdf: LocalEsdf3d,
     teleop_avoid: TeleopAvoidPlanner,
     teleop_detour_path_active: bool,
     last_operator_takeover: bool,
@@ -406,6 +412,8 @@ impl NavdRuntime {
             scan_plan_submitted_at_s: -10.0,
             tracker: PathTracker::default(),
             scan_local: ScanLocalPlanner::new(),
+            mppi_local: Mppi3dController::new(),
+            local_esdf: LocalEsdf3d::default(),
             teleop_avoid: TeleopAvoidPlanner::default(),
             teleop_detour_path_active: false,
             last_operator_takeover: false,
@@ -639,6 +647,8 @@ impl NavdRuntime {
         self.map_odom_buf.clear();
         self.tracker.clear();
         self.scan_local.reset();
+        self.mppi_local.reset();
+        self.local_esdf.invalidate();
         self.scan_plan_in_flight = None;
         self.clear_global_path(global_path_pub);
         self.last_local_path.clear();
@@ -978,6 +988,7 @@ impl NavdRuntime {
         }
         self.tracker.clear();
         self.scan_local.reset();
+        self.mppi_local.reset();
         self.clear_global_path(None);
         self.clear_local_path(None);
         self.nav_fsm.reset();
@@ -1012,6 +1023,7 @@ impl NavdRuntime {
         };
         self.tracker.clear();
         self.scan_local.reset();
+        self.mppi_local.reset();
         self.clear_global_path(None);
         self.clear_local_path(None);
         self.nav_fsm.reset();
@@ -1214,6 +1226,7 @@ impl NavdRuntime {
                     g.set_reference_path(pts.clone());
                     g.spline_dirty = true;
                 }
+                self.mppi_local.on_new_path();
                 self.tracker.set_path_with_yaw(
                     pts,
                     radius,
@@ -1247,6 +1260,7 @@ impl NavdRuntime {
             }
             LT_NAV_ACTION_START_RECOVERY => {
                 self.scan_local.reset();
+                self.mppi_local.reset();
                 self.recovery.reset();
                 self.blockage_gate.clear_blocked_timer();
                 self.smoother.reset();
@@ -1283,6 +1297,7 @@ impl NavdRuntime {
         }
         self.tracker.clear();
         self.scan_local.reset();
+        self.mppi_local.reset();
         if self.active_goal.is_none() {
             self.clear_global_path(None);
         }
@@ -1379,6 +1394,7 @@ impl NavdRuntime {
             }
             self.tracker.clear();
             self.scan_local.reset();
+            self.mppi_local.reset();
             self.clear_global_path(Some(path_pub));
             self.nav_fsm.reset();
             self.recovery.reset_history();
@@ -1528,6 +1544,7 @@ impl NavdRuntime {
                 }
             }
             self.last_plan_accepted = true;
+            self.mppi_local.on_new_path();
             self.last_global_path_points = waypoints.len();
             self.last_global_path = waypoints.clone();
             self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
@@ -2146,7 +2163,8 @@ impl NavdRuntime {
                 self.cancel_active_goal("preempted_by_segment", goal_pub);
                 self.cancel_active_inspection("preempted_by_segment", now_s);
                 self.last_plan_accepted = true;
-            self.last_global_path_points = waypoints.len();
+                self.mppi_local.on_new_path();
+                self.last_global_path_points = waypoints.len();
             self.last_global_path = waypoints.clone();
             self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
             if self.last_local_path.is_empty() {
@@ -2349,6 +2367,7 @@ impl NavdRuntime {
                                     );
                                 }
                                 self.last_plan_accepted = true;
+                                self.mppi_local.on_new_path();
                                 self.last_global_path_points = pts.len();
                                 self.last_global_path = pts.clone();
                                 let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
@@ -2454,6 +2473,7 @@ impl NavdRuntime {
                                 )
                             };
                             self.last_plan_accepted = true;
+                            self.mppi_local.on_new_path();
                             self.last_global_path_points = pts.len();
                             self.last_global_path = pts.clone();
                             let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
@@ -2965,11 +2985,18 @@ impl NavdRuntime {
                 } else {
                     self.tracker.last_heading_error_rad
                 };
+                let heading_thr = if self.tracker.aligning_heading {
+                    self.cfg
+                        .heading_align_exit_rad
+                        .clamp(0.15, self.cfg.heading_align_enter_rad)
+                } else {
+                    self.cfg.heading_align_enter_rad
+                };
                 let gate_in = LtNavBlockageGateInput {
                     timestamp_s: mono_s,
                     local_block_replan_timeout_s: self.cfg.local_block_replan_timeout_s,
                     recovery_check_step: 0.25,
-                    heading_error_threshold: self.cfg.heading_align_enter_rad,
+                    heading_error_threshold: heading_thr,
                     direction_error: gate_err,
                     heading_error_rad: gate_err,
                     robot_pos: pos,
@@ -3095,6 +3122,8 @@ impl NavdRuntime {
         let mut recovery_escaping = false;
         let mut recovery_active = false;
         let mut using_scan_spline = false;
+        let mut using_mppi = false;
+        let mut mppi_margin_escaping = false;
         let mut awaiting_scan = false;
         let mut scan_blocked = false;
         let mut gate_blocked = false;
@@ -3193,6 +3222,7 @@ impl NavdRuntime {
                 // Replan smoothly from current pose after a temporary operator nudge ends.
                 if takeover_ended {
                     self.scan_local.reset();
+                    self.mppi_local.reset();
                     self.clear_local_path(Some(local_path_pub));
                     self.blockage_gate.reset();
                     self.smoother.reset();
@@ -3243,6 +3273,7 @@ impl NavdRuntime {
                         self.progress = 1.0;
                         self.tracker.clear();
                         self.scan_local.reset();
+                        self.mppi_local.reset();
                         self.clear_global_path(Some(global_path_pub));
                         self.clear_local_path(Some(local_path_pub));
                         self.nav_fsm.reset();
@@ -3358,6 +3389,142 @@ impl NavdRuntime {
                         || self.nav_fsm.attempt_active();
                     if replan_busy && !seg_running {
                         (LtNavTwist::default(), false, false)
+                    } else if goal_running
+                        && self.cfg.mppi_local_enabled
+                        && self.cfg.scan_local_enabled
+                    {
+                        let scan_s = self.scan_clock_s(mono_s);
+                        let map_gen = self.scene.generation();
+                        let gf_rev = self.geofence.revision();
+                        let measured_twist = self.measured_twist;
+                        let (goal_xyz, goal_yaw, align_yaw, radius) = {
+                            let g = self.active_goal.as_ref().unwrap();
+                            (
+                                g.goal_xyz,
+                                g.goal_yaw,
+                                g.align_terminal_yaw,
+                                g.acceptance_radius_m,
+                            )
+                        };
+                        let mppi_cfg = self.cfg.mppi_config(radius, self.task_speed_limit);
+                        let prev_detour_side = self.mppi_local.detour_side();
+                        let mppi_outcome = {
+                            let mppi_local = &mut self.mppi_local;
+                            let local_esdf = &mut self.local_esdf;
+                            let ref_path: &[[f64; 3]] = self
+                                .active_goal
+                                .as_ref()
+                                .map(|g| g.reference_path.as_slice())
+                                .unwrap_or(&[]);
+                            self.scene.with_predicted_grid_view(
+                                pos,
+                                yaw,
+                                &self.geofence,
+                                true,
+                                mono_s,
+                                |view| {
+                                    let Some(gv) = view else {
+                                        return Mppi3dStepOutcome::Blocked("grid_unavailable");
+                                    };
+                                    local_esdf.update_if_needed(&gv, pos, map_gen, gf_rev);
+                                    mppi_local.step(
+                                        pos,
+                                        yaw,
+                                        measured_twist,
+                                        ref_path,
+                                        goal_xyz,
+                                        Some(goal_yaw),
+                                        align_yaw,
+                                        scan_s,
+                                        &mppi_cfg,
+                                        &gv,
+                                        local_esdf,
+                                    )
+                                },
+                            )
+                        };
+                        match mppi_outcome {
+                            Mppi3dStepOutcome::Command {
+                                twist,
+                                progress,
+                                execution_frozen,
+                                yaw_error_rad,
+                                local_path,
+                                margin_escaping,
+                                ..
+                            } => {
+                                using_mppi = true;
+                                mppi_margin_escaping = margin_escaping;
+                                self.counters.mppi_steps += 1;
+                                if prev_detour_side == 0 && self.mppi_local.detour_side() != 0 {
+                                    self.counters.local_detours += 1;
+                                }
+                                let fresh_plan = self
+                                    .active_goal
+                                    .as_mut()
+                                    .map(|g| {
+                                        let was = g.spline_dirty;
+                                        g.spline_dirty = false;
+                                        was
+                                    })
+                                    .unwrap_or(false);
+                                if fresh_plan {
+                                    self.counters.splines_planned += 1;
+                                }
+                                self.progress = progress as f32;
+                                self.tracker.aligning_heading = execution_frozen;
+                                self.tracker.last_heading_error_rad = yaw_error_rad;
+                                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+                                self.last_local_reason = "mppi_3d_execute".to_owned();
+                                if (fresh_plan || mono_s - self.last_local_path_pub_s >= 0.10)
+                                    && local_path.len() >= 2
+                                {
+                                    self.last_local_path_points = local_path.len();
+                                    self.last_local_path = local_path.clone();
+                                    let _ = local_path_pub
+                                        .publish(&build_path_msg(&local_path, &self.map_frame));
+                                    self.last_local_path_pub_s = mono_s;
+                                }
+                                (twist, false, true)
+                            }
+                            Mppi3dStepOutcome::Reached => {
+                                self.counters.goals_reached += 1;
+                                self.progress = 1.0;
+                                self.tracker.clear();
+                                self.scan_local.reset();
+                                self.mppi_local.reset();
+                                self.clear_global_path(Some(global_path_pub));
+                                self.clear_local_path(Some(local_path_pub));
+                                self.nav_fsm.reset();
+                                self.recovery.reset_history();
+                                self.blockage_gate.reset();
+                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                                if let Some(g) = self.active_goal.take() {
+                                    self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
+                                    self.execution_state = enums::NavigationExecutionState::REACHED;
+                                    self.emit_goal_status(
+                                        goal_pub,
+                                        &g.task_id,
+                                        &g.request_id,
+                                        g.goal_epoch,
+                                        enums::NavigationGoalState::REACHED,
+                                        "reached",
+                                    );
+                                    if g.from_inspection {
+                                        self.inspection_goal_dispatched = false;
+                                        self.inspection_exec.on_goal_reached(now_s);
+                                    }
+                                }
+                                (LtNavTwist::default(), false, false)
+                            }
+                            Mppi3dStepOutcome::Blocked(reason) => {
+                                scan_blocked = true;
+                                self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                                self.last_local_reason = reason.to_owned();
+                                self.clear_local_path(Some(local_path_pub));
+                                (LtNavTwist::default(), false, true)
+                            }
+                        }
                     } else {
                         let mut scan_outcome: Option<ScanStepOutcome> = None;
                         if goal_running && self.cfg.scan_local_enabled {
@@ -3427,6 +3594,7 @@ impl NavdRuntime {
                                         goal_epoch,
                                         collision_hit,
                                         replan_failures: self.scan_local.replan_failures(),
+                                        preferred_side: self.scan_local.detour_side(),
                                         handoff,
                                         pos,
                                         yaw,
@@ -3501,6 +3669,7 @@ impl NavdRuntime {
                                 self.progress = 1.0;
                                 self.tracker.clear();
                                 self.scan_local.reset();
+                                self.mppi_local.reset();
                                 self.clear_global_path(Some(global_path_pub));
                                 self.clear_local_path(Some(local_path_pub));
                                 self.nav_fsm.reset();
@@ -3581,6 +3750,7 @@ impl NavdRuntime {
                                             self.progress = 1.0;
                                             self.tracker.clear();
                                             self.scan_local.reset();
+                                            self.mppi_local.reset();
                                             self.clear_global_path(Some(global_path_pub));
                                             self.clear_local_path(Some(local_path_pub));
                                             self.nav_fsm.reset();
@@ -3685,9 +3855,18 @@ impl NavdRuntime {
             recovery_escaping,
         );
         let enforce_autonomy_braking = (is_autonomy_path
-            && (!using_scan_spline
-                || self.scan_local.replan_failures() > 0
-                || self.scene.predicted_volume_count() > 0))
+            && ((using_mppi
+                && !mppi_margin_escaping
+                && (self.mppi_local.consecutive_blocked() > 0
+                    || self.mppi_local.last_yaw_error_rad().abs()
+                        > self.cfg.heading_align_enter_rad
+                    || self.scene.predicted_volume_count() > 0))
+                || (!using_mppi
+                    && (!using_scan_spline
+                        || self.scan_local.replan_failures() > 0
+                        || self.scan_local.last_yaw_error_rad().abs()
+                            > self.cfg.heading_align_enter_rad
+                        || self.scene.predicted_volume_count() > 0))))
             || (recovery_active && !recovery_escaping);
         let decision = self.scene.evaluate_safety(
             &eval_in,
@@ -3804,8 +3983,10 @@ impl NavdRuntime {
         // exceed an active safety-braking speed cap.
         let final_cmd = if decision.stopped != 0 {
             self.smoother.reset();
+            self.scan_local.reset_command_shaper();
+            self.mppi_local.reset_shaper();
             LtNavTwist::default()
-        } else if self.cfg.velocity_smoother_enabled && !using_scan_spline {
+        } else if self.cfg.velocity_smoother_enabled && !using_scan_spline && !using_mppi {
             if self.smoother.set_target(decision.cmd, mono_s) == LT_SMOOTHER_ERR_OK {
                 let out = self.smoother.step(mono_s);
                 if out.valid != 0 {
@@ -3909,6 +4090,7 @@ impl NavdRuntime {
             "local_detours": self.counters.local_detours,
             "replans": self.counters.replans,
             "splines_planned": self.counters.splines_planned,
+            "mppi_steps": self.counters.mppi_steps,
         });
         let debug_pts = self.scene.debug_obstacle_points();
         let local_map_info = json!({
@@ -4068,6 +4250,7 @@ impl NavdRuntime {
             "global_planner": "octoplanner3d",
             "planner_map": self.map_path,
             "local_planner": "scan",
+            "mppi_local_enabled": self.cfg.mppi_local_enabled,
             "estop": self.estop,
             "zero_output": zero_output,
             "driver_zero_output": driver_zero_confirmed,

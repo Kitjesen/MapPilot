@@ -41,16 +41,21 @@ impl Hasher for FxHasher {
 type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 // Quantized log-odds (scale = 20, 1 byte/cell = 4 MB for 200x200x100 vs 16 MB for f32).
-// Preserves exact hit/miss transition counts: 1 hit -> occupied, 1 miss clears 1 hit,
-// 3 misses clear saturated L_MAX.
+// Asymmetric hysteresis: 1 hit blocks immediately, a fresh wall hit (0 -> +35) survives
+// 1 grazing miss (+18 >= L_OCC_EXIT) before clearing on the 2nd miss (+1), a single hit
+// in known-free space (-40 -> -5) still clears on 1 miss (-22), and saturated L_MAX
+// clears on 3 misses (65 -> 48 -> 31 -> 14).
 const L_HIT: i8 = 35; // ~ln(0.85 / 0.15) * 20
 const L_MISS: i8 = -17; // ~ln(0.30 / 0.70) * 20
 const L_MIN: i8 = -40; // ~ln(0.12 / 0.88) * 20
-const L_MAX: i8 = 78; // ~ln(0.98 / 0.02) * 20
-const L_OCC: i8 = 28; // ~ln(0.80 / 0.20) * 20
+const L_MAX: i8 = 65; // ~ln(0.96 / 0.04) * 20
+const L_OCC_EXIT: i8 = 16; // ~ln(0.69 / 0.31) * 20
 // Guarantees log_odds == L_MIN implies cell was last updated by a miss (never an
 // unresolved hit or untouched cell), so trace_ray_clear only needs `log_odds > L_MIN`.
 const _: () = assert!(L_MIN + L_HIT > L_MIN && 0 > L_MIN);
+const _: () = assert!(L_HIT + L_MISS >= L_OCC_EXIT && L_HIT + 2 * L_MISS < L_OCC_EXIT);
+const _: () = assert!(L_MIN + L_HIT + L_MISS < L_OCC_EXIT);
+const _: () = assert!(L_MAX + 2 * L_MISS >= L_OCC_EXIT && L_MAX + 3 * L_MISS < L_OCC_EXIT);
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalMapConfig {
@@ -938,7 +943,7 @@ impl LocalObstacleMap {
     fn apply_miss_at(&mut self, lx: usize, ly: usize, lz: usize, p: usize, scan_seq: u32) {
         let next = self.log_odds[p].saturating_add(L_MISS).max(L_MIN);
         self.log_odds[p] = next;
-        if next >= L_OCC {
+        if next >= L_OCC_EXIT {
             return;
         }
         if test_bit(&self.occupied_bits, p) {
@@ -3958,6 +3963,31 @@ mod tests {
         assert!(
             after.iter().any(|c| (c[0] - (-1.50)).abs() <= 0.15),
             "actively observed obstacle must still be emitted: {after:?}"
+        );
+    }
+
+    // Fresh wall-boundary hit survives 1 grazing ray miss (no 10 Hz edge flicker)
+    // and clears cleanly on the 2nd consecutive clearing ray.
+    #[test]
+    fn wall_edge_survives_single_miss() {
+        let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+        let origin = [0.025, 0.025, 0.525];
+        let mut wall = Vec::new();
+        push_pt(&mut wall, 2.025, 0.025, 0.525);
+        map.update(origin, &wall);
+        assert!(map.is_measured_at(2.025, 0.025, 0.525));
+
+        let mut bg = Vec::new();
+        push_pt(&mut bg, 4.525, 0.025, 0.525);
+        map.update(origin, &bg);
+        assert!(
+            map.is_measured_at(2.025, 0.025, 0.525),
+            "fresh wall boundary cell must survive 1 grazing miss"
+        );
+        map.update(origin, &bg);
+        assert!(
+            !map.is_measured_at(2.025, 0.025, 0.525),
+            "cell must clear on the 2nd consecutive clearing ray"
         );
     }
 }
