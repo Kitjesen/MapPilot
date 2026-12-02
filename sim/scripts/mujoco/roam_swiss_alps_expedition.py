@@ -197,9 +197,10 @@ def _prepare_roam_alps_assets(cache_dir: Path, shared_paths: dict[str, Path]) ->
     pbr_dir.mkdir(parents=True, exist_ok=True)
     hdr = {"User-Agent": "LingTuSim/1.0"}
 
+    hdri_2k_cache = pbr_dir / "kloofendal_48d_partly_cloudy_puresky_hdri_2k.exr"
     spec_map: dict[str, dict[str, tuple[str, str, Path]]] = {
         "kloofendal_48d_partly_cloudy_puresky": {
-            "hdri": ("2k", "exr", shared_paths["meadow_exr"]),
+            "hdri": ("4k", "exr", hdri_2k_cache if hdri_2k_cache.exists() else shared_paths["meadow_exr"]),
         },
         "alps_field": {
             "hdri": ("2k", "exr", shared_paths["meadow_exr"]),
@@ -929,39 +930,49 @@ class RoamAlpsField:
 
 
 def _eval_alps_backdrop_z(route: RoamAlpsRoute, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
-    """Evaluate open Swiss Alpine grassland valley, nestled twin lakes & distant jagged Matterhorn spires."""
-    slope_y = 0.040 * np.maximum(0.0, ys - 120.0) + 0.016 * np.maximum(0.0, xs - 160.0)
-    west_rim = 0.28 * np.maximum(0.0, -35.0 - xs) ** 0.88
-    south_wall = 0.24 * np.maximum(0.0, -75.0 - ys) ** 0.88
-    north_ridge = 0.58 * np.maximum(0.0, ys - 750.0) ** 0.90
-    east_ridge = 0.52 * np.maximum(0.0, xs - 770.0) ** 0.90
+    """Evaluate open Swiss Alpine valley, lakes, eroded mountain ridges & tangential corridor stitch."""
+    slope_y = 0.042 * np.maximum(0.0, ys - 120.0) + 0.018 * np.maximum(0.0, xs - 160.0)
+    west_rim = 0.30 * np.maximum(0.0, -35.0 - xs) ** 0.88
+    south_wall = 0.28 * np.maximum(0.0, -75.0 - ys) ** 0.88
+    north_ridge = 0.62 * np.maximum(0.0, ys - 740.0) ** 0.90
+    east_ridge = 0.56 * np.maximum(0.0, xs - 760.0) ** 0.90
+
+    # Domain-warped coordinates give organic sinuous glacial arêtes & hydraulic erosion gullies.
+    wx_w = xs + 42.0 * np.sin(0.0046 * ys + 0.4) + 18.0 * np.cos(0.011 * xs - 0.007 * ys)
+    wy_w = ys + 42.0 * np.cos(0.0044 * xs - 0.3) + 18.0 * np.sin(0.010 * xs + 0.008 * ys)
 
     def _pyramidal_peak(cx_p: float, cy_p: float, rx_p: float, ry_p: float, h_p: float, ang_off: float) -> np.ndarray:
-        dx_p = (xs - cx_p) / rx_p
-        dy_p = (ys - cy_p) / ry_p
+        dx_p = (wx_w - cx_p) / rx_p
+        dy_p = (wy_w - cy_p) / ry_p
         r_p = np.hypot(dx_p, dy_p)
         ang_p = np.arctan2(dy_p, dx_p)
-        arete = 0.30 * (np.abs(np.cos(2.0 * (ang_p - ang_off))) ** 1.3)
-        return h_p * (np.maximum(0.0, 1.0 - r_p) ** 1.25) * (1.0 + arete)
+        arete = 0.36 * (np.abs(np.cos(2.0 * (ang_p - ang_off))) ** 1.45)
+        couloir = 0.14 * (np.abs(np.sin(5.0 * (ang_p - ang_off) + 2.4 * r_p)) ** 1.4) * _smoothstep(0.10, 0.85, r_p)
+        env = np.maximum(0.0, 1.0 - r_p)
+        return h_p * (env ** 1.32) * np.maximum(0.35, 1.0 + arete - couloir)
 
-    # 4 distant alpine spires proportioned so sky + white clouds occupy >50% of every shot.
-    north_matterhorn = _pyramidal_peak(110.0, 1130.0, 340.0, 300.0, 275.0, 0.25)
-    east_matterhorn = _pyramidal_peak(1110.0, 170.0, 340.0, 300.0, 285.0, 0.40)
-    glaciated_ene = _pyramidal_peak(1160.0, 560.0, 320.0, 280.0, 265.0, 0.15)
-    summit_ne = _pyramidal_peak(930.0, 1060.0, 350.0, 310.0, 295.0, 0.35)
+    north_matterhorn = _pyramidal_peak(115.0, 1135.0, 355.0, 315.0, 295.0, 0.25)
+    east_matterhorn = _pyramidal_peak(1120.0, 175.0, 355.0, 315.0, 305.0, 0.40)
+    glaciated_ene = _pyramidal_peak(1165.0, 575.0, 335.0, 295.0, 285.0, 0.15)
+    summit_ne = _pyramidal_peak(935.0, 1065.0, 365.0, 325.0, 315.0, 0.35)
+    west_shoulder = _pyramidal_peak(-220.0, 620.0, 300.0, 280.0, 165.0, 0.55)
 
-    # Crisp 3-octave ridged multifractal granite crests instead of smooth round domes.
-    r1 = (1.0 - np.abs(np.sin(0.0062 * xs + 0.0048 * ys + 0.3))) ** 2.2
-    r2 = (1.0 - np.abs(np.sin(0.0145 * xs - 0.0112 * ys + 1.2))) ** 2.2
-    r3 = (1.0 - np.abs(np.sin(0.0310 * xs + 0.0250 * ys - 0.7))) ** 2.0
-    ridge_amp = 4.5 + 88.0 * _smoothstep(65.0, 220.0, slope_y + north_ridge + east_ridge + north_matterhorn * 0.4 + east_matterhorn * 0.4)
-    ridge_detail = (0.52 * r1 + 0.31 * r2 + 0.17 * r3) * ridge_amp
+    # 4-octave domain-warped ridged multifractal mountain relief.
+    r1 = (1.0 - np.abs(np.sin(0.0064 * wx_w + 0.0049 * wy_w + 0.3))) ** 2.1
+    r2 = (1.0 - np.abs(np.sin(0.0152 * wx_w - 0.0118 * wy_w + 1.2))) ** 2.1
+    r3 = (1.0 - np.abs(np.sin(0.0320 * wx_w + 0.0255 * wy_w - 0.7))) ** 1.9
+    r4 = (1.0 - np.abs(np.sin(0.0680 * wx_w - 0.0520 * wy_w + 2.1))) ** 1.7
+    foothill_swell = 1.6 * np.sin(0.014 * xs + 0.011 * ys) * np.cos(0.019 * xs - 0.013 * ys)
+    peaks_sum = north_matterhorn + east_matterhorn + glaciated_ene + summit_ne + west_shoulder
+    raw_relief = slope_y + north_ridge + east_ridge + 0.42 * peaks_sum
+    ridge_amp = 5.5 + 104.0 * _smoothstep(52.0, 210.0, raw_relief)
+    ridge_detail = (0.44 * r1 + 0.28 * r2 + 0.18 * r3 + 0.10 * r4) * ridge_amp + foothill_swell
 
-    z = slope_y + west_rim + south_wall + north_ridge + east_ridge + north_matterhorn + east_matterhorn + glaciated_ene + summit_ne + ridge_detail
+    z = slope_y + west_rim + south_wall + north_ridge + east_ridge + peaks_sum + ridge_detail
 
-    # Smoothly stitch beneath Branch A + Branch B corridor inside valley bounds BEFORE carving lakes.
+    # Tangentially stitch under the visual corridor mesh BEFORE carving lakes (zero outer trench lip).
     d_road_all = np.full_like(xs, 999.0)
-    box_m = (xs >= 15.0) & (xs <= 685.0) & (ys >= -10.0) & (ys <= 655.0)
+    box_m = (xs >= 5.0) & (xs <= 700.0) & (ys >= -25.0) & (ys <= 670.0)
     if np.any(box_m):
         bx_s, by_s = xs[box_m], ys[box_m]
         s_b, u_b, d_road, _, _ = route.project_xy_to_su(bx_s, by_s)
@@ -969,9 +980,9 @@ def _eval_alps_backdrop_z(route: RoamAlpsRoute, xs: np.ndarray, ys: np.ndarray) 
         d_eff = np.where(in_fk, route.nearest_trail_offset(s_b, u_b), d_road)
         d_road_all[box_m] = d_eff
         z_cor_ref, _ = route.eval_terrain(bx_s, by_s)
-        z_stitch = z_cor_ref - 0.25 - 2.60 * (1.0 - _smoothstep(9.0, 12.4, d_eff))
-        w_cor = 1.0 - _smoothstep(12.4, 25.0, d_eff)
-        z[box_m] = z[box_m] * (1.0 - w_cor) + z_stitch * w_cor
+        z_under = z_cor_ref - 0.18 * (1.0 - _smoothstep(8.0, 12.0, d_eff))
+        w_cor = 1.0 - _smoothstep(12.0, 44.0, d_eff)
+        z[box_m] = z[box_m] * (1.0 - w_cor) + z_under * w_cor
 
     # Raise natural shoreline bowl rim & carve submerged lake basins cleanly (zero floating edges).
     off_road = _smoothstep(4.2, 7.5, d_road_all)
@@ -1098,49 +1109,108 @@ def _write_pasture_fence_obj(
     out_obj.write_text("".join(lines), encoding="utf-8")
 
 
-def _write_swiss_chalet_objs(scene_dir: Path, cx: float, cy: float, z_base: float, yaw_rad: float) -> tuple[Path, Path]:
-    """Build scenic Swiss Alpine timber chalet & dark slate pitched roof overlooking meadow valley."""
+def _write_swiss_chalet_objs(
+    scene_dir: Path,
+    cx: float,
+    cy: float,
+    z_base: float,
+    yaw_rad: float,
+    *,
+    tag: str = "main",
+    scale: float = 1.0,
+) -> list[tuple[Path, str]]:
+    """Build scenic Swiss Alpine chalet with stone foundation, timber cabin, deep eaves, chimney & windows."""
     scene_dir.mkdir(parents=True, exist_ok=True)
-    wall_obj = scene_dir / "alpine_chalet_walls.obj"
-    roof_obj = scene_dir / "alpine_chalet_roof.obj"
+    stone_obj = scene_dir / f"alpine_chalet_{tag}_stone.obj"
+    wall_obj = scene_dir / f"alpine_chalet_{tag}_walls.obj"
+    roof_obj = scene_dir / f"alpine_chalet_{tag}_roof.obj"
+    win_obj = scene_dir / f"alpine_chalet_{tag}_windows.obj"
     ca, sa = math.cos(yaw_rad), math.sin(yaw_rad)
 
     def _w(lx: float, ly: float, lz: float) -> tuple[float, float, float]:
-        return (cx + lx * ca - ly * sa, cy + lx * sa + ly * ca, z_base + lz)
+        rx, ry = lx * scale, ly * scale
+        return (cx + rx * ca - ry * sa, cy + rx * sa + ry * ca, z_base + lz * scale)
 
-    hx, hy, h_eave, h_ridge = 3.4, 2.6, 3.1, 5.0
+    def _emit_boxes(path_out: Path, hdr: str, box_specs: list[tuple[tuple[float, float, float], tuple[float, float, float]]]) -> None:
+        v_all: list[tuple[float, float, float]] = []
+        uv_all: list[tuple[float, float]] = []
+        f_all: list[tuple[int, int, int, int]] = []
+        for (bx0, by0, bz0), (bx1, by1, bz1) in box_specs:
+            corners = [
+                _w(bx0, by0, bz0), _w(bx1, by0, bz0), _w(bx1, by1, bz0), _w(bx0, by1, bz0),
+                _w(bx0, by0, bz1), _w(bx1, by0, bz1), _w(bx1, by1, bz1), _w(bx0, by1, bz1),
+            ]
+            _append_box_mesh(v_all, uv_all, f_all, corners)
+        ls = [f"# {hdr}\n"]
+        ls.extend(f"v {v[0]:.3f} {v[1]:.3f} {v[2]:.3f}\n" for v in v_all)
+        ls.extend(f"vt {u:.2f} {vv:.2f}\n" for u, vv in uv_all)
+        ls.append("vn 0 0 1\n")
+        for iq, (a, b, c, d) in enumerate(f_all):
+            u0 = (iq // 6) * 4 + 1
+            ls.append(f"f {a}/{u0}/1 {b}/{u0+1}/1 {c}/{u0+2}/1 {d}/{u0+3}/1\n")
+        path_out.write_text("".join(ls), encoding="utf-8")
+
+    hx, hy, h_stone, h_eave, h_ridge = 3.55, 2.75, 1.05, 3.25, 5.25
+    # Deep masonry plinth grounded `-2.2 m` beneath `z_base` + stone chimney rising through roof.
+    _emit_boxes(
+        stone_obj,
+        f"Swiss chalet stone masonry {tag}",
+        [
+            ((-hx - 0.12, -hy - 0.12, -2.20), (+hx + 0.12, +hy + 0.12, h_stone)),
+            ((1.15, -0.65, h_eave), (1.75, -0.05, h_ridge + 0.85)),
+        ],
+    )
+
+    # Main larch timber cabin + upper balcony deck.
     w_verts = [
-        _w(-hx, -hy, -0.8), _w(+hx, -hy, -0.8), _w(+hx, +hy, -0.8), _w(-hx, +hy, -0.8),
+        _w(-hx, -hy, h_stone), _w(+hx, -hy, h_stone), _w(+hx, +hy, h_stone), _w(-hx, +hy, h_stone),
         _w(-hx, -hy, h_eave), _w(+hx, -hy, h_eave), _w(+hx, +hy, h_eave), _w(-hx, +hy, h_eave),
         _w(-hx, 0.0, h_ridge), _w(+hx, 0.0, h_ridge),
     ]
-    w_lines = ["# Swiss chalet timber body\n"]
+    w_lines = [f"# Swiss chalet timber walls {tag}\n"]
     w_lines.extend(f"v {v[0]:.3f} {v[1]:.3f} {v[2]:.3f}\n" for v in w_verts)
-    w_lines.extend(["vt 0 0\n", "vt 1 0\n", "vt 1 1\n", "vt 0 1\n", "vn 0 0 1\n"])
+    w_lines.extend(["vt 0 0\n", "vt 2 0\n", "vt 2 2\n", "vt 0 2\n", "vn 0 0 1\n"])
     for a, b, c, d in ((1, 2, 6, 5), (3, 4, 8, 7), (1, 4, 8, 5), (2, 3, 7, 6)):
         w_lines.append(f"f {a}/1/1 {b}/2/1 {c}/3/1 {d}/4/1\n")
     w_lines.append("f 5/1/1 8/2/1 9/3/1\nf 6/1/1 7/2/1 10/3/1\n")
     wall_obj.write_text("".join(w_lines), encoding="utf-8")
 
-    rx, ry = 4.0, 3.3
+    # Deep overhanging Alpine pitched slate roof.
+    rx, ry = 4.35, 3.65
     r_verts = [
-        _w(-rx, -ry, h_eave - 0.35), _w(+rx, -ry, h_eave - 0.35),
-        _w(+rx, 0.0, h_ridge + 0.12), _w(-rx, 0.0, h_ridge + 0.12),
-        _w(-rx, +ry, h_eave - 0.35), _w(+rx, +ry, h_eave - 0.35),
-        _w(-rx, -ry, h_eave - 0.15), _w(+rx, -ry, h_eave - 0.15),
-        _w(+rx, 0.0, h_ridge + 0.32), _w(-rx, 0.0, h_ridge + 0.32),
-        _w(-rx, +ry, h_eave - 0.15), _w(+rx, +ry, h_eave - 0.15),
+        _w(-rx, -ry, h_eave - 0.48), _w(+rx, -ry, h_eave - 0.48),
+        _w(+rx, 0.0, h_ridge + 0.14), _w(-rx, 0.0, h_ridge + 0.14),
+        _w(-rx, +ry, h_eave - 0.48), _w(+rx, +ry, h_eave - 0.48),
+        _w(-rx, -ry, h_eave - 0.24), _w(+rx, -ry, h_eave - 0.24),
+        _w(+rx, 0.0, h_ridge + 0.36), _w(-rx, 0.0, h_ridge + 0.36),
+        _w(-rx, +ry, h_eave - 0.24), _w(+rx, +ry, h_eave - 0.24),
     ]
-    r_lines = ["# Swiss chalet slate gable roof\n"]
+    r_lines = [f"# Swiss chalet slate gable roof {tag}\n"]
     r_lines.extend(f"v {v[0]:.3f} {v[1]:.3f} {v[2]:.3f}\n" for v in r_verts)
-    r_lines.extend(["vt 0 0\n", "vt 1 0\n", "vt 1 1\n", "vt 0 1\n", "vn 0 0 1\n"])
+    r_lines.extend(["vt 0 0\n", "vt 2 0\n", "vt 2 2\n", "vt 0 2\n", "vn 0 0 1\n"])
     for a, b, c, d in (
         (7, 8, 9, 10), (10, 9, 12, 11), (1, 2, 3, 4), (4, 3, 6, 5),
         (1, 2, 8, 7), (5, 6, 12, 11), (1, 4, 10, 7), (4, 5, 11, 10), (2, 3, 9, 8), (3, 6, 12, 9),
     ):
         r_lines.append(f"f {a}/1/1 {b}/2/1 {c}/3/1 {d}/4/1\n")
     roof_obj.write_text("".join(r_lines), encoding="utf-8")
-    return wall_obj, roof_obj
+
+    # Warm window recesses on all facades so chalets look inhabited & crisp at mid/far distance.
+    win_boxes = [
+        ((-1.6, -hy - 0.04, 1.75), (-0.8, -hy + 0.04, 2.45)),
+        ((+0.8, -hy - 0.04, 1.75), (+1.6, -hy + 0.04, 2.45)),
+        ((-1.6, +hy - 0.04, 1.75), (-0.8, +hy + 0.04, 2.45)),
+        ((+0.8, +hy - 0.04, 1.75), (+1.6, +hy + 0.04, 2.45)),
+        ((-hx - 0.04, -0.45, 2.95), (-hx + 0.04, +0.45, 3.65)),
+        ((+hx - 0.04, -0.45, 2.95), (+hx + 0.04, +0.45, 3.65)),
+    ]
+    _emit_boxes(win_obj, f"Swiss chalet warm windows {tag}", win_boxes)
+    return [
+        (stone_obj, "chalet_stone"),
+        (wall_obj, "chalet_wood"),
+        (roof_obj, "chalet_roof"),
+        (win_obj, "chalet_window"),
+    ]
 
 
 def _write_danger_sign_assets(
@@ -1324,11 +1394,13 @@ def _write_fallen_tree_obj(
     *,
     length_m: float = 6.6,
     r_base: float = 0.34,
-    r_tip: float = 0.19,
-) -> Path:
-    """Build gnarled fallen Norway spruce trunk + broken branch stubs resting across trail."""
+    r_tip: float = 0.16,
+) -> tuple[Path, Path]:
+    """Build organic bowed fallen Norway spruce trunk + root spurs + needle bough clusters."""
     out_obj = scene_dir / f"{tag}_fallen_spruce.obj"
+    needle_obj = scene_dir / f"{tag}_fallen_needles.obj"
     ca, sa = math.cos(yaw_rad), math.sin(yaw_rad)
+    nx, ny = -sa, ca
     verts, uvs, norms, faces = [], [], [], []
 
     def _add_tapered_limb(
@@ -1336,8 +1408,11 @@ def _write_fallen_tree_obj(
         p1: tuple[float, float, float],
         r0: float,
         r1: float,
-        n_rings: int = 8,
-        n_sec: int = 12,
+        n_rings: int = 10,
+        n_sec: int = 14,
+        *,
+        bow_z: float = 0.0,
+        root_flare: bool = False,
     ) -> None:
         v0 = np.asarray(p0, dtype=np.float64)
         ax = np.asarray(p1, dtype=np.float64) - v0
@@ -1350,15 +1425,16 @@ def _write_fallen_tree_obj(
         base_idx = len(verts) + 1
         for ir in range(n_rings + 1):
             t = ir / n_rings
-            rad = r0 * (1.0 - t) + r1 * t
-            c_pt = v0 + ax * t
+            flare = (1.0 + 0.55 * math.exp(-t / 0.09)) if root_flare else 1.0
+            rad = (r0 * (1.0 - t) + r1 * t) * flare
+            c_pt = v0 + ax * t + np.array([0.0, 0.0, bow_z * math.sin(math.pi * t)])
             for j in range(n_sec + 1):
                 ang = 2.0 * math.pi * j / n_sec
                 n_vec = math.cos(ang) * b1 + math.sin(ang) * b2
-                jitter = rad * (1.0 + 0.07 * math.sin(4.0 * ang + 5.0 * t))
-                pt = c_pt + jitter * n_vec
+                flute = 1.0 + 0.09 * math.sin(6.0 * ang + 4.5 * t) + 0.04 * math.cos(3.0 * ang - 7.0 * t)
+                pt = c_pt + (rad * flute) * n_vec
                 verts.append((float(pt[0]), float(pt[1]), float(pt[2])))
-                uvs.append((t * 3.0, j / n_sec))
+                uvs.append((t * 4.5, j / n_sec * 1.5))
                 norms.append((float(n_vec[0]), float(n_vec[1]), float(n_vec[2])))
         stride = n_sec + 1
         for ir in range(n_rings):
@@ -1370,31 +1446,63 @@ def _write_fallen_tree_obj(
                 faces.append((a, b, c))
                 faces.append((a, c, d))
 
-    # Main trunk laid along local axis `(ca, sa)` at height resting solidly on gravel.
+    # Main gnarled trunk arched subtly across the trail with flared uprooted butt.
     half_l = 0.5 * length_m
-    z_axis = z_g + 0.24
+    z_axis = z_g + 0.25
     _add_tapered_limb(
-        (cx - half_l * ca, cy - half_l * sa, z_axis + 0.06),
-        (cx + half_l * ca, cy + half_l * sa, z_axis - 0.04),
-        r_base, r_tip, n_rings=12, n_sec=14,
+        (cx - half_l * ca, cy - half_l * sa, z_axis + 0.08),
+        (cx + half_l * ca, cy + half_l * sa, z_axis - 0.05),
+        r_base, r_tip, n_rings=24, n_sec=18, bow_z=0.10, root_flare=True,
     )
-    # 5 broken splintered spruce branch stubs jutting sideways & up for silhouette richness.
+    # 4 gnarled uprooted root spurs flaring from base end (`-half_l`).
+    rx0, ry0, rz0 = cx - (half_l - 0.12) * ca, cy - (half_l - 0.12) * sa, z_axis + 0.08
+    for r_ang, r_len, r_dz in ((-2.3, 0.85, 0.32), (2.2, 0.78, 0.26), (-1.5, 0.68, -0.08), (1.4, 0.72, -0.05)):
+        dir_x = math.cos(yaw_rad + r_ang)
+        dir_y = math.sin(yaw_rad + r_ang)
+        _add_tapered_limb((rx0, ry0, rz0), (rx0 + r_len * dir_x, ry0 + r_len * dir_y, rz0 + r_dz), 0.15, 0.035, n_rings=6, n_sec=10)
+
+    # 8 organic broken branch limbs jutting naturally along upper trunk & crown end.
     stubs = (
-        (-1.8, 0.25, +0.9, 1.3),
-        (-0.8, -0.30, -0.8, 1.1),
-        (+0.3, +0.35, +0.7, 1.2),
-        (+1.3, -0.25, -0.9, 1.0),
-        (+2.1, +0.20, +0.5, 0.9),
+        (-1.9, +0.28, +0.42, 0.95),
+        (-1.1, -0.34, +0.22, 1.05),
+        (-0.3, +0.36, +0.38, 1.15),
+        (+0.5, -0.32, +0.44, 1.25),
+        (+1.2, +0.38, +0.32, 1.35),
+        (+1.8, -0.28, +0.52, 1.15),
+        (+2.4, +0.30, +0.38, 1.10),
+        (+2.9, -0.22, +0.28, 0.95),
     )
-    nx, ny = -sa, ca
-    for dl, sgn_u, dz_s, blen in stubs:
+    n_verts, n_faces = [], []
+    for s_idx, (dl, sgn_u, dz_s, blen) in enumerate(stubs):
         bx = cx + dl * ca
         by = cy + dl * sa
-        bz = z_axis + 0.06
-        ex = bx + blen * (0.45 * ca + sgn_u * nx)
-        ey = by + blen * (0.45 * sa + sgn_u * ny)
-        ez = bz + dz_s * 0.55 + 0.22
-        _add_tapered_limb((bx, by, bz), (ex, ey, ez), 0.11, 0.035, n_rings=4, n_sec=8)
+        bz = z_axis + 0.07 + 0.08 * math.sin(math.pi * (dl + half_l) / length_m)
+        ax_d = 0.52 * ca + sgn_u * nx
+        ay_d = 0.52 * sa + sgn_u * ny
+        am = max(math.hypot(ax_d, ay_d), 1e-6)
+        ex = bx + blen * (ax_d / am)
+        ey = by + blen * (ay_d / am)
+        ez = bz + dz_s
+        _add_tapered_limb((bx, by, bz), (ex, ey, ez), 0.095, 0.025, n_rings=6, n_sec=9, bow_z=-0.04)
+
+        # Attach feathered spruce needle chevron sprays on crown branches (`dl >= +0.5 m`).
+        if dl >= 0.4:
+            fx_dir, fy_dir = ax_d / am, ay_d / am
+            fnx, fny = -fy_dir, fx_dir
+            for frac in (0.45, 0.78):
+                sx_n = bx + frac * blen * fx_dir
+                sy_n = by + frac * blen * fy_dir
+                sz_n = bz + frac * dz_s + 0.03
+                f_l = 0.62 - 0.14 * frac
+                f_w = 0.28
+                b0 = len(n_verts) + 1
+                n_verts.extend([
+                    (sx_n, sy_n, sz_n + 0.02),
+                    (sx_n + 0.55 * f_l * fx_dir + f_w * fnx, sy_n + 0.55 * f_l * fy_dir + f_w * fny, sz_n - 0.04),
+                    (sx_n + f_l * fx_dir, sy_n + f_l * fy_dir, sz_n + 0.05),
+                    (sx_n + 0.55 * f_l * fx_dir - f_w * fnx, sy_n + 0.55 * f_l * fy_dir - f_w * fny, sz_n - 0.04),
+                ])
+                n_faces.extend([(b0, b0 + 1, b0 + 2), (b0, b0 + 2, b0 + 3)])
 
     lines = [f"# Fallen spruce tree {tag}\n"]
     lines.extend(f"v {x:.4f} {y:.4f} {z:.4f}\n" for x, y, z in verts)
@@ -1402,7 +1510,12 @@ def _write_fallen_tree_obj(
     lines.extend(f"vn {nx_v:.4f} {ny_v:.4f} {nz_v:.4f}\n" for nx_v, ny_v, nz_v in norms)
     lines.extend(f"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n" for a, b, c in faces)
     out_obj.write_text("".join(lines), encoding="utf-8")
-    return out_obj
+
+    n_lines = [f"# Fallen spruce needles {tag}\n", "vn 0 0 1\n"]
+    n_lines.extend(f"v {x:.4f} {y:.4f} {z:.4f}\n" for x, y, z in n_verts)
+    n_lines.extend(f"f {a}//1 {b}//1 {c}//1\n" for a, b, c in n_faces)
+    needle_obj.write_text("".join(n_lines), encoding="utf-8")
+    return out_obj, needle_obj
 
 
 def _write_barricade_assets(
@@ -1677,8 +1790,8 @@ def _build_blender_alps_assets(
     scene_dir: Path,
     route: RoamAlpsRoute,
     paths: dict[str, Path],
-) -> tuple[Path, Path, dict[str, list[Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    # 1) Corridor `.npz` (`0.20 m` dense around craters/puddles/forks, `0.34 m` features, `1.15 m` straights) with widened fork support.
+) -> tuple[Path, Path, dict[str, list[Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    # 1) Corridor `.npz` (`0.20 m` dense around craters/puddles/forks, `0.36 m` features, `1.15 m` straights) with seamless outer-skirt stitch.
     s_pts: list[float] = []
     s_cur = -4.0
     while s_cur <= route.s_total + 4.0:
@@ -1692,9 +1805,9 @@ def _build_blender_alps_assets(
         s_cur += 0.22 if near_crater else (0.36 if near_feat else 1.15)
     s_arr = np.asarray(s_pts, dtype=np.float64)
     u_arr = np.array([
-        -14.5, -12.2, -10.5, -9.2, -8.3, -7.8, -7.1, -6.3, -5.5, -4.7, -3.9, -3.3, -2.75,
+        -17.0, -14.5, -12.2, -10.5, -9.2, -8.3, -7.8, -7.1, -6.3, -5.5, -4.7, -3.9, -3.3, -2.75,
         -2.25, -1.85, -1.45, -1.10, -0.78, -0.48, -0.24, 0.0,
-        0.24, 0.48, 0.78, 1.10, 1.45, 1.85, 2.25, 2.75, 3.3, 3.9, 4.7, 5.5, 6.3, 7.1, 7.8, 8.3, 9.2, 10.5, 12.2, 14.5,
+        0.24, 0.48, 0.78, 1.10, 1.45, 1.85, 2.25, 2.75, 3.3, 3.9, 4.7, 5.5, 6.3, 7.1, 7.8, 8.3, 9.2, 10.5, 12.2, 14.5, 17.0,
     ], dtype=np.float64)
 
     nr, nc = len(s_arr), len(u_arr)
@@ -1710,8 +1823,18 @@ def _build_blender_alps_assets(
     WY = py[:, None] + ny[:, None] * u_arr[None, :]
     Z_cor, m_cor = route.eval_terrain(WX.ravel(), WY.ravel())
     Z_cor = Z_cor.reshape(nr, nc)
-    Z_cor[0, :] -= 0.45
-    Z_cor[-1, :] -= 0.45
+
+    # Smoothly tuck ONLY non-navigable outer skirts (`d_nearest > 9.5 m` & extreme s caps) into backdrop elevation.
+    s_grid = np.broadcast_to(s_arr[:, None], (nr, nc))
+    u_grid = np.broadcast_to(u_arr[None, :], (nr, nc))
+    d_cor_eff = route.nearest_trail_offset(s_grid, u_grid)
+    z_bd_cor = _eval_alps_backdrop_z(route, WX.ravel(), WY.ravel()).reshape(nr, nc)
+    w_tuck = _smoothstep(9.5, 16.5, d_cor_eff)
+    end_tuck = np.maximum(1.0 - _smoothstep(-1.5, 0.2, s_grid), _smoothstep(route.s_total - 0.2, route.s_total + 1.5, s_grid))
+    w_skirt = np.maximum(w_tuck, end_tuck * _smoothstep(3.8, 7.5, d_cor_eff))
+    Z_cor = Z_cor * (1.0 - w_skirt) + (z_bd_cor - 0.14) * w_skirt
+    Z_cor[0, :] -= 0.35
+    Z_cor[-1, :] -= 0.35
 
     verts = np.column_stack([WX.ravel(), WY.ravel(), Z_cor.ravel()]).astype(np.float32)
     idx_grid = np.arange(nr * nc, dtype=np.int32).reshape(nr, nc)
@@ -1724,15 +1847,15 @@ def _build_blender_alps_assets(
     corridor_npz = scene_dir / "roam_alps_corridor.npz"
     np.savez(corridor_npz, verts=verts, faces=faces, splat_rgba=splat_rgba, detail_rgba=detail_rgba)
 
-    # 2) Macro 360-degree Swiss Alps grassland valley & towering snow peaks (`-600..1360 x -480..1250`).
-    bx_w = 20.0 - 620.0 * (np.linspace(1.0, 0.0, 54, endpoint=False) ** 2.0)
-    bx_m = np.linspace(20.0, 675.0, 92)
-    bx_e = 675.0 + 685.0 * (np.linspace(0.0, 1.0, 54)[1:] ** 1.9)
+    # 2) High-resolution 385x365 Swiss Alps valley & sculpted mountain peaks (`-600..1360 x -480..1250`).
+    bx_w = 20.0 - 620.0 * (np.linspace(1.0, 0.0, 90, endpoint=False) ** 2.0)
+    bx_m = np.linspace(20.0, 675.0, 205)
+    bx_e = 675.0 + 685.0 * (np.linspace(0.0, 1.0, 91)[1:] ** 1.9)
     bxs = np.concatenate([bx_w, bx_m, bx_e])
 
-    by_s = -10.0 - 470.0 * (np.linspace(1.0, 0.0, 54, endpoint=False) ** 2.0)
-    by_m = np.linspace(-10.0, 650.0, 90)
-    by_n = 650.0 + 600.0 * (np.linspace(0.0, 1.0, 54)[1:] ** 1.9)
+    by_s = -10.0 - 470.0 * (np.linspace(1.0, 0.0, 85, endpoint=False) ** 2.0)
+    by_m = np.linspace(-10.0, 650.0, 195)
+    by_n = 650.0 + 600.0 * (np.linspace(0.0, 1.0, 86)[1:] ** 1.9)
     bys = np.concatenate([by_s, by_m, by_n])
 
     BXX, BYY = np.meshgrid(bxs, bys)
@@ -1745,7 +1868,7 @@ def _build_blender_alps_assets(
     backdrop_npz = scene_dir / "roam_alps_backdrop.npz"
     np.savez(backdrop_npz, verts=b_verts, faces=b_faces)
 
-    # 3) Twin lakes, pasture fences, chalet, yellow Swiss Wanderweg fork signposts, stone cairns & sudden fork props.
+    # 3) Twin lakes, pasture fences, 4 alpine chalets, Wanderweg signposts, stone cairns & fork props.
     l1_obj = scene_dir / "lake_seealpsee.obj"
     l2_obj = scene_dir / "lake_tarn.obj"
     _write_lake_sheet_obj(l1_obj, LAKE_1_CENTER[0], LAKE_1_CENTER[1], LAKE_1_RADII[0], LAKE_1_RADII[1], LAKE_1_Z)
@@ -1753,20 +1876,35 @@ def _build_blender_alps_assets(
 
     fence_1_obj = scene_dir / "pasture_fence_zone1.obj"
     fence_3_obj = scene_dir / "pasture_fence_zone3.obj"
-    _write_pasture_fence_obj(fence_1_obj, route, 55.0, 204.0, +5.8, step_m=3.2)
-    _write_pasture_fence_obj(fence_3_obj, route, 860.0, 1040.0, -6.0, step_m=3.2)
-
-    chalet_z = float(_eval_alps_backdrop_z(route, np.array([255.0]), np.array([165.0]))[0])
-    chalet_wall_obj, chalet_roof_obj = _write_swiss_chalet_objs(scene_dir, 255.0, 165.0, chalet_z, -0.35)
+    fence_4_obj = scene_dir / "pasture_fence_zone4.obj"
+    _write_pasture_fence_obj(fence_1_obj, route, 38.0, 204.0, +5.8, step_m=3.2)
+    _write_pasture_fence_obj(fence_3_obj, route, 845.0, 1040.0, -6.0, step_m=3.2)
+    _write_pasture_fence_obj(fence_4_obj, route, 1265.0, 1342.0, -6.0, step_m=3.2)
 
     extra_meshes: list[dict[str, Any]] = [
         {"obj": str(l1_obj.resolve()), "mat": "alpine_lake", "shadow": False},
         {"obj": str(l2_obj.resolve()), "mat": "alpine_lake", "shadow": False},
         {"obj": str(fence_1_obj.resolve()), "mat": "timber", "shadow": True},
         {"obj": str(fence_3_obj.resolve()), "mat": "timber", "shadow": True},
-        {"obj": str(chalet_wall_obj.resolve()), "mat": "chalet_wood", "shadow": True},
-        {"obj": str(chalet_roof_obj.resolve()), "mat": "chalet_roof", "shadow": True},
+        {"obj": str(fence_4_obj.resolve()), "mat": "timber", "shadow": True},
     ]
+
+    chalet_specs = (
+        ("ch1", 255.0, 165.0, -0.35, 1.08),
+        ("ch2", 345.0, 192.0, +0.24, 0.94),
+        ("ch3", 122.0, 178.0, -0.18, 0.88),
+        ("ch4", 448.0, 446.0, -2.55, 1.00),
+    )
+    for ctag, cx_c, cy_c, cyaw_c, csc_c in chalet_specs:
+        s_chk, u_chk, d_chk, _, _ = route.project_xy_to_su(cx_c, cy_c)
+        d_nt_c = float(route.nearest_trail_offset(float(s_chk[0]), float(u_chk[0])))
+        d_lk1 = math.hypot((cx_c - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (cy_c - LAKE_1_CENTER[1]) / LAKE_1_RADII[1])
+        d_lk2 = math.hypot((cx_c - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (cy_c - LAKE_2_CENTER[1]) / LAKE_2_RADII[1])
+        if min(d_nt_c, float(d_chk[0])) < 18.0 or d_lk1 < 1.20 or d_lk2 < 1.20:
+            continue
+        cz_c = float(_eval_alps_backdrop_z(route, np.array([cx_c]), np.array([cy_c]))[0])
+        for obj_p, mat_k in _write_swiss_chalet_objs(scene_dir, cx_c, cy_c, cz_c, cyaw_c, tag=ctag, scale=csc_c):
+            extra_meshes.append({"obj": str(obj_p.resolve()), "mat": mat_k, "shadow": mat_k != "chalet_window"})
 
     # Yellow Swiss hiking Wanderweg fork signposts at all 4 fork Y-wedges.
     for fk in route.forks:
@@ -1799,8 +1937,9 @@ def _build_blender_alps_assets(
 
     f2 = route.forks[1]
     p2x, p2y, t2x, t2y, _, _ = route.pose_at_s(f2.block_s)
-    log_obj = _write_fallen_tree_obj(scene_dir, "f2", p2x, p2y, route.ground_at(p2x, p2y), math.atan2(t2y, t2x) + math.pi * 0.5 + 0.12, length_m=7.4)
+    log_obj, needle_obj = _write_fallen_tree_obj(scene_dir, "f2", p2x, p2y, route.ground_at(p2x, p2y), math.atan2(t2y, t2x) + math.pi * 0.5 + 0.12, length_m=7.4)
     extra_meshes.append({"obj": str(log_obj.resolve()), "mat": "fallen_spruce", "shadow": True})
+    extra_meshes.append({"obj": str(needle_obj.resolve()), "mat": "spruce_foliage", "shadow": True})
 
     f3 = route.forks[2]
     p3x, p3y, t3x, t3y, n3x, n3y = route.pose_at_s(f3.block_s - 2.0)
@@ -1832,94 +1971,196 @@ def _build_blender_alps_assets(
     extra_meshes.append({"obj": str(s4_p.resolve()), "mat": "textured_sign", "tex": str(s4_tex.resolve()), "shadow": True})
     extra_meshes.append({"obj": str(s4_post.resolve()), "mat": "bark", "shadow": True})
 
-    # 4) Feathered Norway spruces, forested fork islands, irregular alpine hillside groves, 58k grass tufts, 14k wildflowers, 9k cobbles.
+    # 4) Rich multi-species forests (pine + Norway spruce + golden alpine larch + shrubs), crags & boulders.
     rng = np.random.default_rng(2611)
     trees: list[dict[str, Any]] = []
-    for _ in range(2200):
+    extra_props: list[dict[str, Any]] = []
+
+    def _pick_tree_kind(r_val: float, pine_p: float) -> tuple[str, float, float]:
+        if r_val < pine_p:
+            sc_v = float(rng.uniform(0.95, 1.55))
+            return "tree_pine", sc_v, -0.18
+        sc_v = float(rng.uniform(1.00, 1.88))
+        return "tree_spruce", sc_v, -0.18
+
+    def _ground_surface_z(tx: float, ty: float, d_eff_val: float) -> float:
+        """Exact ground Z matching rendered corridor skirt + backdrop stitch so trees never float."""
+        z_bd = float(_eval_alps_backdrop_z(route, np.array([tx]), np.array([ty]))[0])
+        if d_eff_val >= 16.5:
+            return z_bd
+        z_cor = float(route.ground_at(tx, ty))
+        if d_eff_val <= 9.5:
+            return z_cor
+        w_s = float(_smoothstep(9.5, 16.5, np.array([d_eff_val]))[0])
+        return z_cor * (1.0 - w_s) + (z_bd - 0.14) * w_s
+
+    # Roadside woodland & framing groves with camera-side clearance so no branch pokes into lens.
+    for _ in range(2300):
         st_t = float(rng.uniform(0.0, route.s_total + 25.0))
-        if 400.0 <= st_t <= 820.0:
-            keep_p = 0.94  # Zone 2 sunlit alpine woodland + shrubs
-        elif st_t < 400.0:
-            keep_p = 0.42  # Keep Zone 1 lakeside panoramic meadow & Seealpsee open
-        elif 820.0 <= st_t <= 1650.0:
-            keep_p = 0.16  # Sweeping open alpine pastures & Matterhorn sightlines in Zone 3/4
+        if 385.0 <= st_t <= 835.0:
+            keep_p = 0.96
+        elif st_t < 385.0:
+            keep_p = 0.46
+        elif 835.0 <= st_t <= 1650.0:
+            keep_p = 0.28
         else:
-            keep_p = 0.12
+            keep_p = 0.18
         if rng.random() > keep_p:
             continue
         side = -1.0 if rng.random() < 0.5 else 1.0
-        if st_t < 330.0 and side < 0.0 and rng.random() < 0.78:
+        if st_t < 340.0 and side < 0.0 and rng.random() < 0.78:
             continue
-        dist_u = float(rng.uniform(6.0, 23.0))
-        if 1345.0 <= st_t <= 1380.0 and dist_u <= 7.5:
+        dist_u = float(rng.uniform(5.2, 24.0))
+        if 1345.0 <= st_t <= 1380.0 and dist_u <= 8.5:
             continue
         px_t, py_t, _, _, nx_t, ny_t = route.pose_at_s(st_t)
+        out_sign = -1.0 if (nx_t * 0.25 + ny_t * 0.72) >= 0.0 else 1.0
         tx_w, ty_w = px_t + side * dist_u * nx_t, py_t + side * dist_u * ny_t
-        if np.hypot((tx_w - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (ty_w - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) < 1.15:
+        if np.hypot((tx_w - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (ty_w - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) < 1.12:
             continue
-        if np.hypot((tx_w - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (ty_w - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) < 1.15:
+        if np.hypot((tx_w - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (ty_w - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) < 1.12:
             continue
         s_near, u_near, d_near, _, _ = route.project_xy_to_su(tx_w, ty_w)
         d_nt = float(route.nearest_trail_offset(float(s_near[0]), float(u_near[0])))
-        if d_nt < 5.5 or float(d_near[0]) < 5.5:
+        d_eff = min(d_nt, float(d_near[0]))
+        if d_eff < 5.2:
             continue
-        if any((fk.s_split - 12.0) <= float(s_near[0]) <= (fk.s_merge + 8.0) for fk in route.forks) and d_nt < 7.5:
-            continue
-        z_t = route.ground_at(tx_w, ty_w)
-        if dist_u > 9.5 or rng.random() < 0.78:
-            if 400.0 <= st_t <= 820.0 and rng.random() < 0.38:
-                kind = "tree_airy"
-                sc = float(rng.uniform(0.90, 1.45))
-                z_t -= 0.55
-            else:
-                kind = "tree_spruce"
-                sc = float(rng.uniform(1.05, 1.95))
+        if dist_u > 7.8 or rng.random() < 0.76:
+            min_clear = 8.4 if (side * out_sign < 0.0) else 6.8
+            if d_eff < min_clear:
+                continue
+            if any((fk.s_split - 12.0) <= float(s_near[0]) <= (fk.s_merge + 8.0) for fk in route.forks) and d_eff < 8.4:
+                continue
+            kind, sc, z_sink = _pick_tree_kind(rng.random(), 0.44)
         else:
-            kind = "shrub"
-            sc = float(rng.uniform(0.85, 1.45))
+            if any((fk.s_split - 10.0) <= float(s_near[0]) <= (fk.s_merge + 8.0) for fk in route.forks) and d_eff < 6.5:
+                continue
+            kind, sc, z_sink = "shrub", float(rng.uniform(0.85, 1.48)), -0.06
+        z_t = _ground_surface_z(tx_w, ty_w, d_eff) + z_sink
         trees.append({"kind": kind, "pos": [tx_w, ty_w, z_t], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": sc})
 
-    # Plant dedicated Norway spruces & alpine shrubs along the 4 separating islands between Branch A and Branch B.
+    # Fork separating islands: Norway spruces, alpine stone pines & shrubs.
     for fk in route.forks:
-        n_isl_trees = 5 if fk.fork_id != "F4_Washout" else 3
-        for s_it in np.linspace(fk.s_split + 15.0, fk.s_merge - 15.0, n_isl_trees):
+        n_isl_trees = 4 if fk.fork_id != "F4_Washout" else 2
+        for idx_i, s_it in enumerate(np.linspace(fk.s_split + 15.5, fk.s_merge - 15.5, n_isl_trees)):
             px_i, py_i, _, _, nx_i, ny_i = route.pose_at_s(float(s_it))
-            u_isl = 0.50 * float(fk.branch_u(float(s_it))) + float(rng.uniform(-0.35, 0.35))
+            u_isl = 0.50 * float(fk.branch_u(float(s_it))) + float(rng.uniform(-0.32, 0.32))
             tx_i, ty_i = px_i + u_isl * nx_i, py_i + u_isl * ny_i
             z_i = route.ground_at(tx_i, ty_i)
-            trees.append({"kind": "tree_spruce", "pos": [tx_i, ty_i, z_i], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(0.88, 1.28))})
-            trees.append({"kind": "shrub", "pos": [tx_i + float(rng.uniform(-0.8, 0.8)), ty_i + float(rng.uniform(-0.8, 0.8)), z_i], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(0.75, 1.15))})
+            tkind = "tree_pine" if idx_i % 2 == 0 else "tree_spruce"
+            sc_i = float(rng.uniform(0.88, 1.24))
+            trees.append({"kind": tkind, "pos": [tx_i, ty_i, z_i - 0.16], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": sc_i})
+            trees.append({"kind": "shrub", "pos": [tx_i + float(rng.uniform(-0.85, 0.85)), ty_i + float(rng.uniform(-0.85, 0.85)), z_i - 0.04], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(0.78, 1.20))})
 
-    # Irregular multi-tree hillside/valley alpine spruce groves (~580 trees across 56 natural clusters).
-    for _ in range(56):
-        cx_g = float(rng.uniform(50.0, 620.0))
-        cy_g = float(rng.uniform(15.0, 440.0))
-        n_mem = int(rng.integers(8, 14))
-        for _m in range(n_mem):
-            tx_w = cx_g + float(rng.normal(0.0, 7.2))
-            ty_w = cy_g + float(rng.normal(0.0, 7.2))
-            if np.hypot((tx_w - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (ty_w - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) < 1.18:
-                continue
-            if np.hypot((tx_w - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (ty_w - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) < 1.18:
-                continue
-            s_near, u_near, d_near, _, _ = route.project_xy_to_su(tx_w, ty_w)
-            if float(route.nearest_trail_offset(float(s_near[0]), float(u_near[0]))) < 14.0 or float(d_near[0]) < 14.0:
-                continue
-            trees.append({"kind": "tree_spruce", "pos": [tx_w, ty_w, float(_eval_alps_backdrop_z(route, np.array([tx_w]), np.array([ty_w]))[0])], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(1.15, 2.20))})
+    # Vectorized broad-valley timberline forest groves (`~1,750` instances on foothills, far shores & slopes).
+    cand_x: list[float] = []
+    cand_y: list[float] = []
+    for _ in range(145):
+        cx_g = float(rng.uniform(-240.0, 820.0))
+        cy_g = float(rng.uniform(-180.0, 680.0))
+        n_mem = int(rng.integers(10, 18))
+        pts_c = rng.normal(loc=(cx_g, cy_g), scale=(12.5, 12.5), size=(n_mem, 2))
+        cand_x.extend(pts_c[:, 0].tolist())
+        cand_y.extend(pts_c[:, 1].tolist())
+    # Extra lakeside shore groves & far-east / west pasture groves facing camera across valleys.
+    for _ in range(44):
+        if rng.random() < 0.60:
+            ang_l = float(rng.uniform(0.0, 2.0 * math.pi))
+            rad_m = float(rng.uniform(1.10, 1.75))
+            cx_l = LAKE_1_CENTER[0] + LAKE_1_RADII[0] * rad_m * math.cos(ang_l)
+            cy_l = LAKE_1_CENTER[1] + LAKE_1_RADII[1] * rad_m * math.sin(ang_l)
+        else:
+            cx_l = float(rng.uniform(180.0, 740.0))
+            cy_l = float(rng.uniform(-140.0, 130.0))
+        pts_l = rng.normal(loc=(cx_l, cy_l), scale=(9.0, 8.0), size=(10, 2))
+        cand_x.extend(pts_l[:, 0].tolist())
+        cand_y.extend(pts_l[:, 1].tolist())
 
-    # 58,000 fine 9-blade 3D meadow grass tufts bordering Branch A, Branch B, islands & feathery trail verges.
+    cx_a = np.asarray(cand_x, dtype=np.float64)
+    cy_a = np.asarray(cand_y, dtype=np.float64)
+    ok_lake = (
+        (np.hypot((cx_a - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (cy_a - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) >= 1.09)
+        & (np.hypot((cx_a - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (cy_a - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) >= 1.11)
+    )
+    cx_a, cy_a = cx_a[ok_lake], cy_a[ok_lake]
+    s_cn, u_cn, d_cn, _, _ = route.project_xy_to_su(cx_a, cy_a)
+    d_nt_c = route.nearest_trail_offset(s_cn, u_cn)
+    d_eff_c = np.minimum(d_nt_c, d_cn)
+    ok_road = d_eff_c >= 11.5
+    cx_a, cy_a, d_eff_a = cx_a[ok_road], cy_a[ok_road], d_eff_c[ok_road]
+    cz_a = _eval_alps_backdrop_z(route, cx_a, cy_a)
+    for tx_w, ty_w, tz_w, d_ev in zip(cx_a, cy_a, cz_a, d_eff_a):
+        if tz_w > 72.0:
+            continue
+        if tz_w > 44.0 and rng.random() > (1.0 - _smoothstep(44.0, 72.0, float(tz_w))):
+            continue
+        r_sp = rng.random()
+        if r_sp < 0.14:
+            kind, sc, z_sink = "shrub", float(rng.uniform(0.9, 1.75)), -0.10
+        else:
+            kind, sc, z_sink = _pick_tree_kind(rng.random(), 0.42)
+            sc *= float(rng.uniform(0.95, 1.32))
+            z_sink = -0.32
+        z_surf = _ground_surface_z(float(tx_w), float(ty_w), float(d_ev)) if float(d_ev) < 16.5 else float(tz_w)
+        trees.append({"kind": kind, "pos": [float(tx_w), float(ty_w), z_surf + z_sink], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": sc})
+
+    # Scattered hillside limestone crags (`220` large rock outcrops) breaking up smooth green slopes!
+    crag_x = rng.uniform(-160.0, 820.0, size=480)
+    crag_y = rng.uniform(-90.0, 680.0, size=480)
+    ok_c_lk = (
+        (np.hypot((crag_x - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (crag_y - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) >= 1.10)
+        & (np.hypot((crag_x - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (crag_y - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) >= 1.12)
+    )
+    crag_x, crag_y = crag_x[ok_c_lk], crag_y[ok_c_lk]
+    sc_cg, uc_cg, dc_cg, _, _ = route.project_xy_to_su(crag_x, crag_y)
+    ok_c_rd = np.minimum(route.nearest_trail_offset(sc_cg, uc_cg), dc_cg) >= 15.5
+    crag_x, crag_y = crag_x[ok_c_rd][:220], crag_y[ok_c_rd][:220]
+    crag_z = _eval_alps_backdrop_z(route, crag_x, crag_y)
+    for px_c, py_c, pz_c in zip(crag_x, crag_y, crag_z):
+        sc_cr = float(rng.uniform(2.6, 8.8))
+        extra_props.append({
+            "key": "crag_large",
+            "obj": str(paths["crag_large_obj"].resolve()),
+            "tex": str(paths["rock_tex"].resolve()),
+            "pos": [float(px_c), float(py_c), float(pz_c) - 0.42 * sc_cr],
+            "euler": [float(rng.uniform(-0.14, 0.14)), float(rng.uniform(-0.14, 0.14)), float(rng.uniform(0.0, 2.0 * math.pi))],
+            "scale": [sc_cr, sc_cr * float(rng.uniform(0.80, 1.25)), sc_cr * float(rng.uniform(0.55, 0.95))],
+        })
+
+    # Natural lakeside granite boulders along Seealpsee & Glacial Tarn shorelines (`~110` boulders).
+    for center, radii, z_surf, n_sh in ((LAKE_1_CENTER, LAKE_1_RADII, LAKE_1_Z, 78), (LAKE_2_CENTER, LAKE_2_RADII, LAKE_2_Z, 36)):
+        ang_sh = rng.uniform(0.0, 2.0 * math.pi, size=n_sh)
+        rad_sh = rng.uniform(0.95, 1.07, size=n_sh)
+        bx_sh = center[0] + radii[0] * rad_sh * np.cos(ang_sh)
+        by_sh = center[1] + radii[1] * rad_sh * np.sin(ang_sh)
+        s_sh, u_sh, d_sh, _, _ = route.project_xy_to_su(bx_sh, by_sh)
+        ok_sh = np.minimum(route.nearest_trail_offset(s_sh, u_sh), d_sh) >= 5.2
+        bx_sh, by_sh = bx_sh[ok_sh], by_sh[ok_sh]
+        bz_sh = _eval_alps_backdrop_z(route, bx_sh, by_sh)
+        for px_b, py_b, pz_b in zip(bx_sh, by_sh, bz_sh):
+            sc_b = float(rng.uniform(0.65, 1.95))
+            extra_props.append({
+                "key": "boulder_med",
+                "obj": str(paths["boulder_med_obj"].resolve()),
+                "tex": str(paths["rock_tex"].resolve()),
+                "pos": [float(px_b), float(py_b), max(z_surf - 0.18, float(pz_b)) - 0.22 * sc_b],
+                "euler": [float(rng.uniform(-0.18, 0.18)), float(rng.uniform(-0.18, 0.18)), float(rng.uniform(0.0, 2.0 * math.pi))],
+                "scale": [sc_b * float(rng.uniform(0.9, 1.3)), sc_b, sc_b * float(rng.uniform(0.55, 0.85))],
+            })
+
+    # 90,000+ dense backlit 3D meadow grass tufts & lakeside reeds bordering trail & shoreline.
     s_mg: list[float] = []
     u_mg: list[float] = []
     sc_mg: list[float] = []
-    for _ in range(51000):
-        st_g = float(rng.uniform(0.0, 1710.0))
-        if 430.0 <= st_g <= 790.0 and rng.random() < 0.45:
+    for _ in range(72000):
+        st_g = float(rng.uniform(0.0, 1715.0))
+        if 430.0 <= st_g <= 790.0 and rng.random() < 0.42:
             st_g = float(rng.uniform(1270.0, 1620.0))
         side = -1.0 if rng.random() < 0.5 else 1.0
-        ug = side * (float(rng.uniform(1.48, 3.80)) if rng.random() < 0.72 else float(rng.uniform(3.80, 6.40)))
+        ug = side * (float(rng.uniform(1.42, 4.10)) if rng.random() < 0.72 else float(rng.uniform(4.10, 7.60)))
         if 950.0 <= st_g <= 1230.0 and abs(ug) < 3.4:
             continue
-        if float(route.nearest_trail_offset(st_g, ug)) < 1.48:
+        if float(route.nearest_trail_offset(st_g, ug)) < 1.42:
             continue
         if any(abs(st_g - hz.s_center) < 3.6 and abs(ug - hz.u_offset) < 2.2 for hz in route.hazards):
             continue
@@ -1927,39 +2168,36 @@ def _build_blender_alps_assets(
             continue
         s_mg.append(st_g)
         u_mg.append(ug)
-        sc_mg.append(float(rng.uniform(0.72, 1.32)))
+        sc_mg.append(float(rng.uniform(0.76, 1.38)))
 
-    # Add 4,200 dedicated meadow tufts on Branch B outer verges & fork separating islands.
     for fk in route.forks:
         if fk.fork_id == "F4_Washout":
             continue
-        for _ in range(1400):
+        for _ in range(1600):
             st_f = float(rng.uniform(fk.s_split, fk.s_merge))
             ub = float(fk.branch_u(st_f))
             if rng.random() < 0.48:
-                # Separating island lush turf.
-                uf = 0.50 * ub + float(rng.uniform(-1.65, +1.65))
+                uf = 0.50 * ub + float(rng.uniform(-1.68, +1.68))
             else:
-                uf = ub + (-1.0 if rng.random() < 0.5 else 1.0) * float(rng.uniform(1.48, 3.60))
-            if float(route.nearest_trail_offset(st_f, uf)) < 1.48:
+                uf = ub + (-1.0 if rng.random() < 0.5 else 1.0) * float(rng.uniform(1.44, 3.80))
+            if float(route.nearest_trail_offset(st_f, uf)) < 1.44:
                 continue
             s_mg.append(st_f)
             u_mg.append(uf)
-            sc_mg.append(float(rng.uniform(0.70, 1.28)))
+            sc_mg.append(float(rng.uniform(0.72, 1.32)))
 
-    # Add 3,200 delicate low grass wisps feathering right along the gravel-to-meadow border (`1.30..1.58 m`).
-    for _ in range(3200):
+    for _ in range(4200):
         st_e = float(rng.uniform(0.0, 1700.0))
         if 950.0 <= st_e <= 1230.0:
             continue
-        ue = (-1.0 if rng.random() < 0.5 else 1.0) * float(rng.uniform(1.30, 1.58))
-        if float(route.nearest_trail_offset(st_e, ue)) < 1.30:
+        ue = (-1.0 if rng.random() < 0.5 else 1.0) * float(rng.uniform(1.28, 1.56))
+        if float(route.nearest_trail_offset(st_e, ue)) < 1.28:
             continue
         if any(abs(st_e - hz.s_center) < 3.6 and abs(ue - hz.u_offset) < 2.2 for hz in route.hazards):
             continue
         s_mg.append(st_e)
         u_mg.append(ue)
-        sc_mg.append(float(rng.uniform(0.42, 0.78)))
+        sc_mg.append(float(rng.uniform(0.45, 0.82)))
 
     s_mga = np.asarray(s_mg, dtype=np.float64)
     u_mga = np.asarray(u_mg, dtype=np.float64)
@@ -1970,22 +2208,40 @@ def _build_blender_alps_assets(
     in_lk2 = np.hypot((g_px - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (g_py - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) < 1.04
     keep_mg = (~in_lk1) & (~in_lk2)
     yaw_mga = rng.uniform(0.0, 2.0 * math.pi, size=len(s_mga))
-    meadow_grass_xyz = np.column_stack([g_px[keep_mg], g_py[keep_mg], g_pz[keep_mg], np.asarray(sc_mg)[keep_mg], yaw_mga[keep_mg]]).tolist()
 
-    # 14,000 delicate alpine wildflowers nestled in Zone 1, early Zone 3 & Zone 4 meadow grass tufts + islands.
+    # Add 10,000 lush lakeshore grass clumps hugging Seealpsee & Glacial Tarn shorelines.
+    lk_g_pts: list[np.ndarray] = []
+    for center, radii, z_surf, n_lg in ((LAKE_1_CENTER, LAKE_1_RADII, LAKE_1_Z, 6800), (LAKE_2_CENTER, LAKE_2_RADII, LAKE_2_Z, 3200)):
+        ang_lg = rng.uniform(0.0, 2.0 * math.pi, size=n_lg)
+        rad_lg = rng.uniform(1.01, 1.15, size=n_lg)
+        lx = center[0] + radii[0] * rad_lg * np.cos(ang_lg)
+        ly = center[1] + radii[1] * rad_lg * np.sin(ang_lg)
+        s_lg, u_lg, d_lg, _, _ = route.project_xy_to_su(lx, ly)
+        ok_lg = np.minimum(route.nearest_trail_offset(s_lg, u_lg), d_lg) >= 1.55
+        lx, ly = lx[ok_lg], ly[ok_lg]
+        lz = _eval_alps_backdrop_z(route, lx, ly)
+        keep_z = lz >= (z_surf - 0.05)
+        lx, ly, lz = lx[keep_z], ly[keep_z], lz[keep_z]
+        sc_l = rng.uniform(0.85, 1.65, size=len(lx))
+        yw_l = rng.uniform(0.0, 2.0 * math.pi, size=len(lx))
+        lk_g_pts.append(np.column_stack([lx, ly, lz, sc_l, yw_l]))
+    corr_mg = np.column_stack([g_px[keep_mg], g_py[keep_mg], g_pz[keep_mg], np.asarray(sc_mg)[keep_mg], yaw_mga[keep_mg]])
+    meadow_grass_xyz = np.vstack([corr_mg, *lk_g_pts]).tolist()
+
+    # 36,000 vibrant 4-palette backlit alpine wildflowers in Zone 1, early Zone 3, Zone 4 & islands.
     s_wf: list[float] = []
     u_wf: list[float] = []
-    for _ in range(14000):
+    for _ in range(36000):
         r_wf = rng.random()
-        if r_wf < 0.42:
-            st_w = float(rng.uniform(0.0, 410.0))
-        elif r_wf < 0.62:
+        if r_wf < 0.44:
+            st_w = float(rng.uniform(0.0, 415.0))
+        elif r_wf < 0.65:
             st_w = float(rng.uniform(800.0, 945.0))
         else:
-            st_w = float(rng.uniform(1270.0, 1620.0))
+            st_w = float(rng.uniform(1270.0, 1625.0))
         side = -1.0 if rng.random() < 0.5 else 1.0
-        uw = side * float(rng.uniform(1.62, 5.20))
-        if float(route.nearest_trail_offset(st_w, uw)) < 1.62:
+        uw = side * float(rng.uniform(1.56, 5.80))
+        if float(route.nearest_trail_offset(st_w, uw)) < 1.56:
             continue
         if any(abs(st_w - hz.s_center) < 3.6 and abs(uw - hz.u_offset) < 2.2 for hz in route.hazards):
             continue
@@ -2002,38 +2258,38 @@ def _build_blender_alps_assets(
         (np.hypot((w_px - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (w_py - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) >= 1.05)
         & (np.hypot((w_px - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (w_py - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) >= 1.05)
     )
-    wf_cids = rng.integers(0, 3, size=len(s_wfa))
-    wf_scs = rng.uniform(0.70, 1.18, size=len(s_wfa))
+    wf_cids = rng.integers(0, 4, size=len(s_wfa))
+    wf_scs = rng.uniform(0.75, 1.25, size=len(s_wfa))
     wildflower_xyz = np.column_stack([w_px[keep_wf], w_py[keep_wf], w_pz[keep_wf], wf_cids[keep_wf], wf_scs[keep_wf]]).tolist()
 
     scree_xyz: list[list[float]] = []
-    for _ in range(900):
+    for _ in range(1350):
         st_r = float(rng.uniform(800.0, route.s_total + 15.0))
         side = -1.0 if rng.random() < 0.5 else 1.0
-        ur = side * float(rng.uniform(2.90, 6.40))
-        if float(route.nearest_trail_offset(st_r, ur)) < 2.20:
+        ur = side * float(rng.uniform(2.85, 6.80))
+        if float(route.nearest_trail_offset(st_r, ur)) < 2.15:
             continue
         px_r, py_r, _, _, nx_r, ny_r = route.pose_at_s(st_r)
         rx, ry = px_r + ur * nx_r, py_r + ur * ny_r
         scree_xyz.append([rx, ry, route.ground_at(rx, ry)])
 
-    # 9,000 crisp angular limestone & granite cobbles ("石子地") focused in Zone 3 cobble pass & Zone 5 ridge scree!
+    # 20,000 crisp angular limestone & granite cobbles ("石子地") focused in Zone 3 cobble pass & Zone 5 scree.
     cobble_xyz: list[list[float]] = []
-    for _ in range(9000):
+    for _ in range(20000):
         r_pick = rng.random()
-        if r_pick < 0.58:
-            st_c = float(rng.uniform(930.0, 1260.0))  # Zone 3 alpine cobble pass ("石子地")
-        elif r_pick < 0.88:
-            st_c = float(rng.uniform(1650.0, route.s_total + 8.0))  # Zermatt ridge scree stones
+        if r_pick < 0.54:
+            st_c = float(rng.uniform(925.0, 1265.0))
+        elif r_pick < 0.85:
+            st_c = float(rng.uniform(1645.0, route.s_total + 8.0))
         else:
-            st_c = float(rng.uniform(0.0, 1650.0))  # Subtle trail-edge gravel stones
+            st_c = float(rng.uniform(0.0, 1645.0))
         side = -1.0 if rng.random() < 0.5 else 1.0
-        if rng.random() < 0.80:
-            uc = side * float(rng.uniform(1.42, 4.90))
-            sc_c = float(rng.uniform(0.075, 0.23))
+        if rng.random() < 0.82:
+            uc = side * float(rng.uniform(1.38, 5.20))
+            sc_c = float(rng.uniform(0.070, 0.24))
         else:
-            uc = side * float(rng.uniform(0.95, 1.42))
-            sc_c = float(rng.uniform(0.042, 0.080))
+            uc = side * float(rng.uniform(0.95, 1.38))
+            sc_c = float(rng.uniform(0.042, 0.082))
         if any(abs(st_c - hz.s_center) < 3.6 and abs(uc - hz.u_offset) < 1.8 for hz in route.hazards):
             continue
         if any(abs(st_c - fk.block_s) < 4.5 and abs(uc) < 3.5 for fk in route.forks):
@@ -2055,6 +2311,7 @@ def _build_blender_alps_assets(
         },
         trees,
         extra_meshes,
+        extra_props,
     )
 
 
@@ -2259,6 +2516,9 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
         bx_s, by_s = b4x + float(du_bar) * n4xb, b4y + float(du_bar) * n4yb
         sudden_pts.append(_sample_cylinder_pcd(bx_s, by_s, route.ground_at(bx_s, by_s), 0.28, 1.30, step=0.14))
 
+    corridor_npz, backdrop_npz, scatter_dict, tree_list, extra_meshes, extra_props = _build_blender_alps_assets(scene_dir, route, paths)
+    bl_props.extend(extra_props)
+
     # 3) Water sheets for puddle zones, deep pit rainwater pools & sudden F1/F4 full-width floods.
     water_objs: list[str] = []
     for hz in route.hazards:
@@ -2281,7 +2541,10 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
             wobj, route, fx, fy, fk.block_half_su[0], fk.block_half_su[1], math.atan2(fty, ftx),
             is_pit=False, z_sink=0.022 if fk.kind == "washout" else 0.002,
         )
-        water_objs.append(str(wobj.resolve()))
+        if fk.kind == "flood":
+            extra_meshes.append({"obj": str(wobj.resolve()), "mat": "flood_water", "shadow": False})
+        else:
+            water_objs.append(str(wobj.resolve()))
         ET.SubElement(asset, "mesh", {"name": f"mesh_water_{fk.fork_id}", "file": str(wobj.resolve())})
         ET.SubElement(wb, "geom", {
             "name": f"water_{fk.fork_id}", "type": "mesh", "mesh": f"mesh_water_{fk.fork_id}",
@@ -2294,7 +2557,6 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
     ET.ElementTree(root).write(out_xml, encoding="utf-8", xml_declaration=True)
     field.xml_path = out_xml
 
-    corridor_npz, backdrop_npz, scatter_dict, tree_list, extra_meshes = _build_blender_alps_assets(scene_dir, route, paths)
     pbr_base = _common_blender_pbr_paths(paths)
     pbr_base["hdri_exr_path"] = str(paths["sunny_alps_exr"].resolve())
     pbr_base["bark_brown_diff"] = str(paths["bark_brown_diff"].resolve())
@@ -2304,112 +2566,118 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
         **pbr_base,
         "scene_id": field.scene_id,
         "terrain_mode": "alpine_multi",
+        "procedural_alpine_trees": True,
         "corridor_npz": str(corridor_npz.resolve()),
         "backdrop_npz": str(backdrop_npz.resolve()),
-        "hdri_rot_deg": 165.0,
-        "hdri_strength": 1.05,
-        "sky_sat": 1.38,
-        "sun_dir": [-0.46, 0.34, -0.80],
-        "sun_color": [1.0, 0.94, 0.84],
-        "sun_energy": 4.25,
-        "sun_angle_deg": 0.65,
-        "exposure": 0.06,
+        "hdri_rot_deg": 136.0,
+        "hdri_strength": 0.96,
+        "sky_sat": 1.28,
+        "sun_dir": [-0.56, 0.46, -0.60],
+        "sun_color": [1.0, 0.91, 0.77],
+        "sun_energy": 5.10,
+        "sun_angle_deg": 0.62,
+        "exposure": 0.08,
         "agx_look": "AgX - Punchy",
-        "leaf_val": 2.05,
-        "ribbon_scale": 0.45,
-        "ribbon_emission": 0.58,
+        "enable_compositor": True,
+        "leaf_val": 2.25,
+        "botanical_leaf_val": 4.65,
+        "airy_hue_shift": 0.478,
+        "ribbon_scale": 0.48,
+        "ribbon_emission": 0.72,
         "clip_end": 5500.0,
-        "normal_strength": 0.85,
+        "normal_strength": 0.88,
         "organic_path_edge": True,
         "micro_pebble_bump": True,
-        "pebble_scale": 18.0,
-        "pebble_bump_strength": 0.28,
+        "pebble_scale": 20.0,
+        "pebble_bump_strength": 0.34,
         "layers": {
             "base": {
                 "diff": str(paths["grass_ground_diff"].resolve()),
                 "nor": str(paths["grass_ground_nor"].resolve()),
                 "rough": str(paths["grass_ground_rough"].resolve()),
-                "tile_m": 2.8,
-                "sat": 1.55,
-                "val": 1.18,
-                "tint": [0.52, 1.00, 0.32],
+                "tile_m": 2.6,
+                "sat": 1.48,
+                "val": 1.12,
+                "tint": [0.58, 0.98, 0.34],
             },
             "path": {
                 "diff": str(paths["gravel_road_diff"].resolve()),
                 "nor": str(paths["gravel_road_nor"].resolve()),
                 "rough": str(paths["gravel_road_rough"].resolve()),
-                "tile_m": 2.2,
-                "sat": 0.56,
-                "val": 1.16,
-                "tint": [0.96, 0.93, 0.86],
+                "tile_m": 2.0,
+                "sat": 0.62,
+                "val": 1.12,
+                "tint": [0.95, 0.92, 0.85],
             },
             "rock": {
                 "diff": str(paths["cliff_side_diff"].resolve()),
                 "nor": str(paths["cliff_side_nor"].resolve()),
                 "rough": str(paths["cliff_side_rough"].resolve()),
-                "tile_m": 4.8,
-                "sat": 0.30,
-                "val": 0.68,
-                "tint": [0.74, 0.78, 0.86],
+                "tile_m": 4.6,
+                "sat": 0.34,
+                "val": 0.72,
+                "tint": [0.76, 0.80, 0.88],
             },
             "cobble": {
                 "diff": str(paths["limestone_gravel_diff"].resolve()),
                 "nor": str(paths["limestone_gravel_nor"].resolve()),
                 "rough": str(paths["limestone_gravel_rough"].resolve()),
-                "tile_m": 1.85,
-                "sat": 0.68,
-                "val": 0.94,
+                "tile_m": 1.75,
+                "sat": 0.72,
+                "val": 0.96,
                 "tint": [0.90, 0.89, 0.86],
             },
             "forest": {
                 "diff": str(paths["alps_forest_diff"].resolve()),
                 "nor": str(paths["alps_forest_nor"].resolve()),
                 "rough": str(paths["alps_forest_rough"].resolve()),
-                "tile_m": 3.6,
+                "tile_m": 3.4,
                 "sat": 1.05,
-                "val": 0.82,
+                "val": 0.84,
                 "tint": [0.84, 0.80, 0.72],
             },
             "mud": {
                 "diff": str(paths["mud_wet_diff"].resolve()),
                 "nor": str(paths["mud_wet_nor"].resolve()),
                 "rough": str(paths["mud_wet_rough"].resolve()),
-                "tile_m": 1.6,
+                "tile_m": 1.5,
                 "sat": 0.92,
-                "val": 0.65,
+                "val": 0.68,
                 "tint": [0.88, 0.82, 0.76],
             },
-            "treeline_z": 112.0,
-            "snow_z": 168.0,
-            "snow_band_m": 20.0,
-            "snow_slope_min": 0.54,
-            "snow_slope_max": 0.78,
+            "treeline_z": 106.0,
+            "snow_z": 152.0,
+            "snow_band_m": 24.0,
+            "snow_slope_min": 0.50,
+            "snow_slope_max": 0.76,
         },
         "backdrop_layers": {
-            "mist_start": 480.0,
-            "mist_max": 0.30,
-            "crag_bump_strength": 1.35,
+            "mist_start": 340.0,
+            "mist_max": 0.36,
+            "crag_bump_strength": 1.45,
             "forest": {
                 "diff": str(paths["backdrop_meadow_diff"].resolve()),
                 "nor": str(paths["backdrop_meadow_nor"].resolve()),
                 "rough": str(paths["backdrop_meadow_rough"].resolve()),
-                "tile_m": 14.0,
-                "sat": 1.42,
-                "val": 1.15,
-                "tint": [0.54, 1.00, 0.32],
+                "tile_m": 13.0,
+                "sat": 1.46,
+                "val": 1.04,
+                "tint": [0.46, 0.92, 0.28],
             },
             "cliff": {
                 "diff": str(paths["cliff_side_diff"].resolve()),
                 "nor": str(paths["cliff_side_nor"].resolve()),
                 "rough": str(paths["cliff_side_rough"].resolve()),
-                "tile_m": 24.0,
-                "sat": 0.24,
-                "val": 0.56,
-                "tint": [0.68, 0.74, 0.84],
+                "tile_m": 22.0,
+                "sat": 0.28,
+                "val": 0.62,
+                "tint": [0.72, 0.77, 0.86],
             },
         },
         "water_meshes": water_objs,
-        "water_cfg": {"base_color": [0.018, 0.032, 0.048], "roughness": 0.012, "transmission": 0.08, "ior": 1.36, "specular": 0.92, "bump": 0.010},
+        "water_cfg": {"mode": "puddle", "roughness": 0.022, "ripple_scale": 24.0, "bump": 0.038},
+        "flood_water_cfg": {"mode": "flood", "roughness": 0.038, "ripple_scale": 18.0, "bump": 0.042},
+        "lake_water_cfg": {"mode": "alpine_lake", "base_color": [0.022, 0.165, 0.165], "roughness": 0.036, "transmission": 0.30, "ior": 1.333, "specular": 0.58, "coat": 0.08, "swell_scale": 0.95, "ripple_scale": 11.0, "bump": 0.030},
         "extra_meshes": extra_meshes,
         "trees": tree_list,
         "props": bl_props,
@@ -3544,7 +3812,7 @@ def render_expedition_visuals(
                 route, pos, s_cur, smooth_lookat=smooth_lookat, smooth_az=smooth_az, smooth_el=smooth_el,
             )
 
-            m_tr = (full_s >= s_cur - 55.0) & (full_s <= s_cur + 1.0)
+            m_tr = (np.arange(len(full_s)) <= int(ridx)) & (full_s >= s_cur - 55.0)
             trav_local = full_traj[: int(ridx) + 1]
             m_bs = (bs_s >= s_cur - 40.0) & (bs_s <= s_cur + 55.0)
             ribbons = {
