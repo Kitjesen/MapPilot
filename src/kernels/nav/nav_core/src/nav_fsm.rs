@@ -1218,4 +1218,83 @@ mod tests {
         assert_eq!(d_fail.action, LT_NAV_ACTION_FAIL);
         assert_eq!(d_fail.reason, "recovery_retries_exhausted");
     }
+
+    // Lateral detour clearing both anchor and all recorded stuck poses resets retry budget while keeping regions.
+    #[test]
+    fn detour_clears_stuck_resets_budget() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.5,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        let g = goal("detour", 1, 1);
+        let tid = trigger_id("detour", 1);
+        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+
+        fsm.record_blockage(&tid, Some([1.2, 0.0, 0.0]), Some(0.35), 1, [0.0; 3], 0.31, 0.17);
+        for (i, pose) in [(1, [0.0, 0.0, 0.0]), (2, [-0.45, 0.0, 0.0])] {
+            let d = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some(pose), (i * 3) as f64, true, "stuck");
+            assert_eq!(d.action, LT_NAV_ACTION_START_RECOVERY);
+            assert_eq!(fsm.snapshot().recoveries, i);
+            let _ = fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some(pose), (i * 3) as f64 + 1.0, true, "rotate_recovery_done");
+            assert_eq!(fsm.tick_planning(&g, (i * 3) as f64 + 1.6).action, LT_NAV_ACTION_START_REPLAN);
+            assert_eq!(fsm.on_plan_done(&g, (i * 3) as f64 + 1.7, true).action, LT_NAV_ACTION_NONE);
+        }
+
+        // Still within 0.5 m of one stuck pose -> retries must remain non-zero.
+        fsm.observe_progress([-0.40, 0.10, 0.0]);
+        assert_eq!(fsm.snapshot().recoveries, 2);
+
+        // Moving cleanly out of every stuck pose (>= 0.5 m) resets retries and retains blocked_regions.
+        fsm.observe_progress([0.0, -1.2, 0.0]);
+        assert_eq!(fsm.snapshot().recoveries, 0);
+        assert_eq!(fsm.build_overlay(1, 1).blocked_regions.len(), 1);
+    }
+
+    // Backing > 2 m once resets monotonically, but oscillating back and repeating > 2 m hits exhaustion.
+    #[test]
+    fn corridor_pingpong_exhausts_budget() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.5,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        let g = goal("osc", 1, 1);
+        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+
+        // First 2.2 m monotonic escape resets recoveries.
+        assert_eq!(
+            fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some([0.0, 0.0, 0.0]), 2.0, true, "stuck").action,
+            LT_NAV_ACTION_START_RECOVERY
+        );
+        assert_eq!(
+            fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some([-2.2, 0.0, 0.0]), 4.0, true, "escape_recovery_done").action,
+            LT_NAV_ACTION_HOLD
+        );
+        assert_eq!(fsm.snapshot().recoveries, 0);
+        assert_eq!(fsm.tick_planning(&g, 4.6).action, LT_NAV_ACTION_START_REPLAN);
+        assert_eq!(fsm.on_plan_done(&g, 4.7, true).action, LT_NAV_ACTION_NONE);
+
+        // Returning to same backed corridor distance without monotonic net growth exhausts budget.
+        let mut t = 6.0;
+        for attempt in 1..=3 {
+            assert_eq!(
+                fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some([-0.1, 0.0, 0.0]), t, true, "stuck").action,
+                LT_NAV_ACTION_START_RECOVERY
+            );
+            assert_eq!(fsm.snapshot().recoveries, attempt);
+            let _ = fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some([-2.2, 0.0, 0.0]), t + 2.0, true, "escape_recovery_done");
+            assert_eq!(fsm.snapshot().recoveries, attempt);
+            assert_eq!(fsm.tick_planning(&g, t + 2.6).action, LT_NAV_ACTION_START_REPLAN);
+            assert_eq!(fsm.on_plan_done(&g, t + 2.7, true).action, LT_NAV_ACTION_NONE);
+            t += 4.0;
+        }
+        let d_fail = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some([-0.1, 0.0, 0.0]), t, true, "stuck");
+        assert_eq!(d_fail.action, LT_NAV_ACTION_FAIL);
+        assert_eq!(d_fail.reason, "recovery_retries_exhausted");
+    }
 }

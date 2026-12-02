@@ -2010,3 +2010,399 @@ fn rejects_unreached_and_blocked_goals() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn build_points_cloud(pts: &[[f32; 3]]) -> msg::PointCloud2 {
+    let mut data = Vec::with_capacity(pts.len() * 12);
+    for p in pts {
+        data.extend_from_slice(&p[0].to_le_bytes());
+        data.extend_from_slice(&p[1].to_le_bytes());
+        data.extend_from_slice(&p[2].to_le_bytes());
+    }
+    msg::PointCloud2 {
+        header: now_header("map"),
+        height: 1,
+        width: pts.len() as u32,
+        fields: vec![
+            msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+            msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+            msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+        ],
+        is_bigendian: false,
+        point_step: 12,
+        row_step: (pts.len() * 12) as u32,
+        data,
+        is_dense: true,
+    }
+}
+
+// Sudden front barrier + tighter left wall routes around open -Y without blind reversing.
+#[test]
+fn front_wall_recovery_no_blind_reverse() {
+    let domain = 221;
+    let tmp = unique_tmp_dir("navd_front_wall_rec");
+    let mock_status = tmp.join("m.json");
+    let mock_stop = tmp.join("m.stop");
+    let navd_status = tmp.join("n.json");
+    let navd_stop = tmp.join("n.stop");
+
+    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+        .args([
+            "--domain-id",
+            &domain.to_string(),
+            "--publish-hz",
+            "40",
+            "--status-file",
+            mock_status.to_str().unwrap(),
+            "--stop-file",
+            mock_stop.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn motion mock");
+    let mock_guard = ChildGuard { child: mock_child, stop_file: mock_stop };
+    assert!(wait_for_file(&mock_status, Duration::from_secs(6)));
+
+    let navd_child = Command::new(env!("CARGO_BIN_EXE_navd"))
+        .args([
+            "--domain-id",
+            &domain.to_string(),
+            "--control-mode",
+            "autonomy",
+            "--tick-hz",
+            "30",
+            "--status-s",
+            "0.1",
+            "--max-speed-mps",
+            "0.8",
+            "--max-accel-mps2",
+            "2.5",
+            "--goal-reached-m",
+            "0.25",
+            "--local-block-replan-timeout-s",
+            "0.4",
+            "--max-recoveries",
+            "3",
+            "--collision-cylinder-radius-m",
+            "0.31",
+            "--collision-cylinder-offset-m",
+            "0.17",
+            "--status-file",
+            navd_status.to_str().unwrap(),
+            "--stop-file",
+            navd_stop.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn navd");
+    let navd_guard = ChildGuard { child: navd_child, stop_file: navd_stop };
+    assert!(wait_for_file(&navd_status, Duration::from_secs(6)));
+
+    let sess = BusSession::open(domain, None).expect("open session");
+    let odom_sub = sess
+        .declare_typed_subscriber::<msg::Odometry>(topics::ODOMETRY.wire_key, topics::ODOMETRY.qos)
+        .unwrap();
+    let nav_cmd_pub = sess
+        .declare_typed_publisher::<msg::NavigationCommandRequest>(
+            topics::NAV_COMMAND_REQUEST.wire_key,
+            topics::NAV_COMMAND_REQUEST.qos,
+        )
+        .unwrap();
+    let nav_ack_sub = sess
+        .declare_typed_subscriber::<msg::NavigationCommandAck>(
+            topics::NAV_COMMAND_ACK.wire_key,
+            topics::NAV_COMMAND_ACK.qos,
+        )
+        .unwrap();
+    let goal_status_sub = sess
+        .declare_typed_subscriber::<msg::NavigationGoalStatus>(
+            topics::NAV_GOAL_STATUS.wire_key,
+            topics::NAV_GOAL_STATUS.qos,
+        )
+        .unwrap();
+    let cloud_pub = sess
+        .declare_typed_publisher::<msg::PointCloud2>(
+            topics::REGISTERED_CLOUD.wire_key,
+            topics::REGISTERED_CLOUD.qos,
+        )
+        .unwrap();
+
+    let dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl {
+        if fs::read_to_string(&navd_status)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["has_pose"].as_bool())
+            == Some(true)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    let req = msg::NavigationCommandRequest {
+        header: now_header("map"),
+        client_id: "e2e".into(),
+        task_id: "fw-1".into(),
+        request_id: "req-fw-1".into(),
+        kind: enums::NavigationCommandKind::GOAL,
+        goal: msg::Pose {
+            position: msg::Point { x: 2.5, y: 0.0, z: 0.0 },
+            orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+        acceptance_radius_m: 0.25,
+        ..Default::default()
+    };
+    let mut acked = false;
+    let ack_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ack_dl && !acked {
+        let _ = nav_cmd_pub.publish(&req);
+        if let Ok(Some((ack, _))) = nav_ack_sub.wait_take(Duration::from_millis(100)) {
+            if ack.request_id == "req-fw-1" {
+                assert!(ack.accepted, "goal rejected: {}", ack.reason);
+                acked = true;
+            }
+        }
+    }
+    assert!(acked);
+
+    // Wait until robot reaches x >= 0.25 m, then inject sudden front + left wall.
+    let mut cur_x = 0.0_f64;
+    let move_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < move_dl && cur_x < 0.25 {
+        while let Ok(Some((od, _))) = odom_sub.take() {
+            cur_x = od.pose.pose.position.x;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(cur_x >= 0.25, "robot did not start moving forward (cur_x={cur_x})");
+
+    let wall_trigger_x = cur_x;
+    let wall_x = (cur_x + 0.85) as f32;
+    let mut pts = Vec::new();
+    let mut y = -1.2_f32;
+    while y <= 1.41 {
+        let mut z = 0.20_f32;
+        while z <= 0.70 {
+            pts.push([wall_x, y, z]);
+            z += 0.08;
+        }
+        y += 0.08;
+    }
+    let mut sx = (wall_trigger_x - 0.8) as f32;
+    while sx <= wall_x {
+        let mut z = 0.20_f32;
+        while z <= 0.70 {
+            pts.push([sx, 0.80_f32, z]);
+            z += 0.08;
+        }
+        sx += 0.08;
+    }
+    let wall = build_points_cloud(&pts);
+
+    let mut reached = false;
+    let mut min_x_after = wall_trigger_x;
+    let mut min_y_after = 0.0_f64;
+    let run_dl = Instant::now() + Duration::from_secs(18);
+    while Instant::now() < run_dl && !reached {
+        let _ = cloud_pub.publish(&wall);
+        while let Ok(Some((od, _))) = odom_sub.take() {
+            cur_x = od.pose.pose.position.x;
+            min_x_after = min_x_after.min(cur_x);
+            min_y_after = min_y_after.min(od.pose.pose.position.y);
+        }
+        if let Ok(Some((gs, _))) = goal_status_sub.wait_take(Duration::from_millis(50)) {
+            if gs.task_id == "fw-1" && gs.state == enums::NavigationGoalState::REACHED {
+                reached = true;
+            }
+        }
+    }
+    assert!(
+        reached,
+        "robot should route around sudden front wall via open -Y (min_x={min_x_after:.2}, min_y={min_y_after:.2}) status={}",
+        fs::read_to_string(&navd_status).unwrap_or_default()
+    );
+    assert!(
+        min_x_after >= wall_trigger_x - 0.65,
+        "must not blindly reverse multi-meter when -Y is open (trigger_x={wall_trigger_x:.2}, min_x={min_x_after:.2})"
+    );
+    assert!(min_y_after <= -0.5, "expected -Y detour path, got min_y={min_y_after:.2}");
+
+    navd_guard.stop_and_wait();
+    mock_guard.stop_and_wait();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// Completely enclosing an active goal forces bounded retries then fail-closed stop.
+#[test]
+fn enclosed_box_recovery_fails_closed() {
+    let domain = 222;
+    let tmp = unique_tmp_dir("navd_enclosed_fail");
+    let mock_status = tmp.join("m.json");
+    let mock_stop = tmp.join("m.stop");
+    let navd_status = tmp.join("n.json");
+    let navd_stop = tmp.join("n.stop");
+
+    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+        .args([
+            "--domain-id",
+            &domain.to_string(),
+            "--publish-hz",
+            "40",
+            "--status-file",
+            mock_status.to_str().unwrap(),
+            "--stop-file",
+            mock_stop.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn motion mock");
+    let mock_guard = ChildGuard { child: mock_child, stop_file: mock_stop };
+    assert!(wait_for_file(&mock_status, Duration::from_secs(6)));
+
+    let navd_child = Command::new(env!("CARGO_BIN_EXE_navd"))
+        .args([
+            "--domain-id",
+            &domain.to_string(),
+            "--control-mode",
+            "autonomy",
+            "--tick-hz",
+            "30",
+            "--status-s",
+            "0.1",
+            "--max-speed-mps",
+            "0.6",
+            "--local-block-replan-timeout-s",
+            "0.35",
+            "--max-recoveries",
+            "2",
+            "--collision-cylinder-radius-m",
+            "0.31",
+            "--collision-cylinder-offset-m",
+            "0.17",
+            "--status-file",
+            navd_status.to_str().unwrap(),
+            "--stop-file",
+            navd_stop.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn navd");
+    let navd_guard = ChildGuard { child: navd_child, stop_file: navd_stop };
+    assert!(wait_for_file(&navd_status, Duration::from_secs(6)));
+
+    let sess = BusSession::open(domain, None).expect("open session");
+    let nav_cmd_pub = sess
+        .declare_typed_publisher::<msg::NavigationCommandRequest>(
+            topics::NAV_COMMAND_REQUEST.wire_key,
+            topics::NAV_COMMAND_REQUEST.qos,
+        )
+        .unwrap();
+    let nav_ack_sub = sess
+        .declare_typed_subscriber::<msg::NavigationCommandAck>(
+            topics::NAV_COMMAND_ACK.wire_key,
+            topics::NAV_COMMAND_ACK.qos,
+        )
+        .unwrap();
+    let goal_status_sub = sess
+        .declare_typed_subscriber::<msg::NavigationGoalStatus>(
+            topics::NAV_GOAL_STATUS.wire_key,
+            topics::NAV_GOAL_STATUS.qos,
+        )
+        .unwrap();
+    let cloud_pub = sess
+        .declare_typed_publisher::<msg::PointCloud2>(
+            topics::REGISTERED_CLOUD.wire_key,
+            topics::REGISTERED_CLOUD.qos,
+        )
+        .unwrap();
+
+    let dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl {
+        if fs::read_to_string(&navd_status)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["has_pose"].as_bool())
+            == Some(true)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    let req = msg::NavigationCommandRequest {
+        header: now_header("map"),
+        client_id: "e2e".into(),
+        task_id: "box-1".into(),
+        request_id: "req-box-1".into(),
+        kind: enums::NavigationCommandKind::GOAL,
+        goal: msg::Pose {
+            position: msg::Point { x: 2.5, y: 0.0, z: 0.0 },
+            orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+        acceptance_radius_m: 0.25,
+        ..Default::default()
+    };
+    let mut acked = false;
+    let ack_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ack_dl && !acked {
+        let _ = nav_cmd_pub.publish(&req);
+        if let Ok(Some((ack, _))) = nav_ack_sub.wait_take(Duration::from_millis(100)) {
+            if ack.request_id == "req-box-1" {
+                assert!(ack.accepted);
+                acked = true;
+            }
+        }
+    }
+    assert!(acked);
+
+    // Enclose robot tightly in all 4 directions once active so recovery retries must exhaust.
+    let mut pts = Vec::new();
+    let mut s = -0.60_f32;
+    while s <= 0.61 {
+        let mut z = 0.20_f32;
+        while z <= 0.70 {
+            pts.push([0.55_f32, s, z]);
+            pts.push([-0.55_f32, s, z]);
+            pts.push([s, 0.55_f32, z]);
+            pts.push([s, -0.55_f32, z]);
+            z += 0.08;
+        }
+        s += 0.08;
+    }
+    let box_cloud = build_points_cloud(&pts);
+
+    let mut fail_reason = None;
+    let dl = Instant::now() + Duration::from_secs(24);
+    while Instant::now() < dl && fail_reason.is_none() {
+        let _ = cloud_pub.publish(&box_cloud);
+        if let Ok(Some((gs, _))) = goal_status_sub.wait_take(Duration::from_millis(60)) {
+            if gs.task_id == "box-1" && gs.state == enums::NavigationGoalState::FAILED {
+                fail_reason = Some(gs.reason);
+            }
+        }
+    }
+    assert!(
+        matches!(
+            fail_reason.as_deref(),
+            Some("recovery_retries_exhausted" | "path_blocked_by_obstacle")
+        ),
+        "enclosed box must fail closed cleanly, got {fail_reason:?} status={}",
+        fs::read_to_string(&navd_status).unwrap_or_default()
+    );
+    thread::sleep(Duration::from_millis(150));
+    let st: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&navd_status).unwrap()).unwrap();
+    assert!(
+        st["counters"]["recoveries"].as_u64().unwrap_or(0) >= 1,
+        "expected >= 1 recovery attempt before exhaustion: {st}"
+    );
+    assert_eq!(st["zero_output"].as_bool(), Some(true));
+
+    navd_guard.stop_and_wait();
+    mock_guard.stop_and_wait();
+    let _ = fs::remove_dir_all(&tmp);
+}
