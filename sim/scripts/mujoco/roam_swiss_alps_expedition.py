@@ -94,8 +94,11 @@ from perception.roam_terrain import (  # noqa: E402
     RoamVlmLabeler,
 )
 from perception.terrain_semantics import (  # noqa: E402
+    TERRAIN_SEMANTICS_FILENAME,
     TerrainSample,
     TerrainSemanticsPublisher,
+    read_terrain_semantics_bin,
+    write_terrain_semantics_bin,
 )
 from sim.compat.engine.core.engine import VelocityCommand  # noqa: E402
 from sim.compat.engine.core.robot import RobotConfig  # noqa: E402
@@ -153,7 +156,7 @@ from sim.scripts.mujoco.wilderness_roam_showcase import (  # noqa: E402
 from transport.zenoh_client import QosProfile, ZenohSession  # noqa: E402
 
 ARTIFACT_DIR_DEFAULT = Path(r"C:\Users\99563\.gemini\antigravity\brain\76ce399c-8d7b-4b05-b760-ab3000aa965d")
-WORK_DIR_DEFAULT = ARTIFACT_DIR_DEFAULT / "scratch" / "roam_alpine_meadow"
+WORK_DIR_DEFAULT = ARTIFACT_DIR_DEFAULT / "scratch" / "roam_alpine_forks"
 
 # Two scenic alpine lake basins positioned visibly alongside trail corridors (`d_norm >= 1.15`).
 LAKE_1_CENTER = (195.0, 38.0)
@@ -251,6 +254,26 @@ def _prepare_roam_alps_assets(cache_dir: Path, shared_paths: dict[str, Path]) ->
             "nor_gl": ("2k", "jpg", shared_paths["rocky_trail_nor"]),
             "Rough": ("2k", "jpg", shared_paths["rocky_trail_rough"]),
         },
+        "grass_ground": {
+            "Diffuse": ("2k", "jpg", shared_paths["grass_diff"]),
+            "nor_gl": ("2k", "jpg", shared_paths["grass_nor"]),
+            "Rough": ("2k", "jpg", shared_paths["grass_rough"]),
+        },
+        "cliff_side": {
+            "Diffuse": ("2k", "jpg", shared_paths["mountainside_diff"]),
+            "nor_gl": ("2k", "jpg", shared_paths["mountainside_nor"]),
+            "Rough": ("2k", "jpg", shared_paths["mountainside_arm"]),
+        },
+        "bark_brown_01": {
+            "Diffuse": ("2k", "jpg", shared_paths["pine_bark_diff"]),
+            "nor_gl": ("2k", "jpg", shared_paths["pine_bark_nor"]),
+            "Rough": ("2k", "jpg", shared_paths["pine_bark_arm"]),
+        },
+        "brown_mud_03": {
+            "Diffuse": ("2k", "jpg", shared_paths["rocky_trail_diff"]),
+            "nor_gl": ("2k", "jpg", shared_paths["rocky_trail_nor"]),
+            "Rough": ("2k", "jpg", shared_paths["rocky_trail_rough"]),
+        },
     }
 
     out = dict(shared_paths)
@@ -287,6 +310,18 @@ def _prepare_roam_alps_assets(cache_dir: Path, shared_paths: dict[str, Path]) ->
         ("brown_mud_rocks_01", "Diffuse"): "alps_mud_diff",
         ("brown_mud_rocks_01", "nor_gl"): "alps_mud_nor",
         ("brown_mud_rocks_01", "Rough"): "alps_mud_rough",
+        ("grass_ground", "Diffuse"): "grass_ground_diff",
+        ("grass_ground", "nor_gl"): "grass_ground_nor",
+        ("grass_ground", "Rough"): "grass_ground_rough",
+        ("cliff_side", "Diffuse"): "cliff_side_diff",
+        ("cliff_side", "nor_gl"): "cliff_side_nor",
+        ("cliff_side", "Rough"): "cliff_side_rough",
+        ("bark_brown_01", "Diffuse"): "bark_brown_diff",
+        ("bark_brown_01", "nor_gl"): "bark_brown_nor",
+        ("bark_brown_01", "Rough"): "bark_brown_rough",
+        ("brown_mud_03", "Diffuse"): "mud_wet_diff",
+        ("brown_mud_03", "nor_gl"): "mud_wet_nor",
+        ("brown_mud_03", "Rough"): "mud_wet_rough",
     }
 
     for aid, entries in spec_map.items():
@@ -340,8 +375,30 @@ def _catmull_rom_chain(pts: np.ndarray, samples_per_seg: int = 36) -> np.ndarray
     return np.vstack(out)
 
 
+@dataclass(frozen=True)
+class AlpineFork:
+    """Topological Y-fork where shorter Branch A suffers a sudden blockage and Branch B offers an alpine detour."""
+
+    fork_id: str
+    title_cn: str
+    kind: str  # "flood" | "fallen_tree" | "landslide" | "washout"
+    s_split: float
+    s_merge: float
+    u_peak: float
+    ramp_m: float
+    block_s: float
+    block_half_su: tuple[float, float]
+    block_depth_m: float
+    block_poly_xy: np.ndarray
+
+    def branch_u(self, s: np.ndarray | float) -> np.ndarray | float:
+        rise = _smoothstep(self.s_split, self.s_split + self.ramp_m, s)
+        fall = 1.0 - _smoothstep(self.s_merge - self.ramp_m, self.s_merge, s)
+        return self.u_peak * rise * fall
+
+
 class RoamAlpsRoute:
-    """Organic 2.02 km Swiss Alps valley-to-ridge centerline, elevation & hazard specs."""
+    """Organic 2.02 km Swiss Alps valley-to-ridge centerline, 4 Y-forks, elevation & hazard specs."""
 
     def __init__(self) -> None:
         # 21 sweeping waypoints keeping >45 m clearance between every non-adjacent loop and lakes.
@@ -412,6 +469,8 @@ class RoamAlpsRoute:
         for k_cell, idxs in raw_lists.items():
             self.cell_buckets[k_cell] = np.asarray(sorted(set(idxs)), dtype=np.int32)
 
+        self.forks = self._build_forks()
+
         # Partition spline cleanly into 42 overlapping rectangular `<hfield>` tiles (~49 m each).
         n_tiles = 42
         self.tiles: list[TileSlice] = []
@@ -429,11 +488,17 @@ class RoamAlpsRoute:
             p_chord_mid = 0.5 * (pa + pb)
             mid_center = 0.5 * (p_chord_mid + pm)
             sag = float(np.linalg.norm(pm - p_chord_mid))
-            # Measure exact local extent across corridor edges so sharp bends never clip a tile.
-            max_lx, max_ly = 0.5 * float(np.linalg.norm(chord)), 11.0 + 0.5 * sag
-            for ss in np.linspace(s0_r, s1_r, 17):
+            # Measure exact local extent across Branch A + any overlapping Branch B fork corridor.
+            ov_forks = [fk for fk in self.forks if (fk.s_merge + 4.0) >= s0_r and (fk.s_split - 4.0) <= s1_r]
+            max_lx, max_ly = 0.5 * float(np.linalg.norm(chord)), 11.5 + 0.5 * sag
+            for ss in np.linspace(s0_r, s1_r, 21):
                 px, py, _tx, _ty, nx, ny = self.pose_at_s(float(ss))
-                for uu in (-5.0, 0.0, 5.0):
+                u_probes = [-5.0, 0.0, 5.0]
+                for fk in ov_forks:
+                    ub = float(fk.branch_u(float(ss)))
+                    if abs(ub) > 0.05:
+                        u_probes.extend([ub - 4.5, ub, ub + 4.5])
+                for uu in u_probes:
                     dx = (px + uu * nx) - float(mid_center[0])
                     dy = (py + uu * ny) - float(mid_center[1])
                     lx = dx * c + dy * s_sin
@@ -450,26 +515,79 @@ class RoamAlpsRoute:
                 cy=float(mid_center[1]),
                 yaw_rad=cyaw,
                 half_x=max_lx + 2.8 + end_pad,
-                half_y=max(14.0, max_ly + 3.0),
+                half_y=max(16.0, max_ly + 3.5),
             ))
 
         self.hazards = self._build_hazards()
 
+    def _build_forks(self) -> list[AlpineFork]:
+        specs = (
+            ("F1_Flood", "山溪突涨泥水淹道", "flood", 218.0, 282.0, +7.8, 13.0, 228.0, (3.10, 3.10), 0.048),
+            ("F2_FallenTree", "林道倒伏巨型冷杉", "fallen_tree", 610.0, 675.0, -7.8, 13.0, 619.5, (1.85, 3.35), 0.04),
+            ("F3_Landslide", "碎石坡山体塌方封路", "landslide", 1090.0, 1158.0, +7.4, 13.0, 1100.0, (2.15, 3.35), 0.03),
+            ("F4_Washout", "冰融泥泞塌陷警示封路", "washout", 1715.0, 1782.0, -7.8, 13.0, 1725.0, (2.45, 3.35), 0.15),
+        )
+        out: list[AlpineFork] = []
+        for fid, title, kind, s0, s1, upk, ramp, bs, hsu, depth in specs:
+            px, py, tx, ty, _, _ = self.pose_at_s(bs)
+            yaw = math.atan2(ty, tx)
+            poly = _rot_contour_xy(px, py, hsu[0], hsu[1], yaw, organic=(kind in ("flood", "washout")))
+            out.append(AlpineFork(
+                fork_id=fid,
+                title_cn=title,
+                kind=kind,
+                s_split=s0,
+                s_merge=s1,
+                u_peak=upk,
+                ramp_m=ramp,
+                block_s=bs,
+                block_half_su=hsu,
+                block_depth_m=depth,
+                block_poly_xy=poly,
+            ))
+        return out
+
+    def fork_branch_u_at(self, s: np.ndarray | float) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(in_fork_mask, signed_branch_b_u)` vectorized over all 4 Y-forks."""
+        sa = np.asarray(s, dtype=np.float64)
+        scalar = sa.ndim == 0
+        s1d = sa.ravel()
+        in_fk = np.zeros(len(s1d), dtype=bool)
+        u_b = np.zeros(len(s1d), dtype=np.float64)
+        for fk in self.forks:
+            m = (s1d >= fk.s_split) & (s1d <= fk.s_merge)
+            if np.any(m):
+                in_fk[m] = True
+                u_b[m] = fk.branch_u(s1d[m])
+        if scalar:
+            return in_fk[0], float(u_b[0])
+        return in_fk.reshape(sa.shape), u_b.reshape(sa.shape)
+
+    def nearest_trail_offset(self, s: np.ndarray | float, u: np.ndarray | float) -> np.ndarray | float:
+        """Signed-free distance to nearest active gravel trail centerline (Branch A or Branch B)."""
+        ua = np.asarray(u, dtype=np.float64)
+        sa = np.asarray(s, dtype=np.float64)
+        d = np.abs(ua)
+        for fk in self.forks:
+            m = (sa >= fk.s_split - 1.0) & (sa <= fk.s_merge + 1.0)
+            if np.any(m):
+                ub = fk.branch_u(np.where(m, sa, fk.s_split))
+                d = np.where(m, np.minimum(d, np.abs(ua - ub)), d)
+        return float(d) if (np.isscalar(s) and np.isscalar(u)) else d
+
     def _build_hazards(self) -> list[AlpineHazard]:
-        # Every hazard leaves >= 2.38 m clean opposite bypass lane inside +/-3.25 m map walls.
+        # 11 mid-trail hazards placed strictly outside F1..F4 so every fork bypass stays distinct.
         defs: tuple[tuple[Any, ...], ...] = (
             ("H01", "湖畔泥水洼", "puddle", 95.0, -0.45, (2.25, 1.30), (1.90, 1.10), 0.085, ()),
-            ("H02", "湖岸滚落巨砾", "rockfall", 255.0, +0.45, (2.25, 1.30), (1.85, 1.08), 0.02, ((-1.0, -0.10, 0.98, 0.5), (+0.1, +0.30, 1.06, 1.9), (+1.0, +0.68, 0.84, 1.1))),
             ("H03", "湖尾湿滑泥塘", "puddle", 365.0, +0.44, (2.30, 1.30), (1.95, 1.10), 0.085, ()),
             ("H04", "林荫积水泥洼", "puddle", 525.0, -0.45, (2.35, 1.32), (1.95, 1.10), 0.09, ()),
-            ("H05", "林道冲沟3D深坑", "pit", 685.0, +0.40, (1.38, 1.12), (1.14, 0.92), 0.48, ((-0.6, +0.55, 0.85, 1.1),)),
+            ("H05", "林道冲沟3D深坑", "pit", 745.0, +0.40, (1.38, 1.12), (1.14, 0.92), 0.48, ((-0.6, +0.55, 0.85, 1.1),)),
             ("H06", "石子坡滑坡乱石", "scree", 930.0, -0.44, (2.45, 1.28), (2.00, 1.06), 0.048, ((0.0, -0.50, 0.68, 0.8), (+1.0, -0.22, 0.58, 2.2))),
-            ("H07", "砾石坡真3D塌坑", "pit", 1085.0, +0.40, (1.38, 1.12), (1.14, 0.92), 0.48, ((+0.6, +0.55, 0.85, 1.7),)),
+            ("H07", "砾石坡真3D塌坑", "pit", 1015.0, +0.40, (1.38, 1.12), (1.14, 0.92), 0.48, ((+0.6, +0.55, 0.85, 1.7),)),
             ("H08", "草甸落石阻塞带", "rockfall", 1205.0, -0.45, (2.30, 1.30), (1.85, 1.08), 0.025, ((-1.0, +0.10, 1.00, 0.4), (+0.1, -0.32, 1.08, 1.5), (+1.0, -0.70, 0.84, 2.3))),
             ("H09", "冰湖前泥水坑", "puddle", 1355.0, +0.45, (2.25, 1.30), (1.90, 1.10), 0.085, ()),
             ("H10", "碎石路双辙水潭", "puddle", 1515.0, -0.45, (2.40, 1.32), (2.00, 1.10), 0.09, ()),
             ("H11", "高谷塌方砾石堆", "scree", 1615.0, +0.44, (2.45, 1.28), (2.00, 1.06), 0.048, ((-0.2, +0.52, 0.66, 1.2), (+0.9, +0.25, 0.56, 2.5))),
-            ("H12", "警示牌崩石封路带", "rockfall", 1770.0, +0.65, (2.35, 1.12), (1.95, 0.96), 0.025, ((-1.1, -0.30, 1.05, 0.7), (+0.2, +0.20, 1.12, 2.1), (+1.0, +1.00, 0.92, 1.2))),
             ("H13", "山脊雪水泥泞区", "puddle", 1915.0, -0.44, (2.35, 1.30), (1.95, 1.10), 0.085, ((+0.2, -0.58, 0.74, 1.3),)),
         )
         out: list[AlpineHazard] = []
@@ -583,6 +701,7 @@ class RoamAlpsRoute:
         y: np.ndarray | float,
         *,
         include_bridge_deck: bool = True,
+        include_sudden_hazards: bool = True,
     ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         del include_bridge_deck  # kept for duck-typed compatibility with bridge runners
         orig_shape = np.asarray(x).shape if not np.isscalar(x) else ()
@@ -599,34 +718,66 @@ class RoamAlpsRoute:
         up_sign = np.tanh(u * up_proj / 0.04)
 
         abs_u = np.abs(u)
-        # Organic narrow pale limestone hiking path (`|u| ~ 1.35..1.85 m`) inside +/-3.65 m flat physical bed.
-        in_path = 1.0 - _smoothstep(1.35, 1.85, abs_u - 0.22 * noise)
-        in_flat = 1.0 - _smoothstep(3.30, 3.70, abs_u)
+        # Main Branch A gravel trail (`|u| ~ 1.35..1.85 m`) inside +/-3.65 m flat physical bed.
+        in_path_A = 1.0 - _smoothstep(1.35, 1.85, abs_u - 0.22 * noise)
+        in_flat_A = 1.0 - _smoothstep(3.30, 3.70, abs_u)
+
+        # Dual Y-fork Branch B gravel detour & separating vegetated island.
+        in_path_B = np.zeros_like(abs_u)
+        in_flat_B = np.zeros_like(abs_u)
+        island_mound = np.zeros_like(abs_u)
+        d_nearest = abs_u.copy()
+        for fk in self.forks:
+            w_s = _smoothstep(fk.s_split - 1.5, fk.s_split + 2.5, s) * (1.0 - _smoothstep(fk.s_merge - 2.5, fk.s_merge + 1.5, s))
+            if not np.any(w_s > 0.01):
+                continue
+            ub = fk.branch_u(s)
+            abs_ub = np.abs(u - ub)
+            pb = (1.0 - _smoothstep(1.30, 1.80, abs_ub - 0.20 * noise)) * w_s
+            fb = (1.0 - _smoothstep(2.75, 3.30, abs_ub)) * w_s
+            in_path_B = np.maximum(in_path_B, pb)
+            in_flat_B = np.maximum(in_flat_B, fb)
+            d_nearest = np.where(w_s > 0.15, np.minimum(d_nearest, abs_ub + 0.30 * (1.0 - w_s)), d_nearest)
+            # Natural grassy separating island inside `[s_split + 11.5, s_merge - 11.5]` between Branch A and B.
+            sgn = 1.0 if fk.u_peak > 0.0 else -1.0
+            u_mid = 0.5 * ub
+            hw_isl = np.maximum(0.0, 0.5 * np.abs(ub) - 2.05)
+            w_isl_s = _smoothstep(fk.s_split + 10.5, fk.s_split + 14.0, s) * (1.0 - _smoothstep(fk.s_merge - 14.0, fk.s_merge - 10.5, s))
+            e0_isl = 0.45 * hw_isl
+            e1_isl = np.maximum(0.65, hw_isl)
+            t_isl = np.clip((np.abs(u - u_mid) - e0_isl) / np.maximum(e1_isl - e0_isl, 1e-4), 0.0, 1.0)
+            w_isl_u = 1.0 - (t_isl * t_isl * (3.0 - 2.0 * t_isl))
+            # Gate strictly inside the inner corridor side (`u * sgn > 1.85` and `|u| < |ub| - 1.85`).
+            side_ok = (u * sgn > 1.80) & (u * sgn < (np.abs(ub) - 1.80))
+            island_mound = np.maximum(island_mound, np.where(side_ok, w_isl_s * w_isl_u * (hw_isl > 0.45), 0.0))
+
+        in_path = np.maximum(in_path_A, in_path_B) * (1.0 - 0.92 * island_mound)
+        in_flat = np.maximum(in_flat_A, in_flat_B)
 
         # Subtle natural Swiss track crown + dual wheel ruts (`|u| ~ 0.68 m`).
-        rut = -0.012 * np.exp(-((abs_u - 0.68) ** 2) / 0.12) * in_path
-        micro = (0.011 * in_path + 0.020 * (in_flat - in_path)) * noise
+        rut = -0.012 * np.exp(-((abs_u - 0.68) ** 2) / 0.12) * in_path_A
+        micro = (0.011 * in_path + 0.020 * np.maximum(0.0, in_flat - in_path)) * noise
 
-        # Open rolling alpine meadow slopes strictly outside `|u| > 3.65 m` flat roadbed (`+0.40 m` safety buffer).
-        d_bank = np.maximum(0.0, abs_u - 3.65)
+        # Open rolling alpine meadow slopes outside nearest trail roadbed (`d_nearest > 3.65 m`).
+        d_bank = np.maximum(0.0, d_nearest - 3.65)
         slope_gain = 0.08 + 0.14 * _smoothstep(1250.0, 1750.0, s)
-        swell = 0.35 * np.sin(0.045 * xs + 0.030 * ys) * _smoothstep(4.5, 11.0, abs_u)
+        swell = 0.35 * np.sin(0.045 * xs + 0.030 * ys) * _smoothstep(4.5, 11.0, d_nearest)
         uphill_h = (slope_gain * (d_bank ** 1.04) + 0.26 * np.maximum(noise, 0.0) * _smoothstep(0.6, 5.0, d_bank)) * np.maximum(0.0, up_sign)
         down_h = (0.14 * (d_bank ** 1.04) - 0.16 * noise * _smoothstep(0.6, 5.0, d_bank)) * np.maximum(0.0, -up_sign)
-        bank_z = uphill_h - down_h + swell
+        bank_z = uphill_h - down_h + swell + (0.38 + 0.09 * noise) * island_mound
 
         Z = zr + rut + micro + bank_z
 
-        # Carve lakeside slopes & submerged lake beds cleanly outside corridor (`|u| > 3.85 m`).
+        # Carve lakeside slopes & submerged lake beds cleanly outside active trail roadbed.
         d_l1 = np.hypot((xs - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (ys - LAKE_1_CENTER[1]) / LAKE_1_RADII[1])
-        w_l1 = (1.0 - _smoothstep(0.86, 1.18, d_l1)) * _smoothstep(3.85, 6.8, abs_u)
+        w_l1 = (1.0 - _smoothstep(0.86, 1.18, d_l1)) * _smoothstep(3.85, 6.8, d_nearest)
         Z = Z * (1.0 - w_l1) + np.minimum(Z, LAKE_1_Z - 3.0 + 0.30 * noise) * w_l1
 
         d_l2 = np.hypot((xs - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (ys - LAKE_2_CENTER[1]) / LAKE_2_RADII[1])
-        w_l2 = (1.0 - _smoothstep(0.86, 1.18, d_l2)) * _smoothstep(3.85, 6.8, abs_u)
+        w_l2 = (1.0 - _smoothstep(0.86, 1.18, d_l2)) * _smoothstep(3.85, 6.8, d_nearest)
         Z = Z * (1.0 - w_l2) + np.minimum(Z, LAKE_2_Z - 2.8 + 0.30 * noise) * w_l2
 
-        # Carve all 13 hazards `H01`..`H13` cleanly.
+        # Carve static mid-trail hazards H01..H13 cleanly.
         wet_halo = np.zeros_like(Z)
         pit_core = np.zeros_like(Z)
         scree_mask = np.zeros_like(Z)
@@ -663,15 +814,36 @@ class RoamAlpsRoute:
                 env = 1.0 - _smoothstep(0.55, 1.05, d_norm)
                 scree_mask[gate] = np.maximum(scree_mask[gate], 0.72 * env)
 
+        # Carve sudden full-width Branch A fork blockages (omitted when baking static map.pcd).
+        if include_sudden_hazards:
+            for fk in self.forks:
+                ds = s - fk.block_s
+                du = u
+                gate = (np.abs(ds) < 6.0) & (np.abs(du) < 4.5)
+                if not np.any(gate):
+                    continue
+                ds_g, du_g = ds[gate], du[gate]
+                hs, hu = fk.block_half_su
+                nx_h, ny_h = ds_g / hs, du_g / hu
+                if fk.kind in ("flood", "washout"):
+                    d_norm = np.hypot(nx_h / 1.05, ny_h / 1.00) / _puddle_lobe(np.arctan2(-ny_h, nx_h))
+                    dip = 1.0 - _smoothstep(0.58, 1.04, d_norm)
+                    Z[gate] -= fk.block_depth_m * dip
+                    halo_ext = 1.38 if fk.kind == "flood" else 1.24
+                    halo = 1.0 - _smoothstep(0.92, halo_ext, d_norm)
+                    wet_halo[gate] = np.maximum(wet_halo[gate], halo)
+                    if fk.kind == "washout":
+                        pit_core[gate] = np.maximum(pit_core[gate], 0.85 * (1.0 - _smoothstep(0.70, 1.05, d_norm)))
+                elif fk.kind == "fallen_tree":
+                    d_norm = np.hypot(nx_h, ny_h)
+                    halo = 0.65 * (1.0 - _smoothstep(0.50, 1.10, d_norm))
+                    wet_halo[gate] = np.maximum(wet_halo[gate], halo)
+                elif fk.kind == "landslide":
+                    d_norm = np.hypot(nx_h, ny_h)
+                    env = 1.0 - _smoothstep(0.45, 1.08, d_norm)
+                    scree_mask[gate] = np.maximum(scree_mask[gate], 0.90 * env)
+
         # Biome splat channels across 5 ROAM environments:
-        #   splat_r = pale Swiss gravel hiking path (`|u| <= 2.15 m`)
-        #   splat_g = rocky cliff / scree / talus banks (`Zone 4/5` walls & scree patches)
-        #   splat_b = wet dark puddle rim
-        #   splat_a = coarse cobble/pebbles focused on Zone 3 alpine cobble pass (`935..1280 m`) & Zone 5 verge
-        #   det_r   = deep pit mud interior
-        #   det_g   = subtle alpine summit verge trace frost (`s > 1750`, strictly `|u| >= 3.25 m`)
-        #   det_b   = rut contrast darkening
-        #   det_a   = conifer forest leaf/needle loam (`Zone 2: 380..860 m` verges & outer trail)
         z_forest = _smoothstep(380.0, 445.0, s) * (1.0 - _smoothstep(795.0, 860.0, s))
         z_cobble = _smoothstep(935.0, 995.0, s) * (1.0 - _smoothstep(1220.0, 1280.0, s))
         z_talus = _smoothstep(1230.0, 1340.0, s)
@@ -679,18 +851,17 @@ class RoamAlpsRoute:
 
         shore_gravel = np.maximum(w_l1, w_l2)
         splat_r = np.clip(in_path * (1.0 - 0.32 * z_zermatt), 0.0, 1.0)
-        bank_rock = _smoothstep(4.80, 9.50, abs_u) * (0.04 + 0.52 * z_talus) * np.maximum(0.15, up_sign)
+        bank_rock = _smoothstep(4.80, 9.50, d_nearest) * (0.04 + 0.52 * z_talus) * np.maximum(0.15, up_sign)
         splat_g = np.clip(np.maximum(np.maximum(scree_mask, bank_rock), 0.62 * z_zermatt * (1.0 - 0.75 * in_path)) + 0.40 * shore_gravel, 0.0, 1.0)
         splat_b = np.clip(wet_halo, 0.0, 1.0)
-        # Coarse cobble belt restricted cleanly to Zone 3 cobble pass & local scree so Zone 1/3b/4 stay lush green meadows.
-        cobble_shoulder = z_cobble * _smoothstep(1.25, 2.05, abs_u) * (1.0 - _smoothstep(4.2, 6.8, abs_u))
+        cobble_shoulder = z_cobble * _smoothstep(1.25, 2.05, d_nearest) * (1.0 - _smoothstep(4.2, 6.8, d_nearest))
         cobble_track = z_cobble * 0.35 * in_path + 0.55 * scree_mask
         splat_a = np.clip(np.maximum(np.maximum(cobble_shoulder, cobble_track), 0.25 * z_zermatt * (1.0 - in_path)), 0.0, 1.0)
 
         det_r = np.clip(pit_core, 0.0, 1.0)
-        det_g = np.clip(_smoothstep(1750.0, 1960.0, s) * _smoothstep(3.25, 4.30, abs_u), 0.0, 0.55)
-        det_b = np.clip(1.0 - 0.28 * np.exp(-((abs_u - 0.78) ** 2) / 0.10) * in_path - 0.30 * pit_core, 0.45, 1.0)
-        det_a = np.clip(z_forest * (_smoothstep(1.65, 2.75, abs_u) + 0.25 * (1.0 - in_path)), 0.0, 0.92)
+        det_g = np.clip(_smoothstep(1820.0, 1980.0, s) * _smoothstep(3.8, 5.4, d_nearest) * np.maximum(0.0, 0.35 + 0.85 * noise), 0.0, 0.32)
+        det_b = np.clip(1.0 - 0.28 * np.exp(-((d_nearest - 0.78) ** 2) / 0.10) * in_path - 0.30 * pit_core, 0.45, 1.0)
+        det_a = np.clip(z_forest * (_smoothstep(1.65, 2.75, d_nearest) + 0.25 * (1.0 - in_path)), 0.0, 0.92)
 
         masks = {
             "s": s,
@@ -737,12 +908,13 @@ class RoamAlpsField:
         self.nav_xlim = (0.0, 720.0)
         self.nav_ylim = (0.0, 680.0)
         self.max_speed_mps = 1.48
-        self.timeout_s = 2500.0
+        self.timeout_s = 4200.0
         self.vlm_refresh_s = 22.0
         self.z_bounds = (-6.0, 80.0)
 
         self.xml_path: Path | None = None
         self.collider_points = np.zeros((0, 3), dtype=np.float32)
+        self.sudden_collider_points = np.zeros((0, 3), dtype=np.float32)
         self.blender_spec: dict[str, Any] = {}
         self.minimap_base_rgb = np.zeros((16, 16, 3), dtype=np.uint8)
         self.minimap_bounds = (20.0, 675.0, 0.0, 645.0)
@@ -787,16 +959,18 @@ def _eval_alps_backdrop_z(route: RoamAlpsRoute, xs: np.ndarray, ys: np.ndarray) 
 
     z = slope_y + west_rim + south_wall + north_ridge + east_ridge + north_matterhorn + east_matterhorn + glaciated_ene + summit_ne + ridge_detail
 
-    # Smoothly stitch beneath the 2.02 km road corridor inside valley bounds BEFORE carving lakes.
+    # Smoothly stitch beneath Branch A + Branch B corridor inside valley bounds BEFORE carving lakes.
     d_road_all = np.full_like(xs, 999.0)
     box_m = (xs >= 15.0) & (xs <= 685.0) & (ys >= -10.0) & (ys <= 655.0)
     if np.any(box_m):
         bx_s, by_s = xs[box_m], ys[box_m]
-        _, _, d_road, _, _ = route.project_xy_to_su(bx_s, by_s)
-        d_road_all[box_m] = d_road
+        s_b, u_b, d_road, _, _ = route.project_xy_to_su(bx_s, by_s)
+        in_fk, _ = route.fork_branch_u_at(s_b)
+        d_eff = np.where(in_fk, route.nearest_trail_offset(s_b, u_b), d_road)
+        d_road_all[box_m] = d_eff
         z_cor_ref, _ = route.eval_terrain(bx_s, by_s)
-        z_stitch = z_cor_ref - 0.32 - 3.20 * (1.0 - _smoothstep(8.2, 10.8, d_road))
-        w_cor = 1.0 - _smoothstep(10.8, 26.0, d_road)
+        z_stitch = z_cor_ref - 0.25 - 2.60 * (1.0 - _smoothstep(9.0, 12.4, d_eff))
+        w_cor = 1.0 - _smoothstep(12.4, 25.0, d_eff)
         z[box_m] = z[box_m] * (1.0 - w_cor) + z_stitch * w_cor
 
     # Raise natural shoreline bowl rim & carve submerged lake basins cleanly (zero floating edges).
@@ -976,22 +1150,26 @@ def _write_danger_sign_assets(
     sz: float,
     tx: float,
     ty: float,
+    *,
+    tag: str = "danger",
+    title: str = "DANGER",
+    subtitle: str = "TRAIL WASHOUT",
+    accent_rgb: tuple[int, int, int] = (195, 22, 22),
 ) -> tuple[Path, Path, Path]:
-    """Build crisp 3D Swiss 'DANGER / ROCKFALL' mountain trail warning sign (ROAM Fig. 2O)."""
-    tex_p = scene_dir / "danger_sign_tex.png"
+    """Build crisp 3D Swiss mountain trail warning/closure sign facing approaching robot."""
+    tex_p = scene_dir / f"{tag}_sign_tex.png"
     img = Image.new("RGB", (512, 384), (242, 240, 236))
     dr = ImageDraw.Draw(img)
-    dr.rectangle((10, 10, 502, 374), outline=(195, 28, 28), width=16)
-    # Red warning triangle on top half.
+    dr.rectangle((10, 10, 502, 374), outline=accent_rgb, width=16)
     tri = [(256, 36), (176, 178), (336, 178)]
-    dr.polygon(tri, outline=(210, 25, 25), fill=(252, 248, 244))
-    dr.line(tri + [tri[0]], fill=(210, 25, 25), width=16)
+    dr.polygon(tri, outline=accent_rgb, fill=(252, 248, 244))
+    dr.line(tri + [tri[0]], fill=accent_rgb, width=16)
     dr.rectangle((248, 86, 264, 134), fill=(24, 24, 24))
     dr.ellipse((247, 144, 265, 162), fill=(24, 24, 24))
-    font_big = _load_font(56, bold=True)
+    font_big = _load_font(48 if len(title) > 7 else 56, bold=True)
     font_sub = _load_font(30, bold=True)
-    dr.text((256, 235), "DANGER", fill=(195, 22, 22), font=font_big, anchor="mm")
-    dr.text((256, 305), "ROCKFALL AHEAD", fill=(28, 28, 28), font=font_sub, anchor="mm")
+    dr.text((256, 235), title, fill=accent_rgb, font=font_big, anchor="mm")
+    dr.text((256, 305), subtitle, fill=(28, 28, 28), font=font_sub, anchor="mm")
     img.save(tex_p)
 
     # Panel faces BACKWARD toward approaching robot (`-tx, -ty`) with upright readable UVs.
@@ -1003,8 +1181,7 @@ def _write_danger_sign_assets(
     p_ur = (sx - hw * nx, sy - hw * ny, zc + hh)
     p_ul = (sx + hw * nx, sy + hw * ny, zc + hh)
 
-    panel_obj = scene_dir / "danger_sign_panel.obj"
-    # Back slightly offset behind the panel along `+tx, +ty` so posts sit strictly behind.
+    panel_obj = scene_dir / f"{tag}_sign_panel.obj"
     bx, by = 0.04 * tx, 0.04 * ty
     verts = [
         p_ll, p_lr, p_ur, p_ul,
@@ -1014,7 +1191,7 @@ def _write_danger_sign_assets(
         (p_ul[0] + bx, p_ul[1] + by, p_ul[2]),
     ]
     uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-    plines = ["# Swiss mountain danger sign board\n"]
+    plines = [f"# Swiss mountain {tag} sign board\n"]
     plines.extend(f"v {v[0]:.4f} {v[1]:.4f} {v[2]:.4f}\n" for v in verts)
     plines.extend(f"vt {u:.2f} {v:.2f}\n" for u, v in uvs)
     plines.append(f"vn {-tx:.4f} {-ty:.4f} 0.0\n")
@@ -1028,7 +1205,7 @@ def _write_danger_sign_assets(
     panel_obj.write_text("".join(plines), encoding="utf-8")
 
     # Twin timber posts placed cleanly BEHIND the panel (`+0.075 * tx`).
-    post_obj = scene_dir / "danger_sign_posts.obj"
+    post_obj = scene_dir / f"{tag}_sign_posts.obj"
     pverts, pfaces = [], []
     for side in (-0.30, +0.30):
         px, py = sx + side * nx + 0.075 * tx, sy + side * ny + 0.075 * ty
@@ -1052,16 +1229,328 @@ def _write_danger_sign_assets(
     return panel_obj, post_obj, tex_p
 
 
-def _write_rotated_puddle_water_obj(out_obj: Path, route: RoamAlpsRoute, hz: AlpineHazard) -> None:
+def _write_swiss_fork_signpost_assets(
+    scene_dir: Path,
+    fk: AlpineFork,
+    route: RoamAlpsRoute,
+) -> tuple[Path, Path, Path, tuple[float, float, float]]:
+    """Build bright yellow Swiss Wanderweg fork signpost standing cleanly on the Y-split wedge."""
+    s_pos = fk.s_split + 8.5
+    px, py, tx, ty, nx, ny = route.pose_at_s(s_pos)
+    u_sign = 0.50 * float(fk.branch_u(s_pos))
+    sx = px + u_sign * nx
+    sy = py + u_sign * ny
+    sz = route.ground_at(sx, sy)
+
+    tex_p = scene_dir / f"{fk.fork_id}_wanderweg_tex.png"
+    img = Image.new("RGB", (512, 256), (242, 198, 22))
+    dr = ImageDraw.Draw(img)
+    dr.rectangle((6, 6, 506, 250), outline=(58, 38, 18), width=6)
+    dr.line([(6, 128), (506, 128)], fill=(58, 38, 18), width=6)
+    # Top band: Bergweg white-red-white tip pointing to open Branch B (`ALPINE TRAIL`).
+    arrow_b = "<" if fk.u_peak > 0.0 else ">"
+    arrow_a = ">" if fk.u_peak > 0.0 else "<"
+    dr.rectangle((430, 14, 498, 120), fill=(242, 240, 236))
+    dr.rectangle((430, 48, 498, 86), fill=(205, 28, 28))
+    f_lbl = _load_font(34, bold=True)
+    dr.text((222, 68), f"{arrow_b} ALPINE TRAIL", fill=(45, 28, 14), font=f_lbl, anchor="mm")
+    dr.text((256, 190), f"DIRECT PATH {arrow_a}", fill=(45, 28, 14), font=f_lbl, anchor="mm")
+    img.save(tex_p)
+
+    # Wide Swiss signpost panel facing approaching robot (`-tx, -ty`).
+    hw, hh = 0.48, 0.24
+    zc = sz + 1.24
+    p_ll = (sx + hw * nx, sy + hw * ny, zc - hh)
+    p_lr = (sx - hw * nx, sy - hw * ny, zc - hh)
+    p_ur = (sx - hw * nx, sy - hw * ny, zc + hh)
+    p_ul = (sx + hw * nx, sy + hw * ny, zc + hh)
+    panel_obj = scene_dir / f"{fk.fork_id}_wanderweg_panel.obj"
+    bx, by = 0.035 * tx, 0.035 * ty
+    verts = [
+        p_ll, p_lr, p_ur, p_ul,
+        (p_ll[0] + bx, p_ll[1] + by, p_ll[2]),
+        (p_lr[0] + bx, p_lr[1] + by, p_lr[2]),
+        (p_ur[0] + bx, p_ur[1] + by, p_ur[2]),
+        (p_ul[0] + bx, p_ul[1] + by, p_ul[2]),
+    ]
+    uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    plines = [f"# Swiss Wanderweg signpost {fk.fork_id}\n"]
+    plines.extend(f"v {v[0]:.4f} {v[1]:.4f} {v[2]:.4f}\n" for v in verts)
+    plines.extend(f"vt {u:.2f} {v:.2f}\n" for u, v in uvs)
+    plines.extend([f"vn {-tx:.4f} {-ty:.4f} 0.0\n", f"vn {tx:.4f} {ty:.4f} 0.0\n"])
+    plines.extend([
+        "f 1/1/1 2/2/1 3/3/1 4/4/1\n",
+        "f 6/1/2 5/2/2 8/3/2 7/4/2\n",
+        "f 1/1/1 5/1/2 6/2/2 2/2/1\n",
+        "f 4/4/1 3/3/1 7/3/2 8/4/2\n",
+        "f 1/1/1 4/4/1 8/4/2 5/1/2\n",
+        "f 2/2/1 6/2/2 7/3/2 3/3/1\n",
+    ])
+    panel_obj.write_text("".join(plines), encoding="utf-8")
+
+    post_obj = scene_dir / f"{fk.fork_id}_wanderweg_post.obj"
+    r = 0.042
+    bx_p, by_p = sx + 0.055 * tx, sy + 0.055 * ty
+    corners = [
+        (bx_p - r * tx - r * nx, by_p - r * ty - r * ny, sz - 0.12),
+        (bx_p + r * tx - r * nx, by_p + r * ty - r * ny, sz - 0.12),
+        (bx_p + r * tx + r * nx, by_p + r * ty + r * ny, sz - 0.12),
+        (bx_p - r * tx + r * nx, by_p - r * ty + r * ny, sz - 0.12),
+        (bx_p - r * tx - r * nx, by_p - r * ty - r * ny, sz + 1.56),
+        (bx_p + r * tx - r * nx, by_p + r * ty - r * ny, sz + 1.56),
+        (bx_p + r * tx + r * nx, by_p + r * ty + r * ny, sz + 1.56),
+        (bx_p - r * tx + r * nx, by_p - r * ty + r * ny, sz + 1.56),
+    ]
+    pv, puv, pf = [], [], []
+    _append_box_mesh(pv, puv, pf, corners)
+    pl2 = [f"# Wanderweg post {fk.fork_id}\n"]
+    pl2.extend(f"v {x:.4f} {y:.4f} {z:.4f}\n" for x, y, z in pv)
+    pl2.extend(f"vt {u:.2f} {v:.2f}\n" for u, v in puv)
+    pl2.append("vn 0.0 0.0 1.0\n")
+    for idx_q, (a, b, c, d) in enumerate(pf):
+        u0 = (idx_q // 6) * 4 + 1
+        pl2.append(f"f {a}/{u0}/1 {b}/{u0+1}/1 {c}/{u0+2}/1 {d}/{u0+3}/1\n")
+    post_obj.write_text("".join(pl2), encoding="utf-8")
+    return panel_obj, post_obj, tex_p, (sx, sy, sz)
+
+
+def _write_fallen_tree_obj(
+    scene_dir: Path,
+    tag: str,
+    cx: float,
+    cy: float,
+    z_g: float,
+    yaw_rad: float,
+    *,
+    length_m: float = 6.6,
+    r_base: float = 0.34,
+    r_tip: float = 0.19,
+) -> Path:
+    """Build gnarled fallen Norway spruce trunk + broken branch stubs resting across trail."""
+    out_obj = scene_dir / f"{tag}_fallen_spruce.obj"
+    ca, sa = math.cos(yaw_rad), math.sin(yaw_rad)
+    verts, uvs, norms, faces = [], [], [], []
+
+    def _add_tapered_limb(
+        p0: tuple[float, float, float],
+        p1: tuple[float, float, float],
+        r0: float,
+        r1: float,
+        n_rings: int = 8,
+        n_sec: int = 12,
+    ) -> None:
+        v0 = np.asarray(p0, dtype=np.float64)
+        ax = np.asarray(p1, dtype=np.float64) - v0
+        L = max(float(np.linalg.norm(ax)), 1e-6)
+        u_vec = ax / L
+        ref = np.array([0.0, 0.0, 1.0]) if abs(u_vec[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        b1 = np.cross(u_vec, ref)
+        b1 /= max(float(np.linalg.norm(b1)), 1e-6)
+        b2 = np.cross(u_vec, b1)
+        base_idx = len(verts) + 1
+        for ir in range(n_rings + 1):
+            t = ir / n_rings
+            rad = r0 * (1.0 - t) + r1 * t
+            c_pt = v0 + ax * t
+            for j in range(n_sec + 1):
+                ang = 2.0 * math.pi * j / n_sec
+                n_vec = math.cos(ang) * b1 + math.sin(ang) * b2
+                jitter = rad * (1.0 + 0.07 * math.sin(4.0 * ang + 5.0 * t))
+                pt = c_pt + jitter * n_vec
+                verts.append((float(pt[0]), float(pt[1]), float(pt[2])))
+                uvs.append((t * 3.0, j / n_sec))
+                norms.append((float(n_vec[0]), float(n_vec[1]), float(n_vec[2])))
+        stride = n_sec + 1
+        for ir in range(n_rings):
+            for j in range(n_sec):
+                a = base_idx + ir * stride + j
+                b = a + 1
+                c = base_idx + (ir + 1) * stride + j + 1
+                d = c - 1
+                faces.append((a, b, c))
+                faces.append((a, c, d))
+
+    # Main trunk laid along local axis `(ca, sa)` at height resting solidly on gravel.
+    half_l = 0.5 * length_m
+    z_axis = z_g + 0.24
+    _add_tapered_limb(
+        (cx - half_l * ca, cy - half_l * sa, z_axis + 0.06),
+        (cx + half_l * ca, cy + half_l * sa, z_axis - 0.04),
+        r_base, r_tip, n_rings=12, n_sec=14,
+    )
+    # 5 broken splintered spruce branch stubs jutting sideways & up for silhouette richness.
+    stubs = (
+        (-1.8, 0.25, +0.9, 1.3),
+        (-0.8, -0.30, -0.8, 1.1),
+        (+0.3, +0.35, +0.7, 1.2),
+        (+1.3, -0.25, -0.9, 1.0),
+        (+2.1, +0.20, +0.5, 0.9),
+    )
+    nx, ny = -sa, ca
+    for dl, sgn_u, dz_s, blen in stubs:
+        bx = cx + dl * ca
+        by = cy + dl * sa
+        bz = z_axis + 0.06
+        ex = bx + blen * (0.45 * ca + sgn_u * nx)
+        ey = by + blen * (0.45 * sa + sgn_u * ny)
+        ez = bz + dz_s * 0.55 + 0.22
+        _add_tapered_limb((bx, by, bz), (ex, ey, ez), 0.11, 0.035, n_rings=4, n_sec=8)
+
+    lines = [f"# Fallen spruce tree {tag}\n"]
+    lines.extend(f"v {x:.4f} {y:.4f} {z:.4f}\n" for x, y, z in verts)
+    lines.extend(f"vt {u:.3f} {v:.3f}\n" for u, v in uvs)
+    lines.extend(f"vn {nx_v:.4f} {ny_v:.4f} {nz_v:.4f}\n" for nx_v, ny_v, nz_v in norms)
+    lines.extend(f"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n" for a, b, c in faces)
+    out_obj.write_text("".join(lines), encoding="utf-8")
+    return out_obj
+
+
+def _write_barricade_assets(
+    scene_dir: Path,
+    tag: str,
+    cx: float,
+    cy: float,
+    z_g: float,
+    tx: float,
+    ty: float,
+    *,
+    width_m: float = 2.55,
+) -> tuple[Path, Path, Path]:
+    """Build crisp orange-white diagonal striped alpine trail closure barricade + timber legs."""
+    tex_p = scene_dir / f"{tag}_barricade_tex.png"
+    if not tex_p.is_file():
+        img = Image.new("RGB", (512, 128), (242, 240, 234))
+        dr = ImageDraw.Draw(img)
+        for sx_p in range(-128, 640, 72):
+            dr.polygon([(sx_p, 128), (sx_p + 36, 128), (sx_p + 100, 0), (sx_p + 64, 0)], fill=(232, 82, 18))
+        dr.rectangle((0, 0, 511, 127), outline=(38, 38, 38), width=4)
+        img.save(tex_p)
+
+    nx, ny = -ty, tx
+    hw = 0.5 * width_m
+    board_obj = scene_dir / f"{tag}_barricade_boards.obj"
+    bv, buv, bf = [], [], []
+    # Two striped horizontal rails facing approaching robot (`-tx, -ty`) with crisp width=U, height=V mapping.
+    for zc in (z_g + 0.50, z_g + 0.90):
+        hh, hd = 0.11, 0.028
+        f_ll = (cx + hw * nx - hd * tx, cy + hw * ny - hd * ty, zc - hh)
+        f_lr = (cx - hw * nx - hd * tx, cy - hw * ny - hd * ty, zc - hh)
+        f_ur = (cx - hw * nx - hd * tx, cy - hw * ny - hd * ty, zc + hh)
+        f_ul = (cx + hw * nx - hd * tx, cy + hw * ny - hd * ty, zc + hh)
+        b_ll = (f_ll[0] + 2 * hd * tx, f_ll[1] + 2 * hd * ty, f_ll[2])
+        b_lr = (f_lr[0] + 2 * hd * tx, f_lr[1] + 2 * hd * ty, f_lr[2])
+        b_ur = (f_ur[0] + 2 * hd * tx, f_ur[1] + 2 * hd * ty, f_ur[2])
+        b_ul = (f_ul[0] + 2 * hd * tx, f_ul[1] + 2 * hd * ty, f_ul[2])
+        b0 = len(bv) + 1
+        bv.extend([f_ll, f_lr, f_ur, f_ul, b_ll, b_lr, b_ur, b_ul])
+        bf.extend([
+            (b0 + 0, b0 + 1, b0 + 2, b0 + 3),
+            (b0 + 5, b0 + 4, b0 + 7, b0 + 6),
+            (b0 + 0, b0 + 4, b0 + 5, b0 + 1),
+            (b0 + 3, b0 + 2, b0 + 6, b0 + 7),
+            (b0 + 0, b0 + 3, b0 + 7, b0 + 4),
+            (b0 + 1, b0 + 5, b0 + 6, b0 + 2),
+        ])
+    del buv
+    b_lines = [f"# Striped barricade boards {tag}\n"]
+    b_lines.extend(f"v {x:.4f} {y:.4f} {z:.4f}\n" for x, y, z in bv)
+    b_lines.extend(["vt 0.00 0.00\n", "vt 1.00 0.00\n", "vt 1.00 1.00\n", "vt 0.00 1.00\n", "vn 0.0 0.0 1.0\n"])
+    for a, b, c, d in bf:
+        b_lines.append(f"f {a}/1/1 {b}/2/1 {c}/3/1 {d}/4/1\n")
+    board_obj.write_text("".join(b_lines), encoding="utf-8")
+
+    legs_obj = scene_dir / f"{tag}_barricade_legs.obj"
+    lv, luv, lf = [], [], []
+    for side_u in (-hw + 0.18, +hw - 0.18):
+        for sgn_t in (-1.0, +1.0):
+            lx = cx + side_u * nx
+            ly = cy + side_u * ny
+            foot_off = 0.24 * sgn_t
+            top_off = 0.02 * sgn_t
+            r = 0.032
+            pts_b = [
+                (lx + (foot_off - r) * tx - r * nx, ly + (foot_off - r) * ty - r * ny, z_g - 0.08),
+                (lx + (foot_off + r) * tx - r * nx, ly + (foot_off + r) * ty - r * ny, z_g - 0.08),
+                (lx + (foot_off + r) * tx + r * nx, ly + (foot_off + r) * ty + r * ny, z_g - 0.08),
+                (lx + (foot_off - r) * tx + r * nx, ly + (foot_off - r) * ty + r * ny, z_g - 0.08),
+            ]
+            pts_t = [
+                (lx + (top_off - r) * tx - r * nx, ly + (top_off - r) * ty - r * ny, z_g + 1.08),
+                (lx + (top_off + r) * tx - r * nx, ly + (top_off + r) * ty - r * ny, z_g + 1.08),
+                (lx + (top_off + r) * tx + r * nx, ly + (top_off + r) * ty + r * ny, z_g + 1.08),
+                (lx + (top_off - r) * tx + r * nx, ly + (top_off - r) * ty + r * ny, z_g + 1.08),
+            ]
+            _append_box_mesh(lv, luv, lf, pts_b + pts_t)
+    llines = [f"# Barricade timber legs {tag}\n"]
+    llines.extend(f"v {x:.4f} {y:.4f} {z:.4f}\n" for x, y, z in lv)
+    llines.extend(f"vt {u:.2f} {v:.2f}\n" for u, v in luv)
+    llines.append("vn 0.0 0.0 1.0\n")
+    for idx_q, (a, b, c, d) in enumerate(lf):
+        u0 = (idx_q // 6) * 4 + 1
+        llines.append(f"f {a}/{u0}/1 {b}/{u0+1}/1 {c}/{u0+2}/1 {d}/{u0+3}/1\n")
+    legs_obj.write_text("".join(llines), encoding="utf-8")
+    return board_obj, legs_obj, tex_p
+
+
+def _write_stone_cairn_obj(scene_dir: Path, tag: str, cx: float, cy: float, z_g: float, seed: int) -> Path:
+    """Build traditional Swiss alpine trail cairn (4 tapering stacked angular stones)."""
+    out_obj = scene_dir / f"{tag}_cairn.obj"
+    rng = np.random.default_rng(seed)
+    verts, uvs, norms, faces = [], [], [], []
+    z_cur = z_g - 0.05
+    for tier, (rx, ry, rz) in enumerate(((0.40, 0.36, 0.24), (0.31, 0.28, 0.20), (0.22, 0.20, 0.16), (0.14, 0.13, 0.13))):
+        ox = float(rng.uniform(-0.03, 0.03))
+        oy = float(rng.uniform(-0.03, 0.03))
+        rings, sectors = 7, 10
+        base_idx = len(verts) + 1
+        ph = float(rng.uniform(0.0, 2.0 * math.pi))
+        for i in range(rings + 1):
+            phi = (i / rings) * math.pi
+            for j in range(sectors + 1):
+                theta = (j / sectors) * 2.0 * math.pi
+                sx = math.sin(phi) * math.cos(theta)
+                sy = math.sin(phi) * math.sin(theta)
+                sz = math.cos(phi)
+                fac = 1.0 + 0.16 * math.sin(3.0 * theta + ph) * math.cos(2.0 * phi)
+                verts.append((cx + ox + rx * sx * fac, cy + oy + ry * sy * fac, z_cur + rz * (0.5 + 0.5 * sz)))
+                uvs.append((j / sectors, i / rings))
+                norms.append((sx, sy, sz))
+        stride = sectors + 1
+        for i in range(rings):
+            for j in range(sectors):
+                a = base_idx + i * stride + j
+                b = a + 1
+                c = base_idx + (i + 1) * stride + j + 1
+                d = c - 1
+                faces.extend([(a, b, c), (a, c, d)])
+        z_cur += rz * 0.78
+    lines = [f"# Swiss alpine cairn {tag}\n"]
+    lines.extend(f"v {x:.4f} {y:.4f} {z:.4f}\n" for x, y, z in verts)
+    lines.extend(f"vt {u:.2f} {v:.2f}\n" for u, v in uvs)
+    lines.extend(f"vn {nx:.3f} {ny:.3f} {nz:.3f}\n" for nx, ny, nz in norms)
+    lines.extend(f"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n" for a, b, c in faces)
+    out_obj.write_text("".join(lines), encoding="utf-8")
+    return out_obj
+
+
+def _write_puddle_disc_obj(
+    out_obj: Path,
+    route: RoamAlpsRoute,
+    cx: float,
+    cy: float,
+    hs: float,
+    hu: float,
+    yaw_rad: float,
+    *,
+    is_pit: bool = False,
+    z_sink: float = 0.014,
+) -> None:
     out_obj.parent.mkdir(parents=True, exist_ok=True)
-    cx, cy = hz.center_xy
-    hs, hu = hz.half_su
-    ct, st = math.cos(hz.yaw_rad), math.sin(hz.yaw_rad)
+    ct, st = math.cos(yaw_rad), math.sin(yaw_rad)
     rim_zs = []
     for ds_r, du_r in ((-1.12 * hs, 0.0), (1.12 * hs, 0.0), (0.0, -1.12 * hu), (0.0, 1.12 * hu)):
         rim_zs.append(route.ground_at(cx + ct * ds_r - st * du_r, cy + st * ds_r + ct * du_r))
-    is_pit = hz.kind == "pit"
-    z_c = 0.25 * sum(rim_zs) - (0.16 if is_pit else 0.014)
+    z_c = 0.25 * sum(rim_zs) - (0.16 if is_pit else z_sink)
     s_fill = 0.78 if is_pit else 0.98
     u_fill = 0.76 if is_pit else 0.97
     slope_s = (rim_zs[1] - rim_zs[0]) / (2.24 * hs)
@@ -1097,6 +1586,13 @@ def _write_rotated_puddle_water_obj(out_obj: Path, route: RoamAlpsRoute, hz: Alp
     lines.extend(f"vn {nx:.5f} {ny:.5f} {nz:.5f}\n" for nx, ny, nz in norms)
     lines.extend(f"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n" for a, b, c in faces)
     out_obj.write_text("".join(lines), encoding="utf-8")
+
+
+def _write_rotated_puddle_water_obj(out_obj: Path, route: RoamAlpsRoute, hz: AlpineHazard) -> None:
+    _write_puddle_disc_obj(
+        out_obj, route, hz.center_xy[0], hz.center_xy[1], hz.half_su[0], hz.half_su[1], hz.yaw_rad,
+        is_pit=(hz.kind == "pit"),
+    )
 
 
 def _build_topdown_alps_raster(
@@ -1156,6 +1652,13 @@ def _build_minimap_from_raster(
         return np.column_stack([px, py])
 
     cv2.polylines(bgr, [_w2px(field.trail_ref_xy)], False, (235, 235, 235), 1, cv2.LINE_AA)
+    for fk in field.route.forks:
+        sf = np.linspace(fk.s_split, fk.s_merge, 48)
+        pxf = np.interp(sf, field.route.s_tab, field.route.xy_tab[:, 0]) + fk.branch_u(sf) * np.interp(sf, field.route.s_tab, field.route.n_tab[:, 0])
+        pyf = np.interp(sf, field.route.s_tab, field.route.xy_tab[:, 1]) + fk.branch_u(sf) * np.interp(sf, field.route.s_tab, field.route.n_tab[:, 1])
+        cv2.polylines(bgr, [_w2px(np.column_stack([pxf, pyf]))], False, (235, 235, 235), 1, cv2.LINE_AA)
+        b_pt = field.route.pose_at_s(fk.block_s)[:2]
+        cv2.circle(bgr, tuple(_w2px(np.asarray([b_pt]))[0]), 4, (0, 145, 255), -1, cv2.LINE_AA)
     for hz in field.zones:
         col = (40, 80, 240) if hz.kind in ("pit", "puddle") else (30, 175, 245)
         cv2.circle(bgr, tuple(_w2px(np.asarray([hz.center_xy]))[0]), 3, col, -1, cv2.LINE_AA)
@@ -1175,19 +1678,23 @@ def _build_blender_alps_assets(
     route: RoamAlpsRoute,
     paths: dict[str, Path],
 ) -> tuple[Path, Path, dict[str, list[Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    # 1) Corridor `.npz` (`0.20 m` dense around craters/puddles, `0.34 m` hazards, `1.15 m` straights) with 8-channel attrs.
+    # 1) Corridor `.npz` (`0.20 m` dense around craters/puddles/forks, `0.34 m` features, `1.15 m` straights) with widened fork support.
     s_pts: list[float] = []
     s_cur = -4.0
     while s_cur <= route.s_total + 4.0:
         s_pts.append(s_cur)
-        near_crater = any(hz.kind in ("puddle", "pit") and abs(s_cur - hz.s_center) <= 4.5 for hz in route.hazards)
-        near_feat = any(abs(s_cur - hz.s_center) <= 7.0 for hz in route.hazards)
-        s_cur += 0.20 if near_crater else (0.34 if near_feat else 1.15)
+        near_crater = any(hz.kind in ("puddle", "pit") and abs(s_cur - hz.s_center) <= 4.5 for hz in route.hazards) or any(
+            abs(s_cur - fk.block_s) <= 5.5 for fk in route.forks
+        )
+        near_feat = any(abs(s_cur - hz.s_center) <= 7.0 for hz in route.hazards) or any(
+            (fk.s_split - 3.0) <= s_cur <= (fk.s_merge + 3.0) for fk in route.forks
+        )
+        s_cur += 0.22 if near_crater else (0.36 if near_feat else 1.15)
     s_arr = np.asarray(s_pts, dtype=np.float64)
     u_arr = np.array([
-        -12.5, -10.0, -8.0, -6.2, -4.6, -3.65, -3.25, -2.75, -2.25, -1.85, -1.45, -1.10,
-        -0.78, -0.48, -0.24, 0.0, 0.24, 0.48, 0.78, 1.10, 1.45, 1.85, 2.25, 2.75,
-        3.25, 3.65, 4.6, 6.2, 8.0, 10.0, 12.5,
+        -14.5, -12.2, -10.5, -9.2, -8.3, -7.8, -7.1, -6.3, -5.5, -4.7, -3.9, -3.3, -2.75,
+        -2.25, -1.85, -1.45, -1.10, -0.78, -0.48, -0.24, 0.0,
+        0.24, 0.48, 0.78, 1.10, 1.45, 1.85, 2.25, 2.75, 3.3, 3.9, 4.7, 5.5, 6.3, 7.1, 7.8, 8.3, 9.2, 10.5, 12.2, 14.5,
     ], dtype=np.float64)
 
     nr, nc = len(s_arr), len(u_arr)
@@ -1203,6 +1710,8 @@ def _build_blender_alps_assets(
     WY = py[:, None] + ny[:, None] * u_arr[None, :]
     Z_cor, m_cor = route.eval_terrain(WX.ravel(), WY.ravel())
     Z_cor = Z_cor.reshape(nr, nc)
+    Z_cor[0, :] -= 0.45
+    Z_cor[-1, :] -= 0.45
 
     verts = np.column_stack([WX.ravel(), WY.ravel(), Z_cor.ravel()]).astype(np.float32)
     idx_grid = np.arange(nr * nc, dtype=np.int32).reshape(nr, nc)
@@ -1236,7 +1745,7 @@ def _build_blender_alps_assets(
     backdrop_npz = scene_dir / "roam_alps_backdrop.npz"
     np.savez(backdrop_npz, verts=b_verts, faces=b_faces)
 
-    # 3) Twin emerald lakes, rustic wooden pasture fences, distant Swiss chalet & Zone 5 "DANGER" sign.
+    # 3) Twin lakes, pasture fences, chalet, yellow Swiss Wanderweg fork signposts, stone cairns & sudden fork props.
     l1_obj = scene_dir / "lake_seealpsee.obj"
     l2_obj = scene_dir / "lake_tarn.obj"
     _write_lake_sheet_obj(l1_obj, LAKE_1_CENTER[0], LAKE_1_CENTER[1], LAKE_1_RADII[0], LAKE_1_RADII[1], LAKE_1_Z)
@@ -1244,16 +1753,11 @@ def _build_blender_alps_assets(
 
     fence_1_obj = scene_dir / "pasture_fence_zone1.obj"
     fence_3_obj = scene_dir / "pasture_fence_zone3.obj"
-    _write_pasture_fence_obj(fence_1_obj, route, 55.0, 210.0, +5.8, step_m=3.2)
+    _write_pasture_fence_obj(fence_1_obj, route, 55.0, 204.0, +5.8, step_m=3.2)
     _write_pasture_fence_obj(fence_3_obj, route, 860.0, 1040.0, -6.0, step_m=3.2)
 
     chalet_z = float(_eval_alps_backdrop_z(route, np.array([255.0]), np.array([165.0]))[0])
     chalet_wall_obj, chalet_roof_obj = _write_swiss_chalet_objs(scene_dir, 255.0, 165.0, chalet_z, -0.35)
-
-    sx_d, sy_d, tx_d, ty_d, nx_d, ny_d = route.pose_at_s(1765.0)
-    sign_x, sign_y = sx_d + 1.85 * nx_d, sy_d + 1.85 * ny_d
-    sign_z = route.ground_at(sign_x, sign_y)
-    panel_obj, post_obj, sign_tex = _write_danger_sign_assets(scene_dir, sign_x, sign_y, sign_z, tx_d, ty_d)
 
     extra_meshes: list[dict[str, Any]] = [
         {"obj": str(l1_obj.resolve()), "mat": "alpine_lake", "shadow": False},
@@ -1262,11 +1766,73 @@ def _build_blender_alps_assets(
         {"obj": str(fence_3_obj.resolve()), "mat": "timber", "shadow": True},
         {"obj": str(chalet_wall_obj.resolve()), "mat": "chalet_wood", "shadow": True},
         {"obj": str(chalet_roof_obj.resolve()), "mat": "chalet_roof", "shadow": True},
-        {"obj": str(panel_obj.resolve()), "mat": "textured_sign", "tex": str(sign_tex.resolve()), "shadow": True},
-        {"obj": str(post_obj.resolve()), "mat": "bark", "shadow": True},
     ]
 
-    # 4) Feathered Norway spruces, sunlit Zone 2 woodland, 52k fine 3D grass tufts, 14k wildflowers, 9k cobbles.
+    # Yellow Swiss hiking Wanderweg fork signposts at all 4 fork Y-wedges.
+    for fk in route.forks:
+        sp_panel, sp_post, sp_tex, _ = _write_swiss_fork_signpost_assets(scene_dir, fk, route)
+        extra_meshes.append({"obj": str(sp_panel.resolve()), "mat": "textured_sign", "tex": str(sp_tex.resolve()), "shadow": True})
+        extra_meshes.append({"obj": str(sp_post.resolve()), "mat": "timber", "shadow": True})
+
+    # Rustic stacked stone cairns beside Zone 3 & Zone 5 alpine trails (`|u| = 4.2 m`).
+    for idx_c, (sc_c, uc_c) in enumerate(((910.0, +4.2), (1060.0, -4.2), (1680.0, +4.2), (1840.0, -4.2))):
+        px_c, py_c, _, _, nx_c, ny_c = route.pose_at_s(sc_c)
+        cx_w, cy_w = px_c + uc_c * nx_c, py_c + uc_c * ny_c
+        cairn_obj = _write_stone_cairn_obj(scene_dir, f"cairn_{idx_c}", cx_w, cy_w, route.ground_at(cx_w, cy_w), seed=510 + idx_c * 17)
+        extra_meshes.append({"obj": str(cairn_obj.resolve()), "mat": "stone_cairn", "shadow": True})
+
+    # Sudden Branch A closure props: F1 twin flood barricades+sign, F2 giant fallen spruce, F3 twin landslide barricades+sign, F4 twin washout barricades+DANGER sign.
+    f1 = route.forks[0]
+    p1x, p1y, t1x, t1y, n1x, n1y = route.pose_at_s(f1.block_s - 2.0)
+    for b_idx, u_off in enumerate((-1.45, +1.45)):
+        bx1, by1 = p1x + u_off * n1x, p1y + u_off * n1y
+        b1_board, b1_legs, b1_tex = _write_barricade_assets(scene_dir, f"f1_{b_idx}", bx1, by1, route.ground_at(bx1, by1), t1x, t1y, width_m=2.60)
+        extra_meshes.append({"obj": str(b1_board.resolve()), "mat": "textured_barricade", "tex": str(b1_tex.resolve()), "shadow": True})
+        extra_meshes.append({"obj": str(b1_legs.resolve()), "mat": "timber", "shadow": True})
+    s1x, s1y = p1x - 0.35 * t1x, p1y - 0.35 * t1y
+    s1_p, s1_post, s1_tex = _write_danger_sign_assets(
+        scene_dir, s1x, s1y, route.ground_at(s1x, s1y),
+        t1x, t1y, tag="f1_flood", title="TRAIL CLOSED", subtitle="FLOODED AHEAD", accent_rgb=(210, 52, 24),
+    )
+    extra_meshes.append({"obj": str(s1_p.resolve()), "mat": "textured_sign", "tex": str(s1_tex.resolve()), "shadow": True})
+    extra_meshes.append({"obj": str(s1_post.resolve()), "mat": "bark", "shadow": True})
+
+    f2 = route.forks[1]
+    p2x, p2y, t2x, t2y, _, _ = route.pose_at_s(f2.block_s)
+    log_obj = _write_fallen_tree_obj(scene_dir, "f2", p2x, p2y, route.ground_at(p2x, p2y), math.atan2(t2y, t2x) + math.pi * 0.5 + 0.12, length_m=7.4)
+    extra_meshes.append({"obj": str(log_obj.resolve()), "mat": "fallen_spruce", "shadow": True})
+
+    f3 = route.forks[2]
+    p3x, p3y, t3x, t3y, n3x, n3y = route.pose_at_s(f3.block_s - 2.0)
+    for b_idx, u_off in enumerate((-1.40, +1.40)):
+        bx3, by3 = p3x + u_off * n3x, p3y + u_off * n3y
+        b3_board, b3_legs, b3_tex = _write_barricade_assets(scene_dir, f"f3_{b_idx}", bx3, by3, route.ground_at(bx3, by3), t3x, t3y, width_m=2.55)
+        extra_meshes.append({"obj": str(b3_board.resolve()), "mat": "textured_barricade", "tex": str(b3_tex.resolve()), "shadow": True})
+        extra_meshes.append({"obj": str(b3_legs.resolve()), "mat": "timber", "shadow": True})
+    s3x, s3y = p3x - 0.35 * t3x, p3y - 0.35 * t3y
+    s3_p, s3_post, s3_tex = _write_danger_sign_assets(
+        scene_dir, s3x, s3y, route.ground_at(s3x, s3y),
+        t3x, t3y, tag="f3_landslide", title="TRAIL CLOSED", subtitle="LANDSLIDE AHEAD", accent_rgb=(215, 78, 12),
+    )
+    extra_meshes.append({"obj": str(s3_p.resolve()), "mat": "textured_sign", "tex": str(s3_tex.resolve()), "shadow": True})
+    extra_meshes.append({"obj": str(s3_post.resolve()), "mat": "bark", "shadow": True})
+
+    f4 = route.forks[3]
+    p4x, p4y, t4x, t4y, n4x, n4y = route.pose_at_s(f4.block_s - 2.2)
+    for b_idx, u_off in enumerate((-1.55, +1.55)):
+        bx4, by4 = p4x + u_off * n4x, p4y + u_off * n4y
+        b4_board, b4_legs, b4_tex = _write_barricade_assets(scene_dir, f"f4_{b_idx}", bx4, by4, route.ground_at(bx4, by4), t4x, t4y, width_m=2.60)
+        extra_meshes.append({"obj": str(b4_board.resolve()), "mat": "textured_barricade", "tex": str(b4_tex.resolve()), "shadow": True})
+        extra_meshes.append({"obj": str(b4_legs.resolve()), "mat": "timber", "shadow": True})
+    s4x, s4y = p4x - 0.35 * t4x, p4y - 0.35 * t4y
+    s4_p, s4_post, s4_tex = _write_danger_sign_assets(
+        scene_dir, s4x, s4y, route.ground_at(s4x, s4y),
+        t4x, t4y, tag="f4_washout", title="DANGER", subtitle="TRAIL WASHOUT", accent_rgb=(195, 22, 22),
+    )
+    extra_meshes.append({"obj": str(s4_p.resolve()), "mat": "textured_sign", "tex": str(s4_tex.resolve()), "shadow": True})
+    extra_meshes.append({"obj": str(s4_post.resolve()), "mat": "bark", "shadow": True})
+
+    # 4) Feathered Norway spruces, forested fork islands, irregular alpine hillside groves, 58k grass tufts, 14k wildflowers, 9k cobbles.
     rng = np.random.default_rng(2611)
     trees: list[dict[str, Any]] = []
     for _ in range(2200):
@@ -1285,7 +1851,6 @@ def _build_blender_alps_assets(
         if st_t < 330.0 and side < 0.0 and rng.random() < 0.78:
             continue
         dist_u = float(rng.uniform(6.0, 23.0))
-        # Leave clear sky reflection directly behind H09 (s=1355m) so SAN sees crisp water puddle reflection.
         if 1345.0 <= st_t <= 1380.0 and dist_u <= 7.5:
             continue
         px_t, py_t, _, _, nx_t, ny_t = route.pose_at_s(st_t)
@@ -1294,15 +1859,18 @@ def _build_blender_alps_assets(
             continue
         if np.hypot((tx_w - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (ty_w - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) < 1.15:
             continue
-        _, _, d_near, _, _ = route.project_xy_to_su(tx_w, ty_w)
-        if float(d_near[0]) < 5.8:
+        s_near, u_near, d_near, _, _ = route.project_xy_to_su(tx_w, ty_w)
+        d_nt = float(route.nearest_trail_offset(float(s_near[0]), float(u_near[0])))
+        if d_nt < 5.5 or float(d_near[0]) < 5.5:
+            continue
+        if any((fk.s_split - 12.0) <= float(s_near[0]) <= (fk.s_merge + 8.0) for fk in route.forks) and d_nt < 7.5:
             continue
         z_t = route.ground_at(tx_w, ty_w)
         if dist_u > 9.5 or rng.random() < 0.78:
             if 400.0 <= st_t <= 820.0 and rng.random() < 0.38:
                 kind = "tree_airy"
                 sc = float(rng.uniform(0.90, 1.45))
-                z_t -= 0.55  # Bury urban trunk support stakes below alpine forest floor.
+                z_t -= 0.55
             else:
                 kind = "tree_spruce"
                 sc = float(rng.uniform(1.05, 1.95))
@@ -1311,24 +1879,39 @@ def _build_blender_alps_assets(
             sc = float(rng.uniform(0.85, 1.45))
         trees.append({"kind": kind, "pos": [tx_w, ty_w, z_t], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": sc})
 
-    # Valley/hillside spruce clusters flanking Seealpsee north shore & Zone 2 woodland (~260 trees).
-    for _ in range(260):
-        tx_w = float(rng.uniform(50.0, 620.0))
-        ty_w = float(rng.uniform(15.0, 420.0))
-        if np.hypot((tx_w - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (ty_w - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) < 1.18:
-            continue
-        if np.hypot((tx_w - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (ty_w - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) < 1.18:
-            continue
-        _, _, d_near, _, _ = route.project_xy_to_su(tx_w, ty_w)
-        if float(d_near[0]) < 15.0:
-            continue
-        trees.append({"kind": "tree_spruce", "pos": [tx_w, ty_w, float(_eval_alps_backdrop_z(route, np.array([tx_w]), np.array([ty_w]))[0])], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(1.25, 2.15))})
+    # Plant dedicated Norway spruces & alpine shrubs along the 4 separating islands between Branch A and Branch B.
+    for fk in route.forks:
+        n_isl_trees = 5 if fk.fork_id != "F4_Washout" else 3
+        for s_it in np.linspace(fk.s_split + 15.0, fk.s_merge - 15.0, n_isl_trees):
+            px_i, py_i, _, _, nx_i, ny_i = route.pose_at_s(float(s_it))
+            u_isl = 0.50 * float(fk.branch_u(float(s_it))) + float(rng.uniform(-0.35, 0.35))
+            tx_i, ty_i = px_i + u_isl * nx_i, py_i + u_isl * ny_i
+            z_i = route.ground_at(tx_i, ty_i)
+            trees.append({"kind": "tree_spruce", "pos": [tx_i, ty_i, z_i], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(0.88, 1.28))})
+            trees.append({"kind": "shrub", "pos": [tx_i + float(rng.uniform(-0.8, 0.8)), ty_i + float(rng.uniform(-0.8, 0.8)), z_i], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(0.75, 1.15))})
 
-    # 52,000 lush fine 9-blade 3D meadow grass tufts densely bordering all grassy pasture corridors (`u = ±1.48..±6.4 m`).
+    # Irregular multi-tree hillside/valley alpine spruce groves (~580 trees across 56 natural clusters).
+    for _ in range(56):
+        cx_g = float(rng.uniform(50.0, 620.0))
+        cy_g = float(rng.uniform(15.0, 440.0))
+        n_mem = int(rng.integers(8, 14))
+        for _m in range(n_mem):
+            tx_w = cx_g + float(rng.normal(0.0, 7.2))
+            ty_w = cy_g + float(rng.normal(0.0, 7.2))
+            if np.hypot((tx_w - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (ty_w - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) < 1.18:
+                continue
+            if np.hypot((tx_w - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (ty_w - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) < 1.18:
+                continue
+            s_near, u_near, d_near, _, _ = route.project_xy_to_su(tx_w, ty_w)
+            if float(route.nearest_trail_offset(float(s_near[0]), float(u_near[0]))) < 14.0 or float(d_near[0]) < 14.0:
+                continue
+            trees.append({"kind": "tree_spruce", "pos": [tx_w, ty_w, float(_eval_alps_backdrop_z(route, np.array([tx_w]), np.array([ty_w]))[0])], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(1.15, 2.20))})
+
+    # 58,000 fine 9-blade 3D meadow grass tufts bordering Branch A, Branch B, islands & feathery trail verges.
     s_mg: list[float] = []
     u_mg: list[float] = []
     sc_mg: list[float] = []
-    for _ in range(52000):
+    for _ in range(51000):
         st_g = float(rng.uniform(0.0, 1710.0))
         if 430.0 <= st_g <= 790.0 and rng.random() < 0.45:
             st_g = float(rng.uniform(1270.0, 1620.0))
@@ -1336,11 +1919,48 @@ def _build_blender_alps_assets(
         ug = side * (float(rng.uniform(1.48, 3.80)) if rng.random() < 0.72 else float(rng.uniform(3.80, 6.40)))
         if 950.0 <= st_g <= 1230.0 and abs(ug) < 3.4:
             continue
+        if float(route.nearest_trail_offset(st_g, ug)) < 1.48:
+            continue
         if any(abs(st_g - hz.s_center) < 3.6 and abs(ug - hz.u_offset) < 2.2 for hz in route.hazards):
+            continue
+        if any(abs(st_g - fk.block_s) < 4.5 and abs(ug) < 3.5 for fk in route.forks):
             continue
         s_mg.append(st_g)
         u_mg.append(ug)
         sc_mg.append(float(rng.uniform(0.72, 1.32)))
+
+    # Add 4,200 dedicated meadow tufts on Branch B outer verges & fork separating islands.
+    for fk in route.forks:
+        if fk.fork_id == "F4_Washout":
+            continue
+        for _ in range(1400):
+            st_f = float(rng.uniform(fk.s_split, fk.s_merge))
+            ub = float(fk.branch_u(st_f))
+            if rng.random() < 0.48:
+                # Separating island lush turf.
+                uf = 0.50 * ub + float(rng.uniform(-1.65, +1.65))
+            else:
+                uf = ub + (-1.0 if rng.random() < 0.5 else 1.0) * float(rng.uniform(1.48, 3.60))
+            if float(route.nearest_trail_offset(st_f, uf)) < 1.48:
+                continue
+            s_mg.append(st_f)
+            u_mg.append(uf)
+            sc_mg.append(float(rng.uniform(0.70, 1.28)))
+
+    # Add 3,200 delicate low grass wisps feathering right along the gravel-to-meadow border (`1.30..1.58 m`).
+    for _ in range(3200):
+        st_e = float(rng.uniform(0.0, 1700.0))
+        if 950.0 <= st_e <= 1230.0:
+            continue
+        ue = (-1.0 if rng.random() < 0.5 else 1.0) * float(rng.uniform(1.30, 1.58))
+        if float(route.nearest_trail_offset(st_e, ue)) < 1.30:
+            continue
+        if any(abs(st_e - hz.s_center) < 3.6 and abs(ue - hz.u_offset) < 2.2 for hz in route.hazards):
+            continue
+        s_mg.append(st_e)
+        u_mg.append(ue)
+        sc_mg.append(float(rng.uniform(0.42, 0.78)))
+
     s_mga = np.asarray(s_mg, dtype=np.float64)
     u_mga = np.asarray(u_mg, dtype=np.float64)
     g_px = np.interp(s_mga, route.s_tab, route.xy_tab[:, 0]) + u_mga * np.interp(s_mga, route.s_tab, route.n_tab[:, 0])
@@ -1352,7 +1972,7 @@ def _build_blender_alps_assets(
     yaw_mga = rng.uniform(0.0, 2.0 * math.pi, size=len(s_mga))
     meadow_grass_xyz = np.column_stack([g_px[keep_mg], g_py[keep_mg], g_pz[keep_mg], np.asarray(sc_mg)[keep_mg], yaw_mga[keep_mg]]).tolist()
 
-    # 14,000 delicate alpine wildflowers nestled in Zone 1, early Zone 3 & Zone 4 meadow grass tufts.
+    # 14,000 delicate alpine wildflowers nestled in Zone 1, early Zone 3 & Zone 4 meadow grass tufts + islands.
     s_wf: list[float] = []
     u_wf: list[float] = []
     for _ in range(14000):
@@ -1365,7 +1985,11 @@ def _build_blender_alps_assets(
             st_w = float(rng.uniform(1270.0, 1620.0))
         side = -1.0 if rng.random() < 0.5 else 1.0
         uw = side * float(rng.uniform(1.62, 5.20))
+        if float(route.nearest_trail_offset(st_w, uw)) < 1.62:
+            continue
         if any(abs(st_w - hz.s_center) < 3.6 and abs(uw - hz.u_offset) < 2.2 for hz in route.hazards):
+            continue
+        if any(abs(st_w - fk.block_s) < 4.5 and abs(uw) < 3.5 for fk in route.forks):
             continue
         s_wf.append(st_w)
         u_wf.append(uw)
@@ -1387,6 +2011,8 @@ def _build_blender_alps_assets(
         st_r = float(rng.uniform(800.0, route.s_total + 15.0))
         side = -1.0 if rng.random() < 0.5 else 1.0
         ur = side * float(rng.uniform(2.90, 6.40))
+        if float(route.nearest_trail_offset(st_r, ur)) < 2.20:
+            continue
         px_r, py_r, _, _, nx_r, ny_r = route.pose_at_s(st_r)
         rx, ry = px_r + ur * nx_r, py_r + ur * ny_r
         scree_xyz.append([rx, ry, route.ground_at(rx, ry)])
@@ -1409,6 +2035,10 @@ def _build_blender_alps_assets(
             uc = side * float(rng.uniform(0.95, 1.42))
             sc_c = float(rng.uniform(0.042, 0.080))
         if any(abs(st_c - hz.s_center) < 3.6 and abs(uc - hz.u_offset) < 1.8 for hz in route.hazards):
+            continue
+        if any(abs(st_c - fk.block_s) < 4.5 and abs(uc) < 3.5 for fk in route.forks):
+            continue
+        if 1090.0 <= st_c <= 1158.0 and abs(uc - route.forks[2].branch_u(st_c)) < 1.55:
             continue
         px_c, py_c, _, _, nx_c, ny_c = route.pose_at_s(st_c)
         cx_p, cy_p = px_c + uc * nx_c, py_c + uc * ny_c
@@ -1499,46 +2129,137 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
             "condim": "3", "friction": "1.0 0.02 0.001",
         })
 
-    # 2) Physical rockfall boulders + same-source PCD cylinders + H12 "DANGER" sign box collider.
+    # 2) Physical rockfall boulders + cairns + Wanderweg posts (static) vs sudden F1..F4 blockages (live only).
     collider_pts: list[np.ndarray] = []
+    sudden_pts: list[np.ndarray] = []
     bl_props: list[dict[str, Any]] = []
+
+    def _add_boulder(bx: float, by: float, sc_b: float, yaw_b: float, name: str, *, sudden: bool) -> None:
+        bz = route.ground_at(bx, by) - 0.05
+        ET.SubElement(wb, "geom", {
+            "name": name, "type": "mesh", "mesh": "mesh_boulder_med", "material": "mat_boulder_med",
+            "pos": f"{bx:.3f} {by:.3f} {bz:.3f}", "euler": f"0 0 {yaw_b:.3f}",
+            "group": "1", "contype": "1", "conaffinity": "1",
+        })
+        bl_props.append({
+            "key": "boulder_med", "obj": str(paths["boulder_med_obj"].resolve()), "tex": str(paths["rock_tex"].resolve()),
+            "pos": [bx, by, bz], "euler": [0.0, 0.0, yaw_b], "scale": [sc_b, sc_b, sc_b * 0.92],
+        })
+        pts_cyl = _sample_cylinder_pcd(bx, by, bz, 0.58 * sc_b, 0.92 * sc_b, step=0.14)
+        (sudden_pts if sudden else collider_pts).append(pts_cyl)
+
     for hz in route.hazards:
         if not hz.boulder_specs:
             continue
         _, _, tx, ty, nx, ny = route.pose_at_s(hz.s_center)
         for bi, (ds_b, du_b, sc_b, yaw_b) in enumerate(hz.boulder_specs):
-            bx = hz.center_xy[0] + ds_b * tx + du_b * nx
-            by = hz.center_xy[1] + ds_b * ty + du_b * ny
-            bz = route.ground_at(bx, by) - 0.05
-            ET.SubElement(wb, "geom", {
-                "name": f"boulder_{hz.zone_id}_{bi}", "type": "mesh",
-                "mesh": "mesh_boulder_med", "material": "mat_boulder_med",
-                "pos": f"{bx:.3f} {by:.3f} {bz:.3f}", "euler": f"0 0 {yaw_b:.3f}",
-                "group": "1", "contype": "1", "conaffinity": "1",
-            })
-            bl_props.append({
-                "key": "boulder_med",
-                "obj": str(paths["boulder_med_obj"].resolve()),
-                "tex": str(paths["rock_tex"].resolve()),
-                "pos": [bx, by, bz],
-                "euler": [0.0, 0.0, yaw_b],
-                "scale": [sc_b, sc_b, sc_b * 0.92],
-            })
-            collider_pts.append(_sample_cylinder_pcd(bx, by, bz, 0.58 * sc_b, 0.92 * sc_b, step=0.14))
+            _add_boulder(hz.center_xy[0] + ds_b * tx + du_b * nx, hz.center_xy[1] + ds_b * ty + du_b * ny, sc_b, yaw_b, f"boulder_{hz.zone_id}_{bi}", sudden=False)
 
-    # Add physical + map.pcd collider points for the H12 "DANGER" sign board/posts (`s = 1765.0, u = +1.85`).
-    sx_d, sy_d, tx_d, ty_d, nx_d, ny_d = route.pose_at_s(1765.0)
-    sign_x, sign_y = sx_d + 1.85 * nx_d, sy_d + 1.85 * ny_d
-    sign_z = route.ground_at(sign_x, sign_y)
-    collider_pts.append(_sample_cylinder_pcd(sign_x, sign_y, sign_z, 0.44, 1.35, step=0.14))
+    # Static physical colliders for stone cairns and Wanderweg fork signpost posts.
+    for idx_c, (sc_c, uc_c) in enumerate(((910.0, +4.2), (1060.0, -4.2), (1680.0, +4.2), (1840.0, -4.2))):
+        px_c, py_c, _, _, nx_c, ny_c = route.pose_at_s(sc_c)
+        cx_w, cy_w = px_c + uc_c * nx_c, py_c + uc_c * ny_c
+        zc_w = route.ground_at(cx_w, cy_w)
+        ET.SubElement(wb, "geom", {
+            "name": f"cairn_geom_{idx_c}", "type": "cylinder", "size": "0.42 0.35",
+            "pos": f"{cx_w:.3f} {cy_w:.3f} {zc_w + 0.35:.3f}", "group": "1", "contype": "1", "conaffinity": "1",
+        })
+        collider_pts.append(_sample_cylinder_pcd(cx_w, cy_w, zc_w, 0.44, 0.72, step=0.14))
+
+    for fk in route.forks:
+        s_wp = fk.s_split + 8.5
+        px_w, py_w, tx_w, ty_w, nx_w, ny_w = route.pose_at_s(s_wp)
+        ux_w = 0.50 * float(fk.branch_u(s_wp))
+        wx, wy = px_w + ux_w * nx_w, py_w + ux_w * ny_w
+        wz = route.ground_at(wx, wy)
+        ET.SubElement(wb, "geom", {
+            "name": f"wanderweg_{fk.fork_id}", "type": "box", "size": "0.08 0.45 0.78",
+            "pos": f"{wx:.3f} {wy:.3f} {wz + 0.78:.3f}", "euler": f"0 0 {math.atan2(ty_w, tx_w):.4f}",
+            "rgba": "0.95 0.78 0.08 1", "group": "1", "contype": "1", "conaffinity": "1",
+        })
+        collider_pts.append(_sample_cylinder_pcd(wx, wy, wz, 0.32, 1.50, step=0.14))
+
+    # Sudden Branch A F1..F4 physical obstacles (MuJoCo + live LiDAR + Blender ONLY; NOT in static map.pcd!).
+    # F1: 8 overlapping driftwood/scree boulders spanning `-2.85..+3.15` + flood barricade across flash-flooded Branch A.
+    p1x, p1y, t1x, t1y, n1x, n1y = route.pose_at_s(route.forks[0].block_s)
+    f1_specs = (
+        (-0.3, -2.85, 0.96, 0.4), (+0.2, -1.90, 1.04, 1.2), (-0.2, -0.95, 1.08, 2.0), (+0.3, 0.00, 1.12, 0.7),
+        (-0.2, +0.95, 1.06, 1.8), (+0.2, +1.95, 1.02, 2.5), (-0.1, +2.95, 0.96, 0.9), (+2.2, +3.15, 0.95, 1.6),
+    )
+    for bi, (ds_b, du_b, sc_b, yb) in enumerate(f1_specs):
+        _add_boulder(p1x + ds_b * t1x + du_b * n1x, p1y + ds_b * t1y + du_b * n1y, sc_b, yb, f"sudden_F1_boulder_{bi}", sudden=True)
+    b1x, b1y, t1xb, t1yb, n1xb, n1yb = route.pose_at_s(route.forks[0].block_s - 2.0)
+    for b_idx, u_off in enumerate((-1.45, +1.45)):
+        bx1, by1 = b1x + u_off * n1xb, b1y + u_off * n1yb
+        bz1 = route.ground_at(bx1, by1)
+        ET.SubElement(wb, "geom", {
+            "name": f"sudden_F1_barricade_{b_idx}", "type": "box", "size": "0.18 1.32 0.56",
+            "pos": f"{bx1:.3f} {by1:.3f} {bz1 + 0.56:.3f}", "euler": f"0 0 {math.atan2(t1yb, t1xb):.4f}",
+            "rgba": "0.92 0.24 0.10 1", "group": "1", "contype": "1", "conaffinity": "1",
+        })
+    for du_bar in np.linspace(-2.85, 2.85, 13):
+        bx_s, by_s = b1x + float(du_bar) * n1xb, b1y + float(du_bar) * n1yb
+        sudden_pts.append(_sample_cylinder_pcd(bx_s, by_s, route.ground_at(bx_s, by_s), 0.28, 1.25, step=0.14))
+
+    # F2: Giant fallen Norway spruce log spanning Branch A wall-to-wall (`u = -3.4..+3.4`) + end root boulders.
+    p2x, p2y, t2x, t2y, n2x, n2y = route.pose_at_s(route.forks[1].block_s)
+    z2 = route.ground_at(p2x, p2y)
+    log_yaw = math.atan2(t2y, t2x) + math.pi * 0.5 + 0.12
+    cl, sl = math.cos(log_yaw), math.sin(log_yaw)
     ET.SubElement(wb, "geom", {
-        "name": "danger_sign_geom", "type": "box", "size": "0.08 0.58 0.72",
-        "pos": f"{sign_x:.3f} {sign_y:.3f} {sign_z + 0.72:.3f}",
-        "euler": f"0 0 {math.atan2(ty_d, tx_d):.4f}",
-        "rgba": "0.85 0.12 0.12 1", "group": "1", "contype": "1", "conaffinity": "1",
+        "name": "sudden_F2_fallen_log", "type": "box", "size": "3.65 0.36 0.38",
+        "pos": f"{p2x:.3f} {p2y:.3f} {z2 + 0.24:.3f}", "euler": f"0 0 {log_yaw:.4f}",
+        "rgba": "0.34 0.24 0.14 1", "group": "1", "contype": "1", "conaffinity": "1",
     })
+    for dl in np.linspace(-3.4, 3.4, 15):
+        lx, ly = p2x + float(dl) * cl, p2y + float(dl) * sl
+        sudden_pts.append(_sample_cylinder_pcd(lx, ly, route.ground_at(lx, ly), 0.38, 0.80, step=0.14))
+    for bi, (ds_b, du_b, sc_b, yb) in enumerate(((-0.2, -2.75, 0.86, 0.7), (+0.2, +2.75, 0.88, 2.1))):
+        _add_boulder(p2x + ds_b * t2x + du_b * n2x, p2y + ds_b * t2y + du_b * n2y, sc_b, yb, f"sudden_F2_root_{bi}", sudden=True)
 
-    # 3) Water sheets for puddle zones & deep pit rainwater pools.
+    # F3: 7 overlapping rockslide boulders across full width (`u = -2.85..+2.85`) + twin barricades + TRAIL CLOSED sign.
+    p3x, p3y, t3x, t3y, n3x, n3y = route.pose_at_s(route.forks[2].block_s)
+    f3_specs = (
+        (-0.2, -2.82, 0.94, 0.4), (+0.2, -1.85, 1.04, 1.4), (-0.1, -0.90, 1.12, 2.2),
+        (+0.3, +0.05, 1.15, 0.8), (-0.2, +1.00, 1.08, 1.9), (+0.2, +1.95, 1.00, 0.2), (-0.1, +2.85, 0.92, 2.6),
+    )
+    for bi, (ds_b, du_b, sc_b, yb) in enumerate(f3_specs):
+        _add_boulder(p3x + ds_b * t3x + du_b * n3x, p3y + ds_b * t3y + du_b * n3y, sc_b, yb, f"sudden_F3_boulder_{bi}", sudden=True)
+    b3x, b3y, t3xb, t3yb, n3xb, n3yb = route.pose_at_s(route.forks[2].block_s - 2.0)
+    for b_idx, u_off in enumerate((-1.40, +1.40)):
+        bx3, by3 = b3x + u_off * n3xb, b3y + u_off * n3yb
+        bz3 = route.ground_at(bx3, by3)
+        ET.SubElement(wb, "geom", {
+            "name": f"sudden_F3_barricade_{b_idx}", "type": "box", "size": "0.18 1.30 0.56",
+            "pos": f"{bx3:.3f} {by3:.3f} {bz3 + 0.56:.3f}", "euler": f"0 0 {math.atan2(t3yb, t3xb):.4f}",
+            "rgba": "0.92 0.36 0.08 1", "group": "1", "contype": "1", "conaffinity": "1",
+        })
+    for du_bar in np.linspace(-2.85, 2.85, 13):
+        bx_s, by_s = b3x + float(du_bar) * n3xb, b3y + float(du_bar) * n3yb
+        sudden_pts.append(_sample_cylinder_pcd(bx_s, by_s, route.ground_at(bx_s, by_s), 0.28, 1.25, step=0.14))
+
+    # F4: Twin washout barricades + DANGER sign + 6 overlapping frost boulders across full width (`u = -2.80..+2.80`).
+    p4x, p4y, t4x, t4y, n4x, n4y = route.pose_at_s(route.forks[3].block_s)
+    f4_specs = (
+        (-0.2, -2.80, 0.90, 0.7), (+0.2, -1.70, 0.98, 1.8), (-0.1, -0.60, 1.02, 0.3),
+        (+0.3, +0.50, 1.04, 2.1), (-0.2, +1.60, 0.96, 1.1), (+0.2, +2.75, 0.88, 2.4),
+    )
+    for bi, (ds_b, du_b, sc_b, yb) in enumerate(f4_specs):
+        _add_boulder(p4x + ds_b * t4x + du_b * n4x, p4y + ds_b * t4y + du_b * n4y, sc_b, yb, f"sudden_F4_boulder_{bi}", sudden=True)
+    b4x, b4y, t4xb, t4yb, n4xb, n4yb = route.pose_at_s(route.forks[3].block_s - 2.2)
+    for b_idx, u_off in enumerate((-1.55, +1.55)):
+        bx4, by4 = b4x + u_off * n4xb, b4y + u_off * n4yb
+        bz4 = route.ground_at(bx4, by4)
+        ET.SubElement(wb, "geom", {
+            "name": f"sudden_F4_barricade_{b_idx}", "type": "box", "size": "0.18 1.32 0.56",
+            "pos": f"{bx4:.3f} {by4:.3f} {bz4 + 0.56:.3f}", "euler": f"0 0 {math.atan2(t4yb, t4xb):.4f}",
+            "rgba": "0.92 0.22 0.12 1", "group": "1", "contype": "1", "conaffinity": "1",
+        })
+    for du_bar in np.linspace(-2.95, 2.95, 13):
+        bx_s, by_s = b4x + float(du_bar) * n4xb, b4y + float(du_bar) * n4yb
+        sudden_pts.append(_sample_cylinder_pcd(bx_s, by_s, route.ground_at(bx_s, by_s), 0.28, 1.30, step=0.14))
+
+    # 3) Water sheets for puddle zones, deep pit rainwater pools & sudden F1/F4 full-width floods.
     water_objs: list[str] = []
     for hz in route.hazards:
         if hz.kind not in ("puddle", "pit"):
@@ -1551,8 +2272,24 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
             "name": f"water_{hz.zone_id}", "type": "mesh", "mesh": f"mesh_water_{hz.zone_id}",
             "material": "mat_water_mtn", "group": "2", "contype": "0", "conaffinity": "0",
         })
+    for fk in route.forks:
+        if fk.kind not in ("flood", "washout"):
+            continue
+        wobj = scene_dir / f"water_{fk.fork_id}.obj"
+        fx, fy, ftx, fty, _, _ = route.pose_at_s(fk.block_s)
+        _write_puddle_disc_obj(
+            wobj, route, fx, fy, fk.block_half_su[0], fk.block_half_su[1], math.atan2(fty, ftx),
+            is_pit=False, z_sink=0.022 if fk.kind == "washout" else 0.002,
+        )
+        water_objs.append(str(wobj.resolve()))
+        ET.SubElement(asset, "mesh", {"name": f"mesh_water_{fk.fork_id}", "file": str(wobj.resolve())})
+        ET.SubElement(wb, "geom", {
+            "name": f"water_{fk.fork_id}", "type": "mesh", "mesh": f"mesh_water_{fk.fork_id}",
+            "material": "mat_water_mtn", "group": "2", "contype": "0", "conaffinity": "0",
+        })
 
     field.collider_points = np.vstack(collider_pts) if collider_pts else np.zeros((0, 3), dtype=np.float32)
+    field.sudden_collider_points = np.vstack(sudden_pts) if sudden_pts else np.zeros((0, 3), dtype=np.float32)
     out_xml = scene_dir / "scene_roam_swiss_alps.xml"
     ET.ElementTree(root).write(out_xml, encoding="utf-8", xml_declaration=True)
     field.xml_path = out_xml
@@ -1560,6 +2297,9 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
     corridor_npz, backdrop_npz, scatter_dict, tree_list, extra_meshes = _build_blender_alps_assets(scene_dir, route, paths)
     pbr_base = _common_blender_pbr_paths(paths)
     pbr_base["hdri_exr_path"] = str(paths["sunny_alps_exr"].resolve())
+    pbr_base["bark_brown_diff"] = str(paths["bark_brown_diff"].resolve())
+    pbr_base["bark_brown_nor"] = str(paths["bark_brown_nor"].resolve())
+    pbr_base["bark_brown_rough"] = str(paths["bark_brown_rough"].resolve())
     field.blender_spec = {
         **pbr_base,
         "scene_id": field.scene_id,
@@ -1570,25 +2310,29 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
         "hdri_strength": 1.05,
         "sky_sat": 1.38,
         "sun_dir": [-0.46, 0.34, -0.80],
-        "sun_energy": 3.85,
-        "sun_angle_deg": 0.75,
-        "exposure": 0.04,
+        "sun_color": [1.0, 0.94, 0.84],
+        "sun_energy": 4.25,
+        "sun_angle_deg": 0.65,
+        "exposure": 0.06,
         "agx_look": "AgX - Punchy",
         "leaf_val": 2.05,
-        "ribbon_scale": 0.65,
-        "ribbon_emission": 0.72,
+        "ribbon_scale": 0.45,
+        "ribbon_emission": 0.58,
         "clip_end": 5500.0,
         "normal_strength": 0.85,
+        "organic_path_edge": True,
         "micro_pebble_bump": True,
+        "pebble_scale": 18.0,
+        "pebble_bump_strength": 0.28,
         "layers": {
             "base": {
-                "diff": str(paths["backdrop_meadow_diff"].resolve()),
-                "nor": str(paths["backdrop_meadow_nor"].resolve()),
-                "rough": str(paths["backdrop_meadow_rough"].resolve()),
-                "tile_m": 3.6,
-                "sat": 1.38,
+                "diff": str(paths["grass_ground_diff"].resolve()),
+                "nor": str(paths["grass_ground_nor"].resolve()),
+                "rough": str(paths["grass_ground_rough"].resolve()),
+                "tile_m": 2.8,
+                "sat": 1.55,
                 "val": 1.18,
-                "tint": [0.56, 1.00, 0.34],
+                "tint": [0.52, 1.00, 0.32],
             },
             "path": {
                 "diff": str(paths["gravel_road_diff"].resolve()),
@@ -1600,13 +2344,13 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
                 "tint": [0.96, 0.93, 0.86],
             },
             "rock": {
-                "diff": str(paths["cliff_granite_diff"].resolve()),
-                "nor": str(paths["cliff_granite_nor"].resolve()),
-                "rough": str(paths["cliff_granite_rough"].resolve()),
-                "tile_m": 5.0,
-                "sat": 0.75,
-                "val": 0.72,
-                "tint": [0.80, 0.82, 0.86],
+                "diff": str(paths["cliff_side_diff"].resolve()),
+                "nor": str(paths["cliff_side_nor"].resolve()),
+                "rough": str(paths["cliff_side_rough"].resolve()),
+                "tile_m": 4.8,
+                "sat": 0.30,
+                "val": 0.68,
+                "tint": [0.74, 0.78, 0.86],
             },
             "cobble": {
                 "diff": str(paths["limestone_gravel_diff"].resolve()),
@@ -1626,14 +2370,25 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
                 "val": 0.82,
                 "tint": [0.84, 0.80, 0.72],
             },
+            "mud": {
+                "diff": str(paths["mud_wet_diff"].resolve()),
+                "nor": str(paths["mud_wet_nor"].resolve()),
+                "rough": str(paths["mud_wet_rough"].resolve()),
+                "tile_m": 1.6,
+                "sat": 0.92,
+                "val": 0.65,
+                "tint": [0.88, 0.82, 0.76],
+            },
             "treeline_z": 112.0,
             "snow_z": 168.0,
+            "snow_band_m": 20.0,
             "snow_slope_min": 0.54,
             "snow_slope_max": 0.78,
         },
         "backdrop_layers": {
-            "mist_start": 540.0,
-            "mist_max": 0.28,
+            "mist_start": 480.0,
+            "mist_max": 0.30,
+            "crag_bump_strength": 1.35,
             "forest": {
                 "diff": str(paths["backdrop_meadow_diff"].resolve()),
                 "nor": str(paths["backdrop_meadow_nor"].resolve()),
@@ -1644,13 +2399,13 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
                 "tint": [0.54, 1.00, 0.32],
             },
             "cliff": {
-                "diff": str(paths["cliff_granite_diff"].resolve()),
-                "nor": str(paths["cliff_granite_nor"].resolve()),
-                "rough": str(paths["cliff_granite_rough"].resolve()),
+                "diff": str(paths["cliff_side_diff"].resolve()),
+                "nor": str(paths["cliff_side_nor"].resolve()),
+                "rough": str(paths["cliff_side_rough"].resolve()),
                 "tile_m": 24.0,
-                "sat": 0.68,
-                "val": 0.48,
-                "tint": [0.70, 0.74, 0.80],
+                "sat": 0.24,
+                "val": 0.56,
+                "tint": [0.68, 0.74, 0.84],
             },
         },
         "water_meshes": water_objs,
@@ -1675,10 +2430,29 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
 # Same-Source Native 3D Map + Live ROAM Perception & Closed-Loop Navigation
 # ---------------------------------------------------------------------------
 
-def _prepare_alps_native_map(field: RoamAlpsField, case_dir: Path) -> tuple[Path, Path, dict[tuple[int, int], np.ndarray]]:
+def _bucket_point_cloud(pts: np.ndarray) -> dict[tuple[int, int], np.ndarray]:
+    gxs = np.floor(pts[:, 0] / 10.0).astype(np.int32)
+    gys = np.floor(pts[:, 1] / 10.0).astype(np.int32)
+    keys = gxs.astype(np.int64) * 100003 + gys.astype(np.int64)
+    order = np.argsort(keys, kind="mergesort")
+    sk = keys[order]
+    cuts = np.flatnonzero(np.diff(sk)) + 1
+    starts = np.concatenate([[0], cuts])
+    ends = np.concatenate([cuts, [len(pts)]])
+    return {
+        (int(gxs[order[st]]), int(gys[order[st]])): pts[order[st:en]]
+        for st, en in zip(starts, ends)
+    }
+
+
+def _prepare_alps_native_map(
+    field: RoamAlpsField,
+    case_dir: Path,
+) -> tuple[Path, Path, dict[tuple[int, int], np.ndarray], dict[tuple[int, int], np.ndarray]]:
     map_id = f"{field.scene_id}_map"
     map_root = case_dir / "map_root"
     map_pcd = map_root / map_id / "map.pcd"
+    map_sem_bin = map_root / map_id / TERRAIN_SEMANTICS_FILENAME
     route = field.route
 
     t0 = time.perf_counter()
@@ -1696,7 +2470,7 @@ def _prepare_alps_native_map(field: RoamAlpsField, case_dir: Path) -> tuple[Path
 
     PX = px[:, None] + nx[:, None] * us[None, :]
     PY = py[:, None] + ny[:, None] * us[None, :]
-    PZ, _ = route.eval_terrain(PX.ravel(), PY.ravel())
+    PZ, _ = route.eval_terrain(PX.ravel(), PY.ravel(), include_sudden_hazards=False)
     PZ = PZ.reshape(nr, nc)
 
     keep = np.broadcast_to(np.abs(us[None, :]) <= 3.27, PZ.shape).copy()
@@ -1709,14 +2483,73 @@ def _prepare_alps_native_map(field: RoamAlpsField, case_dir: Path) -> tuple[Path
         hs, hu = hz.half_su
         nx_h, ny_h = ds_m / hs, du_m / hu
         d_pit = np.hypot(nx_h / 1.04, ny_h / 1.00) / _puddle_lobe(np.arctan2(-ny_h, nx_h))
-        keep &= (d_pit >= 1.22)
+        keep &= (d_pit >= 1.38)
 
-    ground_pts = np.column_stack([
-        PX[keep].astype(np.float32),
-        PY[keep].astype(np.float32),
-        PZ[keep].astype(np.float32),
-    ])
+    S_a = np.broadcast_to(s_samp[:, None], PZ.shape)[keep]
+    U_a = np.broadcast_to(us[None, :], PZ.shape)[keep]
+    ground_a = np.column_stack([PX[keep], PY[keep], PZ[keep]]).astype(np.float32)
 
+    # Branch B walkable ground points across all 4 forks (`include_sudden_hazards=False`).
+    b_pts_list: list[np.ndarray] = [ground_a]
+    b_s_list: list[np.ndarray] = [S_a]
+    b_u_list: list[np.ndarray] = [U_a]
+    u_b_off = np.arange(-2.64, 2.65, 0.24)
+    for fk in route.forks:
+        sf = np.arange(fk.s_split - 1.5, fk.s_merge + 1.5 + 1e-6, 0.24)
+        ub_c = fk.branch_u(sf)
+        pxf = np.interp(sf, route.s_tab, route.xy_tab[:, 0])
+        pyf = np.interp(sf, route.s_tab, route.xy_tab[:, 1])
+        nxf = np.interp(sf, route.s_tab, route.n_tab[:, 0])
+        nyf = np.interp(sf, route.s_tab, route.n_tab[:, 1])
+        nmf = np.maximum(np.hypot(nxf, nyf), 1e-6)
+        nxf /= nmf
+        nyf /= nmf
+        UU_b = ub_c[:, None] + u_b_off[None, :]
+        BX = pxf[:, None] + nxf[:, None] * UU_b
+        BY = pyf[:, None] + nyf[:, None] * UU_b
+        BZ, _ = route.eval_terrain(BX.ravel(), BY.ravel(), include_sudden_hazards=False)
+        SS_b = np.broadcast_to(sf[:, None], BX.shape)
+        # Keep Branch B cells distinct outside the separating island overlap window.
+        sgn = 1.0 if fk.u_peak > 0.0 else -1.0
+        keep_b = ((UU_b - ub_c[:, None]) * sgn >= -2.50) | (np.abs(UU_b) >= 3.00)
+        b_pts_list.append(np.column_stack([BX.ravel()[keep_b.ravel()], BY.ravel()[keep_b.ravel()], BZ[keep_b.ravel()]]).astype(np.float32))
+        b_s_list.append(SS_b.ravel()[keep_b.ravel()])
+        b_u_list.append(UU_b.ravel()[keep_b.ravel()])
+
+    all_g_pts = np.vstack(b_pts_list).astype(np.float32)
+    all_g_s = np.concatenate(b_s_list)
+    all_g_u = np.concatenate(b_u_list)
+
+    # Write static `<map_dir>/terrain_semantics.bin` encoding persistent trail prior, mid-trail bypass shoulders & pit rims.
+    d_trail_static = route.nearest_trail_offset(all_g_s, all_g_u)
+    on_trail = d_trail_static <= 1.60
+    static_pit_rim = np.zeros(len(all_g_pts), dtype=bool)
+    for hz in route.hazards:
+        bypass_sgn = -1.0 if hz.u_offset >= 0.0 else +1.0
+        bypass_m = (np.abs(all_g_s - hz.s_center) <= 7.0) & (all_g_u * bypass_sgn >= 0.80) & (np.abs(all_g_u) <= 2.65)
+        on_trail |= bypass_m
+        if hz.kind == "pit":
+            ds_p = all_g_s - hz.s_center
+            du_p = all_g_u - hz.u_offset
+            hs_p, hu_p = hz.half_su
+            nx_p, ny_p = ds_p / hs_p, du_p / hu_p
+            d_pit_s = np.hypot(nx_p / 1.04, ny_p / 1.00) / _puddle_lobe(np.arctan2(-ny_p, nx_p))
+            static_pit_rim |= d_pit_s < 1.55
+    sem_samples = [
+        TerrainSample(
+            x=float(all_g_pts[i, 0]),
+            y=float(all_g_pts[i, 1]),
+            z=float(all_g_pts[i, 2]),
+            risk=255 if static_pit_rim[i] else (10 if on_trail[i] else 58),
+            steppable=0 if static_pit_rim[i] else 255,
+            preferred=0 if static_pit_rim[i] else (255 if on_trail[i] else 0),
+            weight=200,
+        )
+        for i in range(len(all_g_pts))
+    ]
+    write_terrain_semantics_bin(map_sem_bin, sem_samples, resolution_m=0.25)
+
+    # Static corridor containment walls: flared cleanly at Branch B + separating islands.
     s_wall = np.arange(0.0, route.s_total + 1e-6, 0.30)
     w_px = np.interp(s_wall, route.s_tab, route.xy_tab[:, 0])
     w_py = np.interp(s_wall, route.s_tab, route.xy_tab[:, 1])
@@ -1726,18 +2559,49 @@ def _prepare_alps_native_map(field: RoamAlpsField, case_dir: Path) -> tuple[Path
     w_nx /= w_nm
     w_ny /= w_nm
     wz = np.asarray(route.z_road_at_s(s_wall), dtype=np.float32)
+
+    u_left = np.full(len(s_wall), +3.25, dtype=np.float64)
+    u_right = np.full(len(s_wall), -3.25, dtype=np.float64)
+    for fk in route.forks:
+        m_fk = (s_wall >= fk.s_split - 1.5) & (s_wall <= fk.s_merge + 1.5)
+        if not np.any(m_fk):
+            continue
+        ub_w = fk.branch_u(s_wall[m_fk])
+        if fk.u_peak > 0.0:
+            u_left[m_fk] = np.maximum(u_left[m_fk], ub_w + 2.80)
+        else:
+            u_right[m_fk] = np.minimum(u_right[m_fk], ub_w - 2.80)
+
     wall_list: list[np.ndarray] = []
-    for sign in (-3.25, 3.25):
-        wx = w_px + sign * w_nx
-        wy = w_py + sign * w_ny
+    for u_arr_w in (u_right, u_left):
+        wx = w_px + u_arr_w * w_nx
+        wy = w_py + u_arr_w * w_ny
         for dz in np.arange(0.15, 1.50, 0.25):
             wall_list.append(np.column_stack([wx.astype(np.float32), wy.astype(np.float32), (wz + dz).astype(np.float32)]))
 
-    parts = [ground_pts, *wall_list]
+    # Separating island obstacle wall (`s ∈ [s_split + 14.0, s_merge - 14.0]`) dividing Branch A and Branch B.
+    for fk in route.forks:
+        s_isl = np.arange(fk.s_split + 14.0, fk.s_merge - 14.0 + 1e-6, 0.35)
+        ipx = np.interp(s_isl, route.s_tab, route.xy_tab[:, 0])
+        ipy = np.interp(s_isl, route.s_tab, route.xy_tab[:, 1])
+        inx = np.interp(s_isl, route.s_tab, route.n_tab[:, 0])
+        iny = np.interp(s_isl, route.s_tab, route.n_tab[:, 1])
+        inm = np.maximum(np.hypot(inx, iny), 1e-6)
+        inx /= inm
+        iny /= inm
+        iz = np.asarray(route.z_road_at_s(s_isl), dtype=np.float32) + 0.30
+        u_mid = 0.50 * fk.branch_u(s_isl)
+        for u_off_i in (-0.35, 0.0, +0.35):
+            wx = ipx + (u_mid + u_off_i) * inx
+            wy = ipy + (u_mid + u_off_i) * iny
+            for dz in np.arange(0.15, 1.40, 0.28):
+                wall_list.append(np.column_stack([wx.astype(np.float32), wy.astype(np.float32), (iz + dz).astype(np.float32)]))
+
+    parts = [all_g_pts, *wall_list]
     if len(field.collider_points) > 0:
         parts.append(field.collider_points)
-    all_pts = np.vstack(parts).astype(np.float32)
-    _write_binary_pcd(map_pcd, all_pts)
+    all_static_pts = np.vstack(parts).astype(np.float32)
+    _write_binary_pcd(map_pcd, all_static_pts)
 
     cmd = [
         str(MAPCTL_EXE), "build", map_id, "--map-root", str(map_root),
@@ -1751,36 +2615,22 @@ def _prepare_alps_native_map(field: RoamAlpsField, case_dir: Path) -> tuple[Path
     res = subprocess.run(cmd, cwd=WT_ROOT, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"lingtu-mapctl build failed: {res.stdout}\n{res.stderr}")
-    print(f"[map] compiled {len(all_pts):,} pts -> {map_pcd.name} ({time.perf_counter() - t0:.2f}s)", flush=True)
+    print(f"[map] compiled {len(all_static_pts):,} static pts + {len(sem_samples):,} sem voxels ({time.perf_counter() - t0:.2f}s)", flush=True)
 
-    gxs = np.floor(all_pts[:, 0] / 10.0).astype(np.int32)
-    gys = np.floor(all_pts[:, 1] / 10.0).astype(np.int32)
-    keys = gxs.astype(np.int64) * 100003 + gys.astype(np.int64)
-    order = np.argsort(keys, kind="mergesort")
-    sk = keys[order]
-    cuts = np.flatnonzero(np.diff(sk)) + 1
-    starts = np.concatenate([[0], cuts])
-    ends = np.concatenate([cuts, [len(all_pts)]])
-    cloud_buckets = {
-        (int(gxs[order[st]]), int(gys[order[st]])): all_pts[order[st:en]]
-        for st, en in zip(starts, ends)
-    }
-    return map_root, map_pcd, cloud_buckets
+    static_buckets = _bucket_point_cloud(all_static_pts)
+    live_pts = np.vstack([all_static_pts, field.sudden_collider_points]) if len(field.sudden_collider_points) > 0 else all_static_pts
+    live_buckets = _bucket_point_cloud(live_pts)
+    return map_root, map_pcd, static_buckets, live_buckets
 
 
 def _merge_alps_hazards(vlm_labels: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
     merged = {str(k): dict(v) for k, v in vlm_labels.items()}
-    if "gravel_path" not in merged and "dirt_path" not in merged:
-        merged["gravel_path"] = {"risk": 0.05, "steppable": 1.0, "preferred_area": 1.0}
-    elif "gravel_path" not in merged:
-        merged["gravel_path"] = {"risk": 0.05, "steppable": 1.0, "preferred_area": 1.0}
-    if "dirt_path" not in merged:
-        merged["dirt_path"] = {"risk": 0.08, "steppable": 1.0, "preferred_area": 0.9}
-    if "grass" not in merged:
-        merged["grass"] = {"risk": 0.22, "steppable": 1.0, "preferred_area": 0.45}
-    for h_key in ("water_puddle", "rock", "boulder", "warning_sign"):
-        if h_key not in merged:
-            merged[h_key] = {"risk": 1.0, "steppable": 0.0, "preferred_area": 0.0}
+    merged["gravel_path"] = {"risk": 0.04, "steppable": 1.0, "preferred_area": 1.0}
+    merged["dirt_path"] = {"risk": 0.05, "steppable": 1.0, "preferred_area": 1.0}
+    # Force off-trail grass non-preferred so live observations align with static trail-following cost.
+    merged["grass"] = {"risk": max(0.22, float(merged.get("grass", {}).get("risk", 0.22))), "steppable": 1.0, "preferred_area": 0.0}
+    for h_key in ("water_puddle", "mud", "pothole", "fallen_tree", "rock", "barrier", "warning_sign"):
+        merged[h_key] = {"risk": 1.0, "steppable": 0.0, "preferred_area": 0.0}
     return merged
 
 
@@ -1794,7 +2644,7 @@ def _process_alps_rgbd(
     *,
     stride: int = 4,
     min_depth: float = 0.45,
-    max_depth: float = 10.5,
+    max_depth: float = 13.5,
     weight: int = 220,
 ) -> tuple[RoamSanResult, list[TerrainSample]]:
     d_clean = np.where(np.isfinite(depth) & (depth > 0.05), depth, 0.0).astype(np.float32)
@@ -1803,7 +2653,7 @@ def _process_alps_rgbd(
     rel_lim_x = np.maximum(0.18, 0.06 * d_clean)
     rel_lim_y = np.maximum(0.24, 0.12 * d_clean)
     edge_mask = ((dx > rel_lim_x) | (dy > rel_lim_y) | (d_clean <= 0.0)).astype(np.uint8)
-    dilated = cv2.dilate(edge_mask, np.ones((5, 5), np.uint8)) > 0
+    dilated = cv2.dilate(edge_mask, np.ones((3, 3), np.uint8)) > 0
     filtered_depth = np.where(dilated, 0.0, d_clean).astype(np.float32)
 
     san_res, raw_samples = pipe.process_rgbd_frame(
@@ -1814,17 +2664,45 @@ def _process_alps_rgbd(
     )
     x0, x1 = field.nav_xlim
     y0, y1 = field.nav_ylim
+    ground_samples: list[TerrainSample] = []
     if raw_samples:
+        cam_x, cam_y = float(c2w[0, 3]), float(c2w[1, 3])
         pts_xyz = np.array([[s.x, s.y, s.z] for s in raw_samples], dtype=np.float64)
-        z_ref, _ = field.route.eval_terrain(pts_xyz[:, 0], pts_xyz[:, 1])
-        ok = (
-            (pts_xyz[:, 0] >= x0) & (pts_xyz[:, 0] <= x1)
-            & (pts_xyz[:, 1] >= y0) & (pts_xyz[:, 1] <= y1)
-            & (np.abs(pts_xyz[:, 2] - z_ref) <= 0.25)
-        )
-        ground_samples = [s for s, flag in zip(raw_samples, ok) if flag]
-    else:
-        ground_samples = []
+        z_ref, m_ref = field.route.eval_terrain(pts_xyz[:, 0], pts_xyz[:, 1])
+        s_pts, u_pts, _, _, _ = field.route.project_xy_to_su(pts_xyz[:, 0], pts_xyz[:, 1])
+        z_road_pts = np.asarray(field.route.z_road_at_s(s_pts), dtype=np.float64)
+        d_trail = field.route.nearest_trail_offset(s_pts, u_pts)
+        dz = pts_xyz[:, 2] - z_ref
+        in_box = (pts_xyz[:, 0] >= x0) & (pts_xyz[:, 0] <= x1) & (pts_xyz[:, 1] >= y0) & (pts_xyz[:, 1] <= y1) & (d_trail <= 12.0)
+        del m_ref
+        for idx_s, s in enumerate(raw_samples):
+            if not in_box[idx_s]:
+                continue
+            if d_trail[idx_s] <= 3.0 and (float(pts_xyz[idx_s, 2]) - float(z_road_pts[idx_s])) <= -0.11:
+                z_rim = float(z_road_pts[idx_s])
+                for ox, oy in ((0.0, 0.0), (-0.35, 0.0), (0.35, 0.0), (0.0, -0.35), (0.0, 0.35)):
+                    ground_samples.append(TerrainSample(
+                        x=s.x + ox, y=s.y + oy, z=z_rim,
+                        risk=255, steppable=0, preferred=0, weight=s.weight,
+                    ))
+                continue
+            d_z = float(dz[idx_s])
+            if abs(d_z) <= 0.25:
+                ground_samples.append(s)
+            elif (0.25 < d_z <= 1.50) and s.risk >= 180 and s.steppable <= 64:
+                # Project vertical hazard faces (fallen log, boulders, barricades) 0.5m along camera ray so 0.25m planner cannot step over a 1-voxel curtain.
+                dx_v = s.x - cam_x
+                dy_v = s.y - cam_y
+                dist_v = math.hypot(dx_v, dy_v)
+                z_g = float(z_ref[idx_s])
+                offsets = (0.0, 0.25, 0.50) if dist_v > 1e-6 else (0.0,)
+                rx = dx_v / dist_v if dist_v > 1e-6 else 0.0
+                ry = dy_v / dist_v if dist_v > 1e-6 else 0.0
+                for back_m in offsets:
+                    ground_samples.append(TerrainSample(
+                        x=s.x + back_m * rx, y=s.y + back_m * ry, z=z_g,
+                        risk=s.risk, steppable=s.steppable, preferred=s.preferred, weight=s.weight,
+                    ))
     return san_res, ground_samples
 
 
@@ -1840,7 +2718,29 @@ def _compute_alps_chase_view(
 ) -> tuple[np.ndarray, float, float, float]:
     px, py, tx, ty, nx, ny = route.pose_at_s(s_cur + 2.5)
     tx2, ty2 = route.pose_at_s(s_cur + 9.0)[2:4]
-    trail_yaw = math.atan2(0.55 * ty + 0.45 * ty2, 0.55 * tx + 0.45 * tx2)
+    f_tx = 0.55 * tx + 0.45 * tx2
+    f_ty = 0.55 * ty + 0.45 * ty2
+
+    # When approaching or traversing a Y-fork detour, pull back slightly & pan gently toward Branch B.
+    near_split = any((fk.s_split - 7.0) <= s_cur <= (fk.s_merge + 4.0) for fk in route.forks)
+    s_u, u_cur, _, _, _ = route.project_xy_to_su(float(pos[0]), float(pos[1]))
+    dist = 3.25
+    if near_split:
+        for fk in route.forks:
+            if (fk.s_split - 7.0) <= s_cur <= (fk.s_merge + 4.0):
+                in_junction = (fk.s_split - 6.0) <= s_cur <= (fk.s_split + 20.0)
+                if in_junction:
+                    dist = 3.68
+                if abs(float(u_cur[0])) > 1.8 and (fk.s_split <= s_cur <= fk.s_merge):
+                    du_ds = (float(fk.branch_u(min(fk.s_merge, s_cur + 2.0))) - float(fk.branch_u(max(fk.s_split, s_cur - 2.0)))) / 4.0
+                    bx_t = tx + du_ds * nx
+                    by_t = ty + du_ds * ny
+                    bm = max(math.hypot(bx_t, by_t), 1e-6)
+                    f_tx = 0.45 * f_tx + 0.55 * (bx_t / bm)
+                    f_ty = 0.45 * f_ty + 0.55 * (by_t / bm)
+                break
+
+    trail_yaw = math.atan2(f_ty, f_tx)
     out_sign = -1.0 if (nx * 0.25 + ny * 0.72) >= 0.0 else 1.0
     target_az = math.degrees(trail_yaw) + out_sign * 16.0
     if smooth_az is None:
@@ -1849,7 +2749,6 @@ def _compute_alps_chase_view(
         d_az = ((target_az - smooth_az + 180.0) % 360.0) - 180.0
         new_az = smooth_az + max(-az_step_max, min(az_step_max, 0.14 * d_az))
 
-    # Eye-level horizon framing showing 35-42% cerulean sky, clouds & snow peaks above robot.
     target_lz = float(pos[2]) + 0.62
     new_lz = target_lz if smooth_lookat is None else (0.65 * float(smooth_lookat[2]) + 0.35 * target_lz)
     new_look = np.array([
@@ -1858,9 +2757,8 @@ def _compute_alps_chase_view(
         new_lz,
     ], dtype=np.float64)
 
-    dist = 3.25
     az_rad = math.radians(new_az)
-    el_probe = math.radians(-3.5)
+    el_probe = math.radians(-4.2 if dist > 3.4 else -3.5)
     for _ in range(3):
         ex = float(new_look[0]) - dist * math.cos(el_probe) * math.cos(az_rad)
         ey = float(new_look[1]) - dist * math.cos(el_probe) * math.sin(az_rad)
@@ -1898,11 +2796,11 @@ def run_smoke(
     route = field.route
 
     landmarks = (
-        ("L1_Seealpsee湖畔碎石", 88.0),
-        ("L2_阿尔卑斯密林石子道", 518.0),
-        ("L3_石子坡真3D塌坑", 1077.0),
-        ("L4_冰碛湖双辙泥水", 1347.0),
-        ("L5_采尔马特碎岩警示牌", 1757.0),
+        ("F1_山溪泥水淹道分岔口", 217.0),
+        ("F2_林道倒伏冷杉分岔口", 610.0),
+        ("H07_石子坡真3D塌坑", 1007.0),
+        ("F3_碎石坡塌方封路分岔", 1090.0),
+        ("F4_雪山冰融封路警示牌", 1715.0),
     )
     rows_vis: list[tuple[str, np.ndarray, np.ndarray, RoamSanResult, dict[str, dict[str, float]], float]] = []
     try:
@@ -1988,7 +2886,12 @@ def _query_baseline_path(
     navd_status, mapd_status = case_dir / "base_navd.status.json", case_dir / "base_mapd.status.json"
     env = os.environ.copy()
     env["LINGTU_DDS_DOMAIN_ID"] = str(domain_id)
-    env["LINGTU_TERRAIN_SEMANTICS_ENABLED"] = "false"
+    env["LINGTU_TERRAIN_SEMANTICS_ENABLED"] = "true"
+    env["LINGTU_TERRAIN_SEMANTICS_MIN_OBS"] = "24"
+    env["LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M"] = f"{settled_rel_z:.4f}"
+    env["LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT"] = "2.8"
+    env["LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS"] = "65.0"
+    env["LINGTU_TERRAIN_SEMANTICS_BSPLINE_WEIGHT"] = "0.45"
 
     mapd_log = (case_dir / "base_mapd.log").open("wb")
     navd_log = (case_dir / "base_navd.log").open("wb")
@@ -2101,7 +3004,7 @@ def run_closed_loop(
     if case_dir.exists():
         shutil.rmtree(case_dir, ignore_errors=True)
     case_dir.mkdir(parents=True, exist_ok=True)
-    map_root, map_pcd, cloud_buckets = _prepare_alps_native_map(field, case_dir)
+    map_root, map_pcd, static_buckets, live_buckets = _prepare_alps_native_map(field, case_dir)
     map_id = f"{field.scene_id}_map"
 
     engine = _create_alpine_engine(field, start_s=s_init, max_linear_vel=2.2, pitch_deg=7.0)
@@ -2131,7 +3034,7 @@ def run_closed_loop(
             st = engine.step(VelocityCommand(0.0, 0.0, 0.0))
         settled_rel_z = max(0.32, float(st.position[2]) - field.z_at(float(st.position[0]), float(st.position[1])))
 
-        baseline_xyz = _query_baseline_path(field, map_root, map_pcd, cloud_buckets, case_dir, settled_rel_z, goal_s, start_s=s_init)
+        baseline_xyz = _query_baseline_path(field, map_root, map_pcd, static_buckets, case_dir, settled_rel_z, goal_s, start_s=s_init)
         if (goal_s - s_init) > 500.0 and len(baseline_xyz) < 10:
             raise RuntimeError("Baseline full 2.0 km OctoPlanner3D route proof failed")
 
@@ -2142,7 +3045,7 @@ def run_closed_loop(
         cid = engine._cameras["front_camera"]._cam_id
         vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
         san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp, timeout_s=10.0)
-        pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0, voxel_size_m=0.20)
+        pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0, voxel_size_m=0.25)
         init_frame = engine.get_camera_data("front_camera")
         assert init_frame is not None
         init_c2w = camera_optical_transform(engine.data, cid).copy()
@@ -2157,6 +3060,9 @@ def run_closed_loop(
         env["LINGTU_TERRAIN_SEMANTICS_ENABLED"] = "true"
         env["LINGTU_TERRAIN_SEMANTICS_MIN_OBS"] = "24"
         env["LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M"] = f"{settled_rel_z:.4f}"
+        env["LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT"] = "2.8"
+        env["LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS"] = "65.0"
+        env["LINGTU_TERRAIN_SEMANTICS_BSPLINE_WEIGHT"] = "0.45"
 
         mapd_log = (case_dir / "mapd.log").open("wb")
         mapd_proc = subprocess.Popen([
@@ -2219,7 +3125,7 @@ def run_closed_loop(
                     control_assured=True, lease_valid=True, lease_remaining_ms=5000,
                     zero_output=False, fsm="walking", owner="autonomous", owner_id="navd",
                 ).encode_cdr())
-                lp = _slice_local_cloud(cloud_buckets, float(st_cur.position[0]), float(st_cur.position[1]), radius_m=8.5, max_pts=2000)
+                lp = _slice_local_cloud(live_buckets, float(st_cur.position[0]), float(st_cur.position[1]), radius_m=13.0, max_pts=2600)
                 if len(lp) > 0:
                     cloud_pub.publish_bytes(_encode_pointcloud2(lp))
 
@@ -2237,7 +3143,7 @@ def run_closed_loop(
                 if _init_try == 1:
                     raise
         if init_samples:
-            terrain_pub.publish_samples(init_samples, voxel_size_m=0.20)
+            terrain_pub.publish_samples(init_samples, voxel_size_m=0.25)
         san_infer_times.append(init_san_res.infer_ms)
         san_events.append({
             "s_m": s_init, "t": 0.0,
@@ -2346,7 +3252,7 @@ def run_closed_loop(
             if item is not None:
                 s_tr, t_tr, p_rgb, sr, g_samples, v_lbls = item
                 if g_samples:
-                    terrain_pub.publish_samples(g_samples, voxel_size_m=0.20)
+                    terrain_pub.publish_samples(g_samples, voxel_size_m=0.25)
                 san_infer_times.append(sr.infer_ms)
                 san_events.append({
                     "s_m": s_tr, "t": t_tr,
@@ -2464,12 +3370,34 @@ def run_closed_loop(
         trav_dist = float(np.sum(np.linalg.norm(np.diff(traj, axis=0), axis=1))) if len(traj) >= 2 else 0.0
         clearances: dict[str, float] = {}
         s_rec = np.array([r["s_m"] for r in records], dtype=np.float64) if records else np.zeros(0)
+        u_rec = np.array([r["u_m"] for r in records], dtype=np.float64) if records else np.zeros(0)
         for hz in field.zones:
             if (s_init - 5.0) <= hz.s_center <= (goal_s + 5.0) and len(traj) >= 2:
                 sub_t = traj[np.abs(s_rec - hz.s_center) <= 8.5]
                 if len(sub_t) > 0:
                     clearances[hz.zone_id] = round(min(_signed_contour_clearance(float(p[0]), float(p[1]), hz.poly_xy) for p in sub_t) - ROBOT_RADIUS_M, 3)
 
+        forks_taken: dict[str, bool] = {}
+        baseline_forks_branch_a: dict[str, bool] = {}
+        bs_s, bs_u = (
+            field.route.project_xy_to_su(baseline_xyz[:, 0], baseline_xyz[:, 1])[:2]
+            if len(baseline_xyz) >= 2
+            else (np.zeros(0), np.zeros(0))
+        )
+        for fk in field.route.forks:
+            if (s_init - 5.0) <= fk.s_split and fk.s_merge <= (goal_s + 5.0):
+                sub_f = traj[(s_rec >= fk.block_s - 6.0) & (s_rec <= fk.block_s + 6.0)]
+                if len(sub_f) > 0:
+                    clearances[fk.fork_id] = round(min(_signed_contour_clearance(float(p[0]), float(p[1]), fk.block_poly_xy) for p in sub_f) - ROBOT_RADIUS_M, 3)
+                in_win = (s_rec >= fk.s_split + 14.0) & (s_rec <= fk.s_merge - 14.0)
+                sgn = 1.0 if fk.u_peak > 0.0 else -1.0
+                forks_taken[fk.fork_id] = bool(np.any(in_win) and bool(np.any(u_rec[in_win] * sgn >= 5.0)))
+                in_bwin = (bs_s >= fk.s_split + 14.0) & (bs_s <= fk.s_merge - 14.0)
+                baseline_forks_branch_a[fk.fork_id] = bool(np.any(in_bwin) and float(np.max(np.abs(bs_u[in_bwin]))) < 2.2)
+
+        d_trail_rec = field.route.nearest_trail_offset(s_rec, u_rec) if len(s_rec) > 0 else np.zeros(0)
+        trail_adherence_pct = round(float(100.0 * np.mean(d_trail_rec <= 1.85)) if len(d_trail_rec) > 0 else 0.0, 1)
+        max_trail_dev_m = round(float(np.max(d_trail_rec)) if len(d_trail_rec) > 0 else 0.0, 2)
         max_abs_u = max((abs(float(r["u_m"])) for r in records), default=0.0)
         metrics = {
             "run_tag": run_tag, "start_s": round(s_init, 2), "goal_s": round(goal_s, 2),
@@ -2482,6 +3410,10 @@ def run_closed_loop(
             "recoveries": int((navd_final.get("counters") or {}).get("recoveries", 0)),
             "replans": int((navd_final.get("counters") or {}).get("replans", 0)),
             "max_abs_u_m": round(max_abs_u, 2),
+            "max_trail_dev_m": max_trail_dev_m,
+            "trail_adherence_pct": trail_adherence_pct,
+            "forks_taken": forks_taken,
+            "baseline_forks_branch_a": baseline_forks_branch_a,
             "max_roll_deg": round(math.degrees(max_roll), 2),
             "max_pitch_deg": round(math.degrees(max_pitch), 2),
             "clearances_m": clearances,
@@ -2512,7 +3444,7 @@ def run_closed_loop(
 # Stage D: Clean-HUD Adaptive-Speed 720p Cycles Showcase, GIF & Analysis Map
 # ---------------------------------------------------------------------------
 
-def _select_adaptive_frame_indices(records: list[dict[str, Any]]) -> tuple[int, np.ndarray]:
+def _select_adaptive_frame_indices(records: list[dict[str, Any]], route: RoamAlpsRoute) -> tuple[int, np.ndarray]:
     start_ridx = 0
     for idx_r, r_rec in enumerate(records):
         if float(r_rec["speed"]) >= 0.12 and float(r_rec["s_m"]) >= 12.0 and int(r_rec.get("san_idx", -1)) >= 0:
@@ -2520,14 +3452,15 @@ def _select_adaptive_frame_indices(records: list[dict[str, Any]]) -> tuple[int, 
             break
 
     s_vals = np.array([r["s_m"] for r in records[start_ridx:]], dtype=np.float64)
-    hero_centers = [95.0, 255.0, 365.0, 525.0, 685.0, 930.0, 1085.0, 1205.0, 1355.0, 1515.0, 1615.0, 1770.0, 1915.0]
     w = np.full(len(s_vals), 0.85, dtype=np.float64)
-    for hc in hero_centers:
-        w = np.maximum(w, np.where((s_vals >= hc - 10.0) & (s_vals <= hc + 5.0), 4.8, 0.0))
+    for fk in route.forks:
+        w = np.maximum(w, np.where((s_vals >= fk.s_split - 8.0) & (s_vals <= fk.s_split + 24.0), 6.2, 0.0))
+    for hz in route.hazards:
+        w = np.maximum(w, np.where((s_vals >= hz.s_center - 10.0) & (s_vals <= hz.s_center + 5.0), 4.2, 0.0))
 
     w_smooth = np.convolve(w, np.ones(19, dtype=np.float64) / 19.0, mode="same")
     cum_w = np.concatenate([[0.0], np.cumsum(0.5 * (w_smooth[:-1] + w_smooth[1:]))])
-    n_frames = 960
+    n_frames = 1020
     targets = np.linspace(0.0, float(cum_w[-1]), n_frames)
     rel_idxs = np.clip(np.searchsorted(cum_w, targets, side="left"), 0, len(s_vals) - 1)
     return start_ridx, start_ridx + rel_idxs
@@ -2556,14 +3489,14 @@ def render_expedition_visuals(
     model, data = engine.model, engine.data
     route = field.route
 
-    _, rec_idxs = _select_adaptive_frame_indices(records)
+    _, rec_idxs = _select_adaptive_frame_indices(records, route)
     n_vid_frames = len(rec_idxs)
     font_small = _load_font(14, bold=False)
 
-    out_mp4 = art_dir / "roam_alpine_meadow_motion.mp4"
-    out_gif = art_dir / "roam_alpine_meadow_preview.gif"
-    out_storyboard = art_dir / "roam_alpine_meadow_keyframes.png"
-    out_analysis = art_dir / "roam_alpine_meadow_analysis.png"
+    out_mp4 = art_dir / "roam_alpine_forks_motion.mp4"
+    out_gif = art_dir / "roam_alpine_forks_preview.gif"
+    out_storyboard = art_dir / "roam_alpine_forks_keyframes.png"
+    out_analysis = art_dir / "roam_alpine_forks_analysis.png"
 
     ff_cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
@@ -2576,7 +3509,7 @@ def render_expedition_visuals(
     assert proc.stdin is not None
 
     s_all_sel = np.array([records[int(ri)]["s_m"] for ri in rec_idxs], dtype=np.float64)
-    milestone_s = [22.0, 92.0, 250.0, 520.0, 680.0, 926.0, 1082.0, 1352.0, 1764.0]
+    milestone_s = [22.0, 92.0, 220.0, 520.0, 612.0, 926.0, 1093.0, 1352.0, 1718.0]
     key_indices = {int(np.argmin(np.abs(s_all_sel - ms))): ms for ms in milestone_s}
     key_captures: list[tuple[str, np.ndarray]] = []
 
@@ -2724,6 +3657,11 @@ def _render_alps_analysis_figure(field: RoamAlpsField, bundle: dict[str, Any], o
         ax_map.plot(baseline_xyz[:, 0], baseline_xyz[:, 1], "--", color="#fb7185", lw=1.6, alpha=0.85, label="无语义全局规划路线")
     traj = np.array([[r["pos"][0], r["pos"][1], r["pos"][2]] for r in records], dtype=np.float64)
     ax_map.plot(traj[:, 0], traj[:, 1], color="#22c55e", lw=2.8, label=f"ROAM 实走全长 ({metrics.get('traveled_dist_m', 0):.1f} m)")
+    for fk in field.route.forks:
+        ax_map.plot(fk.block_poly_xy[:, 0], fk.block_poly_xy[:, 1], color="#facc15", lw=2.0)
+        b_px, b_py = field.route.pose_at_s(fk.block_s)[:2]
+        ax_map.text(b_px, b_py + 7.5, fk.fork_id.split("_")[0], color="#fef08a", fontsize=9.0, fontweight="bold", ha="center", va="bottom",
+                    bbox=dict(boxstyle="round,pad=0.16", facecolor="#7c2d12", alpha=0.88, edgecolor="none"))
     for hz in field.zones:
         ax_map.plot(hz.poly_xy[:, 0], hz.poly_xy[:, 1], color="#f97316" if hz.kind in ("scree", "rockfall") else "#ef4444", lw=1.6)
         ax_map.text(hz.center_xy[0], hz.center_xy[1] + 5.0, hz.zone_id, color="white", fontsize=8.5, fontweight="bold", ha="center", va="bottom",
@@ -2732,17 +3670,17 @@ def _render_alps_analysis_figure(field: RoamAlpsField, bundle: dict[str, Any], o
     ax_map.text(LAKE_2_CENTER[0], LAKE_2_CENTER[1], "冰碛湖", color="#e0f2fe", fontsize=8.5, fontweight="bold", ha="center", va="center")
     ax_map.scatter([field.start_xy[0]], [field.start_xy[1]], s=90, color="#22c55e", edgecolors="white", lw=1.5, zorder=6, label="起点")
     ax_map.scatter([field.goal_xy[0]], [field.goal_xy[1]], s=110, marker="*", color="#ef4444", edgecolors="white", lw=1.2, zorder=6, label="山脊终点")
-    ax_map.set_title("2.02 km ROAM 瑞士草原谷地→密林→石子花坡→冰碛湖→雪峰山脊全要素拓扑", fontsize=12.5, fontweight="bold")
+    ax_map.set_title("2.02 km ROAM 阿尔卑斯草原山地 4 大分岔路口与突发阻断动态改道拓扑", fontsize=12.5, fontweight="bold")
     ax_map.set_xlabel("World X (m)")
     ax_map.set_ylabel("World Y (m)")
     ax_map.legend(loc="lower right", fontsize=8.5, framealpha=0.92)
 
     s_ev_arr = np.array([e["s_m"] for e in san_events], dtype=np.float64)
     hero_s_show = [
-        (90.0, "Seealpsee 湖畔碎石小径 (H01)"),
-        (518.0, "阿尔卑斯密林石子林道 (H04)"),
-        (925.0, "高山牧场粗砾石子坡 (H06)"),
-        (1762.0, "采尔马特碎岩与 DANGER 警示牌 (H12)"),
+        (218.0, "F1 分岔突发泥水淹道改道"),
+        (610.0, "F2 分岔林道倒伏冷杉改道"),
+        (1090.0, "F3 分岔滑坡巨石与封路护栏"),
+        (1715.0, "F4 分岔雪山冰融 DANGER 封路"),
     ]
     for slot, (ms, stitle) in enumerate(hero_s_show):
         rr, cc = divmod(slot, 2)
@@ -2764,22 +3702,24 @@ def _render_alps_analysis_figure(field: RoamAlpsField, bundle: dict[str, Any], o
     ax_prof.set_xlim(0.0, field.route.s_total)
     ax_prof.set_xlabel("路线里程 Arc Length s (m)")
     ax_prof.set_ylabel("相对爬升 (m)")
-    ax_prof.set_title(f"连续高程剖面 (+{metrics.get('climb_m', 0):.1f} m | {metrics.get('san_count', 0)} 帧 SAN | {metrics.get('vlm_calls', 0)} 次 VLM)", fontsize=11, fontweight="bold")
+    ax_prof.set_title(f"连续高程剖面 (+{metrics.get('climb_m', 0):.1f} m | 循路率={metrics.get('trail_adherence_pct', 0):.1f}% | {metrics.get('san_count', 0)} 帧 SAN)", fontsize=11, fontweight="bold")
     ax_prof.grid(True, linestyle="--", alpha=0.45)
     ax_prof.legend(loc="upper left", fontsize=8.5)
 
     ax_txt = fig.add_subplot(gs[2, 2:])
     ax_txt.axis("off")
     cls = list((metrics.get("clearances_m") or {}).items())
-    cl1 = ", ".join(f"{k}:{v:+.2f}m" for k, v in cls[:7])
-    cl2 = ", ".join(f"{k}:{v:+.2f}m" for k, v in cls[7:])
+    cl1 = ", ".join(f"{k}:{v:+.2f}m" for k, v in cls[:8])
+    cl2 = ", ".join(f"{k}:{v:+.2f}m" for k, v in cls[8:])
+    fk_ok = sum(1 for v in (metrics.get("forks_taken") or {}).values() if v)
+    fk_tot = len(metrics.get("forks_taken") or {})
     summary = (
         f"实测全程闭环: goal_reached={metrics.get('goal_reached')}  |  实际路程={metrics.get('traveled_dist_m', 0):.1f} m  |  "
-        f"爬升=+{metrics.get('climb_m', 0):.1f} m  |  耗时={metrics.get('wall_duration_s', 0)/60.0:.1f} min\n"
+        f"爬升=+{metrics.get('climb_m', 0):.1f} m  |  循碎石路={metrics.get('trail_adherence_pct', 0):.1f}%\n"
         f"在线感知与规划: live SAN={metrics.get('san_count', 0)} 帧 ({metrics.get('san_mean_ms', 0):.1f} ms)  |  "
-        f"VLM={metrics.get('vlm_calls', 0)} 次  |  重规划={metrics.get('replans', 0)} 次  |  恢复={metrics.get('recoveries', 0)} 次\n"
-        f"姿态安全包络: max_roll={metrics.get('max_roll_deg', 0):.1f}°  max_pitch={metrics.get('max_pitch_deg', 0):.1f}°  max_u={metrics.get('max_abs_u_m', 0):.2f} m\n"
-        f"13 处隐患最小轮廓净距: {cl1}\n"
+        f"分岔动态改道={fk_ok}/{fk_tot}  |  重规划={metrics.get('replans', 0)} 次  |  恢复={metrics.get('recoveries', 0)} 次\n"
+        f"姿态安全包络: max_roll={metrics.get('max_roll_deg', 0):.1f}°  max_pitch={metrics.get('max_pitch_deg', 0):.1f}°  max_trail_dev={metrics.get('max_trail_dev_m', 0):.2f} m\n"
+        f"全路线及分岔阻断净距: {cl1}\n"
         f"                      {cl2}"
     )
     ax_txt.text(0.02, 0.52, summary, va="center", ha="left", fontsize=9.8,
@@ -2820,10 +3760,11 @@ def main() -> int:
         if args.smoke:
             run_smoke(field, args.work_dir, args.san_url, args.vlm_model, args.softmax_temp, blender_client, samples=max(12, args.samples))
         if args.sanity_hard:
-            for seg_start, seg_goal, seg_tag, req_hz in (
-                (40.0, 165.0, "sanity_lake", "H01"),
-                (1030.0, 1150.0, "sanity_cobble", "H07"),
-                (1715.0, 1835.0, "sanity_sign", "H12"),
+            for seg_start, seg_goal, seg_tag, fork_id in (
+                (185.0, 305.0, "sanity_f1_flood", "F1_Flood"),
+                (575.0, 695.0, "sanity_f2_tree", "F2_FallenTree"),
+                (1055.0, 1180.0, "sanity_f3_landslide", "F3_Landslide"),
+                (1680.0, 1805.0, "sanity_f4_washout", "F4_Washout"),
             ):
                 m_seg = run_closed_loop(
                     field, args.work_dir, start_s=seg_start, goal_s=seg_goal, run_tag=seg_tag,
@@ -2832,11 +3773,14 @@ def main() -> int:
                 )
                 if not m_seg.get("goal_reached"):
                     raise RuntimeError(f"{seg_tag} failed to reach goal: {m_seg}")
-                if m_seg.get("recoveries", 0) != 0 or m_seg.get("max_roll_deg", 99.0) >= 15.0 or m_seg.get("max_abs_u_m", 99.0) >= 3.1:
+                if m_seg.get("recoveries", 0) != 0 or m_seg.get("max_roll_deg", 99.0) >= 15.0 or m_seg.get("max_trail_dev_m", 99.0) >= 3.1:
                     raise RuntimeError(f"{seg_tag} stability/corridor failed: {m_seg}")
-                cl_hz = (m_seg.get("clearances_m") or {}).get(req_hz, -99.0)
-                if cl_hz <= 0.0:
-                    raise RuntimeError(f"{seg_tag} clearance on {req_hz} not positive: {m_seg}")
+                if not (m_seg.get("baseline_forks_branch_a") or {}).get(fork_id, False):
+                    raise RuntimeError(f"{seg_tag} static baseline did NOT pick Branch A on {fork_id}: {m_seg}")
+                if not (m_seg.get("forks_taken") or {}).get(fork_id, False):
+                    raise RuntimeError(f"{seg_tag} live ROAM did NOT replan onto Branch B on {fork_id}: {m_seg}")
+                if m_seg.get("trail_adherence_pct", 0.0) < 75.0:
+                    raise RuntimeError(f"{seg_tag} trail adherence below 75%: {m_seg}")
                 print(f"[sanity_hard] {seg_tag} PASSED: {m_seg}", flush=True)
         if args.run_full:
             run_closed_loop(

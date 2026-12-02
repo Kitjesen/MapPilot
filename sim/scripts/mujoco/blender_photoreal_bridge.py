@@ -331,6 +331,7 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         agx_look: str | None = None,
         sun_angle_deg: float = 1.25,
         sky_sat: float = 1.0,
+        sun_color: list[float] | None = None,
     ) -> None:
         scene = bpy.context.scene
         scene.view_settings.exposure = float(exposure)
@@ -370,7 +371,8 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         # Add crisp alpine directional Sun lamp matching MuJoCo sun_dir.
         sun_data = bpy.data.lights.new("SunLamp", type="SUN")
         sun_data.energy = float(sun_energy)
-        sun_data.color = (1.0, 0.97, 0.91)
+        sc = sun_color or [1.0, 0.97, 0.91]
+        sun_data.color = (float(sc[0]), float(sc[1]), float(sc[2]))
         sun_data.angle = math.radians(float(sun_angle_deg))
         sun_obj = bpy.data.objects.new("SunLamp", sun_data)
         bpy.context.collection.objects.link(sun_obj)
@@ -431,6 +433,8 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         loc_y: float,
         *,
         box_proj: bool = False,
+        rot_z_deg: float = 0.0,
+        offset_xy: tuple[float, float] = (0.0, 0.0),
     ) -> tuple[Any, Any, Any]:
         mp = nt.nodes.new("ShaderNodeMapping")
         mp.location = (loc_x, loc_y)
@@ -438,6 +442,10 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         sy = (span_xy[1] / tile_m) if span_xy is not None else (1.0 / tile_m)
         sz = (1.0 / tile_m) if span_xy is None else 1.0
         mp.inputs["Scale"].default_value = (sx, sy, sz)
+        if abs(rot_z_deg) > 1e-4:
+            mp.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot_z_deg))
+        if abs(offset_xy[0]) > 1e-4 or abs(offset_xy[1]) > 1e-4:
+            mp.inputs["Location"].default_value = (float(offset_xy[0]), float(offset_xy[1]), 0.0)
         nt.links.new(coord_out, mp.inputs["Vector"])
 
         def _make_img(img_path: str, non_color: bool, y_off: float) -> Any:
@@ -876,11 +884,11 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
                 f.material_index = 0
                 f.smooth = True
 
-        n_whorls = 18
+        n_whorls = 20
         for wi in range(n_whorls):
             wt = wi / (n_whorls - 1)
-            wz_base = 0.50 + wt * 6.45
-            w_rad = (2.25 - 1.92 * (wt ** 0.78)) * float(rng.uniform(0.86, 1.12))
+            wz_base = 0.45 + wt * 6.50
+            w_rad = (2.30 - 1.98 * (wt ** 0.78)) * float(rng.uniform(0.86, 1.12))
             n_boughs = max(4, int(round(9.5 - 4.8 * wt)))
             base_ang = float(rng.uniform(0.0, 2.0 * math.pi))
             for bi in range(n_boughs):
@@ -899,7 +907,7 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
                     by = root_r * sa
                     bz = wz_base + droop * frac + sub_z + float(rng.uniform(-0.04, 0.04))
                     flen = blen * (0.44 - 0.08 * frac) * (1.0 - 0.35 * wt)
-                    fwid = flen * float(rng.uniform(0.54, 0.72))
+                    fwid = flen * float(rng.uniform(0.48, 0.66))
                     pitch_dz = -flen * math.sin(math.radians(float(rng.uniform(12.0, 28.0))))
                     roll_dz = fwid * float(rng.uniform(-0.18, 0.18))
                     thick = 0.036 * (1.15 - 0.45 * wt)
@@ -1049,9 +1057,49 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         c_path, n_path, r_path = _add_uv_pbr_layer(nt, tc.outputs["Object"], None, float(layers["path"]["tile_m"]), layers["path"], -980, 140)
         c_rock, n_rock, r_rock = _add_uv_pbr_layer(nt, tc.outputs["Object"], None, float(layers["rock"]["tile_m"]), layers["rock"], -980, -320, box_proj=True)
 
-        c01 = _mix_col(nt, splat_sep.outputs["Red"], c_base, c_path, -220, 480)
-        n01 = _mix_col(nt, splat_sep.outputs["Red"], n_base, n_path, -220, 260)
-        r01 = _mix_flt(nt, splat_sep.outputs["Red"], r_base, r_path, -220, 40)
+        path_fac = splat_sep.outputs["Red"]
+        if spec.get("organic_path_edge"):
+            # Perturb ONLY the transition border (`0 < Red < 1`) via 4 * r * (1 - r) so open grass & path core stay pure.
+            one_minus = nt.nodes.new("ShaderNodeMath")
+            one_minus.operation = "SUBTRACT"
+            one_minus.inputs[0].default_value = 1.0
+            nt.links.new(path_fac, one_minus.inputs[1])
+            band_raw = nt.nodes.new("ShaderNodeMath")
+            band_raw.operation = "MULTIPLY"
+            nt.links.new(path_fac, band_raw.inputs[0])
+            nt.links.new(one_minus.outputs["Value"], band_raw.inputs[1])
+            band_env = nt.nodes.new("ShaderNodeMath")
+            band_env.operation = "MULTIPLY"
+            nt.links.new(band_raw.outputs["Value"], band_env.inputs[0])
+            band_env.inputs[1].default_value = 4.0
+
+            edge_n = nt.nodes.new("ShaderNodeTexNoise")
+            edge_n.inputs["Scale"].default_value = 1.7
+            edge_n.inputs["Detail"].default_value = 6.0
+            edge_n.inputs["Roughness"].default_value = 0.62
+            nt.links.new(tc.outputs["Object"], edge_n.inputs["Vector"])
+            edge_mr = nt.nodes.new("ShaderNodeMapRange")
+            edge_mr.inputs["From Min"].default_value = 0.28
+            edge_mr.inputs["From Max"].default_value = 0.72
+            edge_mr.inputs["To Min"].default_value = -0.85
+            edge_mr.inputs["To Max"].default_value = 0.85
+            nt.links.new(edge_n.outputs["Fac"], edge_mr.inputs["Value"])
+
+            edge_jit = nt.nodes.new("ShaderNodeMath")
+            edge_jit.operation = "MULTIPLY"
+            nt.links.new(band_env.outputs["Value"], edge_jit.inputs[0])
+            nt.links.new(edge_mr.outputs["Result"], edge_jit.inputs[1])
+
+            edge_add = nt.nodes.new("ShaderNodeMath")
+            edge_add.operation = "ADD"
+            edge_add.use_clamp = True
+            nt.links.new(path_fac, edge_add.inputs[0])
+            nt.links.new(edge_jit.outputs["Value"], edge_add.inputs[1])
+            path_fac = edge_add.outputs["Value"]
+
+        c01 = _mix_col(nt, path_fac, c_base, c_path, -220, 480)
+        n01 = _mix_col(nt, path_fac, n_base, n_path, -220, 260)
+        r01 = _mix_flt(nt, path_fac, r_base, r_path, -220, 40)
 
         col = _mix_col(nt, splat_sep.outputs["Green"], c01, c_rock, 20, 480)
         nor = _mix_col(nt, splat_sep.outputs["Green"], n01, n_rock, 20, 260)
@@ -1105,6 +1153,12 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         rgh = _mix_flt(nt, det_sep.outputs["Green"], rgh, 0.48)
 
         # Wetness mud halo & puddle rim (`SplatAttr.Blue`), zero coat inside rough dry pit craters.
+        if "mud" in layers:
+            c_mud, n_mud, r_mud = _add_uv_pbr_layer(nt, tc.outputs["Object"], None, float(layers["mud"]["tile_m"]), layers["mud"], -980, -1580)
+            col = _mix_col(nt, splat_sep.outputs["Blue"], col, c_mud, 620, 320)
+            nor = _mix_col(nt, splat_sep.outputs["Blue"], nor, n_mud, 620, 180)
+            rgh = _mix_flt(nt, splat_sep.outputs["Blue"], rgh, r_mud, 620, 60)
+
         wet_dk = nt.nodes.new("ShaderNodeMix")
         wet_dk.data_type = "RGBA"
         wet_dk.blend_type = "MULTIPLY"
@@ -1136,12 +1190,22 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         if spec.get("micro_pebble_bump"):
             vor = nt.nodes.new("ShaderNodeTexVoronoi")
             vor.feature = "F1"
-            vor.inputs["Scale"].default_value = 14.0
+            vor.inputs["Scale"].default_value = float(spec.get("pebble_scale", 18.0))
             nt.links.new(tc.outputs["Object"], vor.inputs["Vector"])
+            # Gate pebble micro-bump to gravel path + cobble zones so grass stays natural.
+            pb_zone = nt.nodes.new("ShaderNodeMath")
+            pb_zone.operation = "MAXIMUM"
+            nt.links.new(path_fac, pb_zone.inputs[0])
+            nt.links.new(splat_a.outputs["Alpha"], pb_zone.inputs[1])
+            pb_str = nt.nodes.new("ShaderNodeMath")
+            pb_str.operation = "MULTIPLY"
+            nt.links.new(pb_zone.outputs["Value"], pb_str.inputs[0])
+            pb_str.inputs[1].default_value = float(spec.get("pebble_bump_strength", 0.28))
+
             pb_bump = nt.nodes.new("ShaderNodeBump")
             pb_bump.invert = True
-            pb_bump.inputs["Strength"].default_value = 0.18
-            pb_bump.inputs["Distance"].default_value = 0.018
+            nt.links.new(pb_str.outputs["Value"], pb_bump.inputs["Strength"])
+            pb_bump.inputs["Distance"].default_value = 0.022
             nt.links.new(vor.outputs["Distance"], pb_bump.inputs["Height"])
             nt.links.new(nor_socket, pb_bump.inputs["Normal"])
             nor_socket = pb_bump.outputs["Normal"]
@@ -1154,7 +1218,7 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         cor_ob = bpy.data.objects.new("AlpineCorridor", cor_me)
         bpy.context.collection.objects.link(cor_ob)
 
-        # 2) 3.4 km x 3.4 km macro alpine massif with steep cliffs, forested valleys, snow peaks & aerial mist.
+        # 2) 3.4 km x 3.4 km macro alpine massif with dual-scale terrain, craggy granite cliffs & snow couloirs.
         if spec.get("backdrop_npz"):
             bd_me = _load_npz_mesh(spec["backdrop_npz"], "AlpineBackdropMesh", color_attrs=False)
             bmat = bpy.data.materials.new("AlpineBackdropMat")
@@ -1172,11 +1236,28 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             sep_p = bnt.nodes.new("ShaderNodeSeparateXYZ")
             bnt.links.new(b_geom.outputs["Position"], sep_p.inputs["Vector"])
 
+            def _add_dual_scale_pbr_layer(layer_spec: dict[str, Any], lx: float, ly: float, rot_deg: float = 37.0, scale_mult: float = 2.35) -> tuple[Any, Any, Any]:
+                tm = float(layer_spec["tile_m"])
+                c1, n1, r1 = _add_uv_pbr_layer(bnt, b_tc.outputs["Object"], None, tm, layer_spec, lx, ly, box_proj=True)
+                c2, n2, r2 = _add_uv_pbr_layer(bnt, b_tc.outputs["Object"], None, tm * scale_mult, layer_spec, lx, ly - 240, box_proj=True, rot_z_deg=rot_deg, offset_xy=(0.37, 0.61))
+                mix_n = bnt.nodes.new("ShaderNodeTexNoise")
+                mix_n.inputs["Scale"].default_value = 0.011
+                mix_n.inputs["Detail"].default_value = 3.0
+                bnt.links.new(b_geom.outputs["Position"], mix_n.inputs["Vector"])
+                mix_r = bnt.nodes.new("ShaderNodeMapRange")
+                mix_r.inputs["From Min"].default_value = 0.25
+                mix_r.inputs["From Max"].default_value = 0.75
+                mix_r.inputs["To Min"].default_value = 0.0
+                mix_r.inputs["To Max"].default_value = 1.0
+                bnt.links.new(mix_n.outputs["Fac"], mix_r.inputs["Value"])
+                mf = mix_r.outputs["Result"]
+                return _mix_col(bnt, mf, c1, c2, lx + 640, ly), _mix_col(bnt, mf, n1, n2, lx + 640, ly - 120), _mix_flt(bnt, mf, r1, r2, lx + 640, ly - 240)
+
             bd_layers = spec.get("backdrop_layers", {})
             b_grass_spec = bd_layers.get("forest", {**layers["base"], "tile_m": 22.0, "tint": [0.48, 0.62, 0.42]})
             b_cliff_spec = bd_layers.get("cliff", {**layers["rock"], "tile_m": 26.0, "tint": [0.92, 0.90, 0.88]})
-            bc_f, bn_f, br_f = _add_uv_pbr_layer(bnt, b_tc.outputs["Object"], None, float(b_grass_spec["tile_m"]), b_grass_spec, -980, 420, box_proj=True)
-            bc_r, bn_r, br_r = _add_uv_pbr_layer(bnt, b_tc.outputs["Object"], None, float(b_cliff_spec["tile_m"]), b_cliff_spec, -980, -140, box_proj=True)
+            bc_f, bn_f, br_f = _add_dual_scale_pbr_layer(b_grass_spec, -1100, 480)
+            bc_r, bn_r, br_r = _add_dual_scale_pbr_layer(b_cliff_spec, -1100, -180, rot_deg=29.0, scale_mult=2.25)
 
             # Macro alpine pasture mottling so distant green hillsides show rich sunlight/meadow variation.
             bd_mottle_n = bnt.nodes.new("ShaderNodeTexNoise")
@@ -1232,8 +1313,8 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
 
             snow_jit = bnt.nodes.new("ShaderNodeMath")
             snow_jit.operation = "MULTIPLY_ADD"
-            snow_jit.inputs[1].default_value = 42.0
-            snow_jit.inputs[2].default_value = -21.0
+            snow_jit.inputs[1].default_value = 36.0
+            snow_jit.inputs[2].default_value = -18.0
             bnt.links.new(snow_noise.outputs["Fac"], snow_jit.inputs[0])
 
             snow_z_eff = bnt.nodes.new("ShaderNodeMath")
@@ -1243,7 +1324,7 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
 
             snow_alt = bnt.nodes.new("ShaderNodeMapRange")
             snow_alt.inputs["From Min"].default_value = float(layers.get("snow_z", 96.0))
-            snow_alt.inputs["From Max"].default_value = float(layers.get("snow_z", 96.0)) + 44.0
+            snow_alt.inputs["From Max"].default_value = float(layers.get("snow_z", 96.0)) + float(layers.get("snow_band_m", 44.0))
             snow_alt.inputs["To Min"].default_value = 0.0
             snow_alt.inputs["To Max"].default_value = 1.0
             bnt.links.new(snow_z_eff.outputs["Value"], snow_alt.inputs["Value"])
@@ -1260,8 +1341,8 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             bnt.links.new(snow_alt.outputs["Result"], snow_mul.inputs[0])
             bnt.links.new(snow_slope.outputs["Result"], snow_mul.inputs[1])
 
-            b_col = _mix_col(bnt, snow_mul.outputs["Value"], b_col, (0.92, 0.95, 0.99, 1.0), 260, 320)
-            b_rgh = _mix_flt(bnt, snow_mul.outputs["Value"], b_rgh, 0.36, 260, -80)
+            b_col = _mix_col(bnt, snow_mul.outputs["Value"], b_col, (0.93, 0.96, 1.00, 1.0), 260, 320)
+            b_rgh = _mix_flt(bnt, snow_mul.outputs["Value"], b_rgh, 0.34, 260, -80)
 
             # Atmospheric distance haze preserving vivid nearby pastures while adding alpine Rayleigh sky depth.
             cam_d = bnt.nodes.new("ShaderNodeCameraData")
@@ -1274,15 +1355,28 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             b_col = _mix_col(bnt, mist_mr.outputs["Result"], b_col, (0.54, 0.72, 0.94, 1.0), 520, 320)
 
             b_nmap = bnt.nodes.new("ShaderNodeNormalMap")
-            b_nmap.inputs["Strength"].default_value = 0.65
+            b_nmap.inputs["Strength"].default_value = 0.68
             bnt.links.new(b_nor, b_nmap.inputs["Color"])
 
-            # Procedural macro granite cliff-crag Bump so exposed high rock faces look rugged instead of smooth clay.
+            # Procedural macro granite cliff-crag Bump (Noise + Voronoi fractures) so peaks read craggy.
             crag_n = bnt.nodes.new("ShaderNodeTexNoise")
-            crag_n.inputs["Scale"].default_value = 0.042
-            crag_n.inputs["Detail"].default_value = 8.0
-            crag_n.inputs["Roughness"].default_value = 0.66
+            crag_n.inputs["Scale"].default_value = 0.052
+            crag_n.inputs["Detail"].default_value = 10.0
+            crag_n.inputs["Roughness"].default_value = 0.68
             bnt.links.new(b_geom.outputs["Position"], crag_n.inputs["Vector"])
+
+            crag_vor = bnt.nodes.new("ShaderNodeTexVoronoi")
+            crag_vor.feature = "DISTANCE_TO_EDGE"
+            crag_vor.inputs["Scale"].default_value = 0.032
+            bnt.links.new(b_geom.outputs["Position"], crag_vor.inputs["Vector"])
+
+            crag_mix = bnt.nodes.new("ShaderNodeMix")
+            crag_mix.data_type = "FLOAT"
+            crag_mix.location = (400, -240)
+            crag_mix.inputs["Factor"].default_value = 0.35
+            bnt.links.new(crag_n.outputs["Fac"], crag_mix.inputs[2])
+            bnt.links.new(crag_vor.outputs["Distance"], crag_mix.inputs[3])
+            crag_h = crag_mix.outputs[0]
 
             snow_inv = bnt.nodes.new("ShaderNodeMapRange")
             snow_inv.inputs["From Min"].default_value = 0.0
@@ -1299,12 +1393,12 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             crag_str = bnt.nodes.new("ShaderNodeMath")
             crag_str.operation = "MULTIPLY"
             bnt.links.new(crag_w1.outputs["Value"], crag_str.inputs[0])
-            crag_str.inputs[1].default_value = 1.15
+            crag_str.inputs[1].default_value = float(bd_layers.get("crag_bump_strength", 1.15))
 
             crag_bump = bnt.nodes.new("ShaderNodeBump")
-            crag_bump.inputs["Distance"].default_value = 10.0
+            crag_bump.inputs["Distance"].default_value = 12.0
             bnt.links.new(crag_str.outputs["Value"], crag_bump.inputs["Strength"])
-            bnt.links.new(crag_n.outputs["Fac"], crag_bump.inputs["Height"])
+            bnt.links.new(crag_h, crag_bump.inputs["Height"])
             bnt.links.new(b_nmap.outputs["Normal"], crag_bump.inputs["Normal"])
 
             bnt.links.new(b_col, b_bsdf.inputs["Base Color"])
@@ -1387,6 +1481,7 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             agx_look=spec.get("agx_look"),
             sun_angle_deg=float(spec.get("sun_angle_deg", 1.25)),
             sky_sat=float(spec.get("sky_sat", 1.0)),
+            sun_color=spec.get("sun_color"),
         )
         Z: np.ndarray | None = None
         if spec.get("terrain_mode") == "alpine_multi":
@@ -1453,8 +1548,8 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             s_mix = snt.nodes.new("ShaderNodeMix")
             s_mix.data_type = "RGBA"
             snt.links.new(sn_fac.outputs["Value"], s_mix.inputs["Factor"])
-            s_mix.inputs[6].default_value = (0.032, 0.088, 0.026, 1.0)
-            s_mix.inputs[7].default_value = (0.095, 0.205, 0.048, 1.0)
+            s_mix.inputs[6].default_value = (0.028, 0.080, 0.022, 1.0)
+            s_mix.inputs[7].default_value = (0.105, 0.225, 0.050, 1.0)
             snt.links.new(s_mix.outputs[2], s_bsdf.inputs["Base Color"])
 
             s_bump = snt.nodes.new("ShaderNodeBump")
@@ -1550,6 +1645,16 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             value_scale=2.8,
             sat_scale=0.75,
         )
+        fallen_spruce_mat = make_textured_mat(
+            "FallenSpruceBarkPBR",
+            spec.get("bark_brown_diff", spec["pine_bark_diff"]),
+            nor_path=spec.get("bark_brown_nor", spec.get("pine_bark_nor")),
+            arm_path=spec.get("bark_brown_rough", spec.get("pine_bark_arm")),
+            roughness=0.80,
+            moss_top=True,
+            value_scale=1.15,
+            sat_scale=1.05,
+        ) if spec.get("bark_brown_diff") else weathered_log_mat
 
         for pi, pinfo in enumerate(spec.get("props", [])):
             pkey = pinfo["key"]
@@ -1622,8 +1727,10 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             "timber": bridge_timber_mat,
             "shoring": shoring_mat,
             "stone": mtn_mat,
+            "stone_cairn": rock09_mat,
             "masonry": masonry_mat,
             "bark": bark_mat,
+            "fallen_spruce": fallen_spruce_mat,
             "chalet_wood": chalet_wood_mat,
             "chalet_roof": chalet_roof_mat,
         }
@@ -1639,21 +1746,27 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
                 "bump": 0.022,
             })
         for ei, einfo in enumerate(spec.get("extra_meshes", [])):
-            is_sign = einfo.get("mat") == "textured_sign" and bool(einfo.get("tex"))
+            mat_tag = str(einfo.get("mat", "timber"))
+            is_sign = mat_tag in ("textured_sign", "textured_barricade") and bool(einfo.get("tex"))
             if is_sign:
-                e_mat = make_textured_mat(f"ExtraSignMat_{ei}", einfo["tex"], roughness=0.32)
+                is_barricade = mat_tag == "textured_barricade"
+                e_mat = make_textured_mat(
+                    f"ExtraSignMat_{ei}",
+                    einfo["tex"],
+                    roughness=0.48 if is_barricade else 0.32,
+                )
                 s_bsdf = e_mat.node_tree.nodes.get("Principled BSDF")
                 if s_bsdf is not None:
                     if "Specular IOR Level" in s_bsdf.inputs:
-                        s_bsdf.inputs["Specular IOR Level"].default_value = 0.55
-                    if s_bsdf.inputs["Base Color"].links:
+                        s_bsdf.inputs["Specular IOR Level"].default_value = 0.42 if is_barricade else 0.55
+                    if (not is_barricade) and s_bsdf.inputs["Base Color"].links:
                         e_mat.node_tree.links.new(
                             s_bsdf.inputs["Base Color"].links[0].from_socket,
                             s_bsdf.inputs["Emission Color"],
                         )
-                        s_bsdf.inputs["Emission Strength"].default_value = 0.08
+                        s_bsdf.inputs["Emission Strength"].default_value = 0.06
             else:
-                e_mat = extra_mats.get(einfo.get("mat", "timber"), weathered_log_mat)
+                e_mat = extra_mats.get(mat_tag, weathered_log_mat)
             e_ob = import_obj_single_mesh(einfo["obj"], e_mat, smooth=not is_sign)
             e_ob.name = f"ExtraMesh_{ei}_{einfo.get('mat', 'obj')}"
             e_ob.visible_shadow = bool(einfo.get("shadow", True))
