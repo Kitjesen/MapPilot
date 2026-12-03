@@ -1778,3 +1778,153 @@ fn utrap_creeping_stall_escalates_blocked() {
     let bt = blocked_at.expect("slow-creeping U-trap must escalate Blocked within 7 s");
     assert!(bt <= 6.5, "U-trap stall escalation took too long: {bt:.2} s");
 }
+
+// Terminal yaw alignment near 0.20 rad must stay above real quadruped RL in-place yaw deadband.
+#[test]
+fn terminal_yaw_align_clears_rl_deadband() {
+    let (grid, inf, meas, esdf) = build_scene(&[], [0.0, 0.0, 0.44], 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[0.0, 0.0, 0.44], [0.05, 0.0, 0.44]];
+    let mut max_wz = 0.0_f64;
+    for step in 1..=20 {
+        let out = ctrl.step(
+            [0.0, 0.0, 0.44],
+            0.0,
+            LtNavTwist::default(),
+            &ref_path,
+            [0.05, 0.0, 0.44],
+            Some(0.20),
+            true,
+            step as f64 * 0.02,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        match out {
+            Mppi3dStepOutcome::Command { twist, .. } => max_wz = max_wz.max(twist.wz),
+            other => panic!("expected terminal yaw Command at step {step}, got {other:?}"),
+        }
+    }
+    assert!(
+        max_wz >= 0.39,
+        "terminal yaw alignment fell inside RL deadband: max_wz={max_wz:.3}"
+    );
+}
+
+// Robot sitting 0.32 m laterally off a dock with align_terminal_yaw=true must turn & reach goal
+// instead of stalling on weak lateral crabbing outside acc_rad.
+#[test]
+fn lateral_offset_docking_reaches_goal() {
+    let (mut grid, inf, meas, mut esdf) = build_scene(&[], [5.70, -0.15, 0.44], 0.0, Vec::new(), 0.0);
+    let mut cfg = Mppi3dConfig::default();
+    cfg.acceptance_radius_m = 0.32;
+    cfg.max_speed_mps = 0.76;
+    cfg.max_lateral_mps = 0.266;
+    cfg.max_yaw_rate_rad_s = 1.05;
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[5.67, -1.55, 0.44], [5.75, 0.00, 0.44]];
+    let goal = [5.75, 0.00, 0.44];
+    let mut pos = [5.67, -0.33, 0.44];
+    let mut yaw = 0.0_f64;
+    let mut vel = LtNavTwist::default();
+    let mut reached = false;
+    let dt = 0.02;
+
+    for tick in 1..=250 {
+        let t = tick as f64 * dt;
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, Some(0.0), true, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                // Emulate real RL policy lateral deadband (< 0.20 m/s pure vy barely moves).
+                let eff_vy = if twist.vy.abs() < 0.20 { 0.0 } else { 0.35 * twist.vy };
+                let eff_wz = if twist.wz.abs() < 0.28 { 0.0 } else { twist.wz };
+                let alpha = dt / 0.12;
+                vel.vx += alpha * (twist.vx - vel.vx);
+                vel.vy += alpha * (eff_vy - vel.vy);
+                vel.wz += alpha * (eff_wz - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+            }
+            Mppi3dStepOutcome::Blocked(r) => panic!("unexpected block ({r}) during docking at {pos:?}"),
+        }
+    }
+    assert!(reached, "must reach & align dock without crab-deadband stall; ended at {pos:?} yaw={yaw:.2}");
+}
+
+// Terminal yaw alignment stays latched across 4 cm quadruped spin drift outside acc_rad.
+#[test]
+fn terminal_align_hysteresis_absorbs_spin_drift() {
+    let (grid, inf, meas, esdf) = build_scene(&[], [2.0, 1.5, 0.44], 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let mut cfg = Mppi3dConfig::default();
+    cfg.acceptance_radius_m = 0.28;
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[0.0, 1.55, 0.44], [2.0, 1.55, 0.44]];
+    let goal = [2.0, 1.55, 0.44];
+    // Tick 1 enters acc_rad (d = 0.25 m) and latches terminal alignment toward -pi/2.
+    let out1 = ctrl.step(
+        [1.82, 1.38, 0.44],
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        Some(-0.5 * PI),
+        true,
+        0.02,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    assert!(matches!(
+        out1,
+        Mppi3dStepOutcome::Command {
+            execution_frozen: true,
+            ..
+        }
+    ));
+    // Tick 2 drifts 4 cm outside acc_rad (d = 0.30 m > 0.28 m) during in-place stepping: must stay
+    // in terminal yaw alignment (wz < 0, vx == 0) instead of chattering back to cruise.
+    let out2 = ctrl.step(
+        [1.79, 1.33, 0.44],
+        -0.30,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        Some(-0.5 * PI),
+        true,
+        0.04,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    match out2 {
+        Mppi3dStepOutcome::Command {
+            twist,
+            execution_frozen,
+            ..
+        } => {
+            assert!(execution_frozen, "must stay latched in terminal alignment across 4 cm drift");
+            assert_eq!(twist.vx, 0.0);
+            assert!(twist.wz < -0.05, "must continue rotating toward -pi/2: {twist:?}");
+        }
+        other => panic!("expected latched terminal yaw Command, got {other:?}"),
+    }
+}

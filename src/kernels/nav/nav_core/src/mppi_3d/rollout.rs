@@ -741,7 +741,10 @@ impl Mppi3dController {
                 cost += 5.0 * d_goal_end;
             }
         }
-        let (ty_sin, ty_cos) = if ctx.align_terminal_yaw && d_goal_end < 0.45 {
+        // Only pull terminal heading toward `goal_yaw` once well inside `acc_rad`; outside it
+        // keep pointing toward the goal so quadrupeds walk forward onto the dock instead of
+        // twisting sideways and stalling in lateral crabbing near the acceptance boundary.
+        let (ty_sin, ty_cos) = if ctx.align_terminal_yaw && d_goal_end <= 0.5 * ctx.acc_rad {
             ctx.goal_yaw_sc.unwrap_or((last_tan_sin, last_tan_cos))
         } else {
             (last_tan_sin, last_tan_cos)

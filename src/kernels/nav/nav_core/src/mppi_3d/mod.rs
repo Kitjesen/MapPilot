@@ -202,6 +202,7 @@ struct RolloutCtx<'a> {
     goal_yaw_sc: Option<(f64, f64)>,
     align_terminal_yaw: bool,
     v_max: f64,
+    acc_rad: f64,
     cyl_rad: f64,
     cyl_off: f64,
     in_start_margin: bool,
@@ -267,6 +268,9 @@ pub struct Mppi3dController {
     last_pos: Option<[f64; 3]>,
     last_yaw_error_rad: f64,
     aligning_heading: bool,
+    /// Latched once inside `acc_rad` during `align_terminal_yaw` so minor quadruped spin drift
+    /// (2–4 cm) does not chatter across the acceptance boundary.
+    terminal_aligning: bool,
     /// Committed obstacle bypass side (`+1` left, `-1` right, `0` neutral).
     detour_side: i8,
     detour_hold_ticks: u32,
@@ -308,6 +312,7 @@ impl Mppi3dController {
             last_pos: None,
             last_yaw_error_rad: 0.0,
             aligning_heading: false,
+            terminal_aligning: false,
             detour_side: 0,
             detour_hold_ticks: 0,
             consecutive_blocked: 0,
@@ -332,6 +337,7 @@ impl Mppi3dController {
         self.last_pos = None;
         self.last_yaw_error_rad = 0.0;
         self.aligning_heading = false;
+        self.terminal_aligning = false;
         self.detour_side = 0;
         self.detour_hold_ticks = 0;
         self.consecutive_blocked = 0;
@@ -350,6 +356,7 @@ impl Mppi3dController {
     /// Clear path-indexed state when a replanned global route arrives while keeping actuator continuity.
     pub fn on_new_path(&mut self) {
         self.path_cursor = 0;
+        self.terminal_aligning = false;
         self.detour_side = 0;
         self.detour_hold_ticks = 0;
         self.consecutive_blocked = 0;
@@ -470,12 +477,20 @@ impl Mppi3dController {
         let d_goal_xy = (goal_xyz[0] - pos[0]).hypot(goal_xyz[1] - pos[1]);
         let d_goal_z = (goal_xyz[2] - pos[2]).abs();
 
-        // 1. Terminal goal arrival and optional terminal yaw alignment.
-        if d_goal_xy <= acc_rad && d_goal_z <= h_tol {
+        // 1. Terminal goal arrival and optional terminal yaw alignment (with 18 cm hysteresis once
+        //    latched so normal 2–4 cm quadruped stepping drift during in-place spin never chatters).
+        let in_goal_zone = d_goal_xy <= acc_rad && d_goal_z <= h_tol;
+        let stay_terminal = self.terminal_aligning
+            && align_terminal_yaw
+            && goal_yaw.is_some()
+            && d_goal_xy <= acc_rad + 0.18
+            && d_goal_z <= h_tol + 0.10;
+        if in_goal_zone || stay_terminal {
             if !align_terminal_yaw || goal_yaw.is_none() {
                 self.reset();
                 return Mppi3dStepOutcome::Reached;
             }
+            self.terminal_aligning = true;
             let target_yaw = goal_yaw.unwrap();
             let yaw_err = normalize_angle(target_yaw - yaw);
             self.last_yaw_error_rad = yaw_err;
@@ -489,7 +504,9 @@ impl Mppi3dController {
                 self.consecutive_blocked += 1;
                 return Mppi3dStepOutcome::Blocked("terminal_yaw_blocked");
             }
-            let raw_wz = (1.6 * yaw_err).clamp(-w_max, w_max);
+            // Keep terminal alignment above real quadruped RL in-place yaw deadband (~0.35 rad/s).
+            let min_align_wz = 0.40_f64.min(w_max);
+            let raw_wz = (1.8 * yaw_err.abs()).clamp(min_align_wz, w_max).copysign(yaw_err);
             let cmd = self.shape_command(
                 LtNavTwist {
                     vx: 0.0,
@@ -523,6 +540,7 @@ impl Mppi3dController {
                 margin_escaping: false,
             };
         }
+        self.terminal_aligning = false;
 
         // 2. Build local 3D reference sub-polyline from global path (or direct goal segment).
         let (start_s, progress) = self.extract_local_reference(pos, reference_path, goal_xyz);
@@ -709,6 +727,7 @@ impl Mppi3dController {
             goal_yaw_sc,
             align_terminal_yaw,
             v_max,
+            acc_rad,
             cyl_rad,
             cyl_off,
             in_start_margin,

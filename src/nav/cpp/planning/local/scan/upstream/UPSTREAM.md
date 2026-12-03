@@ -227,8 +227,16 @@ local simulation ONLY, NOT physical hardware qualification):
     `stairs_down`, `crowd3`, `popup_stop`, `utrap`): `6/6 PASS`, `0` physical
     non-walkable contacts (`0.0 mm` penetration across `1,690` rendered frames),
     `0` safety brake stops, `p50` `LocalEsdf3d = 2.6–3.4 µs`, `Mppi3d = 322–407 µs`.
-  - Added regression unit tests `wide_overhang_detour_and_lintel_pass` and
-    `utrap_creeping_stall_escalates_blocked` (`mppi_3d/tests.rs`).
+  - Added regression unit tests `wide_overhang_detour_and_lintel_pass`,
+    `utrap_creeping_stall_escalates_blocked`, `terminal_yaw_align_clears_rl_deadband`,
+    `lateral_offset_docking_reaches_goal`, and `terminal_align_hysteresis_absorbs_spin_drift`
+    (`mppi_3d/tests.rs`).
+  - Terminal docking hardening (`mppi_3d/{mod.rs,rollout.rs}`): adds a `0.40 rad/s`
+    minimum yaw-rate floor during `align_terminal_yaw` (clearing real quadruped RL
+    in-place yaw deadbands), restricts rollout `goal_yaw` attraction to
+    `d_goal_end <= 0.5 * acc_rad`, and adds `18 cm` `terminal_aligning` hysteresis
+    once inside `acc_rad` so normal 2–4 cm quadruped stepping drift during in-place
+    rotation never chatters across the acceptance rim.
 - `l_corridor_090` / `doorway_45deg` / `slalom_compact` / `hall_10m_jitter` /
   `sudden_pillar` (`traces_v4.json`, prior `202×32` profile): `-8%` to `-31%`
   vs v1 baseline with `0` discrete replans and `0` safety stops.
