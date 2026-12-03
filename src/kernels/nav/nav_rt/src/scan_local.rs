@@ -21,6 +21,7 @@ use lingtu_nav_core::bspline_opt::{
 };
 use lingtu_nav_core::control::LtNavTwist;
 use lingtu_nav_core::dyn_astar::DynAStar;
+use lingtu_nav_core::nav_gates::{ActuatorModel, GoalCheckOutcome, GoalChecker};
 use lingtu_nav_core::plan_manage::{
     apply_reference_seed, check_deadend_retreat, rebound_poly_seed, retime_trajectory,
     search_pool_size, LtScanReboundPolySeedInput, LtScanRetimeInput,
@@ -383,13 +384,10 @@ pub struct ScanLocalPlanner {
     align_terminal_yaw: bool,
     acceptance_radius_m: f64,
     height_tolerance_m: f64,
-    yaw_tolerance_rad: f64,
     total_length_m: f64,
     last_yaw_error_rad: f64,
     execution_frozen: bool,
-    /// Latched once inside `acceptance_radius_m` during `align_terminal_yaw` so 2–4 cm
-    /// quadruped spin drift does not drop back to spline tracking and chatter.
-    terminal_aligning: bool,
+    goal_checker: GoalChecker,
     last_finished: bool,
     splines_planned: u64,
     replan_failures: u64,
@@ -428,11 +426,10 @@ impl ScanLocalPlanner {
             align_terminal_yaw: false,
             acceptance_radius_m: 0.25,
             height_tolerance_m: 0.75,
-            yaw_tolerance_rad: 0.15,
             total_length_m: 0.0,
             last_yaw_error_rad: 0.0,
             execution_frozen: false,
-            terminal_aligning: false,
+            goal_checker: GoalChecker::default(),
             last_finished: false,
             splines_planned: 0,
             replan_failures: 0,
@@ -459,7 +456,7 @@ impl ScanLocalPlanner {
         self.align_terminal_yaw = false;
         self.last_yaw_error_rad = 0.0;
         self.execution_frozen = false;
-        self.terminal_aligning = false;
+        self.goal_checker.reset();
         self.last_finished = false;
         self.replan_failures = 0;
         self.detour_side = 0;
@@ -606,7 +603,7 @@ impl ScanLocalPlanner {
         self.goal_yaw = planned.goal_yaw;
         self.align_terminal_yaw = planned.align_terminal_yaw;
         if !planned.align_terminal_yaw || planned.goal_yaw.is_none() {
-            self.terminal_aligning = false;
+            self.goal_checker.reset();
         }
         self.acceptance_radius_m = planned.acceptance_radius_m;
         self.height_tolerance_m = planned.height_tolerance_m;
@@ -956,63 +953,58 @@ impl ScanLocalPlanner {
             .unwrap_or(cfg.max_speed_mps)
             .max(0.0);
         let d_goal_xy = (goal_xyz[0] - pos[0]).hypot(goal_xyz[1] - pos[1]);
-        let d_goal_z = (goal_xyz[2] - pos[2]).abs();
         let wmax = cfg.max_yaw_rate_rad_s.max(0.0);
 
         // Point-goal arrival precedes spline endpoint (matches UPSTREAM.md 2026-11-09).
-        // Latch terminal alignment with 18 cm hysteresis once inside `acceptance_radius_m`
-        // so normal 2–4 cm quadruped stepping drift during in-place spin never chatters.
-        let in_goal_zone =
-            d_goal_xy <= self.acceptance_radius_m && d_goal_z <= self.height_tolerance_m;
-        let stay_terminal = self.terminal_aligning
-            && self.align_terminal_yaw
-            && self.goal_yaw.is_some()
-            && d_goal_xy <= self.acceptance_radius_m + 0.18
-            && d_goal_z <= self.height_tolerance_m + 0.10;
-        if in_goal_zone || stay_terminal {
-            if self.align_terminal_yaw {
-                if let Some(target_yaw) = self.goal_yaw {
-                    let err = normalize_angle(target_yaw - yaw);
-                    self.last_yaw_error_rad = err;
-                    if err.abs() > self.yaw_tolerance_rad {
-                        self.terminal_aligning = true;
-                        self.execution_frozen = true;
-                        self.last_finished = false;
-                        // Keep terminal alignment above real quadruped RL in-place yaw deadband (~0.35 rad/s).
-                        let floor = 0.40_f64.min(wmax);
-                        let mag = (1.8 * err.abs()).clamp(floor, wmax);
-                        let raw = LtNavTwist {
-                            vx: 0.0,
-                            vy: 0.0,
-                            wz: mag.copysign(err),
-                        };
-                        let shaped = self.cmd_shaper.shape(
-                            raw,
-                            true,
-                            now_s,
-                            cfg,
-                            vmax,
-                            wmax,
-                            cfg.min_speed_mps.max(0.0),
-                        );
-                        return ScanStepOutcome::Command {
-                            twist: shaped,
-                            progress: 0.99,
-                            execution_frozen: true,
-                            yaw_error_rad: err,
-                            needs_replan: false,
-                        };
-                    }
-                }
+        match self.goal_checker.check(
+            pos,
+            yaw,
+            goal_xyz,
+            self.goal_yaw,
+            self.align_terminal_yaw,
+            self.acceptance_radius_m,
+            self.height_tolerance_m,
+            wmax,
+            ActuatorModel::quadruped_default(),
+            None,
+        ) {
+            GoalCheckOutcome::Reached => {
+                self.execution_frozen = false;
+                self.last_finished = false;
+                self.last_yaw_error_rad = 0.0;
+                self.cmd_shaper.reset();
+                return ScanStepOutcome::Reached;
             }
-            self.terminal_aligning = false;
-            self.execution_frozen = false;
-            self.last_finished = false;
-            self.last_yaw_error_rad = 0.0;
-            self.cmd_shaper.reset();
-            return ScanStepOutcome::Reached;
+            GoalCheckOutcome::AlignYaw {
+                raw_wz, yaw_err, ..
+            } => {
+                self.last_yaw_error_rad = yaw_err;
+                self.execution_frozen = true;
+                self.last_finished = false;
+                let raw = LtNavTwist {
+                    vx: 0.0,
+                    vy: 0.0,
+                    wz: raw_wz,
+                };
+                let shaped = self.cmd_shaper.shape(
+                    raw,
+                    true,
+                    now_s,
+                    cfg,
+                    vmax,
+                    wmax,
+                    cfg.min_speed_mps.max(0.0),
+                );
+                return ScanStepOutcome::Command {
+                    twist: shaped,
+                    progress: 0.99,
+                    execution_frozen: true,
+                    yaw_error_rad: yaw_err,
+                    needs_replan: false,
+                };
+            }
+            GoalCheckOutcome::NotReached => {}
         }
-        self.terminal_aligning = false;
 
         let (t_proj, p_near, cross_track_m) = self.project_spline_t(pos);
         self.last_exec_time_s = t_proj;

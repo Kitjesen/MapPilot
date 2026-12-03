@@ -981,6 +981,13 @@ fn nan_config_sanitized() {
         height_tolerance_m: f64::NAN,
         esdf_margin_m: f64::NAN,
         temperature: f64::NAN,
+        actuator: ActuatorModel {
+            vx_deadband: f64::NAN,
+            vy_deadband: f64::NAN,
+            vy_gain: f64::NAN,
+            wz_deadband: f64::NAN,
+            tau_s: f64::NAN,
+        },
     };
     let ref_path = [[0.0, 0.0, 0.45], [3.0, 0.0, 0.45]];
     let mut ctrl = Mppi3dController::new();
@@ -2304,4 +2311,217 @@ fn barricade_holds_blocked_steadily() {
         max_consec_blocked >= 40,
         "Blocked must hold continuously >= 0.80 s (40 ticks) without flicker, max was {max_consec_blocked}"
     );
+}
+
+// A moving pedestrian 3.5 m behind the robot must NOT disable static barricade Blocked escalation.
+#[test]
+fn rear_pedestrian_does_not_block_barricade_stall() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, 1.0, 2.25, 3.6, 2.25);
+    push_wall(&mut pts, 1.0, 0.90, 3.6, 0.90);
+    push_wall(&mut pts, 3.45, 0.90, 3.45, 2.25);
+    let mut pos = [2.62, 1.75, 0.44];
+    let mut yaw = 0.20;
+    let (mut grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, Vec::new(), 1.5);
+    let mut cfg = Mppi3dConfig::default();
+    cfg.max_speed_mps = 0.76;
+    cfg.max_yaw_rate_rad_s = 1.05;
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[2.0, 1.55, 0.44], [5.75, 1.55, 0.44], [5.75, 0.0, 0.44]];
+    let goal = [5.75, 0.0, 0.44];
+
+    let mut first_block_t: Option<f64> = None;
+    let mut consec_blocked = 0u32;
+    let mut max_consec_blocked = 0u32;
+    for i in 1..=200 {
+        let t = (i as f64) * 0.02;
+        // Pedestrian continuously pacing 3.5 m behind the robot in the rear aisle.
+        let ped_x = pos[0] - 3.5;
+        let ped_y = 1.55 + 0.35 * (t * 1.4).sin();
+        let rear_pred = LtScanPrediction {
+            start_x: ped_x,
+            start_y: ped_y,
+            end_x: ped_x - 0.5,
+            end_y: ped_y + 0.4 * (t * 1.4).cos(),
+            radius: 0.53,
+            min_z: -0.5,
+            max_z: 1.8,
+        };
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 1.5, &[rear_pred]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        assert_eq!(view.grid.predictions().len(), 1);
+        match ctrl.step(
+            pos,
+            yaw,
+            LtNavTwist::default(),
+            &ref_path,
+            goal,
+            Some(0.0),
+            true,
+            t,
+            &cfg,
+            &view,
+            &esdf,
+        ) {
+            Mppi3dStepOutcome::Blocked(_) => {
+                if first_block_t.is_none() {
+                    first_block_t = Some(t);
+                }
+                consec_blocked += 1;
+                max_consec_blocked = max_consec_blocked.max(consec_blocked);
+                if consec_blocked >= 40 {
+                    break;
+                }
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                consec_blocked = 0;
+                let eff = cfg.actuator.effective_twist([twist.vx, twist.vy, twist.wz]);
+                pos[0] += (eff[0] * yaw.cos() - eff[1] * yaw.sin()) * 0.02;
+                pos[1] += (eff[0] * yaw.sin() + eff[1] * yaw.cos()) * 0.02;
+                yaw = normalize_angle(yaw + eff[2] * 0.02);
+            }
+            Mppi3dStepOutcome::Reached => panic!("cannot reach goal through solid barricade"),
+        }
+    }
+    let fb = first_block_t.expect("barricade must trigger Blocked despite rear pedestrian");
+    assert!(
+        fb <= 1.8,
+        "wall-to-wall barricade with rear pedestrian must escalate promptly <= 1.8 s, got {fb:.2} s"
+    );
+    assert!(
+        max_consec_blocked >= 40,
+        "Blocked must hold continuously >= 0.80 s without flicker, max was {max_consec_blocked}"
+    );
+}
+
+// Stalled controller ignores a 1-tick clear flicker, then resumes cleanly once the corridor stays
+// open for >= clear_hold_s (0.30 s) without requiring an external reset.
+#[test]
+fn stalled_resumes_after_clear_hold() {
+    let mut blocked_pts = Vec::new();
+    push_wall(&mut blocked_pts, -0.5, 0.85, 3.5, 0.85);
+    push_wall(&mut blocked_pts, -0.5, -0.85, 3.5, -0.85);
+    push_wall(&mut blocked_pts, 1.05, -0.85, 1.05, 0.85);
+
+    let mut open_pts = Vec::new();
+    push_wall(&mut open_pts, -0.5, 0.85, 3.5, 0.85);
+    push_wall(&mut open_pts, -0.5, -0.85, 3.5, -0.85);
+
+    let mut pos = [0.25, 0.0, 0.44];
+    let mut yaw = 0.0_f64;
+    let (bgrid, binf, bmeas, besdf) = build_scene(&blocked_pts, pos, yaw, Vec::new(), 0.0);
+    let bview = bgrid.view(ScanBitmaps {
+        inflated: &binf,
+        measured: &bmeas,
+    });
+    let (mut ogrid, oinf, omeas, mut oesdf) = build_scene(&open_pts, pos, yaw, Vec::new(), 0.0);
+
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[0.0, 0.0, 0.44], [2.6, 0.0, 0.44]];
+    let goal = [2.6, 0.0, 0.44];
+
+    // Phase 1: stall against solid barricade until ProgressChecker latches Stalled.
+    let mut t = 0.0_f64;
+    let mut stalled = false;
+    for _ in 0..80 {
+        t += 0.02;
+        if let Mppi3dStepOutcome::Blocked("mppi_local_minima_stall") = ctrl.step(
+            pos,
+            yaw,
+            LtNavTwist::default(),
+            &ref_path,
+            goal,
+            None,
+            false,
+            t,
+            &cfg,
+            &bview,
+            &besdf,
+        ) {
+            stalled = true;
+            break;
+        }
+    }
+    assert!(stalled, "must latch mppi_local_minima_stall at barricade");
+
+    // Phase 2: single 20 ms clear-corridor flicker must stay Blocked.
+    t += 0.02;
+    let oview0 = ogrid.view(ScanBitmaps {
+        inflated: &oinf,
+        measured: &omeas,
+    });
+    let flicker = ctrl.step(
+        pos,
+        yaw,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        None,
+        false,
+        t,
+        &cfg,
+        &oview0,
+        &oesdf,
+    );
+    assert!(
+        matches!(flicker, Mppi3dStepOutcome::Blocked("mppi_local_minima_stall")),
+        "single-tick flicker must remain stalled, got {flicker:?}"
+    );
+
+    // Phase 3: return to barricade for 1 tick (resets debounce), then hold open corridor -> resume & reach.
+    t += 0.02;
+    let _ = ctrl.step(
+        pos,
+        yaw,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        None,
+        false,
+        t,
+        &cfg,
+        &bview,
+        &besdf,
+    );
+    let mut vel = LtNavTwist::default();
+    let mut resumed_t: Option<f64> = None;
+    let mut reached = false;
+    let open_start_t = t;
+    for _ in 0..260 {
+        t += 0.02;
+        ogrid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let oview = ogrid.view(ScanBitmaps {
+            inflated: &oinf,
+            measured: &omeas,
+        });
+        oesdf.update_if_needed(&oview, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &oview, &oesdf) {
+            Mppi3dStepOutcome::Blocked(_) => {
+                vel = LtNavTwist::default();
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                if resumed_t.is_none() {
+                    resumed_t = Some(t - open_start_t);
+                }
+                vel = twist;
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * 0.02;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * 0.02;
+                yaw = normalize_angle(yaw + vel.wz * 0.02);
+            }
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+        }
+    }
+    let dt_resume = resumed_t.expect("must resume after sustained clear opening");
+    assert!(
+        dt_resume >= 0.30 - 1e-6 && dt_resume <= 0.45,
+        "resume should wait ~0.30 s clear_hold_s, got {dt_resume:.2} s"
+    );
+    assert!(reached, "must reach goal after debounced resume, ended at {pos:?}");
 }

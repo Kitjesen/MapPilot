@@ -28,6 +28,8 @@ pub mod mppi_3d;
 #[forbid(unsafe_code)]
 pub mod nav_fsm;
 #[forbid(unsafe_code)]
+pub mod nav_gates;
+#[forbid(unsafe_code)]
 pub mod plan_manage;
 #[forbid(unsafe_code)]
 pub mod poly_traj;

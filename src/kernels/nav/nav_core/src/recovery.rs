@@ -1405,8 +1405,15 @@ impl BlockageGate {
         }
 
         let effective_near_field_stop = input.near_field_stop != 0 || align_turn_blocked;
-        let decelerating =
-            input.body_velocity_valid != 0 && input.body_vx.hypot(input.body_vy) >= 0.1;
+        let body_speed = if input.body_velocity_valid != 0
+            && input.body_vx.is_finite()
+            && input.body_vy.is_finite()
+        {
+            input.body_vx.hypot(input.body_vy)
+        } else {
+            0.0
+        };
+        let decelerating = body_speed >= 0.1;
 
         let mut out = LtNavBlockageGateOutput {
             action: LT_BLOCKAGE_ACTION_CONTINUE,
@@ -1420,21 +1427,28 @@ impl BlockageGate {
         };
 
         const CLEAR_HOLD_DURING_ALIGN_S: f64 = 0.60;
+        const CLEAR_HOLD_LINEAR_S: f64 = 0.25;
         if input.prediction_count > 0 || (effective_near_field_stop && decelerating) {
             self.blocked_since_s = -1.0;
             self.clear_since_s = -1.0;
         } else if input.plan_ready != 0 && !align_turn_blocked {
             let stationary_align =
                 input.execution_frozen != 0 && input.cmd_vx.hypot(input.cmd_vy) <= 1e-6;
-            if self.blocked_since_s < 0.0 || !stationary_align {
+            let moving_freely = !stationary_align && body_speed >= 0.20;
+            if self.blocked_since_s < 0.0 || moving_freely {
                 self.blocked_since_s = -1.0;
                 self.clear_since_s = -1.0;
             } else {
-                // Require sustained unblocked spin before clearing timer so wall flicker
-                // in tight slots cannot stall RotateRecovery for tens of seconds.
+                let clear_hold_s = if stationary_align {
+                    CLEAR_HOLD_DURING_ALIGN_S
+                } else {
+                    CLEAR_HOLD_LINEAR_S
+                };
+                // Require sustained unblocked motion (or real speed >= 0.20 m/s) before clearing
+                // timer so 1-2 ticks of LiDAR voxel flicker cannot wipe accumulated blockage.
                 if self.clear_since_s < 0.0 || input.timestamp_s < self.clear_since_s {
                     self.clear_since_s = input.timestamp_s;
-                } else if input.timestamp_s - self.clear_since_s >= CLEAR_HOLD_DURING_ALIGN_S {
+                } else if input.timestamp_s - self.clear_since_s >= clear_hold_s {
                     self.blocked_since_s = -1.0;
                     self.clear_since_s = -1.0;
                 }
@@ -2382,5 +2396,59 @@ mod tests {
         assert_eq!(st.status, LT_RECOVERY_STATUS_DONE);
         assert!(st.min_x <= -1.00, "expected full angled pocket exit, min_x={}", st.min_x);
         assert!(st.max_x <= 0.10, "must not reverse +X back into dead-end, max_x={}", st.max_x);
+    }
+
+    // 1-2 ticks of 20 ms linear flicker must preserve blocked_since_s, while sustained clear
+    // motion (>= 0.25 s) or real speed (>= 0.20 m/s) clears the timer cleanly.
+    #[test]
+    fn linear_flicker_preserves_blockage_timer() {
+        let mut gate = BlockageGate::default();
+        let blocked_inp = |t: f64| LtNavBlockageGateInput {
+            timestamp_s: t,
+            local_block_replan_timeout_s: 1.0,
+            recovery_check_step: 0.25,
+            heading_error_threshold: 0.8,
+            plan_status: LT_LOCAL_PLAN_STATUS_BLOCKED,
+            plan_ready: 0,
+            local_plan_failed: 1,
+            stair_ordinary: 1,
+            body_velocity_valid: 1,
+            body_vx: 0.02,
+            ..LtNavBlockageGateInput::default()
+        };
+        let clear_inp = |t: f64, body_vx: f64| LtNavBlockageGateInput {
+            timestamp_s: t,
+            local_block_replan_timeout_s: 1.0,
+            recovery_check_step: 0.25,
+            heading_error_threshold: 0.8,
+            plan_status: LT_LOCAL_PLAN_STATUS_READY,
+            plan_ready: 1,
+            local_plan_failed: 0,
+            stair_ordinary: 1,
+            cmd_vx: 0.15,
+            body_velocity_valid: 1,
+            body_vx,
+            ..LtNavBlockageGateInput::default()
+        };
+
+        // Accumulate static blockage from t = 1.0, then inject 2 x 20 ms clear flicker ticks.
+        assert_eq!(gate.step(&blocked_inp(1.00), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&blocked_inp(1.50), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&clear_inp(1.52, 0.04), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&clear_inp(1.54, 0.04), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&blocked_inp(1.56), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        // Must still escalate at t = 2.02 (1.02 s after t = 1.00), proving flicker did not reset timer.
+        assert_eq!(gate.step(&blocked_inp(2.02), None, None, &[]).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
+
+        // Sustained clear motion >= 0.25 s resets accumulated blockage timer.
+        assert_eq!(gate.step(&blocked_inp(3.00), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&clear_inp(3.40, 0.05), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&clear_inp(3.66, 0.05), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&blocked_inp(4.05), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+
+        // Real physical speed >= 0.20 m/s clears blockage timer immediately.
+        assert_eq!(gate.step(&blocked_inp(5.00), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&clear_inp(5.50, 0.24), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&blocked_inp(6.05), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
     }
 }

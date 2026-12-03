@@ -201,8 +201,13 @@ impl Mppi3dController {
         let mut prev_u = [self.last_cmd.vx, self.last_cmd.vy, self.last_cmd.wz];
         let mut exec_u = ctx.init_exec_u;
 
-        const LAG_ALPHA: f64 = 0.45;
-        const QUADRUPED_VY_EFF: f64 = 0.35;
+        let actuator = ctx.actuator;
+        let lag_alpha = actuator.lag_alpha(DT);
+        let vy_gain = if actuator.vy_gain.is_finite() {
+            actuator.vy_gain.max(0.0)
+        } else {
+            0.0
+        };
         const PROX_DIST: f64 = 0.28;
         const INV_PROX: f64 = 1.0 / PROX_DIST;
         const DT: f64 = HORIZON_DT_S;
@@ -254,7 +259,6 @@ impl Mppi3dController {
             cost: INFEASIBLE_COST,
             end_s,
             end_goal_dist: 0.0,
-            end_yaw_err: PI,
             min_clearance_m: 0.0,
             lateral_bias: 0.0,
             escaped_margin: false,
@@ -272,9 +276,14 @@ impl Mppi3dController {
             } else {
                 vx
             };
-            exec_u[0] += LAG_ALPHA * (act_vx - exec_u[0]);
-            exec_u[1] += LAG_ALPHA * (QUADRUPED_VY_EFF * vy - exec_u[1]);
-            exec_u[2] += LAG_ALPHA * (wz - exec_u[2]);
+            let target_u = if ctx.in_start_margin || ctx.in_stair_regime {
+                [act_vx, vy * vy_gain, wz]
+            } else {
+                actuator.effective_twist([act_vx, vy, wz])
+            };
+            exec_u[0] += lag_alpha * (target_u[0] - exec_u[0]);
+            exec_u[1] += lag_alpha * (target_u[1] - exec_u[1]);
+            exec_u[2] += lag_alpha * (target_u[2] - exec_u[2]);
 
             let prev_x = x;
             let prev_y = y;
@@ -641,7 +650,7 @@ impl Mppi3dController {
                 0.22
             } else if HAS_PREDS {
                 if t == 0 { 0.65 } else { 0.35 }
-            } else if ctx.ref_blocked_ahead {
+            } else if ctx.ref_blocked_ahead || self.aligning_heading {
                 if t == 0 { 0.85 } else { 0.55 }
             } else if t == 0 {
                 2.8
@@ -751,12 +760,6 @@ impl Mppi3dController {
         };
         let cos_end_err = (ty_cos * cy + ty_sin * sy).clamp(-1.0, 1.0);
         cost += 1.6 * (1.0 - cos_end_err);
-        let end_yaw_err = if EXACT_OCC {
-            let sin_end_err = ty_sin * cy - ty_cos * sy;
-            sin_end_err.atan2(cos_end_err)
-        } else {
-            0.0
-        };
 
         if !ctx.reverse_yield && last_s < ctx.start_s - 0.05 {
             cost += 15.0 * (ctx.start_s - last_s);
@@ -772,7 +775,6 @@ impl Mppi3dController {
             cost,
             end_s: last_s,
             end_goal_dist: d_goal_end,
-            end_yaw_err,
             min_clearance_m: if min_clearance.is_finite() {
                 min_clearance
             } else {

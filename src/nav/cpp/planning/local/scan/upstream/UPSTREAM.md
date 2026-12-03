@@ -1,5 +1,43 @@
 # SCAN-Planner upstream
 
+## 2026-12-04 (v4 arch slim-down): shared `nav_gates` primitives, `BlockageGate` debounce, and proactive static replan
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26` (`ClosedLoopControllerCore`
+and C FFI ABI v7 unchanged; pure-safe-Rust `#[forbid(unsafe_code)]`, `std`-only, zero
+new dependencies; local LingTu architecture extension, NOT an upstream SCAN default):
+
+- **Shared single-source-of-truth gate primitives (`nav_core/src/nav_gates.rs`)**:
+  - `ActuatorModel`: explicit quadruped RL gait deadband, lateral gain, and lag
+    parameters (`vx_deadband = 0.08`, `vy_deadband = 0.16`, `vy_gain = 0.45`,
+    `wz_deadband = 0.35`, `tau_s = 0.12`) providing `effective_twist` and
+    `min_turn_rate` — embedded directly in `Mppi3dController` rollout evaluation
+    (`mppi_3d/rollout.rs`) and replacing scattered magic yaw/deadband constants.
+  - `GoalChecker`: single terminal arrival, `18 cm` XY / `10 cm` Z spin-drift
+    hysteresis, `0.15 rad` yaw tolerance, and optional 3D two-half opposite-sweep
+    turn clearance gate shared by both `Mppi3dController` (`mppi_3d/mod.rs`) and
+    `ScanLocalPlanner` (`scan_local.rs`).
+  - `ProgressChecker`: physical displacement (`0.16 m`) and heading progress
+    (`0.25 rad`) watchdog with `0.30 s` clear-hold debounce and `0.80 s`
+    wall-to-wall dead-end acceleration, replacing overlapping open-loop stall
+    flags inside `Mppi3dController`.
+  - `CorridorDynamicFilter`: zero-allocation forward-corridor dynamic actor filter
+    (`3.0 m` ahead, `±0.85 m` half-width, `±1.2 m` Z band) shared by `Mppi3dController`
+    and `bin/navd.rs` so off-route or rear pedestrians no longer paralyze static
+    barricade escalation.
+- **`BlockageGate` linear flicker debounce (`nav_core/src/recovery.rs`)**:
+  - Holds accumulated `blocked_since_s` across brief `< 0.25 s` single-tick LiDAR
+    voxel speckle while `body_speed < 0.20 m/s`, clearing immediately on sustained
+    clear motion (`>= 0.25 s`) or real travel (`>= 0.20 m/s`).
+- **Proactive static-corridor global replan (`nav_rt/src/bin/navd.rs`)**:
+  - Replaces global `predicted_volume_count()` in `step_blockage_gate` with
+    `CorridorDynamicFilter::count_blocking_view_flat`, and adds a 2 Hz
+    (`0.50 s` probe, `1.50 s` cooldown) `ProactiveReplanGate` in `compute_control`
+    that triggers `record_blockage` + `LT_TRIGGER_LOCAL_PLANNING_BLOCKED` once a
+    static corridor obstruction (`<= 2.6 m` center or `<= 1.8 m` front, zero
+    corridor dynamic predictions, off-stair, `> 1.2 m` from goal) holds the robot
+    slow (`< 0.30 m/s`) or locally blocked continuously for `>= 0.45 s` — leaving
+    smooth cruise detours (`>= 0.30 m/s`) untouched.
+
 ## 2026-12-03 (v4 perf/mod): 20k Mid-360 hot-path speedup, module split, and passing-bay reverse-yield
 
 Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Follow-up

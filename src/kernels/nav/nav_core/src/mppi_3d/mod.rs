@@ -24,6 +24,10 @@ use std::f64::consts::PI;
 
 use crate::control::LtNavTwist;
 use crate::esdf_3d::{EsdfFlatPlane, EsdfZSlice, LocalEsdf3d};
+use crate::nav_gates::{
+    ActuatorModel, CorridorDynamicFilter, GoalCheckOutcome, GoalChecker, ProgressChecker,
+    DEFAULT_CORRIDOR_AHEAD_M, DEFAULT_HALF_WIDTH_M,
+};
 use crate::scan_grid::{FlatOccPlane, ScanGridView};
 
 const HORIZON_STEPS: usize = 18;
@@ -42,8 +46,6 @@ const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
 const K_MAX_SEEDS: usize = 46;
 const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS;
 const MAX_FAST_PREDS: usize = 16;
-const STALL_TIMEOUT_STATIC_S: f64 = 2.0;
-const STALL_TIMEOUT_DYNAMIC_S: f64 = 3.5;
 const INFEASIBLE_COST: f64 = 1.0e18;
 const REF_WINDOW_M: f64 = 3.6;
 const REF_SAMPLE_STEP_M: f64 = 0.15;
@@ -67,6 +69,8 @@ pub struct Mppi3dConfig {
     pub esdf_margin_m: f64,
     /// Softmax inverse-temperature parameter (Nav2 MPPI temperature).
     pub temperature: f64,
+    /// Quadruped RL locomotion deadband, lateral gain, and first-order lag model.
+    pub actuator: ActuatorModel,
 }
 
 impl Default for Mppi3dConfig {
@@ -84,6 +88,7 @@ impl Default for Mppi3dConfig {
             height_tolerance_m: 0.75,
             esdf_margin_m: 0.36,
             temperature: 0.45,
+            actuator: ActuatorModel::quadruped_default(),
         }
     }
 }
@@ -180,7 +185,6 @@ struct RolloutEval {
     cost: f64,
     end_s: f64,
     end_goal_dist: f64,
-    end_yaw_err: f64,
     min_clearance_m: f64,
     lateral_bias: f64,
     escaped_margin: bool,
@@ -226,6 +230,7 @@ struct RolloutCtx<'a> {
     flat_z_slice: Option<EsdfZSlice>,
     flat_occ_plane: Option<FlatOccPlane<'a>>,
     flat_occ_z: Option<usize>,
+    actuator: ActuatorModel,
     grid: &'a ScanGridView<'a>,
     esdf: &'a LocalEsdf3d,
 }
@@ -268,21 +273,12 @@ pub struct Mppi3dController {
     last_pos: Option<[f64; 3]>,
     last_yaw_error_rad: f64,
     aligning_heading: bool,
-    /// Latched once inside `acc_rad` during `align_terminal_yaw` so minor quadruped spin drift
-    /// (2–4 cm) does not chatter across the acceptance boundary.
-    terminal_aligning: bool,
-    /// Latched opposite-way terminal spin direction (`+1` CCW, `-1` CW, `0` shortest path)
-    /// when a side obstacle blocks shortest-path terminal heading alignment.
-    terminal_turn_dir: i8,
+    goal_checker: GoalChecker,
+    progress_checker: ProgressChecker,
     /// Committed obstacle bypass side (`+1` left, `-1` right, `0` neutral).
     detour_side: i8,
     detour_hold_ticks: u32,
     consecutive_blocked: u32,
-    /// Rolling physical-progress anchor for deterministic local-minima / U-trap escalation.
-    progress_anchor_yaw_err: f64,
-    best_progress_s: f64,
-    best_goal_dist: f64,
-    progress_anchor_t: Option<f64>,
 }
 
 impl Default for Mppi3dController {
@@ -315,15 +311,11 @@ impl Mppi3dController {
             last_pos: None,
             last_yaw_error_rad: 0.0,
             aligning_heading: false,
-            terminal_aligning: false,
-            terminal_turn_dir: 0,
+            goal_checker: GoalChecker::default(),
+            progress_checker: ProgressChecker::default(),
             detour_side: 0,
             detour_hold_ticks: 0,
             consecutive_blocked: 0,
-            progress_anchor_yaw_err: PI,
-            best_progress_s: f64::NEG_INFINITY,
-            best_goal_dist: f64::INFINITY,
-            progress_anchor_t: None,
         }
     }
 
@@ -341,15 +333,11 @@ impl Mppi3dController {
         self.last_pos = None;
         self.last_yaw_error_rad = 0.0;
         self.aligning_heading = false;
-        self.terminal_aligning = false;
-        self.terminal_turn_dir = 0;
+        self.goal_checker.reset();
+        self.progress_checker.reset();
         self.detour_side = 0;
         self.detour_hold_ticks = 0;
         self.consecutive_blocked = 0;
-        self.progress_anchor_yaw_err = PI;
-        self.best_progress_s = f64::NEG_INFINITY;
-        self.best_goal_dist = f64::INFINITY;
-        self.progress_anchor_t = None;
     }
 
     pub fn reset_shaper(&mut self) {
@@ -361,14 +349,11 @@ impl Mppi3dController {
     /// Clear path-indexed state when a replanned global route arrives while keeping actuator continuity.
     pub fn on_new_path(&mut self) {
         self.path_cursor = 0;
-        self.terminal_aligning = false;
-        self.terminal_turn_dir = 0;
+        self.goal_checker.on_new_path();
+        self.progress_checker.on_new_path();
         self.detour_side = 0;
         self.detour_hold_ticks = 0;
         self.consecutive_blocked = 0;
-        self.best_progress_s = f64::NEG_INFINITY;
-        self.best_goal_dist = f64::INFINITY;
-        self.progress_anchor_t = None;
     }
 
     #[inline]
@@ -481,109 +466,88 @@ impl Mppi3dController {
         let temp = finite_clamp(cfg.temperature, 0.05, 5.0, 0.45);
 
         let d_goal_xy = (goal_xyz[0] - pos[0]).hypot(goal_xyz[1] - pos[1]);
-        let d_goal_z = (goal_xyz[2] - pos[2]).abs();
 
-        // 1. Terminal goal arrival and optional terminal yaw alignment (with 18 cm hysteresis once
-        //    latched so normal 2–4 cm quadruped stepping drift during in-place spin never chatters).
-        let in_goal_zone = d_goal_xy <= acc_rad && d_goal_z <= h_tol;
-        let stay_terminal = self.terminal_aligning
-            && align_terminal_yaw
-            && goal_yaw.is_some()
-            && d_goal_xy <= acc_rad + 0.18
-            && d_goal_z <= h_tol + 0.10;
-        if in_goal_zone || stay_terminal {
-            if !align_terminal_yaw || goal_yaw.is_none() {
+        // 1. Terminal goal arrival and optional terminal yaw alignment via shared GoalChecker.
+        match self.goal_checker.check(
+            pos,
+            yaw,
+            goal_xyz,
+            goal_yaw,
+            align_terminal_yaw,
+            acc_rad,
+            h_tol,
+            w_max,
+            cfg.actuator,
+            Some(grid),
+        ) {
+            GoalCheckOutcome::NotReached => {}
+            GoalCheckOutcome::Reached => {
                 self.reset();
                 return Mppi3dStepOutcome::Reached;
             }
-            self.terminal_aligning = true;
-            let target_yaw = goal_yaw.unwrap();
-            let yaw_err = normalize_angle(target_yaw - yaw);
-            self.last_yaw_error_rad = yaw_err;
-            if yaw_err.abs() <= 0.15 {
-                self.reset();
-                return Mppi3dStepOutcome::Reached;
-            }
-            if self.terminal_turn_dir != 0
-                && (yaw_err.abs() <= 0.60 || yaw_err * (self.terminal_turn_dir as f64) > 0.0)
-            {
-                self.terminal_turn_dir = 0;
-            }
-            let mut turn_dir = if self.terminal_turn_dir != 0 {
-                self.terminal_turn_dir as f64
-            } else {
-                yaw_err.signum()
-            };
-            let step_span = yaw_err.abs().min(0.25);
-            let step_yaw = yaw + step_span * turn_dir;
-            if !grid.turn_clear(pos, yaw, step_yaw) {
-                let mut flipped = false;
-                if self.terminal_turn_dir == 0 && yaw_err.abs() > 1.2 {
-                    let alt_dir = -turn_dir;
-                    // Verify the full opposite-way sweep in two halves (< PI each) so asymmetric
-                    // bodies flip cleanly around side walls while blocked symmetric turns fail fast.
-                    let total_alt = (2.0 * PI - yaw_err.abs() - 0.15).max(0.0);
-                    let mid = yaw + (0.5 * total_alt) * alt_dir;
-                    let end = yaw + total_alt * alt_dir;
-                    if grid.turn_clear(pos, yaw, mid) && grid.turn_clear(pos, mid, end) {
-                        self.terminal_turn_dir = alt_dir as i8;
-                        turn_dir = alt_dir;
-                        flipped = true;
-                    }
-                }
-                if !flipped {
-                    self.terminal_turn_dir = 0;
+            GoalCheckOutcome::AlignYaw {
+                raw_wz,
+                yaw_err,
+                blocked_reason,
+            } => {
+                self.last_yaw_error_rad = yaw_err;
+                if let Some(reason) = blocked_reason {
                     self.reset_shaper();
                     self.consecutive_blocked += 1;
-                    return Mppi3dStepOutcome::Blocked("terminal_yaw_blocked");
+                    return Mppi3dStepOutcome::Blocked(reason);
                 }
+                let cmd = self.shape_command(
+                    LtNavTwist {
+                        vx: 0.0,
+                        vy: 0.0,
+                        wz: raw_wz,
+                    },
+                    dt_ctrl,
+                    0.0,
+                    v_max,
+                    vy_max,
+                    w_max,
+                    v_min,
+                    acc_max,
+                    w_acc_max,
+                    true,
+                );
+                self.consecutive_blocked = 0;
+                return Mppi3dStepOutcome::Command {
+                    twist: cmd,
+                    progress: 0.99,
+                    execution_frozen: true,
+                    yaw_error_rad: yaw_err,
+                    min_clearance_m: (esdf.twin_cylinder_distance_m(
+                        pos,
+                        yaw,
+                        grid.grid.cylinder_offset(),
+                    ) as f64
+                        - grid.grid.cylinder_radius())
+                    .max(0.0),
+                    local_path: vec![pos, goal_xyz],
+                    margin_escaping: false,
+                };
             }
-            // Keep terminal alignment above real quadruped RL in-place yaw deadband (~0.35 rad/s).
-            let min_align_wz = 0.40_f64.min(w_max);
-            let eff_err = if self.terminal_turn_dir != 0 {
-                (2.0 * PI - yaw_err.abs()).max(yaw_err.abs())
-            } else {
-                yaw_err.abs()
-            };
-            let raw_wz = (1.8 * eff_err).clamp(min_align_wz, w_max) * turn_dir;
-            let cmd = self.shape_command(
-                LtNavTwist {
-                    vx: 0.0,
-                    vy: 0.0,
-                    wz: raw_wz,
-                },
-                dt_ctrl,
-                0.0,
-                v_max,
-                vy_max,
-                w_max,
-                v_min,
-                acc_max,
-                w_acc_max,
-                true,
-            );
-            self.consecutive_blocked = 0;
-            return Mppi3dStepOutcome::Command {
-                twist: cmd,
-                progress: 0.99,
-                execution_frozen: true,
-                yaw_error_rad: yaw_err,
-                min_clearance_m: (esdf.twin_cylinder_distance_m(
-                    pos,
-                    yaw,
-                    grid.grid.cylinder_offset(),
-                ) as f64
-                    - grid.grid.cylinder_radius())
-                .max(0.0),
-                local_path: vec![pos, goal_xyz],
-                margin_escaping: false,
-            };
         }
-        self.terminal_aligning = false;
-        self.terminal_turn_dir = 0;
 
         // 2. Build local 3D reference sub-polyline from global path (or direct goal segment).
         let (start_s, progress) = self.extract_local_reference(pos, reference_path, goal_xyz);
+        let mut ref_pts = [[0.0; 3]; MAX_REF_SAMPLES];
+        for (dst, src) in ref_pts[..self.ref_len]
+            .iter_mut()
+            .zip(&self.ref_local[..self.ref_len])
+        {
+            *dst = src.pos;
+        }
+        let has_corridor_preds = CorridorDynamicFilter::count_blocking_predictions(
+            pos,
+            yaw,
+            &ref_pts[..self.ref_len],
+            grid.grid.predictions(),
+            DEFAULT_CORRIDOR_AHEAD_M,
+            DEFAULT_HALF_WIDTH_M,
+        ) > 0;
         let mut stair_slope_mag = 0.0_f64;
         if !self.ref_is_flat {
             for s in &self.ref_local[..self.ref_len] {
@@ -603,8 +567,7 @@ impl Mppi3dController {
         self.last_yaw_error_rad = start_yaw_err;
 
         // Hysteresis for large initial heading alignment (prevents wide corner swing).
-        // Do not latch in-place alignment while actively dodging dynamic obstacles, where
-        // turning off the centerline temporarily increases heading error to `ref_local`.
+        // Do not latch in-place alignment while actively dodging corridor dynamic obstacles.
         let enter_rad = finite_clamp(cfg.heading_align_enter_rad, 0.45, 1.45, 0.90);
         let exit_rad = finite_clamp(cfg.heading_align_exit_rad, 0.15, enter_rad * 0.85, 0.35);
         let has_live_preds = !grid.grid.predictions().is_empty();
@@ -614,10 +577,10 @@ impl Mppi3dController {
             (enter_rad + 0.15).min(1.25)
         };
         if self.aligning_heading {
-            if start_yaw_err.abs() <= exit_rad || (has_live_preds && start_yaw_err.abs() < 1.75) {
+            if start_yaw_err.abs() <= exit_rad || (has_corridor_preds && start_yaw_err.abs() < 1.75) {
                 self.aligning_heading = false;
             }
-        } else if !has_live_preds
+        } else if !has_corridor_preds
             && start_yaw_err.abs() > align_enter_thr
             && d_goal_xy > acc_rad * 1.4
         {
@@ -796,12 +759,14 @@ impl Mppi3dController {
             },
             inv_two_acc: 1.0 / (2.0 * acc_max.max(0.40)),
             end_goal_s_thr: self.ref_total_s - 0.35,
-            v_bound_dt: (v_max.max(init_exec_u[0].abs() + init_exec_u[1].abs()) + vy_max)
+            v_bound_dt: (v_max.max(init_exec_u[0].abs() + init_exec_u[1].abs())
+                + vy_max * cfg.actuator.vy_gain.clamp(0.0, 2.0).max(1.0))
                 * HORIZON_DT_S,
             flat_plane,
             flat_z_slice,
             flat_occ_plane,
             flat_occ_z,
+            actuator: cfg.actuator,
             grid,
             esdf,
         };
@@ -818,7 +783,6 @@ impl Mppi3dController {
             cost: INFEASIBLE_COST,
             end_s: start_s,
             end_goal_dist: d_goal_xy,
-            end_yaw_err: start_yaw_err,
             min_clearance_m: 0.0,
             lateral_bias: 0.0,
             escaped_margin: false,
@@ -1041,7 +1005,7 @@ impl Mppi3dController {
             || ((best_eval.end_s - start_s) < 0.14
                 && (d_goal_xy - best_eval.end_goal_dist) < 0.10
                 && !best_eval.escaped_margin);
-        if in_stair_regime && !has_preds && stair_forward_blocked {
+        if in_stair_regime && !has_corridor_preds && stair_forward_blocked {
             let rev_k = self.build_stair_retreat_seeds(
                 pos,
                 start_cy,
@@ -1121,7 +1085,10 @@ impl Mppi3dController {
                     continue;
                 }
             }
-            if has_preds && best_wz0.abs() > 0.25 && self.candidates[k][0][2] * best_wz0 < -0.05 {
+            if (has_preds || self.aligning_heading)
+                && best_wz0.abs() > 0.25
+                && self.candidates[k][0][2] * best_wz0 < -0.05
+            {
                 continue;
             }
             let diff = ((self.costs[k] - min_cost) * inv_temp).min(40.0);
@@ -1244,115 +1211,67 @@ impl Mppi3dController {
             }
         }
 
-        // 7. Dead-end / no-progress check so BlockageGate + RotateRecovery escalate cleanly.
-        let has_active_preds = !grid.grid.predictions().is_empty();
-        let s_gain = star_eval.end_s - start_s;
-        let goal_gain = d_goal_xy - star_eval.end_goal_dist;
-        let yaw_gain = start_yaw_err.abs() - star_eval.end_yaw_err.abs();
-        let max_cmd_v = u_star
-            .iter()
-            .take(4)
-            .map(|u| u[0].hypot(u[1]))
-            .fold(0.0_f64, f64::max);
-        let max_cmd_w = u_star
-            .iter()
-            .take(4)
-            .map(|u| u[2].abs())
-            .fold(0.0_f64, f64::max);
-
-        let no_motion = max_cmd_v < 0.03 && max_cmd_w < 0.08;
-        // Allow active lateral pull-over / turn-off / evasive / stair-retreat maneuvers.
-        let evasive_yield = (has_active_preds
-            && (star_eval.lateral_bias.abs() > 0.10 || max_cmd_v >= 0.08 || max_cmd_w >= 0.35))
-            || (reverse_yielding && max_cmd_v >= 0.08);
-        // Scale same-floor progress thresholds down smoothly outside `acc_rad` so neither the
-        // near-goal rim `(acc_rad, 1.1*acc_rad]` nor multi-floor vertical columns mask real stalls.
-        let (s_thr, goal_thr) = if d_goal_z <= h_tol {
-            let rem_xy = (d_goal_xy - acc_rad).max(0.0);
-            (0.06_f64.min(0.45 * rem_xy), 0.04_f64.min(0.35 * rem_xy))
+        // 7. Physical progress & dead-end stall watchdog (CorridorDynamicFilter + ProgressChecker).
+        let (max_cmd_v, max_cmd_w, max_eff_v, max_eff_w) = u_star.iter().take(4).fold(
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
+            |(cv, cw, ev, ew), &u| {
+                let eff = cfg.actuator.effective_twist(u);
+                (
+                    cv.max(u[0].hypot(u[1])),
+                    cw.max(u[2].abs()),
+                    ev.max(eff[0].hypot(eff[1])),
+                    ew.max(eff[2].abs()),
+                )
+            },
+        );
+        let measured_speed = if measured_vel.vx.is_finite() && measured_vel.vy.is_finite() {
+            measured_vel.vx.hypot(measured_vel.vy)
         } else {
-            (0.06, 0.04)
+            0.0
         };
-        let no_progress = s_gain < s_thr
-            && goal_gain < goal_thr
-            && yaw_gain < 0.10
-            && !star_eval.escaped_margin
-            && !evasive_yield;
-        // Once blocked on a static route, require a genuinely open corridor or meaningful bypass
-        // rollout before resuming so dead-end corner wiggles cannot flicker Blocked <-> Command
-        // and reset BlockageGate's escalation timer.
-        let clear_opening = (!ref_blocked_ahead
-            && (s_gain >= 0.25 || goal_gain >= 0.20 || yaw_gain >= 0.25))
-            || s_gain >= 0.45
-            || (d_goal_xy <= acc_rad + 0.35
-                && d_goal_z <= h_tol
-                && goal_gain >= 0.35 * (d_goal_xy - acc_rad).max(0.0));
-        let blocked_hold = self.consecutive_blocked > 0
-            && !has_active_preds
+        let measured_w = if measured_vel.wz.is_finite() {
+            measured_vel.wz.abs()
+        } else {
+            0.0
+        };
+        let raw_still = max_cmd_v < 0.03 && max_cmd_w < 0.08;
+        let deadband_still = !in_stair_regime
+            && measured_speed < 0.06
+            && measured_w < 0.12
+            && max_eff_v < 0.03
+            && max_eff_w < 0.08;
+        let no_motion = !has_corridor_preds
             && !reverse_yielding
             && !star_eval.escaped_margin
-            && !clear_opening;
-        if no_motion || no_progress || blocked_hold {
+            && (raw_still || deadband_still);
+        let wall_to_wall_blocked =
+            ref_blocked_ahead && bypass_lat == 0.0 && !has_corridor_preds && !reverse_yielding;
+        let progress_status = self.progress_checker.update(
+            pos,
+            yaw,
+            start_yaw_err,
+            measured_speed,
+            now_s,
+            has_corridor_preds,
+            wall_to_wall_blocked,
+        );
+        let s_gain = star_eval.end_s - start_s;
+        let goal_gain = d_goal_xy - star_eval.end_goal_dist;
+        let clear_opening = !wall_to_wall_blocked
+            && !no_motion
+            && ((!ref_blocked_ahead && (s_gain >= 0.30 || goal_gain >= 0.25)) || s_gain >= 0.50);
+        let stalled = progress_status.is_stalled()
+            && !self.progress_checker.try_resume(clear_opening, now_s);
+        if no_motion || stalled {
             self.u_seq = [[0.0; 3]; HORIZON_STEPS];
             self.reset_shaper();
             self.consecutive_blocked += 1;
-            return Mppi3dStepOutcome::Blocked("mppi_no_progress");
-        }
-
-        // 7b. High-water-mark progress watchdog: detects static concave U-traps / local minima
-        // where the robot stops, rocks, or paces sideways along a dead-end wall without advancing
-        // path arc-length or reducing goal distance for >= 2.0 s.
-        let stall_timeout = if reverse_yielding {
-            if has_active_preds {
-                STALL_TIMEOUT_DYNAMIC_S + 2.5
+            let reason = if stalled {
+                "mppi_local_minima_stall"
             } else {
-                3.5
-            }
-        } else if has_active_preds {
-            STALL_TIMEOUT_DYNAMIC_S
-        } else {
-            STALL_TIMEOUT_STATIC_S
-        };
-        let mut stalled = false;
-        match self.progress_anchor_t {
-            None => {
-                self.progress_anchor_yaw_err = start_yaw_err.abs();
-                self.best_progress_s = start_s;
-                self.best_goal_dist = d_goal_xy;
-                self.progress_anchor_t = Some(now_s);
-            }
-            Some(anchor_t) => {
-                let aligned_gain = self.progress_anchor_yaw_err - start_yaw_err.abs();
-                let clear_resumption =
-                    self.consecutive_blocked > 0 && !has_active_preds && clear_opening;
-                let advanced_s = (start_s - self.best_progress_s) >= 0.16;
-                let closer_goal = (self.best_goal_dist - d_goal_xy) >= 0.16;
-                let measured_lin = measured_vel.vx.hypot(measured_vel.vy);
-                let measured_still = measured_lin < 0.08 && measured_vel.wz.abs() < 0.12;
-                let made_progress = advanced_s
-                    || closer_goal
-                    || (aligned_gain >= 0.25 && self.progress_anchor_yaw_err > 0.55)
-                    || clear_resumption
-                    || (reverse_yielding && has_active_preds && max_cmd_v >= 0.08);
-                if made_progress {
-                    self.best_progress_s = self.best_progress_s.max(start_s);
-                    self.best_goal_dist = self.best_goal_dist.min(d_goal_xy);
-                    self.progress_anchor_yaw_err = start_yaw_err.abs();
-                    self.progress_anchor_t = Some(now_s);
-                } else if (now_s - anchor_t >= stall_timeout
-                    && ((yaw_gain < 0.25 && s_gain < 0.25)
-                        || (!has_active_preds && measured_still)))
-                    || (!has_active_preds && now_s - anchor_t >= stall_timeout * 2.0)
-                {
-                    stalled = true;
-                }
-            }
-        }
-        if stalled {
-            self.u_seq = [[0.0; 3]; HORIZON_STEPS];
-            self.reset_shaper();
-            self.consecutive_blocked += 1;
-            return Mppi3dStepOutcome::Blocked("mppi_local_minima_stall");
+                "mppi_no_progress"
+            };
+            return Mppi3dStepOutcome::Blocked(reason);
         }
 
         // 8. Shift warm-start horizon forward for next tick.
@@ -1381,21 +1300,19 @@ impl Mppi3dController {
             && raw_cmd.vx.hypot(raw_cmd.vy) < 0.05
             && raw_cmd.wz.abs() >= 0.08;
         if execution_frozen {
-            // Keep pure in-place heading alignment above real quadruped RL yaw deadband (~0.35 rad/s)
-            // whenever the 0.25 rad turn sweep ahead is collision-free.
-            let min_align_wz = 0.38_f64.min(w_max);
+            let min_align_wz = cfg.actuator.min_turn_rate(w_max);
             if raw_cmd.wz.abs() < min_align_wz
                 && grid.turn_clear(pos, yaw, yaw + 0.25_f64.copysign(raw_cmd.wz))
             {
                 raw_cmd.wz = min_align_wz.copysign(raw_cmd.wz);
             }
         }
-        let eff_w_acc = if has_active_preds {
+        let eff_w_acc = if has_preds {
             (2.2 * w_acc_max).max(4.5)
         } else {
             w_acc_max
         };
-        let eff_acc = if has_active_preds {
+        let eff_acc = if has_preds {
             (1.6 * acc_max).max(2.0)
         } else {
             acc_max
@@ -1412,7 +1329,7 @@ impl Mppi3dController {
             eff_w_acc,
             execution_frozen,
         );
-        if !has_active_preds
+        if !has_corridor_preds
             && !reverse_yielding
             && cmd.vx.hypot(cmd.vy) < 1e-3
             && cmd.wz.abs() < 0.03
