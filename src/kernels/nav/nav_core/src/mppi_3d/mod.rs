@@ -271,6 +271,9 @@ pub struct Mppi3dController {
     /// Latched once inside `acc_rad` during `align_terminal_yaw` so minor quadruped spin drift
     /// (2–4 cm) does not chatter across the acceptance boundary.
     terminal_aligning: bool,
+    /// Latched opposite-way terminal spin direction (`+1` CCW, `-1` CW, `0` shortest path)
+    /// when a side obstacle blocks shortest-path terminal heading alignment.
+    terminal_turn_dir: i8,
     /// Committed obstacle bypass side (`+1` left, `-1` right, `0` neutral).
     detour_side: i8,
     detour_hold_ticks: u32,
@@ -313,6 +316,7 @@ impl Mppi3dController {
             last_yaw_error_rad: 0.0,
             aligning_heading: false,
             terminal_aligning: false,
+            terminal_turn_dir: 0,
             detour_side: 0,
             detour_hold_ticks: 0,
             consecutive_blocked: 0,
@@ -338,6 +342,7 @@ impl Mppi3dController {
         self.last_yaw_error_rad = 0.0;
         self.aligning_heading = false;
         self.terminal_aligning = false;
+        self.terminal_turn_dir = 0;
         self.detour_side = 0;
         self.detour_hold_ticks = 0;
         self.consecutive_blocked = 0;
@@ -357,6 +362,7 @@ impl Mppi3dController {
     pub fn on_new_path(&mut self) {
         self.path_cursor = 0;
         self.terminal_aligning = false;
+        self.terminal_turn_dir = 0;
         self.detour_side = 0;
         self.detour_hold_ticks = 0;
         self.consecutive_blocked = 0;
@@ -498,15 +504,48 @@ impl Mppi3dController {
                 self.reset();
                 return Mppi3dStepOutcome::Reached;
             }
-            let step_yaw = yaw + yaw_err.clamp(-0.25, 0.25);
+            if self.terminal_turn_dir != 0
+                && (yaw_err.abs() <= 0.60 || yaw_err * (self.terminal_turn_dir as f64) > 0.0)
+            {
+                self.terminal_turn_dir = 0;
+            }
+            let mut turn_dir = if self.terminal_turn_dir != 0 {
+                self.terminal_turn_dir as f64
+            } else {
+                yaw_err.signum()
+            };
+            let step_span = yaw_err.abs().min(0.25);
+            let step_yaw = yaw + step_span * turn_dir;
             if !grid.turn_clear(pos, yaw, step_yaw) {
-                self.reset_shaper();
-                self.consecutive_blocked += 1;
-                return Mppi3dStepOutcome::Blocked("terminal_yaw_blocked");
+                let mut flipped = false;
+                if self.terminal_turn_dir == 0 && yaw_err.abs() > 1.2 {
+                    let alt_dir = -turn_dir;
+                    // Verify the full opposite-way sweep in two halves (< PI each) so asymmetric
+                    // bodies flip cleanly around side walls while blocked symmetric turns fail fast.
+                    let total_alt = (2.0 * PI - yaw_err.abs() - 0.15).max(0.0);
+                    let mid = yaw + (0.5 * total_alt) * alt_dir;
+                    let end = yaw + total_alt * alt_dir;
+                    if grid.turn_clear(pos, yaw, mid) && grid.turn_clear(pos, mid, end) {
+                        self.terminal_turn_dir = alt_dir as i8;
+                        turn_dir = alt_dir;
+                        flipped = true;
+                    }
+                }
+                if !flipped {
+                    self.terminal_turn_dir = 0;
+                    self.reset_shaper();
+                    self.consecutive_blocked += 1;
+                    return Mppi3dStepOutcome::Blocked("terminal_yaw_blocked");
+                }
             }
             // Keep terminal alignment above real quadruped RL in-place yaw deadband (~0.35 rad/s).
             let min_align_wz = 0.40_f64.min(w_max);
-            let raw_wz = (1.8 * yaw_err.abs()).clamp(min_align_wz, w_max).copysign(yaw_err);
+            let eff_err = if self.terminal_turn_dir != 0 {
+                (2.0 * PI - yaw_err.abs()).max(yaw_err.abs())
+            } else {
+                yaw_err.abs()
+            };
+            let raw_wz = (1.8 * eff_err).clamp(min_align_wz, w_max) * turn_dir;
             let cmd = self.shape_command(
                 LtNavTwist {
                     vx: 0.0,
@@ -541,6 +580,7 @@ impl Mppi3dController {
             };
         }
         self.terminal_aligning = false;
+        self.terminal_turn_dir = 0;
 
         // 2. Build local 3D reference sub-polyline from global path (or direct goal segment).
         let (start_s, progress) = self.extract_local_reference(pos, reference_path, goal_xyz);
@@ -1001,7 +1041,7 @@ impl Mppi3dController {
             || ((best_eval.end_s - start_s) < 0.14
                 && (d_goal_xy - best_eval.end_goal_dist) < 0.10
                 && !best_eval.escaped_margin);
-        if in_stair_regime && !has_preds && d_goal_xy > acc_rad * 1.2 && stair_forward_blocked {
+        if in_stair_regime && !has_preds && stair_forward_blocked {
             let rev_k = self.build_stair_retreat_seeds(
                 pos,
                 start_cy,
@@ -1225,12 +1265,20 @@ impl Mppi3dController {
         let evasive_yield = (has_active_preds
             && (star_eval.lateral_bias.abs() > 0.10 || max_cmd_v >= 0.08 || max_cmd_w >= 0.35))
             || (reverse_yielding && max_cmd_v >= 0.08);
-        let no_progress = s_gain < 0.06
-            && goal_gain < 0.04
+        // Scale same-floor progress thresholds down smoothly outside `acc_rad` so neither the
+        // near-goal rim `(acc_rad, 1.1*acc_rad]` nor multi-floor vertical columns mask real stalls.
+        let (s_thr, goal_thr) = if d_goal_z <= h_tol {
+            let rem_xy = (d_goal_xy - acc_rad).max(0.0);
+            (0.06_f64.min(0.45 * rem_xy), 0.04_f64.min(0.35 * rem_xy))
+        } else {
+            (0.06, 0.04)
+        };
+        let no_progress = s_gain < s_thr
+            && goal_gain < goal_thr
             && yaw_gain < 0.10
             && !star_eval.escaped_margin
             && !evasive_yield;
-        if d_goal_xy > acc_rad * 1.1 && (no_motion || no_progress) {
+        if no_motion || no_progress {
             self.u_seq = [[0.0; 3]; HORIZON_STEPS];
             self.reset_shaper();
             self.consecutive_blocked += 1;
@@ -1286,7 +1334,7 @@ impl Mppi3dController {
                 }
             }
         }
-        if stalled && d_goal_xy > acc_rad * 1.1 {
+        if stalled {
             self.u_seq = [[0.0; 3]; HORIZON_STEPS];
             self.reset_shaper();
             self.consecutive_blocked += 1;
@@ -1318,6 +1366,16 @@ impl Mppi3dController {
         let execution_frozen = self.aligning_heading
             && raw_cmd.vx.hypot(raw_cmd.vy) < 0.05
             && raw_cmd.wz.abs() >= 0.08;
+        if execution_frozen {
+            // Keep pure in-place heading alignment above real quadruped RL yaw deadband (~0.35 rad/s)
+            // whenever the 0.25 rad turn sweep ahead is collision-free.
+            let min_align_wz = 0.38_f64.min(w_max);
+            if raw_cmd.wz.abs() < min_align_wz
+                && grid.turn_clear(pos, yaw, yaw + 0.25_f64.copysign(raw_cmd.wz))
+            {
+                raw_cmd.wz = min_align_wz.copysign(raw_cmd.wz);
+            }
+        }
         let eff_w_acc = if has_active_preds {
             (2.2 * w_acc_max).max(4.5)
         } else {
@@ -1340,8 +1398,7 @@ impl Mppi3dController {
             eff_w_acc,
             execution_frozen,
         );
-        if d_goal_xy > acc_rad * 1.1
-            && !has_active_preds
+        if !has_active_preds
             && !reverse_yielding
             && cmd.vx.hypot(cmd.vy) < 1e-3
             && cmd.wz.abs() < 0.03

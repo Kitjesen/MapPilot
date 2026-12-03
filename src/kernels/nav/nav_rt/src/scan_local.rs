@@ -387,6 +387,9 @@ pub struct ScanLocalPlanner {
     total_length_m: f64,
     last_yaw_error_rad: f64,
     execution_frozen: bool,
+    /// Latched once inside `acceptance_radius_m` during `align_terminal_yaw` so 2–4 cm
+    /// quadruped spin drift does not drop back to spline tracking and chatter.
+    terminal_aligning: bool,
     last_finished: bool,
     splines_planned: u64,
     replan_failures: u64,
@@ -429,6 +432,7 @@ impl ScanLocalPlanner {
             total_length_m: 0.0,
             last_yaw_error_rad: 0.0,
             execution_frozen: false,
+            terminal_aligning: false,
             last_finished: false,
             splines_planned: 0,
             replan_failures: 0,
@@ -455,6 +459,7 @@ impl ScanLocalPlanner {
         self.align_terminal_yaw = false;
         self.last_yaw_error_rad = 0.0;
         self.execution_frozen = false;
+        self.terminal_aligning = false;
         self.last_finished = false;
         self.replan_failures = 0;
         self.detour_side = 0;
@@ -600,6 +605,9 @@ impl ScanLocalPlanner {
         self.is_final_segment = planned.is_final_segment;
         self.goal_yaw = planned.goal_yaw;
         self.align_terminal_yaw = planned.align_terminal_yaw;
+        if !planned.align_terminal_yaw || planned.goal_yaw.is_none() {
+            self.terminal_aligning = false;
+        }
         self.acceptance_radius_m = planned.acceptance_radius_m;
         self.height_tolerance_m = planned.height_tolerance_m;
         self.total_length_m = planned.total_length_m;
@@ -952,15 +960,26 @@ impl ScanLocalPlanner {
         let wmax = cfg.max_yaw_rate_rad_s.max(0.0);
 
         // Point-goal arrival precedes spline endpoint (matches UPSTREAM.md 2026-11-09).
-        if d_goal_xy <= self.acceptance_radius_m && d_goal_z <= self.height_tolerance_m {
+        // Latch terminal alignment with 18 cm hysteresis once inside `acceptance_radius_m`
+        // so normal 2–4 cm quadruped stepping drift during in-place spin never chatters.
+        let in_goal_zone =
+            d_goal_xy <= self.acceptance_radius_m && d_goal_z <= self.height_tolerance_m;
+        let stay_terminal = self.terminal_aligning
+            && self.align_terminal_yaw
+            && self.goal_yaw.is_some()
+            && d_goal_xy <= self.acceptance_radius_m + 0.18
+            && d_goal_z <= self.height_tolerance_m + 0.10;
+        if in_goal_zone || stay_terminal {
             if self.align_terminal_yaw {
                 if let Some(target_yaw) = self.goal_yaw {
                     let err = normalize_angle(target_yaw - yaw);
                     self.last_yaw_error_rad = err;
                     if err.abs() > self.yaw_tolerance_rad {
+                        self.terminal_aligning = true;
                         self.execution_frozen = true;
                         self.last_finished = false;
-                        let floor = 0.25_f64.min(wmax);
+                        // Keep terminal alignment above real quadruped RL in-place yaw deadband (~0.35 rad/s).
+                        let floor = 0.40_f64.min(wmax);
                         let mag = (1.8 * err.abs()).clamp(floor, wmax);
                         let raw = LtNavTwist {
                             vx: 0.0,
@@ -986,12 +1005,14 @@ impl ScanLocalPlanner {
                     }
                 }
             }
+            self.terminal_aligning = false;
             self.execution_frozen = false;
             self.last_finished = false;
             self.last_yaw_error_rad = 0.0;
             self.cmd_shaper.reset();
             return ScanStepOutcome::Reached;
         }
+        self.terminal_aligning = false;
 
         let (t_proj, p_near, cross_track_m) = self.project_spline_t(pos);
         self.last_exec_time_s = t_proj;
@@ -3006,6 +3027,70 @@ mod tests {
             cur.wz,
             frozen.wz
         );
+    }
+
+    // Terminal alignment stays latched across 5 cm quadruped spin drift, clears the ~0.35 rad/s
+    // RL yaw deadband at small residual yaw error, and returns Reached once within tolerance.
+    #[test]
+    fn terminal_align_hysteresis_and_deadband() {
+        let mut cfg = NavdConfig::default();
+        cfg.tick_hz = 50.0;
+        cfg.max_speed_mps = 0.8;
+        cfg.max_yaw_rate_rad_s = 1.0;
+        cfg.max_yaw_accel_rad_s2 = 6.0;
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let geofence = GeofenceStore::new(None);
+        let cloud = make_cloud(&[[6.0, 0.0, 0.44]], 1.0);
+        scene.ingest_cloud([0.0, 0.0, 0.44], &cloud, 1.0, 1.0);
+        let mut planner = ScanLocalPlanner::new();
+        let goal = [2.0, 0.0, 0.44];
+        let ref_path = [[0.0, 0.0, 0.44], goal];
+        let outcome = scene.plan_scan_spline(
+            &mut planner,
+            [0.0, 0.0, 0.44],
+            0.0,
+            LtNavTwist::default(),
+            &ref_path,
+            goal,
+            Some(0.5 * std::f64::consts::PI),
+            true,
+            0.28,
+            0.75,
+            0.8,
+            0.8,
+            1.0,
+            &geofence,
+        );
+        assert!(matches!(outcome, ScanPlanOutcome::Ready { .. }));
+
+        // Enter terminal acceptance zone (d = 0.24 <= 0.28), then drift 5 cm outside (d = 0.33 <= 0.46)
+        // with small remaining yaw_err = 0.20 rad: must remain latched and clear 0.40 rad/s floor.
+        let mut term_wz = 0.0_f64;
+        for i in 0..15 {
+            let pos = if i == 0 { [1.76, 0.0, 0.44] } else { [1.67, 0.0, 0.44] };
+            let yaw = 0.5 * std::f64::consts::PI - 0.20;
+            match planner.step(pos, yaw, goal, 2.0 + (i as f64) * 0.02, &cfg, None) {
+                ScanStepOutcome::Command { twist, execution_frozen, .. } => {
+                    assert!(execution_frozen, "must stay latched across 5 cm spin drift");
+                    assert_eq!(twist.vx, 0.0);
+                    term_wz = twist.wz.abs();
+                }
+                _ => panic!("expected latched terminal yaw Command"),
+            }
+        }
+        assert!(
+            term_wz >= 0.40 - 1e-6,
+            "terminal yaw align must clear RL deadband >= 0.40 rad/s, got {term_wz:.3}"
+        );
+        let done = planner.step(
+            [1.67, 0.0, 0.44],
+            0.5 * std::f64::consts::PI - 0.10,
+            goal,
+            2.32,
+            &cfg,
+            None,
+        );
+        assert!(matches!(done, ScanStepOutcome::Reached), "must reach once yaw error <= 0.15 rad");
     }
 }
 

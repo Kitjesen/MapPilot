@@ -160,6 +160,59 @@ fn recovery_goal_hint(goal: &ActiveGoal, pos: [f64; 3]) -> [f64; 3] {
         .unwrap_or_else(|| *goal.reference_path.last().unwrap_or(&goal.goal_xyz))
 }
 
+/// Detect whether the robot's local body window (`+-0.55 m` along `ref_flat`) lies on a
+/// sloped stair/ramp segment (`|dz|/ds >= 0.22`, matching `Mppi3dController::in_stair_regime`).
+fn ref_route_on_stair(pos: [f64; 3], ref_flat: &[f64]) -> bool {
+    let n = ref_flat.len() / 3;
+    if n < 2 {
+        return false;
+    }
+    let mut best_i = 0usize;
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..n {
+        let dx = ref_flat[3 * i] - pos[0];
+        let dy = ref_flat[3 * i + 1] - pos[1];
+        let dz = ref_flat[3 * i + 2] - pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_i = i;
+        }
+    }
+    if best_d2 > 1.5 * 1.5 {
+        return false;
+    }
+    let mut s_fwd = 0.0;
+    for i in best_i..(n - 1) {
+        let dx = ref_flat[3 * (i + 1)] - ref_flat[3 * i];
+        let dy = ref_flat[3 * (i + 1) + 1] - ref_flat[3 * i + 1];
+        let dz = ref_flat[3 * (i + 1) + 2] - ref_flat[3 * i + 2];
+        let ds = (dx * dx + dy * dy + dz * dz).sqrt();
+        if ds > 1e-4 && (dz.abs() / ds) >= 0.22 {
+            return true;
+        }
+        s_fwd += ds;
+        if s_fwd > 0.55 {
+            break;
+        }
+    }
+    let mut s_back = 0.0;
+    for i in (1..=best_i).rev() {
+        let dx = ref_flat[3 * i] - ref_flat[3 * (i - 1)];
+        let dy = ref_flat[3 * i + 1] - ref_flat[3 * (i - 1) + 1];
+        let dz = ref_flat[3 * i + 2] - ref_flat[3 * (i - 1) + 2];
+        let ds = (dx * dx + dy * dy + dz * dz).sqrt();
+        if ds > 1e-4 && (dz.abs() / ds) >= 0.22 {
+            return true;
+        }
+        s_back += ds;
+        if s_back > 0.55 {
+            break;
+        }
+    }
+    false
+}
+
 struct ActiveSegment {
     request_id: String,
     session_id: String,
@@ -2971,6 +3024,7 @@ impl NavdRuntime {
             None
         };
 
+        let on_stair = ref_route_on_stair(pos, ref_flat);
         let voxel_resolution = self.scene.voxel_resolution();
         let prediction_count = self.scene.predicted_volume_count() as u64;
         self.scene
@@ -3017,8 +3071,8 @@ impl NavdRuntime {
                     plan_ready: u8::from(!blocked_linear),
                     local_plan_failed: u8::from(blocked_linear),
                     near_field_stop: u8::from(blocked_linear),
-                    has_stair_override: 0,
-                    stair_ordinary: 1,
+                    has_stair_override: u8::from(on_stair),
+                    stair_ordinary: u8::from(!on_stair),
                     execution_frozen: u8::from(self.tracker.aligning_heading),
                     awaiting_trajectory: u8::from(awaiting_scan),
                     has_reference_route: u8::from(!ref_flat.is_empty()),
@@ -5021,5 +5075,23 @@ mod tests {
         ]);
         // Picks the >= 1.2 m local corridor waypoint ahead rather than final behind-wall goal.
         assert_eq!(recovery_goal_hint(&goal, [0.0, 0.0, 0.0]), [1.6, 0.0, 0.0]);
+    }
+
+    // Detects sloped stair segments inside the robot body window without triggering on flat landings.
+    #[test]
+    fn stair_override_detects_slope_band() {
+        let route = flatten_path_xyz(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.6, 0.0, 0.0],
+            [2.6, 0.0, 0.25],
+            [3.6, 0.0, 0.50],
+            [4.2, 0.0, 0.65],
+            [5.2, 0.0, 0.65],
+            [6.0, 0.0, 0.65],
+        ]);
+        assert!(!ref_route_on_stair([0.4, 0.0, 0.0], &route), "flat lower landing must stay ordinary");
+        assert!(ref_route_on_stair([2.8, 0.0, 0.30], &route), "mid-stair pose must enable stair override");
+        assert!(!ref_route_on_stair([5.4, 0.0, 0.65], &route), "flat upper landing must stay ordinary");
     }
 }

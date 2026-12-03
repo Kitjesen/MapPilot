@@ -237,6 +237,28 @@ local simulation ONLY, NOT physical hardware qualification):
     `d_goal_end <= 0.5 * acc_rad`, and adds `18 cm` `terminal_aligning` hysteresis
     once inside `acc_rad` so normal 2–4 cm quadruped stepping drift during in-place
     rotation never chatters across the acceptance rim.
+  - Sibling-defect audit across `mppi_3d/mod.rs`, `scan_local.rs`, and `bin/navd.rs`:
+    1. `mppi_3d/mod.rs`: removes the `d_goal_xy > acc_rad * 1.1` stall/no-progress
+       blind spot (covering both the 10% rim outside `acc_rad` and vertically
+       stacked multi-floor goals where `d_goal_xy <= acc_rad && d_goal_z > h_tol`),
+       scaling same-floor progress thresholds by `rem_xy = (d_goal_xy - acc_rad).max(0.0)`.
+    2. `mppi_3d/mod.rs`: adds `terminal_turn_dir` opposite-way full-arc sweep
+       fallback (`|yaw_err| > 1.2 rad`) so asymmetric 3D bodies beside side walls
+       rotate cleanly around the open side while tight bilateral slots fail fast.
+    3. `mppi_3d/mod.rs`: enforces a `0.38 rad/s` minimum yaw-rate floor during
+       non-terminal `execution_frozen` pure in-place heading alignment whenever
+       the `0.25 rad` sweep ahead is 3D-clear.
+    4. `scan_local.rs`: ports the same `18 cm` `terminal_aligning` hysteresis
+       and `0.40 rad/s` terminal yaw floor (raised from `0.25`) to the legacy
+       SCAN spline path.
+    5. `bin/navd.rs` (`step_blockage_gate`): replaces hardcoded
+       `has_stair_override: 0, stair_ordinary: 1` with `ref_route_on_stair`
+       (`|dz|/ds >= 0.22` within `±0.55 m` along `ref_flat`) so flat-ground
+       broadside `RotateRecovery` never triggers on staircases.
+    Added regression tests `near_goal_rim_stall_blocks`,
+    `terminal_yaw_flips_around_wall`, `initial_align_clears_yaw_deadband`
+    (`mppi_3d/tests.rs`), `terminal_align_hysteresis_and_deadband` (`scan_local.rs`),
+    and `stair_override_detects_slope_band` (`bin/navd.rs`).
 - `l_corridor_090` / `doorway_45deg` / `slalom_compact` / `hall_10m_jitter` /
   `sudden_pillar` (`traces_v4.json`, prior `202×32` profile): `-8%` to `-31%`
   vs v1 baseline with `0` discrete replans and `0` safety stops.

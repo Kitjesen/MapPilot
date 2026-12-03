@@ -1928,3 +1928,308 @@ fn terminal_align_hysteresis_absorbs_spin_drift() {
         other => panic!("expected latched terminal yaw Command, got {other:?}"),
     }
 }
+
+// Blocked poses right outside acc_rad (within 10% rim) and vertically stacked multi-floor goals
+// must escalate Blocked instead of stalling indefinitely.
+#[test]
+fn near_goal_rim_stall_blocks() {
+    let mut cfg = Mppi3dConfig::default();
+    cfg.acceptance_radius_m = 0.50;
+    cfg.height_tolerance_m = 0.40;
+
+    // Case A: Dead-end box traps robot 3 cm outside acc_rad (d_goal_xy = 0.53 <= 1.1 * 0.50 = 0.55).
+    let mut pts = Vec::new();
+    push_wall(&mut pts, 0.52, -0.90, 0.52, 0.90);
+    push_wall(&mut pts, -0.55, 0.45, 0.52, 0.45);
+    push_wall(&mut pts, -0.55, -0.45, 0.52, -0.45);
+    push_wall(&mut pts, -0.55, -0.45, -0.55, 0.45);
+    let pos = [0.0, 0.0, 0.44];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let mut ctrl = Mppi3dController::new();
+    let goal = [0.53, 0.0, 0.44];
+    let ref_path = [pos, goal];
+    let mut blocked_rim = false;
+    for i in 1..=160 {
+        let out = ctrl.step(
+            pos,
+            0.0,
+            LtNavTwist::default(),
+            &ref_path,
+            goal,
+            None,
+            false,
+            (i as f64) * 0.02,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        if matches!(out, Mppi3dStepOutcome::Blocked(_)) {
+            blocked_rim = true;
+            break;
+        }
+    }
+    assert!(blocked_rim, "near-goal 3 cm rim stall must escalate Blocked");
+
+    // Case B: Goal directly overhead on upper floor (d_goal_xy = 0.10 <= acc_rad, d_goal_z = 1.6 > h_tol)
+    // while trapped in a closed box on the lower floor.
+    let mut ctrl_z = Mppi3dController::new();
+    let upper_goal = [0.10, 0.0, 2.04];
+    let upper_ref = [pos, [2.0, 0.0, 0.44], [2.0, 0.0, 2.04], upper_goal];
+    let mut blocked_col = false;
+    for i in 1..=160 {
+        let out = ctrl_z.step(
+            pos,
+            0.0,
+            LtNavTwist::default(),
+            &upper_ref,
+            upper_goal,
+            None,
+            false,
+            (i as f64) * 0.02,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        if matches!(out, Mppi3dStepOutcome::Blocked(_)) {
+            blocked_col = true;
+            break;
+        }
+    }
+    assert!(blocked_col, "multi-floor vertical-column stall must escalate Blocked");
+}
+
+// Terminal yaw alignment with an asymmetric 3D body beside a side obstacle flips to the open
+// opposite direction when |yaw_err| > 1.2 rad, and still fails fast in a tight bilateral slot.
+#[test]
+fn terminal_yaw_flips_around_wall() {
+    use crate::body::{LtNavBodyPart, LtNavVec3, LT_NAV_SHAPE_BOX};
+    use crate::scan_grid::ScanBody;
+
+    let pos = [0.0, 0.0, 0.44];
+    let mut cfg = Mppi3dConfig::default();
+    cfg.acceptance_radius_m = 0.30;
+
+    // Asymmetric 3D body: compact torso + front sensor boom protruding at +x = 0.36..0.54 m.
+    let body_parts = vec![
+        LtNavBodyPart {
+            center: LtNavVec3 { x: 0.0, y: 0.0, z: 0.0 },
+            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            half_size: LtNavVec3 { x: 0.18, y: 0.14, z: 0.10 },
+            radius_m: 0.0,
+            half_length_m: 0.0,
+            shape: LT_NAV_SHAPE_BOX,
+            support_contact: 0,
+        },
+        LtNavBodyPart {
+            center: LtNavVec3 { x: 0.40, y: 0.0, z: 0.02 },
+            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            half_size: LtNavVec3 { x: 0.14, y: 0.08, z: 0.08 },
+            radius_m: 0.0,
+            half_length_m: 0.0,
+            shape: LT_NAV_SHAPE_BOX,
+            support_contact: 0,
+        },
+    ];
+    let build_body_scene = |pts: &[f32]| {
+        let lm_cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 160,
+            size_y: 160,
+            size_z: 40,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.31,
+            inflate_z_min_m: -0.80,
+            inflate_z_max_m: 0.20,
+            roll_slide_m: 0.20,
+        };
+        let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+        lm.update(pos, pts);
+        let meta = lm.meta();
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        lm.pack_inflated(&mut inf);
+        lm.pack_measured(&mut meas);
+        let grid_cfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 1,
+            configured_resolution: meta.resolution_m,
+            cylinder_offset: 0.17,
+            cylinder_radius: 0.31,
+            clearance_below: 0.20,
+            clearance_above: 0.80,
+            heading_align_threshold_rad: 0.9,
+            max_departure_yaw_rate_rad_s: 1.2,
+            heading_sweep_padding: 0.0,
+            robot_yaw: 0.0,
+            robot_pos: pos,
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 0.0,
+            size_x: meta.size_x as i32,
+            size_y: meta.size_y as i32,
+            size_z: meta.size_z as i32,
+            resolution: meta.resolution_m,
+            aabb_min: meta.min_xyz,
+            aabb_max: meta.max_xyz,
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: std::ptr::null(),
+            inflated_bytes: 0,
+            measured_bits: std::ptr::null(),
+            measured_bytes: 0,
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let body = ScanBody::new(body_parts.clone(), 0.02, 0.02);
+        let grid = ScanGrid::from_parts(&grid_cfg, Vec::new(), Vec::new(), Vec::new(), body, None);
+        let mut esdf = LocalEsdf3d::default();
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+        (grid, inf, meas, esdf)
+    };
+
+    // Pillar on front-left at (0.38, 0.22): yaw=0 is clear, CCW +0.25 clips the boom,
+    // while rotating CW all the way to target_yaw = +2.2 rad keeps the boom far from the pillar.
+    let mut pts = Vec::new();
+    push_wall(&mut pts, 0.36, 0.22, 0.44, 0.22);
+    let (grid, inf, meas, esdf) = build_body_scene(&pts);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    assert!(view.turn_clear(pos, 0.0, 0.0), "start pose must be clear");
+    assert!(
+        !view.turn_clear(pos, 0.0, 0.25),
+        "test fixture must block CCW terminal step"
+    );
+    let mut ctrl = Mppi3dController::new();
+    let goal = [0.05, 0.0, 0.44];
+    let ref_path = [pos, goal];
+    let target_yaw = 2.2;
+    let mut yaw = 0.0;
+    let mut flipped_cw = false;
+    let mut reached = false;
+    for i in 1..=500 {
+        match ctrl.step(
+            pos,
+            yaw,
+            LtNavTwist::default(),
+            &ref_path,
+            goal,
+            Some(target_yaw),
+            true,
+            (i as f64) * 0.02,
+            &cfg,
+            &view,
+            &esdf,
+        ) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                if twist.wz < -0.10 {
+                    flipped_cw = true;
+                }
+                yaw = normalize_angle(yaw + twist.wz * 0.02);
+            }
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Blocked(r) => {
+                panic!("side-wall terminal turn should flip CW instead of blocking ({r}) at yaw={yaw:.2}");
+            }
+        }
+    }
+    assert!(flipped_cw, "must flip to CW opposite direction around left cabinet");
+    assert!(reached, "must reach target_yaw={target_yaw} via open opposite turn (ended yaw={yaw:.2})");
+
+    // Bilateral pillars blocking both CCW and CW sweeps must fail fast to RotateRecovery.
+    push_wall(&mut pts, 0.36, -0.22, 0.44, -0.22);
+    let (sgrid, sinf, smeas, sesdf) = build_body_scene(&pts);
+    let sview = sgrid.view(ScanBitmaps {
+        inflated: &sinf,
+        measured: &smeas,
+    });
+    let mut sctrl = Mppi3dController::new();
+    let out = sctrl.step(
+        pos,
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        Some(target_yaw),
+        true,
+        0.02,
+        &cfg,
+        &sview,
+        &sesdf,
+    );
+    assert!(
+        matches!(out, Mppi3dStepOutcome::Blocked("terminal_yaw_blocked")),
+        "bilateral slot must fail fast, got {out:?}"
+    );
+}
+
+// Non-terminal pure in-place heading alignment stays above real quadruped RL yaw deadband (~0.35 rad/s).
+#[test]
+fn initial_align_clears_yaw_deadband() {
+    let pos = [0.0, 0.0, 0.44];
+    let (grid, inf, meas, esdf) = build_scene(&[], pos, PI, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [pos, [3.0, 0.0, 0.44]];
+    let goal = [3.0, 0.0, 0.44];
+    let mut yaw = PI - 0.15;
+    let mut saw_frozen = false;
+    let mut max_frozen_wz = 0.0_f64;
+    for i in 1..=80 {
+        match ctrl.step(
+            pos,
+            yaw,
+            LtNavTwist::default(),
+            &ref_path,
+            goal,
+            None,
+            false,
+            (i as f64) * 0.02,
+            &cfg,
+            &view,
+            &esdf,
+        ) {
+            Mppi3dStepOutcome::Command {
+                twist,
+                execution_frozen,
+                ..
+            } => {
+                if execution_frozen {
+                    saw_frozen = true;
+                    max_frozen_wz = max_frozen_wz.max(twist.wz.abs());
+                }
+                yaw = normalize_angle(yaw + twist.wz * 0.02);
+            }
+            other => panic!("unexpected outcome during open initial align: {other:?}"),
+        }
+    }
+    assert!(saw_frozen, "large initial heading error must enter execution_frozen");
+    assert!(
+        max_frozen_wz >= 0.38 - 1e-6,
+        "pure in-place align must clear RL yaw deadband >= 0.38 rad/s, got {max_frozen_wz:.3}"
+    );
+}
