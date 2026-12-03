@@ -198,6 +198,58 @@ pub struct ScanBitmaps<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct FlatOccPlane<'a> {
+    inflated: &'a [u8],
+    z_plane_off: usize,
+    sx: usize,
+    sy: usize,
+    origin_x: f32,
+    origin_y: f32,
+    inv_res: f32,
+    min_gx: f32,
+    max_gx: f32,
+    min_gy: f32,
+    max_gy: f32,
+}
+
+impl<'a> FlatOccPlane<'a> {
+    #[inline(always)]
+    pub(crate) fn twin_cylinder_local(&self, rx: f32, ry: f32, ox: f32, oy: f32) -> i32 {
+        let fx = self.origin_x + (rx + ox) * self.inv_res;
+        let fy = self.origin_y + (ry + oy) * self.inv_res;
+        if !(fx >= self.min_gx && fx <= self.max_gx && fy >= self.min_gy && fy <= self.max_gy) {
+            return -1;
+        }
+        let ix = fx as usize;
+        let iy = fy as usize;
+        if ix >= self.sx || iy >= self.sy {
+            return -1;
+        }
+        let lin = self.z_plane_off + iy * self.sx + ix;
+        if (self.inflated[lin >> 3] & (1u8 << (lin & 7))) != 0 {
+            return 1;
+        }
+
+        let bx = self.origin_x + (rx - ox) * self.inv_res;
+        let by = self.origin_y + (ry - oy) * self.inv_res;
+        if !(bx >= self.min_gx && bx <= self.max_gx && by >= self.min_gy && by <= self.max_gy) {
+            return -1;
+        }
+        let rix = bx as usize;
+        let riy = by as usize;
+        if rix >= self.sx || riy >= self.sy {
+            return -1;
+        }
+        let rlin = self.z_plane_off + riy * self.sx + rix;
+        if (self.inflated[rlin >> 3] & (1u8 << (rlin & 7))) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct ScanGridView<'a> {
     pub grid: &'a ScanGrid,
     pub bits: ScanBitmaps<'a>,
@@ -226,6 +278,43 @@ impl<'a> ScanGridView<'a> {
             sin_yaw,
             z_half_delta,
         )
+    }
+
+    #[inline]
+    pub(crate) fn flat_occ_plane(&self, start_pos: [f64; 3]) -> Option<FlatOccPlane<'a>> {
+        let z_plane_off = self.grid.flat_occ_z_plane(self.bits, start_pos[2])?;
+        let inv = self.grid.inv_resolution;
+        Some(FlatOccPlane {
+            inflated: self.bits.inflated,
+            z_plane_off,
+            sx: self.grid.size_x as usize,
+            sy: self.grid.size_y as usize,
+            origin_x: ((start_pos[0] - self.grid.axis_origin[0]) * inv) as f32,
+            origin_y: ((start_pos[1] - self.grid.axis_origin[1]) * inv) as f32,
+            inv_res: inv as f32,
+            min_gx: ((self.grid.aabb_min_eps[0] - self.grid.axis_origin[0]) * inv) as f32,
+            max_gx: ((self.grid.aabb_max_eps[0] - self.grid.axis_origin[0]) * inv) as f32,
+            min_gy: ((self.grid.aabb_min_eps[1] - self.grid.axis_origin[1]) * inv) as f32,
+            max_gy: ((self.grid.aabb_max_eps[1] - self.grid.axis_origin[1]) * inv) as f32,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn flat_occ_z_plane(&self, z_planning: f64) -> Option<usize> {
+        self.grid.flat_occ_z_plane(self.bits, z_planning)
+    }
+
+    #[inline(always)]
+    pub(crate) fn cylinder_occupancy_flat(
+        &self,
+        x: f64,
+        y: f64,
+        ox: f64,
+        oy: f64,
+        z_plane_off: usize,
+    ) -> i32 {
+        self.grid
+            .cylinder_occupancy_flat(self.bits.inflated, x, y, ox, oy, z_plane_off)
     }
 
     #[inline]
@@ -930,13 +1019,18 @@ pub struct ScanGrid {
     size_z: i32,
     cell_count: usize,
     resolution: f64,
+    inv_resolution: f64,
     axes: [GridAxis; 3],
+    axis_origin: [f64; 3],
     aabb_min: [f64; 3],
     aabb_max: [f64; 3],
+    aabb_min_eps: [f64; 3],
+    aabb_max_eps: [f64; 3],
     grid_from_planning_translation: [f64; 3],
     grid_from_planning_yaw: f64,
     grid_from_planning_cos: f64,
     grid_from_planning_sin: f64,
+    gfp_identity: bool,
     body_headings: Vec<f64>,
     no_go_boxes: Vec<LtScanNoGoBox>,
     predictions: Vec<LtScanPrediction>,
@@ -981,6 +1075,25 @@ impl ScanGrid {
             GridAxis::new(cfg.aabb_min[1], safe_res),
             GridAxis::new(cfg.aabb_min[2], safe_res),
         ];
+        let inv_resolution = 1.0 / safe_res;
+        let axis_origin = [
+            (axes[0].base as f64 + axes[0].phase) * safe_res,
+            (axes[1].base as f64 + axes[1].phase) * safe_res,
+            (axes[2].base as f64 + axes[2].phase) * safe_res,
+        ];
+        let aabb_min_eps = [
+            cfg.aabb_min[0].max(axis_origin[0]) + BOUNDARY_EPSILON,
+            cfg.aabb_min[1].max(axis_origin[1]) + BOUNDARY_EPSILON,
+            cfg.aabb_min[2].max(axis_origin[2]) + BOUNDARY_EPSILON,
+        ];
+        let aabb_max_eps = [
+            cfg.aabb_max[0] - BOUNDARY_EPSILON,
+            cfg.aabb_max[1] - BOUNDARY_EPSILON,
+            cfg.aabb_max[2] - BOUNDARY_EPSILON,
+        ];
+        let gfp_identity = cfg.grid_from_planning_translation == [0.0, 0.0, 0.0]
+            && (cfg.grid_from_planning_cos - 1.0).abs() <= 1e-12
+            && cfg.grid_from_planning_sin.abs() <= 1e-12;
 
         Self {
             valid: cfg.valid != 0,
@@ -1004,13 +1117,18 @@ impl ScanGrid {
             size_z: cfg.size_z,
             cell_count,
             resolution: cfg.resolution,
+            inv_resolution,
             axes,
+            axis_origin,
             aabb_min: cfg.aabb_min,
             aabb_max: cfg.aabb_max,
+            aabb_min_eps,
+            aabb_max_eps,
             grid_from_planning_translation: cfg.grid_from_planning_translation,
             grid_from_planning_yaw: cfg.grid_from_planning_yaw,
             grid_from_planning_cos: cfg.grid_from_planning_cos,
             grid_from_planning_sin: cfg.grid_from_planning_sin,
+            gfp_identity,
             body_headings,
             no_go_boxes,
             predictions,
@@ -1091,7 +1209,7 @@ impl ScanGrid {
     }
 
     #[inline(always)]
-    pub(crate) fn cylinder_offset(&self) -> f64 {
+    pub fn cylinder_offset(&self) -> f64 {
         self.cylinder_offset
     }
 
@@ -1236,6 +1354,129 @@ impl ScanGrid {
             return -1;
         }
         self.occupied_grid_state(bits, self.to_grid_point(planning_point))
+    }
+
+    /// Division-free, floor()-free 3D voxel lookup for MPPI rollout hot paths.
+    #[inline(always)]
+    fn occupied_grid_fast(&self, bits: ScanBitmaps<'_>, point: [f64; 3]) -> i32 {
+        if !(point[0] >= self.aabb_min_eps[0]
+            && point[0] <= self.aabb_max_eps[0]
+            && point[1] >= self.aabb_min_eps[1]
+            && point[1] <= self.aabb_max_eps[1]
+            && point[2] >= self.aabb_min_eps[2]
+            && point[2] <= self.aabb_max_eps[2])
+        {
+            return -1;
+        }
+        let inv = self.inv_resolution;
+        let ix = ((point[0] - self.axis_origin[0]) * inv) as usize;
+        let iy = ((point[1] - self.axis_origin[1]) * inv) as usize;
+        let iz = ((point[2] - self.axis_origin[2]) * inv) as usize;
+        let sx = self.size_x as usize;
+        let sy = self.size_y as usize;
+        let sz = self.size_z as usize;
+        if ix >= sx || iy >= sy || iz >= sz {
+            return -1;
+        }
+        let linear = (iz * sy + iy) * sx + ix;
+        if self.occupied_linear(bits.inflated, linear) {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn occupied_fast(&self, bits: ScanBitmaps<'_>, planning_point: [f64; 3]) -> i32 {
+        if !self.valid {
+            return -1;
+        }
+        let gp = if self.gfp_identity {
+            planning_point
+        } else {
+            self.to_grid_point(planning_point)
+        };
+        self.occupied_grid_fast(bits, gp)
+    }
+
+    /// Precompute the flat-Z inflated bitmap plane offset once per tick when grid frame == planning
+    /// frame and no extra no-go/fixed-heading hooks apply.
+    #[inline]
+    pub(crate) fn flat_occ_z_plane(
+        &self,
+        bits: ScanBitmaps<'_>,
+        z_planning: f64,
+    ) -> Option<usize> {
+        if !self.valid
+            || !self.check_obstacle
+            || !self.collision_valid
+            || !self.no_go_boxes.is_empty()
+            || !self.body_headings.is_empty()
+            || !self.gfp_identity
+            || !(z_planning >= self.aabb_min_eps[2] && z_planning <= self.aabb_max_eps[2])
+            || bits.inflated.len().saturating_mul(8) < self.cell_count
+        {
+            return None;
+        }
+        let iz = ((z_planning - self.axis_origin[2]) * self.inv_resolution) as usize;
+        if iz >= self.size_z as usize {
+            return None;
+        }
+        Some(iz * (self.size_y as usize) * (self.size_x as usize))
+    }
+
+    /// Ultra-fast flat-Z twin-cylinder occupancy check (zero div, zero floor(), zero Z math).
+    #[inline(always)]
+    pub(crate) fn cylinder_occupancy_flat(
+        &self,
+        inflated: &[u8],
+        x: f64,
+        y: f64,
+        ox: f64,
+        oy: f64,
+        z_plane_off: usize,
+    ) -> i32 {
+        let sx = self.size_x as usize;
+        let sy = self.size_y as usize;
+        let inv = self.inv_resolution;
+        let min_x = self.aabb_min_eps[0];
+        let max_x = self.aabb_max_eps[0];
+        let min_y = self.aabb_min_eps[1];
+        let max_y = self.aabb_max_eps[1];
+        let orig_x = self.axis_origin[0];
+        let orig_y = self.axis_origin[1];
+
+        let fx = x + ox;
+        let fy = y + oy;
+        if !(fx >= min_x && fx <= max_x && fy >= min_y && fy <= max_y) {
+            return -1;
+        }
+        let ix = ((fx - orig_x) * inv) as usize;
+        let iy = ((fy - orig_y) * inv) as usize;
+        if ix >= sx || iy >= sy {
+            return -1;
+        }
+        let lin = z_plane_off + iy * sx + ix;
+        if (inflated[lin >> 3] & (1u8 << (lin & 7))) != 0 {
+            return 1;
+        }
+
+        let rx = x - ox;
+        let ry = y - oy;
+        if !(rx >= min_x && rx <= max_x && ry >= min_y && ry <= max_y) {
+            return -1;
+        }
+        let rix = ((rx - orig_x) * inv) as usize;
+        let riy = ((ry - orig_y) * inv) as usize;
+        if rix >= sx || riy >= sy {
+            return -1;
+        }
+        let rlin = z_plane_off + riy * sx + rix;
+        if (inflated[rlin >> 3] & (1u8 << (rlin & 7))) != 0 {
+            1
+        } else {
+            0
+        }
     }
 
     /// Estimate gently-sloped floor elevation at `(x, y)` relative to `ref_z`,
@@ -1574,7 +1815,7 @@ impl ScanGrid {
         if !self.check_obstacle {
             return 0;
         }
-        let front = self.occupied_state(
+        let front = self.occupied_fast(
             bits,
             [
                 center[0] + self.cylinder_offset * c,
@@ -1585,7 +1826,7 @@ impl ScanGrid {
         if front != 0 {
             return front;
         }
-        self.occupied_state(
+        self.occupied_fast(
             bits,
             [
                 center[0] - self.cylinder_offset * c,

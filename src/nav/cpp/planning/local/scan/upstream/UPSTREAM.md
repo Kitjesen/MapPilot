@@ -20,18 +20,28 @@ Upstream design references (combined in strictly 3D geometry — no 2D costmap):
   `measured` 3D voxels overlapping `[z - clearance_below, z + clearance_above]`
   plus `no_go_boxes`, excluding ground below `z - clearance_below` while
   retaining low overhangs, high lintels, and distinct multi-level surfaces at
-  identical `(x, y)`. Rebuilds incrementally only on
-  `map_generation`/`geofence_rev` changes or `>= 0.30 m` XY / `>= 0.15 m` Z
-  window shift with zero per-update heap allocations (`~141 µs/tick` release).
+  identical `(x, y)`. Rebuilds incrementally via lazy on-demand Z-band updates
+  (`update_if_needed_for_z_range`, solving only active path elevation layers and
+  expanding on demand onto stairs) with native 64-bit sequential bit-stamping,
+  cached XY mappings, `u16` L1-resident squared EDT, reciprocal/sqrt LUTs, exact
+  adjacent/non-adjacent layer deduplication, and `same_as_next_z_mask` bilinear
+  query fast-paths (`507.7 µs -> 38.8 µs` active Z-band / `181.7 µs` full 20-layer
+  rebuild on a `200 × 200 × 100` `0.05 m` production grid, Windows x64 default Release).
 - **Nav2 MPPI** (`ros-navigation/navigation2`) + **Nav2 Regulated Pure Pursuit**
   + **CMU `local_planner` / SE-MPPI** (`mppi_3d.rs`, `Mppi3dController`):
-  evaluates `84 × 18` (`1.80 s` horizon, `dt = 0.10 s`) 3D trajectories per
+  evaluates up to `81 × 18` (`1.80 s` horizon, `dt = 0.10 s`) 3D trajectories per
   50 Hz tick combining `44` fixed-seed AR(1) temporally-correlated Gaussian
   perturbations (`regenerate_noises = false`, deterministic & zero steady-state
-  wobble) and `40` structured multi-modal seeds (elitism, spatial pure-pursuit,
+  wobble) and structured multi-modal seeds (elitism, spatial pure-pursuit,
   left/right arc fans, S-curve dodge-rejoin arcs, parallel-lane tangent-holding
   seeds, diagonal pull-over seeds, strafe-centering, in-place/turn-first turns).
-  Applies exponential softmax weighting with bi-modal detour-side separation,
+  Uses `RolloutCtx` + const-generic monomorphization (`FLAT_FAST`/`HAS_PREDS`/`EXACT_OCC`),
+  division-free / `floor()`-free `ScanGrid` voxel lookups (`FlatOccPlane`), zero-branch
+  `EsdfFlatPlane`, trig-free 5th-order incremental kinematics, precomputed dynamic
+  prediction cache with squared-distance screening, exact 1-Lipschitz braking-envelope
+  skipping, two-phase adaptive seed/noise scheduling (44 rollouts in open cruise, full
+  81 in cluttered/dynamic scenes), and lossless triangle-inequality branch-and-bound
+  pruning. Applies exponential softmax weighting with bi-modal detour-side separation,
   5-point Savitzky-Golay control filtering (`[-3, 12, 17, 12, -3]/35`),
   measured-velocity gait-lag inertia with quadruped lateral gain modeling
   (`QUADRUPED_VY_EFF = 0.35`), oncoming dynamic-obstacle velocity-tube clearing,
@@ -39,10 +49,13 @@ Upstream design references (combined in strictly 3D geometry — no 2D costmap):
   dynamic), pre-collision 3D height projection + slope-pitched twin-cylinder
   clearance (`cylinder_occupancy_pitched` / `twin_cylinder_distance_pitched`)
   for staircases and ramps, 3D `closest_segment` cursor projection for stacked
-  multi-floor switchbacks, forward stopping-distance ESDF checking, and final
-  3D collision re-verification of the emitted control sequence (`mean 0.57 ms`,
-  `P99 1.59 ms` combined ESDF + MPPI on Windows x64; `~1.72 ms` mean /
-  `~4.77 ms` P99 estimated on Jetson Orin NX ARM64 vs `20 ms` 50 Hz budget).
+  multi-floor switchbacks, config `NaN`/bounds sanitization, SLAM pose-jump
+  warm-start reset, grazing-margin departure slack, and multi-candidate exact-voxel
+  final verification (`516.6 µs -> 183.7 µs` mean / `1,972 µs -> 328–484 µs` p99 in
+  cluttered 1.0 m L-corridor; `106.0 µs` mean / `188.1 µs` p99 in open 2.2 m cruise;
+  `710.7 µs -> 205.9 µs` with 4 dynamic predictions; `113.7–191.5 µs/tick` combined
+  10 Hz Z-band ESDF + 50 Hz MPPI on Windows x64 default Release — local CPU benchmark
+  ONLY, NOT Jetson Orin NX hardware qualification).
 - **Unified 3D safety & recovery ownership** (`bin/navd.rs`): every MPPI step
   checks exact 3D twin-cylinder occupancy (`ScanGridView::cylinder_occupancy`),
   3D timed dynamic predictions (`LtScanPrediction`), and continuous 3D ESDF

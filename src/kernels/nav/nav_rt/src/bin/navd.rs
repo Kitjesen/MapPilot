@@ -3426,7 +3426,14 @@ impl NavdRuntime {
                                     let Some(gv) = view else {
                                         return Mppi3dStepOutcome::Blocked("grid_unavailable");
                                     };
-                                    local_esdf.update_if_needed(&gv, pos, map_gen, gf_rev);
+                                    let (z_lo, z_hi) = Mppi3dController::local_z_bounds(
+                                        pos,
+                                        ref_path,
+                                        gv.grid.cylinder_offset(),
+                                    );
+                                    local_esdf.update_if_needed_for_z_range(
+                                        &gv, pos, z_lo, z_hi, map_gen, gf_rev,
+                                    );
                                     mppi_local.step(
                                         pos,
                                         yaw,
