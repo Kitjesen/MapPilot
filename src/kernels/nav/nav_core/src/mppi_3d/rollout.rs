@@ -244,7 +244,8 @@ impl Mppi3dController {
         let mut last_tan_cos = ctx.start_cy;
         let mut last_tan_sin = ctx.start_sy;
         let mut last_clearance = 0.0;
-        let mut last_abs_cross = 0.0;
+        let mut last_signed_cross = 0.0;
+        let target_w = if ctx.ref_blocked_ahead { 3.5 } else { 6.5 };
         let inflight_u = ctx.inflight_u;
         let delay_frac = ctx.delay_frac;
 
@@ -398,7 +399,7 @@ impl Mppi3dController {
             };
             last_tan_cos = tan_cos;
             last_tan_sin = tan_sin;
-            last_abs_cross = signed_cross.abs();
+            last_signed_cross = signed_cross;
             lat_sum += signed_cross;
 
             // 2. 3D timed dynamic obstacle predictions (compiled out completely when HAS_PREDS = false).
@@ -596,7 +597,13 @@ impl Mppi3dController {
             } else {
                 cross_w
             };
-            cost += eff_cross_w * cross_sq * DT;
+            let cross_term = if ctx.bypass_lat != 0.0 {
+                let d = signed_cross - ctx.bypass_lat;
+                d * d
+            } else {
+                cross_sq
+            };
+            cost += eff_cross_w * cross_term * DT;
 
             let cos_yaw_diff = (cy * tan_cos + sy * tan_sin).clamp(-1.0, 1.0);
             if !FLAT_FAST
@@ -617,13 +624,13 @@ impl Mppi3dController {
             };
             cost += yaw_w * (1.0 - cos_yaw_diff) * DT;
 
-            if !HAS_PREDS && cos_yaw_diff < COS_MISALIGN_THR && vx > 0.05 {
+            if !HAS_PREDS && !ctx.ref_blocked_ahead && cos_yaw_diff < COS_MISALIGN_THR && vx > 0.05 {
                 let excess = cos_yaw_diff.acos() - 1.02;
                 cost += 8.0 * excess * vx * DT;
             }
 
             // 5. Quadruped-native motion cleanliness (relax rate penalty under active dynamic
-            //    predictions so evasive shoulder pull-overs initiate immediately without delay).
+            //    predictions or blocked centerline so decisive detours initiate without delay).
             let effort_scale = if ctx.reverse_yield && HAS_PREDS { 0.15 } else { 1.0 };
             cost += effort_scale * (3.5 * (vy * vy) + 0.45 * (wz * wz)) * DT;
 
@@ -634,6 +641,8 @@ impl Mppi3dController {
                 0.22
             } else if HAS_PREDS {
                 if t == 0 { 0.65 } else { 0.35 }
+            } else if ctx.ref_blocked_ahead {
+                if t == 0 { 0.85 } else { 0.55 }
             } else if t == 0 {
                 2.8
             } else {
@@ -668,7 +677,7 @@ impl Mppi3dController {
                     .max((target_pt[1] - y).abs())
                     - rem_dist)
                     .max(0.0);
-                if cost + 6.5 * lb_target > cost_cutoff {
+                if cost + target_w * lb_target > cost_cutoff {
                     return infeasible(last_s);
                 }
             }
@@ -698,7 +707,7 @@ impl Mppi3dController {
                 // enough runway to re-enter the doorway, without delayed-turn procrastination.
                 let avg_abs_cross = (lat_sum / (HORIZON_STEPS as f64)).abs();
                 let bay_pullout = if last_clearance >= 0.08 {
-                    12.0 * (last_abs_cross - 0.10).clamp(0.0, 0.75)
+                    12.0 * (last_signed_cross.abs() - 0.10).clamp(0.0, 0.75)
                         + 6.0 * (avg_abs_cross - 0.04).clamp(0.0, 0.55)
                 } else {
                     0.0
@@ -726,7 +735,8 @@ impl Mppi3dController {
                 cost -= 6.0 * retreat_m + 5.0 * last_clearance.min(0.65);
             }
         } else {
-            cost += 9.5 * s_remaining + 6.5 * d_target;
+            let s_w = if ctx.ref_blocked_ahead { 11.0 } else { 9.5 };
+            cost += s_w * s_remaining + target_w * d_target;
             if d_goal_end < 1.2 {
                 cost += 5.0 * d_goal_end;
             }

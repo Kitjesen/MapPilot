@@ -1553,3 +1553,228 @@ fn blocked_narrow_stair_retreats_axially() {
     }
     assert!(saw_retreat, "blocked narrow stair must trigger controlled axial retreat");
 }
+
+// Wide asymmetric low overhang (1.01 m open lane centered at y=+0.98) + full-width high lintel.
+#[test]
+fn wide_overhang_detour_and_lintel_pass() {
+    let mut pts = Vec::new();
+    // Corridor walls at y = +-1.48.
+    let mut x = -1.0_f64;
+    while x <= 6.2 {
+        for &wy in &[-1.48_f32, 1.48_f32] {
+            for iz in 0..14 {
+                let wz = 0.10 + iz as f32 * 0.08;
+                pts.extend_from_slice(&[x as f32, wy, wz, wz]);
+            }
+        }
+        x += 0.06;
+    }
+    // Low cantilevered overhang beam: x in [1.82, 2.18], y in [-1.37, +0.47], z in [0.58, 0.88].
+    let mut bx = 1.82_f64;
+    while bx <= 2.18 {
+        let mut by = -1.37_f64;
+        while by <= 0.47 {
+            let mut bz = 0.58_f64;
+            while bz <= 0.88 {
+                pts.extend_from_slice(&[bx as f32, by as f32, bz as f32, bz as f32]);
+                bz += 0.05;
+            }
+            by += 0.05;
+        }
+        bx += 0.05;
+    }
+    // Full-width high door lintel: x in [3.84, 4.16], y in [-1.48, +1.48], z in [1.22, 1.54].
+    let mut lx = 3.84_f64;
+    while lx <= 4.16 {
+        let mut ly = -1.48_f64;
+        while ly <= 1.48 {
+            let mut lz = 1.22_f64;
+            while lz <= 1.54 {
+                pts.extend_from_slice(&[lx as f32, ly as f32, lz as f32, lz as f32]);
+                lz += 0.05;
+            }
+            ly += 0.06;
+        }
+        lx += 0.05;
+    }
+
+    let mut pos = [0.0, 0.0, 0.44];
+    let mut yaw = 0.0_f64;
+    let goal = [5.5, 0.0, 0.44];
+    let ref_path = [[0.0, 0.0, 0.44], [5.5, 0.0, 0.44]];
+    let mut lm_cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 200,
+        size_y: 200,
+        size_z: 80,
+        max_ray_range_m: 6.0,
+        min_range_m: 0.22,
+        inflation_radius_m: 0.31,
+        inflate_z_min_m: -0.35,
+        inflate_z_max_m: 0.07,
+        roll_slide_m: 0.15,
+    };
+    let mut lmap = LocalObstacleMap::new(lm_cfg).unwrap();
+    lmap.update([2.5, 0.0, 0.44], &pts);
+    let _ = &mut lm_cfg;
+    let meta = lmap.meta();
+    let mut inf = vec![0u8; meta.bitmap_bytes];
+    let mut meas = vec![0u8; meta.bitmap_bytes];
+    lmap.pack_inflated(&mut inf);
+    lmap.pack_measured(&mut meas);
+    let gcfg = LtScanGridConfig {
+        valid: 1,
+        check_obstacle: 1,
+        collision_valid: 1,
+        allow_boundary_departure: 1,
+        configured_resolution: meta.resolution_m,
+        cylinder_offset: 0.17,
+        cylinder_radius: 0.31,
+        clearance_below: 0.07,
+        clearance_above: 0.35,
+        heading_align_threshold_rad: 0.9,
+        max_departure_yaw_rate_rad_s: 1.2,
+        heading_sweep_padding: 0.0,
+        robot_yaw: 0.0,
+        robot_pos: pos,
+        prediction_age_s: 0.0,
+        prediction_horizon_s: 0.0,
+        size_x: meta.size_x as i32,
+        size_y: meta.size_y as i32,
+        size_z: meta.size_z as i32,
+        resolution: meta.resolution_m,
+        aabb_min: meta.min_xyz,
+        aabb_max: meta.max_xyz,
+        grid_from_planning_translation: [0.0; 3],
+        grid_from_planning_yaw: 0.0,
+        grid_from_planning_cos: 1.0,
+        grid_from_planning_sin: 0.0,
+        inflated_bits: std::ptr::null(),
+        inflated_bytes: 0,
+        measured_bits: std::ptr::null(),
+        measured_bytes: 0,
+        body_headings: std::ptr::null(),
+        body_headings_count: 0,
+        no_go_boxes: std::ptr::null(),
+        no_go_count: 0,
+        predictions: std::ptr::null(),
+        prediction_count: 0,
+    };
+    let mut grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+    let mut esdf = LocalEsdf3d::default();
+    let mut cfg = Mppi3dConfig::default();
+    cfg.max_speed_mps = 0.78;
+    cfg.max_lateral_mps = 0.273;
+    cfg.max_yaw_rate_rad_s = 1.05;
+    cfg.max_accel_mps2 = 1.0;
+    cfg.max_yaw_accel_rad_s2 = 2.8;
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut reached = false;
+    let mut max_y = 0.0_f64;
+    let dt = 0.02;
+
+    for tick in 1..=600 {
+        let t = tick as f64 * dt;
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.update_if_needed(&view, pos, meta.generation, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                let alpha = dt / 0.12;
+                vel.vx += alpha * (twist.vx - vel.vx);
+                vel.vy += alpha * (0.35 * twist.vy - vel.vy);
+                vel.wz += alpha * (twist.wz - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                max_y = max_y.max(pos[1]);
+                assert_eq!(
+                    view.cylinder_occupancy_pitched(pos, yaw, yaw.cos(), yaw.sin(), 0.0),
+                    0,
+                    "collision at {pos:?} yaw={yaw:.2}"
+                );
+            }
+            Mppi3dStepOutcome::Blocked(r) => {
+                panic!("unexpected overhang block ({r}) at t={t:.2} pos={pos:?} yaw={yaw:.2}");
+            }
+        }
+    }
+    assert!(reached, "must detour around low overhang and pass under high lintel; ended at {pos:?} max_y={max_y:.2}");
+    assert!(max_y > 0.75, "must swing wide around overhang beam: max_y={max_y:.2}");
+}
+
+// Concave U-trap where robot slowly creeps along dead-end wall must escalate Blocked cleanly.
+#[test]
+fn utrap_creeping_stall_escalates_blocked() {
+    let mut pts = Vec::new();
+    // Side walls at y = +-1.10 and closed back wall at x = 2.60.
+    let mut x = -0.6_f64;
+    while x <= 2.65 {
+        for &wy in &[-1.10_f32, 1.10_f32] {
+            for iz in 0..10 {
+                let wz = 0.12 + iz as f32 * 0.08;
+                pts.extend_from_slice(&[x as f32, wy, wz, wz]);
+            }
+        }
+        x += 0.06;
+    }
+    let mut y = -1.10_f64;
+    while y <= 1.10 {
+        for iz in 0..10 {
+            let wz = 0.12 + iz as f32 * 0.08;
+            pts.extend_from_slice(&[2.60_f32, y as f32, wz, wz]);
+        }
+        y += 0.06;
+    }
+    let mut pos = [1.55, 0.0, 0.44];
+    let mut yaw = 0.0_f64;
+    let goal = [4.8, 0.0, 0.44];
+    let ref_path = [[0.0, 0.0, 0.44], [4.8, 0.0, 0.44]];
+    let (mut grid, inf, meas, mut esdf) = build_scene(&pts, [1.5, 0.0, 0.44], 0.0, Vec::new(), 0.0);
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut blocked_at: Option<f64> = None;
+    let dt = 0.02;
+
+    for tick in 1..=350 {
+        let t = tick as f64 * dt;
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_at = Some(t);
+                break;
+            }
+            Mppi3dStepOutcome::Reached => panic!("cannot reach goal through solid U-trap"),
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                // Emulate slow RL policy drift/creep near dead-end boundary.
+                vel.vx = 0.03 * twist.vx.signum();
+                vel.vy = 0.02 * twist.vy.signum();
+                vel.wz = 0.35 * twist.wz;
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                assert_eq!(
+                    view.cylinder_occupancy_pitched(pos, yaw, yaw.cos(), yaw.sin(), 0.0),
+                    0,
+                    "U-trap collision at {pos:?}"
+                );
+            }
+        }
+    }
+    let bt = blocked_at.expect("slow-creeping U-trap must escalate Blocked within 7 s");
+    assert!(bt <= 6.5, "U-trap stall escalation took too long: {bt:.2} s");
+}

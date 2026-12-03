@@ -39,7 +39,7 @@ const HORIZON_DT_S: f64 = 0.10; // 18 * 0.10 = 1.80 s lookahead
 const K_FINE_NOISE: usize = 32;
 const K_BROAD_NOISE: usize = 12;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
-const K_MAX_SEEDS: usize = 42;
+const K_MAX_SEEDS: usize = 46;
 const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS;
 const MAX_FAST_PREDS: usize = 16;
 const STALL_TIMEOUT_STATIC_S: f64 = 2.0;
@@ -206,6 +206,8 @@ struct RolloutCtx<'a> {
     cyl_off: f64,
     in_start_margin: bool,
     in_stair_regime: bool,
+    ref_blocked_ahead: bool,
+    bypass_lat: f64,
     reverse_yield: bool,
     departure_floor: f64,
     esdf_valid: bool,
@@ -663,6 +665,28 @@ impl Mppi3dController {
         //      BEFORE noise so all 44 noise rollouts prune immediately against the tightest `min_cost`.
         //    - In open cruise, skip emergency seeds + broad noise and evaluate only 32 fine perturbations.
         let has_preds = self.pred_cache_len > 0;
+        // Exact 3D probe along `ref_local` ahead: when a static obstacle obstructs the centerline
+        // itself (e.g. wide asymmetric overhang or blind pillar), scan outward inside the corridor
+        // walls to locate the nearest 3D-passable lateral opening (`bypass_lat`).
+        let (ref_blocked_ahead, bypass_lat) = if !in_stair_regime {
+            self.find_bypass_lane(
+                pos,
+                start_s,
+                start_cross,
+                cyl_off,
+                flat_occ_plane,
+                grid,
+            )
+        } else {
+            (false, 0.0)
+        };
+        let target_pt = if bypass_lat.abs() > 1e-3 {
+            let base = self.sample_ref_at_s(target_s);
+            let (_, _, _, tc, ts, _, _, _) = self.project_local(base[0], base[1], 0);
+            [base[0] - bypass_lat * ts, base[1] + bypass_lat * tc, base[2]]
+        } else {
+            target_pt
+        };
         let esdf_res_m = esdf.resolution_m() as f64;
         let eff_esdf_margin = if has_preds {
             esdf_margin.min(0.20)
@@ -689,6 +713,8 @@ impl Mppi3dController {
             cyl_off,
             in_start_margin,
             in_stair_regime,
+            ref_blocked_ahead,
+            bypass_lat,
             reverse_yield: false,
             departure_floor,
             esdf_valid: esdf.valid(),
@@ -702,6 +728,10 @@ impl Mppi3dController {
                 5.0
             } else if has_preds {
                 1.4
+            } else if ref_blocked_ahead && bypass_lat.abs() > 1e-3 {
+                2.6
+            } else if ref_blocked_ahead {
+                1.2
             } else {
                 4.2
             },
@@ -750,6 +780,7 @@ impl Mppi3dController {
         );
 
         let need_phase2 = has_preds
+            || ref_blocked_ahead
             || in_start_margin
             || self.aligning_heading
             || best_k.is_none()
@@ -758,7 +789,15 @@ impl Mppi3dController {
         let mut total_k = core_k;
         if need_phase2 {
             let after_extra = self.append_extra_seeds(
-                total_k, pos, start_cy, start_sy, v_max, vy_max, w_max, in_stair_regime,
+                total_k,
+                pos,
+                start_cy,
+                start_sy,
+                v_max,
+                vy_max,
+                w_max,
+                in_stair_regime,
+                bypass_lat,
             );
             let after_noise = self.append_noise_candidates(
                 after_extra,
@@ -1206,8 +1245,9 @@ impl Mppi3dController {
                 let clear_resumption = self.consecutive_blocked > 0
                     && !has_active_preds
                     && (s_gain >= 0.25 || (s_gain >= 0.15 && yaw_gain >= 0.20));
-                let advanced_s = (start_s - self.best_progress_s) >= 0.12;
-                let closer_goal = (self.best_goal_dist - d_goal_xy) >= 0.12;
+                let advanced_s = (start_s - self.best_progress_s) >= 0.16;
+                let closer_goal = (self.best_goal_dist - d_goal_xy) >= 0.16;
+                let measured_lin = measured_vel.vx.hypot(measured_vel.vy);
                 let made_progress = advanced_s
                     || closer_goal
                     || (aligned_gain >= 0.25 && self.progress_anchor_yaw_err > 0.55)
@@ -1218,8 +1258,10 @@ impl Mppi3dController {
                     self.best_goal_dist = self.best_goal_dist.min(d_goal_xy);
                     self.progress_anchor_yaw_err = start_yaw_err.abs();
                     self.progress_anchor_t = Some(now_s);
-                } else if (now_s - anchor_t >= stall_timeout && s_gain < 0.25 && yaw_gain < 0.25)
-                    || (!has_active_preds && now_s - anchor_t >= stall_timeout * 2.5)
+                } else if (now_s - anchor_t >= stall_timeout
+                    && yaw_gain < 0.25
+                    && (s_gain < 0.25 || (!has_active_preds && measured_lin < 0.08)))
+                    || (!has_active_preds && now_s - anchor_t >= stall_timeout * 2.0)
                 {
                     stalled = true;
                 }
@@ -1684,6 +1726,111 @@ impl Mppi3dController {
             self.cmd_hist[2] = cmd;
         }
         cmd
+    }
+
+    /// Probe `ref_local` ahead in exact 3D twin-cylinder occupancy; when a static obstacle blocks
+    /// the centerline, scan outward inside corridor walls to locate the nearest 3D-passable lane.
+    #[allow(clippy::too_many_arguments)]
+    fn find_bypass_lane(
+        &self,
+        pos: [f64; 3],
+        start_s: f64,
+        start_cross: f64,
+        cyl_off: f64,
+        flat_occ_plane: Option<FlatOccPlane<'_>>,
+        grid: &ScanGridView<'_>,
+    ) -> (bool, f64) {
+        if self.ref_total_s <= start_s + 0.35 {
+            return (false, 0.0);
+        }
+        let occ_at = |s_val: f64, lat: f64, hint: &mut usize| -> i32 {
+            let base = self.sample_ref_at_s(s_val);
+            let (_, _, _, tc, ts, _, _, next_h) = self.project_local(base[0], base[1], *hint);
+            *hint = next_h;
+            let px = base[0] - lat * ts;
+            let py = base[1] + lat * tc;
+            if let Some(fp) = flat_occ_plane {
+                fp.twin_cylinder_local(
+                    (px - pos[0]) as f32,
+                    (py - pos[1]) as f32,
+                    (cyl_off * tc) as f32,
+                    (cyl_off * ts) as f32,
+                )
+            } else {
+                grid.cylinder_occupancy_pitched([px, py, base[2]], ts.atan2(tc), tc, ts, 0.0)
+            }
+        };
+
+        let mut hint = 0usize;
+        let mut s_block = None;
+        for &ds in &[0.45_f64, 0.85, 1.25, 1.65, 2.05] {
+            let s_probe = start_s + ds;
+            if s_probe > self.ref_total_s {
+                break;
+            }
+            if occ_at(s_probe, 0.0, &mut hint) != 0 {
+                s_block = Some(s_probe);
+                break;
+            }
+        }
+        let Some(sb) = s_block else {
+            return (false, 0.0);
+        };
+
+        let s_back = (sb + 0.45).min(self.ref_total_s);
+        let s_approach = (sb - 0.55).max(start_s);
+        let max_scan = 1.80_f64;
+        let step = 0.12_f64;
+
+        let scan_side = |sign: f64| -> Option<f64> {
+            let mut h_app = 0usize;
+            let mut h_blk = 0usize;
+            let mut h_bck = 0usize;
+            let mut gap_lo: Option<f64> = None;
+            let mut gap_hi = 0.0_f64;
+            let mut d = 0.0_f64;
+            while d <= max_scan + 1e-6 {
+                let lat = start_cross + sign * d;
+                if lat.abs() > 1.85 {
+                    break;
+                }
+                // Stop scanning outward once we hit a corridor wall at the approach section.
+                if d > 0.05 && occ_at(s_approach, lat, &mut h_app) != 0 {
+                    break;
+                }
+                let free_blk = occ_at(sb, lat, &mut h_blk) == 0
+                    && occ_at(s_back, lat, &mut h_bck) == 0;
+                if free_blk {
+                    if gap_lo.is_none() {
+                        gap_lo = Some(lat);
+                    }
+                    gap_hi = lat;
+                } else if gap_lo.is_some() {
+                    break;
+                }
+                d += step;
+            }
+            let lo = gap_lo?;
+            let width = (gap_hi - lo).abs();
+            // Center inside narrow gaps; keep tight 0.22 m obstacle clearance in wide open rooms.
+            Some(lo + sign * (0.5 * width).min(0.22))
+        };
+
+        let pos_opt = scan_side(1.0);
+        let neg_opt = scan_side(-1.0);
+        let chosen = match (pos_opt, neg_opt) {
+            (Some(p), Some(n)) => {
+                let dp = (p - start_cross).abs()
+                    - if self.detour_side > 0 { 0.25 } else { 0.0 };
+                let dn = (n - start_cross).abs()
+                    - if self.detour_side < 0 { 0.25 } else { 0.0 };
+                if dp <= dn { p } else { n }
+            }
+            (Some(p), None) => p,
+            (None, Some(n)) => n,
+            (None, None) => 0.0,
+        };
+        (true, chosen)
     }
 
 }

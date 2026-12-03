@@ -85,6 +85,7 @@ impl Mppi3dController {
         vy_max: f64,
         w_max: f64,
         in_stair_regime: bool,
+        bypass_lat: f64,
     ) -> usize {
         let mut idx = start_idx;
         let max_seeds = K_MAX_SEEDS;
@@ -218,25 +219,48 @@ impl Mppi3dController {
             }
         }
 
+        // When `find_bypass_lane` located a verified 3D opening past a blocking obstacle, emit
+        // dedicated fast + tight closed-loop seeds directly targeting that opening first.
+        if !in_stair_regime && bypass_lat.abs() > 1e-3 {
+            for &(v_frac, la_cut) in &[(0.92_f64, 0.72_f64), (0.70, 0.32)] {
+                if idx >= max_seeds {
+                    break;
+                }
+                self.candidates[idx] = self.build_shoulder_seed(
+                    pos,
+                    start_cy,
+                    start_sy,
+                    bypass_lat,
+                    la_cut,
+                    (v_frac * v_max).clamp(0.0, v_max),
+                    vy_max,
+                    w_max,
+                );
+                idx += 1;
+            }
+        }
+
         // Closed-loop laterally-shifted shoulder-tracking seeds along `ref_local` normals.
-        let shoulder_specs: &[(f64, f64)] = if in_stair_regime {
+        let shoulder_specs: &[(f64, f64, f64)] = if in_stair_regime {
             &[
-                (0.45_f64, 0.85_f64),
-                (-0.45, 0.85),
-                (0.62, 0.65),
-                (-0.62, 0.65),
+                (0.45_f64, 0.85_f64, 0.45_f64),
+                (-0.45, 0.85, 0.45),
+                (0.62, 0.65, 0.40),
+                (-0.62, 0.65, 0.40),
             ]
         } else {
             &[
-                (0.64_f64, 0.90_f64),
-                (-0.64, 0.90),
-                (0.80, 0.85),
-                (-0.80, 0.85),
-                (0.62, 0.45),
-                (-0.62, 0.45),
+                (0.64_f64, 0.90_f64, 0.45_f64),
+                (-0.64, 0.90, 0.45),
+                (0.85, 0.88, 0.60),
+                (-0.85, 0.88, 0.60),
+                (1.08, 0.85, 0.72),
+                (-1.08, 0.85, 0.72),
+                (0.62, 0.45, 0.35),
+                (-0.62, 0.45, 0.35),
             ]
         };
-        for &(lat_off, v_frac) in shoulder_specs {
+        for &(lat_off, v_frac, la_cut) in shoulder_specs {
             if idx >= max_seeds {
                 break;
             }
@@ -245,6 +269,7 @@ impl Mppi3dController {
                 start_cy,
                 start_sy,
                 lat_off,
+                la_cut,
                 (v_frac * v_max).clamp(0.0, v_max),
                 vy_max,
                 w_max,
@@ -356,6 +381,7 @@ impl Mppi3dController {
         start_cy: f64,
         start_sy: f64,
         lateral_offset_m: f64,
+        la_cut: f64,
         v_cap: f64,
         vy_max: f64,
         w_max: f64,
@@ -372,10 +398,10 @@ impl Mppi3dController {
             let (s_cur, _, signed_cross, tan_cos, tan_sin, _, _, next_hint) =
                 self.project_local(sx, sy, hint);
             hint = next_hint;
-            // Cut sharply off the centerline until near the target shoulder, then lengthen
-            // lookahead so the chassis straightens cleanly parallel to the corridor wall.
+            // Cut off the centerline using `la_cut` until near the target shoulder, then switch
+            // to `la_cruise` so the chassis straightens cleanly parallel to the corridor wall.
             let lat_rem = (lateral_offset_m - signed_cross).abs();
-            let la = if lat_rem > 0.22 { 0.30 } else { la_cruise };
+            let la = if lat_rem > 0.22 { la_cut } else { la_cruise };
             let base = self.sample_ref_at_s((s_cur + la).min(self.ref_total_s));
             // Offset target along left-hand path normal `(-tan_sin, tan_cos)`.
             let tx = base[0] - lateral_offset_m * tan_sin;
@@ -393,11 +419,11 @@ impl Mppi3dController {
             let wz = (2.6 * yaw_err).clamp(-w_max, w_max);
             let ay = yaw_err.abs();
             let align_scale = if ay >= 1.25 {
-                0.45
+                0.25
             } else if ay <= 0.45 {
                 1.0
             } else {
-                1.0 - 0.55 * (ay - 0.45) * (1.0 / 0.80)
+                1.0 - 0.75 * (ay - 0.45) * (1.0 / 0.80)
             };
             let vx = (v_cap * align_scale).clamp(0.0, v_cap);
             let vy = (0.85 * err_lat).clamp(-vy_max, vy_max);

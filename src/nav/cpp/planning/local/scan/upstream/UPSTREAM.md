@@ -200,6 +200,35 @@ local simulation ONLY, NOT physical hardware qualification):
   `reached_collision_free = true`, `overhang_dodge_y = 0.58 m`.
 - Concave U-trap deadlock: escalates `Blocked("mppi_local_minima_stall")`
   cleanly with `0` physical collisions and `0` safety stops.
+- **MuJoCo 4.0.1 real-policy stress-suite hardening** (`mppi_3d/{mod.rs,rollout.rs,seeds.rs,tests.rs}`,
+  16-DOF torque-controlled ThunderV4 + ONNX CTS-MoE locomotion policy + 20k-point
+  Livox Mid-360 raycast LiDAR + full non-walkable contact auditing — Windows x64
+  MuJoCo real-policy simulation ONLY, NOT physical Orin NX / field hardware
+  qualification):
+  - `find_bypass_lane` (`mppi_3d/mod.rs` + `rollout.rs` + `seeds.rs`): when an
+    exact 3D twin-cylinder probe along `ref_local` (`0.45..2.05 m`) detects a
+    static centerline blockage (e.g. wide asymmetric low overhang beam or blind
+    corridor pillar), scans outward inside the approach corridor walls to locate
+    the nearest 3D-passable lateral opening (centering narrow gaps while capping
+    open-room clearance at `0.22 m`), seeds directly into that opening, and shifts
+    the local horizon cross-track/target reference without extra inner-loop voxel
+    checks. Matched MuJoCo before → after on `overhang` (low beam at `z = 0.58 m`
+    blocking `y ∈ [-1.37, +0.47]` + full-width high lintel at `z = 1.22 m`):
+    `FAIL (stalled at x=0.87 m, blk=321)` → `PASS (9.16 s, 0 blk, 0 contacts,
+    0 stops)`. Also sped up `stairs_down` (`17.48 s → 15.10 s, 0 blk`) and
+    `crowd3` (`11.62 s → 10.52 s`).
+  - Static slow-creep stall watchdog (`mppi_3d/mod.rs`): raises high-water
+    progress threshold `0.12 → 0.16 m`, treats `measured_lin < 0.08 m/s` past
+    `stall_timeout` as stalled in static scenes, and tightens the hard fallback
+    from `2.5×` to `2.0×` `stall_timeout` so subtle RL policy drift cannot reset
+    the stall timer indefinitely in concave U-traps (`utrap`: `FAIL (0 blk)` →
+    `PASS (first_blocked_s = 6.80 s, 0 contacts, 0 stops)`).
+  - Overall 6-scenario adversarial MuJoCo stress suite (`overhang`, `blind_l`,
+    `stairs_down`, `crowd3`, `popup_stop`, `utrap`): `6/6 PASS`, `0` physical
+    non-walkable contacts (`0.0 mm` penetration across `1,690` rendered frames),
+    `0` safety brake stops, `p50` `LocalEsdf3d = 2.6–3.4 µs`, `Mppi3d = 322–407 µs`.
+  - Added regression unit tests `wide_overhang_detour_and_lintel_pass` and
+    `utrap_creeping_stall_escalates_blocked` (`mppi_3d/tests.rs`).
 - `l_corridor_090` / `doorway_45deg` / `slalom_compact` / `hall_10m_jitter` /
   `sudden_pillar` (`traces_v4.json`, prior `202×32` profile): `-8%` to `-31%`
   vs v1 baseline with `0` discrete replans and `0` safety stops.
