@@ -2183,7 +2183,7 @@ impl GlobalPlanWorker {
                         let result = match terrain_semantics {
                             Some((ref sem, ref params)) if !sem.is_empty() => {
                                 let cost_scale = |xyz: [f64; 3]| {
-                                    sem.cost_multiplier_at_surface(xyz, params) as f32
+                                    sem.hazard_footprint_cost_at_surface(xyz, params) as f32
                                 };
                                 session.run_with_cost_scale(
                                     &map_path,
@@ -2225,7 +2225,7 @@ impl GlobalPlanWorker {
                         let result = match terrain_semantics {
                             Some((ref sem, ref params)) if !sem.is_empty() => {
                                 let cost_scale = |xyz: [f64; 3]| {
-                                    sem.cost_multiplier_at_surface(xyz, params) as f32
+                                    sem.hazard_footprint_cost_at_surface(xyz, params) as f32
                                 };
                                 session.run_with_cost_scale(
                                     &map_path,

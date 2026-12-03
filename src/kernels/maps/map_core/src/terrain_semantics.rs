@@ -180,8 +180,28 @@ impl TerrainSemanticsGrid {
                     cell.preferred = sample.preferred;
                     cell.observed = sample.weight.max(64);
                 } else {
-                    cell.risk = ema_u8(cell.risk, sample.risk, self.ema_alpha);
-                    cell.steppable = ema_u8(cell.steppable, sample.steppable, self.ema_alpha);
+                    // Asymmetric safety-conservative EMA: escalate newly observed hazards fast,
+                    // and decay confirmed hazards slowly so glancing missed frames never erase puddles.
+                    let alpha_up = self.ema_alpha.max(0.82);
+                    let alpha_down = (self.ema_alpha * 0.18).clamp(0.04, 0.10);
+                    let confirmed_hazard =
+                        cell.observed >= 96 && (cell.risk >= 200 || cell.steppable <= 55);
+                    let alpha_risk = if sample.risk > cell.risk {
+                        alpha_up
+                    } else if confirmed_hazard {
+                        alpha_down
+                    } else {
+                        self.ema_alpha
+                    };
+                    let alpha_step = if sample.steppable < cell.steppable {
+                        alpha_up
+                    } else if confirmed_hazard {
+                        alpha_down
+                    } else {
+                        self.ema_alpha
+                    };
+                    cell.risk = ema_u8(cell.risk, sample.risk, alpha_risk);
+                    cell.steppable = ema_u8(cell.steppable, sample.steppable, alpha_step);
                     cell.preferred = ema_u8(cell.preferred, sample.preferred, self.ema_alpha);
                     cell.observed = cell.observed.saturating_add(sample.weight.max(32));
                 }
@@ -282,17 +302,31 @@ pub fn cell_cost_multiplier(cell: TerrainCell, params: &TerrainCostParams) -> f6
     let r = (cell.risk as f64) / 255.0;
     let s = (cell.steppable as f64) / 255.0;
     let p = (cell.preferred as f64) / 255.0;
-    let unsteppable = if s < 0.25 && r > 0.70 {
-        params.unsteppable_bonus.max(0.0)
-    } else {
-        0.0
-    };
+    let u_r = ((r - 0.45) / 0.25).clamp(0.0, 1.0);
+    let u_s = ((0.55 - s) / 0.30).clamp(0.0, 1.0);
+    let unsteppable = (u_r * u_s) * params.unsteppable_bonus.max(0.0);
     (1.0 + params.risk_weight.max(0.0) * r + params.non_pref_weight.max(0.0) * (1.0 - p) + unsteppable).max(1.0)
 }
 
 // Repel local B-splines only from hazardous terrain; penalizing walkable
 // non-preferred ground creates a gradient into unobserved voids / drop-offs (0.0).
 const LOCAL_HAZARD_COST_FLOOR: f64 = 5.5;
+
+/// Isotropic 9-point footprint spanning robot body radius (`0.48 m` ring + center)
+/// so global A*, local A*, and B-spline planners respect wheel-outer puddle/scree rims.
+pub const HAZARD_FOOTPRINT_OFFSETS: [[f64; 2]; 9] = [
+    [0.0, 0.0],
+    [0.48, 0.0],
+    [-0.48, 0.0],
+    [0.0, 0.48],
+    [0.0, -0.48],
+    [0.34, 0.34],
+    [0.34, -0.34],
+    [-0.34, 0.34],
+    [-0.34, -0.34],
+];
+
+pub const HAZARD_FOOTPRINT_WEIGHTS: [f64; 9] = [0.28, 0.09, 0.09, 0.09, 0.09, 0.09, 0.09, 0.09, 0.09];
 
 #[inline]
 pub fn cell_penalty_scalar(cell: TerrainCell, params: &TerrainCostParams) -> f64 {
@@ -358,6 +392,24 @@ impl CombinedTerrainSemantics {
             params.min_observed,
         )
         .map_or(1.0, |cell| cell_cost_multiplier(cell, params))
+    }
+
+    /// Evaluates ground-surface semantic multiplier across the `0.48 m` isotropic ring
+    /// ONLY elevating outer samples when unsteppable/high-hazard (`>= LOCAL_HAZARD_COST_FLOOR`).
+    pub fn hazard_footprint_cost_at_surface(&self, xyz: [f64; 3], params: &TerrainCostParams) -> f64 {
+        let mut worst = self.cost_multiplier_at_surface(xyz, params);
+        for &[ox, oy] in &HAZARD_FOOTPRINT_OFFSETS[1..] {
+            let c = self.cost_multiplier_at_surface([xyz[0] + ox, xyz[1] + oy, xyz[2]], params);
+            if c >= LOCAL_HAZARD_COST_FLOOR && c > worst {
+                worst = c;
+            }
+        }
+        worst
+    }
+
+    pub fn hazard_footprint_cost_at_body(&self, body_xyz: [f64; 3], params: &TerrainCostParams) -> f64 {
+        let z_ground = body_xyz[2] - params.support_height_m;
+        self.hazard_footprint_cost_at_surface([body_xyz[0], body_xyz[1], z_ground], params)
     }
 
     /// C1-continuous 3x3 uniform quadratic B-spline penalty and exact analytical XY gradient.
@@ -934,5 +986,82 @@ mod tests {
         let (h_pen, h_grad) = hazard.bspline_penalty_and_grad([1.4, -0.02, 0.35], &params);
         assert!(h_pen > 0.0, "hazard edge must retain positive penalty: {h_pen}");
         assert!(h_grad[1] > 1.0, "hazard edge must retain repulsion gradient: {h_grad:?}");
+    }
+
+    #[test]
+    fn asymmetric_ema_preserves_puddle_across_glancing_miss() {
+        let mut grid = TerrainSemanticsGrid::new(0.15, 0.35, 10_000);
+        grid.ingest_samples(&[TerrainSample {
+            x: 1.0,
+            y: 1.0,
+            z: 0.0,
+            risk: 255,
+            steppable: 0,
+            preferred: 0,
+            weight: 100,
+        }]);
+        for _ in 0..2 {
+            grid.ingest_samples(&[TerrainSample {
+                x: 1.0,
+                y: 1.0,
+                z: 0.0,
+                risk: 10,
+                steppable: 255,
+                preferred: 255,
+                weight: 100,
+            }]);
+        }
+        let cell = grid
+            .query_ground(1.0, 1.0, 0.0, 0.25, 32)
+            .expect("confirmed puddle cell");
+        let mult = cell_cost_multiplier(cell, &TerrainCostParams::default());
+        assert!(
+            mult > 15.0,
+            "puddle cost must survive 2 missed frames: mult={mult}, cell={cell:?}"
+        );
+    }
+
+    #[test]
+    fn hazard_footprint_inflates_puddle_not_grass() {
+        let params = TerrainCostParams::default();
+        let mut grass_grid = TerrainSemanticsGrid::new(0.25, 0.35, 10_000);
+        grass_grid.ingest_samples(&[TerrainSample {
+            x: 1.45,
+            y: 0.0,
+            z: 0.0,
+            risk: 60,
+            steppable: 255,
+            preferred: 0,
+            weight: 100,
+        }]);
+        let grass_sem = CombinedTerrainSemantics {
+            static_grid: Some(Arc::new(grass_grid)),
+            live_grid: None,
+        };
+        let grass_cost = grass_sem.hazard_footprint_cost_at_surface([1.0, 0.0, 0.0], &params);
+        assert!(
+            (grass_cost - 1.0).abs() < 1e-6,
+            "adjacent walkable grass must not inflate center cost: {grass_cost}"
+        );
+
+        let mut puddle_grid = TerrainSemanticsGrid::new(0.25, 0.35, 10_000);
+        puddle_grid.ingest_samples(&[TerrainSample {
+            x: 1.45,
+            y: 0.0,
+            z: 0.0,
+            risk: 255,
+            steppable: 0,
+            preferred: 0,
+            weight: 100,
+        }]);
+        let puddle_sem = CombinedTerrainSemantics {
+            static_grid: None,
+            live_grid: Some(Arc::new(puddle_grid)),
+        };
+        let puddle_cost = puddle_sem.hazard_footprint_cost_at_surface([1.0, 0.0, 0.0], &params);
+        assert!(
+            puddle_cost > 18.0,
+            "adjacent unsteppable puddle at 0.45 m must inflate center cost > 18: {puddle_cost}"
+        );
     }
 }

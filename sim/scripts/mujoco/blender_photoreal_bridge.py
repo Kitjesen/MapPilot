@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from typing import Any
 
 import numpy as np
@@ -294,10 +295,10 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
                 pass
         scene.cycles.use_adaptive_sampling = True
         scene.cycles.adaptive_threshold = 0.032
-        scene.cycles.max_bounces = 6
-        scene.cycles.diffuse_bounces = 3
-        scene.cycles.glossy_bounces = 3
-        scene.cycles.transmission_bounces = 4
+        scene.cycles.max_bounces = 4
+        scene.cycles.diffuse_bounces = 2
+        scene.cycles.glossy_bounces = 2
+        scene.cycles.transmission_bounces = 3
         scene.cycles.transparent_max_bounces = 6
         scene.cycles.sample_clamp_indirect = 9.0
         scene.render.use_persistent_data = True
@@ -751,12 +752,30 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             swell_scale = float(water_cfg.get("swell_scale", 4.5))
             ripple_scale = float(water_cfg.get("ripple_scale", 24.0))
             bump_str = float(water_cfg.get("bump", 0.042 if is_flood else 0.038))
-            bsdf.inputs["Base Color"].default_value = (0.14, 0.12, 0.09, 1.0) if is_flood else (0.04, 0.06, 0.07, 1.0)
             bsdf.inputs["Metallic"].default_value = 0.0
-            bsdf.inputs["Roughness"].default_value = float(water_cfg.get("roughness", 0.038 if is_flood else 0.022))
-            bsdf.inputs["IOR"].default_value = 1.333
-            bsdf.inputs["Specular IOR Level"].default_value = 0.58
-            bsdf.inputs["Coat Weight"].default_value = 0.0
+            bsdf.inputs["Roughness"].default_value = float(water_cfg.get("roughness", 0.038 if is_flood else 0.016))
+            if is_flood:
+                bsdf.inputs["Base Color"].default_value = (0.14, 0.12, 0.09, 1.0)
+                bsdf.inputs["IOR"].default_value = 1.333
+                bsdf.inputs["Specular IOR Level"].default_value = 0.58
+                bsdf.inputs["Coat Weight"].default_value = 0.0
+            else:
+                # LayerWeight facing->glancing sky-dome tint keeps shaded rainwater clearly sky-lit.
+                lw = nt.nodes.new("ShaderNodeLayerWeight")
+                lw.inputs["Blend"].default_value = 0.36
+                w_mix = nt.nodes.new("ShaderNodeMix")
+                w_mix.data_type = "RGBA"
+                nt.links.new(lw.outputs["Facing"], w_mix.inputs["Factor"])
+                w_mix.inputs[6].default_value = (0.11, 0.21, 0.30, 1.0)
+                w_mix.inputs[7].default_value = (0.42, 0.58, 0.76, 1.0)
+                nt.links.new(w_mix.outputs[2], bsdf.inputs["Base Color"])
+                bsdf.inputs["IOR"].default_value = 1.50
+                bsdf.inputs["Specular IOR Level"].default_value = 0.88
+                bsdf.inputs["Coat Weight"].default_value = 0.65
+                if "Coat Roughness" in bsdf.inputs:
+                    bsdf.inputs["Coat Roughness"].default_value = 0.014
+                if "Coat IOR" in bsdf.inputs:
+                    bsdf.inputs["Coat IOR"].default_value = 1.52
 
         n_swell = nt.nodes.new("ShaderNodeTexNoise")
         n_swell.inputs["Scale"].default_value = swell_scale
@@ -785,15 +804,16 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         if mode == "alpine_lake":
             nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
         else:
+            is_flood = mode == "flood"
             # Physical Fresnel mix of clear/turbid transmission & rippled grazing sky reflection.
             tr = nt.nodes.new("ShaderNodeBsdfTransparent")
-            tr.inputs["Color"].default_value = (0.44, 0.38, 0.28, 1.0) if mode == "flood" else (0.74, 0.80, 0.76, 1.0)
+            tr.inputs["Color"].default_value = (0.44, 0.38, 0.28, 1.0) if is_flood else (0.46, 0.58, 0.68, 1.0)
             fres = nt.nodes.new("ShaderNodeFresnel")
-            fres.inputs["IOR"].default_value = 1.333
+            fres.inputs["IOR"].default_value = 1.333 if is_flood else 1.50
             nt.links.new(bump.outputs["Normal"], fres.inputs["Normal"])
             fr_mr = nt.nodes.new("ShaderNodeMapRange")
-            fr_mr.inputs["To Min"].default_value = 0.36 if mode == "flood" else 0.14
-            fr_mr.inputs["To Max"].default_value = 0.94
+            fr_mr.inputs["To Min"].default_value = 0.36 if is_flood else 0.58
+            fr_mr.inputs["To Max"].default_value = 0.96 if is_flood else 0.94
             nt.links.new(fres.outputs["Fac"], fr_mr.inputs["Value"])
             sh_mix = nt.nodes.new("ShaderNodeMixShader")
             nt.links.new(fr_mr.outputs["Result"], sh_mix.inputs["Fac"])
@@ -1046,6 +1066,195 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         me.update()
         return ob
 
+    def _write_rgba_png(out_path: Path, rgba: np.ndarray) -> None:
+        h, w, _ = rgba.shape
+        raw = b"".join(b"\x00" + rgba[y].tobytes() for y in range(h))
+
+        def _chunk(tag: bytes, payload: bytes) -> bytes:
+            return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+        png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, level=6)) + _chunk(b"IEND", b"")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(png)
+
+    def ensure_spruce_frond_textures(cache_dir: Path) -> tuple[str, str]:
+        """Generate crisp 512x512 RGBA botanical pine/spruce spray cutouts with needle gaps."""
+        spruce_p = cache_dir / "alps_spruce_frond_v2.png"
+        pine_p = cache_dir / "alps_stone_pine_frond_v2.png"
+        for out_p, seed, warm_tint in ((spruce_p, 101, False), (pine_p, 202, True)):
+            if out_p.exists() and out_p.stat().st_size > 4096:
+                continue
+            H, W = 512, 512
+            buf = np.zeros((H, W, 4), dtype=np.uint8)
+            rng_f = np.random.default_rng(seed)
+
+            def _paint_seg(x0: float, y0: float, x1: float, y1: float, r0: float, r1: float, c0: tuple[int, int, int], c1: tuple[int, int, int]) -> None:
+                n_s = max(6, int(math.hypot(x1 - x0, y1 - y0) * 1.4))
+                ts = np.linspace(0.0, 1.0, n_s)
+                for t in ts:
+                    cx = int(round(x0 + t * (x1 - x0)))
+                    cy = int(round(y0 + t * (y1 - y0)))
+                    rad = max(0.8, r0 * (1.0 - t) + r1 * t)
+                    ir = int(math.ceil(rad))
+                    y_a, y_b = max(0, cy - ir), min(H, cy + ir + 1)
+                    x_a, x_b = max(0, cx - ir), min(W, cx + ir + 1)
+                    if y_b <= y_a or x_b <= x_a:
+                        continue
+                    yy, xx = np.ogrid[y_a:y_b, x_a:x_b]
+                    mask = (xx - cx) ** 2 + (yy - cy) ** 2 <= rad * rad
+                    col = (
+                        int(c0[0] * (1.0 - t) + c1[0] * t),
+                        int(c0[1] * (1.0 - t) + c1[1] * t),
+                        int(c0[2] * (1.0 - t) + c1[2] * t),
+                    )
+                    sub = buf[y_a:y_b, x_a:x_b]
+                    sub[mask, 0] = col[0]
+                    sub[mask, 1] = col[1]
+                    sub[mask, 2] = col[2]
+                    sub[mask, 3] = 255
+
+            # Build central twig + bilateral secondary shoots + dense needle fans (bottom V=0 -> top V=1).
+            _paint_seg(256, 505, 256, 26, 5.2, 1.6, (88, 60, 36), (112, 78, 44))
+            n_shoots = 16 if warm_tint else 18
+            for si in range(n_shoots):
+                tf = (si + 0.4) / n_shoots
+                sy_r = 492.0 - tf * 432.0
+                lat_len = (195.0 if warm_tint else 215.0) * math.sin(min(1.0, tf * 0.92 + 0.14) * 0.85 * math.pi * 0.55) * (1.08 - 0.72 * tf)
+                for side in (-1.0, 1.0):
+                    ang = math.radians(38.0 + float(rng_f.uniform(-8.0, 9.0))) * (1.0 - 0.35 * tf)
+                    ex = 256.0 + side * lat_len * math.sin(ang)
+                    ey = sy_r - lat_len * math.cos(ang)
+                    _paint_seg(256.0, sy_r, ex, ey, 2.8, 0.9, (92, 64, 38), (118, 86, 48))
+                    n_ndl = max(14, int(lat_len * 0.22))
+                    for ni in range(n_ndl):
+                        nt = float(rng_f.uniform(0.05, 0.99))
+                        bx = 256.0 + nt * (ex - 256.0)
+                        by = sy_r + nt * (ey - sy_r)
+                        for nside in (-1.0, 1.0):
+                            n_ang = side * (ang + nside * float(rng_f.uniform(0.32, 0.92)))
+                            n_len = float(rng_f.uniform(16.0, 34.0)) * (1.10 - 0.42 * tf) * (1.0 - 0.28 * nt)
+                            nx1 = bx + n_len * math.sin(n_ang)
+                            ny1 = by - n_len * math.cos(n_ang)
+                            g_base = int(rng_f.uniform(96, 152)) if not warm_tint else int(rng_f.uniform(110, 164))
+                            r_base = int(g_base * (0.60 if warm_tint else 0.50))
+                            b_base = int(g_base * (0.36 if warm_tint else 0.38))
+                            g_tip = min(232, int(g_base * 1.46))
+                            r_tip = min(215, int(g_tip * (0.74 if warm_tint else 0.60)))
+                            b_tip = int(g_tip * 0.34)
+                            _paint_seg(bx, by, nx1, ny1, 1.55, 0.65, (r_base, g_base, b_base), (r_tip, g_tip, b_tip))
+            _write_rgba_png(out_p, buf[::-1].copy())
+        return str(spruce_p), str(pine_p)
+
+    def import_gltf_proto_meshes(
+        filepath: str,
+        *,
+        is_botanical: bool = False,
+        val_scale: float = 1.0,
+        sat_scale: float = 1.0,
+        translucent_w: float = 0.0,
+    ) -> Any:
+        """Import a PolyHaven glTF model, normalize origin to ground center, and harden shaders for RTX 5060."""
+        before_objs = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=filepath)
+        bpy.context.view_layer.update()
+        new_objs = [o for o in bpy.data.objects if o not in before_objs]
+        mesh_objs = [o for o in new_objs if o.type == "MESH" and len(o.data.vertices) > 0]
+        if not mesh_objs:
+            raise RuntimeError(f"glTF contained no mesh geometry: {filepath}")
+
+        for mo in mesh_objs:
+            mo.data = mo.data.copy()
+            mw = mo.matrix_world.copy()
+            mo.data.transform(mw)
+            mo.parent = None
+            mo.matrix_world.identity()
+
+        bpy.ops.object.select_all(action="DESELECT")
+        for mo in mesh_objs:
+            mo.select_set(True)
+        bpy.context.view_layer.objects.active = mesh_objs[0]
+        if len(mesh_objs) > 1:
+            bpy.ops.object.join()
+        joined = bpy.context.view_layer.objects.active
+        me = joined.data
+
+        coords = np.empty(len(me.vertices) * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", coords)
+        pts = coords.reshape(-1, 3)
+        cx = 0.5 * (float(pts[:, 0].min()) + float(pts[:, 0].max()))
+        cy = 0.5 * (float(pts[:, 1].min()) + float(pts[:, 1].max()))
+        cz_min = float(pts[:, 2].min())
+        me.transform(Matrix.Translation((-cx, -cy, -cz_min)))
+        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+        me.update()
+
+        for mat in me.materials:
+            if mat is None or not mat.use_nodes:
+                continue
+            nt = mat.node_tree
+            # Strip any ShaderNodeAmbientOcclusion to avoid Blackwell SM 120 OptiX hangs.
+            for nd in list(nt.nodes):
+                if nd.bl_idname == "ShaderNodeAmbientOcclusion" or nd.type == "AMBIENT_OCCLUSION":
+                    nt.nodes.remove(nd)
+                elif nd.type == "TEX_IMAGE" and getattr(nd, "image", None) is not None:
+                    try:
+                        nd.image.alpha_mode = "STRAIGHT"
+                    except Exception:
+                        pass
+            bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            out_n = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+            if bsdf is not None and is_botanical and out_n is not None:
+                if "Specular IOR Level" in bsdf.inputs:
+                    bsdf.inputs["Specular IOR Level"].default_value = 0.30
+                base_in = bsdf.inputs.get("Base Color")
+                if base_in is not None:
+                    hsv = nt.nodes.new("ShaderNodeHueSaturation")
+                    hsv.inputs["Saturation"].default_value = float(sat_scale)
+                    obj_info = nt.nodes.new("ShaderNodeObjectInfo")
+                    mr_h = nt.nodes.new("ShaderNodeMapRange")
+                    mr_h.inputs["To Min"].default_value = 0.476
+                    mr_h.inputs["To Max"].default_value = 0.526
+                    nt.links.new(obj_info.outputs["Random"], mr_h.inputs["Value"])
+                    nt.links.new(mr_h.outputs["Result"], hsv.inputs["Hue"])
+                    mr_v = nt.nodes.new("ShaderNodeMapRange")
+                    mr_v.inputs["To Min"].default_value = float(val_scale) * 0.80
+                    mr_v.inputs["To Max"].default_value = float(val_scale) * 1.24
+                    nt.links.new(obj_info.outputs["Random"], mr_v.inputs["Value"])
+                    nt.links.new(mr_v.outputs["Result"], hsv.inputs["Value"])
+                    if base_in.links:
+                        nt.links.new(base_in.links[0].from_socket, hsv.inputs["Color"])
+                    else:
+                        hsv.inputs["Color"].default_value = tuple(base_in.default_value)
+                    nt.links.new(hsv.outputs["Color"], base_in)
+                    if translucent_w > 1e-4:
+                        alpha_in = bsdf.inputs.get("Alpha")
+                        alpha_sock = alpha_in.links[0].from_socket if (alpha_in is not None and alpha_in.links) else None
+                        if alpha_in is not None and alpha_sock is not None:
+                            for lk in list(alpha_in.links):
+                                nt.links.remove(lk)
+                            alpha_in.default_value = 1.0
+                        tr_b = nt.nodes.new("ShaderNodeBsdfTranslucent")
+                        nt.links.new(hsv.outputs["Color"], tr_b.inputs["Color"])
+                        sh_m = nt.nodes.new("ShaderNodeMixShader")
+                        sh_m.inputs["Fac"].default_value = float(translucent_w)
+                        nt.links.new(bsdf.outputs["BSDF"], sh_m.inputs[1])
+                        nt.links.new(tr_b.outputs["BSDF"], sh_m.inputs[2])
+                        surf_s = sh_m.outputs["Shader"]
+                        if alpha_sock is not None:
+                            tp_b = nt.nodes.new("ShaderNodeBsdfTransparent")
+                            cut_m = nt.nodes.new("ShaderNodeMixShader")
+                            nt.links.new(alpha_sock, cut_m.inputs["Fac"])
+                            nt.links.new(tp_b.outputs["BSDF"], cut_m.inputs[1])
+                            nt.links.new(surf_s, cut_m.inputs[2])
+                            surf_s = cut_m.outputs["Shader"]
+                        nt.links.new(surf_s, out_n.inputs["Surface"])
+
+        for ob in new_objs:
+            if ob.name in bpy.data.objects:
+                bpy.data.objects.remove(ob, do_unlink=True)
+        return me
+
     def build_alpine_conifer_proto(mat_bark: Any, mat_foliage: Any, seed: int = 1) -> Any:
         """Build a lush, tiered 3D evergreen spruce/pine prototype with real bark & 9 needle whorls."""
         rng = np.random.default_rng(seed)
@@ -1115,11 +1324,12 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
     def build_alpine_spruce_proto(
         mat_bark: Any, mat_foliage: Any, seed: int = 1, *, pine_shape: bool = False
     ) -> Any:
-        """Build a feathered, serrated Swiss Alpine conifer (Norway spruce or stone pine)."""
+        """Build a UV-mapped, alpha-cutout Swiss Alpine conifer with real sunlit needle-spray silhouettes."""
         rng = np.random.default_rng(seed)
         prefix = "AlpineStonePine" if pine_shape else "AlpineSpruce"
         mesh = bpy.data.meshes.new(f"{prefix}_{seed}")
         bm = bmesh.new()
+        uv_layer = bm.loops.layers.uv.verify()
 
         trunk_h = 6.6 if pine_shape else 7.2
         segs = 7
@@ -1127,7 +1337,6 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         ring_verts = []
         for iz in range(rings + 1):
             t = iz / rings
-            # Sink trunk base -0.35 m so steep mountain ridge chords never leave roots exposed.
             z = -0.35 + t * (trunk_h + 0.35)
             rad = (0.20 if pine_shape else 0.18) * (1.0 - 0.84 * t)
             rv = []
@@ -1142,69 +1351,48 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
                 f.material_index = 0
                 f.smooth = True
 
-        n_whorls = 19 if pine_shape else 22
-        crown_tilt = float(rng.uniform(0.75, 1.05))
+        n_whorls = 15 if pine_shape else 18
+        crown_tilt = float(rng.uniform(0.80, 1.06))
         for wi in range(n_whorls):
             wt = wi / (n_whorls - 1)
             if pine_shape:
-                wz_base = 1.65 + wt * 4.85
-                w_rad = (1.65 + 0.65 * math.sin(math.pi * wt) - 0.85 * (wt ** 1.4)) * crown_tilt * float(rng.uniform(0.84, 1.14))
-                droop = -0.18 + 0.34 * wt
+                wz_base = 1.55 + wt * 4.95
+                w_rad = (1.72 + 0.65 * math.sin(math.pi * wt) - 0.85 * (wt ** 1.4)) * crown_tilt * float(rng.uniform(0.85, 1.15))
+                droop = -0.16 + 0.30 * wt
             else:
-                wz_base = 0.42 + wt * 6.55
-                w_rad = (2.25 - 1.94 * (wt ** 0.78)) * crown_tilt * float(rng.uniform(0.86, 1.12))
-                droop = -0.44 * (1.0 - 0.68 * wt)
-            n_boughs = max(4, int(round((8.5 if pine_shape else 10.0) - 4.8 * wt)))
+                wz_base = 0.48 + wt * 6.50
+                w_rad = (2.32 - 1.98 * (wt ** 0.78)) * crown_tilt * float(rng.uniform(0.86, 1.12))
+                droop = -0.44 * (1.0 - 0.64 * wt)
+            n_boughs = max(4, int(round((6.0 if pine_shape else 7.0) - 3.0 * wt)))
             base_ang = float(rng.uniform(0.0, 2.0 * math.pi))
             for bi in range(n_boughs):
                 ang = base_ang + bi * (2.0 * math.pi / n_boughs) + float(rng.uniform(-0.24, 0.24))
-                ca, sa = math.cos(ang), math.sin(ang)
-                blen = w_rad * float(rng.uniform(0.80, 1.18))
-                # 3 staggered serrated chevron frond sprays along each drooping bough.
-                for _sub_k, (frac, sub_z, yaw_off) in enumerate(((0.28, 0.04, -0.22), (0.62, -0.02, 0.18), (0.96, -0.09, 0.0))):
-                    ang_s = ang + yaw_off * (1.0 if bi % 2 == 0 else -1.0)
+                blen = w_rad * float(rng.uniform(0.86, 1.16))
+                for _ck, (yaw_d, roll_rad, z_jit) in enumerate(((-0.14, 0.26, 0.03), (0.16, -0.28, -0.02))):
+                    ang_s = ang + yaw_d * (1.0 if (bi % 2 == 0) else -1.0)
                     cs, ss = math.cos(ang_s), math.sin(ang_s)
                     s_nx, s_ny = -ss, cs
-                    root_r = max(0.05, blen * (frac - 0.22))
-                    bx = root_r * ca
-                    by = root_r * sa
-                    bz = wz_base + droop * frac + sub_z + float(rng.uniform(-0.04, 0.04))
-                    flen = blen * (0.45 - 0.08 * frac) * (1.0 - 0.32 * wt)
-                    fwid = flen * float(rng.uniform(0.46, 0.64))
-                    pitch_dz = -flen * math.sin(math.radians(float(rng.uniform(14.0, 32.0))))
-                    roll_dz = fwid * float(rng.uniform(-0.22, 0.22))
-                    thick = 0.032 * (1.15 - 0.45 * wt)
-
-                    # Chevron frond with serrated mid-ribs & pointed needle tip (smooth normals blend light softly).
-                    v_root_t = bm.verts.new((bx, by, bz + thick * 0.60))
-                    v_root_b = bm.verts.new((bx, by, bz - thick * 0.40))
-                    mx, my, mz = bx + 0.48 * flen * cs, by + 0.48 * flen * ss, bz + 0.45 * pitch_dz
-                    lx1, ly1, lz1 = bx + 0.34 * flen * cs + fwid * s_nx, by + 0.34 * flen * ss + fwid * s_ny, bz + 0.28 * pitch_dz - 0.04 + roll_dz
-                    rx1, ry1, rz1 = bx + 0.34 * flen * cs - fwid * s_nx, by + 0.34 * flen * ss - fwid * s_ny, bz + 0.28 * pitch_dz - 0.04 - roll_dz
-                    lx2, ly2, lz2 = bx + 0.72 * flen * cs + 0.56 * fwid * s_nx, by + 0.72 * flen * ss + 0.56 * fwid * s_ny, bz + 0.72 * pitch_dz - 0.02 + 0.6 * roll_dz
-                    rx2, ry2, rz2 = bx + 0.72 * flen * cs - 0.56 * fwid * s_nx, by + 0.72 * flen * ss - 0.56 * fwid * s_ny, bz + 0.72 * pitch_dz - 0.02 - 0.6 * roll_dz
-                    tx, ty, tz = bx + flen * cs, by + flen * ss, bz + pitch_dz + 0.02
-
-                    v_mid = bm.verts.new((mx, my, mz + thick * 0.45))
-                    v_l1 = bm.verts.new((lx1, ly1, lz1))
-                    v_r1 = bm.verts.new((rx1, ry1, rz1))
-                    v_l2 = bm.verts.new((lx2, ly2, lz2))
-                    v_r2 = bm.verts.new((rx2, ry2, rz2))
-                    v_tip = bm.verts.new((tx, ty, tz))
-
-                    for poly in (
-                        (v_root_t, v_l1, v_mid),
-                        (v_root_t, v_mid, v_r1),
-                        (v_mid, v_l1, v_l2),
-                        (v_mid, v_r2, v_r1),
-                        (v_mid, v_l2, v_tip),
-                        (v_mid, v_tip, v_r2),
-                        (v_root_b, v_mid, v_l1),
-                        (v_root_b, v_r1, v_mid),
+                    hw = blen * float(rng.uniform(0.52, 0.66)) * (1.04 - 0.22 * wt)
+                    rz_h = hw * math.sin(roll_rad)
+                    rx_h = hw * math.cos(roll_rad)
+                    bx0, by0, bz0 = 0.08 * cs, 0.08 * ss, wz_base + z_jit
+                    bx1, by1, bz1 = 0.52 * blen * cs, 0.52 * blen * ss, bz0 + 0.40 * droop
+                    bx2, by2, bz2 = blen * cs, blen * ss, bz0 + droop + 0.05 * blen
+                    v_l0 = bm.verts.new((bx0 + 0.22 * rx_h * s_nx, by0 + 0.22 * rx_h * s_ny, bz0 + 0.22 * rz_h))
+                    v_r0 = bm.verts.new((bx0 - 0.22 * rx_h * s_nx, by0 - 0.22 * rx_h * s_ny, bz0 - 0.22 * rz_h))
+                    v_l1 = bm.verts.new((bx1 + rx_h * s_nx, by1 + rx_h * s_ny, bz1 + rz_h))
+                    v_r1 = bm.verts.new((bx1 - rx_h * s_nx, by1 - rx_h * s_ny, bz1 - rz_h))
+                    v_l2 = bm.verts.new((bx2 + 0.85 * rx_h * s_nx, by2 + 0.85 * rx_h * s_ny, bz2 + 0.85 * rz_h))
+                    v_r2 = bm.verts.new((bx2 - 0.85 * rx_h * s_nx, by2 - 0.85 * rx_h * s_ny, bz2 - 0.85 * rz_h))
+                    for quad, uvs_q in (
+                        ((v_l0, v_r0, v_r1, v_l1), ((0.2, 0.0), (0.8, 0.0), (0.95, 0.52), (0.05, 0.52))),
+                        ((v_l1, v_r1, v_r2, v_l2), ((0.05, 0.52), (0.95, 0.52), (0.88, 1.0), (0.12, 1.0))),
                     ):
-                        f = bm.faces.new(poly)
+                        f = bm.faces.new(quad)
                         f.material_index = 1
                         f.smooth = True
+                        for lp, uv_c in zip(f.loops, uvs_q):
+                            lp[uv_layer].uv = uv_c
 
         bm.to_mesh(mesh)
         bm.free()
@@ -1463,9 +1651,9 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
         wet_dk.blend_type = "MULTIPLY"
         nt.links.new(wet_fac, wet_dk.inputs["Factor"])
         nt.links.new(col, wet_dk.inputs[6])
-        wet_dk.inputs[7].default_value = (0.50, 0.47, 0.44, 1.0)
+        wet_dk.inputs[7].default_value = (0.40, 0.37, 0.34, 1.0)
         col = wet_dk.outputs[2]
-        rgh = _mix_flt(nt, wet_fac, rgh, 0.24, 760, 40)
+        rgh = _mix_flt(nt, wet_fac, rgh, 0.22, 760, 40)
 
         wet_coat_raw = nt.nodes.new("ShaderNodeMath")
         wet_coat_raw.operation = "MULTIPLY"
@@ -1617,8 +1805,8 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             bnt.links.new(slp_off.outputs["Value"], nz_warp.inputs[1])
 
             slope_mr = bnt.nodes.new("ShaderNodeMapRange")
-            slope_mr.inputs["From Min"].default_value = 0.64
-            slope_mr.inputs["From Max"].default_value = 0.84
+            slope_mr.inputs["From Min"].default_value = 0.58
+            slope_mr.inputs["From Max"].default_value = 0.76
             slope_mr.inputs["To Min"].default_value = 1.0
             slope_mr.inputs["To Max"].default_value = 0.0
             bnt.links.new(nz_warp.outputs["Value"], slope_mr.inputs["Value"])
@@ -1642,41 +1830,41 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
 
             # Procedural macro granite cliff-crag Voronoi fissures & noise (zero raytrace overhead).
             crag_n = bnt.nodes.new("ShaderNodeTexNoise")
-            crag_n.inputs["Scale"].default_value = 0.068
-            crag_n.inputs["Detail"].default_value = 10.0
-            crag_n.inputs["Roughness"].default_value = 0.70
+            crag_n.inputs["Scale"].default_value = 0.088
+            crag_n.inputs["Detail"].default_value = 11.0
+            crag_n.inputs["Roughness"].default_value = 0.72
             bnt.links.new(b_geom.outputs["Position"], crag_n.inputs["Vector"])
 
             crag_vor = bnt.nodes.new("ShaderNodeTexVoronoi")
             crag_vor.feature = "DISTANCE_TO_EDGE"
-            crag_vor.inputs["Scale"].default_value = 0.036
+            crag_vor.inputs["Scale"].default_value = 0.052
             bnt.links.new(b_geom.outputs["Position"], crag_vor.inputs["Vector"])
 
             crv_bd_mr = bnt.nodes.new("ShaderNodeMapRange")
             crv_bd_mr.inputs["From Min"].default_value = 0.0
             crv_bd_mr.inputs["From Max"].default_value = 0.16
-            crv_bd_mr.inputs["To Min"].default_value = 0.58
+            crv_bd_mr.inputs["To Min"].default_value = 0.56
             crv_bd_mr.inputs["To Max"].default_value = 1.0
             bnt.links.new(crag_vor.outputs["Distance"], crv_bd_mr.inputs["Value"])
             bd_crv_mix = bnt.nodes.new("ShaderNodeMix")
             bd_crv_mix.data_type = "RGBA"
             bd_crv_mix.blend_type = "MULTIPLY"
-            bd_crv_mix.inputs["Factor"].default_value = 0.72
+            bd_crv_mix.inputs["Factor"].default_value = 0.74
             bnt.links.new(b_col, bd_crv_mix.inputs[6])
             bnt.links.new(crv_bd_mr.outputs["Result"], bd_crv_mix.inputs[7])
             b_col = bd_crv_mix.outputs[2]
 
-            # Glacial snowpack with blue crevasse shadow tint & optical subsurface scattering.
+            # Glacial snowpack gated sharply by slope & couloir fissures so steep crags stay rocky.
             snow_noise = bnt.nodes.new("ShaderNodeTexNoise")
-            snow_noise.inputs["Scale"].default_value = 0.025
-            snow_noise.inputs["Detail"].default_value = 8.0
-            snow_noise.inputs["Roughness"].default_value = 0.65
+            snow_noise.inputs["Scale"].default_value = 0.082
+            snow_noise.inputs["Detail"].default_value = 12.0
+            snow_noise.inputs["Roughness"].default_value = 0.72
             bnt.links.new(b_geom.outputs["Position"], snow_noise.inputs["Vector"])
 
             snow_jit = bnt.nodes.new("ShaderNodeMath")
             snow_jit.operation = "MULTIPLY_ADD"
-            snow_jit.inputs[1].default_value = 42.0
-            snow_jit.inputs[2].default_value = -21.0
+            snow_jit.inputs[1].default_value = 34.0
+            snow_jit.inputs[2].default_value = -17.0
             bnt.links.new(snow_noise.outputs["Fac"], snow_jit.inputs[0])
 
             snow_z_eff = bnt.nodes.new("ShaderNodeMath")
@@ -1685,15 +1873,15 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             bnt.links.new(snow_jit.outputs["Value"], snow_z_eff.inputs[1])
 
             snow_alt = bnt.nodes.new("ShaderNodeMapRange")
-            snow_alt.inputs["From Min"].default_value = float(layers.get("snow_z", 96.0))
-            snow_alt.inputs["From Max"].default_value = float(layers.get("snow_z", 96.0)) + float(layers.get("snow_band_m", 44.0))
+            snow_alt.inputs["From Min"].default_value = float(layers.get("snow_z", 132.0))
+            snow_alt.inputs["From Max"].default_value = float(layers.get("snow_z", 132.0)) + float(layers.get("snow_band_m", 26.0))
             snow_alt.inputs["To Min"].default_value = 0.0
             snow_alt.inputs["To Max"].default_value = 1.0
             bnt.links.new(snow_z_eff.outputs["Value"], snow_alt.inputs["Value"])
 
             snow_slope = bnt.nodes.new("ShaderNodeMapRange")
-            snow_slope.inputs["From Min"].default_value = float(layers.get("snow_slope_min", 0.36))
-            snow_slope.inputs["From Max"].default_value = float(layers.get("snow_slope_max", 0.64))
+            snow_slope.inputs["From Min"].default_value = float(layers.get("snow_slope_min", 0.54))
+            snow_slope.inputs["From Max"].default_value = float(layers.get("snow_slope_max", 0.72))
             snow_slope.inputs["To Min"].default_value = 0.0
             snow_slope.inputs["To Max"].default_value = 1.0
             bnt.links.new(sep_n.outputs["Z"], snow_slope.inputs["Value"])
@@ -1937,6 +2125,7 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             val_min: float,
             val_max: float,
             tr_tint: tuple[float, float, float, float],
+            frond_tex_path: str | None = None,
         ) -> Any:
             fmat = bpy.data.materials.new(mat_name)
             fmat.use_nodes = True
@@ -1944,7 +2133,7 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             fnt.nodes.clear()
             s_out = fnt.nodes.new("ShaderNodeOutputMaterial")
             s_bsdf = fnt.nodes.new("ShaderNodeBsdfPrincipled")
-            s_bsdf.inputs["Roughness"].default_value = 0.46
+            s_bsdf.inputs["Roughness"].default_value = 0.48
             s_bsdf.inputs["Subsurface Weight"].default_value = 0.0
             if "Specular IOR Level" in s_bsdf.inputs:
                 s_bsdf.inputs["Specular IOR Level"].default_value = 0.28
@@ -1955,21 +2144,34 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             sn_fine.inputs["Detail"].default_value = 6.0
             fnt.links.new(s_geom.outputs["Position"], sn_fine.inputs["Vector"])
 
-            sn_coarse = fnt.nodes.new("ShaderNodeTexNoise")
-            sn_coarse.inputs["Scale"].default_value = 6.5
-            sn_coarse.inputs["Detail"].default_value = 3.0
-            fnt.links.new(s_geom.outputs["Position"], sn_coarse.inputs["Vector"])
+            alpha_sock = None
+            if frond_tex_path:
+                f_uv = fnt.nodes.new("ShaderNodeTexCoord")
+                f_tex = fnt.nodes.new("ShaderNodeTexImage")
+                f_img = load_img(frond_tex_path, non_color=False)
+                f_img.alpha_mode = "STRAIGHT"
+                f_tex.image = f_img
+                f_tex.extension = "CLIP"
+                fnt.links.new(f_uv.outputs["UV"], f_tex.inputs["Vector"])
+                col_src = f_tex.outputs["Color"]
+                alpha_sock = f_tex.outputs["Alpha"]
+            else:
+                sn_coarse = fnt.nodes.new("ShaderNodeTexNoise")
+                sn_coarse.inputs["Scale"].default_value = 6.5
+                sn_coarse.inputs["Detail"].default_value = 3.0
+                fnt.links.new(s_geom.outputs["Position"], sn_coarse.inputs["Vector"])
 
-            sn_fac = fnt.nodes.new("ShaderNodeMath")
-            sn_fac.operation = "MULTIPLY"
-            fnt.links.new(sn_fine.outputs["Fac"], sn_fac.inputs[0])
-            fnt.links.new(sn_coarse.outputs["Fac"], sn_fac.inputs[1])
+                sn_fac = fnt.nodes.new("ShaderNodeMath")
+                sn_fac.operation = "MULTIPLY"
+                fnt.links.new(sn_fine.outputs["Fac"], sn_fac.inputs[0])
+                fnt.links.new(sn_coarse.outputs["Fac"], sn_fac.inputs[1])
 
-            s_mix = fnt.nodes.new("ShaderNodeMix")
-            s_mix.data_type = "RGBA"
-            fnt.links.new(sn_fac.outputs["Value"], s_mix.inputs["Factor"])
-            s_mix.inputs[6].default_value = col_dark
-            s_mix.inputs[7].default_value = col_light
+                s_mix = fnt.nodes.new("ShaderNodeMix")
+                s_mix.data_type = "RGBA"
+                fnt.links.new(sn_fac.outputs["Value"], s_mix.inputs["Factor"])
+                s_mix.inputs[6].default_value = col_dark
+                s_mix.inputs[7].default_value = col_light
+                col_src = s_mix.outputs[2]
 
             # Per-tree natural hue & brightness variation via Object Info -> Random.
             s_obj = fnt.nodes.new("ShaderNodeObjectInfo")
@@ -1982,19 +2184,19 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             s_mr_v.inputs["To Max"].default_value = val_max
             fnt.links.new(s_obj.outputs["Random"], s_mr_v.inputs["Value"])
             s_hsv = fnt.nodes.new("ShaderNodeHueSaturation")
-            s_hsv.inputs["Saturation"].default_value = 1.06
-            fnt.links.new(s_mix.outputs[2], s_hsv.inputs["Color"])
+            s_hsv.inputs["Saturation"].default_value = 1.10
+            fnt.links.new(col_src, s_hsv.inputs["Color"])
             fnt.links.new(s_mr_h.outputs["Result"], s_hsv.inputs["Hue"])
             fnt.links.new(s_mr_v.outputs["Result"], s_hsv.inputs["Value"])
             fnt.links.new(s_hsv.outputs["Color"], s_bsdf.inputs["Base Color"])
 
             s_bump = fnt.nodes.new("ShaderNodeBump")
-            s_bump.inputs["Strength"].default_value = 0.42
-            s_bump.inputs["Distance"].default_value = 0.03
+            s_bump.inputs["Strength"].default_value = 0.36
+            s_bump.inputs["Distance"].default_value = 0.025
             fnt.links.new(sn_fine.outputs["Fac"], s_bump.inputs["Height"])
             fnt.links.new(s_bump.outputs["Normal"], s_bsdf.inputs["Normal"])
 
-            # Warm sunlit foliage translucency eliminates dark conifer shadows.
+            # Warm sunlit foliage translucency + crisp alpha-cutout wrapper for needles.
             s_tr = fnt.nodes.new("ShaderNodeBsdfTranslucent")
             s_tr_mul = fnt.nodes.new("ShaderNodeMix")
             s_tr_mul.data_type = "RGBA"
@@ -2005,23 +2207,44 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             fnt.links.new(s_tr_mul.outputs[2], s_tr.inputs["Color"])
             fnt.links.new(s_bump.outputs["Normal"], s_tr.inputs["Normal"])
             s_sh_mix = fnt.nodes.new("ShaderNodeMixShader")
-            s_sh_mix.inputs["Fac"].default_value = 0.32
+            s_sh_mix.inputs["Fac"].default_value = 0.36
             fnt.links.new(s_bsdf.outputs["BSDF"], s_sh_mix.inputs[1])
             fnt.links.new(s_tr.outputs["BSDF"], s_sh_mix.inputs[2])
-            fnt.links.new(s_sh_mix.outputs["Shader"], s_out.inputs["Surface"])
+            if alpha_sock is not None:
+                s_tp = fnt.nodes.new("ShaderNodeBsdfTransparent")
+                # Dappled soft shadow transmittance so conifer interiors stay luminous green, never pitch black.
+                s_lp = fnt.nodes.new("ShaderNodeLightPath")
+                s_sh_dim = fnt.nodes.new("ShaderNodeMath")
+                s_sh_dim.operation = "MULTIPLY_ADD"
+                s_sh_dim.inputs[1].default_value = -0.52
+                s_sh_dim.inputs[2].default_value = 1.0
+                fnt.links.new(s_lp.outputs["Is Shadow Ray"], s_sh_dim.inputs[0])
+                s_opac = fnt.nodes.new("ShaderNodeMath")
+                s_opac.operation = "MULTIPLY"
+                fnt.links.new(alpha_sock, s_opac.inputs[0])
+                fnt.links.new(s_sh_dim.outputs["Value"], s_opac.inputs[1])
+                s_cut = fnt.nodes.new("ShaderNodeMixShader")
+                fnt.links.new(s_opac.outputs["Value"], s_cut.inputs["Fac"])
+                fnt.links.new(s_tp.outputs["BSDF"], s_cut.inputs[1])
+                fnt.links.new(s_sh_mix.outputs["Shader"], s_cut.inputs[2])
+                fnt.links.new(s_cut.outputs["Shader"], s_out.inputs["Surface"])
+            else:
+                fnt.links.new(s_sh_mix.outputs["Shader"], s_out.inputs["Surface"])
             return fmat
 
         proc_alpine_trees = bool(spec.get("procedural_alpine_trees", False))
+        spruce_frond_p, pine_frond_p = ensure_spruce_frond_textures(work_dir) if is_alpine else (None, None)
         if is_alpine:
             spruce_mat = _make_alpine_foliage_mat(
                 "AlpineSpruceFoliage",
                 (0.066, 0.156, 0.042, 1.0),
                 (0.195, 0.335, 0.082, 1.0),
-                0.452,
-                0.532,
-                0.82,
-                1.42,
-                (1.28, 1.32, 0.80, 1.0),
+                0.456,
+                0.530,
+                1.08,
+                1.56,
+                (1.26, 1.32, 0.80, 1.0),
+                frond_tex_path=spruce_frond_p,
             )
             spruce_protos = [
                 build_alpine_spruce_proto(bark_mat, spruce_mat, seed=sd) for sd in (31, 47, 73)
@@ -2031,11 +2254,12 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
                 "AlpineStonePineFoliage",
                 (0.085, 0.175, 0.045, 1.0),
                 (0.245, 0.365, 0.095, 1.0),
-                0.435,
+                0.440,
                 0.525,
-                0.88,
-                1.48,
-                (1.32, 1.28, 0.74, 1.0),
+                1.10,
+                1.62,
+                (1.30, 1.28, 0.74, 1.0),
+                frond_tex_path=pine_frond_p,
             )
             pine_proto_a = build_alpine_spruce_proto(bark_mat, stone_pine_mat, seed=19, pine_shape=True)
             pine_proto_b = build_alpine_spruce_proto(bark_mat, stone_pine_mat, seed=61, pine_shape=True)
@@ -2100,11 +2324,41 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             proto_cache["shrub"] = sh_proto.data
             bpy.data.objects.remove(sh_proto, do_unlink=True)
 
+        # Load optional PolyHaven 1K glTF photogrammetry prototypes for close-up botanicals, boulders & logs.
+        gltf_protos: dict[str, Any] = {}
+        botanical_gltf_keys = {"fir_sapling", "grass_medium_01", "grass_medium_02", "fern_02", "dandelion_01", "shrub_02", "shrub_03"}
+        for gkey, gpath in (spec.get("gltf_models") or {}).items():
+            if not gpath or not Path(gpath).is_file():
+                continue
+            try:
+                is_bot = gkey in botanical_gltf_keys
+                gltf_protos[gkey] = import_gltf_proto_meshes(
+                    str(gpath),
+                    is_botanical=is_bot,
+                    val_scale=1.22 if is_bot else 1.0,
+                    sat_scale=1.12 if is_bot else 1.0,
+                    translucent_w=0.22 if is_bot else 0.0,
+                )
+            except Exception as exc:
+                print(f"[blender] glTF import skipped ({gkey}): {exc}", flush=True)
+
         for ti, tinfo in enumerate(spec.get("trees", [])):
             kind = tinfo["kind"]
             px, py, pz, yaw = tinfo["pos"][0], tinfo["pos"][1], tinfo["pos"][2], tinfo["yaw"]
             sc = float(tinfo.get("scale", 1.0))
-            if kind == "tree_spruce" and spruce_protos:
+            if kind in gltf_protos:
+                ob = bpy.data.objects.new(f"Tree_{ti}_{kind}", gltf_protos[kind])
+                ob.location = (px, py, pz)
+                ob.rotation_euler = (0.0, 0.0, yaw)
+                ob.scale = (sc, sc, sc * (0.94 + 0.14 * ((ti * 7) % 3) * 0.5))
+                bpy.context.collection.objects.link(ob)
+            elif kind == "tree_fir" and "fir_sapling" in gltf_protos:
+                ob = bpy.data.objects.new(f"Tree_{ti}_fir", gltf_protos["fir_sapling"])
+                ob.location = (px, py, pz)
+                ob.rotation_euler = (0.0, 0.0, yaw)
+                ob.scale = (sc, sc, sc * (0.94 + 0.14 * ((ti * 7) % 3) * 0.5))
+                bpy.context.collection.objects.link(ob)
+            elif kind in ("tree_spruce", "tree_fir") and spruce_protos:
                 me = spruce_protos[ti % len(spruce_protos)]
                 ob = bpy.data.objects.new(f"Tree_{ti}", me)
                 ob.location = (px, py, pz)
@@ -2117,6 +2371,13 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
                 ob.rotation_euler = (0.0, 0.0, yaw)
                 z_var = sc * (0.90 + 0.14 * ((ti * 7) % 3) * 0.5) if kind in ("tree_pine", "tree_airy") else sc
                 ob.scale = (sc, sc, z_var)
+                bpy.context.collection.objects.link(ob)
+            elif kind == "shrub" and ("shrub_02" in gltf_protos or "shrub_03" in gltf_protos):
+                s_me = gltf_protos.get("shrub_02" if ti % 2 == 0 else "shrub_03") or next(iter(gltf_protos[k] for k in ("shrub_02", "shrub_03") if k in gltf_protos))
+                ob = bpy.data.objects.new(f"Tree_{ti}_sh", s_me)
+                ob.location = (px, py, pz)
+                ob.rotation_euler = (0.0, 0.0, yaw)
+                ob.scale = (sc, sc, sc)
                 bpy.context.collection.objects.link(ob)
             elif kind == "tree_pine" and pine_proto_a is not None:
                 me = pine_proto_a if (ti % 2 == 0) else pine_proto_b
@@ -2736,6 +2997,20 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             wf_ob.visible_shadow = False
             bpy.context.collection.objects.link(wf_ob)
 
+        # GPU-instanced PolyHaven photogrammetry grass clumps, ferns, dandelions, boulders & crags.
+        no_shadow_keys = {"grass_medium_01", "grass_medium_02", "dandelion_01", "stone_01"}
+        for gi, inst in enumerate(scatter.get("gltf_instances", [])):
+            gkey = str(inst[0])
+            me = gltf_protos.get(gkey)
+            if me is None:
+                continue
+            ob = bpy.data.objects.new(f"Gltf_{gi}_{gkey}", me)
+            ob.location = (float(inst[1]), float(inst[2]), float(inst[3]))
+            ob.rotation_euler = (float(inst[4]), float(inst[5]), float(inst[6]))
+            ob.scale = (float(inst[7]), float(inst[8]), float(inst[9]))
+            ob.visible_shadow = gkey not in no_shadow_keys
+            bpy.context.collection.objects.link(ob)
+
         build_robot_and_ribbons(
             spec["thunder_mesh_dir"],
             clip_end=float(spec.get("clip_end", 400.0)),
@@ -2787,6 +3062,13 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
 
         mode = req["mode"]
         if mode == "onboard":
+            scene.cycles.max_bounces = 2
+            scene.cycles.diffuse_bounces = 1
+            scene.cycles.glossy_bounces = 1
+            scene.cycles.transmission_bounces = 2
+            scene.cycles.transparent_max_bounces = 4
+            scene.cycles.sample_clamp_direct = 3.5
+            scene.render.use_compositing = False
             for ob in state["robot_objs"].values():
                 ob.hide_render = True
             for ob in state["ribbon_objs"].values():
@@ -2795,6 +3077,13 @@ def _run_blender_server(port: int, work_dir: Path) -> None:
             flip_cv_gl = Matrix.Diagonal((1.0, -1.0, -1.0, 1.0))
             cam_obj.matrix_world = c2w_op @ flip_cv_gl
         elif mode == "chase":
+            scene.cycles.max_bounces = 4
+            scene.cycles.diffuse_bounces = 2
+            scene.cycles.glossy_bounces = 2
+            scene.cycles.transmission_bounces = 3
+            scene.cycles.transparent_max_bounces = 6
+            scene.cycles.sample_clamp_direct = 0.0
+            scene.render.use_compositing = True
             for ob in state["robot_objs"].values():
                 ob.hide_render = False
             bxf = req.get("body_transforms", {})

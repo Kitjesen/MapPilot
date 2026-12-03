@@ -507,7 +507,7 @@ impl NavdRuntime {
         let hit_local = self
             .last_local_path
             .iter()
-            .any(|&p| sem.cost_multiplier_at_body(p, &params) > SEM_HAZARD_COST_THRESH);
+            .any(|&p| sem.hazard_footprint_cost_at_body(p, &params) > SEM_HAZARD_COST_THRESH);
 
         let mut hit_ref = false;
         let mut replan_req: Option<(String, String, [f64; 3], f64, [f64; 3], f64)> = None;
@@ -557,7 +557,7 @@ impl NavdRuntime {
                             let d = (pt[0] - pxy[0]).hypot(pt[1] - pxy[1]);
                             (0.5..=12.0).contains(&d)
                         });
-                        if in_ahead && sem.cost_multiplier_at_body(pt, &params) > SEM_HAZARD_COST_THRESH {
+                        if in_ahead && sem.hazard_footprint_cost_at_body(pt, &params) > SEM_HAZARD_COST_THRESH {
                             hit_ref = true;
                             break;
                         }
@@ -1216,9 +1216,9 @@ impl NavdRuntime {
                 live: seg.live,
                 reason: reason.to_owned(),
             });
+            self.tracker.clear();
+            self.scan_local.reset();
         }
-        self.tracker.clear();
-        self.scan_local.reset();
     }
 
     fn emit_goal_status(

@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use lingtu_map_core_rs::terrain_semantics::{CombinedTerrainSemantics, TerrainCostParams};
+use lingtu_map_core_rs::terrain_semantics::{
+    CombinedTerrainSemantics, TerrainCostParams, HAZARD_FOOTPRINT_OFFSETS,
+    HAZARD_FOOTPRINT_WEIGHTS,
+};
 use lingtu_nav_core::bspline::{
     derivative_control_points, evaluate_de_boor_3d, heading_direction_3d,
     parameterize_to_bspline_3d, set_spline_boundary_3d,
@@ -778,9 +781,6 @@ impl ScanLocalPlanner {
 }
 
 const SEM_HAZARD_COST_THRESH: f64 = 6.5;
-const SEM_FOOTPRINT_OFFSETS: [[f64; 2]; 5] =
-    [[0.0, 0.0], [0.22, 0.0], [-0.22, 0.0], [0.0, 0.22], [0.0, -0.22]];
-const SEM_FOOTPRINT_WEIGHTS: [f64; 5] = [0.40, 0.15, 0.15, 0.15, 0.15];
 
 #[inline]
 fn footprint_cost_multiplier(
@@ -788,14 +788,7 @@ fn footprint_cost_multiplier(
     params: &TerrainCostParams,
     p: [f64; 3],
 ) -> f64 {
-    let mut worst = 1.0_f64;
-    for &[ox, oy] in &SEM_FOOTPRINT_OFFSETS {
-        let c = sem.cost_multiplier_at_body([p[0] + ox, p[1] + oy, p[2]], params);
-        if c > worst {
-            worst = c;
-        }
-    }
-    worst
+    sem.hazard_footprint_cost_at_body(p, params)
 }
 
 #[inline]
@@ -807,8 +800,8 @@ fn footprint_bspline_penalty_and_grad(
     let mut total_pen = 0.0_f64;
     let mut total_gx = 0.0_f64;
     let mut total_gy = 0.0_f64;
-    for (idx, &[ox, oy]) in SEM_FOOTPRINT_OFFSETS.iter().enumerate() {
-        let w = SEM_FOOTPRINT_WEIGHTS[idx];
+    for (idx, &[ox, oy]) in HAZARD_FOOTPRINT_OFFSETS.iter().enumerate() {
+        let w = HAZARD_FOOTPRINT_WEIGHTS[idx];
         let (pen, grad) = sem.bspline_penalty_and_grad([p[0] + ox, p[1] + oy, p[2]], params);
         total_pen += w * pen;
         total_gx += w * grad[0];

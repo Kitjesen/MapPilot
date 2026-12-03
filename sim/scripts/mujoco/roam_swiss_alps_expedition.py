@@ -172,8 +172,8 @@ LAKE_2_Z = 33.50
 # PolyHaven CC0 2K PBR & HDRI Cache (with Safe Local Fallback)
 # ---------------------------------------------------------------------------
 
-def _download_file(url: str, dst: Path, timeout_s: float = 25.0) -> bool:
-    if dst.exists() and dst.stat().st_size > 10_000:
+def _download_file(url: str, dst: Path, timeout_s: float = 25.0, *, min_bytes: int = 10_000) -> bool:
+    if dst.exists() and dst.stat().st_size > min_bytes:
         return True
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".part")
@@ -181,7 +181,7 @@ def _download_file(url: str, dst: Path, timeout_s: float = 25.0) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp, tmp.open("wb") as fh:
             shutil.copyfileobj(resp, fh)
-        if tmp.stat().st_size > 10_000:
+        if tmp.stat().st_size > min_bytes:
             tmp.replace(dst)
             return True
         tmp.unlink(missing_ok=True)
@@ -347,7 +347,51 @@ def _prepare_roam_alps_assets(cache_dir: Path, shared_paths: dict[str, Path]) ->
                     ok = _download_file(url, dst)
             out[key_alias[(aid, k)]] = dst if ok else fallback_p
 
-    print(f"[polyhaven] ready 2K CC0 PBR & HDRI cache at {pbr_dir}", flush=True)
+    out["gltf_models"] = {}
+    models_dir = cache_dir.parent / "roam_swiss_alps" / "polyhaven_models_1k"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    gltf_ids = (
+        "fir_sapling",
+        "grass_medium_01",
+        "grass_medium_02",
+        "fern_02",
+        "dandelion_01",
+        "shrub_02",
+        "shrub_03",
+        "dead_tree_trunk",
+        "boulder_01",
+        "rock_moss_set_01",
+        "rock_face_01",
+        "stone_01",
+    )
+    for gid in gltf_ids:
+        mdir = models_dir / gid
+        gpath = mdir / f"{gid}.gltf"
+        marker = mdir / ".complete"
+        if marker.exists() and gpath.exists() and gpath.stat().st_size > 256:
+            out["gltf_models"][gid] = str(gpath.resolve())
+            continue
+        try:
+            req = urllib.request.Request(f"https://api.polyhaven.com/files/{gid}", headers=hdr)
+            gmeta = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+            gentry = ((gmeta.get("gltf") or {}).get("1k") or {}).get("gltf") or {}
+            gurl = gentry.get("url")
+            if not gurl:
+                continue
+            ok_g = _download_file(gurl, gpath, timeout_s=45.0, min_bytes=256)
+            if ok_g:
+                all_inc_ok = True
+                for rel_p, finfo in (gentry.get("include") or {}).items():
+                    furl = finfo.get("url")
+                    if furl and not _download_file(furl, mdir / rel_p, timeout_s=60.0, min_bytes=256):
+                        all_inc_ok = False
+                if all_inc_ok:
+                    marker.write_text("ok\n", encoding="utf-8")
+                    out["gltf_models"][gid] = str(gpath.resolve())
+        except Exception as exc:
+            print(f"[polyhaven] glTF warning for {gid}: {exc}", flush=True)
+
+    print(f"[polyhaven] ready 2K CC0 PBR & {len(out['gltf_models'])} 1K glTF models at {pbr_dir}", flush=True)
     return out
 
 
@@ -525,8 +569,8 @@ class RoamAlpsRoute:
         specs = (
             ("F1_Flood", "山溪突涨泥水淹道", "flood", 218.0, 282.0, +7.8, 13.0, 228.0, (3.10, 3.10), 0.048),
             ("F2_FallenTree", "林道倒伏巨型冷杉", "fallen_tree", 610.0, 675.0, -7.8, 13.0, 619.5, (1.85, 3.35), 0.04),
-            ("F3_Landslide", "碎石坡山体塌方封路", "landslide", 1090.0, 1158.0, +7.4, 13.0, 1100.0, (2.15, 3.35), 0.03),
-            ("F4_Washout", "冰融泥泞塌陷警示封路", "washout", 1715.0, 1782.0, -7.8, 13.0, 1725.0, (2.45, 3.35), 0.15),
+            ("F3_Landslide", "碎石坡山体塌方封路", "landslide", 1090.0, 1158.0, +7.4, 13.0, 1100.0, (2.15, 2.95), 0.03),
+            ("F4_Washout", "冰融泥泞塌陷警示封路", "washout", 1715.0, 1782.0, -7.8, 13.0, 1725.0, (2.45, 2.95), 0.15),
         )
         out: list[AlpineFork] = []
         for fid, title, kind, s0, s1, upk, ramp, bs, hsu, depth in specs:
@@ -577,19 +621,19 @@ class RoamAlpsRoute:
         return float(d) if (np.isscalar(s) and np.isscalar(u)) else d
 
     def _build_hazards(self) -> list[AlpineHazard]:
-        # 11 mid-trail hazards placed strictly outside F1..F4 so every fork bypass stays distinct.
+        # 11 mid-trail hazards placed to one side of trail (`±1.02 m` puddles / `±0.88 m` scree) leaving a dry gravel bypass lane.
         defs: tuple[tuple[Any, ...], ...] = (
-            ("H01", "湖畔泥水洼", "puddle", 95.0, -0.45, (2.25, 1.30), (1.90, 1.10), 0.085, ()),
-            ("H03", "湖尾湿滑泥塘", "puddle", 365.0, +0.44, (2.30, 1.30), (1.95, 1.10), 0.085, ()),
-            ("H04", "林荫积水泥洼", "puddle", 525.0, -0.45, (2.35, 1.32), (1.95, 1.10), 0.09, ()),
-            ("H05", "林道冲沟3D深坑", "pit", 745.0, +0.40, (1.38, 1.12), (1.14, 0.92), 0.48, ((-0.6, +0.55, 0.85, 1.1),)),
-            ("H06", "石子坡滑坡乱石", "scree", 930.0, -0.44, (2.45, 1.28), (2.00, 1.06), 0.048, ((0.0, -0.50, 0.68, 0.8), (+1.0, -0.22, 0.58, 2.2))),
-            ("H07", "砾石坡真3D塌坑", "pit", 1015.0, +0.40, (1.38, 1.12), (1.14, 0.92), 0.48, ((+0.6, +0.55, 0.85, 1.7),)),
-            ("H08", "草甸落石阻塞带", "rockfall", 1205.0, -0.45, (2.30, 1.30), (1.85, 1.08), 0.025, ((-1.0, +0.10, 1.00, 0.4), (+0.1, -0.32, 1.08, 1.5), (+1.0, -0.70, 0.84, 2.3))),
-            ("H09", "冰湖前泥水坑", "puddle", 1355.0, +0.45, (2.25, 1.30), (1.90, 1.10), 0.085, ()),
-            ("H10", "碎石路双辙水潭", "puddle", 1515.0, -0.45, (2.40, 1.32), (2.00, 1.10), 0.09, ()),
-            ("H11", "高谷塌方砾石堆", "scree", 1615.0, +0.44, (2.45, 1.28), (2.00, 1.06), 0.048, ((-0.2, +0.52, 0.66, 1.2), (+0.9, +0.25, 0.56, 2.5))),
-            ("H13", "山脊雪水泥泞区", "puddle", 1915.0, -0.44, (2.35, 1.30), (1.95, 1.10), 0.085, ((+0.2, -0.58, 0.74, 1.3),)),
+            ("H01", "湖畔泥水洼", "puddle", 95.0, -1.02, (2.10, 0.94), (1.75, 0.78), 0.090, ()),
+            ("H03", "湖尾湿滑泥塘", "puddle", 365.0, +1.02, (2.10, 0.94), (1.75, 0.78), 0.090, ()),
+            ("H04", "林荫积水泥洼", "puddle", 525.0, -1.02, (2.15, 0.94), (1.80, 0.78), 0.092, ()),
+            ("H05", "林道冲沟3D深坑", "pit", 745.0, +0.44, (1.38, 1.12), (1.14, 0.92), 0.48, ((-0.6, +0.55, 0.85, 1.1),)),
+            ("H06", "石子坡滑坡乱石", "scree", 930.0, -1.02, (2.15, 0.94), (1.80, 0.78), 0.052, ((-1.1, -0.40, 0.62, 0.5), (-0.3, +0.15, 0.72, 1.4), (+0.5, -0.28, 0.68, 2.2), (+1.2, +0.22, 0.58, 0.9), (0.0, -0.65, 0.56, 2.8))),
+            ("H07", "砾石坡真3D塌坑", "pit", 1015.0, +0.44, (1.38, 1.12), (1.14, 0.92), 0.48, ((+0.6, +0.55, 0.85, 1.7),)),
+            ("H08", "草甸落石阻塞带", "rockfall", 1205.0, -0.82, (2.30, 1.15), (1.85, 0.95), 0.025, ((-1.0, +0.10, 1.00, 0.4), (+0.1, -0.32, 1.08, 1.5), (+1.0, -0.70, 0.84, 2.3))),
+            ("H09", "冰湖前泥水坑", "puddle", 1355.0, +1.02, (2.10, 0.94), (1.75, 0.78), 0.090, ()),
+            ("H10", "碎石路双辙水潭", "puddle", 1515.0, -1.02, (2.15, 0.94), (1.80, 0.78), 0.092, ()),
+            ("H11", "高谷塌方砾石堆", "scree", 1615.0, +1.02, (2.15, 0.94), (1.80, 0.78), 0.052, ((-1.1, +0.42, 0.64, 1.1), (-0.3, -0.18, 0.70, 2.0), (+0.5, +0.26, 0.66, 0.4), (+1.2, -0.20, 0.58, 2.6), (0.0, +0.62, 0.56, 1.7))),
+            ("H13", "山脊雪水泥泞区", "puddle", 1915.0, -1.02, (2.15, 0.94), (1.80, 0.78), 0.090, ()),
         )
         out: list[AlpineHazard] = []
         for zid, title, kind, sc, uoff, hsu, csu, depth, bspecs in defs:
@@ -908,8 +952,8 @@ class RoamAlpsField:
         self.trail_ref_xy = route.xy_tab
         self.nav_xlim = (0.0, 720.0)
         self.nav_ylim = (0.0, 680.0)
-        self.max_speed_mps = 1.48
-        self.timeout_s = 4200.0
+        self.max_speed_mps = 0.85
+        self.timeout_s = 4500.0
         self.vlm_refresh_s = 22.0
         self.z_bounds = (-6.0, 80.0)
 
@@ -1935,11 +1979,20 @@ def _build_blender_alps_assets(
     extra_meshes.append({"obj": str(s1_p.resolve()), "mat": "textured_sign", "tex": str(s1_tex.resolve()), "shadow": True})
     extra_meshes.append({"obj": str(s1_post.resolve()), "mat": "bark", "shadow": True})
 
+    gltf_models = paths.get("gltf_models") or {}
+    gltf_instances: list[list[Any]] = []
+
     f2 = route.forks[1]
     p2x, p2y, t2x, t2y, _, _ = route.pose_at_s(f2.block_s)
-    log_obj, needle_obj = _write_fallen_tree_obj(scene_dir, "f2", p2x, p2y, route.ground_at(p2x, p2y), math.atan2(t2y, t2x) + math.pi * 0.5 + 0.12, length_m=7.4)
-    extra_meshes.append({"obj": str(log_obj.resolve()), "mat": "fallen_spruce", "shadow": True})
-    extra_meshes.append({"obj": str(needle_obj.resolve()), "mat": "spruce_foliage", "shadow": True})
+    f2_yaw = math.atan2(t2y, t2x) + math.pi * 0.5 + 0.12
+    if "dead_tree_trunk" in gltf_models:
+        gltf_instances.append([
+            "dead_tree_trunk", p2x, p2y, route.ground_at(p2x, p2y) - 0.04,
+            0.0, 0.02, f2_yaw, 2.45, 1.55, 1.55,
+        ])
+    else:
+        log_obj, _ = _write_fallen_tree_obj(scene_dir, "f2", p2x, p2y, route.ground_at(p2x, p2y), f2_yaw, length_m=7.4)
+        extra_meshes.append({"obj": str(log_obj.resolve()), "mat": "fallen_spruce", "shadow": True})
 
     f3 = route.forks[2]
     p3x, p3y, t3x, t3y, n3x, n3y = route.pose_at_s(f3.block_s - 2.0)
@@ -1976,7 +2029,18 @@ def _build_blender_alps_assets(
     trees: list[dict[str, Any]] = []
     extra_props: list[dict[str, Any]] = []
 
-    def _pick_tree_kind(r_val: float, pine_p: float) -> tuple[str, float, float]:
+    has_shrub_gltf = "shrub_02" in gltf_models or "shrub_03" in gltf_models
+
+    def _pick_shrub_kind() -> tuple[str, float, float]:
+        if has_shrub_gltf:
+            if ("shrub_02" in gltf_models and rng.random() < 0.50) or ("shrub_03" not in gltf_models):
+                return "shrub_02", float(rng.uniform(0.58, 0.95)), -0.05
+            return "shrub_03", float(rng.uniform(1.60, 2.65)), -0.04
+        return "shrub", float(rng.uniform(0.85, 1.48)), -0.06
+
+    def _pick_tree_kind(r_val: float, pine_p: float, *, allow_sapling: bool = False) -> tuple[str, float, float]:
+        if allow_sapling and "fir_sapling" in gltf_models and rng.random() < 0.24:
+            return "tree_fir", float(rng.uniform(1.85, 3.10)), -0.06
         if r_val < pine_p:
             sc_v = float(rng.uniform(0.95, 1.55))
             return "tree_pine", sc_v, -0.18
@@ -2031,11 +2095,11 @@ def _build_blender_alps_assets(
                 continue
             if any((fk.s_split - 12.0) <= float(s_near[0]) <= (fk.s_merge + 8.0) for fk in route.forks) and d_eff < 8.4:
                 continue
-            kind, sc, z_sink = _pick_tree_kind(rng.random(), 0.44)
+            kind, sc, z_sink = _pick_tree_kind(rng.random(), 0.44, allow_sapling=False)
         else:
             if any((fk.s_split - 10.0) <= float(s_near[0]) <= (fk.s_merge + 8.0) for fk in route.forks) and d_eff < 6.5:
                 continue
-            kind, sc, z_sink = "shrub", float(rng.uniform(0.85, 1.48)), -0.06
+            kind, sc, z_sink = _pick_shrub_kind()
         z_t = _ground_surface_z(tx_w, ty_w, d_eff) + z_sink
         trees.append({"kind": kind, "pos": [tx_w, ty_w, z_t], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": sc})
 
@@ -2049,8 +2113,10 @@ def _build_blender_alps_assets(
             z_i = route.ground_at(tx_i, ty_i)
             tkind = "tree_pine" if idx_i % 2 == 0 else "tree_spruce"
             sc_i = float(rng.uniform(0.88, 1.24))
-            trees.append({"kind": tkind, "pos": [tx_i, ty_i, z_i - 0.16], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": sc_i})
-            trees.append({"kind": "shrub", "pos": [tx_i + float(rng.uniform(-0.85, 0.85)), ty_i + float(rng.uniform(-0.85, 0.85)), z_i - 0.04], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": float(rng.uniform(0.78, 1.20))})
+            z_sk = -0.16
+            trees.append({"kind": tkind, "pos": [tx_i, ty_i, z_i + z_sk], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": sc_i})
+            skind, s_sc, s_sk = _pick_shrub_kind()
+            trees.append({"kind": skind, "pos": [tx_i + float(rng.uniform(-0.85, 0.85)), ty_i + float(rng.uniform(-0.85, 0.85)), z_i + s_sk], "yaw": float(rng.uniform(0.0, 2.0 * math.pi)), "scale": s_sc * 0.90})
 
     # Vectorized broad-valley timberline forest groves (`~1,750` instances on foothills, far shores & slopes).
     cand_x: list[float] = []
@@ -2285,12 +2351,12 @@ def _build_blender_alps_assets(
             st_c = float(rng.uniform(0.0, 1645.0))
         side = -1.0 if rng.random() < 0.5 else 1.0
         if rng.random() < 0.82:
-            uc = side * float(rng.uniform(1.38, 5.20))
+            uc = side * float(rng.uniform(1.65, 5.20))
             sc_c = float(rng.uniform(0.070, 0.24))
         else:
-            uc = side * float(rng.uniform(0.95, 1.38))
+            uc = side * float(rng.uniform(1.65, 2.35))
             sc_c = float(rng.uniform(0.042, 0.082))
-        if any(abs(st_c - hz.s_center) < 3.6 and abs(uc - hz.u_offset) < 1.8 for hz in route.hazards):
+        if any(abs(st_c - hz.s_center) < 9.5 and abs(uc) < 3.0 for hz in route.hazards):
             continue
         if any(abs(st_c - fk.block_s) < 4.5 and abs(uc) < 3.5 for fk in route.forks):
             continue
@@ -2300,6 +2366,124 @@ def _build_blender_alps_assets(
         cx_p, cy_p = px_c + uc * nx_c, py_c + uc * ny_c
         cobble_xyz.append([cx_p, cy_p, route.ground_at(cx_p, cy_p), sc_c])
 
+    # Hero 1K photogrammetry PolyHaven botanicals & rocks (`~2,400` GPU instances along corridor & lakes).
+    def _is_clear_corridor(s_v: float, u_v: float, min_off: float) -> bool:
+        if float(route.nearest_trail_offset(s_v, u_v)) < min_off:
+            return False
+        if any(abs(s_v - hz.s_center) < 3.6 and abs(u_v - hz.u_offset) < 2.2 for hz in route.hazards):
+            return False
+        if any(abs(s_v - fk.block_s) < 4.5 and abs(u_v) < 3.5 for fk in route.forks):
+            return False
+        return True
+
+    def _add_su_gltf_batch(
+        keys_and_probs: tuple[tuple[str, float, float, float], ...],
+        n_tries: int,
+        s_ranges: tuple[tuple[float, float], ...],
+        u_band: tuple[float, float],
+        min_off: float,
+        z_sink: float,
+    ) -> None:
+        avail = [item for item in keys_and_probs if item[0] in gltf_models]
+        if not avail:
+            return
+        pts_su: list[tuple[str, float, float, float, float]] = []
+        probs = np.array([it[1] for it in avail], dtype=np.float64)
+        probs /= probs.sum()
+        for _ in range(n_tries):
+            s0, s1 = s_ranges[int(rng.integers(0, len(s_ranges)))]
+            sv = float(rng.uniform(s0, s1))
+            side = -1.0 if rng.random() < 0.5 else 1.0
+            uv = side * float(rng.uniform(u_band[0], u_band[1]))
+            if not _is_clear_corridor(sv, uv, min_off):
+                continue
+            pick = avail[int(rng.choice(len(avail), p=probs))]
+            pts_su.append((pick[0], sv, uv, float(rng.uniform(pick[2], pick[3])), float(rng.uniform(0.0, 2.0 * math.pi))))
+        if not pts_su:
+            return
+        sa = np.array([p[1] for p in pts_su], dtype=np.float64)
+        ua = np.array([p[2] for p in pts_su], dtype=np.float64)
+        gx = np.interp(sa, route.s_tab, route.xy_tab[:, 0]) + ua * np.interp(sa, route.s_tab, route.n_tab[:, 0])
+        gy = np.interp(sa, route.s_tab, route.xy_tab[:, 1]) + ua * np.interp(sa, route.s_tab, route.n_tab[:, 1])
+        gz, _ = route.eval_terrain(gx, gy)
+        ok_lk = (
+            (np.hypot((gx - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (gy - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) >= 1.05)
+            & (np.hypot((gx - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (gy - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) >= 1.05)
+        )
+        for idx_p, (gk, _, _, sc_v, yw) in enumerate(pts_su):
+            if not ok_lk[idx_p]:
+                continue
+            gltf_instances.append([gk, float(gx[idx_p]), float(gy[idx_p]), float(gz[idx_p]) + z_sink * sc_v, 0.0, 0.0, yw, sc_v, sc_v, sc_v])
+
+    _add_su_gltf_batch(
+        (("grass_medium_02", 0.70, 1.12, 1.80), ("grass_medium_01", 0.30, 1.15, 1.75)),
+        n_tries=2400,
+        s_ranges=((0.0, 420.0), (780.0, 1650.0)),
+        u_band=(1.32, 3.60),
+        min_off=1.32,
+        z_sink=-0.02,
+    )
+    _add_su_gltf_batch(
+        (("fern_02", 1.0, 0.95, 1.52),),
+        n_tries=720,
+        s_ranges=((390.0, 840.0),),
+        u_band=(1.40, 5.20),
+        min_off=1.40,
+        z_sink=-0.02,
+    )
+    _add_su_gltf_batch(
+        (("dandelion_01", 1.0, 1.40, 2.20),),
+        n_tries=650,
+        s_ranges=((0.0, 415.0), (800.0, 945.0), (1270.0, 1625.0)),
+        u_band=(1.35, 3.40),
+        min_off=1.35,
+        z_sink=-0.015,
+    )
+    _add_su_gltf_batch(
+        (("rock_moss_set_01", 1.0, 0.45, 0.75),),
+        n_tries=120,
+        s_ranges=((0.0, route.s_total),),
+        u_band=(4.80, 12.50),
+        min_off=4.80,
+        z_sink=-0.16,
+    )
+    if "rock_face_01" in gltf_models:
+        rf_x = rng.uniform(-160.0, 820.0, size=340)
+        rf_y = rng.uniform(-90.0, 680.0, size=340)
+        ok_rf_lk = (
+            (np.hypot((rf_x - LAKE_1_CENTER[0]) / LAKE_1_RADII[0], (rf_y - LAKE_1_CENTER[1]) / LAKE_1_RADII[1]) >= 1.12)
+            & (np.hypot((rf_x - LAKE_2_CENTER[0]) / LAKE_2_RADII[0], (rf_y - LAKE_2_CENTER[1]) / LAKE_2_RADII[1]) >= 1.12)
+        )
+        rf_x, rf_y = rf_x[ok_rf_lk], rf_y[ok_rf_lk]
+        s_rf, u_rf, d_rf, _, _ = route.project_xy_to_su(rf_x, rf_y)
+        ok_rf = np.minimum(route.nearest_trail_offset(s_rf, u_rf), d_rf) >= 15.5
+        rf_x, rf_y = rf_x[ok_rf][:140], rf_y[ok_rf][:140]
+        rf_z = _eval_alps_backdrop_z(route, rf_x, rf_y)
+        for px_r, py_r, pz_r in zip(rf_x, rf_y, rf_z):
+            sc_rf = float(rng.uniform(0.85, 1.85))
+            gltf_instances.append([
+                "rock_face_01", float(px_r), float(py_r), float(pz_r) - 0.35 * sc_rf,
+                float(rng.uniform(-0.12, 0.12)), float(rng.uniform(-0.12, 0.12)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                sc_rf, sc_rf * float(rng.uniform(0.82, 1.18)), sc_rf * float(rng.uniform(0.75, 1.05)),
+            ])
+    if "boulder_01" in gltf_models:
+        for center, radii, z_surf, n_b in ((LAKE_1_CENTER, LAKE_1_RADII, LAKE_1_Z, 54), (LAKE_2_CENTER, LAKE_2_RADII, LAKE_2_Z, 26)):
+            ang_b = rng.uniform(0.0, 2.0 * math.pi, size=n_b)
+            rad_b = rng.uniform(0.96, 1.08, size=n_b)
+            bx_g = center[0] + radii[0] * rad_b * np.cos(ang_b)
+            by_g = center[1] + radii[1] * rad_b * np.sin(ang_b)
+            s_bg, u_bg, d_bg, _, _ = route.project_xy_to_su(bx_g, by_g)
+            ok_bg = np.minimum(route.nearest_trail_offset(s_bg, u_bg), d_bg) >= 5.2
+            bx_g, by_g = bx_g[ok_bg], by_g[ok_bg]
+            bz_g = _eval_alps_backdrop_z(route, bx_g, by_g)
+            for px_b, py_b, pz_b in zip(bx_g, by_g, bz_g):
+                sc_b = float(rng.uniform(0.85, 1.85))
+                gltf_instances.append([
+                    "boulder_01", float(px_b), float(py_b), max(z_surf - 0.18, float(pz_b)) - 0.22 * sc_b,
+                    float(rng.uniform(-0.16, 0.16)), float(rng.uniform(-0.16, 0.16)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                    sc_b, sc_b * float(rng.uniform(0.85, 1.20)), sc_b * float(rng.uniform(0.68, 0.98)),
+                ])
+
     return (
         corridor_npz,
         backdrop_npz,
@@ -2308,6 +2492,7 @@ def _build_blender_alps_assets(
             "wildflower_xyz": wildflower_xyz,
             "scree_xyz": scree_xyz,
             "cobble_xyz": cobble_xyz,
+            "gltf_instances": gltf_instances,
         },
         trees,
         extra_meshes,
@@ -2479,6 +2664,7 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
     f3_specs = (
         (-0.2, -2.82, 0.94, 0.4), (+0.2, -1.85, 1.04, 1.4), (-0.1, -0.90, 1.12, 2.2),
         (+0.3, +0.05, 1.15, 0.8), (-0.2, +1.00, 1.08, 1.9), (+0.2, +1.95, 1.00, 0.2), (-0.1, +2.85, 0.92, 2.6),
+        (+1.5, +3.20, 0.95, 1.5),
     )
     for bi, (ds_b, du_b, sc_b, yb) in enumerate(f3_specs):
         _add_boulder(p3x + ds_b * t3x + du_b * n3x, p3y + ds_b * t3y + du_b * n3y, sc_b, yb, f"sudden_F3_boulder_{bi}", sudden=True)
@@ -2491,7 +2677,7 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
             "pos": f"{bx3:.3f} {by3:.3f} {bz3 + 0.56:.3f}", "euler": f"0 0 {math.atan2(t3yb, t3xb):.4f}",
             "rgba": "0.92 0.36 0.08 1", "group": "1", "contype": "1", "conaffinity": "1",
         })
-    for du_bar in np.linspace(-2.85, 2.85, 13):
+    for du_bar in np.linspace(-2.85, 2.75, 13):
         bx_s, by_s = b3x + float(du_bar) * n3xb, b3y + float(du_bar) * n3yb
         sudden_pts.append(_sample_cylinder_pcd(bx_s, by_s, route.ground_at(bx_s, by_s), 0.28, 1.25, step=0.14))
 
@@ -2500,6 +2686,7 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
     f4_specs = (
         (-0.2, -2.80, 0.90, 0.7), (+0.2, -1.70, 0.98, 1.8), (-0.1, -0.60, 1.02, 0.3),
         (+0.3, +0.50, 1.04, 2.1), (-0.2, +1.60, 0.96, 1.1), (+0.2, +2.75, 0.88, 2.4),
+        (+1.5, -3.20, 0.92, 1.4),
     )
     for bi, (ds_b, du_b, sc_b, yb) in enumerate(f4_specs):
         _add_boulder(p4x + ds_b * t4x + du_b * n4x, p4y + ds_b * t4y + du_b * n4y, sc_b, yb, f"sudden_F4_boulder_{bi}", sudden=True)
@@ -2512,7 +2699,7 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
             "pos": f"{bx4:.3f} {by4:.3f} {bz4 + 0.56:.3f}", "euler": f"0 0 {math.atan2(t4yb, t4xb):.4f}",
             "rgba": "0.92 0.22 0.12 1", "group": "1", "contype": "1", "conaffinity": "1",
         })
-    for du_bar in np.linspace(-2.95, 2.95, 13):
+    for du_bar in np.linspace(-2.75, 2.85, 13):
         bx_s, by_s = b4x + float(du_bar) * n4xb, b4y + float(du_bar) * n4yb
         sudden_pts.append(_sample_cylinder_pcd(bx_s, by_s, route.ground_at(bx_s, by_s), 0.28, 1.30, step=0.14))
 
@@ -2646,10 +2833,10 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
                 "tint": [0.88, 0.82, 0.76],
             },
             "treeline_z": 106.0,
-            "snow_z": 152.0,
-            "snow_band_m": 24.0,
-            "snow_slope_min": 0.50,
-            "snow_slope_max": 0.76,
+            "snow_z": 132.0,
+            "snow_band_m": 15.0,
+            "snow_slope_min": 0.58,
+            "snow_slope_max": 0.71,
         },
         "backdrop_layers": {
             "mist_start": 340.0,
@@ -2675,7 +2862,7 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
             },
         },
         "water_meshes": water_objs,
-        "water_cfg": {"mode": "puddle", "roughness": 0.022, "ripple_scale": 24.0, "bump": 0.038},
+        "water_cfg": {"mode": "puddle", "roughness": 0.014, "ripple_scale": 7.5, "bump": 0.012},
         "flood_water_cfg": {"mode": "flood", "roughness": 0.038, "ripple_scale": 18.0, "bump": 0.042},
         "lake_water_cfg": {"mode": "alpine_lake", "base_color": [0.022, 0.165, 0.165], "roughness": 0.036, "transmission": 0.30, "ior": 1.333, "specular": 0.58, "coat": 0.08, "swell_scale": 0.95, "ripple_scale": 11.0, "bump": 0.030},
         "extra_meshes": extra_meshes,
@@ -2684,6 +2871,7 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
         "scree_slab_obj": str(paths["scree_slab_obj"].resolve()),
         "boxes": [],
         "benches": [],
+        "gltf_models": {k: v for k, v in (paths.get("gltf_models") or {}).items() if k not in ("fir_sapling", "stone_01")},
         "scatter": scatter_dict,
     }
 
@@ -2788,14 +2976,18 @@ def _prepare_alps_native_map(
     all_g_s = np.concatenate(b_s_list)
     all_g_u = np.concatenate(b_u_list)
 
-    # Write static `<map_dir>/terrain_semantics.bin` encoding persistent trail prior, mid-trail bypass shoulders & pit rims.
+    # Write static `<map_dir>/terrain_semantics.bin` with gentle centerline crown so OctoPlanner3D
+    # tracks trail center around bends instead of apex-cutting into the inside gutter (`|u|~1.35 m`).
     d_trail_static = route.nearest_trail_offset(all_g_s, all_g_u)
-    on_trail = d_trail_static <= 1.60
+    crown_t = np.clip((d_trail_static - 0.25) / 1.40, 0.0, 1.0)
+    pref_arr = np.where(d_trail_static <= 1.65, np.round(255.0 - 135.0 * crown_t), 0.0).astype(np.int32)
+    risk_arr = np.where(d_trail_static <= 1.65, np.round(10.0 + 14.0 * crown_t), 58.0).astype(np.int32)
     static_pit_rim = np.zeros(len(all_g_pts), dtype=bool)
     for hz in route.hazards:
         bypass_sgn = -1.0 if hz.u_offset >= 0.0 else +1.0
-        bypass_m = (np.abs(all_g_s - hz.s_center) <= 7.0) & (all_g_u * bypass_sgn >= 0.80) & (np.abs(all_g_u) <= 2.65)
-        on_trail |= bypass_m
+        bypass_m = (np.abs(all_g_s - hz.s_center) <= 8.5) & (all_g_u * bypass_sgn >= 0.40) & (np.abs(all_g_u) <= 2.65)
+        pref_arr = np.where(bypass_m, np.maximum(pref_arr, 195), pref_arr)
+        risk_arr = np.where(bypass_m, np.minimum(risk_arr, 16), risk_arr)
         if hz.kind == "pit":
             ds_p = all_g_s - hz.s_center
             du_p = all_g_u - hz.u_offset
@@ -2808,9 +3000,9 @@ def _prepare_alps_native_map(
             x=float(all_g_pts[i, 0]),
             y=float(all_g_pts[i, 1]),
             z=float(all_g_pts[i, 2]),
-            risk=255 if static_pit_rim[i] else (10 if on_trail[i] else 58),
+            risk=255 if static_pit_rim[i] else int(risk_arr[i]),
             steppable=0 if static_pit_rim[i] else 255,
-            preferred=0 if static_pit_rim[i] else (255 if on_trail[i] else 0),
+            preferred=0 if static_pit_rim[i] else int(pref_arr[i]),
             weight=200,
         )
         for i in range(len(all_g_pts))
@@ -2847,9 +3039,9 @@ def _prepare_alps_native_map(
         for dz in np.arange(0.15, 1.50, 0.25):
             wall_list.append(np.column_stack([wx.astype(np.float32), wy.astype(np.float32), (wz + dz).astype(np.float32)]))
 
-    # Separating island obstacle wall (`s ∈ [s_split + 14.0, s_merge - 14.0]`) dividing Branch A and Branch B.
+    # Separating island obstacle wall (`s ∈ [s_split + 10.5, s_merge - 14.0]`) dividing Branch A and Branch B.
     for fk in route.forks:
-        s_isl = np.arange(fk.s_split + 14.0, fk.s_merge - 14.0 + 1e-6, 0.35)
+        s_isl = np.arange(fk.s_split + 10.5, fk.s_merge - 14.0 + 1e-6, 0.35)
         ipx = np.interp(s_isl, route.s_tab, route.xy_tab[:, 0])
         ipy = np.interp(s_isl, route.s_tab, route.xy_tab[:, 1])
         inx = np.interp(s_isl, route.s_tab, route.n_tab[:, 0])
@@ -2895,9 +3087,10 @@ def _merge_alps_hazards(vlm_labels: dict[str, dict[str, float]]) -> dict[str, di
     merged = {str(k): dict(v) for k, v in vlm_labels.items()}
     merged["gravel_path"] = {"risk": 0.04, "steppable": 1.0, "preferred_area": 1.0}
     merged["dirt_path"] = {"risk": 0.05, "steppable": 1.0, "preferred_area": 1.0}
+    merged["gravel"] = {"risk": 0.06, "steppable": 1.0, "preferred_area": 0.90}
     # Force off-trail grass non-preferred so live observations align with static trail-following cost.
     merged["grass"] = {"risk": max(0.22, float(merged.get("grass", {}).get("risk", 0.22))), "steppable": 1.0, "preferred_area": 0.0}
-    for h_key in ("water_puddle", "mud", "pothole", "fallen_tree", "rock", "barrier", "warning_sign"):
+    for h_key in ("water_puddle", "puddle", "mud", "pothole", "loose_rocks", "scree", "fallen_tree", "rock", "barrier", "warning_sign"):
         merged[h_key] = {"risk": 1.0, "steppable": 0.0, "preferred_area": 0.0}
     return merged
 
@@ -2912,17 +3105,21 @@ def _process_alps_rgbd(
     *,
     stride: int = 4,
     min_depth: float = 0.45,
-    max_depth: float = 13.5,
-    weight: int = 220,
+    max_depth: float = 12.0,
+    depth_far: float = 20.0,
+    weight: int = 64,
 ) -> tuple[RoamSanResult, list[TerrainSample]]:
-    d_clean = np.where(np.isfinite(depth) & (depth > 0.05), depth, 0.0).astype(np.float32)
+    far_clip = min(float(max_depth), float(depth_far) - 0.25)
+    d_clean = np.where(np.isfinite(depth) & (depth > 0.05) & (depth < far_clip), depth, 0.0).astype(np.float32)
     dx = np.abs(np.diff(d_clean, axis=1, prepend=d_clean[:, :1]))
     dy = np.abs(np.diff(d_clean, axis=0, prepend=d_clean[:1, :]))
     rel_lim_x = np.maximum(0.18, 0.06 * d_clean)
     rel_lim_y = np.maximum(0.24, 0.12 * d_clean)
     edge_mask = ((dx > rel_lim_x) | (dy > rel_lim_y) | (d_clean <= 0.0)).astype(np.uint8)
     dilated = cv2.dilate(edge_mask, np.ones((3, 3), np.uint8)) > 0
-    filtered_depth = np.where(dilated, 0.0, d_clean).astype(np.float32)
+    sil_mask = ((dx > np.maximum(0.80, 0.25 * d_clean)) | (dy > np.maximum(0.80, 0.25 * d_clean)) | (d_clean <= 0.0)).astype(np.uint8)
+    sil_dilated = cv2.dilate(sil_mask, np.ones((5, 5), np.uint8)) > 0
+    filtered_depth = np.where(dilated | sil_dilated, 0.0, d_clean).astype(np.float32)
 
     san_res, raw_samples = pipe.process_rgbd_frame(
         rgb, filtered_depth, K, c2w,
@@ -2946,6 +3143,7 @@ def _process_alps_rgbd(
         for idx_s, s in enumerate(raw_samples):
             if not in_box[idx_s]:
                 continue
+            dist_cam = math.hypot(s.x - cam_x, s.y - cam_y)
             if d_trail[idx_s] <= 3.0 and (float(pts_xyz[idx_s, 2]) - float(z_road_pts[idx_s])) <= -0.11:
                 z_rim = float(z_road_pts[idx_s])
                 for ox, oy in ((0.0, 0.0), (-0.35, 0.0), (0.35, 0.0), (0.0, -0.35), (0.0, 0.35)):
@@ -2956,20 +3154,35 @@ def _process_alps_rgbd(
                 continue
             d_z = float(dz[idx_s])
             if abs(d_z) <= 0.25:
-                ground_samples.append(s)
-            elif (0.25 < d_z <= 1.50) and s.risk >= 180 and s.steppable <= 64:
-                # Project vertical hazard faces (fallen log, boulders, barricades) 0.5m along camera ray so 0.25m planner cannot step over a 1-voxel curtain.
+                if dist_cam > 10.0:
+                    continue
+                if s.risk >= 165 and s.steppable <= 96 and d_trail[idx_s] <= 2.35:
+                    # Bridge sub-voxel stride gaps (0.22 m); full 0.48 m body radius is enforced natively in Rust nav_rt.
+                    z_rim = float(z_ref[idx_s])
+                    r_eff = 255 if s.risk >= 185 else s.risk
+                    s_eff = 0 if s.steppable <= 70 else s.steppable
+                    for ox, oy in ((0.0, 0.0), (-0.22, 0.0), (0.22, 0.0), (0.0, -0.22), (0.0, 0.22)):
+                        ground_samples.append(TerrainSample(
+                            x=s.x + ox, y=s.y + oy, z=z_rim,
+                            risk=r_eff,
+                            steppable=s_eff,
+                            preferred=0,
+                            weight=140,
+                        ))
+                else:
+                    ground_samples.append(s)
+            elif (0.25 < d_z <= 1.50) and s.risk >= 180 and s.steppable <= 64 and dist_cam <= 11.5:
+                # Project vertical hazard faces (fallen log, boulders, barricades) back along camera ray.
                 dx_v = s.x - cam_x
                 dy_v = s.y - cam_y
-                dist_v = math.hypot(dx_v, dy_v)
                 z_g = float(z_ref[idx_s])
-                offsets = (0.0, 0.25, 0.50) if dist_v > 1e-6 else (0.0,)
-                rx = dx_v / dist_v if dist_v > 1e-6 else 0.0
-                ry = dy_v / dist_v if dist_v > 1e-6 else 0.0
+                offsets = (0.0, 0.25, 0.50) if dist_cam > 1e-6 else (0.0,)
+                rx = dx_v / dist_cam if dist_cam > 1e-6 else 0.0
+                ry = dy_v / dist_cam if dist_cam > 1e-6 else 0.0
                 for back_m in offsets:
                     ground_samples.append(TerrainSample(
                         x=s.x + back_m * rx, y=s.y + back_m * ry, z=z_g,
-                        risk=s.risk, steppable=s.steppable, preferred=s.preferred, weight=s.weight,
+                        risk=s.risk, steppable=s.steppable, preferred=s.preferred, weight=140,
                     ))
     return san_res, ground_samples
 
@@ -3059,7 +3272,7 @@ def run_smoke(
     print(f"[roam_alps_smoke] SAN health: {san.health()}", flush=True)
 
     _ensure_blender_scene(blender_client, field)
-    engine = _create_alpine_engine(field, pitch_deg=10.0)
+    engine = _create_alpine_engine(field, pitch_deg=14.0)
     cid = engine._cameras["front_camera"]._cam_id
     route = field.route
 
@@ -3253,6 +3466,28 @@ def _query_baseline_path(
         mapd_log.close()
 
 
+def _pick_rolling_subgoal(cur_s: float, goal_s: float, route: RoamAlpsRoute, horizon_m: float = 160.0) -> float:
+    """Pick an intermediate sub-goal ~160 m ahead, clear of Y-forks and hazard centers."""
+    if goal_s - cur_s <= 205.0:
+        return goal_s
+    cand = min(goal_s, cur_s + horizon_m)
+    for _ in range(4):
+        shifted = False
+        for fk in route.forks:
+            if fk.s_split - 22.0 <= cand <= fk.s_merge + 15.0:
+                cand = min(goal_s, fk.s_merge + 18.0)
+                shifted = True
+        for hz in route.hazards:
+            if hz.s_center - 16.0 <= cand <= hz.s_center + 16.0:
+                cand = min(goal_s, hz.s_center + 18.0)
+                shifted = True
+        if not shifted:
+            break
+    if goal_s - cand < 45.0:
+        return goal_s
+    return cand
+
+
 def run_closed_loop(
     field: RoamAlpsField,
     out_dir: Path,
@@ -3275,7 +3510,9 @@ def run_closed_loop(
     map_root, map_pcd, static_buckets, live_buckets = _prepare_alps_native_map(field, case_dir)
     map_id = f"{field.scene_id}_map"
 
-    engine = _create_alpine_engine(field, start_s=s_init, max_linear_vel=2.2, pitch_deg=7.0)
+    engine = _create_alpine_engine(field, start_s=s_init, max_linear_vel=2.2, pitch_deg=14.0)
+    engine._cameras["front_camera"]._config.depth_far = 20.0
+    cam_depth_far = float(engine._cameras["front_camera"]._config.depth_far)
     blender_lock = threading.Lock()
     with blender_lock:
         _ensure_blender_scene(blender_client, field)
@@ -3318,7 +3555,8 @@ def run_closed_loop(
         assert init_frame is not None
         init_c2w = camera_optical_transform(engine.data, cid).copy()
         with blender_lock:
-            init_rgb = blender_client.render_onboard(init_c2w, width=640, height=480, fovy_deg=60.0, samples=cycles_samples)
+            init_rgb_sm = blender_client.render_onboard(init_c2w, width=224, height=168, fovy_deg=60.0, samples=max(2, cycles_samples))
+        init_rgb = cv2.resize(init_rgb_sm, (640, 480), interpolation=cv2.INTER_LINEAR)
         init_labels = _merge_alps_hazards(pipe.refresh_labels(init_rgb))
         pipe.labels = init_labels
         print(f"[{run_tag}] Init VLM ({vlm_model}, {pipe.last_vlm_latency_ms:.0f}ms) labels={list(init_labels.keys())} rel_z={settled_rel_z:.3f}m", flush=True)
@@ -3328,9 +3566,9 @@ def run_closed_loop(
         env["LINGTU_TERRAIN_SEMANTICS_ENABLED"] = "true"
         env["LINGTU_TERRAIN_SEMANTICS_MIN_OBS"] = "24"
         env["LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M"] = f"{settled_rel_z:.4f}"
-        env["LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT"] = "2.8"
+        env["LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT"] = "1.2"
         env["LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS"] = "65.0"
-        env["LINGTU_TERRAIN_SEMANTICS_BSPLINE_WEIGHT"] = "0.45"
+        env["LINGTU_TERRAIN_SEMANTICS_BSPLINE_WEIGHT"] = "0.85"
 
         mapd_log = (case_dir / "mapd.log").open("wb")
         mapd_proc = subprocess.Popen([
@@ -3405,7 +3643,7 @@ def run_closed_loop(
 
         for _init_try in range(2):
             try:
-                init_san_res, init_samples = _process_alps_rgbd(pipe, init_rgb, init_frame.depth, init_frame.K, init_c2w, field)
+                init_san_res, init_samples = _process_alps_rgbd(pipe, init_rgb, init_frame.depth, init_frame.K, init_c2w, field, depth_far=cam_depth_far)
                 break
             except (OSError, TimeoutError):
                 if _init_try == 1:
@@ -3423,17 +3661,39 @@ def run_closed_loop(
         })
         last_sem_pub_s = time.monotonic()
 
-        gx, gy, _, _, _, _ = field.route.pose_at_s(goal_s)
-        gz = field.z_at(gx, gy) + settled_rel_z
-        goal_req = NavigationCommandRequest(
-            header=_header("map"), client_id="roam_alps", task_id=f"task-{run_tag}",
-            request_id=f"goal-{run_tag}-1", kind=int(NavigationCommandKind.GOAL),
-            goal=Pose(position=Point(x=gx, y=gy, z=gz), orientation=_quat_from_yaw_xyzw(0.0)),
-            max_speed_mps=field.max_speed_mps, acceptance_radius_m=0.55,
-            control_mode=int(NavigationControlMode.AUTONOMY),
-            map_path=str(map_pcd), map_id=map_id, map_frame="map",
-        )
-        goal_bytes = goal_req.encode_cdr()
+        final_gx, final_gy, _, _, _, _ = field.route.pose_at_s(goal_s)
+
+        def _build_goal_req(target_s: float, seq_idx: int, continue_motion: bool) -> tuple[NavigationCommandRequest, bytes]:
+            tx_g, ty_g, tdx, tdy, _, _ = field.route.pose_at_s(target_s)
+            tz_g = field.z_at(tx_g, ty_g) + settled_rel_z
+            yaw_g = math.atan2(tdy, tdx)
+            req = NavigationCommandRequest(
+                header=_header("map"),
+                client_id="roam_alps",
+                task_id=f"task-{run_tag}-{seq_idx}",
+                request_id=f"goal-{run_tag}-{seq_idx}",
+                kind=int(NavigationCommandKind.GOAL),
+                goal=Pose(position=Point(x=tx_g, y=ty_g, z=tz_g), orientation=_quat_from_yaw_xyzw(yaw_g)),
+                max_speed_mps=field.max_speed_mps,
+                acceptance_radius_m=0.55,
+                continue_motion=continue_motion,
+                control_mode=int(NavigationControlMode.AUTONOMY),
+                map_path=str(map_pcd),
+                map_id=map_id,
+                map_frame="map",
+            )
+            return req, req.encode_cdr()
+
+        rolling_enabled = (goal_s - s_init) > 220.0
+        sub_seq = 1
+        active_sub_s = _pick_rolling_subgoal(s_init, goal_s, field.route) if rolling_enabled else goal_s
+        goal_req, goal_bytes = _build_goal_req(active_sub_s, sub_seq, continue_motion=False)
+        active_task_id = goal_req.task_id
+        pending_task_id: str | None = None
+        pending_sub_s = active_sub_s
+        pending_goal_bytes = b""
+        pending_acked = False
+        last_pending_send = 0.0
 
         pending_lock = threading.Lock()
         pending_item: tuple[float, float, np.ndarray, RoamSanResult, list[TerrainSample], dict[str, Any]] | None = None
@@ -3467,7 +3727,8 @@ def run_closed_loop(
                 with blender_lock:
                     if stop_event.is_set():
                         return
-                    w_rgb = blender_client.render_onboard(w_c2w, width=640, height=480, fovy_deg=60.0, samples=cycles_samples)
+                    w_rgb_sm = blender_client.render_onboard(w_c2w, width=224, height=168, fovy_deg=60.0, samples=max(2, cycles_samples))
+                w_rgb = cv2.resize(w_rgb_sm, (640, 480), interpolation=cv2.INTER_LINEAR)
                 if stop_event.is_set():
                     return
                 if want_vlm and (vlm_thread is None or not vlm_thread.is_alive()):
@@ -3480,7 +3741,7 @@ def run_closed_loop(
                     pipe.labels, pipe.last_description, pipe.last_vlm_latency_ms = upd
                 for _att in range(3):
                     try:
-                        s_res, g_samples = _process_alps_rgbd(pipe, w_rgb, w_depth, w_K, w_c2w, field)
+                        s_res, g_samples = _process_alps_rgbd(pipe, w_rgb, w_depth, w_K, w_c2w, field, depth_far=cam_depth_far)
                         break
                     except (OSError, TimeoutError):
                         if stop_event.is_set() or _att == 2:
@@ -3536,16 +3797,56 @@ def run_closed_loop(
                 cmd_req_pub.publish_bytes(goal_bytes)
                 last_goal_send = now_m
 
+            if rolling_enabled and goal_active and pending_task_id is None and active_sub_s < goal_s - 0.5:
+                in_fork_win = any((fk.s_split - 10.0) <= cur_s <= (fk.s_merge + 4.0) for fk in field.route.forks)
+                if (active_sub_s - cur_s) <= (32.0 if in_fork_win else 85.0):
+                    next_sub_s = _pick_rolling_subgoal(cur_s, goal_s, field.route)
+                    if next_sub_s > active_sub_s + 5.0:
+                        sub_seq += 1
+                        p_req, p_bytes = _build_goal_req(next_sub_s, sub_seq, continue_motion=True)
+                        pending_task_id = p_req.task_id
+                        pending_sub_s = next_sub_s
+                        pending_goal_bytes = p_bytes
+                        pending_acked = False
+                        last_pending_send = 0.0
+
+            if pending_task_id is not None and not pending_acked and (now_m - last_pending_send) > 0.50:
+                cmd_req_pub.publish_bytes(pending_goal_bytes)
+                last_pending_send = now_m
+
             while (s := goal_status_sub.take()) is not None:
                 gs = NavigationGoalStatus.decode_cdr(s.payload)
-                if gs.task_id == goal_req.task_id:
+                if pending_task_id is not None and gs.task_id == pending_task_id:
+                    if gs.state == int(NavigationGoalState.PLANNING):
+                        pending_acked = True
+                    elif gs.state == int(NavigationGoalState.PATH_ACTIVE):
+                        active_task_id = pending_task_id
+                        active_sub_s = pending_sub_s
+                        pending_task_id = None
+                        pending_acked = False
+                        goal_active = True
+                        goal_state_name = "PATH_ACTIVE"
+                    elif gs.state == int(NavigationGoalState.REACHED):
+                        active_task_id = pending_task_id
+                        active_sub_s = pending_sub_s
+                        pending_task_id = None
+                        pending_acked = False
+                        goal_state_name = "REACHED"
+                        if active_sub_s >= goal_s - 0.5:
+                            goal_reached = True
+                    elif gs.state == int(NavigationGoalState.FAILED):
+                        raise RuntimeError(f"navd pending sub-goal failed ({gs.reason}) at s={cur_s:.1f}m")
+                elif gs.task_id == active_task_id:
                     goal_active = True
                     try:
                         goal_state_name = NavigationGoalState(gs.state).name
                     except ValueError:
                         goal_state_name = str(gs.state)
                     if gs.state == int(NavigationGoalState.REACHED):
-                        goal_reached = True
+                        if active_sub_s >= goal_s - 0.5:
+                            goal_reached = True
+                    elif gs.state == int(NavigationGoalState.CANCELLED) and gs.reason == "superseded_by_new_goal":
+                        pass
                     elif gs.state in (int(NavigationGoalState.FAILED), int(NavigationGoalState.CANCELLED)):
                         raise RuntimeError(f"navd terminated early: {goal_state_name} ({gs.reason}) at s={cur_s:.1f}m")
 
@@ -3588,7 +3889,7 @@ def run_closed_loop(
                 })
 
             san_busy = san_thread is not None and san_thread.is_alive()
-            if (not san_busy) and ((now_m - last_sem_pub_s) >= 0.15 or (cur_s - last_san_s) >= 1.0):
+            if (not san_busy) and (now_m - last_sem_pub_s) >= 0.02:
                 cam_f = engine.get_camera_data("front_camera")
                 if cam_f is not None:
                     c2w = camera_optical_transform(engine.data, cid).copy()
@@ -3614,7 +3915,12 @@ def run_closed_loop(
                 _save_bundle(case_dir.parent / f"{run_tag}_ckpt.pkl", field, records, san_events, baseline_xyz)
                 next_ckpt_s += 500.0
 
-            if goal_reached or (goal_active and math.hypot(gx - pos_xy[0], gy - pos_xy[1]) <= 0.65 and cmd_rx_count > 10):
+            if goal_reached or (
+                goal_active
+                and active_sub_s >= goal_s - 0.5
+                and math.hypot(final_gx - pos_xy[0], final_gy - pos_xy[1]) <= 0.65
+                and cmd_rx_count > 10
+            ):
                 reached_hold_steps += 1
                 if reached_hold_steps >= 20:
                     goal_reached = True
@@ -3647,11 +3953,21 @@ def run_closed_loop(
 
         forks_taken: dict[str, bool] = {}
         baseline_forks_branch_a: dict[str, bool] = {}
-        bs_s, bs_u = (
-            field.route.project_xy_to_su(baseline_xyz[:, 0], baseline_xyz[:, 1])[:2]
-            if len(baseline_xyz) >= 2
-            else (np.zeros(0), np.zeros(0))
-        )
+        if len(baseline_xyz) >= 2:
+            b_dense = [baseline_xyz[:1, :2]]
+            for _bi in range(len(baseline_xyz) - 1):
+                p0, p1 = baseline_xyz[_bi, :2], baseline_xyz[_bi + 1, :2]
+                seg_len = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+                if seg_len > 1.0:
+                    _n_sub = int(math.ceil(seg_len / 1.0))
+                    _ts = np.linspace(0.0, 1.0, _n_sub + 1)[1:, None]
+                    b_dense.append(p0[None, :] + (p1 - p0)[None, :] * _ts)
+                else:
+                    b_dense.append(p1[None, :])
+            b_xy_dense = np.vstack(b_dense)
+            bs_s, bs_u = field.route.project_xy_to_su(b_xy_dense[:, 0], b_xy_dense[:, 1])[:2]
+        else:
+            bs_s, bs_u = np.zeros(0), np.zeros(0)
         for fk in field.route.forks:
             if (s_init - 5.0) <= fk.s_split and fk.s_merge <= (goal_s + 5.0):
                 sub_f = traj[(s_rec >= fk.block_s - 6.0) & (s_rec <= fk.block_s + 6.0)]
@@ -3753,7 +4069,7 @@ def render_expedition_visuals(
     mm_x0, mm_x1, mm_y0, mm_y1 = bundle["minimap_bounds"]
 
     _ensure_blender_scene(blender_client, field)
-    engine = _create_alpine_engine(field, pitch_deg=10.0)
+    engine = _create_alpine_engine(field, pitch_deg=14.0)
     model, data = engine.model, engine.data
     route = field.route
 
