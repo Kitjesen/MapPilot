@@ -111,10 +111,34 @@ local simulation ONLY, NOT physical hardware qualification):
   - Sudden 90° juke (`5.66 s, 0.700 m, 0 col`), 3-person multi-actor crowd
     (`5.66 s, 0.778 m, 0 col`), blind-corner `1.1 m/s` pop-up (`5.26 s, 0.747 m,
     0 col`), narrow `1.15 m` bottleneck yield + resume (`6.54 s, 1.223 m, 0 col`).
-  - Known physical limit: in a physically impassable `1.15 m` bottleneck
-    (`0.62 + 0.44 = 1.06 m`) against a non-yielding NPC that walks straight into
-    the stopped robot, forward-only `vx >= 0` MPPI stops safely (`wall_col = 0`)
-    but cannot back out without a reverse-yield extension.
+  - Pass-2 dynamic perception & control hardening (`motion_layer.rs`, `navd.rs`,
+    `mppi_3d.rs`, `tight_space_heading.rs`, local Windows x64 Release — NOT
+    hardware qualification):
+    - `MotionLayer` confirmed-turn continuity (`confirmed_turn`): keeps already-
+      confirmed dynamic tracks alive across sharp `>= 90°` direction reversals
+      (snapping velocity immediately instead of wiping `moving_frames` for
+      `0.40 s`), while preserving immediate `confirmed = false` handoff to
+      `LocalObstacleMap` on full stops so stationary bodies never go invisible.
+    - `ObstacleScene3D::new` (`navd.rs`): raises `motion_cfg.voxel_size_m` clamp
+      from `0.06` to `0.08 m` (`±16 cm` 5×5×5 BFS reach matching
+      `LtMotionLayerConfig::default()`, eliminating distant sparse-pedestrian
+      fragmentation) and increases `max_clearing_rays` from `512` to `1536`
+      (3× denser ray-clearing on 20k-point scans).
+    - `Mppi3dController`: adds 3-tick `cmd_hist` forward-braking coast dead-time
+      at `t = 0`, forbids `RELAXED_DYN` from advancing closer to a point-blank
+      actor's current pose `curr_xy` while still allowing sideways escape, and
+      adds strictly 3D-voxel-verified controlled reverse-yield (`vx < 0`) gated
+      exclusively to aligned centerline poses inside/blocking an impassable
+      narrow bottleneck against a closing actor (backs out into wide passing
+      bays while strictly halting if a rear wall blocks retreat).
+    - Permanent 10 Hz LiDAR + `MotionLayer` + `LocalEsdf3d` + `Mppi3d` E2E
+      regression coverage (`mppi_lidar_dynamic_e2e` expanded from 2 to 5 real
+      LiDAR scenarios: Head-On, Crossing, 90° Juke, Sudden Stop on Centerline,
+      Sparse 10-pt Pedestrian with `13.6 cm` gaps) plus unit regressions
+      (`sharp_juke_keeps_track_confirmed`, `point_blank_popup_never_advances`,
+      `narrow_bottleneck_reverse_yield_and_rear_wall_stop`): `193/193` Release
+      Rust tests passing (`lingtu_nav_core` 126, `lingtu_nav_rt` 55,
+      `tight_space_heading` 5, `navd_e2e` 7).
 - True 3D `+15°` sloped ramp (`z = 0.45 → 1.25 m`) + upper-landing overhang:
   `reached_collision_free = true`, `overhang_dodge_y = 0.58 m`.
 - Concave U-trap deadlock: escalates `Blocked("mppi_local_minima_stall")`

@@ -967,9 +967,9 @@ fn mppi_lidar_dynamic_e2e() {
             }
         }
     }
-    fn append_ped(pts: &mut Vec<[f32; 3]>, cx: f64, cy: f64, r: f64) {
-        for ang_i in 0..28 {
-            let a = (ang_i as f64) * (2.0 * std::f64::consts::PI / 28.0);
+    fn append_ped(pts: &mut Vec<[f32; 3]>, cx: f64, cy: f64, r: f64, ang_steps: usize) {
+        for ang_i in 0..ang_steps {
+            let a = (ang_i as f64) * (2.0 * std::f64::consts::PI / ang_steps as f64);
             let x = (cx + r * a.cos()) as f32;
             let y = (cy + r * a.sin()) as f32;
             for iz in 2..=14 {
@@ -980,6 +980,7 @@ fn mppi_lidar_dynamic_e2e() {
     fn run_e2e(
         half_width: f64,
         goal_x: f64,
+        ang_steps: usize,
         ped_fn: impl Fn(f64) -> (f64, f64, bool),
     ) -> (bool, f64, usize, usize, usize) {
         let mut cfg = NavdConfig::default();
@@ -1043,7 +1044,7 @@ fn mppi_lidar_dynamic_e2e() {
                 let shift = (tick * 137) % pts.len().max(1);
                 pts.rotate_left(shift);
                 if vis {
-                    append_ped(&mut pts, px, py, 0.22);
+                    append_ped(&mut pts, px, py, 0.22, ang_steps);
                 }
                 scene.ingest_cloud(pos, &make_cloud(&pts, t), t, t);
                 max_dyn = max_dyn.max(scene.dynamic_cluster_count());
@@ -1116,19 +1117,54 @@ fn mppi_lidar_dynamic_e2e() {
 
     // 1. Head-on 0.85 m/s pedestrian in 2.2 m hallway.
     let (r_ho, sep_ho, w_ho, dyn_ho, pred_ho) =
-        run_e2e(1.10, 3.6, |t| (3.4 - 0.85 * t, 0.05, true));
+        run_e2e(1.10, 3.6, 28, |t| (3.4 - 0.85 * t, 0.05, true));
     assert!(
         r_ho && w_ho == 0 && sep_ho >= 0.53 && dyn_ho >= 1 && pred_ho >= 1,
         "E2E LiDAR head-on failed: reach={r_ho} sep={sep_ho:.3} wall={w_ho} dyn={dyn_ho} pred={pred_ho}"
     );
 
     // 2. Lateral crossing 0.80 m/s pedestrian in 2.4 m hallway.
-    let (r_cr, sep_cr, w_cr, dyn_cr, pred_cr) = run_e2e(1.20, 3.6, |t| {
+    let (r_cr, sep_cr, w_cr, dyn_cr, pred_cr) = run_e2e(1.20, 3.6, 28, |t| {
         let py = -1.0 + 0.80 * t;
         (1.8, py, py.abs() < 1.15)
     });
     assert!(
         r_cr && w_cr == 0 && sep_cr >= 0.53 && dyn_cr >= 1 && pred_cr >= 1,
         "E2E LiDAR crossing failed: reach={r_cr} sep={sep_cr:.3} wall={w_cr} dyn={dyn_cr} pred={pred_cr}"
+    );
+
+    // 3. Real LiDAR 90 deg juke: MotionLayer keeps track confirmed across sudden turn.
+    let (r_jk, sep_jk, w_jk, dyn_jk, pred_jk) = run_e2e(1.20, 3.6, 28, |t| {
+        if t < 1.5 {
+            (3.2 - 0.75 * t, 0.05, true)
+        } else {
+            let py = 0.05 - 0.75 * (t - 1.5);
+            (3.2 - 0.75 * 1.5, py, py.abs() < 1.12)
+        }
+    });
+    assert!(
+        r_jk && w_jk == 0 && sep_jk >= 0.53 && dyn_jk >= 1 && pred_jk >= 1,
+        "E2E LiDAR 90 deg juke failed: reach={r_jk} sep={sep_jk:.3} wall={w_jk} dyn={dyn_jk} pred={pred_jk}"
+    );
+
+    // 4. Real LiDAR sudden stop on centerline: hands off cleanly to LocalObstacleMap without invisibility.
+    let (r_st, sep_st, w_st, dyn_st, pred_st) = run_e2e(1.20, 3.6, 28, |t| {
+        if t < 1.4 {
+            (1.8, -1.0 + 0.75 * t, true)
+        } else {
+            (1.8, -1.0 + 0.75 * 1.4, true)
+        }
+    });
+    assert!(
+        r_st && w_st == 0 && sep_st >= 0.53 && dyn_st >= 1 && pred_st >= 1,
+        "E2E LiDAR sudden stop failed: reach={r_st} sep={sep_st:.3} wall={w_st} dyn={dyn_st} pred={pred_st}"
+    );
+
+    // 5. Real LiDAR sparse 10-point pedestrian (~13.6 cm chord gap): 0.08 m MotionLayer + 1536 rays stays locked.
+    let (r_sp, sep_sp, w_sp, dyn_sp, pred_sp) =
+        run_e2e(1.15, 3.6, 10, |t| (3.4 - 0.85 * t, 0.05, true));
+    assert!(
+        r_sp && w_sp == 0 && sep_sp >= 0.53 && dyn_sp >= 1 && pred_sp >= 1,
+        "E2E LiDAR sparse pedestrian failed: reach={r_sp} sep={sep_sp:.3} wall={w_sp} dyn={dyn_sp} pred={pred_sp}"
     );
 }

@@ -1437,8 +1437,11 @@ impl ObstacleScene3D {
         let local_map = LocalObstacleMap::new(lm_cfg)
             .unwrap_or_else(|| LocalObstacleMap::new(LocalMapConfig::default()).unwrap());
         let mut motion_cfg = LtMotionLayerConfig::default();
-        motion_cfg.voxel_size_m = res.clamp(0.06, 0.15);
+        // Use >= 0.08 m voxels so 5x5x5 BFS (+/-16 cm reach) avoids fragmenting distant sparse
+        // pedestrian torsos/legs, and triple ray-clearing budget for dense 20k-pt Mid-360 scans.
+        motion_cfg.voxel_size_m = res.clamp(0.08, 0.15);
         motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 6.0);
+        motion_cfg.max_clearing_rays = 1536;
         let motion_layer = MotionLayer::new(motion_cfg);
         let grid = SceneGridCache::new(cfg, local_map.meta().bitmap_bytes);
         Self {

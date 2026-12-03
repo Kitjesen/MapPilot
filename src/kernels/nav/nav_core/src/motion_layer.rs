@@ -2517,10 +2517,23 @@ impl MotionLayer {
                 } else {
                     1.0
                 };
-                let plausible_xy = cluster.vx.hypot(cluster.vy) >= self.config.dynamic_min_speed_mps
+                // An already-confirmed actor making a sharp turn (>~72 deg juke) should keep its
+                // track and snap velocity to the new heading instead of dropping out for 4 frames.
+                let confirmed_turn = previous.confirmed
+                    && raw_speed >= self.config.dynamic_min_speed_mps
                     && raw_speed <= self.config.dynamic_max_speed_mps
-                    && (previous.moving_frames == 0
-                        || direction_cos >= self.config.dynamic_min_dir_cos);
+                    && raw_vz.abs() <= self.config.dynamic_max_z_speed_mps
+                    && direction_cos < self.config.dynamic_min_dir_cos;
+                if confirmed_turn {
+                    cluster.vx = raw_vx;
+                    cluster.vy = raw_vy;
+                    cluster.vz = raw_vz;
+                }
+                let plausible_xy = confirmed_turn
+                    || (cluster.vx.hypot(cluster.vy) >= self.config.dynamic_min_speed_mps
+                        && raw_speed <= self.config.dynamic_max_speed_mps
+                        && (previous.moving_frames == 0
+                            || direction_cos >= self.config.dynamic_min_dir_cos));
                 if previous.confirmed
                     && plausible_xy
                     && raw_speed >= self.config.dynamic_min_speed_mps
@@ -2546,7 +2559,12 @@ impl MotionLayer {
                 } else {
                     0
                 }) + u32::from(has_free_evidence);
-                if plausible_motion {
+                if confirmed_turn {
+                    if let Some(&prev_sup) = previous.support_history.back() {
+                        track.support_history.push_back(prev_sup);
+                    }
+                    track.support_history.push_back(candidate.support);
+                } else if plausible_motion {
                     track.support_history = previous.support_history.clone();
                     track.support_history.push_back(candidate.support);
                     while track.support_history.len() > (self.config.dynamic_confirm_frames as usize)
@@ -2557,13 +2575,20 @@ impl MotionLayer {
                     track.support_history.push_back(candidate.support);
                 }
                 let required_motion_frames = self.config.dynamic_confirm_frames - 1;
-                let support_translated = track.support_history.len()
-                    >= (self.config.dynamic_confirm_frames as usize)
-                    && has_rigid_shift(
-                        track.support_history.front().unwrap(),
-                        track.support_history.back().unwrap(),
-                        self.config.voxel_size_m,
-                    );
+                let support_translated = if previous.confirmed
+                    && plausible_motion
+                    && track.support_history.len() < (self.config.dynamic_confirm_frames as usize)
+                {
+                    // Preserve continuity for 1-2 frames while support history refills after a turn.
+                    true
+                } else {
+                    track.support_history.len() >= (self.config.dynamic_confirm_frames as usize)
+                        && has_rigid_shift(
+                            track.support_history.front().unwrap(),
+                            track.support_history.back().unwrap(),
+                            self.config.voxel_size_m,
+                        )
+                };
                 track.confirmed = track.observations >= self.config.dynamic_confirm_frames
                     && track.moving_frames >= required_motion_frames
                     && track.free_evidence_frames >= self.config.dynamic_free_min_frames
@@ -2795,6 +2820,66 @@ mod tests {
         assert!(layer.last_clusters_scratch[0].vx > 0.5);
         assert_eq!(layer.prepare_predicted_volumes(1.2), 1);
         assert_eq!(layer.prepare_snapshot_predicted_dynamic(7, 1.2), 7);
+    }
+
+    // Confirmed dynamic actor making a sudden 90 deg juke stays tracked and snaps velocity immediately.
+    #[test]
+    fn sharp_juke_keeps_track_confirmed() {
+        let mut cfg = LtMotionLayerConfig::default();
+        cfg.voxel_size_m = 0.08;
+        cfg.decay_s = 10.0;
+        cfg.ray_clear_max_range_m = 4.0;
+        cfg.max_clearing_rays = 256;
+        cfg.dynamic_min_cells = 4;
+        cfg.dynamic_free_min_frames = 2;
+        cfg.dynamic_confirm_frames = 3;
+        cfg.dynamic_min_speed_mps = 0.25;
+        cfg.dynamic_max_speed_mps = 2.5;
+
+        let mut layer = MotionLayer::new(cfg);
+        let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.4, valid: 1 };
+        let mut free_rays = Vec::new();
+        for iy in -12..=12 {
+            let y = iy as f32 * 0.08;
+            for iz in 2..=6 {
+                free_rays.extend_from_slice(&[3.5, y, iz as f32 * 0.08, iz as f32 * 0.08]);
+            }
+        }
+        for s in [0.1, 0.2, 0.3] {
+            layer.update_from_scan(origin, &free_rays, s, None);
+        }
+        let make_box = |cx: f32, cy: f32| -> Vec<f32> {
+            let mut pts = Vec::new();
+            for dx in [-0.08_f32, 0.0, 0.08] {
+                for dy in [-0.08_f32, 0.0, 0.08] {
+                    pts.extend_from_slice(&[cx + dx, cy + dy, 0.32, 0.32]);
+                }
+            }
+            pts
+        };
+        // Move -X for 3 frames to confirm track.
+        for (k, x) in [2.4_f32, 2.3, 2.2].iter().enumerate() {
+            let t = 1.0 + k as f64 * 0.1;
+            layer.update_from_scan(origin, &make_box(*x, 0.0), t, None);
+            let _ = layer.prepare_dynamic_clusters(8, t);
+        }
+        assert_eq!(layer.dynamic_clusters().len(), 1, "should confirm before juke");
+
+        // Sudden 90 deg juke along -Y: must NOT drop track for 0.4 s and must snap vy < -0.5.
+        for (k, y) in [-0.10_f32, -0.20, -0.30, -0.40].iter().enumerate() {
+            let t = 1.3 + k as f64 * 0.1;
+            layer.update_from_scan(origin, &make_box(2.2, *y), t, None);
+            let n = layer.prepare_dynamic_clusters(8, t);
+            assert_eq!(n, 1, "90 deg juke dropped confirmed track at step {k}");
+            let c = layer.dynamic_clusters()[0];
+            assert!(
+                c.vy < -0.5 && c.vx.abs() < 0.25,
+                "velocity should snap to -Y at step {k}: vx={:.2} vy={:.2}",
+                c.vx,
+                c.vy
+            );
+            assert_eq!(layer.prepare_predicted_volumes(t), 1);
+        }
     }
 
     #[test]
