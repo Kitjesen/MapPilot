@@ -3156,7 +3156,6 @@ impl NavdRuntime {
                                 self.task_speed_limit,
                             );
                             recovery_escaping = assist.margin_escaping;
-                            using_scan_spline = assist.using_spline;
                             if assist.active {
                                 self.last_local_reason = assist.reason.to_owned();
                                 if assist.replanned {
@@ -4000,7 +3999,6 @@ impl NavdRuntime {
             self.smoother.reset();
             self.scan_local.reset_command_shaper();
             self.mppi_local.reset_shaper();
-            self.teleop_avoid.reset_command_shaper();
             LtNavTwist::default()
         } else if self.cfg.velocity_smoother_enabled && !using_scan_spline && !using_mppi {
             if self.smoother.set_target(decision.cmd, mono_s) == LT_SMOOTHER_ERR_OK {

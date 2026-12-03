@@ -1167,4 +1167,176 @@ fn mppi_lidar_dynamic_e2e() {
         r_sp && w_sp == 0 && sep_sp >= 0.53 && dyn_sp >= 1 && pred_sp >= 1,
         "E2E LiDAR sparse pedestrian failed: reach={r_sp} sep={sep_sp:.3} wall={w_sp} dyn={dyn_sp} pred={pred_sp}"
     );
+
+    // 6. Real 10 Hz LiDAR narrow choke (1.15 m) + wide bay (2.4 m): reverse-yield out of choke,
+    // swing cleanly into wide-bay shoulder for >= 0.55 m clearance, then resume to goal.
+    {
+        let mut cfg = NavdConfig::default();
+        cfg.obstacle_voxel_size_m = 0.05;
+        cfg.live_obstacle_inflation_radius_m = 0.31;
+        cfg.collision_cylinder_radius_m = 0.31;
+        cfg.collision_cylinder_offset_m = 0.17;
+        cfg.collision_clearance_below_m = 0.05;
+        cfg.collision_clearance_above_m = 0.35;
+        cfg.sensor_offset_z_m = 0.39;
+        cfg.octo_options.support_height_m = 0.39;
+        cfg.max_speed_mps = 0.85;
+        cfg.max_accel_mps2 = 1.0;
+        cfg.max_yaw_rate_rad_s = 1.1;
+        cfg.max_yaw_accel_rad_s2 = 3.0;
+
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let geofence = GeofenceStore::new(None);
+        let mut esdf = LocalEsdf3d::default();
+        let mut ctrl = Mppi3dController::new();
+        let mut mppi_cfg = cfg.mppi_config(0.25, None);
+        mppi_cfg.max_lateral_mps = 0.30;
+
+        let mut static_pts = Vec::new();
+        let bay_hw = 1.20_f32;
+        let choke_hw = 0.575_f32;
+        // Wide entry bay [-1.6, 0.5], narrow choke [0.5, 3.5], wide exit bay [3.5, 4.6].
+        append_wall(&mut static_pts, -1.6, -bay_hw, 0.5, -bay_hw);
+        append_wall(&mut static_pts, -1.6, bay_hw, 0.5, bay_hw);
+        append_wall(&mut static_pts, -1.6, -bay_hw, -1.6, bay_hw);
+        append_wall(&mut static_pts, 0.5, -bay_hw, 0.5, -choke_hw);
+        append_wall(&mut static_pts, 0.5, choke_hw, 0.5, bay_hw);
+        append_wall(&mut static_pts, 0.5, -choke_hw, 3.5, -choke_hw);
+        append_wall(&mut static_pts, 0.5, choke_hw, 3.5, choke_hw);
+        append_wall(&mut static_pts, 3.5, -bay_hw, 3.5, -choke_hw);
+        append_wall(&mut static_pts, 3.5, choke_hw, 3.5, bay_hw);
+        append_wall(&mut static_pts, 3.5, -bay_hw, 4.6, -bay_hw);
+        append_wall(&mut static_pts, 3.5, bay_hw, 4.6, bay_hw);
+        append_wall(&mut static_pts, 4.6, -bay_hw, 4.6, bay_hw);
+        for ix in -6..=18 {
+            for iy in -5..=5 {
+                static_pts.push([ix as f32 * 0.25, iy as f32 * 0.25, 0.0]);
+            }
+        }
+
+        let mut pos = [0.70, 0.0, 0.39];
+        let mut yaw = 0.0_f64;
+        let ref_path = [
+            [-0.8, 0.0, 0.39],
+            [0.7, 0.0, 0.39],
+            [2.2, 0.0, 0.39],
+            [3.8, 0.0, 0.39],
+        ];
+        let goal = [3.8, 0.0, 0.39];
+        for k in 0..4 {
+            let t = 0.1 * (k as f64 + 1.0);
+            let mut frame = static_pts.clone();
+            let shift = (k * 137) % frame.len().max(1);
+            frame.rotate_left(shift);
+            scene.ingest_cloud(pos, &make_cloud(&frame, t), t, t);
+        }
+
+        let mut delay_q: VecDeque<LtNavTwist> = VecDeque::from(vec![LtNavTwist::default(); 5]);
+        let mut vel = LtNavTwist::default();
+        let mut reached = false;
+        let mut min_sep = f64::INFINITY;
+        let mut min_x = pos[0];
+        let mut wall_hits = 0usize;
+        let mut max_dyn = 0usize;
+        let mut max_pred = 0usize;
+        let dt = 0.02;
+
+        for tick in 1..=900 {
+            let sim_t = tick as f64 * dt;
+            let t = 0.5 + sim_t;
+            let px = 3.4 - 0.70 * sim_t;
+            let py = 0.04;
+            let vis = px > -1.45;
+            if tick % 5 == 1 {
+                let mut pts = static_pts.clone();
+                let shift = (tick * 137) % pts.len().max(1);
+                pts.rotate_left(shift);
+                if vis {
+                    append_ped(&mut pts, px, py, 0.22, 28);
+                }
+                scene.ingest_cloud(pos, &make_cloud(&pts, t), t, t);
+                max_dyn = max_dyn.max(scene.dynamic_cluster_count());
+                max_pred = max_pred.max(scene.predicted_volume_count());
+            }
+            let map_gen = scene.generation();
+            let gf_rev = geofence.revision();
+            let outcome = scene.with_predicted_grid_view(pos, yaw, &geofence, true, t, |view| {
+                let gv = view.unwrap();
+                let (z_lo, z_hi) = Mppi3dController::local_z_bounds(pos, &ref_path, 0.17);
+                esdf.update_if_needed_for_z_range(&gv, pos, z_lo, z_hi, map_gen, gf_rev);
+                ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &mppi_cfg, &gv, &esdf)
+            });
+            let (raw_cmd, margin_esc) = match outcome {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, margin_escaping, .. } => (twist, margin_escaping),
+                Mppi3dStepOutcome::Blocked(_) => (LtNavTwist::default(), false),
+            };
+            let eval_in = build_final_eval_input(
+                &cfg,
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                false,
+                false,
+                false,
+                raw_cmd,
+                vel,
+                true,
+                Some((pos, yaw)),
+                None,
+                false,
+            );
+            let enforce = !margin_esc
+                && (ctrl.consecutive_blocked() > 0
+                    || ctrl.last_yaw_error_rad().abs() > cfg.heading_align_enter_rad);
+            let dec = scene.evaluate_safety(&eval_in, &geofence, enforce, t);
+            let cmd = if dec.stopped != 0 {
+                ctrl.reset_shaper();
+                LtNavTwist::default()
+            } else {
+                dec.cmd
+            };
+            delay_q.push_back(cmd);
+            let delayed = delay_q.pop_front().unwrap_or_default();
+            let alpha = dt / 0.18;
+            vel.vx += alpha * (delayed.vx - vel.vx);
+            vel.vy += alpha * (0.35 * delayed.vy - vel.vy);
+            vel.wz += alpha * (delayed.wz - vel.wz);
+            pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+            pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+            yaw = normalize_angle(yaw + vel.wz * dt);
+            min_x = min_x.min(pos[0]);
+
+            let (s, c) = yaw.sin_cos();
+            for sign in [1.0_f64, -1.0] {
+                let cx = pos[0] + sign * 0.17 * c;
+                let cy = pos[1] + sign * 0.17 * s;
+                // Exact clearance against narrow choke walls [0.5, 3.5] and wide bay walls.
+                let hit_bay = cy.abs() + 0.31 > bay_hw as f64 + 0.03
+                    || cx - 0.31 < -1.6 - 0.03
+                    || cx + 0.31 > 4.6 + 0.03;
+                let hit_choke = if cx >= 0.5 && cx <= 3.5 {
+                    cy.abs() + 0.31 > choke_hw as f64 + 0.03
+                } else {
+                    let edge_x = if cx < 0.5 { 0.5 } else { 3.5 };
+                    let edge_y = cy.abs().clamp(choke_hw as f64, bay_hw as f64);
+                    (cx - edge_x).hypot(cy.abs() - edge_y) < 0.31 - 0.03
+                };
+                if hit_bay || hit_choke {
+                    wall_hits += 1;
+                }
+            }
+            if vis {
+                let fsep = (pos[0] + 0.17 * c - px).hypot(pos[1] + 0.17 * s - py);
+                let rsep = (pos[0] - 0.17 * c - px).hypot(pos[1] - 0.17 * s - py);
+                min_sep = min_sep.min(fsep.min(rsep));
+            }
+        }
+        assert!(
+            reached && wall_hits == 0 && min_sep >= 0.55 && min_x < 0.30 && max_dyn >= 1 && max_pred >= 1,
+            "E2E LiDAR narrow choke reverse-yield failed: reach={reached} sep={min_sep:.3} min_x={min_x:.2} wall={wall_hits} dyn={max_dyn} pred={max_pred}"
+        );
+    }
 }

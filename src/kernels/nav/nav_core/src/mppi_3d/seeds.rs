@@ -1,0 +1,718 @@
+//! Structured multi-modal seed builders and fixed AR(1) Gaussian noise bank for MPPI.
+
+use super::*;
+
+impl Mppi3dController {
+    /// Build the 12 core cruise seeds (warm-start, pure pursuit, forward arc fan, S-dodge).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_core_seeds(
+        &mut self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        start_s: f64,
+        d_goal_xy: f64,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> usize {
+        let mut idx = 0usize;
+
+        // Seed 0: pure warm-start elitism anchor.
+        self.candidates[idx] = self.u_seq;
+        for step_u in &mut self.candidates[idx] {
+            step_u[0] = step_u[0].clamp(0.0, v_max);
+            step_u[1] = step_u[1].clamp(-vy_max, vy_max);
+            step_u[2] = step_u[2].clamp(-w_max, w_max);
+        }
+        idx += 1;
+
+        // Seeds 1..=2: spatial pure-pursuit seeds at 2 speed scales (fast cold-start convergence).
+        for &v_scale in &[1.0_f64, 0.55] {
+            self.candidates[idx] = self.build_pursuit_seed(
+                pos,
+                start_cy,
+                start_sy,
+                start_s,
+                d_goal_xy,
+                v_max * v_scale,
+                vy_max,
+                w_max,
+            );
+            idx += 1;
+        }
+
+        // Fast forward arc fan spanning full left/right turn envelope.
+        let wz_fracs = [0.0, 0.14, -0.14, 0.36, -0.36, 0.72, -0.72];
+        let vx_fast = (0.95 * v_max).clamp(0.0, v_max);
+        for &wf in &wz_fracs {
+            let wz = (wf * w_max).clamp(-w_max, w_max);
+            self.candidates[idx] = [[vx_fast, 0.0, wz]; HORIZON_STEPS];
+            idx += 1;
+        }
+
+        // Fast S-curve dodge-and-rejoin arcs (left/right).
+        for &w1 in &[0.70_f64, -0.70] {
+            let w2 = -0.45 * w1.signum();
+            let vx = (0.60 * v_max).clamp(0.0, v_max);
+            let mut seq = [[0.0; 3]; HORIZON_STEPS];
+            for (t, u) in seq.iter_mut().enumerate() {
+                let wf = if t < 4 {
+                    w1
+                } else if t < 9 {
+                    w2
+                } else {
+                    0.0
+                };
+                *u = [vx, 0.0, (wf * w_max).clamp(-w_max, w_max)];
+            }
+            self.candidates[idx] = seq;
+            idx += 1;
+        }
+        idx
+    }
+
+    /// Append tight-space, dynamic-yield, strafe, and in-place turn seeds (runs BEFORE noise in
+    /// cluttered/dynamic scenes so branch-and-bound prunes noise rollouts aggressively).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_extra_seeds(
+        &mut self,
+        start_idx: usize,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+        in_stair_regime: bool,
+    ) -> usize {
+        let mut idx = start_idx;
+        let max_seeds = K_MAX_SEEDS;
+
+        // Slow forward arc fan.
+        let wz_fracs = [0.0, 0.14, -0.14, 0.36, -0.36, 0.72, -0.72];
+        let vx_slow = (0.48 * v_max).clamp(0.0, v_max);
+        for &wf in &wz_fracs {
+            if idx >= max_seeds {
+                break;
+            }
+            let wz = (wf * w_max).clamp(-w_max, w_max);
+            self.candidates[idx] = [[vx_slow, 0.0, wz]; HORIZON_STEPS];
+            idx += 1;
+        }
+
+        // S-curve dodge-and-rejoin arcs (gentler amplitude on stairs, still enables obstacle bypass).
+        let scurve_specs: &[(f64, f64)] = if in_stair_regime {
+            &[(0.78_f64, -0.52_f64), (-0.78, 0.52)]
+        } else {
+            &[(0.95_f64, -0.65_f64), (-0.95, 0.65)]
+        };
+        for &(w1, w2) in scurve_specs {
+            if idx >= max_seeds {
+                break;
+            }
+            let vx = (0.45 * v_max).clamp(0.0, v_max);
+            let mut seq = [[0.0; 3]; HORIZON_STEPS];
+            for (t, u) in seq.iter_mut().enumerate() {
+                let wf = if t < 4 {
+                    w1
+                } else if t < 9 {
+                    w2
+                } else {
+                    0.0
+                };
+                *u = [vx, 0.0, (wf * w_max).clamp(-w_max, w_max)];
+            }
+            self.candidates[idx] = seq;
+            idx += 1;
+        }
+
+        // Parallel-lane tangent alignment seeds.
+        for &(vf, vy_sign) in &[(0.65_f64, 1.0_f64), (0.65_f64, -1.0_f64)] {
+            if idx >= max_seeds {
+                break;
+            }
+            self.candidates[idx] = self.build_parallel_lane_seed(
+                pos,
+                start_cy,
+                start_sy,
+                (vf * v_max).clamp(0.0, v_max),
+                vy_sign * vy_max,
+                w_max,
+            );
+            idx += 1;
+        }
+
+        // Strafe-assisted tight corridor centering & passing.
+        let strafe_specs: [(f64, f64, f64); 4] = [
+            (0.45, 0.85, 0.0),
+            (0.45, -0.85, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, -1.0, 0.0),
+        ];
+        for &(vf, vyf, wf) in &strafe_specs {
+            if idx >= max_seeds {
+                break;
+            }
+            let u = [
+                (vf * v_max).clamp(0.0, v_max),
+                (vyf * vy_max).clamp(-vy_max, vy_max),
+                (wf * w_max).clamp(-w_max, w_max),
+            ];
+            self.candidates[idx] = [u; HORIZON_STEPS];
+            idx += 1;
+        }
+
+        // Pure in-place rotations above RL gait deadband + full brake (brake only on steep stairs).
+        let rot_wf: &[f64] = if in_stair_regime {
+            &[0.0]
+        } else {
+            &[1.0_f64, -1.0, 0.70, -0.70, 0.0]
+        };
+        for &wf in rot_wf {
+            if idx >= max_seeds {
+                break;
+            }
+            let wz = (wf * w_max).clamp(-w_max, w_max);
+            self.candidates[idx] = [[0.0, 0.0, wz]; HORIZON_STEPS];
+            idx += 1;
+        }
+
+        // Turn-first in-place 90-deg spins are skipped on steep stairs; keep narrow shoulder-bypass
+        // seeds so legitimate obstacle avoidance on stairs still converges cleanly.
+        if !in_stair_regime {
+            for &sign in &[1.0_f64, -1.0] {
+                if idx >= max_seeds {
+                    break;
+                }
+                let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                for (t, u) in seq.iter_mut().enumerate() {
+                    if t < 5 {
+                        *u = [0.0, 0.0, sign * 0.90 * w_max];
+                    } else {
+                        *u = [0.55 * v_max, 0.0, sign * 0.25 * w_max];
+                    }
+                }
+                self.candidates[idx] = seq;
+                idx += 1;
+            }
+            // Compact passing-bay pull-in & hold seeds: turn into open shoulder, slide clear of
+            // centerline, then brake & align so short passing bays before a narrow choke never
+            // drive into the choke corner wall.
+            for &sign in &[1.0_f64, -1.0] {
+                if idx >= max_seeds {
+                    break;
+                }
+                let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                for (t, u) in seq.iter_mut().enumerate() {
+                    if t < 5 {
+                        *u = [0.15 * v_max, sign * vy_max, sign * 0.95 * w_max];
+                    } else if t < 12 {
+                        *u = [0.65 * v_max, sign * vy_max, sign * 0.20 * w_max];
+                    } else {
+                        *u = [0.0, 0.0, -sign * 0.75 * w_max];
+                    }
+                }
+                self.candidates[idx] = seq;
+                idx += 1;
+            }
+        }
+
+        // Closed-loop laterally-shifted shoulder-tracking seeds along `ref_local` normals.
+        let shoulder_specs: &[(f64, f64)] = if in_stair_regime {
+            &[
+                (0.45_f64, 0.85_f64),
+                (-0.45, 0.85),
+                (0.62, 0.65),
+                (-0.62, 0.65),
+            ]
+        } else {
+            &[
+                (0.64_f64, 0.90_f64),
+                (-0.64, 0.90),
+                (0.80, 0.85),
+                (-0.80, 0.85),
+                (0.62, 0.45),
+                (-0.62, 0.45),
+            ]
+        };
+        for &(lat_off, v_frac) in shoulder_specs {
+            if idx >= max_seeds {
+                break;
+            }
+            self.candidates[idx] = self.build_shoulder_seed(
+                pos,
+                start_cy,
+                start_sy,
+                lat_off,
+                (v_frac * v_max).clamp(0.0, v_max),
+                vy_max,
+                w_max,
+            );
+            idx += 1;
+        }
+        idx
+    }
+
+    pub(super) fn append_noise_candidates(
+        &mut self,
+        start_idx: usize,
+        noise_count: usize,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> usize {
+        let mut idx = start_idx;
+        let limit = noise_count.min(K_NOISE_TOTAL);
+        for k in 0..limit {
+            if idx >= K_MAX_TOTAL {
+                break;
+            }
+            let noise = &self.noise_bank[k];
+            let dst = &mut self.candidates[idx];
+            for t in 0..HORIZON_STEPS {
+                dst[t] = [
+                    (self.u_seq[t][0] + noise[t][0] * v_max).clamp(0.0, v_max),
+                    (self.u_seq[t][1] + noise[t][1] * vy_max).clamp(-vy_max, vy_max),
+                    (self.u_seq[t][2] + noise[t][2] * w_max).clamp(-w_max, w_max),
+                ];
+            }
+            idx += 1;
+        }
+        idx
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_pursuit_seed(
+        &self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        start_s: f64,
+        _d_goal_xy: f64,
+        v_cap: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> [[f64; 3]; HORIZON_STEPS] {
+        let mut seq = [[0.0; 3]; HORIZON_STEPS];
+        let mut sx = pos[0];
+        let mut sy = pos[1];
+        let mut cy = start_cy;
+        let mut s_y = start_sy;
+        let mut hint = 0usize;
+        let _ = start_s;
+        let la = (0.45 + 0.35 * v_cap).clamp(0.45, 0.90);
+
+        for step_u in &mut seq {
+            let (s_cur, _, _, _, _, _, _, next_hint) = self.project_local(sx, sy, hint);
+            hint = next_hint;
+            let target = self.sample_ref_at_s((s_cur + la).min(self.ref_total_s));
+            let dx = target[0] - sx;
+            let dy = target[1] - sy;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= 0.0064 {
+                *step_u = [0.0; 3];
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            let err_fwd = cy * dx + s_y * dy;
+            let err_lat = -s_y * dx + cy * dy;
+            let yaw_err = err_lat.atan2(err_fwd);
+            let wz = (1.9 * yaw_err).clamp(-w_max, w_max);
+            let ay = yaw_err.abs();
+            let align_scale = if ay >= 1.10 {
+                0.0
+            } else if ay <= 0.30 {
+                1.0
+            } else {
+                1.0 - (ay - 0.30) * (1.0 / 0.80)
+            };
+            let vx = (v_cap * align_scale * (dist * (1.0 / 0.45)).clamp(0.25, 1.0)).clamp(0.0, v_cap);
+            let vy = if align_scale > 0.25 {
+                (0.45 * err_lat).clamp(-vy_max * 0.5, vy_max * 0.5)
+            } else {
+                0.0
+            };
+            *step_u = [vx, vy, wz];
+            let half_d = 0.5 * wz * HORIZON_DT_S;
+            let h2 = half_d * half_d;
+            let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+            let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+            let mc = cy * ch - s_y * sh;
+            let ms = s_y * ch + cy * sh;
+            sx += (vx * mc - vy * ms) * HORIZON_DT_S;
+            sy += (vx * ms + vy * mc) * HORIZON_DT_S;
+            cy = mc * ch - ms * sh;
+            s_y = ms * ch + mc * sh;
+        }
+        seq
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_shoulder_seed(
+        &self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        lateral_offset_m: f64,
+        v_cap: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> [[f64; 3]; HORIZON_STEPS] {
+        let mut seq = [[0.0; 3]; HORIZON_STEPS];
+        let mut sx = pos[0];
+        let mut sy = pos[1];
+        let mut cy = start_cy;
+        let mut s_y = start_sy;
+        let mut hint = 0usize;
+        let la_cruise = (0.35 + 0.20 * v_cap).clamp(0.35, 0.55);
+
+        for step_u in &mut seq {
+            let (s_cur, _, signed_cross, tan_cos, tan_sin, _, _, next_hint) =
+                self.project_local(sx, sy, hint);
+            hint = next_hint;
+            // Cut sharply off the centerline until near the target shoulder, then lengthen
+            // lookahead so the chassis straightens cleanly parallel to the corridor wall.
+            let lat_rem = (lateral_offset_m - signed_cross).abs();
+            let la = if lat_rem > 0.22 { 0.30 } else { la_cruise };
+            let base = self.sample_ref_at_s((s_cur + la).min(self.ref_total_s));
+            // Offset target along left-hand path normal `(-tan_sin, tan_cos)`.
+            let tx = base[0] - lateral_offset_m * tan_sin;
+            let ty = base[1] + lateral_offset_m * tan_cos;
+            let dx = tx - sx;
+            let dy = ty - sy;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= 0.0064 {
+                *step_u = [0.0; 3];
+                continue;
+            }
+            let err_fwd = cy * dx + s_y * dy;
+            let err_lat = -s_y * dx + cy * dy;
+            let yaw_err = err_lat.atan2(err_fwd);
+            let wz = (2.6 * yaw_err).clamp(-w_max, w_max);
+            let ay = yaw_err.abs();
+            let align_scale = if ay >= 1.25 {
+                0.45
+            } else if ay <= 0.45 {
+                1.0
+            } else {
+                1.0 - 0.55 * (ay - 0.45) * (1.0 / 0.80)
+            };
+            let vx = (v_cap * align_scale).clamp(0.0, v_cap);
+            let vy = (0.85 * err_lat).clamp(-vy_max, vy_max);
+            *step_u = [vx, vy, wz];
+            let half_d = 0.5 * wz * HORIZON_DT_S;
+            let h2 = half_d * half_d;
+            let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+            let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+            let mc = cy * ch - s_y * sh;
+            let ms = s_y * ch + cy * sh;
+            sx += (vx * mc - 0.35 * vy * ms) * HORIZON_DT_S;
+            sy += (vx * ms + 0.35 * vy * mc) * HORIZON_DT_S;
+            cy = mc * ch - ms * sh;
+            s_y = ms * ch + mc * sh;
+        }
+        seq
+    }
+
+    /// Build controlled reverse-yield seeds for impassable narrow bottlenecks with oncoming
+    /// dynamic actors (backs up centered along `ref_local` tangent; strictly checked against
+    /// rear 3D static voxels in `evaluate_rollout_impl`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_reverse_yield_seeds(
+        &mut self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        v_rev_max: f64,
+        vy_max: f64,
+        w_max: f64,
+        narrow_bottleneck: bool,
+    ) -> usize {
+        let specs: [(f64, f64, f64, usize); 7] = [
+            (1.0, 0.0, 0.0, HORIZON_STEPS),
+            (0.75, 0.0, 0.0, HORIZON_STEPS),
+            (0.50, 0.0, 0.0, HORIZON_STEPS),
+            (0.95, 0.22, 0.0, HORIZON_STEPS),
+            (0.95, -0.22, 0.0, HORIZON_STEPS),
+            // Pure lateral bay-shoulder sidestep when rear wall blocks further reversing.
+            (0.0, 0.0, -1.0, 0),
+            (0.0, 0.0, 1.0, 0),
+        ];
+        let mut idx = 0usize;
+        for &(v_frac, wz_bias, vy_sign, center_steps) in &specs {
+            let vx = -(v_frac * v_rev_max);
+            let mut seq = [[0.0; 3]; HORIZON_STEPS];
+            let mut sx = pos[0];
+            let mut sy = pos[1];
+            let mut cy = start_cy;
+            let mut s_y = start_sy;
+            let mut hint = 0usize;
+            for (t, step_u) in seq.iter_mut().enumerate() {
+                let (_, _, signed_cross, tan_cos, tan_sin, _, _, next_hint) =
+                    self.project_local(sx, sy, hint);
+                hint = next_hint;
+                let (wz, vy) = if t < center_steps {
+                    let cos_e = cy * tan_cos + s_y * tan_sin;
+                    let sin_e = cy * tan_sin - s_y * tan_cos;
+                    let yaw_err = sin_e.atan2(cos_e);
+                    let wz = (2.0 * yaw_err + 0.8 * signed_cross + wz_bias)
+                        .clamp(-0.65_f64.min(w_max), 0.65_f64.min(w_max));
+                    let vy = (-0.75 * signed_cross).clamp(-vy_max, vy_max);
+                    (wz, vy)
+                } else {
+                    (
+                        wz_bias.clamp(-0.85_f64.min(w_max), 0.85_f64.min(w_max)),
+                        (vy_sign * vy_max).clamp(-vy_max, vy_max),
+                    )
+                };
+                *step_u = [vx, vy, wz];
+                let half_d = 0.5 * wz * HORIZON_DT_S;
+                let h2 = half_d * half_d;
+                let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+                let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+                let mc = cy * ch - s_y * sh;
+                let ms = s_y * ch + cy * sh;
+                sx += (vx * mc - 0.35 * vy * ms) * HORIZON_DT_S;
+                sy += (vx * ms + 0.35 * vy * mc) * HORIZON_DT_S;
+                cy = mc * ch - ms * sh;
+                s_y = ms * ch + mc * sh;
+            }
+            self.candidates[idx] = seq;
+            idx += 1;
+        }
+        // Compact smooth reverse S-park seeds: swing off centerline into passing bay while
+        // maintaining longitudinal runway, then counter-steer parallel to the bay wall.
+        // Only emit delayed-turn seeds while still inside the narrow choke walls so the robot
+        // never suffers receding-horizon procrastination once out in the wide passing bay.
+        let spark_specs: [(f64, f64, usize); 6] = [
+            (0.95, 1.0, 0),
+            (0.95, -1.0, 0),
+            (0.70, 1.0, 0),
+            (0.70, -1.0, 0),
+            (0.85, 1.0, 3),
+            (0.85, -1.0, 3),
+        ];
+        let spark_count = if narrow_bottleneck { 6 } else { 4 };
+        let wz_s = 0.85_f64.min(w_max);
+        for &(v_frac, side, delay_t) in &spark_specs[..spark_count] {
+            let mut seq = [[0.0; 3]; HORIZON_STEPS];
+            let vx_swing = -(v_frac * v_rev_max);
+            let vx_align = -(0.55 * v_frac * v_rev_max);
+            for (t, step_u) in seq.iter_mut().enumerate() {
+                if t < delay_t {
+                    *step_u = [vx_swing, 0.0, 0.0];
+                } else if t == delay_t {
+                    *step_u = [vx_swing, -0.5 * side * vy_max, 0.5 * side * wz_s];
+                } else if t < delay_t + 7 {
+                    *step_u = [vx_swing, -side * vy_max, side * wz_s];
+                } else if t == delay_t + 7 {
+                    *step_u = [vx_align, -side * vy_max, 0.0];
+                } else if t < delay_t + 13 {
+                    *step_u = [vx_align, -side * vy_max, -side * wz_s];
+                } else if t == delay_t + 13 {
+                    *step_u = [0.5 * vx_align, -0.5 * side * vy_max, -0.4 * side * wz_s];
+                } else {
+                    *step_u = [0.0, 0.0, 0.0];
+                }
+            }
+            self.candidates[idx] = seq;
+            idx += 1;
+        }
+        // Closed-loop Phase-2 bay straighten-and-park seeds: when already angled into the bay
+        // (`!narrow_bottleneck`), counter-steer smoothly back parallel to the corridor tangent
+        // while sliding deeper into the shoulder and braking to hold clear of the oncoming lane.
+        if !narrow_bottleneck {
+            for &side_y in &[-1.0_f64, 1.0_f64] {
+                let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                let mut sx = pos[0];
+                let mut sy = pos[1];
+                let mut cy = start_cy;
+                let mut s_y = start_sy;
+                let mut hint = 0usize;
+                for (t, step_u) in seq.iter_mut().enumerate() {
+                    if t >= 11 {
+                        *step_u = [0.0, 0.0, 0.0];
+                        continue;
+                    }
+                    let (_, _, _, tan_cos, tan_sin, _, _, next_hint) =
+                        self.project_local(sx, sy, hint);
+                    hint = next_hint;
+                    let cos_e = cy * tan_cos + s_y * tan_sin;
+                    let sin_e = cy * tan_sin - s_y * tan_cos;
+                    let yaw_err = sin_e.atan2(cos_e);
+                    let wz = (2.2 * yaw_err).clamp(-w_max, w_max);
+                    let vx = -(0.60 * v_rev_max) * (1.0 - (t as f64) * 0.06);
+                    let vy = (side_y * vy_max).clamp(-vy_max, vy_max);
+                    *step_u = [vx, vy, wz];
+                    let half_d = 0.5 * wz * HORIZON_DT_S;
+                    let h2 = half_d * half_d;
+                    let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+                    let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+                    let mc = cy * ch - s_y * sh;
+                    let ms = s_y * ch + cy * sh;
+                    sx += (vx * mc - 0.35 * vy * ms) * HORIZON_DT_S;
+                    sy += (vx * ms + 0.35 * vy * mc) * HORIZON_DT_S;
+                    cy = mc * ch - ms * sh;
+                    s_y = ms * ch + mc * sh;
+                }
+                self.candidates[idx] = seq;
+                idx += 1;
+            }
+        }
+        idx
+    }
+
+    /// Axial reverse-retreat seeds for blocked steep narrow stairs (keeps body aligned to stair
+    /// tangent without broadside turning; zero blind reverse if rear voxels are occupied).
+    pub(super) fn build_stair_retreat_seeds(
+        &mut self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        v_rev_max: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> usize {
+        let specs: [(f64, f64); 5] = [
+            (1.0, 0.0),
+            (0.75, 0.0),
+            (0.50, 0.0),
+            (0.85, 0.04),
+            (0.85, -0.04),
+        ];
+        let mut idx = 0usize;
+        for &(v_frac, vy_off) in &specs {
+            let vx = -(v_frac * v_rev_max);
+            let mut seq = [[0.0; 3]; HORIZON_STEPS];
+            let mut sx = pos[0];
+            let mut sy = pos[1];
+            let mut cy = start_cy;
+            let mut s_y = start_sy;
+            let mut hint = 0usize;
+            for step_u in &mut seq {
+                let (_, _, signed_cross, tan_cos, tan_sin, _, _, next_hint) =
+                    self.project_local(sx, sy, hint);
+                hint = next_hint;
+                let cos_e = cy * tan_cos + s_y * tan_sin;
+                let sin_e = cy * tan_sin - s_y * tan_cos;
+                let yaw_err = sin_e.atan2(cos_e);
+                let wz = (1.8 * yaw_err + 0.5 * signed_cross).clamp(-w_max, w_max);
+                let vy = (-0.5 * signed_cross + vy_off).clamp(-vy_max, vy_max);
+                *step_u = [vx, vy, wz];
+                let half_d = 0.5 * wz * HORIZON_DT_S;
+                let h2 = half_d * half_d;
+                let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+                let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+                let mc = cy * ch - s_y * sh;
+                let ms = s_y * ch + cy * sh;
+                sx += (vx * mc - 0.35 * vy * ms) * HORIZON_DT_S;
+                sy += (vx * ms + 0.35 * vy * mc) * HORIZON_DT_S;
+                cy = mc * ch - ms * sh;
+                s_y = ms * ch + mc * sh;
+            }
+            self.candidates[idx] = seq;
+            idx += 1;
+        }
+        idx
+    }
+
+    pub(super) fn build_parallel_lane_seed(
+        &self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        vx: f64,
+        vy_bias: f64,
+        w_max: f64,
+    ) -> [[f64; 3]; HORIZON_STEPS] {
+        let mut seq = [[0.0; 3]; HORIZON_STEPS];
+        let mut sx = pos[0];
+        let mut sy = pos[1];
+        let mut cy = start_cy;
+        let mut s_y = start_sy;
+        let mut hint = 0usize;
+
+        for (t, step_u) in seq.iter_mut().enumerate() {
+            let (_, _, _, tan_cos, tan_sin, _, _, next_hint) = self.project_local(sx, sy, hint);
+            hint = next_hint;
+            let cos_e = cy * tan_cos + s_y * tan_sin;
+            let sin_e = cy * tan_sin - s_y * tan_cos;
+            let yaw_err = sin_e.atan2(cos_e);
+            let wz = (2.2 * yaw_err).clamp(-w_max, w_max);
+            let vy = if t < 6 { vy_bias } else { 0.0 };
+            *step_u = [vx, vy, wz];
+            let half_d = 0.5 * wz * HORIZON_DT_S;
+            let h2 = half_d * half_d;
+            let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+            let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+            let mc = cy * ch - s_y * sh;
+            let ms = s_y * ch + cy * sh;
+            sx += (vx * mc - 0.35 * vy * ms) * HORIZON_DT_S;
+            sy += (vx * ms + 0.35 * vy * mc) * HORIZON_DT_S;
+            cy = mc * ch - ms * sh;
+            s_y = ms * ch + mc * sh;
+        }
+        seq
+    }
+
+}
+
+/// Pre-compute fixed temporally-correlated Gaussian noise bank (Nav2 MPPI `regenerate_noises=false`).
+pub(super) fn build_noise_bank() -> Vec<[[f64; 3]; HORIZON_STEPS]> {
+    let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
+    let mut bank = vec![[[0.0; 3]; HORIZON_STEPS]; K_NOISE_TOTAL];
+    // AR(1) temporal correlation produces smooth physical trajectories rather than jitter.
+    const ALPHA: f64 = 0.78;
+    const BETA: f64 = 0.6257795; // sqrt(1 - 0.78^2)
+
+    for (k, traj) in bank.iter_mut().enumerate() {
+        let (sx, sy, sw) = if k < K_FINE_NOISE {
+            (0.24, 0.25, 0.30)
+        } else {
+            (0.45, 0.55, 0.65)
+        };
+        let mut state = [rng.normal(), rng.normal(), rng.normal()];
+        for u in traj.iter_mut() {
+            state[0] = ALPHA * state[0] + BETA * rng.normal();
+            state[1] = ALPHA * state[1] + BETA * rng.normal();
+            state[2] = ALPHA * state[2] + BETA * rng.normal();
+            *u = [
+                (state[0] * sx).clamp(-1.0, 1.0),
+                (state[1] * sy).clamp(-1.0, 1.0),
+                (state[2] * sw).clamp(-1.0, 1.0),
+            ];
+        }
+    }
+    bank
+}
+
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    #[inline]
+    pub(super) fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    #[inline]
+    pub(super) fn uniform_01(&mut self) -> f64 {
+        // 53-bit IEEE uniform in (0, 1].
+        let bits = (self.next_u64() >> 11).max(1);
+        (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    #[inline]
+    pub(super) fn normal(&mut self) -> f64 {
+        let u1 = self.uniform_01().max(1e-12);
+        let u2 = self.uniform_01();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+

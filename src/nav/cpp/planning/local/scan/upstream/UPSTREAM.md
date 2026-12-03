@@ -1,5 +1,62 @@
 # SCAN-Planner upstream
 
+## 2026-12-03 (v4 perf/mod): 20k Mid-360 hot-path speedup, module split, and passing-bay reverse-yield
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Follow-up
+pure-safe-Rust (`#[forbid(unsafe_code)]`, `std`-only, zero new dependencies)
+optimization, modularization, and dynamic passing-bay hardening on top of v4
+(`ClosedLoopControllerCore` and C FFI ABI v7 unchanged):
+
+- **20,000-point Mid-360 `LocalObstacleMap` (`local_map.rs`)**:
+  - Compacted `last_free_scan: Vec<u32>` -> `Vec<u16>` with 60k-scan epoch
+    rebasing (`-8 MB` RAM) and removed `touched_ray_cells: Vec<u32>` (`-1.4 MB`
+    RAM, eliminating ~350k vector pushes and random bit-clears/scan).
+  - Replaced per-step random log-odds/timestamp ray updates with a two-phase
+    cache-optimal pipeline: Phase 1 marks only the L2-hot 500 KB
+    `ray_seen_mask` via unwrapped physical-index DDA; Phase 2 linearly sweeps
+    `ray_seen_mask` in ascending physical order with a 64-cell `L_MIN` bulk
+    fast-path and `L_MAX` hit early-out, decoding `(lx, ly, lz)` only on rare
+    `0 <-> 1` occupancy transitions. Preserves exact `GridAxis` `(x / res).floor()`
+    boundary parity.
+- **20,000-point Mid-360 `MotionLayer` (`motion_layer/`)**:
+  - Cached `inv_voxel_size`, removed redundant `current_hit_keys` hash map
+    (replaced by flat `current_hit_packed` + overflow), collapsed `mark_hit`
+    from 4 hash probes to 1, replaced per-step ray hashing with division-free
+    voxel-space marching into `free_seen_grid` + Phase-2 word-level `ANDN`
+    (`w_seen & !hit_dilated_grid`), flattened per-cluster BFS buffers, and used
+    antipodal 8-axis `SUPPORT_DIRECTIONS` min/max projections.
+- **Passing-bay reverse-yield & stair safety (`mppi_3d/`)**:
+  - Fixed reverse-yield stall-watchdog budget reset when exiting a narrow choke
+    into a wide passing bay, extended `in_choke` / `aligned_with_choke` until
+    actually clear of the oncoming lane (`|start_cross| >= 0.55 m`), gated
+    delayed-turn S-park seeds to `narrow_bottleneck` (eliminating receding-horizon
+    procrastination), added oncoming-lane clearance cost (`avg_abs_cross` +
+    projected lane distance) and closed-loop Phase-2 straighten-and-park seeds,
+    and added axial steep-stair retreat safety (`build_stair_retreat_seeds`).
+  - Removed two stray `teleop_avoid` references in `bin/navd.rs` so the `navd`
+    binary builds cleanly on `feat/nav-3d-mppi-esdf`.
+- **Modularity & build speed (`Cargo.toml`, `mppi_3d/`, `motion_layer/`)**:
+  - Split monolithic `mppi_3d.rs` (4,763 lines) into `mppi_3d/{mod,seeds,rollout,tests}.rs`
+    and `motion_layer.rs` (2,963 lines) into `motion_layer/{mod,maps,clusters,tests}.rs`.
+  - Configured `[profile.test]` (`debug = 0`, `opt-level = 0` for external deps,
+    `opt-level = 2` for `lingtu_nav_core` and `lingtu_nav_rt`), cutting cold
+    test-build latency (`~45–50 s -> 16–17 s`) while preserving near-Release test speed.
+
+Matched local Windows x64 Release benchmarks (`200 × 200 × 100` `0.05 m` grid,
+20,000-point Mid-360 scan, median of 3 runs; local CPU benchmark ONLY, NOT
+Jetson Orin NX or real-robot hardware qualification):
+
+- `LocalObstacleMap::update(20k)`: `29.400 ms -> 12.407 ms` (`2.37×`, `-9.5 MB` RAM).
+- `MotionLayer::update_from_scan(20k)`: `9.394 ms -> 2.501 ms` (`3.76×`).
+- `MotionLayer::prepare_dynamic_clusters`: `2.556 ms -> 0.596 ms` (`4.29×`).
+- `MotionLayer` total: `11.951 ms -> 3.098 ms` (`3.86×`).
+- `ObstacleScene3D::ingest_cloud(20k)`: `43.131 ms -> 20.616 ms` (`2.09×`, best `18.198 ms`).
+- Full 20k pipeline (`ingest + grid_sync + esdf_zband 0.082 ms + mppi_step 0.309 ms`):
+  `45.330 ms -> 22.057 ms` (`2.06×`, best `19.588 ms`, `< 22%` of 100 ms 10 Hz budget).
+- 10 Hz LiDAR narrow-choke reverse-yield replay (`choke`): `min_sep 0.354 m -> 0.617 m`
+  (`+74%`, `wall_hits = 0`, `safety_stops = 0`), plus 6/6 scenarios passing in
+  `tight_space_heading::mppi_lidar_dynamic_e2e`.
+
 ## 2026-12-03 (v4): 3D local ESDF + 3D twin-cylinder MPPI local controller in `navd`
 
 Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Rather than
