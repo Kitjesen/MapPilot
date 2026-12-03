@@ -14,13 +14,14 @@ SCAN default; `ClosedLoopControllerCore` and C FFI ABI v7 remain untouched.
 Upstream design references (combined in strictly 3D geometry — no 2D costmap):
 
 - **Felzenszwalb & Huttenlocher (2012) exact O(N) squared EDT** (`esdf_3d.rs`,
-  `LocalEsdf3d`): robot-centered `56 × 56 × 16` (`±2.8 m` XY, `[-0.6, +1.0] m`
-  Z at `0.10 m`) body-swept 3D ESDF. Each Z slice marks occupied cells from
-  `ScanGridView`'s raw `measured` 3D voxels overlapping
-  `[z - clearance_below, z + clearance_above]` plus `no_go_boxes`, excluding
-  ground below `z - clearance_below` while retaining low overhangs, high
-  lintels, and distinct multi-level surfaces at identical `(x, y)`. Rebuilds
-  incrementally only on `map_generation`/`geofence_rev` changes or `>= 0.30 m`
+  `LocalEsdf3d`): robot-centered `56 × 56 × 20` (`±2.8 m` XY, `[-1.0, +1.0] m`
+  symmetric Z at `0.10 m`, covering both stair ascents and descents) body-swept
+  3D ESDF. Each Z slice marks occupied cells from `ScanGridView`'s raw
+  `measured` 3D voxels overlapping `[z - clearance_below, z + clearance_above]`
+  plus `no_go_boxes`, excluding ground below `z - clearance_below` while
+  retaining low overhangs, high lintels, and distinct multi-level surfaces at
+  identical `(x, y)`. Rebuilds incrementally only on
+  `map_generation`/`geofence_rev` changes or `>= 0.30 m` XY / `>= 0.15 m` Z
   window shift with zero per-update heap allocations (`~141 µs/tick` release).
 - **Nav2 MPPI** (`ros-navigation/navigation2`) + **Nav2 Regulated Pure Pursuit**
   + **CMU `local_planner` / SE-MPPI** (`mppi_3d.rs`, `Mppi3dController`):
@@ -35,10 +36,13 @@ Upstream design references (combined in strictly 3D geometry — no 2D costmap):
   measured-velocity gait-lag inertia with quadruped lateral gain modeling
   (`QUADRUPED_VY_EFF = 0.35`), oncoming dynamic-obstacle velocity-tube clearing,
   high-water-mark local-minima stall escalation (`2.0 s` static / `3.5 s`
-  dynamic), forward stopping-distance ESDF checking, and final 3D collision
-  re-verification of the emitted control sequence (`mean 0.57 ms`, `P99 1.59 ms`
-  combined ESDF + MPPI on Windows x64; `~1.72 ms` mean / `~4.77 ms` P99
-  estimated on Jetson Orin NX ARM64 vs `20 ms` 50 Hz budget).
+  dynamic), pre-collision 3D height projection + slope-pitched twin-cylinder
+  clearance (`cylinder_occupancy_pitched` / `twin_cylinder_distance_pitched`)
+  for staircases and ramps, 3D `closest_segment` cursor projection for stacked
+  multi-floor switchbacks, forward stopping-distance ESDF checking, and final
+  3D collision re-verification of the emitted control sequence (`mean 0.57 ms`,
+  `P99 1.59 ms` combined ESDF + MPPI on Windows x64; `~1.72 ms` mean /
+  `~4.77 ms` P99 estimated on Jetson Orin NX ARM64 vs `20 ms` 50 Hz budget).
 - **Unified 3D safety & recovery ownership** (`bin/navd.rs`): every MPPI step
   checks exact 3D twin-cylinder occupancy (`ScanGridView::cylinder_occupancy`),
   3D timed dynamic predictions (`LtScanPrediction`), and continuous 3D ESDF

@@ -97,6 +97,7 @@ struct RefSample {
     pos: [f64; 3],
     s: f64,
     tan_yaw: f64,
+    slope_sin: f64,
 }
 
 struct RolloutEval {
@@ -344,8 +345,17 @@ impl Mppi3dController {
         // 3. Check starting 3D clearance & whether monotonic-ESDF margin departure is active.
         let cyl_rad = grid.grid.cylinder_radius().max(0.10);
         let cyl_off = grid.grid.cylinder_offset().max(0.0);
-        let start_occ = grid.cylinder_occupancy(pos, yaw);
-        let start_esdf = esdf.twin_cylinder_distance_m(pos, yaw, cyl_off) as f64;
+        let (start_sy, start_cy) = yaw.sin_cos();
+        let (_, _, _, start_ref_yaw, _, start_slope_sin, _) = self.project_local(pos[0], pos[1], 0);
+        let start_z_half = if start_slope_sin.abs() > 0.02 {
+            cyl_off * (start_slope_sin * (yaw - start_ref_yaw).cos()).clamp(-0.65, 0.65)
+        } else {
+            0.0
+        };
+        let start_occ = grid.cylinder_occupancy_pitched(pos, yaw, start_cy, start_sy, start_z_half);
+        let start_esdf =
+            esdf.twin_cylinder_distance_pitched(pos, start_cy, start_sy, cyl_off, start_z_half)
+                as f64;
         let in_start_margin = start_occ != 0;
         let departure_floor = if in_start_margin {
             // Never permit motion deeper into a real physical obstacle.
@@ -800,6 +810,7 @@ impl Mppi3dController {
                 pos: p,
                 s: cur_s,
                 tan_yaw,
+                slope_sin: 0.0,
             };
             count += 1;
 
@@ -828,16 +839,24 @@ impl Mppi3dController {
             }
         }
 
-        // Smooth tangents across immediate neighbors so sharp 90 deg corners stay centered
-        // until the robot reaches the vertex instead of cutting the inner corner early.
+        // Smooth tangents and 3D pitch slopes across immediate neighbors so sharp 90 deg corners
+        // stay centered and sloped stairs tilt twin-cylinder queries accurately.
         if count >= 2 {
             for i in 0..count {
                 let p0 = self.ref_local[i.saturating_sub(1)].pos;
                 let p1 = self.ref_local[(i + 1).min(count - 1)].pos;
                 let dx = p1[0] - p0[0];
                 let dy = p1[1] - p0[1];
-                if dx.hypot(dy) > 1e-4 {
+                let dz = p1[2] - p0[2];
+                let dxy = dx.hypot(dy);
+                if dxy > 1e-4 {
                     self.ref_local[i].tan_yaw = dy.atan2(dx);
+                    let ds3 = (dxy * dxy + dz * dz).sqrt();
+                    self.ref_local[i].slope_sin = if dz.abs() > 1e-4 {
+                        (dz / ds3).clamp(-0.65, 0.65)
+                    } else {
+                        0.0
+                    };
                 }
             }
         }
@@ -880,17 +899,22 @@ impl Mppi3dController {
     }
 
     /// Project `(x, y)` onto `ref_local` starting near `hint_idx`, returning
-    /// `(arc_s, cross_sq, signed_cross, tan_yaw, z_ref, new_hint_idx)`.
+    /// `(arc_s, cross_sq, signed_cross, tan_yaw, z_ref, slope_sin, new_hint_idx)`.
     #[inline]
-    fn project_local(&self, x: f64, y: f64, hint_idx: usize) -> (f64, f64, f64, f64, f64, usize) {
+    fn project_local(
+        &self,
+        x: f64,
+        y: f64,
+        hint_idx: usize,
+    ) -> (f64, f64, f64, f64, f64, f64, usize) {
         if self.ref_len == 0 {
-            return (0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
         }
         if self.ref_len == 1 {
             let p = self.ref_local[0];
             let dx = x - p.pos[0];
             let dy = y - p.pos[1];
-            return (p.s, dx * dx + dy * dy, 0.0, p.tan_yaw, p.pos[2], 0);
+            return (p.s, dx * dx + dy * dy, 0.0, p.tan_yaw, p.pos[2], p.slope_sin, 0);
         }
         let last = self.ref_len - 1;
         let lo = hint_idx.saturating_sub(1).min(last - 1);
@@ -922,6 +946,7 @@ impl Mppi3dController {
         let b = self.ref_local[best_i + 1];
         let s = a.s + best_t * (b.s - a.s);
         let z = a.pos[2] + best_t * (b.pos[2] - a.pos[2]);
+        let slope_sin = a.slope_sin + best_t * (b.slope_sin - a.slope_sin);
         let vx = b.pos[0] - a.pos[0];
         let vy = b.pos[1] - a.pos[1];
         let seg_len = vx.hypot(vy).max(1e-6);
@@ -930,7 +955,7 @@ impl Mppi3dController {
         // Positive signed cross = robot lies to the left of path direction.
         let signed_cross = (vx * (y - py) - vy * (x - px)) / seg_len;
         let tan_yaw = normalize_angle(a.tan_yaw + best_t * normalize_angle(b.tan_yaw - a.tan_yaw));
-        (s, best_d2, signed_cross, tan_yaw, z, best_i)
+        (s, best_d2, signed_cross, tan_yaw, z, slope_sin, best_i)
     }
 
     #[inline]
@@ -1164,7 +1189,7 @@ impl Mppi3dController {
         let _ = start_s;
 
         for step_u in &mut seq {
-            let (s_cur, _, _, _, _, next_hint) = self.project_local(sx, sy, hint);
+            let (s_cur, _, _, _, _, _, next_hint) = self.project_local(sx, sy, hint);
             hint = next_hint;
             let la = (0.45 + 0.35 * v_cap).clamp(0.45, 0.90);
             let target = self.sample_ref_at_s((s_cur + la).min(self.ref_total_s));
@@ -1218,7 +1243,7 @@ impl Mppi3dController {
         let mut hint = 0usize;
 
         for (t, step_u) in seq.iter_mut().enumerate() {
-            let (_, _, _, tan_yaw, _, next_hint) = self.project_local(sx, sy, hint);
+            let (_, _, _, tan_yaw, _, _, next_hint) = self.project_local(sx, sy, hint);
             hint = next_hint;
             let yaw_err = normalize_angle(tan_yaw - syaw);
             let wz = (2.2 * yaw_err).clamp(-w_max, w_max);
@@ -1326,11 +1351,23 @@ impl Mppi3dController {
             yaw = normalize_angle(yaw + exec_u[2] * dt);
             let (sy, cy) = yaw.sin_cos();
 
+            // Project onto 3D reference polyline BEFORE 3D collision & ESDF checks so steep
+            // stair ascents/descents evaluate occupancy at the step's actual 3D height & pitch.
+            let (s_cur, cross_sq, signed_cross, raw_tan_yaw, z_ref, slope_sin, next_hint) =
+                self.project_local(x, y, hint);
+            z += (z_ref - z).clamp(-0.10, 0.10);
+            let body_pitch_sin = if slope_sin.abs() > 0.02 {
+                (slope_sin * (yaw - raw_tan_yaw).cos()).clamp(-0.65, 0.65)
+            } else {
+                0.0
+            };
+            let z_half_delta = cyl_off * body_pitch_sin;
+
             let p_check = [x, y, z];
 
             // 1. Fast ESDF-first 3D twin-cylinder screening; chosen sequence always checks exact voxels.
             let step_esdf = if esdf_valid {
-                esdf.twin_cylinder_distance_sincos(p_check, cy, sy, cyl_off) as f64
+                esdf.twin_cylinder_distance_pitched(p_check, cy, sy, cyl_off, z_half_delta) as f64
             } else {
                 esdf.max_dist_m() as f64
             };
@@ -1351,7 +1388,7 @@ impl Mppi3dController {
                 || !departed_to_free
                 || step_esdf <= esdf_safe_shell
             {
-                grid.cylinder_occupancy_sincos(p_check, yaw, cy, sy)
+                grid.cylinder_occupancy_pitched(p_check, yaw, cy, sy, z_half_delta)
             } else {
                 0
             };
@@ -1390,9 +1427,6 @@ impl Mppi3dController {
                 departed_to_free = true;
             }
 
-            // Project onto 3D reference polyline (gives arc progress, cross-track, tangent, and 3D Z).
-            let (s_cur, cross_sq, signed_cross, raw_tan_yaw, z_ref, next_hint) =
-                self.project_local(x, y, hint);
             hint = next_hint;
             last_s = s_cur;
             // Near the end of the path, aim directly at goal_xyz so minor terminal overshoots turn back in.
@@ -1404,7 +1438,6 @@ impl Mppi3dController {
                 raw_tan_yaw
             };
             last_tan_yaw = tan_yaw;
-            z += (z_ref - z).clamp(-0.08, 0.08);
             lat_sum += signed_cross;
 
             // 2. 3D timed dynamic obstacle predictions (swept midpoint + endpoint checks prevent
@@ -1501,7 +1534,7 @@ impl Mppi3dController {
                 let stop_pt = [
                     x + (cyl_off + d_stop) * cy,
                     y + (cyl_off + d_stop) * sy,
-                    z,
+                    z + (cyl_off + d_stop) * body_pitch_sin,
                 ];
                 let d_stop_clear = (esdf.distance_m(stop_pt) as f64) - cyl_rad;
                 if d_stop_clear < 0.08 {
@@ -1692,9 +1725,9 @@ impl Mppi3dController {
             x += (u[0] * mc - u[1] * ms) * HORIZON_DT_S;
             y += (u[0] * ms + u[1] * mc) * HORIZON_DT_S;
             yaw = normalize_angle(yaw + u[2] * HORIZON_DT_S);
-            let (_, _, _, _, z_ref, next_hint) = self.project_local(x, y, hint);
+            let (_, _, _, _, z_ref, _, next_hint) = self.project_local(x, y, hint);
             hint = next_hint;
-            z += (z_ref - z).clamp(-0.08, 0.08);
+            z += (z_ref - z).clamp(-0.10, 0.10);
             out.push([x, y, z]);
         }
         out
@@ -1827,15 +1860,18 @@ fn closest_segment(pos: [f64; 3], pts: &[[f64; 3]], lo: usize, hi: usize) -> (us
         let b = pts[i + 1];
         let vx = b[0] - a[0];
         let vy = b[1] - a[1];
-        let l2 = vx * vx + vy * vy;
+        let vz = b[2] - a[2];
+        let l2 = vx * vx + vy * vy + vz * vz;
         let t = if l2 > 1e-10 {
-            (((pos[0] - a[0]) * vx + (pos[1] - a[1]) * vy) / l2).clamp(0.0, 1.0)
+            (((pos[0] - a[0]) * vx + (pos[1] - a[1]) * vy + (pos[2] - a[2]) * vz) / l2)
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let px = a[0] + t * vx;
-        let py = a[1] + t * vy;
-        let d2 = (pos[0] - px) * (pos[0] - px) + (pos[1] - py) * (pos[1] - py);
+        let dx = pos[0] - (a[0] + t * vx);
+        let dy = pos[1] - (a[1] + t * vy);
+        let dz = pos[2] - (a[2] + t * vz);
+        let d2 = dx * dx + dy * dy + dz * dz;
         if d2 < best_d2 {
             best_d2 = d2;
             best_seg = i;
@@ -2525,6 +2561,284 @@ mod tests {
         assert!(
             first_blocked.is_some(),
             "concave U-trap must escalate Blocked within 9 s, ended at {pos:?}"
+        );
+    }
+
+    fn stair_floor_z(x: f64) -> f64 {
+        // 8-step 26.6 deg staircase: x in [0.60, 3.00] rises 0.00 -> 1.20 m (0.15 m rise / 0.30 m tread).
+        if x <= 0.60 {
+            0.0
+        } else if x >= 3.00 {
+            1.20
+        } else {
+            let step = ((x - 0.60) / 0.30).floor().clamp(0.0, 7.0);
+            (step + 1.0) * 0.15
+        }
+    }
+
+    fn build_stair_scene(
+        obs_points: &[f32],
+        center_pos: [f64; 3],
+        robot_yaw: f64,
+    ) -> (ScanGrid, Vec<u8>, Vec<u8>, LocalEsdf3d) {
+        // Real Thunder V4 robot.yaml vertical band: support_height=0.39, clearance=[-0.05, +0.35].
+        let lm_cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 160,
+            size_y: 160,
+            size_z: 80,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.31,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.05,
+            roll_slide_m: 0.20,
+        };
+        let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+        lm.update(center_pos, obs_points);
+        let meta = lm.meta();
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        lm.pack_inflated(&mut inf);
+        lm.pack_measured(&mut meas);
+
+        let cfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 1,
+            configured_resolution: meta.resolution_m,
+            cylinder_offset: 0.17,
+            cylinder_radius: 0.31,
+            clearance_below: 0.05,
+            clearance_above: 0.35,
+            heading_align_threshold_rad: 0.9,
+            max_departure_yaw_rate_rad_s: 1.2,
+            heading_sweep_padding: 0.0,
+            robot_yaw,
+            robot_pos: center_pos,
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 0.0,
+            size_x: meta.size_x as i32,
+            size_y: meta.size_y as i32,
+            size_z: meta.size_z as i32,
+            resolution: meta.resolution_m,
+            aabb_min: meta.min_xyz,
+            aabb_max: meta.max_xyz,
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: std::ptr::null(),
+            inflated_bytes: 0,
+            measured_bits: std::ptr::null(),
+            measured_bytes: 0,
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let mut esdf = LocalEsdf3d::default();
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.rebuild(&view, center_pos, meta.generation, 0);
+        (grid, inf, meas, esdf)
+    }
+
+    fn populate_stair_geometry(pts: &mut Vec<f32>, box_y_lo: f64, box_y_hi: f64) {
+        // Stair treads (0.0 -> 1.20 m) and solid side walls at y = +-1.05 m.
+        let mut x = -0.40_f64;
+        while x <= 3.80 {
+            let fz = stair_floor_z(x);
+            let mut y = -1.00_f64;
+            while y <= 1.00 {
+                pts.extend_from_slice(&[x as f32, y as f32, fz as f32, fz as f32]);
+                y += 0.08;
+            }
+            for side_y in [-1.05_f32, 1.05_f32] {
+                for iz in 0..14 {
+                    let wz = fz as f32 + 0.15 + iz as f32 * 0.08;
+                    pts.extend_from_slice(&[x as f32, side_y, wz, wz]);
+                }
+            }
+            x += 0.06;
+        }
+        // Mid-stair obstacle box occupying one side of steps 4..5 (x in [1.60, 1.95]).
+        let mut bx = 1.60_f64;
+        while bx <= 1.95 {
+            let fz = stair_floor_z(bx);
+            let mut by = box_y_lo;
+            while by <= box_y_hi {
+                for iz in 0..8 {
+                    let bz = (fz + 0.30 + iz as f64 * 0.07) as f32;
+                    pts.extend_from_slice(&[bx as f32, by as f32, bz, bz]);
+                }
+                by += 0.05;
+            }
+            bx += 0.05;
+        }
+    }
+
+    fn stair_body_z(x: f64) -> f64 {
+        // Quadruped body center sits above the midpoint of its front/rear feet (~0.44 m wheelbase).
+        0.5 * (stair_floor_z(x + 0.22) + stair_floor_z(x - 0.22)) + 0.39
+    }
+
+    // Robot climbs an 8-step 26.6 deg staircase and dodges a mid-stair obstacle box collision-free.
+    #[test]
+    fn upstairs_obstacle_avoidance() {
+        let mut pts = Vec::new();
+        populate_stair_geometry(&mut pts, -0.05, 0.90);
+        let mut ref_path = Vec::new();
+        for i in 0..=34 {
+            let x = i as f64 * 0.10;
+            let z = stair_body_z(x);
+            ref_path.push([x, 0.0, z]);
+        }
+        let mut pos = [0.0, 0.0, stair_body_z(0.0)];
+        let mut yaw = 0.0_f64;
+        let goal = [3.4, 0.0, stair_body_z(3.4)];
+        let (mut grid, inf, meas, mut esdf) = build_stair_scene(&pts, [1.7, 0.0, 0.99], yaw);
+        let cfg = Mppi3dConfig::default();
+        let mut ctrl = Mppi3dController::new();
+        let mut vel = LtNavTwist::default();
+        let mut reached = false;
+        let mut min_y = 0.0_f64;
+        let dt = 0.02;
+
+        for tick in 1..=500 {
+            let t = tick as f64 * dt;
+            grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+            let view = grid.view(ScanBitmaps {
+                inflated: &inf,
+                measured: &meas,
+            });
+            esdf.update_if_needed(&view, pos, 1, 0);
+            match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => {
+                    let alpha = dt / 0.12;
+                    vel.vx += alpha * (twist.vx - vel.vx);
+                    vel.vy += alpha * (0.35 * twist.vy - vel.vy);
+                    vel.wz += alpha * (twist.wz - vel.wz);
+                    pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                    pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                    pos[2] = stair_body_z(pos[0]);
+                    yaw = normalize_angle(yaw + vel.wz * dt);
+                    min_y = min_y.min(pos[1]);
+                    let dz_half = 0.17 * ((stair_body_z(pos[0] + 0.15) - stair_body_z(pos[0] - 0.15)) / 0.30).clamp(-0.65, 0.65) * yaw.cos();
+                    assert_eq!(
+                        view.cylinder_occupancy_pitched(pos, yaw, yaw.cos(), yaw.sin(), dz_half),
+                        0,
+                        "upstairs collision at {pos:?} yaw={yaw:.2}"
+                    );
+                }
+                Mppi3dStepOutcome::Blocked(r) => panic!("unexpected upstairs block ({r}) at {pos:?}"),
+            }
+        }
+        assert!(reached, "should reach upper stair landing: ended at {pos:?}");
+        assert!(
+            min_y < -0.25,
+            "should dodge mid-stair box toward -y: min_y={min_y:.3}"
+        );
+    }
+
+    // Robot descends an 8-step 26.6 deg staircase (-1.20 m drop) and dodges a mid-stair box collision-free.
+    #[test]
+    fn downstairs_obstacle_avoidance() {
+        let mut pts = Vec::new();
+        populate_stair_geometry(&mut pts, -0.90, 0.05);
+        let mut ref_path = Vec::new();
+        for i in 0..=34 {
+            let x = 3.4 - i as f64 * 0.10;
+            let z = stair_body_z(x);
+            ref_path.push([x, 0.0, z]);
+        }
+        let mut pos = [3.4, 0.0, stair_body_z(3.4)];
+        let mut yaw = PI;
+        let goal = [0.0, 0.0, stair_body_z(0.0)];
+        let (mut grid, inf, meas, mut esdf) = build_stair_scene(&pts, [1.7, 0.0, 0.99], yaw);
+        let cfg = Mppi3dConfig::default();
+        let mut ctrl = Mppi3dController::new();
+        let mut vel = LtNavTwist::default();
+        let mut reached = false;
+        let mut max_y = 0.0_f64;
+        let dt = 0.02;
+
+        for tick in 1..=500 {
+            let t = tick as f64 * dt;
+            grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+            let view = grid.view(ScanBitmaps {
+                inflated: &inf,
+                measured: &meas,
+            });
+            esdf.update_if_needed(&view, pos, 1, 0);
+            match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => {
+                    let alpha = dt / 0.12;
+                    vel.vx += alpha * (twist.vx - vel.vx);
+                    vel.vy += alpha * (0.35 * twist.vy - vel.vy);
+                    vel.wz += alpha * (twist.wz - vel.wz);
+                    pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                    pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                    pos[2] = stair_body_z(pos[0]);
+                    yaw = normalize_angle(yaw + vel.wz * dt);
+                    max_y = max_y.max(pos[1]);
+                    let dz_half = 0.17 * ((stair_body_z(pos[0] + 0.15) - stair_body_z(pos[0] - 0.15)) / 0.30).clamp(-0.65, 0.65) * yaw.cos();
+                    assert_eq!(
+                        view.cylinder_occupancy_pitched(pos, yaw, yaw.cos(), yaw.sin(), dz_half),
+                        0,
+                        "downstairs collision at {pos:?} yaw={yaw:.2}"
+                    );
+                }
+                Mppi3dStepOutcome::Blocked(r) => {
+                    panic!("unexpected downstairs block ({r}) at {pos:?}")
+                }
+            }
+        }
+        assert!(reached, "should reach lower stair landing: ended at {pos:?}");
+        assert!(
+            max_y > 0.25,
+            "should dodge mid-stair box toward +y: max_y={max_y:.3}"
+        );
+    }
+
+    // Stacked multi-floor switchback path at identical XY stays locked to the robot's floor.
+    #[test]
+    fn multifloor_switchback_tracks_correct_floor() {
+        let ref_path = [
+            [0.0, 0.0, 0.45],
+            [1.5, 0.0, 0.45],
+            [3.0, 0.0, 0.45],
+            [4.5, 0.0, 1.95],
+            [3.0, 0.0, 3.45],
+            [1.5, 0.0, 3.45],
+            [0.0, 0.0, 3.45],
+        ];
+        let mut ctrl = Mppi3dController::new();
+        // Force a global cursor search while on Floor 1 directly under Floor 2 (same XY = (1.5, 0.0)).
+        ctrl.path_cursor = 5;
+        let (start_s, _) = ctrl.extract_local_reference([1.5, 0.0, 0.45], &ref_path, [0.0, 0.0, 3.45]);
+        assert!(
+            (start_s - 1.5).abs() < 0.15,
+            "should project onto Floor 1 (s~1.5), not overhead Floor 2: got s={start_s:.2}"
+        );
+        assert!(
+            (ctrl.ref_local[0].pos[2] - 0.45).abs() < 0.05,
+            "local reference must stay on Floor 1 z=0.45: got {:?}",
+            ctrl.ref_local[0].pos
         );
     }
 }

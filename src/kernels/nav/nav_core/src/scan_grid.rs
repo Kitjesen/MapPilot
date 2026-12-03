@@ -210,15 +210,22 @@ impl<'a> ScanGridView<'a> {
     }
 
     #[inline]
-    pub(crate) fn cylinder_occupancy_sincos(
+    pub(crate) fn cylinder_occupancy_pitched(
         &self,
         center: [f64; 3],
         yaw: f64,
         cos_yaw: f64,
         sin_yaw: f64,
+        z_half_delta: f64,
     ) -> i32 {
-        self.grid
-            .cylinder_occupancy_sincos(self.bits, center, yaw, cos_yaw, sin_yaw)
+        self.grid.cylinder_occupancy_pitched(
+            self.bits,
+            center,
+            yaw,
+            cos_yaw,
+            sin_yaw,
+            z_half_delta,
+        )
     }
 
     #[inline]
@@ -1539,17 +1546,18 @@ impl ScanGrid {
             yaw = last_yaw;
         }
         let (s, c) = yaw.sin_cos();
-        self.cylinder_occupancy_sincos(bits, center, yaw, c, s)
+        self.cylinder_occupancy_pitched(bits, center, yaw, c, s, 0.0)
     }
 
     #[inline]
-    pub(crate) fn cylinder_occupancy_sincos(
+    pub(crate) fn cylinder_occupancy_pitched(
         &self,
         bits: ScanBitmaps<'_>,
         center: [f64; 3],
         mut yaw: f64,
         mut c: f64,
         mut s: f64,
+        z_half_delta: f64,
     ) -> i32 {
         if !self.valid {
             return -1;
@@ -1571,7 +1579,7 @@ impl ScanGrid {
             [
                 center[0] + self.cylinder_offset * c,
                 center[1] + self.cylinder_offset * s,
-                center[2],
+                center[2] + z_half_delta,
             ],
         );
         if front != 0 {
@@ -1582,7 +1590,7 @@ impl ScanGrid {
             [
                 center[0] - self.cylinder_offset * c,
                 center[1] - self.cylinder_offset * s,
-                center[2],
+                center[2] - z_half_delta,
             ],
         )
     }

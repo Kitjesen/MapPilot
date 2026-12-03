@@ -35,8 +35,8 @@ impl Default for LocalEsdf3dConfig {
             resolution_m: 0.10,
             size_x: 56,
             size_y: 56,
-            size_z: 16,
-            z_min_offset_m: -0.60,
+            size_z: 20,
+            z_min_offset_m: -1.00,
         }
     }
 }
@@ -827,6 +827,49 @@ impl LocalEsdf3d {
         let dr = self.distance_grid_xy(gp[0] - gox, gp[1] - goy, z0_base, z1_base, tz);
         df.min(dr)
     }
+
+    /// Twin-cylinder ESDF distance with front/rear vertical pitch offset `+-z_half_delta`
+    /// for sloped ramps and stairs (`z_half_delta == 0.0` reuses the fast flat path).
+    #[inline]
+    pub(crate) fn twin_cylinder_distance_pitched(
+        &self,
+        center: [f64; 3],
+        cos_yaw: f64,
+        sin_yaw: f64,
+        cylinder_offset: f64,
+        z_half_delta: f64,
+    ) -> f32 {
+        if z_half_delta.abs() <= 1e-4 {
+            return self.twin_cylinder_distance_sincos(center, cos_yaw, sin_yaw, cylinder_offset);
+        }
+        if !self.valid
+            || !center[0].is_finite()
+            || !center[1].is_finite()
+            || !center[2].is_finite()
+        {
+            return self.max_dist_m;
+        }
+        let gp = self.to_grid_point(center);
+        if cylinder_offset <= 1e-6 {
+            let (z0_base, z1_base, tz) = self.z_interp_params(gp[2]);
+            return self.distance_grid_xy(gp[0], gp[1], z0_base, z1_base, tz);
+        }
+        let ox = cylinder_offset * cos_yaw;
+        let oy = cylinder_offset * sin_yaw;
+        let (gox, goy) = if self.gfp_identity {
+            (ox, oy)
+        } else {
+            (
+                self.gfp_cos * ox - self.gfp_sin * oy,
+                self.gfp_sin * ox + self.gfp_cos * oy,
+            )
+        };
+        let (fz0, fz1, ftz) = self.z_interp_params(gp[2] + z_half_delta);
+        let (rz0, rz1, rtz) = self.z_interp_params(gp[2] - z_half_delta);
+        let df = self.distance_grid_xy(gp[0] + gox, gp[1] + goy, fz0, fz1, ftz);
+        let dr = self.distance_grid_xy(gp[0] - gox, gp[1] - goy, rz0, rz1, rtz);
+        df.min(dr)
+    }
 }
 
 /// Exact O(n) 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, 2012).
@@ -1090,6 +1133,49 @@ mod tests {
         assert!(
             (d_front - 0.80).abs() <= 0.12,
             "distance to no-go box edge at x=0.8 should be ~0.80m: got {d_front}"
+        );
+    }
+
+    // Symmetric [-1.0, +1.0] m Z window resolves distinct obstacles 0.9 m below (downstairs) and above.
+    #[test]
+    fn symmetric_z_window_covers_downstairs() {
+        let (sx, sy, sz) = (120usize, 120usize, 64usize);
+        let res = 0.05;
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut meas = vec![0u8; bytes];
+        let inf = vec![0u8; bytes];
+
+        // Lower-stair obstacle ONLY around z in [0.70, 0.90] (gz = 14..18) at (x=1.0, y=0.0).
+        let gx_low = ((1.0 - (-3.0)) / res) as usize;
+        let gy_mid = ((0.0 - (-3.0)) / res) as usize;
+        for gz in 14..18 {
+            set_voxel(&mut meas, sx, sy, gx_low, gy_mid, gz);
+        }
+
+        let grid = make_grid(sx as i32, sy as i32, sz as i32, res, Vec::new());
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        let mut esdf = LocalEsdf3d::default();
+        esdf.rebuild(&view, [0.0, 0.0, 1.65], 1, 0);
+
+        // At z = 1.65 (upper landing): lower-stair obstacle (< 1.45) must not block.
+        let d_upper = esdf.distance_m([1.025, 0.025, 1.65]);
+        assert!(
+            d_upper > 2.5,
+            "lower-stair obstacle must not block upper landing z=1.65: got {d_upper}"
+        );
+        // At z = 0.75 (-0.90 m below robot): inside symmetric Z window -> detected accurately.
+        let d_lower_hit = esdf.distance_m([1.025, 0.025, 0.75]);
+        assert!(
+            d_lower_hit <= 0.06,
+            "lower-stair obstacle at z=0.75 (-0.90 m) must be detected: got {d_lower_hit}"
+        );
+        let d_lower_approach = esdf.distance_m([0.225, 0.025, 0.75]);
+        assert!(
+            (d_lower_approach - 0.80).abs() <= 0.14,
+            "approach distance at z=0.75 should be ~0.80 m: got {d_lower_approach}"
         );
     }
 }
