@@ -256,9 +256,16 @@ local simulation ONLY, NOT physical hardware qualification):
        (`|dz|/ds >= 0.22` within `±0.55 m` along `ref_flat`) so flat-ground
        broadside `RotateRecovery` never triggers on staircases.
     Added regression tests `near_goal_rim_stall_blocks`,
-    `terminal_yaw_flips_around_wall`, `initial_align_clears_yaw_deadband`
+    `terminal_yaw_flips_around_wall`, `initial_align_clears_yaw_deadband`,
+    `barricade_holds_blocked_steadily`
     (`mppi_3d/tests.rs`), `terminal_align_hysteresis_and_deadband` (`scan_local.rs`),
     and `stair_override_detects_slope_band` (`bin/navd.rs`).
+    6. `mppi_3d/mod.rs`: fixes dead-end barricade `Blocked <-> Command` single-tick
+       flicker (requiring a genuinely open corridor `!ref_blocked_ahead` or
+       `s_gain >= 0.45 m` bypass before clearing `consecutive_blocked` /
+       `clear_resumption`) and adds `measured_still` (`measured_lin < 0.08 &&
+       |measured_wz| < 0.12`) so open-loop `yaw_gain` hallucinated inside the RL
+       deadband never doubles the static stall timeout.
 - `l_corridor_090` / `doorway_45deg` / `slalom_compact` / `hall_10m_jitter` /
   `sudden_pillar` (`traces_v4.json`, prior `202×32` profile): `-8%` to `-31%`
   vs v1 baseline with `0` discrete replans and `0` safety stops.

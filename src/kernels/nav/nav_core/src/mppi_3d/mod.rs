@@ -1278,7 +1278,21 @@ impl Mppi3dController {
             && yaw_gain < 0.10
             && !star_eval.escaped_margin
             && !evasive_yield;
-        if no_motion || no_progress {
+        // Once blocked on a static route, require a genuinely open corridor or meaningful bypass
+        // rollout before resuming so dead-end corner wiggles cannot flicker Blocked <-> Command
+        // and reset BlockageGate's escalation timer.
+        let clear_opening = (!ref_blocked_ahead
+            && (s_gain >= 0.25 || goal_gain >= 0.20 || yaw_gain >= 0.25))
+            || s_gain >= 0.45
+            || (d_goal_xy <= acc_rad + 0.35
+                && d_goal_z <= h_tol
+                && goal_gain >= 0.35 * (d_goal_xy - acc_rad).max(0.0));
+        let blocked_hold = self.consecutive_blocked > 0
+            && !has_active_preds
+            && !reverse_yielding
+            && !star_eval.escaped_margin
+            && !clear_opening;
+        if no_motion || no_progress || blocked_hold {
             self.u_seq = [[0.0; 3]; HORIZON_STEPS];
             self.reset_shaper();
             self.consecutive_blocked += 1;
@@ -1309,12 +1323,12 @@ impl Mppi3dController {
             }
             Some(anchor_t) => {
                 let aligned_gain = self.progress_anchor_yaw_err - start_yaw_err.abs();
-                let clear_resumption = self.consecutive_blocked > 0
-                    && !has_active_preds
-                    && (s_gain >= 0.25 || (s_gain >= 0.15 && yaw_gain >= 0.20));
+                let clear_resumption =
+                    self.consecutive_blocked > 0 && !has_active_preds && clear_opening;
                 let advanced_s = (start_s - self.best_progress_s) >= 0.16;
                 let closer_goal = (self.best_goal_dist - d_goal_xy) >= 0.16;
                 let measured_lin = measured_vel.vx.hypot(measured_vel.vy);
+                let measured_still = measured_lin < 0.08 && measured_vel.wz.abs() < 0.12;
                 let made_progress = advanced_s
                     || closer_goal
                     || (aligned_gain >= 0.25 && self.progress_anchor_yaw_err > 0.55)
@@ -1326,8 +1340,8 @@ impl Mppi3dController {
                     self.progress_anchor_yaw_err = start_yaw_err.abs();
                     self.progress_anchor_t = Some(now_s);
                 } else if (now_s - anchor_t >= stall_timeout
-                    && yaw_gain < 0.25
-                    && (s_gain < 0.25 || (!has_active_preds && measured_lin < 0.08)))
+                    && ((yaw_gain < 0.25 && s_gain < 0.25)
+                        || (!has_active_preds && measured_still)))
                     || (!has_active_preds && now_s - anchor_t >= stall_timeout * 2.0)
                 {
                     stalled = true;

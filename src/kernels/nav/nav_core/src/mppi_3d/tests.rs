@@ -2233,3 +2233,75 @@ fn initial_align_clears_yaw_deadband() {
         "pure in-place align must clear RL yaw deadband >= 0.38 rad/s, got {max_frozen_wz:.3}"
     );
 }
+
+// A full-width corridor barricade must escalate Blocked within ~2.2 s and hold Blocked
+// continuously for >= 0.80 s (zero Blocked <-> Command flicker resetting BlockageGate).
+#[test]
+fn barricade_holds_blocked_steadily() {
+    let mut pts = Vec::new();
+    // 1.35 m wide north aisle sealed across its full width by a barricade at x = 3.45 m.
+    push_wall(&mut pts, 1.0, 2.25, 3.6, 2.25);
+    push_wall(&mut pts, 1.0, 0.90, 3.6, 0.90);
+    push_wall(&mut pts, 3.45, 0.90, 3.45, 2.25);
+    let mut pos = [2.62, 1.75, 0.44];
+    let mut yaw = 0.35;
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let mut cfg = Mppi3dConfig::default();
+    cfg.max_speed_mps = 0.76;
+    cfg.max_yaw_rate_rad_s = 1.05;
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[2.0, 1.55, 0.44], [5.75, 1.55, 0.44], [5.75, 0.0, 0.44]];
+    let goal = [5.75, 0.0, 0.44];
+
+    let mut first_block_t: Option<f64> = None;
+    let mut consec_blocked = 0u32;
+    let mut max_consec_blocked = 0u32;
+    for i in 1..=250 {
+        let t = (i as f64) * 0.02;
+        match ctrl.step(
+            pos,
+            yaw,
+            LtNavTwist::default(),
+            &ref_path,
+            goal,
+            Some(0.0),
+            true,
+            t,
+            &cfg,
+            &view,
+            &esdf,
+        ) {
+            Mppi3dStepOutcome::Blocked(_) => {
+                if first_block_t.is_none() {
+                    first_block_t = Some(t);
+                }
+                consec_blocked += 1;
+                max_consec_blocked = max_consec_blocked.max(consec_blocked);
+                if consec_blocked >= 40 {
+                    break;
+                }
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                consec_blocked = 0;
+                // Emulate RL deadband for tiny creep commands (< 0.10 m/s, < 0.35 rad/s).
+                let evx = if twist.vx.abs() < 0.10 { 0.0 } else { 0.3 * twist.vx };
+                let evy = if twist.vy.abs() < 0.20 { 0.0 } else { 0.3 * twist.vy };
+                let ewz = if twist.wz.abs() < 0.35 { 0.0 } else { twist.wz };
+                pos[0] += (evx * yaw.cos() - evy * yaw.sin()) * 0.02;
+                pos[1] += (evx * yaw.sin() + evy * yaw.cos()) * 0.02;
+                yaw = normalize_angle(yaw + ewz * 0.02);
+            }
+            Mppi3dStepOutcome::Reached => panic!("cannot reach goal through solid barricade"),
+        }
+    }
+    let fb = first_block_t.expect("barricade must trigger Blocked");
+    assert!(fb <= 2.5, "barricade must escalate within 2.5 s, got {fb:.2} s");
+    assert!(
+        max_consec_blocked >= 40,
+        "Blocked must hold continuously >= 0.80 s (40 ticks) without flicker, max was {max_consec_blocked}"
+    );
+}
