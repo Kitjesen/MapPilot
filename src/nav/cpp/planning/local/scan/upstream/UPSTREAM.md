@@ -87,6 +87,34 @@ local simulation ONLY, NOT physical hardware qualification):
   head-on `0.85 m/s` oncoming passes continuously (`reached = true`,
   `min_center_sep = 0.535 m >= 0.530 m`, `0` stops); dual opposite crossings
   (`reached = true`, `min_center_sep = 0.810 m`).
+- Dynamic-scenario adversarial hardening (`mppi_3d.rs` + `bin/navd.rs` +
+  `tight_space_heading.rs`, `100 ms` delay + `180 ms` gait lag + `vy_gain=0.35`,
+  Windows x64 Release — local simulation ONLY): closed-loop shoulder-tracking
+  seeds (`build_shoulder_seed`), latency-scaled dynamic uncertainty cone
+  (`age_hard_pad <= 0.06 m`, `age_pad <= 0.10 m`), sudden-stop `start_xy` guard,
+  near-term (`t < 1.0 s`) strict rejection + far-horizon barrier + 2nd-chance
+  emergency escape pass (gated off in narrow bottlenecks so the robot stops
+  safely when no shoulder exists), dynamic bi-modal branch exclusion + hold
+  hysteresis, `t=0` Savitzky-Golay evasion onset bypass, and `bin/navd.rs`
+  shaper reset on safety stops + trusting 50 Hz exact-3D-verified `Mppi3d`
+  instead of straight-line braking during active dynamic dodges (while keeping
+  dynamic braking enforced for legacy `ScanLocalPlanner` and `teleop_avoid`).
+  Matched before -> after on 8 passable adversarial dynamic scenarios:
+  - E2E 10 Hz LiDAR Head-On (`ObstacleScene3D` + `MotionLayer` + ghost clearing +
+    `LocalEsdf3d` + `Mppi3d` + `evaluate_safety`, `2.2 m` hall): `FAIL (0.015 m,
+    saf_stop=101)` -> `PASS (6.14 s, min_sep=0.646 m, 0 col, 0 stops, 0 blk)`.
+  - E2E 10 Hz LiDAR Crossing (`2.4 m` hall): `SAFE_NO_REACH (blk=413)` ->
+    `PASS (4.82 s, min_sep=0.819 m, 0 col, 0 stops, 0 blk)`.
+  - Stale `220 ms` + `±0.25 m/s` noisy tracker (`±6 cm` jitter): `FAIL (0.102 m,
+    blk=107)` -> `PASS (5.76 s, min_sep=0.548 m, 0 col, 0 blk)`.
+  - Sudden stop on centerline: `8.22 s, 0.524 m, blk=37` -> `5.40 s, 0.579 m, 0 blk`.
+  - Sudden 90° juke (`5.66 s, 0.700 m, 0 col`), 3-person multi-actor crowd
+    (`5.66 s, 0.778 m, 0 col`), blind-corner `1.1 m/s` pop-up (`5.26 s, 0.747 m,
+    0 col`), narrow `1.15 m` bottleneck yield + resume (`6.54 s, 1.223 m, 0 col`).
+  - Known physical limit: in a physically impassable `1.15 m` bottleneck
+    (`0.62 + 0.44 = 1.06 m`) against a non-yielding NPC that walks straight into
+    the stopped robot, forward-only `vx >= 0` MPPI stops safely (`wall_col = 0`)
+    but cannot back out without a reverse-yield extension.
 - True 3D `+15°` sloped ramp (`z = 0.45 → 1.25 m`) + upper-landing overhang:
   `reached_collision_free = true`, `overhang_dodge_y = 0.58 m`.
 - Concave U-trap deadlock: escalates `Blocked("mppi_local_minima_stall")`

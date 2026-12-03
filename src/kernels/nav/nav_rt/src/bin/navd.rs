@@ -3156,6 +3156,7 @@ impl NavdRuntime {
                                 self.task_speed_limit,
                             );
                             recovery_escaping = assist.margin_escaping;
+                            using_scan_spline = assist.using_spline;
                             if assist.active {
                                 self.last_local_reason = assist.reason.to_owned();
                                 if assist.replanned {
@@ -3861,13 +3862,17 @@ impl NavdRuntime {
             self.task_speed_limit,
             recovery_escaping,
         );
+        // For 50 Hz `Mppi3dController`, every emitted command is already verified in 3D against
+        // live static voxels AND timed dynamic predictions (`eval_exact`); forcing straight-line
+        // deceleration braking during an active dynamic dodge pins the robot in the actor's path.
+        // Keep straight-line dynamic braking enforced for legacy async `ScanLocalPlanner` and
+        // `teleop_avoid` (and whenever MPPI is blocked or aligning in place).
         let enforce_autonomy_braking = (is_autonomy_path
             && ((using_mppi
                 && !mppi_margin_escaping
                 && (self.mppi_local.consecutive_blocked() > 0
                     || self.mppi_local.last_yaw_error_rad().abs()
-                        > self.cfg.heading_align_enter_rad
-                    || self.scene.predicted_volume_count() > 0))
+                        > self.cfg.heading_align_enter_rad))
                 || (!using_mppi
                     && (!using_scan_spline
                         || self.scan_local.replan_failures() > 0
@@ -3895,6 +3900,9 @@ impl NavdRuntime {
             self.counters.safety_brakes += 1;
             self.hold_reason = self.last_safety_reason.clone();
             self.last_local_reason = self.hold_reason.clone();
+            if using_mppi {
+                self.mppi_local.reset_shaper();
+            }
             if is_autonomy_path {
                 self.execution_state = enums::NavigationExecutionState::BLOCKED;
             }
@@ -3992,6 +4000,7 @@ impl NavdRuntime {
             self.smoother.reset();
             self.scan_local.reset_command_shaper();
             self.mppi_local.reset_shaper();
+            self.teleop_avoid.reset_command_shaper();
             LtNavTwist::default()
         } else if self.cfg.velocity_smoother_enabled && !using_scan_spline && !using_mppi {
             if self.smoother.set_target(decision.cmd, mono_s) == LT_SMOOTHER_ERR_OK {

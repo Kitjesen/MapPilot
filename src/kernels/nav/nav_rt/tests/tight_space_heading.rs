@@ -949,3 +949,186 @@ fn mppi_tight_spaces_and_sudden_pillar_steady() {
     assert!(mp.reached, "MPPI sudden centered pillar did not reach: {mp:?}");
     assert_eq!(mp.safety_stops, 0, "MPPI pillar safety stops: {mp:?}");
 }
+
+// End-to-end 10 Hz 3D LiDAR -> ObstacleScene3D (MotionLayer + ghost clearing + LocalObstacleMap)
+// -> LocalEsdf3d -> Mppi3dController -> 50 Hz evaluate_safety with 100 ms command delay, 180 ms
+// actuator lag, and 0.35 lateral gain across both head-on and crossing pedestrians.
+#[test]
+fn mppi_lidar_dynamic_e2e() {
+    fn append_wall(pts: &mut Vec<[f32; 3]>, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let len = (x1 - x0).hypot(y1 - y0);
+        let steps = (len / 0.08).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            let f = i as f32 / steps as f32;
+            let x = x0 + f * (x1 - x0);
+            let y = y0 + f * (y1 - y0);
+            for iz in 2..=18 {
+                pts.push([x, y, iz as f32 * 0.10]);
+            }
+        }
+    }
+    fn append_ped(pts: &mut Vec<[f32; 3]>, cx: f64, cy: f64, r: f64) {
+        for ang_i in 0..28 {
+            let a = (ang_i as f64) * (2.0 * std::f64::consts::PI / 28.0);
+            let x = (cx + r * a.cos()) as f32;
+            let y = (cy + r * a.sin()) as f32;
+            for iz in 2..=14 {
+                pts.push([x, y, iz as f32 * 0.08]);
+            }
+        }
+    }
+    fn run_e2e(
+        half_width: f64,
+        goal_x: f64,
+        ped_fn: impl Fn(f64) -> (f64, f64, bool),
+    ) -> (bool, f64, usize, usize, usize) {
+        let mut cfg = NavdConfig::default();
+        cfg.obstacle_voxel_size_m = 0.05;
+        cfg.live_obstacle_inflation_radius_m = 0.31;
+        cfg.collision_cylinder_radius_m = 0.31;
+        cfg.collision_cylinder_offset_m = 0.17;
+        cfg.collision_clearance_below_m = 0.05;
+        cfg.collision_clearance_above_m = 0.35;
+        cfg.sensor_offset_z_m = 0.39;
+        cfg.octo_options.support_height_m = 0.39;
+        cfg.max_speed_mps = 0.85;
+        cfg.max_accel_mps2 = 1.0;
+        cfg.max_yaw_rate_rad_s = 1.1;
+        cfg.max_yaw_accel_rad_s2 = 3.0;
+
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let geofence = GeofenceStore::new(None);
+        let mut esdf = LocalEsdf3d::default();
+        let mut ctrl = Mppi3dController::new();
+        let mut mppi_cfg = cfg.mppi_config(0.25, None);
+        mppi_cfg.max_lateral_mps = 0.30;
+
+        let mut static_pts = Vec::new();
+        append_wall(&mut static_pts, -0.5, -half_width as f32, (goal_x + 0.9) as f32, -half_width as f32);
+        append_wall(&mut static_pts, -0.5, half_width as f32, (goal_x + 0.9) as f32, half_width as f32);
+        append_wall(&mut static_pts, (goal_x + 0.8) as f32, -half_width as f32, (goal_x + 0.8) as f32, half_width as f32);
+        for ix in -1..=((goal_x * 4.0) as i32 + 4) {
+            for iy in -((half_width * 4.0) as i32)..=((half_width * 4.0) as i32) {
+                static_pts.push([ix as f32 * 0.25, iy as f32 * 0.25, 0.0]);
+            }
+        }
+
+        let mut pos = [0.0, 0.0, 0.39];
+        let mut yaw = 0.0_f64;
+        let ref_path = [[0.0, 0.0, 0.39], [goal_x * 0.5, 0.0, 0.39], [goal_x, 0.0, 0.39]];
+        let goal = [goal_x, 0.0, 0.39];
+        for k in 0..4 {
+            let t = 0.1 * (k as f64 + 1.0);
+            let mut frame = static_pts.clone();
+            let shift = (k * 137) % frame.len().max(1);
+            frame.rotate_left(shift);
+            scene.ingest_cloud(pos, &make_cloud(&frame, t), t, t);
+        }
+
+        let mut delay_q: VecDeque<LtNavTwist> = VecDeque::from(vec![LtNavTwist::default(); 5]);
+        let mut vel = LtNavTwist::default();
+        let mut reached = false;
+        let mut min_sep = f64::INFINITY;
+        let mut wall_hits = 0usize;
+        let mut max_dyn = 0usize;
+        let mut max_pred = 0usize;
+        let dt = 0.02;
+
+        for tick in 1..=600 {
+            let sim_t = tick as f64 * dt;
+            let t = 0.5 + sim_t;
+            let (px, py, vis) = ped_fn(sim_t);
+            if tick % 5 == 1 {
+                let mut pts = static_pts.clone();
+                let shift = (tick * 137) % pts.len().max(1);
+                pts.rotate_left(shift);
+                if vis {
+                    append_ped(&mut pts, px, py, 0.22);
+                }
+                scene.ingest_cloud(pos, &make_cloud(&pts, t), t, t);
+                max_dyn = max_dyn.max(scene.dynamic_cluster_count());
+                max_pred = max_pred.max(scene.predicted_volume_count());
+            }
+            let map_gen = scene.generation();
+            let gf_rev = geofence.revision();
+            let outcome = scene.with_predicted_grid_view(pos, yaw, &geofence, true, t, |view| {
+                let gv = view.unwrap();
+                let (z_lo, z_hi) = Mppi3dController::local_z_bounds(pos, &ref_path, 0.17);
+                esdf.update_if_needed_for_z_range(&gv, pos, z_lo, z_hi, map_gen, gf_rev);
+                ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &mppi_cfg, &gv, &esdf)
+            });
+            let (raw_cmd, margin_esc) = match outcome {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, margin_escaping, .. } => (twist, margin_escaping),
+                Mppi3dStepOutcome::Blocked(_) => (LtNavTwist::default(), false),
+            };
+            let eval_in = build_final_eval_input(
+                &cfg,
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                false,
+                false,
+                false,
+                raw_cmd,
+                vel,
+                true,
+                Some((pos, yaw)),
+                None,
+                false,
+            );
+            let enforce = !margin_esc
+                && (ctrl.consecutive_blocked() > 0
+                    || ctrl.last_yaw_error_rad().abs() > cfg.heading_align_enter_rad);
+            let dec = scene.evaluate_safety(&eval_in, &geofence, enforce, t);
+            let cmd = if dec.stopped != 0 {
+                ctrl.reset_shaper();
+                LtNavTwist::default()
+            } else {
+                dec.cmd
+            };
+            delay_q.push_back(cmd);
+            let delayed = delay_q.pop_front().unwrap_or_default();
+            let alpha = dt / 0.18;
+            vel.vx += alpha * (delayed.vx - vel.vx);
+            vel.vy += alpha * (0.35 * delayed.vy - vel.vy);
+            vel.wz += alpha * (delayed.wz - vel.wz);
+            pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+            pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+            yaw = normalize_angle(yaw + vel.wz * dt);
+
+            let (s, c) = yaw.sin_cos();
+            if (pos[1] + 0.17 * s).abs() + 0.31 > half_width + 0.01
+                || (pos[1] - 0.17 * s).abs() + 0.31 > half_width + 0.01
+            {
+                wall_hits += 1;
+            }
+            if vis {
+                let fsep = (pos[0] + 0.17 * c - px).hypot(pos[1] + 0.17 * s - py);
+                let rsep = (pos[0] - 0.17 * c - px).hypot(pos[1] - 0.17 * s - py);
+                min_sep = min_sep.min(fsep.min(rsep));
+            }
+        }
+        (reached, min_sep, wall_hits, max_dyn, max_pred)
+    }
+
+    // 1. Head-on 0.85 m/s pedestrian in 2.2 m hallway.
+    let (r_ho, sep_ho, w_ho, dyn_ho, pred_ho) =
+        run_e2e(1.10, 3.6, |t| (3.4 - 0.85 * t, 0.05, true));
+    assert!(
+        r_ho && w_ho == 0 && sep_ho >= 0.53 && dyn_ho >= 1 && pred_ho >= 1,
+        "E2E LiDAR head-on failed: reach={r_ho} sep={sep_ho:.3} wall={w_ho} dyn={dyn_ho} pred={pred_ho}"
+    );
+
+    // 2. Lateral crossing 0.80 m/s pedestrian in 2.4 m hallway.
+    let (r_cr, sep_cr, w_cr, dyn_cr, pred_cr) = run_e2e(1.20, 3.6, |t| {
+        let py = -1.0 + 0.80 * t;
+        (1.8, py, py.abs() < 1.15)
+    });
+    assert!(
+        r_cr && w_cr == 0 && sep_cr >= 0.53 && dyn_cr >= 1 && pred_cr >= 1,
+        "E2E LiDAR crossing failed: reach={r_cr} sep={sep_cr:.3} wall={w_cr} dyn={dyn_cr} pred={pred_cr}"
+    );
+}
