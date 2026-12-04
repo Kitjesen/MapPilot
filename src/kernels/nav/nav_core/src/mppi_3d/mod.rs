@@ -43,7 +43,7 @@ const HORIZON_DT_S: f64 = 0.10; // 18 * 0.10 = 1.80 s lookahead
 const K_FINE_NOISE: usize = 32;
 const K_BROAD_NOISE: usize = 12;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
-const K_MAX_SEEDS: usize = 46;
+const K_MAX_SEEDS: usize = 48;
 const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS;
 const MAX_FAST_PREDS: usize = 16;
 const INFEASIBLE_COST: f64 = 1.0e18;
@@ -548,16 +548,25 @@ impl Mppi3dController {
             DEFAULT_CORRIDOR_AHEAD_M,
             DEFAULT_HALF_WIDTH_M,
         ) > 0;
-        let mut stair_slope_mag = 0.0_f64;
+        let mut near_stair_slope = 0.0_f64;
+        let mut approach_stair_slope = 0.0_f64;
         if !self.ref_is_flat {
             for s in &self.ref_local[..self.ref_len] {
-                if s.s > start_s + 1.5 {
+                let ds = s.s - start_s;
+                if ds > 1.5 {
                     break;
                 }
-                stair_slope_mag = stair_slope_mag.max(s.slope_sin.abs());
+                let mag = s.slope_sin.abs();
+                approach_stair_slope = approach_stair_slope.max(mag);
+                if (-0.35..=0.55).contains(&ds) {
+                    near_stair_slope = near_stair_slope.max(mag);
+                }
             }
         }
-        let in_stair_regime = !self.ref_is_flat && stair_slope_mag >= 0.22;
+        // Only suppress heading turnaround / allow stair-retreat when actually on a sloped
+        // segment or within 0.55 m of entry; keep 1.5 m lookahead for approach speed cap.
+        let on_stair_now = !self.ref_is_flat && near_stair_slope >= 0.14;
+        let in_stair_regime = on_stair_now || (!self.ref_is_flat && approach_stair_slope >= 0.22);
         let v_max = if in_stair_regime { v_max.min(0.50) } else { v_max };
         let vy_max = if in_stair_regime { vy_max.min(0.22) } else { vy_max };
         let w_max = if in_stair_regime { w_max.min(0.85) } else { w_max };
@@ -571,7 +580,7 @@ impl Mppi3dController {
         let enter_rad = finite_clamp(cfg.heading_align_enter_rad, 0.45, 1.45, 0.90);
         let exit_rad = finite_clamp(cfg.heading_align_exit_rad, 0.15, enter_rad * 0.85, 0.35);
         let has_live_preds = !grid.grid.predictions().is_empty();
-        let align_enter_thr = if in_stair_regime {
+        let align_enter_thr = if on_stair_now {
             1.35
         } else {
             (enter_rad + 0.15).min(1.25)
@@ -819,7 +828,7 @@ impl Mppi3dController {
                 v_max,
                 vy_max,
                 w_max,
-                in_stair_regime,
+                on_stair_now,
                 bypass_lat,
             );
             let after_noise = self.append_noise_candidates(
@@ -980,7 +989,7 @@ impl Mppi3dController {
             }
         }
 
-        if best_k.is_none() && has_preds && !narrow_bottleneck {
+        if best_k.is_none() && has_preds && !in_choke {
             // Emergency 2nd-chance evasive escape in passable corridors: never freeze dead on
             // the centerline when stale/noisy 1.0 s predictions reject all candidates — keep
             // static 3D collision strictly hard, forbid advancing closer into point-blank actors
@@ -1000,12 +1009,12 @@ impl Mppi3dController {
             );
         }
         // Blocked steep narrow stairs without moving actors: retreat axially back toward landing
-        // rather than spinning broadside or freezing on steps.
+        // only when actually on the sloped steps (`on_stair_now`), never on a flat landing.
         let stair_forward_blocked = best_k.is_none()
             || ((best_eval.end_s - start_s) < 0.14
                 && (d_goal_xy - best_eval.end_goal_dist) < 0.10
                 && !best_eval.escaped_margin);
-        if in_stair_regime && !has_corridor_preds && stair_forward_blocked {
+        if on_stair_now && !has_corridor_preds && stair_forward_blocked {
             let rev_k = self.build_stair_retreat_seeds(
                 pos,
                 start_cy,

@@ -37,13 +37,38 @@ impl Default for ActuatorModel {
     }
 }
 
+#[inline(always)]
+fn finite3(p: [f64; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+#[inline(always)]
+fn finite_nonneg(v: f64) -> f64 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+#[inline(always)]
+fn finite_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline(always)]
+fn positive_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { fallback }
+}
+
+#[inline(always)]
+fn nonneg_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 { v } else { fallback }
+}
+
 #[inline]
 fn smooth_deadband_gate(mag: f64, deadband: f64) -> f64 {
     if !deadband.is_finite() || deadband <= 1e-9 {
         return 1.0;
     }
     // Narrow C1 cubic ramp spanning [0.92, 1.16] * deadband: zero below 0.92 * db,
-    // heavily attenuated under db, and ~full gain by db + 0.05 (min_turn_rate).
+    // heavily attenuated under db, and full gain by db + 0.10 (min_turn_rate).
     let lo = 0.92 * deadband;
     let hi = 1.16 * deadband;
     if mag <= lo {
@@ -70,15 +95,11 @@ impl ActuatorModel {
     /// Minimum pure-yaw command magnitude that reliably clears the in-place yaw deadband.
     #[inline]
     pub fn min_turn_rate(&self, w_max: f64) -> f64 {
-        if !w_max.is_finite() || w_max <= 0.0 {
+        let w_cap = finite_nonneg(w_max);
+        if w_cap == 0.0 {
             return 0.0;
         }
-        let wz_db = if self.wz_deadband.is_finite() {
-            self.wz_deadband.max(0.0)
-        } else {
-            0.0
-        };
-        (wz_db + 0.05).min(w_max)
+        (finite_nonneg(self.wz_deadband) + 0.10).min(w_cap)
     }
 
     /// Discrete first-order lag blend factor `dt / (tau + dt)` for rollout step `dt_s`.
@@ -100,22 +121,12 @@ impl ActuatorModel {
     /// primarily to pure/near-stationary turning.
     #[inline]
     pub fn effective_twist(&self, cmd: [f64; 3]) -> [f64; 3] {
-        let vx = if cmd[0].is_finite() { cmd[0] } else { 0.0 };
-        let vy = if cmd[1].is_finite() { cmd[1] } else { 0.0 };
-        let wz = if cmd[2].is_finite() { cmd[2] } else { 0.0 };
-
+        let (vx, vy, wz) = (finite_zero(cmd[0]), finite_zero(cmd[1]), finite_zero(cmd[2]));
         let vx_gate = smooth_deadband_gate(vx.abs(), self.vx_deadband);
         let vy_gate = smooth_deadband_gate(vy.abs(), self.vy_deadband);
         let wz_gate = smooth_deadband_gate(wz.abs(), self.wz_deadband);
-        let walk_gate = vx_gate.max(vy_gate);
-        let eff_wz_gate = wz_gate + walk_gate * (1.0 - wz_gate);
-        let vy_gain = if self.vy_gain.is_finite() {
-            self.vy_gain.max(0.0)
-        } else {
-            0.0
-        };
-
-        [vx * vx_gate, vy * vy_gate * vy_gain, wz * eff_wz_gate]
+        let eff_wz_gate = wz_gate + vx_gate.max(vy_gate) * (1.0 - wz_gate);
+        [vx * vx_gate, vy * vy_gate * finite_nonneg(self.vy_gain), wz * eff_wz_gate]
     }
 }
 
@@ -151,13 +162,8 @@ impl Default for GoalChecker {
 
 impl GoalChecker {
     pub fn new(yaw_tol_rad: f64) -> Self {
-        let tol = if yaw_tol_rad.is_finite() && yaw_tol_rad > 0.0 {
-            yaw_tol_rad
-        } else {
-            DEFAULT_YAW_TOL_RAD
-        };
         Self {
-            yaw_tol_rad: tol,
+            yaw_tol_rad: positive_or(yaw_tol_rad, DEFAULT_YAW_TOL_RAD),
             terminal_aligning: false,
             terminal_turn_dir: 0,
         }
@@ -205,28 +211,13 @@ impl GoalChecker {
         actuator: ActuatorModel,
         grid: Option<&ScanGridView<'_>>,
     ) -> GoalCheckOutcome {
-        if !pos[0].is_finite()
-            || !pos[1].is_finite()
-            || !pos[2].is_finite()
-            || !yaw.is_finite()
-            || !goal_xyz[0].is_finite()
-            || !goal_xyz[1].is_finite()
-            || !goal_xyz[2].is_finite()
-        {
+        if !finite3(pos) || !yaw.is_finite() || !finite3(goal_xyz) {
             self.reset();
             return GoalCheckOutcome::NotReached;
         }
 
-        let acc_rad = if acc_rad.is_finite() {
-            acc_rad.max(0.0)
-        } else {
-            0.0
-        };
-        let h_tol = if h_tol.is_finite() {
-            h_tol.max(0.0)
-        } else {
-            0.0
-        };
+        let acc_rad = finite_nonneg(acc_rad);
+        let h_tol = finite_nonneg(h_tol);
         let target_yaw_opt = goal_yaw.filter(|y| y.is_finite());
 
         let d_goal_xy = (goal_xyz[0] - pos[0]).hypot(goal_xyz[1] - pos[1]);
@@ -298,11 +289,7 @@ impl GoalChecker {
             }
         }
 
-        let w_cap = if w_max.is_finite() && w_max > 0.0 {
-            w_max
-        } else {
-            0.0
-        };
+        let w_cap = finite_nonneg(w_max);
         let min_align_wz = actuator.min_turn_rate(w_cap);
         let eff_err = if self.terminal_turn_dir != 0 {
             (2.0 * PI - yaw_err.abs()).max(yaw_err.abs())
@@ -310,7 +297,7 @@ impl GoalChecker {
             yaw_err.abs()
         };
         let raw_wz = if w_cap > 0.0 {
-            (1.8 * eff_err).clamp(min_align_wz, w_cap) * turn_dir
+            (2.4 * eff_err).clamp(min_align_wz, w_cap) * turn_dir
         } else {
             0.0
         };
@@ -391,27 +378,14 @@ impl Default for ProgressChecker {
 impl ProgressChecker {
     pub fn new(mut cfg: ProgressCheckerConfig) -> Self {
         let d = ProgressCheckerConfig::default();
-        if !cfg.progress_dist_m.is_finite() || cfg.progress_dist_m <= 0.0 {
-            cfg.progress_dist_m = d.progress_dist_m;
-        }
-        if !cfg.progress_yaw_rad.is_finite() || cfg.progress_yaw_rad <= 0.0 {
-            cfg.progress_yaw_rad = d.progress_yaw_rad;
-        }
-        if !cfg.yaw_progress_min_err_rad.is_finite() || cfg.yaw_progress_min_err_rad < 0.0 {
-            cfg.yaw_progress_min_err_rad = d.yaw_progress_min_err_rad;
-        }
-        if !cfg.stall_timeout_s.is_finite() || cfg.stall_timeout_s <= 0.0 {
-            cfg.stall_timeout_s = d.stall_timeout_s;
-        }
-        if !cfg.dead_end_timeout_s.is_finite() || cfg.dead_end_timeout_s <= 0.0 {
-            cfg.dead_end_timeout_s = d.dead_end_timeout_s;
-        }
-        if !cfg.dead_end_speed_mps.is_finite() || cfg.dead_end_speed_mps < 0.0 {
-            cfg.dead_end_speed_mps = d.dead_end_speed_mps;
-        }
-        if !cfg.clear_hold_s.is_finite() || cfg.clear_hold_s < 0.0 {
-            cfg.clear_hold_s = d.clear_hold_s;
-        }
+        cfg.progress_dist_m = positive_or(cfg.progress_dist_m, d.progress_dist_m);
+        cfg.progress_yaw_rad = positive_or(cfg.progress_yaw_rad, d.progress_yaw_rad);
+        cfg.yaw_progress_min_err_rad =
+            nonneg_or(cfg.yaw_progress_min_err_rad, d.yaw_progress_min_err_rad);
+        cfg.stall_timeout_s = positive_or(cfg.stall_timeout_s, d.stall_timeout_s);
+        cfg.dead_end_timeout_s = positive_or(cfg.dead_end_timeout_s, d.dead_end_timeout_s);
+        cfg.dead_end_speed_mps = nonneg_or(cfg.dead_end_speed_mps, d.dead_end_speed_mps);
+        cfg.clear_hold_s = nonneg_or(cfg.clear_hold_s, d.clear_hold_s);
         Self {
             cfg,
             anchor_pos: None,
@@ -425,15 +399,20 @@ impl ProgressChecker {
         }
     }
 
-    pub fn reset(&mut self) {
-        self.anchor_pos = None;
-        self.anchor_yaw = 0.0;
-        self.anchor_yaw_err = 0.0;
-        self.anchor_t = 0.0;
-        self.last_t = None;
+    #[inline]
+    fn reanchor(&mut self, pos: Option<[f64; 3]>, yaw: f64, yaw_err: f64, t: f64) {
+        self.anchor_pos = pos;
+        self.anchor_yaw = yaw;
+        self.anchor_yaw_err = yaw_err;
+        self.anchor_t = t;
         self.stalled_since_s = None;
         self.clear_since_s = None;
         self.resume_since_s = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.reanchor(None, 0.0, 0.0, 0.0);
+        self.last_t = None;
     }
 
     pub fn on_new_path(&mut self) {
@@ -469,13 +448,7 @@ impl ProgressChecker {
             }
         };
         if now_s - since >= self.cfg.clear_hold_s {
-            self.anchor_pos = None;
-            self.anchor_yaw = 0.0;
-            self.anchor_yaw_err = 0.0;
-            self.anchor_t = now_s;
-            self.stalled_since_s = None;
-            self.clear_since_s = None;
-            self.resume_since_s = None;
+            self.reanchor(None, 0.0, 0.0, now_s);
             return true;
         }
         false
@@ -493,12 +466,7 @@ impl ProgressChecker {
         corridor_dynamic_blocking: bool,
         wall_to_wall_blocked: bool,
     ) -> ProgressStatus {
-        if !pos[0].is_finite()
-            || !pos[1].is_finite()
-            || !pos[2].is_finite()
-            || !yaw.is_finite()
-            || !now_s.is_finite()
-        {
+        if !finite3(pos) || !yaw.is_finite() || !now_s.is_finite() {
             return if self.stalled_since_s.is_some() {
                 ProgressStatus::Stalled
             } else {
@@ -506,56 +474,32 @@ impl ProgressChecker {
             };
         }
 
-        let abs_yaw_err = if yaw_err.is_finite() {
-            yaw_err.abs()
+        let abs_yaw_err = finite_zero(yaw_err).abs();
+        let speed = finite_zero(physical_speed_mps).abs();
+        let active_status = if corridor_dynamic_blocking {
+            ProgressStatus::PausedDynamic
         } else {
-            0.0
-        };
-        let speed = if physical_speed_mps.is_finite() {
-            physical_speed_mps.abs()
-        } else {
-            0.0
+            ProgressStatus::Progressing
         };
 
         let clock_regressed = self.last_t.is_some_and(|prev| now_s < prev);
         if self.anchor_pos.is_none() || clock_regressed {
-            self.anchor_pos = Some(pos);
-            self.anchor_yaw = yaw;
-            self.anchor_yaw_err = abs_yaw_err;
-            self.anchor_t = now_s;
+            self.reanchor(Some(pos), yaw, abs_yaw_err, now_s);
             self.last_t = Some(now_s);
-            self.stalled_since_s = None;
-            self.clear_since_s = None;
-            self.resume_since_s = None;
-            return if corridor_dynamic_blocking {
-                ProgressStatus::PausedDynamic
-            } else {
-                ProgressStatus::Progressing
-            };
+            return active_status;
         }
 
         let dt = self.last_t.map_or(0.0, |prev| (now_s - prev).max(0.0));
         self.last_t = Some(now_s);
 
         let anchor = self.anchor_pos.unwrap();
-        let disp_xy = (pos[0] - anchor[0]).hypot(pos[1] - anchor[1]);
-        let moved_physically = disp_xy >= self.cfg.progress_dist_m;
+        let moved_physically = (pos[0] - anchor[0]).hypot(pos[1] - anchor[1]) >= self.cfg.progress_dist_m;
         let yaw_improved = self.anchor_yaw_err > self.cfg.yaw_progress_min_err_rad
             && (self.anchor_yaw_err - abs_yaw_err) >= self.cfg.progress_yaw_rad;
 
         if moved_physically || yaw_improved {
-            self.anchor_pos = Some(pos);
-            self.anchor_yaw = yaw;
-            self.anchor_yaw_err = abs_yaw_err;
-            self.anchor_t = now_s;
-            self.stalled_since_s = None;
-            self.clear_since_s = None;
-            self.resume_since_s = None;
-            return if corridor_dynamic_blocking {
-                ProgressStatus::PausedDynamic
-            } else {
-                ProgressStatus::Progressing
-            };
+            self.reanchor(Some(pos), yaw, abs_yaw_err, now_s);
+            return active_status;
         }
 
         if corridor_dynamic_blocking {
@@ -629,11 +573,6 @@ impl<'a> RouteRef<'a> {
             Self::Flat(flat) => [flat[3 * idx], flat[3 * idx + 1], flat[3 * idx + 2]],
         }
     }
-}
-
-#[inline]
-fn finite3(p: [f64; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
 }
 
 #[inline]
@@ -817,16 +756,8 @@ impl CorridorDynamicFilter {
         if preds.is_empty() || !finite3(pos) || !yaw.is_finite() {
             return 0;
         }
-        let ahead = if corridor_ahead_m.is_finite() {
-            corridor_ahead_m.max(0.0)
-        } else {
-            0.0
-        };
-        let half_w = if half_width_m.is_finite() {
-            half_width_m.max(0.0)
-        } else {
-            0.0
-        };
+        let ahead = finite_nonneg(corridor_ahead_m);
+        let half_w = finite_nonneg(half_width_m);
         let half_w_sq = half_w * half_w;
         let prox_sq = FORWARD_PROX_M * FORWARD_PROX_M;
         let (sy, cy) = yaw.sin_cos();
@@ -866,78 +797,34 @@ impl CorridorDynamicFilter {
     /// (within `half_width_m`) or within `1.2 m` in the robot's forward hemisphere,
     /// filtered to the robot's Z-band (`|dz| <= 1.2 m`).
     pub fn count_blocking_predictions(
-        pos: [f64; 3],
-        yaw: f64,
-        ref_path: &[[f64; 3]],
-        preds: &[LtScanPrediction],
-        corridor_ahead_m: f64,
-        half_width_m: f64,
+        pos: [f64; 3], yaw: f64, ref_path: &[[f64; 3]], preds: &[LtScanPrediction],
+        corridor_ahead_m: f64, half_width_m: f64,
     ) -> usize {
-        Self::count_inner(
-            pos,
-            yaw,
-            RouteRef::Points(ref_path),
-            preds,
-            corridor_ahead_m,
-            half_width_m,
-        )
+        Self::count_inner(pos, yaw, RouteRef::Points(ref_path), preds, corridor_ahead_m, half_width_m)
     }
 
     /// Zero-allocation variant accepting a flat `[x0, y0, z0, x1, y1, z1, ...]` route slice.
     pub fn count_blocking_flat(
-        pos: [f64; 3],
-        yaw: f64,
-        ref_flat: &[f64],
-        preds: &[LtScanPrediction],
-        corridor_ahead_m: f64,
-        half_width_m: f64,
+        pos: [f64; 3], yaw: f64, ref_flat: &[f64], preds: &[LtScanPrediction],
+        corridor_ahead_m: f64, half_width_m: f64,
     ) -> usize {
-        Self::count_inner(
-            pos,
-            yaw,
-            RouteRef::Flat(ref_flat),
-            preds,
-            corridor_ahead_m,
-            half_width_m,
-        )
+        Self::count_inner(pos, yaw, RouteRef::Flat(ref_flat), preds, corridor_ahead_m, half_width_m)
     }
 
     /// Convenience variant reading predictions directly from a [`ScanGridView`].
     pub fn count_blocking_view(
-        pos: [f64; 3],
-        yaw: f64,
-        ref_path: &[[f64; 3]],
-        view: &ScanGridView<'_>,
-        corridor_ahead_m: f64,
-        half_width_m: f64,
+        pos: [f64; 3], yaw: f64, ref_path: &[[f64; 3]], view: &ScanGridView<'_>,
+        corridor_ahead_m: f64, half_width_m: f64,
     ) -> usize {
-        Self::count_inner(
-            pos,
-            yaw,
-            RouteRef::Points(ref_path),
-            view.grid.predictions(),
-            corridor_ahead_m,
-            half_width_m,
-        )
+        Self::count_inner(pos, yaw, RouteRef::Points(ref_path), view.grid.predictions(), corridor_ahead_m, half_width_m)
     }
 
     /// Zero-allocation variant reading predictions from a [`ScanGridView`] over a flat route slice.
     pub fn count_blocking_view_flat(
-        pos: [f64; 3],
-        yaw: f64,
-        ref_flat: &[f64],
-        view: &ScanGridView<'_>,
-        corridor_ahead_m: f64,
-        half_width_m: f64,
+        pos: [f64; 3], yaw: f64, ref_flat: &[f64], view: &ScanGridView<'_>,
+        corridor_ahead_m: f64, half_width_m: f64,
     ) -> usize {
-        Self::count_inner(
-            pos,
-            yaw,
-            RouteRef::Flat(ref_flat),
-            view.grid.predictions(),
-            corridor_ahead_m,
-            half_width_m,
-        )
+        Self::count_inner(pos, yaw, RouteRef::Flat(ref_flat), view.grid.predictions(), corridor_ahead_m, half_width_m)
     }
 }
 
@@ -1044,16 +931,16 @@ mod tests {
     #[test]
     fn actuator_deadband_and_steering() {
         let act = ActuatorModel::quadruped_default();
-        assert!((act.min_turn_rate(1.2) - 0.40).abs() < 1e-12);
+        assert!((act.min_turn_rate(1.2) - 0.45).abs() < 1e-12);
         assert!((act.min_turn_rate(0.30) - 0.30).abs() < 1e-12);
 
         // Pure sub-deadband commands produce zero/near-zero motion.
         let creep = act.effective_twist([0.05, 0.12, 0.30]);
         assert_eq!(creep, [0.0, 0.0, 0.0]);
 
-        // Pure yaw above deadband (min_turn_rate = 0.40) turns decisively.
-        let spin = act.effective_twist([0.0, 0.0, 0.40]);
-        assert!(spin[2] > 0.38, "expected clear pure turn, got {spin:?}");
+        // Pure yaw above deadband (min_turn_rate = 0.45) turns decisively.
+        let spin = act.effective_twist([0.0, 0.0, 0.45]);
+        assert!(spin[2] > 0.43, "expected clear pure turn, got {spin:?}");
 
         // While walking forward above vx_deadband, gentle steering wz executes normally.
         let steer = act.effective_twist([0.45, 0.0, 0.12]);
@@ -1082,21 +969,26 @@ mod tests {
         let o0 = checker.check([1.50, 0.0, 0.44], 0.0, goal, Some(0.5 * PI), true, 0.28, 0.75, 1.0, act, None);
         assert_eq!(o0, GoalCheckOutcome::NotReached);
 
-        // Inside acc_rad (0.24 <= 0.28) -> latches terminal alignment with >= 0.40 rad/s floor.
-        let o1 = checker.check([1.76, 0.0, 0.44], 0.5 * PI - 0.20, goal, Some(0.5 * PI), true, 0.28, 0.75, 1.0, act, None);
+        // Inside acc_rad (0.24 <= 0.28) with small err=0.17 -> clamps to 0.45 rad/s floor; err=0.25 -> 2.4*0.25=0.60.
+        let o1 = checker.check([1.76, 0.0, 0.44], 0.5 * PI - 0.17, goal, Some(0.5 * PI), true, 0.28, 0.75, 1.0, act, None);
         match o1 {
             GoalCheckOutcome::AlignYaw { raw_wz, yaw_err, blocked_reason } => {
                 assert!(blocked_reason.is_none());
-                assert!((yaw_err - 0.20).abs() < 1e-9);
-                assert!((raw_wz - 0.40).abs() < 1e-9);
+                assert!((yaw_err - 0.17).abs() < 1e-9);
+                assert!((raw_wz - 0.45).abs() < 1e-9);
             }
             other => panic!("expected AlignYaw, got {other:?}"),
         }
         assert!(checker.is_aligning());
 
-        // Drift 5 cm outside acc_rad (d = 0.33 <= 0.28 + 0.18) -> stays latched.
-        let o2 = checker.check([1.67, 0.0, 0.44], 0.5 * PI - 0.20, goal, Some(0.5 * PI), true, 0.28, 0.75, 1.0, act, None);
-        assert!(matches!(o2, GoalCheckOutcome::AlignYaw { blocked_reason: None, .. }));
+        // Drift 5 cm outside acc_rad (d = 0.33 <= 0.28 + 0.18) with err=0.25 -> stays latched at 2.4*0.25=0.60.
+        let o2 = checker.check([1.67, 0.0, 0.44], 0.5 * PI - 0.25, goal, Some(0.5 * PI), true, 0.28, 0.75, 1.0, act, None);
+        match o2 {
+            GoalCheckOutcome::AlignYaw { raw_wz, blocked_reason: None, .. } => {
+                assert!((raw_wz - 0.60).abs() < 1e-9);
+            }
+            other => panic!("expected proportional AlignYaw, got {other:?}"),
+        }
 
         // Within yaw_tol (0.10 <= 0.15) -> Reached and unlatched.
         let o3 = checker.check([1.67, 0.0, 0.44], 0.5 * PI - 0.10, goal, Some(0.5 * PI), true, 0.28, 0.75, 1.0, act, None);

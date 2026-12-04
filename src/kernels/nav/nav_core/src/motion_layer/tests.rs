@@ -161,3 +161,91 @@ fn bench_20k_lidar_scan_pipeline() {
     );
     assert!(layer.size() > 0);
 }
+
+#[test]
+fn bench_20k_mid360_motion_layer() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.ray_clear_max_range_m = 6.0;
+    cfg.max_clearing_rays = 2048;
+    let mut layer = MotionLayer::new(cfg);
+
+    let make_scan = |rx: f64, ped_x: f64| -> Vec<f32> {
+        let mut cloud = Vec::with_capacity(20_000 * 4);
+        let push = |c: &mut Vec<f32>, x: f64, y: f64, z: f64| {
+            c.push(x as f32);
+            c.push(y as f32);
+            c.push(z as f32);
+            c.push(z.max(0.0) as f32);
+        };
+        for i in 0..10_000 {
+            let ring = (i / 250) as f64;
+            let az = ((i % 250) as f64) * (std::f64::consts::TAU / 250.0);
+            let r = 0.65 + (ring / 40.0) * 5.2;
+            let wx = rx + r * az.cos();
+            let wy = (r * az.sin()).clamp(-2.35, 2.35);
+            let px = (wx * 40.0).round() * 0.025 + ((i & 1) as f64) * 0.005;
+            let py = (wy * 40.0).round() * 0.025 + (((i >> 1) & 1) as f64) * 0.005;
+            push(&mut cloud, px, py, 0.01);
+        }
+        for i in 0..6_500 {
+            let col = i / 25;
+            let row = i % 25;
+            let side = if col % 2 == 0 { 1.0 } else { -1.0 };
+            let x_slot = ((rx / 0.08).floor() as i32) - 45 + (col / 2) as i32;
+            let wx = x_slot as f64 * 0.08 + ((row & 1) as f64) * 0.01;
+            let wy = side * 2.40 + ((row % 3) as f64) * 0.005;
+            let wz = 0.12 + (row as f64) * 0.065;
+            push(&mut cloud, wx, wy, wz);
+        }
+        for i in 0..2_500 {
+            let az = ((i % 250) as f64) * (std::f64::consts::TAU / 250.0);
+            let r = 6.4 + ((i / 250) as f64) * 0.25;
+            let z = 0.25 + ((i / 250) as f64) * 0.15;
+            push(&mut cloud, rx + r * az.cos(), r * az.sin(), z);
+        }
+        for i in 0..1_000 {
+            let dx = ((i % 10) as f64 - 5.0) * 0.025;
+            let dy = (((i / 10) % 10) as f64 - 5.0) * 0.025;
+            let dz = 0.20 + ((i / 100) as f64) * 0.12;
+            push(&mut cloud, ped_x + dx, 0.35 + dy, dz);
+        }
+        cloud
+    };
+
+    for f in 0..6 {
+        let rx = f as f64 * 0.08;
+        let s = 1.0 + f as f64 * 0.1;
+        let cloud = make_scan(rx, 2.5 + f as f64 * 0.10);
+        let origin = LtSensorOrigin { x: rx, y: 0.0, z: 0.55, valid: 1 };
+        layer.update_from_scan(origin, &cloud, s, None);
+        let _ = layer.prepare_predicted_volumes(s);
+    }
+
+    let frames = 20usize;
+    let mut update_us = 0.0;
+    let mut pred_us = 0.0;
+    for f in 0..frames {
+        let rx = (f + 6) as f64 * 0.08;
+        let s = 2.0 + f as f64 * 0.1;
+        let cloud = make_scan(rx, 3.1 + f as f64 * 0.10);
+        let origin = LtSensorOrigin { x: rx, y: 0.0, z: 0.55, valid: 1 };
+        let t0 = Instant::now();
+        layer.update_from_scan(origin, &cloud, s, None);
+        let t1 = Instant::now();
+        let _ = layer.prepare_predicted_volumes(s);
+        let t2 = Instant::now();
+        update_us += (t1 - t0).as_secs_f64() * 1e6;
+        pred_us += (t2 - t1).as_secs_f64() * 1e6;
+    }
+    let nf = frames as f64;
+    eprintln!(
+        "[motion_layer 20k 2048-rays] update={:.1}us pred_vols={:.1}us total={:.1}us | hit_cells={} (slots={}) free_cells={}",
+        update_us / nf,
+        pred_us / nf,
+        (update_us + pred_us) / nf,
+        layer.hit_cells.size(),
+        layer.hit_cells.slots.len(),
+        layer.free_cells.size(),
+    );
+}

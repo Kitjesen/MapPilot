@@ -200,7 +200,7 @@ pub struct LtPredictedVolume {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(i32)]
+#[repr(u8)]
 enum CellState {
     #[allow(dead_code)]
     Unknown = 0,
@@ -219,9 +219,24 @@ fn positive_or(value: f64, fallback: f64) -> f64 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn same_frame(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9
+    (a - b).abs() <= 1e-9
+}
+
+#[inline(always)]
+fn fast_floor_i32(x: f64) -> i32 {
+    let i = x as i32;
+    i.saturating_sub(i32::from(x < (i as f64)))
+}
+
+#[inline(always)]
+fn fast_round_i64(x: f64) -> i64 {
+    if x >= 0.0 {
+        (x + 0.5) as i64
+    } else {
+        (x - 0.5) as i64
+    }
 }
 
 #[inline]
@@ -232,47 +247,46 @@ fn is_obstacle(state: CellState) -> bool {
 #[inline(always)]
 fn make_key_for_inv(x: f32, y: f32, z: f32, inv_voxel_size: f64) -> VoxelKey {
     VoxelKey {
-        x: ((x as f64) * inv_voxel_size).floor() as i32,
-        y: ((y as f64) * inv_voxel_size).floor() as i32,
-        z: ((z as f64) * inv_voxel_size).floor() as i32,
+        x: fast_floor_i32((x as f64) * inv_voxel_size),
+        y: fast_floor_i32((y as f64) * inv_voxel_size),
+        z: fast_floor_i32((z as f64) * inv_voxel_size),
     }
 }
 
+// Compact 56-byte Cell so FlatEntry<Cell> (packed: u64 + Cell) is exactly 64 bytes (1 cache line).
 #[derive(Clone, Copy)]
 struct Cell {
+    last_hit_s: f64,
+    last_free_s: f64,
     x: f32,
     y: f32,
     z: f32,
     height: f32,
-    last_hit_s: f64,
-    last_free_s: f64,
-    last_update_s: f64,
+    dynamic_height: f32,
     hits: i32,
     hit_frames: u32,
     free_frames: u32,
     state: CellState,
-    free_observations: u32,
-    entered_free_space_s: f64,
-    dynamic_height: f32,
+    had_free_obs: bool,
+    entered_free_on_last_hit: bool,
 }
 
 impl Default for Cell {
     fn default() -> Self {
         Self {
+            last_hit_s: -1.0,
+            last_free_s: -1.0,
             x: 0.0,
             y: 0.0,
             z: 0.0,
             height: 0.0,
-            last_hit_s: -1.0,
-            last_free_s: -1.0,
-            last_update_s: 0.0,
+            dynamic_height: 0.0,
             hits: 0,
             hit_frames: 0,
             free_frames: 0,
             state: CellState::Free,
-            free_observations: 0,
-            entered_free_space_s: -1.0,
-            dynamic_height: 0.0,
+            had_free_obs: false,
+            entered_free_on_last_hit: false,
         }
     }
 }
@@ -347,6 +361,7 @@ struct CandidateNode {
     y: f32,
     z: f32,
     dynamic_height: f32,
+    next_in_col: u32,
     entered_free_this_frame: bool,
     visited: bool,
     in_grid: bool,
@@ -395,6 +410,7 @@ pub struct MotionLayer {
     last_ray_clearing_s: f64,
     last_prune_s: f64,
     current_stamp_s: f64,
+    current_stamp_repeated: bool,
     current_hit_packed: Vec<u64>,
     current_hit_overflow: Vec<VoxelKey>,
     ray_scratch: Vec<[f64; 4]>,
@@ -405,6 +421,10 @@ pub struct MotionLayer {
     candidate_nodes_scratch: Vec<CandidateNode>,
     candidate_index_scratch: FlatVoxelMap<u32>,
     candidate_grid: LocalBitGrid3D,
+    col_z_mask: Vec<u64>,
+    col_head: Vec<u32>,
+    col_touched: Vec<u32>,
+    seg_queue_scratch: Vec<(u16, u16, u64)>,
     cluster_queue_scratch: Vec<u32>,
     cluster_members_scratch: Vec<u32>,
     cluster_tracks: Vec<ClusterTrack>,
@@ -433,6 +453,7 @@ impl MotionLayer {
             last_ray_clearing_s: -1.0,
             last_prune_s: -1.0,
             current_stamp_s: -1.0,
+            current_stamp_repeated: false,
             current_hit_packed: Vec::new(),
             current_hit_overflow: Vec::new(),
             ray_scratch: Vec::new(),
@@ -443,6 +464,10 @@ impl MotionLayer {
             candidate_nodes_scratch: Vec::new(),
             candidate_index_scratch: FlatVoxelMap::default(),
             candidate_grid: LocalBitGrid3D::default(),
+            col_z_mask: Vec::new(),
+            col_head: Vec::new(),
+            col_touched: Vec::new(),
+            seg_queue_scratch: Vec::new(),
             cluster_queue_scratch: Vec::new(),
             cluster_members_scratch: Vec::new(),
             cluster_tracks: Vec::new(),
@@ -521,38 +546,28 @@ impl MotionLayer {
         age_source >= 0.0 && now_s - age_source > self.config.decay_s
     }
 
-    #[inline]
-    fn mark_hit(&mut self, key: VoxelKey, x: f32, y: f32, z: f32, height: f32, dyn_h: f32, stamp_s: f64) {
-        let packable = can_pack_key(key);
-        let packed = if packable { pack_key(key) } else { 0 };
-        let (cell, inserted) = if packable {
-            self.hit_cells.emplace_packed(packed, Cell::default())
-        } else {
-            self.hit_cells.emplace(key, Cell::default())
-        };
-        if inserted {
-            let prior = if packable {
-                self.free_cells.take_if_present_packed(packed)
-            } else {
-                self.free_cells.take_if_present(key)
-            };
-            if let Some(prior) = prior {
-                cell.last_free_s = prior.last_free_s;
-                cell.free_frames = prior.free_frames;
-                cell.free_observations = prior.free_frames;
-                cell.state = CellState::Free;
-            }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_hit_to_cell(
+        cell: &mut Cell,
+        prior_free: Option<FreeCell>,
+        x: f32,
+        y: f32,
+        z: f32,
+        height: f32,
+        dyn_h: f32,
+        stamp_s: f64,
+        static_min_frames: u32,
+    ) -> bool {
+        if let Some(prior) = prior_free {
+            cell.last_free_s = prior.last_free_s;
+            cell.free_frames = prior.free_frames;
+            cell.had_free_obs = prior.free_frames > 0;
+            cell.state = CellState::Free;
         }
         let new_hit_frame = !same_frame(cell.last_hit_s, stamp_s);
         if new_hit_frame {
-            if packable {
-                self.current_hit_packed.push(packed);
-            } else {
-                self.current_hit_overflow.push(key);
-            }
-            if cell.free_observations > 0 && !is_obstacle(cell.state) {
-                cell.entered_free_space_s = stamp_s;
-            }
+            cell.entered_free_on_last_hit = cell.had_free_obs && !is_obstacle(cell.state);
         }
         if cell.hits <= 0
             || height > cell.height
@@ -566,33 +581,91 @@ impl MotionLayer {
         }
         cell.last_hit_s = stamp_s;
         cell.dynamic_height = dyn_h;
-        cell.last_update_s = stamp_s;
         cell.hits = (cell.hits + 1).min(1_000_000);
         if new_hit_frame {
             cell.hit_frames = (cell.hit_frames + 1).min(1_000_000);
         }
         cell.free_frames = 0;
-        cell.state = if cell.hit_frames >= self.config.static_min_frames {
+        cell.state = if cell.hit_frames >= static_min_frames {
             CellState::Static
         } else {
             CellState::Occupied
         };
+        new_hit_frame
     }
 
     #[inline]
-    fn mark_free_packed(&mut self, packed: u64, stamp_s: f64) {
-        let Some(cell) = self.hit_cells.find_packed_mut(packed) else {
-            self.free_cells.mark_free_packed(packed, stamp_s);
-            return;
+    #[allow(clippy::too_many_arguments)]
+    fn mark_hit_packed(
+        &mut self,
+        key: VoxelKey,
+        packed: u64,
+        x: f32,
+        y: f32,
+        z: f32,
+        height: f32,
+        dyn_h: f32,
+        stamp_s: f64,
+    ) -> usize {
+        let (entry_idx, inserted) = self
+            .hit_cells
+            .emplace_packed_index_with(packed, Cell::default);
+        let prior = if inserted {
+            self.free_cells.take_if_present(key)
+        } else {
+            None
         };
-        Self::apply_free_to_hit_cell(&self.config, &mut self.stats, cell, stamp_s);
+        let cell = &mut self.hit_cells.entries[entry_idx].value;
+        if Self::apply_hit_to_cell(
+            cell,
+            prior,
+            x,
+            y,
+            z,
+            height,
+            dyn_h,
+            stamp_s,
+            self.config.static_min_frames,
+        ) {
+            self.current_hit_packed.push(packed);
+        }
+        entry_idx
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn mark_hit_overflow(
+        &mut self,
+        key: VoxelKey,
+        x: f32,
+        y: f32,
+        z: f32,
+        height: f32,
+        dyn_h: f32,
+        stamp_s: f64,
+    ) {
+        let (cell, inserted) = self.hit_cells.emplace(key, Cell::default());
+        let prior = if inserted {
+            self.free_cells.take_if_present(key)
+        } else {
+            None
+        };
+        if Self::apply_hit_to_cell(
+            cell,
+            prior,
+            x,
+            y,
+            z,
+            height,
+            dyn_h,
+            stamp_s,
+            self.config.static_min_frames,
+        ) {
+            self.current_hit_overflow.push(key);
+        }
     }
 
     fn mark_free(&mut self, key: VoxelKey, stamp_s: f64) {
-        if can_pack_key(key) {
-            self.mark_free_packed(pack_key(key), stamp_s);
-            return;
-        }
         let Some(cell) = self.hit_cells.find_mut(key) else {
             self.free_cells.mark_free(key, stamp_s);
             return;
@@ -610,10 +683,9 @@ impl MotionLayer {
         let had_obstacle = is_obstacle(cell.state);
         if !same_frame(cell.last_free_s, stamp_s) {
             cell.free_frames = (cell.free_frames + 1).min(1_000_000);
-            cell.free_observations = (cell.free_observations + 1).min(1_000_000);
+            cell.had_free_obs = true;
         }
         cell.last_free_s = stamp_s;
-        cell.last_update_s = stamp_s;
         if cell.hits <= 0 {
             cell.state = CellState::Free;
             return;
@@ -658,11 +730,39 @@ impl MotionLayer {
 
     pub fn update(&mut self, xyzh: &[f32], stamp_s: f64) {
         let count = xyzh.len() / 4;
+        self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
         self.current_hit_packed.clear();
         self.current_hit_overflow.clear();
         self.current_dynamic_keys.clear();
         self.current_stamp_s = stamp_s;
-        self.hit_cells.reserve(self.hit_cells.size() + count);
+        self.ingest_hits(xyzh, count, None, stamp_s);
+        self.prune(stamp_s);
+    }
+
+    fn ingest_hits(
+        &mut self,
+        xyzh: &[f32],
+        count: usize,
+        dynamic_heights: Option<&[f32]>,
+        stamp_s: f64,
+    ) {
+        let est_new = (count / 4).min(4096);
+        if self.hit_cells.slots.is_empty()
+            || (self.hit_cells.entries.len() + est_new) * 10 >= self.hit_cells.slots.len() * 6
+        {
+            self.hit_cells
+                .reserve(self.hit_cells.entries.len() + est_new);
+        }
+        let inv_voxel = self.inv_voxel_size;
+        // 6 KB L1-resident direct-mapped cache + 1-register run-length check coalesce
+        // repeated points hitting recent voxels without probing the main hash table.
+        const CACHE_SIZE: usize = 512;
+        const CACHE_MASK: usize = CACHE_SIZE - 1;
+        let mut cache_keys = [u64::MAX; CACHE_SIZE];
+        let mut cache_idx = [0u32; CACHE_SIZE];
+        let mut prev_packed = u64::MAX;
+        let mut prev_idx = 0usize;
+
         for i in 0..count {
             let base = i * 4;
             let x = xyzh[base];
@@ -672,10 +772,49 @@ impl MotionLayer {
             if !x.is_finite() || !y.is_finite() || !z.is_finite() || !height.is_finite() {
                 continue;
             }
-            let key = self.make_key(x, y, z);
-            self.mark_hit(key, x, y, z, height, height, stamp_s);
+            let key = make_key_for_inv(x, y, z, inv_voxel);
+            let dyn_h = dynamic_heights
+                .and_then(|dh| dh.get(i).copied())
+                .unwrap_or(height);
+            if can_pack_key(key) {
+                let packed = pack_key(key);
+                if packed == prev_packed {
+                    let cell = &mut self.hit_cells.entries[prev_idx].value;
+                    if height > cell.height {
+                        cell.x = x;
+                        cell.y = y;
+                        cell.z = z;
+                        cell.height = height;
+                    }
+                    cell.dynamic_height = dyn_h;
+                    cell.hits = (cell.hits + 1).min(1_000_000);
+                    continue;
+                }
+                let slot = ((packed ^ (packed >> 19) ^ (packed >> 38)) as usize) & CACHE_MASK;
+                if cache_keys[slot] == packed {
+                    let eidx = cache_idx[slot] as usize;
+                    let cell = &mut self.hit_cells.entries[eidx].value;
+                    if height > cell.height {
+                        cell.x = x;
+                        cell.y = y;
+                        cell.z = z;
+                        cell.height = height;
+                    }
+                    cell.dynamic_height = dyn_h;
+                    cell.hits = (cell.hits + 1).min(1_000_000);
+                    prev_packed = packed;
+                    prev_idx = eidx;
+                    continue;
+                }
+                let entry_idx = self.mark_hit_packed(key, packed, x, y, z, height, dyn_h, stamp_s);
+                cache_keys[slot] = packed;
+                cache_idx[slot] = entry_idx as u32;
+                prev_packed = packed;
+                prev_idx = entry_idx;
+            } else {
+                self.mark_hit_overflow(key, x, y, z, height, dyn_h, stamp_s);
+            }
         }
-        self.prune(stamp_s);
     }
 
     pub fn update_from_scan(
@@ -690,6 +829,7 @@ impl MotionLayer {
             self.last_sensor_origin = origin;
         }
         let count = xyzh.len() / 4;
+        self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
         self.current_hit_packed.clear();
         self.current_hit_overflow.clear();
         self.current_dynamic_keys.clear();
@@ -699,22 +839,7 @@ impl MotionLayer {
             return;
         }
 
-        self.hit_cells.reserve(self.hit_cells.size() + count);
-        for i in 0..count {
-            let base = i * 4;
-            let x = xyzh[base];
-            let y = xyzh[base + 1];
-            let z = xyzh[base + 2];
-            let height = xyzh[base + 3];
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() || !height.is_finite() {
-                continue;
-            }
-            let key = self.make_key(x, y, z);
-            let dyn_h = dynamic_heights
-                .and_then(|dh| dh.get(i).copied())
-                .unwrap_or(height);
-            self.mark_hit(key, x, y, z, height, dyn_h, stamp_s);
-        }
+        self.ingest_hits(xyzh, count, dynamic_heights, stamp_s);
 
         let ray_stride = if count > self.config.max_clearing_rays {
             ((count as f64) / (self.config.max_clearing_rays as f64)).ceil() as usize
@@ -797,9 +922,9 @@ impl MotionLayer {
                 let uy = dy * inv_range;
                 let uz = dz * inv_range;
                 if use_window {
-                    let fk_x = ((origin.x + ux * clear_range) * inv_voxel).floor() as i32;
-                    let fk_y = ((origin.y + uy * clear_range) * inv_voxel).floor() as i32;
-                    let fk_z = ((origin.z + uz * clear_range) * inv_voxel).floor() as i32;
+                    let fk_x = fast_floor_i32((origin.x + ux * clear_range) * inv_voxel);
+                    let fk_y = fast_floor_i32((origin.y + uy * clear_range) * inv_voxel);
+                    let fk_z = fast_floor_i32((origin.z + uz * clear_range) * inv_voxel);
                     min_rx = min_rx.min(fk_x.clamp(min_allowed_x, max_allowed_x));
                     max_rx = max_rx.max(fk_x.clamp(min_allowed_x, max_allowed_x));
                     min_ry = min_ry.min(fk_y.clamp(min_allowed_y, max_allowed_y));
@@ -811,6 +936,7 @@ impl MotionLayer {
             }
 
             if use_window {
+                self.free_cells.prepare_ring(origin_key, cap_xy, cap_z);
                 let win_x0 = (min_rx - 1).max(min_allowed_x);
                 let win_x1 = (max_rx + 1).min(max_allowed_x);
                 let win_y0 = (min_ry - 1).max(min_allowed_y);
@@ -823,7 +949,50 @@ impl MotionLayer {
                 self.free_seen_grid
                     .reset(win_x0, win_x1, win_y0, win_y1, win_z0, win_z1);
 
-                let stamp_hit = |grid: &mut LocalBitGrid3D, hk: VoxelKey| {
+                let row_words = self.hit_dilated_grid.row_words;
+                let sy_u = self.hit_dilated_grid.sy as usize;
+                let plane_words = row_words * sy_u;
+                let stamp_hit = |words: &mut [u64], hk: VoxelKey| {
+                    if hk.x > win_x0
+                        && hk.x < win_x1
+                        && hk.y > win_y0
+                        && hk.y < win_y1
+                        && hk.z > win_z0
+                        && hk.z < win_z1
+                    {
+                        let bx0 = (hk.x - 1 - win_x0) as usize;
+                        let wx = bx0 >> 6;
+                        let bo = (bx0 & 63) as u32;
+                        let m0 = 0b111u64 << bo;
+                        let base = ((hk.z - 1 - win_z0) as usize) * plane_words
+                            + ((hk.y - 1 - win_y0) as usize) * row_words
+                            + wx;
+                        if bo <= 61 {
+                            let b0 = base;
+                            let b1 = base + plane_words;
+                            let b2 = b1 + plane_words;
+                            words[b0] |= m0;
+                            words[b0 + row_words] |= m0;
+                            words[b0 + 2 * row_words] |= m0;
+                            words[b1] |= m0;
+                            words[b1 + row_words] |= m0;
+                            words[b1 + 2 * row_words] |= m0;
+                            words[b2] |= m0;
+                            words[b2 + row_words] |= m0;
+                            words[b2 + 2 * row_words] |= m0;
+                        } else {
+                            let m1 = 0b111u64 >> (64 - bo);
+                            for dz in 0..3 {
+                                let z_w = base + dz * plane_words;
+                                for dy in 0..3 {
+                                    let w = z_w + dy * row_words;
+                                    words[w] |= m0;
+                                    words[w + 1] |= m1;
+                                }
+                            }
+                        }
+                        return;
+                    }
                     let dx0 = (win_x0 as i64).max((hk.x as i64) - 1);
                     let dx1 = (win_x1 as i64).min((hk.x as i64) + 1);
                     if dx0 > dx1 {
@@ -840,47 +1009,118 @@ impl MotionLayer {
                         return;
                     }
                     let bx0 = (dx0 - (win_x0 as i64)) as usize;
-                    let bx1_end = ((dx1 - (win_x0 as i64)) as usize) + 1;
+                    let x_cnt = (dx1 - dx0 + 1) as u32;
+                    let wx = bx0 >> 6;
+                    let bo = (bx0 & 63) as u32;
+                    let mask = (1u64 << x_cnt) - 1;
+                    let m0 = mask << bo;
+                    let m1 = if bo + x_cnt > 64 { mask >> (64 - bo) } else { 0 };
                     for z in (dz0 as i32)..=(dz1 as i32) {
-                        let z_off = ((z - win_z0) as usize) * grid.stride_z;
+                        let z_w = ((z - win_z0) as usize) * plane_words + wx;
                         for y in (dy0 as i32)..=(dy1 as i32) {
-                            let row = z_off + ((y - win_y0) as usize) * grid.stride_y;
-                            grid.set_range(row + bx0, row + bx1_end);
+                            let w = z_w + ((y - win_y0) as usize) * row_words;
+                            words[w] |= m0;
+                            if m1 != 0 {
+                                words[w + 1] |= m1;
+                            }
                         }
                     }
                 };
 
+                let dilated_words = self.hit_dilated_grid.words.as_mut_slice();
                 for &packed in &self.current_hit_packed {
-                    stamp_hit(&mut self.hit_dilated_grid, unpack_key(packed));
+                    stamp_hit(dilated_words, unpack_key(packed));
                 }
                 for &overflow_key in &self.current_hit_overflow {
-                    stamp_hit(&mut self.hit_dilated_grid, overflow_key);
+                    stamp_hit(dilated_words, overflow_key);
                 }
             }
 
-            // Phase 1: division-free voxel-space ray marching into L1/L2-hot free_seen_grid
-            // (zero hash-table probes inside the ray loop).
+            // Phase 1: division-free 32.32 fixed-point ray marching into L1/L2-hot free_seen_grid.
+            // Pre-checking segment endpoints against window bounds eliminates floor(),
+            // contains(), and prev-voxel dedup branches on 99.9% of rays.
+            const Q32_SCALE: f64 = 4_294_967_296.0;
             let orig_vx = origin.x * inv_voxel;
             let orig_vy = origin.y * inv_voxel;
             let orig_vz = origin.z * inv_voxel;
             let step_vox = step * inv_voxel;
+            let inv_step = 1.0 / step;
             let ray_count = self.ray_scratch.len();
+            let win_x0_f = self.free_seen_grid.x0 as f64;
+            let win_y0_f = self.free_seen_grid.y0 as f64;
+            let win_z0_f = self.free_seen_grid.z0 as f64;
+            let win_sx_lim = (self.free_seen_grid.sx as f64) - 1e-4;
+            let win_sy_lim = (self.free_seen_grid.sy as f64) - 1e-4;
+            let win_sz_lim = (self.free_seen_grid.sz as f64) - 1e-4;
+            let stride_y = self.free_seen_grid.stride_y;
+            let stride_z = self.free_seen_grid.stride_z;
+
             for ri in 0..ray_count {
                 let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
-                let mut fx = orig_vx + ux;
-                let mut fy = orig_vy + uy;
-                let mut fz = orig_vz + uz;
                 let dfx = ux * step_vox;
                 let dfy = uy * step_vox;
                 let dfz = uz * step_vox;
+                if use_window {
+                    let sx0 = (orig_vx + ux) - win_x0_f;
+                    let sy0 = (orig_vy + uy) - win_y0_f;
+                    let sz0 = (orig_vz + uz) - win_z0_f;
+                    let mut n_steps = ((clear_range - voxel_size) * inv_step).max(0.0) as usize;
+                    while n_steps > 0 && voxel_size + ((n_steps - 1) as f64) * step >= clear_range {
+                        n_steps -= 1;
+                    }
+                    while voxel_size + (n_steps as f64) * step < clear_range {
+                        n_steps += 1;
+                    }
+                    if n_steps == 0 {
+                        continue;
+                    }
+                    let last_f = (n_steps - 1) as f64;
+                    let ex = sx0 + last_f * dfx;
+                    let ey = sy0 + last_f * dfy;
+                    let ez = sz0 + last_f * dfz;
+                    if sx0 >= 1e-6
+                        && sx0 < win_sx_lim
+                        && sy0 >= 1e-6
+                        && sy0 < win_sy_lim
+                        && sz0 >= 1e-6
+                        && sz0 < win_sz_lim
+                        && ex >= 1e-6
+                        && ex < win_sx_lim
+                        && ey >= 1e-6
+                        && ey < win_sy_lim
+                        && ez >= 1e-6
+                        && ez < win_sz_lim
+                    {
+                        let words = self.free_seen_grid.words.as_mut_slice();
+                        let mut fx_q = (sx0 * Q32_SCALE) as i64;
+                        let mut fy_q = (sy0 * Q32_SCALE) as i64;
+                        let mut fz_q = (sz0 * Q32_SCALE) as i64;
+                        let dfx_q = fast_round_i64(dfx * Q32_SCALE);
+                        let dfy_q = fast_round_i64(dfy * Q32_SCALE);
+                        let dfz_q = fast_round_i64(dfz * Q32_SCALE);
+                        for _ in 0..n_steps {
+                            let bit = ((fz_q >> 32) as usize) * stride_z
+                                + ((fy_q >> 32) as usize) * stride_y
+                                + ((fx_q >> 32) as usize);
+                            words[bit >> 6] |= 1u64 << (bit & 63);
+                            fx_q += dfx_q;
+                            fy_q += dfy_q;
+                            fz_q += dfz_q;
+                        }
+                        continue;
+                    }
+                }
+                let mut fx = orig_vx + ux;
+                let mut fy = orig_vy + uy;
+                let mut fz = orig_vz + uz;
                 let mut prev_kx = i32::MIN;
                 let mut prev_ky = i32::MIN;
                 let mut prev_kz = i32::MIN;
                 let mut r = voxel_size;
                 while r < clear_range {
-                    let kx = fx.floor() as i32;
-                    let ky = fy.floor() as i32;
-                    let kz = fz.floor() as i32;
+                    let kx = fast_floor_i32(fx);
+                    let ky = fast_floor_i32(fy);
+                    let kz = fast_floor_i32(fz);
                     fx += dfx;
                     fy += dfy;
                     fz += dfz;
@@ -904,37 +1144,56 @@ impl MotionLayer {
                 }
             }
 
-            // Phase 2: word-level ANDN mask (64 voxels/op) against dilated current-frame hits,
-            // then bulk-mark unmasked free voxels.
+            // Phase 2: first update retained prior-frame hit_cells in-place (zero hash probes)
+            // and mask them out of hit_dilated_grid, then sweep pure free words straight into
+            // the 3D free ring.
             if use_window {
-                let n_words = self.free_seen_grid.words.len();
-                let stride_y = self.free_seen_grid.stride_y;
-                let stride_z = self.free_seen_grid.stride_z;
+                let config = &self.config;
+                let stats = &mut self.stats;
+                let seen_grid = &self.free_seen_grid;
+                let dilated_grid = &mut self.hit_dilated_grid;
+                for entry in &mut self.hit_cells.entries {
+                    if same_frame(entry.value.last_hit_s, stamp_s) {
+                        continue;
+                    }
+                    let hk = unpack_key(entry.packed);
+                    if seen_grid.contains(hk.x, hk.y, hk.z) {
+                        let bit = seen_grid.bit_index(hk.x, hk.y, hk.z);
+                        let wi = bit >> 6;
+                        let mask = 1u64 << (bit & 63);
+                        if ((seen_grid.words[wi] & !dilated_grid.words[wi]) & mask) != 0 {
+                            Self::apply_free_to_hit_cell(config, stats, &mut entry.value, stamp_s);
+                            dilated_grid.words[wi] |= mask;
+                        }
+                    }
+                }
+
+                let row_words = self.free_seen_grid.row_words;
+                let sy_u = self.free_seen_grid.sy as usize;
+                let sz_u = self.free_seen_grid.sz as usize;
                 let x0 = self.free_seen_grid.x0;
                 let y0 = self.free_seen_grid.y0;
                 let z0 = self.free_seen_grid.z0;
-                for wi in 0..n_words {
-                    let w_seen = self.free_seen_grid.words[wi];
-                    if w_seen == 0 {
-                        continue;
-                    }
-                    self.stats.raycast_voxels += w_seen.count_ones() as usize;
-                    let mut w_free = w_seen & !self.hit_dilated_grid.words[wi];
-                    let base_bit = wi << 6;
-                    while w_free != 0 {
-                        let tz = w_free.trailing_zeros() as usize;
-                        w_free &= w_free - 1;
-                        let bit = base_bit + tz;
-                        let kz = bit / stride_z;
-                        let rem = bit - kz * stride_z;
-                        let ky = rem / stride_y;
-                        let kx = rem - ky * stride_y;
-                        let packed = pack_key(VoxelKey {
-                            x: x0 + kx as i32,
-                            y: y0 + ky as i32,
-                            z: z0 + kz as i32,
-                        });
-                        self.mark_free_packed(packed, stamp_s);
+                let stamp_id = self.free_cells.begin_frame_stamp(stamp_s);
+                let mut wi = 0usize;
+                for kz in 0..sz_u {
+                    let gz = z0 + kz as i32;
+                    for ky in 0..sy_u {
+                        let gy = y0 + ky as i32;
+                        for wx in 0..row_words {
+                            let w_seen = self.free_seen_grid.words[wi];
+                            if w_seen != 0 {
+                                self.stats.raycast_voxels += w_seen.count_ones() as usize;
+                                let w_pure = w_seen & !self.hit_dilated_grid.words[wi];
+                                if w_pure != 0 {
+                                    let gx_base = x0 + ((wx << 6) as i32);
+                                    self.free_cells.mark_free_row_word(
+                                        gx_base, gy, gz, w_pure, stamp_id, stamp_s,
+                                    );
+                                }
+                            }
+                            wi += 1;
+                        }
                     }
                 }
             }
@@ -973,16 +1232,41 @@ impl MotionLayer {
             return;
         }
         let decay_s = self.config.decay_s;
-        self.hit_cells.erase_if(|cell| {
-            let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
-                cell.last_free_s
-            } else {
-                cell.last_hit_s
-            };
-            age_source >= 0.0 && now_s - age_source > decay_s
-        });
         self.free_cells.prune(now_s, decay_s);
-        self.refresh_stats();
+        let mut s = LtMotionLayerStats {
+            raycast_rays: self.stats.raycast_rays,
+            raycast_voxels: self.stats.raycast_voxels,
+            ray_cleared_cells: self.stats.ray_cleared_cells,
+            prune_passes: self.stats.prune_passes,
+            free_cells: self.free_cells.size(),
+            dynamic_cells: self.current_dynamic_keys.size(),
+            ..LtMotionLayerStats::default()
+        };
+        self.hit_cells.erase_if_and_visit(
+            |cell| {
+                let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
+                    cell.last_free_s
+                } else {
+                    cell.last_hit_s
+                };
+                age_source >= 0.0 && now_s - age_source > decay_s
+            },
+            |cell| match cell.state {
+                CellState::Free => s.free_cells += 1,
+                CellState::Occupied => {
+                    s.occupied_cells += 1;
+                    s.obstacle_cells += 1;
+                }
+                CellState::Static => {
+                    s.static_cells += 1;
+                    s.obstacle_cells += 1;
+                }
+                CellState::Cleared => s.cleared_cells += 1,
+                CellState::Unknown => s.unknown_cells += 1,
+            },
+        );
+        s.cells = self.hit_cells.size() + self.free_cells.size();
+        self.stats = s;
     }
 
     pub fn query(&self, x: f32, y: f32, z: f32, now_s: f64) -> LtMotionCellQuery {
@@ -1044,6 +1328,10 @@ impl MotionLayer {
         self.candidate_nodes_scratch.clear();
         self.candidate_index_scratch.clear();
         self.candidate_grid.clear();
+        self.col_z_mask.clear();
+        self.col_head.clear();
+        self.col_touched.clear();
+        self.seg_queue_scratch.clear();
         self.cluster_queue_scratch.clear();
         self.cluster_members_scratch.clear();
         self.cluster_tracks.clear();
@@ -1054,6 +1342,7 @@ impl MotionLayer {
         self.last_ray_clearing_s = -1.0;
         self.last_prune_s = -1.0;
         self.current_stamp_s = -1.0;
+        self.current_stamp_repeated = false;
         self.last_cluster_update_s = -1.0;
         self.next_cluster_id = 1;
         self.last_sensor_origin = LtSensorOrigin::default();

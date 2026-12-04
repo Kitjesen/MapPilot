@@ -2,6 +2,20 @@
 
 use super::*;
 
+#[inline(always)]
+fn expand_col_seg(mut seg: u64, col: u64) -> u64 {
+    if seg != col {
+        loop {
+            let exp = (seg | (seg << 1) | (seg << 2) | (seg >> 1) | (seg >> 2)) & col;
+            if exp == seg {
+                break;
+            }
+            seg = exp;
+        }
+    }
+    seg
+}
+
 fn has_rigid_shift(start: &SupportProfile, end: &SupportProfile, voxel_size_m: f64) -> bool {
     let dx = end.cx - start.cx;
     let dy = end.cy - start.cy;
@@ -115,14 +129,15 @@ impl MotionLayer {
         let voxel_size_m = self.config.voxel_size_m;
         let inv_voxel = self.inv_voxel_size;
         self.output_cells_scratch.clear();
-        self.output_cells_scratch.reserve(self.hit_cells.size());
+        self.output_cells_scratch
+            .reserve((self.stats.obstacle_cells * 2).max(self.hit_cells.size()));
         let inflate_cell = |out_map: &mut FlatVoxelMap<OutputPoint>,
                             offsets: &[InflationOffset],
+                            base_key: VoxelKey,
                             cell: &Cell| {
             if !is_obstacle(cell.state) || cell.hits < min_hits {
                 return;
             }
-            let base_key = make_key_for_inv(cell.x, cell.y, cell.z, inv_voxel);
             let base_x = cell.x as f64;
             let base_y = cell.y as f64;
             for off in offsets {
@@ -148,6 +163,7 @@ impl MotionLayer {
             inflate_cell(
                 &mut self.output_cells_scratch,
                 &self.inflation_offsets,
+                unpack_key(entry.packed),
                 &entry.value,
             );
         }
@@ -155,6 +171,7 @@ impl MotionLayer {
             inflate_cell(
                 &mut self.output_cells_scratch,
                 &self.inflation_offsets,
+                make_key_for_inv(cell.x, cell.y, cell.z, inv_voxel),
                 cell,
             );
         }
@@ -450,36 +467,56 @@ impl MotionLayer {
 
         let cur_hit_count = self.current_hit_packed.len() + self.current_hit_overflow.len();
         self.candidate_nodes_scratch.clear();
-        self.candidate_nodes_scratch.reserve(cur_hit_count);
-        self.candidate_index_scratch.clear();
-        self.candidate_index_scratch.reserve(cur_hit_count);
+        self.candidate_nodes_scratch.reserve(cur_hit_count / 2);
         self.cluster_members_scratch.clear();
 
         let cur_stamp = self.current_stamp_s;
         let dyn_min_h = self.config.dynamic_min_height_m;
         let dyn_max_h = self.config.dynamic_max_height_m;
 
-        for &packed in &self.current_hit_packed {
-            if let Some(cell) = self.hit_cells.find_packed(packed) {
+        // Every source list is already duplicate-free within one scan frame, so gather
+        // skips hash-table construction completely on the common column-bitmask BFS path.
+        if !self.current_stamp_repeated
+            && self.current_hit_packed.len() * 4 >= self.hit_cells.entries.len()
+        {
+            for entry in &self.hit_cells.entries {
+                let cell = &entry.value;
+                if !same_frame(cell.last_hit_s, cur_stamp) || !is_obstacle(cell.state) {
+                    continue;
+                }
                 let dh = cell.dynamic_height as f64;
-                if is_obstacle(cell.state)
-                    && same_frame(cell.last_hit_s, cur_stamp)
-                    && dh >= dyn_min_h
-                    && dh <= dyn_max_h
-                {
-                    let key = unpack_key(packed);
-                    let node_idx = self.candidate_nodes_scratch.len() as u32;
-                    if self.candidate_index_scratch.emplace_packed(packed, node_idx).1 {
+                if dh < dyn_min_h || dh > dyn_max_h {
+                    continue;
+                }
+                self.candidate_nodes_scratch.push(CandidateNode {
+                    key: unpack_key(entry.packed),
+                    x: cell.x,
+                    y: cell.y,
+                    z: cell.z,
+                    dynamic_height: cell.dynamic_height,
+                    next_in_col: u32::MAX,
+                    entered_free_this_frame: cell.entered_free_on_last_hit,
+                    visited: false,
+                    in_grid: false,
+                });
+            }
+        } else {
+            for &packed in &self.current_hit_packed {
+                if let Some(cell) = self.hit_cells.find_packed(packed) {
+                    let dh = cell.dynamic_height as f64;
+                    if is_obstacle(cell.state)
+                        && same_frame(cell.last_hit_s, cur_stamp)
+                        && dh >= dyn_min_h
+                        && dh <= dyn_max_h
+                    {
                         self.candidate_nodes_scratch.push(CandidateNode {
-                            key,
+                            key: unpack_key(packed),
                             x: cell.x,
                             y: cell.y,
                             z: cell.z,
                             dynamic_height: cell.dynamic_height,
-                            entered_free_this_frame: same_frame(
-                                cell.entered_free_space_s,
-                                cur_stamp,
-                            ),
+                            next_in_col: u32::MAX,
+                            entered_free_this_frame: cell.entered_free_on_last_hit,
                             visited: false,
                             in_grid: false,
                         });
@@ -495,22 +532,17 @@ impl MotionLayer {
                     && dh >= dyn_min_h
                     && dh <= dyn_max_h
                 {
-                    let node_idx = self.candidate_nodes_scratch.len() as u32;
-                    if self.candidate_index_scratch.emplace(key, node_idx).1 {
-                        self.candidate_nodes_scratch.push(CandidateNode {
-                            key,
-                            x: cell.x,
-                            y: cell.y,
-                            z: cell.z,
-                            dynamic_height: cell.dynamic_height,
-                            entered_free_this_frame: same_frame(
-                                cell.entered_free_space_s,
-                                cur_stamp,
-                            ),
-                            visited: false,
-                            in_grid: false,
-                        });
-                    }
+                    self.candidate_nodes_scratch.push(CandidateNode {
+                        key,
+                        x: cell.x,
+                        y: cell.y,
+                        z: cell.z,
+                        dynamic_height: cell.dynamic_height,
+                        next_in_col: u32::MAX,
+                        entered_free_this_frame: cell.entered_free_on_last_hit,
+                        visited: false,
+                        in_grid: false,
+                    });
                 }
             }
         }
@@ -522,7 +554,101 @@ impl MotionLayer {
             prior_free_cells: usize,
             support: SupportProfile,
         }
+        let finish_cluster = |nodes: &[CandidateNode],
+                              members: &mut Vec<u32>,
+                              member_start: usize,
+                              sx: f64,
+                              sy: f64,
+                              sz: f64,
+                              prior_free_cells: usize,
+                              min_cells: usize,
+                              candidates: &mut Vec<Candidate>| {
+            let member_len = members.len() - member_start;
+            if member_len < min_cells {
+                members.truncate(member_start);
+                return;
+            }
+            let inv_m = 1.0 / (member_len as f64);
+            let cx = sx * inv_m;
+            let cy = sy * inv_m;
+            let cz = sz * inv_m;
+            let mut max_p = [f64::NEG_INFINITY; 8];
+            let mut min_p = [f64::INFINITY; 8];
+            let mut radius_xy_sq = 0.0f64;
+            let mut height = 0.0f32;
+            let mut c_min_z = f64::INFINITY;
+            let mut c_max_z = f64::NEG_INFINITY;
+            const C22: f64 = SUPPORT_DIRECTIONS[1][0];
+            const S22: f64 = SUPPORT_DIRECTIONS[1][1];
+            const C45: f64 = SUPPORT_DIRECTIONS[2][0];
+            for &m_idx in &members[member_start..member_start + member_len] {
+                let mnode = nodes[m_idx as usize];
+                let mx = mnode.x as f64;
+                let my = mnode.y as f64;
+                let mz = mnode.z as f64;
+                // 8 half-circle projections computed with 5 muls instead of 16.
+                let mx_c22 = mx * C22;
+                let my_s22 = my * S22;
+                let mx_s22 = mx * S22;
+                let my_c22 = my * C22;
+                let projs = [
+                    mx,
+                    mx_c22 + my_s22,
+                    (mx + my) * C45,
+                    mx_s22 + my_c22,
+                    my,
+                    my_c22 - mx_s22,
+                    (my - mx) * C45,
+                    my_s22 - mx_c22,
+                ];
+                for d in 0..8 {
+                    let proj = projs[d];
+                    if proj > max_p[d] {
+                        max_p[d] = proj;
+                    }
+                    if proj < min_p[d] {
+                        min_p[d] = proj;
+                    }
+                }
+                let ddx = mx - cx;
+                let ddy = my - cy;
+                radius_xy_sq = radius_xy_sq.max(ddx * ddx + ddy * ddy);
+                height = height.max(mnode.dynamic_height);
+                c_min_z = c_min_z.min(mz);
+                c_max_z = c_max_z.max(mz);
+            }
+            let mut max_proj = [f64::NEG_INFINITY; 16];
+            for d in 0..8 {
+                max_proj[d] = max_p[d];
+                max_proj[d + 8] = -min_p[d];
+            }
+            let support = SupportProfile { max_proj, cx, cy };
+            candidates.push(Candidate {
+                cluster: LtDynamicCluster {
+                    id: 0,
+                    cells: member_len,
+                    x: cx,
+                    y: cy,
+                    z: cz,
+                    vx: 0.0,
+                    vy: 0.0,
+                    vz: 0.0,
+                    age_s: 0.0,
+                    confidence: 0.0,
+                    radius_xy: radius_xy_sq.sqrt(),
+                    min_z: c_min_z,
+                    max_z: c_max_z,
+                    height,
+                },
+                member_start,
+                member_len,
+                prior_free_cells,
+                support,
+            });
+        };
+
         let mut candidates: Vec<Candidate> = Vec::new();
+        let min_cells = self.config.dynamic_min_cells;
 
         if !self.candidate_nodes_scratch.is_empty() {
             let first_key = self.candidate_nodes_scratch[0].key;
@@ -543,122 +669,349 @@ impl MotionLayer {
             let span_x = (max_x as i64) - (min_x as i64) + 1;
             let span_y = (max_y as i64) - (min_y as i64) + 1;
             let span_z = (max_z as i64) - (min_z as i64) + 1;
-            let mut gx0 = min_x;
-            let mut gx1 = max_x;
-            let mut gy0 = min_y;
-            let mut gy1 = max_y;
-            let mut gz0 = min_z;
-            let mut gz1 = max_z;
-            let mut use_grid = true;
-            let mut all_in_grid = true;
-            if min_x.abs() > SAFE_WINDOW_COORD_LIMIT
-                || max_x.abs() > SAFE_WINDOW_COORD_LIMIT
-                || min_y.abs() > SAFE_WINDOW_COORD_LIMIT
-                || max_y.abs() > SAFE_WINDOW_COORD_LIMIT
-                || min_z.abs() > SAFE_WINDOW_COORD_LIMIT
-                || max_z.abs() > SAFE_WINDOW_COORD_LIMIT
-            {
-                use_grid = false;
-                all_in_grid = false;
-            } else if span_x > (MAX_CAND_GRID_XY as i64)
-                || span_y > (MAX_CAND_GRID_XY as i64)
-                || span_z > (MAX_CAND_GRID_Z as i64)
-            {
-                all_in_grid = false;
-                let anchor = if self.last_sensor_origin.valid != 0 {
-                    self.make_key(
-                        self.last_sensor_origin.x as f32,
-                        self.last_sensor_origin.y as f32,
-                        self.last_sensor_origin.z as f32,
-                    )
-                } else {
-                    first_key
-                };
-                let cx = anchor.x.clamp(min_x, max_x);
-                let cy = anchor.y.clamp(min_y, max_y);
-                let cz = anchor.z.clamp(min_z, max_z);
-                gx0 = min_x.max(cx - MAX_CAND_GRID_XY / 2);
-                gx1 = max_x.min(gx0 + MAX_CAND_GRID_XY - 1);
-                gy0 = min_y.max(cy - MAX_CAND_GRID_XY / 2);
-                gy1 = max_y.min(gy0 + MAX_CAND_GRID_XY - 1);
-                gz0 = min_z.max(cz - MAX_CAND_GRID_Z / 2);
-                gz1 = max_z.min(gz0 + MAX_CAND_GRID_Z - 1);
-            }
-            if use_grid {
-                self.candidate_grid.reset(gx0, gx1, gy0, gy1, gz0, gz1);
-                for node in &mut self.candidate_nodes_scratch {
-                    if self.candidate_grid.contains(node.key.x, node.key.y, node.key.z) {
-                        let bit = self
-                            .candidate_grid
-                            .bit_index(node.key.x, node.key.y, node.key.z);
-                        self.candidate_grid.set(bit);
-                        node.in_grid = true;
-                    }
-                }
-            }
+            let coords_safe = min_x.abs() <= SAFE_WINDOW_COORD_LIMIT
+                && max_x.abs() <= SAFE_WINDOW_COORD_LIMIT
+                && min_y.abs() <= SAFE_WINDOW_COORD_LIMIT
+                && max_y.abs() <= SAFE_WINDOW_COORD_LIMIT
+                && min_z.abs() <= SAFE_WINDOW_COORD_LIMIT
+                && max_z.abs() <= SAFE_WINDOW_COORD_LIMIT;
+
+            // Fast vertical-segment BFS: when all candidates fit in a <=384x384x64 box
+            // (<=160k columns), pack each (x,y) column's Z profile into one u64 bitmask.
+            // Eliminates hash-table construction/probes and checks 5x5x5 neighborhoods
+            // per vertical column segment instead of per voxel.
+            const MAX_COL_SPAN_XY: i64 = 384;
+            const MAX_COL_CELLS: i64 = 160_000;
+            let use_col_fast = coords_safe
+                && span_x <= MAX_COL_SPAN_XY
+                && span_y <= MAX_COL_SPAN_XY
+                && span_z <= 64
+                && span_x * span_y <= MAX_COL_CELLS;
 
             let node_count = self.candidate_nodes_scratch.len();
-            for start_i in 0..node_count {
-                if self.candidate_nodes_scratch[start_i].visited {
-                    continue;
+            if use_col_fast {
+                let sx_u = span_x as usize;
+                let sy_u = span_y as usize;
+                let cells = sx_u * sy_u;
+                if self.col_z_mask.len() < cells {
+                    self.col_z_mask.resize(cells, 0);
+                    self.col_head.resize(cells, u32::MAX);
                 }
-                self.candidate_nodes_scratch[start_i].visited = true;
-                if self.candidate_nodes_scratch[start_i].in_grid {
-                    let sk = self.candidate_nodes_scratch[start_i].key;
-                    let bit = self.candidate_grid.bit_index(sk.x, sk.y, sk.z);
-                    self.candidate_grid.clear_bit(bit);
-                }
-                self.cluster_queue_scratch.clear();
-                self.cluster_queue_scratch.push(start_i as u32);
-                let mut q_head = 0usize;
-                let mut sx = 0.0f64;
-                let mut sy = 0.0f64;
-                let mut sz = 0.0f64;
-                let member_start = self.cluster_members_scratch.len();
-                let mut prior_free_cells = 0usize;
-
-                while q_head < self.cluster_queue_scratch.len() {
-                    let u = self.cluster_queue_scratch[q_head] as usize;
-                    q_head += 1;
-                    let unode = self.candidate_nodes_scratch[u];
-                    let key = unode.key;
-                    sx += unode.x as f64;
-                    sy += unode.y as f64;
-                    sz += unode.z as f64;
-                    self.cluster_members_scratch.push(u as u32);
-                    if unode.entered_free_this_frame {
-                        prior_free_cells += 1;
+                self.col_touched.clear();
+                for i in 0..node_count {
+                    let k = self.candidate_nodes_scratch[i].key;
+                    let xy = ((k.y - min_y) as usize) * sx_u + ((k.x - min_x) as usize);
+                    let bit = 1u64 << ((k.z - min_z) as u32);
+                    let prev_m = self.col_z_mask[xy];
+                    if prev_m == 0 {
+                        self.col_touched.push(xy as u32);
                     }
-                    if use_grid {
-                        let nx0_i = (gx0 as i64).max((key.x as i64) - 2);
-                        let nx1_i = (gx1 as i64).min((key.x as i64) + 2);
-                        let ny0_i = (gy0 as i64).max((key.y as i64) - 2);
-                        let ny1_i = (gy1 as i64).min((key.y as i64) + 2);
-                        let nz0_i = (gz0 as i64).max((key.z as i64) - 2);
-                        let nz1_i = (gz1 as i64).min((key.z as i64) + 2);
-                        if nx0_i <= nx1_i && ny0_i <= ny1_i && nz0_i <= nz1_i {
-                            let nx0 = nx0_i as i32;
-                            let x_count = (nx1_i - nx0_i + 1) as u32;
-                            let rel_x0 = (nx0 - gx0) as usize;
-                            for nz in (nz0_i as i32)..=(nz1_i as i32) {
-                                let z_off = ((nz - gz0) as usize) * self.candidate_grid.stride_z;
-                                for ny in (ny0_i as i32)..=(ny1_i as i32) {
-                                    let base_bit = z_off
-                                        + ((ny - gy0) as usize) * self.candidate_grid.stride_y
-                                        + rel_x0;
-                                    let mut mask =
-                                        self.candidate_grid.extract_small(base_bit, x_count);
-                                    while mask != 0 {
-                                        let bit = mask.trailing_zeros();
-                                        mask &= mask - 1;
-                                        self.candidate_grid.clear_bit(base_bit + (bit as usize));
+                    if (prev_m & bit) == 0 {
+                        self.col_z_mask[xy] = prev_m | bit;
+                        let head = self.col_head[xy];
+                        self.candidate_nodes_scratch[i].next_in_col = head;
+                        self.col_head[xy] = i as u32;
+                    }
+                }
+
+                let col_z = &mut self.col_z_mask[..cells];
+                let col_head = &self.col_head[..cells];
+                let nodes = &self.candidate_nodes_scratch;
+                let gx_max = sx_u - 1;
+                let gy_max = sy_u - 1;
+
+                // Seed BFS directly from touched columns (~4x fewer checks than scanning all nodes).
+                for &s_xy_u32 in &self.col_touched {
+                    let s_xy = s_xy_u32 as usize;
+                    while col_z[s_xy] != 0 {
+                        let col0 = col_z[s_xy];
+                        let seg0 = expand_col_seg(col0 & col0.wrapping_neg(), col0);
+                        let all0 = seg0 == col0;
+                        col_z[s_xy] = col0 & !seg0;
+                        let s_ry = s_xy / sx_u;
+                        let s_rx = s_xy - s_ry * sx_u;
+                        self.seg_queue_scratch.clear();
+                        self.seg_queue_scratch.push((s_rx as u16, s_ry as u16, seg0));
+                        let mut q_head = 0usize;
+                        let mut sx = 0.0f64;
+                        let mut sy = 0.0f64;
+                        let mut sz = 0.0f64;
+                        let member_start = self.cluster_members_scratch.len();
+                        let mut prior_free_cells = 0usize;
+
+                        let mut emit_col_seg =
+                            |xy: usize, seg: u64, all_in_col: bool, members: &mut Vec<u32>| {
+                                let mut idx = col_head[xy];
+                                if all_in_col {
+                                    while idx != u32::MAX {
+                                        let n = &nodes[idx as usize];
+                                        sx += n.x as f64;
+                                        sy += n.y as f64;
+                                        sz += n.z as f64;
+                                        members.push(idx);
+                                        if n.entered_free_this_frame {
+                                            prior_free_cells += 1;
+                                        }
+                                        idx = n.next_in_col;
+                                    }
+                                } else {
+                                    while idx != u32::MAX {
+                                        let n = &nodes[idx as usize];
+                                        let bit = 1u64 << ((n.key.z - min_z) as u32);
+                                        if (seg & bit) != 0 {
+                                            sx += n.x as f64;
+                                            sy += n.y as f64;
+                                            sz += n.z as f64;
+                                            members.push(idx);
+                                            if n.entered_free_this_frame {
+                                                prior_free_cells += 1;
+                                            }
+                                        }
+                                        idx = n.next_in_col;
+                                    }
+                                }
+                            };
+                        emit_col_seg(s_xy, seg0, all0, &mut self.cluster_members_scratch);
+
+                        while q_head < self.seg_queue_scratch.len() {
+                            let (ux_u16, uy_u16, seg) = self.seg_queue_scratch[q_head];
+                            q_head += 1;
+                            let ux = ux_u16 as usize;
+                            let uy = uy_u16 as usize;
+                            let q_z = seg | (seg << 1) | (seg << 2) | (seg >> 1) | (seg >> 2);
+                            let nx0 = ux.saturating_sub(2);
+                            let nx1 = (ux + 2).min(gx_max);
+                            let ny0 = uy.saturating_sub(2);
+                            let ny1 = (uy + 2).min(gy_max);
+                            for ny in ny0..=ny1 {
+                                let row = ny * sx_u;
+                                let mut row_or = 0u64;
+                                for &c in &col_z[row + nx0..=row + nx1] {
+                                    row_or |= c;
+                                }
+                                if (row_or & q_z) == 0 {
+                                    continue;
+                                }
+                                for nx in nx0..=nx1 {
+                                    let nxy = row + nx;
+                                    let col = col_z[nxy];
+                                    let hit = col & q_z;
+                                    if hit == 0 {
+                                        continue;
+                                    }
+                                    let nseg = expand_col_seg(hit, col);
+                                    let all_col = nseg == col;
+                                    col_z[nxy] = col & !nseg;
+                                    emit_col_seg(
+                                        nxy,
+                                        nseg,
+                                        all_col,
+                                        &mut self.cluster_members_scratch,
+                                    );
+                                    self.seg_queue_scratch.push((nx as u16, ny as u16, nseg));
+                                }
+                            }
+                        }
+
+                        finish_cluster(
+                            nodes,
+                            &mut self.cluster_members_scratch,
+                            member_start,
+                            sx,
+                            sy,
+                            sz,
+                            prior_free_cells,
+                            min_cells,
+                            &mut candidates,
+                        );
+                    }
+                }
+
+                // BFS clears every touched col_z_mask bit to 0; reset col_head in O(touched_cols).
+                for &xy in &self.col_touched {
+                    debug_assert_eq!(self.col_z_mask[xy as usize], 0);
+                    self.col_head[xy as usize] = u32::MAX;
+                }
+                self.col_touched.clear();
+            } else {
+                // Fallback for oversized spans (>384xy or >64z) or extreme coordinates.
+                self.candidate_index_scratch.clear();
+                self.candidate_index_scratch.reserve(node_count.max(256));
+                for i in 0..node_count {
+                    let key = self.candidate_nodes_scratch[i].key;
+                    let _ = self.candidate_index_scratch.emplace(key, i as u32);
+                }
+                let mut gx0 = min_x;
+                let mut gx1 = max_x;
+                let mut gy0 = min_y;
+                let mut gy1 = max_y;
+                let mut gz0 = min_z;
+                let mut gz1 = max_z;
+                let use_grid = coords_safe;
+                let mut all_in_grid = coords_safe;
+                const MAX_CAND_GRID_BITS: i64 = 3_200_000;
+                const MAX_CAND_GRID_SPAN_XY: i64 = 384;
+                let padded_span_x = (span_x + 63) & !63;
+                let total_grid_bits = padded_span_x
+                    .saturating_mul(span_y)
+                    .saturating_mul(span_z);
+                if use_grid
+                    && (span_x > MAX_CAND_GRID_SPAN_XY
+                        || span_y > MAX_CAND_GRID_SPAN_XY
+                        || span_z > (MAX_CAND_GRID_Z as i64)
+                        || total_grid_bits > MAX_CAND_GRID_BITS)
+                {
+                    all_in_grid = false;
+                    let anchor = if self.last_sensor_origin.valid != 0 {
+                        self.make_key(
+                            self.last_sensor_origin.x as f32,
+                            self.last_sensor_origin.y as f32,
+                            self.last_sensor_origin.z as f32,
+                        )
+                    } else {
+                        first_key
+                    };
+                    let cx = anchor.x.clamp(min_x, max_x);
+                    let cy = anchor.y.clamp(min_y, max_y);
+                    let cz = anchor.z.clamp(min_z, max_z);
+                    let cap_z = MAX_CAND_GRID_Z.min(span_z as i32).max(1);
+                    let cap_xy = (((MAX_CAND_GRID_BITS / (cap_z as i64)) as f64).sqrt() as i32)
+                        .clamp(MAX_CAND_GRID_XY, MAX_CAND_GRID_SPAN_XY as i32);
+                    gx0 = min_x.max(cx - cap_xy / 2);
+                    gx1 = max_x.min(gx0 + cap_xy - 1);
+                    gy0 = min_y.max(cy - cap_xy / 2);
+                    gy1 = max_y.min(gy0 + cap_xy - 1);
+                    gz0 = min_z.max(cz - cap_z / 2);
+                    gz1 = max_z.min(gz0 + cap_z - 1);
+                }
+                if use_grid {
+                    self.candidate_grid.reset(gx0, gx1, gy0, gy1, gz0, gz1);
+                    for node in &mut self.candidate_nodes_scratch {
+                        if self.candidate_grid.contains(node.key.x, node.key.y, node.key.z) {
+                            let bit = self
+                                .candidate_grid
+                                .bit_index(node.key.x, node.key.y, node.key.z);
+                            self.candidate_grid.set(bit);
+                            node.in_grid = true;
+                        }
+                    }
+                }
+
+                for start_i in 0..node_count {
+                    if self.candidate_nodes_scratch[start_i].visited {
+                        continue;
+                    }
+                    self.candidate_nodes_scratch[start_i].visited = true;
+                    if self.candidate_nodes_scratch[start_i].in_grid {
+                        let sk = self.candidate_nodes_scratch[start_i].key;
+                        let bit = self.candidate_grid.bit_index(sk.x, sk.y, sk.z);
+                        self.candidate_grid.clear_bit(bit);
+                    }
+                    self.cluster_queue_scratch.clear();
+                    self.cluster_queue_scratch.push(start_i as u32);
+                    let mut q_head = 0usize;
+                    let mut sx = 0.0f64;
+                    let mut sy = 0.0f64;
+                    let mut sz = 0.0f64;
+                    let member_start = self.cluster_members_scratch.len();
+                    let mut prior_free_cells = 0usize;
+
+                    while q_head < self.cluster_queue_scratch.len() {
+                        let u = self.cluster_queue_scratch[q_head] as usize;
+                        q_head += 1;
+                        let unode = self.candidate_nodes_scratch[u];
+                        let key = unode.key;
+                        sx += unode.x as f64;
+                        sy += unode.y as f64;
+                        sz += unode.z as f64;
+                        self.cluster_members_scratch.push(u as u32);
+                        if unode.entered_free_this_frame {
+                            prior_free_cells += 1;
+                        }
+                        if use_grid {
+                            let nx0_i = (gx0 as i64).max((key.x as i64) - 2);
+                            let nx1_i = (gx1 as i64).min((key.x as i64) + 2);
+                            let ny0_i = (gy0 as i64).max((key.y as i64) - 2);
+                            let ny1_i = (gy1 as i64).min((key.y as i64) + 2);
+                            let nz0_i = (gz0 as i64).max((key.z as i64) - 2);
+                            let nz1_i = (gz1 as i64).min((key.z as i64) + 2);
+                            if nx0_i <= nx1_i && ny0_i <= ny1_i && nz0_i <= nz1_i {
+                                let nx0 = nx0_i as i32;
+                                let x_count = (nx1_i - nx0_i + 1) as u32;
+                                let rel_x0 = (nx0 - gx0) as usize;
+                                let word_x = rel_x0 >> 6;
+                                let shift = (rel_x0 & 63) as u32;
+                                let x_mask = (1u64 << x_count) - 1;
+                                let crosses = shift + x_count > 64;
+                                let row_words = self.candidate_grid.row_words;
+                                let plane_words = row_words * (self.candidate_grid.sy as usize);
+                                let ux0 = (nx0 as i64 + PACKED_BIAS) as u64;
+                                for nz in (nz0_i as i32)..=(nz1_i as i32) {
+                                    let z_w = ((nz - gz0) as usize) * plane_words + word_x;
+                                    let uz = (nz as i64 + PACKED_BIAS) as u64;
+                                    for ny in (ny0_i as i32)..=(ny1_i as i32) {
+                                        let w_idx = z_w + ((ny - gy0) as usize) * row_words;
+                                        let mut raw = self.candidate_grid.words[w_idx] >> shift;
+                                        if crosses {
+                                            raw |= self.candidate_grid.words[w_idx + 1]
+                                                << (64 - shift);
+                                        }
+                                        let mut mask = (raw & x_mask) as u32;
+                                        if mask == 0 {
+                                            continue;
+                                        }
+                                        self.candidate_grid.words[w_idx] &=
+                                            !((mask as u64) << shift);
+                                        if crosses {
+                                            self.candidate_grid.words[w_idx + 1] &=
+                                                !((mask as u64) >> (64 - shift));
+                                        }
+                                        let yz_packed =
+                                            (((ny as i64 + PACKED_BIAS) as u64) << 21) | uz;
+                                        while mask != 0 {
+                                            let bit = mask.trailing_zeros();
+                                            mask &= mask - 1;
+                                            let packed = ((ux0 + bit as u64) << 42) | yz_packed;
+                                            if let Some(&v_u32) =
+                                                self.candidate_index_scratch.find_packed(packed)
+                                            {
+                                                let v = v_u32 as usize;
+                                                if !self.candidate_nodes_scratch[v].visited {
+                                                    self.candidate_nodes_scratch[v].visited = true;
+                                                    self.cluster_queue_scratch.push(v_u32);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let fully_in_grid = use_grid
+                            && key.x >= gx0 + 2
+                            && key.x <= gx1 - 2
+                            && key.y >= gy0 + 2
+                            && key.y <= gy1 - 2
+                            && key.z >= gz0 + 2
+                            && key.z <= gz1 - 2;
+                        if !all_in_grid && !fully_in_grid {
+                            for dx in -2..=2 {
+                                for dy in -2..=2 {
+                                    for dz in -2..=2 {
+                                        if dx == 0 && dy == 0 && dz == 0 {
+                                            continue;
+                                        }
                                         let next = VoxelKey {
-                                            x: nx0 + (bit as i32),
-                                            y: ny,
-                                            z: nz,
+                                            x: key.x + dx,
+                                            y: key.y + dy,
+                                            z: key.z + dz,
                                         };
+                                        if use_grid
+                                            && self.candidate_grid.contains(next.x, next.y, next.z)
+                                        {
+                                            continue;
+                                        }
                                         if let Some(&v_u32) =
-                                            self.candidate_index_scratch.find_packed(pack_key(next))
+                                            self.candidate_index_scratch.find(next)
                                         {
                                             let v = v_u32 as usize;
                                             if !self.candidate_nodes_scratch[v].visited {
@@ -671,101 +1024,19 @@ impl MotionLayer {
                             }
                         }
                     }
-                    if !all_in_grid {
-                        for dx in -2..=2 {
-                            for dy in -2..=2 {
-                                for dz in -2..=2 {
-                                    if dx == 0 && dy == 0 && dz == 0 {
-                                        continue;
-                                    }
-                                    let next = VoxelKey {
-                                        x: key.x + dx,
-                                        y: key.y + dy,
-                                        z: key.z + dz,
-                                    };
-                                    if use_grid
-                                        && self.candidate_grid.contains(next.x, next.y, next.z)
-                                    {
-                                        continue;
-                                    }
-                                    if let Some(&v_u32) = self.candidate_index_scratch.find(next) {
-                                        let v = v_u32 as usize;
-                                        if !self.candidate_nodes_scratch[v].visited {
-                                            self.candidate_nodes_scratch[v].visited = true;
-                                            self.cluster_queue_scratch.push(v_u32);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
 
-                let member_len = self.cluster_members_scratch.len() - member_start;
-                if member_len < self.config.dynamic_min_cells {
-                    self.cluster_members_scratch.truncate(member_start);
-                    continue;
+                    finish_cluster(
+                        &self.candidate_nodes_scratch,
+                        &mut self.cluster_members_scratch,
+                        member_start,
+                        sx,
+                        sy,
+                        sz,
+                        prior_free_cells,
+                        min_cells,
+                        &mut candidates,
+                    );
                 }
-                let inv_m = 1.0 / (member_len as f64);
-                let cx = sx * inv_m;
-                let cy = sy * inv_m;
-                let cz = sz * inv_m;
-                let mut max_p = [f64::NEG_INFINITY; 8];
-                let mut min_p = [f64::INFINITY; 8];
-                let mut radius_xy_sq = 0.0f64;
-                let mut height = 0.0f32;
-                let mut c_min_z = f64::INFINITY;
-                let mut c_max_z = f64::NEG_INFINITY;
-                for &m_idx in &self.cluster_members_scratch[member_start..member_start + member_len] {
-                    let mnode = self.candidate_nodes_scratch[m_idx as usize];
-                    let mx = mnode.x as f64;
-                    let my = mnode.y as f64;
-                    let mz = mnode.z as f64;
-                    // Directions d and d+8 are exact antipodes: track min & max over 8 half-circle axes.
-                    for d in 0..8 {
-                        let proj = mx * SUPPORT_DIRECTIONS[d][0] + my * SUPPORT_DIRECTIONS[d][1];
-                        if proj > max_p[d] {
-                            max_p[d] = proj;
-                        }
-                        if proj < min_p[d] {
-                            min_p[d] = proj;
-                        }
-                    }
-                    let ddx = mx - cx;
-                    let ddy = my - cy;
-                    radius_xy_sq = radius_xy_sq.max(ddx * ddx + ddy * ddy);
-                    height = height.max(mnode.dynamic_height);
-                    c_min_z = c_min_z.min(mz);
-                    c_max_z = c_max_z.max(mz);
-                }
-                let mut max_proj = [f64::NEG_INFINITY; 16];
-                for d in 0..8 {
-                    max_proj[d] = max_p[d];
-                    max_proj[d + 8] = -min_p[d];
-                }
-                let support = SupportProfile { max_proj, cx, cy };
-                candidates.push(Candidate {
-                    cluster: LtDynamicCluster {
-                        id: 0,
-                        cells: member_len,
-                        x: cx,
-                        y: cy,
-                        z: cz,
-                        vx: 0.0,
-                        vy: 0.0,
-                        vz: 0.0,
-                        age_s: 0.0,
-                        confidence: 0.0,
-                        radius_xy: radius_xy_sq.sqrt(),
-                        min_z: c_min_z,
-                        max_z: c_max_z,
-                        height,
-                    },
-                    member_start,
-                    member_len,
-                    prior_free_cells,
-                    support,
-                });
             }
         }
 

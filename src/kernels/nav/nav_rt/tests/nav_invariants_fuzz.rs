@@ -1,4 +1,4 @@
-//! Deterministic 60-scenario adversarial closed-loop invariant fuzz gate.
+//! Deterministic 100-scenario adversarial closed-loop invariant fuzz gate.
 //!
 //! Exercises the full Rust navigation stack (`LocalObstacleMap`, `LocalEsdf3d`,
 //! `Mppi3dController`, `BlockageGate`, `NavFsm`, `RotateRecovery`, `DynAStar`,
@@ -6,7 +6,7 @@
 //! `evaluate_final_safety_with_grid`) under realistic quadruped RL dynamics
 //! (`vx_deadband = 0.08`, `vy_deadband = 0.16`, `vy_gain = 0.45`,
 //! `wz_deadband = 0.35`, first-order lag `tau = 0.10 s`) and 10 Hz LiDAR
-//! boundary speckle noise across 6 adversarial families (10 seeds each).
+//! boundary speckle noise across 10 adversarial families (10 seeds each).
 
 use std::f64::consts::PI;
 
@@ -368,6 +368,20 @@ impl DynActor {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DelayedBarricade {
+    box3: Box3,
+    trigger_min_x: f64,
+    trigger_max_y: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SlamJump {
+    trigger_min_x: f64,
+    dist_m: f64,
+    yaw_rad: f64,
+}
+
 struct ScenarioCfg {
     start_pos: [f64; 3],
     start_yaw: f64,
@@ -383,6 +397,10 @@ struct ScenarioCfg {
     world_boxes: Vec<Box3>,
     /// Optional box indices subject to single-tick LiDAR erosion flicker (Family 5).
     flicker_box_idx: Option<usize>,
+    /// Optional second unmapped barricade spawned mid-run (Family 7).
+    delayed_barricade: Option<DelayedBarricade>,
+    /// Optional sudden SLAM localization pose + yaw jump mid-dodge (Family 8).
+    slam_jump: Option<SlamJump>,
     /// Optional asymmetric 3D robot body (Family 3).
     body_parts: Option<Vec<LtNavBodyPart>>,
     cyl_rad: f64,
@@ -406,6 +424,8 @@ struct SimReport {
     replans: u32,
     recoveries: u32,
     escalations: u32,
+    barricades_spawned: u32,
+    jumps_injected: u32,
     max_static_stall_s: f64,
     max_consec_deadband_ticks: u32,
     terminal_entries: u32,
@@ -497,14 +517,17 @@ where
     let mut vel = LtNavTwist::default();
     let mut ref_path = cfg.ref_path;
     let mut route_flat = flatten_route(&ref_path);
+    let mut world_boxes = cfg.world_boxes;
+    let mut barricade_spawned = false;
+    let mut jump_injected = false;
     let mut scan_buf = Vec::with_capacity(8000);
-    let mut scan_boxes_scratch = Vec::with_capacity(cfg.world_boxes.len());
+    let mut scan_boxes_scratch = Vec::with_capacity(world_boxes.len() + 1);
     let mut grid: Option<ScanGrid> = None;
 
     // Warm up 3 initial scans before motion starts (matches real boot / MuJoCo bridge).
     for _ in 0..3 {
         let sensor = [pos[0], pos[1], pos[2] + 0.12];
-        synthetic_lidar_scan(sensor, &cfg.world_boxes, &mut rng, 0.012, 0.04, &mut scan_buf);
+        synthetic_lidar_scan(sensor, &world_boxes, &mut rng, 0.012, 0.04, &mut scan_buf);
         local_map.update(sensor, &scan_buf);
     }
 
@@ -582,6 +605,66 @@ where
     for tick in 0..total_ticks {
         let now_s = tick as f64 * DT_S;
         let actors = actor_fn(now_s);
+        if !barricade_spawned {
+            if let Some(db) = cfg.delayed_barricade {
+                if pos[0] >= db.trigger_min_x
+                    && pos[1] <= db.trigger_max_y
+                    && pos[0] + 1.0 < db.box3.0[0]
+                {
+                    world_boxes.push(db.box3);
+                    barricade_spawned = true;
+                    report.barricades_spawned += 1;
+                }
+            }
+        }
+        // Inject SLAM localization pose + yaw jump on an inter-scan tick so
+        // controller & safety gate must survive both stale grid and next-scan slide.
+        if !jump_injected {
+            if let Some(sj) = cfg.slam_jump {
+                if pos[0] >= sj.trigger_min_x && tick % 5 == 2 {
+                    let base_ang = rng.range(0.0, 2.0 * PI);
+                    let jumped_yaw = normalize_angle(yaw + sj.yaw_rad);
+                    for pass in 0..2 {
+                        for k in 0..24 {
+                            let ang = base_ang + (k as f64) * (2.0 * PI / 24.0);
+                            let cand = [
+                                pos[0] + sj.dist_m * ang.cos(),
+                                pos[1] + sj.dist_m * ang.sin(),
+                                pos[2],
+                            ];
+                            // First pass keeps jump lateral/rearward so dodge still completes.
+                            if pass == 0 && cand[0] > pos[0] + 0.25 {
+                                continue;
+                            }
+                            let clear_walls = !twin_cyl_hits_boxes(
+                                cand,
+                                jumped_yaw,
+                                &world_boxes,
+                                PHYS_RAD + 0.16,
+                            );
+                            let clear_actors = actors.iter().filter(|a| a.active).all(|a| {
+                                let (sy2, cy2) = jumped_yaw.sin_cos();
+                                let df = (cand[0] + CYL_OFF * cy2 - a.pos[0])
+                                    .hypot(cand[1] + CYL_OFF * sy2 - a.pos[1]);
+                                let dr = (cand[0] - CYL_OFF * cy2 - a.pos[0])
+                                    .hypot(cand[1] - CYL_OFF * sy2 - a.pos[1]);
+                                df.min(dr) >= PHYS_RAD + a.radius + 0.30
+                            });
+                            if clear_walls && clear_actors {
+                                pos = cand;
+                                yaw = jumped_yaw;
+                                jump_injected = true;
+                                report.jumps_injected += 1;
+                                break;
+                            }
+                        }
+                        if jump_injected {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let preds: Vec<LtScanPrediction> = actors
             .iter()
             .filter(|a| a.active)
@@ -593,7 +676,7 @@ where
             let sensor = [pos[0], pos[1], pos[2] + 0.12];
             scan_boxes_scratch.clear();
             let flicker_now = cfg.flicker_box_idx.is_some() && (tick / 5) % 4 == 2;
-            for (idx, &b) in cfg.world_boxes.iter().enumerate() {
+            for (idx, &b) in world_boxes.iter().enumerate() {
                 if flicker_now && cfg.flicker_box_idx == Some(idx) {
                     // Single-tick LiDAR voxel erosion: recede wall face by 12 cm for one 10 Hz tick.
                     scan_boxes_scratch.push((
@@ -1083,7 +1166,7 @@ where
         }
 
         // Exact physical collision audit against static walls + active dynamic actors.
-        if cfg.body_parts.is_none() && twin_cyl_hits_boxes(pos, yaw, &cfg.world_boxes, PHYS_RAD) {
+        if cfg.body_parts.is_none() && twin_cyl_hits_boxes(pos, yaw, &world_boxes, PHYS_RAD) {
             report.collisions += 1;
             report.wall_collisions += 1;
         }
@@ -1219,6 +1302,8 @@ fn fuzz_barricade_reroute() {
             map_boxes,
             world_boxes,
             flicker_box_idx: None,
+            delayed_barricade: None,
+            slam_jump: None,
             body_parts: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
@@ -1280,6 +1365,8 @@ fn fuzz_rear_pedestrian_barricade() {
             map_boxes,
             world_boxes,
             flicker_box_idx: None,
+            delayed_barricade: None,
+            slam_jump: None,
             body_parts: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
@@ -1400,6 +1487,8 @@ fn fuzz_terminal_sidewall_drift() {
             map_boxes: world_boxes.clone(),
             world_boxes,
             flicker_box_idx: None,
+            delayed_barricade: None,
+            slam_jump: None,
             body_parts,
             cyl_rad: if asymmetric { 0.18 } else { CYL_RAD },
             cyl_off: if asymmetric { 0.0 } else { CYL_OFF },
@@ -1467,6 +1556,8 @@ fn fuzz_rim_and_multifloor() {
                 map_boxes: room.clone(),
                 world_boxes: room,
                 flicker_box_idx: None,
+                delayed_barricade: None,
+                slam_jump: None,
                 body_parts: None,
                 cyl_rad: CYL_RAD,
                 cyl_off: CYL_OFF,
@@ -1499,6 +1590,8 @@ fn fuzz_rim_and_multifloor() {
                 map_boxes: corr.clone(),
                 world_boxes: corr,
                 flicker_box_idx: None,
+                delayed_barricade: None,
+                slam_jump: None,
                 body_parts: None,
                 cyl_rad: CYL_RAD,
                 cyl_off: CYL_OFF,
@@ -1561,6 +1654,8 @@ fn fuzz_lidar_flicker_deadend() {
             map_boxes,
             world_boxes,
             flicker_box_idx: Some(flicker_idx),
+            delayed_barricade: None,
+            slam_jump: None,
             body_parts: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
@@ -1637,6 +1732,8 @@ fn fuzz_tight_slot_oncoming() {
             map_boxes: boxes.clone(),
             world_boxes: boxes,
             flicker_box_idx: None,
+            delayed_barricade: None,
+            slam_jump: None,
             body_parts: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
@@ -1669,6 +1766,389 @@ fn fuzz_tight_slot_oncoming() {
         assert!(
             rep.recoveries >= 1,
             "tight_slot_and_oncoming_actor seed#{idx} did not execute slot recovery: {rep:?}"
+        );
+    }
+}
+
+// ============================================================================
+// Family 7: Double Barricade Reroute via Middle Cross-Passage (10 seeds)
+// ============================================================================
+
+// Unmapped Barricade #1 seals North Aisle -> robot reroutes into South Aisle ->
+// unmapped Barricade #2 spawns mid-way on South Aisle -> robot MUST reroute a
+// second time via the middle cross-passage and reach goal with 0 collisions.
+#[test]
+fn fuzz_double_barricade_reroute() {
+    let run_seed = |idx: u64| {
+        let seed = 0x7007_0000 + idx * 7919;
+        let mut rng = SplitMix64::new(seed);
+        let outer_hy = rng.range(2.35, 2.65);
+        let island_hy = rng.range(0.46, 0.58);
+        let north_y = 0.5 * (island_hy + outer_hy);
+        let cp_x0 = rng.range(2.95, 3.25);
+        let cp_w = rng.range(1.50, 1.72);
+        let cp_x1 = cp_x0 + cp_w;
+        let bar1_x = rng.range(1.75, 2.15);
+        let bar2_x = rng.range(cp_x1 + 0.35, cp_x1 + 0.70);
+        let east_island_x1 = bar2_x + 0.55;
+        let east_wall_x = east_island_x1 + 1.55;
+        let start_x = rng.range(0.35, 0.65);
+        let start_pos = [start_x, north_y + rng.range(-0.10, 0.10), ROBOT_Z];
+        let goal = [east_island_x1 + 0.78, -0.55, ROBOT_Z];
+
+        let map_boxes = vec![
+            ([-1.95, outer_hy, 0.0], [east_wall_x + 0.25, outer_hy + 0.30, 1.5]),
+            ([-1.95, -outer_hy - 0.30, 0.0], [east_wall_x + 0.25, -outer_hy, 1.5]),
+            ([-1.95, -outer_hy, 0.0], [-1.65, outer_hy, 1.5]),
+            ([east_wall_x, -outer_hy, 0.0], [east_wall_x + 0.25, outer_hy, 1.5]),
+            ([0.20, -island_hy, 0.0], [cp_x0, island_hy, 1.4]),
+            ([cp_x1, -island_hy, 0.0], [east_island_x1, island_hy, 1.4]),
+        ];
+        let mut world_boxes = map_boxes.clone();
+        // Barricade #1: unmapped full-width barrier sealing North Aisle west of cross-passage.
+        world_boxes.push((
+            [bar1_x - 0.14, island_hy, 0.15],
+            [bar1_x + 0.14, outer_hy, 0.95],
+        ));
+        // Barricade #2: unmapped barrier appearing mid-way on South Aisle east of cross-passage.
+        let bar2 = DelayedBarricade {
+            box3: (
+                [bar2_x - 0.14, -outer_hy, 0.15],
+                [bar2_x + 0.14, -island_hy, 0.95],
+            ),
+            trigger_min_x: 0.75,
+            trigger_max_y: -0.45,
+        };
+        let ref_path = vec![start_pos, [goal[0], north_y, ROBOT_Z], goal];
+
+        let cfg = ScenarioCfg {
+            start_pos,
+            start_yaw: rng.range(-0.15, 0.15),
+            goal,
+            goal_yaw: Some(0.0),
+            align_terminal_yaw: false,
+            acc_rad: 0.34,
+            h_tol: 0.35,
+            ref_path,
+            map_boxes,
+            world_boxes,
+            flicker_box_idx: None,
+            delayed_barricade: Some(bar2),
+            slam_jump: None,
+            body_parts: None,
+            cyl_rad: CYL_RAD,
+            cyl_off: CYL_OFF,
+            spin_drift_per_rad: [0.0, 0.0],
+            max_time_s: 58.0,
+            max_speed: 0.80,
+            enable_proactive_replan: true,
+        };
+        let rep = run_fuzz_scenario(cfg, seed ^ 0x7711, |_| Vec::new());
+        assert!(
+            rep.reached,
+            "double_barricade_reroute seed#{idx} did not reach: {rep:?}"
+        );
+        assert_eq!(
+            rep.collisions, 0,
+            "double_barricade_reroute seed#{idx} collided: {rep:?}"
+        );
+        assert_eq!(
+            rep.barricades_spawned, 1,
+            "double_barricade_reroute seed#{idx} never spawned Barricade #2: {rep:?}"
+        );
+        assert!(
+            rep.replans >= 2,
+            "double_barricade_reroute seed#{idx} must reroute >= 2 times: {rep:?}"
+        );
+        assert!(
+            rep.max_static_stall_s <= 2.8,
+            "double_barricade_reroute seed#{idx} stalled {:.2}s: {rep:?}",
+            rep.max_static_stall_s
+        );
+    };
+    std::thread::scope(|s| {
+        let h1 = s.spawn(|| (0..5u64).for_each(&run_seed));
+        let h2 = s.spawn(|| (5..10u64).for_each(&run_seed));
+        h1.join().unwrap();
+        h2.join().unwrap();
+    });
+}
+
+// ============================================================================
+// Family 8: SLAM Pose + Yaw Jump Mid-Dodge (10 randomized seeds)
+// ============================================================================
+
+// Sudden 0.45..0.65 m localization pose jump + 0.25 rad yaw jump while actively
+// dodging a static pillar (5 seeds) or crossing pedestrian (5 seeds) must
+// recover cleanly without safety deadlock or collision and reach goal 100%.
+#[test]
+fn fuzz_slam_jump_mid_dodge() {
+    for idx in 0..10u64 {
+        let seed = 0x8008_0000 + idx * 7919;
+        let mut rng = SplitMix64::new(seed);
+        let crossing_ped = idx >= 5;
+        let half_w = rng.range(1.30, 1.55);
+        let jump_dist = rng.range(0.45, 0.65);
+        let jump_yaw = if idx % 2 == 0 { 0.25 } else { -0.25 };
+
+        let mut map_boxes = vec![
+            ([-1.50, half_w, 0.0], [7.20, half_w + 0.25, 1.5]),
+            ([-1.50, -half_w - 0.25, 0.0], [7.20, -half_w, 1.5]),
+            ([-1.75, -half_w, 0.0], [-1.50, half_w, 1.5]),
+            ([7.00, -half_w, 0.0], [7.25, half_w, 1.5]),
+        ];
+        let mut world_boxes = map_boxes.clone();
+
+        let obs_x = rng.range(2.55, 3.15);
+        let trigger_x = obs_x - rng.range(0.90, 1.25);
+        let ped_dir = if idx % 2 == 0 { 1.0 } else { -1.0 };
+        let ped_speed = rng.range(0.45, 0.65);
+        let ped_t0 = rng.range(1.2, 1.9);
+
+        if !crossing_ped {
+            let py = rng.range(-0.18, 0.18);
+            let ph = rng.range(0.22, 0.28);
+            let pillar = ([obs_x - ph, py - ph, 0.0], [obs_x + ph, py + ph, 1.3]);
+            map_boxes.push(pillar);
+            world_boxes.push(pillar);
+        }
+
+        let start_pos = [0.0, rng.range(-0.10, 0.10), ROBOT_Z];
+        let goal = [5.85, rng.range(-0.15, 0.15), ROBOT_Z];
+        let cfg = ScenarioCfg {
+            start_pos,
+            start_yaw: rng.range(-0.12, 0.12),
+            goal,
+            goal_yaw: Some(0.0),
+            align_terminal_yaw: false,
+            acc_rad: 0.32,
+            h_tol: 0.35,
+            ref_path: vec![start_pos, goal],
+            map_boxes,
+            world_boxes,
+            flicker_box_idx: None,
+            delayed_barricade: None,
+            slam_jump: Some(SlamJump {
+                trigger_min_x: trigger_x,
+                dist_m: jump_dist,
+                yaw_rad: jump_yaw,
+            }),
+            body_parts: None,
+            cyl_rad: CYL_RAD,
+            cyl_off: CYL_OFF,
+            spin_drift_per_rad: [0.0, 0.0],
+            max_time_s: 28.0,
+            max_speed: 0.76,
+            enable_proactive_replan: true,
+        };
+
+        let rep = run_fuzz_scenario(cfg, seed ^ 0x8822, move |t| {
+            if !crossing_ped {
+                return Vec::new();
+            }
+            let py = -ped_dir * 1.15 + ped_dir * ped_speed * (t - ped_t0).max(0.0);
+            let active = t >= ped_t0 && py.abs() <= half_w - 0.15;
+            vec![DynActor {
+                pos: [obs_x, py],
+                vel: [0.0, ped_dir * ped_speed],
+                radius: 0.22,
+                min_z: 0.0,
+                max_z: 1.70,
+                active,
+            }]
+        });
+        assert_eq!(
+            rep.jumps_injected, 1,
+            "slam_jump_mid_dodge seed#{idx} (ped={crossing_ped}) never injected jump: {rep:?}"
+        );
+        assert!(
+            rep.reached,
+            "slam_jump_mid_dodge seed#{idx} (ped={crossing_ped}) did not reach: {rep:?}"
+        );
+        assert_eq!(
+            rep.collisions, 0,
+            "slam_jump_mid_dodge seed#{idx} (ped={crossing_ped}) collided: {rep:?}"
+        );
+        assert!(
+            !rep.failed && rep.max_static_stall_s <= 3.0,
+            "slam_jump_mid_dodge seed#{idx} (ped={crossing_ped}) deadlocked/stalled: {rep:?}"
+        );
+    }
+}
+
+// ============================================================================
+// Family 9: Opposing Crowd in Tight 1.5..1.8 m Corridor (10 randomized seeds)
+// ============================================================================
+
+// Two opposing pedestrians moving at randomized speeds and lateral offsets
+// inside a tight 1.5..1.8 m corridor must achieve 0 physical collisions and
+// 100% reach across all 10 seeds.
+#[test]
+fn fuzz_opposing_crowd_tight_corridor() {
+    for idx in 0..10u64 {
+        let seed = 0x9009_0000 + idx * 7919;
+        let mut rng = SplitMix64::new(seed);
+        let width = rng.range(1.50, 1.80);
+        let half_w = 0.5 * width;
+
+        let x1_0 = rng.range(4.0, 5.0);
+        let v1 = rng.range(0.48, 0.78);
+        let s1 = if idx % 2 == 0 { 1.0 } else { -1.0 };
+        let y_hi = (half_w - 0.24).max(0.32);
+        let y1 = s1 * rng.range(0.28, y_hi);
+        let r1 = rng.range(0.18, 0.22);
+
+        let x2_0 = x1_0 + rng.range(2.8, 4.0);
+        let v2 = (v1 + rng.range(-0.16, 0.10)).clamp(0.45, 0.82);
+        let s2 = if idx % 3 == 0 { s1 } else { -s1 };
+        let y2 = s2 * rng.range(0.28, y_hi);
+        let r2 = rng.range(0.18, 0.22);
+
+        let boxes = vec![
+            ([-1.60, half_w, 0.0], [8.20, half_w + 0.25, 1.5]),
+            ([-1.60, -half_w - 0.25, 0.0], [8.20, -half_w, 1.5]),
+            ([-1.85, -half_w, 0.0], [-1.60, half_w, 1.5]),
+            ([8.00, -half_w, 0.0], [8.25, half_w, 1.5]),
+        ];
+        let start_pos = [0.0, rng.range(-0.10, 0.10), ROBOT_Z];
+        let goal = [6.60, rng.range(-0.10, 0.10), ROBOT_Z];
+        let cfg = ScenarioCfg {
+            start_pos,
+            start_yaw: rng.range(-0.10, 0.10),
+            goal,
+            goal_yaw: Some(0.0),
+            align_terminal_yaw: false,
+            acc_rad: 0.32,
+            h_tol: 0.35,
+            ref_path: vec![start_pos, goal],
+            map_boxes: boxes.clone(),
+            world_boxes: boxes,
+            flicker_box_idx: None,
+            delayed_barricade: None,
+            slam_jump: None,
+            body_parts: None,
+            cyl_rad: CYL_RAD,
+            cyl_off: CYL_OFF,
+            spin_drift_per_rad: [0.0, 0.0],
+            max_time_s: 32.0,
+            max_speed: 0.76,
+            enable_proactive_replan: true,
+        };
+        let rep = run_fuzz_scenario(cfg, seed ^ 0x9933, move |t| {
+            let p1x = x1_0 - v1 * t;
+            let p2x = x2_0 - v2 * t;
+            vec![
+                DynActor {
+                    pos: [p1x, y1],
+                    vel: [-v1, 0.0],
+                    radius: r1,
+                    min_z: 0.0,
+                    max_z: 1.70,
+                    active: p1x > -1.0 && p1x < 7.8,
+                },
+                DynActor {
+                    pos: [p2x, y2],
+                    vel: [-v2, 0.0],
+                    radius: r2,
+                    min_z: 0.0,
+                    max_z: 1.70,
+                    active: p2x > -1.0 && p2x < 7.8,
+                },
+            ]
+        });
+        assert!(
+            rep.reached,
+            "opposing_crowd_tight_corridor seed#{idx} (W={width:.2}) did not reach: {rep:?}"
+        );
+        assert_eq!(
+            rep.collisions, 0,
+            "opposing_crowd_tight_corridor seed#{idx} (W={width:.2}, min_sep={:.3}) collided: {rep:?}",
+            rep.min_actor_sep
+        );
+        assert!(
+            rep.min_actor_sep < 1.2,
+            "opposing_crowd_tight_corridor seed#{idx} never engaged opposing crowd (min_sep={:.3}): {rep:?}",
+            rep.min_actor_sep
+        );
+    }
+}
+
+// ============================================================================
+// Family 10: Ultra-Narrow 0.86..0.96 m Doorway at Angled Offset (10 seeds)
+// ============================================================================
+
+// Randomized 0.86..0.96 m doorway at angled lateral offset (±0.35 m) under RL
+// lateral deadband and 10 Hz boundary voxel speckle must pass with 0 collisions,
+// 0 doorway stall, and 100% reach across all 10 seeds.
+#[test]
+fn fuzz_ultra_narrow_doorway() {
+    for idx in 0..10u64 {
+        let seed = 0xA00A_0000 + idx * 7919;
+        let mut rng = SplitMix64::new(seed);
+        let door_w = rng.range(0.86, 0.96);
+        let half_door = 0.5 * door_w;
+        let door_x = rng.range(1.75, 2.35);
+        let wall_thick = rng.range(0.18, 0.24);
+        let side = if idx % 2 == 0 { 1.0 } else { -1.0 };
+        let door_y = side * rng.range(0.15, 0.35);
+
+        let boxes = vec![
+            ([-1.40, 1.85, 0.0], [5.40, 2.10, 1.5]),
+            ([-1.40, -2.10, 0.0], [5.40, -1.85, 1.5]),
+            ([-1.65, -1.85, 0.0], [-1.40, 1.85, 1.5]),
+            ([5.15, -1.85, 0.0], [5.40, 1.85, 1.5]),
+            // North & South doorway jambs
+            ([door_x, door_y + half_door, 0.0], [door_x + wall_thick, 1.85, 1.5]),
+            ([door_x, -1.85, 0.0], [door_x + wall_thick, door_y - half_door, 1.5]),
+        ];
+        let start_pos = [0.0, rng.range(-0.08, 0.08), ROBOT_Z];
+        let goal = [door_x + 2.05, door_y - side * rng.range(0.10, 0.25), ROBOT_Z];
+        let ref_path = vec![
+            start_pos,
+            [door_x + 0.5 * wall_thick, door_y, ROBOT_Z],
+            goal,
+        ];
+
+        let cfg = ScenarioCfg {
+            start_pos,
+            start_yaw: rng.range(-0.22, 0.22),
+            goal,
+            goal_yaw: Some(0.0),
+            align_terminal_yaw: false,
+            acc_rad: 0.32,
+            h_tol: 0.35,
+            ref_path,
+            map_boxes: boxes.clone(),
+            world_boxes: boxes,
+            flicker_box_idx: None,
+            delayed_barricade: None,
+            slam_jump: None,
+            body_parts: None,
+            cyl_rad: CYL_RAD,
+            cyl_off: CYL_OFF,
+            spin_drift_per_rad: [0.0, 0.0],
+            max_time_s: 22.0,
+            max_speed: 0.72,
+            enable_proactive_replan: false,
+        };
+        let rep = run_fuzz_scenario(cfg, seed ^ 0xAA44, |_| Vec::new());
+        assert!(
+            rep.reached,
+            "ultra_narrow_doorway seed#{idx} (W={door_w:.3}, y={door_y:.2}) did not reach: {rep:?}"
+        );
+        assert_eq!(
+            rep.collisions, 0,
+            "ultra_narrow_doorway seed#{idx} (W={door_w:.3}, y={door_y:.2}) collided: {rep:?}"
+        );
+        assert!(
+            rep.max_static_stall_s <= 2.2,
+            "ultra_narrow_doorway seed#{idx} (W={door_w:.3}, y={door_y:.2}) stalled {:.2}s: {rep:?}",
+            rep.max_static_stall_s
+        );
+        assert!(
+            rep.max_consec_deadband_ticks <= 20,
+            "ultra_narrow_doorway seed#{idx} hung in RL deadband ({} ticks): {rep:?}",
+            rep.max_consec_deadband_ticks
         );
     }
 }

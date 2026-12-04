@@ -2525,3 +2525,358 @@ fn stalled_resumes_after_clear_hold() {
     );
     assert!(reached, "must reach goal after debounced resume, ended at {pos:?}");
 }
+
+// Reproduces `multifloor_patrol` Task 2: standing on the flat upper mezzanine (~0.7 m before the
+// top downward step) facing 180 deg away from the stairs must turn smoothly with zero Blocked
+// flicker and zero false stair-retreat commands before descending.
+#[test]
+fn flat_landing_before_stairs_turns_without_flicker() {
+    let mezz_floor_z = |x: f64| -> f64 {
+        if x >= 5.16 {
+            0.72
+        } else if x >= 3.00 {
+            let step = ((x - 3.00) / 0.36).floor().clamp(0.0, 5.0);
+            0.36 + 0.06 * (step + 1.0)
+        } else {
+            0.36
+        }
+    };
+
+    let mut pts = Vec::new();
+    // Upper landing + upper flight treads (x in [2.6, 7.1]) and side guard walls at y = +-1.48.
+    let mut x = 2.60_f64;
+    while x <= 7.10 {
+        let fz = mezz_floor_z(x);
+        let mut y = -1.40_f64;
+        while y <= 1.40 {
+            pts.extend_from_slice(&[x as f32, y as f32, fz as f32, fz as f32]);
+            y += 0.12;
+        }
+        for side_y in [-1.48_f32, 1.48_f32] {
+            for iz in 0..12 {
+                let wz = fz as f32 + 0.15 + iz as f32 * 0.08;
+                pts.extend_from_slice(&[x as f32, side_y, wz, wz]);
+            }
+        }
+        x += 0.08;
+    }
+    // Mezzanine control panel cabinet behind the turnaround at x = 6.73 (in front of yaw=0).
+    let mut py = -0.65_f64;
+    while py <= 0.65 {
+        for iz in 0..12 {
+            let wz = 0.72 + 0.12 + iz as f64 * 0.08;
+            pts.extend_from_slice(&[6.73_f32, py as f32, wz as f32, wz as f32]);
+        }
+        py += 0.06;
+    }
+
+    let support_h = 0.43;
+    let mut down_ref = Vec::new();
+    down_ref.push([6.05, 0.0, mezz_floor_z(6.05) + support_h]);
+    for i in (10..=24).rev() {
+        let rx = 0.25 * (i as f64);
+        down_ref.push([rx, 0.0, mezz_floor_z(rx) + support_h]);
+    }
+    let goal = *down_ref.last().unwrap();
+
+    let mut pos = [5.69, 0.0, mezz_floor_z(5.69) + support_h];
+    let mut yaw = 0.0_f64;
+    let (mut grid, inf, meas, mut esdf) = build_stair_scene(&pts, [5.0, 0.0, 1.05], yaw);
+    let mut cfg = Mppi3dConfig::default();
+    cfg.max_speed_mps = 0.52;
+    cfg.max_yaw_rate_rad_s = 0.85;
+    cfg.acceptance_radius_m = 0.35;
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut turned_at: Option<f64> = None;
+    let mut descended = false;
+    let dt = 0.02;
+
+    for tick in 1..=350 {
+        let t = tick as f64 * dt;
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &down_ref, goal, None, false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Reached => {
+                descended = true;
+                break;
+            }
+            Mppi3dStepOutcome::Blocked(reason) => {
+                panic!(
+                    "mezzanine turnaround flickered Blocked({reason}) at t={t:.2} pos={pos:?} yaw={yaw:.2}"
+                );
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                assert!(
+                    twist.vx >= -0.01,
+                    "flat landing must turn around instead of stair-retreat reversing: {twist:?} at pos={pos:?}"
+                );
+                let eff = cfg.actuator.effective_twist([twist.vx, twist.vy, twist.wz]);
+                let alpha = cfg.actuator.lag_alpha(dt);
+                vel.vx += alpha * (eff[0] - vel.vx);
+                vel.vy += alpha * (eff[1] - vel.vy);
+                vel.wz += alpha * (eff[2] - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                pos[2] = mezz_floor_z(pos[0]) + support_h;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                if turned_at.is_none() && normalize_angle(yaw - PI).abs() < 0.30 {
+                    turned_at = Some(t);
+                }
+                if pos[0] < 4.50 {
+                    descended = true;
+                    break;
+                }
+            }
+        }
+    }
+    let tt = turned_at.expect("must complete 180 deg turnaround on flat mezzanine");
+    assert!(tt <= 5.0, "flat mezzanine 180 deg turnaround too slow: {tt:.2} s");
+    assert!(descended, "must step onto upper stairs after turnaround, ended at {pos:?} yaw={yaw:.2}");
+}
+
+// Verifies safe zero-contact separation in a tight 1.55 m warehouse corner and forward pass
+// without reverse in a genuinely wide (>= 2.05 m) corridor with >= 0.95 m passing gap.
+#[test]
+fn wide_aisle_corner_passes_without_false_reverse() {
+    // Part 1: Tight `warehouse_escape` west-corridor corner (1.55 m main aisle with worker at
+    // y=1.72 leaving only 0.63 m north gap < robot width + margin). Reverse-yield is permitted;
+    // require safe zero-contact separation (`min_sep >= 0.51 m`) and goal reach.
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -1.86, 2.55, 4.80, 2.55);
+    push_wall(&mut pts, -1.86, -0.50, -1.86, 2.55);
+    push_wall(&mut pts, -0.17, 1.00, 3.60, 1.00);
+    push_wall(&mut pts, -0.17, 0.52, -0.17, 1.00);
+
+    let mut pos = [-1.10, 1.35, 0.44];
+    let mut yaw = 1.35_f64;
+    let ref_path = [
+        [-1.10, 0.00, 0.44],
+        [-1.10, 1.78, 0.44],
+        [4.20, 1.78, 0.44],
+    ];
+    let goal = [4.20, 1.78, 0.44];
+    let (mut grid, inf, meas, mut esdf) = build_scene(&pts, [1.20, 1.30, 0.44], yaw, Vec::new(), 1.5);
+    let mut cfg = Mppi3dConfig::default();
+    cfg.max_speed_mps = 0.76;
+    cfg.max_yaw_rate_rad_s = 1.05;
+    cfg.acceptance_radius_m = 0.32;
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut reached = false;
+    let mut min_sep = f64::INFINITY;
+    let dt = 0.02;
+
+    for tick in 1..=650 {
+        let t = tick as f64 * dt;
+        let wx = 2.80 - 0.72 * t;
+        let wy = 1.72;
+        let vis = wx > -0.40;
+        let preds = if vis {
+            vec![LtScanPrediction {
+                start_x: wx,
+                start_y: wy,
+                end_x: wx - 0.72 * 1.5,
+                end_y: wy,
+                radius: 0.20 + 0.31,
+                min_z: -0.5,
+                max_z: 1.8,
+            }]
+        } else {
+            Vec::new()
+        };
+        grid.update_dynamic_state(pos, yaw, true, 0.04, 1.5, &preds);
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, Some(0.0), false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                let alpha = dt / 0.12;
+                vel.vx += alpha * (twist.vx - vel.vx);
+                vel.vy += alpha * (0.35 * twist.vy - vel.vy);
+                vel.wz += alpha * (twist.wz - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                assert_eq!(
+                    view.cylinder_occupancy(pos, yaw),
+                    0,
+                    "wall/rack hit at t={t:.2} pos={pos:?} yaw={yaw:.2}"
+                );
+                if vis {
+                    let (s, c) = yaw.sin_cos();
+                    let fsep = (pos[0] + 0.17 * c - wx).hypot(pos[1] + 0.17 * s - wy);
+                    let rsep = (pos[0] - 0.17 * c - wx).hypot(pos[1] - 0.17 * s - wy);
+                    min_sep = min_sep.min(fsep.min(rsep));
+                }
+            }
+            Mppi3dStepOutcome::Blocked(_) => {
+                vel = LtNavTwist::default();
+            }
+        }
+    }
+    assert!(
+        min_sep >= 0.51,
+        "violated worker separation at warehouse corner: min_sep={min_sep:.3} m"
+    );
+    assert!(reached, "should pass worker cleanly and reach aisle goal, ended at {pos:?}");
+
+    // Part 2: Genuinely wide 2.15 m corridor (walls y=1.00..3.15, worker at y=1.65 leaving
+    // 1.30 m net north gap >= 0.95 m beside worker) must pass forward without reverse.
+    let mut pts2 = Vec::new();
+    push_wall(&mut pts2, -1.86, 3.15, 4.80, 3.15);
+    push_wall(&mut pts2, -1.86, -0.50, -1.86, 3.15);
+    push_wall(&mut pts2, -0.17, 1.00, 3.60, 1.00);
+    push_wall(&mut pts2, -0.17, 0.52, -0.17, 1.00);
+    let mut pos2 = [-0.45, 2.05, 0.44];
+    let mut yaw2 = 0.05_f64;
+    let ref2 = [[-1.10, 0.20, 0.44], [-1.10, 2.15, 0.44], [4.20, 2.15, 0.44]];
+    let goal2 = [4.20, 2.15, 0.44];
+    let (mut g2, i2, m2, mut e2) = build_scene(&pts2, [1.50, 1.80, 0.44], yaw2, Vec::new(), 1.5);
+    let mut ctrl2 = Mppi3dController::new();
+    let mut vel2 = LtNavTwist::default();
+    let mut reached2 = false;
+    let mut min_vx2 = f64::INFINITY;
+    let mut min_sep2 = f64::INFINITY;
+    for tick in 1..=650 {
+        let t = tick as f64 * dt;
+        let wx = 2.40 - 0.72 * t;
+        let wy = 1.65;
+        let vis = wx > -1.30;
+        let preds = if vis {
+            vec![LtScanPrediction {
+                start_x: wx,
+                start_y: wy,
+                end_x: wx - 0.72 * 1.5,
+                end_y: wy,
+                radius: 0.20 + 0.31,
+                min_z: -0.5,
+                max_z: 1.8,
+            }]
+        } else {
+            Vec::new()
+        };
+        g2.update_dynamic_state(pos2, yaw2, true, 0.04, 1.5, &preds);
+        let v2 = g2.view(ScanBitmaps { inflated: &i2, measured: &m2 });
+        e2.update_if_needed(&v2, pos2, 1, 0);
+        match ctrl2.step(pos2, yaw2, vel2, &ref2, goal2, Some(0.0), false, t, &cfg, &v2, &e2) {
+            Mppi3dStepOutcome::Reached => {
+                reached2 = true;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                min_vx2 = min_vx2.min(twist.vx);
+                let alpha = dt / 0.12;
+                vel2.vx += alpha * (twist.vx - vel2.vx);
+                vel2.vy += alpha * (0.35 * twist.vy - vel2.vy);
+                vel2.wz += alpha * (twist.wz - vel2.wz);
+                pos2[0] += (vel2.vx * yaw2.cos() - vel2.vy * yaw2.sin()) * dt;
+                pos2[1] += (vel2.vx * yaw2.sin() + vel2.vy * yaw2.cos()) * dt;
+                yaw2 = normalize_angle(yaw2 + vel2.wz * dt);
+                assert_eq!(v2.cylinder_occupancy(pos2, yaw2), 0, "hit rack/wall at {pos2:?}");
+                if vis {
+                    let (s, c) = yaw2.sin_cos();
+                    let sep = (pos2[0] + 0.17 * c - wx)
+                        .hypot(pos2[1] + 0.17 * s - wy)
+                        .min((pos2[0] - 0.17 * c - wx).hypot(pos2[1] - 0.17 * s - wy));
+                    min_sep2 = min_sep2.min(sep);
+                }
+            }
+            Mppi3dStepOutcome::Blocked(_) => vel2 = LtNavTwist::default(),
+        }
+    }
+    assert!(min_vx2 >= -0.02, "wide 2.15 m aisle must not false-reverse: min_vx={min_vx2:.3}");
+    assert!(min_sep2 >= 0.50, "wide 2.15 m aisle pass violated separation: {min_sep2:.3} m");
+    assert!(reached2, "wide 2.15 m aisle should reach goal, ended at {pos2:?}");
+}
+
+// Micro-benchmark across open corridor, cluttered detour, dynamic crossing, and sloped stairs.
+#[test]
+fn bench_mppi_3d_latency() {
+    use std::time::Instant;
+
+    let cfg = Mppi3dConfig::default();
+
+    // 1. Open corridor (flat, steady cruise)
+    let mut open_pts = Vec::new();
+    push_wall(&mut open_pts, -0.5, 1.10, 4.5, 1.10);
+    push_wall(&mut open_pts, -0.5, -1.10, 4.5, -1.10);
+    let (og, oi, om, oesdf) = build_scene(&open_pts, [0.5, 0.0, 0.45], 0.0, Vec::new(), 0.0);
+    let oview = og.view(ScanBitmaps { inflated: &oi, measured: &om });
+    let oref = [[0.0, 0.0, 0.45], [2.0, 0.0, 0.45], [4.0, 0.0, 0.45]];
+    let mut ctrl = Mppi3dController::new();
+    let v_cruise = LtNavTwist { vx: 0.70, vy: 0.0, wz: 0.0 };
+    for i in 0..10 {
+        let _ = ctrl.step([0.5, 0.0, 0.45], 0.0, v_cruise, &oref, [4.0, 0.0, 0.45], None, false, (i + 1) as f64 * 0.02, &cfg, &oview, &oesdf);
+    }
+    let n_iters = 400usize;
+    let t0 = Instant::now();
+    for i in 0..n_iters {
+        let _ = ctrl.step([0.5, 0.0, 0.45], 0.0, v_cruise, &oref, [4.0, 0.0, 0.45], None, false, 0.22 + i as f64 * 0.02, &cfg, &oview, &oesdf);
+    }
+    let open_us = t0.elapsed().as_secs_f64() * 1e6 / n_iters as f64;
+
+    // 2. Cluttered detour (centered pillar obstructing centerline)
+    let mut clut_pts = open_pts.clone();
+    push_wall(&mut clut_pts, 1.38, -0.18, 1.62, -0.18);
+    push_wall(&mut clut_pts, 1.38, 0.18, 1.62, 0.18);
+    push_wall(&mut clut_pts, 1.38, -0.18, 1.38, 0.18);
+    push_wall(&mut clut_pts, 1.62, -0.18, 1.62, 0.18);
+    let (cg, ci, cm, cesdf) = build_scene(&clut_pts, [0.5, 0.0, 0.45], 0.0, Vec::new(), 0.0);
+    let cview = cg.view(ScanBitmaps { inflated: &ci, measured: &cm });
+    let mut cctrl = Mppi3dController::new();
+    for i in 0..10 {
+        let _ = cctrl.step([0.5, 0.0, 0.45], 0.0, v_cruise, &oref, [4.0, 0.0, 0.45], None, false, (i + 1) as f64 * 0.02, &cfg, &cview, &cesdf);
+    }
+    let t1 = Instant::now();
+    for i in 0..n_iters {
+        let _ = cctrl.step([0.5, 0.0, 0.45], 0.0, v_cruise, &oref, [4.0, 0.0, 0.45], None, false, 0.22 + i as f64 * 0.02, &cfg, &cview, &cesdf);
+    }
+    let clutter_us = t1.elapsed().as_secs_f64() * 1e6 / n_iters as f64;
+
+    // 3. Dynamic crossing (2 active pedestrians)
+    let preds = vec![
+        LtScanPrediction { start_x: 2.3, start_y: 0.05, end_x: 1.1, end_y: 0.05, radius: 0.53, min_z: -0.5, max_z: 1.8 },
+        LtScanPrediction { start_x: 1.8, start_y: -0.9, end_x: 1.8, end_y: 0.4, radius: 0.53, min_z: -0.5, max_z: 1.8 },
+    ];
+    let (dg, di, dm, desdf) = build_scene(&open_pts, [0.5, 0.0, 0.45], 0.0, preds, 1.5);
+    let dview = dg.view(ScanBitmaps { inflated: &di, measured: &dm });
+    let mut dctrl = Mppi3dController::new();
+    for i in 0..10 {
+        let _ = dctrl.step([0.5, 0.0, 0.45], 0.0, v_cruise, &oref, [4.0, 0.0, 0.45], None, false, (i + 1) as f64 * 0.02, &cfg, &dview, &desdf);
+    }
+    let t2 = Instant::now();
+    for i in 0..n_iters {
+        let _ = dctrl.step([0.5, 0.0, 0.45], 0.0, v_cruise, &oref, [4.0, 0.0, 0.45], None, false, 0.22 + i as f64 * 0.02, &cfg, &dview, &desdf);
+    }
+    let dyn_us = t2.elapsed().as_secs_f64() * 1e6 / n_iters as f64;
+
+    // 4. 3D sloped staircase with obstacle box
+    let mut s_pts = Vec::new();
+    populate_stair_geometry(&mut s_pts, -0.05, 0.90);
+    let mut s_ref = Vec::new();
+    for i in 0..=34 {
+        let x = i as f64 * 0.10;
+        s_ref.push([x, 0.0, stair_body_z(x)]);
+    }
+    let s_pos = [1.0, 0.0, stair_body_z(1.0)];
+    let (sg, si, sm, sesdf) = build_stair_scene(&s_pts, [1.7, 0.0, 0.99], 0.0);
+    let sview = sg.view(ScanBitmaps { inflated: &si, measured: &sm });
+    let mut sctrl = Mppi3dController::new();
+    for i in 0..10 {
+        let _ = sctrl.step(s_pos, 0.0, LtNavTwist { vx: 0.40, vy: 0.0, wz: 0.0 }, &s_ref, [3.4, 0.0, stair_body_z(3.4)], None, false, (i + 1) as f64 * 0.02, &cfg, &sview, &sesdf);
+    }
+    let t3 = Instant::now();
+    for i in 0..n_iters {
+        let _ = sctrl.step(s_pos, 0.0, LtNavTwist { vx: 0.40, vy: 0.0, wz: 0.0 }, &s_ref, [3.4, 0.0, stair_body_z(3.4)], None, false, 0.22 + i as f64 * 0.02, &cfg, &sview, &sesdf);
+    }
+    let stair_us = t3.elapsed().as_secs_f64() * 1e6 / n_iters as f64;
+
+    eprintln!(
+        "[mppi_3d bench] open={open_us:.1}us, clutter={clutter_us:.1}us, dynamic={dyn_us:.1}us, stair={stair_us:.1}us"
+    );
+}

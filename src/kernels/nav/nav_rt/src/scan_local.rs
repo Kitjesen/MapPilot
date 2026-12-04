@@ -210,7 +210,6 @@ pub struct PlannedSpline {
     pub interval_s: f64,
     pub duration_s: f64,
     pub local_path: Vec<[f64; 3]>,
-    pub local_target: [f64; 3],
     pub is_final_segment: bool,
     pub goal_yaw: Option<f64>,
     pub align_terminal_yaw: bool,
@@ -233,7 +232,6 @@ pub struct ScanPlanRequest {
     pub job_id: u64,
     pub goal_epoch: u64,
     pub collision_hit: Option<f64>,
-    pub replan_failures: u64,
     pub preferred_side: i8,
     pub handoff: ScanHandoffState,
     pub pos: [f64; 3],
@@ -288,7 +286,6 @@ impl ScanPlanWorker {
                             &mut opt_ws,
                             &mut dyn_astar,
                             clearance_m,
-                            req.replan_failures,
                             req.preferred_side,
                             req.handoff,
                             req.pos,
@@ -373,12 +370,10 @@ pub struct ScanLocalPlanner {
     vel_knots: Vec<f64>,
     interval_s: f64,
     duration_s: f64,
-    trajectory_id: i64,
     last_replan_s: f64,
     last_collision_check_s: f64,
     last_exec_time_s: f64,
     start_pos: [f64; 3],
-    local_target: [f64; 3],
     is_final_segment: bool,
     goal_yaw: Option<f64>,
     align_terminal_yaw: bool,
@@ -415,12 +410,10 @@ impl ScanLocalPlanner {
             vel_knots: Vec::new(),
             interval_s: 0.0,
             duration_s: 0.0,
-            trajectory_id: 0,
             last_replan_s: -10.0,
             last_collision_check_s: -10.0,
             last_exec_time_s: 0.0,
             start_pos: [0.0; 3],
-            local_target: [0.0; 3],
             is_final_segment: false,
             goal_yaw: None,
             align_terminal_yaw: false,
@@ -481,27 +474,15 @@ impl ScanLocalPlanner {
         if !self.has_trajectory() {
             return Vec::new();
         }
-        let last_knot = self.pos_cols + DEGREE;
         let t_start = self.last_exec_time_s.clamp(0.0, self.duration_s);
         let rem = (self.duration_s - t_start).max(0.0);
         if rem <= 1e-3 {
             return Vec::new();
         }
-        let u0 = self.pos_knots[DEGREE] + t_start;
         let steps = ((rem / 0.12).ceil() as usize).clamp(2, 128);
         let mut pts = Vec::with_capacity(steps + 1);
         for i in 0..=steps {
-            let u = u0 + rem * (i as f64 / steps as f64);
-            pts.push(evaluate_de_boor_3d(
-                &self.pos_controls,
-                self.pos_cols,
-                DEGREE,
-                last_knot,
-                &self.pos_knots,
-                true,
-                self.interval_s,
-                u,
-            ));
+            pts.push(self.eval_pos_t(t_start + rem * (i as f64 / steps as f64)));
         }
         pts
     }
@@ -585,7 +566,6 @@ impl ScanLocalPlanner {
         } else {
             now_s
         };
-        self.trajectory_id += 1;
         self.start_pos = planned.local_path.first().copied().unwrap_or([0.0; 3]);
         self.pos_controls = planned.pos_controls;
         self.pos_cols = planned.pos_cols;
@@ -598,7 +578,6 @@ impl ScanLocalPlanner {
         self.last_exec_time_s = (now_s - start_s).clamp(0.0, planned.duration_s);
         self.last_replan_s = now_s;
         self.last_collision_check_s = now_s;
-        self.local_target = planned.local_target;
         self.is_final_segment = planned.is_final_segment;
         self.goal_yaw = planned.goal_yaw;
         self.align_terminal_yaw = planned.align_terminal_yaw;
@@ -644,7 +623,6 @@ impl ScanLocalPlanner {
             &mut self.opt_ws,
             astar,
             CLEARANCE_M,
-            self.replan_failures,
             self.detour_side,
             handoff,
             pos,
@@ -981,13 +959,12 @@ impl ScanLocalPlanner {
                 self.last_yaw_error_rad = yaw_err;
                 self.execution_frozen = true;
                 self.last_finished = false;
-                let raw = LtNavTwist {
-                    vx: 0.0,
-                    vy: 0.0,
-                    wz: raw_wz,
-                };
                 let shaped = self.cmd_shaper.shape(
-                    raw,
+                    LtNavTwist {
+                        vx: 0.0,
+                        vy: 0.0,
+                        wz: raw_wz,
+                    },
                     true,
                     now_s,
                     cfg,
@@ -1171,30 +1148,10 @@ impl ScanLocalPlanner {
     ) -> ([f64; 3], [f64; 3], [f64; 3], bool, bool) {
         if self.has_trajectory() {
             let t = self.last_exec_time_s.clamp(0.0, self.duration_s);
-            let u_pos = t + self.pos_knots[DEGREE];
-            let sp_pos = evaluate_de_boor_3d(
-                &self.pos_controls,
-                self.pos_cols,
-                DEGREE,
-                self.pos_cols + DEGREE,
-                &self.pos_knots,
-                true,
-                self.interval_s,
-                u_pos,
-            );
+            let sp_pos = self.eval_pos_t(t);
             let err_xy = (sp_pos[0] - pos[0]).hypot(sp_pos[1] - pos[1]);
             if err_xy <= CTRL_PT_DIST_M {
-                let u_vel = t + self.vel_knots[DEGREE - 1];
-                let mut sp_vel = evaluate_de_boor_3d(
-                    &self.vel_controls,
-                    self.vel_cols,
-                    DEGREE - 1,
-                    self.vel_cols + DEGREE - 1,
-                    &self.vel_knots,
-                    true,
-                    self.interval_s,
-                    u_vel,
-                );
+                let mut sp_vel = self.eval_vel_t(t);
                 let cap = max_vel * 0.98;
                 let v_norm = (sp_vel[0] * sp_vel[0] + sp_vel[1] * sp_vel[1] + sp_vel[2] * sp_vel[2])
                     .sqrt();
@@ -1221,7 +1178,6 @@ fn plan_scan_spline_core(
     opt_ws: &mut OptWorkspace,
     astar: &mut DynAStar,
     clearance_m: f64,
-    _replan_failures: u64,
     preferred_side: i8,
     handoff: ScanHandoffState,
     pos: [f64; 3],
@@ -1517,7 +1473,6 @@ fn plan_scan_spline_core(
         interval_s,
         duration_s,
         local_path,
-        local_target: target_pt,
         is_final_segment: is_final,
         goal_yaw: goal_yaw_f,
         align_terminal_yaw: align_terminal_yaw && goal_yaw_f.is_some(),
@@ -2466,7 +2421,6 @@ mod tests {
             job_id: 1,
             goal_epoch: 1,
             collision_hit: None,
-            replan_failures: 0,
             preferred_side: 0,
             handoff,
             pos,

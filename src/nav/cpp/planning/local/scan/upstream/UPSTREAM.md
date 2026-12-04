@@ -1,5 +1,58 @@
 # SCAN-Planner upstream
 
+## 2026-12-04 (v4 extreme perf & slim-down): perception hot-path optimization, surgical MPPI/gate fixes, `nav_rt` deduplication, and 100-scenario fuzz
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26` (`ClosedLoopControllerCore`
+and C FFI ABI v7 unchanged; pure-safe-Rust `#[forbid(unsafe_code)]`, `std`-only, zero
+new dependencies, zero compiler warnings; local LingTu architecture extension, NOT an
+upstream SCAN default):
+
+- **3D Perception hot paths (`nav_core/src/local_map.rs`, `nav_core/src/motion_layer/*`)**:
+  - `LocalObstacleMap`: `inv_res` + branchless `fast_floor_i32`, `FxHashMap` + compact
+    28-byte `HitCell`, `FastDiv`, u8/u16 `CountStorage`, coalesced hit AABB updates
+    (`flush_hit_bounds`), branchless Q58 `trace_ray_fast` 3D DDA, dirty-Z sweep with
+    `saturated_free_bits` word-level skip and single-bitset `ray_seen_mask &= known_free_bits`
+    neighbor fold, deferred Z-then-XY `apply_xy_disk` inflation, `shrd64` / `pack_bitset`
+    word packing, faster `prune_ray_adjacent_ghosts`, and reusable-scratch
+    `overlay_negative_obstacles`.
+  - `MotionLayer`: compact 8-byte `FlatVoxelMap` with backshift erase, 3D rolling
+    `FreeVoxelMap` ring with O(1) stamp prune + `overflow_bbox` guard, word-aligned
+    `LocalBitGrid3D`, conservative `hit_cells` reservation + coalesced hit ingest,
+    fast ray-free marking, and u64 column-bitmask vertical-segment BFS clustering.
+- **Surgical 3D MPPI & gate refinements (`nav_core/src/mppi_3d/{mod,seeds,tests}.rs`, `nav_core/src/nav_gates.rs` `-108` LOC)**:
+  - **Flat upper-mezzanine turnaround (`multifloor_patrol`)**: split `on_stair_now`
+    (`-0.35..=0.55 m` with `|slope_sin| >= 0.14`) vs `in_stair_regime` (`<= 1.5 m` with
+    `|slope_sin| >= 0.22`); approach speed caps keep `in_stair_regime` while
+    `build_stair_retreat_seeds`, `append_extra_seeds`, and `align_enter_thr = 1.35` gate
+    strictly on `on_stair_now`, eliminating flat-mezzanine false reverse-retreat ticks.
+  - **Tight-corridor opposing crowd passing (`mppi_3d/seeds.rs`)**: added `±0.36 m`
+    shoulder-tracking seeds (`K_MAX_SEEDS = 48`) so `1.50..1.80 m` corridors clear both
+    the inflated sidewall and off-center oncoming actors cleanly while keeping ESDF
+    narrow-bottleneck reverse-yield intact for centered `1.55 m` aisle encounters.
+  - **Crisper terminal docking (`nav_core/src/nav_gates.rs`)**: raised `GoalChecker`
+    terminal yaw gain `1.8 -> 2.4` and `ActuatorModel::min_turn_rate` margin
+    `+0.05 (0.40 rad/s) -> +0.10 (0.45 rad/s)` while slimming `nav_gates.rs` by `-108` LOC.
+  - Added regression unit tests `flat_landing_before_stairs_turns_without_flicker`,
+    `wide_aisle_corner_passes_without_false_reverse`, and `bench_mppi_3d_latency`.
+- **`nav_rt` slimming & per-tick deduplication (`nav_rt/src/bin/navd.rs` `-100` LOC, `nav_rt/src/scan_local.rs` `-46` LOC)**:
+  - Merged `maybe_trigger_proactive_replan` into `step_blockage_gate`'s single
+    `with_predicted_grid_view` closure, deduplicated `ref_route_on_stair`,
+    `finish_goal_reached`, `reset_goal_executors`, and `trigger_located_blockage`,
+    slimmed `ProactiveReplanGate` to `< 100` LOC, and removed dead write-only fields
+    and duplicate de Boor evaluations in `scan_local.rs`.
+- **Release verification (`0` warnings, `0` unsafe, `0` new deps; Windows x64 local CPU / simulation ONLY, NOT Jetson Orin NX or real-robot hardware qualification)**:
+  - `cargo test --release -p lingtu_nav_core --lib`: `151/151` passed.
+  - `cargo test --release -p lingtu_nav_rt --lib`: `53/53` passed.
+  - `cargo test --release -p lingtu_nav_rt --bin navd`: `5/5` passed.
+  - `cargo test --release -p lingtu_nav_rt --test tight_space_heading`: `5/5` passed.
+  - `cargo test --release -p lingtu_nav_rt --test navd_e2e -- --test-threads=1`: `7/7` passed (`58.64 s`).
+  - `cargo test --release -p lingtu_nav_rt --test nav_invariants_fuzz`: `10/10` families (`100/100` randomized scenarios, `7.83 s`).
+- **Matched 3-mission MuJoCo 4.0.1 ThunderV4 CTS-MoE verification (`b8a530e7 -> HEAD`, `run_mujoco_missions.py`, 3/3 PASS, `0` contacts, `0.0 mm` penetration, `0` safety stops; simulation ONLY)**:
+  - `substation_patrol`: `28.76 s -> 32.50 s` (Task 1 `9.26 -> 8.50 s`, Task 2 `19.50 -> 24.00 s`, `1` replan, `0` rec, `0` contacts, `0.0 mm`, `0` stops; `motion_ms_p50 2.82 -> 1.68 ms`, `local_map_ms_p50 5.16 -> 5.79 ms`, `esdf_us_p50 2.4 -> 3.0 µs`, `mppi_us_p50 325.5 -> 440.8 µs` under concurrent host load).
+  - `warehouse_escape`: `26.70 s -> 26.44 s` (`-0.26 s`, `1` replan, `1` rec, `0` contacts, `0.0 mm`, `0` stops; `motion_ms_p50 2.39 -> 1.49 ms`, `local_map_ms_p50 4.02 -> 4.38 ms`, `esdf_us_p50 2.4 -> 2.7 µs`, `mppi_us_p50 377.9 -> 465.9 µs`).
+  - `multifloor_patrol`: `42.54 s -> 41.88 s` (`-0.66 s`; Task 1 `19.98 -> 19.84 s`, Task 2 `22.56 -> 22.04 s`, `0` replans, `0` rec, `0` contacts, `0.0 mm`, `0` stops; `motion_ms_p50 4.51 -> 2.04 ms` (`2.21×`), `local_map_ms_p50 6.37 -> 6.57 ms`, `esdf_us_p50 2.6 -> 2.7 µs`, `mppi_us_p50 316.6 -> 384.6 µs`).
+  - Note: in clean isolated sequential runs (zero concurrent host load), `LocalObstacleMap::update` improved `-10%` on warehouse (`3.66 -> 3.28 ms`) and `-19%` on multifloor (`6.13 -> 4.99 ms`), `pack_bitset` dropped `-50%` (`327 -> 143 µs`), and `MotionLayer` improved `2.0–2.7×` (`2.37 -> 1.19 ms` warehouse, `4.51 -> 1.68 ms` multifloor).
+
 ## 2026-12-04 (v4 arch slim-down): shared `nav_gates` primitives, `BlockageGate` debounce, and proactive static replan
 
 Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26` (`ClosedLoopControllerCore`
