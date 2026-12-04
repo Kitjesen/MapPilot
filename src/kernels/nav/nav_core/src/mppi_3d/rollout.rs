@@ -641,10 +641,12 @@ impl Mppi3dController {
             {
                 return infeasible(last_s);
             }
-            let yaw_w = if !FLAT_FAST && ctx.in_stair_regime {
+            let yaw_w = if !FLAT_FAST && ctx.on_stair_now {
                 3.2
             } else if ctx.reverse_yield && HAS_PREDS {
                 0.4
+            } else if !FLAT_FAST && ctx.in_stair_regime {
+                3.2
             } else {
                 2.2
             };

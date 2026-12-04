@@ -44,7 +44,7 @@ const K_FINE_NOISE: usize = 32;
 const K_BROAD_NOISE: usize = 12;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
 const K_MAX_SEEDS: usize = 48;
-const K_MAX_REV_SEEDS: usize = 16;
+const K_MAX_REV_SEEDS: usize = 18;
 const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS;
 const MAX_FAST_PREDS: usize = 16;
 const INFEASIBLE_COST: f64 = 1.0e18;
@@ -477,7 +477,8 @@ impl Mppi3dController {
         }
         self.last_pos = Some(pos);
 
-        let v_max = finite_clamp(cfg.max_speed_mps, 0.10, 2.5, 0.8);
+        let cfg_v_max = finite_clamp(cfg.max_speed_mps, 0.10, 2.5, 0.8);
+        let v_max = cfg_v_max;
         let vy_max = finite_clamp(cfg.max_lateral_mps, 0.0, 0.50, 0.28).min(0.45 * v_max);
         let w_max = finite_clamp(cfg.max_yaw_rate_rad_s, 0.20, 2.5, 1.2);
         let v_min = finite_clamp(cfg.min_speed_mps, 0.02, v_max, 0.05);
@@ -588,7 +589,12 @@ impl Mppi3dController {
         }
         // Only suppress heading turnaround / allow stair-retreat when actually on a sloped
         // segment or within 0.55 m of entry; keep 1.5 m lookahead for approach speed cap.
+        // Track exact current footing slope separately so backing off the bottom step onto a
+        // wide flat landing immediately unlocks lateral bay pullout.
         let on_stair_now = !self.ref_is_flat && near_stair_slope >= 0.14;
+        let on_stair_footing = !self.ref_is_flat
+            && self.ref_len > 0
+            && self.ref_local[0].slope_sin.abs() >= 0.14;
         let in_stair_regime = on_stair_now || (!self.ref_is_flat && approach_stair_slope >= 0.22);
         let v_max = if in_stair_regime { v_max.min(0.50) } else { v_max };
         let vy_max = if in_stair_regime { vy_max.min(0.22) } else { vy_max };
@@ -941,7 +947,13 @@ impl Mppi3dController {
             total_k = after_noise;
         }
 
-        let v_rev_max = (0.85 * v_max).clamp(0.30, 0.72);
+        // Backing away from stairs onto a flat landing uses normal `cfg_v_max` (not the forward
+        // stair-approach speed cap) so bay-pullout arcs can clear oncoming actors cleanly.
+        let v_rev_max = if on_stair_footing {
+            v_max.clamp(0.45, 0.56)
+        } else {
+            (0.85 * cfg_v_max).clamp(0.35, 0.72)
+        };
         let mut relaxed_dyn = false;
         let mut reverse_yielding = false;
         // Measure bottleneck width along the reference centerline at and ahead of `start_s`
@@ -975,6 +987,11 @@ impl Mppi3dController {
         // sealing a tight 1.4-1.9 m lane (wider side clearance `< hard_r + 0.12`).
         let mut actor_closing_ahead = false;
         let mut actor_seals_tight_lane = false;
+        let max_yield_fwd = if on_stair_footing || (on_stair_now && tight_lane_here) {
+            3.6
+        } else {
+            2.8
+        };
         if has_preds {
             for p in &self.pred_cache[..self.pred_cache_len] {
                 let dx = p.end_xy[0][0] - pos[0];
@@ -984,7 +1001,7 @@ impl Mppi3dController {
                 let vx_p = (p.end_xy[3][0] - p.end_xy[0][0]) / (3.0 * HORIZON_DT_S);
                 let vy_p = (p.end_xy[3][1] - p.end_xy[0][1]) / (3.0 * HORIZON_DT_S);
                 let closing = dx * vx_p + dy * vy_p < -0.10;
-                if fwd > -0.15 && fwd < 2.8 && lat.abs() < 0.65 && closing {
+                if fwd > -0.15 && fwd < max_yield_fwd && lat.abs() < 0.65 && closing {
                     actor_closing_ahead = true;
                     if tight_lane_here || tight_lane_ahead {
                         let lat_ref = -(p.end_xy[0][0] - ref_here_pt[0]) * start_tan_sin
@@ -1006,15 +1023,21 @@ impl Mppi3dController {
         let forward_stalled_in_choke = match best_k {
             None => true,
             Some(_) => {
-                // Keep reverse-yield active until clear of the oncoming centerline (`>= 0.50 m`)
-                // or forward progress resumes once the actor has passed.
-                let stall_s = if sealed_here && actor_seals_tight_lane {
-                    0.85
+                // On a sealed narrow staircase against a closing descending actor, never climb
+                // deeper into the trap (quadruped stair backup is slower than walking descent).
+                if on_stair_footing && sealed_here && actor_seals_tight_lane {
+                    true
                 } else {
-                    0.45
-                };
-                (best_eval.end_s - start_s) < stall_s
-                    && (sealed_here || best_eval.lateral_bias.abs() < 0.50)
+                    // Keep reverse-yield active until clear of the oncoming centerline (`>= 0.50 m`)
+                    // or forward progress resumes once the actor has passed.
+                    let stall_s = if sealed_here && actor_seals_tight_lane {
+                        0.85
+                    } else {
+                        0.45
+                    };
+                    (best_eval.end_s - start_s) < stall_s
+                        && (sealed_here || best_eval.lateral_bias.abs() < 0.50)
+                }
             }
         };
 
@@ -1029,13 +1052,20 @@ impl Mppi3dController {
             let saved_best_eval = best_eval;
             let saved_min_cost = min_cost;
             let saved_feasible_count = feasible_count;
-            let rev_k = if on_stair_now {
+            let axial_stair_retreat = on_stair_footing && tight_lane_here;
+            let rear_pt = [
+                pos[0] - 0.55 * start_tan_cos,
+                pos[1] - 0.55 * start_tan_sin,
+                pos[2],
+            ];
+            let rear_confined = (esdf.distance_m(rear_pt) as f64) < cyl_rad + 0.58;
+            let rev_k = if axial_stair_retreat {
                 self.build_stair_retreat_seeds(
                     0,
                     pos,
                     start_cy,
                     start_sy,
-                    v_rev_max.min(0.45),
+                    v_rev_max,
                     vy_max.min(0.05),
                     w_max.min(0.45),
                 )
@@ -1048,9 +1078,10 @@ impl Mppi3dController {
                     v_rev_max,
                     vy_max,
                     w_max,
-                    sealed_here,
+                    sealed_here && rear_confined,
                 )
             };
+            ctx.on_stair_now = axial_stair_retreat;
             ctx.reverse_yield = true;
             min_cost = INFEASIBLE_COST;
             best_k = None;
@@ -1086,6 +1117,7 @@ impl Mppi3dController {
                 reverse_yielding = true;
                 total_k = rev_k;
             } else {
+                ctx.on_stair_now = on_stair_now;
                 ctx.reverse_yield = false;
                 relaxed_dyn = false;
                 if let Some(seq) = saved_best_seq {
@@ -1109,13 +1141,13 @@ impl Mppi3dController {
             // shoulder) from wide halls (>= 2.0 m) using centerline ESDF at/ahead of `start_s`.
             let tight_corridor = on_stair_now || tight_lane_here || ref_ahead_esdf < cyl_rad + 0.65;
             let rev_start = total_k;
-            let rev_end = if on_stair_now {
+            let rev_end = if on_stair_footing && tight_lane_here {
                 self.build_stair_retreat_seeds(
                     rev_start,
                     pos,
                     start_cy,
                     start_sy,
-                    v_rev_max.min(0.45),
+                    v_rev_max,
                     vy_max.min(0.05),
                     w_max.min(0.45),
                 )

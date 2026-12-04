@@ -563,6 +563,35 @@ impl Mppi3dController {
             self.candidates[idx] = seq;
             idx += 1;
         }
+        // Full-speed oblique & diagonal crab-reverse bay-escape seeds (`!narrow_bottleneck`):
+        // once the robot's rear enters an open passing bay/landing, these retain >=95%
+        // longitudinal `-X` speed to outrun close oncoming actors while peeling decisively off
+        // the centerline (full action at t=0 avoids receding-horizon RL deadband trapping).
+        if !narrow_bottleneck {
+            let wz_oblique = 0.62_f64.min(w_max);
+            for &side in &[1.0_f64, -1.0_f64] {
+                if idx >= K_MAX_TOTAL {
+                    break;
+                }
+                let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                for (t, step_u) in seq.iter_mut().enumerate() {
+                    if t < 6 {
+                        *step_u = [-v_rev_max, -side * vy_max, side * wz_oblique];
+                    } else {
+                        *step_u = [-v_rev_max, -side * vy_max, 0.0];
+                    }
+                }
+                self.candidates[idx] = seq;
+                idx += 1;
+            }
+            for &side_y in &[-1.0_f64, 1.0_f64] {
+                if idx >= K_MAX_TOTAL {
+                    break;
+                }
+                self.candidates[idx] = [[-v_rev_max, side_y * vy_max, 0.0]; HORIZON_STEPS];
+                idx += 1;
+            }
+        }
         // Closed-loop Phase-2 bay straighten-and-park seeds: when already angled into the bay
         // (`!narrow_bottleneck`), counter-steer smoothly back parallel to the corridor tangent
         // while sliding deeper into the shoulder and braking to hold clear of the oncoming lane.

@@ -3217,6 +3217,37 @@ impl LocalObstacleMap {
             }
         }
 
+        // Self-calibrate near-field floor observability from Pass 1: a nose-down LiDAR measures
+        // a broad flat standing deck (`|z - ground_z| <= 0.08`, >= 0.50 m^2 / 200 cells, excluding
+        // taller walls at `sup_z1` and thin single-step riser strips) inside `0.45..2.20 m`,
+        // whereas a level 0-deg LiDAR has a wide near-field floor blind zone.
+        let mut near_deck_cells = 0usize;
+        let deck_lo_i = z_idx(ground_z - 0.08).max(0) as i16;
+        let deck_hi_i = z_idx(ground_z + 0.08)
+            .min((sup_z1 as i32) - 1)
+            .max(deck_lo_i as i32) as i16;
+        for r in 0..bh {
+            let cy = min_y + ((by0 + r) as f64 + 0.5) * res;
+            let dy = cy - robot_xy[1];
+            if dy.abs() > 2.20 {
+                continue;
+            }
+            let dy_sq = dy * dy;
+            let row = r * bw;
+            for c in 0..bw {
+                let z_i = floor_z[row + c];
+                if z_i >= deck_lo_i && z_i <= deck_hi_i {
+                    let cx = min_x + ((bx0 + c) as f64 + 0.5) * res;
+                    let dx = cx - robot_xy[0];
+                    let d2 = dx * dx + dy_sq;
+                    if (0.45 * 0.45..=2.20 * 2.20).contains(&d2) {
+                        near_deck_cells += 1;
+                    }
+                }
+            }
+        }
+        let has_near_floor = near_deck_cells >= 200;
+
         // Pass 2: separable 3x3 (1-cell) max dilation so sparse LiDAR floor rings
         // on bridges/elevated decks suppress under-slab rays without hiding pits.
         let horiz_z = &mut self.neg_horiz_z[..bplane];
@@ -3295,13 +3326,26 @@ impl LocalObstacleMap {
                         return;
                     }
                     let dist = dist_sq.sqrt();
-                    // Any measured surface above the ~15 deg ramp envelope counts as ground support.
-                    let ramp_min_z = ground_z - 0.25 - 0.28 * (dist - 0.5).max(0.0);
+                    // When the sensor observes near-field deck floor (`has_near_floor`), use a
+                    // flat drop threshold so 0.5 m pits are caught across the full 3 m horizon
+                    // (continuous downhill stairs/ramps are cleared by `walkable_descent_support_z`).
+                    // With a level-mounted LiDAR blind zone (`!has_near_floor`), retain the ~15 deg
+                    // ramp cone so unmeasured intermediate downhill steps do not emit false cliffs.
+                    let support_min_z = if has_near_floor {
+                        ground_z - 0.25
+                    } else {
+                        ground_z - 0.25 - 0.28 * (dist - 0.5).max(0.0)
+                    };
                     let dz_i = dilated_z[sub_xy];
-                    if dz_i != i16::MIN && (min_z + (dz_i as f64 + 0.5) * res) >= ramp_min_z {
+                    if dz_i != i16::MIN && (min_z + (dz_i as f64 + 0.5) * res) >= support_min_z {
                         return;
                     }
-                    if z_center < ramp_min_z && ((is_free && free_ok) || is_occ) {
+                    let drop_thresh_z = if has_near_floor {
+                        ground_z - 0.28
+                    } else {
+                        support_min_z
+                    };
+                    if z_center < drop_thresh_z && ((is_free && free_ok) || is_occ) {
                         if let Some(support_z) = walkable_descent_support_z(
                             dilated_z, bx0, by0, bw, bh, min_x, min_y, min_z, res, robot_xy,
                             ground_z, cx, cy, dist,
@@ -3429,10 +3473,14 @@ impl LocalObstacleMap {
             }
             let ux = dx / dist;
             let uy = dy / dist;
-            let max_steps = ((dist * 0.65 / res).ceil() as usize).min(16);
+            let max_steps = ((dist * 0.65 / res).ceil() as usize).min(if has_near_floor {
+                28
+            } else {
+                16
+            });
             for step in 1..=max_steps {
                 let s = step as f64 * res;
-                if dist - s < 0.30 {
+                if dist - s < 0.42 {
                     break;
                 }
                 let tx = cx + ux * s;
@@ -3450,10 +3498,14 @@ impl LocalObstacleMap {
                 let uly = nly as usize;
                 let sub_nxy = (uly - by0) * bw + (ulx - bx0);
                 let ndist = (tx - robot_xy[0]).hypot(ty - robot_xy[1]);
-                let ramp_min_z = ground_z - 0.25 - 0.28 * (ndist - 0.5).max(0.0);
+                let deck_min_z = if has_near_floor {
+                    ground_z - 0.25
+                } else {
+                    ground_z - 0.25 - 0.28 * (ndist - 0.5).max(0.0)
+                };
                 let dz_i = dilated_z[sub_nxy];
                 if dz_i != i16::MIN
-                    && ((min_z + (dz_i as f64 + 0.5) * res) >= ramp_min_z
+                    && ((min_z + (dz_i as f64 + 0.5) * res) >= deck_min_z
                         || walkable_descent_support_z(
                             dilated_z, bx0, by0, bw, bh, min_x, min_y, min_z, res, robot_xy,
                             ground_z, tx, ty, ndist,
@@ -5556,6 +5608,101 @@ mod tests {
         assert!(
             cols.iter().any(|c| (c[0] - 1.10).abs() <= 0.25 && (c[1] - 0.90).abs() <= 0.25),
             "real 0.35 m box must still be reported: {cols:?}"
+        );
+    }
+
+    // Real 0.55 m loading-dock pit at dist 2.0..2.7 m with a 0.95 m occluded near-lip shadow
+    // must still be detected and shadow-backfilled right up to the physical deck lip.
+    #[test]
+    fn neg_overlay_detects_half_meter_pit_with_lip_shadow() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 160,
+            size_y: 120,
+            size_z: 80,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.25,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let mut cloud = Vec::new();
+        // Elevated deck at z=0.55 from x in [-0.50, 1.15], y in [-0.80, +0.80].
+        for ix in -10..=23 {
+            for iy in -16..=16 {
+                push_pt(&mut cloud, ix as f64 * 0.05, iy as f64 * 0.05, 0.55);
+            }
+        }
+        // Occluded shadow gap x in (1.15, 2.05) has zero returns; pit floor at z=0.00..0.05 visible at x in [2.10, 2.75].
+        for ix in 42..=55 {
+            for iy in -12..=12 {
+                let pz = if ix == 44 { 0.06 } else { 0.00 };
+                push_pt(&mut cloud, ix as f64 * 0.05, iy as f64 * 0.05, pz);
+            }
+        }
+        let meta = map.update([0.0, 0.0, 1.05], &cloud);
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inf);
+        map.pack_measured(&mut meas);
+        let confirmed = map.overlay_negative_obstacles_live(0.55, [0.0, 0.0], &mut inf, &mut meas);
+        assert!(
+            confirmed > 30,
+            "0.55 m pit at dist 2.1..2.75 m must be detected and shadow-backfilled, got {confirmed}"
+        );
+        // Physical pit lip at x=1.20 (shadow side) must be blocked at barrier height (0.55 + 0.35 = 0.90),
+        // while solid deck at x=0.60 remains completely clear.
+        let (lx_lip, ly_lip, lz_bar) = map.world_to_logical(1.22, 0.02, 0.90).unwrap();
+        let lin_lip = (lz_bar * meta.size_y + ly_lip) * meta.size_x + lx_lip;
+        assert_ne!(
+            meas[lin_lip >> 3] & (1u8 << (lin_lip & 7)),
+            0,
+            "lip shadow at x=1.22 must be back-filled as negative obstacle"
+        );
+        let (lx_deck, ly_deck, _) = map.world_to_logical(0.60, 0.02, 0.90).unwrap();
+        let lin_deck = (lz_bar * meta.size_y + ly_deck) * meta.size_x + lx_deck;
+        assert_eq!(
+            inf[lin_deck >> 3] & (1u8 << (lin_deck & 7)),
+            0,
+            "solid deck well before lip (x=0.60) must remain clear"
+        );
+    }
+
+    // Level-LiDAR downhill staircase: intermediate steps lie inside the near-field blind zone
+    // while a mid-landing 0.36 m lower is visible at dist 2.2..2.8 m -> must not emit false cliffs.
+    #[test]
+    fn neg_overlay_level_lidar_downhill_stairs_clear() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 160,
+            size_y: 120,
+            size_z: 80,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.25,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let mut cloud = Vec::new();
+        // Zero floor returns in blind zone x in [0.0, 2.1]; mid-landing visible at x in [2.15, 2.80], z=0.36.
+        for ix in 43..=56 {
+            for iy in -12..=12 {
+                push_pt(&mut cloud, ix as f64 * 0.05, iy as f64 * 0.05, 0.36);
+            }
+        }
+        let meta = map.update([0.0, 0.0, 1.32], &cloud);
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inf);
+        map.pack_measured(&mut meas);
+        let confirmed = map.overlay_negative_obstacles_live(0.72, [0.0, 0.0], &mut inf, &mut meas);
+        assert_eq!(
+            confirmed, 0,
+            "gentle downhill landing behind level-LiDAR blind zone must not trigger false cliff"
         );
     }
 }

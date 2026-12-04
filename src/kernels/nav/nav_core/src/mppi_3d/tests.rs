@@ -3518,3 +3518,153 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
         "FLAT_FAST CCW rotation away from no_go_box must remain feasible"
     );
 }
+
+// Narrow 1.32 m stair triggers immediate axial retreat against a descending actor, and stepping
+// onto the flat lower landing unlocks oblique lateral pullout even when v_rev_max barely outruns it.
+#[test]
+fn stair_landing_oblique_yield() {
+    let slope = 0.072_f32 / 0.34_f32;
+    let stair_z = |x: f64| -> f64 {
+        if x <= 0.0 {
+            0.45
+        } else if x >= 2.72 {
+            0.45 + 2.72 * slope as f64
+        } else {
+            0.45 + x * slope as f64
+        }
+    };
+    let mut pts = Vec::new();
+    // Narrow 1.32 m stairwell walls for x in [0.02, 2.74].
+    push_sloped_box(&mut pts, 0.02, 2.74, 0.66, 0.72, slope, -0.05, 0.65);
+    push_sloped_box(&mut pts, 0.02, 2.74, -0.72, -0.66, slope, -0.05, 0.65);
+    // Wing walls + wide lower landing bay walls (x in [-2.35, 0.02], y in [-1.75, 1.75]).
+    for &wy in &[1.75_f32, -1.75_f32] {
+        let mut x = -2.35_f32;
+        while x <= 0.02 {
+            for iz in 0..8 {
+                let z = 0.15 + iz as f32 * 0.08;
+                pts.extend_from_slice(&[x, wy, z, z]);
+            }
+            x += 0.06;
+        }
+    }
+    let mut wy = -1.75_f32;
+    while wy <= 1.75 {
+        for iz in 0..8 {
+            let z = 0.15 + iz as f32 * 0.08;
+            pts.extend_from_slice(&[-2.35, wy, z, z]);
+            if wy.abs() >= 0.66 {
+                pts.extend_from_slice(&[0.02, wy, z, z]);
+            }
+        }
+        wy += 0.06;
+    }
+
+    let ref_path: Vec<[f64; 3]> = (-4..=14)
+        .map(|i| {
+            let x = i as f64 * 0.25;
+            [x, 0.0, stair_z(x)]
+        })
+        .collect();
+    let goal = *ref_path.last().unwrap();
+    let mut cfg = Mppi3dConfig::default();
+    cfg.max_speed_mps = 0.54;
+    cfg.max_yaw_rate_rad_s = 0.85;
+
+    // Part 1: mid-stair against descending actor at x=2.8 -> immediate axial stair retreat.
+    let pos_stair = [1.0, 0.0, stair_z(1.0)];
+    let pred_stair = vec![LtScanPrediction {
+        start_x: 2.8,
+        start_y: 0.0,
+        end_x: 2.8 - 0.42 * 1.8,
+        end_y: 0.0,
+        radius: 0.34,
+        min_z: stair_z(2.8) - 0.45,
+        max_z: stair_z(2.8) + 1.1,
+    }];
+    let (g1, inf1, meas1, e1) = build_scene(&pts, pos_stair, 0.0, pred_stair, 1.8);
+    let v1 = g1.view(ScanBitmaps {
+        inflated: &inf1,
+        measured: &meas1,
+    });
+    let mut ctrl1 = Mppi3dController::new();
+    let mut min_stair_vx = 0.0_f64;
+    let mut v_stair = LtNavTwist { vx: 0.40, vy: 0.0, wz: 0.0 };
+    for step in 0..6 {
+        match ctrl1.step(
+            pos_stair,
+            0.0,
+            v_stair,
+            &ref_path,
+            goal,
+            None,
+            false,
+            0.05 + step as f64 * 0.02,
+            &cfg,
+            &v1,
+            &e1,
+        ) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                assert!(
+                    twist.wz.abs() <= 0.25,
+                    "mid-stair axial retreat must not twist broadside, got {twist:?}"
+                );
+                min_stair_vx = min_stair_vx.min(twist.vx);
+                v_stair = twist;
+            }
+            other => panic!("expected mid-stair retreat Command, got {other:?}"),
+        }
+    }
+    assert!(
+        min_stair_vx < -0.15,
+        "mid-stair descending actor must ramp into axial retreat, got min_vx={min_stair_vx:.3}"
+    );
+
+    // Part 2: on flat lower landing (x=-0.45) with close oncoming actor (x=0.65, vx=-0.42) ->
+    // oblique/diagonal bay pullout must engage instead of backing straight into the rear wall.
+    let pos_land = [-0.45, 0.0, 0.45];
+    let pred_land = vec![LtScanPrediction {
+        start_x: 0.65,
+        start_y: 0.0,
+        end_x: 0.65 - 0.42 * 1.8,
+        end_y: 0.0,
+        radius: 0.34,
+        min_z: 0.0,
+        max_z: 1.5,
+    }];
+    let (g2, inf2, meas2, e2) = build_scene(&pts, pos_land, 0.0, pred_land, 1.8);
+    let v2 = g2.view(ScanBitmaps {
+        inflated: &inf2,
+        measured: &meas2,
+    });
+    let mut ctrl2 = Mppi3dController::new();
+    let mut cur_vel = LtNavTwist { vx: -0.40, vy: 0.0, wz: 0.0 };
+    let mut saw_oblique = false;
+    for step in 0..8 {
+        match ctrl2.step(
+            pos_land,
+            0.0,
+            cur_vel,
+            &ref_path,
+            goal,
+            None,
+            false,
+            0.05 + step as f64 * 0.02,
+            &cfg,
+            &v2,
+            &e2,
+        ) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                if twist.vx < -0.25 && (twist.vy.abs() > 0.08 || twist.wz.abs() > 0.20) {
+                    saw_oblique = true;
+                }
+                cur_vel = twist;
+            }
+            other => panic!("expected flat-landing reverse yield Command, got {other:?}"),
+        }
+    }
+    assert!(
+        saw_oblique,
+        "flat lower landing must unlock oblique/diagonal bay pullout against close actor (last={cur_vel:?})"
+    );
+}
