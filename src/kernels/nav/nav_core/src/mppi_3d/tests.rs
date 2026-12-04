@@ -3668,3 +3668,31 @@ fn stair_landing_oblique_yield() {
         "flat lower landing must unlock oblique/diagonal bay pullout against close actor (last={cur_vel:?})"
     );
 }
+
+// Command-delay history tracks actual elapsed dt so 50 Hz and 100 Hz cover the same 60 ms window.
+#[test]
+fn cmd_hist_window_matches_across_rates() {
+    let mut ctrl_50 = Mppi3dController::new();
+    let mut ctrl_100 = Mppi3dController::new();
+    let raw = LtNavTwist {
+        vx: 0.6,
+        vy: 0.0,
+        wz: 0.2,
+    };
+    for _ in 0..3 {
+        ctrl_50.shape_command(raw, 0.02, 0.0, 0.8, 0.25, 1.0, 0.05, 5.0, 5.0, false);
+    }
+    for _ in 0..6 {
+        ctrl_100.shape_command(raw, 0.01, 0.0, 0.8, 0.25, 1.0, 0.05, 5.0, 5.0, false);
+    }
+    let dt_50: f64 = ctrl_50.cmd_hist[..ctrl_50.cmd_hist_len as usize]
+        .iter()
+        .map(|(_, dt)| *dt)
+        .sum();
+    let dt_100: f64 = ctrl_100.cmd_hist[..ctrl_100.cmd_hist_len as usize]
+        .iter()
+        .map(|(_, dt)| *dt)
+        .sum();
+    assert!((dt_50 - 0.06).abs() < 1e-9);
+    assert!((dt_100 - 0.06).abs() < 1e-9);
+}

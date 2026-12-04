@@ -815,7 +815,7 @@ impl NavdRuntime {
         let odom_fresh =
             self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
         let map_tf_required = self.requires_map_tf() && self.last_odom_frame_id != self.map_frame;
-        self.loc_gate.evaluate(
+        let (loc_ready, loc_reason, require_loc_health) = self.loc_gate.evaluate(
             self.control_mode,
             self.cfg.check_obstacle,
             self.has_valid_static_map(),
@@ -827,7 +827,19 @@ impl NavdRuntime {
             self.cfg.require_localization_health,
             mono_s,
             self.cfg.localization_health_max_age_s,
-        )
+        );
+        if !loc_ready {
+            return (false, loc_reason, require_loc_health);
+        }
+        if self.cfg.check_obstacle && self.control_mode != enums::NavigationControlMode::TELEOP {
+            if self.scene.cloud_count() == 0 {
+                return (false, "cloud_missing", require_loc_health);
+            }
+            if !self.scene.cloud_fresh(mono_s, self.cfg.cloud_max_age_s) {
+                return (false, "cloud_stale", require_loc_health);
+            }
+        }
+        (true, loc_reason, require_loc_health)
     }
 
     fn reset_spatial_state(
@@ -3605,7 +3617,27 @@ impl NavdRuntime {
                     let force_manual =
                         manual || self.control_mode == enums::NavigationControlMode::TELEOP;
                     if !force_manual {
-                        if let Some((pos, yaw)) = self.pose {
+                        if self.cfg.check_obstacle
+                            && !self.scene.cloud_fresh(mono_s, self.cfg.cloud_max_age_s)
+                        {
+                            self.teleop_avoid.reset();
+                            if self.teleop_detour_path_active {
+                                self.last_local_path_points = 0;
+                                self.last_local_path.clear();
+                                let _ = local_path_pub
+                                    .publish(&build_path_msg(&[], &self.map_frame));
+                                self.teleop_detour_path_active = false;
+                            }
+                            let reason = if self.scene.cloud_count() == 0 {
+                                "cloud_missing"
+                            } else {
+                                "cloud_stale"
+                            };
+                            self.hold_reason = reason.to_owned();
+                            self.last_local_reason = self.hold_reason.clone();
+                            gate_blocked = true;
+                            (LtNavTwist::default(), false, false)
+                        } else if let Some((pos, yaw)) = self.pose {
                             let measured_valid =
                                 (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
                             let assist = self.teleop_avoid.assist(
@@ -4515,18 +4547,19 @@ impl NavdRuntime {
             "splines_planned": self.counters.splines_planned,
             "mppi_steps": self.counters.mppi_steps,
         });
+        let cloud_fresh = self.scene.cloud_fresh(mono_s, self.cfg.cloud_max_age_s);
         let debug_pts = self.scene.debug_obstacle_points();
         let local_map_info = json!({
             "enabled": self.cfg.local_map_debug_points > 0,
             "frame_id": self.map_frame,
             "occupied_cells": self.scene.occupied_cells(),
-            "obstacle_points_fresh": true,
+            "obstacle_points_fresh": cloud_fresh,
             "obstacle_points_total": self.scene.occupied_cells(),
             "obstacle_points_returned": debug_pts.len(),
             "obstacle_points": debug_pts,
             "collision": {
-                "live": true,
-                "complete": true,
+                "live": cloud_fresh,
+                "complete": cloud_fresh,
                 "generation": self.scene.generation(),
             },
         });
@@ -4642,6 +4675,9 @@ impl NavdRuntime {
                 "ready": gate_ready,
                 "reason": gate_reason,
                 "require_odom": true,
+                "require_cloud": self.cfg.check_obstacle
+                    && self.control_mode != enums::NavigationControlMode::TELEOP,
+                "cloud_fresh": cloud_fresh,
                 "require_localization_health": require_loc_health,
                 "map_odom_tf_fresh": self.map_tf_fresh(mono_s),
             },
@@ -4673,6 +4709,11 @@ impl NavdRuntime {
             "global_planner": "octoplanner3d",
             "planner_map": self.map_path,
             "local_planner": "scan",
+            "local_controller": if self.cfg.mppi_local_enabled && self.cfg.scan_local_enabled {
+                "mppi_3d"
+            } else {
+                "scan"
+            },
             "mppi_local_enabled": self.cfg.mppi_local_enabled,
             "estop": self.estop,
             "zero_output": zero_output,

@@ -273,8 +273,8 @@ pub struct Mppi3dController {
     path_cursor: usize,
     /// Smoothed command from previous control tick (anchors step-0 rate penalty).
     last_cmd: LtNavTwist,
-    /// Short 60 ms ring buffer of recently emitted commands for Smith-Predictor delay feedforward.
-    cmd_hist: [LtNavTwist; 3],
+    /// Short 60 ms history of `(cmd, dt_s)` for tick-rate-independent delay feedforward.
+    cmd_hist: [(LtNavTwist, f64); 6],
     cmd_hist_len: u8,
     last_step_s: Option<f64>,
     last_pos: Option<[f64; 3]>,
@@ -316,7 +316,7 @@ impl Mppi3dController {
             ref_back_max_d: 0.0,
             path_cursor: 0,
             last_cmd: LtNavTwist::default(),
-            cmd_hist: [LtNavTwist::default(); 3],
+            cmd_hist: [(LtNavTwist::default(), 0.0); 6],
             cmd_hist_len: 0,
             last_step_s: None,
             last_pos: None,
@@ -341,7 +341,7 @@ impl Mppi3dController {
         self.ref_back_max_d = 0.0;
         self.path_cursor = 0;
         self.last_cmd = LtNavTwist::default();
-        self.cmd_hist = [LtNavTwist::default(); 3];
+        self.cmd_hist = [(LtNavTwist::default(), 0.0); 6];
         self.cmd_hist_len = 0;
         self.last_step_s = None;
         self.last_pos = None;
@@ -357,7 +357,7 @@ impl Mppi3dController {
 
     pub fn reset_shaper(&mut self) {
         self.last_cmd = LtNavTwist::default();
-        self.cmd_hist = [LtNavTwist::default(); 3];
+        self.cmd_hist = [(LtNavTwist::default(), 0.0); 6];
         self.cmd_hist_len = 0;
     }
 
@@ -684,18 +684,30 @@ impl Mppi3dController {
             [self.last_cmd.vx, self.last_cmd.vy, self.last_cmd.wz]
         };
         let (inflight_u, delay_frac) = if has_live_preds && self.cmd_hist_len > 0 {
-            let n_hist = self.cmd_hist_len as usize;
-            let inv_n = 1.0 / (n_hist as f64);
+            const CMD_HIST_WINDOW_S: f64 = 0.06;
+            let mut elapsed = 0.0;
             let mut sum = [0.0; 3];
-            for c in &self.cmd_hist[..n_hist] {
-                sum[0] += c.vx;
-                sum[1] += c.vy;
-                sum[2] += c.wz;
+            for &(c, c_dt) in self.cmd_hist[..self.cmd_hist_len as usize].iter().rev() {
+                let w = c_dt.min(CMD_HIST_WINDOW_S - elapsed);
+                if w <= 0.0 {
+                    break;
+                }
+                sum[0] += c.vx * w;
+                sum[1] += c.vy * w;
+                sum[2] += c.wz * w;
+                elapsed += w;
+                if elapsed >= CMD_HIST_WINDOW_S - 1e-9 {
+                    break;
+                }
             }
-            (
-                [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n],
-                ((n_hist as f64) * 0.02 / HORIZON_DT_S).min(0.50),
-            )
+            if elapsed > 1e-6 {
+                (
+                    [sum[0] / elapsed, sum[1] / elapsed, sum[2] / elapsed],
+                    (elapsed / HORIZON_DT_S).min(0.50),
+                )
+            } else {
+                (init_exec_u, 0.0)
+            }
         } else {
             (init_exec_u, 0.0)
         };
@@ -2101,13 +2113,13 @@ impl Mppi3dController {
 
         let cmd = LtNavTwist { vx, vy, wz };
         self.last_cmd = cmd;
-        if self.cmd_hist_len < 3 {
-            self.cmd_hist[self.cmd_hist_len as usize] = cmd;
+        let entry = (cmd, dt);
+        if (self.cmd_hist_len as usize) < self.cmd_hist.len() {
+            self.cmd_hist[self.cmd_hist_len as usize] = entry;
             self.cmd_hist_len += 1;
         } else {
-            self.cmd_hist[0] = self.cmd_hist[1];
-            self.cmd_hist[1] = self.cmd_hist[2];
-            self.cmd_hist[2] = cmd;
+            self.cmd_hist.copy_within(1.., 0);
+            self.cmd_hist[self.cmd_hist.len() - 1] = entry;
         }
         cmd
     }

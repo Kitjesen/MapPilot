@@ -1332,6 +1332,7 @@ pub struct ObstacleScene3D {
     grid: SceneGridCache,
     initialized: bool,
     pub last_cloud_at_s: f64,
+    pub last_cloud_mono_s: Option<f64>,
     pub cloud_count: u64,
     scratch_xyzh: Vec<f32>,
     scratch_static_xyzh: Vec<f32>,
@@ -1453,6 +1454,7 @@ impl ObstacleScene3D {
             grid,
             initialized: false,
             last_cloud_at_s: 0.0,
+            last_cloud_mono_s: None,
             cloud_count: 0,
             scratch_xyzh: Vec::new(),
             scratch_static_xyzh: Vec::new(),
@@ -1505,6 +1507,7 @@ impl ObstacleScene3D {
         self.grid.last_motion_stamp_s = -1.0;
         self.grid.clear_buffers(self.local_map.meta().bitmap_bytes);
         self.last_cloud_at_s = 0.0;
+        self.last_cloud_mono_s = None;
         self.cloud_count = 0;
         self.initialized = false;
         self.prev_dynamic_boxes.clear();
@@ -1705,6 +1708,7 @@ impl ObstacleScene3D {
 
         self.initialized = true;
         self.last_cloud_at_s = now_s;
+        self.last_cloud_mono_s = Some(mono_s);
         self.cloud_count += 1;
     }
 
@@ -3155,6 +3159,7 @@ struct LiveSceneSnapshot {
     reset_epoch: u64,
     meta: LocalMapMeta,
     cloud_count: u64,
+    last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
     predictions: Vec<LtScanPrediction>,
     last_prediction_mono_s: f64,
@@ -3180,6 +3185,7 @@ pub struct AsyncObstacleScene {
     initialized: bool,
     meta: LocalMapMeta,
     cloud_count: u64,
+    last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
     live_obstacle_cols: Vec<[f64; 4]>,
     pending_clear_cols: Vec<ObservedClearColumn>,
@@ -3297,6 +3303,7 @@ impl AsyncObstacleScene {
                         dynamic_cluster_count: worker_scene.dynamic_cluster_count,
                         predictions: worker_scene.grid.predictions.clone(),
                         last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
+                        last_cloud_mono_s: worker_scene.last_cloud_mono_s,
                         inflated_bits: Arc::new(inf),
                         measured_bits: Arc::new(meas),
                         debug_points,
@@ -3365,6 +3372,7 @@ impl AsyncObstacleScene {
             initialized: false,
             meta: init_meta_gen,
             cloud_count: 0,
+            last_cloud_mono_s: None,
             dynamic_cluster_count: 0,
             live_obstacle_cols: Vec::new(),
             pending_clear_cols: Vec::new(),
@@ -3401,6 +3409,7 @@ impl AsyncObstacleScene {
         self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
         self.initialized = false;
         self.cloud_count = 0;
+        self.last_cloud_mono_s = None;
         self.dynamic_cluster_count = 0;
         self.meta.occupied_cells = 0;
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
@@ -3551,6 +3560,7 @@ impl AsyncObstacleScene {
         self.meta.generation = self.snapshot_gen;
         self.initialized = true;
         self.cloud_count = snap.cloud_count;
+        self.last_cloud_mono_s = snap.last_cloud_mono_s;
         self.dynamic_cluster_count = snap.dynamic_cluster_count;
         let old_inf = std::mem::replace(&mut self.grid.inflated_bits, snap.inflated_bits);
         let old_meas = std::mem::replace(&mut self.grid.measured_bits, snap.measured_bits);
@@ -3612,6 +3622,10 @@ impl AsyncObstacleScene {
 
     pub fn cloud_count(&self) -> u64 {
         self.cloud_count
+    }
+
+    pub fn cloud_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
+        self.cloud_count > 0 && self.last_cloud_mono_s.is_some_and(|t| (mono_s - t) <= max_age_s)
     }
 
     pub fn occupied_cells(&self) -> usize {
@@ -4868,6 +4882,8 @@ pub struct LocalizationGate {
     pub jump_seq: u64,
     pub quality: Option<f32>,
     pub quality_at_s: f64,
+    pub map_track_age_s: Option<f64>,
+    pub map_track_stale_after_s: Option<f64>,
 }
 
 impl LocalizationGate {
@@ -4903,6 +4919,15 @@ impl LocalizationGate {
             .get("map_frame_jump_sequence")
             .and_then(|v| v.as_u64())
             .unwrap_or(self.jump_seq);
+        let track = val.get("track_against_map");
+        let map_track_age_s = track
+            .and_then(|t| t.get("last_success_age_s"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let map_track_stale_after_s = track
+            .and_then(|t| t.get("stale_after_s"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0);
 
         let jumped = self.received_at_s > 0.0
             && ((epoch != 0 && self.source_epoch != 0 && epoch != self.source_epoch)
@@ -4915,6 +4940,8 @@ impl LocalizationGate {
         self.received_at_s = mono_s;
         self.source_epoch = epoch;
         self.jump_seq = jump_seq;
+        self.map_track_age_s = map_track_age_s;
+        self.map_track_stale_after_s = map_track_stale_after_s;
         jumped
     }
 
@@ -4935,6 +4962,8 @@ impl LocalizationGate {
         self.received_at_s = 0.0;
         self.quality = None;
         self.quality_at_s = 0.0;
+        self.map_track_age_s = None;
+        self.map_track_stale_after_s = None;
     }
 
     pub fn health_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
@@ -4988,6 +5017,24 @@ impl LocalizationGate {
             match self.state.as_str() {
                 "TRACKING" => {}
                 "MAPPING" if !has_static_map => {}
+                // Periodic static-map ICP lag stays operable while LIO odometry and TF are healthy,
+                // up to a hard drift ceiling so prolonged map-match loss cannot wander indefinitely.
+                "DEGRADED"
+                    if matches!(
+                        self.reason.as_str(),
+                        "map_tracking_stale" | "map_tracking_repeated_failures"
+                    ) =>
+                {
+                    let hard_stale_s = self
+                        .map_track_stale_after_s
+                        .map_or(60.0, |s| (s * 4.0).max(60.0));
+                    if self.map_track_age_s.is_some_and(|age| age > hard_stale_s) {
+                        return (false, "localization_unhealthy", true);
+                    }
+                }
+                "DEGRADED" if self.reason == "map_tracking_initial_alignment_failed" => {
+                    return (false, "localization_not_tracking", true);
+                }
                 "LOCALIZING" | "INITIALIZING" | "UNCONFIGURED" | "MAPPING" => {
                     return (false, "localization_not_tracking", true);
                 }
@@ -5736,5 +5783,71 @@ mod tests {
         assert!((eval.params.smoother_x_decel - 4.0).abs() < 1e-9);
         assert!((eval.params.smoother_y_decel - 3.5).abs() < 1e-9);
         assert!((eval.yaw_decel - 4.5).abs() < 1e-9);
+    }
+
+    // Brief periodic map-ICP lag stays operable; prolonged blackout or initial-lock failure blocks.
+    #[test]
+    fn loc_gate_tiers_degraded_reasons() {
+        let mut gate = LocalizationGate::default();
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":25.0,"stale_after_s":15.0}}"#,
+            10.0,
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                10.2,
+                2.0,
+            ),
+            (true, "ready", true)
+        );
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":65.0,"stale_after_s":15.0}}"#,
+            10.5,
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                10.6,
+                2.0,
+            ),
+            (false, "localization_unhealthy", true)
+        );
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_initial_alignment_failed","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
+            11.0,
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                11.1,
+                2.0,
+            ),
+            (false, "localization_not_tracking", true)
+        );
     }
 }

@@ -3246,7 +3246,8 @@ impl LocalObstacleMap {
                 }
             }
         }
-        let has_near_floor = near_deck_cells >= 200;
+        // 0.50 m^2 physical floor threshold (200 cells at 5 cm, 50 cells at 10 cm).
+        let has_near_floor = (near_deck_cells as f64) * res * res >= 0.50;
 
         // Pass 2: separable 3x3 (1-cell) max dilation so sparse LiDAR floor rings
         // on bridges/elevated decks suppress under-slab rays without hiding pits.
@@ -5703,6 +5704,45 @@ mod tests {
         assert_eq!(
             confirmed, 0,
             "gentle downhill landing behind level-LiDAR blind zone must not trigger false cliff"
+        );
+    }
+
+    // Physical area calibration must keep 0.55 m pit detection active at 10 cm voxel resolution.
+    #[test]
+    fn neg_overlay_pit_10cm_grid() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.10,
+            size_x: 80,
+            size_y: 60,
+            size_z: 40,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.25,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let mut cloud = Vec::new();
+        for ix in -5..=11 {
+            for iy in -8..=8 {
+                push_pt(&mut cloud, ix as f64 * 0.10, iy as f64 * 0.10, 0.55);
+            }
+        }
+        for ix in 21..=27 {
+            for iy in -6..=6 {
+                push_pt(&mut cloud, ix as f64 * 0.10, iy as f64 * 0.10, 0.00);
+            }
+        }
+        let meta = map.update([0.0, 0.0, 1.05], &cloud);
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inf);
+        map.pack_measured(&mut meas);
+        let confirmed = map.overlay_negative_obstacles_live(0.55, [0.0, 0.0], &mut inf, &mut meas);
+        assert!(
+            confirmed > 8,
+            "0.55 m pit must still be detected at 10 cm resolution, got {confirmed}"
         );
     }
 }
