@@ -25,8 +25,9 @@ use lingtu_nav_core::esdf_3d::LocalEsdf3d;
 use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
 use lingtu_nav_core::nav_fsm::{
     GoalReplanIdentity, MapIdentity as FsmMapIdentity, NavDecision, NavFsm, NavGoal as FsmGoal,
-    LT_NAV_ACTION_FAIL, LT_NAV_ACTION_START_RECOVERY, LT_NAV_ACTION_START_REPLAN,
-    LT_TRIGGER_LOCAL_PLANNING_BLOCKED, LT_TRIGGER_RECOVERY_DONE, LT_TRIGGER_UNLOCATED_BLOCKED,
+    LT_NAV_ACTION_FAIL, LT_NAV_ACTION_IGNORE, LT_NAV_ACTION_START_RECOVERY,
+    LT_NAV_ACTION_START_REPLAN, LT_TRIGGER_LOCAL_PLANNING_BLOCKED, LT_TRIGGER_RECOVERY_DONE,
+    LT_TRIGGER_UNLOCATED_BLOCKED,
 };
 use lingtu_nav_core::nav_gates::{
     CorridorDynamicFilter, DEFAULT_CORRIDOR_AHEAD_M, DEFAULT_HALF_WIDTH_M,
@@ -141,6 +142,62 @@ impl ActiveGoal {
         self.reference_path_flat = flatten_path_xyz(&pts);
         self.reference_path = pts;
     }
+}
+
+fn forward_ref_target(
+    path: &[[f64; 3]],
+    pos: [f64; 3],
+    goal: [f64; 3],
+    ahead_m: f64,
+) -> [f64; 3] {
+    if path.len() < 2 {
+        return path.first().copied().unwrap_or(goal);
+    }
+    let mut best_seg = 0usize;
+    let mut best_t = 0.0_f64;
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..(path.len() - 1) {
+        let a = path[i];
+        let b = path[i + 1];
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let len2 = abx * abx + aby * aby;
+        let t = if len2 > 1e-12 {
+            (((pos[0] - a[0]) * abx + (pos[1] - a[1]) * aby) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = a[0] + t * abx;
+        let py = a[1] + t * aby;
+        let d2 = (px - pos[0]).powi(2) + (py - pos[1]).powi(2);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_seg = i;
+            best_t = t;
+        }
+    }
+    let a = path[best_seg];
+    let b = path[best_seg + 1];
+    let mut prev = [
+        a[0] + best_t * (b[0] - a[0]),
+        a[1] + best_t * (b[1] - a[1]),
+        a[2] + best_t * (b[2] - a[2]),
+    ];
+    let mut acc = 0.0_f64;
+    for &next in &path[(best_seg + 1)..] {
+        let seg_len = (next[0] - prev[0]).hypot(next[1] - prev[1]);
+        if acc + seg_len >= ahead_m && seg_len > 1e-9 {
+            let frac = ((ahead_m - acc) / seg_len).clamp(0.0, 1.0);
+            return [
+                prev[0] + frac * (next[0] - prev[0]),
+                prev[1] + frac * (next[1] - prev[1]),
+                prev[2] + frac * (next[2] - prev[2]),
+            ];
+        }
+        acc += seg_len;
+        prev = next;
+    }
+    *path.last().unwrap_or(&goal)
 }
 
 fn recovery_goal_hint(goal: &ActiveGoal, pos: [f64; 3]) -> [f64; 3] {
@@ -381,6 +438,8 @@ struct NavdRuntime {
     last_odom_at_s: f64,
     odom_clock_origin_s: Option<f64>,
     last_odom_rel_s: f64,
+    last_odom_mono_s: f64,
+    pending_cloud: Option<(msg::PointCloud2, u8)>,
     stop_evidence: StopEvidence,
     loc_gate: LocalizationGate,
     has_health_pub: bool,
@@ -513,6 +572,8 @@ impl NavdRuntime {
             last_odom_at_s: 0.0,
             odom_clock_origin_s: None,
             last_odom_rel_s: 0.0,
+            last_odom_mono_s: -1.0,
+            pending_cloud: None,
             stop_evidence: StopEvidence::default(),
             loc_gate: LocalizationGate::default(),
             has_health_pub: false,
@@ -692,7 +753,24 @@ impl NavdRuntime {
             let _ = self.scene.take_observed_clear_columns();
             return;
         }
-        let columns = self.scene.take_observed_clear_columns();
+        let mut columns = self.scene.take_observed_clear_columns();
+        if force {
+            if let Some((pos, _)) = self.pose {
+                let support_h = self
+                    .cfg
+                    .octo_options
+                    .support_height_m
+                    .max(self.cfg.collision_clearance_below_m + 0.18);
+                let ground_z = pos[2] - support_h;
+                let (_, fresh_clear) =
+                    self.scene
+                        .flush_plan_columns(self.last_sensor_origin, ground_z, true, true);
+                if !fresh_clear.is_empty() {
+                    columns = fresh_clear;
+                }
+                self.last_mls_clear_s = mono_s;
+            }
+        }
         if !columns.is_empty() {
             self.prune_cleared_fsm_blockages(mono_s, Some(&columns), false);
             let identity = self.map_identity();
@@ -702,7 +780,7 @@ impl NavdRuntime {
                 columns,
             });
         }
-        if !force && mono_s - self.last_mls_clear_s < 0.50 {
+        if force || mono_s - self.last_mls_clear_s < 0.50 {
             return;
         }
         let Some((pos, _)) = self.pose else {
@@ -1939,6 +2017,8 @@ impl NavdRuntime {
                     let busy = g.planning || g.replan_in_flight;
                     let _ = self.nav_fsm.sync_paused(true, mono_s, busy);
                     self.scan_local.reset();
+                    self.mppi_local.reset();
+                    self.smoother.reset();
                     self.recovery.reset();
                     self.blockage_gate.reset();
                     self.proactive_replan.reset();
@@ -2676,6 +2756,12 @@ impl NavdRuntime {
                             };
                             if was_replan {
                                 self.prune_cleared_fsm_blockages(mono_s, None, true);
+                                let on_stair = self
+                                    .pose
+                                    .zip(self.active_goal.as_ref())
+                                    .is_some_and(|((pos, _), g)| {
+                                        ref_route_on_stair(pos, &g.reference_path_flat)
+                                    });
                                 let fsm_goal = {
                                     let g = self.active_goal.as_mut().unwrap();
                                     g.replan_in_flight = false;
@@ -2686,16 +2772,44 @@ impl NavdRuntime {
                                         map_identity: self.fsm_map_identity(),
                                     }
                                 };
-                                let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
+                                let dec = self.nav_fsm.on_plan_done_with_recovery(
+                                    &fsm_goal,
+                                    mono_s,
+                                    false,
+                                    !on_stair,
+                                );
                                 if let Some((pos, yaw)) = self.pose {
-                                    self.apply_fsm_decision(
-                                        &dec,
-                                        pos,
-                                        yaw,
-                                        mono_s,
-                                        goal_pub,
-                                        local_path_pub,
-                                    );
+                                    if dec.action == LT_NAV_ACTION_IGNORE {
+                                        // Un-tracked replan (e.g. post-takeover nudge) failed:
+                                        // escalate cleanly through FSM instead of stranding in PLANNING.
+                                        self.planning_state =
+                                            enums::NavigationPlanningState::FAILED;
+                                        let fallback_dec = self.nav_fsm.on_trigger(
+                                            &fsm_goal,
+                                            LT_TRIGGER_UNLOCATED_BLOCKED,
+                                            Some(pos),
+                                            mono_s,
+                                            true,
+                                            &reason,
+                                        );
+                                        self.apply_fsm_decision(
+                                            &fallback_dec,
+                                            pos,
+                                            yaw,
+                                            mono_s,
+                                            goal_pub,
+                                            local_path_pub,
+                                        );
+                                    } else {
+                                        self.apply_fsm_decision(
+                                            &dec,
+                                            pos,
+                                            yaw,
+                                            mono_s,
+                                            goal_pub,
+                                            local_path_pub,
+                                        );
+                                    }
                                 } else {
                                     self.counters.plans_failed += 1;
                                     self.fail_active_goal(&reason, goal_pub);
@@ -2708,6 +2822,12 @@ impl NavdRuntime {
                         Err(reason) => {
                             if was_replan {
                                 self.prune_cleared_fsm_blockages(mono_s, None, true);
+                                let on_stair = self
+                                    .pose
+                                    .zip(self.active_goal.as_ref())
+                                    .is_some_and(|((pos, _), g)| {
+                                        ref_route_on_stair(pos, &g.reference_path_flat)
+                                    });
                                 let fsm_goal = {
                                     let g = self.active_goal.as_mut().unwrap();
                                     g.replan_in_flight = false;
@@ -2718,16 +2838,42 @@ impl NavdRuntime {
                                         map_identity: self.fsm_map_identity(),
                                     }
                                 };
-                                let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
+                                let dec = self.nav_fsm.on_plan_done_with_recovery(
+                                    &fsm_goal,
+                                    mono_s,
+                                    false,
+                                    !on_stair,
+                                );
                                 if let Some((pos, yaw)) = self.pose {
-                                    self.apply_fsm_decision(
-                                        &dec,
-                                        pos,
-                                        yaw,
-                                        mono_s,
-                                        goal_pub,
-                                        local_path_pub,
-                                    );
+                                    if dec.action == LT_NAV_ACTION_IGNORE {
+                                        self.planning_state =
+                                            enums::NavigationPlanningState::FAILED;
+                                        let fallback_dec = self.nav_fsm.on_trigger(
+                                            &fsm_goal,
+                                            LT_TRIGGER_UNLOCATED_BLOCKED,
+                                            Some(pos),
+                                            mono_s,
+                                            true,
+                                            &reason,
+                                        );
+                                        self.apply_fsm_decision(
+                                            &fallback_dec,
+                                            pos,
+                                            yaw,
+                                            mono_s,
+                                            goal_pub,
+                                            local_path_pub,
+                                        );
+                                    } else {
+                                        self.apply_fsm_decision(
+                                            &dec,
+                                            pos,
+                                            yaw,
+                                            mono_s,
+                                            goal_pub,
+                                            local_path_pub,
+                                        );
+                                    }
                                 } else {
                                     self.counters.plans_failed += 1;
                                     self.fail_active_goal(&reason, goal_pub);
@@ -2743,27 +2889,41 @@ impl NavdRuntime {
         }
     }
 
-    fn update_odom_clock(&mut self, odom_stamp_s: f64) {
+    fn update_odom_clock(&mut self, odom_stamp_s: f64, mono_s: f64) {
         if !odom_stamp_s.is_finite() || odom_stamp_s <= 0.0 {
             return;
         }
+        let extrapolated = if self.odom_clock_origin_s.is_some() && self.last_odom_mono_s >= 0.0 {
+            self.last_odom_rel_s + (mono_s - self.last_odom_mono_s).clamp(0.0, 0.20)
+        } else {
+            self.last_odom_rel_s
+        };
         if let Some(origin) = self.odom_clock_origin_s {
             let delta = odom_stamp_s - origin;
             if delta >= self.last_odom_rel_s && delta <= self.last_odom_rel_s + 10.0 {
-                self.last_odom_rel_s = delta;
+                self.last_odom_rel_s = delta.max(extrapolated);
             } else if delta < 0.0 || delta > self.last_odom_rel_s + 10.0 {
                 // Keep SCAN's relative clock monotonic across external clock resets or jumps.
+                self.last_odom_rel_s = extrapolated;
                 self.odom_clock_origin_s = Some(odom_stamp_s - self.last_odom_rel_s);
+            } else {
+                self.last_odom_rel_s = extrapolated;
             }
         } else {
             self.odom_clock_origin_s = Some(odom_stamp_s);
             self.last_odom_rel_s = 0.0;
         }
+        self.last_odom_mono_s = mono_s;
     }
 
     fn scan_clock_s(&self, mono_s: f64) -> f64 {
         if self.odom_clock_origin_s.is_some() {
-            self.last_odom_rel_s
+            let dt_since = if self.last_odom_mono_s >= 0.0 {
+                (mono_s - self.last_odom_mono_s).clamp(0.0, 0.20)
+            } else {
+                0.0
+            };
+            self.last_odom_rel_s + dt_since
         } else {
             mono_s
         }
@@ -3197,12 +3357,7 @@ impl NavdRuntime {
         // stop without synthesizing yaw or stamping a fake blocked_region onto a clear aisle.
         let ref_turn_err = if scan_blocked && stationary_cmd {
             self.active_goal.as_ref().and_then(|g| {
-                let target = g
-                    .reference_path
-                    .iter()
-                    .copied()
-                    .find(|p| (p[0] - pos[0]).hypot(p[1] - pos[1]) >= 0.15)
-                    .unwrap_or(g.goal_xyz);
+                let target = forward_ref_target(&g.reference_path, pos, g.goal_xyz, 0.15);
                 let dx = target[0] - pos[0];
                 let dy = target[1] - pos[1];
                 if dx.hypot(dy) <= 0.05 {
@@ -3321,7 +3476,7 @@ impl NavdRuntime {
             .as_ref()
             .map(|g| (self.fsm_goal_for(g), self.fsm_trigger_id_for(g)))
         {
-            self.nav_fsm.record_blockage(
+            self.nav_fsm.record_blockage_at(
                 &trig_id,
                 Some(center),
                 Some(radius),
@@ -3329,6 +3484,7 @@ impl NavdRuntime {
                 pos,
                 self.cfg.collision_cylinder_radius_m,
                 self.cfg.collision_cylinder_offset_m,
+                mono_s,
             );
             let dec = self.nav_fsm.on_trigger(
                 &fsm_goal,
@@ -3583,6 +3739,15 @@ impl NavdRuntime {
                         (LtNavTwist::default(), false, false)
                     } else {
                     // Deterministic two-phase 3D RotateRecovery (turn-first + quadruped escape).
+                    let on_stair = self
+                        .active_goal
+                        .as_ref()
+                        .is_some_and(|g| ref_route_on_stair(pos, &g.reference_path_flat));
+                    let support_h = self
+                        .cfg
+                        .octo_options
+                        .support_height_m
+                        .max(self.cfg.collision_clearance_below_m + 0.18);
                     self.recovery
                         .set_goal_hint(self.active_goal.as_ref().map(|g| recovery_goal_hint(g, pos)));
                     let max_yaw = self.cfg.max_yaw_rate_rad_s;
@@ -3594,8 +3759,16 @@ impl NavdRuntime {
                         true,
                         mono_s,
                         |view| {
-                            self.recovery
-                                .step(view.as_ref(), pos, yaw, max_yaw, mono_s, max_lin)
+                            self.recovery.step_with_context(
+                                view.as_ref(),
+                                pos,
+                                yaw,
+                                max_yaw,
+                                mono_s,
+                                max_lin,
+                                support_h,
+                                on_stair,
+                            )
                         },
                     );
                     if step.status == LT_RECOVERY_STATUS_RUNNING {
@@ -3632,7 +3805,7 @@ impl NavdRuntime {
                                 // Drop vacated deferred near-start blockages before promoting remaining ones.
                                 self.prune_cleared_fsm_blockages(mono_s, None, true);
                                 // Promote any deferred near-start blockage after backing out.
-                                self.nav_fsm.record_blockage(
+                                self.nav_fsm.record_blockage_at(
                                     &trig_id,
                                     None,
                                     None,
@@ -3640,6 +3813,7 @@ impl NavdRuntime {
                                     pos,
                                     self.cfg.collision_cylinder_radius_m,
                                     self.cfg.collision_cylinder_offset_m,
+                                    mono_s,
                                 );
                                 let dec = self.nav_fsm.on_trigger(
                                     &fsm_goal,
@@ -3677,6 +3851,7 @@ impl NavdRuntime {
                         && self.cfg.scan_local_enabled
                     {
                         let scan_s = self.scan_clock_s(mono_s);
+                        self.scene.ensure_initialized(pos);
                         let map_gen = self.scene.generation();
                         let gf_rev = self.geofence.revision();
                         let measured_twist = self.measured_twist;
@@ -4091,9 +4266,8 @@ impl NavdRuntime {
         let enforce_autonomy_braking = (is_autonomy_path
             && ((using_mppi
                 && !mppi_margin_escaping
-                && (self.mppi_local.consecutive_blocked() > 0
-                    || self.mppi_local.last_yaw_error_rad().abs()
-                        > self.cfg.heading_align_enter_rad))
+                && self.mppi_local.last_yaw_error_rad().abs()
+                    > self.cfg.heading_align_enter_rad)
                 || (!using_mppi
                     && (!using_scan_spline
                         || self.scan_local.replan_failures() > 0
@@ -4101,11 +4275,19 @@ impl NavdRuntime {
                             > self.cfg.heading_align_enter_rad
                         || self.scene.predicted_volume_count() > 0))))
             || (recovery_active && !recovery_escaping);
-        let decision = self.scene.evaluate_safety(
+        let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.to_pose6d().pitch);
+        let support_h = self
+            .cfg
+            .octo_options
+            .support_height_m
+            .max(self.cfg.collision_clearance_below_m + 0.18);
+        let decision = self.scene.evaluate_safety_pitched(
             &eval_in,
             &self.geofence,
             enforce_autonomy_braking,
             mono_s,
+            pose_pitch,
+            support_h,
         );
 
         let safety_stopped = decision.stopped != 0
@@ -4747,7 +4929,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
 
         // 1. Drain latest sensor & state inputs.
         while let Ok(Some((tf, _))) = tf_sub.take() {
-            if let Some(next_tf) = RigidTransform::from_tf_map_odom(&tf) {
+            if let Some(next_tf) = RigidTransform::from_tf_frames(&tf, &rt.map_frame, "odom") {
                 if let Some(prev_tf) = rt.map_odom_tf {
                     if is_tf_jump(&prev_tf, &next_tf) {
                         rt.cancel_active_goal("map_frame_jump", &goal_status_pub);
@@ -4756,6 +4938,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                             SEGMENT_STATE_CANCELLED,
                             &seg_status_pub,
                         );
+                        rt.cancel_active_inspection("map_frame_jump", now_s);
+                        rt.teleop_avoid.reset();
+                        rt.operator.clear("map_frame_jump");
                         rt.smoother.reset();
                         rt.reset_spatial_state(false, Some(&global_path_pub));
                         rt.last_tf_jump_mono_s = mono_s;
@@ -4778,6 +4963,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     SEGMENT_STATE_CANCELLED,
                     &seg_status_pub,
                 );
+                rt.cancel_active_inspection("map_frame_jump", now_s);
+                rt.teleop_avoid.reset();
+                rt.operator.clear("map_frame_jump");
                 rt.smoother.reset();
                 rt.reset_spatial_state(false, Some(&global_path_pub));
                 rt.last_tf_jump_mono_s = mono_s;
@@ -4852,7 +5040,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 rt.pose_tf = Some(map_body);
                 if odom_stamp.is_finite() && odom_stamp > 0.0 {
                     rt.pose_buf.push(odom_stamp, map_body);
-                    rt.update_odom_clock(odom_stamp);
+                    rt.update_odom_clock(odom_stamp, mono_s);
                 }
                 rt.last_odom_at_s = now_s;
                 rt.scene.ensure_initialized(pos);
@@ -4868,9 +5056,27 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
 
         if let Ok(Some((cloud, _, drained))) = cloud_sub.take_latest() {
             rt.counters.cloud_rx += drained as u64;
-            if !(rt.requires_map_tf() && rt.pose_tf.is_none()) {
-                let c_stamp = (cloud.header.stamp.sec as f64)
-                    + (cloud.header.stamp.nanosec as f64) * 1e-9;
+            rt.pending_cloud = Some((cloud, 0));
+        }
+        if let Some((cloud, waited)) = rt.pending_cloud.take() {
+            let needs_body_tf = matches!(
+                cloud.header.frame_id.as_str(),
+                "body" | "base_link" | "base" | "lidar_link"
+            );
+            let c_stamp = (cloud.header.stamp.sec as f64)
+                + (cloud.header.stamp.nanosec as f64) * 1e-9;
+            // Hold body-frame cloud up to 2 ticks (~20 ms) if its matching odom hasn't arrived yet.
+            if needs_body_tf
+                && waited < 2
+                && c_stamp.is_finite()
+                && c_stamp > 0.0
+                && rt
+                    .pose_buf
+                    .latest_stamp()
+                    .is_some_and(|latest| c_stamp > latest + 0.002 && (c_stamp - latest) <= 0.25)
+            {
+                rt.pending_cloud = Some((cloud, waited + 1));
+            } else if !(rt.requires_map_tf() && rt.pose_tf.is_none()) {
                 let map_body = if c_stamp.is_finite() && c_stamp > 0.0 {
                     rt.pose_buf
                         .sample(c_stamp, 0.35)
@@ -4894,8 +5100,21 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         })
                 } else {
                     rt.map_odom_tf
-                };
-                let origin = map_body
+                }
+                .or_else(|| {
+                    (!rt.requires_map_tf()).then_some(RigidTransform {
+                        tx: 0.0,
+                        ty: 0.0,
+                        tz: 0.0,
+                        qx: 0.0,
+                        qy: 0.0,
+                        qz: 0.0,
+                        qw: 1.0,
+                        stamp_s: c_stamp,
+                    })
+                });
+                let origin_tf = map_body.or(rt.pose_tf);
+                let origin = origin_tf
                     .map(|tf| {
                         tf.transform_point([
                             rt.cfg.sensor_offset_x_m,
@@ -4904,10 +5123,11 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         ])
                     })
                     .or_else(|| {
-                        rt.pose.map(|(p, _)| {
+                        rt.pose.map(|(p, yaw)| {
+                            let (sy, cy) = yaw.sin_cos();
                             [
-                                p[0] + rt.cfg.sensor_offset_x_m,
-                                p[1] + rt.cfg.sensor_offset_y_m,
+                                p[0] + cy * rt.cfg.sensor_offset_x_m - sy * rt.cfg.sensor_offset_y_m,
+                                p[1] + sy * rt.cfg.sensor_offset_x_m + cy * rt.cfg.sensor_offset_y_m,
                                 p[2] + rt.cfg.sensor_offset_z_m,
                             ]
                         })
@@ -4915,13 +5135,21 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     .unwrap_or([0.0, 0.0, rt.cfg.sensor_offset_z_m]);
                 rt.last_sensor_origin = origin;
                 let cloud_mono_s = rt.start_instant.elapsed().as_secs_f64();
-                rt.scene.submit_cloud_transformed(
+                // For map-frame clouds with lagged odom, still pass `origin_tf` so ground_z
+                // subtracts `support_height_m` instead of using base Z.
+                let body_for_ingest = if matches!(cloud.header.frame_id.as_str(), "map" | "") {
+                    origin_tf
+                } else {
+                    map_body
+                };
+                rt.scene.submit_cloud_transformed_opts(
                     origin,
                     cloud,
-                    map_body,
+                    body_for_ingest,
                     map_odom,
                     now_s,
                     cloud_mono_s,
+                    rt.is_grounded_posture(),
                 );
             }
         }
@@ -4971,11 +5199,13 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         while let Ok(Some((flag, _))) = map_clear_sub.take() {
             if flag.data {
                 rt.scene.clear();
+                rt.local_esdf.invalidate();
             }
         }
         while let Ok(Some((flag, _))) = cloud_clear_sub.take() {
             if flag.data {
                 rt.scene.clear();
+                rt.local_esdf.invalidate();
             }
         }
 
@@ -5431,5 +5661,31 @@ mod tests {
             gate.evaluate(pos, &ref_flat, res, 3.80, &view_fwd, fwd_preds).is_none(),
             "forward corridor dynamic actor must suppress static global replan"
         );
+    }
+
+    // forward_ref_target must look ahead along the path, never back at reference_path[0].
+    #[test]
+    fn forward_ref_target_and_scan_clock_monotonic() {
+        let path = [
+            [0.0, 0.0, 0.45],
+            [2.0, 0.0, 0.45],
+            [4.0, 0.0, 0.45],
+        ];
+        let tgt = forward_ref_target(&path, [1.8, 0.02, 0.45], [4.0, 0.0, 0.45], 0.15);
+        assert!(
+            tgt[0] > 1.90 && tgt[0] < 2.05,
+            "expected forward target ~1.95 m, got {tgt:?}"
+        );
+
+        let mut rt = NavdRuntime::new(NavdConfig::default());
+        rt.update_odom_clock(100.0, 1.00);
+        let t0 = rt.scan_clock_s(1.00);
+        let t1 = rt.scan_clock_s(1.01);
+        let t2 = rt.scan_clock_s(1.05);
+        assert!(t1 > t0 && t2 > t1, "scan_clock_s must advance between odom ticks");
+        // Jittered odom slightly behind extrapolated mono time must remain monotonic.
+        rt.update_odom_clock(100.08, 1.10);
+        let t3 = rt.scan_clock_s(1.10);
+        assert!(t3 >= t2, "scan_clock_s regressed across jittered odom: {t2} -> {t3}");
     }
 }

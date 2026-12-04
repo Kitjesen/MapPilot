@@ -531,6 +531,11 @@ impl<'a> ScanGridView<'a> {
     }
 
     #[inline]
+    pub fn cylinder_offset(&self) -> f64 {
+        self.grid.cylinder_offset()
+    }
+
+    #[inline]
     pub fn boundary_departure_free(
         &self,
         start_pos: [f64; 3],
@@ -539,6 +544,18 @@ impl<'a> ScanGridView<'a> {
     ) -> bool {
         self.grid
             .boundary_departure_free(self.bits, start_pos, start_yaw, end)
+    }
+
+    #[inline]
+    pub(crate) fn boundary_departure_free_pitched(
+        &self,
+        start_pos: [f64; 3],
+        start_yaw: f64,
+        pitch: f64,
+        end: [f64; 3],
+    ) -> bool {
+        self.grid
+            .boundary_departure_free_pitched(self.bits, start_pos, start_yaw, pitch, end)
     }
 
     #[inline]
@@ -584,6 +601,96 @@ impl<'a> ScanGridView<'a> {
             self.bits,
             body_pos,
             body_yaw,
+            vx,
+            vy,
+            wz,
+            reaction_s,
+            linear_decel,
+            yaw_decel,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn braking_occupancy_pitched(
+        &self,
+        pos: [f64; 3],
+        yaw: f64,
+        pitch: f64,
+        support_height_m: f64,
+        vx: f64,
+        vy: f64,
+        wz: f64,
+        reaction_s: f64,
+        linear_decel: f64,
+        yaw_decel: f64,
+    ) -> i32 {
+        if !pitch.is_finite() {
+            return -1;
+        }
+        if pitch.abs() <= 0.08 {
+            return self.braking_occupancy(
+                pos,
+                yaw,
+                vx,
+                vy,
+                wz,
+                reaction_s,
+                linear_decel,
+                yaw_decel,
+            );
+        }
+        self.grid.braking_occupancy_pitched(
+            self.bits,
+            pos,
+            yaw,
+            pitch,
+            support_height_m,
+            vx,
+            vy,
+            wz,
+            reaction_s,
+            linear_decel,
+            yaw_decel,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn braking_scale_pitched(
+        &self,
+        pos: [f64; 3],
+        yaw: f64,
+        pitch: f64,
+        support_height_m: f64,
+        vx: f64,
+        vy: f64,
+        wz: f64,
+        reaction_s: f64,
+        linear_decel: f64,
+        yaw_decel: f64,
+    ) -> f64 {
+        if !pitch.is_finite() {
+            return 0.0;
+        }
+        if pitch.abs() <= 0.08 {
+            return self.braking_scale(
+                pos,
+                yaw,
+                vx,
+                vy,
+                wz,
+                reaction_s,
+                linear_decel,
+                yaw_decel,
+            );
+        }
+        self.grid.braking_scale_pitched(
+            self.bits,
+            pos,
+            yaw,
+            pitch,
+            support_height_m,
             vx,
             vy,
             wz,
@@ -669,6 +776,124 @@ impl<'a> ScanGridView<'a> {
         true
     }
 
+    /// 3D turn clearance check with spatiotemporal dynamic prediction checking over
+    /// `[0.0, duration_s.clamp(0.0, 2.0)]`. Skips prediction checks when none exist.
+    pub fn turn_clear_horizon(
+        &self,
+        pos: [f64; 3],
+        start_yaw: f64,
+        end_yaw: f64,
+        duration_s: f64,
+    ) -> bool {
+        if !self.grid.valid()
+            || !finite_vec3(pos)
+            || !start_yaw.is_finite()
+            || !end_yaw.is_finite()
+            || !duration_s.is_finite()
+        {
+            return false;
+        }
+        if self.grid.predictions.is_empty() {
+            return self.turn_clear(pos, start_yaw, end_yaw);
+        }
+        let end_t = duration_s.clamp(0.0, 2.0);
+        if self.has_fixed_body_heading() || self.grid.has_body() {
+            if self
+                .grid
+                .measured_segment_occupancy(self.bits, pos, start_yaw, pos, end_yaw, true)
+                != 0
+            {
+                return false;
+            }
+            if self.grid.check_obstacle
+                && self
+                    .grid
+                    .timed_prediction_intersects(pos, start_yaw, pos, end_yaw, 0.0, end_t, true)
+            {
+                return false;
+            }
+            return true;
+        }
+        let delta = normalize_angle(end_yaw - start_yaw);
+        const MAX_SUBSTEP_RAD: f64 = 0.25;
+        let steps = ((delta.abs() / MAX_SUBSTEP_RAD).ceil() as i32).max(1);
+        let mut prev_yaw = start_yaw;
+        for i in 1..=steps {
+            let t0 = end_t * ((i - 1) as f64) / (steps as f64);
+            let t1 = end_t * (i as f64) / (steps as f64);
+            let next_yaw = if i == steps {
+                end_yaw
+            } else {
+                start_yaw + delta * (i as f64) / (steps as f64)
+            };
+            if self
+                .grid
+                .measured_segment_occupancy(self.bits, pos, prev_yaw, pos, next_yaw, true)
+                != 0
+            {
+                return false;
+            }
+            if self.grid.check_obstacle
+                && self
+                    .grid
+                    .timed_prediction_intersects(pos, prev_yaw, pos, next_yaw, t0, t1, true)
+            {
+                return false;
+            }
+            prev_yaw = next_yaw;
+        }
+        true
+    }
+
+    /// Checks whether observed measured floor voxels exist beneath `(pos[0], pos[1])`
+    /// (±0.15 m XY) within `[pos[2] - support_height_m - 0.25, pos[2] - support_height_m + 0.25]`.
+    pub fn has_ground_support(&self, pos: [f64; 3], support_height_m: f64) -> bool {
+        if !self.grid.valid()
+            || !self.grid.collision_valid
+            || !finite_vec3(pos)
+            || !support_height_m.is_finite()
+            || support_height_m <= 0.05
+            || self.grid.size_x <= 0
+            || self.grid.size_y <= 0
+            || self.grid.size_z <= 0
+            || self.bits.measured.is_empty()
+        {
+            return false;
+        }
+        let gp = self.grid.to_grid_point(pos);
+        let ix0 = self.grid.axes[0].index(gp[0] - 0.15).max(0);
+        let ix1 = self.grid.axes[0]
+            .index(gp[0] + 0.15)
+            .min(self.grid.size_x as i64 - 1);
+        let iy0 = self.grid.axes[1].index(gp[1] - 0.15).max(0);
+        let iy1 = self.grid.axes[1]
+            .index(gp[1] + 0.15)
+            .min(self.grid.size_y as i64 - 1);
+        let floor_z = gp[2] - support_height_m;
+        let iz0 = self.grid.axes[2].index(floor_z - 0.25).max(0);
+        let iz1 = self.grid.axes[2]
+            .index(floor_z + 0.25)
+            .min(self.grid.size_z as i64 - 1);
+        if ix0 > ix1 || iy0 > iy1 || iz0 > iz1 {
+            return false;
+        }
+        let sx = self.grid.size_x as usize;
+        let sy = self.grid.size_y as usize;
+        let plane = sx * sy;
+        for iz in (iz0 as usize)..=(iz1 as usize) {
+            let z_off = iz * plane;
+            for iy in (iy0 as usize)..=(iy1 as usize) {
+                let row_off = z_off + iy * sx;
+                for ix in (ix0 as usize)..=(ix1 as usize) {
+                    if ScanGrid::measured_linear(self.bits.measured, row_off + ix) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Checks whether the current pose is clear in both snapshot inflated occupancy
     /// and twin-cylinder inflated occupancy.
     #[inline]
@@ -737,8 +962,45 @@ impl<'a> ScanGridView<'a> {
         self.boundary_departure_free(pos, yaw, target_pos)
     }
 
-    /// Clusters the first occupied span along a sparse 3D reference route starting
-    /// from the waypoint nearest `robot_pos`.
+    /// 3D escape-translation clearance plus ground-support verification along the escape
+    /// segment and at `target` whenever observed floor exists beneath `pos`.
+    pub fn escape_clear_supported(
+        &self,
+        pos: [f64; 3],
+        yaw: f64,
+        target: [f64; 3],
+        support_height_m: f64,
+    ) -> bool {
+        if !self.escape_clear(pos, yaw, target) {
+            return false;
+        }
+        if !support_height_m.is_finite()
+            || support_height_m <= 0.05
+            || !self.has_ground_support(pos, support_height_m)
+        {
+            return true;
+        }
+        if !self.has_ground_support(target, support_height_m) {
+            return false;
+        }
+        let dist = (target[0] - pos[0]).hypot(target[1] - pos[1]);
+        let steps = ((dist / 0.15).ceil() as i32).max(1);
+        for i in 1..steps {
+            let t = (i as f64) / (steps as f64);
+            let sample = [
+                pos[0] + t * (target[0] - pos[0]),
+                pos[1] + t * (target[1] - pos[1]),
+                pos[2] + t * (target[2] - pos[2]),
+            ];
+            if !self.has_ground_support(sample, support_height_m) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Clusters the first statically occupied span along a sparse 3D reference route
+    /// strictly forward from `robot_pos` projected onto the closest polyline segment.
     pub fn blocked_reference_span(
         &self,
         robot_pos: [f64; 3],
@@ -746,24 +1008,46 @@ impl<'a> ScanGridView<'a> {
         voxel_resolution: f64,
     ) -> Option<([f64; 3], f64)> {
         let count = route_xyz.len() / 3;
-        if !self.grid.valid() || count < 2 {
+        if !self.grid.valid() || !finite_vec3(robot_pos) || count < 2 {
             return None;
         }
         let pt = |idx: usize| -> [f64; 3] {
             [route_xyz[idx * 3], route_xyz[idx * 3 + 1], route_xyz[idx * 3 + 2]]
         };
-        let mut start = 0usize;
-        let mut nearest = f64::INFINITY;
-        for i in 0..count {
-            let p = pt(i);
-            let dx = p[0] - robot_pos[0];
-            let dy = p[1] - robot_pos[1];
-            let dz = p[2] - robot_pos[2];
-            let d = (dx * dx + dy * dy + dz * dz).sqrt();
-            if d < nearest {
-                nearest = d;
-                start = i;
+        let mut best_seg = 0usize;
+        let mut best_t = 0.0_f64;
+        let mut best_dist_sq = f64::INFINITY;
+        for seg in 0..(count - 1) {
+            let a = pt(seg);
+            let b = pt(seg + 1);
+            if !finite_vec3(a) || !finite_vec3(b) {
+                continue;
             }
+            let abx = b[0] - a[0];
+            let aby = b[1] - a[1];
+            let abz = b[2] - a[2];
+            let len_sq = abx * abx + aby * aby + abz * abz;
+            let t = if len_sq > 1e-12 {
+                (((robot_pos[0] - a[0]) * abx
+                    + (robot_pos[1] - a[1]) * aby
+                    + (robot_pos[2] - a[2]) * abz)
+                    / len_sq)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let px = a[0] + t * abx - robot_pos[0];
+            let py = a[1] + t * aby - robot_pos[1];
+            let pz = a[2] + t * abz - robot_pos[2];
+            let d_sq = px * px + py * py + pz * pz;
+            if d_sq < best_dist_sq {
+                best_dist_sq = d_sq;
+                best_seg = seg;
+                best_t = t;
+            }
+        }
+        if !best_dist_sq.is_finite() {
+            return None;
         }
         let step = if voxel_resolution.is_finite() {
             voxel_resolution.max(0.1)
@@ -787,13 +1071,28 @@ impl<'a> ScanGridView<'a> {
             )
         };
 
-        let mut prev = pt(start);
-        for i in (start + 1)..count {
-            let a = pt(i - 1);
-            let b = pt(i);
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let dz = b[2] - a[2];
+        let mut prev = {
+            let a = pt(best_seg);
+            let b = pt(best_seg + 1);
+            [
+                a[0] + best_t * (b[0] - a[0]),
+                a[1] + best_t * (b[1] - a[1]),
+                a[2] + best_t * (b[2] - a[2]),
+            ]
+        };
+        for seg in best_seg..(count - 1) {
+            let a = pt(seg);
+            let b = pt(seg + 1);
+            if !finite_vec3(a) || !finite_vec3(b) {
+                continue;
+            }
+            let seg_start = if seg == best_seg { prev } else { a };
+            if seg != best_seg {
+                prev = a;
+            }
+            let dx = b[0] - seg_start[0];
+            let dy = b[1] - seg_start[1];
+            let dz = b[2] - seg_start[2];
             let len = (dx * dx + dy * dy + dz * dz).sqrt();
             if len <= 1e-9 {
                 continue;
@@ -802,8 +1101,15 @@ impl<'a> ScanGridView<'a> {
             let samples = ((len / step).ceil() as i32).max(1);
             for k in 1..=samples {
                 let t = (k as f64) / (samples as f64);
-                let next = [a[0] + t * dx, a[1] + t * dy, a[2] + t * dz];
-                let state = self.segment_inflated_occupancy(prev, yaw, next, yaw);
+                let next = [
+                    seg_start[0] + t * dx,
+                    seg_start[1] + t * dy,
+                    seg_start[2] + t * dz,
+                ];
+                // Static-only check (includes no_go_sweep, excludes transient dynamic predictions).
+                let state = self
+                    .grid
+                    .measured_segment_occupancy(self.bits, prev, yaw, next, yaw, true);
                 if state < 0 {
                     return first_blocked.map(|first| make_span(first, last_blocked));
                 }
@@ -1260,6 +1566,20 @@ impl ScanGrid {
             self.grid_from_planning_cos,
             self.grid_from_planning_sin,
         )
+    }
+
+    #[inline(always)]
+    pub(crate) fn grid_from_planning_yaw(&self) -> f64 {
+        self.grid_from_planning_yaw
+    }
+
+    #[inline(always)]
+    fn prediction_fraction(&self, ahead_s: f64) -> f64 {
+        if self.prediction_horizon_s > 1e-9 {
+            ((self.prediction_age_s + ahead_s) / self.prediction_horizon_s).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     #[inline(always)]
@@ -1898,8 +2218,7 @@ impl ScanGrid {
 
         for pred in &self.predictions {
             let center_at = |ahead: f64| -> LtNavVec3 {
-                let fraction =
-                    ((self.prediction_age_s + ahead) / self.prediction_horizon_s).clamp(0.0, 1.0);
+                let fraction = self.prediction_fraction(ahead);
                 LtNavVec3 {
                     x: pred.start_x + fraction * (pred.end_x - pred.start_x),
                     y: pred.start_y + fraction * (pred.end_y - pred.start_y),
@@ -1976,8 +2295,12 @@ impl ScanGrid {
                     return true;
                 }
             } else {
-                let split = (self.prediction_horizon_s - self.prediction_age_s)
-                    .clamp(start_ahead_s, end_ahead_s);
+                let split = if self.prediction_horizon_s > 1e-9 {
+                    (self.prediction_horizon_s - self.prediction_age_s)
+                        .clamp(start_ahead_s, end_ahead_s)
+                } else {
+                    start_ahead_s
+                };
                 let times = [start_ahead_s, split, end_ahead_s];
                 for piece in 0..2 {
                     if times[piece + 1] <= times[piece] {
@@ -2020,7 +2343,7 @@ impl ScanGrid {
                           to_yaw: f64,
                           padding: f64|
          -> bool {
-            let age_fraction = (self.prediction_age_s / self.prediction_horizon_s).clamp(0.0, 1.0);
+            let age_fraction = self.prediction_fraction(0.0);
             for pred in &self.predictions {
                 let radius = pred.radius + padding;
                 if from_pt[2].max(to_pt[2]) < pred.min_z || from_pt[2].min(to_pt[2]) > pred.max_z {
@@ -2090,7 +2413,7 @@ impl ScanGrid {
         }
         if use_body_heading && !self.body_headings.is_empty() {
             if start_ahead_s <= 1e-9 && self.at_robot_position(start) {
-                let fraction = (self.prediction_age_s / self.prediction_horizon_s).clamp(0.0, 1.0);
+                let fraction = self.prediction_fraction(0.0);
                 for &yaw in &self.body_headings {
                     let cy = yaw.cos();
                     let sy = yaw.sin();
@@ -2133,8 +2456,11 @@ impl ScanGrid {
         let s_from = from_yaw.sin();
         let c_to = to_yaw.cos();
         let s_to = to_yaw.sin();
-        let split = (self.prediction_horizon_s - self.prediction_age_s)
-            .clamp(start_ahead_s, end_ahead_s);
+        let split = if self.prediction_horizon_s > 1e-9 {
+            (self.prediction_horizon_s - self.prediction_age_s).clamp(start_ahead_s, end_ahead_s)
+        } else {
+            start_ahead_s
+        };
         let times = [start_ahead_s, split, end_ahead_s];
 
         for pred in &self.predictions {
@@ -2144,8 +2470,7 @@ impl ScanGrid {
                 continue;
             }
             let center_at = |ahead: f64| -> [f64; 2] {
-                let f =
-                    ((self.prediction_age_s + ahead) / self.prediction_horizon_s).clamp(0.0, 1.0);
+                let f = self.prediction_fraction(ahead);
                 [
                     pred.start_x + f * (pred.end_x - pred.start_x),
                     pred.start_y + f * (pred.end_y - pred.start_y),
@@ -2863,6 +3188,56 @@ impl ScanGrid {
                 p[0] + sign * self.cylinder_offset * cy,
                 p[1] + sign * self.cylinder_offset * sy,
                 p[2],
+            ])
+        };
+        for sign in [-1.0_f64, 1.0_f64] {
+            if self.occupied_grid_segment(bits, to_grid(start_pos, sign), to_grid(end, sign), true)
+                != 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn boundary_departure_free_pitched(
+        &self,
+        bits: ScanBitmaps<'_>,
+        start_pos: [f64; 3],
+        start_yaw: f64,
+        pitch: f64,
+        end: [f64; 3],
+    ) -> bool {
+        if !pitch.is_finite() {
+            return false;
+        }
+        if pitch.abs() <= 0.08 || self.body.is_some() {
+            return self.boundary_departure_free(bits, start_pos, start_yaw, end);
+        }
+        if self.no_go_sweep(start_pos, start_yaw, end, start_yaw)
+            || self.prediction_intersects(start_pos, start_yaw, end, start_yaw)
+        {
+            return false;
+        }
+        if !self.valid
+            || !start_yaw.is_finite()
+            || !finite_vec3(start_pos)
+            || !finite_vec3(end)
+            || (start_pos[2] - end[2]).abs() > 0.30
+            || distance_2d(start_pos, end) > 0.5
+        {
+            return false;
+        }
+        let (sy, cy) = start_yaw.sin_cos();
+        let z_half_delta = self.cylinder_offset * pitch.sin();
+        if self.cylinder_occupancy_pitched(bits, end, start_yaw, cy, sy, z_half_delta) != 0 {
+            return false;
+        }
+        let to_grid = |p: [f64; 3], sign: f64| -> [f64; 3] {
+            self.to_grid_point([
+                p[0] + sign * self.cylinder_offset * cy,
+                p[1] + sign * self.cylinder_offset * sy,
+                p[2] + sign * z_half_delta,
             ])
         };
         for sign in [-1.0_f64, 1.0_f64] {
@@ -4519,6 +4894,221 @@ impl ScanGrid {
         }
         safe
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn braking_occupancy_pitched(
+        &self,
+        bits: ScanBitmaps<'_>,
+        body_pos: [f64; 3],
+        body_yaw: f64,
+        pitch: f64,
+        support_height_m: f64,
+        vx: f64,
+        vy: f64,
+        wz: f64,
+        reaction_s: f64,
+        linear_decel: f64,
+        yaw_decel: f64,
+    ) -> i32 {
+        if !vx.is_finite()
+            || !vy.is_finite()
+            || !wz.is_finite()
+            || !body_yaw.is_finite()
+            || !pitch.is_finite()
+            || !finite_vec3(body_pos)
+            || !reaction_s.is_finite()
+            || reaction_s < 0.0
+            || !linear_decel.is_finite()
+            || linear_decel <= 0.0
+            || !yaw_decel.is_finite()
+            || yaw_decel <= 0.0
+            || !self.valid
+        {
+            return -1;
+        }
+        if pitch.abs() <= 0.08 || self.body.is_some() {
+            return self.braking_occupancy(
+                bits,
+                body_pos,
+                body_yaw,
+                vx,
+                vy,
+                wz,
+                reaction_s,
+                linear_decel,
+                yaw_decel,
+            );
+        }
+
+        let z_half_delta = self.cylinder_offset * pitch.sin();
+        let follow_z = support_height_m.is_finite() && support_height_m > 0.05;
+        let (body_sin, body_cos) = body_yaw.sin_cos();
+        let start_occ = self.cylinder_occupancy_pitched(
+            bits,
+            body_pos,
+            body_yaw,
+            body_cos,
+            body_sin,
+            z_half_delta,
+        );
+        if start_occ != 0 {
+            return start_occ;
+        }
+
+        let speed = vx.hypot(vy);
+        let stop_time = (speed / linear_decel).max(wz.abs() / yaw_decel);
+        let duration = reaction_s + stop_time;
+        let effective_duration = reaction_s + 0.5 * stop_time;
+        let swept_length = (speed + self.cylinder_offset * wz.abs()) * effective_duration;
+        let res = self.effective_resolution();
+        let sampling_spacing = (0.5 * res).max(1e-3);
+        let samples = 1.max(
+            (swept_length / sampling_spacing)
+                .max(wz.abs() * effective_duration / 0.05)
+                .max(duration / 0.01)
+                .ceil() as i32,
+        );
+
+        let xy_yaw_at = |time: f64| -> (f64, f64, f64) {
+            let angle = wz * time;
+            let (mut x, mut y) = (vx * time, vy * time);
+            if wz.abs() > 1e-6 {
+                x = (vx * angle.sin() + vy * (angle.cos() - 1.0)) / wz;
+                y = (vx * (1.0 - angle.cos()) + vy * angle.sin()) / wz;
+            }
+            (
+                body_pos[0] + body_cos * x - body_sin * y,
+                body_pos[1] + body_sin * x + body_cos * y,
+                body_yaw + angle,
+            )
+        };
+
+        let mut prev_pos = body_pos;
+        let mut prev_yaw = body_yaw;
+        let mut prev_time = 0.0_f64;
+        for i in 1..=samples {
+            let elapsed = duration * (i as f64) / (samples as f64);
+            let braking = 0.0_f64.max(elapsed - reaction_s);
+            let time = if stop_time > 0.0 {
+                elapsed - 0.5 * braking * braking / stop_time
+            } else {
+                elapsed
+            };
+            let (nx, ny, next_yaw) = xy_yaw_at(time);
+            let step_xy = (nx - prev_pos[0]).hypot(ny - prev_pos[1]);
+            let nz = if follow_z && step_xy > 1e-6 {
+                let max_dz = (step_xy * 0.78 + 0.08).min(0.28);
+                self.follow_surface_z(bits, nx, ny, prev_pos[2], support_height_m, max_dz)
+            } else {
+                prev_pos[2]
+            };
+            let next_pos = [nx, ny, nz];
+            if self.timed_prediction_intersects(
+                prev_pos, prev_yaw, next_pos, next_yaw, prev_time, elapsed, false,
+            ) {
+                return 1;
+            }
+            let (ns, nc) = next_yaw.sin_cos();
+            let occupied =
+                self.cylinder_occupancy_pitched(bits, next_pos, next_yaw, nc, ns, z_half_delta);
+            if occupied != 0 {
+                return occupied;
+            }
+            prev_pos = next_pos;
+            prev_yaw = next_yaw;
+            prev_time = elapsed;
+        }
+        0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn braking_scale_pitched(
+        &self,
+        bits: ScanBitmaps<'_>,
+        body_pos: [f64; 3],
+        body_yaw: f64,
+        pitch: f64,
+        support_height_m: f64,
+        vx: f64,
+        vy: f64,
+        wz: f64,
+        reaction_s: f64,
+        linear_decel: f64,
+        yaw_decel: f64,
+    ) -> f64 {
+        if !pitch.is_finite() {
+            return 0.0;
+        }
+        if pitch.abs() <= 0.08 || self.body.is_some() {
+            return self.braking_scale(
+                bits,
+                body_pos,
+                body_yaw,
+                vx,
+                vy,
+                wz,
+                reaction_s,
+                linear_decel,
+                yaw_decel,
+            );
+        }
+        if self.braking_occupancy_pitched(
+            bits,
+            body_pos,
+            body_yaw,
+            pitch,
+            support_height_m,
+            vx,
+            vy,
+            wz,
+            reaction_s,
+            linear_decel,
+            yaw_decel,
+        ) == 0
+        {
+            return 1.0;
+        }
+        if self.braking_occupancy_pitched(
+            bits,
+            body_pos,
+            body_yaw,
+            pitch,
+            support_height_m,
+            0.0,
+            0.0,
+            0.0,
+            reaction_s,
+            linear_decel,
+            yaw_decel,
+        ) != 0
+        {
+            return 0.0;
+        }
+        let mut safe = 0.0;
+        let mut blocked = 1.0;
+        for _ in 0..8 {
+            let scale = 0.5 * (safe + blocked);
+            if self.braking_occupancy_pitched(
+                bits,
+                body_pos,
+                body_yaw,
+                pitch,
+                support_height_m,
+                vx * scale,
+                vy * scale,
+                wz * scale,
+                reaction_s,
+                linear_decel,
+                yaw_decel,
+            ) == 0
+            {
+                safe = scale;
+            } else {
+                blocked = scale;
+            }
+        }
+        safe
+    }
 }
 
 #[cfg(test)]
@@ -5650,6 +6240,236 @@ mod tests {
         assert!(
             (wall_z - ref_z).abs() < 1e-6,
             "expected wall column to keep ref_z={ref_z}, got {wall_z}"
+        );
+    }
+
+    // Zero prediction_horizon_s must not yield 0/0 = NaN that disables dynamic collision checks.
+    #[test]
+    fn prediction_horizon_zero_no_nan() {
+        let mut cfg = make_cfg(40, 40, 20, 0.1);
+        cfg.prediction_age_s = 0.0;
+        cfg.prediction_horizon_s = 0.0;
+        let pred = LtScanPrediction {
+            start_x: 0.25,
+            start_y: 0.0,
+            end_x: 0.25,
+            end_y: 0.0,
+            radius: 0.30,
+            min_z: 0.1,
+            max_z: 1.0,
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), vec![pred], None, None);
+        assert!(grid.prediction_intersects([0.0, 0.0, 0.5], 0.0, [0.4, 0.0, 0.5], 0.0));
+        assert!(grid.timed_prediction_intersects(
+            [0.0, 0.0, 0.5],
+            0.0,
+            [0.4, 0.0, 0.5],
+            0.0,
+            0.0,
+            0.5,
+            true
+        ));
+
+        let torso = LtNavBodyPart {
+            center: LtNavVec3 { x: 0.0, y: 0.0, z: 0.0 },
+            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            half_size: LtNavVec3 { x: 0.25, y: 0.15, z: 0.10 },
+            radius_m: 0.0,
+            half_length_m: 0.0,
+            shape: body::LT_NAV_SHAPE_BOX,
+            support_contact: 0,
+        };
+        let body = ScanBody::new(vec![torso], 0.02, 0.04).unwrap();
+        let body_grid =
+            ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), vec![pred], Some(body), None);
+        assert!(body_grid.prediction_intersects([0.0, 0.0, 0.5], 0.0, [0.4, 0.0, 0.5], 0.0));
+        assert!(body_grid.timed_prediction_intersects(
+            [0.0, 0.0, 0.5],
+            0.0,
+            [0.4, 0.0, 0.5],
+            0.0,
+            0.0,
+            0.5,
+            true
+        ));
+    }
+
+    // Pitched braking follows rising stair treads without false collision yet stops for obstacles.
+    #[test]
+    fn braking_pitched_follows_stairs() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 40usize, 0.05);
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut inf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        // Rising 27 deg ramp (slope = 0.50) along +X starting at x = -0.5 m.
+        // Floor voxel at z_floor(x) = 0.20 + 0.50 * (x + 0.50).
+        // Inflated stair underside fills everything up to z_floor(x) + 0.20 m.
+        let slope = 0.50_f64;
+        let pitch = slope.atan();
+        for ix in 20..76 {
+            let x = -2.0 + (ix as f64 + 0.5) * res;
+            let z_floor = (0.20 + slope * (x + 0.50)).max(0.05);
+            let iz_floor = ((z_floor) / res).floor() as usize;
+            let iz_inf_top = ((z_floor + 0.20) / res).floor() as usize;
+            for iy in 12..28 {
+                if iz_floor < sz {
+                    set_bit(&mut meas, sx, sy, ix, iy, iz_floor);
+                }
+                for iz in 0..=iz_inf_top.min(sz - 1) {
+                    set_bit(&mut inf, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        let grid = make_test_grid(sx as i32, sy as i32, sz as i32, res, &[], &[], None, None);
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let view = grid.view(bits);
+        // Robot at x = 0.0 -> z_floor = 0.45, support_h = 0.38 -> center z = 0.83.
+        let pos = [0.0, -1.0, 0.83];
+        // Flat unpitched braking runs horizontally into rising stair treads ahead.
+        assert_eq!(
+            view.braking_occupancy(pos, 0.0, 0.6, 0.0, 0.0, 0.2, 1.5, 2.0),
+            1
+        );
+        // Pitched terrain-following braking follows the ramp cleanly.
+        assert_eq!(
+            view.braking_occupancy_pitched(pos, 0.0, pitch, 0.38, 0.6, 0.0, 0.0, 0.2, 1.5, 2.0),
+            0
+        );
+        // Flat fast-path (|pitch| <= 0.08) matches braking_scale identically.
+        assert_eq!(
+            view.braking_scale_pitched(pos, 0.0, 0.02, 0.38, 0.6, 0.0, 0.0, 0.2, 1.5, 2.0),
+            view.braking_scale(pos, 0.0, 0.6, 0.0, 0.0, 0.2, 1.5, 2.0)
+        );
+
+        // Place a real vertical wall at x = 0.35 m on the ramp -> pitched braking must stop.
+        let wall_ix = ((0.35 - (-2.0)) / res) as usize;
+        for iy in 14..26 {
+            for iz in 10..34 {
+                set_bit(&mut meas, sx, sy, wall_ix, iy, iz);
+                set_bit(&mut inf, sx, sy, wall_ix, iy, iz);
+            }
+        }
+        let bits_wall = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let view_wall = grid.view(bits_wall);
+        assert_eq!(
+            view_wall.braking_occupancy_pitched(pos, 0.0, pitch, 0.38, 0.6, 0.0, 0.0, 0.2, 1.5, 2.0),
+            1
+        );
+    }
+
+    // Ground support vetoes unobserved ledge escapes, and turn_clear_horizon detects closing actors.
+    #[test]
+    fn ground_support_and_turn_horizon() {
+        let (sx, sy, sz, res) = (60usize, 60usize, 20usize, 0.05);
+        let bytes = (sx * sy * sz + 7) / 8;
+        let inf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        // Floor exists ONLY for x >= -0.20 (cliff drop-off for x < -0.20).
+        let x_cliff = ((-0.20 - (-2.0)) / res) as usize;
+        for ix in x_cliff..sx {
+            for iy in 0..sy {
+                set_bit(&mut meas, sx, sy, ix, iy, 2); // z = 0.125
+            }
+        }
+        let grid = make_test_grid(sx as i32, sy as i32, sz as i32, res, &[], &[], None, None);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        let pos = [0.0, -0.5, 0.50]; // floor = 0.12 -> iz=2 observed
+        assert!(view.has_ground_support(pos, 0.38));
+        assert!(view.escape_clear_supported(pos, 0.0, [0.40, -0.5, 0.50], 0.38));
+        // Backing into unobserved cliff drop (x = -0.50) is vetoed by ground support.
+        assert!(!view.escape_clear_supported(pos, 0.0, [-0.50, -0.5, 0.50], 0.38));
+
+        // Synthetic grid with no floor at all still permits escape_clear_supported.
+        let empty_meas = vec![0u8; bytes];
+        let syn_view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &empty_meas,
+        });
+        assert!(!syn_view.has_ground_support(pos, 0.38));
+        assert!(syn_view.escape_clear_supported(pos, 0.0, [-0.50, -0.5, 0.50], 0.38));
+
+        // Closing pedestrian starts clear at t = 0 (y = +1.10) and sweeps across robot at t = 1.0 s.
+        let closing = [LtScanPrediction {
+            start_x: 0.0,
+            start_y: 1.10,
+            end_x: 0.0,
+            end_y: 0.0,
+            radius: 0.30,
+            min_z: 0.1,
+            max_z: 1.0,
+        }];
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.prediction_horizon_s = 1.2;
+        let dyn_grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), closing.to_vec(), None, None);
+        let dyn_view = dyn_grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &empty_meas,
+        });
+        assert!(dyn_view.turn_clear([0.0, 0.0, 0.5], 0.0, 1.0));
+        assert!(!dyn_view.turn_clear_horizon([0.0, 0.0, 0.5], 0.0, 1.0, 1.2));
+    }
+
+    // blocked_reference_span projects onto active polyline segment and ignores dynamic predictions.
+    #[test]
+    fn blocked_span_projection_and_static_only() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 20usize, 0.1);
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        // Static wall behind robot at x = -1.0 (ix = 10) and in front on final leg at x = 3.0 (ix = 50).
+        set_bit(&mut inf, sx, sy, 10, 20, 5);
+        set_bit(&mut inf, sx, sy, 50, 20, 5);
+
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.0, -2.0, 0.0];
+        cfg.aabb_max = [6.0, 2.0, 2.0];
+        // Moving pedestrian at x = 1.5 directly on route ahead.
+        let ped = [LtScanPrediction {
+            start_x: 1.5,
+            start_y: 0.05,
+            end_x: 1.5,
+            end_y: 0.05,
+            radius: 0.45,
+            min_z: 0.1,
+            max_z: 1.0,
+        }];
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), ped.to_vec(), None, None);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        // Single-segment route from x = -1.5 to x = 4.0; robot at x = 2.0 (closer to vertex 1 than 0).
+        let route = [-1.5, 0.05, 0.55, 4.0, 0.05, 0.55];
+        let span = view
+            .blocked_reference_span([2.0, 0.05, 0.55], &route, 0.1)
+            .expect("must detect static blockage on final leg");
+        assert!(
+            (span.0[0] - 3.0).abs() <= 0.35,
+            "expected span centered near x=3.0, got {:?}",
+            span
+        );
+
+        // Clear static wall ahead while keeping pedestrian + behind-robot wall -> must return None.
+        inf.fill(0);
+        set_bit(&mut inf, sx, sy, 10, 20, 5);
+        let view_dyn_only = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        assert!(
+            view_dyn_only
+                .blocked_reference_span([0.5, 0.05, 0.55], &route, 0.1)
+                .is_none(),
+            "dynamic pedestrian and behind-robot wall must not produce static blocked span"
         );
     }
 }

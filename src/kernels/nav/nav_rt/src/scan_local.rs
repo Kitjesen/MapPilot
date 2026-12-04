@@ -106,6 +106,9 @@ impl ScanCommandShaper {
             Some(prev) if now_s > prev && (now_s - prev) <= 0.25 => {
                 (now_s - prev).clamp(0.005, 0.20)
             }
+            // Frozen clock tick (e.g. 100 Hz control between 10-20 Hz odom stamps):
+            // keep `last_cmd` intact instead of zeroing and stuttering velocity.
+            Some(prev) if (now_s - prev).abs() <= 1e-9 => default_dt,
             _ => {
                 self.last_cmd = LtNavTwist::default();
                 default_dt

@@ -250,6 +250,7 @@ impl Mppi3dController {
         let mut last_tan_sin = ctx.start_sy;
         let mut last_clearance = 0.0;
         let mut last_signed_cross = 0.0;
+        let mut last_slope_sin = 0.0;
         let target_w = if ctx.ref_blocked_ahead { 3.5 } else { 6.5 };
         let inflight_u = ctx.inflight_u;
         let delay_frac = ctx.delay_frac;
@@ -298,21 +299,38 @@ impl Mppi3dController {
             y += (exec_u[0] * ms + exec_u[1] * mc) * DT;
             cy = mc * ch - ms * sh;
             sy = ms * ch + mc * sh;
-            if !FLAT_FAST {
-                yaw += dtheta;
-            }
+            yaw += dtheta;
 
             let (s_cur, cross_sq, signed_cross, raw_tan_cos, raw_tan_sin, z_ref, slope_sin, next_hint) =
                 self.project_local(x, y, hint);
+            let mut eff_slope_sin = slope_sin;
             let body_pitch_sin = if FLAT_FAST || ctx.flat_plane.is_some() || ctx.flat_z_slice.is_some() {
                 0.0
             } else {
                 let z_target = if ctx.reverse_yield && self.ref_len > 0 {
                     let r0 = self.ref_local[0];
                     let back_proj = (x - r0.pos[0]) * r0.tan_cos + (y - r0.pos[1]) * r0.tan_sin;
-                    if back_proj < 0.0 && r0.slope_sin.abs() > 0.02 {
-                        let cos_s = (1.0 - r0.slope_sin * r0.slope_sin).max(0.25).sqrt();
-                        r0.pos[2] + back_proj * (r0.slope_sin / cos_s)
+                    if back_proj < 0.0 {
+                        let d_back = -back_proj;
+                        if let Some(bz) = self.sample_ref_back_z(d_back) {
+                            let d_hi = (d_back - REF_SAMPLE_STEP_M).max(0.0);
+                            let d_lo = d_back + REF_SAMPLE_STEP_M;
+                            let span = (d_lo.min(self.ref_back_max_d) - d_hi).max(1e-4);
+                            let z_hi = self.sample_ref_back_z(d_hi).unwrap_or(bz);
+                            let z_lo = self.sample_ref_back_z(d_lo).unwrap_or(bz);
+                            let dz = z_hi - z_lo;
+                            eff_slope_sin = if dz.abs() > 1e-4 {
+                                (dz / span.hypot(dz)).clamp(-0.65, 0.65)
+                            } else {
+                                0.0
+                            };
+                            bz
+                        } else if r0.slope_sin.abs() > 0.02 {
+                            let cos_s = (1.0 - r0.slope_sin * r0.slope_sin).max(0.25).sqrt();
+                            r0.pos[2] + back_proj * (r0.slope_sin / cos_s)
+                        } else {
+                            z_ref
+                        }
                     } else {
                         z_ref
                     }
@@ -320,9 +338,9 @@ impl Mppi3dController {
                     z_ref
                 };
                 z += (z_target - z).clamp(-0.10, 0.10);
-                if slope_sin.abs() > 0.02 {
+                if eff_slope_sin.abs() > 0.02 {
                     let cos_align = cy * raw_tan_cos + sy * raw_tan_sin;
-                    (slope_sin * cos_align).clamp(-0.65, 0.65)
+                    (eff_slope_sin * cos_align).clamp(-0.65, 0.65)
                 } else {
                     0.0
                 }
@@ -409,6 +427,7 @@ impl Mppi3dController {
             last_tan_cos = tan_cos;
             last_tan_sin = tan_sin;
             last_signed_cross = signed_cross;
+            last_slope_sin = eff_slope_sin;
             lat_sum += signed_cross;
 
             // 2. 3D timed dynamic obstacle predictions (compiled out completely when HAS_PREDS = false).
@@ -436,10 +455,10 @@ impl Mppi3dController {
                     let d_dyn_sq = d_mid_sq.min(d_end_sq);
                     if d_dyn_sq <= pred.hard_r_sq {
                         // Strict hard rejection over near-term [0.0, 1.0 s] in the normal pass.
-                        // In the 2nd-chance emergency escape pass (only triggered when zero
-                        // rollouts pass strict rejection), keep static 3D collision strictly hard,
-                        // forbid driving forward closer into a point-blank actor at t=0, and use
-                        // a front-loaded dynamic barrier to escape into an open shoulder.
+                        // In the 2nd-chance emergency escape pass (only triggered when strict
+                        // forward and tight-corridor reverse rollouts fail), keep static 3D
+                        // voxels strictly hard, forbid advancing closer into point-blank actors
+                        // at t=0, and apply a front-loaded dynamic barrier to escape to a shoulder.
                         if !RELAXED_DYN && t < 10 {
                             return infeasible(last_s);
                         }
@@ -513,12 +532,11 @@ impl Mppi3dController {
                         let f_end = ((pred_age + t_end) * inv_h).clamp(0.0, 1.35);
                         let px = pred.start_x + f_end * pdx;
                         let py = pred.start_y + f_end * pdy;
-                        let d_dyn_sq = ((mfx - px_m) * (mfx - px_m) + (mfy - py_m) * (mfy - py_m))
-                            .min((mrx - px_m) * (mrx - px_m) + (mry - py_m) * (mry - py_m))
-                            .min(
-                                ((fx - px) * (fx - px) + (fy - py) * (fy - py))
-                                    .min((rx - px) * (rx - px) + (ry - py) * (ry - py)),
-                            );
+                        let d_mid_sq = ((mfx - px_m) * (mfx - px_m) + (mfy - py_m) * (mfy - py_m))
+                            .min((mrx - px_m) * (mrx - px_m) + (mry - py_m) * (mry - py_m));
+                        let d_end_sq = ((fx - px) * (fx - px) + (fy - py) * (fy - py))
+                            .min((rx - px) * (rx - px) + (ry - py) * (ry - py));
+                        let d_dyn_sq = d_mid_sq.min(d_end_sq);
                         let hard_r = pred.radius;
                         if d_dyn_sq <= hard_r * hard_r {
                             if !RELAXED_DYN && t < 10 {
@@ -602,7 +620,7 @@ impl Mppi3dController {
 
             // 4. Path following & heading alignment critics (trig-free dot product).
             let eff_cross_w = if ctx.reverse_yield {
-                if HAS_PREDS { 0.0 } else { 0.35 }
+                if HAS_PREDS && !ctx.on_stair_now { 0.0 } else { 0.35 }
             } else {
                 cross_w
             };
@@ -617,9 +635,8 @@ impl Mppi3dController {
             let cos_yaw_diff = (cy * tan_cos + sy * tan_sin).clamp(-1.0, 1.0);
             if !FLAT_FAST
                 && ctx.in_stair_regime
-                && !ctx.reverse_yield
-                && slope_sin.abs() > 0.20
-                && vx > 0.05
+                && eff_slope_sin.abs() > 0.20
+                && (vx.abs() > 0.05 || vy.abs() > 0.05)
                 && cos_yaw_diff < 0.60
             {
                 return infeasible(last_s);
@@ -669,13 +686,16 @@ impl Mppi3dController {
             }
             prev_u = u;
 
-            // 6. Detour-side commitment tie-breaker around centered obstacles / oncoming traffic.
+            // 6. Detour-side commitment & heading-align direction hysteresis tie-breakers.
             if self.detour_side != 0 && signed_cross.abs() > 0.06 {
                 let side_f = self.detour_side as f64;
                 if signed_cross * side_f < 0.0 {
                     let side_w = if HAS_PREDS { 5.5 } else { 0.9 };
                     cost += side_w * signed_cross.abs() * DT;
                 }
+            }
+            if self.align_turn_dir != 0 && wz * (self.align_turn_dir as f64) < -0.05 {
+                cost += 1.5 * wz.abs() * DT;
             }
 
             // Lossless softmax branch-and-bound pruning with admissible triangle-inequality bound.
@@ -712,10 +732,10 @@ impl Mppi3dController {
             let retreat_m = (ctx.start_s - last_s).max(back_m).max(0.0);
             if HAS_PREDS {
                 // Balance longitudinal runway retreat with both terminal and mean lateral offset
-                // (`avg_abs_cross`) so the robot pulls smoothly into the wide passing bay with
-                // enough runway to re-enter the doorway, without delayed-turn procrastination.
+                // (`avg_abs_cross`) on flat floors; disable lateral bay pullout on sloped stairs.
+                let on_slope = ctx.on_stair_now || last_slope_sin.abs() > 0.20;
                 let avg_abs_cross = (lat_sum / (HORIZON_STEPS as f64)).abs();
-                let bay_pullout = if last_clearance >= 0.08 {
+                let bay_pullout = if !on_slope && last_clearance >= 0.08 {
                     12.0 * (last_signed_cross.abs() - 0.10).clamp(0.0, 0.75)
                         + 6.0 * (avg_abs_cross - 0.04).clamp(0.0, 0.55)
                 } else {
@@ -814,7 +834,18 @@ impl Mppi3dController {
             if !self.ref_is_flat {
                 let (_, _, _, _, _, z_ref, _, next_hint) = self.project_local(x, y, hint);
                 hint = next_hint;
-                z += (z_ref - z).clamp(-0.10, 0.10);
+                let z_target = if self.ref_len > 0 {
+                    let r0 = self.ref_local[0];
+                    let back_proj = (x - r0.pos[0]) * r0.tan_cos + (y - r0.pos[1]) * r0.tan_sin;
+                    if back_proj < 0.0 {
+                        self.sample_ref_back_z(-back_proj).unwrap_or(z_ref)
+                    } else {
+                        z_ref
+                    }
+                } else {
+                    z_ref
+                };
+                z += (z_target - z).clamp(-0.10, 0.10);
             }
             out.push([x, y, z]);
         }

@@ -24,6 +24,7 @@ pub(crate) struct EsdfZSlice {
     pub(crate) z0_base: usize,
     pub(crate) z1_base: usize,
     pub(crate) tz: f32,
+    pub(crate) out_of_band: bool,
 }
 
 /// Zero-branch single-plane 2D bilinear ESDF view for flat-floor rollouts (when adjacent Z layers
@@ -138,8 +139,8 @@ impl Default for LocalEsdf3dConfig {
             resolution_m: 0.10,
             size_x: 56,
             size_y: 56,
-            size_z: 20,
-            z_min_offset_m: -1.00,
+            size_z: 32,
+            z_min_offset_m: -1.60,
         }
     }
 }
@@ -155,6 +156,9 @@ pub struct LocalEsdf3d {
     max_y_f32: f32,
     z_min_offset_m: f32,
     max_dist_m: f32,
+    /// Neutral distance returned outside the solved Z band (strictly between
+    /// MPPI hard-reject and safe-shell thresholds so exact 3D checks always run).
+    out_of_band_dist_m: f32,
     /// Minimum corner of the ESDF window in `ScanGrid` coordinates.
     origin_grid: [f64; 3],
     /// First cell center `origin_grid + 0.5 * res` for branch-minimal trilinear lookups.
@@ -166,6 +170,8 @@ pub struct LocalEsdf3d {
     gfp_cos: f64,
     gfp_sin: f64,
     gfp_identity: bool,
+    last_gfp_translation: [f64; 3],
+    last_gfp_yaw: f64,
     /// Cached distance field `[iz * ny * nx + iy * nx + ix]` in meters (center to obstacle surface).
     dist: Vec<f32>,
     /// Per-column Z-layer occupancy mask (`bit iz` set iff layer `iz` is occupied).
@@ -201,6 +207,7 @@ pub struct LocalEsdf3d {
     used_inflated_fallback: bool,
     valid: bool,
     last_check_obstacle: bool,
+    last_collision_valid: bool,
     last_generation: u64,
     last_geofence_rev: u64,
     rebuild_count: u64,
@@ -241,6 +248,7 @@ impl LocalEsdf3d {
             max_y_f32: (ny - 1) as f32,
             z_min_offset_m: cfg.z_min_offset_m,
             max_dist_m,
+            out_of_band_dist_m: (0.31 + 0.5 * res).min(max_dist_m),
             origin_grid: [0.0; 3],
             origin_center: [0.0; 3],
             window_center: [0.0; 3],
@@ -248,6 +256,8 @@ impl LocalEsdf3d {
             gfp_cos: 1.0,
             gfp_sin: 0.0,
             gfp_identity: true,
+            last_gfp_translation: [0.0; 3],
+            last_gfp_yaw: 0.0,
             dist: vec![max_dist_m; total],
             col_occ: vec![0u32; plane],
             plane_sq: vec![INF_SQ_U16; plane],
@@ -279,6 +289,7 @@ impl LocalEsdf3d {
             used_inflated_fallback: false,
             valid: false,
             last_check_obstacle: true,
+            last_collision_valid: false,
             last_generation: u64::MAX,
             last_geofence_rev: u64::MAX,
             rebuild_count: 0,
@@ -287,10 +298,30 @@ impl LocalEsdf3d {
 
     pub fn invalidate(&mut self) {
         self.valid = false;
+        self.last_collision_valid = false;
         self.solved_mask = 0;
         self.same_as_next_z_mask = 0;
         self.last_generation = u64::MAX;
         self.last_geofence_rev = u64::MAX;
+    }
+
+    #[inline]
+    pub fn contains_z(&self, z_planning: f64) -> bool {
+        if !self.valid || !z_planning.is_finite() {
+            return false;
+        }
+        let gz = if self.gfp_identity {
+            z_planning
+        } else {
+            self.gfp_trans[2] + z_planning
+        };
+        self.gz_in_solved_band(gz)
+    }
+
+    #[inline(always)]
+    fn gz_in_solved_band(&self, gz: f64) -> bool {
+        let fz = ((gz - self.origin_center[2]) as f32) * self.inv_res;
+        fz >= self.solved_z_lo as f32 - 0.5 && fz <= self.solved_z_hi as f32 + 0.5
     }
 
     #[inline]
@@ -345,12 +376,22 @@ impl LocalEsdf3d {
         map_generation: u64,
         geofence_rev: u64,
     ) -> bool {
+        let (gfp_t, gfp_c, gfp_s) = view.grid.grid_from_planning_transform();
+        let gfp_yaw = view.grid.grid_from_planning_yaw();
+        let same_gfp = (gfp_t[0] - self.last_gfp_translation[0]).abs() <= 1e-12
+            && (gfp_t[1] - self.last_gfp_translation[1]).abs() <= 1e-12
+            && (gfp_t[2] - self.last_gfp_translation[2]).abs() <= 1e-12
+            && (gfp_yaw - self.last_gfp_yaw).abs() <= 1e-12
+            && (gfp_c - self.gfp_cos).abs() <= 1e-12
+            && (gfp_s - self.gfp_sin).abs() <= 1e-12;
         let dx = center_planning[0] - self.window_center[0];
         let dy = center_planning[1] - self.window_center[1];
         let cache_valid = self.valid
             && self.last_generation == map_generation
             && self.last_geofence_rev == geofence_rev
             && self.last_check_obstacle == view.grid.check_obstacle()
+            && self.last_collision_valid == view.grid.collision_valid()
+            && same_gfp
             && dx * dx + dy * dy < REBUILD_SHIFT_XY_M * REBUILD_SHIFT_XY_M
             && (center_planning[2] - self.window_center[2]).abs() < REBUILD_SHIFT_Z_M;
 
@@ -409,9 +450,15 @@ impl LocalEsdf3d {
         self.last_generation = map_generation;
         self.last_geofence_rev = geofence_rev;
         self.last_check_obstacle = grid.check_obstacle();
+        self.last_collision_valid = grid.collision_valid();
         self.window_center = center_planning;
+        let cyl_r = grid.cylinder_radius().max(0.10) as f32;
+        self.out_of_band_dist_m = (cyl_r + 0.5 * self.res).min(self.max_dist_m);
 
         let (gfp_t, gfp_c, gfp_s) = grid.grid_from_planning_transform();
+        let gfp_yaw = grid.grid_from_planning_yaw();
+        self.last_gfp_translation = gfp_t;
+        self.last_gfp_yaw = gfp_yaw;
         self.gfp_trans = gfp_t;
         self.gfp_cos = gfp_c;
         self.gfp_sin = gfp_s;
@@ -1233,11 +1280,13 @@ impl LocalEsdf3d {
         } else {
             self.gfp_trans[2] + z_planning
         };
+        let out_of_band = !self.gz_in_solved_band(gz);
         let (z0_base, z1_base, tz) = self.z_interp_params(gz);
         EsdfZSlice {
             z0_base,
             z1_base,
             tz,
+            out_of_band,
         }
     }
 
@@ -1245,7 +1294,7 @@ impl LocalEsdf3d {
     /// frame equals the planning frame and the active Z slice needs no vertical interpolation.
     #[inline]
     pub(crate) fn flat_plane(&self, start_pos: [f64; 3]) -> Option<EsdfFlatPlane<'_>> {
-        if !self.valid || !self.gfp_identity {
+        if !self.valid || !self.gfp_identity || !self.gz_in_solved_band(start_pos[2]) {
             return None;
         }
         let (z0_base, z1_base, tz) = self.z_interp_params(start_pos[2]);
@@ -1319,6 +1368,9 @@ impl LocalEsdf3d {
         oy: f64,
         zs: EsdfZSlice,
     ) -> f32 {
+        if zs.out_of_band {
+            return self.out_of_band_dist_m;
+        }
         let (gx, gy, gox, goy) = if self.gfp_identity {
             (x, y, ox, oy)
         } else {
@@ -1337,6 +1389,9 @@ impl LocalEsdf3d {
     /// Fast flat-floor single-point distance using precomputed `EsdfZSlice`.
     #[inline(always)]
     pub(crate) fn distance_flat(&self, x: f64, y: f64, zs: EsdfZSlice) -> f32 {
+        if zs.out_of_band {
+            return self.out_of_band_dist_m;
+        }
         let (gx, gy) = if self.gfp_identity {
             (x, y)
         } else {
@@ -1356,6 +1411,9 @@ impl LocalEsdf3d {
             return self.max_dist_m;
         }
         let gp = self.to_grid_point(p);
+        if !self.gz_in_solved_band(gp[2]) {
+            return self.out_of_band_dist_m;
+        }
         let (z0_base, z1_base, tz) = self.z_interp_params(gp[2]);
         self.distance_grid_xy(gp[0], gp[1], z0_base, z1_base, tz)
     }
@@ -1367,6 +1425,9 @@ impl LocalEsdf3d {
             return (self.max_dist_m, [0.0; 3]);
         }
         let gp = self.to_grid_point(p);
+        if !self.gz_in_solved_band(gp[2]) {
+            return (self.out_of_band_dist_m, [0.0; 3]);
+        }
         let fx = ((gp[0] - self.origin_grid[0]) as f32) * self.inv_res - 0.5;
         let fy = ((gp[1] - self.origin_grid[1]) as f32) * self.inv_res - 0.5;
         let fz = ((gp[2] - self.origin_grid[2]) as f32) * self.inv_res - 0.5;
@@ -1463,6 +1524,9 @@ impl LocalEsdf3d {
             return self.max_dist_m;
         }
         let gp = self.to_grid_point(center);
+        if !self.gz_in_solved_band(gp[2]) {
+            return self.out_of_band_dist_m;
+        }
         let (z0_base, z1_base, tz) = self.z_interp_params(gp[2]);
         if cylinder_offset <= 1e-6 {
             return self.distance_grid_xy(gp[0], gp[1], z0_base, z1_base, tz);
@@ -1505,6 +1569,9 @@ impl LocalEsdf3d {
         }
         let gp = self.to_grid_point(center);
         if cylinder_offset <= 1e-6 {
+            if !self.gz_in_solved_band(gp[2]) {
+                return self.out_of_band_dist_m;
+            }
             let (z0_base, z1_base, tz) = self.z_interp_params(gp[2]);
             return self.distance_grid_xy(gp[0], gp[1], z0_base, z1_base, tz);
         }
@@ -1518,10 +1585,20 @@ impl LocalEsdf3d {
                 self.gfp_sin * ox + self.gfp_cos * oy,
             )
         };
-        let (fz0, fz1, ftz) = self.z_interp_params(gp[2] + z_half_delta);
-        let (rz0, rz1, rtz) = self.z_interp_params(gp[2] - z_half_delta);
-        let df = self.distance_grid_xy(gp[0] + gox, gp[1] + goy, fz0, fz1, ftz);
-        let dr = self.distance_grid_xy(gp[0] - gox, gp[1] - goy, rz0, rz1, rtz);
+        let fz = gp[2] + z_half_delta;
+        let rz = gp[2] - z_half_delta;
+        let df = if self.gz_in_solved_band(fz) {
+            let (fz0, fz1, ftz) = self.z_interp_params(fz);
+            self.distance_grid_xy(gp[0] + gox, gp[1] + goy, fz0, fz1, ftz)
+        } else {
+            self.out_of_band_dist_m
+        };
+        let dr = if self.gz_in_solved_band(rz) {
+            let (rz0, rz1, rtz) = self.z_interp_params(rz);
+            self.distance_grid_xy(gp[0] - gox, gp[1] - goy, rz0, rz1, rtz)
+        } else {
+            self.out_of_band_dist_m
+        };
         df.min(dr)
     }
 }
@@ -1939,5 +2016,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    // 32-slice Z window covers [-1.5, +1.5] m without shift overflow, and out-of-band Z queries
+    // return a safe neutral value rather than cloning lower-floor walls or skipping voxel checks.
+    #[test]
+    fn out_of_band_z_neutral_and_32_slices() {
+        let (sx, sy, sz) = (80usize, 80usize, 80usize);
+        let res = 0.05;
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut meas = vec![0u8; bytes];
+        let inf = vec![0u8; bytes];
+
+        // Lower-floor wall at (x = 0.0, y = 0.0), z in [0.30, 0.70] (gz = 6..14).
+        let gx = ((0.0 - (-3.0)) / res) as usize;
+        let gy = ((0.0 - (-3.0)) / res) as usize;
+        for gz in 6..14 {
+            set_voxel(&mut meas, sx, sy, gx, gy, gz);
+        }
+        let grid = make_grid(sx as i32, sy as i32, sz as i32, res, Vec::new());
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+
+        let mut esdf = LocalEsdf3d::default();
+        // Solve only flat band around z = 0.45 m.
+        assert!(esdf.update_if_needed_for_z_range(&view, [0.0, 0.0, 0.45], 0.45, 0.45, 1, 0));
+        assert!(esdf.contains_z(0.45));
+        assert!(!esdf.contains_z(1.85));
+        // Lower-floor wall is detected inside solved band.
+        assert!(esdf.distance_m([0.025, 0.025, 0.45]) <= 0.06);
+        // Out-of-band query above solved band must neither clone 0.0 wall nor return max_dist_m.
+        let (d_out, g_out) = esdf.distance_and_grad([0.025, 0.025, 1.85]);
+        assert!(d_out > 0.20 && d_out < 0.42, "expected neutral out-of-band dist, got {d_out}");
+        assert_eq!(g_out, [0.0, 0.0, 0.0]);
+        assert!((esdf.distance_m([0.025, 0.025, 1.85]) - d_out).abs() < 1e-6);
+
+        // Full 32-slice rebuild covers z in [-1.5, +1.5] relative to center without overflow.
+        esdf.rebuild(&view, [0.0, 0.0, 1.80], 2, 0);
+        assert!(esdf.contains_z(0.35));
+        assert!(esdf.contains_z(3.25));
+    }
+
+    // Cache invalidates on grid_from_planning transform or collision_valid change at same generation.
+    #[test]
+    fn cache_invalidates_on_gfp_and_collision_valid() {
+        let (sx, sy, sz) = (40usize, 40usize, 20usize);
+        let res = 0.05;
+        let bytes = (sx * sy * sz + 7) / 8;
+        let meas = vec![0u8; bytes];
+        let inf = vec![0u8; bytes];
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let make_cfg = |tx: f64, yaw: f64, coll_valid: u8| LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: coll_valid,
+            allow_boundary_departure: 1,
+            configured_resolution: res,
+            cylinder_offset: 0.15,
+            cylinder_radius: 0.28,
+            clearance_below: 0.20,
+            clearance_above: 0.80,
+            heading_align_threshold_rad: 0.9,
+            max_departure_yaw_rate_rad_s: 1.2,
+            heading_sweep_padding: 0.0,
+            robot_yaw: 0.0,
+            robot_pos: [0.0, 0.0, 0.45],
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 1.0,
+            size_x: sx as i32,
+            size_y: sy as i32,
+            size_z: sz as i32,
+            resolution: res,
+            aabb_min: [-1.0, -1.0, 0.0],
+            aabb_max: [1.0, 1.0, 1.0],
+            grid_from_planning_translation: [tx, 0.0, 0.0],
+            grid_from_planning_yaw: yaw,
+            grid_from_planning_cos: yaw.cos(),
+            grid_from_planning_sin: yaw.sin(),
+            inflated_bits: std::ptr::null(),
+            inflated_bytes: 0,
+            measured_bits: std::ptr::null(),
+            measured_bytes: 0,
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+
+        let g0 = ScanGrid::from_parts(&make_cfg(0.0, 0.0, 1), Vec::new(), Vec::new(), Vec::new(), None, None);
+        let mut esdf = LocalEsdf3d::default();
+        assert!(esdf.update_if_needed(&g0.view(bits), [0.0, 0.0, 0.45], 7, 1));
+        assert!(!esdf.update_if_needed(&g0.view(bits), [0.0, 0.0, 0.45], 7, 1));
+        assert_eq!(esdf.rebuild_count(), 1);
+
+        // Translation change on same generation must trigger rebuild.
+        let g_tx = ScanGrid::from_parts(&make_cfg(0.25, 0.0, 1), Vec::new(), Vec::new(), Vec::new(), None, None);
+        assert!(esdf.update_if_needed(&g_tx.view(bits), [0.0, 0.0, 0.45], 7, 1));
+        assert_eq!(esdf.rebuild_count(), 2);
+
+        // Yaw change on same generation must trigger rebuild.
+        let g_yaw = ScanGrid::from_parts(&make_cfg(0.25, 0.30, 1), Vec::new(), Vec::new(), Vec::new(), None, None);
+        assert!(esdf.update_if_needed(&g_yaw.view(bits), [0.0, 0.0, 0.45], 7, 1));
+        assert_eq!(esdf.rebuild_count(), 3);
+
+        // collision_valid toggle on same generation must trigger rebuild.
+        let g_cv = ScanGrid::from_parts(&make_cfg(0.25, 0.30, 0), Vec::new(), Vec::new(), Vec::new(), None, None);
+        assert!(esdf.update_if_needed(&g_cv.view(bits), [0.0, 0.0, 0.45], 7, 1));
+        assert_eq!(esdf.rebuild_count(), 4);
     }
 }

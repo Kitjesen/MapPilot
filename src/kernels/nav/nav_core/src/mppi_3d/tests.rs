@@ -1036,7 +1036,7 @@ fn slam_jump_recovers_cleanly() {
         if tick == 40 {
             // Simulate a 0.9 m SLAM relocalization jump while keeping detour bias latched beforehand.
             ctrl.detour_side = 1;
-            ctrl.detour_hold_ticks = 25;
+            ctrl.detour_hold_until_s = t + 0.50;
             pos[0] += 0.90;
             pos[1] -= 0.15;
         }
@@ -2878,5 +2878,643 @@ fn bench_mppi_3d_latency() {
 
     eprintln!(
         "[mppi_3d bench] open={open_us:.1}us, clutter={clutter_us:.1}us, dynamic={dyn_us:.1}us, stair={stair_us:.1}us"
+    );
+}
+
+// 1.65 m corridor (not narrow enough for `in_choke`) with a centered oncoming pedestrian must
+// yield/reverse safely under strict collision checks rather than charging head-on via RELAXED_DYN.
+#[test]
+fn corridor_165cm_headon_yields_no_charge() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -2.0, 0.825, 4.0, 0.825);
+    push_wall(&mut pts, -2.0, -0.825, 4.0, -0.825);
+    let mut pos = [0.40, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let (mut grid, inf, meas, mut esdf) = build_scene(&pts, [1.0, 0.0, 0.45], yaw, Vec::new(), 1.5);
+    let ref_path = [[-1.5, 0.0, 0.45], [0.40, 0.0, 0.45], [3.5, 0.0, 0.45]];
+    let goal = [3.5, 0.0, 0.45];
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut min_sep = f64::INFINITY;
+    let mut saw_yield = false;
+    let dt = 0.02;
+
+    for tick in 1..=180 {
+        let t = tick as f64 * dt;
+        let px = 2.60 - 0.60 * t;
+        let py = 0.0;
+        let pred = LtScanPrediction {
+            start_x: px,
+            start_y: py,
+            end_x: px - 0.60 * 1.5,
+            end_y: py,
+            radius: 0.22 + 0.31,
+            min_z: -0.5,
+            max_z: 1.8,
+        };
+        grid.update_dynamic_state(pos, yaw, true, 0.04, 1.5, &[pred]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                if twist.vx < -0.10 {
+                    saw_yield = true;
+                }
+                let alpha = dt / 0.12;
+                vel.vx += alpha * (twist.vx - vel.vx);
+                vel.vy += alpha * (0.35 * twist.vy - vel.vy);
+                vel.wz += alpha * (twist.wz - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                assert_eq!(
+                    view.cylinder_occupancy(pos, yaw),
+                    0,
+                    "wall hit in 1.65 m corridor at t={t:.2} pos={pos:?}"
+                );
+            }
+            Mppi3dStepOutcome::Blocked(_) => {
+                vel = LtNavTwist::default();
+            }
+            Mppi3dStepOutcome::Reached => break,
+        }
+        let (s, c) = yaw.sin_cos();
+        let fsep = (pos[0] + 0.17 * c - px).hypot(pos[1] + 0.17 * s - py);
+        let rsep = (pos[0] - 0.17 * c - px).hypot(pos[1] - 0.17 * s - py);
+        min_sep = min_sep.min(fsep.min(rsep));
+    }
+    assert!(saw_yield, "1.65 m corridor head-on pedestrian must trigger controlled reverse yield");
+    assert!(
+        min_sep >= 0.52,
+        "1.65 m corridor must not charge head-on into oncoming pedestrian: min_sep={min_sep:.3} m"
+    );
+}
+
+// Descending pedestrian on stairs triggers axial stair retreat (small |wz|, aligned yaw) and
+// clamps retreat elevation near the bottom landing instead of extrapolating underground.
+#[test]
+fn stair_descending_ped_retreats_axially_to_landing() {
+    let mut pts = Vec::new();
+    let mut x = -1.20_f64;
+    while x <= 3.60 {
+        let fz = stair_floor_z(x);
+        let mut y = -0.68_f64;
+        while y <= 0.68 {
+            pts.extend_from_slice(&[x as f32, y as f32, fz as f32, fz as f32]);
+            y += 0.08;
+        }
+        for side_y in [-0.72_f32, 0.72_f32] {
+            for iz in 0..14 {
+                let wz = fz as f32 + 0.15 + iz as f32 * 0.08;
+                pts.extend_from_slice(&[x as f32, side_y, wz, wz]);
+            }
+        }
+        x += 0.06;
+    }
+
+    let mut ref_path = Vec::new();
+    for i in 0..=44 {
+        let rx = -1.0 + i as f64 * 0.10;
+        ref_path.push([rx, 0.0, stair_body_z(rx)]);
+    }
+    let landing_z = stair_body_z(0.0);
+    let mut pos = [0.85, 0.0, stair_body_z(0.85)];
+    let mut yaw = 0.0_f64;
+    let goal = [3.4, 0.0, stair_body_z(3.4)];
+    let (mut grid, inf, meas, mut esdf) = build_stair_scene(&pts, [1.2, 0.0, 0.99], yaw);
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut saw_retreat = false;
+    let mut max_abs_wz = 0.0_f64;
+    let mut max_abs_yaw = 0.0_f64;
+    let mut min_local_z = f64::INFINITY;
+    let mut min_sep = f64::INFINITY;
+    let dt = 0.02;
+
+    for tick in 1..=80 {
+        let t = tick as f64 * dt;
+        let px = 2.05 - 0.35 * t;
+        let py = 0.0;
+        let pred = LtScanPrediction {
+            start_x: px,
+            start_y: py,
+            end_x: px - 0.35 * 1.5,
+            end_y: py,
+            radius: 0.22 + 0.31,
+            min_z: -0.2,
+            max_z: 2.6,
+        };
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 1.5, &[pred]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        let (z_lo, z_hi) = Mppi3dController::local_z_bounds(pos, &ref_path, 0.17);
+        esdf.update_if_needed_for_z_range(&view, pos, z_lo, z_hi, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Command {
+                twist, local_path, ..
+            } => {
+                if tick == 1 {
+                    let back_z = ctrl
+                        .sample_ref_back_z(1.20)
+                        .expect("trailing stair reference must capture bottom landing Z");
+                    assert!(
+                        (back_z - landing_z).abs() < 0.03,
+                        "retreat Z behind bottom step must clamp to landing Z ({landing_z:.3}), got {back_z:.3}"
+                    );
+                }
+                if twist.vx < -0.08 {
+                    saw_retreat = true;
+                }
+                max_abs_wz = max_abs_wz.max(twist.wz.abs());
+                for p in &local_path {
+                    min_local_z = min_local_z.min(p[2]);
+                }
+                let alpha = dt / 0.12;
+                vel.vx += alpha * (twist.vx - vel.vx);
+                vel.vy += alpha * (0.35 * twist.vy - vel.vy);
+                vel.wz += alpha * (twist.wz - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                pos[2] = stair_body_z(pos[0]);
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                max_abs_yaw = max_abs_yaw.max(yaw.abs());
+                let (s, c) = yaw.sin_cos();
+                let dz_half = 0.17
+                    * ((stair_body_z(pos[0] + 0.15) - stair_body_z(pos[0] - 0.15)) / 0.30)
+                        .clamp(-0.65, 0.65)
+                    * c;
+                assert_eq!(
+                    view.cylinder_occupancy_pitched(pos, yaw, c, s, dz_half),
+                    0,
+                    "stair collision at t={t:.2} pos={pos:?} yaw={yaw:.2}"
+                );
+                let fsep = (pos[0] + 0.17 * c - px).hypot(pos[1] + 0.17 * s - py);
+                let rsep = (pos[0] - 0.17 * c - px).hypot(pos[1] - 0.17 * s - py);
+                min_sep = min_sep.min(fsep.min(rsep));
+            }
+            Mppi3dStepOutcome::Blocked(r) => {
+                panic!("unexpected block ({r}) during axial stair retreat at t={t:.2} pos={pos:?}");
+            }
+            Mppi3dStepOutcome::Reached => break,
+        }
+    }
+    assert!(saw_retreat, "descending pedestrian on stairs must trigger axial stair retreat");
+    assert!(
+        max_abs_wz <= 0.46,
+        "must not execute broadside S-park on stairs: max_abs_wz={max_abs_wz:.3}"
+    );
+    assert!(
+        max_abs_yaw <= 0.30,
+        "robot must stay axially aligned on stairs: max_abs_yaw={max_abs_yaw:.3}"
+    );
+    assert!(
+        min_local_z >= landing_z - 0.03,
+        "stair retreat local_path must not extrapolate underground: min_z={min_local_z:.3} < {landing_z:.3}"
+    );
+    assert!(
+        min_sep >= 0.50,
+        "stair retreat violated pedestrian separation: min_sep={min_sep:.3} m"
+    );
+}
+
+// `detour_side` uses wall-clock hold expiry and clears cleanly on return to centerline even if
+// the hold expired while off-centerline; frozen clock ticks do not inject extra slew acceleration.
+#[test]
+fn detour_side_clears_after_hold_and_frozen_dt_holds_slew() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, 1.4, 4.5, 1.4);
+    push_wall(&mut pts, -0.5, -1.4, 4.5, -1.4);
+    let (grid, inf, meas, esdf) = build_scene(&pts, [1.0, 0.0, 0.45], 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let ref_path = [[0.0, 0.0, 0.45], [4.0, 0.0, 0.45]];
+    let goal = [4.0, 0.0, 0.45];
+    let cfg = Mppi3dConfig::default();
+
+    // 1. Hold expires at t=0.60 while robot is off-centerline (y=0.20 >= 0.10), then robot returns
+    //    to centerline (y=0.02 < 0.10): detour_side must clear to 0 (no permanent latch).
+    let mut ctrl = Mppi3dController::new();
+    ctrl.detour_side = 1;
+    ctrl.detour_hold_until_s = 0.60;
+    let _ = ctrl.step(
+        [0.5, 0.20, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        None,
+        false,
+        0.65,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    assert_eq!(ctrl.detour_side(), 1, "off-centerline robot must keep detour_side until centered");
+    let _ = ctrl.step(
+        [1.2, 0.02, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        None,
+        false,
+        1.40,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    assert_eq!(
+        ctrl.detour_side(),
+        0,
+        "detour_side must reset to 0 after hold expiry once robot returns to centerline"
+    );
+
+    // 2. Time-based hold does not prematurely expire at 100 Hz (50 ticks = 0.50 s < 1.00 s).
+    let mut ctrl_hz = Mppi3dController::new();
+    ctrl_hz.detour_side = -1;
+    ctrl_hz.detour_hold_until_s = 1.00;
+    for i in 1..=50 {
+        let _ = ctrl_hz.step(
+            [1.0, 0.0, 0.45],
+            0.0,
+            LtNavTwist::default(),
+            &ref_path,
+            goal,
+            None,
+            false,
+            i as f64 * 0.01,
+            &cfg,
+            &view,
+            &esdf,
+        );
+    }
+    assert_eq!(ctrl_hz.detour_side(), -1, "1.0 s hold must survive 50 ticks at 100 Hz (0.50 s)");
+    let _ = ctrl_hz.step(
+        [1.0, 0.0, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        None,
+        false,
+        1.02,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    assert_eq!(ctrl_hz.detour_side(), 0, "detour_side must clear once now_s >= detour_hold_until_s");
+
+    // 3. Frozen clock tick (now_s == prev) uses dt_ctrl = 0.0 and does not multiply slew accel.
+    let mut ctrl_clk = Mppi3dController::new();
+    let v1 = match ctrl_clk.step(
+        [0.5, 0.0, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        None,
+        false,
+        0.02,
+        &cfg,
+        &view,
+        &esdf,
+    ) {
+        Mppi3dStepOutcome::Command { twist, .. } => twist.vx,
+        other => panic!("expected Command on tick 1, got {other:?}"),
+    };
+    let v2 = match ctrl_clk.step(
+        [0.5, 0.0, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        None,
+        false,
+        0.02,
+        &cfg,
+        &view,
+        &esdf,
+    ) {
+        Mppi3dStepOutcome::Command { twist, .. } => twist.vx,
+        other => panic!("expected Command on frozen tick, got {other:?}"),
+    };
+    assert!(
+        (v2 - v1).abs() < 1e-9,
+        "frozen clock tick must not add spurious slew acceleration: v1={v1:.4} v2={v2:.4}"
+    );
+}
+
+// Tight 1.12 m static bay where in-place spinning collides with side walls backs out via the
+// static reverse-arc fallback and reaches the exit goal instead of returning immediate Blocked.
+#[test]
+fn static_tight_bay_backs_out_cleanly() {
+    let mut pts = Vec::new();
+    // 1.12 m tight bay: x in [-0.50, +0.62], y in [-0.56, +0.56], closed wall at x = +0.62.
+    push_wall(&mut pts, -0.50, 0.56, 0.62, 0.56);
+    push_wall(&mut pts, -0.50, -0.56, 0.62, -0.56);
+    push_wall(&mut pts, 0.62, -0.56, 0.62, 0.56);
+    // Wide open room outside bay: x in [-2.80, -0.50], y in [-1.50, +1.50].
+    push_wall(&mut pts, -0.50, 0.56, -0.50, 1.50);
+    push_wall(&mut pts, -0.50, -1.50, -0.50, -0.56);
+    push_wall(&mut pts, -2.80, 1.50, -0.50, 1.50);
+    push_wall(&mut pts, -2.80, -1.50, -0.50, -1.50);
+
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 160,
+        size_y: 160,
+        size_z: 40,
+        max_ray_range_m: 5.0,
+        min_range_m: 0.15,
+        inflation_radius_m: 0.33,
+        inflate_z_min_m: -0.80,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.20,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    lm.update([-0.80, 0.0, 0.45], &pts);
+    let meta = lm.meta();
+    let mut inf = vec![0u8; meta.bitmap_bytes];
+    let mut meas = vec![0u8; meta.bitmap_bytes];
+    lm.pack_inflated(&mut inf);
+    lm.pack_measured(&mut meas);
+
+    let mut pos = [0.0, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let gcfg = LtScanGridConfig {
+        valid: 1,
+        check_obstacle: 1,
+        collision_valid: 1,
+        allow_boundary_departure: 1,
+        configured_resolution: meta.resolution_m,
+        cylinder_offset: 0.26,
+        cylinder_radius: 0.33,
+        clearance_below: 0.20,
+        clearance_above: 0.80,
+        heading_align_threshold_rad: 0.9,
+        max_departure_yaw_rate_rad_s: 1.2,
+        heading_sweep_padding: 0.0,
+        robot_yaw: yaw,
+        robot_pos: pos,
+        prediction_age_s: 0.0,
+        prediction_horizon_s: 0.0,
+        size_x: meta.size_x as i32,
+        size_y: meta.size_y as i32,
+        size_z: meta.size_z as i32,
+        resolution: meta.resolution_m,
+        aabb_min: meta.min_xyz,
+        aabb_max: meta.max_xyz,
+        grid_from_planning_translation: [0.0; 3],
+        grid_from_planning_yaw: 0.0,
+        grid_from_planning_cos: 1.0,
+        grid_from_planning_sin: 0.0,
+        inflated_bits: std::ptr::null(),
+        inflated_bytes: 0,
+        measured_bits: std::ptr::null(),
+        measured_bytes: 0,
+        body_headings: std::ptr::null(),
+        body_headings_count: 0,
+        no_go_boxes: std::ptr::null(),
+        no_go_count: 0,
+        predictions: std::ptr::null(),
+        prediction_count: 0,
+    };
+    let mut grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+    let mut esdf = LocalEsdf3d::default();
+    let init_view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    assert_eq!(init_view.cylinder_occupancy(pos, 0.0), 0, "start pose in 1.12 m bay must be free");
+    assert_ne!(
+        init_view.cylinder_occupancy(pos, 0.5 * PI),
+        0,
+        "1.12 m bay fixture must prevent broadside in-place spin"
+    );
+    esdf.rebuild(&init_view, pos, meta.generation, 0);
+
+    let ref_path = [[0.0, 0.0, 0.45], [-2.2, 0.0, 0.45]];
+    let goal = [-2.2, 0.0, 0.45];
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut saw_backout = false;
+    let mut reached = false;
+    let dt = 0.02;
+
+    for tick in 1..=550 {
+        let t = tick as f64 * dt;
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.update_if_needed(&view, pos, meta.generation, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                if twist.vx < -0.08 {
+                    saw_backout = true;
+                }
+                let alpha = dt / 0.12;
+                vel.vx += alpha * (twist.vx - vel.vx);
+                vel.vy += alpha * (0.35 * twist.vy - vel.vy);
+                vel.wz += alpha * (twist.wz - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                assert_eq!(
+                    view.cylinder_occupancy(pos, yaw),
+                    0,
+                    "wall collision during tight bay back-out at t={t:.2} pos={pos:?} yaw={yaw:.2}"
+                );
+            }
+            Mppi3dStepOutcome::Blocked(r) => {
+                panic!("tight 1.12 m bay should back out instead of Blocked({r}) at t={t:.2} pos={pos:?}");
+            }
+        }
+    }
+    assert!(saw_backout, "tight 1.12 m bay must engage static reverse-arc back-out");
+    assert!(reached, "tight 1.12 m bay must back out, turn, and reach exit goal: ended at {pos:?}");
+}
+
+// FLAT_FAST with `in_start_margin` evaluates rotated `yaw` inside `no_go_pose` rather than
+// leaving `yaw` frozen at `start_yaw`.
+#[test]
+fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
+    use crate::scan_grid::LtScanNoGoBox;
+
+    // Rear wall at x = -0.43 places robot at (0.0, 0.0, 0.45) inside start margin (`occ != 0`).
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.43, -1.0, -0.43, 1.0);
+    let pos = [0.0, 0.0, 0.45];
+    let yaw = 0.0_f64;
+
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 160,
+        size_y: 160,
+        size_z: 40,
+        max_ray_range_m: 5.0,
+        min_range_m: 0.15,
+        inflation_radius_m: 0.31,
+        inflate_z_min_m: -0.80,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.20,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    lm.update(pos, &pts);
+    let meta = lm.meta();
+    let mut inf = vec![0u8; meta.bitmap_bytes];
+    let mut meas = vec![0u8; meta.bitmap_bytes];
+    lm.pack_inflated(&mut inf);
+    lm.pack_measured(&mut meas);
+
+    let gcfg = LtScanGridConfig {
+        valid: 1,
+        check_obstacle: 1,
+        collision_valid: 1,
+        allow_boundary_departure: 1,
+        configured_resolution: meta.resolution_m,
+        cylinder_offset: 0.17,
+        cylinder_radius: 0.31,
+        clearance_below: 0.20,
+        clearance_above: 0.80,
+        heading_align_threshold_rad: 0.9,
+        max_departure_yaw_rate_rad_s: 1.2,
+        heading_sweep_padding: 0.0,
+        robot_yaw: yaw,
+        robot_pos: pos,
+        prediction_age_s: 0.0,
+        prediction_horizon_s: 0.0,
+        size_x: meta.size_x as i32,
+        size_y: meta.size_y as i32,
+        size_z: meta.size_z as i32,
+        resolution: meta.resolution_m,
+        aabb_min: meta.min_xyz,
+        aabb_max: meta.max_xyz,
+        grid_from_planning_translation: [0.0; 3],
+        grid_from_planning_yaw: 0.0,
+        grid_from_planning_cos: 1.0,
+        grid_from_planning_sin: 0.0,
+        inflated_bits: std::ptr::null(),
+        inflated_bytes: 0,
+        measured_bits: std::ptr::null(),
+        measured_bytes: 0,
+        body_headings: std::ptr::null(),
+        body_headings_count: 0,
+        no_go_boxes: std::ptr::null(),
+        no_go_count: 0,
+        predictions: std::ptr::null(),
+        prediction_count: 0,
+    };
+    let nogo = LtScanNoGoBox {
+        min: [0.10, -0.42, 0.0],
+        max: [0.20, -0.36, 1.0],
+    };
+    let grid_plain = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+    let grid_nogo = ScanGrid::from_parts(&gcfg, Vec::new(), vec![nogo], Vec::new(), None, None);
+    let bits = ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    };
+    let view_plain = grid_plain.view(bits);
+    let view_nogo = grid_nogo.view(bits);
+    let mut esdf = LocalEsdf3d::default();
+    esdf.rebuild(&view_plain, pos, meta.generation, 0);
+
+    // Verify setup: clear of no-go box at yaw=0 and yaw=+0.50, hits no-go box when rotated to -0.50.
+    assert_ne!(view_plain.cylinder_occupancy(pos, 0.0), 0, "must start in rear wall margin");
+    assert!(!grid_nogo.no_go_pose(pos, 0.0, 0.0));
+    assert!(grid_nogo.no_go_pose(pos, -0.50, 0.0));
+    assert!(!grid_nogo.no_go_pose(pos, 0.50, 0.0));
+
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [pos, [2.5, 0.0, 0.45]];
+    let (start_s, _) = ctrl.extract_local_reference(pos, &ref_path, [2.5, 0.0, 0.45]);
+    let start_esdf = esdf.twin_cylinder_distance_pitched(pos, 1.0, 0.0, 0.17, 0.0) as f64;
+    let flat_plane = esdf.flat_plane(pos).expect("flat ESDF plane must be available");
+    let flat_occ_plane = view_plain
+        .flat_occ_plane(pos)
+        .expect("flat occupancy plane must be available");
+    let ctx = RolloutCtx {
+        start_pos: pos,
+        start_yaw: yaw,
+        start_cy: 1.0,
+        start_sy: 0.0,
+        init_exec_u: [0.0; 3],
+        inflight_u: [0.0; 3],
+        delay_frac: 0.0,
+        start_s,
+        target_s: (start_s + 1.4).min(ctrl.ref_total_s),
+        target_pt: [1.4, 0.0, 0.45],
+        goal_xyz: [2.5, 0.0, 0.45],
+        goal_yaw_sc: None,
+        align_terminal_yaw: false,
+        v_max: 0.8,
+        acc_rad: 0.25,
+        cyl_rad: 0.31,
+        cyl_off: 0.17,
+        in_start_margin: true,
+        on_stair_now: false,
+        in_stair_regime: false,
+        ref_blocked_ahead: false,
+        bypass_lat: 0.0,
+        reverse_yield: false,
+        departure_floor: (start_esdf - 0.04).max(0.31 * 0.50),
+        esdf_valid: true,
+        esdf_safe_shell: 0.31 + 0.75 * 0.05 + 0.05 + 0.02,
+        esdf_hard_reject: (0.31_f64 - 0.05 - 0.02).max(0.05),
+        eff_esdf_margin: 0.36,
+        inv_margin: 1.0 / 0.36,
+        crit_margin: 0.10,
+        inv_crit: 10.0,
+        cross_w: 4.2,
+        inv_two_acc: 1.0 / 2.4,
+        end_goal_s_thr: ctrl.ref_total_s - 0.35,
+        v_bound_dt: 0.11,
+        flat_plane: Some(flat_plane),
+        flat_z_slice: None,
+        flat_occ_plane: Some(flat_occ_plane),
+        flat_occ_z: None,
+        actuator: ActuatorModel::quadruped_default(),
+        grid: &view_nogo,
+        esdf: &esdf,
+    };
+
+    // CW rotation (~-0.65 rad) swings front cylinder into no-go box while still in margin -> FLAT_FAST must reject.
+    let seq_cw = [[0.0, 0.0, -0.45]; HORIZON_STEPS];
+    let eval_cw = ctrl.evaluate_rollout_impl::<true, false, false, false>(
+        &seq_cw,
+        &ctx,
+        INFEASIBLE_COST,
+    );
+    assert!(
+        !eval_cw.feasible,
+        "FLAT_FAST must reject CW rotation into no_go_box using true rotated yaw"
+    );
+
+    // Symmetric CCW rotation (~+0.65 rad) keeps both front and rear cylinders clear of no-go box.
+    let seq_ccw = [[0.0, 0.0, 0.45]; HORIZON_STEPS];
+    let eval_ccw = ctrl.evaluate_rollout_impl::<true, false, false, false>(
+        &seq_ccw,
+        &ctx,
+        INFEASIBLE_COST,
+    );
+    assert!(
+        eval_ccw.feasible,
+        "FLAT_FAST CCW rotation away from no_go_box must remain feasible"
     );
 }

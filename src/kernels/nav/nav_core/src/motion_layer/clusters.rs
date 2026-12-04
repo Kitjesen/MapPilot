@@ -16,7 +16,12 @@ fn expand_col_seg(mut seg: u64, col: u64) -> u64 {
     seg
 }
 
-fn has_rigid_shift(start: &SupportProfile, end: &SupportProfile, voxel_size_m: f64) -> bool {
+fn has_rigid_shift(
+    start: &SupportProfile,
+    end: &SupportProfile,
+    voxel_size_m: f64,
+    leading_free_ratio: f64,
+) -> bool {
     let dx = end.cx - start.cx;
     let dy = end.cy - start.cy;
     let disp = dx.hypot(dy);
@@ -35,8 +40,20 @@ fn has_rigid_shift(start: &SupportProfile, end: &SupportProfile, voxel_size_m: f
     let span_delta = (dmax - dmin).abs();
     const MIN_BOUNDARY_ADVANCE_RATIO: f64 = 0.45;
     const MAX_SPAN_CHANGE_RATIO: f64 = 0.75;
-    dmin.min(dmax) >= MIN_BOUNDARY_ADVANCE_RATIO * ek_disp
+    if dmin.min(dmax) >= MIN_BOUNDARY_ADVANCE_RATIO * ek_disp
         && span_delta <= MAX_SPAN_CHANGE_RATIO * ek_disp + voxel_size_m
+    {
+        return true;
+    }
+    // Blind-corner emergence: trailing edge stays occluded/pinned while the leading
+    // face advances cleanly into previously-observed free air.
+    const BLIND_CORNER_MIN_DISP_M: f64 = 0.14;
+    const BLIND_CORNER_MIN_ADVANCE_RATIO: f64 = 0.65;
+    const BLIND_CORNER_MIN_FREE_RATIO: f64 = 0.25;
+    ek_disp >= BLIND_CORNER_MIN_DISP_M
+        && dmax >= BLIND_CORNER_MIN_ADVANCE_RATIO * ek_disp
+        && dmin >= -voxel_size_m
+        && leading_free_ratio >= BLIND_CORNER_MIN_FREE_RATIO
 }
 
 impl MotionLayer {
@@ -437,9 +454,86 @@ impl MotionLayer {
         self.last_volumes_scratch.len()
     }
 
+    fn is_fov_edge_phantom(
+        &self,
+        cluster: &LtDynamicCluster,
+        start: Option<&SupportProfile>,
+        cur_stamp: f64,
+    ) -> bool {
+        if self.last_sensor_origin.valid == 0 {
+            return false;
+        }
+        let ox = self.last_sensor_origin.x;
+        let oy = self.last_sensor_origin.y;
+        let oz = self.last_sensor_origin.z;
+        let r_xy = (cluster.x - ox).hypot(cluster.y - oy);
+        if !r_xy.is_finite() || r_xy <= 0.25 {
+            return false;
+        }
+        const LOWER_FOV_RAD: f64 = -7.0 * PI / 180.0;
+        const UPPER_FOV_RAD: f64 = 52.0 * PI / 180.0;
+        const FOV_EDGE_TOL_RAD: f64 = 3.0 * PI / 180.0;
+
+        let elev_c = (cluster.z - oz).atan2(r_xy);
+        let near_lower = (elev_c - LOWER_FOV_RAD).abs() <= FOV_EDGE_TOL_RAD;
+        let near_upper = (elev_c - UPPER_FOV_RAD).abs() <= FOV_EDGE_TOL_RAD;
+        if !near_lower && !near_upper {
+            return false;
+        }
+
+        // Near sensor vertical FoV limit: require observed ray-cleared/free trailing
+        // space behind the cluster; FoV-clipped static terrain/ceilings vanish outside
+        // the FoV without any clearing rays passing through the vacated voxels.
+        let inv_voxel = self.inv_voxel_size;
+        let min_free_s = (cur_stamp - cluster.age_s)
+            .max(cur_stamp - self.config.ray_clearing_interval_s.max(0.25) - 0.1)
+            - 1e-6;
+        let has_vacated_free_at = |wx: f64, wy: f64, wz: f64| -> bool {
+            let base = make_key_for_inv(wx as f32, wy as f32, wz as f32, inv_voxel);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    let k = VoxelKey {
+                        x: base.x + dx,
+                        y: base.y + dy,
+                        z: base.z,
+                    };
+                    if let Some(c) = self.hit_cells.find(k) {
+                        if c.free_frames > 0 && c.last_free_s > c.last_hit_s {
+                            return true;
+                        }
+                    } else if dx == 0 && dy == 0 {
+                        if let Some(fc) = self.free_cells.find(k) {
+                            if fc.last_free_s >= min_free_s {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        if let Some(s) = start {
+            if has_vacated_free_at(s.cx, s.cy, s.cz) {
+                return false;
+            }
+        }
+        let speed = cluster.vx.hypot(cluster.vy);
+        if speed > 1e-6 {
+            let wake_d = cluster.radius_xy + self.config.voxel_size_m;
+            let wx = cluster.x - (cluster.vx / speed) * wake_d;
+            let wy = cluster.y - (cluster.vy / speed) * wake_d;
+            if has_vacated_free_at(wx, wy, cluster.z) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn prepare_dynamic_clusters(&mut self, max_clusters: usize, now_s: f64) -> usize {
         self.prune(now_s);
         self.last_clusters_scratch.clear();
+        self.last_observed_scratch.clear();
         if self.current_stamp_s >= 0.0
             && now_s >= self.current_stamp_s
             && now_s - self.current_stamp_s > self.config.dynamic_track_ttl_s
@@ -447,6 +541,7 @@ impl MotionLayer {
             self.current_dynamic_keys.clear();
             self.cluster_tracks.clear();
             self.last_dynamic_clusters.clear();
+            self.last_observed_clusters.clear();
             self.stats.dynamic_cells = 0;
             return 0;
         }
@@ -458,12 +553,20 @@ impl MotionLayer {
             };
             self.last_clusters_scratch
                 .extend_from_slice(&self.last_dynamic_clusters[..keep]);
+            let obs_keep = if max_clusters == 0 {
+                self.last_observed_clusters.len()
+            } else {
+                max_clusters.min(self.last_observed_clusters.len())
+            };
+            self.last_observed_scratch
+                .extend_from_slice(&self.last_observed_clusters[..obs_keep]);
             return keep;
         }
 
         self.last_cluster_update_s = self.current_stamp_s;
         self.current_dynamic_keys.clear();
         self.last_dynamic_clusters.clear();
+        self.last_observed_clusters.clear();
 
         let cur_hit_count = self.current_hit_packed.len() + self.current_hit_overflow.len();
         self.candidate_nodes_scratch.clear();
@@ -622,7 +725,7 @@ impl MotionLayer {
                 max_proj[d] = max_p[d];
                 max_proj[d + 8] = -min_p[d];
             }
-            let support = SupportProfile { max_proj, cx, cy };
+            let support = SupportProfile { max_proj, cx, cy, cz };
             candidates.push(Candidate {
                 cluster: LtDynamicCluster {
                     id: 0,
@@ -1048,7 +1151,9 @@ impl MotionLayer {
         for mut candidate in candidates {
             let cluster = &mut candidate.cluster;
             let min_free_req = ((0.05 * (cluster.cells as f64)).ceil() as usize).max(2);
-            let has_free_evidence = candidate.prior_free_cells >= min_free_req;
+            let has_free_evidence_single = candidate.prior_free_cells >= min_free_req;
+            let curr_free_ratio =
+                (candidate.prior_free_cells as f64) / (cluster.cells.max(1) as f64);
 
             let mut best_distance = f64::INFINITY;
             let mut best_index = self.cluster_tracks.len();
@@ -1111,8 +1216,20 @@ impl MotionLayer {
                     cluster.vy = raw_vy;
                     cluster.vz = raw_vz;
                 }
+                // De-confirm immediately when an actor stops abruptly instead of coasting on EMA.
+                let min_raw_speed = 0.45 * self.config.dynamic_min_speed_mps;
+                let raw_stalled = raw_speed < min_raw_speed
+                    || (previous_speed >= 0.4
+                        && raw_speed
+                            < self.config.dynamic_min_speed_mps.min(0.25 * previous_speed));
+                if raw_stalled {
+                    cluster.vx = raw_vx;
+                    cluster.vy = raw_vy;
+                    cluster.vz = raw_vz;
+                }
                 let plausible_xy = confirmed_turn
-                    || (cluster.vx.hypot(cluster.vy) >= self.config.dynamic_min_speed_mps
+                    || (!raw_stalled
+                        && cluster.vx.hypot(cluster.vy) >= self.config.dynamic_min_speed_mps
                         && raw_speed <= self.config.dynamic_max_speed_mps
                         && (previous.moving_frames == 0
                             || direction_cos >= self.config.dynamic_min_dir_cos));
@@ -1126,6 +1243,50 @@ impl MotionLayer {
                 }
                 let plausible_motion =
                     plausible_xy && raw_vz.abs() <= self.config.dynamic_max_z_speed_mps;
+                // 3-frame rolling free-evidence window keeps slow walkers (0.30-0.45 m/s)
+                // stable across single quantized frames with <5% newly entered voxels.
+                let (hist_cells, hist_total, hist_len) = if plausible_motion {
+                    let prev_len = (previous.free_hist_len as usize).min(3);
+                    let mut hc = [0usize; 3];
+                    let mut ht = [0usize; 3];
+                    if prev_len < 3 {
+                        hc[..prev_len].copy_from_slice(&previous.free_hist_cells[..prev_len]);
+                        ht[..prev_len].copy_from_slice(&previous.free_hist_total[..prev_len]);
+                        hc[prev_len] = candidate.prior_free_cells;
+                        ht[prev_len] = cluster.cells;
+                        (hc, ht, (prev_len + 1) as u8)
+                    } else {
+                        hc[0] = previous.free_hist_cells[1];
+                        hc[1] = previous.free_hist_cells[2];
+                        hc[2] = candidate.prior_free_cells;
+                        ht[0] = previous.free_hist_total[1];
+                        ht[1] = previous.free_hist_total[2];
+                        ht[2] = cluster.cells;
+                        (hc, ht, 3u8)
+                    }
+                } else {
+                    (
+                        [candidate.prior_free_cells, 0, 0],
+                        [cluster.cells, 0, 0],
+                        1u8,
+                    )
+                };
+                track.free_hist_cells = hist_cells;
+                track.free_hist_total = hist_total;
+                track.free_hist_len = hist_len;
+                let win_len = hist_len as usize;
+                let win_free: usize = hist_cells[..win_len].iter().sum();
+                let win_total: usize = hist_total[..win_len].iter().sum();
+                let avg_cells = (win_total as f64) / (win_len.max(1) as f64);
+                let win_min_free_req = ((0.05 * avg_cells).ceil() as usize).max(2);
+                let has_free_evidence =
+                    has_free_evidence_single || (plausible_motion && win_free >= win_min_free_req);
+                let leading_free_ratio = if candidate.prior_free_cells > 0 {
+                    let win_ratio = (win_free as f64) / (win_total.max(1) as f64);
+                    curr_free_ratio.max(win_ratio)
+                } else {
+                    0.0
+                };
                 cluster.id = previous.id;
                 cluster.age_s = previous.age_s + dt;
                 track.id = previous.id;
@@ -1169,12 +1330,19 @@ impl MotionLayer {
                             track.support_history.front().unwrap(),
                             track.support_history.back().unwrap(),
                             self.config.voxel_size_m,
+                            leading_free_ratio,
                         )
                 };
-                track.confirmed = track.observations >= self.config.dynamic_confirm_frames
+                let mut confirmed = track.observations >= self.config.dynamic_confirm_frames
                     && track.moving_frames >= required_motion_frames
                     && track.free_evidence_frames >= self.config.dynamic_free_min_frames
                     && support_translated;
+                if confirmed
+                    && self.is_fov_edge_phantom(cluster, track.support_history.front(), cur_stamp)
+                {
+                    confirmed = false;
+                }
+                track.confirmed = confirmed;
             } else {
                 cluster.id = self.next_cluster_id;
                 self.next_cluster_id = self.next_cluster_id.wrapping_add(1);
@@ -1183,7 +1351,10 @@ impl MotionLayer {
                 track.age_s = 0.0;
                 track.observations = 1;
                 track.moving_frames = 0;
-                track.free_evidence_frames = u32::from(has_free_evidence);
+                track.free_evidence_frames = u32::from(has_free_evidence_single);
+                track.free_hist_cells = [candidate.prior_free_cells, 0, 0];
+                track.free_hist_total = [cluster.cells, 0, 0];
+                track.free_hist_len = 1;
                 track.confirmed = false;
                 track.support_history.push_back(candidate.support);
             }
@@ -1202,6 +1373,7 @@ impl MotionLayer {
                     .min(1.0);
                 track.confidence = cluster.confidence;
                 self.last_dynamic_clusters.push(*cluster);
+                self.last_observed_clusters.push(*cluster);
                 for &m_idx in &self.cluster_members_scratch
                     [candidate.member_start..candidate.member_start + candidate.member_len]
                 {
@@ -1250,6 +1422,8 @@ impl MotionLayer {
         self.cluster_tracks = next_tracks;
         self.last_dynamic_clusters
             .sort_by(|a, b| b.cells.cmp(&a.cells));
+        self.last_observed_clusters
+            .sort_by(|a, b| b.cells.cmp(&a.cells));
         self.stats.dynamic_cells = self.current_dynamic_keys.size();
 
         let keep = if max_clusters == 0 {
@@ -1259,6 +1433,13 @@ impl MotionLayer {
         };
         self.last_clusters_scratch
             .extend_from_slice(&self.last_dynamic_clusters[..keep]);
+        let obs_keep = if max_clusters == 0 {
+            self.last_observed_clusters.len()
+        } else {
+            max_clusters.min(self.last_observed_clusters.len())
+        };
+        self.last_observed_scratch
+            .extend_from_slice(&self.last_observed_clusters[..obs_keep]);
         keep
     }
 

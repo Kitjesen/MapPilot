@@ -312,6 +312,7 @@ struct SupportProfile {
     max_proj: [f64; 16],
     cx: f64,
     cy: f64,
+    cz: f64,
 }
 
 impl Default for SupportProfile {
@@ -320,6 +321,7 @@ impl Default for SupportProfile {
             max_proj: [f64::NEG_INFINITY; 16],
             cx: 0.0,
             cy: 0.0,
+            cz: 0.0,
         }
     }
 }
@@ -338,6 +340,9 @@ struct ClusterTrack {
     observations: u32,
     moving_frames: u32,
     free_evidence_frames: u32,
+    free_hist_cells: [usize; 3],
+    free_hist_total: [usize; 3],
+    free_hist_len: u8,
     confirmed: bool,
     confidence: f64,
     cells: usize,
@@ -429,11 +434,13 @@ pub struct MotionLayer {
     cluster_members_scratch: Vec<u32>,
     cluster_tracks: Vec<ClusterTrack>,
     last_dynamic_clusters: Vec<LtDynamicCluster>,
+    last_observed_clusters: Vec<LtDynamicCluster>,
     last_cluster_update_s: f64,
     next_cluster_id: u32,
     last_sensor_origin: LtSensorOrigin,
     pub(crate) last_points_scratch: Vec<f32>,
     pub(crate) last_clusters_scratch: Vec<LtDynamicCluster>,
+    last_observed_scratch: Vec<LtDynamicCluster>,
     pub(crate) last_volumes_scratch: Vec<LtPredictedVolume>,
 }
 
@@ -472,11 +479,13 @@ impl MotionLayer {
             cluster_members_scratch: Vec::new(),
             cluster_tracks: Vec::new(),
             last_dynamic_clusters: Vec::new(),
+            last_observed_clusters: Vec::new(),
             last_cluster_update_s: -1.0,
             next_cluster_id: 1,
             last_sensor_origin: LtSensorOrigin::default(),
             last_points_scratch: Vec::new(),
             last_clusters_scratch: Vec::new(),
+            last_observed_scratch: Vec::new(),
             last_volumes_scratch: Vec::new(),
         };
         layer.configure(config);
@@ -1336,8 +1345,10 @@ impl MotionLayer {
         self.cluster_members_scratch.clear();
         self.cluster_tracks.clear();
         self.last_dynamic_clusters.clear();
+        self.last_observed_clusters.clear();
         self.last_points_scratch.clear();
         self.last_clusters_scratch.clear();
+        self.last_observed_scratch.clear();
         self.last_volumes_scratch.clear();
         self.last_ray_clearing_s = -1.0;
         self.last_prune_s = -1.0;
@@ -1362,6 +1373,13 @@ impl MotionLayer {
     #[inline]
     pub fn dynamic_clusters(&self) -> &[LtDynamicCluster] {
         &self.last_clusters_scratch
+    }
+
+    /// Confirmed dynamic clusters actively matched on the latest scan
+    /// (excludes unmatched/coasted TTL tracks so static map clearing never carves walls).
+    #[inline]
+    pub fn observed_dynamic_clusters(&self) -> &[LtDynamicCluster] {
+        &self.last_observed_scratch
     }
 
     #[inline]

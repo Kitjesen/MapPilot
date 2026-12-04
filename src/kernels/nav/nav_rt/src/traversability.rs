@@ -73,9 +73,9 @@ impl RigidTransform {
         Self::from_pose_stamp(&odom.pose.pose.position, &odom.pose.pose.orientation, s)
     }
 
-    pub fn from_tf_map_odom(tf: &msg::TFMessage) -> Option<Self> {
+    pub fn from_tf_frames(tf: &msg::TFMessage, parent: &str, child: &str) -> Option<Self> {
         for t in &tf.transforms {
-            if t.header.frame_id == "map" && t.child_frame_id == "odom" {
+            if t.header.frame_id == parent && t.child_frame_id == child {
                 let s = (t.header.stamp.sec as f64) + (t.header.stamp.nanosec as f64) * 1e-9;
                 let pos = msg::Point {
                     x: t.transform.translation.x,
@@ -86,6 +86,54 @@ impl RigidTransform {
             }
         }
         None
+    }
+
+    pub fn from_tf_map_odom(tf: &msg::TFMessage) -> Option<Self> {
+        Self::from_tf_frames(tf, "map", "odom")
+    }
+
+    /// Interpolate translation (LERP) and orientation (shortest-arc SLERP).
+    pub fn interpolate(&self, other: &Self, alpha: f64, stamp_s: f64) -> Self {
+        let t = alpha.clamp(0.0, 1.0);
+        let (mut bx, mut by, mut bz, mut bw) = (other.qx, other.qy, other.qz, other.qw);
+        let mut dot = self.qx * bx + self.qy * by + self.qz * bz + self.qw * bw;
+        if dot < 0.0 {
+            dot = -dot;
+            bx = -bx;
+            by = -by;
+            bz = -bz;
+            bw = -bw;
+        }
+        let (qx, qy, qz, qw) = if dot > 0.9995 {
+            (
+                self.qx + t * (bx - self.qx),
+                self.qy + t * (by - self.qy),
+                self.qz + t * (bz - self.qz),
+                self.qw + t * (bw - self.qw),
+            )
+        } else {
+            let theta = dot.clamp(-1.0, 1.0).acos();
+            let sin_t = theta.sin().max(1e-12);
+            let w0 = ((1.0 - t) * theta).sin() / sin_t;
+            let w1 = (t * theta).sin() / sin_t;
+            (
+                w0 * self.qx + w1 * bx,
+                w0 * self.qy + w1 * by,
+                w0 * self.qz + w1 * bz,
+                w0 * self.qw + w1 * bw,
+            )
+        };
+        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-12);
+        Self {
+            tx: self.tx + t * (other.tx - self.tx),
+            ty: self.ty + t * (other.ty - self.ty),
+            tz: self.tz + t * (other.tz - self.tz),
+            qx: qx / norm,
+            qy: qy / norm,
+            qz: qz / norm,
+            qw: qw / norm,
+            stamp_s,
+        }
     }
 
     pub fn rot_matrix(&self) -> [[f64; 3]; 3] {
@@ -205,9 +253,49 @@ impl TransformBuffer {
         }
     }
 
+    pub fn latest_stamp(&self) -> Option<f64> {
+        self.entries
+            .iter()
+            .map(|&(ts, _)| ts)
+            .reduce(f64::max)
+    }
+
     pub fn sample(&self, stamp_s: f64, max_gap_s: f64) -> Option<(RigidTransform, f64)> {
         if self.entries.is_empty() {
             return None;
+        }
+        // Bracketed LERP + SLERP when two samples surround `stamp_s`.
+        let mut before: Option<(f64, RigidTransform)> = None;
+        let mut after: Option<(f64, RigidTransform)> = None;
+        for &(ts, tf) in &self.entries {
+            if ts <= stamp_s {
+                if before.is_none_or(|(b_ts, _)| ts >= b_ts) {
+                    before = Some((ts, tf));
+                }
+            }
+            if ts >= stamp_s {
+                if after.is_none_or(|(a_ts, _)| ts <= a_ts) {
+                    after = Some((ts, tf));
+                }
+            }
+        }
+        if let (Some((t0, tf0)), Some((t1, tf1))) = (before, after) {
+            let span = t1 - t0;
+            if span <= 1e-9 {
+                return Some((tf0, (stamp_s - t0).abs()));
+            }
+            let max_span = if max_gap_s > 0.0 {
+                (max_gap_s * 2.0).max(0.5)
+            } else {
+                f64::INFINITY
+            };
+            if span <= max_span {
+                let alpha = (stamp_s - t0) / span;
+                let gap = (stamp_s - t0).min(t1 - stamp_s);
+                if max_gap_s <= 0.0 || gap <= max_gap_s {
+                    return Some((tf0.interpolate(&tf1, alpha, stamp_s), gap));
+                }
+            }
         }
         let mut best: Option<(RigidTransform, f64)> = None;
         for &(ts, tf) in &self.entries {
@@ -1002,5 +1090,40 @@ mod tests {
         assert!(overlap);
         assert_eq!(costs[dst.index(2, 2)], 75);
         assert_eq!(costs[dst.index(0, 0)], 100);
+    }
+
+    // TransformBuffer must LERP translation and shortest-arc SLERP rotation across antipodal quats.
+    #[test]
+    fn transform_buffer_slerp_interpolates_midpoint() {
+        let mut buf = TransformBuffer::new(2.0);
+        let tf0 = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.4,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 1.0,
+        };
+        // Yaw = pi/2 with negated (antipodal) quaternion sign.
+        let half = std::f64::consts::FRAC_PI_4;
+        let tf1 = RigidTransform {
+            tx: 2.0,
+            ty: 0.0,
+            tz: 0.6,
+            qx: 0.0,
+            qy: 0.0,
+            qz: -half.sin(),
+            qw: -half.cos(),
+            stamp_s: 1.1,
+        };
+        buf.push(1.0, tf0);
+        buf.push(1.1, tf1);
+        let (mid, gap) = buf.sample(1.05, 0.35).expect("midpoint sample");
+        assert!(gap <= 0.051);
+        assert!((mid.tx - 1.0).abs() < 1e-6);
+        assert!((mid.tz - 0.5).abs() < 1e-6);
+        assert!((mid.to_pose6d().yaw - std::f64::consts::FRAC_PI_4).abs() < 1e-5);
     }
 }

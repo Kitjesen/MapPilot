@@ -167,6 +167,8 @@ impl Mppi3dController {
         // Pure in-place rotations above RL gait deadband + full brake (brake only on steep stairs).
         let rot_wf: &[f64] = if in_stair_regime {
             &[0.0]
+        } else if self.align_turn_dir < 0 {
+            &[-1.0_f64, 1.0, -0.70, 0.70, 0.0]
         } else {
             &[1.0_f64, -1.0, 0.70, -0.70, 0.0]
         };
@@ -285,6 +287,7 @@ impl Mppi3dController {
         &mut self,
         start_idx: usize,
         noise_count: usize,
+        center: &[[f64; 3]; HORIZON_STEPS],
         v_max: f64,
         vy_max: f64,
         w_max: f64,
@@ -299,9 +302,9 @@ impl Mppi3dController {
             let dst = &mut self.candidates[idx];
             for t in 0..HORIZON_STEPS {
                 dst[t] = [
-                    (self.u_seq[t][0] + noise[t][0] * v_max).clamp(0.0, v_max),
-                    (self.u_seq[t][1] + noise[t][1] * vy_max).clamp(-vy_max, vy_max),
-                    (self.u_seq[t][2] + noise[t][2] * w_max).clamp(-w_max, w_max),
+                    (center[t][0] + noise[t][0] * v_max).clamp(0.0, v_max),
+                    (center[t][1] + noise[t][1] * vy_max).clamp(-vy_max, vy_max),
+                    (center[t][2] + noise[t][2] * w_max).clamp(-w_max, w_max),
                 ];
             }
             idx += 1;
@@ -346,7 +349,12 @@ impl Mppi3dController {
             let err_fwd = cy * dx + s_y * dy;
             let err_lat = -s_y * dx + cy * dy;
             let yaw_err = err_lat.atan2(err_fwd);
-            let wz = (1.9 * yaw_err).clamp(-w_max, w_max);
+            let eff_yaw_err = if self.align_turn_dir != 0 && yaw_err.abs() > PI - 0.50 {
+                yaw_err.abs() * (self.align_turn_dir as f64)
+            } else {
+                yaw_err
+            };
+            let wz = (1.9 * eff_yaw_err).clamp(-w_max, w_max);
             let ay = yaw_err.abs();
             let align_scale = if ay >= 1.10 {
                 0.0
@@ -450,6 +458,7 @@ impl Mppi3dController {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_reverse_yield_seeds(
         &mut self,
+        start_idx: usize,
         pos: [f64; 3],
         start_cy: f64,
         start_sy: f64,
@@ -468,8 +477,11 @@ impl Mppi3dController {
             (0.0, 0.0, -1.0, 0),
             (0.0, 0.0, 1.0, 0),
         ];
-        let mut idx = 0usize;
+        let mut idx = start_idx;
         for &(v_frac, wz_bias, vy_sign, center_steps) in &specs {
+            if idx >= K_MAX_TOTAL {
+                break;
+            }
             let vx = -(v_frac * v_rev_max);
             let mut seq = [[0.0; 3]; HORIZON_STEPS];
             let mut sx = pos[0];
@@ -525,6 +537,9 @@ impl Mppi3dController {
         let spark_count = if narrow_bottleneck { 6 } else { 4 };
         let wz_s = 0.85_f64.min(w_max);
         for &(v_frac, side, delay_t) in &spark_specs[..spark_count] {
+            if idx >= K_MAX_TOTAL {
+                break;
+            }
             let mut seq = [[0.0; 3]; HORIZON_STEPS];
             let vx_swing = -(v_frac * v_rev_max);
             let vx_align = -(0.55 * v_frac * v_rev_max);
@@ -553,6 +568,9 @@ impl Mppi3dController {
         // while sliding deeper into the shoulder and braking to hold clear of the oncoming lane.
         if !narrow_bottleneck {
             for &side_y in &[-1.0_f64, 1.0_f64] {
+                if idx >= K_MAX_TOTAL {
+                    break;
+                }
                 let mut seq = [[0.0; 3]; HORIZON_STEPS];
                 let mut sx = pos[0];
                 let mut sy = pos[1];
@@ -594,8 +612,10 @@ impl Mppi3dController {
 
     /// Axial reverse-retreat seeds for blocked steep narrow stairs (keeps body aligned to stair
     /// tangent without broadside turning; zero blind reverse if rear voxels are occupied).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_stair_retreat_seeds(
         &mut self,
+        start_idx: usize,
         pos: [f64; 3],
         start_cy: f64,
         start_sy: f64,
@@ -610,8 +630,11 @@ impl Mppi3dController {
             (0.85, 0.04),
             (0.85, -0.04),
         ];
-        let mut idx = 0usize;
+        let mut idx = start_idx;
         for &(v_frac, vy_off) in &specs {
+            if idx >= K_MAX_TOTAL {
+                break;
+            }
             let vx = -(v_frac * v_rev_max);
             let mut seq = [[0.0; 3]; HORIZON_STEPS];
             let mut sx = pos[0];
@@ -641,6 +664,35 @@ impl Mppi3dController {
                 s_y = ms * ch + mc * sh;
             }
             self.candidates[idx] = seq;
+            idx += 1;
+        }
+        idx
+    }
+
+    /// Build 6 short strict reverse-arc / 3-point-turn seeds for narrow static dead-end bays
+    /// when forward/spin/strafe rollouts fail or cannot move.
+    pub(super) fn build_static_backout_seeds(
+        &mut self,
+        start_idx: usize,
+        v_back_max: f64,
+        w_max: f64,
+    ) -> usize {
+        let specs: [(f64, f64); 6] = [
+            (-0.24, 0.0),
+            (-0.30, 0.0),
+            (-0.26, 0.35),
+            (-0.26, -0.35),
+            (-0.28, 0.65),
+            (-0.28, -0.65),
+        ];
+        let mut idx = start_idx;
+        for &(vx_raw, wf) in &specs {
+            if idx >= K_MAX_TOTAL {
+                break;
+            }
+            let vx = vx_raw.clamp(-v_back_max, 0.0);
+            let wz = (wf * w_max).clamp(-w_max, w_max);
+            self.candidates[idx] = [[vx, 0.0, wz]; HORIZON_STEPS];
             idx += 1;
         }
         idx

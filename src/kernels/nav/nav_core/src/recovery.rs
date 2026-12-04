@@ -291,8 +291,24 @@ impl RotateRecovery {
     }
 
     #[inline]
-    fn grid_turn_clear(grid: Option<&ScanGridView<'_>>, pos: [f64; 3], yaw: f64, target_yaw: f64) -> bool {
-        grid.is_some_and(|g| g.turn_clear(pos, yaw, target_yaw))
+    fn effective_yaw_speed(&self, max_yaw_rate: f64) -> f64 {
+        let cap = if max_yaw_rate.is_finite() && max_yaw_rate > 0.0 {
+            self.config.rotate_speed.min(max_yaw_rate)
+        } else {
+            self.config.rotate_speed
+        };
+        cap.max(0.15)
+    }
+
+    #[inline]
+    fn grid_turn_clear(
+        grid: Option<&ScanGridView<'_>>,
+        pos: [f64; 3],
+        yaw: f64,
+        target_yaw: f64,
+        duration_s: f64,
+    ) -> bool {
+        grid.is_some_and(|g| g.turn_clear_horizon(pos, yaw, target_yaw, duration_s))
     }
 
     #[inline]
@@ -306,8 +322,9 @@ impl RotateRecovery {
         pos: [f64; 3],
         yaw: f64,
         target: [f64; 3],
+        support_height_m: f64,
     ) -> bool {
-        grid.is_some_and(|g| g.escape_clear(pos, yaw, target))
+        grid.is_some_and(|g| g.escape_clear_supported(pos, yaw, target, support_height_m))
     }
 
     fn turn_direction_open(
@@ -315,8 +332,11 @@ impl RotateRecovery {
         pos: [f64; 3],
         yaw: f64,
         target_yaw: f64,
+        yaw_speed: f64,
+        support_height_m: f64,
     ) -> bool {
-        if !Self::grid_turn_clear(grid, pos, yaw, target_yaw) {
+        let dur = (normalize_angle(target_yaw - yaw).abs() / yaw_speed).clamp(0.0, 2.0);
+        if !Self::grid_turn_clear(grid, pos, yaw, target_yaw, dur) {
             return false;
         }
         let exit_probe = [
@@ -324,7 +344,7 @@ impl RotateRecovery {
             pos[1] + 0.35 * target_yaw.sin(),
             pos[2],
         ];
-        Self::grid_escape_clear(grid, pos, target_yaw, exit_probe)
+        Self::grid_escape_clear(grid, pos, target_yaw, exit_probe, support_height_m)
     }
 
     fn any_turn_open(
@@ -332,9 +352,69 @@ impl RotateRecovery {
         pos: [f64; 3],
         yaw: f64,
         turn_probe: f64,
+        yaw_speed: f64,
+        support_height_m: f64,
     ) -> bool {
-        Self::turn_direction_open(grid, pos, yaw, yaw + turn_probe)
-            || Self::turn_direction_open(grid, pos, yaw, yaw - turn_probe)
+        Self::turn_direction_open(grid, pos, yaw, yaw + turn_probe, yaw_speed, support_height_m)
+            || Self::turn_direction_open(
+                grid,
+                pos,
+                yaw,
+                yaw - turn_probe,
+                yaw_speed,
+                support_height_m,
+            )
+    }
+
+    fn surrounded_only_by_predictions(
+        &self,
+        grid: Option<&ScanGridView<'_>>,
+        pos: [f64; 3],
+        yaw: f64,
+        base_step: f64,
+        support_height_m: f64,
+    ) -> bool {
+        let Some(g) = grid else {
+            return false;
+        };
+        if !g.grid.valid() || g.grid.predictions().is_empty() {
+            return false;
+        }
+        if g.grid
+            .measured_segment_occupancy(g.bits, pos, yaw, pos, yaw, true)
+            != 0
+        {
+            return false;
+        }
+        if g.grid
+            .measured_segment_occupancy(g.bits, pos, yaw, pos, yaw + base_step, true)
+            == 0
+            || g.grid
+                .measured_segment_occupancy(g.bits, pos, yaw, pos, yaw - base_step, true)
+                == 0
+        {
+            return true;
+        }
+        let probe_dist = self.config.escape_distance_m.min(0.25);
+        let check_support = support_height_m.is_finite()
+            && support_height_m > 0.05
+            && g.has_ground_support(pos, support_height_m);
+        for &deg in &ESCAPE_ANGLES_DEG {
+            let ang = yaw + deg * DEG_TO_RAD;
+            let target = [
+                pos[0] + probe_dist * ang.cos(),
+                pos[1] + probe_dist * ang.sin(),
+                pos[2],
+            ];
+            if g.grid
+                .measured_segment_occupancy(g.bits, pos, yaw, target, yaw, true)
+                == 0
+                && (!check_support || g.has_ground_support(target, support_height_m))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn begin_escape_leg(&mut self, cand: EscapeCandidate, pos: [f64; 3], turn_open: bool) {
@@ -350,6 +430,7 @@ impl RotateRecovery {
         self.last_escape_dir_idx = Some(cand.dir_index);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_next_after_progress(
         &mut self,
         grid: Option<&ScanGridView<'_>>,
@@ -357,10 +438,20 @@ impl RotateRecovery {
         yaw: f64,
         turn_probe: f64,
         total_moved: f64,
+        yaw_speed: f64,
+        support_height_m: f64,
     ) -> Option<EscapeCandidate> {
         self.prior_escape_moved_m = total_moved;
         self.escape_leg_moved_m = 0.0;
-        if let Some(cand) = self.select_escape_direction(grid, pos, yaw, false, turn_probe) {
+        if let Some(cand) = self.select_escape_direction(
+            grid,
+            pos,
+            yaw,
+            false,
+            turn_probe,
+            yaw_speed,
+            support_height_m,
+        ) {
             return Some(cand);
         }
         if total_moved - self.last_dir_reset_moved_m >= 0.30 {
@@ -369,12 +460,25 @@ impl RotateRecovery {
                 self.tried_escape_dirs[last] = true;
             }
             self.last_dir_reset_moved_m = total_moved;
-            return self.select_escape_direction(grid, pos, yaw, false, turn_probe);
+            return self.select_escape_direction(
+                grid,
+                pos,
+                yaw,
+                false,
+                turn_probe,
+                yaw_speed,
+                support_height_m,
+            );
         }
         None
     }
 
-    fn in_bilateral_slot(grid: Option<&ScanGridView<'_>>, pos: [f64; 3], yaw: f64) -> bool {
+    fn in_bilateral_slot(
+        grid: Option<&ScanGridView<'_>>,
+        pos: [f64; 3],
+        yaw: f64,
+        support_height_m: f64,
+    ) -> bool {
         let left_ang = yaw + 0.5 * PI;
         let right_ang = yaw - 0.5 * PI;
         let left_probe = [
@@ -387,11 +491,17 @@ impl RotateRecovery {
             pos[1] + 0.30 * right_ang.sin(),
             pos[2],
         ];
-        !Self::grid_escape_clear(grid, pos, yaw, left_probe)
-            && !Self::grid_escape_clear(grid, pos, yaw, right_probe)
+        !Self::grid_escape_clear(grid, pos, yaw, left_probe, support_height_m)
+            && !Self::grid_escape_clear(grid, pos, yaw, right_probe, support_height_m)
     }
 
-    fn side_exit_score(grid: Option<&ScanGridView<'_>>, pos: [f64; 3], yaw: f64, sign: i32) -> i32 {
+    fn side_exit_score(
+        grid: Option<&ScanGridView<'_>>,
+        pos: [f64; 3],
+        yaw: f64,
+        sign: i32,
+        support_height_m: f64,
+    ) -> i32 {
         let mut score = 0;
         for (angle_rad, dist_m) in [(0.785, 0.60), (0.5 * PI, 0.60), (0.5 * PI, 1.00)] {
             let target_yaw = yaw + (sign as f64) * angle_rad;
@@ -400,7 +510,7 @@ impl RotateRecovery {
                 pos[1] + dist_m * target_yaw.sin(),
                 pos[2],
             ];
-            if Self::grid_escape_clear(grid, pos, target_yaw, target) {
+            if Self::grid_escape_clear(grid, pos, target_yaw, target, support_height_m) {
                 score += 1;
             }
         }
@@ -466,6 +576,7 @@ impl RotateRecovery {
         self.next_dir
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_escape_direction(
         &self,
         grid: Option<&ScanGridView<'_>>,
@@ -473,6 +584,8 @@ impl RotateRecovery {
         yaw: f64,
         turn_open: bool,
         turn_probe: f64,
+        yaw_speed: f64,
+        support_height_m: f64,
     ) -> Option<EscapeCandidate> {
         let start_clear = Self::grid_pose_clear(grid, pos, yaw);
         let open_probe = if start_clear {
@@ -489,19 +602,19 @@ impl RotateRecovery {
         ];
         let dir_clear = |wx: f64, wy: f64, dist: f64| -> Option<[f64; 3]> {
             let target = [pos[0] + dist * wx, pos[1] + dist * wy, pos[2]];
-            if !Self::grid_escape_clear(grid, pos, yaw, target) {
+            if !Self::grid_escape_clear(grid, pos, yaw, target, support_height_m) {
                 return None;
             }
             if start_clear {
                 let mid = [pos[0] + 0.5 * dist * wx, pos[1] + 0.5 * dist * wy, pos[2]];
-                if !Self::grid_escape_clear(grid, pos, yaw, mid) {
+                if !Self::grid_escape_clear(grid, pos, yaw, mid, support_height_m) {
                     return None;
                 }
             }
             Some(target)
         };
         let goal_vec = self.goal_unit_xy(pos);
-        let bilateral_slot = Self::in_bilateral_slot(grid, pos, yaw);
+        let bilateral_slot = Self::in_bilateral_slot(grid, pos, yaw, support_height_m);
 
         // Priority 1: when in-place turning is blocked, prefer the shortest 3D-clear
         // step that opens a safe in-place turn (e.g. sidestepping off one wall or
@@ -529,7 +642,14 @@ impl RotateRecovery {
                     let Some(target) = dir_clear(wx, wy, dist) else {
                         continue;
                     };
-                    if !Self::any_turn_open(grid, target, yaw, turn_probe) {
+                    if !Self::any_turn_open(
+                        grid,
+                        target,
+                        yaw,
+                        turn_probe,
+                        yaw_speed,
+                        support_height_m,
+                    ) {
                         continue;
                     }
                     let goal_dot = goal_vec.map_or(0.0, |(gx, gy, _)| wx * gx + wy * gy);
@@ -646,13 +766,26 @@ impl RotateRecovery {
                 } else {
                     0.0
                 };
-                let turn_bonus = if Self::any_turn_open(grid, target, yaw, turn_probe) {
+                let turn_bonus = if Self::any_turn_open(
+                    grid,
+                    target,
+                    yaw,
+                    turn_probe,
+                    yaw_speed,
+                    support_height_m,
+                ) {
                     1.0
                 } else {
                     0.0
                 };
                 let ahead_target = [target[0] + 0.45 * wx, target[1] + 0.45 * wy, target[2]];
-                let runway_bonus = if Self::grid_escape_clear(grid, target, yaw, ahead_target) {
+                let runway_bonus = if Self::grid_escape_clear(
+                    grid,
+                    target,
+                    yaw,
+                    ahead_target,
+                    support_height_m,
+                ) {
                     0.40
                 } else {
                     0.0
@@ -699,13 +832,16 @@ impl RotateRecovery {
         max_yaw_rate: f64,
         now_s: f64,
         from_escape_timeout: bool,
+        support_height_m: f64,
     ) -> LtNavRecoveryStep {
         let escaped_m = self.total_escape_moved(pos);
         self.prior_escape_moved_m = escaped_m;
         self.escape_leg_moved_m = 0.0;
+        let yaw_speed = self.effective_yaw_speed(max_yaw_rate);
 
         let clear_score = |sign: i32| -> i32 {
-            if !Self::grid_turn_clear(grid, pos, yaw, yaw + (sign as f64) * base_step) {
+            let base_dur = (base_step / yaw_speed).clamp(0.0, 2.0);
+            if !Self::grid_turn_clear(grid, pos, yaw, yaw + (sign as f64) * base_step, base_dur) {
                 return 0;
             }
             let mut score = 1;
@@ -713,7 +849,8 @@ impl RotateRecovery {
                 if probe <= base_step + 1e-6 {
                     continue;
                 }
-                if Self::grid_turn_clear(grid, pos, yaw, yaw + (sign as f64) * probe) {
+                let dur = (probe / yaw_speed).clamp(0.0, 2.0);
+                if Self::grid_turn_clear(grid, pos, yaw, yaw + (sign as f64) * probe, dur) {
                     score += 1;
                 } else {
                     break;
@@ -748,8 +885,8 @@ impl RotateRecovery {
             self.dir = -preferred;
             self.flipped = pref_score == 0;
         } else if opp_score == pref_score {
-            let pref_exit = Self::side_exit_score(grid, pos, yaw, preferred);
-            let opp_exit = Self::side_exit_score(grid, pos, yaw, -preferred);
+            let pref_exit = Self::side_exit_score(grid, pos, yaw, preferred, support_height_m);
+            let opp_exit = Self::side_exit_score(grid, pos, yaw, -preferred, support_height_m);
             let take_opp = (straight_or_no_goal && opp_exit > pref_exit)
                 || (pref_exit == 0 && opp_exit > 0);
             self.dir = if take_opp { -preferred } else { preferred };
@@ -788,6 +925,30 @@ impl RotateRecovery {
         now_s: f64,
         max_linear_speed: f64,
     ) -> LtNavRecoveryStep {
+        self.step_with_context(
+            grid,
+            pos,
+            yaw,
+            max_yaw_rate,
+            now_s,
+            max_linear_speed,
+            0.38,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_context(
+        &mut self,
+        grid: Option<&ScanGridView<'_>>,
+        pos: [f64; 3],
+        yaw: f64,
+        max_yaw_rate: f64,
+        now_s: f64,
+        max_linear_speed: f64,
+        support_height_m: f64,
+        on_stair: bool,
+    ) -> LtNavRecoveryStep {
         if !finite_pose(pos, yaw) || !now_s.is_finite() {
             self.reset();
             return LtNavRecoveryStep {
@@ -798,7 +959,14 @@ impl RotateRecovery {
                 cmd: LtNavTwist::default(),
             };
         }
+        if on_stair {
+            return self.finish_attempt(
+                LT_RECOVERY_STATUS_BLOCKED,
+                LT_RECOVERY_REASON_SURROUNDED_BLOCKED,
+            );
+        }
 
+        let yaw_speed = self.effective_yaw_speed(max_yaw_rate);
         let base_step = self.config.check_step.min(self.config.rotate_angle);
         let turn_probe = self
             .config
@@ -825,7 +993,8 @@ impl RotateRecovery {
             self.moved_or_rotated = false;
             self.tried_escape_dirs = [false; 8];
 
-            let turn_open = Self::any_turn_open(grid, pos, yaw, turn_probe);
+            let turn_open =
+                Self::any_turn_open(grid, pos, yaw, turn_probe, yaw_speed, support_height_m);
             let pose_clear = Self::grid_pose_clear(grid, pos, yaw);
             // Turn-first: rotate in place whenever pose and turn sweep are clear;
             // translate first only when grazing an obstacle, turn-locked, or retrying.
@@ -833,10 +1002,17 @@ impl RotateRecovery {
                 linear_enabled && (!turn_open || !pose_clear || self.attempt_count > 0);
 
             if need_escape {
-                self.bilateral_slot_escape |= Self::in_bilateral_slot(grid, pos, yaw);
-                if let Some(cand) =
-                    self.select_escape_direction(grid, pos, yaw, turn_open, turn_probe)
-                {
+                self.bilateral_slot_escape |=
+                    Self::in_bilateral_slot(grid, pos, yaw, support_height_m);
+                if let Some(cand) = self.select_escape_direction(
+                    grid,
+                    pos,
+                    yaw,
+                    turn_open,
+                    turn_probe,
+                    yaw_speed,
+                    support_height_m,
+                ) {
                     self.begin_escape_leg(cand, pos, turn_open);
                 } else if !turn_open && grid.is_some() {
                     // Wait briefly for transient narrow-corridor voxel jitter to clear before failing.
@@ -850,12 +1026,26 @@ impl RotateRecovery {
                     self.escape_leg_moved_m = 0.0;
                 } else {
                     return self.enter_rotate_phase(
-                        grid, pos, yaw, base_step, max_yaw_rate, now_s, false,
+                        grid,
+                        pos,
+                        yaw,
+                        base_step,
+                        max_yaw_rate,
+                        now_s,
+                        false,
+                        support_height_m,
                     );
                 }
             } else {
                 return self.enter_rotate_phase(
-                    grid, pos, yaw, base_step, max_yaw_rate, now_s, false,
+                    grid,
+                    pos,
+                    yaw,
+                    base_step,
+                    max_yaw_rate,
+                    now_s,
+                    false,
+                    support_height_m,
                 );
             }
         }
@@ -873,22 +1063,60 @@ impl RotateRecovery {
 
         if self.phase == LT_RECOVERY_PHASE_ESCAPE_TRANSLATE {
             if self.escape_target_dist_m <= 0.0 {
-                if let Some(cand) =
-                    self.select_escape_direction(grid, pos, yaw, false, turn_probe)
-                {
+                if let Some(cand) = self.select_escape_direction(
+                    grid,
+                    pos,
+                    yaw,
+                    false,
+                    turn_probe,
+                    yaw_speed,
+                    support_height_m,
+                ) {
                     self.phase_start_time_s = now_s;
                     self.begin_escape_leg(cand, pos, false);
-                } else if Self::any_turn_open(grid, pos, yaw, turn_probe) {
+                } else if Self::any_turn_open(
+                    grid,
+                    pos,
+                    yaw,
+                    turn_probe,
+                    yaw_speed,
+                    support_height_m,
+                ) {
                     return self.enter_rotate_phase(
-                        grid, pos, yaw, base_step, max_yaw_rate, now_s, false,
+                        grid,
+                        pos,
+                        yaw,
+                        base_step,
+                        max_yaw_rate,
+                        now_s,
+                        false,
+                        support_height_m,
                     );
                 } else {
-                    let dwell = SURROUNDED_DWELL_S
-                        .min(self.config.escape_timeout_s)
-                        .min(self.config.timeout_s);
+                    let dynamic_only = self.surrounded_only_by_predictions(
+                        grid,
+                        pos,
+                        yaw,
+                        base_step,
+                        support_height_m,
+                    );
+                    let dwell = if dynamic_only {
+                        self.config.timeout_s
+                    } else {
+                        SURROUNDED_DWELL_S
+                            .min(self.config.escape_timeout_s)
+                            .min(self.config.timeout_s)
+                    };
                     if now_s - self.start_time_s >= dwell {
                         return self.enter_rotate_phase(
-                            grid, pos, yaw, base_step, max_yaw_rate, now_s, false,
+                            grid,
+                            pos,
+                            yaw,
+                            base_step,
+                            max_yaw_rate,
+                            now_s,
+                            dynamic_only,
+                            support_height_m,
                         );
                     }
                     return LtNavRecoveryStep {
@@ -913,7 +1141,8 @@ impl RotateRecovery {
                 }
             }
 
-            let turn_now_open = Self::any_turn_open(grid, pos, yaw, turn_probe);
+            let turn_now_open =
+                Self::any_turn_open(grid, pos, yaw, turn_probe, yaw_speed, support_height_m);
             let min_straight_finish = self.config.escape_distance_m.min(0.15);
 
             let total_timeout = if self.bilateral_slot_escape && self.moved_or_rotated {
@@ -937,7 +1166,14 @@ impl RotateRecovery {
                         .finish_attempt(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ESCAPE_DONE);
                 }
                 return self.enter_rotate_phase(
-                    grid, pos, yaw, base_step, max_yaw_rate, now_s, true,
+                    grid,
+                    pos,
+                    yaw,
+                    base_step,
+                    max_yaw_rate,
+                    now_s,
+                    true,
+                    support_height_m,
                 );
             }
 
@@ -947,11 +1183,18 @@ impl RotateRecovery {
                 && Self::grid_pose_clear(grid, pos, yaw);
             if turn_just_opened {
                 return self.enter_rotate_phase(
-                    grid, pos, yaw, base_step, max_yaw_rate, now_s, false,
+                    grid,
+                    pos,
+                    yaw,
+                    base_step,
+                    max_yaw_rate,
+                    now_s,
+                    false,
+                    support_height_m,
                 );
             }
             if along_moved >= self.escape_target_dist_m {
-                let bilateral_slot_now = Self::in_bilateral_slot(grid, pos, yaw);
+                let bilateral_slot_now = Self::in_bilateral_slot(grid, pos, yaw, support_height_m);
                 self.bilateral_slot_escape |= bilateral_slot_now;
                 let max_escape_m = if self.bilateral_slot_escape {
                     (4.0 * self.config.escape_distance_m).max(3.0)
@@ -967,9 +1210,15 @@ impl RotateRecovery {
                     && is_reversing
                     && total_moved + 0.10 < max_escape_m
                 {
-                    if let Some(next) =
-                        self.select_escape_direction(grid, pos, yaw, false, turn_probe)
-                    {
+                    if let Some(next) = self.select_escape_direction(
+                        grid,
+                        pos,
+                        yaw,
+                        false,
+                        turn_probe,
+                        yaw_speed,
+                        support_height_m,
+                    ) {
                         let next_fwd_dot =
                             yaw.cos() * next.world_dx + yaw.sin() * next.world_dy;
                         let next_target = [
@@ -978,7 +1227,14 @@ impl RotateRecovery {
                             pos[2],
                         ];
                         if next_fwd_dot > -0.5
-                            && Self::any_turn_open(grid, next_target, yaw, turn_probe)
+                            && Self::any_turn_open(
+                                grid,
+                                next_target,
+                                yaw,
+                                turn_probe,
+                                yaw_speed,
+                                support_height_m,
+                            )
                         {
                             self.prior_escape_moved_m = total_moved;
                             self.escape_leg_moved_m = 0.0;
@@ -1011,7 +1267,7 @@ impl RotateRecovery {
                         pos[1] + step_ext * self.escape_world_dy,
                         pos[2],
                     ];
-                    if Self::grid_escape_clear(grid, pos, yaw, ext_target) {
+                    if Self::grid_escape_clear(grid, pos, yaw, ext_target, support_height_m) {
                         self.escape_target_dist_m = along_moved + step_ext;
                         if self.bilateral_slot_escape {
                             self.phase_start_time_s = now_s;
@@ -1023,6 +1279,8 @@ impl RotateRecovery {
                             yaw,
                             turn_probe,
                             total_moved,
+                            yaw_speed,
+                            support_height_m,
                         ) {
                             self.begin_escape_leg(next, pos, false);
                             if self.bilateral_slot_escape {
@@ -1035,7 +1293,14 @@ impl RotateRecovery {
                             );
                         } else {
                             return self.enter_rotate_phase(
-                                grid, pos, yaw, base_step, max_yaw_rate, now_s, false,
+                                grid,
+                                pos,
+                                yaw,
+                                base_step,
+                                max_yaw_rate,
+                                now_s,
+                                false,
+                                support_height_m,
                             );
                         }
                     }
@@ -1044,7 +1309,14 @@ impl RotateRecovery {
                         .finish_attempt(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ESCAPE_DONE);
                 } else {
                     return self.enter_rotate_phase(
-                        grid, pos, yaw, base_step, max_yaw_rate, now_s, false,
+                        grid,
+                        pos,
+                        yaw,
+                        base_step,
+                        max_yaw_rate,
+                        now_s,
+                        false,
+                        support_height_m,
                     );
                 }
             }
@@ -1056,13 +1328,17 @@ impl RotateRecovery {
                 pos[1] + lookahead * self.escape_world_dy,
                 pos[2],
             ];
-            if lookahead > 1e-6 && !Self::grid_escape_clear(grid, pos, yaw, check_pos) {
+            if lookahead > 1e-6
+                && !Self::grid_escape_clear(grid, pos, yaw, check_pos, support_height_m)
+            {
                 if let Some(next) = self.select_next_after_progress(
                     grid,
                     pos,
                     yaw,
                     turn_probe,
                     total_moved,
+                    yaw_speed,
+                    support_height_m,
                 ) {
                     self.begin_escape_leg(next, pos, false);
                 } else if !turn_now_open && total_moved >= min_straight_finish {
@@ -1070,7 +1346,14 @@ impl RotateRecovery {
                         .finish_attempt(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ESCAPE_DONE);
                 } else {
                     return self.enter_rotate_phase(
-                        grid, pos, yaw, base_step, max_yaw_rate, now_s, false,
+                        grid,
+                        pos,
+                        yaw,
+                        base_step,
+                        max_yaw_rate,
+                        now_s,
+                        false,
+                        support_height_m,
                     );
                 }
             }
@@ -1100,8 +1383,14 @@ impl RotateRecovery {
         }
 
         let step_check = self.config.check_step.min(remaining).max(0.05);
-        let next_step_clear =
-            Self::grid_turn_clear(grid, pos, yaw, yaw + (self.dir as f64) * step_check);
+        let turn_dur = (remaining / yaw_speed).clamp(0.0, 2.0);
+        let next_step_clear = Self::grid_turn_clear(
+            grid,
+            pos,
+            yaw,
+            yaw + (self.dir as f64) * step_check,
+            turn_dur,
+        );
 
         let min_early = if escaped_m >= 0.20 {
             self.config.early_exit_angle_rad.min(0.45)
@@ -1118,7 +1407,7 @@ impl RotateRecovery {
             });
         if self.accumulated_angle >= min_early
             && !keep_aligning_to_goal
-            && Self::grid_escape_clear(grid, pos, yaw, ahead)
+            && Self::grid_escape_clear(grid, pos, yaw, ahead, support_height_m)
         {
             return self.finish_attempt(
                 LT_RECOVERY_STATUS_DONE,
@@ -1150,15 +1439,22 @@ impl RotateRecovery {
             let flip_probe = (self.accumulated_angle
                 + self.config.early_exit_angle_rad.max(step_check))
             .min(self.config.rotate_angle);
+            let flip_dur = (flip_probe / yaw_speed).clamp(0.0, 2.0);
             if !self.flipped
-                && Self::grid_turn_clear(grid, pos, yaw, yaw - (self.dir as f64) * flip_probe)
+                && Self::grid_turn_clear(
+                    grid,
+                    pos,
+                    yaw,
+                    yaw - (self.dir as f64) * flip_probe,
+                    flip_dur,
+                )
             {
                 self.dir = -self.dir;
                 self.flipped = true;
                 self.accumulated_angle = 0.0;
             } else {
                 // Resume linear escape if rotation stalled inside a slot before clearing an exit.
-                let bilateral_slot_now = Self::in_bilateral_slot(grid, pos, yaw);
+                let bilateral_slot_now = Self::in_bilateral_slot(grid, pos, yaw, support_height_m);
                 self.bilateral_slot_escape |= bilateral_slot_now;
                 let max_escape_m = if self.bilateral_slot_escape {
                     (4.0 * self.config.escape_distance_m).max(3.0)
@@ -1166,16 +1462,23 @@ impl RotateRecovery {
                     (2.0 * self.config.escape_distance_m).min(0.70)
                 };
                 if linear_enabled
-                    && (!self.moved_or_rotated || !Self::grid_escape_clear(grid, pos, yaw, ahead))
+                    && (!self.moved_or_rotated
+                        || !Self::grid_escape_clear(grid, pos, yaw, ahead, support_height_m))
                     && escaped_m + 0.15 < max_escape_m
                     && now_s - self.start_time_s + 0.30 < total_timeout
                 {
                     if self.bilateral_slot_escape {
                         self.tried_escape_dirs = [false; 8];
                     }
-                    if let Some(cand) =
-                        self.select_escape_direction(grid, pos, yaw, false, turn_probe)
-                    {
+                    if let Some(cand) = self.select_escape_direction(
+                        grid,
+                        pos,
+                        yaw,
+                        false,
+                        turn_probe,
+                        yaw_speed,
+                        support_height_m,
+                    ) {
                         self.phase_start_time_s = now_s;
                         self.begin_escape_leg(cand, pos, false);
                         return self.escape_step_result(yaw, max_linear_speed);
@@ -1278,7 +1581,9 @@ pub struct LtNavBlockageGateOutput {
 #[derive(Clone, Debug)]
 pub struct BlockageGate {
     align_flip_dir: i32,
-    blocked_since_s: f64,
+    blocked_accum_s: f64,
+    last_tick_s: f64,
+    was_blocked: bool,
     clear_since_s: f64,
 }
 
@@ -1286,7 +1591,9 @@ impl Default for BlockageGate {
     fn default() -> Self {
         Self {
             align_flip_dir: 0,
-            blocked_since_s: -1.0,
+            blocked_accum_s: 0.0,
+            last_tick_s: -1.0,
+            was_blocked: false,
             clear_since_s: -1.0,
         }
     }
@@ -1295,12 +1602,15 @@ impl Default for BlockageGate {
 impl BlockageGate {
     pub fn reset(&mut self) {
         self.align_flip_dir = 0;
-        self.blocked_since_s = -1.0;
+        self.blocked_accum_s = 0.0;
+        self.last_tick_s = -1.0;
+        self.was_blocked = false;
         self.clear_since_s = -1.0;
     }
 
     pub fn clear_blocked_timer(&mut self) {
-        self.blocked_since_s = -1.0;
+        self.blocked_accum_s = 0.0;
+        self.was_blocked = false;
         self.clear_since_s = -1.0;
     }
 
@@ -1413,7 +1723,7 @@ impl BlockageGate {
         } else {
             0.0
         };
-        let decelerating = body_speed >= 0.1;
+        let decelerating = body_speed >= 0.20;
 
         let mut out = LtNavBlockageGateOutput {
             action: LT_BLOCKAGE_ACTION_CONTINUE,
@@ -1426,17 +1736,33 @@ impl BlockageGate {
             blocked_radius_m: 0.0,
         };
 
+        let ts = input.timestamp_s;
+        if ts.is_finite() && self.last_tick_s >= 0.0 && ts < self.last_tick_s {
+            self.clear_blocked_timer();
+            self.last_tick_s = ts;
+        }
+        let raw_dt = if ts.is_finite() && self.last_tick_s >= 0.0 {
+            (ts - self.last_tick_s).max(0.0)
+        } else {
+            0.0
+        };
+
         const CLEAR_HOLD_DURING_ALIGN_S: f64 = 0.60;
         const CLEAR_HOLD_LINEAR_S: f64 = 0.25;
-        if input.prediction_count > 0 || (effective_near_field_stop && decelerating) {
-            self.blocked_since_s = -1.0;
+        if input.prediction_count > 0 {
+            // Pause accumulated blockage while dynamic predictions are active so intermittent
+            // passing actors never starve static barricade replanning indefinitely.
+            self.was_blocked = false;
             self.clear_since_s = -1.0;
+        } else if effective_near_field_stop && decelerating {
+            self.clear_blocked_timer();
         } else if input.plan_ready != 0 && !align_turn_blocked {
+            self.was_blocked = false;
             let stationary_align =
                 input.execution_frozen != 0 && input.cmd_vx.hypot(input.cmd_vy) <= 1e-6;
             let moving_freely = !stationary_align && body_speed >= 0.20;
-            if self.blocked_since_s < 0.0 || moving_freely {
-                self.blocked_since_s = -1.0;
+            if self.blocked_accum_s <= 0.0 || moving_freely {
+                self.blocked_accum_s = 0.0;
                 self.clear_since_s = -1.0;
             } else {
                 let clear_hold_s = if stationary_align {
@@ -1445,11 +1771,11 @@ impl BlockageGate {
                     CLEAR_HOLD_LINEAR_S
                 };
                 // Require sustained unblocked motion (or real speed >= 0.20 m/s) before clearing
-                // timer so 1-2 ticks of LiDAR voxel flicker cannot wipe accumulated blockage.
-                if self.clear_since_s < 0.0 || input.timestamp_s < self.clear_since_s {
-                    self.clear_since_s = input.timestamp_s;
-                } else if input.timestamp_s - self.clear_since_s >= clear_hold_s {
-                    self.blocked_since_s = -1.0;
+                // cumulative timer so brief LiDAR voxel flicker cannot wipe real blockage.
+                if self.clear_since_s < 0.0 || ts < self.clear_since_s {
+                    self.clear_since_s = ts;
+                } else if ts.is_finite() && ts - self.clear_since_s >= clear_hold_s {
+                    self.blocked_accum_s = 0.0;
                     self.clear_since_s = -1.0;
                 }
             }
@@ -1457,18 +1783,21 @@ impl BlockageGate {
             || align_turn_blocked
         {
             self.clear_since_s = -1.0;
-            if self.blocked_since_s < 0.0 || input.timestamp_s < self.blocked_since_s {
-                self.blocked_since_s = input.timestamp_s;
-            }
+            let dt = if self.was_blocked {
+                raw_dt.clamp(0.0, 2.0)
+            } else if self.last_tick_s >= 0.0 {
+                raw_dt.clamp(0.0, 0.02)
+            } else {
+                0.0
+            };
+            self.blocked_accum_s += dt;
+            self.was_blocked = true;
             let timeout_s = if align_turn_blocked {
                 input.local_block_replan_timeout_s.min(0.6)
             } else {
                 input.local_block_replan_timeout_s
             };
-            if timeout_s > 0.0
-                && input.has_stair_override == 0
-                && input.timestamp_s - self.blocked_since_s >= timeout_s
-            {
+            if timeout_s > 0.0 && self.blocked_accum_s >= timeout_s {
                 if !align_turn_blocked {
                     if let Some(pg) = plan_grid {
                         if let Some((center, radius)) = pg.blocked_reference_span(
@@ -1476,7 +1805,10 @@ impl BlockageGate {
                             route_xyz,
                             input.voxel_resolution,
                         ) {
-                            self.blocked_since_s = -1.0;
+                            self.clear_blocked_timer();
+                            if ts.is_finite() {
+                                self.last_tick_s = ts;
+                            }
                             out.action = LT_BLOCKAGE_ACTION_REPLAN_LOCATED;
                             out.has_blocked_span = 1;
                             out.blocked_center = center;
@@ -1484,25 +1816,36 @@ impl BlockageGate {
                             return out;
                         }
                     } else if input.has_reference_route != 0 {
+                        if ts.is_finite() {
+                            self.last_tick_s = ts;
+                        }
                         out.action = LT_BLOCKAGE_ACTION_NEED_SPAN;
                         return out;
                     }
                 }
-                if input.plan_status == LT_LOCAL_PLAN_STATUS_BLOCKED
-                    || input.plan_status == LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP
-                    || align_turn_blocked
+                if input.has_stair_override == 0
+                    && (input.plan_status == LT_LOCAL_PLAN_STATUS_BLOCKED
+                        || input.plan_status == LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP
+                        || align_turn_blocked)
                 {
-                    self.blocked_since_s = -1.0;
+                    self.clear_blocked_timer();
+                    if ts.is_finite() {
+                        self.last_tick_s = ts;
+                    }
                     out.action = LT_BLOCKAGE_ACTION_REPLAN_STUCK;
                     return out;
                 }
             }
+        } else {
+            self.was_blocked = false;
         }
 
+        if ts.is_finite() {
+            self.last_tick_s = ts;
+        }
         if align_turn_blocked {
             out.action = LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP;
         }
-        let _ = normalize_angle(0.0);
         out
     }
 
@@ -1526,7 +1869,7 @@ impl BlockageGate {
             if let Some((center, radius)) =
                 pg.blocked_reference_span(input.robot_pos, route_xyz, input.voxel_resolution)
             {
-                self.blocked_since_s = -1.0;
+                self.clear_blocked_timer();
                 out.action = LT_BLOCKAGE_ACTION_REPLAN_LOCATED;
                 out.has_blocked_span = 1;
                 out.blocked_center = center;
@@ -1534,10 +1877,11 @@ impl BlockageGate {
                 return out;
             }
         }
-        if input.plan_status == LT_LOCAL_PLAN_STATUS_BLOCKED
-            || input.plan_status == LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP
+        if input.has_stair_override == 0
+            && (input.plan_status == LT_LOCAL_PLAN_STATUS_BLOCKED
+                || input.plan_status == LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP)
         {
-            self.blocked_since_s = -1.0;
+            self.clear_blocked_timer();
             out.action = LT_BLOCKAGE_ACTION_REPLAN_STUCK;
         }
         out
@@ -2348,7 +2692,7 @@ mod tests {
         assert!(step.cmd.vx <= -0.18, "expected -X backup, got {:?}", step.cmd);
     }
 
-    // Brief clear ticks during stationary alignment must not reset blocked_since_s indefinitely.
+    // Brief clear ticks during stationary alignment must not reset cumulative blockage indefinitely.
     #[test]
     fn turn_block_flicker_escalates() {
         let mut gate = BlockageGate::default();
@@ -2365,6 +2709,8 @@ mod tests {
             ..LtNavBlockageGateInput::default()
         };
         assert_eq!(gate.step_turn_blocked(&inp).action, LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP);
+        inp.timestamp_s = 1.25;
+        assert_eq!(gate.step_turn_blocked(&inp).action, LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP);
         let dims = (60, 60, 20, 0.05);
         let bytes = ((dims.0 * dims.1 * dims.2) as usize + 7) / 8;
         let inf = vec![0u8; bytes];
@@ -2372,9 +2718,11 @@ mod tests {
         let bits = ScanBitmaps { inflated: &inf, measured: &meas };
         let open_grid = make_grid(&inf, &meas, dims.0, dims.1, dims.2, dims.3, [0.0, 0.0, 0.5], 0.0);
         inp.robot_pos = [0.0, 0.0, 0.5];
-        inp.timestamp_s = 1.25;
+        inp.timestamp_s = 1.27;
         assert_eq!(gate.step(&inp, Some(&open_grid.view(bits)), None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
-        inp.timestamp_s = 1.45;
+        inp.timestamp_s = 1.29;
+        assert_eq!(gate.step_turn_blocked(&inp).action, LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP);
+        inp.timestamp_s = 1.49;
         assert_eq!(gate.step_turn_blocked(&inp).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
     }
 
@@ -2437,8 +2785,8 @@ mod tests {
         assert_eq!(gate.step(&clear_inp(1.52, 0.04), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
         assert_eq!(gate.step(&clear_inp(1.54, 0.04), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
         assert_eq!(gate.step(&blocked_inp(1.56), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
-        // Must still escalate at t = 2.02 (1.02 s after t = 1.00), proving flicker did not reset timer.
-        assert_eq!(gate.step(&blocked_inp(2.02), None, None, &[]).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
+        // Must escalate once cumulative blocked time reaches 1.0 s (0.50 + 0.02 + 0.50 = 1.02 s).
+        assert_eq!(gate.step(&blocked_inp(2.06), None, None, &[]).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
 
         // Sustained clear motion >= 0.25 s resets accumulated blockage timer.
         assert_eq!(gate.step(&blocked_inp(3.00), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
@@ -2450,5 +2798,207 @@ mod tests {
         assert_eq!(gate.step(&blocked_inp(5.00), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
         assert_eq!(gate.step(&clear_inp(5.50, 0.24), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
         assert_eq!(gate.step(&blocked_inp(6.05), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+    }
+
+    // Stair context vetoes lateral escape / broadside rotation immediately with zero velocity.
+    #[test]
+    fn stair_context_blocks_rotate_recovery() {
+        let (sx, sy, sz, res) = (80, 80, 20, 0.05);
+        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let g = make_grid(&inf, &meas, sx, sy, sz, res, [0.0, 0.0, 0.5], 0.0);
+        let mut rec = RotateRecovery::new(LtNavRecoveryConfig::default());
+        let st = rec.step_with_context(Some(&g.view(bits)), [0.0, 0.0, 0.5], 0.0, 0.8, 1.0, 0.5, 0.38, true);
+        assert_eq!(st.status, LT_RECOVERY_STATUS_BLOCKED);
+        assert_eq!(st.cmd, LtNavTwist::default());
+        assert!(!rec.active());
+    }
+
+    // Observed floor cliff vetoes backing off ledge, and dynamic-only surround dwells past 0.80 s.
+    #[test]
+    fn cliff_ledge_vetoed_and_dynamic_dwell() {
+        let (sx, sy, sz, res) = (100, 100, 20, 0.05);
+        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let mut inf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        // Floor observed for x >= 0.0 only; x < 0.0 is an unobserved cliff drop.
+        paint_box(&mut meas, sx, sy, sz, res, [0.0, -2.0, 0.05], [2.0, 2.0, 0.18]);
+        // Left wall + front wall leave right (-Y) and rear (-X cliff) statically open.
+        paint_box(&mut inf, sx, sy, sz, res, [-2.0, 0.18, 0.2], [2.0, 0.80, 0.9]);
+        paint_box(&mut inf, sx, sy, sz, res, [0.35, -2.0, 0.2], [0.90, 2.0, 0.9]);
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let g = make_grid(&inf, &meas, sx, sy, sz, res, [0.0, 0.0, 0.5], 0.0);
+        let mut rec = RotateRecovery::new(LtNavRecoveryConfig::default());
+        rec.set_goal_hint(Some([-1.5, 0.0, 0.5]));
+        let s0 = rec.step_with_context(Some(&g.view(bits)), [0.0, 0.0, 0.5], 0.0, 0.8, 1.0, 0.5, 0.38, false);
+        assert_eq!(s0.phase, LT_RECOVERY_PHASE_ESCAPE_TRANSLATE);
+        assert!(
+            s0.cmd.vx >= -0.05 && s0.cmd.vy <= -0.12,
+            "must sidestep onto supported floor (-Y) instead of backing over cliff: {:?}",
+            s0.cmd
+        );
+
+        // Dynamic-only surround on open static floor dwells safely past SURROUNDED_DWELL_S (0.80 s).
+        let open_inf = vec![0u8; bytes];
+        let surround_pred = vec![LtScanPrediction {
+            start_x: 0.0,
+            start_y: 0.0,
+            end_x: 0.0,
+            end_y: 0.0,
+            radius: 0.90,
+            min_z: 0.0,
+            max_z: 1.2,
+        }];
+        let bits_open = ScanBitmaps {
+            inflated: &open_inf,
+            measured: &meas,
+        };
+        let g_dyn = make_grid_with_predictions(
+            &open_inf,
+            &meas,
+            sx,
+            sy,
+            sz,
+            res,
+            [0.0, 0.0, 0.5],
+            0.0,
+            surround_pred,
+        );
+        let mut rec_dyn = RotateRecovery::new(LtNavRecoveryConfig::default());
+        let d0 = rec_dyn.step_with_context(Some(&g_dyn.view(bits_open)), [0.0, 0.0, 0.5], 0.0, 0.8, 1.0, 0.5, 0.38, false);
+        assert_eq!(d0.status, LT_RECOVERY_STATUS_RUNNING);
+        assert_eq!(d0.cmd, LtNavTwist::default());
+        // At t = 3.0 (2.0 s elapsed > 0.80 s SURROUNDED_DWELL_S, < 10.0 s timeout_s) still dwelling!
+        let d1 = rec_dyn.step_with_context(Some(&g_dyn.view(bits_open)), [0.0, 0.0, 0.5], 0.0, 0.8, 3.0, 0.5, 0.38, false);
+        assert_eq!(d1.status, LT_RECOVERY_STATUS_RUNNING);
+        assert_eq!(d1.cmd, LtNavTwist::default());
+    }
+
+    // Closing pedestrian during Phase B rotation is caught via turn_clear_horizon.
+    #[test]
+    fn turn_horizon_detects_closing_actor() {
+        let (sx, sy, sz, res) = (80, 80, 20, 0.05);
+        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        // Pedestrian starts clear at y = +1.15 and closes directly onto robot by t = 1.2 s.
+        let closing = vec![LtScanPrediction {
+            start_x: 0.0,
+            start_y: 1.15,
+            end_x: 0.0,
+            end_y: 0.0,
+            radius: 0.32,
+            min_z: 0.0,
+            max_z: 1.2,
+        }];
+        let g = make_grid_with_predictions(&inf, &meas, sx, sy, sz, res, [0.0, 0.0, 0.5], 0.0, closing);
+        let view = g.view(bits);
+        assert!(view.turn_clear([0.0, 0.0, 0.5], 0.0, 0.25));
+        let mut cfg = LtNavRecoveryConfig::default();
+        cfg.translation_speed = 0.0;
+        let mut rec = RotateRecovery::new(cfg);
+        rec.active = true;
+        rec.phase = LT_RECOVERY_PHASE_ROTATE;
+        rec.start_time_s = 1.0;
+        rec.phase_start_time_s = 1.0;
+        rec.last_yaw = 0.0;
+        rec.dir = 1;
+        rec.flipped = true;
+
+        let step = rec.step_with_context(Some(&view), [0.0, 0.0, 0.5], 0.0, 0.8, 1.1, 0.0, 0.38, false);
+        assert_eq!(step.status, LT_RECOVERY_STATUS_BLOCKED);
+        assert_eq!(step.cmd, LtNavTwist::default());
+    }
+
+    // Cumulative blocked timer rejects isolated flickers, pauses on predictions,
+    // ignores < 0.20 m/s gait sway, and allows REPLAN_LOCATED (not STUCK) on stairs.
+    #[test]
+    fn gate_cumulative_pause_sway_and_stair_located() {
+        let mut gate = BlockageGate::default();
+        let make_inp = |t: f64, blocked: bool| LtNavBlockageGateInput {
+            timestamp_s: t,
+            local_block_replan_timeout_s: 0.60,
+            recovery_check_step: 0.25,
+            heading_error_threshold: 0.8,
+            plan_status: if blocked {
+                LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP
+            } else {
+                LT_LOCAL_PLAN_STATUS_READY
+            },
+            plan_ready: u8::from(!blocked),
+            local_plan_failed: u8::from(blocked),
+            near_field_stop: u8::from(blocked),
+            stair_ordinary: 1,
+            execution_frozen: 1,
+            body_velocity_valid: 1,
+            body_vx: 0.15, // quadruped gait sway < 0.20 m/s
+            ..LtNavBlockageGateInput::default()
+        };
+
+        // 1. Isolated 20 ms flickers spaced < 0.25 s apart across > 0.60 s wall time must NEVER
+        // trigger REPLAN_STUCK because cumulative blocked time stays far below 0.60 s.
+        assert_eq!(gate.step(&make_inp(1.00, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&make_inp(1.02, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        for &flicker_t in &[1.20_f64, 1.38, 1.56, 1.74] {
+            let mut t = flicker_t - 0.16;
+            while t < flicker_t - 1e-6 {
+                if t > 1.02 + 1e-6 {
+                    assert_eq!(gate.step(&make_inp(t, false), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+                }
+                t += 0.02;
+            }
+            assert_eq!(gate.step(&make_inp(flicker_t, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        }
+
+        // 2. Prediction active pauses accumulated blockage (does not wipe to 0), and 0.15 m/s sway stays blocked.
+        gate.reset();
+        assert_eq!(gate.step(&make_inp(2.00, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&make_inp(2.40, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        let mut pred_inp = make_inp(2.45, true);
+        pred_inp.prediction_count = 1;
+        assert_eq!(gate.step(&pred_inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        pred_inp.timestamp_s = 4.00;
+        assert_eq!(gate.step(&pred_inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        // Predictions clear -> resumes from 0.40 s and escalates in just 0.25 s!
+        assert_eq!(gate.step(&make_inp(4.02, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(gate.step(&make_inp(4.25, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
+
+        // 3. Stair override suppresses REPLAN_STUCK but allows REPLAN_LOCATED when span exists.
+        let (sx, sy, sz, res) = (80, 40, 20, 0.1);
+        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let mut inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        paint_box(&mut inf, sx, sy, sz, res, [1.2, -0.3, 0.2], [1.6, 0.3, 0.9]);
+        let g = make_grid(&inf, &meas, sx, sy, sz, res, [0.0, 0.0, 0.5], 0.0);
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let view = g.view(bits);
+        let route = [0.0, 0.0, 0.5, 2.5, 0.0, 0.5];
+
+        gate.reset();
+        let mut stair_inp = make_inp(10.0, true);
+        stair_inp.has_stair_override = 1;
+        stair_inp.robot_pos = [0.0, 0.0, 0.5];
+        stair_inp.voxel_resolution = 0.1;
+        assert_eq!(gate.step(&stair_inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        stair_inp.timestamp_s = 10.7;
+        // Without a located span, stair override suppresses REPLAN_STUCK.
+        assert_eq!(gate.step(&stair_inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        // With plan_grid + route showing static blockage on stair, REPLAN_LOCATED fires!
+        stair_inp.timestamp_s = 10.75;
+        let located = gate.step(&stair_inp, None, Some(&view), &route);
+        assert_eq!(located.action, LT_BLOCKAGE_ACTION_REPLAN_LOCATED);
+        assert_eq!(located.has_blocked_span, 1);
     }
 }

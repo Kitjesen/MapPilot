@@ -249,3 +249,273 @@ fn bench_20k_mid360_motion_layer() {
         layer.free_cells.size(),
     );
 }
+
+// Asymmetric Z-ring covers up to +3.76 m above sensor with zero HashMap overflow at z = +3.2 m.
+#[test]
+fn asymmetric_z_ring_no_overflow_at_high_z() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.5;
+    cfg.max_clearing_rays = 256;
+    let mut layer = MotionLayer::new(cfg);
+
+    let origin = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 0.55,
+        valid: 1,
+    };
+    let pts: [f32; 12] = [
+        1.0, 0.0, 3.60, 3.05,
+        1.2, 0.4, 3.60, 3.05,
+        -1.0, -0.4, 3.60, 3.05,
+    ];
+    layer.update_from_scan(origin, &pts, 1.0, None);
+    assert_eq!(
+        layer.free_cells.overflow_len(),
+        0,
+        "upward rays at z=+3.2 m must stay inside asymmetric Z-ring with zero overflow"
+    );
+    let q = layer.query(0.90, 0.0, 3.24, 1.0);
+    assert_eq!(q.state, CellState::Free as i32);
+
+    // Roll upward by +0.50 m and verify asymmetric hysteresis keeps high rays in-ring.
+    let origin_up = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 1.05,
+        valid: 1,
+    };
+    let pts_up: [f32; 4] = [1.0, 0.0, 4.10, 3.05];
+    layer.update_from_scan(origin_up, &pts_up, 1.1, None);
+    assert_eq!(layer.free_cells.overflow_len(), 0);
+}
+
+// FreeVoxelMap oldest_alive advances on prune and decay_s == 0 never wraps u16 stamp IDs.
+#[test]
+fn free_voxel_map_oldest_alive_and_no_u16_wrap() {
+    let mut map = FreeVoxelMap::default();
+    map.prepare_ring(VoxelKey { x: 0, y: 0, z: 0 }, 16, 16);
+    for i in 1..=10 {
+        map.mark_free(VoxelKey { x: i, y: 0, z: 0 }, i as f64);
+    }
+    assert_eq!(map.oldest_alive_id(), 1);
+    map.prune(10.0, 3.5);
+    assert_eq!(map.oldest_alive_id(), 7);
+    assert!(map.find(VoxelKey { x: 1, y: 0, z: 0 }).is_none());
+    assert!(map.find(VoxelKey { x: 8, y: 0, z: 0 }).is_some());
+
+    // Simulate decay_s == 0.0 across >u16::MAX distinct frames: must spill to overflow, never wrap.
+    let mut no_decay = FreeVoxelMap::default();
+    no_decay.prepare_ring(VoxelKey { x: 0, y: 0, z: 0 }, 32, 16);
+    let key_for = |i: usize| VoxelKey {
+        x: (i % 64) as i32 - 32,
+        y: ((i / 64) % 64) as i32 - 32,
+        z: (i / 4096) as i32 - 8,
+    };
+    let total = (u16::MAX as usize) + 65;
+    for i in 0..total {
+        no_decay.mark_free(key_for(i), 1.0 + (i as f64) * 0.01);
+    }
+    assert!(
+        no_decay.overflow_len() >= 65,
+        "saturated stamp table must spill cleanly to overflow instead of wrapping u16"
+    );
+    assert_eq!(no_decay.size(), total);
+    assert!(no_decay.find(key_for(0)).is_some());
+    assert!(no_decay.find(key_for(total - 1)).is_some());
+
+    // Updating an existing ring cell after saturation migrates it cleanly without double-counting.
+    no_decay.mark_free(key_for(0), 10_000.0);
+    assert_eq!(no_decay.size(), total);
+    assert_eq!(no_decay.find(key_for(0)).unwrap().free_frames, 2);
+}
+
+// Abruptly-stopped actor de-confirms on frame 1; occluded/coasted track leaves observed clusters
+// (preventing static wall carving) while staying in dynamic_clusters for safety prediction.
+#[test]
+fn abrupt_stop_and_coast_leave_observed_clusters() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.0;
+    cfg.max_clearing_rays = 256;
+    cfg.dynamic_min_cells = 4;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 2.5;
+    cfg.dynamic_track_ttl_s = 0.60;
+
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.4, valid: 1 };
+    let mut free_rays = Vec::new();
+    for iy in -10..=10 {
+        let y = iy as f32 * 0.08;
+        for iz in 2..=6 {
+            free_rays.extend_from_slice(&[3.5, y, iz as f32 * 0.08, iz as f32 * 0.08]);
+        }
+    }
+    let make_box = |cx: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.08_f32, 0.0, 0.08] {
+            for dy in [-0.08_f32, 0.0, 0.08] {
+                pts.extend_from_slice(&[cx + dx, dy, 0.32, 0.32]);
+            }
+        }
+        pts
+    };
+    let setup_confirmed = || -> MotionLayer {
+        let mut layer = MotionLayer::new(cfg);
+        for s in [0.1, 0.2, 0.3] {
+            layer.update_from_scan(origin, &free_rays, s, None);
+        }
+        for (k, x) in [2.4_f32, 2.3, 2.2].iter().enumerate() {
+            let t = 1.0 + k as f64 * 0.1;
+            layer.update_from_scan(origin, &make_box(*x), t, None);
+            let _ = layer.prepare_dynamic_clusters(8, t);
+        }
+        assert_eq!(layer.dynamic_clusters().len(), 1);
+        assert_eq!(layer.observed_dynamic_clusters().len(), 1);
+        layer
+    };
+
+    // Case 1: abrupt stop at x = 2.2 drops out immediately on frame 1 (no EMA coasting).
+    let mut stop_layer = setup_confirmed();
+    stop_layer.update_from_scan(origin, &make_box(2.2), 1.3, None);
+    assert_eq!(stop_layer.prepare_dynamic_clusters(8, 1.3), 0);
+    assert!(stop_layer.observed_dynamic_clusters().is_empty());
+    assert!(stop_layer.dynamic_clusters().is_empty());
+
+    // Case 2: unmatched/occluded actor coasts in dynamic_clusters but NOT observed_dynamic_clusters.
+    let mut coast_layer = setup_confirmed();
+    let bg_only: [f32; 4] = [3.5, 1.5, 0.4, 0.4];
+    coast_layer.update_from_scan(origin, &bg_only, 1.3, None);
+    assert_eq!(coast_layer.prepare_dynamic_clusters(8, 1.3), 1);
+    assert_eq!(coast_layer.dynamic_clusters().len(), 1);
+    assert!(
+        coast_layer.observed_dynamic_clusters().is_empty(),
+        "coasted unmatched track must not appear in observed_dynamic_clusters"
+    );
+}
+
+// Blind-corner emerging pedestrian (trailing edge pinned at corner, leading edge entering
+// prior-free corridor air) confirms promptly while an uncovered static wall stays rejected.
+#[test]
+fn blind_corner_emergence_confirms_promptly() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.0;
+    cfg.max_clearing_rays = 256;
+    cfg.dynamic_min_cells = 4;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 2.5;
+
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.50, valid: 1 };
+    let mut free_rays = Vec::new();
+    for iy in -2..=14 {
+        let y = iy as f32 * 0.08;
+        for iz in 1..=10 {
+            free_rays.extend_from_slice(&[3.5, y, iz as f32 * 0.08, iz as f32 * 0.08]);
+        }
+    }
+    let make_emerging = |y_cols: i32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for iy in 0..=y_cols {
+            let y = iy as f32 * 0.08;
+            for iz in 4..=7 {
+                let z = iz as f32 * 0.08;
+                pts.extend_from_slice(&[2.0, y, z, z]);
+            }
+        }
+        pts
+    };
+
+    let mut layer = MotionLayer::new(cfg);
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &free_rays, s, None);
+    }
+    // Trailing edge stays pinned at y = 0.0 while leading edge steps +Y by 0.16 m/frame.
+    for (k, cols) in [2_i32, 4, 6].iter().enumerate() {
+        let t = 1.0 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_emerging(*cols), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+    }
+    assert_eq!(
+        layer.observed_dynamic_clusters().len(),
+        1,
+        "blind-corner pedestrian must confirm on frame 3 even with pinned trailing edge"
+    );
+    assert!(layer.observed_dynamic_clusters()[0].vy > 0.4);
+
+    // Same growing geometry uncovered from unknown/occluded space (no prior free air) must NOT confirm.
+    let mut static_layer = MotionLayer::new(cfg);
+    for (k, cols) in [2_i32, 4, 6].iter().enumerate() {
+        let t = 1.0 + k as f64 * 0.1;
+        static_layer.update_from_scan(origin, &make_emerging(*cols), t, None);
+        assert_eq!(static_layer.prepare_dynamic_clusters(8, t), 0);
+    }
+}
+
+// FoV-edge phantom at -7 deg without observed trailing free rays is suppressed,
+// while the exact same approaching motion inside normal FoV confirms.
+#[test]
+fn fov_edge_phantom_without_trailing_free_suppressed() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.0;
+    cfg.max_clearing_rays = 256;
+    cfg.dynamic_min_cells = 4;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 2.5;
+
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.55, valid: 1 };
+    let run_case = |z_band: f32| -> usize {
+        let mut layer = MotionLayer::new(cfg);
+        let mut free_rays = Vec::new();
+        // Project rays from origin (0, 0, 0.55) through (2.5, y, z_band) to x = 3.5 so the
+        // voxels at x = 2.4..2.6, z = z_band are pre-observed as known-free prior to motion.
+        let z_far = 0.55_f32 + (3.5 / 2.5) * (z_band - 0.55);
+        for iy in -6..=6 {
+            let y = iy as f32 * 0.08;
+            free_rays.extend_from_slice(&[3.5, y, z_far, 0.35]);
+        }
+        for s in [0.1, 0.2, 0.3] {
+            layer.update_from_scan(origin, &free_rays, s, None);
+        }
+        let make_band = |cx: f32| -> Vec<f32> {
+            let mut pts = Vec::new();
+            for dx in [-0.08_f32, 0.0, 0.08] {
+                for dy in [-0.08_f32, 0.0, 0.08] {
+                    pts.extend_from_slice(&[cx + dx, dy, z_band, 0.35]);
+                }
+            }
+            pts
+        };
+        for (k, x) in [2.6_f32, 2.5, 2.4].iter().enumerate() {
+            let t = 1.0 + k as f64 * 0.1;
+            layer.update_from_scan(origin, &make_band(*x), t, None);
+            let _ = layer.prepare_dynamic_clusters(8, t);
+        }
+        layer.observed_dynamic_clusters().len()
+    };
+
+    // z = 0.27 at x = 2.5 from oz = 0.55 sits at atan2(-0.28, 2.5) = -6.39 deg with no trailing free rays.
+    assert_eq!(
+        run_case(0.27),
+        0,
+        "FoV-edge phantom at -7 deg without trailing free evidence must be suppressed"
+    );
+    // z = 0.55 sits at 0 deg (center of FoV) and confirms cleanly.
+    assert_eq!(
+        run_case(0.55),
+        1,
+        "approaching object inside normal FoV must confirm"
+    );
+}

@@ -494,8 +494,10 @@ impl ProgressChecker {
 
         let anchor = self.anchor_pos.unwrap();
         let moved_physically = (pos[0] - anchor[0]).hypot(pos[1] - anchor[1]) >= self.cfg.progress_dist_m;
-        let yaw_improved = self.anchor_yaw_err > self.cfg.yaw_progress_min_err_rad
-            && (self.anchor_yaw_err - abs_yaw_err) >= self.cfg.progress_yaw_rad;
+        let yaw_improved = (self.anchor_yaw_err > self.cfg.yaw_progress_min_err_rad
+            && (self.anchor_yaw_err - abs_yaw_err) >= self.cfg.progress_yaw_rad)
+            || (abs_yaw_err > 1.8
+                && normalize_angle(yaw - self.anchor_yaw).abs() >= self.cfg.progress_yaw_rad);
 
         if moved_physically || yaw_improved {
             self.reanchor(Some(pos), yaw, abs_yaw_err, now_s);
@@ -1165,6 +1167,32 @@ mod tests {
         assert!(t_res >= 3.50 - 1e-9 && t_res <= 3.54, "expected ~0.30 s hold, got {t_res:.2}");
         assert!(!pc.is_stalled());
         assert_eq!(pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, t_res + 0.02, false, false), ProgressStatus::Progressing);
+    }
+
+    // Long-way ~180 deg turn rotating smoothly across +/-PI does not falsely stall while turning,
+    // yet stalling stationary at high yaw error still escalates Stalled after stall_timeout_s.
+    #[test]
+    fn progress_checker_long_way_turn() {
+        let mut pc = ProgressChecker::default();
+        let target_yaw = 2.2_f64;
+        let mut yaw = 0.0_f64;
+        // Rotate CW (long way around, through +/-PI) for 3.6 s without translating.
+        for step in 0..=180 {
+            let t = step as f64 * 0.02;
+            let err = normalize_angle(target_yaw - yaw);
+            let st = pc.update([0.0, 0.0, 0.4], yaw, err, 0.0, t, false, false);
+            assert_eq!(
+                st,
+                ProgressStatus::Progressing,
+                "smooth long-way turn must not falsely stall at t={t:.2} yaw={yaw:.2} err={err:.2}"
+            );
+            yaw = normalize_angle(yaw - 0.90 * 0.02);
+        }
+
+        // Stationary robot at |yaw_err| = 2.5 must still escalate Stalled after stall_timeout_s.
+        let mut pc_stuck = ProgressChecker::default();
+        assert_eq!(pc_stuck.update([0.0, 0.0, 0.4], 0.0, 2.5, 0.0, 0.0, false, false), ProgressStatus::Progressing);
+        assert_eq!(pc_stuck.update([0.0, 0.0, 0.4], 0.05, 2.5, 0.0, 2.1, false, false), ProgressStatus::Stalled);
     }
 
     // CorridorDynamicFilter ignores rear/parallel/other-floor actors and counts forward-corridor actors.

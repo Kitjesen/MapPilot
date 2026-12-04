@@ -540,7 +540,7 @@ impl Default for FreeCell {
 }
 
 const FREE_RING_MAX_FRAMES: u32 = 65_534;
-const FREE_STAMP_COMPACT_AT: usize = 65_000;
+const FREE_STAMP_COMPACT_AT: usize = 4096;
 const EMPTY_OV_BBOX: [i32; 6] = [i32::MAX, i32::MIN, i32::MAX, i32::MIN, i32::MAX, i32::MIN];
 
 /// Direct-indexed 3D rolling ring for local free-space tracking with O(1) timestamp-table
@@ -559,6 +559,9 @@ pub(super) struct FreeVoxelMap {
     stamps: Vec<f64>,
     stamp_alive: Vec<bool>,
     stamp_counts: Vec<usize>,
+    oldest_alive: usize,
+    next_compact_at: usize,
+    max_stamp_s: f64,
     ring_live_size: usize,
     overflow: HashMap<VoxelKey, FreeCell>,
     // Bounding box [min_x, max_x, min_y, max_y, min_z, max_z] of keys in `overflow`
@@ -580,6 +583,9 @@ impl Default for FreeVoxelMap {
             stamps: vec![-1.0],
             stamp_alive: vec![false],
             stamp_counts: vec![0],
+            oldest_alive: 1,
+            next_compact_at: FREE_STAMP_COMPACT_AT,
+            max_stamp_s: f64::NEG_INFINITY,
             ring_live_size: 0,
             overflow: HashMap::new(),
             overflow_bbox: EMPTY_OV_BBOX,
@@ -643,9 +649,37 @@ impl FreeVoxelMap {
         self.stamp_alive.push(false);
         self.stamp_counts.clear();
         self.stamp_counts.push(0);
+        self.oldest_alive = 1;
+        self.next_compact_at = FREE_STAMP_COMPACT_AT;
+        self.max_stamp_s = f64::NEG_INFINITY;
         self.ring_live_size = 0;
         self.overflow.clear();
         self.overflow_bbox = EMPTY_OV_BBOX;
+    }
+
+    #[cfg(test)]
+    pub(super) fn overflow_len(&self) -> usize {
+        self.overflow.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn oldest_alive_id(&self) -> usize {
+        self.oldest_alive
+    }
+
+    #[inline]
+    fn advance_oldest_alive(&mut self) {
+        let len = self.stamp_alive.len();
+        while self.oldest_alive < len && !self.stamp_alive[self.oldest_alive] {
+            self.oldest_alive += 1;
+        }
+    }
+
+    #[inline]
+    fn note_stamp_freed(&mut self) {
+        if self.next_compact_at == usize::MAX {
+            self.next_compact_at = u16::MAX as usize;
+        }
     }
 
     #[inline]
@@ -673,27 +707,45 @@ impl FreeVoxelMap {
         Some(pz * self.plane_xy + py * self.sx + px)
     }
 
-    fn alloc_stamp_id(&mut self, stamp_s: f64) -> u16 {
-        // Fast path: match the most recent alive frame stamp (same_frame).
-        if self.stamps.len() > 1 {
+    fn alloc_stamp_id(&mut self, stamp_s: f64) -> Option<u16> {
+        // Fast path: match the most recent alive frame stamp or skip scan on strictly increasing stamps.
+        let start = self.oldest_alive.max(1);
+        if self.stamps.len() > start {
             let last = self.stamps.len() - 1;
             if self.stamp_alive[last] && same_frame(self.stamps[last], stamp_s) {
-                return last as u16;
+                return Some(last as u16);
             }
-            for id in (1..last).rev() {
-                if self.stamp_alive[id] && same_frame(self.stamps[id], stamp_s) {
-                    return id as u16;
+            if stamp_s <= self.max_stamp_s + 1e-9 {
+                for id in (start..last).rev() {
+                    if self.stamp_alive[id] && same_frame(self.stamps[id], stamp_s) {
+                        return Some(id as u16);
+                    }
                 }
             }
         }
-        if self.stamps.len() >= FREE_STAMP_COMPACT_AT {
+        if self.stamps.len() >= self.next_compact_at {
             self.compact_stamps();
+            if self.stamps.len() >= u16::MAX as usize {
+                self.next_compact_at = usize::MAX;
+                return None;
+            }
+            self.next_compact_at = if self.stamps.len() <= FREE_STAMP_COMPACT_AT / 2 {
+                FREE_STAMP_COMPACT_AT
+            } else {
+                (self.stamps.len() + FREE_STAMP_COMPACT_AT).min(u16::MAX as usize)
+            };
+        }
+        if self.stamps.len() >= u16::MAX as usize {
+            return None;
         }
         let id = self.stamps.len() as u16;
         self.stamps.push(stamp_s);
         self.stamp_alive.push(true);
         self.stamp_counts.push(0);
-        id
+        if stamp_s > self.max_stamp_s {
+            self.max_stamp_s = stamp_s;
+        }
+        Some(id)
     }
 
     fn compact_stamps(&mut self) {
@@ -701,11 +753,16 @@ impl FreeVoxelMap {
         let mut new_stamps = vec![-1.0];
         let mut new_alive = vec![false];
         let mut new_counts = vec![0usize];
-        for id in 1..self.stamps.len() {
+        let mut max_s = f64::NEG_INFINITY;
+        for id in self.oldest_alive.max(1)..self.stamps.len() {
             if self.stamp_alive[id] && self.stamp_counts[id] > 0 {
                 let nid = new_stamps.len() as u16;
                 remap[id] = nid;
-                new_stamps.push(self.stamps[id]);
+                let s = self.stamps[id];
+                if s > max_s {
+                    max_s = s;
+                }
+                new_stamps.push(s);
                 new_alive.push(true);
                 new_counts.push(self.stamp_counts[id]);
             }
@@ -725,6 +782,8 @@ impl FreeVoxelMap {
         self.stamps = new_stamps;
         self.stamp_alive = new_alive;
         self.stamp_counts = new_counts;
+        self.oldest_alive = 1;
+        self.max_stamp_s = max_s;
     }
 
     fn evict_cell_to_overflow(&mut self, p: usize, key: VoxelKey) {
@@ -736,6 +795,9 @@ impl FreeVoxelMap {
         let id = (raw & 0xFFFF) as usize;
         if self.stamp_alive[id] {
             self.stamp_counts[id] -= 1;
+            if self.stamp_counts[id] == 0 {
+                self.note_stamp_freed();
+            }
             self.ring_live_size -= 1;
             self.insert_overflow(
                 key,
@@ -797,10 +859,13 @@ impl FreeVoxelMap {
     pub(super) fn prepare_ring(&mut self, center: VoxelKey, cap_xy: i32, cap_z: i32) {
         let want_xy = ((cap_xy * 2 + 16) as usize).clamp(32, 176);
         let want_z = ((cap_z * 2 + 8) as usize).clamp(16, 64);
+        // Asymmetric Z bias: [-16, +47] at want_z=64 ([-1.28 m, +3.76 m] at 8 cm)
+        // matches Mid-360 -7/+52 deg upward FoV without increasing ring memory.
+        let z_below = (want_z as i32 / 4).min(16);
         let target_origin = [
             center.x - (want_xy as i32) / 2,
             center.y - (want_xy as i32) / 2,
-            center.z - (want_z as i32) / 2,
+            center.z - z_below,
         ];
         if !self.initialized || self.sx != want_xy || self.sy != want_xy || self.sz != want_z {
             self.evict_all_to_overflow();
@@ -858,7 +923,7 @@ impl FreeVoxelMap {
     }
 
     #[inline(always)]
-    pub(super) fn begin_frame_stamp(&mut self, stamp_s: f64) -> u16 {
+    pub(super) fn begin_frame_stamp(&mut self, stamp_s: f64) -> Option<u16> {
         self.alloc_stamp_id(stamp_s)
     }
 
@@ -871,9 +936,25 @@ impl FreeVoxelMap {
         gy: i32,
         gz: i32,
         mut w_pure: u64,
-        stamp_id: u16,
+        stamp_id: Option<u16>,
         stamp_s: f64,
     ) {
+        let Some(stamp_id) = stamp_id else {
+            while w_pure != 0 {
+                let tz = w_pure.trailing_zeros() as usize;
+                w_pure &= w_pure - 1;
+                let key = VoxelKey {
+                    x: gx_base + tz as i32,
+                    y: gy,
+                    z: gz,
+                };
+                if let Some(p) = self.ring_index(key.x, key.y, key.z) {
+                    self.evict_cell_to_overflow(p, key);
+                }
+                self.mark_overflow(key, stamp_s);
+            }
+            return;
+        };
         if self.initialized {
             let ly = (gy as i64) - (self.origin[1] as i64);
             let lz = (gz as i64) - (self.origin[2] as i64);
@@ -889,6 +970,7 @@ impl FreeVoxelMap {
                 let has_overflow = self.overflow_may_hit_row(gx_base, gx_base + 63, gy, gz);
                 let mut added_count = 0usize;
                 let mut new_live = 0usize;
+                let mut any_zero = false;
 
                 if lx_min >= 0 && (lx_min as usize) + 64 <= sx && !has_overflow {
                     let lx0 = lx_min as usize;
@@ -919,6 +1001,9 @@ impl FreeVoxelMap {
                             } else {
                                 let frames = raw >> 16;
                                 counts[old_id] -= 1;
+                                if counts[old_id] == 0 {
+                                    any_zero = true;
+                                }
                                 if frames < FREE_RING_MAX_FRAMES {
                                     cells[p] = ((frames + 1) << 16) | sid_u32;
                                     added_count += 1;
@@ -932,6 +1017,9 @@ impl FreeVoxelMap {
                     }
                     self.stamp_counts[sid_usize] += added_count;
                     self.ring_live_size += new_live;
+                    if any_zero {
+                        self.note_stamp_freed();
+                    }
                     if let Some((tz, next_frames)) = spilled {
                         self.ring_live_size -= 1;
                         self.insert_overflow(
@@ -946,7 +1034,14 @@ impl FreeVoxelMap {
                             },
                         );
                         if w_pure != 0 {
-                            self.mark_free_row_word(gx_base, gy, gz, w_pure, stamp_id, stamp_s);
+                            self.mark_free_row_word(
+                                gx_base,
+                                gy,
+                                gz,
+                                w_pure,
+                                Some(stamp_id),
+                                stamp_s,
+                            );
                         }
                     }
                     return;
@@ -1024,6 +1119,9 @@ impl FreeVoxelMap {
         } else {
             let frames = raw >> 16;
             self.stamp_counts[old_id] -= 1;
+            if self.stamp_counts[old_id] == 0 {
+                self.note_stamp_freed();
+            }
             if frames < FREE_RING_MAX_FRAMES {
                 self.cells[p] = ((frames + 1) << 16) | sid_u32;
                 self.stamp_counts[sid_usize] += 1;
@@ -1084,9 +1182,11 @@ impl FreeVoxelMap {
 
     pub(super) fn mark_free(&mut self, key: VoxelKey, stamp_s: f64) {
         if let Some(p) = self.ring_index(key.x, key.y, key.z) {
-            let sid = self.alloc_stamp_id(stamp_s);
-            self.mark_ring_cell(p, key, sid, stamp_s);
-            return;
+            if let Some(sid) = self.alloc_stamp_id(stamp_s) {
+                self.mark_ring_cell(p, key, sid, stamp_s);
+                return;
+            }
+            self.evict_cell_to_overflow(p, key);
         }
         self.mark_overflow(key, stamp_s);
     }
@@ -1100,6 +1200,9 @@ impl FreeVoxelMap {
                 let id = (raw & 0xFFFF) as usize;
                 if self.stamp_alive[id] {
                     self.stamp_counts[id] -= 1;
+                    if self.stamp_counts[id] == 0 {
+                        self.note_stamp_freed();
+                    }
                     self.ring_live_size -= 1;
                     return Some(FreeCell {
                         last_free_s: self.stamps[id],
@@ -1122,7 +1225,8 @@ impl FreeVoxelMap {
         if decay_s <= 0.0 {
             return;
         }
-        for id in 1..self.stamps.len() {
+        let mut any_expired = false;
+        for id in self.oldest_alive.max(1)..self.stamps.len() {
             if self.stamp_alive[id]
                 && self.stamps[id] >= 0.0
                 && now_s - self.stamps[id] > decay_s
@@ -1130,7 +1234,12 @@ impl FreeVoxelMap {
                 self.stamp_alive[id] = false;
                 self.ring_live_size -= self.stamp_counts[id];
                 self.stamp_counts[id] = 0;
+                any_expired = true;
             }
+        }
+        if any_expired {
+            self.note_stamp_freed();
+            self.advance_oldest_alive();
         }
         if !self.overflow.is_empty() {
             let mut b = EMPTY_OV_BBOX;
