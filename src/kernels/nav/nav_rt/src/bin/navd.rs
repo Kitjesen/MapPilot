@@ -435,7 +435,6 @@ struct NavdRuntime {
     last_odom_frame_id: String,
     last_sensor_origin: [f64; 3],
     measured_twist: LtNavTwist,
-    last_odom_at_s: f64,
     odom_clock_origin_s: Option<f64>,
     last_odom_rel_s: f64,
     last_odom_mono_s: f64,
@@ -569,7 +568,6 @@ impl NavdRuntime {
             last_odom_frame_id: String::new(),
             last_sensor_origin: [0.0, 0.0, sensor_offset_z_m],
             measured_twist: LtNavTwist::default(),
-            last_odom_at_s: 0.0,
             odom_clock_origin_s: None,
             last_odom_rel_s: 0.0,
             last_odom_mono_s: -1.0,
@@ -742,7 +740,7 @@ impl NavdRuntime {
             return;
         }
         // Never mutate static map obstacles when localization is unready (e.g. restarted slamd in odometry).
-        let (gate_ready, _, _) = self.evaluate_gate(now_seconds(), mono_s);
+        let (gate_ready, _, _) = self.evaluate_gate(mono_s);
         if !gate_ready {
             let _ = self.scene.take_observed_clear_columns();
             return;
@@ -811,9 +809,14 @@ impl NavdRuntime {
             && (mono_s - self.last_map_odom_at_s) <= self.cfg.tf_max_age_s.max(0.1)
     }
 
-    fn evaluate_gate(&self, now_s: f64, mono_s: f64) -> (bool, &'static str, bool) {
-        let odom_fresh =
-            self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
+    fn odom_fresh(&self, mono_s: f64) -> bool {
+        self.pose.is_some()
+            && self.last_odom_mono_s >= 0.0
+            && (mono_s - self.last_odom_mono_s) <= self.cfg.odom_max_age_s
+    }
+
+    fn evaluate_gate(&self, mono_s: f64) -> (bool, &'static str, bool) {
+        let odom_fresh = self.odom_fresh(mono_s);
         let map_tf_required = self.requires_map_tf() && self.last_odom_frame_id != self.map_frame;
         let (loc_ready, loc_reason, require_loc_health) = self.loc_gate.evaluate(
             self.control_mode,
@@ -851,6 +854,7 @@ impl NavdRuntime {
         self.pose = None;
         self.pose_tf = None;
         self.pose_buf.clear();
+        self.last_odom_mono_s = -1.0;
         if clear_map_odom {
             self.map_odom_tf = None;
             self.last_map_odom_at_s = 0.0;
@@ -1599,7 +1603,7 @@ impl NavdRuntime {
         }
         let now_s = now_seconds();
         let mono_s = self.start_instant.elapsed().as_secs_f64();
-        let (gate_ready, gate_reason, _) = self.evaluate_gate(now_s, mono_s);
+        let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
         if !gate_ready {
             return Err(gate_reason.to_owned());
         }
@@ -2369,7 +2373,7 @@ impl NavdRuntime {
             return;
         }
         let mono_s = self.start_instant.elapsed().as_secs_f64();
-        let (gate_ready, gate_reason, _) = self.evaluate_gate(now_s, mono_s);
+        let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
         if !gate_ready {
             reject(gate_reason, 0, false, false);
             return;
@@ -3638,8 +3642,7 @@ impl NavdRuntime {
                             gate_blocked = true;
                             (LtNavTwist::default(), false, false)
                         } else if let Some((pos, yaw)) = self.pose {
-                            let measured_valid =
-                                (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
+                            let measured_valid = self.odom_fresh(mono_s);
                             let assist = self.teleop_avoid.assist(
                                 twist,
                                 pos,
@@ -3707,7 +3710,7 @@ impl NavdRuntime {
             self.teleop_detour_path_active = false;
             self.authority_label = "autonomy".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
-            let (gate_ready, gate_reason, _) = self.evaluate_gate(now_s, mono_s);
+            let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
             if !gate_ready {
                 if self.active_goal.is_some() || self.active_segment.is_some() {
                     self.hold_reason = gate_reason.to_owned();
@@ -4240,8 +4243,7 @@ impl NavdRuntime {
             }
         };
 
-        let measured_valid =
-            self.pose.is_some() && (now_s - self.last_odom_at_s) <= self.cfg.odom_max_age_s;
+        let measured_valid = self.odom_fresh(mono_s);
         let local_blocked =
             scan_blocked || (using_mppi && self.mppi_local.consecutive_blocked() > 0);
 
@@ -4509,7 +4511,7 @@ impl NavdRuntime {
         }
         let now_s = now_seconds();
         let mono_s = self.start_instant.elapsed().as_secs_f64();
-        let (gate_ready, gate_reason, require_loc_health) = self.evaluate_gate(now_s, mono_s);
+        let (gate_ready, gate_reason, require_loc_health) = self.evaluate_gate(mono_s);
         let zero_output = linear_speed(self.last_final_cmd) < 1e-4
             && self.last_final_cmd.wz.abs() < 1e-4;
         let (stop_state, stop_reason, driver_zero_confirmed) = self.stop_evidence.evaluate(
@@ -5083,7 +5085,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     rt.pose_buf.push(odom_stamp, map_body);
                     rt.update_odom_clock(odom_stamp, mono_s);
                 }
-                rt.last_odom_at_s = now_s;
+                rt.last_odom_mono_s = mono_s;
                 rt.scene.ensure_initialized(pos);
             }
         }

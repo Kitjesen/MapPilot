@@ -683,31 +683,8 @@ impl Mppi3dController {
         } else {
             [self.last_cmd.vx, self.last_cmd.vy, self.last_cmd.wz]
         };
-        let (inflight_u, delay_frac) = if has_live_preds && self.cmd_hist_len > 0 {
-            const CMD_HIST_WINDOW_S: f64 = 0.06;
-            let mut elapsed = 0.0;
-            let mut sum = [0.0; 3];
-            for &(c, c_dt) in self.cmd_hist[..self.cmd_hist_len as usize].iter().rev() {
-                let w = c_dt.min(CMD_HIST_WINDOW_S - elapsed);
-                if w <= 0.0 {
-                    break;
-                }
-                sum[0] += c.vx * w;
-                sum[1] += c.vy * w;
-                sum[2] += c.wz * w;
-                elapsed += w;
-                if elapsed >= CMD_HIST_WINDOW_S - 1e-9 {
-                    break;
-                }
-            }
-            if elapsed > 1e-6 {
-                (
-                    [sum[0] / elapsed, sum[1] / elapsed, sum[2] / elapsed],
-                    (elapsed / HORIZON_DT_S).min(0.50),
-                )
-            } else {
-                (init_exec_u, 0.0)
-            }
+        let (inflight_u, delay_frac) = if has_live_preds {
+            self.inflight_feedforward(init_exec_u)
         } else {
             (init_exec_u, 0.0)
         };
@@ -2044,6 +2021,37 @@ impl Mppi3dController {
             (a.tan_cos, a.tan_sin)
         };
         (s, best_d2, signed_cross, tan_cos, tan_sin, z, slope_sin, best_i)
+    }
+
+    // Time-weighted 60 ms ZOH command-delay feedforward over `cmd_hist`.
+    fn inflight_feedforward(&self, fallback_u: [f64; 3]) -> ([f64; 3], f64) {
+        if self.cmd_hist_len == 0 {
+            return (fallback_u, 0.0);
+        }
+        const CMD_HIST_WINDOW_S: f64 = 0.06;
+        let mut elapsed = 0.0;
+        let mut sum = [0.0; 3];
+        for &(c, c_dt) in self.cmd_hist[..self.cmd_hist_len as usize].iter().rev() {
+            let w = c_dt.min(CMD_HIST_WINDOW_S - elapsed);
+            if w <= 0.0 {
+                break;
+            }
+            sum[0] += c.vx * w;
+            sum[1] += c.vy * w;
+            sum[2] += c.wz * w;
+            elapsed += w;
+            if elapsed >= CMD_HIST_WINDOW_S - 1e-9 {
+                break;
+            }
+        }
+        if elapsed > 1e-6 {
+            (
+                [sum[0] / elapsed, sum[1] / elapsed, sum[2] / elapsed],
+                (elapsed / HORIZON_DT_S).min(0.50),
+            )
+        } else {
+            (fallback_u, 0.0)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

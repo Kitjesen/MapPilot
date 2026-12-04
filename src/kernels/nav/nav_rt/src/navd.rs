@@ -1615,6 +1615,9 @@ impl ObstacleScene3D {
                 self.scratch_xyzh.push((wz - ground_z).max(0.0));
             }
         }
+        if self.scratch_xyzh.is_empty() {
+            return;
+        }
         // Feed the full unfiltered 3D scan into MotionLayer first so confirmed moving
         // obstacles are separated into dynamic predictions before updating the static map
         // (matching the upstream SCAN separation contract in UPSTREAM.md).
@@ -5849,5 +5852,76 @@ mod tests {
             ),
             (false, "localization_not_tracking", true)
         );
+        // Recovery back to TRACKING restores readiness immediately.
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
+            11.5,
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                11.6,
+                2.0,
+            ),
+            (true, "ready", true)
+        );
+    }
+
+    // All-NaN or self-filtered clouds must never refresh cloud_fresh or bump cloud_count.
+    #[test]
+    fn all_nan_cloud_does_not_refresh_freshness() {
+        let cfg = NavdConfig::default();
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let mut nan_data = Vec::with_capacity(24);
+        for _ in 0..6 {
+            nan_data.extend_from_slice(&f32::NAN.to_le_bytes());
+        }
+        let nan_cloud = msg::PointCloud2 {
+            header: msg::Header {
+                frame_id: "map".into(),
+                ..Default::default()
+            },
+            height: 1,
+            width: 2,
+            fields: vec![
+                msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+                msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+                msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+            ],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: 24,
+            data: nan_data,
+            is_dense: false,
+        };
+        scene.ingest_cloud_transformed([0.0, 0.0, 0.5], &nan_cloud, None, None, 100.0, 10.0);
+        assert_eq!(scene.cloud_count, 0);
+        assert!(scene.last_cloud_mono_s.is_none());
+
+        // Valid cloud updates freshness; a subsequent all-NaN cloud must not extend last_cloud_mono_s.
+        let mut ok_data = Vec::with_capacity(12);
+        for v in [1.5_f32, 0.0_f32, 0.4_f32] {
+            ok_data.extend_from_slice(&v.to_le_bytes());
+        }
+        let ok_cloud = msg::PointCloud2 {
+            width: 1,
+            row_step: 12,
+            data: ok_data,
+            ..nan_cloud.clone()
+        };
+        scene.ingest_cloud_transformed([0.0, 0.0, 0.5], &ok_cloud, None, None, 101.0, 11.0);
+        assert_eq!(scene.cloud_count, 1);
+        assert_eq!(scene.last_cloud_mono_s, Some(11.0));
+        scene.ingest_cloud_transformed([0.0, 0.0, 0.5], &nan_cloud, None, None, 110.0, 20.0);
+        assert_eq!(scene.cloud_count, 1);
+        assert_eq!(scene.last_cloud_mono_s, Some(11.0));
     }
 }

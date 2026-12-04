@@ -3696,3 +3696,110 @@ fn cmd_hist_window_matches_across_rates() {
     assert!((dt_50 - 0.06).abs() < 1e-9);
     assert!((dt_100 - 0.06).abs() < 1e-9);
 }
+
+// Feedforward delay_frac and time-weighted average must stay invariant across 25/50/100 Hz.
+#[test]
+fn inflight_feedforward_rate_invariant() {
+    let mut ctrl_100 = Mppi3dController::new();
+    let mut ctrl_50 = Mppi3dController::new();
+    let mut ctrl_25 = Mppi3dController::new();
+    let raw = LtNavTwist {
+        vx: 0.6,
+        vy: 0.0,
+        wz: 0.2,
+    };
+    // 3 ticks at 100 Hz cover 30 ms -> delay_frac = 0.30 (not 0.50 as a tick-count formula gave).
+    for _ in 0..3 {
+        ctrl_100.shape_command(raw, 0.01, 0.0, 0.8, 0.25, 1.0, 0.05, 100.0, 100.0, false);
+    }
+    let (u3, frac3) = ctrl_100.inflight_feedforward([0.0; 3]);
+    assert!((frac3 - 0.30).abs() < 1e-9, "3 ticks @ 100 Hz must give 0.30, got {frac3}");
+    assert!((u3[0] - 0.6).abs() < 1e-6);
+
+    // 6 ticks at 100 Hz, 3 ticks at 50 Hz, and 2 ticks at 25 Hz all saturate the 60 ms window.
+    for _ in 0..3 {
+        ctrl_100.shape_command(raw, 0.01, 0.0, 0.8, 0.25, 1.0, 0.05, 100.0, 100.0, false);
+        ctrl_50.shape_command(raw, 0.02, 0.0, 0.8, 0.25, 1.0, 0.05, 100.0, 100.0, false);
+    }
+    for _ in 0..2 {
+        ctrl_25.shape_command(raw, 0.04, 0.0, 0.8, 0.25, 1.0, 0.05, 100.0, 100.0, false);
+    }
+    let (u100, f100) = ctrl_100.inflight_feedforward([0.0; 3]);
+    let (u50, f50) = ctrl_50.inflight_feedforward([0.0; 3]);
+    let (u25, f25) = ctrl_25.inflight_feedforward([0.0; 3]);
+    assert!((f100 - 0.50).abs() < 1e-9 && (f50 - 0.50).abs() < 1e-9 && (f25 - 0.50).abs() < 1e-9);
+    assert!((u100[0] - u50[0]).abs() < 1e-6 && (u25[0] - u50[0]).abs() < 1e-6);
+
+    // 25 Hz: 20 ms of older command + 40 ms of newer command inside the 60 ms ZOH window.
+    let raw2 = LtNavTwist { vx: 0.2, vy: 0.0, wz: -0.4 };
+    ctrl_25.shape_command(raw2, 0.04, 0.0, 0.8, 0.25, 1.0, 0.05, 100.0, 100.0, false);
+    let (u_mix, f_mix) = ctrl_25.inflight_feedforward([0.0; 3]);
+    let expected_vx = (0.2 * 0.04 + 0.6 * 0.02) / 0.06;
+    assert!((f_mix - 0.50).abs() < 1e-9);
+    assert!(
+        (u_mix[0] - expected_vx).abs() < 1e-6,
+        "25 Hz ZOH average should be {expected_vx:.4}, got {:.4}",
+        u_mix[0]
+    );
+}
+
+// Dynamic oncoming pedestrian avoidance succeeds cleanly at both 50 Hz and 100 Hz tick rates.
+#[test]
+fn dynamic_evasion_parity_50hz_and_100hz() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -1.0, 1.6, 4.0, 1.6);
+    push_wall(&mut pts, -1.0, -1.6, 4.0, -1.6);
+    let ref_path = [[0.0, 0.0, 0.44], [3.2, 0.0, 0.44]];
+    let goal = [3.2, 0.0, 0.44];
+    let cfg = Mppi3dConfig::default();
+
+    for dt in [0.02_f64, 0.01_f64] {
+        let mut pos = [0.0, 0.0, 0.44];
+        let mut yaw = 0.0_f64;
+        let mut vel = LtNavTwist::default();
+        let (mut grid, inf, meas, mut esdf) = build_scene(&pts, [1.5, 0.0, 0.44], 0.0, Vec::new(), 1.0);
+        let mut ctrl = Mppi3dController::new();
+        let steps = (10.0 / dt) as usize;
+        let mut reached = false;
+        let mut min_ped_dist = f64::INFINITY;
+        for i in 1..=steps {
+            let t = i as f64 * dt;
+            let ped_x = 2.6 - 0.60 * t;
+            let ped_y = 0.05;
+            let dist = (pos[0] - ped_x).hypot(pos[1] - ped_y);
+            min_ped_dist = min_ped_dist.min(dist);
+            let pred = LtScanPrediction {
+                start_x: ped_x,
+                start_y: ped_y,
+                end_x: ped_x - 0.60 * 1.0,
+                end_y: ped_y,
+                radius: 0.48,
+                min_z: 0.0,
+                max_z: 1.7,
+            };
+            grid.update_dynamic_state(pos, yaw, true, 0.0, 1.0, &[pred]);
+            let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+            esdf.update_if_needed(&view, pos, 1, 0);
+            match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => {
+                    pos[0] += (twist.vx * yaw.cos() - twist.vy * yaw.sin()) * dt;
+                    pos[1] += (twist.vx * yaw.sin() + twist.vy * yaw.cos()) * dt;
+                    yaw = normalize_angle(yaw + twist.wz * dt);
+                    vel = twist;
+                }
+                Mppi3dStepOutcome::Blocked(_) => {
+                    vel = LtNavTwist::default();
+                }
+            }
+        }
+        assert!(reached, "dt={dt}: should evade oncoming pedestrian and reach goal (pos={pos:?})");
+        assert!(
+            min_ped_dist > 0.45,
+            "dt={dt}: minimum separation {min_ped_dist:.3} m too close to pedestrian"
+        );
+    }
+}
